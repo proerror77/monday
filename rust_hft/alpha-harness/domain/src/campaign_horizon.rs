@@ -19,6 +19,56 @@ pub const MAX_CAMPAIGN_LABEL_FREQUENCY_MILLIS: u64 = 86_400_000;
 pub const MAX_CAMPAIGN_PURGE_ROWS: usize = 100_000;
 pub const MAX_CAMPAIGN_EMBARGO_ROWS: usize = 100_000;
 
+/// Registered 1 Hz CEX Campaign label horizons as
+/// `(horizon_buckets, purge_rows, embargo_rows)` with 2x purge and 1x embargo.
+pub const REGISTERED_1HZ_CAMPAIGN_HORIZONS: [(usize, usize, usize); 6] = [
+    (5, 10, 5),
+    (10, 20, 10),
+    (30, 60, 30),
+    (60, 120, 60),
+    (180, 360, 180),
+    (300, 600, 300),
+];
+
+pub fn is_registered_1hz_horizon_buckets(horizon_buckets: usize) -> bool {
+    REGISTERED_1HZ_CAMPAIGN_HORIZONS
+        .iter()
+        .any(|(buckets, _, _)| *buckets == horizon_buckets)
+}
+
+pub fn is_registered_1hz_horizon_tuple(
+    horizon_buckets: usize,
+    purge_rows: usize,
+    embargo_rows: usize,
+) -> bool {
+    REGISTERED_1HZ_CAMPAIGN_HORIZONS.contains(&(horizon_buckets, purge_rows, embargo_rows))
+}
+
+/// Minimum contiguous rows required in one fold for non-overlapping
+/// hold-to-horizon execution to be mathematically able to reach `min_trades`.
+///
+/// Each complete episode executes one entry and one exit (`2` trades) and cannot
+/// re-enter on the exit bar, so `k` episodes span `k * (horizon_buckets + 1)`
+/// contiguous observation rows.
+pub fn minimum_holding_fold_rows(
+    horizon_buckets: usize,
+    min_trades: usize,
+) -> Result<usize, String> {
+    if horizon_buckets == 0 {
+        return Err("holding horizon buckets must be positive".into());
+    }
+    if min_trades == 0 {
+        return Ok(0);
+    }
+    let min_episodes = min_trades.div_ceil(2);
+    let bars_per_episode = horizon_buckets
+        .checked_add(1)
+        .ok_or("holding episode length overflowed")?;
+    min_episodes
+        .checked_mul(bars_per_episode)
+        .ok_or_else(|| "holding fold row requirement overflowed".into())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CampaignLabelHorizonV1 {
@@ -72,6 +122,16 @@ impl CampaignLabelHorizonV1 {
 
     pub fn canonical() -> Self {
         Self::new(5, 1_000, 10, 5).expect("canonical Campaign label horizon is valid")
+    }
+
+    pub fn registered_1hz_seconds(seconds: usize) -> Result<Self, String> {
+        let Some((buckets, purge_rows, embargo_rows)) = REGISTERED_1HZ_CAMPAIGN_HORIZONS
+            .into_iter()
+            .find(|(buckets, _, _)| *buckets == seconds)
+        else {
+            return Err("unregistered 1 Hz Campaign label horizon".into());
+        };
+        Self::new(buckets, 1_000, purge_rows, embargo_rows)
     }
 
     pub fn content_hash(&self) -> Result<String, String> {
@@ -284,6 +344,35 @@ mod tests {
         let mut changed_horizon = proposal();
         changed_horizon.target_horizon.labels.horizon_buckets = 10;
         assert!(changed_horizon.validate().is_err());
+    }
+
+    #[test]
+    fn registered_1hz_horizons_and_holding_fold_row_floors_are_exact() {
+        for (seconds, purge, embargo) in REGISTERED_1HZ_CAMPAIGN_HORIZONS {
+            assert!(is_registered_1hz_horizon_buckets(seconds));
+            assert!(is_registered_1hz_horizon_tuple(seconds, purge, embargo));
+            assert!(!is_registered_1hz_horizon_tuple(
+                seconds,
+                purge.saturating_sub(1),
+                embargo
+            ));
+            let horizon = CampaignLabelHorizonV1::registered_1hz_seconds(seconds).unwrap();
+            assert_eq!(horizon.labels.horizon_buckets, seconds);
+            assert_eq!(horizon.labels.observation_frequency_millis, 1_000);
+            assert_eq!(horizon.purge_rows, purge);
+            assert_eq!(horizon.embargo_rows, embargo);
+        }
+        for unregistered in [0, 1, 15, 45, 90, 120, 600] {
+            assert!(!is_registered_1hz_horizon_buckets(unregistered));
+            assert!(CampaignLabelHorizonV1::registered_1hz_seconds(unregistered).is_err());
+        }
+        assert_eq!(minimum_holding_fold_rows(5, 30).unwrap(), 90);
+        assert_eq!(minimum_holding_fold_rows(60, 30).unwrap(), 915);
+        assert_eq!(minimum_holding_fold_rows(180, 30).unwrap(), 2_715);
+        assert_eq!(minimum_holding_fold_rows(300, 30).unwrap(), 4_515);
+        assert_eq!(minimum_holding_fold_rows(300, 0).unwrap(), 0);
+        assert!(minimum_holding_fold_rows(0, 30).is_err());
+        assert!(minimum_holding_fold_rows(usize::MAX, 30).is_err());
     }
 
     #[test]

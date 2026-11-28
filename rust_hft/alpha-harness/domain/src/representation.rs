@@ -43,7 +43,7 @@ pub fn registered_materialization_minimum_rows(
     labels: &EvaluationLabelSpecV1,
 ) -> Result<usize, String> {
     if labels.observation_frequency_millis != 1_000
-        || ![5, 10, 30].contains(&labels.horizon_buckets)
+        || !crate::campaign_horizon::is_registered_1hz_horizon_buckets(labels.horizon_buckets)
     {
         return Err("unregistered Campaign cadence or horizon".into());
     }
