@@ -115,6 +115,7 @@ pub enum CampaignRootCauseV1 {
     MissingZeroFitAttribution,
     InsufficientLabelMassAboveCost,
     WeakPredictiveSignal,
+    DirectionOrPolicyConstrainedEntries,
     ForecastBelowCostDespiteTailLabels,
     TurnoverOrCapacityDrag,
     NegativeNetWithoutPositiveIc,
@@ -173,6 +174,7 @@ pub struct CampaignDiagnosisEvidenceV1 {
     pub validation_calibration_slope: Option<f64>,
     pub validation_eligible_labels_above_cost: Option<usize>,
     pub validation_eligible_predictions_above_cost: Option<usize>,
+    pub validation_eligible_signals_blocked_by_direction: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -430,6 +432,17 @@ fn validate_precheck(
     {
         return Err("label-space precheck does not match Campaign horizon or bounds".into());
     }
+    if precheck.observations > 0 {
+        if let Some(fraction) = precheck.fraction_above_cost {
+            let expected = precheck.observations_above_cost as f64 / precheck.observations as f64;
+            if (fraction - expected).abs() > 1e-6 {
+                return Err(
+                    "label-space precheck fraction_above_cost disagrees with observation counts"
+                        .into(),
+                );
+            }
+        }
+    }
     Ok(())
 }
 
@@ -492,6 +505,7 @@ struct EffectiveRoundMetrics {
     stage: &'static str,
     coverage_passed: bool,
     predictive_passed: bool,
+    missing_stage_screening_facts: bool,
     time_series_ic: Option<f64>,
     trade_count: usize,
     cumulative_net_return: f64,
@@ -507,16 +521,15 @@ fn effective_round_metrics(
     if input.calendar_enabled {
         if let Some(cal) = &round.calendar_validation_metrics {
             let coverage_passed = round.coverage_passed && cal.coverage_passed.unwrap_or(true);
-            let predictive_passed = cal.predictive_passed.unwrap_or_else(|| {
-                cal.passed
-                    || (cal.time_series_ic.is_some_and(|ic| ic > 0.0)
-                        && cal.time_series_rank_ic.is_some_and(|ric| ric > 0.0))
-            });
+            let missing_stage_screening_facts =
+                !cal.passed && (cal.coverage_passed.is_none() || cal.predictive_passed.is_none());
+            let predictive_passed = cal.predictive_passed.unwrap_or(cal.passed);
             if !cal.passed {
                 return EffectiveRoundMetrics {
                     stage: "calendar_validation",
                     coverage_passed,
                     predictive_passed,
+                    missing_stage_screening_facts,
                     time_series_ic: cal.time_series_ic,
                     trade_count: cal.trade_count,
                     cumulative_net_return: cal.cumulative_net_return,
@@ -531,7 +544,8 @@ fn effective_round_metrics(
                 return EffectiveRoundMetrics {
                     stage: "event_replay",
                     coverage_passed,
-                    predictive_passed,
+                    predictive_passed: true,
+                    missing_stage_screening_facts: false,
                     time_series_ic: cal.time_series_ic,
                     trade_count: cal.trade_count,
                     cumulative_net_return: cal.cumulative_net_return,
@@ -554,6 +568,7 @@ fn effective_round_metrics(
         },
         coverage_passed: round.coverage_passed,
         predictive_passed: round.predictive_passed,
+        missing_stage_screening_facts: false,
         time_series_ic: round.selected_time_series_ic,
         trade_count: round.selected_trade_count,
         cumulative_net_return: round.selected_cumulative_net_return,
@@ -585,6 +600,7 @@ fn summarize_evidence(
     let mut validation_calibration_slope: Option<f64> = None;
     let mut validation_eligible_labels_above_cost: Option<usize> = None;
     let mut validation_eligible_predictions_above_cost: Option<usize> = None;
+    let mut validation_eligible_signals_blocked_by_direction: Option<usize> = None;
 
     for (round, metrics) in rounds.iter().zip(effective) {
         stages.insert(metrics.stage);
@@ -651,6 +667,11 @@ fn summarize_evidence(
                         v.max(diagnostics.counts.eligible_predictions_above_cost)
                     }),
             );
+            validation_eligible_signals_blocked_by_direction =
+                Some(validation_eligible_signals_blocked_by_direction.map_or(
+                    diagnostics.counts.eligible_signals_blocked_by_direction,
+                    |v| v.max(diagnostics.counts.eligible_signals_blocked_by_direction),
+                ));
         }
     }
 
@@ -681,6 +702,7 @@ fn summarize_evidence(
         validation_calibration_slope,
         validation_eligible_labels_above_cost,
         validation_eligible_predictions_above_cost,
+        validation_eligible_signals_blocked_by_direction,
     })
 }
 
@@ -695,6 +717,15 @@ fn classify_and_route(
             NextHypothesisActionV1::FixDataReadiness,
             "At least one round failed data coverage screening; repair input continuity and coverage before running new model trials.".into(),
             "All rounds pass coverage screening with zero missing observation buckets inside the declared window.".into(),
+        );
+    }
+
+    if effective.iter().any(|m| m.missing_stage_screening_facts) {
+        return (
+            CampaignRootCauseV1::MissingZeroFitAttribution,
+            NextHypothesisActionV1::RunZeroFitAttribution,
+            "Calendar validation failed without verified evaluation screening facts from the settled round bundle; supply the verified terminal cache before proposing new trials.".into(),
+            "Verified calendar-validation.json from the settled round bundle evaluates frozen coverage and predictive thresholds without substituting zero-threshold heuristics.".into(),
         );
     }
 
@@ -792,6 +823,34 @@ fn classify_and_route(
             );
         }
 
+        if evidence
+            .validation_eligible_signals_blocked_by_direction
+            .is_some_and(|blocked| blocked > 0)
+        {
+            return (
+                CampaignRootCauseV1::DirectionOrPolicyConstrainedEntries,
+                NextHypothesisActionV1::RetainNegativeAndStop {
+                    reason: "predictions_exceeded_cost_but_blocked_by_direction_constraint".into(),
+                },
+                "Forecasts crossed the frozen entry-cost gate on eligible rows, but directional policy constraints (such as long-only spot) blocked entry; retain the negative result instead of blaming forecast amplitude or requesting nonlinear models.".into(),
+                "An explicit market or directional hypothesis matches the signal direction without relaxing frozen costs.".into(),
+            );
+        }
+
+        if evidence
+            .validation_eligible_predictions_above_cost
+            .is_some_and(|count| count > 0)
+        {
+            return (
+                CampaignRootCauseV1::DirectionOrPolicyConstrainedEntries,
+                NextHypothesisActionV1::RetainNegativeAndStop {
+                    reason: "predictions_exceeded_cost_without_entries".into(),
+                },
+                "Forecasts crossed the frozen entry-cost gate on eligible rows without producing executed trades; inspect non-cost entry or holding gates in zero-fit diagnostics before requesting new model trials.".into(),
+                "Zero-fit entry diagnostics account for every cost-clearing prediction before proposing a new model family.".into(),
+            );
+        }
+
         let (action, statement) = if input.supervised_model_scope
             == CexSupervisedModelScopeV1::RidgeOnly
         {
@@ -881,20 +940,18 @@ fn classify_and_route(
 }
 
 fn is_thin_label_mass(evidence: &CampaignDiagnosisEvidenceV1) -> bool {
-    if evidence.precheck_observations.is_none() {
+    let Some(observations) = evidence.precheck_observations else {
         return false;
-    }
-    if evidence.precheck_observations_above_cost == Some(0) {
+    };
+    if observations == 0 || evidence.precheck_observations_above_cost == Some(0) {
         return true;
     }
-    let low_fraction = evidence
-        .precheck_fraction_above_cost
-        .is_some_and(|fraction| fraction < MIN_VIABLE_LABEL_FRACTION_ABOVE_COST);
-    let p95_below_cost = evidence
-        .precheck_absolute_p95_bps
-        .zip(evidence.precheck_entry_cost_min_bps)
-        .is_some_and(|(p95, min_cost)| p95 < min_cost);
-    low_fraction && p95_below_cost
+    let fraction = evidence.precheck_fraction_above_cost.or_else(|| {
+        evidence
+            .precheck_observations_above_cost
+            .map(|above| above as f64 / observations as f64)
+    });
+    fraction.is_some_and(|value| value < MIN_VIABLE_LABEL_FRACTION_ABOVE_COST)
 }
 
 fn next_horizon_action(horizon_millis: u64) -> NextHypothesisActionV1 {
@@ -1310,6 +1367,85 @@ mod tests {
             NextHypothesisActionV1::TightenTurnoverControl {
                 policy: "increase_holding_or_entry_buffer".into(),
             }
+        );
+    }
+
+    #[test]
+    fn direction_blocked_predictions_do_not_recommend_nonlinear_models() {
+        let mut input = base_input();
+        for round in &mut input.rounds {
+            round.label_space_precheck = Some(precheck(30_000, 10_000, 800, 7.2, 5.01));
+            let mut diag = calendar_diagnostics(Some(0.92), 250, 40);
+            diag.counts.eligible_signals_blocked_by_direction = 40;
+            round.calendar_prediction_diagnostics = Some(diag);
+        }
+        let report = diagnose_negative_campaign(&input).unwrap();
+        assert_eq!(
+            report.root_cause,
+            CampaignRootCauseV1::DirectionOrPolicyConstrainedEntries
+        );
+        assert_eq!(
+            report.next_action,
+            NextHypothesisActionV1::RetainNegativeAndStop {
+                reason: "predictions_exceeded_cost_but_blocked_by_direction_constraint".into(),
+            }
+        );
+        assert_eq!(
+            report
+                .evidence
+                .validation_eligible_signals_blocked_by_direction,
+            Some(40)
+        );
+    }
+
+    #[test]
+    fn rowwise_fraction_below_one_percent_is_thin_even_when_p95_exceeds_min_cost() {
+        let mut input = base_input();
+        for round in &mut input.rounds {
+            // 50 / 10_000 = 0.5% < 1%, even though p95 (6.0 bps) > min entry cost (5.0 bps).
+            round.label_space_precheck = Some(precheck(30_000, 10_000, 50, 6.0, 5.0));
+        }
+        let report = diagnose_negative_campaign(&input).unwrap();
+        assert_eq!(
+            report.root_cause,
+            CampaignRootCauseV1::InsufficientLabelMassAboveCost
+        );
+        assert!(matches!(
+            report.next_action,
+            NextHypothesisActionV1::ExtendLabelHorizon {
+                from_seconds: 30,
+                suggested_seconds: 60,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn calendar_failure_without_screening_facts_requires_zero_fit_attribution() {
+        let mut input = base_input();
+        for round in &mut input.rounds {
+            // Active trading with sub-threshold positive IC (0.005 < 0.01) and no
+            // verified calendar screening proof must request attribution, not turnover tuning.
+            round.calendar_validation_metrics = Some(CampaignStageMetricsV1 {
+                passed: false,
+                coverage_passed: None,
+                predictive_passed: None,
+                time_series_ic: Some(0.005),
+                time_series_rank_ic: Some(0.005),
+                trade_count: 120,
+                cumulative_net_return: -0.02,
+                net_sharpe: -1.1,
+                capacity_breached: false,
+            });
+        }
+        let report = diagnose_negative_campaign(&input).unwrap();
+        assert_eq!(
+            report.root_cause,
+            CampaignRootCauseV1::MissingZeroFitAttribution
+        );
+        assert_eq!(
+            report.next_action,
+            NextHypothesisActionV1::RunZeroFitAttribution
         );
     }
 

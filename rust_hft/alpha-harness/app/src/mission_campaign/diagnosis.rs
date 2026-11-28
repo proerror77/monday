@@ -1,18 +1,17 @@
 //! Read-only outer-loop diagnosis for authenticated settled negative Campaigns.
 //!
-//! Consumes verified Campaign artifacts and an optional Campaign evidence
-//! report, checks cryptographic bindings fail-closed, and emits one immutable
-//! diagnosis report without training, mutating ledgers, or granting authority.
+//! Consumes verified Campaign artifacts and an optional settled terminal
+//! readback cache whose round bundles match `round.result_bundle_sha256`,
+//! checks cryptographic bindings fail-closed, and emits one immutable diagnosis
+//! report without training, mutating ledgers, or granting authority.
 
 use super::*;
 use crate::cli::CampaignDiagnoseArgs;
-use crate::mission_metrics::campaign::{CampaignEvidenceReport, MAX_WORKSTATION_REPORT_BYTES};
+use crate::mission_metrics::campaign::CampaignEvidenceReport;
 use alpha_engine::campaign_diagnosis::{
     diagnose_negative_campaign, CampaignDiagnosisInputV1, CampaignFeatureFamilyV1,
     CampaignRoundDiagnosisInputV1, CampaignStageMetricsV1,
 };
-
-const MAX_EVIDENCE_REPORT_BYTES: u64 = (MAX_WORKSTATION_REPORT_BYTES as u64) * 4;
 
 pub fn diagnose(args: CampaignDiagnoseArgs) -> anyhow::Result<()> {
     let source = mission_dispatch::read_authenticated_settled_campaign_source(
@@ -41,9 +40,9 @@ pub fn diagnose(args: CampaignDiagnoseArgs) -> anyhow::Result<()> {
     validate_negative_campaign_result(&loaded, &result, &result_sha256)?;
 
     let evidence_report = args
-        .evidence_report
+        .terminal_cache
         .as_deref()
-        .map(load_evidence_report)
+        .map(|cache| load_verified_terminal_cache_evidence(cache, &loaded, &result, &result_sha256))
         .transpose()?;
 
     let input = build_diagnosis_input(
@@ -84,23 +83,44 @@ pub fn diagnose(args: CampaignDiagnoseArgs) -> anyhow::Result<()> {
     }))
 }
 
-fn load_evidence_report(path: &Path) -> anyhow::Result<(CampaignEvidenceReport, String)> {
-    let file = File::open(path)
-        .with_context(|| format!("open Campaign evidence report {}", path.display()))?;
-    if file.metadata()?.len() > MAX_EVIDENCE_REPORT_BYTES {
-        bail!("Campaign evidence report exceeds {MAX_EVIDENCE_REPORT_BYTES} bytes");
+fn load_verified_terminal_cache_evidence(
+    cache: &Path,
+    loaded: &LoadedRequest,
+    result: &CampaignResultV1,
+    result_sha256: &str,
+) -> anyhow::Result<(CampaignEvidenceReport, String)> {
+    validate_terminal_cache(cache)?;
+    let cached_result = cache.join("campaign-result.json");
+    verify_cached_terminal_file(&cached_result, result_sha256, MAX_CAMPAIGN_RESULT_BYTES)?;
+    let mut rounds = Vec::with_capacity(result.rounds.len());
+    for (index, round) in result.rounds.iter().enumerate() {
+        let bundle = cache
+            .join("round-readback")
+            .join(format!("round-{index}-results.zip"));
+        verify_cached_terminal_file(
+            &bundle,
+            &round.result_bundle_sha256,
+            MAX_RESULT_BUNDLE_BYTES,
+        )?;
+        rounds.push(crate::mission_metrics::campaign::collect_verified_archive(
+            &bundle,
+            &round.round_id,
+            round.seed,
+            &round.mission_id,
+            &round.result_bundle_sha256,
+        )?);
     }
-    let mut bytes = Vec::new();
-    file.take(MAX_EVIDENCE_REPORT_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_EVIDENCE_REPORT_BYTES {
-        bail!("Campaign evidence report grew beyond {MAX_EVIDENCE_REPORT_BYTES} bytes");
-    }
-    let sha256 = hex::encode(Sha256::digest(&bytes));
-    let report: CampaignEvidenceReport = serde_json::from_slice(&bytes)
-        .with_context(|| format!("parse Campaign evidence report {}", path.display()))?;
-    report.validate_identity()?;
-    Ok((report, sha256))
+    let report = CampaignEvidenceReport::new(
+        loaded.request.campaign_id.clone(),
+        loaded.sha256.clone(),
+        result_sha256.to_string(),
+        loaded.request.build_source_revision.clone(),
+        result.termination_reason.clone(),
+        result.consumed_trials,
+        rounds,
+    )?;
+    let report_sha256 = canonical_json_hash(&report)?;
+    Ok((report, report_sha256))
 }
 
 fn build_diagnosis_input(
@@ -815,12 +835,54 @@ mod tests {
     }
 
     #[test]
-    fn diagnose_command_fails_closed_without_authenticated_settlement_and_checks_report_hash() {
+    fn diagnose_command_fails_closed_without_authenticated_settlement_and_verifies_terminal_cache()
+    {
+        use std::io::Write;
         let loaded = test_loaded_request();
-        let result = negative_result_fixture(&loaded);
+        let mut result = negative_result_fixture(&loaded);
         let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("terminal-cache");
+        let readback_dir = cache.join("round-readback");
+        std::fs::create_dir_all(&readback_dir).unwrap();
+
+        let precheck = LabelSpacePrecheckV1 {
+            schema_version: "cex-label-space-precheck-v1".into(),
+            scope: "search_visible_development_and_validation_overlapping_labels".into(),
+            horizon_millis: 5_000,
+            observations: 10_000,
+            excluded_unmatured_labels: 5,
+            absolute_p50_bps: Some(0.25),
+            absolute_p95_bps: Some(0.93),
+            absolute_max_bps: Some(6.1),
+            entry_cost_min_bps: Some(5.01),
+            entry_cost_max_bps: Some(5.2),
+            entry_cost_median_bps: Some(5.05),
+            median_spread_bps: Some(0.05),
+            observations_above_cost: 10,
+            fraction_above_cost: Some(0.001),
+            cancels_experiment: false,
+        };
+        let precheck_bytes = serde_json::to_vec(&precheck).unwrap();
+
+        for (index, round) in result.rounds.iter_mut().enumerate() {
+            let bundle_path = readback_dir.join(format!("round-{index}-results.zip"));
+            let file = File::create(&bundle_path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            zip.start_file(
+                "results/label-space-precheck.json",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            zip.write_all(&precheck_bytes).unwrap();
+            zip.finish().unwrap();
+            let digest = hft_research_artifacts::sha256_file(&bundle_path).unwrap();
+            round.result_bundle_sha256 = digest.clone();
+            round.result_readback_bundle_sha256 = digest;
+        }
+
         let request_path = root.path().join("request.json");
         let result_path = root.path().join("result.json");
+        let cached_result_path = cache.join("campaign-result.json");
         let output_path = root.path().join("diagnosis.json");
         std::fs::write(
             &request_path,
@@ -828,38 +890,58 @@ mod tests {
         )
         .unwrap();
         hft_research_artifacts::write_json_atomic(&result_path, &result).unwrap();
+        hft_research_artifacts::write_json_atomic(&cached_result_path, &result).unwrap();
+        let result_sha256 = hft_research_artifacts::sha256_file(&result_path).unwrap();
+
+        // Command fails closed without an authenticated settlement ledger.
         let args = CampaignDiagnoseArgs {
             control: root.path().join("missing-control.json"),
             submission: root.path().join("missing-submission.json"),
             settlement: root.path().join("missing-settlement.json"),
             namespace: "monday-research".into(),
             request: request_path,
-            result_sha256: hft_research_artifacts::sha256_file(&result_path).unwrap(),
+            result_sha256: result_sha256.clone(),
             result: result_path,
-            evidence_report: None,
+            terminal_cache: Some(cache.clone()),
             output: output_path.clone(),
         };
         assert!(diagnose(args).is_err());
         assert!(!output_path.exists());
 
-        let evidence = CampaignEvidenceReport::new(
-            loaded.request.campaign_id.clone(),
-            loaded.sha256.clone(),
-            "9".repeat(64),
-            loaded.request.build_source_revision.clone(),
-            result.termination_reason.clone(),
-            result.consumed_trials,
-            vec![],
+        // Authentic settled terminal cache loads bundle-bound precheck and classifies cleanly.
+        let (evidence, evidence_sha) =
+            load_verified_terminal_cache_evidence(&cache, &loaded, &result, &result_sha256)
+                .unwrap();
+        let report = diagnose_loaded_for_test(
+            &loaded,
+            &result,
+            &result_sha256,
+            Some((&evidence, &evidence_sha)),
         )
         .unwrap();
-        let evidence_path = root.path().join("evidence.json");
-        hft_research_artifacts::write_json_atomic(&evidence_path, &evidence).unwrap();
-        assert!(load_evidence_report(&evidence_path).is_ok());
+        assert_eq!(
+            report.root_cause,
+            CampaignRootCauseV1::InsufficientLabelMassAboveCost
+        );
 
-        let mut tampered = evidence;
-        tampered.consumed_trials += 1;
-        let tampered_path = root.path().join("tampered-evidence.json");
-        hft_research_artifacts::write_json_atomic(&tampered_path, &tampered).unwrap();
-        assert!(load_evidence_report(&tampered_path).is_err());
+        // Tampering with any byte in a cached round bundle fails closed on bundle SHA256.
+        let tampered_bundle = readback_dir.join("round-0-results.zip");
+        let mut tampered_precheck = precheck;
+        tampered_precheck.observations_above_cost = 900;
+        tampered_precheck.fraction_above_cost = Some(0.09);
+        let file = File::create(&tampered_bundle).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        zip.start_file(
+            "results/label-space-precheck.json",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.write_all(&serde_json::to_vec(&tampered_precheck).unwrap())
+            .unwrap();
+        zip.finish().unwrap();
+        assert!(
+            load_verified_terminal_cache_evidence(&cache, &loaded, &result, &result_sha256)
+                .is_err()
+        );
     }
 }

@@ -334,9 +334,10 @@ pub struct CampaignDiagnoseArgs {
     pub result: PathBuf,
     #[arg(long)]
     pub result_sha256: String,
-    /// Optional verified CampaignEvidenceReport emitted by settlement/readback.
+    /// Optional settled ACK terminal readback cache directory whose round
+    /// result bundles are hash-verified against the settled CampaignResultV1.
     #[arg(long)]
-    pub evidence_report: Option<PathBuf>,
+    pub terminal_cache: Option<PathBuf>,
     #[arg(long)]
     pub output: PathBuf,
 }

@@ -98,23 +98,6 @@ impl CampaignEvidenceReport {
         Ok(report)
     }
 
-    #[cfg(any(feature = "operator", test))]
-    pub(crate) fn validate_identity(&self) -> anyhow::Result<()> {
-        if self.schema_version != SCHEMA {
-            anyhow::bail!("Campaign evidence report schema_version is invalid");
-        }
-        let mut value = serde_json::to_value(self)?;
-        value
-            .as_object_mut()
-            .context("report object")?
-            .remove("report_id");
-        let expected = format!("cex-campaign-evidence-{}", canonical_json_hash(&value)?);
-        if self.report_id != expected {
-            anyhow::bail!("Campaign evidence report identity hash drifted");
-        }
-        Ok(())
-    }
-
     pub(crate) fn persist(&self, output: &Path) -> anyhow::Result<serde_json::Value> {
         let bytes = serde_json::to_vec_pretty(self)?;
         // This aggregate stays in ACK/OSS and may legitimately exceed one

@@ -703,8 +703,8 @@ mod tests {
     fn parses_mission_campaign_diagnose() {
         let args = "alpha-harness mission campaign-diagnose --control control.json --submission submission.json --settlement settlement.json --namespace monday-research --request campaign.json --result campaign-result.json --result-sha256 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --output diagnosis.json";
         assert!(Cli::try_parse_from(args.split_whitespace()).is_ok());
-        let with_evidence = format!("{args} --evidence-report evidence.json");
-        assert!(Cli::try_parse_from(with_evidence.split_whitespace()).is_ok());
+        let with_cache = format!("{args} --terminal-cache terminal-cache");
+        assert!(Cli::try_parse_from(with_cache.split_whitespace()).is_ok());
         for required in [
             "--control control.json ",
             "--submission submission.json ",
