@@ -3,6 +3,8 @@ use hft_research_artifacts::identity::{canonical_tokyo_oss_internal_object, vali
 #[cfg(feature = "scientific")]
 use hft_research_artifacts::publish_immutable_file;
 use hft_research_artifacts::{fetch_to_file, normalized_sha256};
+#[cfg(any(feature = "operator", test))]
+pub(crate) mod diagnosis;
 pub(crate) mod final_evaluation;
 pub(crate) mod market_encoder;
 #[cfg(feature = "scientific")]
