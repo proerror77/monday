@@ -318,6 +318,31 @@ pub struct CampaignLearnArgs {
 }
 
 #[derive(Debug, Clone, Args)]
+pub struct CampaignDiagnoseArgs {
+    /// Existing signed dispatch control and authenticated settlement ledger.
+    #[arg(long)]
+    pub control: PathBuf,
+    #[arg(long)]
+    pub submission: PathBuf,
+    #[arg(long)]
+    pub settlement: PathBuf,
+    #[arg(long)]
+    pub namespace: String,
+    #[arg(long)]
+    pub request: PathBuf,
+    #[arg(long)]
+    pub result: PathBuf,
+    #[arg(long)]
+    pub result_sha256: String,
+    /// Optional settled ACK terminal readback cache directory whose round
+    /// result bundles are hash-verified against the settled CampaignResultV1.
+    #[arg(long)]
+    pub terminal_cache: Option<PathBuf>,
+    #[arg(long)]
+    pub output: PathBuf,
+}
+
+#[derive(Debug, Clone, Args)]
 pub struct CampaignStudyProposeArgs {
     /// Finalized parent submission whose ledger settlement must be read back.
     #[arg(long)]

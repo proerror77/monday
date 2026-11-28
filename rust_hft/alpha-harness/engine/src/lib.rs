@@ -3,6 +3,7 @@
 pub mod label_precheck;
 
 pub mod baselines;
+pub mod campaign_diagnosis;
 pub mod engines;
 pub mod evaluation;
 pub mod final_models;

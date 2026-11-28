@@ -95,6 +95,8 @@ enum MissionCommand {
     /// Run or resume a declared ACK workflow through terminal Campaign readback.
     CampaignWorkflow(CampaignWorkflowArgs),
     CampaignLearn(CampaignLearnArgs),
+    /// Attribute a settled negative Campaign to one root cause and outer-loop hypothesis.
+    CampaignDiagnose(CampaignDiagnoseArgs),
     CampaignStudyPropose(CampaignStudyProposeArgs),
     CampaignFinalize(CampaignFinalizeArgs),
     CampaignId(CampaignIdArgs),
@@ -248,6 +250,11 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
                 tokio::task::spawn_blocking(move || mission_campaign::learn(args))
                     .await
                     .context("campaign learning worker failed")?
+            }
+            MissionCommand::CampaignDiagnose(args) => {
+                tokio::task::spawn_blocking(move || mission_campaign::diagnosis::diagnose(args))
+                    .await
+                    .context("campaign diagnosis worker failed")?
             }
             MissionCommand::CampaignStudyPropose(args) => {
                 tokio::task::spawn_blocking(move || mission_campaign::propose_next_family(args))
@@ -687,6 +694,23 @@ mod tests {
             "--submission submission.json ",
             "--settlement settlement.json ",
             "--namespace monday-research ",
+        ] {
+            assert!(Cli::try_parse_from(args.replace(required, "").split_whitespace()).is_err());
+        }
+    }
+
+    #[test]
+    fn parses_mission_campaign_diagnose() {
+        let args = "alpha-harness mission campaign-diagnose --control control.json --submission submission.json --settlement settlement.json --namespace monday-research --request campaign.json --result campaign-result.json --result-sha256 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --output diagnosis.json";
+        assert!(Cli::try_parse_from(args.split_whitespace()).is_ok());
+        let with_cache = format!("{args} --terminal-cache terminal-cache");
+        assert!(Cli::try_parse_from(with_cache.split_whitespace()).is_ok());
+        for required in [
+            "--control control.json ",
+            "--submission submission.json ",
+            "--settlement settlement.json ",
+            "--namespace monday-research ",
+            "--output diagnosis.json",
         ] {
             assert!(Cli::try_parse_from(args.replace(required, "").split_whitespace()).is_err());
         }
