@@ -734,7 +734,7 @@ fn classify_and_route(
         );
     }
 
-    if effective.iter().all(|m| m.replay_failed_after_eval_pass) {
+    if effective.iter().any(|m| m.replay_failed_after_eval_pass) {
         return classify_replay_failure(input, effective);
     }
 
@@ -1006,14 +1006,18 @@ fn classify_replay_failure_reason(reason: &str) -> ReplayFailureClass {
 
 fn classify_replay_failure(
     input: &CampaignDiagnosisInputV1,
-    _effective: &[EffectiveRoundMetrics],
+    effective: &[EffectiveRoundMetrics],
 ) -> (CampaignRootCauseV1, NextHypothesisActionV1, String, String) {
+    let all_replay_failed = effective.iter().all(|m| m.replay_failed_after_eval_pass);
     let mut saw_missing_reasons = false;
     let mut saw_data_readiness = false;
     let mut saw_other = false;
     let mut saw_economic = false;
 
-    for round in &input.rounds {
+    for (round, metrics) in input.rounds.iter().zip(effective) {
+        if !metrics.replay_failed_after_eval_pass {
+            continue;
+        }
         let is_calendar_replay = input.calendar_enabled
             && (round.calendar_replay_passed == Some(false)
                 || round.termination_reason == "calendar_validation_replay_gate_failed");
@@ -1050,6 +1054,17 @@ fn classify_replay_failure(
             NextHypothesisActionV1::RunZeroFitAttribution,
             "Event replay failed without authenticated replay failure reasons; supply the verified terminal cache or replay receipt before proposing new trials.".into(),
             "Authenticated replay gate failure reasons distinguish data-readiness failures from execution or turnover drag.".into(),
+        );
+    }
+
+    if !all_replay_failed {
+        return (
+            CampaignRootCauseV1::MixedRoundOutcomes,
+            NextHypothesisActionV1::RetainNegativeAndStop {
+                reason: "rounds_disagree_on_failure_stage".into(),
+            },
+            "Rounds failed at different stages (bar-level evaluation vs event replay); retain the negative result and inspect round-level receipts before proposing another trial.".into(),
+            "All rounds in a bounded repeat fail in one consistent stage and mechanism before launching a follow-up hypothesis.".into(),
         );
     }
 
@@ -1572,7 +1587,7 @@ mod tests {
             NextHypothesisActionV1::FixDataReadiness
         );
 
-        let mut replay_unclassified = replay_fail;
+        let mut replay_unclassified = replay_fail.clone();
         for round in &mut replay_unclassified.rounds {
             round.replay_failures =
                 vec!["holding episode has an incomplete or delayed exit decision".into()];
@@ -1586,6 +1601,46 @@ mod tests {
             replay_unclassified_report.next_action,
             NextHypothesisActionV1::RetainNegativeAndStop {
                 reason: "unclassified_event_replay_failure".into(),
+            }
+        );
+
+        // Mixed failure stages: round 0 failed event replay on missing trade tape while
+        // round 1 failed predictive screening with active trades; data readiness must win.
+        let mut mixed_data = replay_fail.clone();
+        mixed_data.rounds[0].replay_failures =
+            vec!["the frozen replay policy requires an unavailable trade tape".into()];
+        mixed_data.rounds[1].termination_reason = "no_passing_supervised_model".into();
+        mixed_data.rounds[1].selected_passed = false;
+        mixed_data.rounds[1].predictive_passed = false;
+        mixed_data.rounds[1].replay_passed = None;
+        mixed_data.rounds[1].replay_failures.clear();
+        mixed_data.rounds[0].label_space_precheck = Some(precheck(30_000, 10_000, 800, 7.2, 5.01));
+        mixed_data.rounds[1].label_space_precheck = Some(precheck(30_000, 10_000, 800, 7.2, 5.01));
+        let mixed_data_report = diagnose_negative_campaign(&mixed_data).unwrap();
+        assert_eq!(mixed_data_report.evidence.diagnosed_stage, "mixed_stages");
+        assert_eq!(
+            mixed_data_report.root_cause,
+            CampaignRootCauseV1::DataOrCoverageFailure
+        );
+        assert_eq!(
+            mixed_data_report.next_action,
+            NextHypothesisActionV1::FixDataReadiness
+        );
+
+        // Mixed failure stages without data failure must retain negative instead of
+        // falling through into ordinary evaluation classification.
+        let mut mixed_stage = mixed_data;
+        mixed_stage.rounds[0].replay_failures =
+            vec!["supervised replay does not establish positive net edge".into()];
+        let mixed_stage_report = diagnose_negative_campaign(&mixed_stage).unwrap();
+        assert_eq!(
+            mixed_stage_report.root_cause,
+            CampaignRootCauseV1::MixedRoundOutcomes
+        );
+        assert_eq!(
+            mixed_stage_report.next_action,
+            NextHypothesisActionV1::RetainNegativeAndStop {
+                reason: "rounds_disagree_on_failure_stage".into(),
             }
         );
     }
