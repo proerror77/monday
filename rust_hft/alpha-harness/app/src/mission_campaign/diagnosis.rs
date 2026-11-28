@@ -283,8 +283,18 @@ fn build_diagnosis_input(
                 .as_ref()
                 .map(|r| r.passed)
                 .or(round.supervised_replay_gate_passed),
+            replay_failures: round
+                .feedback
+                .supervised_replay
+                .as_ref()
+                .map(|r| r.failures.clone())
+                .unwrap_or_default(),
             calendar_validation_metrics,
             calendar_replay_passed,
+            calendar_replay_failures: round_evidence
+                .and_then(|ev| ev.calendar_replay.as_ref())
+                .map(|replay| replay.gate.failures.clone())
+                .unwrap_or_default(),
             label_space_precheck,
             calendar_validation: calendar_validation_summary,
             calendar_prediction_diagnostics: round_evidence

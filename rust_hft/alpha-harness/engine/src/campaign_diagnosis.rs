@@ -79,10 +79,14 @@ pub struct CampaignRoundDiagnosisInputV1 {
     pub selected_net_sharpe: f64,
     pub selected_capacity_breached: bool,
     pub replay_passed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replay_failures: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calendar_validation_metrics: Option<CampaignStageMetricsV1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calendar_replay_passed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub calendar_replay_failures: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label_space_precheck: Option<LabelSpacePrecheckV1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -331,7 +335,8 @@ fn validate_input(input: &CampaignDiagnosisInputV1) -> Result<(), String> {
         if !input.calendar_enabled
             && (round.calendar_validation_metrics.is_some()
                 || round.calendar_validation.is_some()
-                || round.calendar_replay_passed.is_some())
+                || round.calendar_replay_passed.is_some()
+                || !round.calendar_replay_failures.is_empty())
         {
             return Err(
                 "non-calendar Campaign round cannot attach calendar validation data".into(),
@@ -730,19 +735,7 @@ fn classify_and_route(
     }
 
     if effective.iter().all(|m| m.replay_failed_after_eval_pass) {
-        let policy = if input.holding_enabled {
-            "increase_holding_or_entry_buffer"
-        } else {
-            "hysteretic_cost_aware_or_hold_to_horizon"
-        };
-        return (
-            CampaignRootCauseV1::TurnoverOrCapacityDrag,
-            NextHypothesisActionV1::TightenTurnoverControl {
-                policy: policy.into(),
-            },
-            "Models passed bar-level evaluation but failed event-level replay; tighten turnover, holding, or entry-buffer controls under unchanged execution costs.".into(),
-            "Reduced event-level turnover preserves positive net return and passes the unchanged event replay gate across all rounds.".into(),
-        );
+        return classify_replay_failure(input, effective);
     }
 
     let any_zero_trade = effective.iter().any(|m| m.trade_count == 0);
@@ -873,6 +866,50 @@ fn classify_and_route(
     }
 
     // All rounds produced non-zero trades in the diagnosed stage.
+    // Enforce zero-fit label-cost attribution before proposing any new model,
+    // representation, or turnover trial on a negative active-trade Campaign.
+    if input
+        .rounds
+        .iter()
+        .any(|r| r.label_space_precheck.is_none())
+    {
+        return (
+            CampaignRootCauseV1::MissingZeroFitAttribution,
+            NextHypothesisActionV1::RunZeroFitAttribution,
+            "Negative active-trade run lacks verified label-space precheck evidence; run zero-fit label-cost attribution on existing admitted artifacts before proposing new trials.".into(),
+            "Verified label-space precheck confirms whether the current horizon contains viable label mass above frozen costs before launching new trials.".into(),
+        );
+    }
+
+    if is_thin_label_mass(evidence) {
+        let action = next_horizon_action(input.horizon_millis);
+        let statement = match &action {
+            NextHypothesisActionV1::ExtendLabelHorizon {
+                from_seconds,
+                suggested_seconds,
+                requires_horizon_registration,
+                ..
+            } => {
+                if *requires_horizon_registration {
+                    format!(
+                        "Active trading produced negative net returns and development labels at {from_seconds}s rarely clear frozen round-trip costs; register and test a {suggested_seconds}s horizon with matching 2x purge and 1x embargo under unchanged costs."
+                    )
+                } else {
+                    format!(
+                        "Active trading produced negative net returns and development labels at {from_seconds}s rarely clear frozen round-trip costs; test the registered {suggested_seconds}s horizon under unchanged costs."
+                    )
+                }
+            }
+            _ => "Development labels rarely clear frozen round-trip costs and no longer horizon step is declared; retain the negative result and stop.".into(),
+        };
+        return (
+            CampaignRootCauseV1::InsufficientLabelMassAboveCost,
+            action,
+            statement,
+            "Development precheck at the longer horizon shows >= 1% of mature labels clearing frozen round-trip costs and independent validation achieves positive net return.".into(),
+        );
+    }
+
     if evidence.any_capacity_breached {
         let policy = if input.holding_enabled {
             "increase_holding_or_entry_buffer"
@@ -936,6 +973,109 @@ fn classify_and_route(
         },
         "Rounds did not agree on a single failure class; retain the negative evidence and review round artifacts before issuing another proposal.".into(),
         "A follow-up hypothesis states one falsifiable failure mechanism confirmed across all declared seeds.".into(),
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplayFailureClass {
+    DataReadiness,
+    EconomicOrCapacityDrag,
+    Other,
+}
+
+fn classify_replay_failure_reason(reason: &str) -> ReplayFailureClass {
+    match reason.trim() {
+        "book event count is below the frozen replay minimum"
+        | "L2 update count is below the frozen replay minimum"
+        | "snapshot count is below the PIT series boundary minimum"
+        | "decision count is below the frozen replay minimum"
+        | "observed L2 depth is below the frozen replay minimum"
+        | "the frozen replay policy requires an unavailable trade tape"
+        | "displayed depth was unavailable for at least one IOC order" => {
+            ReplayFailureClass::DataReadiness
+        }
+        "supervised replay does not establish positive net edge"
+        | "supervised replay score is below the frozen research minimum"
+        | "replay drawdown exceeds the frozen Risk stage"
+        | "same-side depth gate exceeds the frozen Risk stage" => {
+            ReplayFailureClass::EconomicOrCapacityDrag
+        }
+        _ => ReplayFailureClass::Other,
+    }
+}
+
+fn classify_replay_failure(
+    input: &CampaignDiagnosisInputV1,
+    _effective: &[EffectiveRoundMetrics],
+) -> (CampaignRootCauseV1, NextHypothesisActionV1, String, String) {
+    let mut saw_missing_reasons = false;
+    let mut saw_data_readiness = false;
+    let mut saw_other = false;
+    let mut saw_economic = false;
+
+    for round in &input.rounds {
+        let is_calendar_replay = input.calendar_enabled
+            && (round.calendar_replay_passed == Some(false)
+                || round.termination_reason == "calendar_validation_replay_gate_failed");
+        let failures = if is_calendar_replay {
+            &round.calendar_replay_failures
+        } else {
+            &round.replay_failures
+        };
+        if failures.is_empty() {
+            saw_missing_reasons = true;
+            continue;
+        }
+        for reason in failures {
+            match classify_replay_failure_reason(reason) {
+                ReplayFailureClass::DataReadiness => saw_data_readiness = true,
+                ReplayFailureClass::EconomicOrCapacityDrag => saw_economic = true,
+                ReplayFailureClass::Other => saw_other = true,
+            }
+        }
+    }
+
+    if saw_data_readiness {
+        return (
+            CampaignRootCauseV1::DataOrCoverageFailure,
+            NextHypothesisActionV1::FixDataReadiness,
+            "Event replay failed due to insufficient L2 book/depth events, decision coverage, or missing trade tape; repair replay data readiness before modifying strategies or requesting new trials.".into(),
+            "All rounds satisfy frozen replay event-count, depth-level, and trade-tape requirements without data gaps.".into(),
+        );
+    }
+
+    if saw_missing_reasons {
+        return (
+            CampaignRootCauseV1::MissingZeroFitAttribution,
+            NextHypothesisActionV1::RunZeroFitAttribution,
+            "Event replay failed without authenticated replay failure reasons; supply the verified terminal cache or replay receipt before proposing new trials.".into(),
+            "Authenticated replay gate failure reasons distinguish data-readiness failures from execution or turnover drag.".into(),
+        );
+    }
+
+    if saw_economic && !saw_other {
+        let policy = if input.holding_enabled {
+            "increase_holding_or_entry_buffer"
+        } else {
+            "hysteretic_cost_aware_or_hold_to_horizon"
+        };
+        return (
+            CampaignRootCauseV1::TurnoverOrCapacityDrag,
+            NextHypothesisActionV1::TightenTurnoverControl {
+                policy: policy.into(),
+            },
+            "Models passed bar-level evaluation but event replay failed on net edge, drawdown, or same-side depth limits; tighten turnover, holding, or entry-buffer controls under unchanged execution costs.".into(),
+            "Reduced event-level turnover preserves positive net return and passes the unchanged event replay gate across all rounds.".into(),
+        );
+    }
+
+    (
+        CampaignRootCauseV1::MixedRoundOutcomes,
+        NextHypothesisActionV1::RetainNegativeAndStop {
+            reason: "unclassified_event_replay_failure".into(),
+        },
+        "Event replay failed on mechanics or risk-limit checks outside pure turnover/cost drag; retain the negative result and inspect replay receipts before proposing another trial.".into(),
+        "Replay receipt inspection resolves the exact risk or exit-mechanics failure before launching a follow-up hypothesis.".into(),
     )
 }
 
@@ -1116,6 +1256,7 @@ mod tests {
             selected_net_sharpe: 0.0,
             selected_capacity_breached: false,
             replay_passed: None,
+            replay_failures: Vec::new(),
             calendar_validation_metrics: Some(CampaignStageMetricsV1 {
                 passed: false,
                 coverage_passed: Some(true),
@@ -1128,6 +1269,7 @@ mod tests {
                 capacity_breached: false,
             }),
             calendar_replay_passed: None,
+            calendar_replay_failures: Vec::new(),
             label_space_precheck: Some(precheck(30_000, 10_770, 48, 2.513473, 5.012932)),
             calendar_validation: None,
             calendar_prediction_diagnostics: Some(calendar_diagnostics(Some(0.95), 12, 0)),
@@ -1256,7 +1398,7 @@ mod tests {
             round.selected_cumulative_net_return = -0.12;
             round.selected_net_sharpe = -2.4;
             round.calendar_validation_metrics = None;
-            round.label_space_precheck = None;
+            round.label_space_precheck = Some(precheck(30_000, 10_000, 800, 7.2, 5.01));
             round.calendar_prediction_diagnostics = None;
         }
         let report = diagnose_negative_campaign(&input).unwrap();
@@ -1271,6 +1413,50 @@ mod tests {
                 policy: "hysteretic_cost_aware_or_hold_to_horizon".into(),
             }
         );
+    }
+
+    #[test]
+    fn active_trade_negative_run_checks_label_cost_attribution_before_new_trials() {
+        let mut missing_precheck = base_input();
+        missing_precheck.calendar_enabled = false;
+        for round in &mut missing_precheck.rounds {
+            round.termination_reason = "no_passing_supervised_model".into();
+            round.predictive_passed = false;
+            round.selected_trade_count = 200;
+            round.selected_cumulative_net_return = -0.05;
+            round.selected_net_sharpe = -1.5;
+            round.calendar_validation_metrics = None;
+            round.label_space_precheck = None;
+            round.calendar_prediction_diagnostics = None;
+        }
+        let missing_report = diagnose_negative_campaign(&missing_precheck).unwrap();
+        assert_eq!(
+            missing_report.root_cause,
+            CampaignRootCauseV1::MissingZeroFitAttribution
+        );
+        assert_eq!(
+            missing_report.next_action,
+            NextHypothesisActionV1::RunZeroFitAttribution
+        );
+
+        let mut thin_precheck = missing_precheck;
+        for round in &mut thin_precheck.rounds {
+            // 50 / 10_000 = 0.5% < 1% -> extend horizon instead of switching representation.
+            round.label_space_precheck = Some(precheck(30_000, 10_000, 50, 6.0, 5.0));
+        }
+        let thin_report = diagnose_negative_campaign(&thin_precheck).unwrap();
+        assert_eq!(
+            thin_report.root_cause,
+            CampaignRootCauseV1::InsufficientLabelMassAboveCost
+        );
+        assert!(matches!(
+            thin_report.next_action,
+            NextHypothesisActionV1::ExtendLabelHorizon {
+                from_seconds: 30,
+                suggested_seconds: 60,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -1352,6 +1538,8 @@ mod tests {
             round.selected_cumulative_net_return = 0.02;
             round.selected_net_sharpe = 1.5;
             round.replay_passed = Some(false);
+            round.replay_failures =
+                vec!["supervised replay does not establish positive net edge".into()];
             round.calendar_validation_metrics = None;
             round.label_space_precheck = None;
             round.calendar_prediction_diagnostics = None;
@@ -1366,6 +1554,38 @@ mod tests {
             replay_report.next_action,
             NextHypothesisActionV1::TightenTurnoverControl {
                 policy: "increase_holding_or_entry_buffer".into(),
+            }
+        );
+
+        let mut replay_data_fail = replay_fail.clone();
+        for round in &mut replay_data_fail.rounds {
+            round.replay_failures =
+                vec!["the frozen replay policy requires an unavailable trade tape".into()];
+        }
+        let replay_data_report = diagnose_negative_campaign(&replay_data_fail).unwrap();
+        assert_eq!(
+            replay_data_report.root_cause,
+            CampaignRootCauseV1::DataOrCoverageFailure
+        );
+        assert_eq!(
+            replay_data_report.next_action,
+            NextHypothesisActionV1::FixDataReadiness
+        );
+
+        let mut replay_unclassified = replay_fail;
+        for round in &mut replay_unclassified.rounds {
+            round.replay_failures =
+                vec!["holding episode has an incomplete or delayed exit decision".into()];
+        }
+        let replay_unclassified_report = diagnose_negative_campaign(&replay_unclassified).unwrap();
+        assert_eq!(
+            replay_unclassified_report.root_cause,
+            CampaignRootCauseV1::MixedRoundOutcomes
+        );
+        assert_eq!(
+            replay_unclassified_report.next_action,
+            NextHypothesisActionV1::RetainNegativeAndStop {
+                reason: "unclassified_event_replay_failure".into(),
             }
         );
     }
