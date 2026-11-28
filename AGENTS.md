@@ -121,6 +121,33 @@
   backend rejects that grant. See
   [ACK research accelerator](docs/research/ACK_RESEARCH_ACCELERATOR.md).
 
+## Research progression
+
+- Keep one active real-data CEX research lane at a time. Finish bounded
+  execution and independent readback on the active lane before starting another
+  research track, cutover, or schema layer.
+- Keep governance and audit hardening proportional to real research throughput.
+  Do not add new policy allowlists, wrappers, or unconsumed version layers
+  unless a concrete real-data experiment requires them.
+- Advance CEX research through outer-loop hypotheses: data readiness, input
+  representation, label horizon, target calibration, model family, or
+  cost-matched decision rules. Do not expand shallow AST mutation over static
+  snapshot fields when realized returns rarely clear trading costs.
+- After a zero-trade or negative run, run zero-fit attribution on existing
+  admitted artifacts before requesting new model trials. Verify that the
+  proposed horizon and representation contain viable label mass above frozen
+  costs.
+- Feed any score-guided search or adaptive loop only train-only or
+  inner-development feedback. Never expose walk-forward `fold.validation`
+  shared with downstream model selection, independent selection, or sealed
+  holdout to candidate generation. Align search objectives with downstream
+  model consumption, and require an unguided-search control arm before claiming
+  search gain.
+- Saved experience, researcher version metadata, or policy-config changes do
+  not prove self-improvement. Claim improvement only after the adopted change
+  drives a bounded real-data run and improves independent-period results under
+  the same budget.
+
 ## Scope and ownership
 
 - One active contract has one writer. Use the current checkout for isolated local
