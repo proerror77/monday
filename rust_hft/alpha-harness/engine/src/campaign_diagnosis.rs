@@ -48,10 +48,27 @@ impl CampaignFeatureFamilyV1 {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct CampaignStageMetricsV1 {
+    pub passed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage_passed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predictive_passed: Option<bool>,
+    pub time_series_ic: Option<f64>,
+    pub time_series_rank_ic: Option<f64>,
+    pub trade_count: usize,
+    pub cumulative_net_return: f64,
+    pub net_sharpe: f64,
+    pub capacity_breached: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CampaignRoundDiagnosisInputV1 {
     pub round_id: String,
     pub seed: u64,
     pub termination_reason: String,
+    pub round_passed: bool,
     pub coverage_passed: bool,
     pub predictive_passed: bool,
     pub selected_passed: bool,
@@ -62,6 +79,10 @@ pub struct CampaignRoundDiagnosisInputV1 {
     pub selected_net_sharpe: f64,
     pub selected_capacity_breached: bool,
     pub replay_passed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calendar_validation_metrics: Option<CampaignStageMetricsV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calendar_replay_passed: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label_space_precheck: Option<LabelSpacePrecheckV1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -132,6 +153,7 @@ pub enum NextHypothesisActionV1 {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CampaignDiagnosisEvidenceV1 {
+    pub diagnosed_stage: String,
     pub round_count: usize,
     pub all_rounds_coverage_passed: bool,
     pub all_rounds_predictive_passed: bool,
@@ -238,9 +260,14 @@ pub fn diagnose_negative_campaign(
     input: &CampaignDiagnosisInputV1,
 ) -> Result<CampaignDiagnosisReportV1, String> {
     validate_input(input)?;
-    let evidence = summarize_evidence(&input.rounds)?;
+    let effective: Vec<EffectiveRoundMetrics> = input
+        .rounds
+        .iter()
+        .map(|round| effective_round_metrics(input, round))
+        .collect();
+    let evidence = summarize_evidence(&input.rounds, &effective)?;
     let (root_cause, next_action, hypothesis_statement, falsification_criterion) =
-        classify_and_route(input, &evidence);
+        classify_and_route(input, &effective, &evidence);
 
     let mut report = CampaignDiagnosisReportV1 {
         schema_version: CAMPAIGN_DIAGNOSIS_SCHEMA_V1.into(),
@@ -272,6 +299,10 @@ fn validate_input(input: &CampaignDiagnosisInputV1) -> Result<(), String> {
             .as_deref()
             .is_some_and(|digest| !valid_sha256(digest))
         || input.termination_reason.trim().is_empty()
+        || matches!(
+            input.termination_reason.as_str(),
+            "candidate_selected" | "campaign_passed" | "supervised_pre_holdout_candidate_kept"
+        )
         || input.horizon_millis == 0
         || input.rounds.is_empty()
     {
@@ -287,8 +318,22 @@ fn validate_input(input: &CampaignDiagnosisInputV1) -> Result<(), String> {
         {
             return Err("Campaign diagnosis round identity is invalid or duplicated".into());
         }
-        if round.selected_passed {
+        if round.round_passed
+            || matches!(
+                round.termination_reason.as_str(),
+                "supervised_pre_holdout_candidate_kept" | "pre_holdout_candidate_kept"
+            )
+        {
             return Err("Campaign diagnosis accepts only negative non-passing Campaigns".into());
+        }
+        if !input.calendar_enabled
+            && (round.calendar_validation_metrics.is_some()
+                || round.calendar_validation.is_some()
+                || round.calendar_replay_passed.is_some())
+        {
+            return Err(
+                "non-calendar Campaign round cannot attach calendar validation data".into(),
+            );
         }
         if !round.selected_cumulative_net_return.is_finite()
             || !round.selected_net_sharpe.is_finite()
@@ -301,14 +346,57 @@ fn validate_input(input: &CampaignDiagnosisInputV1) -> Result<(), String> {
         {
             return Err("Campaign diagnosis round metrics contain a non-finite number".into());
         }
+        if let Some(cal) = &round.calendar_validation_metrics {
+            if !cal.cumulative_net_return.is_finite()
+                || !cal.net_sharpe.is_finite()
+                || cal.time_series_ic.is_some_and(|value| !value.is_finite())
+                || cal
+                    .time_series_rank_ic
+                    .is_some_and(|value| !value.is_finite())
+            {
+                return Err(
+                    "Campaign diagnosis calendar validation metrics contain a non-finite number"
+                        .into(),
+                );
+            }
+        }
         if let Some(precheck) = &round.label_space_precheck {
             validate_precheck(precheck, input.horizon_millis)?;
         }
         if let Some(validation) = &round.calendar_validation {
             validate_calendar_validation(validation)?;
+            if let Some(cal) = &round.calendar_validation_metrics {
+                if cal.passed != validation.evaluation.passed
+                    || cal.trade_count != validation.evaluation.metrics.trade_count
+                {
+                    return Err(
+                        "calendar validation metrics do not match calendar validation summary"
+                            .into(),
+                    );
+                }
+            }
         }
         if let Some(diagnostics) = &round.calendar_prediction_diagnostics {
             validate_prediction_diagnostics(diagnostics, round.calendar_validation.as_ref())?;
+        }
+        let calendar_failed = round
+            .calendar_validation_metrics
+            .as_ref()
+            .is_some_and(|cal| !cal.passed)
+            || round.calendar_replay_passed == Some(false)
+            || matches!(
+                round.termination_reason.as_str(),
+                "insufficient_selection_evidence"
+                    | "calendar_validation_gate_failed"
+                    | "calendar_validation_replay_gate_failed"
+            );
+        let replay_failed = round.replay_passed == Some(false)
+            || round.termination_reason == "supervised_replay_gate_failed";
+        if round.selected_passed && !calendar_failed && !replay_failed {
+            return Err(
+                "Campaign diagnosis accepts only negative rounds with a failing selection, calendar, or replay gate"
+                    .into(),
+            );
         }
     }
     Ok(())
@@ -399,9 +487,87 @@ fn validate_prediction_diagnostics(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy)]
+struct EffectiveRoundMetrics {
+    stage: &'static str,
+    coverage_passed: bool,
+    predictive_passed: bool,
+    time_series_ic: Option<f64>,
+    trade_count: usize,
+    cumulative_net_return: f64,
+    net_sharpe: f64,
+    capacity_breached: bool,
+    replay_failed_after_eval_pass: bool,
+}
+
+fn effective_round_metrics(
+    input: &CampaignDiagnosisInputV1,
+    round: &CampaignRoundDiagnosisInputV1,
+) -> EffectiveRoundMetrics {
+    if input.calendar_enabled {
+        if let Some(cal) = &round.calendar_validation_metrics {
+            let coverage_passed = round.coverage_passed && cal.coverage_passed.unwrap_or(true);
+            let predictive_passed = cal.predictive_passed.unwrap_or_else(|| {
+                cal.passed
+                    || (cal.time_series_ic.is_some_and(|ic| ic > 0.0)
+                        && cal.time_series_rank_ic.is_some_and(|ric| ric > 0.0))
+            });
+            if !cal.passed {
+                return EffectiveRoundMetrics {
+                    stage: "calendar_validation",
+                    coverage_passed,
+                    predictive_passed,
+                    time_series_ic: cal.time_series_ic,
+                    trade_count: cal.trade_count,
+                    cumulative_net_return: cal.cumulative_net_return,
+                    net_sharpe: cal.net_sharpe,
+                    capacity_breached: cal.capacity_breached,
+                    replay_failed_after_eval_pass: false,
+                };
+            }
+            if round.calendar_replay_passed == Some(false)
+                || round.termination_reason == "calendar_validation_replay_gate_failed"
+            {
+                return EffectiveRoundMetrics {
+                    stage: "event_replay",
+                    coverage_passed,
+                    predictive_passed,
+                    time_series_ic: cal.time_series_ic,
+                    trade_count: cal.trade_count,
+                    cumulative_net_return: cal.cumulative_net_return,
+                    net_sharpe: cal.net_sharpe,
+                    capacity_breached: cal.capacity_breached,
+                    replay_failed_after_eval_pass: true,
+                };
+            }
+        }
+    }
+
+    let replay_failed = round.selected_passed
+        && (round.replay_passed == Some(false)
+            || round.termination_reason == "supervised_replay_gate_failed");
+    EffectiveRoundMetrics {
+        stage: if replay_failed {
+            "event_replay"
+        } else {
+            "development_selection"
+        },
+        coverage_passed: round.coverage_passed,
+        predictive_passed: round.predictive_passed,
+        time_series_ic: round.selected_time_series_ic,
+        trade_count: round.selected_trade_count,
+        cumulative_net_return: round.selected_cumulative_net_return,
+        net_sharpe: round.selected_net_sharpe,
+        capacity_breached: round.selected_capacity_breached,
+        replay_failed_after_eval_pass: replay_failed,
+    }
+}
+
 fn summarize_evidence(
     rounds: &[CampaignRoundDiagnosisInputV1],
+    effective: &[EffectiveRoundMetrics],
 ) -> Result<CampaignDiagnosisEvidenceV1, String> {
+    let mut stages = BTreeSet::new();
     let mut total_selected_trades = 0usize;
     let mut min_selected_ic: Option<f64> = None;
     let mut max_selected_ic: Option<f64> = None;
@@ -420,16 +586,17 @@ fn summarize_evidence(
     let mut validation_eligible_labels_above_cost: Option<usize> = None;
     let mut validation_eligible_predictions_above_cost: Option<usize> = None;
 
-    for round in rounds {
+    for (round, metrics) in rounds.iter().zip(effective) {
+        stages.insert(metrics.stage);
         total_selected_trades = total_selected_trades
-            .checked_add(round.selected_trade_count)
+            .checked_add(metrics.trade_count)
             .ok_or("Campaign diagnosis trade count overflowed")?;
-        if let Some(ic) = round.selected_time_series_ic {
+        if let Some(ic) = metrics.time_series_ic {
             min_selected_ic = Some(min_selected_ic.map_or(ic, |cur| cur.min(ic)));
             max_selected_ic = Some(max_selected_ic.map_or(ic, |cur| cur.max(ic)));
         }
-        min_selected_net_return = min_selected_net_return.min(round.selected_cumulative_net_return);
-        min_selected_net_sharpe = min_selected_net_sharpe.min(round.selected_net_sharpe);
+        min_selected_net_return = min_selected_net_return.min(metrics.cumulative_net_return);
+        min_selected_net_sharpe = min_selected_net_sharpe.min(metrics.net_sharpe);
 
         if let Some(precheck) = &round.label_space_precheck {
             precheck_observations = Some(
@@ -487,12 +654,19 @@ fn summarize_evidence(
         }
     }
 
+    let diagnosed_stage = if stages.len() == 1 {
+        stages.into_iter().next().unwrap_or("mixed_stages").into()
+    } else {
+        "mixed_stages".into()
+    };
+
     Ok(CampaignDiagnosisEvidenceV1 {
+        diagnosed_stage,
         round_count: rounds.len(),
-        all_rounds_coverage_passed: rounds.iter().all(|r| r.coverage_passed),
-        all_rounds_predictive_passed: rounds.iter().all(|r| r.predictive_passed),
+        all_rounds_coverage_passed: effective.iter().all(|m| m.coverage_passed),
+        all_rounds_predictive_passed: effective.iter().all(|m| m.predictive_passed),
         total_selected_trades,
-        any_capacity_breached: rounds.iter().any(|r| r.selected_capacity_breached),
+        any_capacity_breached: effective.iter().any(|m| m.capacity_breached),
         min_selected_ic,
         max_selected_ic,
         min_selected_net_return,
@@ -512,6 +686,7 @@ fn summarize_evidence(
 
 fn classify_and_route(
     input: &CampaignDiagnosisInputV1,
+    effective: &[EffectiveRoundMetrics],
     evidence: &CampaignDiagnosisEvidenceV1,
 ) -> (CampaignRootCauseV1, NextHypothesisActionV1, String, String) {
     if !evidence.all_rounds_coverage_passed {
@@ -523,8 +698,24 @@ fn classify_and_route(
         );
     }
 
-    let any_zero_trade = input.rounds.iter().any(|r| r.selected_trade_count == 0);
-    let all_zero_trade = input.rounds.iter().all(|r| r.selected_trade_count == 0);
+    if effective.iter().all(|m| m.replay_failed_after_eval_pass) {
+        let policy = if input.holding_enabled {
+            "increase_holding_or_entry_buffer"
+        } else {
+            "hysteretic_cost_aware_or_hold_to_horizon"
+        };
+        return (
+            CampaignRootCauseV1::TurnoverOrCapacityDrag,
+            NextHypothesisActionV1::TightenTurnoverControl {
+                policy: policy.into(),
+            },
+            "Models passed bar-level evaluation but failed event-level replay; tighten turnover, holding, or entry-buffer controls under unchanged execution costs.".into(),
+            "Reduced event-level turnover preserves positive net return and passes the unchanged event replay gate across all rounds.".into(),
+        );
+    }
+
+    let any_zero_trade = effective.iter().any(|m| m.trade_count == 0);
+    let all_zero_trade = effective.iter().all(|m| m.trade_count == 0);
     if any_zero_trade && !all_zero_trade {
         return (
             CampaignRootCauseV1::MixedRoundOutcomes,
@@ -537,17 +728,22 @@ fn classify_and_route(
     }
 
     if all_zero_trade {
+        let missing_label_precheck = input
+            .rounds
+            .iter()
+            .any(|r| r.label_space_precheck.is_none());
         let missing_calendar_diagnostics = input.calendar_enabled
-            && input
-                .rounds
-                .iter()
-                .any(|r| r.calendar_prediction_diagnostics.is_none());
-        if missing_calendar_diagnostics {
+            && input.rounds.iter().any(|r| {
+                r.termination_reason != "no_accepted_factors"
+                    && r.termination_reason != "insufficient_selection_evidence"
+                    && r.calendar_prediction_diagnostics.is_none()
+            });
+        if missing_label_precheck || missing_calendar_diagnostics {
             return (
                 CampaignRootCauseV1::MissingZeroFitAttribution,
                 NextHypothesisActionV1::RunZeroFitAttribution,
-                "Zero trades occurred on a calendar run without paired prediction-calibration diagnostics; run zero-fit attribution on the existing admitted models before consuming new trials.".into(),
-                "Verified calendar-prediction-diagnostics.json separates label-cost floor, predictive MSE, and forecast calibration without refitting.".into(),
+                "Zero trades occurred without complete zero-fit label-cost and prediction-calibration attribution; run zero-fit attribution on existing admitted artifacts before proposing new trials.".into(),
+                "Verified label-space precheck (and calendar prediction diagnostics for calendar runs) confirms whether labels clear frozen costs before requesting new trials.".into(),
             );
         }
 
@@ -596,41 +792,28 @@ fn classify_and_route(
             );
         }
 
-        let has_tail_evidence = evidence.precheck_observations.is_some()
-            || evidence
-                .validation_eligible_labels_above_cost
-                .is_some_and(|count| count > 0);
-        if has_tail_evidence {
-            let (action, statement) = if input.supervised_model_scope
-                == CexSupervisedModelScopeV1::RidgeOnly
-            {
-                (
-                    NextHypothesisActionV1::TestNonlinearModelFamily {
-                        from_scope: CexSupervisedModelScopeV1::RidgeOnly,
-                        suggested_scope: CexSupervisedModelScopeV1::RidgeCartMlp,
-                    },
-                    "Viable labels exceed frozen costs and linear IC is positive, but Ridge forecasts never cross the cost gate; compare nonlinear models (CART/Burn MLP) on the same inputs and costs.".into(),
-                )
-            } else {
-                next_representation_action(&input.feature_family)
-            };
-            return (
-                CampaignRootCauseV1::ForecastBelowCostDespiteTailLabels,
-                action,
-                statement,
-                "Conditional forecasts cross the unchanged entry-cost gate on tail opportunities and retain positive post-cost replay return.".into(),
-            );
-        }
-
+        let (action, statement) = if input.supervised_model_scope
+            == CexSupervisedModelScopeV1::RidgeOnly
+        {
+            (
+                NextHypothesisActionV1::TestNonlinearModelFamily {
+                    from_scope: CexSupervisedModelScopeV1::RidgeOnly,
+                    suggested_scope: CexSupervisedModelScopeV1::RidgeCartMlp,
+                },
+                "Viable labels exceed frozen costs and linear IC is positive, but Ridge forecasts never cross the cost gate; compare nonlinear models (CART/Burn MLP) on the same inputs and costs.".into(),
+            )
+        } else {
+            next_representation_action(&input.feature_family)
+        };
         return (
-            CampaignRootCauseV1::MissingZeroFitAttribution,
-            NextHypothesisActionV1::RunZeroFitAttribution,
-            "Zero trades occurred without label-space or prediction-calibration diagnostics; run zero-fit attribution before changing policies or requesting new trials.".into(),
-            "Zero-fit precheck and calibration evidence identify whether label mass or forecast amplitude blocked entry without weakening costs.".into(),
+            CampaignRootCauseV1::ForecastBelowCostDespiteTailLabels,
+            action,
+            statement,
+            "Conditional forecasts cross the unchanged entry-cost gate on tail opportunities and retain positive post-cost replay return.".into(),
         );
     }
 
-    // All rounds produced non-zero trades.
+    // All rounds produced non-zero trades in the diagnosed stage.
     if evidence.any_capacity_breached {
         let policy = if input.holding_enabled {
             "increase_holding_or_entry_buffer"
@@ -658,10 +841,9 @@ fn classify_and_route(
     }
 
     let positive_ic_negative_net = evidence.min_selected_ic.is_some_and(|ic| ic > 0.0)
-        && input
-            .rounds
+        && effective
             .iter()
-            .all(|r| r.selected_cumulative_net_return < 0.0 && r.selected_net_sharpe < 0.0);
+            .all(|m| m.cumulative_net_return < 0.0 && m.net_sharpe < 0.0);
     if positive_ic_negative_net {
         let policy = if input.holding_enabled {
             "increase_holding_or_entry_buffer"
@@ -678,11 +860,7 @@ fn classify_and_route(
         );
     }
 
-    if input
-        .rounds
-        .iter()
-        .all(|r| r.selected_cumulative_net_return < 0.0)
-    {
+    if effective.iter().all(|m| m.cumulative_net_return < 0.0) {
         let (action, statement) = next_representation_action(&input.feature_family);
         return (
             CampaignRootCauseV1::NegativeNetWithoutPositiveIc,
@@ -869,7 +1047,8 @@ mod tests {
         CampaignRoundDiagnosisInputV1 {
             round_id: round_id.into(),
             seed,
-            termination_reason: "supervised_model_rejected".into(),
+            termination_reason: "calendar_validation_gate_failed".into(),
+            round_passed: false,
             coverage_passed: true,
             predictive_passed: true,
             selected_passed: false,
@@ -880,6 +1059,18 @@ mod tests {
             selected_net_sharpe: 0.0,
             selected_capacity_breached: false,
             replay_passed: None,
+            calendar_validation_metrics: Some(CampaignStageMetricsV1 {
+                passed: false,
+                coverage_passed: Some(true),
+                predictive_passed: Some(true),
+                time_series_ic: Some(0.112),
+                time_series_rank_ic: Some(0.105),
+                trade_count: 0,
+                cumulative_net_return: 0.0,
+                net_sharpe: 0.0,
+                capacity_breached: false,
+            }),
+            calendar_replay_passed: None,
             label_space_precheck: Some(precheck(30_000, 10_770, 48, 2.513473, 5.012932)),
             calendar_validation: None,
             calendar_prediction_diagnostics: Some(calendar_diagnostics(Some(0.95), 12, 0)),
@@ -1003,13 +1194,16 @@ mod tests {
         input.calendar_enabled = false;
         input.holding_enabled = false;
         for round in &mut input.rounds {
+            round.termination_reason = "no_passing_supervised_model".into();
             round.selected_trade_count = 4_260;
             round.selected_cumulative_net_return = -0.12;
             round.selected_net_sharpe = -2.4;
+            round.calendar_validation_metrics = None;
             round.label_space_precheck = None;
             round.calendar_prediction_diagnostics = None;
         }
         let report = diagnose_negative_campaign(&input).unwrap();
+        assert_eq!(report.evidence.diagnosed_stage, "development_selection");
         assert_eq!(
             report.root_cause,
             CampaignRootCauseV1::TurnoverOrCapacityDrag
@@ -1023,10 +1217,118 @@ mod tests {
     }
 
     #[test]
+    fn non_calendar_zero_trade_without_precheck_requires_zero_fit_attribution_first() {
+        let mut input = base_input();
+        input.calendar_enabled = false;
+        for round in &mut input.rounds {
+            round.termination_reason = "no_accepted_factors".into();
+            round.predictive_passed = false;
+            round.selected_time_series_ic = None;
+            round.selected_time_series_rank_ic = None;
+            round.calendar_validation_metrics = None;
+            round.label_space_precheck = None;
+            round.calendar_prediction_diagnostics = None;
+        }
+        let report = diagnose_negative_campaign(&input).unwrap();
+        assert_eq!(
+            report.root_cause,
+            CampaignRootCauseV1::MissingZeroFitAttribution
+        );
+        assert_eq!(
+            report.next_action,
+            NextHypothesisActionV1::RunZeroFitAttribution
+        );
+    }
+
+    #[test]
+    fn calendar_zero_trade_overrides_active_negative_development_trades() {
+        let mut input = base_input();
+        for round in &mut input.rounds {
+            // Development walk-forward traded actively with negative net return,
+            // while independent calendar validation failed with zero trades.
+            round.selected_passed = false;
+            round.selected_trade_count = 320;
+            round.selected_cumulative_net_return = -0.04;
+            round.selected_net_sharpe = -1.8;
+            round.termination_reason = "calendar_validation_gate_failed".into();
+        }
+        let report = diagnose_negative_campaign(&input).unwrap();
+        assert_eq!(report.evidence.diagnosed_stage, "calendar_validation");
+        assert_eq!(report.evidence.total_selected_trades, 0);
+        assert_eq!(
+            report.root_cause,
+            CampaignRootCauseV1::InsufficientLabelMassAboveCost
+        );
+        assert!(matches!(
+            report.next_action,
+            NextHypothesisActionV1::ExtendLabelHorizon {
+                from_seconds: 30,
+                suggested_seconds: 60,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn selected_passing_rounds_failing_calendar_or_replay_gates_are_diagnosed() {
+        let mut cal_fail = base_input();
+        for round in &mut cal_fail.rounds {
+            round.selected_passed = true;
+            round.selected_trade_count = 150;
+            round.selected_cumulative_net_return = 0.03;
+            round.selected_net_sharpe = 1.9;
+            round.termination_reason = "calendar_validation_gate_failed".into();
+        }
+        let cal_report = diagnose_negative_campaign(&cal_fail).unwrap();
+        assert_eq!(cal_report.evidence.diagnosed_stage, "calendar_validation");
+        assert_eq!(
+            cal_report.root_cause,
+            CampaignRootCauseV1::InsufficientLabelMassAboveCost
+        );
+
+        let mut replay_fail = base_input();
+        replay_fail.calendar_enabled = false;
+        for round in &mut replay_fail.rounds {
+            round.termination_reason = "supervised_replay_gate_failed".into();
+            round.selected_passed = true;
+            round.selected_trade_count = 240;
+            round.selected_cumulative_net_return = 0.02;
+            round.selected_net_sharpe = 1.5;
+            round.replay_passed = Some(false);
+            round.calendar_validation_metrics = None;
+            round.label_space_precheck = None;
+            round.calendar_prediction_diagnostics = None;
+        }
+        let replay_report = diagnose_negative_campaign(&replay_fail).unwrap();
+        assert_eq!(replay_report.evidence.diagnosed_stage, "event_replay");
+        assert_eq!(
+            replay_report.root_cause,
+            CampaignRootCauseV1::TurnoverOrCapacityDrag
+        );
+        assert_eq!(
+            replay_report.next_action,
+            NextHypothesisActionV1::TightenTurnoverControl {
+                policy: "increase_holding_or_entry_buffer".into(),
+            }
+        );
+    }
+
+    #[test]
     fn rejects_passing_round_and_horizon_mismatch_fail_closed() {
         let mut passing = base_input();
-        passing.rounds[0].selected_passed = true;
+        passing.rounds[0].round_passed = true;
         assert!(diagnose_negative_campaign(&passing).is_err());
+
+        let mut unbound_selected_pass = base_input();
+        unbound_selected_pass.calendar_enabled = false;
+        for round in &mut unbound_selected_pass.rounds {
+            round.termination_reason = "no_passing_supervised_model".into();
+            round.selected_passed = true;
+            round.replay_passed = Some(true);
+            round.calendar_validation_metrics = None;
+            round.calendar_prediction_diagnostics = None;
+        }
+        assert!(diagnose_negative_campaign(&unbound_selected_pass).is_err());
 
         let mut mismatch = base_input();
         mismatch.rounds[0].label_space_precheck = Some(precheck(5_000, 10_000, 10, 0.9, 5.01));

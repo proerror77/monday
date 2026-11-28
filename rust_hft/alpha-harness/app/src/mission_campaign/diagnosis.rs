@@ -9,7 +9,7 @@ use crate::cli::CampaignDiagnoseArgs;
 use crate::mission_metrics::campaign::{CampaignEvidenceReport, MAX_WORKSTATION_REPORT_BYTES};
 use alpha_engine::campaign_diagnosis::{
     diagnose_negative_campaign, CampaignDiagnosisInputV1, CampaignFeatureFamilyV1,
-    CampaignRoundDiagnosisInputV1,
+    CampaignRoundDiagnosisInputV1, CampaignStageMetricsV1,
 };
 
 const MAX_EVIDENCE_REPORT_BYTES: u64 = (MAX_WORKSTATION_REPORT_BYTES as u64) * 4;
@@ -223,10 +223,31 @@ fn build_diagnosis_input(
             .and_then(|ev| ev.label_space_precheck.clone())
             .or_else(|| request_precheck.clone());
 
+        let calendar_validation_summary =
+            round_evidence.and_then(|ev| ev.calendar_validation.clone());
+        let calendar_validation_metrics = build_calendar_validation_metrics(
+            round.feedback.calendar_validation.as_ref(),
+            calendar_validation_summary.as_ref(),
+        )?;
+        let calendar_replay_passed = match (
+            round_evidence
+                .and_then(|ev| ev.calendar_replay.as_ref())
+                .map(|replay| replay.gate.passed),
+            round.termination_reason == "calendar_validation_replay_gate_failed",
+        ) {
+            (Some(true), true) => {
+                bail!("Campaign evidence calendar replay passed while round termination says it failed")
+            }
+            (Some(passed), _) => Some(passed),
+            (None, true) => Some(false),
+            (None, false) => None,
+        };
+
         rounds.push(CampaignRoundDiagnosisInputV1 {
             round_id: round.round_id.clone(),
             seed: round.seed,
             termination_reason: round.termination_reason.clone(),
+            round_passed: round.selected_candidate_id.is_some(),
             coverage_passed,
             predictive_passed,
             selected_passed,
@@ -236,9 +257,16 @@ fn build_diagnosis_input(
             selected_cumulative_net_return,
             selected_net_sharpe,
             selected_capacity_breached,
-            replay_passed: round.feedback.supervised_replay.as_ref().map(|r| r.passed),
+            replay_passed: round
+                .feedback
+                .supervised_replay
+                .as_ref()
+                .map(|r| r.passed)
+                .or(round.supervised_replay_gate_passed),
+            calendar_validation_metrics,
+            calendar_replay_passed,
             label_space_precheck,
-            calendar_validation: round_evidence.and_then(|ev| ev.calendar_validation.clone()),
+            calendar_validation: calendar_validation_summary,
             calendar_prediction_diagnostics: round_evidence
                 .and_then(|ev| ev.calendar_prediction_diagnostics.clone()),
         });
@@ -257,6 +285,61 @@ fn build_diagnosis_input(
         supervised_model_scope: plan.supervised_model_scope,
         rounds,
     })
+}
+
+fn build_calendar_validation_metrics(
+    feedback: Option<&CampaignEvaluationFeedbackV1>,
+    summary: Option<&alpha_engine::final_models::CalendarValidationSummaryV1>,
+) -> anyhow::Result<Option<CampaignStageMetricsV1>> {
+    match (feedback, summary) {
+        (Some(fb), Some(ev)) => {
+            let derived = campaign_evaluation_feedback(&ev.evaluation);
+            if derived != *fb {
+                bail!(
+                    "Campaign evidence calendar validation differs from Campaign result feedback"
+                );
+            }
+            let facts = ev.evaluation.predictive_screening_gate_facts()?;
+            Ok(Some(CampaignStageMetricsV1 {
+                passed: fb.passed,
+                coverage_passed: Some(facts.coverage_passed),
+                predictive_passed: Some(facts.predictive_passed),
+                time_series_ic: fb.time_series_ic,
+                time_series_rank_ic: fb.time_series_rank_ic,
+                trade_count: fb.trade_count,
+                cumulative_net_return: fb.cumulative_net_return,
+                net_sharpe: fb.net_sharpe,
+                capacity_breached: fb.capacity_breached,
+            }))
+        }
+        (None, Some(ev)) => {
+            let fb = campaign_evaluation_feedback(&ev.evaluation);
+            let facts = ev.evaluation.predictive_screening_gate_facts()?;
+            Ok(Some(CampaignStageMetricsV1 {
+                passed: fb.passed,
+                coverage_passed: Some(facts.coverage_passed),
+                predictive_passed: Some(facts.predictive_passed),
+                time_series_ic: fb.time_series_ic,
+                time_series_rank_ic: fb.time_series_rank_ic,
+                trade_count: fb.trade_count,
+                cumulative_net_return: fb.cumulative_net_return,
+                net_sharpe: fb.net_sharpe,
+                capacity_breached: fb.capacity_breached,
+            }))
+        }
+        (Some(fb), None) => Ok(Some(CampaignStageMetricsV1 {
+            passed: fb.passed,
+            coverage_passed: None,
+            predictive_passed: None,
+            time_series_ic: fb.time_series_ic,
+            time_series_rank_ic: fb.time_series_rank_ic,
+            trade_count: fb.trade_count,
+            cumulative_net_return: fb.cumulative_net_return,
+            net_sharpe: fb.net_sharpe,
+            capacity_breached: fb.capacity_breached,
+        })),
+        (None, None) => Ok(None),
+    }
 }
 
 #[cfg(test)]
@@ -568,25 +651,166 @@ mod tests {
     }
 
     #[test]
-    fn diagnoses_empty_factor_bank_as_weak_predictive_instead_of_bailing() {
+    fn diagnoses_empty_factor_bank_requiring_precheck_before_switching_representation() {
         let loaded = test_loaded_request();
         let mut result = negative_result_fixture(&loaded);
         let result_sha256 = "7".repeat(64);
         for round in &mut result.rounds {
+            round.termination_reason = "no_accepted_factors".into();
             round.feedback.accepted_factors = 0;
             round.feedback.supervised_selected = None;
             round.feedback.supervised_selected_evaluation_proof = None;
             round.feedback.supervised_selected_candidate_id = None;
         }
-        let report = diagnose_loaded_for_test(&loaded, &result, &result_sha256, None).unwrap();
-        assert_eq!(report.root_cause, CampaignRootCauseV1::WeakPredictiveSignal);
+        // Without label-space precheck, zero-trade empty-bank runs must request
+        // zero-fit attribution before proposing a new representation.
+        let without_precheck =
+            diagnose_loaded_for_test(&loaded, &result, &result_sha256, None).unwrap();
         assert_eq!(
-            report.next_action,
+            without_precheck.root_cause,
+            CampaignRootCauseV1::MissingZeroFitAttribution
+        );
+        assert_eq!(
+            without_precheck.next_action,
+            NextHypothesisActionV1::RunZeroFitAttribution
+        );
+
+        // Once verified precheck confirms viable label mass above frozen costs,
+        // empty Factor Bank routes to switching representation.
+        let viable_precheck = LabelSpacePrecheckV1 {
+            schema_version: "cex-label-space-precheck-v1".into(),
+            scope: "search_visible_development_and_validation_overlapping_labels".into(),
+            horizon_millis: 5_000,
+            observations: 10_000,
+            excluded_unmatured_labels: 5,
+            absolute_p50_bps: Some(1.4),
+            absolute_p95_bps: Some(7.5),
+            absolute_max_bps: Some(14.0),
+            entry_cost_min_bps: Some(5.01),
+            entry_cost_max_bps: Some(5.2),
+            entry_cost_median_bps: Some(5.05),
+            median_spread_bps: Some(0.05),
+            observations_above_cost: 700,
+            fraction_above_cost: Some(0.07),
+            cancels_experiment: false,
+        };
+        let evidence_rounds = result
+            .rounds
+            .iter()
+            .map(|round| RoundEvidenceReport {
+                round_id: round.round_id.clone(),
+                seed: round.seed,
+                mission_id: round.mission_id.clone(),
+                result_bundle_sha256: round.result_bundle_sha256.clone(),
+                model_metrics: None,
+                mlp_folds: vec![],
+                label_space_precheck: Some(viable_precheck.clone()),
+                calendar_validation: None,
+                calendar_prediction_diagnostics: None,
+                calendar_replay: None,
+            })
+            .collect();
+        let evidence = CampaignEvidenceReport::new(
+            loaded.request.campaign_id.clone(),
+            loaded.sha256.clone(),
+            result_sha256.clone(),
+            loaded.request.build_source_revision.clone(),
+            result.termination_reason.clone(),
+            result.consumed_trials,
+            evidence_rounds,
+        )
+        .unwrap();
+        let evidence_sha = "6".repeat(64);
+        let with_precheck = diagnose_loaded_for_test(
+            &loaded,
+            &result,
+            &result_sha256,
+            Some((&evidence, &evidence_sha)),
+        )
+        .unwrap();
+        assert_eq!(
+            with_precheck.root_cause,
+            CampaignRootCauseV1::WeakPredictiveSignal
+        );
+        assert_eq!(
+            with_precheck.next_action,
             NextHypothesisActionV1::SwitchRepresentation {
                 from_family: "h1_snapshot".into(),
                 suggested_family: "h2_lagged_ofi".into(),
                 requires_new_materialization: true,
             }
+        );
+    }
+
+    #[test]
+    fn calendar_validation_metrics_drive_diagnosis_even_when_development_passed() {
+        let mut loaded = test_loaded_request();
+        let start = chrono::DateTime::parse_from_rfc3339("2026-09-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        loaded.request.research_plan.calendar = Some(alpha_domain::EvaluationCalendarV1 {
+            start,
+            develop_end: start + chrono::Duration::hours(3),
+            validation_end: start + chrono::Duration::hours(4),
+            end: start + chrono::Duration::hours(5),
+        });
+        loaded.request.research_plan.label_horizon = Some(
+            alpha_domain::campaign_horizon::CampaignLabelHorizonV1::new(30, 1_000, 60, 30).unwrap(),
+        );
+        loaded.request.research_plan.holding =
+            Some(hft_research_manifest::model::HorizonHoldingPolicyV1 {
+                horizon_millis: 30_000,
+            });
+        loaded.request.research_plan.comparison_family_trials = Some(138);
+        loaded.request.research_plan.supervised_model_scope =
+            alpha_domain::CexSupervisedModelScopeV1::RidgeOnly;
+        loaded.sha256 = hex::encode(Sha256::digest(serialize_request(&loaded.request).unwrap()));
+
+        let mut dev_eval = zero_trade_evaluation();
+        let config = FormulaEvaluatorConfig::for_trials(2).unwrap();
+        let adjusted = config.adjusted_score(4.0).unwrap();
+        dev_eval.passed = true;
+        dev_eval.score = adjusted;
+        dev_eval.failure_reasons.clear();
+        dev_eval.metrics.trade_count = 140;
+        dev_eval.metrics.mean_net_return = 0.0003;
+        dev_eval.metrics.cumulative_net_return = 0.03;
+        dev_eval.metrics.net_sharpe = 4.0;
+        dev_eval.metrics.raw_score = 4.0;
+        dev_eval.metrics.adjusted_score = adjusted;
+        for fold in &mut dev_eval.metrics.folds {
+            fold.trade_count = 70;
+            fold.mean_net_return = 0.0003;
+            fold.cumulative_net_return = 0.015;
+            fold.net_sharpe = 4.0;
+            fold.raw_score = 4.0;
+        }
+        let dev_summary = campaign_evaluation_feedback(&dev_eval);
+        let dev_proof = CampaignSelectedEvaluationProofV1::from_evaluation(&dev_eval).unwrap();
+        let cal_zero_eval = zero_trade_evaluation();
+        let cal_zero_summary = campaign_evaluation_feedback(&cal_zero_eval);
+
+        let mut result = negative_result_fixture(&loaded);
+        let result_sha256 = "5".repeat(64);
+        for round in &mut result.rounds {
+            round.termination_reason = "calendar_validation_gate_failed".into();
+            round.feedback.supervised_selected = Some(dev_summary.clone());
+            round.feedback.supervised_selected_evaluation_proof = Some(dev_proof.clone());
+            round.feedback.calendar_validation = Some(cal_zero_summary.clone());
+        }
+
+        // Calendar validation had 0 trades while development passed with 140 trades;
+        // without calendar prediction diagnostics it must request zero-fit attribution.
+        let report = diagnose_loaded_for_test(&loaded, &result, &result_sha256, None).unwrap();
+        assert_eq!(report.evidence.diagnosed_stage, "calendar_validation");
+        assert_eq!(report.evidence.total_selected_trades, 0);
+        assert_eq!(
+            report.root_cause,
+            CampaignRootCauseV1::MissingZeroFitAttribution
+        );
+        assert_eq!(
+            report.next_action,
+            NextHypothesisActionV1::RunZeroFitAttribution
         );
     }
 
