@@ -613,16 +613,15 @@ impl CexCampaignResearchPlanV1 {
                 );
             }
             if horizon.labels.observation_frequency_millis != 1_000
-                || !matches!(
-                    (
-                        horizon.labels.horizon_buckets,
-                        horizon.purge_rows,
-                        horizon.embargo_rows
-                    ),
-                    (5, 10, 5) | (10, 20, 10) | (30, 60, 30)
+                || !alpha_domain::campaign_horizon::is_registered_1hz_horizon_tuple(
+                    horizon.labels.horizon_buckets,
+                    horizon.purge_rows,
+                    horizon.embargo_rows,
                 )
             {
-                bail!("calendar H1 requires a registered 5/10/30-second horizon and purge/embargo tuple");
+                bail!(
+                    "calendar H1/H2 requires a registered 1 Hz horizon and 2x purge / 1x embargo tuple (5/10/30/60/180/300s)"
+                );
             }
             if self.holding.as_ref().is_none_or(|holding| {
                 Some(holding.horizon_millis)
@@ -1029,6 +1028,7 @@ impl PreparedCexInputs {
             plan.label_horizon.as_ref(),
         )?;
         let protocol = calendar.resolve(&clocks, &base.labels)?.bind(base)?;
+        validate_holding_fold_capacity(&protocol, plan.holding.as_ref())?;
         let policy =
             plan.decision_policy_for_market(rendered_research_market(&self.materialization)?)?;
         let report = alpha_engine::label_precheck::development_label_space_precheck(
@@ -1643,6 +1643,7 @@ pub(crate) fn approved_evaluation_protocol_for_plan(
     let protocol =
         approved_evaluation_protocol_for_horizon(materialization, plan.label_horizon.as_ref())?;
     let Some(calendar) = &plan.calendar else {
+        validate_holding_fold_capacity(&protocol, plan.holding.as_ref())?;
         return Ok(protocol);
     };
     let receipt = plan
@@ -1651,6 +1652,7 @@ pub(crate) fn approved_evaluation_protocol_for_plan(
         .context("calendar Campaign requires its pre-freeze development report")?;
     let binding = receipt.binding()?;
     let expected = binding.bind(protocol)?;
+    validate_holding_fold_capacity(&expected, plan.holding.as_ref())?;
     if &binding.calendar != calendar
         || binding.total_rows != materialization.rows
         || expected != receipt.protocol
@@ -1663,6 +1665,42 @@ pub(crate) fn approved_evaluation_protocol_for_plan(
         bail!("calendar protocol differs from the prechecked data, costs or holding policy");
     }
     Ok(expected)
+}
+
+fn validate_holding_fold_capacity(
+    protocol: &EvaluationProtocolV1,
+    holding: Option<&hft_research_manifest::model::HorizonHoldingPolicyV1>,
+) -> anyhow::Result<()> {
+    let Some(holding) = holding else {
+        return Ok(());
+    };
+    let expected_millis = protocol
+        .labels
+        .observation_frequency_millis
+        .checked_mul(u64::try_from(protocol.labels.horizon_buckets)?)
+        .context("holding horizon milliseconds overflowed")?;
+    if holding.horizon_millis != expected_millis {
+        bail!("holding horizon must equal the bound prediction horizon");
+    }
+    let min_trades = alpha_domain::FormulaEvaluatorConfig::default().min_trades;
+    let min_rows = alpha_domain::campaign_horizon::minimum_holding_fold_rows(
+        protocol.labels.horizon_buckets,
+        min_trades,
+    )
+    .map_err(anyhow::Error::msg)?;
+    if protocol.walk_forward.validation_rows < min_rows
+        || protocol
+            .selection
+            .as_ref()
+            .is_some_and(|selection| selection.rows < min_rows)
+        || protocol.walk_forward.sealed_holdout_rows < min_rows
+    {
+        bail!(
+            "hold-to-horizon {}s requires at least {min_rows} contiguous rows per validation, selection, and sealed fold to reach frozen min_trades ({min_trades})",
+            protocol.labels.horizon_buckets
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1791,8 +1829,17 @@ pub(crate) mod tests {
 
     #[test]
     fn calendar_precheck_binds_actual_clocks_and_reuses_verified_snapshot() {
-        for horizon in [5, 10, 30] {
-            let count = 28_800 - horizon;
+        for (horizon, develop_hours, val_hours, total_hours) in [
+            (5usize, 4i64, 2i64, 8i64),
+            (10, 4, 2, 8),
+            (30, 4, 2, 8),
+            (60, 4, 2, 8),
+            (180, 6, 3, 12),
+            (300, 9, 4, 18),
+        ] {
+            let develop_rows = usize::try_from(develop_hours * 3_600).unwrap();
+            let validation_end_rows = usize::try_from((develop_hours + val_hours) * 3_600).unwrap();
+            let count = usize::try_from(total_hours * 3_600).unwrap() - horizon;
             let fixture = Fixture::with_scope(count, None, "usdm", "BTCUSDT", horizon);
             let mut inputs =
                 PreparedCexInputs::load(&fixture.feature_path, &fixture.materialization_path, true)
@@ -1804,20 +1851,29 @@ pub(crate) mod tests {
                 horizon_millis: horizon as u64 * 1000,
             });
             plan.label_horizon =
-                Some(CampaignLabelHorizonV1::new(horizon, 1000, 2 * horizon, horizon).unwrap());
+                Some(CampaignLabelHorizonV1::registered_1hz_seconds(horizon).unwrap());
             plan.comparison_family_trials = Some(138);
             plan.calendar = Some(alpha_domain::EvaluationCalendarV1 {
                 start,
-                develop_end: start + ChronoDuration::hours(4),
-                validation_end: start + ChronoDuration::hours(6),
-                end: start + ChronoDuration::hours(8),
+                develop_end: start + ChronoDuration::hours(develop_hours),
+                validation_end: start + ChronoDuration::hours(develop_hours + val_hours),
+                end: start + ChronoDuration::hours(total_hours),
             });
             for bound in [None, Some(46), Some(137), Some(139)] {
                 let mut invalid = plan.clone();
                 invalid.comparison_family_trials = bound;
                 assert!(invalid.validate().is_err());
             }
-            for (h, purge, embargo) in [(60, 120, 60), (5, 5, 5), (10, 20, 5), (30, 60, 31)] {
+            for (h, purge, embargo) in [
+                (90, 180, 90),
+                (600, 1200, 600),
+                (5, 5, 5),
+                (10, 20, 5),
+                (30, 60, 31),
+                (60, 60, 60),
+                (180, 360, 179),
+                (300, 599, 300),
+            ] {
                 let mut invalid = plan.clone();
                 invalid.label_horizon =
                     Some(CampaignLabelHorizonV1::new(h, 1000, purge, embargo).unwrap());
@@ -1829,7 +1885,7 @@ pub(crate) mod tests {
                 .to_string()
                 .contains("precheck"));
             let receipt = inputs.development_precheck(&plan).unwrap();
-            assert_eq!(receipt.report.observations, 14_400 - horizon);
+            assert_eq!(receipt.report.observations, develop_rows - horizon);
             assert_eq!(receipt.report.excluded_unmatured_labels, horizon);
             assert_eq!(receipt.report.median_spread_bps, Some(1.2));
             assert_eq!(receipt.report.entry_cost_median_bps, Some(6.2));
@@ -1847,7 +1903,7 @@ pub(crate) mod tests {
                 .as_mut()
                 .unwrap()
                 .iter_mut()
-                .skip(14_400)
+                .skip(develop_rows)
             {
                 row.label = 9_999.0;
             }
@@ -1875,8 +1931,8 @@ pub(crate) mod tests {
             let rendered = render_prepared_cex_bundle(&inputs, &plan, 7, 138).unwrap();
             let protocol = &rendered.mission.spec.evaluation_protocol;
             let parts = protocol.row_partitions(count).unwrap();
-            assert_eq!(parts.selection.as_ref().unwrap().start, 14_400);
-            assert_eq!(parts.sealed_holdout.start, 21_600);
+            assert_eq!(parts.selection.as_ref().unwrap().start, develop_rows);
+            assert_eq!(parts.sealed_holdout.start, validation_end_rows);
             let round_trip = ValidationArgs::from_protocol(protocol)
                 .evaluation_protocol(&protocol.labels)
                 .unwrap();
@@ -1903,6 +1959,74 @@ pub(crate) mod tests {
                 .absolute_p95_bps = Some(9_999.0);
             assert!(render_prepared_cex_bundle(&restored, &plan, 7, 138).is_err());
         }
+    }
+
+    #[test]
+    fn longer_holding_horizons_fail_closed_when_fold_cannot_fit_frozen_min_trades() {
+        // 8h calendar window (4h develop -> 2,190 / 2,050 validation rows) cannot
+        // fit 15 non-overlapping 180s (2,715 rows) or 300s (4,515 rows) episodes.
+        for horizon in [180usize, 300] {
+            let count = 28_800 - horizon;
+            let fixture = Fixture::with_scope(count, None, "usdm", "BTCUSDT", horizon);
+            let inputs =
+                PreparedCexInputs::load(&fixture.feature_path, &fixture.materialization_path, true)
+                    .unwrap();
+            let start = inputs.feature_rows.as_ref().unwrap()[0].available_time;
+            let mut plan = CexCampaignResearchPlanV1::canonical();
+            plan.supervised_model_scope = alpha_domain::CexSupervisedModelScopeV1::RidgeOnly;
+            plan.holding = Some(hft_research_manifest::model::HorizonHoldingPolicyV1 {
+                horizon_millis: horizon as u64 * 1000,
+            });
+            plan.label_horizon =
+                Some(CampaignLabelHorizonV1::registered_1hz_seconds(horizon).unwrap());
+            plan.comparison_family_trials = Some(138);
+            plan.calendar = Some(alpha_domain::EvaluationCalendarV1 {
+                start,
+                develop_end: start + ChronoDuration::hours(4),
+                validation_end: start + ChronoDuration::hours(6),
+                end: start + ChronoDuration::hours(8),
+            });
+            assert!(inputs
+                .development_precheck(&plan)
+                .unwrap_err()
+                .to_string()
+                .contains("min_trades"));
+        }
+
+        // Non-calendar 300s with hold-to-horizon also fails closed because
+        // fixed VALIDATION_ROWS (3,600) < 4,515; without holding it renders cleanly.
+        let horizon = CampaignLabelHorizonV1::registered_1hz_seconds(300).unwrap();
+        let fixture = Fixture::with_scope(
+            minimum_rows_for_horizon(&horizon).unwrap(),
+            None,
+            "usdm",
+            "BTCUSDT",
+            300,
+        );
+        let mut plan = CexCampaignResearchPlanV1::canonical();
+        plan.label_horizon = Some(horizon);
+        plan.holding = Some(hft_research_manifest::model::HorizonHoldingPolicyV1 {
+            horizon_millis: 300_000,
+        });
+        assert!(render_cex_bundle(
+            &fixture.feature_path,
+            &fixture.materialization_path,
+            &plan,
+            7,
+            default_trials(),
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("min_trades"));
+        plan.holding = None;
+        assert!(render_cex_bundle(
+            &fixture.feature_path,
+            &fixture.materialization_path,
+            &plan,
+            7,
+            default_trials(),
+        )
+        .is_ok());
     }
 
     fn calendar_ready_plan(mut plan: CexCampaignResearchPlanV1) -> CexCampaignResearchPlanV1 {
@@ -2904,9 +3028,8 @@ pub(crate) mod tests {
     fn renderer_binds_each_study_symbol_and_horizon() {
         let mut holdouts = BTreeSet::new();
         for symbol in ["BTCUSDT", "SOLUSDT", "BNBUSDT"] {
-            for seconds in [5, 10, 30] {
-                let horizon =
-                    CampaignLabelHorizonV1::new(seconds, 1_000, seconds * 2, seconds).unwrap();
+            for seconds in [5, 10, 30, 60, 180, 300] {
+                let horizon = CampaignLabelHorizonV1::registered_1hz_seconds(seconds).unwrap();
                 let fixture = Fixture::with_scope(
                     minimum_rows_for_horizon(&horizon).unwrap(),
                     None,
@@ -3289,8 +3412,8 @@ pub(crate) mod tests {
             .unwrap();
             let source_end_ns =
                 u64::try_from(ingestion_time.timestamp_nanos_opt().unwrap()).unwrap();
-            // Synthetic fixture coverage scales with the requested observation window.
-            let reference_observations = rows.len().div_ceil(90) + 2;
+            // Synthetic fixture coverage scales with the requested observation and label-tail window.
+            let reference_observations = (rows.len() + horizon).div_ceil(90) + 2;
             let instrument_rules_evidence = (0..reference_observations)
                 .map(indexed_cex_triplet)
                 .collect::<Vec<_>>();

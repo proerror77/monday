@@ -400,7 +400,9 @@ pub fn propose_representation_comparison(
         .is_ok_and(|minimum| maximum_rows >= minimum as u64);
     let renderer_supported = goal.target_name == "forward_mid_return"
         && goal.labels.observation_frequency_millis == 1000
-        && [5, 10, 30].contains(&goal.labels.horizon_buckets)
+        && alpha_domain::campaign_horizon::is_registered_1hz_horizon_buckets(
+            goal.labels.horizon_buckets,
+        )
         && matches!(
             (goal.market.as_str(), goal.symbol.as_str()),
             ("usdm", "BTCUSDT" | "SOLUSDT" | "BNBUSDT") | ("spot", "BTCUSDT")
@@ -700,6 +702,10 @@ mod tests {
         assert_eq!(unfunded.materializations.len(), 2);
         goal.resource_limit.trials = 2;
         goal.labels.horizon_buckets = 60;
+        let longer_plan = propose_representation_comparison(&data, &goal).unwrap();
+        assert_eq!(longer_plan.materializations.len(), 2);
+        assert!(!supported(&longer_plan, RepresentationToolV1::SolSequence));
+        goal.labels.horizon_buckets = 90;
         assert!(propose_representation_comparison(&data, &goal)
             .unwrap()
             .materializations
@@ -1575,7 +1581,7 @@ mod tests {
 
     #[test]
     fn registered_row_floor_has_exact_horizon_boundaries_and_checked_parameters() {
-        for horizon in [5, 10, 30] {
+        for horizon in [5, 10, 30, 60, 180, 300] {
             let (data, mut goal) = input();
             goal.labels.horizon_buckets = horizon;
             let minimum = registered_materialization_minimum_rows(&goal.labels).unwrap();

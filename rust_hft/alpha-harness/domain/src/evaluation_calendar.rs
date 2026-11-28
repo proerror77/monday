@@ -176,7 +176,7 @@ mod tests {
         };
         // Real materialization can lose warm-up and label-tail rows. Boundaries
         // must still follow UTC, not an assumed offset from the first row.
-        for horizon in [5, 10, 30] {
+        for horizon in [5, 10, 30, 60, 180, 300] {
             let clocks = (2..(28_800 - horizon as i64))
                 .map(|i| start + TimeDelta::seconds(i))
                 .collect::<Vec<_>>();
