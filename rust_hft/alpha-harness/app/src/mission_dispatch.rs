@@ -4344,6 +4344,20 @@ mod tests {
 
         // 1. Build real 5s parent inputs (without H2 OFI) and real 30s H2 target inputs.
         let parent_fixture = crate::mission_render::tests::Fixture::canonical();
+        let mut parent_rows =
+            crate::mission_render::tests::read_feature_rows(&parent_fixture.feature_path);
+        for row in &mut parent_rows {
+            row.label = 0.0;
+        }
+        crate::mission_render::tests::rewrite_feature_rows(
+            &parent_fixture.feature_path,
+            &parent_rows,
+        );
+        crate::mission_campaign::test_support::rebind_materialization_feature_artifact(
+            &parent_fixture.materialization_path,
+            &parent_fixture.feature_path,
+        );
+
         let target_fixture = crate::mission_render::tests::Fixture::new(25_470);
         let mut target_rows =
             crate::mission_render::tests::read_feature_rows(&target_fixture.feature_path);
@@ -4353,6 +4367,7 @@ mod tests {
             row.event_time -= shift;
             row.feature_available_time -= shift;
             row.label_available_time = row.event_time + ChronoDuration::seconds(30);
+            row.label = 0.0;
             row.features.insert("cont_ofi_lag60s".into(), 1.25);
         }
         crate::mission_render::tests::rewrite_feature_rows(
@@ -4406,12 +4421,27 @@ mod tests {
                         .unwrap();
                 let feature_rel = "features.jsonl";
                 let mat_rel = "materialization.json";
-                let replay_rel = "replay.jsonl.zst";
-                let replay_manifest_rel = "replay.manifest.json";
                 std::fs::copy(&fixture.feature_path, dir.join(feature_rel)).unwrap();
                 std::fs::copy(&fixture.materialization_path, dir.join(mat_rel)).unwrap();
-                std::fs::write(dir.join(replay_rel), b"replay-placeholder").unwrap();
-                std::fs::write(dir.join(replay_manifest_rel), b"{}").unwrap();
+                let (replay_path, replay_manifest_path) =
+                    crate::mission_campaign::test_support::write_campaign_replay_fixture(
+                        dir,
+                        &dir.join(feature_rel),
+                        &dir.join(mat_rel),
+                        false,
+                    );
+                let replay_rel = replay_path
+                    .file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_string();
+                let replay_manifest_rel = replay_manifest_path
+                    .file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_string();
                 let item = |rel: &str| {
                     json!({
                         "relative_path": rel,
@@ -4433,8 +4463,8 @@ mod tests {
                     "readback_scope": "same-mounted-ossfs-prefix",
                     "feature": item(feature_rel),
                     "materialization": item(mat_rel),
-                    "replay_artifact": item(replay_rel),
-                    "replay_manifest": item(replay_manifest_rel),
+                    "replay_artifact": item(&replay_rel),
+                    "replay_manifest": item(&replay_manifest_rel),
                 });
                 std::fs::write(&receipt_path, serde_json::to_vec_pretty(&receipt).unwrap())
                     .unwrap();
@@ -4445,17 +4475,22 @@ mod tests {
                 )
             };
 
+        let executor_image = format!("registry/research-runner@sha256:{}", "1".repeat(64));
+        let campaign_root = format!("{TEST_OSS_ROOT}/campaigns");
+        let preparation_ledger = work.join("preparation.duckdb");
+        drop(AlphaStore::open(&preparation_ledger).unwrap());
+
         let parent_input_root = work.join("parent-inputs");
         let target_input_root = work.join("target-inputs");
         std::fs::create_dir_all(&parent_input_root).unwrap();
         std::fs::create_dir_all(&target_input_root).unwrap();
-        let (parent_receipt_path, parent_inputs_sha, parent_mat) = write_receipt(
+        let (parent_raw_receipt_path, _parent_raw_sha, parent_mat) = write_receipt(
             &parent_input_root,
             "runs/parent",
             "study-parent-run",
             &parent_fixture,
         );
-        let (target_receipt_path, target_inputs_sha, target_mat) = write_receipt(
+        let (target_raw_receipt_path, target_raw_sha, target_mat) = write_receipt(
             &target_input_root,
             "runs/target",
             "study-target-run",
@@ -4468,6 +4503,8 @@ mod tests {
         let mut parent_plan = CexCampaignResearchPlanV1::canonical();
         parent_plan.label_horizon = Some(horizon_5s.clone());
         parent_plan.validate().unwrap();
+        let parent_plan_path = work.join("parent-plan.json");
+        hft_research_artifacts::write_json_atomic(&parent_plan_path, &parent_plan).unwrap();
 
         let mut target_h2_plan = CexCampaignResearchPlanV1::h2();
         target_h2_plan.label_horizon = Some(horizon_30s.clone());
@@ -4476,66 +4513,111 @@ mod tests {
         });
         target_h2_plan.supervised_model_scope = alpha_domain::CexSupervisedModelScopeV1::RidgeOnly;
         target_h2_plan.validate().unwrap();
+        let target_plan_input_path = work.join("target-h2-30s-plan.json");
+        hft_research_artifacts::write_json_atomic(&target_plan_input_path, &target_h2_plan)
+            .unwrap();
 
-        let make_submission =
-            |mat_path: &std::path::Path,
-             inputs_sha: &str,
-             plan: &CexCampaignResearchPlanV1,
-             proposal: Option<CampaignNextFamilyProposalV1>| {
-                let mut submission = valid_submission();
-                submission.request =
-                    crate::mission_campaign::request_for_materialization_for_tests(mat_path);
-                submission.request.build_source_revision = crate::cli::BUILD_SOURCE_REVISION.into();
-                submission.request.campaign_inputs_sha256 = inputs_sha.into();
-                submission.request.research_plan = plan.clone();
-                submission.request.study_proposal = proposal;
-                let data_fingerprint = crate::mission_campaign::campaign_data_fingerprint_sha256(
-                    &submission.request.campaign_inputs_sha256,
-                    &submission.request.producer_source_revision,
-                    &submission.request.feature_sha256,
-                    &submission.request.materialization_sha256,
-                    &submission.request.replay_artifact_sha256,
-                    &submission.request.replay_manifest_sha256,
+        let sign_and_finalize =
+            |freeze_path: &std::path::Path, input_root: &std::path::Path, tag: &str| {
+                let frozen_json: Value =
+                    serde_json::from_slice(&std::fs::read(freeze_path).unwrap()).unwrap();
+                let mut signed = frozen_json["canonical_request"].clone();
+                if let Some(prepared) = signed
+                    .get_mut("prepared_inputs")
+                    .and_then(Value::as_object_mut)
+                {
+                    if let Some(url) = prepared
+                        .get("collection_url")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                    {
+                        prepared.insert("collection_url".into(), json!(format!("{url}?sig=1")));
+                    }
+                    if let Some(blocks) = prepared
+                        .get_mut("block_urls")
+                        .and_then(Value::as_object_mut)
+                    {
+                        for value in blocks.values_mut() {
+                            let url = value.as_str().unwrap().to_string();
+                            *value = json!(format!("{url}?sig=1"));
+                        }
+                    }
+                }
+                for field in [
+                    "holdout_claim_put_url",
+                    "holdout_claim_readback_url",
+                    "campaign_result_put_url",
+                    "campaign_result_readback_url",
+                ] {
+                    let url = signed[field].as_str().unwrap().to_string();
+                    signed[field] = json!(format!("{url}?sig=1"));
+                }
+                for round in signed["rounds"].as_array_mut().unwrap() {
+                    for field in [
+                        "mission_put_url",
+                        "mission_readback_url",
+                        "result_put_url",
+                        "result_readback_url",
+                    ] {
+                        let url = round[field].as_str().unwrap().to_string();
+                        round[field] = json!(format!("{url}?sig=1"));
+                    }
+                }
+                let signed_request_path = work.join(format!("{tag}-signed-request.json"));
+                let request_out = work.join(format!("{tag}-request.json"));
+                let submission_out = work.join(format!("{tag}-submission.json"));
+                let signed_req: crate::mission_campaign::CampaignRequest =
+                    serde_json::from_value(signed).unwrap();
+                std::fs::write(
+                    &signed_request_path,
+                    serialize_request(&signed_req).unwrap(),
                 )
                 .unwrap();
-                for round in &mut submission.request.rounds {
-                    round.identity.build_source_revision = crate::cli::BUILD_SOURCE_REVISION.into();
-                    round.identity.data_fingerprint_sha256 = data_fingerprint.clone();
-                }
-                let old_id = submission.request.campaign_id.clone();
-                submission.request.campaign_id =
-                    crate::mission_campaign::expected_campaign_id(&submission.request).unwrap();
-                for round in &mut submission.request.rounds {
-                    round.mission_put_url = round
-                        .mission_put_url
-                        .replace(&old_id, &submission.request.campaign_id);
-                    round.mission_readback_url = round
-                        .mission_readback_url
-                        .replace(&old_id, &submission.request.campaign_id);
-                    round.result_put_url = round
-                        .result_put_url
-                        .replace(&old_id, &submission.request.campaign_id);
-                    round.result_readback_url = round
-                        .result_readback_url
-                        .replace(&old_id, &submission.request.campaign_id);
-                }
-                submission.request.campaign_result_put_url = submission
-                    .request
-                    .campaign_result_put_url
-                    .replace(&old_id, &submission.request.campaign_id);
-                submission.request.campaign_result_readback_url = submission
-                    .request
-                    .campaign_result_readback_url
-                    .replace(&old_id, &submission.request.campaign_id);
-                validate_submission(submission).unwrap()
+                crate::mission_campaign::test_support::finalize_with_local_prepared_readback(
+                    crate::cli::CampaignFinalizeArgs {
+                        freeze: freeze_path.to_path_buf(),
+                        signed_request: signed_request_path,
+                        attempt_id: format!("attempt-{tag}"),
+                        image: executor_image.clone(),
+                        request_out,
+                        submission_out: submission_out.clone(),
+                    },
+                    input_root,
+                )
+                .unwrap();
+                let submission = load_submission(&submission_out).unwrap();
+                (submission_out, validate_submission(submission).unwrap())
             };
 
-        let parent_validated = make_submission(
-            &parent_input_root.join("materialization.json"),
-            &parent_inputs_sha,
-            &parent_plan,
-            None,
-        );
+        // 1b. Run the real canonical campaign-freeze preparation for parent and target families.
+        let parent_freeze_path = work.join("parent-prepared-freeze.json");
+        crate::mission_campaign::freeze(crate::cli::CampaignFreezeArgs {
+            stage_authority: None,
+            preparation_ledger: Some(preparation_ledger.clone()),
+            reuse: None,
+            reuse_sha256: None,
+            final_evaluation_control: None,
+            campaign_inputs: parent_raw_receipt_path.clone(),
+            input_root: parent_input_root.clone(),
+            source_revision: crate::cli::BUILD_SOURCE_REVISION.into(),
+            image: executor_image.clone(),
+            campaign_root: campaign_root.clone(),
+            seeds: vec![7, 11],
+            research_plan: Some(parent_plan_path.clone()),
+            study_proposal: None,
+            output: parent_freeze_path.clone(),
+        })
+        .unwrap();
+        let parent_frozen_json: Value =
+            serde_json::from_slice(&std::fs::read(&parent_freeze_path).unwrap()).unwrap();
+        let parent_inputs_sha = parent_frozen_json["campaign_inputs_sha256"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let parent_receipt_path =
+            parent_input_root.join(format!("native-prepared/{parent_inputs_sha}.inputs.json"));
+        let (parent_submission_path, parent_validated) =
+            sign_and_finalize(&parent_freeze_path, &parent_input_root, "parent");
         let parent_manifest = render_manifest(&parent_validated, "monday-research").unwrap();
         let parent_inspection = admission::reconstruct_binding(
             &parent_validated,
@@ -4546,12 +4628,42 @@ mod tests {
         )
         .unwrap();
 
-        let target_probe_validated = make_submission(
-            &target_input_root.join("materialization.json"),
-            &target_inputs_sha,
-            &target_h2_plan,
-            None,
-        );
+        let target_prepared_freeze_path = work.join("target-prepared-freeze.json");
+        crate::mission_campaign::freeze(crate::cli::CampaignFreezeArgs {
+            stage_authority: None,
+            preparation_ledger: Some(preparation_ledger.clone()),
+            reuse: None,
+            reuse_sha256: None,
+            final_evaluation_control: None,
+            campaign_inputs: target_raw_receipt_path.clone(),
+            input_root: target_input_root.clone(),
+            source_revision: crate::cli::BUILD_SOURCE_REVISION.into(),
+            image: executor_image.clone(),
+            campaign_root: campaign_root.clone(),
+            seeds: vec![7, 11],
+            research_plan: Some(target_plan_input_path.clone()),
+            study_proposal: None,
+            output: target_prepared_freeze_path.clone(),
+        })
+        .unwrap();
+        let target_prepared_freeze_sha =
+            hft_research_artifacts::sha256_file(&target_prepared_freeze_path).unwrap();
+        let target_frozen_json: Value =
+            serde_json::from_slice(&std::fs::read(&target_prepared_freeze_path).unwrap()).unwrap();
+        let target_inputs_sha = target_frozen_json["campaign_inputs_sha256"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(target_inputs_sha, target_raw_sha);
+        let target_receipt_path =
+            target_input_root.join(format!("native-prepared/{target_inputs_sha}.inputs.json"));
+        let target_probe_validated = validate_submission(MissionDispatchSubmission {
+            attempt_id: "attempt-target-probe".into(),
+            image: executor_image.clone(),
+            request: serde_json::from_value(target_frozen_json["canonical_request"].clone())
+                .unwrap(),
+        })
+        .unwrap();
         let target_probe_manifest =
             render_manifest(&target_probe_validated, "monday-research").unwrap();
         let target_inspection = admission::reconstruct_binding(
@@ -4642,6 +4754,19 @@ mod tests {
             "tiny-op",
             34,
         );
+        let mut raw_target_execution = target_inspection.execution.clone();
+        raw_target_execution.campaign_inputs_sha256 = target_raw_sha.clone();
+        let (signed_raw_target, raw_target_key) = sign_root(
+            "root-raw-target",
+            "study-raw-target-30s",
+            "e",
+            1_000,
+            0,
+            raw_target_execution,
+            target_inspection.policy_revision_id.clone(),
+            "raw-op",
+            36,
+        );
 
         let keys_path = work.join("keys.json");
         std::fs::write(
@@ -4651,6 +4776,7 @@ mod tests {
                 "target-op": hex::encode(target_key.verifying_key().as_bytes()),
                 "same-op": hex::encode(same_input_key.verifying_key().as_bytes()),
                 "tiny-op": hex::encode(tiny_key.verifying_key().as_bytes()),
+                "raw-op": hex::encode(raw_target_key.verifying_key().as_bytes()),
             }))
             .unwrap(),
         )
@@ -4710,6 +4836,12 @@ mod tests {
             "approval-same-input",
         );
         register_root(&mut store, &signed_tiny, &tiny_key, "approval-tiny");
+        register_root(
+            &mut store,
+            &signed_raw_target,
+            &raw_target_key,
+            "approval-raw-target",
+        );
 
         let study_id = "outer-loop-study".to_string();
         let horizon_5s_sha = horizon_5s.content_hash().unwrap();
@@ -4734,6 +4866,7 @@ mod tests {
                 member_for(&signed_target, &horizon_30s_sha),
                 member_for(&signed_same_input, &horizon_5s_sha),
                 member_for(&signed_tiny, &horizon_30s_sha),
+                member_for(&signed_raw_target, &horizon_30s_sha),
             ],
             budget: CampaignStudyBudgetV1 {
                 max_trials: 2_000,
@@ -4829,14 +4962,8 @@ mod tests {
                 &parent_validated.submission.request,
             );
         let parent_result_sha = hex::encode(Sha256::digest(&parent_result_bytes));
-        let parent_submission_path = work.join("parent-submission.json");
         let parent_result_path = work.join("parent-result.json");
         let parent_settlement_path = work.join("parent-settlement.json");
-        hft_research_artifacts::write_json_atomic(
-            &parent_submission_path,
-            &parent_validated.submission,
-        )
-        .unwrap();
         std::fs::write(&parent_result_path, &parent_result_bytes).unwrap();
 
         let mut parent_gate = admission::Admission::open(
@@ -5008,8 +5135,6 @@ mod tests {
         assert!(!args_non_root.output.exists());
 
         // 3c. Horizon mismatch yields needs_authority.
-        let parent_plan_path = work.join("parent-plan.json");
-        hft_research_artifacts::write_json_atomic(&parent_plan_path, &parent_plan).unwrap();
         let mut args_wrong_horizon = base_args("wrong-horizon");
         args_wrong_horizon.target_research_plan = Some(parent_plan_path.clone());
         crate::mission_campaign::propose_next_family(args_wrong_horizon.clone()).unwrap();
@@ -5082,9 +5207,6 @@ mod tests {
             .contains("cont_ofi_lag60s"));
 
         // 3g. Plan exceeding Study member trial ceiling yields needs_authority.
-        let target_plan_input_path = work.join("target-h2-30s-plan.json");
-        hft_research_artifacts::write_json_atomic(&target_plan_input_path, &target_h2_plan)
-            .unwrap();
         let mut args_tiny = base_args("tiny");
         args_tiny.target_family_id = Some("study-tiny-budget-30s".into());
         args_tiny.target_research_plan = Some(target_plan_input_path.clone());
@@ -5095,6 +5217,22 @@ mod tests {
         .unwrap();
         assert_eq!(report["status"], "needs_authority");
         assert!(report["reason"].as_str().unwrap().contains("trial ceiling"));
+
+        // 3h. Unprepared raw receipt yields needs_authority (canonical freeze requires prepared inputs).
+        let mut args_raw = base_args("raw-receipt");
+        args_raw.target_family_id = Some("study-raw-target-30s".into());
+        args_raw.target_research_plan = Some(target_plan_input_path.clone());
+        args_raw.target_campaign_inputs = Some(target_raw_receipt_path.clone());
+        crate::mission_campaign::propose_next_family(args_raw.clone()).unwrap();
+        let report: Value = serde_json::from_slice(
+            &std::fs::read(args_raw.output.with_extension("report.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report["status"], "needs_authority");
+        assert!(report["reason"]
+            .as_str()
+            .unwrap()
+            .contains("prepared native receipt"));
 
         // 4. Valid fresh root 30s H2 holding plan produces a ready proposal and is idempotent.
         let mut args_ready = base_args("ready");
@@ -5125,13 +5263,100 @@ mod tests {
         assert!(emitted_plan.parent.is_none());
         assert_eq!(proposal.target_family_id, "study-target-h2-30s");
 
-        // 5. Target family (brand-new, max_follow_ups == 0, zero prior attempts) admits, runs,
-        //    and settles directly from the emitted proposal + generation 0 research plan.
-        let target_validated = make_submission(
-            &target_input_root.join("materialization.json"),
-            &target_inputs_sha,
-            &emitted_plan,
-            Some(proposal.clone()),
+        // 5. Real canonical campaign-freeze --study-proposal requires --reuse against the
+        //    authenticated prepared freeze and attaches the proposal offline without raw mount.
+        let target_freeze_direct = work.join("target-freeze-direct.json");
+        let direct_err = crate::mission_campaign::freeze(crate::cli::CampaignFreezeArgs {
+            stage_authority: None,
+            preparation_ledger: Some(preparation_ledger.clone()),
+            reuse: None,
+            reuse_sha256: None,
+            final_evaluation_control: None,
+            campaign_inputs: target_raw_receipt_path.clone(),
+            input_root: target_input_root.clone(),
+            source_revision: crate::cli::BUILD_SOURCE_REVISION.into(),
+            image: executor_image.clone(),
+            campaign_root: campaign_root.clone(),
+            seeds: vec![7, 11],
+            research_plan: Some(args_ready.research_plan_output.clone()),
+            study_proposal: Some(args_ready.output.clone()),
+            output: target_freeze_direct,
+        })
+        .unwrap_err();
+        assert!(direct_err.to_string().contains("--reuse"));
+
+        // Move target_input_root offline to prove --reuse attaches --study-proposal without raw mount.
+        let target_input_root_offline = work.join("target-inputs-offline");
+        std::fs::rename(&target_input_root, &target_input_root_offline).unwrap();
+        let target_raw_receipt_offline = target_input_root_offline.join("campaign-inputs.json");
+        let target_freeze_reused = work.join("target-freeze-reused.json");
+        let reuse_args = crate::cli::CampaignFreezeArgs {
+            stage_authority: None,
+            preparation_ledger: Some(preparation_ledger.clone()),
+            reuse: Some(target_prepared_freeze_path.clone()),
+            reuse_sha256: Some(target_prepared_freeze_sha.clone()),
+            final_evaluation_control: None,
+            campaign_inputs: target_raw_receipt_offline.clone(),
+            input_root: target_input_root.clone(),
+            source_revision: crate::cli::BUILD_SOURCE_REVISION.into(),
+            image: executor_image.clone(),
+            campaign_root: campaign_root.clone(),
+            seeds: vec![7, 11],
+            research_plan: Some(args_ready.research_plan_output.clone()),
+            study_proposal: Some(args_ready.output.clone()),
+            output: target_freeze_reused.clone(),
+        };
+        crate::mission_campaign::freeze(reuse_args.clone()).unwrap();
+        let target_freeze_reused_bytes = std::fs::read(&target_freeze_reused).unwrap();
+        let target_freeze_reused_sha =
+            hft_research_artifacts::sha256_file(&target_freeze_reused).unwrap();
+
+        // Reusing the already-attached freeze with the same --study-proposal is idempotent.
+        let target_freeze_reused_again = work.join("target-freeze-reused-again.json");
+        let mut idempotent_reuse = reuse_args.clone();
+        idempotent_reuse.reuse = Some(target_freeze_reused.clone());
+        idempotent_reuse.reuse_sha256 = Some(target_freeze_reused_sha.clone());
+        idempotent_reuse.output = target_freeze_reused_again.clone();
+        crate::mission_campaign::freeze(idempotent_reuse).unwrap();
+        assert_eq!(
+            std::fs::read(&target_freeze_reused_again).unwrap(),
+            target_freeze_reused_bytes
+        );
+
+        // Fail-closed --reuse guards: refuse in-place overwrite, changed plan, and stripping proposal.
+        let mut overwrite_reuse = reuse_args.clone();
+        overwrite_reuse.output = target_prepared_freeze_path.clone();
+        assert!(crate::mission_campaign::freeze(overwrite_reuse).is_err());
+
+        let mut modified_plan = emitted_plan.clone();
+        modified_plan.hypothesis.push_str(" Drift.");
+        let modified_plan_path = work.join("modified-target-plan.json");
+        hft_research_artifacts::write_json_atomic(&modified_plan_path, &modified_plan).unwrap();
+        let mut drifted_reuse = reuse_args.clone();
+        drifted_reuse.research_plan = Some(modified_plan_path);
+        drifted_reuse.output = work.join("target-freeze-drifted.json");
+        assert!(crate::mission_campaign::freeze(drifted_reuse).is_err());
+
+        let mut stripped_proposal_reuse = reuse_args;
+        stripped_proposal_reuse.reuse = Some(target_freeze_reused.clone());
+        stripped_proposal_reuse.reuse_sha256 = Some(target_freeze_reused_sha);
+        stripped_proposal_reuse.study_proposal = None;
+        stripped_proposal_reuse.output = work.join("target-freeze-stripped.json");
+        assert!(crate::mission_campaign::freeze(stripped_proposal_reuse).is_err());
+
+        std::fs::rename(&target_input_root_offline, &target_input_root).unwrap();
+
+        // 6. Real canonical campaign-finalize -> mission dispatch admission on the brand-new
+        //    target family (max_follow_ups == 0, generation == 0, zero prior attempts).
+        let (_target_submission_path, target_validated) =
+            sign_and_finalize(&target_freeze_reused, &target_input_root, "target-handoff");
+        assert_eq!(
+            target_validated.submission.request.research_plan.generation,
+            0
+        );
+        assert_eq!(
+            target_validated.submission.request.study_proposal.as_ref(),
+            Some(&proposal)
         );
         let target_control_path = work.join("target-control.json");
         std::fs::write(

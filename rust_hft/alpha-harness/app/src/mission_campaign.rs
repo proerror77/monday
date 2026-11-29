@@ -1208,21 +1208,38 @@ fn validate_next_family_materialization(
     let normalized_feature_sha256 = normalized_sha256("target feature", &receipt.feature.sha256)?;
     let normalized_materialization_sha256 =
         normalized_sha256("target materialization", &receipt.materialization.sha256)?;
-    if let Some(prepared) = &receipt.prepared_inputs {
-        if prepared.expected_native.native_protocol_sha256 != rendered_protocol_sha256
-            || prepared.expected_native.source.feature_sha256 != normalized_feature_sha256
-            || prepared.expected_native.source.materialization_sha256
-                != normalized_materialization_sha256
+    let normalized_replay_artifact_sha256 =
+        normalized_sha256("target replay artifact", &receipt.replay_artifact.sha256)?;
+    let normalized_replay_manifest_sha256 =
+        normalized_sha256("target replay manifest", &receipt.replay_manifest.sha256)?;
+    let prepared = receipt
+        .prepared_inputs
+        .as_ref()
+        .context("target campaign-inputs receipt must be a prepared native receipt")?;
+    if prepared.expected_native.native_protocol_sha256 != rendered_protocol_sha256
+        || prepared.expected_native.source.feature_sha256 != normalized_feature_sha256
+        || prepared.expected_native.source.materialization_sha256
+            != normalized_materialization_sha256
+        || prepared.expected_native.source.replay_artifact_sha256
+            != normalized_replay_artifact_sha256
+        || prepared.expected_native.source.replay_manifest_sha256
+            != normalized_replay_manifest_sha256
+        || prepared.expected_native.source.build.source_revision != receipt.source_revision
+        || mission_dispatch::image_digest(&prepared.expected_native.source.build.image_identity)?
+            != mission_dispatch::image_digest(&receipt.image_ref)?
+        || prepared.expected_native.source.preparation_run_id != receipt.run_id
+        || normalized_sha256(
+            "prepared source receipt",
+            &prepared.expected_native.source.preparation_receipt_sha256,
+        )? == receipt_sha256
+    {
+        bail!("target prepared receipt differs from the selected research plan or inputs");
+    }
+    if let Some(binding) = &plan.representation_binding {
+        if binding.collection_sha256 != prepared.collection_sha256
+            || binding.development_rows_sha256 != prepared.expected_native.development_rows_sha256
         {
-            bail!("target prepared receipt differs from the selected research plan or inputs");
-        }
-        if let Some(binding) = &plan.representation_binding {
-            if binding.collection_sha256 != prepared.collection_sha256
-                || binding.development_rows_sha256
-                    != prepared.expected_native.development_rows_sha256
-            {
-                bail!("target representation binding differs from the prepared receipt");
-            }
+            bail!("target representation binding differs from the prepared receipt");
         }
     }
     let expected_views = campaign_evaluation_views(
@@ -2221,6 +2238,11 @@ fn freeze_request(args: &CampaignFreezeArgs) -> anyhow::Result<(CampaignRequest,
     if args.reuse.is_some() || args.reuse_sha256.is_some() {
         return reuse_frozen_request(args, &research_plan, study_proposal.as_ref());
     }
+    if study_proposal.is_some() {
+        bail!(
+            "attaching a next-family study proposal requires --reuse and --reuse-sha256 referencing the authenticated prepared freeze"
+        );
+    }
     let inputs = validated_campaign_inputs(args, true)?;
     freeze_prepared_request(
         &inputs,
@@ -2361,30 +2383,51 @@ fn reuse_frozen_request(
     if source != BUILD_SOURCE_REVISION {
         bail!("campaign source revision does not match this build");
     }
-    let expected = build_request_from_parts(
-        &receipt.feature.object_url,
-        &receipt.feature.sha256,
-        &receipt.materialization.object_url,
-        &receipt.materialization.sha256,
-        &receipt.replay_artifact.object_url,
-        &receipt.replay_artifact.sha256,
-        &receipt.replay_manifest.object_url,
-        &receipt.replay_manifest.sha256,
-        &receipt_sha,
-        &receipt.source_revision,
-        &mission_dispatch::image_digest(&receipt.image_ref)?,
-        receipt.prepared_inputs.as_ref(),
-        research_plan,
-        &source,
-        &mission_dispatch::image_digest(&args.image)?,
-        &args.campaign_root,
-        &frozen.canonical_request.holdout_id,
-        &args.seeds,
-        study_proposal,
-    )?;
+    let producer_image_identity = mission_dispatch::image_digest(&receipt.image_ref)?;
+    let executor_image_identity = mission_dispatch::image_digest(&args.image)?;
+    let build_for = |proposal: Option<&CampaignNextFamilyProposalV1>| {
+        build_request_from_parts(
+            &receipt.feature.object_url,
+            &receipt.feature.sha256,
+            &receipt.materialization.object_url,
+            &receipt.materialization.sha256,
+            &receipt.replay_artifact.object_url,
+            &receipt.replay_artifact.sha256,
+            &receipt.replay_manifest.object_url,
+            &receipt.replay_manifest.sha256,
+            &receipt_sha,
+            &receipt.source_revision,
+            &producer_image_identity,
+            receipt.prepared_inputs.as_ref(),
+            research_plan,
+            &source,
+            &executor_image_identity,
+            &args.campaign_root,
+            &frozen.canonical_request.holdout_id,
+            &args.seeds,
+            proposal,
+        )
+    };
+    let expected = build_for(study_proposal)?;
+    let baseline = if frozen.canonical_request.study_proposal.is_none() && study_proposal.is_some()
+    {
+        let same_output = args.output == path
+            || std::fs::canonicalize(&args.output)
+                .ok()
+                .is_some_and(|out| std::fs::canonicalize(path).ok().as_ref() == Some(&out));
+        if same_output {
+            bail!("attaching a next-family study proposal requires a distinct freeze output path");
+        }
+        if frozen.canonical_request.prepared_inputs.is_none() {
+            bail!("attaching a next-family study proposal requires a prepared native freeze");
+        }
+        build_for(None)?
+    } else {
+        expected.clone()
+    };
     if frozen.campaign_inputs_sha256 != receipt_sha
-        || frozen.canonical_request != expected
-        || frozen.signing_plan != signing_plan(&expected)?
+        || frozen.canonical_request != baseline
+        || frozen.signing_plan != signing_plan(&baseline)?
     {
         bail!("prepared freeze differs from requested input, source, image, plan, seeds or output identity");
     }
@@ -5162,20 +5205,14 @@ fn validate_local_test_request(request: &CampaignRequest) -> anyhow::Result<()> 
 
 #[cfg(all(test, feature = "scientific"))]
 pub(crate) mod tests {
-    use super::test_support::{paired_mlp_plan_for_tests, valid_request};
+    use super::test_support::{
+        paired_mlp_plan_for_tests, valid_request, write_campaign_replay_fixture,
+    };
     use super::*;
     use crate::mission_render;
-    use parquet::{
-        data_type::{ByteArray, ByteArrayType, Int64Type},
-        file::{
-            properties::WriterProperties,
-            writer::{SerializedFileWriter, SerializedRowGroupWriter},
-        },
-        schema::parser::parse_message_type,
-    };
     use std::io::{Read, Write};
     use std::net::TcpListener;
-    use std::{fs::File, path::PathBuf, sync::Arc};
+    use std::{fs::File, path::PathBuf};
 
     #[test]
     fn expected_campaign_id_ignores_signed_queries_and_output_transports() {
@@ -10369,189 +10406,6 @@ pub(crate) mod tests {
                 .to_string_lossy()
                 .into_owned(),
         }
-    }
-
-    fn write_campaign_replay_fixture(
-        root: &Path,
-        feature_path: &Path,
-        materialization_path: &Path,
-        replay_tracks_features: bool,
-    ) -> (PathBuf, PathBuf) {
-        const MESSAGE: &str = "
-message binance_replay {
-  REQUIRED INT64 timestamp_us;
-  REQUIRED INT64 sequence;
-  REQUIRED BINARY event (UTF8);
-  REQUIRED BINARY payload_json (UTF8);
-}
-";
-        let rows = mission_render::tests::read_feature_rows(feature_path);
-        let materialization: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(materialization_path).unwrap()).unwrap();
-        let source_revision = materialization["source_revision"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        let source_segments = materialization["source_segments"].as_array().unwrap();
-        let source_content_sha256 = source_segments[0]["sha256"].as_str().unwrap().to_string();
-        let source_manifest_sha256 = source_segments[0]["collector_manifest_sha256"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        let source_start_ns = source_segments[0]["start_received_at_ns"].as_u64().unwrap();
-        let source_end_ns = source_segments[0]["end_received_at_ns"].as_u64().unwrap();
-        let source_events = source_segments[0]["events"].as_u64().unwrap();
-        let initial_mid = if replay_tracks_features {
-            rows[0].features["mid_price"]
-        } else {
-            60_000.0
-        };
-        let initial_levels = replay_book_levels(initial_mid, "10");
-        let mut previous_mid = initial_mid;
-        let mut timestamps = Vec::with_capacity(rows.len() + 2);
-        let mut sequences = Vec::with_capacity(rows.len() + 2);
-        let mut events = Vec::with_capacity(rows.len() + 2);
-        let mut payloads = Vec::with_capacity(rows.len() + 2);
-        for (index, row) in rows.iter().enumerate() {
-            if index == 0 {
-                timestamps.push(
-                    i64::try_from(
-                        source_start_ns / 1_000 + u64::from(!source_start_ns.is_multiple_of(1_000)),
-                    )
-                    .unwrap(),
-                );
-                sequences.push(1);
-                events.push("snapshot".to_string());
-                payloads.push(serde_json::to_string(&initial_levels).unwrap());
-            }
-            let current_mid = if replay_tracks_features {
-                row.features["mid_price"]
-            } else {
-                initial_mid
-            };
-            let update = if replay_tracks_features && index > 0 {
-                replay_book_delta(previous_mid, current_mid)
-            } else {
-                replay_book_levels(current_mid, "10")
-            };
-            timestamps.push(row.feature_available_time.timestamp_micros() + 100);
-            sequences.push(i64::try_from(index + 2).unwrap());
-            events.push("l2_update".to_string());
-            payloads.push(serde_json::to_string(&update).unwrap());
-            previous_mid = current_mid;
-        }
-        timestamps.push(rows.last().unwrap().label_available_time.timestamp_micros() + 100);
-        sequences.push(i64::try_from(timestamps.len()).unwrap());
-        events.push("l2_update".to_string());
-        payloads.push(serde_json::to_string(&replay_book_levels(previous_mid, "10")).unwrap());
-        let temporary_artifact = root.join("replay.parquet");
-        let schema = Arc::new(parse_message_type(MESSAGE).unwrap());
-        let properties = Arc::new(WriterProperties::builder().build());
-        let mut writer = SerializedFileWriter::new(
-            File::create(&temporary_artifact).unwrap(),
-            schema,
-            properties,
-        )
-        .unwrap();
-        let mut group = writer.next_row_group().unwrap();
-        write_replay_i64_column(&mut group, &timestamps);
-        write_replay_i64_column(&mut group, &sequences);
-        write_replay_utf8_column(&mut group, &events);
-        write_replay_utf8_column(&mut group, &payloads);
-        group.close().unwrap();
-        writer.close().unwrap();
-        let replay_artifact_sha256 =
-            hft_research_artifacts::sha256_file(&temporary_artifact).unwrap();
-        let replay_artifact_path = root.join(format!("{replay_artifact_sha256}.parquet"));
-        std::fs::rename(&temporary_artifact, &replay_artifact_path).unwrap();
-        let replay_manifest = serde_json::json!({
-            "dataset_kind": "backtest_canonical_replay_parquet",
-            "schema_version": "binance-replay-parquet-v1",
-            "format": "parquet",
-            "parquet_schema": "timestamp_us:int64,sequence:int64,event:utf8,payload_json:utf8",
-            "mission_id": materialization["mission_id"],
-            "market": materialization["market"],
-            "symbol": materialization["symbol"],
-            "dataset": "binance_usdm_lob",
-            "modalities": ["lob"],
-            "source_revision": source_revision,
-            "source_segments": [{
-                "file": "segment.jsonl.zst",
-                "sha256": source_content_sha256,
-                "collector_manifest_sha256": source_manifest_sha256,
-                "success_marker_sha256": hex::encode(Sha256::digest(format!("{source_content_sha256}\n"))),
-                "start_received_at_ns": source_start_ns,
-                "end_received_at_ns": source_end_ns,
-                "events": source_events
-            }],
-            "rows": timestamps.len(),
-            "first_event_time_us": timestamps[0],
-            "last_event_time_us": *timestamps.last().unwrap(),
-            "sequence_start": 1,
-            "sequence_end": timestamps.len(),
-            "artifact_path": replay_artifact_path.file_name().unwrap().to_str().unwrap(),
-            "artifact_sha256": &replay_artifact_sha256,
-            "point_in_time": true
-        });
-        let replay_manifest_path = root.join("replay-manifest.json");
-        std::fs::write(
-            &replay_manifest_path,
-            serde_json::to_vec_pretty(&replay_manifest).unwrap(),
-        )
-        .unwrap();
-        (replay_artifact_path, replay_manifest_path)
-    }
-
-    fn replay_book_levels(mid: f64, quantity: &str) -> serde_json::Value {
-        let bids = (1..=5)
-            .map(|offset| {
-                [
-                    format!("{:.8}", mid - f64::from(offset)),
-                    quantity.to_string(),
-                ]
-            })
-            .collect::<Vec<_>>();
-        let asks = (1..=5)
-            .map(|offset| {
-                [
-                    format!("{:.8}", mid + f64::from(offset)),
-                    quantity.to_string(),
-                ]
-            })
-            .collect::<Vec<_>>();
-        serde_json::json!({"bids": bids, "asks": asks})
-    }
-
-    fn replay_book_delta(previous_mid: f64, current_mid: f64) -> serde_json::Value {
-        let previous = replay_book_levels(previous_mid, "0");
-        let current = replay_book_levels(current_mid, "10");
-        let mut bids = previous["bids"].as_array().unwrap().clone();
-        bids.extend(current["bids"].as_array().unwrap().iter().cloned());
-        let mut asks = previous["asks"].as_array().unwrap().clone();
-        asks.extend(current["asks"].as_array().unwrap().iter().cloned());
-        serde_json::json!({"bids": bids, "asks": asks})
-    }
-
-    fn write_replay_i64_column(group: &mut SerializedRowGroupWriter<'_, File>, values: &[i64]) {
-        let mut column = group.next_column().unwrap().unwrap();
-        column
-            .typed::<Int64Type>()
-            .write_batch(values, None, None)
-            .unwrap();
-        column.close().unwrap();
-    }
-
-    fn write_replay_utf8_column(group: &mut SerializedRowGroupWriter<'_, File>, values: &[String]) {
-        let values = values
-            .iter()
-            .map(|value| ByteArray::from(value.as_str()))
-            .collect::<Vec<_>>();
-        let mut column = group.next_column().unwrap().unwrap();
-        column
-            .typed::<ByteArrayType>()
-            .write_batch(&values, None, None)
-            .unwrap();
-        column.close().unwrap();
     }
 
     fn rebind_request_to_output_root(

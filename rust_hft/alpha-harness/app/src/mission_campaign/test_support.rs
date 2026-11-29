@@ -244,3 +244,227 @@ pub(crate) fn empty_factor_bank_negative_result_bytes(request: &CampaignRequest)
     };
     serde_json::to_vec(&result).unwrap()
 }
+
+pub(crate) fn write_campaign_replay_fixture(
+    root: &Path,
+    feature_path: &Path,
+    materialization_path: &Path,
+    replay_tracks_features: bool,
+) -> (PathBuf, PathBuf) {
+    use parquet::{
+        data_type::{ByteArray, ByteArrayType, Int64Type},
+        file::{
+            properties::WriterProperties,
+            writer::{SerializedFileWriter, SerializedRowGroupWriter},
+        },
+        schema::parser::parse_message_type,
+    };
+    use std::sync::Arc;
+
+    const MESSAGE: &str = "
+message binance_replay {
+  REQUIRED INT64 timestamp_us;
+  REQUIRED INT64 sequence;
+  REQUIRED BINARY event (UTF8);
+  REQUIRED BINARY payload_json (UTF8);
+}
+";
+    fn replay_book_levels(mid: f64, quantity: &str) -> serde_json::Value {
+        let bids = (1..=5)
+            .map(|offset| {
+                [
+                    format!("{:.8}", mid - f64::from(offset)),
+                    quantity.to_string(),
+                ]
+            })
+            .collect::<Vec<_>>();
+        let asks = (1..=5)
+            .map(|offset| {
+                [
+                    format!("{:.8}", mid + f64::from(offset)),
+                    quantity.to_string(),
+                ]
+            })
+            .collect::<Vec<_>>();
+        serde_json::json!({"bids": bids, "asks": asks})
+    }
+
+    fn replay_book_delta(previous_mid: f64, current_mid: f64) -> serde_json::Value {
+        let previous = replay_book_levels(previous_mid, "0");
+        let current = replay_book_levels(current_mid, "10");
+        let mut bids = previous["bids"].as_array().unwrap().clone();
+        bids.extend(current["bids"].as_array().unwrap().iter().cloned());
+        let mut asks = previous["asks"].as_array().unwrap().clone();
+        asks.extend(current["asks"].as_array().unwrap().iter().cloned());
+        serde_json::json!({"bids": bids, "asks": asks})
+    }
+
+    fn write_replay_i64_column(group: &mut SerializedRowGroupWriter<'_, File>, values: &[i64]) {
+        let mut column = group.next_column().unwrap().unwrap();
+        column
+            .typed::<Int64Type>()
+            .write_batch(values, None, None)
+            .unwrap();
+        column.close().unwrap();
+    }
+
+    fn write_replay_utf8_column(group: &mut SerializedRowGroupWriter<'_, File>, values: &[String]) {
+        let values = values
+            .iter()
+            .map(|value| ByteArray::from(value.as_str()))
+            .collect::<Vec<_>>();
+        let mut column = group.next_column().unwrap().unwrap();
+        column
+            .typed::<ByteArrayType>()
+            .write_batch(&values, None, None)
+            .unwrap();
+        column.close().unwrap();
+    }
+
+    let rows = crate::mission_render::tests::read_feature_rows(feature_path);
+    let materialization: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(materialization_path).unwrap()).unwrap();
+    let source_revision = materialization["source_revision"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let source_segments = materialization["source_segments"].as_array().unwrap();
+    let source_content_sha256 = source_segments[0]["sha256"].as_str().unwrap().to_string();
+    let source_manifest_sha256 = source_segments[0]["collector_manifest_sha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let source_start_ns = source_segments[0]["start_received_at_ns"].as_u64().unwrap();
+    let source_end_ns = source_segments[0]["end_received_at_ns"].as_u64().unwrap();
+    let source_events = source_segments[0]["events"].as_u64().unwrap();
+    let initial_mid = if replay_tracks_features {
+        rows[0].features["mid_price"]
+    } else {
+        60_000.0
+    };
+    let initial_levels = replay_book_levels(initial_mid, "10");
+    let mut previous_mid = initial_mid;
+    let mut timestamps = Vec::with_capacity(rows.len() + 2);
+    let mut sequences = Vec::with_capacity(rows.len() + 2);
+    let mut events = Vec::with_capacity(rows.len() + 2);
+    let mut payloads = Vec::with_capacity(rows.len() + 2);
+    for (index, row) in rows.iter().enumerate() {
+        if index == 0 {
+            timestamps.push(
+                i64::try_from(
+                    source_start_ns / 1_000 + u64::from(!source_start_ns.is_multiple_of(1_000)),
+                )
+                .unwrap(),
+            );
+            sequences.push(1);
+            events.push("snapshot".to_string());
+            payloads.push(serde_json::to_string(&initial_levels).unwrap());
+        }
+        let current_mid = if replay_tracks_features {
+            row.features["mid_price"]
+        } else {
+            initial_mid
+        };
+        let update = if replay_tracks_features && index > 0 {
+            replay_book_delta(previous_mid, current_mid)
+        } else {
+            replay_book_levels(current_mid, "10")
+        };
+        timestamps.push(row.feature_available_time.timestamp_micros() + 100);
+        sequences.push(i64::try_from(index + 2).unwrap());
+        events.push("l2_update".to_string());
+        payloads.push(serde_json::to_string(&update).unwrap());
+        previous_mid = current_mid;
+    }
+    timestamps.push(rows.last().unwrap().label_available_time.timestamp_micros() + 100);
+    sequences.push(i64::try_from(timestamps.len()).unwrap());
+    events.push("l2_update".to_string());
+    payloads.push(serde_json::to_string(&replay_book_levels(previous_mid, "10")).unwrap());
+    let temporary_artifact = root.join("replay.parquet");
+    let schema = Arc::new(parse_message_type(MESSAGE).unwrap());
+    let properties = Arc::new(WriterProperties::builder().build());
+    let mut writer = SerializedFileWriter::new(
+        File::create(&temporary_artifact).unwrap(),
+        schema,
+        properties,
+    )
+    .unwrap();
+    let mut group = writer.next_row_group().unwrap();
+    write_replay_i64_column(&mut group, &timestamps);
+    write_replay_i64_column(&mut group, &sequences);
+    write_replay_utf8_column(&mut group, &events);
+    write_replay_utf8_column(&mut group, &payloads);
+    group.close().unwrap();
+    writer.close().unwrap();
+    let replay_artifact_sha256 = hft_research_artifacts::sha256_file(&temporary_artifact).unwrap();
+    let replay_artifact_path = root.join(format!("{replay_artifact_sha256}.parquet"));
+    std::fs::rename(&temporary_artifact, &replay_artifact_path).unwrap();
+    let replay_manifest = serde_json::json!({
+        "dataset_kind": "backtest_canonical_replay_parquet",
+        "schema_version": "binance-replay-parquet-v1",
+        "format": "parquet",
+        "parquet_schema": "timestamp_us:int64,sequence:int64,event:utf8,payload_json:utf8",
+        "mission_id": materialization["mission_id"],
+        "market": materialization["market"],
+        "symbol": materialization["symbol"],
+        "dataset": "binance_usdm_lob",
+        "modalities": ["lob"],
+        "source_revision": source_revision,
+        "source_segments": [{
+            "file": "segment.jsonl.zst",
+            "sha256": source_content_sha256,
+            "collector_manifest_sha256": source_manifest_sha256,
+            "success_marker_sha256": hex::encode(Sha256::digest(format!("{source_content_sha256}\n"))),
+            "start_received_at_ns": source_start_ns,
+            "end_received_at_ns": source_end_ns,
+            "events": source_events
+        }],
+        "rows": timestamps.len(),
+        "first_event_time_us": timestamps[0],
+        "last_event_time_us": *timestamps.last().unwrap(),
+        "sequence_start": 1,
+        "sequence_end": timestamps.len(),
+        "artifact_path": replay_artifact_path.file_name().unwrap().to_str().unwrap(),
+        "artifact_sha256": &replay_artifact_sha256,
+        "point_in_time": true
+    });
+    let replay_manifest_path = root.join("replay-manifest.json");
+    std::fs::write(
+        &replay_manifest_path,
+        serde_json::to_vec_pretty(&replay_manifest).unwrap(),
+    )
+    .unwrap();
+    (replay_artifact_path, replay_manifest_path)
+}
+
+pub(crate) fn finalize_with_local_prepared_readback(
+    args: CampaignFinalizeArgs,
+    input_root: &Path,
+) -> anyhow::Result<()> {
+    use hft_cex_research_input::{campaign::CampaignPreparedInputsV1, prepared::AcquiredBlocks};
+
+    finalize_with_native_readback(args, |observed, expected_sha| {
+        let reference = observed
+            .prepared_inputs
+            .as_ref()
+            .context("missing frozen prepared collection")?;
+        let collection_path = input_root.join(format!(
+            "native-prepared/{}.json",
+            reference.collection_sha256
+        ));
+        let collection: CampaignPreparedInputsV1 =
+            serde_json::from_slice(&std::fs::read(&collection_path)?)?;
+        let mut blocks = std::collections::BTreeMap::new();
+        for sha in reference.block_urls.keys() {
+            let block_path = input_root.join(format!("native-prepared/{sha}.mondaybin"));
+            blocks.insert(sha.clone(), std::fs::read(&block_path)?);
+        }
+        prepared_inputs::inspect_finalized_campaign_prepared_inputs(
+            observed,
+            expected_sha,
+            collection,
+            &mut AcquiredBlocks { bytes: blocks },
+            1024 * 1024 * 1024,
+        )
+    })
+}
