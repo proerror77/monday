@@ -74,7 +74,8 @@ secrecy = { version = "0.8", features = ["serde"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 sha2 = "0.10"
-sqlx = { version = "0.8", features = ["runtime-tokio-rustls", "postgres", "chrono", "rust_decimal", "json"] }
+sqlx-core = { version = "=0.8.6", default-features = false, features = ["_rt-tokio", "_tls-rustls-ring-webpki", "chrono", "json", "rust_decimal"] }
+sqlx-postgres = { version = "=0.8.6", default-features = false, features = ["chrono", "json", "rust_decimal"] }
 thiserror = "1"
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
@@ -129,6 +130,9 @@ incremental = true
 debug = 1
 
 [patch.crates-io]
+alloy = { path = "../patches/alloy" }
+alloy-primitives = { path = "../patches/alloy-primitives" }
+alloy-signer = { path = "../patches/alloy-signer" }
+alloy-signer-local = { path = "../patches/alloy-signer-local" }
 libduckdb-sys = { path = "../native/libduckdb-sys" }
-sqlx = { git = "https://github.com/proerror77/sqlx-security-695", rev = "6690e9870298d7b65042538f4c1e943ed3e318ec" }
 rust_decimal = { git = "https://github.com/proerror77/monday-rust-decimal-security-694", rev = "4f7bc6f02d7920b6416988914ae86d25f6670b22" }

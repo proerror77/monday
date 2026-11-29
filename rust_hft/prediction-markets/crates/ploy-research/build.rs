@@ -161,7 +161,7 @@ pub(crate) fn validate_checked_in_graph(graph: &str, workspace_dir: &Path) {
 
     let mut package_count = 0usize;
     let mut has_sqlx_postgres = false;
-    let mut sqlx_has_postgres_feature = false;
+    let mut has_sqlx_core_runtime = false;
     let mut has_hft_oms_core = false;
     let mut has_hft_portfolio_core = false;
     for line in lines {
@@ -193,15 +193,24 @@ pub(crate) fn validate_checked_in_graph(graph: &str, workspace_dir: &Path) {
         if name == "sqlx-sqlite" {
             panic!("checked-in Linux policy dependency graph includes sqlx-sqlite");
         }
+        if name == "sqlx-mysql" || name == "libsqlite3-sys" {
+            panic!(
+                "checked-in Linux policy dependency graph includes forbidden sqlx backend {name}"
+            );
+        }
         has_sqlx_postgres |= name == "sqlx-postgres";
         has_hft_oms_core |= name == "hft-oms-core";
         has_hft_portfolio_core |= name == "hft-portfolio-core";
-        if name == "sqlx" {
+        if name == "sqlx-core" {
             let features = fields
                 .split_once("|features=")
                 .map(|(_, features)| features)
-                .expect("validated sqlx package must include features");
-            sqlx_has_postgres_feature |= features.split(',').any(|feature| feature == "postgres");
+                .expect("validated sqlx-core package must include features");
+            let has_tokio = features.split(',').any(|feature| feature == "_rt-tokio");
+            let has_rustls = features
+                .split(',')
+                .any(|feature| feature == "_tls-rustls-ring-webpki");
+            has_sqlx_core_runtime |= has_tokio && has_rustls;
         }
         package_count += 1;
     }
@@ -218,7 +227,7 @@ pub(crate) fn validate_checked_in_graph(graph: &str, workspace_dir: &Path) {
             "checked-in Linux policy dependency graph is missing canonical state package hft-portfolio-core"
         );
     }
-    if !has_sqlx_postgres || !sqlx_has_postgres_feature {
+    if !has_sqlx_postgres || !has_sqlx_core_runtime {
         panic!(
             "checked-in Linux policy dependency graph must retain the PostgreSQL sqlx runtime profile"
         );

@@ -9,7 +9,7 @@ use adapter_deribit_data::DeribitReferenceSource;
 use chrono::{DateTime, TimeZone, Utc};
 use data::deribit_reference::{DeribitGreeksObservation, DeribitIvObservation};
 use rust_decimal::Decimal;
-use sqlx::PgPool;
+use sqlx_postgres::PgPool;
 use tracing::{error, info, warn};
 
 type CollectorResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -148,7 +148,7 @@ async fn pick_and_fetch_greeks(
     pool: &PgPool,
     currency: &str,
 ) -> CollectorResult<()> {
-    let instrument: Option<(String,)> = sqlx::query_as(
+    let instrument: Option<(String,)> = sqlx_core::query_as::query_as(
         r#"
         WITH candidates AS (
             SELECT instrument_name,
@@ -201,7 +201,7 @@ async fn persist_iv(pool: &PgPool, observation: &DeribitIvObservation) -> Collec
     let canonical = serde_json::to_value(observation)?;
     let iv = stored_iv_fields(observation);
     debug_assert_eq!(iv.raw_mark_iv, observation.mark_iv_raw);
-    let inserted: Option<(i64,)> = sqlx::query_as(
+    let inserted: Option<(i64,)> = sqlx_core::query_as::query_as(
         r#"
         INSERT INTO deribit_iv_ticks (
             currency, instrument_name, creation_ts, expiry_ts,
@@ -251,8 +251,9 @@ async fn persist_iv(pool: &PgPool, observation: &DeribitIvObservation) -> Collec
         return Ok(());
     }
 
-    let existing: Option<(serde_json::Value, Option<serde_json::Value>)> = sqlx::query_as(
-        r#"
+    let existing: Option<(serde_json::Value, Option<serde_json::Value>)> =
+        sqlx_core::query_as::query_as(
+            r#"
         SELECT payload, canonical_observation
         FROM deribit_iv_ticks
         WHERE currency = $1
@@ -260,13 +261,13 @@ async fn persist_iv(pool: &PgPool, observation: &DeribitIvObservation) -> Collec
           AND source_timestamp_ms = $3
           AND fetched_at = $4
         "#,
-    )
-    .bind(&observation.identity.currency)
-    .bind(&observation.identity.instrument_name)
-    .bind(observation.source_timestamp_ms)
-    .bind(micros_to_utc(observation.received_at_us)?)
-    .fetch_optional(pool)
-    .await?;
+        )
+        .bind(&observation.identity.currency)
+        .bind(&observation.identity.instrument_name)
+        .bind(observation.source_timestamp_ms)
+        .bind(micros_to_utc(observation.received_at_us)?)
+        .fetch_optional(pool)
+        .await?;
     match existing {
         Some((existing_raw, existing_canonical))
             if same_deribit_content(
@@ -295,7 +296,7 @@ async fn persist_greeks(
 ) -> CollectorResult<()> {
     let source_ts = millis_to_utc(observation.source_timestamp_ms)?;
     let canonical = serde_json::to_value(observation)?;
-    let inserted: Option<(i64,)> = sqlx::query_as(
+    let inserted: Option<(i64,)> = sqlx_core::query_as::query_as(
         r#"
         INSERT INTO deribit_atm_greeks_ticks (
             currency, instrument_name, source_ts, fetched_at,
@@ -342,20 +343,21 @@ async fn persist_greeks(
         return Ok(());
     }
 
-    let existing: Option<(serde_json::Value, Option<serde_json::Value>)> = sqlx::query_as(
-        r#"
+    let existing: Option<(serde_json::Value, Option<serde_json::Value>)> =
+        sqlx_core::query_as::query_as(
+            r#"
         SELECT raw, canonical_observation
         FROM deribit_atm_greeks_ticks
         WHERE currency = $1
           AND instrument_name = $2
           AND source_ts = $3
         "#,
-    )
-    .bind(&observation.identity.currency)
-    .bind(&observation.identity.instrument_name)
-    .bind(source_ts)
-    .fetch_optional(pool)
-    .await?;
+        )
+        .bind(&observation.identity.currency)
+        .bind(&observation.identity.instrument_name)
+        .bind(source_ts)
+        .fetch_optional(pool)
+        .await?;
     match existing {
         Some((existing_raw, existing_canonical))
             if same_deribit_content(
@@ -401,7 +403,7 @@ mod tests {
     use data::deribit_reference::parse_greeks_result;
     use data::deribit_reference::parse_iv_summary_row;
     use serde_json::json;
-    use sqlx::postgres::PgPoolOptions;
+    use sqlx_postgres::PgPoolOptions;
 
     #[test]
     fn currencies_are_uppercase_and_deduplicated() {
@@ -471,7 +473,7 @@ mod tests {
             .connect(&database_url)
             .await
             .expect("connect to PostgreSQL fixture");
-        sqlx::raw_sql(include_str!(
+        sqlx_core::raw_sql::raw_sql(include_str!(
             "../../../migrations/055_deribit_reference_evidence.sql"
         ))
         .execute(&pool)
@@ -494,7 +496,7 @@ mod tests {
         persist_iv(&pool, &iv).await.unwrap();
 
         let first_iv: (DateTime<Utc>, DateTime<Utc>, Decimal, i64, String, String) =
-            sqlx::query_as(
+            sqlx_core::query_as::query_as(
                 "SELECT fetched_at, creation_ts, mark_iv, source_timestamp_ms, iv_unit, source_iv_unit FROM deribit_iv_ticks WHERE currency = $1 AND instrument_name = $2",
             )
             .bind("BTC")
@@ -508,7 +510,7 @@ mod tests {
         assert_eq!(first_iv.3, 1_700_000_000_000);
         assert_eq!(first_iv.4, "decimal_fraction");
         assert_eq!(first_iv.5, "percent_points");
-        let iv_count: (i64,) = sqlx::query_as(
+        let iv_count: (i64,) = sqlx_core::query_as::query_as(
             "SELECT count(*) FROM deribit_iv_ticks WHERE currency = $1 AND instrument_name = $2",
         )
         .bind("BTC")
@@ -531,7 +533,7 @@ mod tests {
               AND source_timestamp_ms >
                   (extract(epoch FROM ($2 - interval '5 minutes')) * 1000)::bigint
         "#;
-        let pit_value: Option<(Decimal,)> = sqlx::query_as(pit_sql)
+        let pit_value: Option<(Decimal,)> = sqlx_core::query_as::query_as(pit_sql)
             .bind("BTC")
             .bind(pit_bucket)
             .fetch_optional(&pool)
@@ -541,7 +543,7 @@ mod tests {
             pit_value.unwrap().0,
             Decimal::from_str_exact("0.7772").unwrap()
         );
-        let before_value: Option<(Decimal,)> = sqlx::query_as(pit_sql)
+        let before_value: Option<(Decimal,)> = sqlx_core::query_as::query_as(pit_sql)
             .bind("BTC")
             .bind(pit_before)
             .fetch_optional(&pool)
@@ -575,7 +577,7 @@ mod tests {
         )
         .unwrap();
         persist_greeks(&pool, &greeks).await.unwrap();
-        let first_greeks: (DateTime<Utc>, Decimal, String) = sqlx::query_as(
+        let first_greeks: (DateTime<Utc>, Decimal, String) = sqlx_core::query_as::query_as(
             "SELECT fetched_at, mark_iv, iv_unit FROM deribit_atm_greeks_ticks WHERE currency = $1 AND instrument_name = $2 AND source_ts = to_timestamp($3)::timestamptz",
         )
         .bind("BTC")
@@ -591,7 +593,7 @@ mod tests {
         let mut replay = greeks.clone();
         replay.received_at_us += 1_000_000;
         persist_greeks(&pool, &replay).await.unwrap();
-        let replay_fetched: (DateTime<Utc>,) = sqlx::query_as(
+        let replay_fetched: (DateTime<Utc>,) = sqlx_core::query_as::query_as(
             "SELECT fetched_at FROM deribit_atm_greeks_ticks WHERE currency = $1 AND instrument_name = $2 AND source_ts = to_timestamp($3)::timestamptz",
         )
         .bind("BTC")
@@ -601,7 +603,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(replay_fetched.0, first_greeks.0);
-        let greeks_count: (i64,) = sqlx::query_as(
+        let greeks_count: (i64,) = sqlx_core::query_as::query_as(
             "SELECT count(*) FROM deribit_atm_greeks_ticks WHERE currency = $1 AND instrument_name = $2 AND source_ts = to_timestamp($3)::timestamptz",
         )
         .bind("BTC")

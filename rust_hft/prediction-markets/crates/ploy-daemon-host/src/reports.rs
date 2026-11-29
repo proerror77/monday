@@ -9,7 +9,7 @@ use ploy_operator_contracts::{
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sqlx::postgres::{PgPool, PgPoolOptions};
+use sqlx_postgres::{PgPool, PgPoolOptions};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
@@ -609,7 +609,7 @@ async fn connect(database_url: &str) -> Result<PgPool, String> {
 async fn query_text(pool: &PgPool, query: &str) -> Result<String, String> {
     timeout(
         QUERY_TIMEOUT,
-        sqlx::query_scalar::<_, String>(query).fetch_one(pool),
+        sqlx_core::query_scalar::query_scalar::<_, String>(query).fetch_one(pool),
     )
     .await
     .map_err(|_| "report query timed out after 30 seconds".to_string())?
@@ -624,7 +624,7 @@ async fn query_json<T: DeserializeOwned>(pool: &PgPool, query: &str) -> Result<T
 async fn health_query_json<T: DeserializeOwned>(pool: &PgPool, query: &str) -> Result<T, String> {
     let raw = timeout(
         HEALTH_QUERY_TIMEOUT,
-        sqlx::query_scalar::<_, String>(query).fetch_one(pool),
+        sqlx_core::query_scalar::query_scalar::<_, String>(query).fetch_one(pool),
     )
     .await
     .map_err(|_| "market data health query timed out after 10 seconds".to_string())?
@@ -641,7 +641,7 @@ async fn load_report_data(
 ) -> Result<LoadedReportData, String> {
     let events_raw = timeout(
         QUERY_TIMEOUT,
-        sqlx::query_scalar::<_, String>(EVENTS_QUERY)
+        sqlx_core::query_scalar::query_scalar::<_, String>(EVENTS_QUERY)
             .bind(since)
             .fetch_one(pool),
     )
@@ -650,7 +650,7 @@ async fn load_report_data(
     .map_err(|err| format!("event report query failed: {err}"))?;
     let daily_raw = timeout(
         QUERY_TIMEOUT,
-        sqlx::query_scalar::<_, String>(DAILY_QUERY)
+        sqlx_core::query_scalar::query_scalar::<_, String>(DAILY_QUERY)
             .bind(since)
             .fetch_one(pool),
     )
@@ -665,7 +665,7 @@ async fn load_report_data(
     let pairing = query_json(pool, PAIRING_QUERY).await?;
     let order_diagnostics_raw = timeout(
         QUERY_TIMEOUT,
-        sqlx::query_scalar::<_, String>(ORDER_DIAGNOSTICS_QUERY)
+        sqlx_core::query_scalar::query_scalar::<_, String>(ORDER_DIAGNOSTICS_QUERY)
             .bind(since)
             .fetch_one(pool),
     )

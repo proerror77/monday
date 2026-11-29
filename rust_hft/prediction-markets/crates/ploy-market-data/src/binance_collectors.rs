@@ -14,7 +14,7 @@ use ploy_market_contracts::{l2_updates_from_depth_totals, MarketUpdate};
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 use serde_json::Value;
-use sqlx::PgPool;
+use sqlx_postgres::PgPool;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::broadcast;
@@ -152,7 +152,7 @@ async fn persist_raw_trade(
         return Ok(());
     }
     let (trade_time, event_time, received_at) = trade_times(trade)?;
-    sqlx::query(
+    sqlx_core::query::query(
         "INSERT INTO binance_price_ticks \
          (market_type, venue, symbol, trade_id, price, quantity, trade_time, event_time, received_at) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT DO NOTHING",
@@ -181,7 +181,7 @@ async fn persist_aggregate_trade(
         return Ok(());
     };
     let (trade_time, event_time, received_at) = trade_times(trade)?;
-    sqlx::query(
+    sqlx_core::query::query(
         "INSERT INTO binance_agg_trade_ticks \
          (market_type, venue, symbol, agg_trade_id, first_trade_id, last_trade_id, \
           price, quantity, trade_time, event_time, is_buyer_maker, source, received_at) \
@@ -299,7 +299,7 @@ async fn persist_lob(
         .transpose()?;
     let bids = snapshot.bids[..snapshot.bids.len().min(depth_levels)].to_vec();
     let asks = snapshot.asks[..snapshot.asks.len().min(depth_levels)].to_vec();
-    sqlx::query(
+    sqlx_core::query::query(
         "INSERT INTO binance_lob_ticks \
          (market_type, venue, symbol, depth_mode, update_id, first_sequence, previous_sequence, \
           best_bid, best_ask, mid_price, spread_bps, obi_5, obi_10, bid_volume_5, ask_volume_5, \

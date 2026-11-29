@@ -9,8 +9,8 @@ use ploy_research::research_os::manager::{
     plan_next_research, ResearchBudget, ResearchManagerInput,
 };
 use serde_json::{json, Value};
-use sqlx::postgres::PgPoolOptions;
-use sqlx::PgPool;
+use sqlx_postgres::PgPool;
+use sqlx_postgres::PgPoolOptions;
 
 fn flag_value(args: &[String], flag: &str) -> Option<String> {
     args.windows(2)
@@ -87,7 +87,7 @@ async fn build_manager_input(
 }
 
 async fn latest_runs(pool: &PgPool, evidence_stage: &str, limit: usize) -> Result<Value> {
-    let rows: Vec<(String, DateTime<Utc>, Value)> = sqlx::query_as(
+    let rows: Vec<(String, DateTime<Utc>, Value)> = sqlx_core::query_as::query_as(
         r#"
         SELECT
             run_id,
@@ -131,7 +131,7 @@ async fn latest_runs(pool: &PgPool, evidence_stage: &str, limit: usize) -> Resul
 }
 
 async fn ready_strategy_handoffs(pool: &PgPool, limit: usize) -> Result<Value> {
-    let rows: Vec<(String, DateTime<Utc>, String, Value)> = sqlx::query_as(
+    let rows: Vec<(String, DateTime<Utc>, String, Value)> = sqlx_core::query_as::query_as(
         r#"
         SELECT run_id, created_at, event_type, output_json
         FROM experiment_trace
@@ -163,7 +163,7 @@ async fn ready_strategy_handoffs(pool: &PgPool, limit: usize) -> Result<Value> {
 }
 
 async fn factor_registry_summary(pool: &PgPool, limit: usize) -> Result<Value> {
-    let status_counts: Vec<(String, i64)> = sqlx::query_as(
+    let status_counts: Vec<(String, i64)> = sqlx_core::query_as::query_as(
         r#"
         SELECT status, COUNT(*)::BIGINT
         FROM factor_registry
@@ -174,18 +174,19 @@ async fn factor_registry_summary(pool: &PgPool, limit: usize) -> Result<Value> {
     )
     .fetch_all(pool)
     .await?;
-    let recent: Vec<(String, String, String, String, String, Value, Value)> = sqlx::query_as(
-        r#"
+    let recent: Vec<(String, String, String, String, String, Value, Value)> =
+        sqlx_core::query_as::query_as(
+            r#"
         SELECT factor_name, dsl_hash, target, horizon, status, runtime_contract, blockers_json
         FROM factor_registry
         WHERE review_side IS NULL
         ORDER BY created_at DESC
         LIMIT $1
         "#,
-    )
-    .bind(limit as i64)
-    .fetch_all(pool)
-    .await?;
+        )
+        .bind(limit as i64)
+        .fetch_all(pool)
+        .await?;
     let runtime_ready_candidates = runtime_ready_factor_candidates(pool, limit).await?;
     let ready_candidate_replays = ready_candidate_replays(pool, limit).await?;
     let recent_candidate_replays = recent_candidate_replays(pool, limit).await?;
@@ -222,7 +223,7 @@ async fn runtime_ready_factor_candidates(pool: &PgPool, limit: usize) -> Result<
         Value,
         Value,
         DateTime<Utc>,
-    )> = sqlx::query_as(
+    )> = sqlx_core::query_as::query_as(
         r#"
             SELECT
                 factor_name,
@@ -291,7 +292,7 @@ async fn ready_candidate_replays(pool: &PgPool, limit: usize) -> Result<Value> {
         Value,
         Value,
         DateTime<Utc>,
-    )> = sqlx::query_as(
+    )> = sqlx_core::query_as::query_as(
         r#"
         SELECT
             candidate_replay_id,
@@ -367,7 +368,7 @@ async fn recent_candidate_replays(pool: &PgPool, limit: usize) -> Result<Value> 
         Value,
         Value,
         DateTime<Utc>,
-    )> = sqlx::query_as(
+    )> = sqlx_core::query_as::query_as(
         r#"
         SELECT
             candidate_replay_id,
@@ -425,7 +426,7 @@ async fn recent_candidate_replays(pool: &PgPool, limit: usize) -> Result<Value> 
 }
 
 async fn rejected_factor_patterns(pool: &PgPool, limit: usize) -> Result<Value> {
-    let rows: Vec<(String, String, Value, i64)> = sqlx::query_as(
+    let rows: Vec<(String, String, Value, i64)> = sqlx_core::query_as::query_as(
         r#"
         SELECT e.promotion_decision, e.promotion_status, e.blockers_json, COUNT(*)::BIGINT
         FROM factor_evaluations e
@@ -458,7 +459,7 @@ async fn rejected_factor_patterns(pool: &PgPool, limit: usize) -> Result<Value> 
 }
 
 async fn latest_snapshot_health(pool: &PgPool) -> Result<Value> {
-    let row: Option<(String, DateTime<Utc>, DateTime<Utc>, Value, Value)> = sqlx::query_as(
+    let row: Option<(String, DateTime<Utc>, DateTime<Utc>, Value, Value)> = sqlx_core::query_as::query_as(
         r#"
         SELECT data_snapshot_id, dataset_start_ts, dataset_end_ts, source_surfaces_json, row_counts_json
         FROM research_dataset_snapshots
@@ -522,7 +523,7 @@ async fn latest_full_depth_execution_surfaces(
         bool,
         bool,
         Value,
-    )> = sqlx::query_as(
+    )> = sqlx_core::query_as::query_as(
         r#"
             SELECT
                 full_depth_execution_surface_id,
@@ -589,7 +590,7 @@ async fn latest_official_settlement_coverage_checks(
         i32,
         bool,
         Value,
-    )> = sqlx::query_as(
+    )> = sqlx_core::query_as::query_as(
         r#"
             SELECT
                 settlement_coverage_id,
@@ -826,7 +827,7 @@ mod tests {
         let dataset_start = Utc::now() - chrono::Duration::minutes(1);
         let dataset_end = Utc::now();
 
-        sqlx::query(
+        sqlx_core::query::query(
             r#"
             INSERT INTO research_dataset_snapshots (
                 data_snapshot_id, schema_version, source_kind,
@@ -845,7 +846,7 @@ mod tests {
             (&pooled_factor_id, pooled_marker.as_str(), None),
             (&side_factor_id, side_marker.as_str(), Some("up")),
         ] {
-            sqlx::query(
+            sqlx_core::query::query(
                 r#"
                 INSERT INTO factor_registry (
                     factor_id, factor_name, factor_family, status, hypothesis,
@@ -866,7 +867,7 @@ mod tests {
             .await
             .expect("insert factor");
 
-            sqlx::query(
+            sqlx_core::query::query(
                 r#"
                 INSERT INTO factor_evaluations (
                     eval_id, factor_id, run_id, data_snapshot_id,
@@ -901,7 +902,7 @@ mod tests {
             (pooled_run_id.as_str(), pooled_marker.as_str(), None),
             (side_run_id.as_str(), side_marker.as_str(), Some("Up")),
         ] {
-            sqlx::query(
+            sqlx_core::query::query(
                 r#"
                 INSERT INTO experiment_trace (
                     trace_id, run_id, event_type, agent_name, output_json,
@@ -934,22 +935,28 @@ mod tests {
         assert!(patterns.contains(&pooled_marker));
         assert!(!patterns.contains(&side_marker));
 
-        sqlx::query("DELETE FROM factor_evaluations WHERE factor_id IN ($1::uuid, $2::uuid)")
-            .bind(&pooled_factor_id)
-            .bind(&side_factor_id)
-            .execute(&pool)
-            .await
-            .expect("clean evaluations");
-        sqlx::query("DELETE FROM factor_registry WHERE factor_id IN ($1::uuid, $2::uuid)")
-            .bind(&pooled_factor_id)
-            .bind(&side_factor_id)
-            .execute(&pool)
-            .await
-            .expect("clean factors");
-        sqlx::query("DELETE FROM research_dataset_snapshots WHERE data_snapshot_id = $1")
-            .bind(&snapshot_id)
-            .execute(&pool)
-            .await
-            .expect("clean snapshot");
+        sqlx_core::query::query(
+            "DELETE FROM factor_evaluations WHERE factor_id IN ($1::uuid, $2::uuid)",
+        )
+        .bind(&pooled_factor_id)
+        .bind(&side_factor_id)
+        .execute(&pool)
+        .await
+        .expect("clean evaluations");
+        sqlx_core::query::query(
+            "DELETE FROM factor_registry WHERE factor_id IN ($1::uuid, $2::uuid)",
+        )
+        .bind(&pooled_factor_id)
+        .bind(&side_factor_id)
+        .execute(&pool)
+        .await
+        .expect("clean factors");
+        sqlx_core::query::query(
+            "DELETE FROM research_dataset_snapshots WHERE data_snapshot_id = $1",
+        )
+        .bind(&snapshot_id)
+        .execute(&pool)
+        .await
+        .expect("clean snapshot");
     }
 }

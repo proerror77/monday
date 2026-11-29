@@ -3,7 +3,7 @@ use ploy_strategy_bundles::{
     FullConfig, HistoricalFeed, NullRecorder, Recorder, SimulatedExecutor, StrategyLogic,
     StrategyRuntime,
 };
-use sqlx::postgres::PgPoolOptions;
+use sqlx_postgres::PgPoolOptions;
 use std::collections::BTreeMap;
 use std::env;
 use tracing::info;

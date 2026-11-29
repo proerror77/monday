@@ -21,8 +21,8 @@ use ploy_research::{
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use sqlx::postgres::PgPoolOptions;
-use sqlx::PgPool;
+use sqlx_postgres::PgPool;
+use sqlx_postgres::PgPoolOptions;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
@@ -1035,7 +1035,7 @@ fn collect_named_files(path: &Path, name: &str, out: &mut Vec<PathBuf>) -> Resul
 }
 
 async fn persist_dataset_snapshot(pool: &PgPool, row: &DatasetSnapshotRow) -> Result<()> {
-    sqlx::query(
+    sqlx_core::query::query(
         r#"
         INSERT INTO research_dataset_snapshots (
             data_snapshot_id,
@@ -1092,7 +1092,7 @@ async fn upsert_factor_registry(pool: &PgPool, row: &FactorPreviewRow) -> Result
         "blockers": row.blockers,
         "raw": row.raw,
     });
-    let stored_id: String = sqlx::query_scalar(
+    let stored_id: String = sqlx_core::query_scalar::query_scalar(
         r#"
         INSERT INTO factor_registry (
             factor_id,
@@ -1219,7 +1219,7 @@ fn group_factor_registry_rows_into_alpha_zoo_snapshot(
 /// This is the only function in the Alpha Zoo export path that touches a
 /// `PgPool`.
 async fn fetch_factor_registry_rows(pool: &PgPool) -> Result<Vec<FactorRegistryRow>> {
-    let rows: Vec<(String, Option<String>, String, Value)> = sqlx::query_as(
+    let rows: Vec<(String, Option<String>, String, Value)> = sqlx_core::query_as::query_as(
         r#"
         SELECT target, review_side, status, ast_json
         FROM factor_registry
@@ -1282,7 +1282,7 @@ async fn upsert_factor_evaluation(
         "metrics": row.metrics,
         "raw_status": row.raw.get("status").and_then(Value::as_str),
     });
-    let existing_eval_id: Option<String> = sqlx::query_scalar(
+    let existing_eval_id: Option<String> = sqlx_core::query_scalar::query_scalar(
         r#"
         SELECT eval_id::text
         FROM factor_evaluations
@@ -1304,7 +1304,7 @@ async fn upsert_factor_evaluation(
     .await?;
 
     if let Some(eval_id) = existing_eval_id {
-        sqlx::query(
+        sqlx_core::query::query(
             r#"
             UPDATE factor_evaluations SET
                 dataset_start_ts = $2,
@@ -1342,7 +1342,7 @@ async fn upsert_factor_evaluation(
         return Ok(());
     }
 
-    sqlx::query(
+    sqlx_core::query::query(
         r#"
         INSERT INTO factor_evaluations (
             eval_id,
@@ -1389,7 +1389,7 @@ async fn upsert_factor_evaluation(
 }
 
 async fn upsert_candidate_replay_tape(pool: &PgPool, row: &CandidateReplayTapeRow) -> Result<()> {
-    sqlx::query(
+    sqlx_core::query::query(
         r#"
         INSERT INTO candidate_replay_tapes (
             candidate_replay_id,
@@ -1511,7 +1511,7 @@ async fn upsert_candidate_replay_evaluation(
         "metrics": row.metrics_json,
         "acceptance_criteria": row.acceptance_criteria_json,
     });
-    let existing_eval_id: Option<String> = sqlx::query_scalar(
+    let existing_eval_id: Option<String> = sqlx_core::query_scalar::query_scalar(
         r#"
         SELECT eval_id::text
         FROM factor_evaluations
@@ -1534,7 +1534,7 @@ async fn upsert_candidate_replay_evaluation(
     .await?;
 
     if let Some(eval_id) = existing_eval_id {
-        sqlx::query(
+        sqlx_core::query::query(
             r#"
             UPDATE factor_evaluations SET
                 evidence_stage = $2,
@@ -1567,7 +1567,7 @@ async fn upsert_candidate_replay_evaluation(
         return Ok(());
     }
 
-    sqlx::query(
+    sqlx_core::query::query(
         r#"
         INSERT INTO factor_evaluations (
             eval_id,
@@ -1650,7 +1650,7 @@ async fn find_factor_id_by_identity(
     horizon: &str,
     review_side: Option<ReviewSide>,
 ) -> Result<Option<String>> {
-    Ok(sqlx::query_scalar(
+    Ok(sqlx_core::query_scalar::query_scalar(
         r#"
         SELECT factor_id::text
         FROM factor_registry
@@ -1682,7 +1682,7 @@ async fn upsert_full_depth_execution_surface(
     pool: &PgPool,
     row: &FullDepthExecutionSurfaceRow,
 ) -> Result<()> {
-    sqlx::query(
+    sqlx_core::query::query(
         r#"
         INSERT INTO full_depth_execution_surfaces (
             full_depth_execution_surface_id,
@@ -1777,7 +1777,7 @@ async fn append_experiment_trace(
     artifact_path: &Path,
     output_json: &Value,
 ) -> Result<()> {
-    let latest: Option<(String, String)> = sqlx::query_as(
+    let latest: Option<(String, String)> = sqlx_core::query_as::query_as(
         r#"
         SELECT trace_id::text, hash_current
         FROM experiment_trace
@@ -1804,7 +1804,7 @@ async fn append_experiment_trace(
         &input_json,
         output_json,
     );
-    sqlx::query(
+    sqlx_core::query::query(
         r#"
         INSERT INTO experiment_trace (
             trace_id,
@@ -2371,7 +2371,7 @@ mod tests {
         .expect("mismatched horizon lookup")
         .is_none());
 
-        let rows: Vec<(Option<String>, String)> = sqlx::query_as(
+        let rows: Vec<(Option<String>, String)> = sqlx_core::query_as::query_as(
             "SELECT review_side, factor_id::text FROM factor_registry WHERE dsl_hash = $1",
         )
         .bind(&dsl_hash)
@@ -2380,7 +2380,7 @@ mod tests {
         .expect("read identities");
         assert_eq!(rows.len(), 3);
 
-        sqlx::query("DELETE FROM factor_registry WHERE dsl_hash = $1")
+        sqlx_core::query::query("DELETE FROM factor_registry WHERE dsl_hash = $1")
             .bind(&dsl_hash)
             .execute(&pool)
             .await

@@ -7,7 +7,7 @@ use futures::{SinkExt, StreamExt};
 use ploy_market_contracts::MarketUpdate;
 use serde::Deserialize;
 use serde_json::Value;
-use sqlx::PgPool;
+use sqlx_postgres::PgPool;
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
@@ -45,8 +45,9 @@ impl SportsDescriptorCache {
             return;
         }
 
-        let rows: Vec<(String, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
-            r#"
+        let rows: Vec<(String, Option<String>, Option<String>, Option<String>)> =
+            sqlx_core::query_as::query_as(
+                r#"
             SELECT DISTINCT ON (LOWER(COALESCE(event_slug, market_slug)))
                 LOWER(COALESCE(event_slug, market_slug)) AS join_slug,
                 league,
@@ -57,10 +58,10 @@ impl SportsDescriptorCache {
               AND COALESCE(event_slug, market_slug) IS NOT NULL
             ORDER BY LOWER(COALESCE(event_slug, market_slug)), updated_at DESC
             "#,
-        )
-        .fetch_all(pool)
-        .await
-        .unwrap_or_default();
+            )
+            .fetch_all(pool)
+            .await
+            .unwrap_or_default();
 
         self.by_slug = rows
             .into_iter()
@@ -264,7 +265,7 @@ async fn persist_sports_state(pool: &PgPool, parsed: &ParsedSportsState) {
         return;
     };
 
-    let result = sqlx::query(
+    let result = sqlx_core::query::query(
         r#"
         INSERT INTO sports_state_events (
             game_id,

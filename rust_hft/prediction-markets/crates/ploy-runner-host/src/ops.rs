@@ -8,7 +8,7 @@ use ploy_market_data::diagnostics::check_database;
 use ploy_market_data::pm_trades::{TradeCollector, TradeCollectorConfig};
 use ploy_market_data::predict_fun::{run_collector as run_predict_fun_collector, PredictFunConfig};
 use ploy_market_data::scanner::{run_market_discovery_collector, MarketDiscoveryCollectorConfig};
-use sqlx::postgres::PgPoolOptions;
+use sqlx_postgres::PgPoolOptions;
 
 pub fn print_usage() {
     eprintln!();

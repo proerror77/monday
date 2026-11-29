@@ -15,13 +15,13 @@ struct TokenExecutionContext {
 }
 
 struct RuntimeDbRecorder {
-    pool: sqlx::PgPool,
+    pool: sqlx_postgres::PgPool,
     mode_label: String,
     token_context: HashMap<String, TokenExecutionContext>,
 }
 
 impl RuntimeDbRecorder {
-    fn new(pool: sqlx::PgPool, mode_label: String) -> Self {
+    fn new(pool: sqlx_postgres::PgPool, mode_label: String) -> Self {
         Self {
             pool,
             mode_label,
@@ -91,7 +91,7 @@ impl RuntimeDbRecorder {
             "intent_id": signal.intent_id,
         });
 
-        sqlx::query(
+        sqlx_core::query::query(
             r#"
             INSERT INTO signal_history (
                 recorded_at,
@@ -185,7 +185,7 @@ impl RuntimeDbRecorder {
             "market_impact": report.market_impact.map(|value| value.to_string()),
         });
 
-        sqlx::query(
+        sqlx_core::query::query(
             r#"
             INSERT INTO strategy_runtime_orders (
                 recorded_at,
@@ -289,7 +289,7 @@ impl RuntimeDbRecorder {
             "market_impact": report.market_impact.map(|value| value.to_string()),
         });
 
-        sqlx::query(
+        sqlx_core::query::query(
             r#"
             INSERT INTO strategy_runtime_fills (
                 recorded_at,
@@ -394,7 +394,7 @@ impl Recorder for RuntimeDbRecorder {
 }
 
 pub(crate) fn build_signal_recorder(
-    db_pool: Option<sqlx::PgPool>,
+    db_pool: Option<sqlx_postgres::PgPool>,
     mode: RuntimeMode,
 ) -> Box<dyn Recorder> {
     let Some(pool) = db_pool else {

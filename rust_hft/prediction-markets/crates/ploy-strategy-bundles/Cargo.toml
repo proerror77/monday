@@ -40,5 +40,6 @@ tempfile.workspace = true
 ploy-feed-loaders.workspace = true
 rust_decimal_macros.workspace = true
 serde_json.workspace = true
-sqlx.workspace = true
+sqlx-core.workspace = true
+sqlx-postgres.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

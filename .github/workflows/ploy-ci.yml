@@ -621,11 +621,7 @@ jobs:
         uses: taiki-e/install-action@cargo-audit
 
       - name: Run cargo audit
-        run: |
-          # Temporary exception: sqlx 0.8.6 keeps an unused mysql driver chain in Cargo.lock,
-          # which pulls `rsa` despite this workspace having no reachable mysql runtime path.
-          # RustSec lists no fixed release; remove this ignore when sqlx drops the lockfile edge.
-          cargo audit --ignore RUSTSEC-2023-0071
+        run: cargo audit
 
   rust-control-plane:
     name: Rust control-plane/core

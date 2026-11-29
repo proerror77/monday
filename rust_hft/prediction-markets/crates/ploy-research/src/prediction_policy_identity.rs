@@ -82,15 +82,25 @@ mod tests {
             );
         }
         assert!(fingerprint.contains("package:sqlx-postgres@0.8.6|"));
-        let sqlx = fingerprint
+        let sqlx_core = fingerprint
             .lines()
-            .find(|line| line.starts_with("package:sqlx@0.8.6|"))
-            .expect("resolved policy graph must include sqlx");
-        assert!(sqlx
+            .find(|line| line.starts_with("package:sqlx-core@0.8.6|"))
+            .expect("resolved policy graph must include sqlx-core");
+        assert!(sqlx_core
             .split("|features=")
             .nth(1)
-            .is_some_and(|features| features.split(',').any(|feature| feature == "postgres")));
+            .is_some_and(|features| {
+                let mut has_tokio = false;
+                let mut has_rustls = false;
+                for feature in features.split(',') {
+                    has_tokio |= feature == "_rt-tokio";
+                    has_rustls |= feature == "_tls-rustls-ring-webpki";
+                }
+                has_tokio && has_rustls
+            }));
         assert!(!fingerprint.contains("package:sqlx-sqlite@"));
+        assert!(!fingerprint.contains("package:sqlx-mysql@"));
+        assert!(!fingerprint.contains("package:libsqlite3-sys@"));
         for forbidden in [
             "ploy-operator-contracts",
             "ploy-strategy-bundles",
@@ -177,6 +187,11 @@ mod tests {
                 "includes runtime authority hft-research-dispatch-io",
             ),
             ("sqlx-sqlite", "includes sqlx-sqlite"),
+            ("sqlx-mysql", "includes forbidden sqlx backend sqlx-mysql"),
+            (
+                "libsqlite3-sys",
+                "includes forbidden sqlx backend libsqlite3-sys",
+            ),
             (
                 "core-foundation-sys",
                 "includes host or proc-macro dependency core-foundation-sys",

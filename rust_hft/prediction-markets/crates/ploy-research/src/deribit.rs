@@ -10,7 +10,7 @@ pub struct DeribitFeatureLoadResult {
 }
 
 pub async fn load_deribit_feature_snapshots(
-    pool: &sqlx::PgPool,
+    pool: &sqlx_postgres::PgPool,
     symbols: &[String],
     start: DateTime<Utc>,
     end: DateTime<Utc>,
@@ -22,7 +22,7 @@ pub async fn load_deribit_feature_snapshots(
 }
 
 pub async fn load_deribit_feature_snapshots_with_timings(
-    pool: &sqlx::PgPool,
+    pool: &sqlx_postgres::PgPool,
     symbols: &[String],
     start: DateTime<Utc>,
     end: DateTime<Utc>,
@@ -156,8 +156,8 @@ type DeribitRow = (
     DateTime<Utc>,
 );
 
-async fn canonical_cache_exists(pool: &sqlx::PgPool) -> bool {
-    sqlx::query_scalar::<_, bool>(
+async fn canonical_cache_exists(pool: &sqlx_postgres::PgPool) -> bool {
+    sqlx_core::query_scalar::query_scalar::<_, bool>(
         r#"
         SELECT COUNT(*) = 2
         FROM information_schema.columns
@@ -283,13 +283,13 @@ const DERIBIT_RAW_IV_ROWS_QUERY: &str = r#"
         "#;
 
 async fn load_deribit_cache_rows(
-    pool: &sqlx::PgPool,
+    pool: &sqlx_postgres::PgPool,
     currencies: &[String],
     start: DateTime<Utc>,
     end: DateTime<Utc>,
     sample_secs: i32,
 ) -> Vec<DeribitRow> {
-    match sqlx::query_as(DERIBIT_CACHE_ROWS_QUERY)
+    match sqlx_core::query_as::query_as(DERIBIT_CACHE_ROWS_QUERY)
         .bind(currencies)
         .bind(start)
         .bind(end)
@@ -306,13 +306,13 @@ async fn load_deribit_cache_rows(
 }
 
 async fn load_deribit_atm_greeks_rows(
-    pool: &sqlx::PgPool,
+    pool: &sqlx_postgres::PgPool,
     currencies: &[String],
     start: DateTime<Utc>,
     end: DateTime<Utc>,
     sample_secs: i32,
 ) -> Vec<DeribitRow> {
-    match sqlx::query_as(DERIBIT_ATM_GREEKS_ROWS_QUERY)
+    match sqlx_core::query_as::query_as(DERIBIT_ATM_GREEKS_ROWS_QUERY)
         .bind(currencies)
         .bind(start)
         .bind(end)
@@ -329,7 +329,7 @@ async fn load_deribit_atm_greeks_rows(
 }
 
 async fn load_deribit_raw_iv_rows(
-    pool: &sqlx::PgPool,
+    pool: &sqlx_postgres::PgPool,
     currencies: &[String],
     start: DateTime<Utc>,
     end: DateTime<Utc>,
@@ -342,7 +342,7 @@ async fn load_deribit_raw_iv_rows(
         Option<f64>,
         Option<f64>,
         DateTime<Utc>,
-    )> = match sqlx::query_as(DERIBIT_RAW_IV_ROWS_QUERY)
+    )> = match sqlx_core::query_as::query_as(DERIBIT_RAW_IV_ROWS_QUERY)
         .bind(currencies)
         .bind(start)
         .bind(end)

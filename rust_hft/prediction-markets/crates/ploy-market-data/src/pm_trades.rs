@@ -17,7 +17,8 @@ use polymarket_client_sdk::data::types::MarketFilter;
 use polymarket_client_sdk::data::types::Side;
 use polymarket_client_sdk::data::Client as DataClient;
 use polymarket_client_sdk::types::B256;
-use sqlx::{PgPool, QueryBuilder};
+use sqlx_core::query_builder::QueryBuilder;
+use sqlx_postgres::PgPool;
 use tokio::time::sleep;
 use tracing::{info, warn};
 
@@ -95,12 +96,23 @@ struct ActiveTradeMarket {
     condition_id: B256,
 }
 
-#[derive(sqlx::FromRow)]
 struct ActiveTradeMarketRow {
     market_id: String,
     market_slug: String,
     symbol: String,
     condition_id: String,
+}
+
+impl<'r> sqlx_core::from_row::FromRow<'r, sqlx_postgres::PgRow> for ActiveTradeMarketRow {
+    fn from_row(row: &'r sqlx_postgres::PgRow) -> Result<Self, sqlx_core::error::Error> {
+        use sqlx_core::row::Row as _;
+        Ok(Self {
+            market_id: row.try_get("market_id")?,
+            market_slug: row.try_get("market_slug")?,
+            symbol: row.try_get("symbol")?,
+            condition_id: row.try_get("condition_id")?,
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -225,7 +237,7 @@ impl TradeCollector {
         Ok(report)
     }
 
-    async fn active_markets(&self) -> Result<Vec<ActiveTradeMarket>, sqlx::Error> {
+    async fn active_markets(&self) -> Result<Vec<ActiveTradeMarket>, sqlx_core::error::Error> {
         let placeholders = (1..=self.config.symbols.len())
             .map(|index| format!("${index}"))
             .collect::<Vec<_>>()
@@ -235,7 +247,7 @@ impl TradeCollector {
 
         let query = active_markets_query(&placeholders, lookback_idx, lookahead_idx);
 
-        let mut q = sqlx::query_as::<_, ActiveTradeMarketRow>(&query);
+        let mut q = sqlx_core::query_as::query_as::<_, ActiveTradeMarketRow>(&query);
         for symbol in &self.config.symbols {
             q = q.bind(symbol);
         }
@@ -334,7 +346,7 @@ async fn persist_trades(
     now: DateTime<Utc>,
     latest_seen_trade_ts: Option<i64>,
     existing_boundary_keys: &HashSet<String>,
-) -> Result<(u64, u64), sqlx::Error> {
+) -> Result<(u64, u64), sqlx_core::error::Error> {
     let mut skipped = 0_u64;
     let mut batch_keys = HashSet::with_capacity(trades.len());
     let mut rows = Vec::with_capacity(trades.len());
@@ -427,8 +439,8 @@ async fn persist_trades(
 async fn latest_persisted_trade_ts(
     pool: &PgPool,
     condition_id: &str,
-) -> Result<Option<i64>, sqlx::Error> {
-    sqlx::query_scalar(
+) -> Result<Option<i64>, sqlx_core::error::Error> {
+    sqlx_core::query_scalar::query_scalar(
         r#"
         SELECT trade_ts_unix
         FROM clob_trade_ticks
@@ -447,8 +459,8 @@ async fn existing_trade_keys_since(
     pool: &PgPool,
     condition_id: &str,
     min_trade_ts_unix: i64,
-) -> Result<HashSet<String>, sqlx::Error> {
-    let rows = sqlx::query_as::<_, (String, String, String, i64)>(
+) -> Result<HashSet<String>, sqlx_core::error::Error> {
+    let rows = sqlx_core::query_as::query_as::<_, (String, String, String, i64)>(
         r#"
             SELECT
                 transaction_hash,

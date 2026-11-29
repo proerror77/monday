@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "db")]
 use serde_json::Value;
 #[cfg(feature = "db")]
-use sqlx::PgPool;
+use sqlx_postgres::PgPool;
 
 const EWMA_LAMBDA: f64 = 0.94;
 const RETURN_BUFFER_WINDOW_SECS: f64 = 300.0;
@@ -906,7 +906,7 @@ pub async fn load_research_lob_snapshots(
     symbols: &[String],
     start: DateTime<Utc>,
     end: DateTime<Utc>,
-) -> Result<Vec<ResearchLobSnapshot>, sqlx::Error> {
+) -> Result<Vec<ResearchLobSnapshot>, sqlx_core::error::Error> {
     load_research_lob_snapshots_sampled(pool, symbols, start, end, 5, 30).await
 }
 
@@ -927,7 +927,7 @@ pub async fn load_research_lob_snapshots_sampled(
     end: DateTime<Utc>,
     sample_every_secs: i32,
     max_source_delay_secs: i64,
-) -> Result<Vec<ResearchLobSnapshot>, sqlx::Error> {
+) -> Result<Vec<ResearchLobSnapshot>, sqlx_core::error::Error> {
     let sample_every_secs = sample_every_secs.max(1);
     let max_source_delay_secs = max_source_delay_secs.max(0);
     let rows: Vec<(
@@ -942,7 +942,7 @@ pub async fn load_research_lob_snapshots_sampled(
         rust_decimal::Decimal,
         Value,
         Value,
-    )> = sqlx::query_as(
+    )> = sqlx_core::query_as::query_as(
         r#"
         WITH buckets AS (
             SELECT s.symbol, bucket_start
@@ -1065,10 +1065,10 @@ pub async fn load_research_pm_book_snapshots_sampled(
     start: DateTime<Utc>,
     end: DateTime<Utc>,
     sample_every_secs: i32,
-) -> Result<Vec<ResearchPmBookSnapshot>, sqlx::Error> {
+) -> Result<Vec<ResearchPmBookSnapshot>, sqlx_core::error::Error> {
     let sample_every_secs = sample_every_secs.max(1);
     let rows: Vec<(String, String, String, DateTime<Utc>, Value, Value)> =
-        sqlx::query_as(PM_BOOK_SAMPLED_QUERY)
+        sqlx_core::query_as::query_as(PM_BOOK_SAMPLED_QUERY)
             .bind(symbols)
             .bind(start)
             .bind(end)

@@ -12,7 +12,7 @@ default = ["lean-replay"]
 full = ["ops", "run-full"]
 lean-backtest = ["ploy-strategy-runtime/backtest-db"]
 lean-replay = ["ploy-strategy-runtime/replay"]
-ops = ["dep:ploy-market-data", "dep:sqlx", "ploy-market-data/live"]
+ops = ["dep:ploy-market-data", "dep:sqlx-core", "dep:sqlx-postgres", "ploy-market-data/live"]
 run-full = ["ploy-strategy-runtime/full"]
 
 [dependencies]
@@ -21,5 +21,6 @@ ploy-market-data = { path = "../ploy-market-data", optional = true, default-feat
 ploy-strategy-bundles = { path = "../ploy-strategy-bundles", default-features = false }
 ploy-strategy-runtime = { path = "../ploy-strategy-runtime", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
-sqlx = { workspace = true, features = ["runtime-tokio-rustls", "postgres", "chrono"], optional = true }
+sqlx-core = { workspace = true, optional = true }
+sqlx-postgres = { workspace = true, optional = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

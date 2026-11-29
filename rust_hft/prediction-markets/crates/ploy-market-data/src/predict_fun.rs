@@ -13,7 +13,7 @@ use adapter_predict_fun_data::{
 use chrono::{DateTime, Utc};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
-use sqlx::PgPool;
+use sqlx_postgres::PgPool;
 use thiserror::Error;
 use tokio::time::sleep;
 use tracing::{info, warn};
@@ -30,7 +30,7 @@ pub enum PredictFunError {
     #[error(transparent)]
     Adapter(#[from] AdapterError),
     #[error("Predict.fun persistence failed: {0}")]
-    Database(#[from] sqlx::Error),
+    Database(#[from] sqlx_core::error::Error),
     #[error("Predict.fun time conversion failed: {0}")]
     Time(String),
 }
@@ -164,7 +164,7 @@ async fn restore_acceptance_state(
     client: &PredictFunClient,
     pool: &PgPool,
 ) -> Result<(), PredictFunError> {
-    let rows = sqlx::query_as::<_, (i64, Option<i64>)>(
+    let rows = sqlx_core::query_as::query_as::<_, (i64, Option<i64>)>(
         r#"
         SELECT market_id, MAX(exchange_timestamp_ms)
         FROM predict_fun_orderbook_ticks
@@ -190,7 +190,7 @@ async fn persist_market(pool: &PgPool, received: &ReceivedMarket) -> Result<(), 
     let observed_at = timestamp_to_utc(received.received_at_us)?;
     let outcomes = serde_json::to_value(&received.market.outcomes)
         .map_err(|error| PredictFunError::Time(error.to_string()))?;
-    sqlx::query(
+    sqlx_core::query::query(
         r#"
         INSERT INTO predict_fun_markets (
             market_id, condition_id, title, question, description,
@@ -247,7 +247,7 @@ async fn persist_book(
     let (yes_ask, yes_ask_size) = top_level_ask(&projection.yes_asks);
     let (no_bid, no_bid_size) = top_level(&projection.no_bids);
     let (no_ask, no_ask_size) = top_level_ask(&projection.no_asks);
-    sqlx::query(
+    sqlx_core::query::query(
         r#"
         INSERT INTO predict_fun_orderbook_ticks (
             market_id, exchange_timestamp_ms,
@@ -422,23 +422,23 @@ mod tests {
         let database_url = std::env::var("PLOY_TEST_DATABASE_URL")
             .or_else(|_| std::env::var("DATABASE_URL"))
             .expect("research-heavy PostgreSQL URL");
-        let pool = sqlx::postgres::PgPoolOptions::new()
+        let pool = sqlx_postgres::PgPoolOptions::new()
             .max_connections(2)
             .connect(&database_url)
             .await
             .expect("connect research-heavy PostgreSQL");
         let market_id = 9_876_543_i64;
-        sqlx::query("DELETE FROM predict_fun_orderbook_ticks WHERE market_id = $1")
+        sqlx_core::query::query("DELETE FROM predict_fun_orderbook_ticks WHERE market_id = $1")
             .bind(market_id)
             .execute(&pool)
             .await
             .expect("clear test ticks");
-        sqlx::query("DELETE FROM predict_fun_markets WHERE market_id = $1")
+        sqlx_core::query::query("DELETE FROM predict_fun_markets WHERE market_id = $1")
             .bind(market_id)
             .execute(&pool)
             .await
             .expect("clear test market");
-        sqlx::query(
+        sqlx_core::query::query(
             "INSERT INTO predict_fun_markets (market_id, condition_id, title, question, decimal_precision, trading_status, status, is_visible, is_neg_risk, is_yield_bearing, fee_rate_bps, outcomes) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
         )
         .bind(market_id)
@@ -456,7 +456,7 @@ mod tests {
         .execute(&pool)
         .await
         .expect("insert test market");
-        sqlx::query(
+        sqlx_core::query::query(
             "INSERT INTO predict_fun_orderbook_ticks (market_id, exchange_timestamp_ms, received_at, ready) VALUES ($1,$2,NOW(),TRUE)",
         )
         .bind(market_id)
@@ -464,7 +464,7 @@ mod tests {
         .execute(&pool)
         .await
         .expect("insert historical ready tick");
-        sqlx::query(
+        sqlx_core::query::query(
             "INSERT INTO predict_fun_orderbook_ticks (market_id, exchange_timestamp_ms, received_at, ready, readiness_reason) VALUES ($1,$2,NOW(),FALSE,$3)",
         )
         .bind(market_id)
@@ -504,7 +504,7 @@ mod tests {
         persist_book(&pool, &failure)
             .await
             .expect("persist failure evidence");
-        let row: (Option<i64>, bool, Option<String>) = sqlx::query_as(
+        let row: (Option<i64>, bool, Option<String>) = sqlx_core::query_as::query_as(
             "SELECT exchange_timestamp_ms, ready, readiness_reason FROM predict_fun_orderbook_ticks WHERE market_id = $1 ORDER BY id DESC LIMIT 1",
         )
         .bind(market_id)
@@ -514,12 +514,12 @@ mod tests {
         assert_eq!(row.0, None);
         assert!(!row.1);
         assert_eq!(row.2.as_deref(), Some("clock regression"));
-        sqlx::query("DELETE FROM predict_fun_orderbook_ticks WHERE market_id = $1")
+        sqlx_core::query::query("DELETE FROM predict_fun_orderbook_ticks WHERE market_id = $1")
             .bind(market_id)
             .execute(&pool)
             .await
             .expect("remove test ticks");
-        sqlx::query("DELETE FROM predict_fun_markets WHERE market_id = $1")
+        sqlx_core::query::query("DELETE FROM predict_fun_markets WHERE market_id = $1")
             .bind(market_id)
             .execute(&pool)
             .await
