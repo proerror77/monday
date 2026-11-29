@@ -27,7 +27,20 @@ case "$endpoint" in
 esac
 MOCK
 chmod +x "$work/bin/gh"
+# Freeze only the test clock and fixture commit timestamps inside the reviewed
+# 2026-10-11..2026-11-10 model window; production admission reads the runner clock.
+real_date=$(command -v date)
+cat >"$work/bin/date" <<MOCK
+#!/usr/bin/env bash
+if [[ \$* == '-u +%s' ]]; then
+  printf '%s\n' "\${OPERATIONS_TEST_NOW:-1791680400}"
+else
+  exec "$real_date" "\$@"
+fi
+MOCK
+chmod +x "$work/bin/date"
 export PATH="$work/bin:$PATH"
+export GIT_AUTHOR_DATE='1791680100 +0000' GIT_COMMITTER_DATE='1791680100 +0000'
 reset_fixtures() {
   rm -f "$work/api-failure" "$work/out"
   : > "$work/calls"
