@@ -985,19 +985,66 @@ pub fn propose_next_family(args: CampaignStudyProposeArgs) -> anyhow::Result<()>
             Some(target_family_id.into()),
         );
     }
-    let failure_class = classify_campaign_failure(&result)?;
-    let evidence_signature = campaign_research_evidence_signature(&loaded.request, &result)?;
-    let (search_policy_revision, learning_directive) =
-        next_campaign_policy_revision(&loaded, &parent.campaign_result_sha256, failure_class)?;
-    let mut plan = follow_up_plan(
-        &loaded,
-        &parent.campaign_result_sha256,
-        learning_directive,
-        search_policy_revision,
-        evidence_signature,
-    )?;
-    plan.label_horizon = Some(horizon.clone());
-    plan.validate()?;
+    let plan = if let Some(target_plan_path) = args.target_research_plan.as_deref() {
+        let plan = load_research_plan(target_plan_path)?;
+        if plan.generation != 0
+            || plan.parent.is_some()
+            || plan.learning_directive.is_some()
+            || plan.parent_evidence_signature.is_some()
+            || plan.llm.is_some()
+        {
+            return needs_authority(
+                "target_research_plan_must_be_fresh_root_plan",
+                Some(target_family_id.into()),
+            );
+        }
+        if plan.label_horizon.as_ref() != Some(&horizon) {
+            return needs_authority(
+                "target_research_plan_horizon_mismatch",
+                Some(target_family_id.into()),
+            );
+        }
+        if plan.holding.as_ref().is_some_and(|holding| {
+            Some(holding.horizon_millis)
+                != horizon
+                    .labels
+                    .observation_frequency_millis
+                    .checked_mul(horizon.labels.horizon_buckets as u64)
+        }) {
+            return needs_authority(
+                "target_research_plan_holding_horizon_mismatch",
+                Some(target_family_id.into()),
+            );
+        }
+        let mut normalized_parent_plan = loaded.request.research_plan.clone();
+        if normalized_parent_plan.label_horizon.is_none() {
+            normalized_parent_plan.label_horizon = Some(CampaignLabelHorizonV1::canonical());
+        }
+        if plan.content_hash()? == normalized_parent_plan.content_hash()?
+            && member.execution.campaign_inputs_sha256 == parent.campaign_inputs_sha256
+        {
+            return needs_authority(
+                "target_research_plan_unchanged_from_parent",
+                Some(target_family_id.into()),
+            );
+        }
+        plan
+    } else {
+        let failure_class = classify_campaign_failure(&result)?;
+        let evidence_signature = campaign_research_evidence_signature(&loaded.request, &result)?;
+        let (search_policy_revision, learning_directive) =
+            next_campaign_policy_revision(&loaded, &parent.campaign_result_sha256, failure_class)?;
+        let mut plan = follow_up_plan(
+            &loaded,
+            &parent.campaign_result_sha256,
+            learning_directive,
+            search_policy_revision,
+            evidence_signature,
+        )?;
+        plan.label_horizon = Some(horizon.clone());
+        plan.validate()?;
+        plan
+    };
     if let Err(error) = validate_next_family_materialization(&args, member, &target_window, &plan) {
         return needs_authority(
             &format!("target_materialization_invalid:{error}"),
@@ -1119,7 +1166,34 @@ fn validate_next_family_materialization(
     if start < target_window.start_received_at_ns || end > target_window.end_received_at_ns {
         bail!("target materialization source window is outside the selected Study window");
     }
-    let declared_trials = declared_total_trials_for_rounds(plan, 2)?;
+    if plan.calendar.is_some() && !matches!(args.target_seed, 7 | 11) {
+        bail!("calendar target research plan requires target seed 7 or 11");
+    }
+    if let Some(binding) = &plan.representation_binding {
+        if binding.goal.family_id != member.family_id
+            || binding.planning_view.family_id != member.family_id
+            || binding.planning_view.permission.content_sha256 != member.root_grant_sha256
+            || binding.runner_source_revision != member.execution.source_revision
+            || binding.protocol_sha256 != member.execution.evaluation_protocol_sha256
+            || binding.planning_view.view.content_sha256
+                != member.execution.evaluation_views.search_view_sha256
+            || !binding.seeds.contains(&args.target_seed)
+            || (plan.calendar.is_some() && binding.seeds != [7, 11])
+        {
+            bail!("target research plan representation binding differs from the Study member");
+        }
+    }
+    let round_count = if let Some(binding) = &plan.representation_binding {
+        binding.seeds.len()
+    } else if let Some(mlp_plan) = &plan.mlp_training {
+        mlp_plan.initializations.len()
+    } else {
+        2
+    };
+    let declared_trials = declared_total_trials_for_rounds(plan, round_count)?;
+    if u64::try_from(declared_trials)? > member.family_max_trials {
+        bail!("target research plan declared trials exceed the Study member trial ceiling");
+    }
     let rendered = render_cex_bundle(
         &feature_path,
         &materialization_path,
@@ -1127,12 +1201,86 @@ fn validate_next_family_materialization(
         args.target_seed,
         declared_trials,
     )?;
-    if rendered.mission.spec.evaluation_protocol.content_hash()?
-        != member.execution.evaluation_protocol_sha256
-    {
+    let rendered_protocol_sha256 = rendered.mission.spec.evaluation_protocol.content_hash()?;
+    if rendered_protocol_sha256 != member.execution.evaluation_protocol_sha256 {
         bail!("target materialization evaluation protocol is not predeclared by the Study member");
     }
+    let normalized_feature_sha256 = normalized_sha256("target feature", &receipt.feature.sha256)?;
+    let normalized_materialization_sha256 =
+        normalized_sha256("target materialization", &receipt.materialization.sha256)?;
+    if let Some(prepared) = &receipt.prepared_inputs {
+        if prepared.expected_native.native_protocol_sha256 != rendered_protocol_sha256
+            || prepared.expected_native.source.feature_sha256 != normalized_feature_sha256
+            || prepared.expected_native.source.materialization_sha256
+                != normalized_materialization_sha256
+        {
+            bail!("target prepared receipt differs from the selected research plan or inputs");
+        }
+        if let Some(binding) = &plan.representation_binding {
+            if binding.collection_sha256 != prepared.collection_sha256
+                || binding.development_rows_sha256
+                    != prepared.expected_native.development_rows_sha256
+            {
+                bail!("target representation binding differs from the prepared receipt");
+            }
+        }
+    }
+    let expected_views = campaign_evaluation_views(
+        &rendered.mission.spec.evaluation_protocol,
+        &materialization,
+        &normalized_feature_sha256,
+        &normalized_materialization_sha256,
+        &member.execution.source_revision,
+    )?;
+    if expected_views != member.execution.evaluation_views {
+        bail!("target materialization evaluation views differ from the predeclared Study member");
+    }
     Ok(())
+}
+
+pub(crate) fn campaign_evaluation_views(
+    protocol: &alpha_domain::EvaluationProtocolV1,
+    materialization: &hft_cex_research_input::materialization::Materialization,
+    feature_sha256: &str,
+    materialization_sha256: &str,
+    build_source_revision: &str,
+) -> anyhow::Result<alpha_domain::campaign_control::CampaignEvaluationViewsV1> {
+    let feature_sha256 = normalized_sha256("campaign feature", feature_sha256)?;
+    let materialization_sha256 =
+        normalized_sha256("campaign materialization", materialization_sha256)?;
+    let protocol_sha256 = protocol.content_hash()?;
+    let partitions = protocol.row_partitions(materialization.rows)?;
+    let selection = partitions
+        .selection
+        .as_ref()
+        .context("canonical Campaign requires a withheld independent selection window")?;
+    let view_hash = |purpose: &str, range: &std::ops::Range<usize>| {
+        canonical_json_hash(&serde_json::json!({
+            "schema_version": "monday.campaign_evaluation_view.v2",
+            "purpose": purpose,
+            "materialization_sha256": materialization_sha256,
+            "feature_sha256": feature_sha256,
+            "snapshot_sha256": materialization.snapshot.sha256(),
+            "evaluation_protocol_sha256": protocol_sha256,
+            "source_revision": build_source_revision,
+            "rows": range,
+        }))
+    };
+    let selection_feedback = if protocol.calendar.is_some() {
+        alpha_domain::campaign_control::CampaignSelectionFeedbackV1::FixedCalendarValidationPreHoldout
+    } else {
+        alpha_domain::campaign_control::CampaignSelectionFeedbackV1::IndependentSelectionWithheld
+    };
+    let selection_purpose = if protocol.calendar.is_some() {
+        "fixed_calendar_validation_pre_holdout"
+    } else {
+        "independent_selection_withheld"
+    };
+    Ok(alpha_domain::campaign_control::CampaignEvaluationViewsV1 {
+        search_view_sha256: view_hash("search_and_learning", &partitions.search)?,
+        selection_view_sha256: view_hash(selection_purpose, selection)?,
+        selection_feedback,
+    })
 }
 
 fn campaign_has_no_improvement(
@@ -3210,6 +3358,26 @@ fn validate_study_proposal_for_plan(
     if plan.label_horizon.as_ref() != Some(&proposal.target_horizon) {
         bail!("next-family proposal horizon differs from the frozen research plan");
     }
+    if plan.holding.as_ref().is_some_and(|holding| {
+        Some(holding.horizon_millis)
+            != proposal
+                .target_horizon
+                .labels
+                .observation_frequency_millis
+                .checked_mul(proposal.target_horizon.labels.horizon_buckets as u64)
+    }) {
+        bail!("next-family proposal holding horizon differs from the target horizon");
+    }
+    if plan.generation == 0 {
+        if plan.parent.is_some()
+            || plan.learning_directive.is_some()
+            || plan.parent_evidence_signature.is_some()
+            || plan.llm.is_some()
+        {
+            bail!("fresh root next-family research plan cannot carry follow-up lineage");
+        }
+        return Ok(());
+    }
     let parent = plan
         .parent
         .as_ref()
@@ -4132,6 +4300,9 @@ pub(crate) fn validate_request(request: &CampaignRequest) -> anyhow::Result<()> 
     if let Some(proposal) = &request.study_proposal {
         if proposal.target_execution.campaign_inputs_sha256 != request.campaign_inputs_sha256 {
             bail!("next-family proposal input identity differs from the Campaign request");
+        }
+        if proposal.target_execution.source_revision != request.build_source_revision {
+            bail!("next-family proposal source revision differs from the Campaign request");
         }
     }
     validate_campaign_id(&request.campaign_id)?;
@@ -5353,6 +5524,142 @@ pub(crate) mod tests {
         );
 
         assert!(build_target_request(None, &target_inputs_sha256, &plan).is_err());
+    }
+
+    #[test]
+    fn fresh_root_study_proposal_validates_cross_family_plans_and_rejects_tamper() {
+        use alpha_domain::campaign_control::{
+            CampaignEvaluationViewsV1, CampaignExecutionBindingV1, CampaignSelectionFeedbackV1,
+        };
+
+        let loaded = loaded_request_for_learning();
+        let target_horizon = CampaignLabelHorizonV1::new(30, 1_000, 60, 30).unwrap();
+        let mut h2_plan = CexCampaignResearchPlanV1::h2();
+        h2_plan.label_horizon = Some(target_horizon.clone());
+        h2_plan.holding = Some(hft_research_manifest::model::HorizonHoldingPolicyV1 {
+            horizon_millis: 30_000,
+        });
+        h2_plan.supervised_model_scope = alpha_domain::CexSupervisedModelScopeV1::RidgeOnly;
+        h2_plan.validate().unwrap();
+        assert_eq!(h2_plan.generation, 0);
+        assert!(h2_plan.parent.is_none());
+        assert!(h2_plan.parent_evidence_signature.is_none());
+
+        let parent = CampaignNextFamilyParentV1 {
+            campaign_id: loaded.request.campaign_id.clone(),
+            family_id: "parent-h1-5s".into(),
+            root_grant_sha256: "1".repeat(64),
+            request_sha256: loaded.sha256.clone(),
+            campaign_inputs_sha256: loaded.request.campaign_inputs_sha256.clone(),
+            campaign_result_sha256: "9".repeat(64),
+            family_settlement_receipt_sha256: "2".repeat(64),
+            study_settlement_receipt_sha256: "3".repeat(64),
+            study_snapshot_sha256: "4".repeat(64),
+            terminal_job_uid: "parent-job".into(),
+            terminal_pod_uid: "parent-pod".into(),
+        };
+        let target_inputs_sha256 = "e".repeat(64);
+        let target_execution = CampaignExecutionBindingV1 {
+            campaign_inputs_sha256: target_inputs_sha256.clone(),
+            evaluation_protocol_sha256: "5".repeat(64),
+            evaluation_views: CampaignEvaluationViewsV1 {
+                search_view_sha256: "6".repeat(64),
+                selection_view_sha256: "7".repeat(64),
+                selection_feedback: CampaignSelectionFeedbackV1::IndependentSelectionWithheld,
+            },
+            source_revision: loaded.request.build_source_revision.clone(),
+            runner_image: format!("registry/runner@sha256:{}", "8".repeat(64)),
+            controller_image: format!("registry/controller@sha256:{}", "9".repeat(64)),
+            job_cpu_millis: 1,
+            job_memory_mib: 1,
+            accelerator: alpha_domain::research_accelerator::ResearchAcceleratorV1::Cpu,
+        };
+        let base_proposal = CampaignNextFamilyProposalV1 {
+            schema_version: alpha_domain::campaign_horizon::CAMPAIGN_NEXT_FAMILY_PROPOSAL_SCHEMA_V1
+                .into(),
+            study_id: "study-outer-loop".into(),
+            study_grant_sha256: "a".repeat(64),
+            parent,
+            target_family_id: "target-h2-30s".into(),
+            target_root_grant_sha256: "b".repeat(64),
+            target_member_sha256: "c".repeat(64),
+            target_execution,
+            target_horizon: target_horizon.clone(),
+            target_horizon_sha256: target_horizon.content_hash().unwrap(),
+            target_window: CampaignNextFamilyInputWindowV1 {
+                mission_id: "target-mission".into(),
+                output_prefix: "target".into(),
+                start_received_at_ns: 1,
+                end_received_at_ns: 2,
+                bucket_ms: 1_000,
+                top_depth: 5,
+            },
+            target_research_plan_sha256: h2_plan.content_hash().unwrap(),
+        };
+        let campaign_root = loaded
+            .request
+            .campaign_result_put_url
+            .split_once("/campaign-id=")
+            .unwrap()
+            .0;
+        let build_target_request =
+            |proposal: &CampaignNextFamilyProposalV1,
+             target_inputs: &str,
+             target_plan: &CexCampaignResearchPlanV1| {
+                build_request_from_parts(
+                    &loaded.request.feature_url,
+                    &loaded.request.feature_sha256,
+                    &loaded.request.materialization_url,
+                    &loaded.request.materialization_sha256,
+                    &loaded.request.replay_artifact_url,
+                    &loaded.request.replay_artifact_sha256,
+                    &loaded.request.replay_manifest_url,
+                    &loaded.request.replay_manifest_sha256,
+                    target_inputs,
+                    &loaded.request.producer_source_revision,
+                    &loaded.request.producer_image_identity,
+                    loaded.request.prepared_inputs.as_ref(),
+                    target_plan,
+                    &loaded.request.build_source_revision,
+                    &loaded.request.image_identity,
+                    campaign_root,
+                    &loaded.request.holdout_id,
+                    &[7, 11],
+                    Some(proposal),
+                )
+            };
+
+        let built = build_target_request(&base_proposal, &target_inputs_sha256, &h2_plan).unwrap();
+        assert_eq!(built.research_plan.generation, 0);
+        assert!(built.study_proposal.is_some());
+
+        let mut wrong_plan_hash = base_proposal.clone();
+        wrong_plan_hash.target_research_plan_sha256 = "f".repeat(64);
+        assert!(build_target_request(&wrong_plan_hash, &target_inputs_sha256, &h2_plan).is_err());
+
+        let mut wrong_holding_plan = h2_plan.clone();
+        wrong_holding_plan.holding.as_mut().unwrap().horizon_millis = 5_000;
+        let mut wrong_holding_proposal = base_proposal.clone();
+        wrong_holding_proposal.target_research_plan_sha256 =
+            wrong_holding_plan.content_hash().unwrap();
+        assert!(build_target_request(
+            &wrong_holding_proposal,
+            &target_inputs_sha256,
+            &wrong_holding_plan
+        )
+        .is_err());
+
+        let mut wrong_horizon = base_proposal.clone();
+        let five_s = CampaignLabelHorizonV1::canonical();
+        wrong_horizon.target_horizon = five_s.clone();
+        wrong_horizon.target_horizon_sha256 = five_s.content_hash().unwrap();
+        assert!(build_target_request(&wrong_horizon, &target_inputs_sha256, &h2_plan).is_err());
+
+        assert!(build_target_request(&base_proposal, &"d".repeat(64), &h2_plan).is_err());
+
+        let mut wrong_source = base_proposal.clone();
+        wrong_source.target_execution.source_revision = "f".repeat(40);
+        assert!(build_target_request(&wrong_source, &target_inputs_sha256, &h2_plan).is_err());
     }
 
     #[test]

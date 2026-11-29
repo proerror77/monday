@@ -339,6 +339,10 @@ pub struct CampaignStudyProposeArgs {
     /// Typed label-horizon JSON whose hash must match the selected Study member.
     #[arg(long)]
     pub target_horizon: Option<PathBuf>,
+    /// Fresh root research plan (generation 0) for a cross-family outer-loop transition.
+    /// When omitted, derives an in-family policy-delta follow-up from the settled parent.
+    #[arg(long)]
+    pub target_research_plan: Option<PathBuf>,
     /// Materialized campaign-inputs receipt for the selected target family.
     #[arg(long)]
     pub target_campaign_inputs: Option<PathBuf>,

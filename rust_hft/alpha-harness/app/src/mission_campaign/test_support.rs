@@ -135,3 +135,112 @@ pub(super) fn paired_mlp_plan_for_tests() -> alpha_domain::CexMlpTrainingPlanV1 
             .collect(),
     }
 }
+
+pub(crate) fn rebind_materialization_feature_artifact(
+    materialization_path: &Path,
+    feature_path: &Path,
+) {
+    let feature_sha256 = hft_research_artifacts::sha256_file(feature_path).unwrap();
+    let mut materialization: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(materialization_path).unwrap()).unwrap();
+    materialization["artifact_sha256"] = serde_json::json!(feature_sha256.clone());
+    materialization["snapshot"]["feature_artifact_sha256"] = serde_json::json!(feature_sha256);
+    let snapshot: hft_research_manifest::CexReplaySnapshotV5 =
+        serde_json::from_value(materialization["snapshot"].clone()).unwrap();
+    materialization["snapshot_sha256"] = serde_json::json!(snapshot.sha256());
+    std::fs::write(
+        materialization_path,
+        serde_json::to_vec_pretty(&materialization).unwrap(),
+    )
+    .unwrap();
+}
+
+pub(crate) fn empty_factor_bank_negative_result_bytes(request: &CampaignRequest) -> Vec<u8> {
+    let request_sha256 = hex::encode(Sha256::digest(serialize_request(request).unwrap()));
+    let factor_attempts = request.research_plan.max_candidates().unwrap();
+    let result = CampaignResultV1 {
+        schema_version: CAMPAIGN_RESULT_SCHEMA_V8.to_string(),
+        campaign_id: request.campaign_id.clone(),
+        request_sha256: request_sha256.clone(),
+        build_source_revision: request.build_source_revision.clone(),
+        image_identity: request.image_identity.clone(),
+        campaign_inputs_sha256: request.campaign_inputs_sha256.clone(),
+        producer_source_revision: request.producer_source_revision.clone(),
+        producer_image_identity: request.producer_image_identity.clone(),
+        research_plan_sha256: request.research_plan.content_hash().unwrap(),
+        learning_directive: request.research_plan.learning_directive.clone(),
+        learning_directive_sha256: request
+            .research_plan
+            .learning_directive
+            .as_ref()
+            .map(CexCampaignLearningDirectiveV1::content_hash)
+            .transpose()
+            .unwrap(),
+        search_policy_revision: Some(request.research_plan.search_policy_revision.clone()),
+        holdout_id: request.holdout_id.clone(),
+        declared_total_trials: request.declared_total_trials,
+        consumed_trials: factor_attempts * request.rounds.len(),
+        stop_rule: STOP_RULE_V2.to_string(),
+        termination_reason: "campaign_no_candidate".to_string(),
+        rounds: request
+            .rounds
+            .iter()
+            .map(|round| CampaignMissionLedgerV1 {
+                round_id: round.round_id.clone(),
+                seed: round.seed,
+                identity: round.identity.clone(),
+                mission_id: format!("mission-{}", round.round_id),
+                mission_sha256: "5".repeat(64),
+                request_sha256: Some(request_sha256.clone()),
+                result_bundle_sha256: "6".repeat(64),
+                result_readback_bundle_sha256: "6".repeat(64),
+                replay_receipt_id: None,
+                replay_gate_passed: Some(false),
+                supervised_candidate_id: None,
+                supervised_replay_receipt_id: None,
+                supervised_replay_gate_passed: None,
+                final_precommit_id: None,
+                sealed_receipt_id: None,
+                sealed_passed: None,
+                strategy_bundle_id: None,
+                promotion_id: None,
+                selected_candidate_id: None,
+                selected_candidate_content_hash: None,
+                selected_score: None,
+                consumed_trials: factor_attempts,
+                termination_reason: "no_passing_supervised_model".to_string(),
+                feedback: CampaignRoundFeedbackV1 {
+                    calendar_validation: None,
+                    factor_attempts,
+                    model_attempts: None,
+                    accepted_factors: 0,
+                    factors: (0..factor_attempts)
+                        .map(|index| CampaignFactorFeedbackV1 {
+                            factor_signature_sha256: format!("{index:064x}"),
+                            source_features: vec!["book_imbalance".to_string()],
+                            rejection_codes: vec![CexFactorRejectionCodeV1::EvaluationFailed],
+                            evaluation: None,
+                        })
+                        .collect(),
+                    baseline_gate_passed: false,
+                    baseline_failure_codes: vec![CexBaselineFailureCodeV1::EmptyFactorBank],
+                    ridge: None,
+                    cart: None,
+                    burn: None,
+                    supervised_ridge: None,
+                    supervised_cart: None,
+                    supervised_burn: None,
+                    supervised_selected: None,
+                    supervised_selected_evaluation_proof: None,
+                    supervised_selected_candidate_id: None,
+                    supervised_replay: None,
+                },
+            })
+            .collect(),
+        selected_round_id: None,
+        selected_candidate_id: None,
+        selected_candidate_content_hash: None,
+        finalization: None,
+    };
+    serde_json::to_vec(&result).unwrap()
+}

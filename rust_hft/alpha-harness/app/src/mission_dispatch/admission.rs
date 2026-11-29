@@ -12,8 +12,8 @@ use crate::{
 };
 use alpha_domain::{
     campaign_control::{
-        verify_campaign_root_grant, CampaignAttemptReservationV1, CampaignEvaluationViewsV1,
-        CampaignExecutionBindingV1, CampaignSelectionFeedbackV1, SignedCampaignRootGrantV1,
+        verify_campaign_root_grant, CampaignAttemptOutcomeV1, CampaignAttemptReservationV1,
+        CampaignEvaluationViewsV1, CampaignExecutionBindingV1, SignedCampaignRootGrantV1,
         VerifiedCampaignRootGrant, ATTEMPT_SCHEMA,
     },
     canonical_json_hash,
@@ -153,39 +153,13 @@ pub(super) fn evaluation_views_for_materialization(
     CampaignEvaluationViewsV1,
 )> {
     let protocol = approved_evaluation_protocol_for_plan(materialization, &request.research_plan)?;
-    let protocol_sha256 = protocol.content_hash()?;
-    let partitions = protocol.row_partitions(materialization.rows)?;
-    let selection = partitions
-        .selection
-        .as_ref()
-        .context("canonical Campaign requires a withheld independent selection window")?;
-    let view_hash = |purpose: &str, range: &std::ops::Range<usize>| {
-        canonical_json_hash(&json!({
-            "schema_version": "monday.campaign_evaluation_view.v2",
-            "purpose": purpose,
-            "materialization_sha256": request.materialization_sha256,
-            "feature_sha256": request.feature_sha256,
-            "snapshot_sha256": materialization.snapshot.sha256(),
-            "evaluation_protocol_sha256": protocol_sha256,
-            "source_revision": request.build_source_revision,
-            "rows": range,
-        }))
-    };
-    let selection_feedback = if protocol.calendar.is_some() {
-        CampaignSelectionFeedbackV1::FixedCalendarValidationPreHoldout
-    } else {
-        CampaignSelectionFeedbackV1::IndependentSelectionWithheld
-    };
-    let selection_purpose = if protocol.calendar.is_some() {
-        "fixed_calendar_validation_pre_holdout"
-    } else {
-        "independent_selection_withheld"
-    };
-    let views = CampaignEvaluationViewsV1 {
-        search_view_sha256: view_hash("search_and_learning", &partitions.search)?,
-        selection_view_sha256: view_hash(selection_purpose, selection)?,
-        selection_feedback,
-    };
+    let views = crate::mission_campaign::campaign_evaluation_views(
+        &protocol,
+        materialization,
+        &request.feature_sha256,
+        &request.materialization_sha256,
+        &request.build_source_revision,
+    )?;
     Ok((protocol, views))
 }
 
@@ -897,6 +871,7 @@ pub(super) fn validate_parent_settlement_binding(
         || record.reservation.request_sha256 != parent.request_sha256
         || record.reservation.execution.campaign_inputs_sha256 != parent.campaign_inputs_sha256
         || record.settlement.as_ref() != Some(&evidence.settlement)
+        || evidence.settlement.outcome != CampaignAttemptOutcomeV1::NoCandidate
         || record.claim.job_uid.as_deref() != Some(parent.terminal_job_uid.as_str())
         || record.terminal_pod_uid.as_deref() != Some(parent.terminal_pod_uid.as_str())
         || family_receipt_sha256 != parent.family_settlement_receipt_sha256

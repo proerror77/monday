@@ -394,6 +394,9 @@ pub(crate) fn read_authenticated_campaign_parent(
         settlement_path,
         namespace,
     )?;
+    if !source.is_negative() {
+        bail!("next-family proposal requires a settled no-candidate parent outcome");
+    }
     let AuthenticatedSettledCampaignSource {
         store,
         request,
@@ -4301,6 +4304,1091 @@ mod tests {
             "foreign Study URL is rejected before transport"
         );
         assert!(gate.claim().is_err());
+    }
+
+    #[test]
+    fn propose_next_family_with_target_research_plan_admits_fresh_root_study_member() {
+        use crate::mission_render::{
+            CexCampaignFailureClassV1, CexCampaignLearningDirectiveV1, CexCampaignPositionPolicyV1,
+            CexCampaignResearchDeltaV1, CexCampaignResearchEvidenceSignatureV2,
+            CexCampaignResearchParentV1, CexCampaignResearchPlanV1,
+            CexCampaignSearchPolicyRevisionV1,
+        };
+        use alpha_domain::campaign_control::{
+            sign_campaign_root_grant, verify_campaign_root_grant, CampaignAttemptOutcomeV1,
+            CampaignAttemptSettlementV1, CampaignExecutionScope, CampaignFamilyPolicyV1,
+            CampaignRootBudgetV1, CampaignRootGrantV1, ROOT_GRANT_SCHEMA,
+        };
+        use alpha_domain::campaign_horizon::{
+            CampaignLabelHorizonV1, CampaignNextFamilyProposalV1,
+        };
+        use alpha_domain::campaign_study::{
+            sign_campaign_study_grant, verify_campaign_study_grant, CampaignStudyBudgetV1,
+            CampaignStudyGrantV1, CampaignStudyMemberV1, STUDY_GRANT_SCHEMA,
+        };
+        use alpha_store::{
+            campaign_ledger::CampaignDispatchSettlementV1, AlphaStore, ApprovalRecord,
+        };
+        use chrono::{Duration as ChronoDuration, TimeDelta, Utc};
+        use ed25519_dalek::SigningKey;
+        use std::collections::{BTreeMap, BTreeSet};
+
+        const TEST_OSS_ROOT: &str =
+            "https://monday-test.oss-ap-northeast-1-internal.aliyuncs.com/research";
+
+        let now = Utc::now();
+        let workspace = tempfile::tempdir().unwrap();
+        let work = workspace.path();
+        let controller_image = format!("registry/controller@sha256:{}", "e".repeat(64));
+        let producer_image = format!("registry/producer@sha256:{}", "2".repeat(64));
+
+        // 1. Build real 5s parent inputs (without H2 OFI) and real 30s H2 target inputs.
+        let parent_fixture = crate::mission_render::tests::Fixture::canonical();
+        let target_fixture = crate::mission_render::tests::Fixture::new(25_470);
+        let mut target_rows =
+            crate::mission_render::tests::read_feature_rows(&target_fixture.feature_path);
+        // Shift event clocks back by 25s so 30s labels stay <= original ingestion_time <= Utc::now().
+        let shift = ChronoDuration::seconds(25);
+        for row in &mut target_rows {
+            row.event_time -= shift;
+            row.feature_available_time -= shift;
+            row.label_available_time = row.event_time + ChronoDuration::seconds(30);
+            row.features.insert("cont_ofi_lag60s".into(), 1.25);
+        }
+        crate::mission_render::tests::rewrite_feature_rows(
+            &target_fixture.feature_path,
+            &target_rows,
+        );
+        let first_event_time = target_rows.first().unwrap().event_time;
+        let last_event_time = target_rows.last().unwrap().event_time;
+        let first_available_at = first_event_time - ChronoDuration::seconds(1);
+        let last_available_at = last_event_time + ChronoDuration::seconds(30);
+        let target_source_start_ns =
+            u64::try_from(first_available_at.timestamp_nanos_opt().unwrap()).unwrap();
+        let mut target_mat_json: Value =
+            serde_json::from_slice(&std::fs::read(&target_fixture.materialization_path).unwrap())
+                .unwrap();
+        target_mat_json["label_horizon_buckets"] = json!(30);
+        target_mat_json["first_event_time"] = json!(first_event_time);
+        target_mat_json["last_event_time"] = json!(last_event_time);
+        target_mat_json["source_segments"][0]["start_received_at_ns"] =
+            json!(target_source_start_ns);
+        target_mat_json["snapshot"]["label_horizon_buckets"] = json!(30);
+        target_mat_json["snapshot"]["first_event_time"] = json!(first_event_time);
+        target_mat_json["snapshot"]["last_event_time"] = json!(last_event_time);
+        target_mat_json["snapshot"]["source_segments"][0]["start_received_at_ns"] =
+            json!(target_source_start_ns);
+        target_mat_json["snapshot"]["instrument_rules"]["available_at"] = json!(first_available_at);
+        target_mat_json["snapshot"]["instrument_rules"]["valid_through"] = json!(last_available_at);
+        target_mat_json["snapshot"]["series"][0]["first_event_time"] = json!(first_event_time);
+        target_mat_json["snapshot"]["series"][0]["last_event_time"] = json!(last_event_time);
+        target_mat_json["snapshot"]["series"][0]["instrument_rules_coverage"]
+            ["first_available_at"] = json!(first_available_at);
+        target_mat_json["snapshot"]["series"][0]["instrument_rules_coverage"]
+            ["last_available_at"] = json!(last_available_at);
+        std::fs::write(
+            &target_fixture.materialization_path,
+            serde_json::to_vec_pretty(&target_mat_json).unwrap(),
+        )
+        .unwrap();
+        crate::mission_campaign::test_support::rebind_materialization_feature_artifact(
+            &target_fixture.materialization_path,
+            &target_fixture.feature_path,
+        );
+
+        let write_receipt =
+            |dir: &std::path::Path,
+             prefix: &str,
+             run_id: &str,
+             fixture: &crate::mission_render::tests::Fixture| {
+                let mat: Value =
+                    serde_json::from_slice(&std::fs::read(&fixture.materialization_path).unwrap())
+                        .unwrap();
+                let feature_rel = "features.jsonl";
+                let mat_rel = "materialization.json";
+                let replay_rel = "replay.jsonl.zst";
+                let replay_manifest_rel = "replay.manifest.json";
+                std::fs::copy(&fixture.feature_path, dir.join(feature_rel)).unwrap();
+                std::fs::copy(&fixture.materialization_path, dir.join(mat_rel)).unwrap();
+                std::fs::write(dir.join(replay_rel), b"replay-placeholder").unwrap();
+                std::fs::write(dir.join(replay_manifest_rel), b"{}").unwrap();
+                let item = |rel: &str| {
+                    json!({
+                        "relative_path": rel,
+                        "object_url": format!("{TEST_OSS_ROOT}/{prefix}/{rel}"),
+                        "sha256": hft_research_artifacts::sha256_file(&dir.join(rel)).unwrap(),
+                    })
+                };
+                let receipt_path = dir.join("campaign-inputs.json");
+                let receipt = json!({
+                    "schema_version": "monday.cex_campaign_inputs.v1",
+                    "run_id": run_id,
+                    "source_revision": crate::cli::BUILD_SOURCE_REVISION,
+                    "image_ref": producer_image,
+                    "mission_id": mat["mission_id"],
+                    "market": "usdm",
+                    "symbol": "BTCUSDT",
+                    "output_prefix": prefix,
+                    "output_object_base_url": TEST_OSS_ROOT,
+                    "readback_scope": "same-mounted-ossfs-prefix",
+                    "feature": item(feature_rel),
+                    "materialization": item(mat_rel),
+                    "replay_artifact": item(replay_rel),
+                    "replay_manifest": item(replay_manifest_rel),
+                });
+                std::fs::write(&receipt_path, serde_json::to_vec_pretty(&receipt).unwrap())
+                    .unwrap();
+                (
+                    receipt_path.clone(),
+                    hft_research_artifacts::sha256_file(&receipt_path).unwrap(),
+                    mat,
+                )
+            };
+
+        let parent_input_root = work.join("parent-inputs");
+        let target_input_root = work.join("target-inputs");
+        std::fs::create_dir_all(&parent_input_root).unwrap();
+        std::fs::create_dir_all(&target_input_root).unwrap();
+        let (parent_receipt_path, parent_inputs_sha, parent_mat) = write_receipt(
+            &parent_input_root,
+            "runs/parent",
+            "study-parent-run",
+            &parent_fixture,
+        );
+        let (target_receipt_path, target_inputs_sha, target_mat) = write_receipt(
+            &target_input_root,
+            "runs/target",
+            "study-target-run",
+            &target_fixture,
+        );
+
+        let horizon_5s = CampaignLabelHorizonV1::canonical();
+        let horizon_30s = CampaignLabelHorizonV1::new(30, 1_000, 60, 30).unwrap();
+
+        let mut parent_plan = CexCampaignResearchPlanV1::canonical();
+        parent_plan.label_horizon = Some(horizon_5s.clone());
+        parent_plan.validate().unwrap();
+
+        let mut target_h2_plan = CexCampaignResearchPlanV1::h2();
+        target_h2_plan.label_horizon = Some(horizon_30s.clone());
+        target_h2_plan.holding = Some(hft_research_manifest::model::HorizonHoldingPolicyV1 {
+            horizon_millis: 30_000,
+        });
+        target_h2_plan.supervised_model_scope = alpha_domain::CexSupervisedModelScopeV1::RidgeOnly;
+        target_h2_plan.validate().unwrap();
+
+        let make_submission =
+            |mat_path: &std::path::Path,
+             inputs_sha: &str,
+             plan: &CexCampaignResearchPlanV1,
+             proposal: Option<CampaignNextFamilyProposalV1>| {
+                let mut submission = valid_submission();
+                submission.request =
+                    crate::mission_campaign::request_for_materialization_for_tests(mat_path);
+                submission.request.build_source_revision = crate::cli::BUILD_SOURCE_REVISION.into();
+                submission.request.campaign_inputs_sha256 = inputs_sha.into();
+                submission.request.research_plan = plan.clone();
+                submission.request.study_proposal = proposal;
+                let data_fingerprint = crate::mission_campaign::campaign_data_fingerprint_sha256(
+                    &submission.request.campaign_inputs_sha256,
+                    &submission.request.producer_source_revision,
+                    &submission.request.feature_sha256,
+                    &submission.request.materialization_sha256,
+                    &submission.request.replay_artifact_sha256,
+                    &submission.request.replay_manifest_sha256,
+                )
+                .unwrap();
+                for round in &mut submission.request.rounds {
+                    round.identity.build_source_revision = crate::cli::BUILD_SOURCE_REVISION.into();
+                    round.identity.data_fingerprint_sha256 = data_fingerprint.clone();
+                }
+                let old_id = submission.request.campaign_id.clone();
+                submission.request.campaign_id =
+                    crate::mission_campaign::expected_campaign_id(&submission.request).unwrap();
+                for round in &mut submission.request.rounds {
+                    round.mission_put_url = round
+                        .mission_put_url
+                        .replace(&old_id, &submission.request.campaign_id);
+                    round.mission_readback_url = round
+                        .mission_readback_url
+                        .replace(&old_id, &submission.request.campaign_id);
+                    round.result_put_url = round
+                        .result_put_url
+                        .replace(&old_id, &submission.request.campaign_id);
+                    round.result_readback_url = round
+                        .result_readback_url
+                        .replace(&old_id, &submission.request.campaign_id);
+                }
+                submission.request.campaign_result_put_url = submission
+                    .request
+                    .campaign_result_put_url
+                    .replace(&old_id, &submission.request.campaign_id);
+                submission.request.campaign_result_readback_url = submission
+                    .request
+                    .campaign_result_readback_url
+                    .replace(&old_id, &submission.request.campaign_id);
+                validate_submission(submission).unwrap()
+            };
+
+        let parent_validated = make_submission(
+            &parent_input_root.join("materialization.json"),
+            &parent_inputs_sha,
+            &parent_plan,
+            None,
+        );
+        let parent_manifest = render_manifest(&parent_validated, "monday-research").unwrap();
+        let parent_inspection = admission::reconstruct_binding(
+            &parent_validated,
+            &parent_manifest,
+            &parent_input_root.join("materialization.json"),
+            &controller_image,
+            0,
+        )
+        .unwrap();
+
+        let target_probe_validated = make_submission(
+            &target_input_root.join("materialization.json"),
+            &target_inputs_sha,
+            &target_h2_plan,
+            None,
+        );
+        let target_probe_manifest =
+            render_manifest(&target_probe_validated, "monday-research").unwrap();
+        let target_inspection = admission::reconstruct_binding(
+            &target_probe_validated,
+            &target_probe_manifest,
+            &target_input_root.join("materialization.json"),
+            &controller_image,
+            0,
+        )
+        .unwrap();
+
+        let sign_root = |root_id: &str,
+                         family_id: &str,
+                         def_nibble: &str,
+                         max_trials: u64,
+                         max_follow_ups: u8,
+                         execution: alpha_domain::campaign_control::CampaignExecutionBindingV1,
+                         policy_id: String,
+                         key_id: &str,
+                         seed: u8| {
+            let key = SigningKey::from_bytes(&[seed; 32]);
+            let grant = CampaignRootGrantV1 {
+                schema_version: ROOT_GRANT_SCHEMA.into(),
+                root_id: root_id.into(),
+                family: CampaignFamilyPolicyV1 {
+                    family_id: family_id.into(),
+                    definition_sha256: def_nibble.repeat(64),
+                    max_trials,
+                },
+                execution_scope: CampaignExecutionScope::PreHoldout,
+                execution,
+                allowed_policy_revision_ids: BTreeSet::from([policy_id]),
+                max_follow_ups,
+                budget: CampaignRootBudgetV1 {
+                    max_trials,
+                    max_job_attempts: 2,
+                    max_job_seconds: 100_000,
+                    max_llm_tokens: 0,
+                },
+                valid_from: now - TimeDelta::minutes(1),
+                expires_at: now + TimeDelta::hours(24),
+            };
+            let signed = sign_campaign_root_grant(grant, key_id.into(), &key).unwrap();
+            (signed, key)
+        };
+
+        let (signed_parent, parent_key) = sign_root(
+            "root-parent",
+            "study-parent-5s",
+            "a",
+            1_000,
+            0,
+            parent_inspection.execution.clone(),
+            parent_inspection.policy_revision_id.clone(),
+            "parent-op",
+            31,
+        );
+        let (signed_target, target_key) = sign_root(
+            "root-target-30s",
+            "study-target-h2-30s",
+            "b",
+            1_000,
+            0,
+            target_inspection.execution.clone(),
+            target_inspection.policy_revision_id.clone(),
+            "target-op",
+            32,
+        );
+        let (signed_same_input, same_input_key) = sign_root(
+            "root-same-input",
+            "study-same-input-5s",
+            "c",
+            1_000,
+            0,
+            parent_inspection.execution.clone(),
+            parent_inspection.policy_revision_id.clone(),
+            "same-op",
+            33,
+        );
+        let (signed_tiny, tiny_key) = sign_root(
+            "root-tiny",
+            "study-tiny-budget-30s",
+            "d",
+            10,
+            0,
+            target_inspection.execution.clone(),
+            target_inspection.policy_revision_id.clone(),
+            "tiny-op",
+            34,
+        );
+
+        let keys_path = work.join("keys.json");
+        std::fs::write(
+            &keys_path,
+            serde_json::to_vec(&json!({
+                "parent-op": hex::encode(parent_key.verifying_key().as_bytes()),
+                "target-op": hex::encode(target_key.verifying_key().as_bytes()),
+                "same-op": hex::encode(same_input_key.verifying_key().as_bytes()),
+                "tiny-op": hex::encode(tiny_key.verifying_key().as_bytes()),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let parent_grant_path = work.join("parent-grant.json");
+        let target_grant_path = work.join("target-grant.json");
+        std::fs::write(
+            &parent_grant_path,
+            serde_json::to_vec(&signed_parent).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            &target_grant_path,
+            serde_json::to_vec(&signed_target).unwrap(),
+        )
+        .unwrap();
+
+        let ledger_path = work.join("ledger.duckdb");
+        let mut store = AlphaStore::open(&ledger_path).unwrap();
+        let register_root = |store: &mut AlphaStore,
+                             signed: &alpha_domain::campaign_control::SignedCampaignRootGrantV1,
+                             key: &SigningKey,
+                             approval_id: &str| {
+            let approval = ApprovalRecord {
+                approval_id: approval_id.into(),
+                approval_class: "campaign_root".into(),
+                subject_id: signed.grant.root_id.clone(),
+                payload: json!({
+                    "grant_sha256": signed.content_sha256,
+                    "family_id": signed.grant.family.family_id,
+                }),
+                signer_id: Some(signed.key_id.clone()),
+                valid_from: Some(signed.grant.valid_from),
+                expires_at: Some(signed.grant.expires_at),
+                revoked_at: None,
+                revoked_by: None,
+                revocation_reason: None,
+                created_at: signed.grant.valid_from,
+            };
+            store.record_approval(&approval).unwrap();
+            let verified = verify_campaign_root_grant(
+                signed,
+                &BTreeMap::from([(signed.key_id.clone(), key.verifying_key())]),
+                now,
+            )
+            .unwrap();
+            store
+                .register_campaign_root(&verified, approval_id, now)
+                .unwrap();
+        };
+        register_root(&mut store, &signed_parent, &parent_key, "approval-parent");
+        register_root(&mut store, &signed_target, &target_key, "approval-target");
+        register_root(
+            &mut store,
+            &signed_same_input,
+            &same_input_key,
+            "approval-same-input",
+        );
+        register_root(&mut store, &signed_tiny, &tiny_key, "approval-tiny");
+
+        let study_id = "outer-loop-study".to_string();
+        let horizon_5s_sha = horizon_5s.content_hash().unwrap();
+        let horizon_30s_sha = horizon_30s.content_hash().unwrap();
+        let member_for = |signed: &alpha_domain::campaign_control::SignedCampaignRootGrantV1,
+                          h_sha: &str| {
+            CampaignStudyMemberV1 {
+                family_id: signed.grant.family.family_id.clone(),
+                root_grant_sha256: signed.content_sha256.clone(),
+                family_definition_sha256: signed.grant.family.definition_sha256.clone(),
+                family_max_trials: signed.grant.family.max_trials,
+                execution_scope: signed.grant.execution_scope.clone(),
+                execution: signed.grant.execution.clone(),
+                label_horizon_sha256: h_sha.into(),
+            }
+        };
+        let study_grant = CampaignStudyGrantV1 {
+            schema_version: STUDY_GRANT_SCHEMA.into(),
+            study_id: study_id.clone(),
+            members: vec![
+                member_for(&signed_parent, &horizon_5s_sha),
+                member_for(&signed_target, &horizon_30s_sha),
+                member_for(&signed_same_input, &horizon_5s_sha),
+                member_for(&signed_tiny, &horizon_30s_sha),
+            ],
+            budget: CampaignStudyBudgetV1 {
+                max_trials: 2_000,
+                max_job_attempts: 4,
+                max_job_seconds: 200_000,
+                max_llm_tokens: 0,
+            },
+            valid_from: signed_parent.grant.valid_from,
+            expires_at: signed_parent.grant.expires_at,
+        };
+        let study_key = SigningKey::from_bytes(&[35; 32]);
+        let signed_study =
+            sign_campaign_study_grant(study_grant, "study-op".into(), &study_key).unwrap();
+        let verified_study = verify_campaign_study_grant(
+            &signed_study,
+            &BTreeMap::from([("study-op".into(), study_key.verifying_key())]),
+            now,
+        )
+        .unwrap();
+        let study_approval = ApprovalRecord {
+            approval_id: "approval-study".into(),
+            approval_class: "campaign_study".into(),
+            subject_id: study_id.clone(),
+            payload: json!({
+                "grant_sha256": verified_study.content_sha256(),
+                "study_id": study_id,
+            }),
+            signer_id: Some("study-op".into()),
+            valid_from: Some(signed_parent.grant.valid_from),
+            expires_at: Some(signed_parent.grant.expires_at),
+            revoked_at: None,
+            revoked_by: None,
+            revocation_reason: None,
+            created_at: signed_parent.grant.valid_from,
+        };
+        store.record_approval(&study_approval).unwrap();
+        store
+            .register_campaign_study(&verified_study, "approval-study", now)
+            .unwrap();
+        drop(store);
+
+        let origin = reqwest::Url::parse(
+            &parent_validated
+                .submission
+                .request
+                .campaign_result_readback_url,
+        )
+        .unwrap()
+        .origin()
+        .ascii_serialization();
+        let mut receipt_access = serde_json::Map::new();
+        for sequence in 1..=16 {
+            for prefix in [
+                "family-id=study-parent-5s",
+                "family-id=study-target-h2-30s",
+                "study-id=outer-loop-study",
+            ] {
+                let key = format!(
+                    "research/campaign-ledger/{prefix}/sequence={sequence:020}/receipt.json"
+                );
+                let url = format!("{origin}/{key}?signature=fixture-only");
+                receipt_access.insert(key, json!({"put_url": url, "readback_url": url}));
+            }
+        }
+
+        let parent_control_path = work.join("parent-control.json");
+        std::fs::write(
+            &parent_control_path,
+            serde_json::to_vec(&json!({
+                "schema_version": "monday.campaign_dispatch_control.v1",
+                "ledger_path": ledger_path,
+                "signed_root_grant_path": parent_grant_path,
+                "trusted_keys_path": keys_path,
+                "materialization_path": parent_input_root.join("materialization.json"),
+                "approval_id": "approval-parent",
+                "controller_image": controller_image,
+                "attempt_ordinal": 0,
+                "receipt_access": receipt_access,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let parent_controlled_manifest = render_controlled_manifest(
+            &parent_validated,
+            "monday-research",
+            &admission::read_control(&parent_control_path).unwrap(),
+        )
+        .unwrap();
+
+        // 2. Run and settle parent with an empty Factor Bank negative result.
+        let parent_result_bytes =
+            crate::mission_campaign::test_support::empty_factor_bank_negative_result_bytes(
+                &parent_validated.submission.request,
+            );
+        let parent_result_sha = hex::encode(Sha256::digest(&parent_result_bytes));
+        let parent_submission_path = work.join("parent-submission.json");
+        let parent_result_path = work.join("parent-result.json");
+        let parent_settlement_path = work.join("parent-settlement.json");
+        hft_research_artifacts::write_json_atomic(
+            &parent_submission_path,
+            &parent_validated.submission,
+        )
+        .unwrap();
+        std::fs::write(&parent_result_path, &parent_result_bytes).unwrap();
+
+        let mut parent_gate = admission::Admission::open(
+            &parent_control_path,
+            &parent_validated,
+            &parent_controlled_manifest,
+            "research-context",
+            "monday-research",
+        )
+        .unwrap();
+        parent_gate.prepare().unwrap();
+        parent_gate
+            .publish_receipts_with(|_, bytes| Ok(bytes.to_vec()))
+            .unwrap();
+        parent_gate.claim().unwrap();
+        parent_gate
+            .publish_receipts_with(|_, bytes| Ok(bytes.to_vec()))
+            .unwrap();
+        parent_gate.bind_job("parent-job-uid").unwrap();
+        parent_gate
+            .publish_receipts_with(|_, bytes| Ok(bytes.to_vec()))
+            .unwrap();
+        let parent_reservation = parent_gate.reservation.clone();
+        drop(parent_gate);
+
+        let mut parent_settlement = admission::Admission::open_for_settlement(
+            &parent_control_path,
+            &parent_validated,
+            &parent_controlled_manifest,
+            "research-context",
+            "monday-research",
+        )
+        .unwrap();
+        let parent_operation_id = parent_reservation.operation_id().unwrap();
+        parent_settlement
+            .settle(&CampaignDispatchSettlementV1 {
+                completion_provenance: None,
+                job_uid: "parent-job-uid".into(),
+                pod_uid: "parent-pod-uid".into(),
+                settlement: CampaignAttemptSettlementV1 {
+                    operation_id: parent_operation_id.clone(),
+                    reservation_sha256: parent_reservation.content_hash().unwrap(),
+                    evidence_sha256: parent_result_sha.clone(),
+                    outcome: CampaignAttemptOutcomeV1::NoCandidate,
+                    consumed_trials: Some(44),
+                },
+            })
+            .unwrap();
+        parent_settlement
+            .publish_receipts_with(|_, bytes| Ok(bytes.to_vec()))
+            .unwrap();
+        drop(parent_settlement);
+        hft_research_artifacts::write_json_atomic(
+            &parent_settlement_path,
+            &json!({
+                "status": "settled",
+                "operation_id": parent_operation_id,
+                "request_sha256": parent_validated.request_sha256,
+                "campaign_result_sha256": parent_result_sha,
+                "job_uid": "parent-job-uid",
+                "pod_uid": "parent-pod-uid",
+            }),
+        )
+        .unwrap();
+
+        let horizon_5s_path = work.join("horizon-5s.json");
+        let horizon_30s_path = work.join("horizon-30s.json");
+        hft_research_artifacts::write_json_atomic(&horizon_5s_path, &horizon_5s).unwrap();
+        hft_research_artifacts::write_json_atomic(&horizon_30s_path, &horizon_30s).unwrap();
+
+        let window_bounds = |mat: &Value| {
+            let segments = mat["source_segments"].as_array().unwrap();
+            let start = segments
+                .iter()
+                .filter_map(|s| s["start_received_at_ns"].as_u64())
+                .min()
+                .unwrap();
+            let end = segments
+                .iter()
+                .filter_map(|s| s["end_received_at_ns"].as_u64())
+                .max()
+                .unwrap();
+            (mat["mission_id"].as_str().unwrap().to_string(), start, end)
+        };
+        let (target_mission_id, target_start_ns, target_end_ns) = window_bounds(&target_mat);
+        let (parent_mission_id, parent_start_ns, parent_end_ns) = window_bounds(&parent_mat);
+
+        let base_args = |tag: &str| crate::cli::CampaignStudyProposeArgs {
+            parent_submission: parent_submission_path.clone(),
+            parent_result: parent_result_path.clone(),
+            parent_settlement: parent_settlement_path.clone(),
+            parent_control: parent_control_path.clone(),
+            study_id: study_id.clone(),
+            target_family_id: Some("study-target-h2-30s".into()),
+            target_horizon: Some(horizon_30s_path.clone()),
+            target_research_plan: None,
+            target_campaign_inputs: Some(target_receipt_path.clone()),
+            target_input_root: Some(target_input_root.clone()),
+            target_seed: 7,
+            target_start_received_at_ns: Some(target_start_ns),
+            target_end_received_at_ns: Some(target_end_ns),
+            target_mission_id: Some(target_mission_id.clone()),
+            target_output_prefix: Some("runs/target".into()),
+            target_bucket_ms: Some(1_000),
+            target_top_depth: 5,
+            parent_namespace: "monday-research".into(),
+            output: work.join(format!("{tag}-proposal.json")),
+            research_plan_output: work.join(format!("{tag}-plan.json")),
+        };
+
+        // 3a. Omitting --target-research-plan still fails on empty Factor Bank parents.
+        assert!(crate::mission_campaign::propose_next_family(base_args("legacy-fail")).is_err());
+
+        // 3b. Non-root (generation 1) plan passed to --target-research-plan yields needs_authority.
+        let non_root_path = work.join("non-root-plan.json");
+        let research_parent = CexCampaignResearchParentV1 {
+            campaign_id: parent_validated.submission.request.campaign_id.clone(),
+            request_sha256: parent_validated.request_sha256.clone(),
+            campaign_result_sha256: parent_result_sha.clone(),
+        };
+        let child_rev = CexCampaignSearchPolicyRevisionV1::new_typed(
+            Some(parent_plan.search_policy_revision.revision_id.clone()),
+            CexCampaignPositionPolicyV1::PredictionIdentity,
+            CexCampaignResearchDeltaV1::canonical(),
+        )
+        .unwrap();
+        let directive = CexCampaignLearningDirectiveV1::new(
+            &research_parent,
+            CexCampaignFailureClassV1::NoTradesAfterCosts,
+            parent_plan.search_policy_revision.revision_id.clone(),
+            child_rev.revision_id.clone(),
+        )
+        .unwrap();
+        let mut non_root_plan = parent_plan.clone();
+        non_root_plan.generation = 1;
+        non_root_plan.search_policy_revision = child_rev;
+        non_root_plan.attempted_search_policy_revision_ids = vec![
+            parent_plan.search_policy_revision.revision_id.clone(),
+            directive.search_policy_revision_id.clone(),
+        ];
+        non_root_plan.parent_evidence_signature = Some(
+            CexCampaignResearchEvidenceSignatureV2::new(
+                parent_inputs_sha.clone(),
+                parent_plan.search_policy_revision.revision_id.clone(),
+                "1".repeat(64),
+                "2".repeat(64),
+                "3".repeat(64),
+            )
+            .unwrap(),
+        );
+        non_root_plan.parent = Some(research_parent);
+        non_root_plan.learning_directive = Some(directive);
+        non_root_plan.label_horizon = Some(horizon_30s.clone());
+        non_root_plan.validate().unwrap();
+        hft_research_artifacts::write_json_atomic(&non_root_path, &non_root_plan).unwrap();
+
+        let mut args_non_root = base_args("non-root");
+        args_non_root.target_research_plan = Some(non_root_path);
+        crate::mission_campaign::propose_next_family(args_non_root.clone()).unwrap();
+        let report: Value = serde_json::from_slice(
+            &std::fs::read(args_non_root.output.with_extension("report.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report["status"], "needs_authority");
+        assert_eq!(
+            report["reason"],
+            "target_research_plan_must_be_fresh_root_plan"
+        );
+        assert!(!args_non_root.output.exists());
+
+        // 3c. Horizon mismatch yields needs_authority.
+        let parent_plan_path = work.join("parent-plan.json");
+        hft_research_artifacts::write_json_atomic(&parent_plan_path, &parent_plan).unwrap();
+        let mut args_wrong_horizon = base_args("wrong-horizon");
+        args_wrong_horizon.target_research_plan = Some(parent_plan_path.clone());
+        crate::mission_campaign::propose_next_family(args_wrong_horizon.clone()).unwrap();
+        let report: Value = serde_json::from_slice(
+            &std::fs::read(args_wrong_horizon.output.with_extension("report.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report["status"], "needs_authority");
+        assert_eq!(report["reason"], "target_research_plan_horizon_mismatch");
+
+        // 3d. Holding horizon mismatch yields needs_authority.
+        let mut wrong_holding_plan = target_h2_plan.clone();
+        wrong_holding_plan.holding.as_mut().unwrap().horizon_millis = 5_000;
+        let wrong_holding_path = work.join("wrong-holding-plan.json");
+        hft_research_artifacts::write_json_atomic(&wrong_holding_path, &wrong_holding_plan)
+            .unwrap();
+        let mut args_wrong_holding = base_args("wrong-holding");
+        args_wrong_holding.target_research_plan = Some(wrong_holding_path);
+        crate::mission_campaign::propose_next_family(args_wrong_holding.clone()).unwrap();
+        let report: Value = serde_json::from_slice(
+            &std::fs::read(args_wrong_holding.output.with_extension("report.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report["status"], "needs_authority");
+        assert_eq!(
+            report["reason"],
+            "target_research_plan_holding_horizon_mismatch"
+        );
+
+        // 3e. Unchanged plan on the same inputs yields needs_authority.
+        let mut args_unchanged = base_args("unchanged");
+        args_unchanged.target_family_id = Some("study-same-input-5s".into());
+        args_unchanged.target_horizon = Some(horizon_5s_path.clone());
+        args_unchanged.target_research_plan = Some(parent_plan_path);
+        args_unchanged.target_campaign_inputs = Some(parent_receipt_path.clone());
+        args_unchanged.target_input_root = Some(parent_input_root.clone());
+        args_unchanged.target_start_received_at_ns = Some(parent_start_ns);
+        args_unchanged.target_end_received_at_ns = Some(parent_end_ns);
+        args_unchanged.target_mission_id = Some(parent_mission_id.clone());
+        args_unchanged.target_output_prefix = Some("runs/parent".into());
+        crate::mission_campaign::propose_next_family(args_unchanged.clone()).unwrap();
+        let report: Value = serde_json::from_slice(
+            &std::fs::read(args_unchanged.output.with_extension("report.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report["status"], "needs_authority");
+        assert_eq!(
+            report["reason"],
+            "target_research_plan_unchanged_from_parent"
+        );
+
+        // 3f. H2 plan against materialization missing cont_ofi_lag60s yields needs_authority.
+        let mut h2_5s_plan = CexCampaignResearchPlanV1::h2();
+        h2_5s_plan.label_horizon = Some(horizon_5s.clone());
+        let h2_5s_path = work.join("h2-5s-plan.json");
+        hft_research_artifacts::write_json_atomic(&h2_5s_path, &h2_5s_plan).unwrap();
+        let mut args_missing_h2 = args_unchanged.clone();
+        args_missing_h2.output = work.join("missing-h2-proposal.json");
+        args_missing_h2.research_plan_output = work.join("missing-h2-plan.json");
+        args_missing_h2.target_research_plan = Some(h2_5s_path);
+        crate::mission_campaign::propose_next_family(args_missing_h2.clone()).unwrap();
+        let report: Value = serde_json::from_slice(
+            &std::fs::read(args_missing_h2.output.with_extension("report.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report["status"], "needs_authority");
+        assert!(report["reason"]
+            .as_str()
+            .unwrap()
+            .contains("cont_ofi_lag60s"));
+
+        // 3g. Plan exceeding Study member trial ceiling yields needs_authority.
+        let target_plan_input_path = work.join("target-h2-30s-plan.json");
+        hft_research_artifacts::write_json_atomic(&target_plan_input_path, &target_h2_plan)
+            .unwrap();
+        let mut args_tiny = base_args("tiny");
+        args_tiny.target_family_id = Some("study-tiny-budget-30s".into());
+        args_tiny.target_research_plan = Some(target_plan_input_path.clone());
+        crate::mission_campaign::propose_next_family(args_tiny.clone()).unwrap();
+        let report: Value = serde_json::from_slice(
+            &std::fs::read(args_tiny.output.with_extension("report.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report["status"], "needs_authority");
+        assert!(report["reason"].as_str().unwrap().contains("trial ceiling"));
+
+        // 4. Valid fresh root 30s H2 holding plan produces a ready proposal and is idempotent.
+        let mut args_ready = base_args("ready");
+        args_ready.target_research_plan = Some(target_plan_input_path);
+        crate::mission_campaign::propose_next_family(args_ready.clone()).unwrap();
+        let emitted_proposal_bytes = std::fs::read(&args_ready.output).unwrap();
+        let emitted_plan_bytes = std::fs::read(&args_ready.research_plan_output).unwrap();
+        let ready_report: Value = serde_json::from_slice(
+            &std::fs::read(args_ready.output.with_extension("report.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ready_report["status"], "ready");
+        crate::mission_campaign::propose_next_family(args_ready.clone()).unwrap();
+        assert_eq!(
+            std::fs::read(&args_ready.output).unwrap(),
+            emitted_proposal_bytes
+        );
+        assert_eq!(
+            std::fs::read(&args_ready.research_plan_output).unwrap(),
+            emitted_plan_bytes
+        );
+
+        let proposal: CampaignNextFamilyProposalV1 =
+            serde_json::from_slice(&emitted_proposal_bytes).unwrap();
+        let emitted_plan: CexCampaignResearchPlanV1 =
+            serde_json::from_slice(&emitted_plan_bytes).unwrap();
+        assert_eq!(emitted_plan.generation, 0);
+        assert!(emitted_plan.parent.is_none());
+        assert_eq!(proposal.target_family_id, "study-target-h2-30s");
+
+        // 5. Target family (brand-new, max_follow_ups == 0, zero prior attempts) admits, runs,
+        //    and settles directly from the emitted proposal + generation 0 research plan.
+        let target_validated = make_submission(
+            &target_input_root.join("materialization.json"),
+            &target_inputs_sha,
+            &emitted_plan,
+            Some(proposal.clone()),
+        );
+        let target_control_path = work.join("target-control.json");
+        std::fs::write(
+            &target_control_path,
+            serde_json::to_vec(&json!({
+                "schema_version": "monday.campaign_dispatch_control.v1",
+                "ledger_path": ledger_path,
+                "signed_root_grant_path": target_grant_path,
+                "trusted_keys_path": keys_path,
+                "campaign_inputs_path": target_receipt_path,
+                "materialization_path": target_input_root.join("materialization.json"),
+                "approval_id": "approval-target",
+                "controller_image": controller_image,
+                "attempt_ordinal": 0,
+                "receipt_access": receipt_access,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let target_manifest = render_controlled_manifest(
+            &target_validated,
+            "monday-research",
+            &admission::read_control(&target_control_path).unwrap(),
+        )
+        .unwrap();
+        let mut target_gate = admission::Admission::open(
+            &target_control_path,
+            &target_validated,
+            &target_manifest,
+            "research-context",
+            "monday-research",
+        )
+        .unwrap();
+        assert_eq!(target_gate.reservation.generation, 0);
+        assert!(target_gate.reservation.parent_result_sha256.is_none());
+        target_gate.prepare().unwrap();
+        target_gate
+            .publish_receipts_with(|_, bytes| Ok(bytes.to_vec()))
+            .unwrap();
+        target_gate.claim().unwrap();
+        target_gate
+            .publish_receipts_with(|_, bytes| Ok(bytes.to_vec()))
+            .unwrap();
+        target_gate.bind_job("target-job-uid").unwrap();
+        target_gate
+            .publish_receipts_with(|_, bytes| Ok(bytes.to_vec()))
+            .unwrap();
+        let target_reservation = target_gate.reservation.clone();
+        drop(target_gate);
+
+        let mut target_settlement = admission::Admission::open_for_settlement(
+            &target_control_path,
+            &target_validated,
+            &target_manifest,
+            "research-context",
+            "monday-research",
+        )
+        .unwrap();
+        target_settlement
+            .settle(&CampaignDispatchSettlementV1 {
+                completion_provenance: None,
+                job_uid: "target-job-uid".into(),
+                pod_uid: "target-pod-uid".into(),
+                settlement: CampaignAttemptSettlementV1 {
+                    operation_id: target_reservation.operation_id().unwrap(),
+                    reservation_sha256: target_reservation.content_hash().unwrap(),
+                    evidence_sha256: "c".repeat(64),
+                    outcome: CampaignAttemptOutcomeV1::NoCandidate,
+                    consumed_trials: Some(46),
+                },
+            })
+            .unwrap();
+        target_settlement
+            .publish_receipts_with(|_, bytes| Ok(bytes.to_vec()))
+            .unwrap();
+    }
+
+    #[test]
+    fn study_next_family_rejects_non_negative_parent_outcome() {
+        use alpha_domain::campaign_control::{
+            CampaignAttemptOutcomeV1, CampaignAttemptSettlementV1,
+        };
+        use alpha_domain::campaign_horizon::{
+            CampaignLabelHorizonV1, CampaignNextFamilyInputWindowV1, CampaignNextFamilyParentV1,
+            CampaignNextFamilyProposalV1, CAMPAIGN_NEXT_FAMILY_PROPOSAL_SCHEMA_V1,
+        };
+        use alpha_store::campaign_ledger::CampaignDispatchSettlementV1;
+
+        for outcome in [
+            CampaignAttemptOutcomeV1::Failed,
+            CampaignAttemptOutcomeV1::SelectedPreHoldout,
+        ] {
+            let fixture = AdmissionFixture::new();
+            let dir = fixture.control.parent().unwrap();
+            let submission_path = dir.join("submission.json");
+            let result_path = dir.join("result.json");
+            let settlement_path = dir.join("settlement.json");
+            let result_bytes = br#"{"terminal":"non-negative"}"#;
+            let result_sha = hex::encode(Sha256::digest(result_bytes));
+            hft_research_artifacts::write_json_atomic(
+                &submission_path,
+                &fixture.validated.submission,
+            )
+            .unwrap();
+            std::fs::write(&result_path, result_bytes).unwrap();
+
+            let mut gate = fixture.open();
+            gate.prepare().unwrap();
+            gate.publish_receipts_with(|_, bytes| Ok(bytes.to_vec()))
+                .unwrap();
+            gate.claim().unwrap();
+            gate.publish_receipts_with(|_, bytes| Ok(bytes.to_vec()))
+                .unwrap();
+            gate.bind_job("job-uid").unwrap();
+            gate.publish_receipts_with(|_, bytes| Ok(bytes.to_vec()))
+                .unwrap();
+            let reservation = gate.reservation.clone();
+            drop(gate);
+
+            let operation_id = reservation.operation_id().unwrap();
+            let mut settlement_gate = admission::Admission::open_for_settlement(
+                &fixture.control,
+                &fixture.validated,
+                &fixture.manifest,
+                "research-context",
+                "monday-research",
+            )
+            .unwrap();
+            settlement_gate
+                .settle(&CampaignDispatchSettlementV1 {
+                    completion_provenance: None,
+                    job_uid: "job-uid".into(),
+                    pod_uid: "pod-uid".into(),
+                    settlement: CampaignAttemptSettlementV1 {
+                        operation_id: operation_id.clone(),
+                        reservation_sha256: reservation.content_hash().unwrap(),
+                        evidence_sha256: result_sha.clone(),
+                        outcome: outcome.clone(),
+                        consumed_trials: Some(if outcome == CampaignAttemptOutcomeV1::Failed {
+                            reservation.declared_trials
+                        } else {
+                            20
+                        }),
+                    },
+                })
+                .unwrap();
+            settlement_gate
+                .publish_receipts_with(|_, bytes| Ok(bytes.to_vec()))
+                .unwrap();
+            drop(settlement_gate);
+
+            hft_research_artifacts::write_json_atomic(
+                &settlement_path,
+                &json!({
+                    "status": "settled",
+                    "operation_id": operation_id,
+                    "request_sha256": fixture.validated.request_sha256,
+                    "campaign_result_sha256": result_sha,
+                    "job_uid": "job-uid",
+                    "pod_uid": "pod-uid",
+                }),
+            )
+            .unwrap();
+
+            let Err(err) = read_authenticated_campaign_parent(
+                &fixture.control,
+                &submission_path,
+                &result_path,
+                &settlement_path,
+                "dispatch-study-budget",
+                "monday-research",
+            ) else {
+                panic!("non-negative parent must be rejected");
+            };
+            assert!(err.to_string().contains("no-candidate"));
+
+            let control = admission::read_control(&fixture.control).unwrap();
+            let store = alpha_store::AlphaStore::open_read_only(&control.ledger_path).unwrap();
+            let signed_root: alpha_domain::campaign_control::SignedCampaignRootGrantV1 =
+                admission::read_json(&control.signed_root_grant_path).unwrap();
+            let signed_study = store
+                .campaign_study_grant("dispatch-study-budget")
+                .unwrap()
+                .unwrap();
+            let family_receipt = store
+                .campaign_family_receipts(&reservation.family_id)
+                .unwrap()
+                .into_iter()
+                .find(|receipt| {
+                    matches!(
+                        &receipt.receipt.event,
+                        alpha_store::campaign_ledger::CampaignLedgerEventV1::DispatchSettled {
+                            evidence
+                        } if evidence.settlement.evidence_sha256 == result_sha
+                    )
+                })
+                .unwrap();
+            let snapshot = store
+                .campaign_study_snapshot("dispatch-study-budget")
+                .unwrap();
+            let study_receipt = snapshot
+                .receipts
+                .iter()
+                .find(|receipt| {
+                    matches!(
+                        &receipt.receipt.event,
+                        alpha_store::campaign_ledger::CampaignStudyLedgerEventV1::AttemptSettled {
+                            family_id, ..
+                        } if family_id == &reservation.family_id
+                    )
+                })
+                .unwrap();
+            let horizon = CampaignLabelHorizonV1::canonical();
+            let proposal = CampaignNextFamilyProposalV1 {
+                schema_version: CAMPAIGN_NEXT_FAMILY_PROPOSAL_SCHEMA_V1.into(),
+                study_id: "dispatch-study-budget".into(),
+                study_grant_sha256: signed_study.content_sha256.clone(),
+                parent: CampaignNextFamilyParentV1 {
+                    campaign_id: reservation.campaign_id.clone(),
+                    family_id: reservation.family_id.clone(),
+                    root_grant_sha256: signed_root.content_sha256.clone(),
+                    request_sha256: reservation.request_sha256.clone(),
+                    campaign_inputs_sha256: reservation.execution.campaign_inputs_sha256.clone(),
+                    campaign_result_sha256: result_sha,
+                    family_settlement_receipt_sha256: family_receipt.content_sha256.clone(),
+                    study_settlement_receipt_sha256: study_receipt.content_sha256.clone(),
+                    study_snapshot_sha256: admission::study_prefix_identity(
+                        &snapshot,
+                        &study_receipt.content_sha256,
+                    )
+                    .unwrap(),
+                    terminal_job_uid: "job-uid".into(),
+                    terminal_pod_uid: "pod-uid".into(),
+                },
+                target_family_id: "dispatch-target".into(),
+                target_root_grant_sha256: "c".repeat(64),
+                target_member_sha256: "d".repeat(64),
+                target_execution: reservation.execution.clone(),
+                target_horizon_sha256: horizon.content_hash().unwrap(),
+                target_horizon: horizon,
+                target_window: CampaignNextFamilyInputWindowV1 {
+                    mission_id: "target-mission".into(),
+                    output_prefix: "target".into(),
+                    start_received_at_ns: 1,
+                    end_received_at_ns: 2,
+                    bucket_ms: 1_000,
+                    top_depth: 5,
+                },
+                target_research_plan_sha256: "e".repeat(64),
+            };
+            assert!(admission::validate_parent_settlement_binding(
+                &store,
+                &signed_study,
+                &proposal
+            )
+            .is_err());
+        }
     }
 
     fn valid_submission() -> MissionDispatchSubmission {
