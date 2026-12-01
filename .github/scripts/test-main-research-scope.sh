@@ -41,7 +41,20 @@ cat "$RESEARCH_SCOPE_FIXTURE/$fixture"
 MOCK
 printf '[{"total_count":0,"jobs":[]}]\n' >"$work/empty"
 chmod 0755 "$work/bin/gh"
+# Freeze only the test clock and fixture commit timestamps inside the reviewed
+# 2026-10-11..2026-11-10 model window; production admission reads the runner clock.
+real_date=$(command -v date)
+cat >"$work/bin/date" <<MOCK
+#!/usr/bin/env bash
+if [[ \$* == '-u +%s' ]]; then
+  printf '%s\n' "\${OPERATIONS_TEST_NOW:-1791680400}"
+else
+  exec "$real_date" "\$@"
+fi
+MOCK
+chmod 0755 "$work/bin/date"
 export PATH="$work/bin:$PATH"
+export GIT_AUTHOR_DATE='1791680100 +0000' GIT_COMMITTER_DATE='1791680100 +0000'
 cd "$work/repo"
 git init -q
 git config user.name 'CI contract'

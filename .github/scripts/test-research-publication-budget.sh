@@ -5,9 +5,9 @@ script_dir=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$script_dir/../.." && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-source_sha=$(git -C "$root" rev-parse HEAD)
+real_source_sha=$(git -C "$root" rev-parse HEAD)
 products=cex-runner,controller,prediction-runner
-bash "$script_dir/research-publication-budget.sh" estimate "$source_sha" "$products" 744 "$work/estimate.json"
+bash "$script_dir/research-publication-budget.sh" estimate "$real_source_sha" "$products" 744 "$work/real-estimate.json"
 jq -e '
  .basis=="catalog-static-upper-bound" and .source_archive.bytes>0 and
  [.allocations[].executable_count]==[8,1,5] and [.allocations[].build_count]==[5,1,3] and
@@ -17,8 +17,20 @@ jq -e '
  .total.response_body_bytes==(.allocations|map(.response_body_bytes)|add) and
  .pricing.estimated_micro_cny==(.pricing.request_micro_cny+.pricing.egress_micro_cny+.pricing.storage_micro_cny) and
  .pricing.invoice_hard_cap==false and .pricing.storage_horizon_is_deletion==false
-' "$work/estimate.json" >/dev/null
-# Freeze only the test clock; production admission reads the runner clock.
+' "$work/real-estimate.json" >/dev/null
+# Freeze only the test clock and fixture commit timestamp inside the reviewed
+# 2026-10-11..2026-11-10 model window; production admission reads the runner clock.
+fixture_repo="$work/fixture-repo"
+mkdir -p "$fixture_repo/.github/scripts"
+cp "$root/.github/scripts/research-release-products.json" "$fixture_repo/.github/scripts/"
+git -C "$fixture_repo" init -q
+git -C "$fixture_repo" add .github/scripts/research-release-products.json
+GIT_AUTHOR_DATE='1791680100 +0000' GIT_COMMITTER_DATE='1791680100 +0000' \
+  git -C "$fixture_repo" -c user.name='CI contract' -c user.email=ci@example.invalid \
+  commit -qm 'frozen budget fixture source'
+cd "$fixture_repo"
+source_sha=$(git rev-parse HEAD)
+bash "$script_dir/research-publication-budget.sh" estimate "$source_sha" "$products" 744 "$work/estimate.json"
 mkdir "$work/tools"
 cat >"$work/tools/date" <<'EOF'
 #!/usr/bin/env bash
@@ -89,7 +101,7 @@ done
 # Ongoing operating approval is independent of future workflow numbers and
 # sources. Each native envelope captures the actual runtime IDs; attempts do
 # not gain a fresh allowance. The history gate separately rejects prior writes.
-source_committed_at=$(git -C "$root" show -s --format=%ct "$source_sha")
+source_committed_at=$(git show -s --format=%ct "$source_sha")
 operations_now=$((source_committed_at+300))
 jq --argjson source_time "$source_committed_at" --argjson now "$operations_now" '
  .schema="monday.research-publication-operations-policy.v1" | .not_before=($source_time-60) | .expires_at=($now+3600) |
@@ -214,6 +226,22 @@ for expression in 'null' '.unexpected=true' '.not_before=1794268800' '.expires_a
 done
 rm -f "$work/operations-admission.json" "$work/research-publication-native-budget.json"
 if run_operations "$work/operations.json" 456 123 2; then echo 'retry received new allowance' >&2; exit 1; fi
+test ! -e "$work/operations-admission.json"
+test ! -e "$work/research-publication-native-budget.json"
+# Production price-model expiry on 2026-11-10T00:00:00Z (1794268800) must still fail closed.
+rm -f "$work/admission.json" "$work/operations-admission.json" "$work/research-publication-native-budget.json"
+jq '.expires_at=1794272400' "$work/policy.json" >"$work/post-expiry-policy.json"
+if OPERATIONS_TEST_NOW=1794268800 run_admit "$work/post-expiry-policy.json"; then
+  echo 'expired price model admitted single-run budget' >&2; exit 1
+fi
+grep -Fq 'budget approval or price model expired' "$work/err"
+test ! -e "$work/admission.json"
+test ! -e "$work/research-publication-native-budget.json"
+jq '.not_before=1794268740 | .expires_at=1794272400' "$work/operations.json" >"$work/post-expiry-operations.json"
+if operations_now=1794268800 run_operations "$work/post-expiry-operations.json"; then
+  echo 'expired price model admitted operating allowance' >&2; exit 1
+fi
+grep -Fq 'operating allowance or price model expired' "$work/err"
 test ! -e "$work/operations-admission.json"
 test ! -e "$work/research-publication-native-budget.json"
 # Empty/invalid/expired/insufficient approval stops at archive readiness. No GH
