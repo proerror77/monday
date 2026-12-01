@@ -40,7 +40,8 @@ tracked('rust_hft/**/Cargo.toml').each do |relative|
     'rust_hft/patches/alloy/Cargo.toml' => ['alloy', '1.8.3'],
     'rust_hft/patches/alloy-primitives/Cargo.toml' => ['alloy-primitives', '1.7.3'],
     'rust_hft/patches/alloy-signer/Cargo.toml' => ['alloy-signer', '1.8.3'],
-    'rust_hft/patches/alloy-signer-local/Cargo.toml' => ['alloy-signer-local', '1.8.3']
+    'rust_hft/patches/alloy-signer-local/Cargo.toml' => ['alloy-signer-local', '1.8.3'],
+    'rust_hft/patches/ed25519-dalek/Cargo.toml' => ['ed25519-dalek', '2.2.0']
   }
   if expected_patch_versions.key?(relative)
     expected_name, expected_version = expected_patch_versions.fetch(relative)

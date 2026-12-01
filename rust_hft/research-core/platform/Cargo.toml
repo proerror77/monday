@@ -18,7 +18,7 @@ hft-cex-research-input = { path = "../cex-input" }
 hft-research-agent-contracts = { path = "../agent-contracts" }
 hft-research-worker-contracts = { path = "../worker-contracts" }
 hft-research-worker-io = { path = "../worker-io", optional = true }
-ed25519-dalek = { version = "=2.2.0", optional = true }
+ed25519-dalek = { version = "=3.0.0", features = ["alloc"], optional = true }
 tokio = { workspace = true, optional = true, features = ["rt-multi-thread", "macros", "time", "signal", "net", "process", "io-util", "io-std"] }
 reqwest = { workspace = true, optional = true, features = ["rustls-tls", "json"] }
 axum = { workspace = true, optional = true }
