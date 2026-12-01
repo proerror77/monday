@@ -10,7 +10,7 @@ This directory deploys the deterministic Rust runtime. It does not deploy an LLM
 - `k8s/deployment-authority.yaml.example`: schema-only runtime policy/public-key template; populate it outside Git.
 - `scripts/deploy.sh`: applies only external secret and deployment-authority manifests supplied by the operator.
 
-Market-data and sentinel manifests remain separate runtime services. The research LoopRun is invoked separately and cannot mutate these manifests or runtime secrets.
+The research LoopRun is invoked separately and cannot mutate these manifests or runtime secrets.
 
 The Kubernetes manifests are not the Monday live-host target. The future Tokyo
 bare-ECS image path is defined by

@@ -69,23 +69,6 @@ build_images() {
     docker build -t "$REGISTRY/hft-trading:$IMAGE_TAG" \
         -f "$DOCKER_DIR/Dockerfile.trading" .
 
-    # Market Data (Bitget)
-    log_info "構建 market-data-bitget 鏡像..."
-    docker build -t "$REGISTRY/hft-market-data-bitget:$IMAGE_TAG" \
-        -f "$DOCKER_DIR/Dockerfile.market-data" \
-        --build-arg EXCHANGE=bitget .
-
-    # Market Data (Binance)
-    log_info "構建 market-data-binance 鏡像..."
-    docker build -t "$REGISTRY/hft-market-data-binance:$IMAGE_TAG" \
-        -f "$DOCKER_DIR/Dockerfile.market-data" \
-        --build-arg EXCHANGE=binance .
-
-    # Sentinel
-    log_info "構建 sentinel 鏡像..."
-    docker build -t "$REGISTRY/hft-sentinel:$IMAGE_TAG" \
-        -f "$DOCKER_DIR/Dockerfile.sentinel" .
-
     log_info "所有鏡像構建完成!"
 }
 
@@ -94,9 +77,6 @@ push_images() {
     log_info "推送鏡像到 Registry: $REGISTRY..."
 
     docker push "$REGISTRY/hft-trading:$IMAGE_TAG"
-    docker push "$REGISTRY/hft-market-data-bitget:$IMAGE_TAG"
-    docker push "$REGISTRY/hft-market-data-binance:$IMAGE_TAG"
-    docker push "$REGISTRY/hft-sentinel:$IMAGE_TAG"
 
     log_info "所有鏡像推送完成!"
 }
@@ -138,22 +118,6 @@ deploy_k8s() {
     require_configmap_key alpha-deployment-envelope bundle.json
     require_configmap_key runtime-deployment-authority policy.json
     require_configmap_key runtime-deployment-authority trusted-keys.json
-
-    log_info "部署基礎設施..."
-    envsubst '${AWS_ACCOUNT_ID}' < "$K8S_DIR/infrastructure.yaml" | kubectl apply -f -
-
-    # 等待基礎設施就緒
-    log_info "等待 Redis 就緒..."
-    kubectl -n "$NAMESPACE" rollout status statefulset/redis --timeout=120s
-
-    log_info "等待 ClickHouse 就緒..."
-    kubectl -n "$NAMESPACE" rollout status statefulset/clickhouse --timeout=180s
-
-    log_info "部署 Sentinel..."
-    envsubst '${ECR_REGISTRY} ${IMAGE_TAG}' < "$K8S_DIR/sentinel.yaml" | kubectl apply -f -
-
-    log_info "部署 Market Data 服務..."
-    envsubst '${ECR_REGISTRY} ${IMAGE_TAG}' < "$K8S_DIR/market-data.yaml" | kubectl apply -f -
 
     log_info "部署 Trading Engine..."
     envsubst '${ECR_REGISTRY} ${IMAGE_TAG}' < "$K8S_DIR/trading-engine.yaml" | kubectl apply -f -

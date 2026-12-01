@@ -6,7 +6,6 @@ These pages describe the deterministic Rust runtime and its bounded Loop Enginee
 
 - [Runtime and research architecture](../ARCHITECTURE.md)
 - [Loop Engineer Alpha Harness](../alpha-harness/README.md)
-- [System architecture summary](architecture/SYSTEM_ARCHITECTURE.md)
 - [Production deployment contract](../deployment/PRODUCTION_DEPLOYMENT.md)
 - [Build and release gates](guides/RUST_BUILD_RELEASE.md)
 - [Runtime configuration schema](config/SCHEMA_V2.md)

@@ -9,10 +9,6 @@ ROOT = File.expand_path('../..', __dir__)
 RUST = File.join(ROOT, 'rust_hft')
 REGISTRY = JSON.parse(File.read(File.join(RUST, 'workspaces.json')))
 ENTRANCES = REGISTRY.fetch('workspaces').map { |owner| owner.fetch('manifest') }.to_set
-UNIMPLEMENTED = {
-  'rust_hft/deployment/docker/Dockerfile.market-data' => 'adapter-${EXCHANGE}',
-  'rust_hft/deployment/docker/Dockerfile.sentinel' => 'hft-sentinel'
-}.freeze
 
 def tracked(pattern)
   output, status = Open3.capture2('git', '-C', ROOT, 'ls-files', pattern)
@@ -118,28 +114,15 @@ def check_recipe(path, source, packages)
         raise "#{path}: Cargo target directory is implicit" unless target && target.start_with?('/')
         directories << target
         selections = tokens.each_index.select { |i| %w[-p --package].include?(tokens[i]) }.map { |i| tokens.fetch(i + 1) }
-        if manifest == '$owner'
-          raise "#{path}: unknown Docker TARGET is admitted" unless body.include?('exit 2')
-          routes = {}
-          body.scan(/([a-z|]+)\)\s+owner=([a-z-]+\/Cargo\.toml)/).each do |labels, owner|
-            labels.split('|').each { |label| routes[label] = owner }
-          end
-          {'hft-live' => 'runtime/Cargo.toml', 'hft-paper' => 'runtime/Cargo.toml',
-           'hft-collector' => 'data-pipelines/Cargo.toml'}.each do |package, expected|
-            raise "#{path}: wrong dynamic owner for #{package}" unless packages[package] == expected && routes[package.delete_prefix('hft-')] == expected
-          end
-          raise "#{path}: dynamic Docker target builds extra binaries" unless tokens.include?('--bin') && tokens.include?('hft-${TARGET}')
-        else
-          absolute_manifest = File.expand_path(manifest, cwd)
-          manifest = if rust_root && absolute_manifest.start_with?("#{rust_root}/")
-                       absolute_manifest.delete_prefix("#{rust_root}/")
-                     else
-                       absolute_manifest.sub(%r{\A/(?:app|work)/}, '')
-                     end
-          raise "#{path}: unregistered Docker manifest #{manifest}" unless ENTRANCES.include?(manifest)
-          selections.each do |package|
-            raise "#{path}: #{package} has wrong owner #{manifest}" unless packages[package] == manifest
-          end
+        absolute_manifest = File.expand_path(manifest, cwd)
+        manifest = if rust_root && absolute_manifest.start_with?("#{rust_root}/")
+                     absolute_manifest.delete_prefix("#{rust_root}/")
+                   else
+                     absolute_manifest.sub(%r{\A/(?:app|work)/}, '')
+                   end
+        raise "#{path}: unregistered Docker manifest #{manifest}" unless ENTRANCES.include?(manifest)
+        selections.each do |package|
+          raise "#{path}: #{package} has wrong owner #{manifest}" unless packages[package] == manifest
         end
         raise "#{path}: Cargo resolution is unlocked" unless tokens.include?('--locked')
         commands += 1
@@ -193,21 +176,13 @@ end
 checked = 0
 recipes.each do |path|
   source = File.read(File.join(ROOT, path))
-  if UNIMPLEMENTED.key?(path)
-    missing = UNIMPLEMENTED.fetch(path)
-    default_exchange = source[/^ARG EXCHANGE=([^\s]+)/, 1]
-    literal_package = missing.sub('${EXCHANGE}', default_exchange || '')
-    abort "legacy classification became stale: #{path}" if packages.key?(literal_package)
-    puts "UNIMPLEMENTED existing recipe: #{path} references #{missing}; no executable target exists"
-    next
-  end
   check_recipe(path, source, packages)
   checked += 1
 end
 
 rejected = 0
 if ARGV == ['--self-test']
-  path = 'rust_hft/docker/Dockerfile'
+  path = 'rust_hft/deployment/docker/Dockerfile.trading'
   source = File.read(File.join(ROOT, path))
   mutations = {
     'old copy path' => source.sub('CARGO_TARGET_DIR=/work/target', 'CARGO_TARGET_DIR=/work/runtime/target'),
@@ -223,16 +198,6 @@ if ARGV == ['--self-test']
       next
     end
     abort "invalid Docker contract accepted: #{name}"
-  end
-  dynamic_path = 'deploy/Dockerfile.hft'
-  dynamic = File.read(File.join(ROOT, dynamic_path))
-  swapped = dynamic.sub('live|paper) owner=runtime/Cargo.toml', 'live|paper) owner=data-pipelines/Cargo.toml')
-  begin
-    check_recipe(dynamic_path, swapped, packages)
-  rescue RuntimeError
-    rejected += 1
-  else
-    abort 'swapped dynamic Docker owner was admitted'
   end
   data_path = 'deployment/aliyun/research/Dockerfile.research-data'
   data_source = File.read(File.join(ROOT, data_path))

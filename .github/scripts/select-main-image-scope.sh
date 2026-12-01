@@ -10,7 +10,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 # Workflow policy/history is not an input to these runtime images. Filtering
 # it also avoids needing retired CI path mappings to plan cumulative image work.
-git diff --no-renames --name-only "$base" "$head" -- rust_hft/ deploy/ .dockerignore .cargo/ >"$tmp/paths"
+git diff --no-renames --name-only "$base" "$head" -- rust_hft/ .dockerignore .cargo/ >"$tmp/paths"
 args=()
 [[ -z $metadata ]] || args+=(--metadata "$metadata")
 GITHUB_REF=refs/heads/main bash "$root/select-rust-ci-scope.sh" --event push --base "$base" --head "$head" \
