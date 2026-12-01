@@ -20,7 +20,7 @@
 use chrono::{DateTime, Duration, Utc};
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
-use sqlx::PgPool;
+use sqlx_postgres::PgPool;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tracing::info;
@@ -38,8 +38,8 @@ const WARMUP_MINUTES: i64 = 30;
 
 fn binance_identity_for_market_type(
     market_type: &str,
-) -> Result<(&'static str, &'static str), sqlx::Error> {
-    canonical_binance_identity(market_type).map_err(sqlx::Error::InvalidArgument)
+) -> Result<(&'static str, &'static str), sqlx_core::error::Error> {
+    canonical_binance_identity(market_type).map_err(sqlx_core::error::Error::InvalidArgument)
 }
 
 const BINANCE_PRICE_SAMPLED_QUERY: &str = r#"
@@ -249,7 +249,7 @@ fn accept_monotonic_source_time(
 }
 
 /// One persisted reference-price tick from the canonical or legacy capture.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone)]
 pub struct ReferencePriceTick {
     pub symbol: String,
     pub source: String,
@@ -261,8 +261,24 @@ pub struct ReferencePriceTick {
     pub is_carried_forward: bool,
 }
 
+impl<'r> sqlx_core::from_row::FromRow<'r, sqlx_postgres::PgRow> for ReferencePriceTick {
+    fn from_row(row: &'r sqlx_postgres::PgRow) -> Result<Self, sqlx_core::error::Error> {
+        use sqlx_core::row::Row as _;
+        Ok(Self {
+            symbol: row.try_get("symbol")?,
+            source: row.try_get("source")?,
+            asset_class: row.try_get("asset_class")?,
+            price: row.try_get("price")?,
+            full_accuracy_value: row.try_get("full_accuracy_value")?,
+            price_time: row.try_get("price_time")?,
+            received_at: row.try_get("received_at")?,
+            is_carried_forward: row.try_get("is_carried_forward")?,
+        })
+    }
+}
+
 /// One persisted sports-state event from `sports_state_events`.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone)]
 pub struct SportsStateEventRow {
     pub game_id: String,
     pub league: String,
@@ -281,7 +297,30 @@ pub struct SportsStateEventRow {
     pub source: String,
 }
 
-#[derive(Debug, Clone, sqlx::FromRow)]
+impl<'r> sqlx_core::from_row::FromRow<'r, sqlx_postgres::PgRow> for SportsStateEventRow {
+    fn from_row(row: &'r sqlx_postgres::PgRow) -> Result<Self, sqlx_core::error::Error> {
+        use sqlx_core::row::Row as _;
+        Ok(Self {
+            game_id: row.try_get("game_id")?,
+            league: row.try_get("league")?,
+            slug: row.try_get("slug")?,
+            home_team: row.try_get("home_team")?,
+            away_team: row.try_get("away_team")?,
+            status: row.try_get("status")?,
+            period: row.try_get("period")?,
+            score: row.try_get("score")?,
+            elapsed: row.try_get("elapsed")?,
+            live: row.try_get("live")?,
+            ended: row.try_get("ended")?,
+            finished_at: row.try_get("finished_at")?,
+            event_time: row.try_get("event_time")?,
+            received_at: row.try_get("received_at")?,
+            source: row.try_get("source")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
 struct EventMetadataRow {
     market_slug: String,
     symbol: Option<String>,
@@ -290,6 +329,21 @@ struct EventMetadataRow {
     up_token_id: Option<String>,
     down_token_id: Option<String>,
     price_to_beat: Option<Decimal>,
+}
+
+impl<'r> sqlx_core::from_row::FromRow<'r, sqlx_postgres::PgRow> for EventMetadataRow {
+    fn from_row(row: &'r sqlx_postgres::PgRow) -> Result<Self, sqlx_core::error::Error> {
+        use sqlx_core::row::Row as _;
+        Ok(Self {
+            market_slug: row.try_get("market_slug")?,
+            symbol: row.try_get("symbol")?,
+            end_time: row.try_get("end_time")?,
+            start_time: row.try_get("start_time")?,
+            up_token_id: row.try_get("up_token_id")?,
+            down_token_id: row.try_get("down_token_id")?,
+            price_to_beat: row.try_get("price_to_beat")?,
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -310,7 +364,7 @@ pub async fn load_from_database(
     symbols: &[String],
     from: DateTime<Utc>,
     to: DateTime<Utc>,
-) -> Result<Vec<MarketUpdate>, sqlx::Error> {
+) -> Result<Vec<MarketUpdate>, sqlx_core::error::Error> {
     load_from_database_with_options(pool, symbols, from, to, &HistoricalLoadOptions::default())
         .await
 }
@@ -323,7 +377,7 @@ pub async fn load_from_database_with_options(
     from: DateTime<Utc>,
     to: DateTime<Utc>,
     options: &HistoricalLoadOptions,
-) -> Result<Vec<MarketUpdate>, sqlx::Error> {
+) -> Result<Vec<MarketUpdate>, sqlx_core::error::Error> {
     Ok(
         load_from_database_with_options_and_source_clocks(pool, symbols, from, to, options)
             .await?
@@ -340,7 +394,7 @@ pub async fn load_from_database_with_options_and_source_clocks(
     from: DateTime<Utc>,
     to: DateTime<Utc>,
     options: &HistoricalLoadOptions,
-) -> Result<HistoricalLoadBatch, sqlx::Error> {
+) -> Result<HistoricalLoadBatch, sqlx_core::error::Error> {
     let (binance_market_type, binance_venue) =
         binance_identity_for_market_type(&options.binance_market_type)?;
     let mut updates: Vec<MarketUpdate> = Vec::new();
@@ -483,7 +537,7 @@ async fn load_spot_prices(
     binance_venue: &str,
     updates: &mut Vec<MarketUpdate>,
     source_clocks: &mut Vec<BinanceSourceClock>,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), sqlx_core::error::Error> {
     let sample_secs = sample_secs.max(1) as i64;
     let rows: Vec<(
         DateTime<Utc>,
@@ -492,7 +546,7 @@ async fn load_spot_prices(
         Decimal,
         Option<String>,
         Option<String>,
-    )> = sqlx::query_as(BINANCE_PRICE_SAMPLED_QUERY)
+    )> = sqlx_core::query_as::query_as(BINANCE_PRICE_SAMPLED_QUERY)
         .bind(symbols)
         .bind(from)
         .bind(to)
@@ -541,7 +595,7 @@ async fn load_agg_trades(
     binance_venue: &str,
     updates: &mut Vec<MarketUpdate>,
     source_clocks: &mut Vec<BinanceSourceClock>,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), sqlx_core::error::Error> {
     // Aggregate to at most one row per aggressor side in each 5-second bucket.
     // AggTrade volume can reach millions of rows per hour; the strategy only
     // needs signed and gross flow, not tick-level granularity. Each aggregate
@@ -557,7 +611,7 @@ async fn load_agg_trades(
         Decimal,
         Decimal,
         bool,
-    )> = sqlx::query_as(BINANCE_AGG_TRADE_SAMPLED_QUERY)
+    )> = sqlx_core::query_as::query_as(BINANCE_AGG_TRADE_SAMPLED_QUERY)
         .bind(symbols)
         .bind(from)
         .bind(to)
@@ -621,8 +675,8 @@ pub async fn load_reference_price_ticks(
     symbols: &[String],
     from: DateTime<Utc>,
     to: DateTime<Utc>,
-) -> Result<Vec<ReferencePriceTick>, sqlx::Error> {
-    sqlx::query_as(REFERENCE_PRICE_TICKS_QUERY)
+) -> Result<Vec<ReferencePriceTick>, sqlx_core::error::Error> {
+    sqlx_core::query_as::query_as(REFERENCE_PRICE_TICKS_QUERY)
         .bind(
             &symbols
                 .iter()
@@ -641,7 +695,7 @@ pub async fn load_reference_price_updates(
     symbols: &[String],
     from: DateTime<Utc>,
     to: DateTime<Utc>,
-) -> Result<Vec<MarketUpdate>, sqlx::Error> {
+) -> Result<Vec<MarketUpdate>, sqlx_core::error::Error> {
     let rows = load_reference_price_ticks(pool, symbols, from, to).await?;
 
     info!(
@@ -670,8 +724,8 @@ pub async fn load_sports_state_events(
     pool: &PgPool,
     from: DateTime<Utc>,
     to: DateTime<Utc>,
-) -> Result<Vec<MarketUpdate>, sqlx::Error> {
-    let rows: Vec<SportsStateEventRow> = sqlx::query_as(
+) -> Result<Vec<MarketUpdate>, sqlx_core::error::Error> {
+    let rows: Vec<SportsStateEventRow> = sqlx_core::query_as::query_as(
         r#"
         SELECT
             game_id,
@@ -741,12 +795,12 @@ async fn load_token_mappings(
     symbols: &[String],
     from: DateTime<Utc>,
     to: DateTime<Utc>,
-) -> Result<TokenMap, sqlx::Error> {
+) -> Result<TokenMap, sqlx_core::error::Error> {
     let mut map = TokenMap::new();
 
     // Extract token IDs from JSONB structure: raw_market->'markets'->0->>'clobTokenIds'
     // clobTokenIds is stored as a JSON string, so we use ->> then cast to jsonb
-    let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+    let rows: Vec<(String, String, Option<String>)> = sqlx_core::query_as::query_as(
         r#"
         SELECT
             market_slug,
@@ -791,7 +845,7 @@ async fn load_pm_quotes(
     from: DateTime<Utc>,
     to: DateTime<Utc>,
     updates: &mut Vec<MarketUpdate>,
-) -> Result<PmQuoteLoadStats, sqlx::Error> {
+) -> Result<PmQuoteLoadStats, sqlx_core::error::Error> {
     let token_ids: Vec<String> = token_map.keys().cloned().collect();
     if token_ids.is_empty() {
         return Ok(PmQuoteLoadStats::default());
@@ -812,7 +866,7 @@ async fn load_pm_quotes(
         Option<Decimal>,
         Option<Decimal>,
         Option<Decimal>,
-    )> = sqlx::query_as(
+    )> = sqlx_core::query_as::query_as(
         r#"
         SELECT DISTINCT ON (date_trunc('second', received_at), token_id)
                received_at, token_id, best_bid, best_ask, bid_size, ask_size
@@ -887,7 +941,7 @@ async fn load_pm_quotes_from_snapshots(
     to: DateTime<Utc>,
     sample_secs: u32,
     updates: &mut Vec<MarketUpdate>,
-) -> Result<PmQuoteLoadStats, sqlx::Error> {
+) -> Result<PmQuoteLoadStats, sqlx_core::error::Error> {
     let token_ids: Vec<String> = token_map.keys().cloned().collect();
     if token_ids.is_empty() {
         return Ok(PmQuoteLoadStats::default());
@@ -896,7 +950,7 @@ async fn load_pm_quotes_from_snapshots(
 
     // Downsample before transferring JSONB so full-day reviews do not load every
     // snapshot. Preserve every level in each selected book.
-    let rows: Vec<(DateTime<Utc>, String, Value, Value)> = sqlx::query_as(
+    let rows: Vec<(DateTime<Utc>, String, Value, Value)> = sqlx_core::query_as::query_as(
         r#"
         WITH sampled AS (
             SELECT DISTINCT ON (snapshot.token_id, snapshot.bucket)
@@ -1012,7 +1066,7 @@ async fn load_l2_data(
     binance_venue: &str,
     updates: &mut Vec<MarketUpdate>,
     source_clocks: &mut Vec<BinanceSourceClock>,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), sqlx_core::error::Error> {
     let sample_secs = sample_secs.max(1) as i64;
     let rows: Vec<(
         DateTime<Utc>,
@@ -1024,7 +1078,7 @@ async fn load_l2_data(
         i32,
         Decimal,
         Decimal,
-    )> = match sqlx::query_as(BINANCE_LOB_SAMPLED_QUERY)
+    )> = match sqlx_core::query_as::query_as(BINANCE_LOB_SAMPLED_QUERY)
         .bind(symbols)
         .bind(from)
         .bind(to)
@@ -1194,11 +1248,11 @@ async fn load_events(
     to: DateTime<Utc>,
     require_official_settlement: bool,
     updates: &mut Vec<MarketUpdate>,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), sqlx_core::error::Error> {
     // Extract token IDs from JSONB: raw_market->'markets'->0->>'clobTokenIds'
     // clobTokenIds is stored as a JSON string, so we use ->> then cast to jsonb
     // First token is UP, second is DOWN
-    let rows: Vec<EventMetadataRow> = sqlx::query_as(
+    let rows: Vec<EventMetadataRow> = sqlx_core::query_as::query_as(
         r#"
         SELECT
             market_slug,
@@ -1228,7 +1282,7 @@ async fn load_events(
     if require_official_settlement {
         let (discovered, resolved) = official_settlement_coverage(&rows, &settlement_prices);
         if resolved != discovered {
-            return Err(sqlx::Error::Protocol(format!(
+            return Err(sqlx_core::error::Error::Protocol(format!(
                 "official settlement coverage is incomplete: resolved={resolved}, discovered={discovered}"
             )));
         }
@@ -1361,12 +1415,12 @@ fn resolve_up_won_from_settlements(
 async fn load_event_settlement_prices(
     pool: &PgPool,
     event_ids: &[String],
-) -> Result<HashMap<(String, String), Decimal>, sqlx::Error> {
+) -> Result<HashMap<(String, String), Decimal>, sqlx_core::error::Error> {
     if event_ids.is_empty() {
         return Ok(HashMap::new());
     }
 
-    let rows: Vec<(Option<String>, String, Option<Decimal>)> = sqlx::query_as(
+    let rows: Vec<(Option<String>, String, Option<Decimal>)> = sqlx_core::query_as::query_as(
         r#"
         SELECT market_slug, token_id, settled_price
         FROM pm_token_settlements

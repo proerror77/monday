@@ -9,7 +9,7 @@ description = "Market-data collection, discovery, and scanning infrastructure fo
 
 [features]
 default = []
-audit = ["dep:sqlx"]
+audit = ["dep:sqlx-core", "dep:sqlx-postgres"]
 live = [
     "audit",
     "dep:adapter-binance-data",
@@ -45,7 +45,8 @@ secrecy = { version = "0.10", features = ["serde"], optional = true }
 serde.workspace = true
 serde_json = { workspace = true, features = ["arbitrary_precision"] }
 sha2.workspace = true
-sqlx = { workspace = true, features = ["runtime-tokio-rustls", "postgres", "chrono", "rust_decimal", "json"], optional = true }
+sqlx-core = { workspace = true, optional = true }
+sqlx-postgres = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }
 tokio-tungstenite = { version = "0.28.0", features = ["rustls-tls-native-roots"], optional = true }
 tracing.workspace = true

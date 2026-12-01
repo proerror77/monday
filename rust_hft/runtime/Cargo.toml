@@ -7,7 +7,7 @@ default-members = ["..", "../market-core/engine", "../market-core/runtime", "../
 serde = { version = "1.0", features = ["derive", "rc"] }
 thiserror = "2.0"
 sha2 = "0.10"
-ed25519-dalek = "2"
+ed25519-dalek = { version = "3", features = ["alloc"] }
 hex = "0.4"
 fs4 = "1.1.0"
 tokio = { version = "1.0", default-features = false }
@@ -67,4 +67,9 @@ codegen-units = 1
 debug = false
 
 [patch.crates-io]
+alloy = { path = "../patches/alloy" }
+alloy-primitives = { path = "../patches/alloy-primitives" }
+alloy-signer = { path = "../patches/alloy-signer" }
+alloy-signer-local = { path = "../patches/alloy-signer-local" }
+ed25519-dalek = { path = "../patches/ed25519-dalek" }
 rust_decimal = { git = "https://github.com/proerror77/monday-rust-decimal-security-694", rev = "4f7bc6f02d7920b6416988914ae86d25f6670b22" }

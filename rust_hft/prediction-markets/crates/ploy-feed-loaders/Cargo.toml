@@ -12,7 +12,8 @@ chrono.workspace = true
 ploy-market-contracts.workspace = true
 rust_decimal.workspace = true
 serde_json.workspace = true
-sqlx = { workspace = true, features = ["runtime-tokio-rustls", "postgres", "chrono", "rust_decimal", "json"] }
+sqlx-core.workspace = true
+sqlx-postgres.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]

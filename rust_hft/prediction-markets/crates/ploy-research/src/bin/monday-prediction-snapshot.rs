@@ -42,7 +42,7 @@ use ploy_research::{
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use sqlx::postgres::PgPoolOptions;
+use sqlx_postgres::PgPoolOptions;
 
 const VERIFIED_ARTIFACT_VALUE_FLAGS: [&str; 6] = [
     "--segment",

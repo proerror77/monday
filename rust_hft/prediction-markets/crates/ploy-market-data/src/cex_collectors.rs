@@ -18,7 +18,7 @@ use data::binance_usdm_reference::{
 use futures::{SinkExt, StreamExt};
 use rust_decimal::Decimal;
 use serde_json::Value;
-use sqlx::PgPool;
+use sqlx_postgres::PgPool;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tracing::{error, info, warn};
 
@@ -38,7 +38,7 @@ pub enum CexCollectorError {
     #[error("CEX JSON payload failed: {0}")]
     Json(#[from] serde_json::Error),
     #[error("CEX database write failed: {0}")]
-    Database(#[from] sqlx::Error),
+    Database(#[from] sqlx_core::error::Error),
 }
 
 type Result<T> = std::result::Result<T, CexCollectorError>;
@@ -959,7 +959,7 @@ fn heartbeat_message(exchange: &str) -> Option<Message> {
 
 async fn persist_tick(pool: &PgPool, tick: &NormalizedTick) -> Result<()> {
     let received_at = tick.received_at;
-    sqlx::query(
+    sqlx_core::query::query(
         r#"INSERT INTO cex_public_market_ticks (
             exchange, market_type, symbol, exchange_symbol, kind, event_time,
             update_id, sequence_id, mark_price, index_price, funding_rate,

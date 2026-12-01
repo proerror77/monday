@@ -10,7 +10,7 @@ use ploy_strategy_bundles::config::MarketDataSource;
 use ploy_strategy_bundles::{
     Feed, FullConfig, LiveFeed, RecordingFeed, RuntimeMode, StrategyLogic,
 };
-use sqlx::postgres::PgPoolOptions;
+use sqlx_postgres::PgPoolOptions;
 use std::env;
 use std::sync::Arc;
 use tokio::sync::broadcast;
@@ -47,7 +47,7 @@ async fn run_live_or_dry_run(
     portfolio_core::prediction::TradingRuntimeSnapshot,
 ) {
     let db_url = env::var("DATABASE_URL").ok();
-    let db_pool: Option<sqlx::PgPool> = match db_url.as_deref() {
+    let db_pool: Option<sqlx_postgres::PgPool> = match db_url.as_deref() {
         Some(url) => match PgPoolOptions::new().max_connections(5).connect(url).await {
             Ok(pool) => {
                 info!("DB connected — market metadata and quotes will be persisted");

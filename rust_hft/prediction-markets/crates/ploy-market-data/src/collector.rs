@@ -25,8 +25,9 @@ use polymarket_client_sdk::rtds::{Client as RtdsClient, Subscription};
 use polymarket_client_sdk::ws::config::{Config as PolymarketWsConfig, ReconnectConfig};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use sqlx::types::Json;
-use sqlx::{PgPool, QueryBuilder};
+use sqlx_core::query_builder::QueryBuilder;
+use sqlx_core::types::Json;
+use sqlx_postgres::PgPool;
 use tokio::sync::mpsc::error::{TryRecvError, TrySendError};
 use tokio::sync::{mpsc, Mutex, RwLock};
 use tokio::time::sleep;
@@ -323,8 +324,8 @@ async fn fetch_official_market_settlements(
 async fn clear_unofficial_market_settlements(
     pool: &PgPool,
     market_id: &str,
-) -> Result<u64, sqlx::Error> {
-    sqlx::query(
+) -> Result<u64, sqlx_core::error::Error> {
+    sqlx_core::query::query(
         r#"
         UPDATE pm_token_settlements
         SET settled_price = NULL,
@@ -930,7 +931,7 @@ impl QuoteCollector {
     }
 
     /// Query database for active markets.
-    async fn get_active_markets(&self) -> Result<Vec<ActiveMarket>, sqlx::Error> {
+    async fn get_active_markets(&self) -> Result<Vec<ActiveMarket>, sqlx_core::error::Error> {
         // Build IN clause dynamically
         let placeholders: Vec<String> = (1..=self.config.symbols.len())
             .map(|i| format!("${}", i))
@@ -960,7 +961,7 @@ impl QuoteCollector {
 
         info!(symbols = ?self.config.symbols, "Querying active markets");
 
-        let mut q = sqlx::query_as::<_, ActiveMarketRow>(&query);
+        let mut q = sqlx_core::query_as::query_as::<_, ActiveMarketRow>(&query);
         for symbol in &self.config.symbols {
             q = q.bind(symbol);
         }
@@ -998,7 +999,7 @@ impl QuoteCollector {
                 // Query tokens from events that expired in the last 2 hours
                 // but don't yet have settlement data. This catches all recently
                 // expired events regardless of whether they were in the active list.
-                let rows: Vec<(String, String, String)> = sqlx::query_as(
+                let rows: Vec<(String, String, String)> = sqlx_core::query_as::query_as(
                     r#"
                     SELECT
                         market_slug,
@@ -1061,7 +1062,7 @@ impl QuoteCollector {
                             continue;
                         }
 
-                        let result = sqlx::query(
+                        let result = sqlx_core::query::query(
                             r#"
                             INSERT INTO pm_token_settlements (
                                 token_id, market_slug, outcome,
@@ -1233,7 +1234,8 @@ impl QuoteCollector {
                     symbols.len() + 2,
                 );
 
-                let mut q = sqlx::query_as::<_, (String, String, DateTime<Utc>)>(&query);
+                let mut q =
+                    sqlx_core::query_as::query_as::<_, (String, String, DateTime<Utc>)>(&query);
                 for symbol in &symbols {
                     q = q.bind(symbol);
                 }
@@ -1278,7 +1280,7 @@ impl QuoteCollector {
 
                     if let Some(price) = price {
                         // Update database
-                        let result = sqlx::query(
+                        let result = sqlx_core::query::query(
                             "UPDATE pm_market_metadata SET price_to_beat = $1 WHERE market_slug = $2"
                         )
                         .bind(price)
@@ -1325,7 +1327,6 @@ struct ActiveMarket {
 }
 
 /// Database row for active market query.
-#[derive(sqlx::FromRow)]
 struct ActiveMarketRow {
     market_slug: String,
     symbol: String,
@@ -1335,13 +1336,27 @@ struct ActiveMarketRow {
     down_token: String,
 }
 
+impl<'r> sqlx_core::from_row::FromRow<'r, sqlx_postgres::PgRow> for ActiveMarketRow {
+    fn from_row(row: &'r sqlx_postgres::PgRow) -> Result<Self, sqlx_core::error::Error> {
+        use sqlx_core::row::Row as _;
+        Ok(Self {
+            market_slug: row.try_get("market_slug")?,
+            symbol: row.try_get("symbol")?,
+            start_time: row.try_get("start_time")?,
+            end_time: row.try_get("end_time")?,
+            up_token: row.try_get("up_token")?,
+            down_token: row.try_get("down_token")?,
+        })
+    }
+}
+
 /// Persist raw orderbook snapshots and derived top-of-book quotes in one
 /// transaction. Batching avoids one transaction and two SQL round trips per
 /// WebSocket book update, which is expensive on the small tango-1-1 host.
 async fn persist_book_updates(
     pool: &PgPool,
     jobs: &[BookPersistJob],
-) -> Result<PersistResult, sqlx::Error> {
+) -> Result<PersistResult, sqlx_core::error::Error> {
     if jobs.is_empty() {
         return Ok(PersistResult::default());
     }

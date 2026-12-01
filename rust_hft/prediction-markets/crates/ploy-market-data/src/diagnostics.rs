@@ -9,7 +9,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "audit")]
-use sqlx::{postgres::PgPoolOptions, PgConnection, PgPool};
+use sqlx_postgres::{PgConnection, PgPool, PgPoolOptions};
 #[cfg(feature = "audit")]
 use std::time::{Duration as StdDuration, Instant};
 
@@ -968,21 +968,22 @@ async fn query_time_series_coverage(
     request: &PredictionMarketDataAuditRequest,
     spec: &TimeSeriesSpec,
     symbol: &str,
-) -> Result<TimeSeriesCoverageObservation, sqlx::Error> {
+) -> Result<TimeSeriesCoverageObservation, sqlx_core::error::Error> {
     let started = Instant::now();
     let filter_symbol = if spec.reference_symbol {
         reference_symbol(symbol)
     } else {
         symbol.to_string()
     };
-    let row: CoverageRow = sqlx::query_as(&time_series_coverage_sql(spec.raw_source_sql))
-        .bind(filter_symbol)
-        .bind(request.coverage_start().unwrap_or(request.snapshot_start))
-        .bind(request.snapshot_end)
-        .bind(request.bucket_secs)
-        .bind(request.maximum_source_delay_secs)
-        .fetch_one(&mut *connection)
-        .await?;
+    let row: CoverageRow =
+        sqlx_core::query_as::query_as(&time_series_coverage_sql(spec.raw_source_sql))
+            .bind(filter_symbol)
+            .bind(request.coverage_start().unwrap_or(request.snapshot_start))
+            .bind(request.snapshot_end)
+            .bind(request.bucket_secs)
+            .bind(request.maximum_source_delay_secs)
+            .fetch_one(&mut *connection)
+            .await?;
     Ok(coverage_observation(
         spec.surface,
         symbol,
@@ -1111,9 +1112,9 @@ async fn query_pm_orderbook_coverage(
     connection: &mut PgConnection,
     request: &PredictionMarketDataAuditRequest,
     symbol: &str,
-) -> Result<TimeSeriesCoverageObservation, sqlx::Error> {
+) -> Result<TimeSeriesCoverageObservation, sqlx_core::error::Error> {
     let started = Instant::now();
-    let row: CoverageRow = sqlx::query_as(PM_ORDERBOOK_COVERAGE_SQL)
+    let row: CoverageRow = sqlx_core::query_as::query_as(PM_ORDERBOOK_COVERAGE_SQL)
         .bind(symbol)
         .bind(request.coverage_start().unwrap_or(request.snapshot_start))
         .bind(request.snapshot_end)
@@ -1204,9 +1205,9 @@ async fn query_settlement_completeness(
     connection: &mut PgConnection,
     request: &PredictionMarketDataAuditRequest,
     symbol: &str,
-) -> Result<EventCompletenessObservation, sqlx::Error> {
+) -> Result<EventCompletenessObservation, sqlx_core::error::Error> {
     let started = Instant::now();
-    let row: (i64, i64, i64, i64) = sqlx::query_as(PM_SETTLEMENT_COMPLETENESS_SQL)
+    let row: (i64, i64, i64, i64) = sqlx_core::query_as::query_as(PM_SETTLEMENT_COMPLETENESS_SQL)
         .bind(symbol)
         .bind(request.snapshot_start)
         .bind(request.snapshot_end)
@@ -1225,8 +1226,10 @@ async fn query_settlement_completeness(
 }
 
 #[cfg(feature = "audit")]
-async fn reset_audit_session(connection: &mut sqlx::pool::PoolConnection<sqlx::Postgres>) -> bool {
-    if sqlx::query("RESET ALL")
+async fn reset_audit_session(
+    connection: &mut sqlx_core::pool::PoolConnection<sqlx_postgres::Postgres>,
+) -> bool {
+    if sqlx_core::query::query("RESET ALL")
         .execute(&mut **connection)
         .await
         .is_ok()
@@ -1261,12 +1264,12 @@ pub async fn audit_prediction_market_data(
             )
         }
     };
-    let read_only_configured = sqlx::query("SET default_transaction_read_only = on")
+    let read_only_configured = sqlx_core::query::query("SET default_transaction_read_only = on")
         .execute(&mut *connection)
         .await
         .is_ok();
     let read_only_verified = if read_only_configured {
-        sqlx::query_scalar::<_, String>("SHOW default_transaction_read_only")
+        sqlx_core::query_scalar::query_scalar::<_, String>("SHOW default_transaction_read_only")
             .fetch_one(&mut *connection)
             .await
             .is_ok_and(|value| value == "on")
@@ -1285,7 +1288,7 @@ pub async fn audit_prediction_market_data(
             )],
         );
     }
-    if sqlx::query("SET statement_timeout = '20s'")
+    if sqlx_core::query::query("SET statement_timeout = '20s'")
         .execute(&mut *connection)
         .await
         .is_err()
@@ -1397,7 +1400,7 @@ pub async fn check_database(db_url: &str) -> Result<(), Box<dyn std::error::Erro
         PM_SETTLEMENT_SURFACE,
     ];
     for table in tables {
-        let exists: bool = sqlx::query_scalar(
+        let exists: bool = sqlx_core::query_scalar::query_scalar(
             "SELECT EXISTS (SELECT FROM information_schema.tables WHERE table_schema = 'public' AND table_name = $1)",
         )
         .bind(table)

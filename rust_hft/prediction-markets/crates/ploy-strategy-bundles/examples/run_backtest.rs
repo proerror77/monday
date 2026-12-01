@@ -23,7 +23,7 @@ use ploy_strategy_bundles::{
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde_json::json;
-use sqlx::postgres::PgPoolOptions;
+use sqlx_postgres::PgPoolOptions;
 use std::collections::BTreeMap;
 use std::fs;
 use std::sync::Arc;

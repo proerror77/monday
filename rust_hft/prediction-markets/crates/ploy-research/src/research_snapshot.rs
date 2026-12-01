@@ -2889,13 +2889,13 @@ fn candidate_archive_files(
 
 #[cfg(feature = "db")]
 async fn load_pm_book_token_windows(
-    pool: &sqlx::PgPool,
+    pool: &sqlx_postgres::PgPool,
     symbols: &[String],
     start: DateTime<Utc>,
     end: DateTime<Utc>,
     sample_every_secs: i32,
-) -> Result<Vec<PmBookTokenWindow>, sqlx::Error> {
-    sqlx::query_as::<_, (String, String, String, DateTime<Utc>, DateTime<Utc>)>(
+) -> Result<Vec<PmBookTokenWindow>, sqlx_core::error::Error> {
+    sqlx_core::query_as::query_as::<_, (String, String, String, DateTime<Utc>, DateTime<Utc>)>(
         r#"
         SELECT DISTINCT
             m.market_slug,
@@ -3149,7 +3149,7 @@ struct OfficialBinaryOutcome {
 
 #[cfg(feature = "db")]
 async fn load_official_binary_outcomes(
-    pool: &sqlx::PgPool,
+    pool: &sqlx_postgres::PgPool,
     observations: &[FactorObservation],
 ) -> Result<HashMap<OfficialOutcomeKey, OfficialBinaryOutcome>> {
     let contracts = observations
@@ -3171,7 +3171,7 @@ async fn load_official_binary_outcomes(
 
 #[cfg(feature = "db")]
 async fn load_official_binary_outcomes_for_contracts(
-    connection: &mut sqlx::PgConnection,
+    connection: &mut sqlx_postgres::PgConnection,
     contracts: &[OfficialOutcomeKey],
 ) -> Result<HashMap<OfficialOutcomeKey, OfficialBinaryOutcome>> {
     let mut contracts = contracts.to_vec();
@@ -3193,7 +3193,7 @@ async fn load_official_binary_outcomes_for_contracts(
         .iter()
         .map(|(_, _, down_token_id)| down_token_id.clone())
         .collect::<Vec<_>>();
-    let rows: Vec<(String, String, String, bool, DateTime<Utc>)> = sqlx::query_as(
+    let rows: Vec<(String, String, String, bool, DateTime<Utc>)> = sqlx_core::query_as::query_as(
         r#"
         WITH requested(event_id, up_token_id, down_token_id) AS (
             SELECT *
@@ -3307,7 +3307,7 @@ fn bind_official_binary_outcomes(
 
 #[cfg(feature = "db")]
 pub async fn build_research_snapshot_from_database(
-    pool: &sqlx::PgPool,
+    pool: &sqlx_postgres::PgPool,
     options: ResearchSnapshotBuildOptions,
 ) -> Result<ResearchSnapshot> {
     use ploy_feed_loaders::{
@@ -4604,7 +4604,7 @@ mod tests {
         let database_url = std::env::var("PLOY_TEST_DATABASE_URL").expect(
             "PLOY_TEST_DATABASE_URL is required for the ignored PostgreSQL integration test",
         );
-        let pool = sqlx::PgPool::connect(&database_url)
+        let pool = sqlx_postgres::PgPool::connect(&database_url)
             .await
             .expect("connect to PostgreSQL fixture");
         let mut transaction = pool.begin().await.expect("begin PostgreSQL fixture");
@@ -4660,7 +4660,7 @@ mod tests {
             ),
         ];
         for (token_id, condition_id, market_id, market_slug, price, fetched_at) in fixtures {
-            sqlx::query(
+            sqlx_core::query::query(
                 r#"
                 INSERT INTO pm_token_settlements (
                     token_id, condition_id, market_id, market_slug, outcome,
@@ -4715,7 +4715,7 @@ mod tests {
         )));
 
         let correction_observed_at = resolved_at + chrono::Duration::microseconds(100);
-        sqlx::query(
+        sqlx_core::query::query(
             r#"
             UPDATE pm_token_settlements
             SET settled_price = CASE WHEN token_id = $1 THEN 0 ELSE 1 END,
@@ -4743,11 +4743,13 @@ mod tests {
             })
         );
 
-        sqlx::query("UPDATE pm_token_settlements SET settled_price = 0 WHERE token_id = $1")
-            .bind(&down_b)
-            .execute(&mut *transaction)
-            .await
-            .expect("make the second pair non-complementary");
+        sqlx_core::query::query(
+            "UPDATE pm_token_settlements SET settled_price = 0 WHERE token_id = $1",
+        )
+        .bind(&down_b)
+        .execute(&mut *transaction)
+        .await
+        .expect("make the second pair non-complementary");
         let non_complementary = load_official_binary_outcomes_for_contracts(
             &mut transaction,
             &[(event_b.clone(), up_b.clone(), down_b.clone())],

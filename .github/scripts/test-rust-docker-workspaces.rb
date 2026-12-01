@@ -30,10 +30,23 @@ tracked('rust_hft/**/Cargo.toml').each do |relative|
   block = block.split(/^\[/, 2)[0]
   name = block[/^name\s*=\s*"([^"]+)"/, 1]
   next unless name
-  # This checksum-documented native dependency is not an application owner.
+  # These checksum-documented local dependency patches are not application owners.
   if relative == 'rust_hft/native/libduckdb-sys/Cargo.toml'
     abort 'unexpected native patch package' unless name == 'libduckdb-sys' &&
       block.match?(/^version\s*=\s*"1\.10504\.0"/) && text.match?(/^\[workspace\]/)
+    next
+  end
+  expected_patch_versions = {
+    'rust_hft/patches/alloy/Cargo.toml' => ['alloy', '1.8.3'],
+    'rust_hft/patches/alloy-primitives/Cargo.toml' => ['alloy-primitives', '1.7.3'],
+    'rust_hft/patches/alloy-signer/Cargo.toml' => ['alloy-signer', '1.8.3'],
+    'rust_hft/patches/alloy-signer-local/Cargo.toml' => ['alloy-signer-local', '1.8.3'],
+    'rust_hft/patches/ed25519-dalek/Cargo.toml' => ['ed25519-dalek', '2.2.0']
+  }
+  if expected_patch_versions.key?(relative)
+    expected_name, expected_version = expected_patch_versions.fetch(relative)
+    abort "unexpected local patch package #{relative}" unless name == expected_name &&
+      block.match?(/^version\s*=\s*"#{Regexp.escape(expected_version)}"/) && text.match?(/^\[workspace\]/)
     next
   end
   declared = block[/^workspace\s*=\s*"([^"]+)"/, 1]

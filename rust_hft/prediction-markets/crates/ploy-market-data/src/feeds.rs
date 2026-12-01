@@ -21,7 +21,7 @@ use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::Value;
-use sqlx::PgPool;
+use sqlx_postgres::PgPool;
 use tokio::sync::broadcast;
 use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, error, info, warn};
@@ -216,7 +216,7 @@ pub fn spawn_db_spot_feed_for_market(
 
             // Fetch latest price per symbol from binance_price_ticks
             let rows: Vec<(String, rust_decimal::Decimal, chrono::DateTime<chrono::Utc>)> =
-                match sqlx::query_as(
+                match sqlx_core::query_as::query_as(
                     r#"
                     SELECT DISTINCT ON (symbol) symbol, price, trade_time
                     FROM binance_price_ticks
@@ -312,7 +312,7 @@ pub fn spawn_db_aggtrade_feed_for_market(
                 rust_decimal::Decimal,
                 bool,
                 chrono::DateTime<chrono::Utc>,
-            )> = match sqlx::query_as(
+            )> = match sqlx_core::query_as::query_as(
                 r#"
                 SELECT symbol, agg_trade_id, price, quantity, is_buyer_maker, trade_time
                 FROM binance_agg_trade_ticks
@@ -424,7 +424,7 @@ pub fn spawn_db_l2_feed_for_market(
                 rust_decimal::Decimal,
                 rust_decimal::Decimal,
                 chrono::DateTime<chrono::Utc>,
-            )> = match sqlx::query_as(
+            )> = match sqlx_core::query_as::query_as(
                 r#"
                     SELECT symbol,
                            COALESCE(update_id, 0) AS update_id,
@@ -558,7 +558,7 @@ async fn refresh_db_polymarket_catalog(
     pool: &PgPool,
     discovered_events: &mut HashSet<String>,
     expired_events: &mut HashSet<String>,
-) -> Result<Vec<String>, sqlx::Error> {
+) -> Result<Vec<String>, sqlx_core::error::Error> {
     let now = Utc::now();
     let rows: Vec<(
         String,
@@ -568,7 +568,7 @@ async fn refresh_db_polymarket_catalog(
         Option<String>,
         Option<String>,
         Option<Decimal>,
-    )> = sqlx::query_as(
+    )> = sqlx_core::query_as::query_as(
         r#"
         SELECT
             market_slug,
@@ -666,7 +666,7 @@ async fn publish_db_polymarket_quotes(
         Option<Decimal>,
         Option<Decimal>,
         DateTime<Utc>,
-    )> = match sqlx::query_as(
+    )> = match sqlx_core::query_as::query_as(
         r#"
         SELECT DISTINCT ON (token_id)
             token_id, best_bid, best_ask, bid_size, ask_size, received_at
@@ -713,7 +713,7 @@ async fn publish_db_polymarket_quotes(
         }
     }
 
-    let book_rows: Vec<(String, Value, Value, DateTime<Utc>)> = match sqlx::query_as(
+    let book_rows: Vec<(String, Value, Value, DateTime<Utc>)> = match sqlx_core::query_as::query_as(
         r#"
         SELECT DISTINCT ON (token_id)
             token_id, bids, asks, received_at
@@ -791,7 +791,7 @@ async fn resolve_db_event_outcome(
     down_token: &str,
 ) -> Option<bool> {
     let token_ids = vec![up_token.to_string(), down_token.to_string()];
-    let rows: Vec<(String, Option<Decimal>)> = sqlx::query_as(
+    let rows: Vec<(String, Option<Decimal>)> = sqlx_core::query_as::query_as(
         r#"
         SELECT token_id, settled_price
         FROM pm_token_settlements
@@ -1565,7 +1565,7 @@ async fn persist_chainlink_price(
     source_timestamp: DateTime<Utc>,
     received_at: DateTime<Utc>,
 ) {
-    let result = sqlx::query(
+    let result = sqlx_core::query::query(
         r#"
         INSERT INTO chainlink_price_ticks (symbol, price, source_timestamp, received_at)
         VALUES ($1, $2, $3, $4)
@@ -1584,7 +1584,7 @@ async fn persist_chainlink_price(
 }
 
 async fn persist_reference_price(pool: &PgPool, snapshot: &ReferencePriceSnapshot) {
-    let result = sqlx::query(
+    let result = sqlx_core::query::query(
         r#"
         INSERT INTO reference_price_ticks (
             symbol, source, asset_class, price, full_accuracy_value,

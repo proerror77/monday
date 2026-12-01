@@ -16,7 +16,7 @@ use polymarket_client_sdk::gamma::types::request::MarketsRequest;
 use polymarket_client_sdk::gamma::Client as GammaClient;
 use polymarket_client_sdk::types::U256;
 use rust_decimal::Decimal;
-use sqlx::PgPool;
+use sqlx_postgres::PgPool;
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
@@ -287,7 +287,7 @@ async fn recover_expired_open_positions(tx: &broadcast::Sender<MarketUpdate>, po
     // Find open positions: BUY fills with no matching SELL, for events that
     // ended before now. Join pm_market_metadata for end_time and
     // pm_token_settlements for the official outcome.
-    let rows: Vec<(String, String, DateTime<Utc>, Option<bool>)> = match sqlx::query_as(
+    let rows: Vec<(String, String, DateTime<Utc>, Option<bool>)> = match sqlx_core::query_as::query_as(
         r#"
         SELECT DISTINCT
             f.event_id,
@@ -383,7 +383,7 @@ async fn recover_pending_open_positions(
         String,
         DateTime<Utc>,
         Option<Decimal>,
-    )> = match sqlx::query_as(
+    )> = match sqlx_core::query_as::query_as(
         r#"
             SELECT DISTINCT
                 f.event_id,
@@ -562,7 +562,7 @@ async fn expire_tracked_events(
 }
 
 async fn official_event_outcome(pool: &PgPool, event_id: &str) -> Option<bool> {
-    match sqlx::query_scalar::<_, bool>(
+    match sqlx_core::query_scalar::query_scalar::<_, bool>(
         r#"
         SELECT winner.token_id = trim(both '"' from ((m.raw_market->'markets'->0->>'clobTokenIds')::jsonb->>0))
         FROM pm_market_metadata m
@@ -719,7 +719,7 @@ async fn upsert_market_metadata(
         }]
     });
 
-    let result = sqlx::query(
+    let result = sqlx_core::query::query(
         r#"
         INSERT INTO pm_market_metadata (
             market_slug, symbol, start_time, end_time, price_to_beat, raw_market

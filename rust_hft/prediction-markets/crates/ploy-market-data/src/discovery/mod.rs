@@ -8,7 +8,7 @@ pub mod types;
 #[cfg(feature = "live")]
 use serde_json::Value;
 #[cfg(feature = "live")]
-use sqlx::PgPool;
+use sqlx_postgres::PgPool;
 #[cfg(feature = "live")]
 use tracing::warn;
 
@@ -25,7 +25,7 @@ pub async fn upsert_market_catalog(
     let token_ids = serde_json::to_value(&descriptor.token_ids)
         .expect("serializing token ids for market catalog cannot fail");
 
-    let result = sqlx::query(
+    let result = sqlx_core::query::query(
         r#"
         INSERT INTO pm_market_catalog (
             market_id,
