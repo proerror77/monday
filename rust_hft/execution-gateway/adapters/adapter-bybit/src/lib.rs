@@ -2,6 +2,7 @@
 //! - 支援 Live/Testnet/Paper 三種模式
 //! - 韌性機制：重試、熔斷器、告警通知
 
+pub mod linear_perp_gate;
 mod ws_order;
 
 use async_trait::async_trait;

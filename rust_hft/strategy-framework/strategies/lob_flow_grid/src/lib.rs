@@ -1,3 +1,12 @@
+pub mod absorption_range_mm;
+pub mod direct_pred_mm;
+pub mod lead_lag_mm;
+pub mod micro_trend_directional;
+pub use absorption_range_mm::*;
+pub use direct_pred_mm::*;
+pub use lead_lag_mm::*;
+pub use micro_trend_directional::*;
+
 use std::collections::VecDeque;
 
 use hft_core::{

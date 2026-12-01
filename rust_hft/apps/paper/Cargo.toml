@@ -16,6 +16,15 @@ serde_yaml = "0.9"
 prometheus = { workspace = true, optional = true }
 infra-metrics = { package = "hft-infra-metrics", path = "../../infra-services/core/metrics", features = ["http-server"], optional = true }
 
+[dev-dependencies]
+# 僅供 examples/bybit_preflight_check.rs 與 examples/bybit_100usd_paper_mm.rs（純 paper、僅只讀 GET 預檢與公開行情，嚴禁下單）
+hft-strategy-lob-flow-grid = { path = "../../strategy-framework/strategies/lob_flow_grid" }
+reqwest = { workspace = true, features = ["json", "rustls-tls"] }
+tokio-tungstenite = { workspace = true }
+futures-util = { workspace = true }
+serde_json = { workspace = true }
+integration = { package = "hft-integration", path = "../../market-core/integration" }
+
 [features]
 default = ["mock"]
 mock = ["runtime/adapter-mock-data"]

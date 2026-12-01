@@ -91,3 +91,11 @@ full = ["all-exchanges", "all-strategies", "full-infra", "simd", "mock"]
 [lib]
 name = "hft_live"
 path = "src/lib.rs"
+
+[dev-dependencies]
+hft-strategy-lob-flow-grid = { path = "../../strategy-framework/strategies/lob_flow_grid" }
+hft-execution-adapter-bybit = { path = "../../execution-gateway/adapters/adapter-bybit" }
+integration = { package = "hft-integration", path = "../../market-core/integration" }
+reqwest = { workspace = true, features = ["json", "rustls-tls"] }
+tokio-tungstenite = { workspace = true }
+futures-util = { workspace = true }
