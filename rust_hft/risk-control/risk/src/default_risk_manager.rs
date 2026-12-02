@@ -244,10 +244,8 @@ impl DefaultRiskManager {
         state.orders_this_second += 1;
         self.total_orders_today += 1;
     }
-}
 
-impl RiskManager for DefaultRiskManager {
-    fn review(
+    pub fn review_with_spec(
         &mut self,
         intents: Vec<OrderIntent>,
         account: &AccountView,
@@ -291,7 +289,6 @@ impl RiskManager for DefaultRiskManager {
             let errors: Vec<String> = checks.into_iter().filter_map(|r| r.err()).collect();
 
             if errors.is_empty() {
-                // 通过所有检查
                 info!(
                     "风控通过: {} {} {} @ {:?} (标准化后)",
                     intent.symbol.as_str(),
@@ -304,27 +301,9 @@ impl RiskManager for DefaultRiskManager {
                 );
 
                 self.update_state(&intent.symbol);
-                let signed_quantity = match intent.side {
-                    hft_core::Side::Buy => intent.quantity.0,
-                    hft_core::Side::Sell => -intent.quantity.0,
-                };
-                let position = projected_account
-                    .positions
-                    .entry(intent.symbol.clone())
-                    .or_insert_with(|| ports::Position {
-                        symbol: intent.symbol.clone(),
-                        quantity: Quantity::zero(),
-                        avg_price: intent.price.unwrap_or(Price(Decimal::ZERO)),
-                        unrealized_pnl: Decimal::ZERO,
-                        realized_pnl: Decimal::ZERO,
-                    });
-                position.quantity.0 += signed_quantity;
-                if let Some(price) = intent.price {
-                    position.avg_price = price;
-                }
+                crate::decorators::record_projected_fill_position(&mut projected_account, &intent);
                 approved_intents.push(intent);
             } else {
-                // 风控拒绝
                 warn!(
                     "风控拒绝: {} {} {} @ {:?}, 原因: {}",
                     intent.symbol.as_str(),
@@ -343,7 +322,6 @@ impl RiskManager for DefaultRiskManager {
             }
         }
 
-        // 记录统计
         if self.total_orders_today.is_multiple_of(100) && self.total_orders_today > 0 {
             info!(
                 "风控统计: 今日下单 {}, 拒单 {}, 通过率 {:.1}%",
@@ -356,6 +334,68 @@ impl RiskManager for DefaultRiskManager {
         }
 
         approved_intents
+    }
+}
+
+impl crate::decorators::AccountRiskReviewer for DefaultRiskManager {
+    fn review_account_envelopes(
+        &mut self,
+        envelopes: Vec<ports::OrderIntentEnvelope>,
+        account: &AccountView,
+        venue_specs: &HashMap<hft_core::VenueId, VenueSpec>,
+    ) -> Vec<ports::OrderIntentEnvelope> {
+        let mut approved_envelopes = Vec::new();
+        let mut projected_account = account.clone();
+
+        for envelope in envelopes {
+            let ports::OrderIntentEnvelope {
+                intent,
+                lifecycle,
+                client_order_id,
+                account_id,
+                price_reference,
+                source_book_identity,
+            } = envelope;
+            if !ports::intent_has_required_tokenized_compliance(&intent) {
+                warn!(symbol = %intent.symbol, "tokenized security intent rejected before risk review");
+                continue;
+            }
+            let Some(spec) = crate::decorators::resolve_venue_spec(&intent, venue_specs) else {
+                warn!(symbol = %intent.symbol, "No VenueSpec found for intent");
+                continue;
+            };
+            let reviewed = self.review_with_spec(vec![intent], &projected_account, spec);
+            self.last_account = Some(account.clone());
+            for approved in reviewed {
+                crate::decorators::record_projected_fill_position(
+                    &mut projected_account,
+                    &approved,
+                );
+                approved_envelopes.push(ports::OrderIntentEnvelope {
+                    intent: approved,
+                    lifecycle,
+                    client_order_id: client_order_id.clone(),
+                    account_id: account_id.clone(),
+                    price_reference: price_reference.clone(),
+                    source_book_identity: source_book_identity.clone(),
+                });
+            }
+        }
+
+        approved_envelopes
+    }
+}
+
+impl RiskManager for DefaultRiskManager {
+    fn review_envelopes_with_venue_specs(
+        &mut self,
+        _envelopes: Vec<ports::OrderIntentEnvelope>,
+        _context: ports::RiskReviewContext<'_>,
+        _venue_specs: &HashMap<hft_core::VenueId, VenueSpec>,
+    ) -> Vec<ports::OrderIntentEnvelope> {
+        // Bare DefaultRiskManager performs net-position checks only; Engine admission
+        // requires wrapping with ProjectedExposureRiskManager for gross pending exposure.
+        Vec::new()
     }
 
     fn on_execution_event(&mut self, _event: &ExecutionEvent) {
@@ -416,18 +456,6 @@ impl RiskManager for DefaultRiskManager {
         }
 
         metrics
-    }
-
-    // 旧版方法，将转接到 review
-    fn review_orders(
-        &mut self,
-        intents: Vec<OrderIntent>,
-        account: &AccountView,
-        _venue_specs: &HashMap<String, VenueSpec>,
-    ) -> Vec<OrderIntent> {
-        // 使用默认 VenueSpec（或第一个可用的）
-        let default_venue = VenueSpec::default();
-        self.review(intents, account, &default_venue)
     }
 
     fn should_halt_trading(&self, account: &AccountView) -> bool {
@@ -772,7 +800,7 @@ mod tests {
         let first = create_test_intent("BTCUSDT", Side::Buy, 0.6, Some(100.0));
         let second = create_test_intent("BTCUSDT", Side::Buy, 0.6, Some(100.0));
 
-        let approved = mgr.review(vec![first, second], &account, &venue);
+        let approved = mgr.review_with_spec(vec![first, second], &account, &venue);
 
         assert_eq!(approved.len(), 1);
     }
@@ -826,7 +854,7 @@ mod tests {
         let intent2 = create_test_intent("BTCUSDT", Side::Buy, 0.01, Some(67000.0));
 
         // Both should pass in aggressive mode
-        let approved = mgr.review(vec![intent1, intent2], &account, &venue);
+        let approved = mgr.review_with_spec(vec![intent1, intent2], &account, &venue);
         assert_eq!(approved.len(), 2);
     }
 
@@ -929,7 +957,7 @@ mod tests {
         let mut mgr = DefaultRiskManager::new(RiskConfig::default());
         let account = create_test_account();
 
-        mgr.review(Vec::new(), &account, &VenueSpec::default());
+        mgr.review_with_spec(Vec::new(), &account, &VenueSpec::default());
 
         let metrics = mgr.get_risk_metrics();
         assert_eq!(metrics["account_metrics_available"], Decimal::ONE);
@@ -1018,7 +1046,7 @@ mod tests {
 
         std::thread::sleep(std::time::Duration::from_millis(15));
 
-        let approved = mgr.review(vec![intent1, intent2], &account, &venue);
+        let approved = mgr.review_with_spec(vec![intent1, intent2], &account, &venue);
         assert_eq!(approved.len(), 2);
     }
 

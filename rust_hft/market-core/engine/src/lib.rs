@@ -1443,7 +1443,7 @@ impl Engine {
                 .risk_manager
                 .as_mut()
                 .expect("risk manager checked")
-                .review_envelopes_with_risk_context(
+                .review_envelopes_with_venue_specs(
                     vec![envelope],
                     ports::RiskReviewContext {
                         account: &account,
@@ -1453,6 +1453,9 @@ impl Engine {
                     &self.venue_specs,
                 );
             for mut envelope in reviewed {
+                if !ports::intent_has_required_tokenized_compliance(&envelope.intent) {
+                    continue;
+                }
                 if let Some((price, bound)) = market_price {
                     if envelope
                         .intent
@@ -4179,23 +4182,7 @@ mod tests {
     struct TighteningRisk;
 
     impl ports::RiskManager for TighteningRisk {
-        fn review_orders(
-            &mut self,
-            intents: Vec<OrderIntent>,
-            _: &AccountView,
-            _: &HashMap<String, VenueSpec>,
-        ) -> Vec<OrderIntent> {
-            intents
-        }
-        fn review(
-            &mut self,
-            intents: Vec<OrderIntent>,
-            _: &AccountView,
-            _: &VenueSpec,
-        ) -> Vec<OrderIntent> {
-            intents
-        }
-        fn review_envelopes_with_risk_context(
+        fn review_envelopes_with_venue_specs(
             &mut self,
             mut envelopes: Vec<OrderIntentEnvelope>,
             _: ports::RiskReviewContext<'_>,
@@ -4275,22 +4262,13 @@ mod tests {
     }
 
     impl ports::RiskManager for AccountingEventCounter {
-        fn review_orders(
+        fn review_envelopes_with_venue_specs(
             &mut self,
-            intents: Vec<OrderIntent>,
-            _account: &AccountView,
-            _venue_specs: &HashMap<String, VenueSpec>,
-        ) -> Vec<OrderIntent> {
-            intents
-        }
-
-        fn review(
-            &mut self,
-            intents: Vec<OrderIntent>,
-            _account: &AccountView,
-            _venue: &VenueSpec,
-        ) -> Vec<OrderIntent> {
-            intents
+            envelopes: Vec<OrderIntentEnvelope>,
+            _context: ports::RiskReviewContext<'_>,
+            _venue_specs: &HashMap<VenueId, VenueSpec>,
+        ) -> Vec<OrderIntentEnvelope> {
+            envelopes
         }
 
         fn on_execution_event(&mut self, event: &ExecutionEvent) {

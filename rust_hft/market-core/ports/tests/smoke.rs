@@ -3,8 +3,9 @@ use hft_core::{
     TimeInForce, VenueId,
 };
 use ports::{
-    AccountView, BookLevel, ExecutionEvent, OrderIntent, RiskConfigSnapshot, RiskConfigUpdate,
-    RiskManager, RiskMetrics, VenueSpec,
+    intent_has_required_tokenized_compliance, AccountView, BookLevel, ExecutionEvent, OrderIntent,
+    OrderIntentEnvelope, OrderIntentLifecycle, RiskConfigSnapshot, RiskConfigUpdate, RiskManager,
+    RiskMetrics, RiskReviewContext, VenueSpec,
 };
 use std::collections::HashMap;
 
@@ -16,22 +17,16 @@ fn ports_event_types_construct() {
 struct PassThroughRisk;
 
 impl RiskManager for PassThroughRisk {
-    fn review_orders(
+    fn review_envelopes_with_venue_specs(
         &mut self,
-        intents: Vec<OrderIntent>,
-        _account: &AccountView,
-        _venue_specs: &HashMap<String, VenueSpec>,
-    ) -> Vec<OrderIntent> {
-        intents
-    }
-
-    fn review(
-        &mut self,
-        intents: Vec<OrderIntent>,
-        _account: &AccountView,
-        _venue: &VenueSpec,
-    ) -> Vec<OrderIntent> {
-        intents
+        envelopes: Vec<OrderIntentEnvelope>,
+        _context: RiskReviewContext<'_>,
+        _venue_specs: &HashMap<VenueId, VenueSpec>,
+    ) -> Vec<OrderIntentEnvelope> {
+        envelopes
+            .into_iter()
+            .filter(|envelope| intent_has_required_tokenized_compliance(&envelope.intent))
+            .collect()
     }
 
     fn on_execution_event(&mut self, _event: &ExecutionEvent) {}
@@ -87,8 +82,19 @@ fn tokenized_security_intent_needs_explicit_compliance_before_risk_review() {
     };
 
     let mut specs = HashMap::new();
-    specs.insert(VenueId::BINANCE_TOKENIZED_SECURITIES, VenueSpec::binance_spot());
-    let approved = risk.review_with_venue_specs(vec![intent], &AccountView::default(), &specs);
+    specs.insert(
+        VenueId::BINANCE_TOKENIZED_SECURITIES,
+        VenueSpec::binance_spot(),
+    );
+    let account = AccountView::default();
+    let approved = risk.review_envelopes_with_venue_specs(
+        vec![OrderIntentEnvelope::new(
+            intent,
+            OrderIntentLifecycle::default(),
+        )],
+        RiskReviewContext::from_account(&account),
+        &specs,
+    );
 
     assert!(approved.is_empty());
 }

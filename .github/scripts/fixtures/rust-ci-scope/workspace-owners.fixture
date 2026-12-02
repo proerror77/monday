@@ -1502,20 +1502,6 @@
           "optional": false
         },
         {
-          "name": "hft-ipc",
-          "path": "rust_hft/infra-services/core/ipc",
-          "kind": null,
-          "target": null,
-          "optional": true
-        },
-        {
-          "name": "hft-infra-metrics",
-          "path": "rust_hft/infra-services/core/metrics",
-          "kind": null,
-          "target": null,
-          "optional": true
-        },
-        {
           "name": "hft-integration",
           "path": "rust_hft/market-core/integration",
           "kind": null,
@@ -1750,26 +1736,6 @@
       ]
     },
     {
-      "name": "hft-ipc",
-      "manifest_path": "rust_hft/infra-services/core/ipc/Cargo.toml",
-      "dependencies": [
-        {
-          "name": "hft-core",
-          "path": "rust_hft/market-core/core",
-          "kind": null,
-          "target": null,
-          "optional": false
-        },
-        {
-          "name": "hft-shared-config",
-          "path": "rust_hft/shared/config",
-          "kind": null,
-          "target": null,
-          "optional": false
-        }
-      ]
-    },
-    {
       "name": "hft-risk",
       "manifest_path": "rust_hft/risk-control/risk/Cargo.toml",
       "dependencies": [
@@ -1869,6 +1835,13 @@
         {
           "name": "hft-core",
           "path": "rust_hft/market-core/core",
+          "kind": null,
+          "target": null,
+          "optional": false
+        },
+        {
+          "name": "hft-ports",
+          "path": "rust_hft/market-core/ports",
           "kind": null,
           "target": null,
           "optional": false

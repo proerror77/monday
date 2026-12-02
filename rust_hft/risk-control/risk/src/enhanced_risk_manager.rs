@@ -536,7 +536,67 @@ impl Default for EnhancedRiskConfig {
     }
 }
 
+impl crate::decorators::AccountRiskReviewer for EnhancedRiskManager {
+    fn review_account_envelopes(
+        &mut self,
+        envelopes: Vec<ports::OrderIntentEnvelope>,
+        account: &AccountView,
+        venue_specs: &HashMap<hft_core::VenueId, VenueSpec>,
+    ) -> Vec<ports::OrderIntentEnvelope> {
+        let mut approved_envelopes = Vec::new();
+
+        for envelope in envelopes {
+            let ports::OrderIntentEnvelope {
+                intent,
+                lifecycle,
+                client_order_id,
+                account_id,
+                price_reference,
+                source_book_identity,
+            } = envelope;
+            if !ports::intent_has_required_tokenized_compliance(&intent) {
+                warn!(symbol = %intent.symbol, "tokenized security intent rejected before risk review");
+                continue;
+            }
+            if crate::decorators::resolve_venue_spec(&intent, venue_specs).is_none() {
+                warn!(symbol = %intent.symbol, "No VenueSpec found for intent");
+                continue;
+            }
+            if let Err(e) = self.review_single_order(&intent, account) {
+                if !self.config.dry_run_mode {
+                    self.record_rejection(&e.to_string());
+                    continue;
+                } else {
+                    warn!("風控檢查失敗（僅記錄）: {}", e);
+                }
+            }
+            if !self.config.dry_run_mode {
+                self.update_stats_after_order(&intent.symbol);
+            }
+            approved_envelopes.push(ports::OrderIntentEnvelope {
+                intent,
+                lifecycle,
+                client_order_id,
+                account_id,
+                price_reference,
+                source_book_identity,
+            });
+        }
+
+        approved_envelopes
+    }
+}
+
 impl RiskManager for EnhancedRiskManager {
+    fn review_envelopes_with_venue_specs(
+        &mut self,
+        _envelopes: Vec<ports::OrderIntentEnvelope>,
+        _context: ports::RiskReviewContext<'_>,
+        _venue_specs: &HashMap<hft_core::VenueId, VenueSpec>,
+    ) -> Vec<ports::OrderIntentEnvelope> {
+        Vec::new()
+    }
+
     fn on_unsent_intent_rejection(&mut self, reason: &str, timestamp: Timestamp) {
         warn!(%reason, "intent rejected before venue submission");
         self.record_rejection("not_submitted");
@@ -654,46 +714,6 @@ impl RiskManager for EnhancedRiskManager {
             last_update: Self::current_timestamp_us(),
         }
     }
-    fn review_orders(
-        &mut self,
-        intents: Vec<OrderIntent>,
-        account: &AccountView,
-        venue_specs: &HashMap<String, VenueSpec>,
-    ) -> Vec<OrderIntent> {
-        let mut approved_orders = Vec::new();
-
-        for intent in intents {
-            if let Err(e) = self.review_single_order(&intent, account, venue_specs) {
-                if !self.config.dry_run_mode {
-                    self.record_rejection(&e.to_string());
-                    continue; // 拒絕此訂單
-                } else {
-                    warn!("風控檢查失敗（僅記錄）: {}", e);
-                }
-            }
-
-            if !self.config.dry_run_mode {
-                self.update_stats_after_order(&intent.symbol);
-            }
-
-            approved_orders.push(intent);
-        }
-
-        approved_orders
-    }
-
-    fn review(
-        &mut self,
-        intents: Vec<OrderIntent>,
-        account: &AccountView,
-        venue: &VenueSpec,
-    ) -> Vec<OrderIntent> {
-        // 將單個 VenueSpec 包裝成 HashMap 格式
-        let mut venue_specs = HashMap::new();
-        venue_specs.insert(venue.name.clone(), venue.clone());
-
-        self.review_orders(intents, account, &venue_specs)
-    }
 
     fn update_config(&mut self, update: RiskConfigUpdate) -> Result<(), HftError> {
         if let Some(max_drawdown_pct) = update.max_drawdown_pct {
@@ -769,7 +789,6 @@ impl EnhancedRiskManager {
         &mut self,
         intent: &OrderIntent,
         account: &AccountView,
-        _venue_specs: &HashMap<String, VenueSpec>,
     ) -> Result<(), HftError> {
         // 1. 檢查熔斷器
         self.check_circuit_breaker(account)?;

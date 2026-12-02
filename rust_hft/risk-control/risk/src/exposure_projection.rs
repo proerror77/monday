@@ -12,7 +12,7 @@ struct ExposureKey {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct ExposureProjection {
+pub struct ExposureProjection {
     pub symbol_gross_quantity: Decimal,
     pub gross_notional: Decimal,
 }
@@ -21,7 +21,7 @@ pub(crate) struct ExposureProjection {
 /// attribution, so they cannot be proven reducible by an intent for a particular venue. They are
 /// therefore retained as gross exposure; new exposure is isolated by venue + product + symbol.
 #[derive(Debug, Clone)]
-pub(crate) struct ExposureProjector {
+pub struct ExposureProjector {
     remaining_quantity: HashMap<Symbol, Decimal>,
     keyed_quantity: HashMap<ExposureKey, Decimal>,
     keyed_notional: HashMap<ExposureKey, Decimal>,
@@ -29,7 +29,7 @@ pub(crate) struct ExposureProjector {
 }
 
 impl ExposureProjector {
-    pub(crate) fn new(account: &AccountView) -> Self {
+    pub fn new(account: &AccountView) -> Self {
         let remaining_quantity = account
             .positions
             .iter()
@@ -56,7 +56,7 @@ impl ExposureProjector {
 
     /// Pending orders have not reduced any actual position. Keep them gross even
     /// when two admitted strategies submitted opposite sides for the same symbol.
-    pub(crate) fn reserve_pending(
+    pub fn reserve_pending(
         &mut self,
         pending: &ports::PendingRiskExposure,
     ) -> Result<(), &'static str> {
@@ -82,10 +82,7 @@ impl ExposureProjector {
         Ok(())
     }
 
-    pub(crate) fn project(
-        &mut self,
-        intent: &OrderIntent,
-    ) -> Result<ExposureProjection, &'static str> {
+    pub fn project(&mut self, intent: &OrderIntent) -> Result<ExposureProjection, &'static str> {
         let price = intent
             .price
             .map(|price| price.0)
@@ -99,20 +96,18 @@ impl ExposureProjector {
             return Err("projected exposure requires non-zero quantity");
         }
 
-        if !incoming.is_zero() {
-            let key = ExposureKey {
-                venue: intent.target_venue,
-                product_type: intent.product_type,
-                symbol: intent.symbol.clone(),
-            };
-            let old_quantity = self.keyed_quantity.get(&key).copied().unwrap_or_default();
-            let next_quantity = old_quantity + incoming;
-            let old_notional = self.keyed_notional.get(&key).copied().unwrap_or_default();
-            let next_notional = old_notional + incoming.abs() * price;
-            self.gross_notional += next_notional - old_notional;
-            self.keyed_quantity.insert(key.clone(), next_quantity);
-            self.keyed_notional.insert(key, next_notional);
-        }
+        let key = ExposureKey {
+            venue: intent.target_venue,
+            product_type: intent.product_type,
+            symbol: intent.symbol.clone(),
+        };
+        let old_quantity = self.keyed_quantity.get(&key).copied().unwrap_or_default();
+        let next_quantity = old_quantity + incoming;
+        let old_notional = self.keyed_notional.get(&key).copied().unwrap_or_default();
+        let next_notional = old_notional + incoming.abs() * price;
+        self.gross_notional += next_notional - old_notional;
+        self.keyed_quantity.insert(key.clone(), next_quantity);
+        self.keyed_notional.insert(key, next_notional);
 
         let unattributed = self
             .remaining_quantity

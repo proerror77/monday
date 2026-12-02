@@ -55,41 +55,9 @@ pub struct SystemConfig {
     /// Phase 1 多帳戶：策略 → 帳戶映射（帳戶 ID 字串）
     #[serde(default)]
     pub strategy_accounts: HashMap<String, String>,
-    /// 可選：以帳戶清單方式管理憑證與交易所（便於權限分離）
-    #[serde(default)]
-    pub accounts: Vec<AccountConfig>,
     /// 策略組合配置（投資組合層級）
     #[serde(default)]
     pub portfolios: Vec<PortfolioSpec>,
-}
-
-/// 帳戶憑證（集中管理）
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct AccountCredentials {
-    pub api_key: Option<String>,
-    pub secret: Option<String>,
-    pub passphrase: Option<String>,
-}
-
-/// 帳戶配置（可映射為單個 venue 實例）
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AccountConfig {
-    pub id: String,
-    pub venue_type: VenueType,
-    #[serde(default)]
-    pub ws_public: Option<String>,
-    #[serde(default)]
-    pub ws_private: Option<String>,
-    #[serde(default)]
-    pub rest: Option<String>,
-    #[serde(default)]
-    pub execution_mode: Option<String>,
-    #[serde(default)]
-    pub capabilities: Option<VenueCapabilities>,
-    #[serde(default)]
-    pub inst_type: Option<String>,
-    #[serde(default)]
-    pub credentials: Option<AccountCredentials>,
 }
 
 // RiskConfig 與相關型別已移至 config_types 模組
@@ -486,11 +454,13 @@ impl SystemBuilder {
         let risk_manager: Box<dyn ports::RiskManager> = if self.config.portfolios.is_empty() {
             risk_manager
         } else {
-            Box::new(crate::PortfolioBudgetRiskManager::new(
-                risk_manager,
-                self.config.portfolios.clone(),
-                &self.config.strategies,
-            ))
+            Box::new(
+                crate::RiskManagerFactory::create_portfolio_budget_risk_manager(
+                    risk_manager,
+                    &self.config.portfolios,
+                    &self.config.strategies,
+                ),
+            )
         };
         engine.register_risk_manager_boxed(risk_manager);
         info!(
@@ -530,7 +500,6 @@ impl SystemBuilder {
             config: self.config,
             tasks: Vec::new(),
             execution_worker_tasks: Vec::new(),
-            ipc_task: None,
             exec_control_tx: None,
             market_plans: self.market_stream_plans,
             market_data_planning_error: self.market_data_planning_error,
@@ -774,8 +743,6 @@ pub struct SystemRuntime {
     tasks: Vec<tokio::task::JoinHandle<()>>,
     // 执行 worker 任务
     execution_worker_tasks: Vec<tokio::task::JoinHandle<Result<(), HftError>>>,
-    // IPC server is process-owned and requires explicit cancellation on shutdown.
-    ipc_task: Option<tokio::task::JoinHandle<Result<(), Box<dyn std::error::Error + Send + Sync>>>>,
     // 執行控制通道（撤單等）
     exec_control_tx:
         Option<tokio::sync::mpsc::UnboundedSender<engine::execution_worker::ControlCommand>>,
@@ -852,13 +819,6 @@ fn validate_market_data_plans(plans: &[(VenueType, String, Vec<InstrumentSpec>)]
 impl SystemRuntime {
     /// 啟動系統
     pub async fn start(&mut self) -> Result<(), Box<dyn std::error::Error>> {
-        self.start_with_ipc_socket_path(None).await
-    }
-
-    async fn start_with_ipc_socket_path(
-        &mut self,
-        #[allow(unused_variables)] ipc_socket_path: Option<String>,
-    ) -> Result<(), Box<dyn std::error::Error>> {
         info!("啟動系統運行時...");
         validate_shared_portfolio_market_scope(&self.config)
             .map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) })?;
@@ -866,11 +826,6 @@ impl SystemRuntime {
             return Err(HftError::Config(error.clone()).into());
         }
         validate_market_data_plans(&self.market_plans)?;
-        #[cfg(feature = "infra-ipc")]
-        let prepared_ipc =
-            crate::ipc_handler::prepare_ipc_server(ipc_socket_path).map_err(|error| {
-                HftError::Execution(format!("failed to prepare IPC control server: {error}"))
-            })?;
         let require_authoritative_balances =
             requires_authoritative_balance_reconciliation(&self.config);
         let operator_control_only = self.config.strategies.is_empty();
@@ -1386,18 +1341,6 @@ impl SystemRuntime {
             }
         }
 
-        // The control socket is already bound and secured. Attach the fully wired runtime before
-        // any strategy-processing loop can consume queued market events.
-        #[cfg(feature = "infra-ipc")]
-        {
-            let runtime_arc = Arc::new(Mutex::new(self.clone_for_ipc()));
-            self.ipc_task = Some(crate::ipc_handler::start_prepared_ipc_server(
-                runtime_arc,
-                prepared_ipc,
-            ));
-            info!("IPC control server started");
-        }
-
         // 3) 啟動引擎主循環（後台，事件驅動）
         let engine_arc = self.engine.clone();
 
@@ -1592,10 +1535,6 @@ impl SystemRuntime {
 
         // 停止引擎
         self.engine.lock().await.stop();
-        if let Some(ipc_task) = self.ipc_task.take() {
-            ipc_task.abort();
-            let _ = ipc_task.await;
-        }
         // 等待背景任務退出
         for t in self.tasks.drain(..) {
             let _ = t.await;
@@ -1811,7 +1750,6 @@ impl Default for SystemConfig {
             router: None,
             infra: None,
             strategy_accounts: std::collections::HashMap::new(),
-            accounts: Vec::new(),
             portfolios: Vec::new(),
         }
     }
@@ -2021,30 +1959,14 @@ mod tests {
     }
 
     impl ports::RiskManager for UnsentRejectionProbe {
-        fn review_orders(
-            &mut self,
-            intents: Vec<ports::OrderIntent>,
-            account: &AccountView,
-            specs: &HashMap<String, ports::VenueSpec>,
-        ) -> Vec<ports::OrderIntent> {
-            self.inner.review_orders(intents, account, specs)
-        }
-        fn review(
-            &mut self,
-            intents: Vec<ports::OrderIntent>,
-            account: &AccountView,
-            spec: &ports::VenueSpec,
-        ) -> Vec<ports::OrderIntent> {
-            self.inner.review(intents, account, spec)
-        }
-        fn review_envelopes_with_risk_context(
+        fn review_envelopes_with_venue_specs(
             &mut self,
             envelopes: Vec<ports::OrderIntentEnvelope>,
             context: ports::RiskReviewContext<'_>,
             specs: &HashMap<VenueId, ports::VenueSpec>,
         ) -> Vec<ports::OrderIntentEnvelope> {
             self.inner
-                .review_envelopes_with_risk_context(envelopes, context, specs)
+                .review_envelopes_with_venue_specs(envelopes, context, specs)
         }
         fn on_execution_event(&mut self, event: &ExecutionEvent) {
             self.inner.on_execution_event(event);
@@ -2312,7 +2234,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg_attr(feature = "infra-ipc", serial_test::serial)]
     async fn system_builder_rate_budget_preserves_charged_quota_on_both_spawn_paths() {
         for product in [ProductType::Spot, ProductType::Futures, ProductType::Perp] {
             for routed in [false, true] {
@@ -2324,7 +2245,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg_attr(feature = "infra-ipc", serial_test::serial)]
     async fn system_builder_rate_budget_missing_bindings_fail_closed() {
         for product in [ProductType::Spot, ProductType::Futures, ProductType::Perp] {
             for routed in [false, true] {
@@ -2341,101 +2261,6 @@ mod tests {
         open_orders: Vec<OpenOrder>,
         recent_fills: Option<Vec<ports::AccountFill>>,
         fill_reads: Arc<std::sync::atomic::AtomicUsize>,
-    }
-
-    #[cfg(feature = "infra-ipc")]
-    struct CountingExecutionClient {
-        placements: Arc<AtomicUsize>,
-    }
-
-    #[cfg(feature = "infra-ipc")]
-    #[async_trait]
-    impl ExecutionClient for CountingExecutionClient {
-        async fn place_order(
-            &mut self,
-            _intent: ports::OrderIntent,
-        ) -> HftResult<hft_core::OrderId> {
-            self.placements.fetch_add(1, Ordering::SeqCst);
-            Ok(hft_core::OrderId("should-not-place".to_string()))
-        }
-
-        async fn cancel_order(&mut self, _order_id: &hft_core::OrderId) -> HftResult<()> {
-            Ok(())
-        }
-
-        async fn modify_order(
-            &mut self,
-            order_id: &hft_core::OrderId,
-            _new_quantity: Option<hft_core::Quantity>,
-            _new_price: Option<hft_core::Price>,
-        ) -> HftResult<hft_core::OrderId> {
-            Ok(order_id.clone())
-        }
-
-        async fn execution_stream(&self) -> HftResult<BoxStream<ExecutionEvent>> {
-            Ok(Box::pin(stream::pending()))
-        }
-
-        async fn list_open_orders(&self) -> HftResult<Vec<OpenOrder>> {
-            Ok(Vec::new())
-        }
-
-        async fn connect(&mut self) -> HftResult<()> {
-            Ok(())
-        }
-
-        async fn disconnect(&mut self) -> HftResult<()> {
-            Ok(())
-        }
-
-        async fn health(&self) -> ConnectionHealth {
-            ConnectionHealth {
-                connected: true,
-                latency_ms: Some(0.0),
-                last_heartbeat: 0,
-            }
-        }
-    }
-
-    #[cfg(feature = "infra-ipc")]
-    struct OrderOnMarketEvent {
-        emitted: bool,
-    }
-
-    #[cfg(feature = "infra-ipc")]
-    impl Strategy for OrderOnMarketEvent {
-        fn on_market_event(
-            &mut self,
-            _event: &MarketEvent,
-            _account: &AccountView,
-        ) -> Vec<ports::OrderIntent> {
-            if self.emitted {
-                return Vec::new();
-            }
-            self.emitted = true;
-            vec![ports::OrderIntent::crypto_spot(
-                Symbol::new("BTCUSDT"),
-                hft_core::Side::Buy,
-                hft_core::Quantity(Decimal::ONE),
-                hft_core::OrderType::Limit,
-                Some(hft_core::Price(Decimal::from(100))),
-                hft_core::TimeInForce::GTC,
-                "ipc-startup-regression".to_string(),
-                None,
-            )]
-        }
-
-        fn on_execution_event(
-            &mut self,
-            _event: &ExecutionEvent,
-            _account: &AccountView,
-        ) -> Vec<ports::OrderIntent> {
-            Vec::new()
-        }
-
-        fn name(&self) -> &str {
-            "ipc-startup-regression"
-        }
     }
 
     #[async_trait]
@@ -2877,7 +2702,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg_attr(feature = "infra-ipc", serial_test::serial)]
     async fn live_shutdown_requires_complete_and_accounted_recent_fills() {
         for case in [0, 1, 2] {
             let mut config = SystemConfig {
@@ -2923,10 +2747,6 @@ mod tests {
                     .iter()
                     .any(|task| !task.is_finished()));
                 runtime.engine.lock().await.stop();
-                if let Some(task) = runtime.ipc_task.take() {
-                    task.abort();
-                    let _ = task.await;
-                }
                 for task in runtime.tasks.drain(..) {
                     task.abort();
                     let _ = task.await;
@@ -2945,7 +2765,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg_attr(feature = "infra-ipc", serial_test::serial)]
     async fn no_strategy_live_runtime_starts_paused_for_operator_recovery() {
         let mut config = SystemConfig {
             venues: vec![live_venue_config()],
@@ -2980,77 +2799,7 @@ mod tests {
             .expect("operator runtime stops cleanly");
     }
 
-    #[cfg(feature = "infra-ipc")]
     #[tokio::test]
-    #[serial_test::serial]
-    async fn ipc_prepare_failure_precedes_engine_loop_and_queued_order_execution() {
-        let placements = Arc::new(AtomicUsize::new(0));
-        let mut runtime = SystemBuilder::new(SystemConfig::default())
-            .register_execution_client(CountingExecutionClient {
-                placements: Arc::clone(&placements),
-            })
-            .build();
-        let ingester = {
-            let mut engine = runtime.engine.lock().await;
-            engine.register_strategy(OrderOnMarketEvent { emitted: false });
-            engine.create_event_ingester_pair()
-        };
-        ingester
-            .lock()
-            .expect("event ingester")
-            .ingest(MarketEvent::Snapshot(MarketSnapshot {
-                symbol: Symbol::new("BTCUSDT"),
-                timestamp: hft_core::now_micros(),
-                bids: vec![BookLevel {
-                    price: hft_core::Price(Decimal::from(100)),
-                    quantity: hft_core::Quantity(Decimal::ONE),
-                }],
-                asks: vec![BookLevel {
-                    price: hft_core::Price(Decimal::from(101)),
-                    quantity: hft_core::Quantity(Decimal::ONE),
-                }],
-                sequence: 1,
-                source_venue: Some(VenueId::BINANCE),
-                timestamps: MarketDataTimestamps::default(),
-
-                provider_identity: None,
-            }))
-            .expect("queue a strategy-producing market event");
-
-        let directory = tempfile::tempdir().expect("temporary IPC directory");
-        let parent_file = directory.path().join("not-a-directory");
-        std::fs::write(&parent_file, b"occupied").expect("create blocking path component");
-        let error = runtime
-            .start_with_ipc_socket_path(Some(
-                parent_file
-                    .join("operator.sock")
-                    .to_string_lossy()
-                    .into_owned(),
-            ))
-            .await
-            .expect_err("IPC preparation must fail closed");
-        assert!(error.to_string().contains("failed to prepare IPC"));
-
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        assert!(runtime.tasks.is_empty(), "engine loop must not be spawned");
-        assert!(
-            runtime.execution_worker_tasks.is_empty(),
-            "execution worker must not be spawned"
-        );
-        assert_eq!(placements.load(Ordering::SeqCst), 0);
-        assert_eq!(
-            runtime
-                .engine
-                .lock()
-                .await
-                .get_statistics()
-                .orders_submitted,
-            0
-        );
-    }
-
-    #[tokio::test]
-    #[cfg_attr(feature = "infra-ipc", serial_test::serial)]
     async fn no_strategy_polymarket_runtime_keeps_exchange_only_orders_in_paused_recovery() {
         let mut config = SystemConfig {
             venues: vec![live_venue_config()],
@@ -3096,15 +2845,9 @@ mod tests {
             .stop()
             .await
             .expect_err("shutdown remains fail-closed until the external order is canceled");
-        #[cfg(feature = "infra-ipc")]
-        if let Some(ipc_task) = runtime.ipc_task.take() {
-            ipc_task.abort();
-            let _ = ipc_task.await;
-        }
     }
 
     #[tokio::test]
-    #[cfg_attr(feature = "infra-ipc", serial_test::serial)]
     async fn quotes_only_config_does_not_start_execution_workers() {
         let config = SystemConfig {
             quotes_only: true,
@@ -3115,10 +2858,7 @@ mod tests {
         runtime.start().await.expect("quotes-only runtime starts");
         assert!(runtime.execution_worker_tasks.is_empty());
         assert!(runtime.exec_control_tx.is_none());
-        #[cfg(feature = "infra-ipc")]
-        assert!(runtime.ipc_task.is_some());
         runtime.stop().await.expect("quotes-only runtime stops");
-        assert!(runtime.ipc_task.is_none());
     }
 
     #[cfg(not(feature = "adapter-binance-data"))]
@@ -3137,7 +2877,6 @@ mod tests {
 
     #[cfg(not(feature = "adapter-binance-data"))]
     #[tokio::test]
-    #[cfg_attr(feature = "infra-ipc", serial_test::serial)]
     async fn missing_market_data_feature_rejects_manual_plan_before_start() {
         let config = SystemConfig {
             quotes_only: true,
@@ -3167,7 +2906,6 @@ mod tests {
         assert!(runtime.adapter_bridge.is_none());
         assert!(runtime.execution_worker_tasks.is_empty());
         assert!(runtime.exec_control_tx.is_none());
-        assert!(runtime.ipc_task.is_none());
     }
 
     #[test]
@@ -3208,7 +2946,6 @@ mod tests {
         not(feature = "adapter-binance-data")
     ))]
     #[tokio::test]
-    #[cfg_attr(feature = "infra-ipc", serial_test::serial)]
     async fn execution_only_account_control_skips_implicit_market_plan() {
         for catalog in [Vec::new(), vec![InstrumentId::new("BTCUSDT@BINANCE")]] {
             let mut venue = live_venue_config();
@@ -3341,19 +3078,15 @@ mod tests {
             .auto_register_adapters();
         assert!(builder.market_data_planning_error.is_some());
         let mut runtime = builder.build();
-        let mut ipc = runtime.clone_for_ipc();
-        for target in [&mut runtime, &mut ipc] {
-            let error = target
-                .start()
-                .await
-                .expect_err("invalid data route fails closed");
-            assert!(error.to_string().contains("unknown-market-data-venue"));
-            assert!(target.tasks.is_empty());
-            assert!(target.execution_worker_tasks.is_empty());
-            assert!(target.exec_control_tx.is_none());
-            assert!(target.ipc_task.is_none());
-            assert!(target.adapter_bridge.is_none());
-        }
+        let error = runtime
+            .start()
+            .await
+            .expect_err("invalid data route fails closed");
+        assert!(error.to_string().contains("unknown-market-data-venue"));
+        assert!(runtime.tasks.is_empty());
+        assert!(runtime.execution_worker_tasks.is_empty());
+        assert!(runtime.exec_control_tx.is_none());
+        assert!(runtime.adapter_bridge.is_none());
     }
 
     #[test]

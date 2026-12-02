@@ -86,9 +86,15 @@ token ID as `Symbol`. A condition ID, Gamma slug, or display label is not an exe
 - Periodic authoritative reconciliation is a placement barrier: Monday pauses the engine, disables
   worker intake, rejects already queued intents, and only then reads the venue snapshot. It restores
   the prior Normal/Degraded mode only for a complete healthy report.
-- The Polymarket live feature enables the owner-only Unix IPC control surface. Operators can inspect
-  authoritative balances/positions/open orders/recent fills, cancel by ID or filter, and perform
-  non-increasing replacement. There is deliberately no raw place-order IPC command.
+- The `grpc` feature (included automatically by the composite `polymarket` feature in `hft-live`)
+  exposes Monday's bearer-token-authenticated gRPC operator control surface (`hft-grpc-server` binds
+  `0.0.0.0:9092` inside the process/container and is gated by `HFT_GRPC_AUTH_TOKEN`, verified and
+  bound before non-quotes-only execution startup; loopback-only network isolation must be enforced
+  by deployment port publishing or host firewall rules, such as `127.0.0.1:9092:9092` on trading
+  ECS). Operators can inspect authoritative balances/positions/open orders/recent fills, cancel by
+  ID or filter, and perform non-increasing replacement. There is deliberately no raw place-order
+  RPC, and retired mutation RPCs (`LoadModel`, `ResumeTrading`, `UpdateRiskConfig`) are absent from
+  the schema.
 
 On-chain inventory operations (`approve`, `split`, `merge`, and `redeem`) are intentionally outside
 this adapter. They require a separate custody and relayer review.
@@ -117,8 +123,8 @@ Live wiring is shown in [polymarket_live.yaml.example](../../rust_hft/config/dev
 ## Governed activation and operator access
 
 An authenticated no-strategy process may start without a deployment envelope only for account
-inspection, reconciliation, and OMS-aware cancellation. It has no place-order IPC method, and every
-risk-increasing IPC mutation is denied. As soon as any strategy is configured, `hft-live` requires a
+inspection, reconciliation, and OMS-aware cancellation. It has no place-order gRPC method, and
+risk-increasing runtime mutations are absent from `HftControl`. As soon as any strategy is configured, `hft-live` requires a
 signed deployment envelope, including Paper and Shadow startup. `LiveSmall` remains fail-closed for
 Polymarket and every other venue until the repository's real-venue acceptance gate is completed;
 human approval alone cannot bypass it. Paper and Shadow envelopes must still carry finite positive
@@ -130,30 +136,32 @@ The legacy `engine.auto_cancel_exchange_only` option is rejected when set to `tr
 not own enough restored OMS context to classify exchange-only orders safely after restart; use the
 authenticated runtime cancellation commands after authoritative inspection instead.
 
-With the `polymarket` feature, the runtime synchronously binds and secures the Unix socket at
-`/tmp/hft_control.sock` with mode `0600` before live startup can succeed. Every accepted connection
-must also have the same peer UID as the socket owner before any request is read. A process-lifetime
-exclusive lock prevents another Monday process from replacing an active socket; stale cleanup and
-shutdown removal are guarded by socket owner, device, and inode. `HFT_IPC_AUTH_TOKEN` can add token
-authentication. The typed `IPCClient` exposes:
+With the `grpc` feature, `hft-live` listens on `0.0.0.0:9092` (deployments must restrict published
+ports or network reachability, e.g., `127.0.0.1:9092:9092`), requires `HFT_GRPC_AUTH_TOKEN`
+(minimum 32 non-whitespace-edged characters, verified via SHA-256 constant-width digest comparison
+on `Authorization: Bearer <token>` and bound before execution startup), and serves
+`hft.control.HftControl` (`hft_control.proto`):
 
-- `inspect_execution_accounts()` for authoritative open orders, balances, positions, and fills;
-- `cancel_order_by_id(...)` for either OMS-tracked or authoritatively discovered open orders, and
-  `cancel_orders_filtered(...)` for OMS-scoped batches. Exchange-only cancellation retains the
-  authoritative venue/account route, so it does not depend on the configured symbol catalog;
-- `replace_order(...)`, subject to OMS identity, pause/emergency, partial-fill, quantity, and price
+- `InspectExecutionAccounts` for authoritative open orders, cancellable orders, balances, asset
+  inventory, positions, and recent fills;
+- `CancelOrderById` for either OMS-tracked or authoritatively discovered open orders, and
+  `CancelOrdersFiltered` / `CancelAllOrders` for OMS-scoped batches. Exchange-only cancellation
+  retains the authoritative venue/account route, so it does not depend on the configured symbol
+  catalog;
+- `ReplaceOrder`, subject to OMS identity, pause/emergency, partial-fill, quantity, and price
   checks.
 
-The local `GetAccount`/`GetPositions` commands are not substitutes for
-`InspectExecutionAccounts`; they report Monday's in-memory ledger rather than a venue readback.
+`GetPortfolioStatus` is not a substitute for `InspectExecutionAccounts`; it reports Monday's
+in-memory ledger rather than a venue readback.
 
 ## Safe activation sequence
 
 1. Run quotes-only with one currently active outcome token and verify snapshot, delta, trade, and
    forced-reconnect recovery.
 2. Load the live example with zero risk limits and no strategy, then verify authentication plus
-   authoritative IPC account inspection. This is the only unsigned operator-control startup mode;
-   any exchange-only order keeps the process Paused but remains cancellable by authoritative ID.
+   authoritative gRPC account inspection (`InspectExecutionAccounts`). This is the only unsigned
+   operator-control startup mode; any exchange-only order keeps the process Paused but remains
+   cancellable by authoritative ID (`CancelOrderById`).
 3. Reconcile open orders, balances, positions, and recent fills until the report is complete. If an
    external order already has matched quantity, restore/reconcile Monday's OMS and portfolio state
    and restart instead of trying to clear the recovery latch in place.

@@ -9,7 +9,6 @@
 //! 5. 結構化可觀測性
 //! 6. 韌性機制：重試、熔斷器、告警通知
 
-#![allow(dead_code)]
 use async_trait::async_trait;
 use execution::{
     AlertCallback, CircuitBreakerConfig, CircuitState, ExecutionAlert, ExecutionAlertType,
@@ -55,11 +54,6 @@ fn parse_owned_value<T: DeserializeOwned>(value: serde_json::Value) -> Result<T,
 #[derive(Debug, Clone)]
 struct OrderRecord {
     symbol: String,
-    client_order_id: String,
-    side: Side,
-    quantity: Quantity,
-    price: Option<Price>,
-    timestamp: Timestamp,
 }
 
 /// Bitget 執行客戶端配置
@@ -142,7 +136,6 @@ struct PlaceOrderData {
 struct BitgetApiResponse {
     code: String,
     msg: String,
-    data: Option<serde_json::Value>,
 }
 
 /// 私有 WebSocket 訂閱消息
@@ -166,7 +159,6 @@ struct SubscriptionArg {
 struct PrivateWSMessage {
     arg: Option<SubscriptionArg>,
     data: Option<serde_json::Value>,
-    event: Option<String>,
 }
 
 /// Bitget 訂單狀態更新數據
@@ -177,22 +169,10 @@ struct BitgetOrderUpdate {
     inst_id: String,
     #[serde(rename = "ordId")]
     ord_id: String,
-    #[serde(rename = "clOrdId")]
-    cl_ord_id: String,
-    #[serde(rename = "px")]
-    price: String,
-    #[serde(rename = "sz")]
-    size: String,
-    #[serde(rename = "side")]
-    side: String,
-    #[serde(rename = "ordType")]
-    ord_type: String,
     #[serde(rename = "state")]
     state: String, // "new", "partially_filled", "filled", "cancelled", "rejected"
     #[serde(rename = "fillSz")]
     fill_sz: String,
-    #[serde(rename = "avgPx")]
-    avg_px: Option<String>,
     #[serde(rename = "uTime")]
     u_time: String, // 更新時間
 }
@@ -207,20 +187,12 @@ struct BitgetFillUpdate {
     trade_id: String,
     #[serde(rename = "ordId")]
     ord_id: String,
-    #[serde(rename = "clOrdId")]
-    cl_ord_id: String,
     #[serde(rename = "px")]
     price: String,
     #[serde(rename = "sz")]
     size: String,
-    #[serde(rename = "side")]
-    side: String,
     #[serde(rename = "fillTime")]
     fill_time: String,
-    #[serde(rename = "fee")]
-    fee: Option<String>,
-    #[serde(rename = "feeCcy")]
-    fee_ccy: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -289,13 +261,7 @@ pub struct BitgetExecutionClient {
     client_order_mapping: std::collections::HashMap<String, String>, // client_order_id -> order_id
     // 訂單記錄 (用於撤單時獲取 symbol)
     order_records: std::collections::HashMap<String, OrderRecord>, // order_id -> record
-    // Fill ID 去重緩存 (滑動窗口，防止重複 Fill 事件)
-    #[allow(dead_code)]
-    fill_id_cache: std::collections::HashSet<String>,
-    // 緩存最後清理時間 (用於定期清理舊的 fill_id)
-    last_cache_cleanup: Timestamp,
     // WebSocket 延遲測量
-    last_ping_sent: std::sync::Arc<std::sync::Mutex<Option<Timestamp>>>,
     measured_latency_ms: std::sync::Arc<std::sync::Mutex<Option<f64>>>,
     // 韌性執行器 (重試 + 熔斷器)
     resilient_executor: Option<Arc<ResilientExecutor>>,
@@ -613,9 +579,6 @@ impl BitgetExecutionClient {
             last_heartbeat: 0,
             client_order_mapping: std::collections::HashMap::new(),
             order_records: std::collections::HashMap::new(),
-            fill_id_cache: std::collections::HashSet::new(),
-            last_cache_cleanup: Self::current_timestamp(),
-            last_ping_sent: std::sync::Arc::new(std::sync::Mutex::new(None)),
             measured_latency_ms: std::sync::Arc::new(std::sync::Mutex::new(None)),
             resilient_executor: None,
             alert_callback: None,
@@ -1180,54 +1143,6 @@ impl BitgetExecutionClient {
             .as_micros() as u64
     }
 
-    /// 檢查是否為重複 Fill 事件
-    #[allow(dead_code)]
-    fn is_duplicate_fill(&mut self, fill_id: &str) -> bool {
-        // 定期清理緩存 (每5分鐘)
-        let now = Self::current_timestamp();
-        if now - self.last_cache_cleanup > 5 * 60 * 1_000_000 {
-            self.cleanup_fill_cache();
-        }
-
-        self.fill_id_cache.contains(fill_id)
-    }
-
-    /// 添加 Fill ID 到緩存
-    #[allow(dead_code)]
-    fn add_fill_to_cache(&mut self, fill_id: &str) {
-        self.fill_id_cache.insert(fill_id.to_string());
-    }
-
-    /// 清理 Fill ID 緩存 (簡單的全量清理策略)
-    /// 生產環境中可以改為基於時間戳的滑動窗口清理
-    #[allow(dead_code)]
-    fn cleanup_fill_cache(&mut self) {
-        let cache_size_before = self.fill_id_cache.len();
-
-        // 簡單策略：清理一半最舊的記錄
-        // 更精確的方式是維護 fill_id -> timestamp 映射，只清理超時的
-        if cache_size_before > 1000 {
-            let mut fill_ids: Vec<String> = self.fill_id_cache.iter().cloned().collect();
-            fill_ids.sort(); // 字典序排序，近似時間序
-
-            let keep_count = cache_size_before / 2;
-            let keep_set: std::collections::HashSet<String> = fill_ids
-                .into_iter()
-                .skip(cache_size_before - keep_count)
-                .collect();
-
-            self.fill_id_cache = keep_set;
-        }
-
-        self.last_cache_cleanup = Self::current_timestamp();
-
-        let cache_size_after = self.fill_id_cache.len();
-        info!(
-            "Fill ID 緩存清理完成: {} -> {}",
-            cache_size_before, cache_size_after
-        );
-    }
-
     /// 轉換 Side 枚舉
     fn convert_side(side: Side) -> String {
         match side {
@@ -1357,11 +1272,6 @@ impl ExecutionClient for BitgetExecutionClient {
                     data.order_id.clone(),
                     OrderRecord {
                         symbol: intent.symbol.as_str().to_string(),
-                        client_order_id: data.client_order_id.clone(),
-                        side: intent.side,
-                        quantity: intent.quantity,
-                        price: intent.price,
-                        timestamp: Self::current_timestamp(),
                     },
                 );
 
