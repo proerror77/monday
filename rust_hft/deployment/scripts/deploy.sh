@@ -120,7 +120,7 @@ deploy_k8s() {
     require_configmap_key runtime-deployment-authority trusted-keys.json
 
     log_info "部署 Trading Engine..."
-    envsubst '${ECR_REGISTRY} ${IMAGE_TAG}' < "$K8S_DIR/trading-engine.yaml" | kubectl apply -f -
+    envsubst '${ECR_REGISTRY} ${IMAGE_TAG} ${AWS_ACCOUNT_ID}' < "$K8S_DIR/trading-engine.yaml" | kubectl apply -f -
     kubectl -n "$NAMESPACE" rollout status deployment/trading-engine --timeout=180s
 
     log_info "Kubernetes 部署完成!"

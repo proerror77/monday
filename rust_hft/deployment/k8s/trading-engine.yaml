@@ -258,6 +258,7 @@ metadata:
 spec:
   accessModes:
   - ReadWriteMany
+  storageClassName: efs  # AWS EFS for shared access
   resources:
     requests:
       storage: 10Gi
@@ -281,6 +282,9 @@ kind: ServiceAccount
 metadata:
   name: hft-trading
   namespace: hft-trading
+  annotations:
+    # AWS IRSA (IAM Roles for Service Accounts)
+    eks.amazonaws.com/role-arn: arn:aws:iam::${AWS_ACCOUNT_ID}:role/hft-trading-role
 
 ---
 apiVersion: rbac.authorization.k8s.io/v1
