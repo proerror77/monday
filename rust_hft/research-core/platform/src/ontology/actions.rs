@@ -399,6 +399,8 @@ pub struct PendingProposal {
     pub proposer_principal_id: String,
     pub idempotency_key: String,
     pub target_rids: Vec<Rid>,
+    /// Effective mandatory markings covering the action, target objects, and fenced objects.
+    pub markings: MarkingSet,
     pub status: ProposalStatus,
     pub proposal_sha256: String,
     pub created_at_ms: i64,
@@ -590,6 +592,9 @@ impl ActionEngine {
         let params_sha256 = request.params_sha256()?;
         let action_id = request.action_id(&clearance.tenant, &clearance.principal_id)?;
         let target_rids = request.params.target_rids();
+        let audit_markings = effective_markings.union(&MarkingSet::from_iter_markings(
+            action_type.descriptor().required_markings.iter().copied(),
+        ));
         let mut affected_rids = Vec::new();
         let mut receipt_sha256 = None;
         let status;
@@ -664,6 +669,7 @@ impl ActionEngine {
                     proposer_principal_id: clearance.principal_id.clone(),
                     idempotency_key: request.idempotency_key.clone(),
                     target_rids: target_rids.clone(),
+                    markings: audit_markings.clone(),
                     status: ProposalStatus::Pending,
                     proposal_sha256: proposal_sha.clone(),
                     created_at_ms: now_ms,
@@ -713,9 +719,7 @@ impl ActionEngine {
             idempotency_key: request.idempotency_key.clone(),
             params_sha256,
             status,
-            markings: effective_markings.union(&MarkingSet::from_iter_markings(
-                action_type.descriptor().required_markings.iter().copied(),
-            )),
+            markings: audit_markings,
             target_rids,
             affected_rids,
             receipt_sha256,
@@ -734,18 +738,10 @@ impl ActionEngine {
         clearance.validate()?;
         let mut out = Vec::new();
         for proposal in self.proposals.values() {
-            if proposal.tenant != clearance.tenant || proposal.status != ProposalStatus::Pending {
-                continue;
-            }
-            let req_markings = MarkingSet::from_iter_markings(
-                proposal
-                    .action_type
-                    .descriptor()
-                    .required_markings
-                    .iter()
-                    .copied(),
-            );
-            if !clearance.can_read(&req_markings) {
+            if proposal.tenant != clearance.tenant
+                || proposal.status != ProposalStatus::Pending
+                || !clearance.can_read(&proposal.markings)
+            {
                 continue;
             }
             let mut all_targets_visible = true;

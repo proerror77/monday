@@ -700,14 +700,16 @@ impl OntologyLedger {
         clearance: &PrincipalClearance,
     ) -> Result<Vec<PendingProposal>> {
         clearance.validate()?;
+        let cleared = clearance.cleared_markings.as_pg_array();
         let rows = query(
-            "SELECT proposal_id, action_type, proposer_principal_id, idempotency_key, target_rids, status, proposal_sha256, created_at_ms, payload
+            "SELECT proposal_id, action_type, proposer_principal_id, idempotency_key, target_rids, markings, status, proposal_sha256, created_at_ms, payload
              FROM ontology.pending_proposals
-             WHERE tenant = $1 AND status = 'pending'
+             WHERE tenant = $1 AND status = 'pending' AND markings <@ $2::text[]
              ORDER BY created_at_ms DESC, proposal_id ASC
              LIMIT 256",
         )
         .bind(&clearance.tenant)
+        .bind(&cleared)
         .fetch_all(&self.pool)
         .await?;
 
@@ -715,10 +717,13 @@ impl OntologyLedger {
         for row in rows {
             let action_type_str: String = row.get("action_type");
             let action_type = ActionType::parse(&action_type_str)?;
-            let req_markings = MarkingSet::from_iter_markings(
-                action_type.descriptor().required_markings.iter().copied(),
-            );
-            if !clearance.can_read(&req_markings) {
+            let markings_raw: Vec<String> = row.get("markings");
+            let mut markings_set = BTreeSet::new();
+            for item in markings_raw {
+                markings_set.insert(MandatoryMarking::parse(&item)?);
+            }
+            let markings = MarkingSet(markings_set);
+            if !clearance.can_read(&markings) {
                 continue;
             }
             let target_raw: Vec<String> = row.get("target_rids");
@@ -743,6 +748,7 @@ impl OntologyLedger {
                 proposer_principal_id: row.get("proposer_principal_id"),
                 idempotency_key: row.get("idempotency_key"),
                 target_rids,
+                markings,
                 status: ProposalStatus::Pending,
                 proposal_sha256: row.get("proposal_sha256"),
                 created_at_ms: row.get("created_at_ms"),
@@ -1344,10 +1350,11 @@ impl OntologyLedger {
             ActionParams::ProposeCampaignFreeze { .. } | ActionParams::ProposePromotion { .. } => {
                 let target_strs: Vec<String> =
                     target_rids.iter().map(|r| r.as_str().to_string()).collect();
+                let prop_markings = audit_markings.as_pg_array();
                 let payload = serde_json::to_value(&request.params)?;
                 query(
-                    "INSERT INTO ontology.pending_proposals (tenant, proposal_id, action_type, proposer_principal_id, idempotency_key, target_rids, status, proposal_sha256, created_at_ms, payload)
-                     VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8, $9)
+                    "INSERT INTO ontology.pending_proposals (tenant, proposal_id, action_type, proposer_principal_id, idempotency_key, target_rids, markings, status, proposal_sha256, created_at_ms, payload)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending', $8, $9, $10)
                      ON CONFLICT (tenant, action_type, idempotency_key) DO NOTHING",
                 )
                 .bind(&clearance.tenant)
@@ -1356,6 +1363,7 @@ impl OntologyLedger {
                 .bind(&clearance.principal_id)
                 .bind(&request.idempotency_key)
                 .bind(&target_strs)
+                .bind(&prop_markings)
                 .bind(&params_sha256)
                 .bind(now_ms)
                 .bind(&payload)

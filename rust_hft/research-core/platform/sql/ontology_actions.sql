@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS ontology.pending_proposals (
   proposer_principal_id text NOT NULL CHECK (length(proposer_principal_id) BETWEEN 1 AND 128),
   idempotency_key text NOT NULL CHECK (length(idempotency_key) BETWEEN 1 AND 128),
   target_rids text[] NOT NULL DEFAULT ARRAY[]::text[],
+  markings text[] NOT NULL CHECK (cardinality(markings) >= 1),
   status text NOT NULL CHECK (status IN ('pending', 'approved', 'rejected', 'superseded')),
   proposal_sha256 text NOT NULL CHECK (proposal_sha256 ~ '^[0-9a-f]{64}$'),
   created_at_ms bigint NOT NULL CHECK (created_at_ms >= 0),
@@ -47,3 +48,6 @@ CREATE TABLE IF NOT EXISTS ontology.pending_proposals (
 
 CREATE INDEX IF NOT EXISTS ontology_pending_proposals_tenant_status_idx
   ON ontology.pending_proposals (tenant, status, created_at_ms DESC);
+
+CREATE INDEX IF NOT EXISTS ontology_pending_proposals_markings_gin_idx
+  ON ontology.pending_proposals USING GIN (markings);
