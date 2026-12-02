@@ -18,7 +18,7 @@ We evaluated 40 liquid USDT-margined altcoin perpetuals paired with same-venue B
 
 ## 1. Data Contract and Bias Controls
 
-- **Source & Ledger Binding**: Official `https://data.binance.vision` archives (`futures/um/daily/metrics`, `futures/um/*/klines/*/5m`, `spot/*/klines/*/5m`, `futures/um/*/premiumIndexKlines/*/5m`). Every `.zip` is verified against its `.CHECKSUM` SHA-256 sidecar (`manifest_sha256 = 3cc03897978c1a88d7c274e771df96bbe4dbad9ae30825e5148b4f1fccf80cbf`). `evaluate` and `refine` cryptographically bind both `verified_archives.json` and `missing_archives.json` to `manifest_sha256` before reading a single bar; any deleted or altered cached file fails closed.
+- **Source & Ledger Binding**: Official `https://data.binance.vision` archives (`futures/um/daily/metrics`, `futures/um/*/klines/*/5m`, `spot/*/klines/*/5m`, `futures/um/*/premiumIndexKlines/*/5m`). Every `.zip` is verified against its `.CHECKSUM` SHA-256 sidecar (`manifest_sha256 = cc7213f64c9271e6d4a2a04882e61a65df30eea7368552bd653c86fa35d47598`). `evaluate` and `refine` cryptographically bind all manifest window/screening fields, `selected_symbols`, `verified_archives.json`, and `missing_archives.json` to `manifest_sha256` before reading a single bar; any deleted or altered cached file fails closed.
 - **Pre-Evaluation Point-in-Time Universe Selection**: From 474 paired USD-M + Spot USDT altcoins (excluding `BTC`, `ETH`, and stable/index pairs; supporting `1000*` Spot base mapping), eligibility required active trading on `2026-09-16` (`>= 14` days before `anchor_date`) and ranked symbols strictly by **completed pre-evaluation day `2026-09-30`** 24h USD-M quote volume (top 40 selected, `$61.0M` `ICPUSDT` to `$2,541.6M` `SOLUSDT`).
 - **Purged Dev/OOS Boundary & Gap-Aware Stops**: Development trades must finish on or before `split_date 00:00:00 UTC` (`exit_avail_ms <= split_boundary_ms`); boundary-straddling trades are purged from both Dev and OOS. Bar-open gaps past stop-loss or take-profit levels execute at `open.min(stop)` / `open.max(stop)` rather than assuming un-traded stop prices.
 
@@ -102,9 +102,9 @@ Enforcing **`max_concurrent_positions = 4`**, entry-time `symbol_rank` priority,
 
 - **Limitations**: Public `data.binance.vision` `metrics` archives have a 5-minute floor and do not separate forced liquidations (`@forceOrder`) from voluntary closes or sub-minute L2 book depth impact. Results span two calendar months (`Oct–Nov 2026`); multi-quarter validation across aggressive bull-market squeezes is required before considering governed CEX Campaign integration.
 - **Evidence Digests**:
-  - `collection_manifest.json`: `6431a47ef3f5c02113cf3efbff906ad6f8a1b9f9d009c40a4721402c669113ca`
-  - `evaluation_report.json`: `737f2014018cd080e31f2bd25fca21ac0b611a95b48bafa700e046165ec461a5`
-  - `refinement_report.json`: `46fc85daf20001587bab8120ff6b4a07f22c0113fa7da69f33872dc65d1d6081`
+  - `collection_manifest.json`: `aec2ca31d62d94273a37fa67830fcb4cf59491f2461d8ac41a2e562480539183`
+  - `evaluation_report.json`: `889ea2f69aa3dc56289a0091bfc5fdfb29a28625db62e8a16c3fffc0b39ed8ae`
+  - `refinement_report.json`: `9455a5d2562bf65216ab900b525259ca362bfdf643ea15afad0181ec1be92dd2`
 - **Commands**:
   ```bash
   cargo run --manifest-path rust_hft/data-pipelines/Cargo.toml --locked \

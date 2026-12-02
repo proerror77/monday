@@ -10,7 +10,7 @@
 use anyhow::{bail, Context, Result};
 use chrono::{NaiveDate, NaiveDateTime, TimeZone, Utc};
 use flate2::read::DeflateDecoder;
-use futures::{stream, StreamExt};
+use futures::{stream, StreamExt, TryStreamExt};
 use reqwest::{redirect::Policy, Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -425,7 +425,12 @@ pub fn parse_metrics_5m_csv(
                 by_ts.insert(available_time_ms, Some(snap));
             }
             Some(Some(existing)) => {
-                if (existing.sum_open_interest - snap.sum_open_interest).abs() > 1e-6 {
+                let oi_conflict = (existing.sum_open_interest - snap.sum_open_interest).abs()
+                    > 1e-6 * existing.sum_open_interest.max(1.0);
+                let val_conflict =
+                    (existing.sum_open_interest_value - snap.sum_open_interest_value).abs()
+                        > 1e-4 * existing.sum_open_interest_value.max(1.0);
+                if oi_conflict || val_conflict {
                     *by_ts.get_mut(&available_time_ms).expect("present") = None;
                 }
             }
@@ -769,65 +774,63 @@ pub async fn collect_cross_sectional_dataset(cfg: &CollectConfig) -> Result<Coll
         .map(|(usdm_sym, spot_sym)| {
             let client = Arc::clone(&client);
             async move {
-                // Must already trade on both USD-M and Spot at `listing_gate_date` (>= N days old)
+                // Must already trade on both USD-M and Spot at `listing_gate_date` (>= N days old).
+                // Propagate network, checksum, and parse errors fail-closed; only HTTP 404 or
+                // sub-threshold volume/bar-count disqualifies a candidate cleanly.
                 let gate_metrics = client
                     .fetch_verified_zip(&usdm_metrics_daily_path(&usdm_sym, listing_gate_date))
-                    .await
-                    .ok()?;
+                    .await?;
                 if matches!(gate_metrics, FetchOutcome::NotFound { .. }) {
-                    return None;
+                    return Ok::<Option<SymbolPairBinding>, anyhow::Error>(None);
                 }
                 let gate_spot = client
                     .fetch_verified_zip(&spot_klines_daily_path(&spot_sym, listing_gate_date))
-                    .await
-                    .ok()?;
+                    .await?;
                 if matches!(gate_spot, FetchOutcome::NotFound { .. }) {
-                    return None;
+                    return Ok(None);
                 }
-                // Check anchor_date 24h USD-M volume + Spot presence + Metrics presence
                 let anchor_kline = client
                     .fetch_verified_zip(&usdm_klines_daily_path(&usdm_sym, anchor_date))
-                    .await
-                    .ok()?;
+                    .await?;
                 let FetchOutcome::Verified { zip_bytes, .. } = anchor_kline else {
-                    return None;
+                    return Ok(None);
                 };
                 let anchor_spot = client
                     .fetch_verified_zip(&spot_klines_daily_path(&spot_sym, anchor_date))
-                    .await
-                    .ok()?;
+                    .await?;
                 if matches!(anchor_spot, FetchOutcome::NotFound { .. }) {
-                    return None;
+                    return Ok(None);
                 }
                 let anchor_metrics = client
                     .fetch_verified_zip(&usdm_metrics_daily_path(&usdm_sym, anchor_date))
-                    .await
-                    .ok()?;
+                    .await?;
                 if matches!(anchor_metrics, FetchOutcome::NotFound { .. }) {
-                    return None;
+                    return Ok(None);
                 }
 
-                let csv = extract_single_csv_from_zip(&zip_bytes).ok()?;
-                let bars = parse_kline_5m_csv(&csv, true).ok()?;
+                let csv = extract_single_csv_from_zip(&zip_bytes)
+                    .with_context(|| format!("extract anchor kline zip for {usdm_sym}"))?;
+                let bars = parse_kline_5m_csv(&csv, true)
+                    .with_context(|| format!("parse anchor kline CSV for {usdm_sym}"))?;
                 if bars.len() < 240 {
-                    return None;
+                    return Ok(None);
                 }
                 let quote_vol_24h: f64 = bars.iter().map(|b| b.quote_volume).sum();
                 if quote_vol_24h < cfg.min_anchor_quote_volume {
-                    return None;
+                    return Ok(None);
                 }
-                Some(SymbolPairBinding {
+                Ok(Some(SymbolPairBinding {
                     usdm_symbol: usdm_sym,
                     spot_symbol: spot_sym,
                     anchor_date: anchor_date.format("%Y-%m-%d").to_string(),
                     anchor_usdm_quote_volume: quote_vol_24h,
-                })
+                }))
             }
         })
         .buffer_unordered(cfg.concurrency)
-        .filter_map(|x| async move { x })
-        .collect()
-        .await;
+        .try_filter_map(|opt| async move { Ok(opt) })
+        .try_collect()
+        .await?;
 
     eligible.sort_by(|a, b| {
         b.anchor_usdm_quote_volume
@@ -981,10 +984,7 @@ pub async fn collect_cross_sectional_dataset(cfg: &CollectConfig) -> Result<Coll
     }
 
     let records_vec: Vec<ArchiveVerificationRecord> = verified_records.into_values().collect();
-    let digest_payload = serde_json::to_vec(&(&eligible, &records_vec, &missing_paths))?;
-    let manifest_sha256 = hex::encode(Sha256::digest(&digest_payload));
-
-    let manifest = CollectionManifest {
+    let mut manifest = CollectionManifest {
         schema: "monday.binance_vision_oi_study_manifest.v1".to_owned(),
         source_origin: BINANCE_VISION_ORIGIN.to_owned(),
         anchor_date: anchor_date.format("%Y-%m-%d").to_string(),
@@ -996,8 +996,9 @@ pub async fn collect_cross_sectional_dataset(cfg: &CollectConfig) -> Result<Coll
         selected_symbols: eligible,
         verified_archives_count: records_vec.len(),
         missing_archives_count: missing_paths.len(),
-        manifest_sha256,
+        manifest_sha256: String::new(),
     };
+    manifest.manifest_sha256 = compute_manifest_sha256(&manifest, &records_vec, &missing_paths)?;
 
     let manifest_path = cfg.cache_dir.join("collection_manifest.json");
     atomic_write(&manifest_path, &serde_json::to_vec_pretty(&manifest)?)?;
@@ -1065,25 +1066,69 @@ fn partition_months_and_days(start: NaiveDate, end: NaiveDate) -> (Vec<String>, 
     (full_months, partial_days)
 }
 
+#[derive(Serialize)]
+struct CanonicalManifestDigestInput<'a> {
+    schema: &'a str,
+    source_origin: &'a str,
+    anchor_date: &'a str,
+    warmup_start_date: &'a str,
+    eval_start_date: &'a str,
+    eval_end_date: &'a str,
+    min_listing_age_days: i64,
+    min_anchor_quote_volume: f64,
+    selected_symbols: &'a [SymbolPairBinding],
+    verified_archives_count: usize,
+    missing_archives_count: usize,
+    verified_archives: &'a [ArchiveVerificationRecord],
+    missing_archives: &'a BTreeSet<String>,
+}
+
+pub fn compute_manifest_sha256(
+    manifest: &CollectionManifest,
+    records_vec: &[ArchiveVerificationRecord],
+    missing_paths: &BTreeSet<String>,
+) -> Result<String> {
+    let canonical = CanonicalManifestDigestInput {
+        schema: &manifest.schema,
+        source_origin: &manifest.source_origin,
+        anchor_date: &manifest.anchor_date,
+        warmup_start_date: &manifest.warmup_start_date,
+        eval_start_date: &manifest.eval_start_date,
+        eval_end_date: &manifest.eval_end_date,
+        min_listing_age_days: manifest.min_listing_age_days,
+        min_anchor_quote_volume: manifest.min_anchor_quote_volume,
+        selected_symbols: &manifest.selected_symbols,
+        verified_archives_count: manifest.verified_archives_count,
+        missing_archives_count: manifest.missing_archives_count,
+        verified_archives: records_vec,
+        missing_archives: missing_paths,
+    };
+    Ok(hex::encode(Sha256::digest(serde_json::to_vec(&canonical)?)))
+}
+
 #[derive(Debug, Clone)]
 pub struct VerifiedCacheIndex {
     verified: BTreeMap<String, ArchiveVerificationRecord>,
     missing: BTreeSet<String>,
 }
 
-/// Cryptographically bind `verified_archives.json` and `missing_archives.json` to `manifest.manifest_sha256`
-/// and verify that `anchor_date` strictly precedes `eval_start_date`.
+/// Cryptographically bind all manifest configuration fields, `verified_archives.json`, and
+/// `missing_archives.json` to `manifest.manifest_sha256`, and verify date ordering.
 pub fn verify_cache_against_manifest(
     cache_dir: &Path,
     manifest: &CollectionManifest,
 ) -> Result<VerifiedCacheIndex> {
+    let warmup_start = NaiveDate::parse_from_str(&manifest.warmup_start_date, "%Y-%m-%d")
+        .context("invalid warmup_start_date in manifest")?;
     let anchor_date = NaiveDate::parse_from_str(&manifest.anchor_date, "%Y-%m-%d")
         .context("invalid anchor_date in manifest")?;
     let eval_start = NaiveDate::parse_from_str(&manifest.eval_start_date, "%Y-%m-%d")
         .context("invalid eval_start_date in manifest")?;
-    if anchor_date >= eval_start {
+    let eval_end = NaiveDate::parse_from_str(&manifest.eval_end_date, "%Y-%m-%d")
+        .context("invalid eval_end_date in manifest")?;
+    if warmup_start > anchor_date || anchor_date >= eval_start || eval_start > eval_end {
         bail!(
-            "manifest anchor_date ({anchor_date}) must strictly precede eval_start_date ({eval_start})"
+            "invalid manifest date ordering: warmup_start ({warmup_start}) <= anchor_date ({anchor_date}) < eval_start ({eval_start}) <= eval_end ({eval_end}) required"
         );
     }
 
@@ -1115,9 +1160,7 @@ pub fn verify_cache_against_manifest(
         );
     }
 
-    let digest_payload =
-        serde_json::to_vec(&(&manifest.selected_symbols, &records_vec, &missing_paths))?;
-    let recomputed_sha256 = hex::encode(Sha256::digest(&digest_payload));
+    let recomputed_sha256 = compute_manifest_sha256(manifest, &records_vec, &missing_paths)?;
     if recomputed_sha256 != manifest.manifest_sha256 {
         bail!(
             "manifest_sha256 mismatch: recomputed {recomputed_sha256}, manifest declares {}",
@@ -1726,6 +1769,8 @@ pub fn evaluate_cross_sectional_study(
                 }
             }
             if let (Some(d1h), Some(z1h)) = (doi_1h[i], z_oi_1h[i]) {
+                // Independent top/bottom tier checks so small universes (`n_syms < 20`) still
+                // count the true bottom `tier_size` symbols without starving the second bucket.
                 if sym_rank < tier_size {
                     top10_1h_total += 1;
                     if d1h.abs() >= 0.03 {
@@ -1734,7 +1779,8 @@ pub fn evaluate_cross_sectional_study(
                     if z1h.abs() >= 2.0 {
                         top10_1h_z2 += 1;
                     }
-                } else if sym_rank >= n_syms.saturating_sub(tier_size) {
+                }
+                if sym_rank >= n_syms.saturating_sub(tier_size) {
                     bot10_1h_total += 1;
                     if d1h.abs() >= 0.03 {
                         bot10_1h_3pct += 1;
@@ -2747,23 +2793,34 @@ fn run_single_period_ledger(
                          dd: &mut f64,
                          streak: &mut usize,
                          worst: &mut usize| {
-        open_pos.sort_by_key(|p| (p.exit_avail_ms, p.symbol_rank));
+        // Aggregate all positions closing at the exact same `exit_avail_ms` into one atomic
+        // timestamp settlement before updating equity, peak, and drawdown so symbol ordering
+        // among simultaneous exits can never create phantom intra-timestamp drawdowns.
+        let mut by_exit_ts: BTreeMap<i64, (f64, Vec<(usize, f64)>)> = BTreeMap::new();
         let mut still_open = Vec::with_capacity(open_pos.len());
         for pos in open_pos.drain(..) {
             if pos.exit_avail_ms <= now_ms {
-                *eq = (*eq + pos.dollar_pnl).max(0.0);
-                *pk = pk.max(*eq);
-                if *pk > 0.0 {
-                    *dd = dd.max(1.0 - *eq / *pk);
-                }
-                if pos.dollar_pnl < 0.0 {
+                let entry = by_exit_ts.entry(pos.exit_avail_ms).or_default();
+                entry.0 += pos.dollar_pnl;
+                entry.1.push((pos.symbol_rank, pos.dollar_pnl));
+            } else {
+                still_open.push(pos);
+            }
+        }
+        for (_exit_ts, (batch_pnl, mut items)) in by_exit_ts {
+            *eq = (*eq + batch_pnl).max(0.0);
+            *pk = pk.max(*eq);
+            if *pk > 0.0 {
+                *dd = dd.max(1.0 - *eq / *pk);
+            }
+            items.sort_by_key(|x| x.0);
+            for (_rank, pnl) in items {
+                if pnl < 0.0 {
                     *streak += 1;
                     *worst = (*worst).max(*streak);
                 } else {
                     *streak = 0;
                 }
-            } else {
-                still_open.push(pos);
             }
         }
         *open_pos = still_open;
@@ -3752,9 +3809,6 @@ mod tests {
             bytes: zip_bytes.len() as u64,
         }];
         let missing: BTreeSet<String> = BTreeSet::new();
-        let m_sha = hex::encode(Sha256::digest(
-            serde_json::to_vec(&(&syms, &recs, &missing)).unwrap(),
-        ));
         fs::write(
             dir.path().join("verified_archives.json"),
             serde_json::to_vec(&recs).unwrap(),
@@ -3778,13 +3832,19 @@ mod tests {
             selected_symbols: syms,
             verified_archives_count: 1,
             missing_archives_count: 0,
-            manifest_sha256: m_sha,
+            manifest_sha256: String::new(),
         };
+        manifest.manifest_sha256 = compute_manifest_sha256(&manifest, &recs, &missing).unwrap();
 
         let idx = verify_cache_against_manifest(dir.path(), &manifest).unwrap();
         assert!(read_verified_cached_zip(dir.path(), &idx, rel)
             .unwrap()
             .is_some());
+
+        // Mutating `warmup_start_date` without recomputing `manifest_sha256` must fail closed!
+        let mut tampered_dates = manifest.clone();
+        tampered_dates.warmup_start_date = "2026-09-27".to_owned();
+        assert!(verify_cache_against_manifest(dir.path(), &tampered_dates).is_err());
 
         // Deleting a verified file from disk must fail closed rather than returning Ok(None)
         fs::remove_file(&raw_zip).unwrap();
@@ -3792,6 +3852,45 @@ mod tests {
 
         // Same-day anchor_date == eval_start_date must fail closed
         manifest.anchor_date = "2026-10-01".to_owned();
+        manifest.manifest_sha256 = compute_manifest_sha256(&manifest, &recs, &missing).unwrap();
         assert!(verify_cache_against_manifest(dir.path(), &manifest).is_err());
+    }
+
+    #[test]
+    fn simultaneous_offsetting_exits_produce_zero_phantom_drawdown_and_metrics_value_conflict_drops(
+    ) {
+        // Two simultaneous 20% positions exiting at t=5000 with +10% and -10% net returns:
+        // net timestamp PnL is 0.0, so MaxDD must be 0.0% regardless of symbol_rank ordering!
+        for swap in [false, true] {
+            let (r1, r2) = if swap { (1, 0) } else { (0, 1) };
+            let trades = vec![
+                ChronologicalTrade {
+                    entry_avail_ms: 1_000,
+                    exit_avail_ms: 5_000,
+                    symbol_rank: r1,
+                    split_bucket: SplitBucket::Dev,
+                    net_return_frac: 0.10,
+                    sl_distance_frac: 0.02,
+                },
+                ChronologicalTrade {
+                    entry_avail_ms: 1_000,
+                    exit_avail_ms: 5_000,
+                    symbol_rank: r2,
+                    split_bucket: SplitBucket::Dev,
+                    net_return_frac: -0.10,
+                    sl_distance_frac: 0.02,
+                },
+            ];
+            let res = simulate_chronological_portfolio("sim", "sim", &trades, 4, 0.20, None);
+            assert!(res.dev_compounded_return_pct.abs() < 1e-12);
+            assert!(res.dev_max_drawdown_pct.abs() < 1e-12);
+        }
+
+        // Duplicate metrics timestamp with identical coin OI but conflicting USD OI value must drop!
+        let metrics_csv = b"create_time,symbol,sum_open_interest,sum_open_interest_value\n\
+2026-11-30 00:10:00,SOLUSDT,7500000.0,100500.0\n\
+2026-11-30 00:10:00,SOLUSDT,7500000.0,102000.0\n";
+        let rows = parse_metrics_5m_csv(metrics_csv, "SOLUSDT").unwrap();
+        assert!(rows.is_empty());
     }
 }
