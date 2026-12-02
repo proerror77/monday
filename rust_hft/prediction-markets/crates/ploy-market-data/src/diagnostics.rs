@@ -1746,12 +1746,11 @@ mod tests {
             .connect(&database_url)
             .await
             .expect("connect to migrated PostgreSQL");
-        let report = super::audit_prediction_market_data(&pool, request()).await;
+        let req = request();
+        let expected_results = req.symbols.len() * super::REQUIRED_PREDICTION_SURFACES.len();
+        let report = super::audit_prediction_market_data(&pool, req).await;
         assert!(report.read_only);
-        assert_eq!(
-            report.surface_results.len(),
-            super::REQUIRED_PREDICTION_SURFACES.len()
-        );
+        assert_eq!(report.surface_results.len(), expected_results);
         assert!(
             !report
                 .blockers

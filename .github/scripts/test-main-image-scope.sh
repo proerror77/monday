@@ -3,7 +3,7 @@ set -euo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
-mkdir -p "$scratch/bin" "$scratch/repo/rust_hft/apps/"{live,paper}/src
+mkdir -p "$scratch/bin" "$scratch/repo/rust_hft/apps/"{live,backtest}/src
 cat >"$scratch/bin/docker" <<'MOCK'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -18,15 +18,15 @@ git config user.name 'CI fixture'
 git config user.email ci@example.invalid
 git config core.hooksPath /dev/null
 printf 'initial live\n' >rust_hft/apps/live/src/main.rs
-printf 'initial paper\n' >rust_hft/apps/paper/src/main.rs
+printf 'initial backtest\n' >rust_hft/apps/backtest/src/lib.rs
 git add .
 git commit -qm initial
 base=$(git rev-parse HEAD)
 printf 'live change\n' >>rust_hft/apps/live/src/main.rs
 git commit -qam 'unpublished live change'
 live=$(git rev-parse HEAD)
-printf 'paper change\n' >>rust_hft/apps/paper/src/main.rs
-git commit -qam 'superseding paper change'
+printf 'backtest change\n' >>rust_hft/apps/backtest/src/lib.rs
+git commit -qam 'superseding backtest change'
 head=$(git rev-parse HEAD)
 PUBLISHED_SOURCE=$base
 export SELECTED_IMAGE_MATRIX
