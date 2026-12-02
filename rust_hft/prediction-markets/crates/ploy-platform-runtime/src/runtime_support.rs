@@ -1,4 +1,3 @@
-use crate::execution_client::execution_io_error;
 use ploy_operator_contracts::{
     DeploymentState, DesiredState, FillSnapshot, IntentPurpose, ObservedState,
     OrderControlResponse, OrderSnapshot, PnlSnapshotResponse, PositionSnapshotResponse,
@@ -18,13 +17,6 @@ use std::io;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReconcileStatus {
-    Applied(usize),
-    Noop,
-    BackoffActive,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IntentRiskEffect {
@@ -645,19 +637,6 @@ pub fn observed_state_for_desired(desired_state: DesiredState) -> ObservedState 
     }
 }
 
-pub fn live_reconcile_backoff_ms(failures: u32, base_ms: u64, max_ms: u64) -> u64 {
-    if failures == 0 {
-        return 0;
-    }
-    let exponent = failures.saturating_sub(1).min(10);
-    let scaled = base_ms.saturating_mul(2_u64.saturating_pow(exponent));
-    scaled.min(max_ms.max(base_ms))
-}
-
-pub fn io_error_from_execution_error(err: hft_core::HftError) -> io::Error {
-    execution_io_error(err)
-}
-
 pub fn next_paper_intent_id(deployment_id: &str) -> String {
     format!("{deployment_id}-{}", Uuid::new_v4())
 }
@@ -681,9 +660,8 @@ where
 mod tests {
     use super::{
         account_token_exposure_envelope, build_order_control_response, intent_risk_effect,
-        live_reconcile_backoff_ms, observed_state_for_desired, order_state_from_wire,
-        order_state_wire, restore_trading_runtime, trade_side_from_wire, trade_side_wire,
-        IntentRiskEffect,
+        observed_state_for_desired, order_state_from_wire, order_state_wire,
+        restore_trading_runtime, trade_side_from_wire, trade_side_wire, IntentRiskEffect,
     };
     use ploy_operator_contracts::{
         DeploymentState, DesiredState, FillSnapshot, IntentPurpose, ObservedState, OrderSnapshot,
@@ -716,14 +694,6 @@ mod tests {
             ObservedState::Starting
         );
         assert_eq!(DeploymentState::Enabled, DeploymentState::Enabled);
-    }
-
-    #[test]
-    fn backoff_scales_and_caps() {
-        assert_eq!(live_reconcile_backoff_ms(0, 500, 8_000), 0);
-        assert_eq!(live_reconcile_backoff_ms(1, 500, 8_000), 500);
-        assert_eq!(live_reconcile_backoff_ms(2, 500, 8_000), 1_000);
-        assert_eq!(live_reconcile_backoff_ms(10, 500, 8_000), 8_000);
     }
 
     #[test]

@@ -2503,17 +2503,6 @@ pub fn write_research_snapshot(
     )
     .context("write snapshot PM book rows")?;
 
-    #[cfg(feature = "polars-export")]
-    {
-        let parquet_name = "observations.parquet";
-        crate::export_observations_parquet(
-            &snapshot.observations,
-            &snapshot_dir.join(parquet_name),
-        )
-        .context("write snapshot observations parquet")?;
-        snapshot.manifest.artifacts.observations_parquet = Some(parquet_name.to_string());
-    }
-
     let observations_parquet = snapshot
         .manifest
         .artifacts
@@ -4949,26 +4938,35 @@ mod tests {
         assert!(captured_observations[0].distance_over_sigma.is_nan());
         assert!(captured_observations[0].obi.is_nan());
 
-        #[cfg(feature = "polars-export")]
         {
-            let legacy_hash = compute_snapshot_hash(&loaded.manifest, &captured).unwrap();
-            let strong_hash = compute_snapshot_contract_hash(&loaded.manifest, &captured).unwrap();
-            let mut changed_parquet = captured.clone();
+            let mut manifest_with_parquet = loaded.manifest.clone();
+            manifest_with_parquet.artifacts.observations_parquet =
+                Some("observations.parquet".to_string());
+            let mut captured_with_parquet = captured.clone();
+            captured_with_parquet.observations_parquet = Some(b"parquet-v1".to_vec());
+            let legacy_hash =
+                compute_snapshot_hash(&manifest_with_parquet, &captured_with_parquet).unwrap();
+            let strong_hash =
+                compute_snapshot_contract_hash(&manifest_with_parquet, &captured_with_parquet)
+                    .unwrap();
+            let mut changed_parquet = captured_with_parquet.clone();
             changed_parquet
                 .observations_parquet
                 .as_mut()
-                .expect("writer declares parquet")
+                .expect("manifest declares parquet")
                 .push(0);
             assert_eq!(
-                compute_snapshot_hash(&loaded.manifest, &changed_parquet).unwrap(),
+                compute_snapshot_hash(&manifest_with_parquet, &changed_parquet).unwrap(),
                 legacy_hash
             );
             assert_ne!(
-                compute_snapshot_contract_hash(&loaded.manifest, &changed_parquet).unwrap(),
+                compute_snapshot_contract_hash(&manifest_with_parquet, &changed_parquet).unwrap(),
                 strong_hash
             );
             changed_parquet.observations_parquet = None;
-            assert!(compute_snapshot_contract_hash(&loaded.manifest, &changed_parquet).is_err());
+            assert!(
+                compute_snapshot_contract_hash(&manifest_with_parquet, &changed_parquet).is_err()
+            );
         }
 
         let mut legacy_manifest = serde_json::to_value(&loaded.manifest).expect("legacy manifest");
@@ -4988,26 +4986,6 @@ mod tests {
 
         write_json(root.join("manifest.json"), &loaded.manifest)
             .expect("restore strong snapshot manifest");
-
-        #[cfg(feature = "polars-export")]
-        {
-            let parquet_path = root.join(
-                loaded
-                    .manifest
-                    .artifacts
-                    .observations_parquet
-                    .as_deref()
-                    .expect("writer declares parquet"),
-            );
-            let parquet_bytes = fs::read(&parquet_path).expect("read parquet before deletion");
-            fs::remove_file(&parquet_path).expect("remove optional legacy parquet");
-            let missing_parquet = load_research_snapshot(&root)
-                .expect_err("strong snapshot must require its declared parquet artifact");
-            assert!(missing_parquet
-                .to_string()
-                .contains("read snapshot artifact"));
-            fs::write(&parquet_path, parquet_bytes).expect("restore parquet artifact");
-        }
 
         let mut semantic_tamper = loaded.manifest.clone();
         semantic_tamper.max_quote_age_secs += 1;

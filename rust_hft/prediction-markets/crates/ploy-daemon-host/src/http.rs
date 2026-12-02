@@ -2,7 +2,7 @@ use crate::events::EventBroker;
 use crate::reports::{
     generate_dry_run_summary_json, generate_market_data_health_json, generate_strategy_report_html,
 };
-use crate::runtime::{next_paper_intent_id, PloyDaemon, PreparedIntentSubmission};
+use crate::runtime::{next_paper_intent_id, PloyDaemon};
 use chrono::Utc;
 use hmac::{Hmac, Mac};
 use ploy_operator_contracts::{
@@ -1320,33 +1320,6 @@ fn build_platform_diagnostics_report(
         }
     }
 
-    if metrics.live_reconcile_failures > 0 {
-        findings.push(DiagnosticsFinding {
-            severity: "warning".to_string(),
-            kind: "live_reconcile_failures".to_string(),
-            message: format!(
-                "live reconcile reported {} consecutive failures",
-                metrics.live_reconcile_failures
-            ),
-            first_observed_at: metrics
-                .last_live_reconcile_success_at
-                .map(|value| value.to_rfc3339()),
-            likely_causes: vec!["reconcile_loop_stalled".to_string()],
-            operator_command: Some("ployctl system audit".to_string()),
-            evidence: vec![DiagnosticsEvidence {
-                source: "system_metrics".to_string(),
-                label: "live_reconcile_failures".to_string(),
-                detail: format!(
-                    "live_reconcile_failures={}",
-                    metrics.live_reconcile_failures
-                ),
-                observed_at: metrics
-                    .last_live_reconcile_success_at
-                    .map(|value| value.to_rfc3339()),
-            }],
-        });
-    }
-
     let mut recent_evidence = audit_entries
         .iter()
         .map(audit_entry_to_evidence)
@@ -1363,8 +1336,6 @@ fn build_platform_diagnostics_report(
             Some("stale_sources".to_string())
         } else if system.error_count_1h > 0 {
             Some("error_count_1h".to_string())
-        } else if metrics.live_reconcile_failures > 0 {
-            Some("live_reconcile_failures".to_string())
         } else {
             findings.first().map(|finding| finding.kind.clone())
         },
@@ -2417,45 +2388,38 @@ async fn handle_runtime_request_from(
                 );
             };
 
-            let prepared = match lock_daemon(state).await {
-                Ok(mut daemon) => daemon.prepare_intent_idempotent_from(
-                    TradingIntent {
-                        intent_id: request
-                            .idempotency_key
-                            .as_deref()
-                            .map(|key| format!("request-{key}"))
-                            .unwrap_or_else(|| next_paper_intent_id(deployment_id)),
-                        deployment_id: deployment_id.to_string(),
-                        market_id: request.market_id,
-                        token_id: request.token_id,
-                        side,
-                        quantity: request.quantity,
-                        limit_price: request.limit_price,
-                        purpose: intent_purpose_from_wire(request.purpose),
-                        created_at: chrono::Utc::now(),
-                    },
-                    request.idempotency_key.as_deref(),
-                    intent_source,
-                ),
-                Err(_) => return json_error(503, "daemon_lock_poisoned", None),
-            };
-            let response = match prepared {
-                Ok(PreparedIntentSubmission::Complete(response)) => Ok(response),
-                Ok(PreparedIntentSubmission::Live(prepared)) => {
-                    let outcome = prepared.execute().await;
-                    match lock_daemon(state).await {
-                        Ok(mut daemon) => daemon.finish_prepared_live_intent(prepared, outcome),
-                        Err(_) => return json_error(503, "daemon_lock_poisoned", None),
+            match lock_daemon(state).await {
+                Ok(mut daemon) => {
+                    let response = daemon
+                        .submit_intent_idempotent_from(
+                            TradingIntent {
+                                intent_id: request
+                                    .idempotency_key
+                                    .as_deref()
+                                    .map(|key| format!("request-{key}"))
+                                    .unwrap_or_else(|| next_paper_intent_id(deployment_id)),
+                                deployment_id: deployment_id.to_string(),
+                                market_id: request.market_id,
+                                token_id: request.token_id,
+                                side,
+                                quantity: request.quantity,
+                                limit_price: request.limit_price,
+                                purpose: intent_purpose_from_wire(request.purpose),
+                                created_at: chrono::Utc::now(),
+                            },
+                            request.idempotency_key.as_deref(),
+                            intent_source,
+                        )
+                        .await;
+                    match response {
+                        Ok(response) => (
+                            200,
+                            serde_json::to_string(&response).unwrap_or_else(|_| "{}".to_string()),
+                        ),
+                        Err(err) => submit_intent_error_response(err, deployment_id),
                     }
                 }
-                Err(error) => Err(error),
-            };
-            match response {
-                Ok(response) => (
-                    200,
-                    serde_json::to_string(&response).unwrap_or_else(|_| "{}".to_string()),
-                ),
-                Err(err) => submit_intent_error_response(err, deployment_id),
+                Err(_) => json_error(503, "daemon_lock_poisoned", None),
             }
         }
         ("POST", _) if path.starts_with("/api/proposals/") && path.ends_with("/approve") => {
@@ -2658,27 +2622,19 @@ mod tests {
     use crate::events::EventBroker;
     use crate::runtime::seed_acknowledged_live_order;
     use crate::test_support::StaticExecutionGateway;
-    use async_trait::async_trait;
     use chrono::{Duration, Utc};
     use ploy_operator_contracts::AuditLogEntry;
     use ploy_operator_contracts::{OrderReplaceRequest, PaperIntentRequest};
     use ploy_platform_runtime::execution_client::MONDAY_EXECUTION_DISABLED;
     use ploy_platform_runtime::runtime_support::IntentAdmissionSource;
-    use ploy_strategy_bundles::strategies::three_layer::ThreeLayerConfig;
-    use ploy_strategy_bundles::{
-        Feed, LiveFeed, MarketUpdate, StrategyDecision, StrategyLogic, ThreeLayerProfile,
-        ThreeLayerStrategy,
-    };
     use portfolio_core::prediction::{
-        IntentPurpose as TradingIntentPurpose, OrderLedger, PositionLedger, TradeSide,
-        TradingIntent,
+        IntentPurpose as TradingIntentPurpose, TradeSide, TradingIntent,
     };
     use std::collections::VecDeque;
     use std::fs;
     use std::io;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{mpsc, Arc, Mutex};
+    use std::sync::Arc;
     use std::time::{Duration as StdDuration, Instant, SystemTime, UNIX_EPOCH};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
@@ -2716,146 +2672,6 @@ mod tests {
             .await
             .expect("read response body");
         String::from_utf8(body).expect("response body utf8")
-    }
-
-    fn percentile_micros(samples: &mut [u64], per_thousand: usize) -> u64 {
-        samples.sort_unstable();
-        samples[(samples.len() - 1) * per_thousand / 1_000]
-    }
-
-    #[derive(Debug)]
-    struct BlockingSubmitGateway {
-        entered: Mutex<Option<mpsc::Sender<()>>>,
-        release: Mutex<mpsc::Receiver<()>>,
-        submits: Arc<AtomicUsize>,
-    }
-
-    #[derive(Debug)]
-    struct BenchmarkSubmitGateway {
-        entered: Arc<Mutex<Vec<Instant>>>,
-        submits: AtomicUsize,
-    }
-
-    #[async_trait]
-    impl ports::ExecutionClient for BenchmarkSubmitGateway {
-        async fn place_order(
-            &mut self,
-            _intent: ports::OrderIntent,
-        ) -> Result<hft_core::OrderId, hft_core::HftError> {
-            self.entered
-                .lock()
-                .expect("entered lock")
-                .push(Instant::now());
-            let sequence = self.submits.fetch_add(1, Ordering::SeqCst);
-            Ok(hft_core::OrderId(format!("venue-benchmark-{sequence}")))
-        }
-        async fn cancel_order(
-            &mut self,
-            _order_id: &hft_core::OrderId,
-        ) -> Result<(), hft_core::HftError> {
-            Ok(())
-        }
-        async fn modify_order(
-            &mut self,
-            _order_id: &hft_core::OrderId,
-            _new_quantity: Option<hft_core::Quantity>,
-            _new_price: Option<hft_core::Price>,
-        ) -> Result<hft_core::OrderId, hft_core::HftError> {
-            unreachable!("replace is not used")
-        }
-        async fn execution_stream(
-            &self,
-        ) -> Result<ports::BoxStream<ports::ExecutionEvent>, hft_core::HftError> {
-            Err(hft_core::HftError::Config("unused".into()))
-        }
-        async fn list_open_orders(&self) -> Result<Vec<ports::OpenOrder>, hft_core::HftError> {
-            Ok(Vec::new())
-        }
-        async fn list_recent_fills(&self) -> Result<Vec<ports::AccountFill>, hft_core::HftError> {
-            Ok(Vec::new())
-        }
-        async fn get_balance(&self) -> Result<Vec<ports::AccountBalance>, hft_core::HftError> {
-            Ok(Vec::new())
-        }
-        async fn get_positions(&self) -> Result<Vec<ports::Position>, hft_core::HftError> {
-            Ok(Vec::new())
-        }
-        async fn connect(&mut self) -> Result<(), hft_core::HftError> {
-            Ok(())
-        }
-        async fn disconnect(&mut self) -> Result<(), hft_core::HftError> {
-            Ok(())
-        }
-        async fn health(&self) -> ports::ConnectionHealth {
-            ports::ConnectionHealth {
-                connected: true,
-                latency_ms: Some(0.0),
-                last_heartbeat: 0,
-            }
-        }
-    }
-
-    #[async_trait]
-    impl ports::ExecutionClient for BlockingSubmitGateway {
-        async fn place_order(
-            &mut self,
-            _intent: ports::OrderIntent,
-        ) -> Result<hft_core::OrderId, hft_core::HftError> {
-            self.submits.fetch_add(1, Ordering::SeqCst);
-            if let Some(entered) = self.entered.lock().expect("entered lock").take() {
-                let _ = entered.send(());
-            }
-            self.release
-                .lock()
-                .expect("release lock")
-                .recv()
-                .expect("release submit");
-            Ok(hft_core::OrderId("venue-blocking".to_string()))
-        }
-        async fn cancel_order(
-            &mut self,
-            _order_id: &hft_core::OrderId,
-        ) -> Result<(), hft_core::HftError> {
-            Ok(())
-        }
-        async fn modify_order(
-            &mut self,
-            _order_id: &hft_core::OrderId,
-            _new_quantity: Option<hft_core::Quantity>,
-            _new_price: Option<hft_core::Price>,
-        ) -> Result<hft_core::OrderId, hft_core::HftError> {
-            unreachable!("replace is not used")
-        }
-        async fn execution_stream(
-            &self,
-        ) -> Result<ports::BoxStream<ports::ExecutionEvent>, hft_core::HftError> {
-            Err(hft_core::HftError::Config("unused".into()))
-        }
-        async fn list_open_orders(&self) -> Result<Vec<ports::OpenOrder>, hft_core::HftError> {
-            Ok(Vec::new())
-        }
-        async fn list_recent_fills(&self) -> Result<Vec<ports::AccountFill>, hft_core::HftError> {
-            Ok(Vec::new())
-        }
-        async fn get_balance(&self) -> Result<Vec<ports::AccountBalance>, hft_core::HftError> {
-            Ok(Vec::new())
-        }
-        async fn get_positions(&self) -> Result<Vec<ports::Position>, hft_core::HftError> {
-            Ok(Vec::new())
-        }
-        async fn connect(&mut self) -> Result<(), hft_core::HftError> {
-            Ok(())
-        }
-        async fn disconnect(&mut self) -> Result<(), hft_core::HftError> {
-            Ok(())
-        }
-        async fn health(&self) -> ports::ConnectionHealth {
-            ports::ConnectionHealth {
-                connected: true,
-                latency_ms: Some(0.0),
-                last_heartbeat: 0,
-            }
-        }
     }
 
     #[tokio::test]
@@ -2945,225 +2761,6 @@ mod tests {
         }
         drop(client);
         server.await.expect("server task");
-    }
-
-    #[tokio::test]
-    #[ignore = "local no-live-order latency benchmark"]
-    async fn live_submit_latency_benchmark() {
-        const SAMPLES: usize = 1_001;
-        let root = temp_dir("live-submit-latency");
-        let runtime_root = root.join("run/platform");
-        let registry_file = root.join("data/state/deployments.json");
-        fs::create_dir_all(&runtime_root).expect("create runtime root");
-        fs::create_dir_all(registry_file.parent().expect("registry parent")).expect("create");
-        fs::write(
-            &registry_file,
-            serde_json::json!([{
-                "deployment_id":"benchmark.live",
-                "bundle_id":"benchmark",
-                "runtime_mode":"live",
-                "account_id":"0x1111111111111111111111111111111111111111",
-                "max_gross_exposure":"1000000",
-                "desired_state":"running",
-                "observed_state":"running"
-            }])
-            .to_string(),
-        )
-        .expect("registry");
-        let config = crate::config::PlatformConfig {
-            registry_file,
-            runtime_root: runtime_root.clone(),
-            status_file: runtime_root.join("system-status.json"),
-            deployment_status_file: runtime_root.join("deployments.json"),
-            trading_state_file: runtime_root.join("trading-state.json"),
-            audit_log_file: runtime_root.join("audit-log.jsonl"),
-            worker_token: Some(secrecy::SecretString::from("benchmark-worker".to_string())),
-            request_rate_limit_per_minute: 0,
-            ..crate::config::PlatformConfig::default()
-        };
-        crate::runtime::seed_empty_live_ledgers(&config);
-        let entered = Arc::new(Mutex::new(Vec::with_capacity(SAMPLES)));
-        let mut daemon = crate::runtime::PloyDaemon::boot_with_live_execution(
-            &config,
-            Box::new(BenchmarkSubmitGateway {
-                entered: Arc::clone(&entered),
-                submits: AtomicUsize::new(0),
-            }),
-        )
-        .expect("boot daemon");
-        daemon.control_plane.deployments.set_observed_state(
-            "benchmark.live",
-            ploy_operator_contracts::ObservedState::Running,
-        );
-        let state = Arc::new(AppState {
-            daemon: Arc::new(tokio::sync::Mutex::new(daemon)),
-            events: Arc::new(EventBroker::default()),
-        });
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind listener");
-        let addr = listener.local_addr().expect("listener addr");
-        let server_state = Arc::clone(&state);
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.expect("accept");
-            handle_connection(&mut stream, &server_state)
-                .await
-                .expect("serve benchmark connection");
-        });
-        let mut client = TcpStream::connect(addr).await.expect("connect");
-        client.set_nodelay(true).expect("nodelay");
-        let base_ts = Utc::now();
-        let positions = PositionLedger::default();
-        let orders = OrderLedger::default();
-        let mut strategy = ThreeLayerStrategy::new(ThreeLayerConfig {
-            symbols: vec!["BTCUSDT".to_string()],
-            profile: ThreeLayerProfile::Mixed,
-            min_direction_prob: 0.5,
-            min_distance_over_sigma: 0.0,
-            min_confirmation_score: 0.0,
-            require_confirmation: false,
-            min_drift_confirmation: 0.0,
-            min_edge: 0.0,
-            min_reward_risk: 0.0,
-            alpha_contrarian: false,
-            cex_contrarian: false,
-            probability_shrink: 1.0,
-            probability_haircut: 0.0,
-            take_profit_ask: 0.70,
-            stop_distance_pct: 0.02,
-            max_pm_lag_secs: 15,
-            min_time_remaining_secs: 1,
-            max_time_remaining_secs: 300,
-            cooldown_secs: 0,
-            stake_usd: rust_decimal::Decimal::new(25, 0),
-            max_positions: 10,
-            max_daily_trades: u32::MAX,
-            allowed_window_secs: vec![300],
-            min_entry_price: 0.01,
-            max_entry_price: 0.99,
-            min_entry_score: 0.0,
-            autofactor_runtime_score: None,
-            event_ml_model: None,
-            visible_depth_haircut: rust_decimal::Decimal::ONE,
-            max_sweep_levels: 0,
-            max_sweep_price_delta: rust_decimal::Decimal::ZERO,
-        });
-        strategy.on_update(
-            &MarketUpdate::EventDiscovered {
-                event_id: Arc::from("market-1"),
-                symbol: Arc::from("BTCUSDT"),
-                up_token: Arc::from("token-1"),
-                down_token: Arc::from("token-2"),
-                end_time: base_ts + Duration::seconds(300),
-                window_secs: 300,
-                price_to_beat: Some(rust_decimal::Decimal::new(100_000, 0)),
-                resolved_up_won: None,
-            },
-            &positions,
-            &orders,
-        );
-        strategy.on_update(
-            &MarketUpdate::SpotPrice {
-                symbol: Arc::from("BTCUSDT"),
-                price: rust_decimal::Decimal::new(100_000, 0),
-                ts: base_ts,
-            },
-            &positions,
-            &orders,
-        );
-        let (tick_tx, tick_rx) = tokio::sync::broadcast::channel(16);
-        let mut tick_feed = LiveFeed::new(tick_rx);
-        let mut canonical_tick_to_decision = Vec::with_capacity(SAMPLES);
-        let mut canonical_tick_to_gateway = Vec::with_capacity(SAMPLES);
-        let mut canonical_tick_to_response = Vec::with_capacity(SAMPLES);
-        let mut client_to_gateway = Vec::with_capacity(SAMPLES);
-        let mut gateway_to_response = Vec::with_capacity(SAMPLES);
-        let mut end_to_end = Vec::with_capacity(SAMPLES);
-
-        for sequence in 0..SAMPLES {
-            let tick = MarketUpdate::Quote {
-                token_id: Arc::from("token-1"),
-                bid: Some(rust_decimal::Decimal::new(19, 2)),
-                ask: Some(rust_decimal::Decimal::new(20, 2)),
-                bid_size: Some(rust_decimal::Decimal::new(1_000, 0)),
-                ask_size: Some(rust_decimal::Decimal::new(1_000, 0)),
-                bid_levels: Vec::new(),
-                ask_levels: Vec::new(),
-                ts: base_ts + Duration::milliseconds(sequence as i64),
-            };
-            let tick_started = Instant::now();
-            tick_tx.send(tick).expect("broadcast canonical tick");
-            let tick = tick_feed.next().await.expect("receive canonical tick");
-            let decisions = strategy.on_update(&tick, &positions, &orders);
-            let decision_at = Instant::now();
-            let intent = match decisions.as_slice() {
-                [StrategyDecision::Enter { intent, .. }] => intent,
-                other => panic!("benchmark tick must emit one entry, got {other:?}"),
-            };
-            let body = serde_json::to_string(&PaperIntentRequest {
-                idempotency_key: Some(intent.intent_id.clone()),
-                market_id: intent.market_id.clone(),
-                token_id: intent.token_id.clone(),
-                side: match intent.side {
-                    TradeSide::Buy => "buy",
-                    TradeSide::Sell => "sell",
-                }
-                .to_string(),
-                quantity: intent.quantity,
-                limit_price: intent.limit_price,
-                purpose: ploy_operator_contracts::IntentPurpose::Entry,
-            })
-            .expect("request json");
-            let started = Instant::now();
-            client
-                .write_all(
-                    format!(
-                        "POST /api/deployments/benchmark.live/intents HTTP/1.1\r\nHost: {addr}\r\nx-ploy-worker-token: benchmark-worker\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
-                        body.len(),
-                        body
-                    )
-                    .as_bytes(),
-                )
-                .await
-                .expect("write request");
-            let response = read_response_body(&mut client).await;
-            let completed = Instant::now();
-            assert!(response.contains("\"state\":\"acknowledged\""));
-            let wire = entered.lock().expect("entered lock")[sequence];
-            canonical_tick_to_decision
-                .push(decision_at.duration_since(tick_started).as_micros() as u64);
-            canonical_tick_to_gateway.push(wire.duration_since(tick_started).as_micros() as u64);
-            canonical_tick_to_response
-                .push(completed.duration_since(tick_started).as_micros() as u64);
-            client_to_gateway.push(wire.duration_since(started).as_micros() as u64);
-            gateway_to_response.push(completed.duration_since(wire).as_micros() as u64);
-            end_to_end.push(completed.duration_since(started).as_micros() as u64);
-        }
-
-        println!(
-            "live-submit-latency-us canonical_tick_to_decision[p50={},p99={},p999={}] canonical_tick_to_gateway[p50={},p99={},p999={}] canonical_tick_to_response[p50={},p99={},p999={}] client_to_gateway[p50={},p99={},p999={}] gateway_to_response[p50={},p99={},p999={}] end_to_end[p50={},p99={},p999={}] samples={SAMPLES}",
-            percentile_micros(&mut canonical_tick_to_decision, 500),
-            percentile_micros(&mut canonical_tick_to_decision, 990),
-            percentile_micros(&mut canonical_tick_to_decision, 999),
-            percentile_micros(&mut canonical_tick_to_gateway, 500),
-            percentile_micros(&mut canonical_tick_to_gateway, 990),
-            percentile_micros(&mut canonical_tick_to_gateway, 999),
-            percentile_micros(&mut canonical_tick_to_response, 500),
-            percentile_micros(&mut canonical_tick_to_response, 990),
-            percentile_micros(&mut canonical_tick_to_response, 999),
-            percentile_micros(&mut client_to_gateway, 500),
-            percentile_micros(&mut client_to_gateway, 990),
-            percentile_micros(&mut client_to_gateway, 999),
-            percentile_micros(&mut gateway_to_response, 500),
-            percentile_micros(&mut gateway_to_response, 990),
-            percentile_micros(&mut gateway_to_response, 999),
-            percentile_micros(&mut end_to_end, 500),
-            percentile_micros(&mut end_to_end, 990),
-            percentile_micros(&mut end_to_end, 999),
-        );
-        drop(client);
-        server.await.expect("server task");
-        let _ = fs::remove_dir_all(root);
     }
 
     #[tokio::test]
@@ -4033,12 +3630,6 @@ mod tests {
         )
         .expect("boot daemon");
         daemon.control_plane.system.note_source_failure(
-            "live_reconcile",
-            "live_reconcile",
-            Duration::seconds(15),
-            "live reconcile loop exceeded stale threshold".to_string(),
-        );
-        daemon.control_plane.system.note_source_failure(
             "venue:polymarket",
             "venue",
             Duration::seconds(15),
@@ -4069,7 +3660,7 @@ mod tests {
             .any(|alert| alert.kind == ploy_operator_contracts::AlertKind::SourceStale));
         assert!(alerts
             .iter()
-            .any(|alert| alert.source_id.contains("live_reconcile")));
+            .any(|alert| alert.source_id.contains("venue:polymarket")));
     }
 
     #[tokio::test]
@@ -4104,7 +3695,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn handle_runtime_request_submits_live_intent_via_shared_daemon_state() {
+    async fn handle_runtime_request_rejects_live_intent_with_monday_execution_disabled() {
         let root = temp_dir("runtime-live-intent");
         let runtime_root = root.join("run/platform");
         let registry_file = root.join("data/state/deployments.json");
@@ -4169,190 +3760,19 @@ mod tests {
             &state,
         )
         .await;
-        assert_eq!(submit_code, 200);
-        assert!(submit_response.contains("\"state\":\"rejected\""));
+        assert_eq!(submit_code, 400);
+        assert!(submit_response.contains("\"error\":\"invalid_request\""));
         assert!(submit_response.contains(MONDAY_EXECUTION_DISABLED));
 
-        let trading_body =
-            fs::read_to_string(runtime_root.join("trading-state.json")).expect("trading snapshot");
-        let trading: serde_json::Value =
-            serde_json::from_str(&trading_body).expect("snapshot json");
-        assert_eq!(trading[0]["snapshot"]["deployment_id"], "example.live");
-        assert_eq!(trading[0]["snapshot"]["orders"][0]["state"], "rejected");
-        assert!(trading[0]["snapshot"]["orders"][0]["venue_order_id"].is_null());
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn live_venue_submit_does_not_hold_the_daemon_mutex() {
-        let root = temp_dir("runtime-live-unlocked-submit");
-        let runtime_root = root.join("run/platform");
-        let registry_file = root.join("data/state/deployments.json");
-        fs::create_dir_all(&runtime_root).expect("create runtime root");
-        fs::create_dir_all(registry_file.parent().expect("registry parent")).expect("create");
-        fs::write(
-            &registry_file,
-            serde_json::json!([{
-                "deployment_id":"example.live",
-                "bundle_id":"example",
-                "runtime_mode":"live",
-                "account_id":"0x1111111111111111111111111111111111111111",
-                "max_gross_exposure":"5",
-                "desired_state":"running",
-                "observed_state":"running"
-            }])
-            .to_string(),
-        )
-        .expect("registry");
-        let config = crate::config::PlatformConfig {
-            registry_file,
-            runtime_root: runtime_root.clone(),
-            status_file: runtime_root.join("system-status.json"),
-            deployment_status_file: runtime_root.join("deployments.json"),
-            trading_state_file: runtime_root.join("trading-state.json"),
-            ..crate::config::PlatformConfig::default()
-        };
-        crate::runtime::seed_empty_live_ledgers(&config);
-        let (entered_tx, entered_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        let submits = Arc::new(AtomicUsize::new(0));
-        let mut daemon = crate::runtime::PloyDaemon::boot_with_live_execution(
-            &config,
-            Box::new(BlockingSubmitGateway {
-                entered: Mutex::new(Some(entered_tx)),
-                release: Mutex::new(release_rx),
-                submits: Arc::clone(&submits),
-            }),
-        )
-        .expect("boot daemon");
-        daemon.control_plane.deployments.set_observed_state(
-            "example.live",
-            ploy_operator_contracts::ObservedState::Running,
-        );
-        let state = Arc::new(AppState {
-            daemon: Arc::new(tokio::sync::Mutex::new(daemon)),
-            events: Arc::new(EventBroker::default()),
-        });
-        let body = serde_json::to_string(&PaperIntentRequest {
-            idempotency_key: Some("blocking-1".to_string()),
-            market_id: "market-1".to_string(),
-            token_id: "token-1".to_string(),
-            side: "buy".to_string(),
-            quantity: rust_decimal::Decimal::ONE,
-            limit_price: Some(rust_decimal::Decimal::new(5, 1)),
-            purpose: ploy_operator_contracts::IntentPurpose::Entry,
-        })
-        .expect("request json");
-        let (status, response) = handle_runtime_request(
-            "POST",
-            "/api/deployments/example.live/intents",
-            Some(&body),
-            &state,
-        )
-        .await;
-        assert_eq!(status, 200);
-        assert!(response.contains("\"state\":\"rejected\""));
-        assert!(response.contains(MONDAY_EXECUTION_DISABLED));
-        assert_eq!(submits.load(Ordering::SeqCst), 0);
-        assert!(
-            entered_rx.try_recv().is_err(),
-            "disabled live submit must not enter the venue client"
-        );
-        let _release_tx = release_tx;
-        let daemon_guard = state
-            .daemon
-            .try_lock()
-            .expect("daemon mutex must be available because venue submit is never entered");
-        let order = daemon_guard
+        let daemon = state.daemon.lock().await;
+        assert!(daemon
             .trading
             .get("example.live")
-            .and_then(|runtime| runtime.order("order-request-blocking-1"))
-            .expect("rejected order");
-        assert_eq!(
-            order.state,
-            portfolio_core::prediction::OrderState::Rejected
-        );
-        drop(daemon_guard);
-    }
-
-    #[tokio::test]
-    async fn handle_runtime_request_surfaces_live_gateway_transport_failure_as_503() {
-        let root = temp_dir("runtime-live-intent-transport-error");
-        let runtime_root = root.join("run/platform");
-        let registry_file = root.join("data/state/deployments.json");
-        fs::create_dir_all(runtime_root.clone()).expect("create runtime root");
-        fs::create_dir_all(registry_file.parent().expect("registry parent")).expect("create");
-        fs::write(
-            &registry_file,
-            serde_json::json!([
-                {
-                    "deployment_id": "example.live",
-                    "bundle_id": "example",
-                    "runtime_mode": "live",
-                    "account_id": "0x1111111111111111111111111111111111111111",
-                    "max_gross_exposure": "5",
-                    "desired_state": "running",
-                    "observed_state": "running"
-                }
-            ])
-            .to_string(),
-        )
-        .expect("registry");
-
-        let config = crate::config::PlatformConfig {
-            registry_file,
-            runtime_root,
-            status_file: root.join("run/platform/system-status.json"),
-            deployment_status_file: root.join("run/platform/deployments.json"),
-            trading_state_file: root.join("run/platform/trading-state.json"),
-            ..crate::config::PlatformConfig::default()
-        };
-
-        crate::runtime::seed_empty_live_ledgers(&config);
-        let mut daemon = crate::runtime::PloyDaemon::boot_with_live_execution(
-            &config,
-            Box::new(StaticExecutionGateway::failed(hft_core::HftError::Network(
-                "gateway offline".to_string(),
-            ))),
-        )
-        .expect("boot daemon");
-        daemon.control_plane.deployments.set_observed_state(
-            "example.live",
-            ploy_operator_contracts::ObservedState::Running,
-        );
-        let state = Arc::new(AppState {
-            daemon: Arc::new(tokio::sync::Mutex::new(daemon)),
-            events: Arc::new(EventBroker::default()),
-        });
-
-        let body = serde_json::to_string(&PaperIntentRequest {
-            idempotency_key: None,
-            market_id: "market-1".to_string(),
-            token_id: "token-1".to_string(),
-            side: "buy".to_string(),
-            quantity: rust_decimal::Decimal::ONE,
-            limit_price: Some(rust_decimal::Decimal::new(5, 1)),
-            purpose: ploy_operator_contracts::IntentPurpose::Entry,
-        })
-        .expect("request json");
-
-        let (submit_code, submit_response) = handle_runtime_request(
-            "POST",
-            "/api/deployments/example.live/intents",
-            Some(&body),
-            &state,
-        )
-        .await;
-        assert_eq!(submit_code, 200);
-        assert!(submit_response.contains("\"state\":\"rejected\""));
-        assert!(submit_response.contains(MONDAY_EXECUTION_DISABLED));
-        assert!(!submit_response.contains("gateway offline"));
-
-        let trading_body =
-            fs::read_to_string(root.join("run/platform/trading-state.json")).expect("snapshot");
-        let trading: serde_json::Value =
-            serde_json::from_str(&trading_body).expect("snapshot json");
-        assert_eq!(trading[0]["snapshot"]["orders"][0]["state"], "rejected");
-        assert_eq!(trading[0]["snapshot"]["deployment_id"], "example.live");
+            .expect("live ledger")
+            .orders()
+            .orders()
+            .next()
+            .is_none());
     }
 
     #[tokio::test]

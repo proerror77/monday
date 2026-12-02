@@ -8,7 +8,6 @@ pub mod runtime;
 pub(crate) mod test_support {
     use async_trait::async_trait;
     use hft_core::{HftError, OrderId};
-    use portfolio_core::prediction::FillRecord;
     use ports::{
         AccountBalance, AccountFill, BoxStream, ConnectionHealth, ExecutionClient, ExecutionEvent,
         OpenOrder, OrderIntent, Position,
@@ -19,7 +18,6 @@ pub(crate) mod test_support {
         submit_result: Result<String, HftError>,
         cancel_result: Result<(), HftError>,
         replace_result: Result<OrderId, HftError>,
-        fills: Vec<AccountFill>,
     }
 
     impl StaticExecutionGateway {
@@ -29,17 +27,6 @@ pub(crate) mod test_support {
                 submit_result: Ok(venue_order_id),
                 cancel_result: Ok(()),
                 replace_result: Ok(OrderId("venue-replaced".to_string())),
-                fills: Vec::new(),
-            }
-        }
-
-        pub(crate) fn rejected(reason: impl Into<String>) -> Self {
-            let reason = reason.into();
-            Self {
-                submit_result: Err(HftError::SubmissionNotAttempted(reason.clone())),
-                cancel_result: Ok(()),
-                replace_result: Err(HftError::SubmissionNotAttempted(reason)),
-                fills: Vec::new(),
             }
         }
 
@@ -48,12 +35,7 @@ pub(crate) mod test_support {
                 submit_result: Err(error.clone()),
                 cancel_result: Err(error.clone()),
                 replace_result: Err(error),
-                fills: Vec::new(),
             }
-        }
-
-        pub(crate) fn with_probe_result(self, _result: Result<(), HftError>) -> Self {
-            self
         }
 
         pub(crate) fn with_cancel_result(mut self, result: Result<(), HftError>) -> Self {
@@ -63,26 +45,6 @@ pub(crate) mod test_support {
 
         pub(crate) fn with_replace_result(mut self, result: Result<OrderId, HftError>) -> Self {
             self.replace_result = result;
-            self
-        }
-
-        pub(crate) fn with_reconciled_fills(mut self, fills: Vec<FillRecord>) -> Self {
-            self.fills = fills
-                .into_iter()
-                .map(|fill| AccountFill {
-                    fill_id: fill.fill_id,
-                    order_id: OrderId(fill.order_id),
-                    symbol: hft_core::Symbol::new(fill.token_id),
-                    side: match fill.side {
-                        portfolio_core::prediction::TradeSide::Buy => hft_core::Side::Buy,
-                        portfolio_core::prediction::TradeSide::Sell => hft_core::Side::Sell,
-                    },
-                    price: hft_core::Price(fill.price),
-                    quantity: hft_core::Quantity(fill.quantity),
-                    fee: Some(fill.fee),
-                    timestamp: fill.timestamp.timestamp_micros().max(0) as u64,
-                })
-                .collect();
             self
         }
     }
@@ -112,7 +74,7 @@ pub(crate) mod test_support {
             Ok(Vec::new())
         }
         async fn list_recent_fills(&self) -> Result<Vec<AccountFill>, HftError> {
-            Ok(self.fills.clone())
+            Ok(Vec::new())
         }
         async fn get_balance(&self) -> Result<Vec<AccountBalance>, HftError> {
             Ok(Vec::new())

@@ -136,9 +136,9 @@ for profile in default db full; do
   if grep -E '^(alpha-(domain|engine|harness|onnx-evaluator) |hft-(cex-research-input|collector|backtest|research-platform) )' "$work/prediction.tree"; then
     echo 'prediction research pulls the CEX input, evaluator or control chain' >&2; exit 1
   fi
-  # Prove the full graph includes science and export, beyond the db-only graph.
+  # Prove the full graph includes science beyond the db-only graph.
   if [[ $profile == full ]]; then
-    for package in burn-core burn-autodiff burn-ndarray burn-nn burn-optim polars; do
+    for package in burn-core burn-autodiff burn-ndarray burn-nn burn-optim; do
       if ! grep -q "^$package " "$work/prediction.tree"; then
         echo "prediction full graph is missing $package" >&2; exit 1
       fi

@@ -2,8 +2,6 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use chrono::{DateTime, Utc};
 use ploy_market_contracts::{BinanceSourceClock, BinanceSourceKind, MarketUpdate};
-#[cfg(feature = "polars-export")]
-use polars::prelude::*;
 use rust_decimal::prelude::ToPrimitive;
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "db")]
@@ -2298,67 +2296,6 @@ pub fn aggregate_factor_metrics(windows: &[Vec<FactorMetric>]) -> Vec<Aggregated
         .collect()
 }
 
-#[cfg(feature = "polars-export")]
-pub fn observations_to_frame(rows: &[FactorObservation]) -> PolarsResult<DataFrame> {
-    df![
-        "event_id" => rows.iter().map(|row| row.event_id.as_str()).collect::<Vec<_>>(),
-        "symbol" => rows.iter().map(|row| row.symbol.as_str()).collect::<Vec<_>>(),
-        "tick_ts" => rows.iter().map(|row| row.tick_ts.timestamp_millis()).collect::<Vec<_>>(),
-        "event_end_ts_us" => rows.iter().map(|row| row.event_end_ts.map(|value| value.timestamp_micros())).collect::<Vec<_>>(),
-        "event_window_secs" => rows.iter().map(|row| row.event_window_secs).collect::<Vec<_>>(),
-        "time_remaining_secs" => rows.iter().map(|row| row.time_remaining_secs).collect::<Vec<_>>(),
-        "signed_distance_to_beat" => rows.iter().map(|row| row.signed_distance_to_beat).collect::<Vec<_>>(),
-        "abs_distance_to_beat" => rows.iter().map(|row| row.abs_distance_to_beat).collect::<Vec<_>>(),
-        "drift_10s" => rows.iter().map(|row| row.drift_10s).collect::<Vec<_>>(),
-        "drift_30s" => rows.iter().map(|row| row.drift_30s).collect::<Vec<_>>(),
-        "flip_age_secs" => rows.iter().map(|row| row.flip_age_secs).collect::<Vec<_>>(),
-        "post_flip_drift" => rows.iter().map(|row| row.post_flip_drift).collect::<Vec<_>>(),
-        "sigma_horizon" => rows.iter().map(|row| row.sigma_horizon).collect::<Vec<_>>(),
-        "fair_prob_up" => rows.iter().map(|row| row.fair_prob_up).collect::<Vec<_>>(),
-        "fair_prob_up_clean" => rows.iter().map(|row| row.fair_prob_up_clean).collect::<Vec<_>>(),
-        "prob_disagreement" => rows.iter().map(|row| row.prob_disagreement).collect::<Vec<_>>(),
-        "implied_sigma_horizon" => rows.iter().map(|row| row.implied_sigma_horizon).collect::<Vec<_>>(),
-        "vol_gap" => rows.iter().map(|row| row.vol_gap).collect::<Vec<_>>(),
-        "distance_over_sigma" => rows.iter().map(|row| row.distance_over_sigma).collect::<Vec<_>>(),
-        "model_prob_up" => rows.iter().map(|row| row.model_prob_up).collect::<Vec<_>>(),
-        "chainlink_prob_up" => rows.iter().map(|row| row.chainlink_prob_up).collect::<Vec<_>>(),
-        "model_edge_up" => rows.iter().map(|row| row.model_edge_up).collect::<Vec<_>>(),
-        "reward_risk_up" => rows.iter().map(|row| row.reward_risk_up).collect::<Vec<_>>(),
-        "reward_risk_down" => rows.iter().map(|row| row.reward_risk_down).collect::<Vec<_>>(),
-        "obi" => rows.iter().map(|row| row.obi).collect::<Vec<_>>(),
-        "spread_bps" => rows.iter().map(|row| row.spread_bps).collect::<Vec<_>>(),
-        "microprice_offset_bps" => rows.iter().map(|row| row.microprice_offset_bps).collect::<Vec<_>>(),
-        "bid_depth_near" => rows.iter().map(|row| row.bid_depth_near).collect::<Vec<_>>(),
-        "ask_depth_near" => rows.iter().map(|row| row.ask_depth_near).collect::<Vec<_>>(),
-        "depth_ratio" => rows.iter().map(|row| row.depth_ratio).collect::<Vec<_>>(),
-        "depth_imbalance" => rows.iter().map(|row| row.depth_imbalance).collect::<Vec<_>>(),
-        "depth_far_ratio" => rows.iter().map(|row| row.depth_far_ratio).collect::<Vec<_>>(),
-        "depth_acceleration" => rows.iter().map(|row| row.depth_acceleration).collect::<Vec<_>>(),
-        "obi_10" => rows.iter().map(|row| row.obi_10).collect::<Vec<_>>(),
-        "pm_up_bid" => rows.iter().map(|row| row.pm_up_bid).collect::<Vec<_>>(),
-        "pm_up_ask" => rows.iter().map(|row| row.pm_up_ask).collect::<Vec<_>>(),
-        "pm_up_bid_size" => rows.iter().map(|row| row.pm_up_bid_size).collect::<Vec<_>>(),
-        "pm_up_ask_size" => rows.iter().map(|row| row.pm_up_ask_size).collect::<Vec<_>>(),
-        "pm_down_bid" => rows.iter().map(|row| row.pm_down_bid).collect::<Vec<_>>(),
-        "pm_down_ask" => rows.iter().map(|row| row.pm_down_ask).collect::<Vec<_>>(),
-        "pm_down_bid_size" => rows.iter().map(|row| row.pm_down_bid_size).collect::<Vec<_>>(),
-        "pm_down_ask_size" => rows.iter().map(|row| row.pm_down_ask_size).collect::<Vec<_>>(),
-        "pm_lag_secs" => rows.iter().map(|row| row.pm_lag_secs).collect::<Vec<_>>(),
-        "settlement_up" => rows.iter().map(|row| row.settlement_up).collect::<Vec<_>>(),
-        "official_resolution_observed_at_us" => rows.iter().map(|row| row.official_resolution_observed_at.map(|value| value.timestamp_micros())).collect::<Vec<_>>(),
-        "future_up_ask_change_30s" => rows.iter().map(|row| row.future_up_ask_change_30s.unwrap_or(f64::NAN)).collect::<Vec<_>>(),
-        "future_up_ask_change_60s" => rows.iter().map(|row| row.future_up_ask_change_60s.unwrap_or(f64::NAN)).collect::<Vec<_>>(),
-        "cex_bar_return_30s" => rows.iter().map(|row| row.cex_bar_return_30s).collect::<Vec<_>>(),
-        "cex_bar_return_60s" => rows.iter().map(|row| row.cex_bar_return_60s).collect::<Vec<_>>(),
-        "cex_bar_volume_ratio_30s" => rows.iter().map(|row| row.cex_bar_volume_ratio_30s).collect::<Vec<_>>(),
-        "cex_bar_volume_trend_3" => rows.iter().map(|row| row.cex_bar_volume_trend_3).collect::<Vec<_>>(),
-        "cex_signed_volume_ratio_30s" => rows.iter().map(|row| row.cex_signed_volume_ratio_30s).collect::<Vec<_>>(),
-        "cex_consecutive_up_bars" => rows.iter().map(|row| row.cex_consecutive_up_bars).collect::<Vec<_>>(),
-        "cex_consecutive_down_bars" => rows.iter().map(|row| row.cex_consecutive_down_bars).collect::<Vec<_>>(),
-        "cex_breakout_volume_score" => rows.iter().map(|row| row.cex_breakout_volume_score).collect::<Vec<_>>(),
-    ]
-}
-
 type RowFactorAccessor = (&'static str, fn(&FactorObservation) -> f64);
 type EventFactorAccessor = (&'static str, fn(&EventFactorSummary) -> f64);
 
@@ -2806,27 +2743,6 @@ pub(crate) fn bucket_icir(bucketed: &[(i64, f64, f64)], min_points: usize) -> Op
     }
 }
 
-/// Export a slice of `FactorObservation` to a Parquet file at `path`.
-///
-/// Creates or overwrites the file. Returns an error if the DataFrame cannot
-/// be built or the file cannot be written.
-#[cfg(feature = "polars-export")]
-pub fn export_observations_parquet(
-    rows: &[FactorObservation],
-    path: &std::path::Path,
-) -> polars::prelude::PolarsResult<()> {
-    use polars::io::parquet::write::ParquetWriter;
-    use std::fs::File;
-
-    let mut df = observations_to_frame(rows)?;
-    let file = File::create(path).map_err(|e| polars::prelude::PolarsError::IO {
-        error: std::sync::Arc::new(e),
-        msg: None,
-    })?;
-    ParquetWriter::new(file).finish(&mut df)?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
@@ -2980,26 +2896,6 @@ mod tests {
             cex_consecutive_down_bars: 0.0,
             cex_breakout_volume_score: 0.0,
         }
-    }
-
-    #[cfg(feature = "polars-export")]
-    #[test]
-    fn parquet_frame_preserves_event_and_resolution_clocks_at_microsecond_precision() {
-        let mut observation = test_factor_observation("evt", "BTCUSDT", 100, 1.0, None);
-        let event_end = Utc.timestamp_micros(100_000_123).single().unwrap();
-        let observed_at = Utc.timestamp_micros(100_123_456).single().unwrap();
-        observation.event_end_ts = Some(event_end);
-        observation.official_resolution_observed_at = Some(observed_at);
-
-        let frame = super::observations_to_frame(&[observation]).unwrap();
-        let event_ends = frame.column("event_end_ts_us").unwrap().i64().unwrap();
-        let clocks = frame
-            .column("official_resolution_observed_at_us")
-            .unwrap()
-            .i64()
-            .unwrap();
-        assert_eq!(event_ends.get(0), Some(event_end.timestamp_micros()));
-        assert_eq!(clocks.get(0), Some(observed_at.timestamp_micros()));
     }
 
     #[test]

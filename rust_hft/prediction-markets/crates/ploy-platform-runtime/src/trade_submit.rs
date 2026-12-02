@@ -1,6 +1,5 @@
-use crate::execution_client::MONDAY_EXECUTION_DISABLED;
+use crate::execution_client::{execution_io_error, MONDAY_EXECUTION_DISABLED};
 use crate::order_state_wire;
-use hft_core::OrderId;
 use ploy_operator_contracts::{DeploymentRuntimeMode, PaperIntentResponse};
 use ploy_platform::DeploymentRecord;
 use portfolio_core::prediction::{TradingIntent, TradingRuntime};
@@ -48,152 +47,25 @@ pub fn submit_paper_intent(
         .submit_intent(intent, order_id, idempotency_key)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
     let order_id = order.order_id.clone();
-    runtime.acknowledge_order(&order_id, venue_order_id.clone());
+    runtime.acknowledge_order(&order_id, venue_order_id);
     let order = runtime.order(&order_id).expect("submitted order");
     Ok(response_for_order(deployment_id, order))
 }
 
 pub async fn submit_live_intent(
-    runtime: &mut TradingRuntime,
-    client: &mut dyn ExecutionClient,
-    intent: TradingIntent,
-    idempotency_key: Option<&str>,
-) -> io::Result<PaperIntentResponse> {
-    let prepared = prepare_live_intent(runtime, intent, idempotency_key)?;
-    finish_live_intent(runtime, client, prepared).await
-}
-
-#[derive(Debug, Clone)]
-pub enum PreparedLiveIntent {
-    Existing(PaperIntentResponse),
-    Pending {
-        intent: TradingIntent,
-        order_id: String,
-    },
-}
-
-pub fn prepare_live_intent(
-    runtime: &mut TradingRuntime,
-    intent: TradingIntent,
-    idempotency_key: Option<&str>,
-) -> io::Result<PreparedLiveIntent> {
-    if let Some(order) = runtime
-        .idempotent_order(&intent, idempotency_key)
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?
-    {
-        return Ok(PreparedLiveIntent::Existing(response_for_order(
-            intent.deployment_id.clone(),
-            order,
-        )));
-    }
-    if let Some(existing) = runtime.intent(&intent.intent_id) {
-        let order = runtime
-            .orders()
-            .orders()
-            .find(|order| order.intent_id == intent.intent_id)
-            .expect("restored intent has order");
-        if existing.deployment_id != intent.deployment_id
-            || existing.market_id != intent.market_id
-            || existing.token_id != intent.token_id
-            || existing.side != intent.side
-            || existing.quantity != intent.quantity
-            || existing.limit_price != intent.limit_price
-            || existing.purpose != intent.purpose
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "idempotency key payload mismatch",
-            ));
-        }
-        return Ok(PreparedLiveIntent::Existing(response_for_order(
-            intent.deployment_id.clone(),
-            order,
-        )));
-    }
-    let order_id = format!("order-{}", intent.intent_id);
-    runtime
-        .submit_intent(intent.clone(), order_id.clone(), idempotency_key)
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
-    Ok(PreparedLiveIntent::Pending { intent, order_id })
-}
-
-pub async fn finish_live_intent(
-    runtime: &mut TradingRuntime,
-    client: &mut dyn ExecutionClient,
-    prepared: PreparedLiveIntent,
-) -> io::Result<PaperIntentResponse> {
-    let outcome = execute_live_intent(client, &prepared).await;
-    apply_live_intent_outcome(runtime, prepared, outcome)
-}
-
-pub async fn execute_live_intent(
+    _runtime: &mut TradingRuntime,
     _client: &mut dyn ExecutionClient,
-    prepared: &PreparedLiveIntent,
-) -> Result<OrderId, hft_core::HftError> {
-    let PreparedLiveIntent::Pending { .. } = prepared else {
-        return Err(hft_core::HftError::InvalidOrder(
-            "existing live intent must not be submitted again".to_string(),
-        ));
-    };
-    Err(hft_core::HftError::Config(
-        MONDAY_EXECUTION_DISABLED.to_string(),
-    ))
-}
-
-pub fn apply_live_intent_outcome(
-    runtime: &mut TradingRuntime,
-    prepared: PreparedLiveIntent,
-    outcome: Result<OrderId, hft_core::HftError>,
+    _intent: TradingIntent,
+    _idempotency_key: Option<&str>,
 ) -> io::Result<PaperIntentResponse> {
-    let (intent, order_id) = match prepared {
-        PreparedLiveIntent::Existing(response) => return Ok(response),
-        PreparedLiveIntent::Pending { intent, order_id } => (intent, order_id),
-    };
-    match outcome {
-        Ok(venue_order_id) => {
-            runtime.acknowledge_order(&order_id, venue_order_id.0);
-        }
-        Err(err) => {
-            let message = match &err {
-                hft_core::HftError::SubmissionNotAttempted(reason) => reason.clone(),
-                _ => err.to_string(),
-            };
-            match err {
-                hft_core::HftError::Network(_)
-                | hft_core::HftError::Timeout(_)
-                | hft_core::HftError::Io { .. } => {
-                    runtime.mark_order_unknown(&order_id, message);
-                }
-                hft_core::HftError::Config(_)
-                | hft_core::HftError::InvalidOrder(_)
-                | hft_core::HftError::SubmissionNotAttempted(_)
-                | hft_core::HftError::Risk(_)
-                | hft_core::HftError::Authentication(_)
-                | hft_core::HftError::InsufficientBalance(_)
-                | hft_core::HftError::OrderNotFound(_)
-                | hft_core::HftError::Parse(_)
-                | hft_core::HftError::Serialization(_)
-                | hft_core::HftError::Exchange(_)
-                | hft_core::HftError::Execution(_)
-                | hft_core::HftError::RateLimit(_)
-                | hft_core::HftError::Generic { .. } => {
-                    runtime.reject_order(&order_id, message);
-                }
-            }
-        }
-    }
-    let order = runtime
-        .order(&order_id)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "prepared order not found"))?;
-    Ok(response_for_order(intent.deployment_id, order))
+    Err(execution_io_error(hft_core::HftError::Config(
+        MONDAY_EXECUTION_DISABLED.to_string(),
+    )))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        apply_live_intent_outcome, execute_live_intent, prepare_live_intent, submit_live_intent,
-        submit_paper_intent,
-    };
+    use super::{submit_live_intent, submit_paper_intent};
     use crate::execution_client::MONDAY_EXECUTION_DISABLED;
     use async_trait::async_trait;
     use ploy_operator_contracts::{DeploymentState, DesiredState, ObservedState};
@@ -265,66 +137,6 @@ mod tests {
         }
     }
 
-    #[derive(Debug, Default)]
-    struct TransportGateway {
-        submits: AtomicUsize,
-    }
-
-    #[async_trait]
-    impl ports::ExecutionClient for TransportGateway {
-        async fn place_order(
-            &mut self,
-            _intent: ports::OrderIntent,
-        ) -> Result<hft_core::OrderId, hft_core::HftError> {
-            self.submits.fetch_add(1, Ordering::SeqCst);
-            Err(hft_core::HftError::Network("offline".to_string()))
-        }
-        async fn cancel_order(
-            &mut self,
-            _order_id: &hft_core::OrderId,
-        ) -> Result<(), hft_core::HftError> {
-            Ok(())
-        }
-        async fn modify_order(
-            &mut self,
-            order_id: &hft_core::OrderId,
-            _new_quantity: Option<hft_core::Quantity>,
-            _new_price: Option<hft_core::Price>,
-        ) -> Result<hft_core::OrderId, hft_core::HftError> {
-            Ok(order_id.clone())
-        }
-        async fn execution_stream(
-            &self,
-        ) -> Result<ports::BoxStream<ports::ExecutionEvent>, hft_core::HftError> {
-            Err(hft_core::HftError::Network("offline".to_string()))
-        }
-        async fn list_open_orders(&self) -> Result<Vec<ports::OpenOrder>, hft_core::HftError> {
-            Ok(Vec::new())
-        }
-        async fn list_recent_fills(&self) -> Result<Vec<ports::AccountFill>, hft_core::HftError> {
-            Ok(Vec::new())
-        }
-        async fn get_balance(&self) -> Result<Vec<ports::AccountBalance>, hft_core::HftError> {
-            Ok(Vec::new())
-        }
-        async fn get_positions(&self) -> Result<Vec<ports::Position>, hft_core::HftError> {
-            Ok(Vec::new())
-        }
-        async fn connect(&mut self) -> Result<(), hft_core::HftError> {
-            Ok(())
-        }
-        async fn disconnect(&mut self) -> Result<(), hft_core::HftError> {
-            Ok(())
-        }
-        async fn health(&self) -> ports::ConnectionHealth {
-            ports::ConnectionHealth {
-                connected: false,
-                latency_ms: None,
-                last_heartbeat: 0,
-            }
-        }
-    }
-
     fn paper_deployment() -> DeploymentRecord {
         DeploymentRecord {
             deployment_id: "example.paper".to_string(),
@@ -382,23 +194,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn live_submit_never_calls_place_order_even_with_a_swapped_client() {
+    async fn live_submit_is_fail_closed_even_with_a_swapped_client() {
         let mut runtime = TradingRuntime::default();
         let mut gateway = CountingGateway::default();
-        let first = submit_live_intent(&mut runtime, &mut gateway, intent(), Some("request-1"))
+        let error = submit_live_intent(&mut runtime, &mut gateway, intent(), Some("request-1"))
             .await
-            .expect("disabled live submit still records a terminal local reject");
-        let second = submit_live_intent(&mut runtime, &mut gateway, intent(), Some("request-1"))
-            .await
-            .expect("idempotent replay of the disabled reject");
+            .expect_err("live submit is disabled");
 
-        assert_eq!(first.state, "rejected");
-        assert!(first
-            .rejection_reason
-            .as_deref()
-            .is_some_and(|reason| reason.contains(MONDAY_EXECUTION_DISABLED)));
-        assert_eq!(second, first);
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains(MONDAY_EXECUTION_DISABLED));
         assert_eq!(gateway.submits.load(Ordering::SeqCst), 0);
+        assert_eq!(runtime.orders().orders().count(), 0);
     }
 
     #[tokio::test]
@@ -422,63 +228,5 @@ mod tests {
         )
         .expect_err("payload mismatch");
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-    }
-
-    #[tokio::test]
-    async fn disabled_live_submit_is_not_retried_as_a_transport_unknown() {
-        let mut runtime = TradingRuntime::default();
-        let mut gateway = TransportGateway::default();
-        let first = submit_live_intent(&mut runtime, &mut gateway, intent(), Some("request-1"))
-            .await
-            .expect("disabled live submit");
-        let snapshot = runtime.snapshot(&Default::default());
-        let mut restored = TradingRuntime::restore(snapshot).expect("canonical restore");
-        let mut replay_gateway = CountingGateway::default();
-        let replay = submit_live_intent(
-            &mut restored,
-            &mut replay_gateway,
-            intent(),
-            Some("request-1"),
-        )
-        .await
-        .expect("durable replay");
-
-        assert_eq!(first.state, "rejected");
-        assert_eq!(replay.order_id, first.order_id);
-        assert_eq!(gateway.submits.load(Ordering::SeqCst), 0);
-        assert_eq!(replay_gateway.submits.load(Ordering::SeqCst), 0);
-    }
-
-    #[tokio::test]
-    async fn live_submit_execution_is_separate_from_pending_and_terminal_state_changes() {
-        let mut runtime = TradingRuntime::default();
-        let mut gateway = CountingGateway::default();
-        let prepared =
-            prepare_live_intent(&mut runtime, intent(), Some("request-1")).expect("prepare");
-        assert_eq!(
-            runtime
-                .order("order-intent-1")
-                .expect("pending order")
-                .state,
-            portfolio_core::prediction::OrderState::Pending
-        );
-
-        let outcome = execute_live_intent(&mut gateway, &prepared).await;
-        assert!(matches!(
-            &outcome,
-            Err(hft_core::HftError::Config(message)) if message == MONDAY_EXECUTION_DISABLED
-        ));
-        assert_eq!(
-            runtime
-                .order("order-intent-1")
-                .expect("pending order")
-                .state,
-            portfolio_core::prediction::OrderState::Pending
-        );
-
-        let response = apply_live_intent_outcome(&mut runtime, prepared, outcome)
-            .expect("apply submission outcome");
-        assert_eq!(response.state, "rejected");
-        assert_eq!(gateway.submits.load(Ordering::SeqCst), 0);
     }
 }

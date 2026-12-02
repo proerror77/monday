@@ -76,12 +76,9 @@ thiserror = "1"
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
 toml = "0.8"
-toml_edit = "0.22"
 async-trait = "0.1"
 tracing = "0.1"
 uuid = { version = "1", features = ["v4"] }
-optimizer = "1"
-polars = { version = "0.46", default-features = false, features = ["lazy", "fmt", "strings", "dtype-datetime", "dtype-date", "parquet"] }
 
 [profile.release]
 lto = "thin"

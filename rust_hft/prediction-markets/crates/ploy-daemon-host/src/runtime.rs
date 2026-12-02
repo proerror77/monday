@@ -11,36 +11,30 @@ use ploy_operator_contracts::{
 };
 use ploy_platform::{ControlPlane, DeploymentRecord};
 use ploy_platform_runtime::execution_client::{
-    disabled_execution_client, lock_execution_client, SharedExecutionClient,
+    disabled_execution_client, execution_io_error, lock_execution_client, SharedExecutionClient,
     MONDAY_EXECUTION_DISABLED,
 };
 use ploy_platform_runtime::runtime_support::{
     account_token_exposure_envelope, intent_risk_effect, IntentAdmissionSource,
 };
 use ploy_platform_runtime::{
-    apply_deployment as apply_deployment_record,
-    apply_live_intent_outcome as apply_live_runtime_intent_outcome, apply_loaded_registry_state,
+    apply_deployment as apply_deployment_record, apply_loaded_registry_state,
     build_persisted_trading_state_snapshot, build_trading_state_snapshot,
     cancel_order as cancel_runtime_order, control_deployment as control_deployment_record,
     enforce_exposure_limit as enforce_intent_exposure_limit, ensure_intent_allowed,
-    execute_live_intent as execute_live_runtime_intent, load_proposal_store, load_registry_records,
-    load_trading_runtimes, mark_live_runtime_degraded as mark_runtime_degraded_state,
+    load_proposal_store, load_registry_records, load_trading_runtimes,
+    mark_live_runtime_degraded as mark_runtime_degraded_state,
     mark_runtime_healthy as mark_runtime_healthy_state, mark_venue_healthy, order_state_wire,
-    prepare_live_intent as prepare_live_runtime_intent,
-    reconcile_live_fills_with_stream as reconcile_runtime_live_fills,
     refresh_source_health as refresh_platform_source_health,
     replace_order as replace_runtime_order,
     set_deployment_max_gross_exposure as set_record_max_gross_exposure,
     submit_paper_intent as submit_paper_runtime_intent, tick_workers as tick_platform_workers,
-    write_json, LiveHealthConfig, PreparedLiveIntent, ProposalStore, ReconcileStatus,
-    WorkerTickConfig,
+    write_json, LiveHealthConfig, ProposalStore, WorkerTickConfig,
 };
 use portfolio_core::prediction::{TradingIntent, TradingRuntime, TradingRuntimeSnapshot};
 #[cfg(test)]
 use ports::ExecutionClient;
 use rust_decimal::Decimal;
-use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
@@ -49,66 +43,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
-
-#[derive(Debug)]
-pub enum PreparedIntentSubmission {
-    Complete(PaperIntentResponse),
-    Live(PreparedDaemonLiveIntent),
-}
-
-pub struct PreparedDaemonLiveIntent {
-    deployment_id: String,
-    prepared: PreparedLiveIntent,
-    client: SharedExecutionClient,
-}
-
-impl std::fmt::Debug for PreparedDaemonLiveIntent {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("PreparedDaemonLiveIntent")
-            .field("deployment_id", &self.deployment_id)
-            .field("prepared", &self.prepared)
-            .finish_non_exhaustive()
-    }
-}
-
-impl PreparedDaemonLiveIntent {
-    pub async fn execute(&self) -> Result<hft_core::OrderId, hft_core::HftError> {
-        let mut client =
-            lock_execution_client(&self.client)
-                .await
-                .map_err(|error| hft_core::HftError::Io {
-                    message: error.to_string(),
-                })?;
-        execute_live_runtime_intent(&mut **client, &self.prepared).await
-    }
-}
-
-fn response_for_runtime_order(
-    deployment_id: &str,
-    order: &portfolio_core::prediction::OrderRecord,
-) -> PaperIntentResponse {
-    PaperIntentResponse {
-        deployment_id: deployment_id.to_string(),
-        intent_id: order.intent_id.clone(),
-        order_id: order.order_id.clone(),
-        state: order_state_wire(order.state),
-        venue_order_id: order.venue_order_id.clone(),
-        rejection_reason: order.rejection_reason.clone(),
-        last_error: order.last_error.clone(),
-    }
-}
-
-#[derive(Debug, Deserialize)]
-struct LiveApprovalReceipt {
-    deployment_id: String,
-    deploy_sha: String,
-    account_id: String,
-    max_gross_exposure: String,
-    live_config_sha256: String,
-    expires_at: DateTime<Utc>,
-    ready_for_human_live_approval: bool,
-}
 
 pub use ploy_platform_runtime::next_paper_intent_id;
 
@@ -131,11 +65,6 @@ pub struct PloyDaemon {
     pub trading: BTreeMap<String, TradingRuntime>,
     proposals: ProposalStore,
     live_execution: SharedExecutionClient,
-    live_reconcile_failures: u32,
-    next_live_reconcile_at: Option<DateTime<Utc>>,
-    last_live_reconcile_error: Option<String>,
-    execution_stream: Option<ports::BoxStream<ports::ExecutionEvent>>,
-    execution_stream_attempted: bool,
     #[cfg(test)]
     fail_trading_state_write_on_attempt: Option<usize>,
     #[cfg(test)]
@@ -177,9 +106,6 @@ impl PloyDaemon {
             Self::boot_with_gateway(config, Arc::new(tokio::sync::Mutex::new(live_execution)))?;
         daemon.mark_runtime_healthy();
         daemon.mark_venue_healthy();
-        daemon.live_reconcile_failures = 0;
-        daemon.next_live_reconcile_at = None;
-        daemon.last_live_reconcile_error = None;
         Ok(daemon)
     }
 
@@ -201,11 +127,6 @@ impl PloyDaemon {
             trading: BTreeMap::new(),
             proposals: ProposalStore::default(),
             live_execution,
-            live_reconcile_failures: 0,
-            next_live_reconcile_at: None,
-            last_live_reconcile_error: None,
-            execution_stream: None,
-            execution_stream_attempted: false,
             #[cfg(test)]
             fail_trading_state_write_on_attempt: None,
             #[cfg(test)]
@@ -267,7 +188,6 @@ impl PloyDaemon {
             .status()
             .status
             .starts_with("recovering@")
-            && !self.control_plane.system.source_is_stale("live_reconcile")
             && !self
                 .control_plane
                 .system
@@ -356,12 +276,9 @@ impl PloyDaemon {
             && request.desired_state == DesiredState::Running
             && request.deployment_state != DeploymentState::Archived
         {
-            self.ensure_live_record_resume_approved(
-                &request.deployment_id,
-                &request.account_id,
-                request.max_gross_exposure,
-                &request.bundle_id,
-            )?;
+            return Err(execution_io_error(hft_core::HftError::Config(
+                MONDAY_EXECUTION_DISABLED.to_string(),
+            )));
         }
         let existing = self
             .control_plane
@@ -595,7 +512,7 @@ impl PloyDaemon {
         request: DeploymentControlRequest,
     ) -> io::Result<Option<DeploymentRecord>> {
         if request.desired_state == Some(DesiredState::Running) {
-            self.ensure_live_resume_approved(deployment_id)?;
+            self.ensure_live_resume_disabled(deployment_id, request.deployment_state)?;
         }
         if request.deployment_state == Some(DeploymentState::Archived) {
             self.ensure_deployment_flat_for_archive(deployment_id)?;
@@ -607,96 +524,24 @@ impl PloyDaemon {
         Ok(record)
     }
 
-    fn ensure_live_resume_approved(&self, deployment_id: &str) -> io::Result<()> {
+    fn ensure_live_resume_disabled(
+        &self,
+        deployment_id: &str,
+        next_deployment_state: Option<DeploymentState>,
+    ) -> io::Result<()> {
         let Some(record) = self.control_plane.deployments.get(deployment_id) else {
             return Ok(());
         };
         if record.runtime_mode != DeploymentRuntimeMode::Live {
             return Ok(());
         }
-        self.ensure_live_record_resume_approved(
-            deployment_id,
-            &record.account_id,
-            record.max_gross_exposure,
-            &record.bundle_id,
-        )
-    }
-
-    fn ensure_live_record_resume_approved(
-        &self,
-        deployment_id: &str,
-        account_id: &str,
-        max_gross_exposure: Option<Decimal>,
-        bundle_id: &str,
-    ) -> io::Result<()> {
-        let Some(receipt_path) = self.config.live_approval_file.as_ref() else {
-            #[cfg(test)]
+        let effective_state = next_deployment_state.unwrap_or(record.deployment_state);
+        if effective_state == DeploymentState::Archived {
             return Ok(());
-            #[cfg(not(test))]
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "live resume requires PLOY_LIVE_APPROVAL_FILE",
-            ));
-        };
-        let release_sha = self.config.release_sha.as_deref().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "live resume requires PLOY_RELEASE_SHA when approval enforcement is configured",
-            )
-        })?;
-        let raw = fs::read(receipt_path).map_err(|error| {
-            io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("live resume approval receipt is unavailable: {error}"),
-            )
-        })?;
-        let receipt: LiveApprovalReceipt = serde_json::from_slice(&raw).map_err(|error| {
-            io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("live resume approval receipt is invalid: {error}"),
-            )
-        })?;
-        let mut config_path = self.config.strategy_config_root.join(bundle_id);
-        if config_path.extension().is_none() {
-            config_path.set_extension("toml");
         }
-        let config_bytes = fs::read(&config_path).map_err(|error| {
-            io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("live strategy config cannot be hashed: {error}"),
-            )
-        })?;
-        let config_sha256 = format!("{:x}", Sha256::digest(&config_bytes));
-        let receipt_cap = receipt
-            .max_gross_exposure
-            .parse::<Decimal>()
-            .map_err(|error| {
-                io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("live approval exposure cap is invalid: {error}"),
-                )
-            })?;
-        let expected_cap = max_gross_exposure.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "live deployment has no exposure cap",
-            )
-        })?;
-        let approved = receipt.ready_for_human_live_approval
-            && receipt.deployment_id == deployment_id
-            && receipt.deploy_sha == release_sha
-            && receipt.account_id == account_id
-            && receipt_cap == expected_cap
-            && receipt.live_config_sha256 == config_sha256
-            && receipt.expires_at > Utc::now()
-            && receipt.expires_at <= Utc::now() + chrono::Duration::minutes(20);
-        if !approved {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "live resume approval receipt does not match deployment, release, config, cap, or expiry",
-            ));
-        }
-        Ok(())
+        Err(execution_io_error(hft_core::HftError::Config(
+            MONDAY_EXECUTION_DISABLED.to_string(),
+        )))
     }
 
     fn ensure_deployment_flat_for_archive(&self, deployment_id: &str) -> io::Result<()> {
@@ -765,31 +610,21 @@ impl PloyDaemon {
         idempotency_key: Option<&str>,
         source: IntentAdmissionSource,
     ) -> io::Result<PaperIntentResponse> {
-        match self.prepare_intent_idempotent_from(intent, idempotency_key, source)? {
-            PreparedIntentSubmission::Complete(response) => Ok(response),
-            PreparedIntentSubmission::Live(prepared) => {
-                let outcome = prepared.execute().await;
-                self.finish_prepared_live_intent(prepared, outcome)
-            }
-        }
-    }
-
-    pub fn prepare_intent_idempotent_from(
-        &mut self,
-        intent: TradingIntent,
-        idempotency_key: Option<&str>,
-        source: IntentAdmissionSource,
-    ) -> io::Result<PreparedIntentSubmission> {
         let mut deployment = self
             .control_plane
             .deployments
             .get(&intent.deployment_id)
             .cloned()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "deployment not found"))?;
+        if deployment.runtime_mode == DeploymentRuntimeMode::Live {
+            return Err(execution_io_error(hft_core::HftError::Config(
+                MONDAY_EXECUTION_DISABLED.to_string(),
+            )));
+        }
         if let Some(response) =
             self.account_idempotent_response(&deployment.account_id, &intent, idempotency_key)?
         {
-            return Ok(PreparedIntentSubmission::Complete(response));
+            return Ok(response);
         }
 
         self.refresh_source_health();
@@ -841,14 +676,7 @@ impl PloyDaemon {
             self.account_total_exposure(&deployment.account_id),
         )?;
 
-        match deployment.runtime_mode {
-            DeploymentRuntimeMode::Paper => Ok(PreparedIntentSubmission::Complete(
-                self.submit_paper_intent_idempotent(intent, idempotency_key)?,
-            )),
-            DeploymentRuntimeMode::Live => {
-                self.prepare_live_intent_submission(intent, idempotency_key)
-            }
-        }
+        self.submit_paper_intent_idempotent(intent, idempotency_key)
     }
 
     fn account_idempotent_response(
@@ -995,91 +823,6 @@ impl PloyDaemon {
         .await
     }
 
-    fn prepare_live_intent_submission(
-        &mut self,
-        intent: TradingIntent,
-        idempotency_key: Option<&str>,
-    ) -> io::Result<PreparedIntentSubmission> {
-        let deployment_id = intent.deployment_id.clone();
-        let prepared = prepare_live_runtime_intent(
-            self.trading.entry(deployment_id.clone()).or_default(),
-            intent,
-            idempotency_key,
-        )?;
-        match prepared {
-            PreparedLiveIntent::Existing(response) => {
-                Ok(PreparedIntentSubmission::Complete(response))
-            }
-            prepared @ PreparedLiveIntent::Pending { .. } => {
-                self.persist_trading_state()?;
-                Ok(PreparedIntentSubmission::Live(PreparedDaemonLiveIntent {
-                    deployment_id,
-                    prepared,
-                    client: Arc::clone(&self.live_execution),
-                }))
-            }
-        }
-    }
-
-    pub fn finish_prepared_live_intent(
-        &mut self,
-        prepared: PreparedDaemonLiveIntent,
-        outcome: Result<hft_core::OrderId, hft_core::HftError>,
-    ) -> io::Result<PaperIntentResponse> {
-        let submission_ambiguous = outcome.is_err();
-        let deployment_id = prepared.deployment_id;
-        let mut response = apply_live_runtime_intent_outcome(
-            self.trading
-                .get_mut(&deployment_id)
-                .expect("prepared live runtime"),
-            prepared.prepared,
-            outcome,
-        )?;
-        let mut pause_live = submission_ambiguous;
-        if !submission_ambiguous {
-            if let Err(error) = self.persist_trading_state() {
-                self.trading
-                    .get_mut(&deployment_id)
-                    .expect("prepared live runtime")
-                    .mark_order_unknown(
-                        &response.order_id,
-                        format!("final persistence failed: {error}"),
-                    );
-                response = response_for_runtime_order(
-                    &deployment_id,
-                    self.trading
-                        .get(&deployment_id)
-                        .and_then(|runtime| runtime.order(&response.order_id))
-                        .expect("prepared live order"),
-                );
-                pause_live = true;
-            }
-        }
-        if pause_live {
-            let _ = control_deployment_record(
-                &mut self.control_plane.deployments,
-                &deployment_id,
-                DeploymentControlRequest {
-                    desired_state: Some(DesiredState::Paused),
-                    deployment_state: None,
-                },
-            )?;
-            self.mark_live_runtime_degraded(io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                response
-                    .last_error
-                    .clone()
-                    .unwrap_or_else(|| "live submission outcome unknown".to_string()),
-            ));
-            self.control_plane
-                .deployments
-                .set_observed_state(&deployment_id, ObservedState::Degraded);
-            self.persist_registry()?;
-            self.persist_trading_state()?;
-        }
-        Ok(response)
-    }
-
     fn persist_trading_state(&mut self) -> io::Result<()> {
         #[cfg(test)]
         {
@@ -1107,88 +850,6 @@ impl PloyDaemon {
         write_json(&self.config.trading_state_file, &persisted)
     }
 
-    pub async fn reconcile_live_fills(&mut self) -> io::Result<ReconcileStatus> {
-        if let Some(next_attempt_at) = self.next_live_reconcile_at {
-            if Utc::now() < next_attempt_at {
-                return Ok(ReconcileStatus::BackoffActive);
-            }
-        }
-
-        if self.execution_stream.is_none() && !self.execution_stream_attempted {
-            self.execution_stream_attempted = true;
-            let client_ref = Arc::clone(&self.live_execution);
-            let stream_result = {
-                let client = lock_execution_client(&client_ref).await?;
-                client.execution_stream().await
-            };
-            match stream_result {
-                Ok(stream) => self.execution_stream = Some(stream),
-                Err(
-                    hft_core::HftError::Config(_)
-                    | hft_core::HftError::InvalidOrder(_)
-                    | hft_core::HftError::SubmissionNotAttempted(_),
-                ) => {}
-                Err(error) => {
-                    self.execution_stream_attempted = false;
-                    let error = io::Error::new(io::ErrorKind::ConnectionAborted, error.to_string());
-                    self.mark_live_runtime_degraded(io::Error::new(
-                        error.kind(),
-                        error.to_string(),
-                    ));
-                    return Err(error);
-                }
-            }
-        }
-
-        let result = {
-            let client_ref = Arc::clone(&self.live_execution);
-            let mut client = lock_execution_client(&client_ref).await?;
-            reconcile_runtime_live_fills(
-                &mut **client,
-                &mut self.execution_stream,
-                &self.control_plane.deployments.records(),
-                &mut self.trading,
-            )
-            .await
-        };
-        let result = match result {
-            Ok(result) => result,
-            Err(error) => {
-                if self.execution_stream.is_none() {
-                    self.execution_stream_attempted = false;
-                }
-                self.mark_live_runtime_degraded(io::Error::new(error.kind(), error.to_string()));
-                return Err(error);
-            }
-        };
-
-        // Attaching a canonical execution stream deliberately closes readiness until its
-        // ordered synchronization marker is applied. Drain it before probing that readiness.
-        if let Err(error) = self.probe_live_venue().await {
-            self.mark_live_runtime_degraded(io::Error::new(error.kind(), error.to_string()));
-            return Err(error);
-        }
-
-        if matches!(result, ReconcileStatus::Noop) {
-            self.live_reconcile_failures = 0;
-            self.next_live_reconcile_at = None;
-            self.last_live_reconcile_error = None;
-            self.control_plane.system.note_live_reconcile_healthy();
-            self.mark_runtime_healthy();
-            self.mark_venue_healthy();
-            return Ok(ReconcileStatus::Noop);
-        }
-
-        self.live_reconcile_failures = 0;
-        self.next_live_reconcile_at = None;
-        self.last_live_reconcile_error = None;
-        self.control_plane.system.note_live_reconcile_healthy();
-        self.mark_runtime_healthy();
-        self.mark_venue_healthy();
-
-        Ok(result)
-    }
-
     fn has_live_deployments(&self) -> bool {
         self.control_plane
             .deployments
@@ -1198,19 +859,6 @@ impl PloyDaemon {
                 record.runtime_mode == DeploymentRuntimeMode::Live
                     && record.deployment_state != DeploymentState::Archived
             })
-    }
-
-    async fn probe_live_venue(&self) -> io::Result<()> {
-        let client = lock_execution_client(&self.live_execution).await?;
-        let health = client.health().await;
-        if health.connected {
-            Ok(())
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                MONDAY_EXECUTION_DISABLED,
-            ))
-        }
     }
 
     fn latest_trade_time(&self) -> Option<DateTime<Utc>> {
@@ -1226,6 +874,7 @@ impl PloyDaemon {
         mark_runtime_healthy_state(&mut self.control_plane, &health_config, latest_trade_time);
     }
 
+    #[cfg(test)]
     fn mark_venue_healthy(&mut self) {
         let health_config = self.live_health_config();
         mark_venue_healthy(&mut self.control_plane, &health_config);
@@ -1233,14 +882,7 @@ impl PloyDaemon {
 
     fn mark_live_runtime_degraded(&mut self, err: io::Error) {
         let health_config = self.live_health_config();
-        mark_runtime_degraded_state(
-            &mut self.control_plane,
-            &health_config,
-            &mut self.live_reconcile_failures,
-            &mut self.next_live_reconcile_at,
-            &mut self.last_live_reconcile_error,
-            &err,
-        );
+        mark_runtime_degraded_state(&mut self.control_plane, &health_config, &err);
     }
 
     fn evaluate_circuit_breakers(&mut self) {
@@ -1252,10 +894,7 @@ impl PloyDaemon {
     fn live_health_config(&self) -> LiveHealthConfig {
         LiveHealthConfig {
             listen_addr: self.config.listen_addr.clone(),
-            live_reconcile_stale_after_ms: self.config.live_reconcile_stale_after_ms,
             venue_stale_after_ms: self.config.venue_stale_after_ms,
-            live_reconcile_backoff_base_ms: self.config.live_reconcile_backoff_base_ms,
-            live_reconcile_backoff_max_ms: self.config.live_reconcile_backoff_max_ms,
         }
     }
 
@@ -1510,9 +1149,10 @@ pub async fn run_shared_forever(
                 eprintln!("ployd tick degraded: {err}");
             }
             if daemon.has_live_deployments() {
-                if let Err(err) = daemon.reconcile_live_fills().await {
-                    eprintln!("ployd reconcile degraded: {err}");
-                }
+                daemon.mark_live_runtime_degraded(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    MONDAY_EXECUTION_DISABLED,
+                ));
             }
             publish_snapshot_events(&daemon, &events);
             daemon.config.tick_interval_ms
@@ -1523,9 +1163,7 @@ pub async fn run_shared_forever(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        seed_acknowledged_live_order, seed_empty_live_ledgers, PloyDaemon, ReconcileStatus,
-    };
+    use super::{seed_acknowledged_live_order, seed_empty_live_ledgers, PloyDaemon};
     use crate::config::PlatformConfig;
     use crate::test_support::StaticExecutionGateway;
     use async_trait::async_trait;
@@ -1535,36 +1173,21 @@ mod tests {
         DesiredState, ObservedState, PaperIntentResponse,
     };
     use ploy_platform::DeploymentRecord;
-    use ploy_platform_runtime::{
-        live_reconcile_backoff_ms, runtime_support::IntentAdmissionSource,
-    };
     use portfolio_core::prediction::{
         FillRecord, IntentPurpose, OrderState, TradeSide, TradingIntent, TradingRuntime,
     };
     use rust_decimal::Decimal;
     use rust_decimal_macros::dec;
-    use sha2::{Digest, Sha256};
     use std::collections::BTreeMap;
     use std::fs;
     use std::io::{self, ErrorKind};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     const LIVE_WALLET: &str = "0x1111111111111111111111111111111111111111";
     const OTHER_LIVE_WALLET: &str = "0x2222222222222222222222222222222222222222";
-
-    fn assert_live_order_path_disabled(response: &PaperIntentResponse) {
-        assert_eq!(response.state, "rejected");
-        assert!(
-            response
-                .rejection_reason
-                .as_deref()
-                .is_some_and(|reason| reason.contains(super::MONDAY_EXECUTION_DISABLED)),
-            "{response:?}"
-        );
-    }
 
     fn temp_dir(label: &str) -> PathBuf {
         let unique = SystemTime::now()
@@ -1621,132 +1244,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn daemon_reattaches_ended_stream_and_applies_pending_sync_before_health_probe() {
-        let root = temp_dir("execution-stream-recovery");
-        let config = PlatformConfig {
-            registry_file: root.join("deployments.json"),
-            runtime_root: root.join("runtime"),
-            status_file: root.join("status.json"),
-            deployment_status_file: root.join("deployment-status.json"),
-            trading_state_file: root.join("trading-state.json"),
-            ..PlatformConfig::default()
-        };
-        let recovery = Arc::new(StreamRecoveryFixture::default());
-        let gateway = CountingAckGateway {
-            submits: Arc::new(AtomicUsize::new(0)),
-            stream_recovery: Some(Arc::clone(&recovery)),
-        };
-        let mut daemon = PloyDaemon::boot_with_live_execution(&config, Box::new(gateway)).unwrap();
-        let error = daemon.reconcile_live_fills().await.unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::ConnectionAborted);
-        assert!(daemon.execution_stream.is_none());
-        assert!(!daemon.execution_stream_attempted);
-        assert_eq!(recovery.attachments.load(Ordering::SeqCst), 1);
-
-        daemon.next_live_reconcile_at = None;
-        assert!(daemon.reconcile_live_fills().await.is_err());
-        assert!(daemon.execution_stream.is_some());
-        assert!(daemon.execution_stream_attempted);
-        assert_eq!(recovery.attachments.load(Ordering::SeqCst), 2);
-        assert_eq!(recovery.acknowledged.load(Ordering::SeqCst), 0);
-
-        let mut final_result = Err(io::Error::other("synchronization not reached"));
-        for _ in 0..8 {
-            daemon.next_live_reconcile_at = None;
-            final_result = daemon.reconcile_live_fills().await;
-            if final_result.is_ok() {
-                break;
-            }
-        }
-        assert_eq!(final_result.unwrap(), ReconcileStatus::Noop);
-        assert_eq!(recovery.acknowledged.load(Ordering::SeqCst), 42);
-        assert_eq!(recovery.attachments.load(Ordering::SeqCst), 2);
-        assert_eq!(daemon.live_reconcile_failures, 0);
-        assert!(daemon.last_live_reconcile_error.is_none());
-    }
-
-    #[tokio::test]
-    async fn daemon_keeps_rejected_canonical_accounting_degraded() {
-        let root = temp_dir("rejected-canonical-accounting");
-        let config = PlatformConfig {
-            registry_file: root.join("deployments.json"),
-            runtime_root: root.join("runtime"),
-            status_file: root.join("status.json"),
-            deployment_status_file: root.join("deployment-status.json"),
-            trading_state_file: root.join("trading-state.json"),
-            ..PlatformConfig::default()
-        };
-        let mut daemon = PloyDaemon::boot_with_live_execution(
-            &config,
-            Box::new(StaticExecutionGateway::acknowledged("venue-invalid")),
-        )
-        .unwrap();
-        daemon
-            .apply_deployment(paused_live_request("example.live", LIVE_WALLET))
-            .unwrap();
-        let runtime = daemon.trading.get_mut("example.live").unwrap();
-        runtime
-            .submit_intent(
-                TradingIntent {
-                    intent_id: "rejected-fee".to_string(),
-                    deployment_id: "example.live".to_string(),
-                    market_id: "market-1".to_string(),
-                    token_id: "yes-token".to_string(),
-                    side: TradeSide::Buy,
-                    quantity: dec!(1),
-                    limit_price: Some(dec!(0.5)),
-                    purpose: IntentPurpose::Entry,
-                    created_at: Utc::now(),
-                },
-                "order-invalid",
-                None,
-            )
-            .unwrap();
-        runtime.acknowledge_order("order-invalid", "venue-invalid");
-        assert!(!runtime.record_fill(FillRecord {
-            fill_id: "negative-fee".to_string(),
-            order_id: "order-invalid".to_string(),
-            token_id: "yes-token".to_string(),
-            side: TradeSide::Buy,
-            quantity: dec!(1),
-            price: dec!(0.5),
-            fee: dec!(-0.01),
-            timestamp: Utc::now(),
-        }));
-        for expected_failures in 1..=2 {
-            daemon.next_live_reconcile_at = None;
-            let error = daemon.reconcile_live_fills().await.unwrap_err();
-            assert!(error.to_string().contains("requires reconciliation"));
-            assert_eq!(daemon.live_reconcile_failures, expected_failures);
-            assert!(daemon.last_live_reconcile_error.is_some());
-            assert!(daemon.trading["example.live"].reconciliation_required());
-        }
-    }
-
-    #[tokio::test]
-    async fn configured_live_resume_requires_matching_unexpired_approval_receipt() {
-        let root = temp_dir("live-approval-receipt");
+    async fn live_apply_running_and_resume_are_fail_closed() {
+        let root = temp_dir("live-resume-disabled");
         let runtime_root = root.join("run/platform");
-        let strategy_root = root.join("config/strategies");
-        let approval_file = root.join("data/live-approvals/pending.json");
-        fs::create_dir_all(&strategy_root).expect("strategy root");
-        fs::create_dir_all(approval_file.parent().expect("approval parent"))
-            .expect("approval root");
-        let live_config = strategy_root.join("example.toml");
-        fs::write(&live_config, "[runtime]\nmode = \"live\"\n").expect("live config");
-        let config_sha256 = format!(
-            "{:x}",
-            Sha256::digest(fs::read(&live_config).expect("config bytes"))
-        );
         let config = PlatformConfig {
             registry_file: root.join("data/state/deployments.json"),
-            strategy_config_root: strategy_root,
             runtime_root: runtime_root.clone(),
             status_file: runtime_root.join("system-status.json"),
             deployment_status_file: runtime_root.join("deployments.json"),
             trading_state_file: runtime_root.join("trading-state.json"),
-            release_sha: Some("a".repeat(40)),
-            live_approval_file: Some(approval_file.clone()),
             ..PlatformConfig::default()
         };
         let mut daemon = PloyDaemon::boot(&config).expect("boot");
@@ -1754,8 +1260,10 @@ mod tests {
         running_apply.desired_state = DesiredState::Running;
         let error = daemon
             .apply_deployment(running_apply)
-            .expect_err("live running apply without approval must fail");
-        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+            .expect_err("live running apply must fail closed");
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(error.to_string().contains(super::MONDAY_EXECUTION_DISABLED));
+
         daemon
             .apply_deployment(paused_live_request("example.live", LIVE_WALLET))
             .expect("apply paused live");
@@ -1765,9 +1273,10 @@ mod tests {
             deployment_state: None,
         };
         let error = daemon
-            .control_deployment("example.live", resume.clone())
-            .expect_err("missing approval must fail");
-        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+            .control_deployment("example.live", resume)
+            .expect_err("live resume must fail closed");
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(error.to_string().contains(super::MONDAY_EXECUTION_DISABLED));
         assert_eq!(
             daemon
                 .inspect_deployment("example.live")
@@ -1775,43 +1284,6 @@ mod tests {
                 .desired_state,
             DesiredState::Paused
         );
-
-        fs::write(
-            &approval_file,
-            serde_json::json!({
-                "deployment_id": "example.live",
-                "deploy_sha": "a".repeat(40),
-                "account_id": LIVE_WALLET,
-                "max_gross_exposure": "5",
-                "live_config_sha256": config_sha256,
-                "expires_at": chrono::Utc::now() + chrono::Duration::minutes(5),
-                "ready_for_human_live_approval": true
-            })
-            .to_string(),
-        )
-        .expect("approval receipt");
-        daemon
-            .control_deployment("example.live", resume.clone())
-            .expect("matching approval resumes");
-        daemon
-            .control_deployment(
-                "example.live",
-                DeploymentControlRequest {
-                    desired_state: Some(DesiredState::Paused),
-                    deployment_state: None,
-                },
-            )
-            .expect("pause");
-
-        fs::write(
-            &live_config,
-            "[runtime]\nmode = \"live\"\nthrottle_hz = 20\n",
-        )
-        .expect("mutate config");
-        let error = daemon
-            .control_deployment("example.live", resume)
-            .expect_err("config drift must fail");
-        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
     }
 
     fn order_runtime(deployment_id: &str, state: OrderState) -> TradingRuntime {
@@ -1906,27 +1378,9 @@ mod tests {
         (intent, response)
     }
 
-    #[derive(Debug, Default, Clone)]
-    struct FlakyReconcileGateway {
-        attempts: Arc<Mutex<usize>>,
-    }
-
-    #[derive(Debug)]
-    struct PendingPersistGateway {
-        trading_state_file: PathBuf,
-    }
-
     #[derive(Debug, Clone)]
     struct CountingAckGateway {
         submits: Arc<AtomicUsize>,
-        stream_recovery: Option<Arc<StreamRecoveryFixture>>,
-    }
-
-    #[derive(Debug, Default)]
-    struct StreamRecoveryFixture {
-        attachments: AtomicUsize,
-        pending_generation: AtomicUsize,
-        acknowledged: AtomicUsize,
     }
 
     #[async_trait]
@@ -1955,106 +1409,6 @@ mod tests {
         async fn execution_stream(
             &self,
         ) -> Result<ports::BoxStream<ports::ExecutionEvent>, hft_core::HftError> {
-            if let Some(recovery) = &self.stream_recovery {
-                use futures::StreamExt;
-                let attempt = recovery.attachments.fetch_add(1, Ordering::SeqCst);
-                if attempt == 0 {
-                    return Ok(Box::pin(futures::stream::empty()));
-                }
-                recovery.pending_generation.store(42, Ordering::SeqCst);
-                let mut events = vec![ports::ExecutionEvent::ExecutionStreamBarrier {
-                    stream_id: 42,
-                    timestamp: 1,
-                }];
-                events.extend((0..128).map(|_| ports::ExecutionEvent::ConnectionStatus {
-                    connected: true,
-                    timestamp: 1,
-                }));
-                events.push(ports::ExecutionEvent::ExecutionStreamSynchronized {
-                    stream_id: 42,
-                    connected: true,
-                    timestamp: 2,
-                });
-                return Ok(Box::pin(
-                    futures::stream::iter(events.into_iter().map(Ok))
-                        .chain(futures::stream::pending()),
-                ));
-            }
-            Err(hft_core::HftError::Config("unused".into()))
-        }
-        fn acknowledge_execution_stream_applied(&self, stream_id: u64) {
-            if let Some(recovery) = &self.stream_recovery {
-                if recovery
-                    .pending_generation
-                    .compare_exchange(stream_id as usize, 0, Ordering::SeqCst, Ordering::SeqCst)
-                    .is_ok()
-                {
-                    recovery
-                        .acknowledged
-                        .store(stream_id as usize, Ordering::SeqCst);
-                }
-            }
-        }
-        async fn list_open_orders(&self) -> Result<Vec<ports::OpenOrder>, hft_core::HftError> {
-            Ok(Vec::new())
-        }
-        async fn list_recent_fills(&self) -> Result<Vec<ports::AccountFill>, hft_core::HftError> {
-            Ok(Vec::new())
-        }
-        async fn get_balance(&self) -> Result<Vec<ports::AccountBalance>, hft_core::HftError> {
-            Ok(Vec::new())
-        }
-        async fn get_positions(&self) -> Result<Vec<ports::Position>, hft_core::HftError> {
-            Ok(Vec::new())
-        }
-        async fn connect(&mut self) -> Result<(), hft_core::HftError> {
-            Ok(())
-        }
-        async fn disconnect(&mut self) -> Result<(), hft_core::HftError> {
-            Ok(())
-        }
-        async fn health(&self) -> ports::ConnectionHealth {
-            ports::ConnectionHealth {
-                connected: self
-                    .stream_recovery
-                    .as_ref()
-                    .is_none_or(|recovery| recovery.pending_generation.load(Ordering::SeqCst) == 0),
-                latency_ms: Some(0.0),
-                last_heartbeat: 0,
-            }
-        }
-    }
-
-    #[async_trait]
-    impl ports::ExecutionClient for PendingPersistGateway {
-        async fn place_order(
-            &mut self,
-            _intent: ports::OrderIntent,
-        ) -> Result<hft_core::OrderId, hft_core::HftError> {
-            let snapshots: serde_json::Value = serde_json::from_slice(
-                &fs::read(&self.trading_state_file).expect("pending state persisted before submit"),
-            )
-            .expect("pending state json");
-            assert_eq!(snapshots[0]["snapshot"]["orders"][0]["state"], "pending");
-            Err(hft_core::HftError::Network("response lost".to_string()))
-        }
-        async fn cancel_order(
-            &mut self,
-            _order_id: &hft_core::OrderId,
-        ) -> Result<(), hft_core::HftError> {
-            Ok(())
-        }
-        async fn modify_order(
-            &mut self,
-            _order_id: &hft_core::OrderId,
-            _new_quantity: Option<hft_core::Quantity>,
-            _new_price: Option<hft_core::Price>,
-        ) -> Result<hft_core::OrderId, hft_core::HftError> {
-            unreachable!()
-        }
-        async fn execution_stream(
-            &self,
-        ) -> Result<ports::BoxStream<ports::ExecutionEvent>, hft_core::HftError> {
             Err(hft_core::HftError::Config("unused".into()))
         }
         async fn list_open_orders(&self) -> Result<Vec<ports::OpenOrder>, hft_core::HftError> {
@@ -2062,66 +1416,6 @@ mod tests {
         }
         async fn list_recent_fills(&self) -> Result<Vec<ports::AccountFill>, hft_core::HftError> {
             Ok(Vec::new())
-        }
-        async fn get_balance(&self) -> Result<Vec<ports::AccountBalance>, hft_core::HftError> {
-            Ok(Vec::new())
-        }
-        async fn get_positions(&self) -> Result<Vec<ports::Position>, hft_core::HftError> {
-            Ok(Vec::new())
-        }
-        async fn connect(&mut self) -> Result<(), hft_core::HftError> {
-            Ok(())
-        }
-        async fn disconnect(&mut self) -> Result<(), hft_core::HftError> {
-            Ok(())
-        }
-        async fn health(&self) -> ports::ConnectionHealth {
-            ports::ConnectionHealth {
-                connected: true,
-                latency_ms: Some(0.0),
-                last_heartbeat: 0,
-            }
-        }
-    }
-
-    #[async_trait]
-    impl ports::ExecutionClient for FlakyReconcileGateway {
-        async fn place_order(
-            &mut self,
-            _intent: ports::OrderIntent,
-        ) -> Result<hft_core::OrderId, hft_core::HftError> {
-            Ok(hft_core::OrderId("venue-live-health-1".into()))
-        }
-        async fn cancel_order(
-            &mut self,
-            _order_id: &hft_core::OrderId,
-        ) -> Result<(), hft_core::HftError> {
-            Ok(())
-        }
-        async fn modify_order(
-            &mut self,
-            _order_id: &hft_core::OrderId,
-            _new_quantity: Option<hft_core::Quantity>,
-            _new_price: Option<hft_core::Price>,
-        ) -> Result<hft_core::OrderId, hft_core::HftError> {
-            Ok(_order_id.clone())
-        }
-        async fn execution_stream(
-            &self,
-        ) -> Result<ports::BoxStream<ports::ExecutionEvent>, hft_core::HftError> {
-            Err(hft_core::HftError::Config("unused".into()))
-        }
-        async fn list_open_orders(&self) -> Result<Vec<ports::OpenOrder>, hft_core::HftError> {
-            Ok(Vec::new())
-        }
-        async fn list_recent_fills(&self) -> Result<Vec<ports::AccountFill>, hft_core::HftError> {
-            let mut attempts = self.attempts.lock().expect("attempts lock");
-            *attempts += 1;
-            if *attempts == 1 {
-                Err(hft_core::HftError::Network("gateway offline".to_string()))
-            } else {
-                Ok(Vec::new())
-            }
         }
         async fn get_balance(&self) -> Result<Vec<ports::AccountBalance>, hft_core::HftError> {
             Ok(Vec::new())
@@ -2488,21 +1782,27 @@ mod tests {
         };
         let mut daemon = PloyDaemon::boot(&config).expect("boot");
         daemon.fail_registry_write_on_attempt = Some(daemon.registry_write_attempts + 2);
-        let mut request = paused_live_request("accepted.live", LIVE_WALLET);
-        request.desired_state = DesiredState::Running;
+        let request = DeploymentApplyRequest {
+            deployment_id: "accepted.paper".to_string(),
+            bundle_id: "example".to_string(),
+            runtime_mode: DeploymentRuntimeMode::Paper,
+            account_id: "paper:test-derived-failure".to_string(),
+            max_gross_exposure: Some(dec!(5)),
+            deployment_state: DeploymentState::Enabled,
+            desired_state: DesiredState::Running,
+        };
 
         let applied = daemon
             .apply_deployment(request.clone())
             .expect("core-persisted apply is accepted");
-        assert_eq!(applied.deployment_id, "accepted.live");
+        assert_eq!(applied.deployment_id, "accepted.paper");
         assert!(config.registry_file.exists());
-        assert!(config.trading_state_file.exists());
         assert_eq!(daemon.control_plane.deployments.records().len(), 1);
         assert!(daemon.control_plane.system.is_degraded());
         assert!(!daemon.active_alerts().is_empty());
         let first_pid = daemon
             .supervisor
-            .status("accepted.live")
+            .status("accepted.paper")
             .and_then(|status| status.pid);
 
         daemon
@@ -2512,10 +1812,11 @@ mod tests {
         assert_eq!(
             daemon
                 .supervisor
-                .status("accepted.live")
+                .status("accepted.paper")
                 .and_then(|status| status.pid),
             first_pid
         );
+        daemon.supervisor.stop("accepted.paper");
     }
 
     #[tokio::test]
@@ -2532,8 +1833,7 @@ mod tests {
         };
         let mut daemon = PloyDaemon::boot(&config).expect("boot");
         daemon.fail_status_write_on_attempt = Some(1);
-        let mut request = paused_live_request("accepted.live", LIVE_WALLET);
-        request.desired_state = DesiredState::Running;
+        let request = paused_live_request("accepted.live", LIVE_WALLET);
 
         daemon
             .apply_deployment(request.clone())
@@ -2575,7 +1875,7 @@ mod tests {
                 account_id: LIVE_WALLET.to_string(),
                 max_gross_exposure: Some(dec!(5)),
                 deployment_state: DeploymentState::Enabled,
-                desired_state: DesiredState::Running,
+                desired_state: DesiredState::Paused,
             })
             .expect("durable mode change accepted despite derived failure");
         assert_eq!(applied.runtime_mode, DeploymentRuntimeMode::Live);
@@ -2588,14 +1888,13 @@ mod tests {
         assert_eq!(registry[0]["runtime_mode"], "live");
         assert_eq!(snapshots[0]["snapshot"]["runtime_mode"], "live");
 
-        let mut restarted = PloyDaemon::boot(&config).expect("restart aligned live");
+        let restarted = PloyDaemon::boot(&config).expect("restart aligned live");
         assert!(restarted.trading.contains_key("aligned.mode"));
         let record = restarted
             .inspect_deployment("aligned.mode")
             .expect("record");
         assert_eq!(record.runtime_mode, DeploymentRuntimeMode::Live);
-        assert_eq!(record.desired_state, DesiredState::Running);
-        restarted.supervisor.stop("aligned.mode");
+        assert_eq!(record.desired_state, DesiredState::Paused);
         daemon.supervisor.stop("aligned.mode");
     }
 
@@ -2623,7 +1922,7 @@ mod tests {
                 account_id: LIVE_WALLET.to_string(),
                 max_gross_exposure: Some(dec!(5)),
                 deployment_state: DeploymentState::Enabled,
-                desired_state: DesiredState::Running,
+                desired_state: DesiredState::Paused,
             })
             .expect_err("core ledger write must fail mode change");
         assert_eq!(
@@ -3118,8 +2417,8 @@ mod tests {
         fs::write(
             &registry_file,
             serde_json::json!([
-                {"deployment_id":"a.live","bundle_id":"a","runtime_mode":"live","account_id":LIVE_WALLET,"max_gross_exposure":"5","desired_state":"running","observed_state":"running"},
-                {"deployment_id":"b.live","bundle_id":"b","runtime_mode":"live","account_id":LIVE_WALLET,"max_gross_exposure":"5","desired_state":"running","observed_state":"running"},
+                {"deployment_id":"a.paper","bundle_id":"a","runtime_mode":"paper","account_id":"paper:test-shared","max_gross_exposure":"5","desired_state":"running","observed_state":"running"},
+                {"deployment_id":"b.paper","bundle_id":"b","runtime_mode":"paper","account_id":"paper:test-shared","max_gross_exposure":"5","desired_state":"running","observed_state":"running"},
                 {"deployment_id":"c.paper","bundle_id":"c","runtime_mode":"paper","account_id":"paper:test-other","max_gross_exposure":"5","desired_state":"running","observed_state":"running"}
             ])
             .to_string(),
@@ -3133,7 +2432,6 @@ mod tests {
             trading_state_file: runtime_root.join("trading-state.json"),
             ..PlatformConfig::default()
         };
-        let submits = Arc::new(AtomicUsize::new(0));
         let make_intent = |deployment_id: &str, intent_id: &str, quantity| TradingIntent {
             intent_id: intent_id.to_string(),
             deployment_id: deployment_id.to_string(),
@@ -3145,28 +2443,20 @@ mod tests {
             purpose: IntentPurpose::Entry,
             created_at: chrono::Utc::now(),
         };
-        seed_empty_live_ledgers(&config);
-        let mut daemon = PloyDaemon::boot_with_live_execution(
-            &config,
-            Box::new(CountingAckGateway {
-                submits: submits.clone(),
-                stream_recovery: None,
-            }),
-        )
-        .expect("boot");
+        let mut daemon = PloyDaemon::boot(&config).expect("boot");
         let first = daemon
-            .submit_intent_idempotent(make_intent("a.live", "intent-a", dec!(1)), Some("key-1"))
+            .submit_intent_idempotent(make_intent("a.paper", "intent-a", dec!(1)), Some("key-1"))
             .await
             .expect("first submit");
         let replay = daemon
-            .submit_intent_idempotent(make_intent("b.live", "intent-b", dec!(1)), Some("key-1"))
+            .submit_intent_idempotent(make_intent("b.paper", "intent-b", dec!(1)), Some("key-1"))
             .await
             .expect("same-account replay");
         assert_eq!(replay.order_id, first.order_id);
-        assert_eq!(replay.deployment_id, "a.live");
+        assert_eq!(replay.deployment_id, "a.paper");
         assert!(daemon
             .submit_intent_idempotent(
-                make_intent("b.live", "intent-mismatch", dec!(2)),
+                make_intent("b.paper", "intent-mismatch", dec!(2)),
                 Some("key-1")
             )
             .await
@@ -3177,33 +2467,30 @@ mod tests {
             .submit_intent_idempotent(make_intent("c.paper", "intent-c", dec!(1)), Some("key-1"))
             .await
             .expect("different account may reuse key");
-        assert_eq!(submits.load(Ordering::SeqCst), 0);
 
         daemon
             .write_runtime_snapshots()
             .expect("persist before restart");
-        let mut restored = PloyDaemon::boot_with_live_execution(
-            &config,
-            Box::new(CountingAckGateway {
-                submits: submits.clone(),
-                stream_recovery: None,
-            }),
-        )
-        .expect("restore");
+        let mut restored = PloyDaemon::boot(&config).expect("restore");
         let restored_replay = restored
             .submit_intent_idempotent(
-                make_intent("b.live", "intent-after-restart", dec!(1)),
+                make_intent("b.paper", "intent-after-restart", dec!(1)),
                 Some("key-1"),
             )
             .await
             .expect("restored replay");
         assert_eq!(restored_replay.order_id, first.order_id);
-        assert_eq!(submits.load(Ordering::SeqCst), 0);
+        daemon.supervisor.stop("a.paper");
+        daemon.supervisor.stop("b.paper");
+        daemon.supervisor.stop("c.paper");
+        restored.supervisor.stop("a.paper");
+        restored.supervisor.stop("b.paper");
+        restored.supervisor.stop("c.paper");
     }
 
     #[tokio::test]
-    async fn daemon_routes_live_intent_into_acknowledged_order_snapshot() {
-        let root = temp_dir("live-intent-ack");
+    async fn daemon_rejects_live_intent_immediately_even_with_swapped_gateway() {
+        let root = temp_dir("live-intent-disabled");
         let runtime_root = root.join("run/platform");
         let registry_file = root.join("data/state/deployments.json");
         fs::create_dir_all(registry_file.parent().expect("registry parent")).expect("create");
@@ -3217,7 +2504,7 @@ mod tests {
                     "account_id": LIVE_WALLET,
                     "max_gross_exposure": "5",
                     "desired_state": "running",
-                    "observed_state": "starting"
+                    "observed_state": "running"
                 }
             ])
             .to_string(),
@@ -3234,13 +2521,16 @@ mod tests {
             ..PlatformConfig::default()
         };
 
+        let submits = Arc::new(AtomicUsize::new(0));
         seed_empty_live_ledgers(&config);
         let mut daemon = PloyDaemon::boot_with_live_execution(
             &config,
-            Box::new(StaticExecutionGateway::acknowledged("venue-live-1")),
+            Box::new(CountingAckGateway {
+                submits: submits.clone(),
+            }),
         )
         .expect("boot");
-        let response = daemon
+        let error = daemon
             .submit_intent(TradingIntent {
                 intent_id: "intent-live-1".to_string(),
                 deployment_id: "example.live".to_string(),
@@ -3253,354 +2543,14 @@ mod tests {
                 created_at: chrono::Utc::now(),
             })
             .await
-            .expect("submit live intent");
+            .expect_err("live submit is disabled");
 
-        assert_live_order_path_disabled(&response);
-
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(error.to_string().contains(super::MONDAY_EXECUTION_DISABLED));
+        assert_eq!(submits.load(Ordering::SeqCst), 0);
         let trading_state = daemon.trading_state();
         assert_eq!(trading_state.len(), 1);
-        assert_eq!(trading_state[0].deployment_id, "example.live");
-        assert_eq!(trading_state[0].orders.len(), 1);
-        assert_eq!(trading_state[0].orders[0].state, "rejected");
-        assert!(trading_state[0].orders[0].venue_order_id.is_none());
-    }
-
-    #[tokio::test]
-    async fn fresh_running_live_allows_risk_increase() {
-        let root = temp_dir("fresh-running-live-intent");
-        let runtime_root = root.join("run/platform");
-        let registry_file = root.join("data/state/deployments.json");
-        fs::create_dir_all(registry_file.parent().expect("registry parent")).expect("create");
-        fs::write(
-            &registry_file,
-            serde_json::json!([{
-                "deployment_id": "example.live",
-                "bundle_id": "example",
-                "runtime_mode": "live",
-                "account_id": LIVE_WALLET,
-                "max_gross_exposure": "5",
-                "deployment_state": "enabled",
-                "desired_state": "running",
-                "observed_state": "running"
-            }])
-            .to_string(),
-        )
-        .expect("write registry");
-        let config = PlatformConfig {
-            registry_file,
-            runtime_root: runtime_root.clone(),
-            status_file: runtime_root.join("system-status.json"),
-            deployment_status_file: runtime_root.join("deployments.json"),
-            trading_state_file: runtime_root.join("trading-state.json"),
-            ..PlatformConfig::default()
-        };
-        seed_empty_live_ledgers(&config);
-        let mut blocked = PloyDaemon::boot_with_live_execution(
-            &config,
-            Box::new(
-                StaticExecutionGateway::acknowledged("unused").with_probe_result(Err(
-                    hft_core::HftError::Network("venue unreachable".to_string()),
-                )),
-            ),
-        )
-        .expect("boot fail closed");
-        blocked
-            .control_plane
-            .deployments
-            .set_observed_state("example.live", ObservedState::Running);
-        blocked.mark_live_runtime_degraded(io::Error::new(
-            io::ErrorKind::ConnectionAborted,
-            "venue unreachable",
-        ));
-        let error = blocked
-            .submit_intent_idempotent_from(
-                TradingIntent {
-                    intent_id: "intent-stale-live".to_string(),
-                    deployment_id: "example.live".to_string(),
-                    market_id: "market-1".to_string(),
-                    token_id: "token-1".to_string(),
-                    side: TradeSide::Buy,
-                    quantity: dec!(1),
-                    limit_price: Some(dec!(0.5)),
-                    purpose: IntentPurpose::Entry,
-                    created_at: chrono::Utc::now(),
-                },
-                None,
-                IntentAdmissionSource::Worker,
-            )
-            .await
-            .expect_err("unreachable venue must block live risk increase");
-        assert!(error.to_string().contains("fresh venue health"));
-
-        let mut daemon = PloyDaemon::boot_with_live_execution(
-            &config,
-            Box::new(StaticExecutionGateway::acknowledged("venue-fresh-1")),
-        )
-        .expect("boot");
-        daemon
-            .control_plane
-            .deployments
-            .set_observed_state("example.live", ObservedState::Running);
-
-        let response = daemon
-            .submit_intent_idempotent_from(
-                TradingIntent {
-                    intent_id: "intent-fresh-live".to_string(),
-                    deployment_id: "example.live".to_string(),
-                    market_id: "market-1".to_string(),
-                    token_id: "token-1".to_string(),
-                    side: TradeSide::Buy,
-                    quantity: dec!(1),
-                    limit_price: Some(dec!(0.5)),
-                    purpose: IntentPurpose::Entry,
-                    created_at: chrono::Utc::now(),
-                },
-                None,
-                IntentAdmissionSource::Worker,
-            )
-            .await
-            .expect("fresh running live admission");
-
-        assert_live_order_path_disabled(&response);
-    }
-
-    #[tokio::test]
-    async fn live_submission_persists_pending_before_side_effect_and_pauses_on_unknown() {
-        let root = temp_dir("live-pending-before-submit");
-        let runtime_root = root.join("run/platform");
-        let registry_file = root.join("data/state/deployments.json");
-        fs::create_dir_all(registry_file.parent().expect("registry parent")).expect("create");
-        fs::write(
-            &registry_file,
-            serde_json::json!([{
-                "deployment_id": "example.live",
-                "bundle_id": "example",
-                "runtime_mode": "live",
-                "account_id": LIVE_WALLET,
-                "max_gross_exposure": "5",
-                "desired_state": "running",
-                "observed_state": "running"
-            }])
-            .to_string(),
-        )
-        .expect("write registry");
-        let trading_state_file = runtime_root.join("trading-state.json");
-        let config = PlatformConfig {
-            registry_file,
-            runtime_root: runtime_root.clone(),
-            status_file: runtime_root.join("system-status.json"),
-            deployment_status_file: runtime_root.join("deployments.json"),
-            trading_state_file: trading_state_file.clone(),
-            ..PlatformConfig::default()
-        };
-        seed_empty_live_ledgers(&config);
-        let mut daemon = PloyDaemon::boot_with_live_execution(
-            &config,
-            Box::new(PendingPersistGateway { trading_state_file }),
-        )
-        .expect("boot");
-
-        let response = daemon
-            .submit_intent(TradingIntent {
-                intent_id: "request-intent-unknown".to_string(),
-                deployment_id: "example.live".to_string(),
-                market_id: "market-1".to_string(),
-                token_id: "yes-token".to_string(),
-                side: TradeSide::Buy,
-                quantity: dec!(1),
-                limit_price: Some(dec!(0.41)),
-                purpose: IntentPurpose::Entry,
-                created_at: chrono::Utc::now(),
-            })
-            .await
-            .expect("disabled live submit");
-
-        assert_live_order_path_disabled(&response);
-        let deployment = daemon
-            .inspect_deployment("example.live")
-            .expect("deployment");
-        assert_eq!(deployment.desired_state, DesiredState::Paused);
-        assert_eq!(deployment.observed_state, ObservedState::Degraded);
-    }
-
-    #[tokio::test]
-    async fn acknowledged_submit_with_final_persistence_failure_becomes_durable_unknown() {
-        let root = temp_dir("ack-final-persist-failure");
-        let runtime_root = root.join("run/platform");
-        let registry_file = root.join("data/state/deployments.json");
-        fs::create_dir_all(registry_file.parent().expect("registry parent")).expect("create");
-        fs::write(
-            &registry_file,
-            serde_json::json!([{"deployment_id":"example.live","bundle_id":"example","runtime_mode":"live","account_id":LIVE_WALLET,"max_gross_exposure":"5","desired_state":"running","observed_state":"running"}]).to_string(),
-        )
-        .expect("registry");
-        let config = PlatformConfig {
-            registry_file,
-            runtime_root: runtime_root.clone(),
-            status_file: runtime_root.join("system-status.json"),
-            deployment_status_file: runtime_root.join("deployments.json"),
-            trading_state_file: runtime_root.join("trading-state.json"),
-            ..PlatformConfig::default()
-        };
-        let submits = Arc::new(AtomicUsize::new(0));
-        let gateway = CountingAckGateway {
-            submits: submits.clone(),
-            stream_recovery: None,
-        };
-        seed_empty_live_ledgers(&config);
-        let mut daemon =
-            PloyDaemon::boot_with_live_execution(&config, Box::new(gateway.clone())).expect("boot");
-        let intent = TradingIntent {
-            intent_id: "intent-1".to_string(),
-            deployment_id: "example.live".to_string(),
-            market_id: "market-1".to_string(),
-            token_id: "token-1".to_string(),
-            side: TradeSide::Buy,
-            quantity: dec!(1),
-            limit_price: Some(dec!(0.40)),
-            purpose: IntentPurpose::Entry,
-            created_at: chrono::Utc::now(),
-        };
-        let response = daemon
-            .submit_intent_idempotent(intent.clone(), Some("key-1"))
-            .await
-            .expect("disabled live submit");
-        assert_live_order_path_disabled(&response);
-        assert_eq!(submits.load(Ordering::SeqCst), 0);
-        let replay = daemon
-            .submit_intent_idempotent(intent, Some("key-1"))
-            .await
-            .expect("idempotent disabled replay");
-        assert_eq!(replay.state, "rejected");
-        assert_eq!(submits.load(Ordering::SeqCst), 0);
-    }
-
-    #[tokio::test]
-    async fn daemon_records_live_rejection_in_canonical_ledger() {
-        let root = temp_dir("live-intent-reject");
-        let runtime_root = root.join("run/platform");
-        let registry_file = root.join("data/state/deployments.json");
-        fs::create_dir_all(registry_file.parent().expect("registry parent")).expect("create");
-        fs::write(
-            &registry_file,
-            serde_json::json!([
-                {
-                    "deployment_id": "example.live",
-                    "bundle_id": "example",
-                    "runtime_mode": "live",
-                    "account_id": LIVE_WALLET,
-                    "max_gross_exposure": "5",
-                    "desired_state": "running",
-                    "observed_state": "starting"
-                }
-            ])
-            .to_string(),
-        )
-        .expect("write registry");
-
-        let config = PlatformConfig {
-            registry_file,
-            runtime_root: runtime_root.clone(),
-            status_file: runtime_root.join("system-status.json"),
-            deployment_status_file: runtime_root.join("deployments.json"),
-            trading_state_file: runtime_root.join("trading-state.json"),
-            tick_interval_ms: 5,
-            ..PlatformConfig::default()
-        };
-
-        seed_empty_live_ledgers(&config);
-        let mut daemon = PloyDaemon::boot_with_live_execution(
-            &config,
-            Box::new(StaticExecutionGateway::rejected("market closed")),
-        )
-        .expect("boot");
-        let response = daemon
-            .submit_intent(TradingIntent {
-                intent_id: "intent-live-2".to_string(),
-                deployment_id: "example.live".to_string(),
-                market_id: "market-1".to_string(),
-                token_id: "yes-token".to_string(),
-                side: TradeSide::Sell,
-                quantity: dec!(2),
-                limit_price: Some(dec!(0.55)),
-                purpose: IntentPurpose::Entry,
-                created_at: chrono::Utc::now(),
-            })
-            .await
-            .expect("submit live intent");
-
-        assert_live_order_path_disabled(&response);
-
-        let trading_state = daemon.trading_state();
-        assert_eq!(trading_state[0].orders.len(), 1);
-        assert_eq!(trading_state[0].orders[0].state, "rejected");
-        assert!(trading_state[0].orders[0]
-            .rejection_reason
-            .as_deref()
-            .is_some_and(|reason| reason.contains(super::MONDAY_EXECUTION_DISABLED)));
-    }
-
-    #[tokio::test]
-    async fn daemon_records_live_gateway_transport_ambiguity_as_unknown() {
-        let root = temp_dir("live-intent-transport-error");
-        let runtime_root = root.join("run/platform");
-        let registry_file = root.join("data/state/deployments.json");
-        fs::create_dir_all(registry_file.parent().expect("registry parent")).expect("create");
-        fs::write(
-            &registry_file,
-            serde_json::json!([
-                {
-                    "deployment_id": "example.live",
-                    "bundle_id": "example",
-                    "runtime_mode": "live",
-                    "account_id": LIVE_WALLET,
-                    "max_gross_exposure": "5",
-                    "desired_state": "running",
-                    "observed_state": "starting"
-                }
-            ])
-            .to_string(),
-        )
-        .expect("write registry");
-
-        let config = PlatformConfig {
-            registry_file,
-            runtime_root: runtime_root.clone(),
-            status_file: runtime_root.join("system-status.json"),
-            deployment_status_file: runtime_root.join("deployments.json"),
-            trading_state_file: runtime_root.join("trading-state.json"),
-            tick_interval_ms: 5,
-            ..PlatformConfig::default()
-        };
-
-        seed_empty_live_ledgers(&config);
-        let mut daemon = PloyDaemon::boot_with_live_execution(
-            &config,
-            Box::new(StaticExecutionGateway::failed(hft_core::HftError::Network(
-                "gateway offline".to_string(),
-            ))),
-        )
-        .expect("boot");
-        let response = daemon
-            .submit_intent(TradingIntent {
-                intent_id: "intent-live-transport".to_string(),
-                deployment_id: "example.live".to_string(),
-                market_id: "market-1".to_string(),
-                token_id: "yes-token".to_string(),
-                side: TradeSide::Buy,
-                quantity: dec!(3),
-                limit_price: Some(dec!(0.44)),
-                purpose: IntentPurpose::Entry,
-                created_at: chrono::Utc::now(),
-            })
-            .await
-            .expect("disabled live submit");
-
-        assert_live_order_path_disabled(&response);
-        let trading_state = daemon.trading_state();
-        assert_eq!(trading_state[0].orders.len(), 1);
-        assert_eq!(trading_state[0].orders[0].state, "rejected");
-        assert!(trading_state[0].orders[0].venue_order_id.is_none());
+        assert!(trading_state[0].orders.is_empty());
     }
 
     #[tokio::test]
@@ -3750,7 +2700,7 @@ mod tests {
 
     #[tokio::test]
     async fn daemon_rejects_replace_when_requested_qty_is_below_filled_qty() {
-        let root = temp_dir("live-order-replace-invalid");
+        let root = temp_dir("paper-order-replace-invalid");
         let runtime_root = root.join("run/platform");
         let registry_file = root.join("data/state/deployments.json");
         fs::create_dir_all(registry_file.parent().expect("registry parent")).expect("create");
@@ -3758,13 +2708,13 @@ mod tests {
             &registry_file,
             serde_json::json!([
                 {
-                    "deployment_id": "example.live",
+                    "deployment_id": "example.paper",
                     "bundle_id": "example",
-                    "runtime_mode": "live",
-                    "account_id": LIVE_WALLET,
+                    "runtime_mode": "paper",
+                    "account_id": "paper:test-replace-invalid",
                     "max_gross_exposure": "5",
                     "desired_state": "running",
-                    "observed_state": "starting"
+                    "observed_state": "running"
                 }
             ])
             .to_string(),
@@ -3781,30 +2731,11 @@ mod tests {
             ..PlatformConfig::default()
         };
 
-        let fill = FillRecord {
-            fill_id: "fill-live-replace-1".to_string(),
-            order_id: "order-intent-live-replace-invalid".to_string(),
-            token_id: "yes-token".to_string(),
-            side: TradeSide::Buy,
-            quantity: dec!(2),
-            price: dec!(0.55),
-            fee: dec!(0.01),
-            timestamp: chrono::Utc::now(),
-        };
-        seed_empty_live_ledgers(&config);
-        let mut daemon = PloyDaemon::boot_with_live_execution(
-            &config,
-            Box::new(
-                StaticExecutionGateway::acknowledged("venue-live-replace-invalid-1")
-                    .with_reconciled_fills(vec![fill]),
-            ),
-        )
-        .expect("boot");
-        seed_acknowledged_live_order(
-            &mut daemon,
-            TradingIntent {
-                intent_id: "intent-live-replace-invalid".to_string(),
-                deployment_id: "example.live".to_string(),
+        let mut daemon = PloyDaemon::boot(&config).expect("boot");
+        let response = daemon
+            .submit_paper_intent(TradingIntent {
+                intent_id: "intent-paper-replace-invalid".to_string(),
+                deployment_id: "example.paper".to_string(),
                 market_id: "market-1".to_string(),
                 token_id: "yes-token".to_string(),
                 side: TradeSide::Buy,
@@ -3812,21 +2743,26 @@ mod tests {
                 limit_price: Some(dec!(0.55)),
                 purpose: IntentPurpose::Entry,
                 created_at: chrono::Utc::now(),
+            })
+            .expect("submit paper intent");
+        daemon.record_fill(
+            "example.paper",
+            FillRecord {
+                fill_id: "fill-paper-replace-1".to_string(),
+                order_id: response.order_id.clone(),
+                token_id: "yes-token".to_string(),
+                side: TradeSide::Buy,
+                quantity: dec!(2),
+                price: dec!(0.55),
+                fee: dec!(0.01),
+                timestamp: chrono::Utc::now(),
             },
-            "venue-live-replace-invalid-1",
         );
-        assert!(matches!(
-            daemon
-                .reconcile_live_fills()
-                .await
-                .expect("reconcile fills"),
-            ReconcileStatus::Applied(1)
-        ));
 
         let error = daemon
             .replace_order(
-                "example.live",
-                "order-intent-live-replace-invalid",
+                "example.paper",
+                &response.order_id,
                 ploy_operator_contracts::OrderReplaceRequest {
                     quantity: dec!(1),
                     limit_price: Some(dec!(0.57)),
@@ -3839,6 +2775,7 @@ mod tests {
         assert!(error
             .to_string()
             .contains("cannot be below filled quantity"));
+        daemon.supervisor.stop("example.paper");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
@@ -4184,451 +3121,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn daemon_reconciles_live_fill_into_canonical_ledger() {
-        let root = temp_dir("live-fill-reconcile");
-        let runtime_root = root.join("run/platform");
-        let registry_file = root.join("data/state/deployments.json");
-        fs::create_dir_all(registry_file.parent().expect("registry parent")).expect("create");
-        fs::write(
-            &registry_file,
-            serde_json::json!([
-                {
-                    "deployment_id": "example.live",
-                    "bundle_id": "example",
-                    "runtime_mode": "live",
-                    "account_id": LIVE_WALLET,
-                    "max_gross_exposure": "5",
-                    "desired_state": "running",
-                    "observed_state": "starting"
-                }
-            ])
-            .to_string(),
-        )
-        .expect("write registry");
-
-        let config = PlatformConfig {
-            registry_file,
-            runtime_root: runtime_root.clone(),
-            status_file: runtime_root.join("system-status.json"),
-            deployment_status_file: runtime_root.join("deployments.json"),
-            trading_state_file: runtime_root.join("trading-state.json"),
-            tick_interval_ms: 5,
-            ..PlatformConfig::default()
-        };
-
-        let fill = FillRecord {
-            fill_id: "fill-live-1".to_string(),
-            order_id: "order-intent-live-3".to_string(),
-            token_id: "yes-token".to_string(),
-            side: TradeSide::Buy,
-            quantity: dec!(3),
-            price: dec!(0.44),
-            fee: dec!(0.02),
-            timestamp: chrono::Utc::now(),
-        };
-
-        seed_empty_live_ledgers(&config);
-        let mut daemon = PloyDaemon::boot_with_live_execution(
-            &config,
-            Box::new(
-                StaticExecutionGateway::acknowledged("venue-live-3")
-                    .with_reconciled_fills(vec![fill]),
-            ),
-        )
-        .expect("boot");
-        seed_acknowledged_live_order(
-            &mut daemon,
-            TradingIntent {
-                intent_id: "intent-live-3".to_string(),
-                deployment_id: "example.live".to_string(),
-                market_id: "market-1".to_string(),
-                token_id: "yes-token".to_string(),
-                side: TradeSide::Buy,
-                quantity: dec!(3),
-                limit_price: Some(dec!(0.44)),
-                purpose: IntentPurpose::Entry,
-                created_at: chrono::Utc::now(),
-            },
-            "venue-live-3",
-        );
-
-        let reconciled = daemon
-            .reconcile_live_fills()
-            .await
-            .expect("reconcile fills");
-        assert_eq!(reconciled, ReconcileStatus::Applied(1));
-
-        let trading_state = daemon.trading_state();
-        assert_eq!(trading_state[0].fills.len(), 1);
-        assert_eq!(trading_state[0].orders[0].state, "filled");
-        assert_eq!(trading_state[0].positions[0].net_qty, dec!(3));
-    }
-
-    #[tokio::test]
-    async fn daemon_restores_live_orders_and_reconciles_after_restart() {
-        let root = temp_dir("live-restart-recovery");
-        let runtime_root = root.join("run/platform");
-        let registry_file = root.join("data/state/deployments.json");
-        fs::create_dir_all(registry_file.parent().expect("registry parent")).expect("create");
-        fs::write(
-            &registry_file,
-            serde_json::json!([
-                {
-                    "deployment_id": "example.live",
-                    "bundle_id": "example",
-                    "runtime_mode": "live",
-                    "account_id": LIVE_WALLET,
-                    "max_gross_exposure": "5",
-                    "desired_state": "running",
-                    "observed_state": "starting"
-                }
-            ])
-            .to_string(),
-        )
-        .expect("write registry");
-
-        let config = PlatformConfig {
-            registry_file,
-            runtime_root: runtime_root.clone(),
-            status_file: runtime_root.join("system-status.json"),
-            deployment_status_file: runtime_root.join("deployments.json"),
-            trading_state_file: runtime_root.join("trading-state.json"),
-            tick_interval_ms: 5,
-            ..PlatformConfig::default()
-        };
-
-        seed_empty_live_ledgers(&config);
-        let mut daemon = PloyDaemon::boot_with_live_execution(
-            &config,
-            Box::new(StaticExecutionGateway::acknowledged("venue-live-restart-1")),
-        )
-        .expect("boot");
-        seed_acknowledged_live_order(
-            &mut daemon,
-            TradingIntent {
-                intent_id: "intent-live-restart".to_string(),
-                deployment_id: "example.live".to_string(),
-                market_id: "market-1".to_string(),
-                token_id: "yes-token".to_string(),
-                side: TradeSide::Buy,
-                quantity: dec!(4),
-                limit_price: Some(dec!(0.41)),
-                purpose: IntentPurpose::Entry,
-                created_at: chrono::Utc::now(),
-            },
-            "venue-live-restart-1",
-        );
-        daemon.write_runtime_snapshots().expect("write snapshots");
-
-        let mut restored = PloyDaemon::boot_with_live_execution(
-            &config,
-            Box::new(
-                StaticExecutionGateway::acknowledged("unused").with_reconciled_fills(vec![
-                    FillRecord {
-                        fill_id: "fill-live-restart".to_string(),
-                        order_id: "order-intent-live-restart".to_string(),
-                        token_id: "yes-token".to_string(),
-                        side: TradeSide::Buy,
-                        quantity: dec!(4),
-                        price: dec!(0.41),
-                        fee: dec!(0.04),
-                        timestamp: chrono::Utc::now(),
-                    },
-                ]),
-            ),
-        )
-        .expect("restore daemon");
-
-        let restored_state = restored.trading_state();
-        assert_eq!(restored_state[0].orders.len(), 1);
-        assert_eq!(restored_state[0].orders[0].state, "acknowledged");
-        assert_eq!(
-            restored_state[0].orders[0].venue_order_id.as_deref(),
-            Some("venue-live-restart-1")
-        );
-
-        let recorded = restored
-            .reconcile_live_fills()
-            .await
-            .expect("reconcile restored fills");
-        assert_eq!(recorded, ReconcileStatus::Applied(1));
-
-        let reconciled_state = restored.trading_state();
-        assert_eq!(reconciled_state[0].fills.len(), 1);
-        assert_eq!(reconciled_state[0].orders[0].state, "filled");
-        assert_eq!(reconciled_state[0].positions.len(), 1);
-        assert_eq!(reconciled_state[0].positions[0].net_qty, dec!(4));
-    }
-
-    #[tokio::test]
-    async fn daemon_reconcile_is_idempotent_for_duplicate_fill_ids() {
-        let root = temp_dir("live-fill-idempotent");
-        let runtime_root = root.join("run/platform");
-        let registry_file = root.join("data/state/deployments.json");
-        fs::create_dir_all(registry_file.parent().expect("registry parent")).expect("create");
-        fs::write(
-            &registry_file,
-            serde_json::json!([
-                {
-                    "deployment_id": "example.live",
-                    "bundle_id": "example",
-                    "runtime_mode": "live",
-                    "account_id": LIVE_WALLET,
-                    "max_gross_exposure": "5",
-                    "desired_state": "running",
-                    "observed_state": "starting"
-                }
-            ])
-            .to_string(),
-        )
-        .expect("write registry");
-
-        let config = PlatformConfig {
-            registry_file,
-            runtime_root: runtime_root.clone(),
-            status_file: runtime_root.join("system-status.json"),
-            deployment_status_file: runtime_root.join("deployments.json"),
-            trading_state_file: runtime_root.join("trading-state.json"),
-            tick_interval_ms: 5,
-            ..PlatformConfig::default()
-        };
-
-        let fill = FillRecord {
-            fill_id: "fill-live-dup".to_string(),
-            order_id: "order-intent-live-4".to_string(),
-            token_id: "yes-token".to_string(),
-            side: TradeSide::Buy,
-            quantity: dec!(1),
-            price: dec!(0.41),
-            fee: dec!(0.01),
-            timestamp: chrono::Utc::now(),
-        };
-
-        seed_empty_live_ledgers(&config);
-        let mut daemon = PloyDaemon::boot_with_live_execution(
-            &config,
-            Box::new(
-                StaticExecutionGateway::acknowledged("venue-live-4")
-                    .with_reconciled_fills(vec![fill]),
-            ),
-        )
-        .expect("boot");
-        seed_acknowledged_live_order(
-            &mut daemon,
-            TradingIntent {
-                intent_id: "intent-live-4".to_string(),
-                deployment_id: "example.live".to_string(),
-                market_id: "market-1".to_string(),
-                token_id: "yes-token".to_string(),
-                side: TradeSide::Buy,
-                quantity: dec!(1),
-                limit_price: Some(dec!(0.41)),
-                purpose: IntentPurpose::Entry,
-                created_at: chrono::Utc::now(),
-            },
-            "venue-live-4",
-        );
-
-        assert_eq!(
-            daemon
-                .reconcile_live_fills()
-                .await
-                .expect("reconcile fills"),
-            ReconcileStatus::Applied(1)
-        );
-        assert_eq!(
-            daemon
-                .reconcile_live_fills()
-                .await
-                .expect("reconcile fills"),
-            ReconcileStatus::Applied(0)
-        );
-
-        let trading_state = daemon.trading_state();
-        assert_eq!(trading_state[0].fills.len(), 1);
-        assert_eq!(trading_state[0].orders[0].filled_qty, dec!(1));
-    }
-
-    #[tokio::test]
-    async fn daemon_surfaces_transient_reconcile_failures_as_degraded_then_recovering() {
-        let root = temp_dir("live-health-recovery");
-        let runtime_root = root.join("run/platform");
-        let registry_file = root.join("data/state/deployments.json");
-        fs::create_dir_all(registry_file.parent().expect("registry parent")).expect("create");
-        fs::write(
-            &registry_file,
-            serde_json::json!([
-                {
-                    "deployment_id": "example.live",
-                    "bundle_id": "example",
-                    "runtime_mode": "live",
-                    "account_id": LIVE_WALLET,
-                    "max_gross_exposure": "5",
-                    "desired_state": "running",
-                    "observed_state": "starting"
-                }
-            ])
-            .to_string(),
-        )
-        .expect("write registry");
-
-        let config = PlatformConfig {
-            registry_file,
-            runtime_root: runtime_root.clone(),
-            status_file: runtime_root.join("system-status.json"),
-            deployment_status_file: runtime_root.join("deployments.json"),
-            trading_state_file: runtime_root.join("trading-state.json"),
-            tick_interval_ms: 5,
-            live_reconcile_backoff_base_ms: 0,
-            live_reconcile_backoff_max_ms: 0,
-            ..PlatformConfig::default()
-        };
-
-        seed_empty_live_ledgers(&config);
-        let mut daemon = PloyDaemon::boot_with_live_execution(
-            &config,
-            Box::new(FlakyReconcileGateway::default()),
-        )
-        .expect("boot");
-        seed_acknowledged_live_order(
-            &mut daemon,
-            TradingIntent {
-                intent_id: "intent-live-health".to_string(),
-                deployment_id: "example.live".to_string(),
-                market_id: "market-1".to_string(),
-                token_id: "yes-token".to_string(),
-                side: TradeSide::Buy,
-                quantity: dec!(1),
-                limit_price: Some(dec!(0.41)),
-                purpose: IntentPurpose::Entry,
-                created_at: chrono::Utc::now(),
-            },
-            "venue-live-health",
-        );
-
-        let _ = daemon.reconcile_live_fills().await;
-        daemon.write_runtime_snapshots().expect("degraded snapshot");
-        assert!(daemon
-            .control_plane
-            .system
-            .status()
-            .status
-            .starts_with("degraded@"));
-        assert_eq!(daemon.control_plane.system.status().error_count_1h, 1);
-        assert_eq!(
-            daemon
-                .inspect_deployment("example.live")
-                .expect("deployment")
-                .observed_state,
-            ObservedState::Degraded
-        );
-
-        let _ = daemon.reconcile_live_fills().await;
-        daemon
-            .write_runtime_snapshots()
-            .expect("recovering snapshot");
-        assert!(daemon
-            .control_plane
-            .system
-            .status()
-            .status
-            .starts_with("running@"));
-        assert_eq!(
-            daemon
-                .inspect_deployment("example.live")
-                .expect("deployment")
-                .observed_state,
-            ObservedState::Running
-        );
-
-        daemon.write_runtime_snapshots().expect("running snapshot");
-        assert!(daemon
-            .control_plane
-            .system
-            .status()
-            .status
-            .starts_with("running@"));
-    }
-
-    #[tokio::test]
-    async fn live_reconcile_backoff_doubles_until_maximum() {
-        assert_eq!(live_reconcile_backoff_ms(1, 1_000, 30_000), 1_000);
-        assert_eq!(live_reconcile_backoff_ms(2, 1_000, 30_000), 2_000);
-        assert_eq!(live_reconcile_backoff_ms(3, 1_000, 30_000), 4_000);
-        assert_eq!(live_reconcile_backoff_ms(10, 1_000, 30_000), 30_000);
-    }
-
-    #[tokio::test]
-    async fn daemon_skips_live_reconcile_while_backoff_is_active() {
-        let root = temp_dir("live-health-backoff");
-        let runtime_root = root.join("run/platform");
-        let registry_file = root.join("data/state/deployments.json");
-        fs::create_dir_all(registry_file.parent().expect("registry parent")).expect("create");
-        fs::write(
-            &registry_file,
-            serde_json::json!([
-                {
-                    "deployment_id": "example.live",
-                    "bundle_id": "example",
-                    "runtime_mode": "live",
-                    "account_id": LIVE_WALLET,
-                    "max_gross_exposure": "5",
-                    "desired_state": "running",
-                    "observed_state": "starting"
-                }
-            ])
-            .to_string(),
-        )
-        .expect("write registry");
-
-        let config = PlatformConfig {
-            registry_file,
-            runtime_root: runtime_root.clone(),
-            status_file: runtime_root.join("system-status.json"),
-            deployment_status_file: runtime_root.join("deployments.json"),
-            trading_state_file: runtime_root.join("trading-state.json"),
-            tick_interval_ms: 5,
-            live_reconcile_backoff_base_ms: 60_000,
-            live_reconcile_backoff_max_ms: 60_000,
-            ..PlatformConfig::default()
-        };
-
-        seed_empty_live_ledgers(&config);
-        let mut daemon = PloyDaemon::boot_with_live_execution(
-            &config,
-            Box::new(FlakyReconcileGateway::default()),
-        )
-        .expect("boot");
-        daemon
-            .submit_intent(TradingIntent {
-                intent_id: "intent-live-backoff".to_string(),
-                deployment_id: "example.live".to_string(),
-                market_id: "market-1".to_string(),
-                token_id: "yes-token".to_string(),
-                side: TradeSide::Buy,
-                quantity: dec!(1),
-                limit_price: Some(dec!(0.41)),
-                purpose: IntentPurpose::Entry,
-                created_at: chrono::Utc::now(),
-            })
-            .await
-            .expect("submit live intent");
-
-        let _ = daemon.reconcile_live_fills().await;
-        daemon.write_runtime_snapshots().expect("degraded snapshot");
-        let status = daemon.control_plane.system.status();
-        assert_eq!(status.live_reconcile_failures, 1);
-        assert!(status.next_live_reconcile_at.is_some());
-        assert_eq!(
-            daemon
-                .reconcile_live_fills()
-                .await
-                .expect("backoff reconcile"),
-            ReconcileStatus::BackoffActive
-        );
-    }
-
-    #[tokio::test]
     async fn daemon_surfaces_live_source_failures_in_metrics_and_alerts() {
         let root = temp_dir("live-source-alerts");
         let runtime_root = root.join("run/platform");
@@ -4658,54 +3150,27 @@ mod tests {
             deployment_status_file: runtime_root.join("deployments.json"),
             trading_state_file: runtime_root.join("trading-state.json"),
             tick_interval_ms: 5,
-            live_reconcile_backoff_base_ms: 0,
-            live_reconcile_backoff_max_ms: 0,
             ..PlatformConfig::default()
         };
 
         seed_empty_live_ledgers(&config);
-        let mut daemon = PloyDaemon::boot_with_live_execution(
-            &config,
-            Box::new(FlakyReconcileGateway::default()),
-        )
-        .expect("boot");
-        seed_acknowledged_live_order(
-            &mut daemon,
-            TradingIntent {
-                intent_id: "intent-live-metrics".to_string(),
-                deployment_id: "example.live".to_string(),
-                market_id: "market-1".to_string(),
-                token_id: "yes-token".to_string(),
-                side: TradeSide::Buy,
-                quantity: dec!(1),
-                limit_price: Some(dec!(0.41)),
-                purpose: IntentPurpose::Entry,
-                created_at: chrono::Utc::now(),
-            },
-            "venue-live-metrics",
-        );
-
-        let _ = daemon.reconcile_live_fills().await;
+        let mut daemon = PloyDaemon::boot(&config).expect("boot");
+        daemon.mark_live_runtime_degraded(io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            super::MONDAY_EXECUTION_DISABLED,
+        ));
         daemon.write_runtime_snapshots().expect("degraded snapshot");
 
         let metrics = daemon.platform_metrics();
-        assert_eq!(metrics.stale_sources, 2);
-        assert_eq!(metrics.active_alerts, 2);
-        assert_eq!(metrics.live_reconcile_failures, 1);
-        assert!(metrics
-            .heartbeats
-            .iter()
-            .any(|status| status.source_id == "live_reconcile"));
+        assert_eq!(metrics.stale_sources, 1);
+        assert_eq!(metrics.active_alerts, 1);
         assert!(metrics
             .heartbeats
             .iter()
             .any(|status| status.source_id == "venue:polymarket"));
 
         let alerts = daemon.active_alerts();
-        assert_eq!(alerts.len(), 2);
-        assert!(alerts
-            .iter()
-            .any(|alert| alert.source_id == "live_reconcile"));
+        assert_eq!(alerts.len(), 1);
         assert!(alerts
             .iter()
             .any(|alert| alert.source_id == "venue:polymarket"));
