@@ -829,6 +829,34 @@ impl OntologyLedger {
         }))
     }
 
+    fn verify_replay_match(
+        clearance: &PrincipalClearance,
+        existing: &ActionAuditRecord,
+        params_sha256: &str,
+    ) -> Result<()> {
+        ensure!(
+            existing.params_sha256 == params_sha256
+                && existing.principal_id == clearance.principal_id
+                && clearance.can_read(&existing.markings),
+            "idempotency key conflict or unauthorized replay for action {}",
+            existing.action_type.as_str()
+        );
+        Ok(())
+    }
+
+    async fn mark_audit_applied(&self, tenant: &str, action_id: &str) -> Result<()> {
+        query(
+            "UPDATE ontology.action_audits
+             SET status = 'applied'
+             WHERE tenant = $1 AND action_id = $2 AND status = 'reserved'",
+        )
+        .bind(tenant)
+        .bind(action_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     async fn check_action_preconditions(
         &self,
         clearance: &PrincipalClearance,
@@ -844,12 +872,7 @@ impl OntologyLedger {
             .await?
         {
             let params_sha = request.params_sha256()?;
-            ensure!(
-                existing.params_sha256 == params_sha
-                    && existing.principal_id == clearance.principal_id,
-                "idempotency key conflict for action {}",
-                action_type.as_str()
-            );
+            Self::verify_replay_match(clearance, &existing, &params_sha)?;
             // Verify caller still holds authorization and read clearance on all targets,
             // skipping expected_revisions so legitimate retries after a state transition succeed.
             let mut combined_markings = MarkingSet::default();
@@ -1055,29 +1078,35 @@ impl OntologyLedger {
         let effective_markings = self.check_action_preconditions(clearance, request).await?;
 
         let action_type = request.params.action_type();
-        if let Some(existing) = self
+        let params_sha256 = request.params_sha256()?;
+        let existing_audit = self
             .fetch_existing_audit(&clearance.tenant, action_type, &request.idempotency_key)
-            .await?
-        {
-            return Ok(existing);
+            .await?;
+        if let Some(existing) = &existing_audit {
+            // Re-verify principal, params, AND effective markings on every lookup so an
+            // interleaved write by another principal can never leak across clearances.
+            Self::verify_replay_match(clearance, existing, &params_sha256)?;
+            if existing.status != ActionStatus::Reserved {
+                return Ok(existing.clone());
+            }
         }
 
-        let params_sha256 = request.params_sha256()?;
         let action_id = request.action_id(&clearance.tenant, &clearance.principal_id)?;
         let target_rids = request.params.target_rids();
         let audit_markings = effective_markings.union(&MarkingSet::from_iter_markings(
             action_type.descriptor().required_markings.iter().copied(),
         ));
 
-        // External Ledger path: atomically claim the idempotency key and release `tx`
-        // BEFORE issuing any external `Ledger::submit` / `Ledger::cancel` side effect.
+        // External Ledger path: 2-phase recoverable state machine (`reserved` -> `applied`).
+        // Atomically reserve the idempotency key with status='reserved' before external side
+        // effects; only promote to 'applied' after `Ledger::submit` / `Ledger::cancel` succeeds.
+        // Retrying a crashed/errored 'reserved' row recovers execution instead of returning fake success.
         match &request.params {
             ActionParams::SubmitResearchRun {
                 request_sha256,
                 run_rid,
                 data_view_rid,
             } => {
-                // Validate native PG admission read-only BEFORE consuming the idempotency key.
                 let spec = research_ledger
                     .approved_request(&clearance.tenant, request_sha256)
                     .await?;
@@ -1086,46 +1115,57 @@ impl OntologyLedger {
                         && spec.view_manifest_sha256 == data_view_rid.identity(),
                     "approved request does not match declared run_rid/data_view_rid"
                 );
-                let audit = ActionAuditRecord {
-                    schema: SCHEMA_VERSION,
-                    tenant: clearance.tenant.clone(),
-                    action_id,
-                    action_type,
-                    principal_id: clearance.principal_id.clone(),
-                    principal_role: clearance.role,
-                    idempotency_key: request.idempotency_key.clone(),
-                    params_sha256: params_sha256.clone(),
-                    status: ActionStatus::Applied,
-                    markings: audit_markings,
-                    target_rids,
-                    affected_rids: vec![Rid::new(ObjectType::ComputeTask, request_sha256)?],
-                    receipt_sha256: Some(request_sha256.clone()),
-                    created_at_ms: now_ms,
-                    payload: serde_json::to_value(&request.params)?,
-                };
-                let mut tx = self.pool.begin().await?;
-                Self::lock_expected_revisions_tx(&mut tx, clearance, &request.expected_revisions)
-                    .await?;
-                let claimed = Self::insert_audit_tx(&mut tx, &audit).await?;
-                if !claimed {
-                    tx.rollback().await?;
-                    let existing = self
-                        .fetch_existing_audit(
-                            &clearance.tenant,
+                let mut audit = match existing_audit {
+                    Some(reserved) => reserved,
+                    None => {
+                        let reserved = ActionAuditRecord {
+                            schema: SCHEMA_VERSION,
+                            tenant: clearance.tenant.clone(),
+                            action_id,
                             action_type,
-                            &request.idempotency_key,
+                            principal_id: clearance.principal_id.clone(),
+                            principal_role: clearance.role,
+                            idempotency_key: request.idempotency_key.clone(),
+                            params_sha256: params_sha256.clone(),
+                            status: ActionStatus::Reserved,
+                            markings: audit_markings,
+                            target_rids,
+                            affected_rids: vec![Rid::new(ObjectType::ComputeTask, request_sha256)?],
+                            receipt_sha256: Some(request_sha256.clone()),
+                            created_at_ms: now_ms,
+                            payload: serde_json::to_value(&request.params)?,
+                        };
+                        let mut tx = self.pool.begin().await?;
+                        Self::lock_expected_revisions_tx(
+                            &mut tx,
+                            clearance,
+                            &request.expected_revisions,
                         )
-                        .await?
-                        .ok_or_else(|| anyhow::anyhow!("concurrent audit conflict disappeared"))?;
-                    ensure!(
-                        existing.params_sha256 == params_sha256
-                            && existing.principal_id == clearance.principal_id,
-                        "concurrent idempotency key conflict for action {}",
-                        action_type.as_str()
-                    );
-                    return Ok(existing);
-                }
-                tx.commit().await?;
+                        .await?;
+                        let claimed = Self::insert_audit_tx(&mut tx, &reserved).await?;
+                        if !claimed {
+                            tx.rollback().await?;
+                            let existing = self
+                                .fetch_existing_audit(
+                                    &clearance.tenant,
+                                    action_type,
+                                    &request.idempotency_key,
+                                )
+                                .await?
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!("concurrent audit conflict disappeared")
+                                })?;
+                            Self::verify_replay_match(clearance, &existing, &params_sha256)?;
+                            if existing.status != ActionStatus::Reserved {
+                                return Ok(existing);
+                            }
+                            existing
+                        } else {
+                            tx.commit().await?;
+                            reserved
+                        }
+                    }
+                };
                 let task_id = research_ledger
                     .submit(&clearance.tenant, &request.idempotency_key, spec)
                     .await?;
@@ -1133,50 +1173,67 @@ impl OntologyLedger {
                     task_id == *request_sha256,
                     "submitted task_id diverged from request_sha256"
                 );
+                self.mark_audit_applied(&clearance.tenant, &audit.action_id)
+                    .await?;
+                audit.status = ActionStatus::Applied;
                 return Ok(audit);
             }
             ActionParams::CancelComputeTask { task_rid, .. } => {
-                let audit = ActionAuditRecord {
-                    schema: SCHEMA_VERSION,
-                    tenant: clearance.tenant.clone(),
-                    action_id,
-                    action_type,
-                    principal_id: clearance.principal_id.clone(),
-                    principal_role: clearance.role,
-                    idempotency_key: request.idempotency_key.clone(),
-                    params_sha256: params_sha256.clone(),
-                    status: ActionStatus::Applied,
-                    markings: audit_markings,
-                    target_rids,
-                    affected_rids: vec![task_rid.clone()],
-                    receipt_sha256: None,
-                    created_at_ms: now_ms,
-                    payload: serde_json::to_value(&request.params)?,
-                };
-                let mut tx = self.pool.begin().await?;
-                Self::lock_expected_revisions_tx(&mut tx, clearance, &request.expected_revisions)
-                    .await?;
-                let claimed = Self::insert_audit_tx(&mut tx, &audit).await?;
-                if !claimed {
-                    tx.rollback().await?;
-                    let existing = self
-                        .fetch_existing_audit(
-                            &clearance.tenant,
+                let mut audit = match existing_audit {
+                    Some(reserved) => reserved,
+                    None => {
+                        let reserved = ActionAuditRecord {
+                            schema: SCHEMA_VERSION,
+                            tenant: clearance.tenant.clone(),
+                            action_id,
                             action_type,
-                            &request.idempotency_key,
+                            principal_id: clearance.principal_id.clone(),
+                            principal_role: clearance.role,
+                            idempotency_key: request.idempotency_key.clone(),
+                            params_sha256: params_sha256.clone(),
+                            status: ActionStatus::Reserved,
+                            markings: audit_markings,
+                            target_rids,
+                            affected_rids: vec![task_rid.clone()],
+                            receipt_sha256: None,
+                            created_at_ms: now_ms,
+                            payload: serde_json::to_value(&request.params)?,
+                        };
+                        let mut tx = self.pool.begin().await?;
+                        Self::lock_expected_revisions_tx(
+                            &mut tx,
+                            clearance,
+                            &request.expected_revisions,
                         )
-                        .await?
-                        .ok_or_else(|| anyhow::anyhow!("concurrent audit conflict disappeared"))?;
-                    ensure!(
-                        existing.params_sha256 == params_sha256
-                            && existing.principal_id == clearance.principal_id,
-                        "concurrent idempotency key conflict for action {}",
-                        action_type.as_str()
-                    );
-                    return Ok(existing);
-                }
-                tx.commit().await?;
+                        .await?;
+                        let claimed = Self::insert_audit_tx(&mut tx, &reserved).await?;
+                        if !claimed {
+                            tx.rollback().await?;
+                            let existing = self
+                                .fetch_existing_audit(
+                                    &clearance.tenant,
+                                    action_type,
+                                    &request.idempotency_key,
+                                )
+                                .await?
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!("concurrent audit conflict disappeared")
+                                })?;
+                            Self::verify_replay_match(clearance, &existing, &params_sha256)?;
+                            if existing.status != ActionStatus::Reserved {
+                                return Ok(existing);
+                            }
+                            existing
+                        } else {
+                            tx.commit().await?;
+                            reserved
+                        }
+                    }
+                };
                 research_ledger.cancel(task_rid.identity()).await?;
+                self.mark_audit_applied(&clearance.tenant, &audit.action_id)
+                    .await?;
+                audit.status = ActionStatus::Applied;
                 return Ok(audit);
             }
             _ => {}
@@ -1352,12 +1409,7 @@ impl OntologyLedger {
                 .fetch_existing_audit(&clearance.tenant, action_type, &request.idempotency_key)
                 .await?
                 .ok_or_else(|| anyhow::anyhow!("concurrent audit conflict disappeared"))?;
-            ensure!(
-                existing.params_sha256 == params_sha256
-                    && existing.principal_id == clearance.principal_id,
-                "concurrent idempotency key conflict for action {}",
-                action_type.as_str()
-            );
+            Self::verify_replay_match(clearance, &existing, &params_sha256)?;
             Ok(existing)
         }
     }

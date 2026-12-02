@@ -11,7 +11,7 @@ CREATE TABLE IF NOT EXISTS ontology.action_audits (
   principal_role text NOT NULL,
   idempotency_key text NOT NULL CHECK (length(idempotency_key) BETWEEN 1 AND 128),
   params_sha256 text NOT NULL CHECK (params_sha256 ~ '^[0-9a-f]{64}$'),
-  status text NOT NULL CHECK (status IN ('applied', 'pending_approval', 'settled')),
+  status text NOT NULL CHECK (status IN ('reserved', 'applied', 'pending_approval', 'settled')),
   markings text[] NOT NULL CHECK (cardinality(markings) >= 1),
   target_rids text[] NOT NULL DEFAULT ARRAY[]::text[],
   affected_rids text[] NOT NULL DEFAULT ARRAY[]::text[],

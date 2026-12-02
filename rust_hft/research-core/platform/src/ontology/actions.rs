@@ -272,6 +272,7 @@ pub enum ActionExecutionMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ActionStatus {
+    Reserved,
     Applied,
     PendingApproval,
     Settled,
@@ -280,6 +281,7 @@ pub enum ActionStatus {
 impl ActionStatus {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Reserved => "reserved",
             Self::Applied => "applied",
             Self::PendingApproval => "pending_approval",
             Self::Settled => "settled",
