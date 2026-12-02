@@ -1,0 +1,27 @@
+[package]
+name = "monday-lab"
+version = "0.3.0"
+edition = "2021"
+description = "Monday Lite v3: Pure-Rust 36-Factor Causal Extractor, Tick-by-Tick L2 Queue 7-Gate Evaluator & 24/7 Multi-Stream Collector"
+
+[workspace]
+
+[dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive"] }
+flate2 = "1.0"
+futures-util = "0.3"
+rayon = "1.10"
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+toml = "0.8"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
