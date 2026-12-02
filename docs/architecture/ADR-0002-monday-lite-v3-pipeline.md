@@ -32,7 +32,7 @@ flowchart LR
 ### Explicit Language & Compute Boundary
 - **Pure Rust (`rust_hft/monday-lab/src/`):** Multi-stream acquisition, 36-factor causal extraction, zero-allocation GRU/TCN/Exit inference, millisecond L2 `ob200` queue-depletion simulator, and 7-gate ledger verdict.
 - **Offline Cloud GPU Training (`rust_hft/monday-lab/trainer/`):** Parameterized Python/PyTorch trainer executed on ephemeral Colab GPU (reading ONLY Dev/Val binary tensors) and exporting deterministic frozen JSON `ModelBundle` artifacts.
-- **Host Isolation:** Live trading (`bybit-100usd-paper-tokyo`) and 24/7 data collection (`the Tokyo collector host`) never execute heavy backtests. Multi-week extraction/backtests run on an ephemeral cloud Research Worker ECS (auto-deleted upon completion) with zero load on developer laptops.
+- **Host Isolation & Cloud Provider Preference:** Live trading (`bybit-100usd-paper-tokyo`) and 24/7 data collection (`the Tokyo collector host`) never execute heavy backtests. Multi-week extraction/backtests run on an ephemeral cloud Research Worker (**GCP Compute Engine preferred first**, e.g., `asia-northeast1` Tokyo `e2-standard-8` / `c3-standard-8`, auto-deleted upon completion) paired with Colab GPU, with zero load on developer laptops.
 
 ### Mandatory 7-Gate Promotion Standard (`monday_lab_gate`)
 A Challenger `ModelBundle` receives `PROMOTE` if and only if **all 7 automated gates pass** on unseen multi-day Sealed Holdout:
