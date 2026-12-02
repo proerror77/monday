@@ -281,6 +281,8 @@ fn kubernetes_artifacts_enforce_the_live_runtime_contract() {
             "/app/state/audit.jsonl",
             "/app/state/feedback.jsonl",
             "/app/secrets/feedback-signing-key.hex",
+            "serviceAccountName: hft-trading",
+            "claimName: models-pvc",
             "claimName: runtime-state-pvc",
             "prometheus.io/port: \"9090\"",
             "HFT_GRPC_AUTH_TOKEN",
@@ -289,6 +291,38 @@ fn kubernetes_artifacts_enforce_the_live_runtime_contract() {
         ],
         &["path: /ready", "containerPort: 9091", "BITGET_API_SECRET"],
     );
+    let mut resources = Vec::new();
+    for doc in serde_yaml::Deserializer::from_str(K8S_TRADING_ENGINE) {
+        let value = serde_yaml::Value::deserialize(doc).expect("valid trading-engine yaml doc");
+        if value.is_null() {
+            continue;
+        }
+        let kind = value
+            .get("kind")
+            .and_then(serde_yaml::Value::as_str)
+            .expect("k8s resource kind");
+        let name = value
+            .get("metadata")
+            .and_then(|m| m.get("name"))
+            .and_then(serde_yaml::Value::as_str)
+            .expect("k8s resource metadata.name");
+        resources.push(format!("{kind}/{name}"));
+    }
+    for required_resource in [
+        "Deployment/trading-engine",
+        "Service/trading-engine",
+        "PodDisruptionBudget/trading-engine-pdb",
+        "PersistentVolumeClaim/models-pvc",
+        "PersistentVolumeClaim/runtime-state-pvc",
+        "ServiceAccount/hft-trading",
+        "Role/hft-trading-role",
+        "RoleBinding/hft-trading-binding",
+    ] {
+        assert!(
+            resources.iter().any(|r| r == required_resource),
+            "trading-engine.yaml must define {required_resource}; found {resources:?}"
+        );
+    }
     assert_eq!(K8S_TRADING_ENGINE.matches("path: /health").count(), 2);
     assert_eq!(K8S_TRADING_ENGINE.matches("path: /readiness").count(), 1);
     assert_text_contract(

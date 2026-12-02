@@ -253,6 +253,19 @@ spec:
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
+  name: models-pvc
+  namespace: hft-trading
+spec:
+  accessModes:
+  - ReadWriteMany
+  resources:
+    requests:
+      storage: 10Gi
+
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
   name: runtime-state-pvc
   namespace: hft-trading
 spec:
@@ -261,6 +274,42 @@ spec:
   resources:
     requests:
       storage: 1Gi
+
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: hft-trading
+  namespace: hft-trading
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: hft-trading-role
+  namespace: hft-trading
+rules:
+- apiGroups: [""]
+  resources: ["configmaps", "secrets"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "list"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: hft-trading-binding
+  namespace: hft-trading
+subjects:
+- kind: ServiceAccount
+  name: hft-trading
+  namespace: hft-trading
+roleRef:
+  kind: Role
+  name: hft-trading-role
+  apiGroup: rbac.authorization.k8s.io
 
 ---
 # HorizontalPodAutoscaler (可選，通常不用於核心交易)
