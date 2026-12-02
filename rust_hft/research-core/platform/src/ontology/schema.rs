@@ -753,6 +753,7 @@ pub enum ActionType {
     PublishDataView,
     // Research
     ImportVerifiedBuild,
+    ProposeCampaignFreeze,
     FreezeCampaign,
     SubmitResearchRun,
     CancelComputeTask,
@@ -760,12 +761,14 @@ pub enum ActionType {
     DistillExperienceRecord,
     RetireTerminalResources,
     // Governance
+    ProposePromotion,
     CreatePromotion,
     ProjectRuntimeBundle,
     IssueApprovalGrant,
     RevokeGrant,
     SignDeploymentEnvelope,
-    // Runtime Control (de-escalation / signed staging / human resume only)
+    // Runtime Control (read-only twin ingest / de-escalation / signed staging / human resume only)
+    RecordRuntimeTwinSnapshot,
     StageDeploymentEnvelope,
     RequestRuntimePause,
     TriggerEmergencyCancel,
@@ -789,6 +792,21 @@ pub enum PrincipalRole {
     HumanOperator,
 }
 
+impl PrincipalRole {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ResearchAgent => "research_agent",
+            Self::DataVerifier => "data_verifier",
+            Self::Reconciler => "reconciler",
+            Self::ReleasePublisher => "release_publisher",
+            Self::GovernanceSigner => "governance_signer",
+            Self::RuntimeTwinExporter => "runtime_twin_exporter",
+            Self::Sentinel => "sentinel",
+            Self::HumanOperator => "human_operator",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ActionTypeDescriptor {
     pub action_type: ActionType,
@@ -799,23 +817,54 @@ pub struct ActionTypeDescriptor {
 }
 
 impl ActionType {
+    pub const ALL: &'static [Self] = &[
+        Self::RegisterRawSegment,
+        Self::RecordVerificationReceipt,
+        Self::PublishDataView,
+        Self::ImportVerifiedBuild,
+        Self::ProposeCampaignFreeze,
+        Self::FreezeCampaign,
+        Self::SubmitResearchRun,
+        Self::CancelComputeTask,
+        Self::RecordTerminalResult,
+        Self::DistillExperienceRecord,
+        Self::RetireTerminalResources,
+        Self::ProposePromotion,
+        Self::CreatePromotion,
+        Self::ProjectRuntimeBundle,
+        Self::IssueApprovalGrant,
+        Self::RevokeGrant,
+        Self::SignDeploymentEnvelope,
+        Self::RecordRuntimeTwinSnapshot,
+        Self::StageDeploymentEnvelope,
+        Self::RequestRuntimePause,
+        Self::TriggerEmergencyCancel,
+        Self::RequestRuntimeResume,
+        Self::RecordGateVerdict,
+        Self::ExecuteCutover,
+        Self::ExecuteRollback,
+    ];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::RegisterRawSegment => "register_raw_segment",
             Self::RecordVerificationReceipt => "record_verification_receipt",
             Self::PublishDataView => "publish_data_view",
             Self::ImportVerifiedBuild => "import_verified_build",
+            Self::ProposeCampaignFreeze => "propose_campaign_freeze",
             Self::FreezeCampaign => "freeze_campaign",
             Self::SubmitResearchRun => "submit_research_run",
             Self::CancelComputeTask => "cancel_compute_task",
             Self::RecordTerminalResult => "record_terminal_result",
             Self::DistillExperienceRecord => "distill_experience_record",
             Self::RetireTerminalResources => "retire_terminal_resources",
+            Self::ProposePromotion => "propose_promotion",
             Self::CreatePromotion => "create_promotion",
             Self::ProjectRuntimeBundle => "project_runtime_bundle",
             Self::IssueApprovalGrant => "issue_approval_grant",
             Self::RevokeGrant => "revoke_grant",
             Self::SignDeploymentEnvelope => "sign_deployment_envelope",
+            Self::RecordRuntimeTwinSnapshot => "record_runtime_twin_snapshot",
             Self::StageDeploymentEnvelope => "stage_deployment_envelope",
             Self::RequestRuntimePause => "request_runtime_pause",
             Self::TriggerEmergencyCancel => "trigger_emergency_cancel",
@@ -824,6 +873,14 @@ impl ActionType {
             Self::ExecuteCutover => "execute_cutover",
             Self::ExecuteRollback => "execute_rollback",
         }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|kind| kind.as_str() == s)
+            .ok_or_else(|| anyhow::anyhow!("unknown ontology action_type: {s}"))
     }
 
     pub const fn descriptor(self) -> ActionTypeDescriptor {
@@ -850,6 +907,13 @@ impl ActionType {
                 required_markings: &[OpsRelease],
                 allowed_roles: &[ReleasePublisher],
                 requires_independent_readback: true,
+            },
+            Self::ProposeCampaignFreeze => ActionTypeDescriptor {
+                action_type: self,
+                plane: Plane::Research,
+                required_markings: &[DataDev],
+                allowed_roles: &[ResearchAgent, HumanOperator],
+                requires_independent_readback: false,
             },
             Self::FreezeCampaign | Self::SubmitResearchRun => ActionTypeDescriptor {
                 action_type: self,
@@ -879,6 +943,13 @@ impl ActionType {
                 allowed_roles: &[DataVerifier, Reconciler],
                 requires_independent_readback: false,
             },
+            Self::ProposePromotion => ActionTypeDescriptor {
+                action_type: self,
+                plane: Plane::Governance,
+                required_markings: &[DataDev],
+                allowed_roles: &[ResearchAgent, HumanOperator],
+                requires_independent_readback: false,
+            },
             Self::CreatePromotion | Self::ProjectRuntimeBundle => ActionTypeDescriptor {
                 action_type: self,
                 plane: Plane::Governance,
@@ -895,6 +966,13 @@ impl ActionType {
                     requires_independent_readback: true,
                 }
             }
+            Self::RecordRuntimeTwinSnapshot => ActionTypeDescriptor {
+                action_type: self,
+                plane: Plane::Runtime,
+                required_markings: &[RuntimeObserve],
+                allowed_roles: &[RuntimeTwinExporter, HumanOperator],
+                requires_independent_readback: false,
+            },
             Self::StageDeploymentEnvelope => ActionTypeDescriptor {
                 action_type: self,
                 plane: Plane::Runtime,

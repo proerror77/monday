@@ -508,7 +508,7 @@ pub fn project_runtime_twin_instance(
     })
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ObjectSearchFilter {
     pub plane: Option<Plane>,

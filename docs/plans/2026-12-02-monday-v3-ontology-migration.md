@@ -1,8 +1,8 @@
 # Monday V3 Full-Stack Palantir Ontology Migration Plan
 
-- **Status:** Active — Phase 1+2 parallel `control`-workspace bootstrap based on post-Wave-2 `main` (`93cb457e8`, PR #1451).
+- **Status:** Active — Phase 1+2 merged (#1452, `4704f6642`); Phase 3 (Kinetic Layer) + Phase 5 (Dynamic Ontology Agent Gateway) landing in `control` workspace on post-Wave-3 `main` (`a1d965c4b`).
 - **Date:** 2026-12-02
-- **Wave 2/3 Coordination Rule:** Wave 2 (#1451) has merged. Wave 3 is actively cleaning dead subsystems inside `alpha-harness`, `prediction-markets`, and `runtime`. Therefore, Phase 1+2 run in an isolated worktree strictly scoped to `rust_hft/research-core/platform` (`control` workspace) with **zero edits** to `shared`, `alpha-harness`, `prediction-markets`, `runtime`, or `REPOSITORY_LAYOUT.md`. Extracting `ontology::schema` to `rust_hft/shared` and executing Phases 3–6 wait until Wave 3 merges.
+- **Wave 3/4 Coordination Rule:** Wave 3 (#1453, #1454, #1455) has merged. Wave 4 is actively running in `runtime` (wave4a), `prediction-markets` (wave4b, #1457), and `data-pipelines`/`binance-md` (wave4c). Therefore, Phase 3+5 stay strictly scoped to `rust_hft/research-core/platform` (`control` workspace) with **zero edits** to `shared`, `alpha-harness`, `prediction-markets`, `runtime`, `data-pipelines`, or `REPOSITORY_LAYOUT.md`. Phase 4 (`hft-live` Runtime Twin Exporter) and Phase 6 (`hft-ontology-schema` extraction to `shared` + Prediction/Ops convergence) execute cleanly once Wave 4 merges.
 - **Authority Boundary:** Code and offline migration only. Does not apply production database migrations, deploy cloud infrastructure, authorize research compute, or enable `LiveSmall`.
 - **Target Architecture:** [ADR-0004: Monday V3 Full-Stack Palantir Ontology Architecture](../architecture/ADR-0004-monday-v3-palantir-ontology-architecture.md)
 
