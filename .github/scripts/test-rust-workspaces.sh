@@ -53,7 +53,6 @@ check_cex_products() {
   if grep -Eq '^(hft-collector |clickhouse |hft-data-adapter-|hft-binance-depth )' "$work/cex-operator.tree"; then
     cex_graph_failure 'operator must exclude acquisition, ClickHouse and venue adapters' "$work/cex-operator.tree"
   fi
-  check_cex_feature operator "$work/cex-operator.tree" alpha-engine llm enabled
   cargo tree --manifest-path "$root/rust_hft/data-pipelines/Cargo.toml" \
     -p hft-cex-data-preparation --locked --edges normal --prefix none --color never \
     --format '{p}|{f}|' >"$work/cex-preparation.tree"
@@ -85,7 +84,6 @@ check_cex_products() {
   check_cex_feature worker "$work/cex-worker.tree" alpha-engine fitting enabled
   check_cex_feature worker "$work/cex-worker.tree" alpha-harness default disabled
   check_cex_feature worker "$work/cex-worker.tree" alpha-harness operator disabled
-  check_cex_feature worker "$work/cex-worker.tree" alpha-engine llm disabled
   printf 'CEX operator, scientific worker and data preparation dependency contracts passed\n'
 }
 

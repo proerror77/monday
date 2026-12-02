@@ -9,11 +9,9 @@ publish = false
 offline-diagnostic = []
 default = ["fitting"]
 fitting = ["dep:hft-research-ml"]
-llm = ["dep:reqwest"]
 
 [dependencies]
 hft-cex-research-input = { path = "../../research-core/cex-input", features = ["streaming"] }
-governance = { package = "hft-governance-contracts", path = "../../governance-contracts" }
 alpha-domain = { path = "../domain" }
 alpha-store = { path = "../store" }
 chrono = { workspace = true, features = ["serde"] }
@@ -22,7 +20,6 @@ hft-factor-dsl = { path = "../../research-core/factor-dsl" }
 hft-research-manifest = { path = "../../research-core/manifest" }
 hft-research-ml = { path = "../../research-core/ml", optional = true }
 hft-search-kernel = { path = "../../research-core/search-kernel" }
-reqwest = { version = "0.12", optional = true, default-features = false, features = ["blocking", "json", "rustls-tls"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
@@ -30,12 +27,6 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"
-alpha-store = { path = "../store", features = ["test-support"] }
 hft-core = { path = "../../market-core/core" }
 hft-strategy-formula = { path = "../../strategy-framework/strategies/formula" }
 rust_decimal = { workspace = true }
-
-[[test]]
-name = "llm_live"
-path = "tests/llm_live.rs"
-required-features = ["llm"]

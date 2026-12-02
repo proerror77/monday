@@ -1,14 +1,8 @@
-pub(crate) mod bayesian;
 mod factor_bank_mcts;
 mod gp;
-mod mcts;
-mod offline_rl;
 
 use hft_search_kernel::DeterministicRng;
 
-#[cfg(feature = "fitting")]
-pub(crate) use bayesian::solve;
-pub use bayesian::BayesianOptimizerEngine;
 #[cfg(feature = "fitting")]
 pub use factor_bank_mcts::CexFactorBankMcts;
 pub use factor_bank_mcts::{
@@ -17,8 +11,6 @@ pub use factor_bank_mcts::{
     CexFactorSubsetActionV1, CexFactorSubsetV1, CEX_FACTOR_BANK_MCTS_IMPLEMENTATION_VERSION,
 };
 pub use gp::GeneticProgrammingEngine;
-pub use mcts::{MctsEngine, MctsNodeSnapshot, MCTS_CHECKPOINT_VERSION};
-pub use offline_rl::{OfflineRlEngine, OfflineTrace};
 
 #[cfg(test)]
 fn test_dataset() -> crate::evaluation::PreparedDataset {

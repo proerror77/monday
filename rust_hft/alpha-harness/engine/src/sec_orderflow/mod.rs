@@ -1,6 +1,5 @@
 //! Deterministic second-level orderflow transforms. No order or risk stack.
 
-pub mod costs;
 pub mod features;
 pub mod labels;
 pub mod splits;
@@ -231,7 +230,6 @@ fn input_list_digest(files: &[SecOrderflowFileDigestV1]) -> Result<String, SecOr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sec_orderflow::costs::{net_bp, round_trip_cost_bp, CashflowFill};
     use crate::sec_orderflow::features::TradeSourceRef;
     use crate::sec_orderflow::labels::{direction3, first_touch, simple_return_bp, FirstTouch};
     use alpha_domain::sec_orderflow::SecOrderflowAuditReportV1;
@@ -316,24 +314,8 @@ mod tests {
     }
 
     #[test]
-    fn same_second_dual_touch_is_ambiguous_and_adverse_first() {
+    fn same_second_dual_touch_is_ambiguous() {
         assert_eq!(first_touch(true, true), FirstTouch::Ambiguous);
-        let long = net_bp(&CashflowFill {
-            sign: 1,
-            qty: 1.0,
-            entry: 100.0,
-            exit: 99.0,
-            taker_bps_per_side: 11.0,
-        });
-        let short = net_bp(&CashflowFill {
-            sign: -1,
-            qty: 1.0,
-            entry: 100.0,
-            exit: 101.0,
-            taker_bps_per_side: 11.0,
-        });
-        assert!(long < 0.0);
-        assert!(short < 0.0);
     }
 
     #[test]
@@ -365,7 +347,6 @@ mod tests {
         let labels = [10.0_f64, 10.0, 10.0];
         let path_pnl = 10.0;
         assert_ne!(labels.iter().sum::<f64>(), path_pnl);
-        assert!((round_trip_cost_bp(11.0, 5.03) - 27.03).abs() < 1e-9);
     }
 
     #[test]

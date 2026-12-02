@@ -3,8 +3,6 @@ use crate::mission_campaign;
 use alpha_domain::{
     EvaluationCostsV1, EvaluationLabelSpecV1, EvaluationProtocolV1, EvaluationWalkForwardV1,
 };
-#[cfg(feature = "scientific")]
-use anyhow::Context;
 use clap::{Args, ValueEnum};
 #[cfg(feature = "scientific")]
 use clap::{Parser, Subcommand};
@@ -570,139 +568,6 @@ impl ValidationArgs {
 }
 
 #[derive(Debug, Clone, Args)]
-pub struct ExecuteMissionArgs {
-    #[arg(long)]
-    pub work_dir: PathBuf,
-    #[arg(long)]
-    pub mission_id: String,
-    /// Exact sealed-holdout identity from the Mission artifact.
-    #[arg(long)]
-    pub holdout_id: String,
-    #[arg(long)]
-    pub mission_url: String,
-    #[arg(long)]
-    pub mission_sha256: String,
-    #[arg(long)]
-    pub feature_url: String,
-    #[arg(long)]
-    pub materialization_url: String,
-    #[arg(long)]
-    pub replay_artifact_url: String,
-    #[arg(long)]
-    pub replay_artifact_sha256: String,
-    #[arg(long)]
-    pub replay_manifest_url: String,
-    #[arg(long)]
-    pub replay_manifest_sha256: String,
-    /// Prior immutable Factor-Bank subset checkpoint for a fresh-work-directory resume.
-    #[arg(long, requires = "resume_sha256")]
-    pub resume_url: Option<String>,
-    /// Canonical SHA-256 from the checkpoint artifact's `checkpoint_sha256` field.
-    #[arg(long, requires = "resume_url")]
-    pub resume_sha256: Option<String>,
-    #[arg(long)]
-    pub result_put_url: String,
-    /// Independently authorized read URL for the immutable published result bundle.
-    #[arg(long)]
-    pub result_readback_url: String,
-    /// Create-once holdout-scoped claim written immediately before sealed holdout access.
-    #[arg(long)]
-    pub holdout_claim_put_url: String,
-    /// Independently authorized read URL for the same immutable holdout claim object.
-    #[arg(long)]
-    pub holdout_claim_readback_url: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, serde::Serialize)]
-pub enum EngineChoice {
-    Gp,
-    Mcts,
-    Bayesian,
-    OfflineRl,
-    Llm,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum LoopTargetChoice {
-    Researching,
-    WalkForwardKept,
-    HoldoutPassed,
-    PaperHealthy,
-    ShadowHealthy,
-    LiveSmallEligible,
-}
-
-#[derive(Debug, Clone, Args)]
-pub struct RunMissionArgs {
-    #[arg(long)]
-    pub db: PathBuf,
-    #[arg(long)]
-    pub mission_id: String,
-    #[arg(long, value_enum)]
-    pub engine: EngineChoice,
-    #[arg(long, default_value_t = 7)]
-    pub seed: u64,
-    #[arg(long, value_delimiter = ',', required = true)]
-    pub feature_fields: Vec<String>,
-    #[arg(long)]
-    pub offline_trace: Option<PathBuf>,
-    #[arg(long)]
-    pub max_new_iterations: Option<usize>,
-    #[command(flatten)]
-    pub dataset: DatasetArgs,
-}
-
-#[derive(Debug, Clone, Args)]
-pub struct LearnMissionArgs {
-    #[arg(long)]
-    pub db: PathBuf,
-    #[arg(long)]
-    pub mission_id: String,
-    #[arg(long, default_value_t = 3)]
-    pub repeated_failure_threshold: usize,
-    #[arg(long, default_value_t = 500)]
-    pub max_critic_tokens: u64,
-    #[arg(long)]
-    pub llm_critic: bool,
-}
-
-#[derive(Debug, Clone, Args)]
-pub struct RecoverLegacyCheckpointArgs {
-    #[arg(long)]
-    pub db: PathBuf,
-    #[arg(long)]
-    pub mission_id: String,
-    #[arg(long)]
-    pub replacement_mission_id: String,
-}
-
-#[derive(Debug, Clone, Args)]
-pub struct LoopRunArgs {
-    #[command(flatten)]
-    pub mission: RunMissionArgs,
-    #[arg(long)]
-    pub loop_run_id: String,
-    #[arg(long, value_enum, default_value = "walk-forward-kept")]
-    pub target_stage: LoopTargetChoice,
-    #[arg(long, default_value_t = 3)]
-    pub max_research_missions: usize,
-    #[arg(long, default_value_t = 3)]
-    pub repeated_failure_threshold: usize,
-    #[arg(long, default_value_t = 500)]
-    pub max_critic_tokens: u64,
-    #[arg(long)]
-    pub llm_critic: bool,
-}
-
-#[derive(Debug, Clone, Args)]
-pub struct LoopStatusArgs {
-    #[arg(long)]
-    pub db: PathBuf,
-    #[arg(long)]
-    pub loop_run_id: String,
-}
-
-#[derive(Debug, Clone, Args)]
 pub struct JsonRecordArgs {
     #[arg(long)]
     pub db: PathBuf,
@@ -824,14 +689,12 @@ enum WorkerMissionCommand {
     CampaignExecute(CampaignExecuteArgs),
 }
 #[cfg(feature = "scientific")]
-pub async fn run_worker(cli: WorkerCli) -> anyhow::Result<()> {
+pub fn run_worker(cli: WorkerCli) -> anyhow::Result<()> {
     let WorkerCommand::Mission {
         command: WorkerMissionCommand::CampaignExecute(args),
     } = cli.command;
     require_cloud_data_host(std::env::consts::OS)?;
-    tokio::task::spawn_blocking(move || mission_campaign::execute(args))
-        .await
-        .context("Campaign scientific worker failed")?
+    mission_campaign::execute(args)
 }
 
 #[cfg(test)]

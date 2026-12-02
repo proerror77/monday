@@ -33,11 +33,11 @@ settlement readback. The generated Job invokes `monday-cex-worker mission
 campaign-execute` with the existing admitted arguments. The worker owns the
 scientific feature and accepts only that execution command.
 
-The default `operator` feature compiles the operator CLI, data preparation,
-legacy LoopRun orchestration, approval/signing commands and diagnostic LLM client.
+The default `operator` feature compiles the operator CLI, data preparation
+verification, Campaign dispatch/study governance, and approval/signing commands.
 The worker disables the harness defaults and enables only `scientific`.
 Its normal graph keeps the search kernel and fitting implementation, without
-the operator command router or `alpha-engine/llm`. The shared Campaign input,
+the operator command router. The shared Campaign input,
 admission, independent final-evaluation and settlement code stays unchanged.
 Scientific tests still exercise governance handoff through test-only helpers.
 
@@ -65,7 +65,7 @@ the scientific worker.
 
 - `alpha-domain`: typed missions, candidates, feedback, learning, approvals, and signed envelopes.
 - `alpha-store`: DuckDB source of truth with content hashes and append-only journals.
-- `alpha-engine`: GP, MCTS, Bayesian search, offline Q-learning, OpenAI-compatible proposals/critics, causal DSL evaluation, checkpointing, and learning.
+- `alpha-engine`: governed GP, Factor-Bank subset MCTS, classic/neural baselines, causal DSL evaluation, and checkpointing.
 - `alpha-harness`: Agent-facing CLI.
 
 ## Current Capability
@@ -77,7 +77,7 @@ the scientific worker.
 | Legacy Factor-Bank subset MCTS | Preserved for governed GP v1-v3 | Content-bound checkpoint, add/remove/swap trace, and passing equal-absolute-weight selection or an explicit no-selection result; sealed holdout remains closed |
 | Legacy four-stage combination walk-forward | Preserved for governed GP v1-v3 | A passing subset emits a content-addressed, research-only Signal/Sizing/Risk/Execution artifact with same-protocol Ridge/CART evidence; no selection emits no strategy |
 | Event-level L2 replay receipt | Implemented | Canonical event replay emits a content-bound receipt, net-return/Sharpe gates, and explicit queue/partial-fill/impact/capacity disclosures |
-| Final precommit and sealed holdout | Independent `--final-evaluation` grant only | Root `--pre-holdout` Jobs, formula-lane `campaign-execute`, and diagnostic `mission execute` never open holdout. Supervised final evaluation requires its own closed-family grant and single-use claim. Local worker/ledger checks do not establish cloud execution or runtime cutover |
+| Final precommit and sealed holdout | Independent `--final-evaluation` grant only | Root `--pre-holdout` Jobs and formula-lane `campaign-execute` never open holdout. Supervised final evaluation requires its own closed-family grant and single-use claim. Local worker/ledger checks do not establish cloud execution or runtime cutover |
 | Signed Paper/Shadow intake | Implemented | Signed four-stage CEX bundles reach the fail-closed Paper/Shadow boundary; this grants no LiveSmall authority |
 | Exact-main CEX run and readback | Pending [#606](https://github.com/proerror77/monday/issues/606) | A fresh credential-free USD-M Mission still needs cloud Runtime and independent result readback |
 | Prediction Mission v4 | Implemented for `pipeline_smoke` and deterministic `research_trial` | Authenticated partition readmission plus task-isolated settlement, UP-execution, and DOWN-execution result receipts; no external proposal provider |
@@ -97,11 +97,7 @@ download is needed for settlement, reporting or child advancement. See the
 GP v1-v3 formula round winners also stop pre-holdout. Sealed holdout opens only
 through an independent `--final-evaluation` grant, which independently freezes
 and evaluates supervised model winners and formula winners.
-`--pre-holdout` campaign-execute and diagnostic `mission execute` never open
-holdout.
-Low-level Mission and LoopRun commands
-remain diagnostics and implementation surfaces; they are not alternate evidence
-paths around this contract.
+`--pre-holdout` `campaign-execute` never opens holdout.
 
 ## Prediction clocks and return accounting
 
@@ -208,10 +204,8 @@ trusted keys, local ledger, materialization and receipt access. Prepare it using
 [the root-budget admission contract](../../deployment/aliyun/research/README.md#root-budget-admission-and-terminal-settlement)
 before submission.
 
-`campaign-execute` is the generated Job's internal entrypoint, not a manual
-operator step. The older Mission and LoopRun mutation commands remain hidden,
-diagnostic implementation surfaces; they cannot complete this Campaign
-contract.
+`campaign-execute` is the generated Job's internal entrypoint on
+`monday-cex-worker`, not a manual operator step.
 
 The Campaign commands above consume a private submission whose
 request binds the exact input objects and SHA-256 values, source revision,
@@ -265,10 +259,7 @@ signature reuses the existing child plan; an already attempted revision cannot
 be retried by changing its parent, and remaining declared deltas continue to be
 considered after one position-policy option is exhausted.
 
-The direct `mission execute` and checkpoint-resume surfaces remain diagnostic.
-They are not the cloud Campaign production path.
-
-The artifact binds one Binance Spot or USD-M instrument and horizon, typed
+The rendered Mission artifact binds one Binance Spot or USD-M instrument and horizon, typed
 hypotheses and falsifiers, immutable data/policy identities, the search and
 evaluation protocol, and typed prior-evidence references. The command derives
 research fields, budgets, and costs from that artifact; they are not accepted
@@ -293,39 +284,6 @@ Sharpe, exact model/factor/data identities, and explicit L2 limitations. It
 keeps the holdout unopened and carries neither deployment nor order-submission
 authority. Governed GP v1-v3 continue to use the legacy Factor-Bank subset MCTS
 and four-stage formula artifacts for historical compatibility.
-
-The hidden diagnostic `mission run` surface requires `--feature-fields`.
-Supply comma-delimited fields that are present in the prepared dataset,
-live-executable, and all belong to the same live event domain. GP and LLM
-produce validated Formula candidates. The low-level CLI rejects `mcts`;
-legacy Factor-Bank subset MCTS is owned only by the Campaign execution seam.
-`bayesian` and `offline-rl` remain research engines but are rejected before
-opening mission state because their proposal grammars cannot produce
-live-executable formulas. LLM diagnostics require:
-
-```text
-ALPHA_LLM_ENDPOINT
-ALPHA_LLM_API_KEY
-ALPHA_LLM_MODEL
-ALPHA_LLM_PROVIDER  # optional
-```
-
-Credentials are process inputs and are never persisted.
-
-For an LLM mission, `objective` and `hypothesis_scope` are the governed research brief; put the curated, source-grounded material synthesis in those fields. `prompt_snapshot_id` records the content-addressed source snapshot but is not an implicit retrieval mechanism. The proposer receives that brief, the registered feature names, the mutable scope, and at most eight prior candidate `keep`/`discard` outcomes. It receives no row labels, raw evaluation metrics, or validator thresholds, and code rejects Formula output unless `mutable_scope` explicitly includes `factor_ast` or `factor_formula`.
-
-## Legacy Diagnostic Surfaces
-
-`mission create`, `mission execute`, `mission run`, `mission resume`, and
-`loop run` remain parseable only for focused diagnostics and legacy checkpoint
-inspection. They are hidden from CLI help and are not runnable CEX completion
-paths. The Campaign seam owns v4 supervised-model selection and replay, legacy
-Factor-Bank subset MCTS/checkpoint resume, round accounting, and winner
-selection. Sealed-holdout finalization is not a diagnostic or `--pre-holdout`
-completion path. Supervised sealed evaluation belongs to the separately granted
-closed-family Campaign path.
-Missing evaluation, holdout, Paper, Shadow, or human evidence still fails or
-pauses closed; invoking a diagnostic command never supplies that evidence.
 
 ## Prediction-Market Research
 
@@ -582,7 +540,7 @@ rate, data and initialization must share the first4097 loss values exactly.
 Original study artifacts remain immutable. These diagnostics add no order
 authority and do not establish economic or independent validation success.
 
-## Evaluation and Learning
+## Evaluation and Policy Governance
 
 ```bash
 cargo run -p alpha-harness -- evaluate \
@@ -593,15 +551,20 @@ cargo run -p alpha-harness -- evaluate \
   --label-horizon-buckets 1 \
   --observation-frequency-millis 60000
 
-cargo run -p alpha-harness -- mission learn \
-  --db var/alpha.duckdb \
-  --mission-id mission-1 \
-  --repeated-failure-threshold 3
+cargo run -p alpha-harness -- mission campaign-learn \
+  --control control.json \
+  --submission submission.json \
+  --settlement settlement.json \
+  --namespace monday-research \
+  --request campaign.json \
+  --result campaign-result.json \
+  --result-sha256 "$RESULT_SHA256" \
+  --output next-plan.json
 ```
 
 In the legacy Formula lane, only a canonical Formula v3 walk-forward Keep candidate can access the sealed holdout. Public `evaluate` cannot read sealed holdout rows; it only returns existing sealed evidence and otherwise fails closed until the global create-once claim. Opening holdout requires `campaign-execute --final-evaluation`. Supervised candidates use the separate closed-family final-evaluation contract linked above. Candidate generators receive label-free proposal metadata; only the evaluator can read labels. Before position mapping, the evaluator persists per-fold time-series IC, RankIC, ICIR, RankICIR, and positive-IC ratio. After mapping, it persists rows, trades, post-cost edge, drawdown, per-observation net Sharpe, raw score, and adjusted score. The versioned evaluation protocol binds the split, costs, label horizon, observation frequency, fold-IC population-deviation ICIR, and unannualized per-observation population-deviation Sharpe definitions. Sharpe remains unannualized by explicit protocol definition. Label horizon and observation frequency come from the registered, content-validated dataset; their CLI flags are required assertions, not alternate sources of truth. The first run freezes the protocol for the mission and each new checkpoint records its hash, so resume fails before an engine transition if the protocol drifts. Legacy feature manifests without label facts fail closed.
 
-Mission `validator_spec` may override `min_time_series_ic`, `min_time_series_rank_ic`, `min_time_series_icir`, `min_time_series_rank_icir`, and `min_positive_ic_ratio`. It may also pre-register a larger multiple-testing family through `multiple_testing_trials`, but cannot declare fewer trials than its candidate budget. The evaluation protocol, config, and metric hashes are bound into versioned sealed evidence, promotion, and bundle hashes. Old evidence remains readable but cannot be promoted without a valid protocol binding. Repeated failures generate one idempotent follow-up mission and learning directive. Add `--llm-critic` for a bounded real failure explanation.
+Mission `validator_spec` may override `min_time_series_ic`, `min_time_series_rank_ic`, `min_time_series_icir`, `min_time_series_rank_icir`, and `min_positive_ic_ratio`. It may also pre-register a larger multiple-testing family through `multiple_testing_trials`, but cannot declare fewer trials than its candidate budget. The evaluation protocol, config, and metric hashes are bound into versioned sealed evidence, promotion, and bundle hashes. Old evidence remains readable but cannot be promoted without a valid protocol binding.
 
 Runtime feedback and search policy revisions enter through typed JSON:
 

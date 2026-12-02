@@ -1,5 +1,3 @@
-#[cfg(feature = "scientific")]
-use crate::cli::ExecuteMissionArgs;
 use crate::cli::ValidationArgs;
 use crate::cli::BUILD_SOURCE_REVISION;
 use crate::data_mission;
@@ -113,8 +111,8 @@ use zip::ZipArchive;
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
 #[cfg(feature = "scientific")]
 use {
-    crate::cli::print_json, crate::cli::DatasetArgs, crate::cli::EngineChoice,
-    crate::cli::RunMissionArgs,
+    crate::cli::DatasetArgs,
+    crate::mission::{EngineChoice, RunMissionArgs},
 };
 #[cfg(feature = "scientific")]
 use {
@@ -387,26 +385,34 @@ pub(crate) struct ExecutionReport {
     pub(crate) promotion_id: Option<String>,
 }
 
+#[cfg(any(feature = "scientific", test))]
 #[derive(Debug, Clone)]
-pub(crate) enum ExecutionBinding {
-    #[cfg_attr(not(feature = "scientific"), allow(dead_code))]
-    Direct,
-    Campaign {
-        campaign_id: String,
-        round_id: String,
-        #[cfg_attr(not(feature = "scientific"), allow(dead_code))]
-        request_sha256: String,
-    },
+pub(crate) struct ExecuteMissionArgs {
+    pub(crate) work_dir: std::path::PathBuf,
+    pub(crate) mission_id: String,
+    pub(crate) holdout_id: String,
+    pub(crate) mission_url: String,
+    pub(crate) mission_sha256: String,
+    pub(crate) feature_url: String,
+    pub(crate) materialization_url: String,
+    pub(crate) replay_artifact_url: String,
+    pub(crate) replay_artifact_sha256: String,
+    pub(crate) replay_manifest_url: String,
+    pub(crate) replay_manifest_sha256: String,
+    pub(crate) resume_url: Option<String>,
+    pub(crate) resume_sha256: Option<String>,
+    pub(crate) result_put_url: String,
+    pub(crate) result_readback_url: String,
+    pub(crate) holdout_claim_put_url: String,
+    pub(crate) holdout_claim_readback_url: String,
 }
 
-impl ExecutionBinding {
-    fn is_search_only(&self) -> bool {
-        // Direct `mission execute` is a diagnostic surface. Campaign rounds are
-        // search-only. Sealed holdout opens only through `--final-evaluation`.
-        match self {
-            Self::Direct | Self::Campaign { .. } => true,
-        }
-    }
+#[derive(Debug, Clone)]
+pub(crate) struct ExecutionBinding {
+    pub(crate) campaign_id: String,
+    pub(crate) round_id: String,
+    #[cfg_attr(not(feature = "scientific"), allow(dead_code))]
+    pub(crate) request_sha256: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1066,12 +1072,7 @@ impl From<&EvaluationCostsV1> for ExecutionModelEvidence {
     }
 }
 
-#[cfg(feature = "scientific")]
-pub fn execute(args: ExecuteMissionArgs) -> anyhow::Result<()> {
-    print_json(&execute_report(args, ExecutionBinding::Direct)?)
-}
-
-#[cfg(feature = "scientific")]
+#[cfg(all(test, feature = "scientific"))]
 pub(crate) fn execute_report(
     args: ExecuteMissionArgs,
     binding: ExecutionBinding,
@@ -1087,10 +1088,8 @@ pub(crate) fn execute_prepared_report(
     render_inputs: &crate::mission_render::PreparedCexInputs,
     block_directory: &Path,
 ) -> anyhow::Result<ExecutionReport> {
-    match &binding {
-        ExecutionBinding::Campaign { request_sha256, .. }
-            if request_sha256 == native.request_sha256() => {}
-        _ => bail!("native prepared execution requires its exact Campaign request binding"),
+    if binding.request_sha256 != native.request_sha256() {
+        bail!("native prepared execution requires its exact Campaign request binding");
     }
     execute_report_inner(
         args,
@@ -1109,19 +1108,12 @@ fn execute_report_inner(
         &Path,
     )>,
 ) -> anyhow::Result<ExecutionReport> {
-    let binding_log = match &binding {
-        ExecutionBinding::Direct => serde_json::json!({"kind": "direct_diagnostic"}),
-        ExecutionBinding::Campaign {
-            campaign_id,
-            round_id,
-            request_sha256,
-        } => serde_json::json!({
-            "kind": "campaign",
-            "campaign_id": campaign_id,
-            "round_id": round_id,
-            "request_sha256": request_sha256,
-        }),
-    };
+    let binding_log = serde_json::json!({
+        "kind": "campaign",
+        "campaign_id": &binding.campaign_id,
+        "round_id": &binding.round_id,
+        "request_sha256": &binding.request_sha256,
+    });
     research_event(
         "alpha-harness",
         "mission_execution_started",
@@ -1141,9 +1133,6 @@ fn execute_report_inner(
         .timeout(Duration::from_secs(120))
         .redirect(Policy::none())
         .build()?;
-    if !binding.is_search_only() {
-        ensure_holdout_claim_absent(&client, &args.holdout_claim_readback_url)?;
-    }
     let input_dir = args.work_dir.join("input");
     let artifact_dir = args.work_dir.join("artifacts");
     let results_dir = args.work_dir.join("results");
@@ -1208,11 +1197,6 @@ fn execute_report_inner(
     {
         bail!("CEX Research Mission hypotheses do not share one frozen baseline target");
     }
-    if matches!(binding, ExecutionBinding::Direct) {
-        // Direct execute is search-only and cannot open holdout, but it is not
-        // the Campaign research field set. Reject fields with no live semantics.
-        mission::validate_live_feature_fields(&control_mission.spec.feature_fields)?;
-    }
     let gp_policy = bound_gp_policy(&control_mission)?;
     let supervised_ml = is_supervised_gp_policy(&gp_policy);
     let supervised_decision_policy = bound_supervised_decision_policy(&control_mission)?;
@@ -1253,19 +1237,15 @@ fn execute_report_inner(
             "policies": &control_mission.spec.policies,
             "holdout_id": &control_mission.spec.holdout.holdout_id,
             "supervised_ml": supervised_ml,
-            "binding": match &binding {
-                ExecutionBinding::Direct => serde_json::json!({"kind": "direct_diagnostic"}),
-                ExecutionBinding::Campaign { campaign_id, round_id, request_sha256 } => serde_json::json!({
-                    "kind": "campaign",
-                    "campaign_id": campaign_id,
-                    "round_id": round_id,
-                    "request_sha256": request_sha256,
-                }),
+            "binding": {
+                "kind": "campaign",
+                "campaign_id": &binding.campaign_id,
+                "round_id": &binding.round_id,
+                "request_sha256": &binding.request_sha256,
             },
         }),
     );
     let validation = ValidationArgs::from_protocol(&control_mission.spec.evaluation_protocol);
-    let engine = EngineChoice::Gp;
 
     research_event(
         "alpha-harness",
@@ -1521,18 +1501,9 @@ fn execute_report_inner(
         &results_dir.join("control-plane-mission.json"),
         &control_mission,
     )?;
-    let (campaign_id, round_id) = match &binding {
-        ExecutionBinding::Direct => (None, None),
-        ExecutionBinding::Campaign {
-            campaign_id,
-            round_id,
-            ..
-        } => (Some(campaign_id.clone()), Some(round_id.clone())),
-    };
-    let request_sha256 = match &binding {
-        ExecutionBinding::Direct => None,
-        ExecutionBinding::Campaign { request_sha256, .. } => Some(request_sha256.clone()),
-    };
+    let campaign_id = Some(binding.campaign_id.clone());
+    let round_id = Some(binding.round_id.clone());
+    let request_sha256 = Some(binding.request_sha256.clone());
     hft_research_artifacts::write_json_atomic(
         &results_dir.join("mission-admission.json"),
         &serde_json::json!({
@@ -1643,10 +1614,8 @@ fn execute_report_inner(
     let run_args = RunMissionArgs {
         db: db.clone(),
         mission_id: mission_id.clone(),
-        engine,
         seed: control_mission.spec.search.seed,
         feature_fields: control_mission.spec.feature_fields.clone(),
-        offline_trace: None,
         max_new_iterations: Some(control_mission.spec.search.max_new_iterations),
         dataset: dataset.clone(),
     };
@@ -4265,12 +4234,8 @@ fn validate_holdout_claim_binding(
         if claim_object != claim_readback_object {
             bail!("CEX holdout claim readback path must identify the same immutable object");
         }
-        let expected_claim_object = expected_local_holdout_claim_object(
-            &result_object,
-            &args.mission_id,
-            holdout_id,
-            binding,
-        )?;
+        let expected_claim_object =
+            expected_local_holdout_claim_object(&result_object, holdout_id, binding)?;
         if claim_object != expected_claim_object {
             bail!(
                 "CEX holdout claim path must be the holdout-scoped sibling of the Mission results"
@@ -4283,30 +4248,15 @@ fn validate_holdout_claim_binding(
 #[cfg(feature = "scientific")]
 fn expected_local_holdout_claim_object(
     result_object: &str,
-    mission_id: &str,
     holdout_id: &str,
     binding: &ExecutionBinding,
 ) -> anyhow::Result<String> {
-    match binding {
-        ExecutionBinding::Direct => Ok(
-            crate::mission_objects::cex_result_attempt_and_holdout_claim(
-                result_object,
-                mission_id,
-                holdout_id,
-            )?
-            .1,
-        ),
-        ExecutionBinding::Campaign {
-            campaign_id,
-            round_id,
-            ..
-        } => crate::mission_objects::cex_campaign_round_result_and_holdout_claim(
-            result_object,
-            campaign_id,
-            round_id,
-            holdout_id,
-        ),
-    }
+    crate::mission_objects::cex_campaign_round_result_and_holdout_claim(
+        result_object,
+        &binding.campaign_id,
+        &binding.round_id,
+        holdout_id,
+    )
 }
 
 #[cfg(feature = "scientific")]
@@ -4677,14 +4627,10 @@ fn decode_verified_execution_report(
         Some((request, request_sha256)) => {
             let native = load_native_archive_input(&mut archive, request, request_sha256)?;
             let request = native.finalized_request();
-            match binding {
-                ExecutionBinding::Campaign {
-                    campaign_id,
-                    request_sha256,
-                    ..
-                } if campaign_id == &request.campaign_id
-                    && request_sha256 == native.request_sha256() => {}
-                _ => bail!("native archive requires its exact Campaign/finalized request binding"),
+            if binding.campaign_id != request.campaign_id
+                || binding.request_sha256 != native.request_sha256()
+            {
+                bail!("native archive requires its exact Campaign/finalized request binding");
             }
             if admission.request_sha256.as_deref() != Some(native.request_sha256()) {
                 bail!("native archive changed the exact finalized request binding");
@@ -4883,13 +4829,6 @@ fn decode_verified_execution_report(
         )?;
         Some(report)
     } else {
-        if replay_receipt
-            .as_ref()
-            .is_some_and(|receipt| receipt.gate.passed)
-            && !binding.is_search_only()
-        {
-            bail!("published result bundle is missing finalization evidence for a passing replay");
-        }
         None
     };
 
@@ -4985,35 +4924,20 @@ fn validate_recovered_binding(
     admission: &MissionAdmissionEvidenceV1,
     binding: &ExecutionBinding,
 ) -> anyhow::Result<()> {
-    match binding {
-        ExecutionBinding::Direct => {
-            if admission.campaign_id.is_some()
-                || admission.round_id.is_some()
-                || admission.request_sha256.is_some()
-            {
-                bail!("published result bundle carries Campaign binding for a direct Mission");
-            }
-        }
-        ExecutionBinding::Campaign {
-            campaign_id,
-            round_id,
-            request_sha256: _,
-        } => {
-            if admission.campaign_id.as_deref() != Some(campaign_id)
-                || admission.round_id.as_deref() != Some(round_id)
-            {
-                bail!("published result bundle does not match the Campaign binding");
-            }
-            normalized_sha256(
-                "published result bundle Campaign request SHA256",
-                admission.request_sha256.as_deref().context(
-                    "published result bundle is missing Campaign request SHA256 evidence",
-                )?,
-            )?;
-            // Presigned query rotation changes request bytes without changing the
-            // canonical Campaign, round, or Mission identities checked above.
-        }
+    if admission.campaign_id.as_deref() != Some(binding.campaign_id.as_str())
+        || admission.round_id.as_deref() != Some(binding.round_id.as_str())
+    {
+        bail!("published result bundle does not match the Campaign binding");
     }
+    normalized_sha256(
+        "published result bundle Campaign request SHA256",
+        admission
+            .request_sha256
+            .as_deref()
+            .context("published result bundle is missing Campaign request SHA256 evidence")?,
+    )?;
+    // Presigned query rotation changes request bytes without changing the
+    // canonical Campaign, round, or Mission identities checked above.
     Ok(())
 }
 
@@ -6558,20 +6482,22 @@ pub(crate) mod tests {
         feedback
     }
 
-    #[test]
-    fn execute_rejects_features_that_have_no_live_formula_semantics() {
-        let mut fixture = fixture("unsupported-live-fields");
-        fixture.mission.spec.feature_fields = vec!["ofi_top5".to_string()];
-        fixture.mission.spec.hypotheses[0].required_feature_families = vec!["ofi_top5".to_string()];
-        resign_mission(&mut fixture);
-
-        let error = execute(fixture.args.clone()).unwrap_err();
-
-        assert_eq!(
-            error.to_string(),
-            "feature field ofi_top5 is not live executable: unsupported live field: ofi_top5"
-        );
-        std::fs::remove_dir_all(fixture.root).unwrap();
+    fn execute(args: ExecuteMissionArgs) -> anyhow::Result<ExecutionReport> {
+        let round_id = args
+            .result_put_url
+            .split("/round=")
+            .nth(1)
+            .and_then(|rest| rest.split('/').next())
+            .unwrap_or("r1")
+            .to_string();
+        execute_report(
+            args,
+            ExecutionBinding {
+                campaign_id: "cex-campaign-test".to_string(),
+                round_id,
+                request_sha256: "a".repeat(64),
+            },
+        )
     }
 
     #[test]
@@ -8560,206 +8486,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn mission_execute_then_mcts_refuses_after_replaying_passing_baselines() {
-        let mut fixture = fixture("mcts-baseline-gate");
-        fixture.mission.spec.feature_fields = vec!["book_imbalance".to_string()];
-        rewrite_features(&mut fixture, |row| {
-            let direction = row.label.signum();
-            row.features.insert("book_imbalance".to_string(), direction);
-            row.features
-                .insert("mid_price".into(), 60_000.0 - direction * 60.0);
-            row.label = if direction > 0.0 {
-                60_060.0 / 59_940.0 - 1.0
-            } else {
-                59_940.0 / 60_060.0 - 1.0
-            };
-        });
-
-        execute(fixture.args.clone()).unwrap();
-
-        let results = fixture.args.work_dir.join("results");
-        let db = results.join("alpha.duckdb");
-        let producer_id = fixture.mission.semantic_id().unwrap();
-        let mut store = AlphaStore::open(&db).unwrap();
-        let producer = store.get_mission(&producer_id).unwrap();
-        let gate: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(results.join("baseline-gate.json")).unwrap())
-                .unwrap();
-        assert_eq!(gate["passed"], true);
-        let gate_id = gate["gate_id"].as_str().unwrap().to_string();
-        let gate_revision = store.get_registry_revision(&gate_id).unwrap();
-        assert_eq!(gate_revision.registry_kind, "cex_baseline_gate");
-        assert_eq!(
-            gate_revision.parent_revision_id,
-            gate["factor_bank_revision_id"].as_str().map(str::to_owned)
-        );
-
-        let mut consumer = producer;
-        consumer.mission_id = format!("{producer_id}-mcts-consumer");
-        consumer.baseline_artifact_id = Some(gate_id);
-        consumer.status = MissionStatus::Pending;
-        consumer.terminal_reason = None;
-        consumer.created_at = Utc::now();
-        consumer.updated_at = consumer.created_at;
-        let consumer_id = consumer.mission_id.clone();
-        store.create_mission(&consumer).unwrap();
-        drop(store);
-
-        let args = RunMissionArgs {
-            db,
-            mission_id: consumer_id,
-            engine: EngineChoice::Mcts,
-            seed: fixture.mission.spec.search.seed,
-            feature_fields: fixture.mission.spec.feature_fields.clone(),
-            offline_trace: None,
-            max_new_iterations: Some(1),
-            dataset: DatasetArgs {
-                dataset_manifest: results.join("cex-replay-dataset-manifest.json"),
-                validation: ValidationArgs::from_protocol(
-                    &fixture.mission.spec.evaluation_protocol,
-                ),
-            },
-        };
-        let error = mission::execute_mission(&args, false).unwrap_err();
-
-        assert!(error
-            .to_string()
-            .contains("available only through the Campaign execution seam"));
-        let store = AlphaStore::open(&args.db).unwrap();
-        assert_eq!(
-            store.get_mission(&args.mission_id).unwrap().status,
-            MissionStatus::Pending
-        );
-        assert!(store
-            .mission_lineage(&args.mission_id)
-            .unwrap()
-            .iterations
-            .is_empty());
-        std::fs::remove_dir_all(fixture.root).unwrap();
-    }
-
-    #[test]
-    fn mcts_rejects_missing_or_tampered_baseline_policy_revision_before_transition() {
-        let mut fixture = fixture("mcts-baseline-policy-revision");
-        fixture.mission.spec.feature_fields = vec!["book_imbalance".to_string()];
-        rewrite_features(&mut fixture, |row| {
-            let direction = row.label.signum();
-            row.features.insert("book_imbalance".to_string(), direction);
-            row.features
-                .insert("mid_price".into(), 60_000.0 - direction * 60.0);
-            row.label = if direction > 0.0 {
-                60_060.0 / 59_940.0 - 1.0
-            } else {
-                59_940.0 / 60_060.0 - 1.0
-            };
-        });
-        execute(fixture.args.clone()).unwrap();
-
-        let results = fixture.args.work_dir.join("results");
-        let source_db = results.join("alpha.duckdb");
-        let producer_id = fixture.mission.semantic_id().unwrap();
-        let source = AlphaStore::open(&source_db).unwrap();
-        let producer = source.get_mission(&producer_id).unwrap();
-        let dataset_manifest: CexReplayDatasetManifestV5 = serde_json::from_slice(
-            &std::fs::read(results.join("cex-replay-dataset-manifest.json")).unwrap(),
-        )
-        .unwrap();
-        let gate: alpha_domain::CexBaselineGateV1 =
-            serde_json::from_slice(&std::fs::read(results.join("baseline-gate.json")).unwrap())
-                .unwrap();
-        let policy_revision = source.get_registry_revision(&gate.policy_hash).unwrap();
-        let copied_revisions = [
-            dataset_manifest.feature_manifest_id.as_str(),
-            dataset_manifest.manifest_id.as_str(),
-            gate.mission_id.as_str(),
-            gate.factor_bank_revision_id.as_str(),
-            gate.ridge_artifact_id.as_deref().unwrap(),
-            gate.cart_artifact_id.as_deref().unwrap(),
-            gate.gate_id.as_str(),
-        ]
-        .map(|revision_id| source.get_registry_revision(revision_id).unwrap());
-        drop(source);
-
-        let mut wrong_kind = policy_revision.clone();
-        wrong_kind.registry_kind = "cex_baseline_gate".to_string();
-        let mut wrong_parent = policy_revision.clone();
-        wrong_parent.parent_revision_id = Some("wrong-mission".to_string());
-        let mut tampered_payload = policy_revision.clone();
-        tampered_payload.payload["ridge_l2"] = serde_json::json!(2.0e-6);
-
-        for (case, policy_revision) in [
-            ("missing", None),
-            ("wrong-kind", Some(wrong_kind)),
-            ("wrong-parent", Some(wrong_parent)),
-            ("tampered-payload", Some(tampered_payload)),
-        ] {
-            let db = results.join(format!("policy-{case}.duckdb"));
-            let mut store = AlphaStore::open(&db).unwrap();
-            for revision in &copied_revisions {
-                store.put_registry_revision(revision).unwrap();
-            }
-            if let Some(revision) = policy_revision {
-                store.put_registry_revision(&revision).unwrap();
-            }
-            let mut consumer = producer.clone();
-            consumer.mission_id = format!("{producer_id}-mcts-{case}");
-            consumer.baseline_artifact_id = Some(gate.gate_id.clone());
-            consumer.status = MissionStatus::Pending;
-            consumer.terminal_reason = None;
-            consumer.created_at = Utc::now();
-            consumer.updated_at = consumer.created_at;
-            store.create_mission(&consumer).unwrap();
-            drop(store);
-
-            let args = RunMissionArgs {
-                db,
-                mission_id: consumer.mission_id,
-                engine: EngineChoice::Mcts,
-                seed: fixture.mission.spec.search.seed,
-                feature_fields: fixture.mission.spec.feature_fields.clone(),
-                offline_trace: None,
-                max_new_iterations: Some(1),
-                dataset: DatasetArgs {
-                    dataset_manifest: results.join("cex-replay-dataset-manifest.json"),
-                    validation: ValidationArgs::from_protocol(
-                        &fixture.mission.spec.evaluation_protocol,
-                    ),
-                },
-            };
-            let error = mission::execute_mission(&args, false).unwrap_err();
-
-            assert!(
-                error.to_string().contains("baseline policy"),
-                "{case}: {error:#}"
-            );
-            let store = AlphaStore::open(&args.db).unwrap();
-            assert_eq!(
-                store.get_mission(&args.mission_id).unwrap().status,
-                MissionStatus::Pending,
-                "{case}"
-            );
-            assert!(
-                store
-                    .mission_lineage(&args.mission_id)
-                    .unwrap()
-                    .iterations
-                    .is_empty(),
-                "{case}"
-            );
-        }
-        std::fs::remove_dir_all(fixture.root).unwrap();
-    }
-
-    #[test]
-    fn mcts_rejects_a_domain_valid_failed_gate_before_transition() {
+    fn empty_factor_bank_publishes_a_domain_valid_failed_baseline_gate() {
         let fixture = fixture("mcts-failed-empty-gate");
         execute(fixture.args.clone()).unwrap();
 
         let results = fixture.args.work_dir.join("results");
         let db = results.join("alpha.duckdb");
         let producer_id = fixture.mission.semantic_id().unwrap();
-        let mut store = AlphaStore::open(&db).unwrap();
-        let producer = store.get_mission(&producer_id).unwrap();
+        let store = AlphaStore::open(&db).unwrap();
         let factor_bank: CexFactorBankRevisionV2 =
             serde_json::from_slice(&std::fs::read(results.join("factor-bank.json")).unwrap())
                 .unwrap();
@@ -8788,143 +8522,6 @@ pub(crate) mod tests {
         let gate_revision = store.get_registry_revision(&gate.gate_id).unwrap();
         assert_eq!(gate_revision.registry_kind, "cex_baseline_gate");
         assert_eq!(gate_revision.payload, serde_json::to_value(&gate).unwrap());
-
-        let mut consumer = producer;
-        consumer.mission_id = format!("{producer_id}-mcts-failed");
-        consumer.baseline_artifact_id = Some(gate.gate_id.clone());
-        consumer.status = MissionStatus::Pending;
-        consumer.terminal_reason = None;
-        consumer.created_at = Utc::now();
-        consumer.updated_at = consumer.created_at;
-        let consumer_id = consumer.mission_id.clone();
-        store.create_mission(&consumer).unwrap();
-        drop(store);
-
-        let args = RunMissionArgs {
-            db,
-            mission_id: consumer_id,
-            engine: EngineChoice::Mcts,
-            seed: fixture.mission.spec.search.seed,
-            feature_fields: fixture.mission.spec.feature_fields.clone(),
-            offline_trace: None,
-            max_new_iterations: Some(1),
-            dataset: DatasetArgs {
-                dataset_manifest: results.join("cex-replay-dataset-manifest.json"),
-                validation: ValidationArgs::from_protocol(
-                    &fixture.mission.spec.evaluation_protocol,
-                ),
-            },
-        };
-        let error = mission::execute_mission(&args, false).unwrap_err();
-
-        assert_eq!(error.to_string(), "MCTS baseline gate did not pass");
-        let store = AlphaStore::open(&args.db).unwrap();
-        assert_eq!(
-            store.get_mission(&args.mission_id).unwrap().status,
-            MissionStatus::Pending
-        );
-        assert!(store
-            .mission_lineage(&args.mission_id)
-            .unwrap()
-            .iterations
-            .is_empty());
-        std::fs::remove_dir_all(fixture.root).unwrap();
-    }
-
-    #[test]
-    fn mcts_rejects_a_tampered_published_gate_before_transition() {
-        let mut fixture = fixture("mcts-tampered-gate");
-        fixture.mission.spec.feature_fields = vec!["book_imbalance".to_string()];
-        rewrite_features(&mut fixture, |row| {
-            let direction = row.label.signum();
-            row.features.insert("book_imbalance".to_string(), direction);
-            row.features
-                .insert("mid_price".into(), 60_000.0 - direction * 60.0);
-            row.label = if direction > 0.0 {
-                60_060.0 / 59_940.0 - 1.0
-            } else {
-                59_940.0 / 60_060.0 - 1.0
-            };
-        });
-        execute(fixture.args.clone()).unwrap();
-
-        let results = fixture.args.work_dir.join("results");
-        let db = results.join("alpha.duckdb");
-        let producer_id = fixture.mission.semantic_id().unwrap();
-        let mut store = AlphaStore::open(&db).unwrap();
-        let producer = store.get_mission(&producer_id).unwrap();
-        let gate_revision = store
-            .get_registry_revision(
-                serde_json::from_slice::<serde_json::Value>(
-                    &std::fs::read(results.join("baseline-gate.json")).unwrap(),
-                )
-                .unwrap()["gate_id"]
-                    .as_str()
-                    .unwrap(),
-            )
-            .unwrap();
-        let mut tampered_gate: alpha_domain::CexBaselineGateV1 =
-            serde_json::from_value(gate_revision.payload.clone()).unwrap();
-        tampered_gate.policy_hash = "0".repeat(64);
-        tampered_gate.gate_id.clear();
-        tampered_gate.gate_id = format!(
-            "cex-baseline-gate-{}",
-            canonical_json_hash(&tampered_gate).unwrap()
-        );
-        tampered_gate.validate().unwrap();
-        let tampered_gate_id = tampered_gate.gate_id.clone();
-        store
-            .put_registry_revision(&alpha_store::RegistryRevision {
-                revision_id: tampered_gate_id.clone(),
-                registry_kind: gate_revision.registry_kind,
-                asset_id: gate_revision.asset_id,
-                parent_revision_id: gate_revision.parent_revision_id,
-                payload: serde_json::to_value(&tampered_gate).unwrap(),
-                created_at: Utc::now(),
-            })
-            .unwrap();
-
-        let mut consumer = producer;
-        consumer.mission_id = format!("{producer_id}-mcts-tampered");
-        consumer.baseline_artifact_id = Some(tampered_gate_id);
-        consumer.status = MissionStatus::Pending;
-        consumer.terminal_reason = None;
-        consumer.created_at = Utc::now();
-        consumer.updated_at = consumer.created_at;
-        let consumer_id = consumer.mission_id.clone();
-        store.create_mission(&consumer).unwrap();
-        drop(store);
-
-        let args = RunMissionArgs {
-            db,
-            mission_id: consumer_id,
-            engine: EngineChoice::Mcts,
-            seed: fixture.mission.spec.search.seed,
-            feature_fields: fixture.mission.spec.feature_fields.clone(),
-            offline_trace: None,
-            max_new_iterations: Some(1),
-            dataset: DatasetArgs {
-                dataset_manifest: results.join("cex-replay-dataset-manifest.json"),
-                validation: ValidationArgs::from_protocol(
-                    &fixture.mission.spec.evaluation_protocol,
-                ),
-            },
-        };
-        let error = mission::execute_mission(&args, false).unwrap_err();
-
-        assert!(error
-            .to_string()
-            .contains("baseline policy registry revision"));
-        let store = AlphaStore::open(&args.db).unwrap();
-        assert_eq!(
-            store.get_mission(&args.mission_id).unwrap().status,
-            MissionStatus::Pending
-        );
-        assert!(store
-            .mission_lineage(&args.mission_id)
-            .unwrap()
-            .iterations
-            .is_empty());
         std::fs::remove_dir_all(fixture.root).unwrap();
     }
 
@@ -9209,7 +8806,7 @@ pub(crate) mod tests {
 
         let error = execute(fixture.args.clone()).unwrap_err();
 
-        assert!(format!("{error:#}").contains("attempt=<id>/results.zip"));
+        assert!(format!("{error:#}").contains("campaign-id=<id>/round=<id>/results.zip"));
         assert!(!fixture.args.work_dir.exists());
         std::fs::remove_dir_all(fixture.root).unwrap();
     }
@@ -9352,7 +8949,11 @@ pub(crate) mod tests {
         validate_holdout_claim_binding(
             &fixture.args,
             &fixture.args.holdout_id,
-            &ExecutionBinding::Direct,
+            &ExecutionBinding {
+                campaign_id: "cex-campaign-test".to_string(),
+                round_id: "r1".to_string(),
+                request_sha256: "a".repeat(64),
+            },
         )
         .unwrap();
 
@@ -9362,7 +8963,7 @@ pub(crate) mod tests {
         let error = validate_holdout_claim_binding(
             &fixture.args,
             &fixture.args.holdout_id,
-            &ExecutionBinding::Campaign {
+            &ExecutionBinding {
                 campaign_id: "cex-campaign-test".to_string(),
                 round_id: "r1".to_string(),
                 request_sha256: "a".repeat(64),
@@ -9557,7 +9158,7 @@ pub(crate) mod tests {
         let binding = campaign_binding_fixture(&mut fixture);
         let original = execute_report(fixture.args.clone(), binding).unwrap();
         let client = Client::builder().redirect(Policy::none()).build().unwrap();
-        let renewed_binding = ExecutionBinding::Campaign {
+        let renewed_binding = ExecutionBinding {
             campaign_id: "cex-campaign-test".to_string(),
             round_id: "r1".to_string(),
             request_sha256: "b".repeat(64),
@@ -9609,7 +9210,7 @@ pub(crate) mod tests {
     #[test]
     fn recovered_finalization_rejects_optimistic_costs() {
         let mut fixture = finalizing_fixture("recover-finalization-cost-gate");
-        execute_report(fixture.args.clone(), ExecutionBinding::Direct).unwrap();
+        execute(fixture.args.clone()).unwrap();
         publish_finalization_into_result_bundle(&fixture);
         let mut archive = ZipArchive::new(File::open(&fixture.result_path).unwrap()).unwrap();
         let report: CexFinalizationReportV1 =
@@ -9645,7 +9246,7 @@ pub(crate) mod tests {
     #[test]
     fn replay_trace_readback_rejects_profitability_metrics_inconsistent_with_cash() {
         let fixture = finalizing_fixture("replay-accounting-readback");
-        execute_report(fixture.args.clone(), ExecutionBinding::Direct).unwrap();
+        execute(fixture.args.clone()).unwrap();
         let mut archive = ZipArchive::new(File::open(&fixture.result_path).unwrap()).unwrap();
         let mut receipt: CexEventReplayReceiptV1 = read_bundle_json(
             &mut archive,
@@ -9671,7 +9272,7 @@ pub(crate) mod tests {
     #[test]
     fn replay_trace_readback_rejects_self_consistent_but_wrong_declared_costs() {
         let fixture = finalizing_fixture("replay-cost-readback");
-        execute_report(fixture.args.clone(), ExecutionBinding::Direct).unwrap();
+        execute(fixture.args.clone()).unwrap();
         let mut archive = ZipArchive::new(File::open(&fixture.result_path).unwrap()).unwrap();
         let mut receipt: CexEventReplayReceiptV1 = read_bundle_json(
             &mut archive,
@@ -9733,7 +9334,7 @@ pub(crate) mod tests {
         let binding = campaign_binding_fixture(&mut fixture);
         execute_report(fixture.args.clone(), binding).unwrap();
         let client = Client::builder().redirect(Policy::none()).build().unwrap();
-        let wrong_binding = ExecutionBinding::Campaign {
+        let wrong_binding = ExecutionBinding {
             campaign_id: "cex-campaign-other".to_string(),
             round_id: "r1".to_string(),
             request_sha256: "b".repeat(64),
@@ -9869,7 +9470,7 @@ pub(crate) mod tests {
         fixture.args.result_readback_url = fixture.args.result_put_url.clone();
         fixture.args.holdout_claim_put_url = holdout_claim_path.to_string_lossy().into_owned();
         fixture.args.holdout_claim_readback_url = fixture.args.holdout_claim_put_url.clone();
-        ExecutionBinding::Campaign {
+        ExecutionBinding {
             campaign_id: campaign_id.to_string(),
             round_id: round_id.to_string(),
             request_sha256,
@@ -10497,16 +10098,18 @@ message binance_replay {
         let mission_id = mission.semantic_id().unwrap();
         let mission_path = root.join("mission.json");
         std::fs::write(&mission_path, serde_json::to_vec_pretty(&mission).unwrap()).unwrap();
-        let mission_result_dir = root.join(format!("mission-id={mission_id}"));
-        let attempt_result_dir = mission_result_dir.join("attempt=test");
+        let attempt_result_dir =
+            root.join("campaign-root/campaign-id=cex-campaign-test/round=test");
         std::fs::create_dir_all(&attempt_result_dir).unwrap();
         let result_path = attempt_result_dir.join("results.zip");
-        let (_, holdout_claim_path) = crate::mission_objects::cex_result_attempt_and_holdout_claim(
-            &result_path.to_string_lossy(),
-            &mission_id,
-            &mission.spec.holdout.holdout_id,
-        )
-        .unwrap();
+        let holdout_claim_path =
+            crate::mission_objects::cex_campaign_round_result_and_holdout_claim(
+                &result_path.to_string_lossy(),
+                "cex-campaign-test",
+                "test",
+                &mission.spec.holdout.holdout_id,
+            )
+            .unwrap();
         let holdout_claim_path = PathBuf::from(holdout_claim_path);
         std::fs::create_dir_all(holdout_claim_path.parent().unwrap()).unwrap();
         let args = ExecuteMissionArgs {
@@ -11085,17 +10688,17 @@ message binance_replay {
     }
 
     fn bind_result_attempt(fixture: &mut Fixture, attempt: &str) {
-        let mission_dir = fixture
-            .root
-            .join(format!("mission-id={}", fixture.args.mission_id));
-        let attempt_dir = mission_dir.join(format!("attempt={attempt}"));
+        let attempt_dir = fixture.root.join(format!(
+            "campaign-root/campaign-id=cex-campaign-test/round={attempt}"
+        ));
         std::fs::create_dir_all(&attempt_dir).unwrap();
         fixture.result_path = attempt_dir.join("results.zip");
         fixture.args.result_put_url = fixture.result_path.to_string_lossy().into_owned();
         fixture.args.result_readback_url = fixture.args.result_put_url.clone();
-        let (_, claim_path) = crate::mission_objects::cex_result_attempt_and_holdout_claim(
+        let claim_path = crate::mission_objects::cex_campaign_round_result_and_holdout_claim(
             &fixture.args.result_put_url,
-            &fixture.args.mission_id,
+            "cex-campaign-test",
+            attempt,
             &fixture.args.holdout_id,
         )
         .unwrap();

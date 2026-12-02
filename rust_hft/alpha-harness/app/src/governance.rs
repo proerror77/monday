@@ -211,14 +211,7 @@ fn canonical_sealed_evaluation_readback(
     })))
 }
 
-pub(crate) fn validated_walk_forward_candidates(
-    store: &AlphaStore,
-    mission_id: &str,
-) -> anyhow::Result<Vec<String>> {
-    let lineage = store.mission_lineage(mission_id)?;
-    validated_walk_forward_candidates_in_lineage(&lineage)
-}
-
+#[cfg(test)]
 fn validated_walk_forward_candidates_in_lineage(
     lineage: &MissionLineage,
 ) -> anyhow::Result<Vec<String>> {
@@ -2175,5 +2168,1164 @@ mod tests {
         assert!(feedback_public_key_json("", &hex::encode([7_u8; 32])).is_err());
         assert!(feedback_public_key_json("runtime-feedback-1", "not-hex").is_err());
         assert!(feedback_public_key_json("runtime-feedback-1", "00").is_err());
+    }
+
+    mod e2e_governance_tests {
+        use super::*;
+        use crate::{
+            cli::{DatasetArgs, ValidationArgs},
+            data_mission,
+        };
+        use ::governance::attribution::{AttributionKind, AttributionMode, AttributionOutcome};
+        use ::governance::LiveSmallEligibilityEvidence;
+        use alpha_domain::{
+            runtime_stage_is_healthy, CandidateArtifact, EngineKind, IterationVerdict,
+            MissionStatus, MissionTerminalReason, ResearchIteration, SearchBudgetUsage,
+            SEALED_HOLDOUT_EVALUATOR_VERSION,
+        };
+        use alpha_engine::{
+            evaluation::prepare_dataset,
+            formula_evaluator::{FormulaEvaluator, WALK_FORWARD_EVALUATOR_VERSION},
+            CandidateEvaluation, CandidateEvaluator, EngineProposal, EvaluationMetrics,
+            FoldEvaluationMetrics, FoldPredictiveMetrics, PredictiveMetrics,
+        };
+        use alpha_store::{ApprovalRecord, EvaluationRecord, RegistryRevision};
+        use hft_cex_research_input::ohlcv::{
+            CandleInterval, DatasetManifest, DatasetTimeBounds, OhlcvTraceRow, QualityReport,
+        };
+
+        fn temp_db_path(name: &str) -> PathBuf {
+            std::env::temp_dir().join(format!(
+                "{name}-{}-{}.duckdb",
+                std::process::id(),
+                Utc::now().timestamp_nanos_opt().unwrap()
+            ))
+        }
+
+        fn default_validation_args() -> ValidationArgs {
+            ValidationArgs {
+                initial_train_rows: 1,
+                validation_rows: 30,
+                fold_count: 2,
+                purge_rows: 1,
+                embargo_rows: 0,
+                sealed_holdout_rows: 30,
+                independent_selection_rows: None,
+                calendar_binding_json: None,
+                fee_bps: 1.0,
+                rebate_bps: 0.0,
+                funding_bps: 0.0,
+                latency_bps: 0.5,
+                slippage_bps: 0.0,
+                cross_spread: false,
+                position_notional_usd: 0.0,
+                capacity_depth_levels: 0,
+                max_book_depth_fraction: 0.0,
+                label_horizon_buckets: 1,
+                observation_frequency_millis: 60_000,
+            }
+        }
+
+        fn governed_dataset_fixture(mission_id: &str) -> (PathBuf, PathBuf, DatasetManifest) {
+            let directory = std::env::temp_dir().join(format!(
+                "alpha-governance-e2e-{}-{}",
+                std::process::id(),
+                Utc::now().timestamp_nanos_opt().unwrap()
+            ));
+            std::fs::create_dir_all(&directory).unwrap();
+            let created_at = Utc::now();
+            let start = created_at - Duration::minutes(500);
+            let rows = (0..500)
+                .scan(100.0_f64, |close, index| {
+                    let return_rate = if (index / 3) % 2 == 0 { 0.01 } else { -0.01 };
+                    *close *= 1.0 + return_rate;
+                    let close = *close;
+                    let open = close / (1.0 + return_rate);
+                    let event_time = start + Duration::minutes(i64::from(index));
+                    let available_time = event_time + Duration::minutes(1);
+                    Some(OhlcvTraceRow {
+                        event_time,
+                        exchange_time: available_time - Duration::milliseconds(1),
+                        receive_time: created_at,
+                        available_time,
+                        ingestion_time: created_at,
+                        source: "binance-public".to_string(),
+                        schema_version: "binance-kline-v2".to_string(),
+                        quality_flags: vec![],
+                        symbol: "BTCUSDT".to_string(),
+                        interval: CandleInterval::OneMinute,
+                        open,
+                        high: open.max(close) * 1.001,
+                        low: open.min(close) * 0.999,
+                        close,
+                        volume: 1.0,
+                    })
+                })
+                .collect::<Vec<_>>();
+            let mut bytes = Vec::new();
+            for row in &rows {
+                serde_json::to_writer(&mut bytes, row).unwrap();
+                bytes.push(b'\n');
+            }
+            let artifact_sha256 = hex::encode(Sha256::digest(&bytes));
+            let artifact_path = directory.join(format!("{artifact_sha256}.jsonl"));
+            std::fs::write(&artifact_path, bytes).unwrap();
+            let manifest = DatasetManifest {
+                manifest_id: format!("dataset-{artifact_sha256}"),
+                mission_id: mission_id.to_string(),
+                source_id: "binance-public".to_string(),
+                symbol: "BTCUSDT".to_string(),
+                schema_version: "binance-kline-v2".to_string(),
+                interval: CandleInterval::OneMinute,
+                time_bounds: DatasetTimeBounds {
+                    first_event_time: rows.first().unwrap().event_time,
+                    last_event_time: rows.last().unwrap().event_time,
+                    last_exchange_time: rows.last().unwrap().exchange_time,
+                    first_receive_time: rows.first().unwrap().receive_time,
+                    last_receive_time: rows.last().unwrap().receive_time,
+                    first_available_time: rows.first().unwrap().available_time,
+                    last_available_time: rows.last().unwrap().available_time,
+                    first_ingestion_time: rows.first().unwrap().ingestion_time,
+                    last_ingestion_time: rows.last().unwrap().ingestion_time,
+                },
+                artifact_path,
+                artifact_sha256,
+                quality: QualityReport {
+                    rows: rows.len(),
+                    parse_failures: 0,
+                    non_monotonic_events: 0,
+                    non_finite_values: 0,
+                    duplicate_timestamps: 0,
+                    interval_gaps: 0,
+                    open_or_partial_candles: 0,
+                    point_in_time_violations: 0,
+                    invalid_ohlc_rows: 0,
+                    non_positive_price_rows: 0,
+                    negative_volume_rows: 0,
+                    latest_candle_age_millis: 1,
+                    max_staleness_millis: 120_000,
+                    stale: false,
+                },
+                created_at,
+            };
+            let manifest_path = directory.join("manifest.json");
+            hft_research_artifacts::write_json_atomic(&manifest_path, &manifest).unwrap();
+            (directory, manifest_path, manifest)
+        }
+
+        fn mission_fixture(now: DateTime<Utc>, mission_id: &str) -> ResearchMission {
+            serde_json::from_value(serde_json::json!({
+                "mission_id": mission_id,
+                "objective": "verify governed handoff",
+                "hypothesis_scope": "fixture",
+                "mutable_scope": ["factor_ast"],
+                "dataset_manifest_id": "dataset-governed",
+                "baseline_artifact_id": null,
+                "validation_mode": "MissionValidator",
+                "validator_spec": {},
+                "search_budget": {
+                    "max_candidates": 1,
+                    "max_expansions": 1,
+                    "max_tokens": 0,
+                    "max_seconds": 1
+                },
+                "completion_policy": {"min_kept_candidates": 1},
+                "prompt_snapshot_id": null,
+                "search_policy_snapshot_id": "policy-1",
+                "status": "Pending",
+                "terminal_reason": null,
+                "created_at": now,
+                "updated_at": now
+            }))
+            .unwrap()
+        }
+
+        fn canonical_evaluation(version: &str, max_candidates: usize) -> CandidateEvaluation {
+            let evaluator = FormulaEvaluator::for_trials(max_candidates).unwrap();
+            let fold_count = if version == WALK_FORWARD_EVALUATOR_VERSION {
+                2
+            } else {
+                1
+            };
+            let folds = (1..=fold_count)
+                .map(|fold_index| FoldEvaluationMetrics {
+                    fold_index,
+                    row_count: 30,
+                    trade_count: 30,
+                    total_turnover: 30.0,
+                    mean_net_return: 0.001,
+                    cumulative_net_return: 0.03,
+                    max_drawdown: 0.01,
+                    net_sharpe: 1.0,
+                    raw_score: 2.0,
+                    max_book_depth_fraction: None,
+                })
+                .collect::<Vec<_>>();
+            let predictive = PredictiveMetrics::from_folds(
+                (1..=fold_count)
+                    .map(|fold_index| FoldPredictiveMetrics {
+                        fold_index,
+                        row_count: 30,
+                        time_series_ic: Some(0.1),
+                        time_series_rank_ic: Some(0.1),
+                    })
+                    .collect(),
+            );
+            let protocol = EvaluationProtocolV1::new(
+                EvaluationWalkForwardV1 {
+                    initial_train_rows: 1,
+                    validation_rows: 30,
+                    fold_count: 2,
+                    purge_rows: 1,
+                    embargo_rows: 0,
+                    sealed_holdout_rows: 30,
+                },
+                EvaluationCostsV1 {
+                    fee_bps: 1.0,
+                    rebate_bps: 0.0,
+                    funding_bps: 0.0,
+                    latency_bps: 0.5,
+                    slippage_bps: 0.0,
+                    cross_spread: false,
+                    position_notional_usd: 0.0,
+                    capacity_depth_levels: 0,
+                    max_book_depth_fraction: 0.0,
+                },
+                EvaluationLabelSpecV1 {
+                    horizon_buckets: 1,
+                    observation_frequency_millis: 60_000,
+                },
+            )
+            .unwrap();
+            let protocol_hash = protocol.content_hash().unwrap();
+            CandidateEvaluation {
+                passed: true,
+                score: 2.0,
+                failure_reasons: vec![],
+                evaluator_version: version.to_string(),
+                evaluator_config: evaluator.config_evidence().unwrap(),
+                evaluation_protocol: Some(protocol),
+                evaluation_protocol_hash: Some(protocol_hash),
+                metrics: EvaluationMetrics {
+                    predictive,
+                    row_count: 30 * fold_count,
+                    trade_count: 30 * fold_count,
+                    total_turnover: 30.0 * fold_count as f64,
+                    mean_net_return: 0.001,
+                    cumulative_net_return: 0.03 * fold_count as f64,
+                    max_drawdown: 0.01,
+                    net_sharpe: 1.0,
+                    raw_score: 2.0,
+                    adjusted_score: 2.0,
+                    folds,
+                },
+            }
+        }
+
+        fn create_completed_mission_with_engine_and_dataset(
+            db: &Path,
+            mission_id: &str,
+            candidate_id: &str,
+            engine: EngineKind,
+            dataset: &DatasetManifest,
+        ) {
+            let now = Utc::now();
+            let mut store = AlphaStore::open(db).unwrap();
+            let mut mission = mission_fixture(now, mission_id);
+            mission.dataset_manifest_id =
+                serde_json::from_value(serde_json::json!(dataset.manifest_id)).unwrap();
+            store.create_mission(&mission).unwrap();
+            store
+                .put_registry_revision(&RegistryRevision {
+                    revision_id: dataset.manifest_id.clone(),
+                    registry_kind: "dataset".to_string(),
+                    asset_id: dataset.symbol.clone(),
+                    parent_revision_id: None,
+                    payload: serde_json::to_value(dataset).unwrap(),
+                    created_at: dataset.created_at,
+                })
+                .unwrap();
+            let evaluation_id = format!("evaluation-{mission_id}");
+            let iteration = ResearchIteration {
+                iteration_id: format!("iteration-{mission_id}"),
+                mission_id: mission_id.to_string(),
+                parent_candidate_ids: vec![],
+                engine,
+                hypothesis: "fixture candidate".to_string(),
+                candidate_artifact_id: Some(candidate_id.to_string()),
+                evaluation_artifact_id: Some(evaluation_id.clone()),
+                budget_usage: SearchBudgetUsage::default(),
+                verdict: IterationVerdict::Keep,
+                failure_class: None,
+                failure_explanation: None,
+                created_at: now,
+            };
+            let candidate: CandidateArtifact = serde_json::from_value(serde_json::json!({
+                "Formula": {"Terminal": {"Field": "mid_price"}}
+            }))
+            .unwrap();
+            let evaluation = canonical_evaluation(
+                WALK_FORWARD_EVALUATOR_VERSION,
+                mission.search_budget.max_candidates,
+            );
+            let evaluation = EvaluationRecord {
+                evaluation_id,
+                mission_id: mission_id.to_string(),
+                candidate_id: candidate_id.to_string(),
+                dataset_manifest_id: mission.dataset_manifest_id.as_str().to_string(),
+                evaluation_protocol_hash: evaluation.evaluation_protocol_hash.clone().unwrap(),
+                payload: serde_json::to_value(evaluation).unwrap(),
+                created_at: now,
+            };
+            store
+                .append_iteration(
+                    &iteration,
+                    Some((candidate_id, &candidate)),
+                    Some(&evaluation),
+                )
+                .unwrap();
+            store
+                .transition_mission(mission_id, MissionStatus::Running, now)
+                .unwrap();
+            store
+                .finish_mission(
+                    mission_id,
+                    MissionTerminalReason::CompletionPolicySatisfied { kept_candidates: 1 },
+                    now,
+                )
+                .unwrap();
+        }
+
+        fn add_sealed_holdout_pass(db: &Path, mission_id: &str, candidate_id: &str) {
+            let mut store = AlphaStore::open(db).unwrap();
+            let dataset_manifest_id = store
+                .get_mission(mission_id)
+                .unwrap()
+                .dataset_manifest_id
+                .as_str()
+                .to_string();
+            let candidate_hash = store
+                .mission_lineage(mission_id)
+                .unwrap()
+                .candidates
+                .into_iter()
+                .find(|candidate| candidate.candidate_id == candidate_id)
+                .unwrap()
+                .content_hash;
+            let evaluation = canonical_evaluation(SEALED_HOLDOUT_EVALUATOR_VERSION, 1);
+            let evaluation_protocol_hash = evaluation
+                .evaluation_protocol_hash
+                .as_deref()
+                .unwrap()
+                .to_string();
+            store
+                .put_registry_revision(&RegistryRevision {
+                    revision_id: sealed_evaluation_revision_id(
+                        candidate_id,
+                        SEALED_HOLDOUT_EVALUATOR_VERSION,
+                    ),
+                    registry_kind: "sealed_evaluation".to_string(),
+                    asset_id: candidate_id.to_string(),
+                    parent_revision_id: None,
+                    payload: serde_json::json!({
+                        "mission_id": mission_id,
+                        "candidate_content_hash": candidate_hash,
+                        "dataset_manifest_id": dataset_manifest_id,
+                        "evaluation_protocol_hash": evaluation_protocol_hash,
+                        "evaluation": evaluation,
+                    }),
+                    created_at: Utc::now(),
+                })
+                .unwrap();
+        }
+
+        fn persist_governed_runtime_deployment(
+            db: &Path,
+            directory: &Path,
+            candidate_id: &str,
+            mode: AttributionMode,
+            now: DateTime<Utc>,
+        ) -> (String, String) {
+            let mut store = AlphaStore::open(db).unwrap();
+            let promotion = store
+                .get_promotion(&format!("promotion:{candidate_id}"))
+                .unwrap();
+            let bundle = store
+                .get_strategy_bundle(&promotion.record.bundle_id)
+                .unwrap();
+            let (suffix, intent, approval_class) = match mode {
+                AttributionMode::Paper => {
+                    ("paper", AllowedIntentType::StartPaper, ApprovalClass::Paper)
+                }
+                AttributionMode::Shadow => (
+                    "shadow",
+                    AllowedIntentType::StartShadow,
+                    ApprovalClass::Shadow,
+                ),
+                AttributionMode::LiveSmall => panic!("test does not activate live-small"),
+            };
+            let deployment_id = format!("deployment-{candidate_id}-{suffix}");
+            let approval_id = format!("approval-{suffix}");
+            let envelope = DeploymentEnvelope {
+                deployment_id: deployment_id.clone(),
+                asset_revision_id: candidate_id.to_string(),
+                promotion_id: promotion.record.promotion_id.clone(),
+                promotion_manifest_hash: promotion.content_hash,
+                bundle_id: bundle.bundle_id.clone(),
+                bundle_hash: bundle.to_runtime_bundle().unwrap().bundle_hash,
+                runtime_config_hash: "d".repeat(64),
+                risk_policy_hash: "e".repeat(64),
+                account_id: "account-e2e".to_string(),
+                venue: "binance".to_string(),
+                instruments: vec!["BTCUSDT".to_string()],
+                allowed_intent_types: vec![intent],
+                max_notional: 100.0,
+                max_symbol_exposure: 50.0,
+                max_order_size: 10.0,
+                max_slippage_bps: 2.0,
+                valid_from: now - Duration::minutes(1),
+                expires_at: now + Duration::minutes(30),
+                nonce: format!("nonce-{candidate_id}-{suffix}"),
+                approval_class,
+                approval_signatures: vec![approval_id.clone()],
+                payload_hash: String::new(),
+            };
+            store
+                .record_approval(&ApprovalRecord {
+                    approval_id,
+                    approval_class: suffix.to_string(),
+                    subject_id: promotion.record.promotion_id,
+                    payload: serde_json::json!({
+                        "scope_hash": deployment_scope_hash(&envelope).unwrap(),
+                    }),
+                    signer_id: Some(format!("risk-officer-{suffix}")),
+                    valid_from: Some(now - Duration::minutes(1)),
+                    expires_at: Some(now + Duration::minutes(30)),
+                    revoked_at: None,
+                    revoked_by: None,
+                    revocation_reason: None,
+                    created_at: now - Duration::minutes(1),
+                })
+                .unwrap();
+            drop(store);
+
+            let envelope_path = directory.join(format!("{suffix}-envelope.json"));
+            let signing_key_path = directory.join(format!("{suffix}-signing-key.hex"));
+            let signed_path = directory.join(format!("{suffix}-signed.json"));
+            hft_research_artifacts::write_json_atomic(&envelope_path, &envelope).unwrap();
+            std::fs::write(&signing_key_path, hex::encode([9_u8; 32])).unwrap();
+            sign_deployment(SignDeploymentArgs {
+                db: db.to_path_buf(),
+                envelope: envelope_path,
+                signing_key: signing_key_path,
+                key_id: "test-key".to_string(),
+                output: signed_path,
+            })
+            .unwrap();
+            (deployment_id, bundle.bundle_id)
+        }
+
+        fn runtime_health_events(
+            deployment_id: &str,
+            candidate_id: &str,
+            strategy_id: &str,
+            mode: AttributionMode,
+            now: DateTime<Utc>,
+        ) -> Vec<RuntimeAttributionEvent> {
+            vec![
+                RuntimeAttributionEvent {
+                    event_id: format!("{deployment_id}:activation"),
+                    deployment_id: deployment_id.to_string(),
+                    asset_revision_id: candidate_id.to_string(),
+                    mission_id: None,
+                    mode: mode.clone(),
+                    outcome: AttributionOutcome::Activated,
+                    kind: AttributionKind::Activation,
+                    strategy_id: None,
+                    order_id: None,
+                    account_id: None,
+                    venue: None,
+                    symbol: None,
+                    metrics: BTreeMap::from([(
+                        "sealed_execution_cost_coverage_required".to_string(),
+                        1.0,
+                    )]),
+                    reason: None,
+                    observed_at: now,
+                },
+                RuntimeAttributionEvent {
+                    event_id: format!("{deployment_id}:portfolio"),
+                    deployment_id: deployment_id.to_string(),
+                    asset_revision_id: candidate_id.to_string(),
+                    mission_id: None,
+                    mode: mode.clone(),
+                    outcome: AttributionOutcome::Healthy,
+                    kind: AttributionKind::PortfolioSnapshot,
+                    strategy_id: Some(strategy_id.to_string()),
+                    order_id: None,
+                    account_id: Some("account-e2e".to_string()),
+                    venue: Some("binance".to_string()),
+                    symbol: Some("BTCUSDT".to_string()),
+                    metrics: BTreeMap::from([
+                        ("gross_pnl_coverage_complete".to_string(), 1.0),
+                        ("fee_coverage_complete".to_string(), 1.0),
+                        ("execution_cost_coverage_complete".to_string(), 1.0),
+                        ("mark_coverage_complete".to_string(), 1.0),
+                    ]),
+                    reason: None,
+                    observed_at: now + Duration::seconds(1),
+                },
+                RuntimeAttributionEvent {
+                    event_id: format!("{deployment_id}:fill"),
+                    deployment_id: deployment_id.to_string(),
+                    asset_revision_id: candidate_id.to_string(),
+                    mission_id: None,
+                    mode,
+                    outcome: AttributionOutcome::Healthy,
+                    kind: AttributionKind::Fill,
+                    strategy_id: Some(strategy_id.to_string()),
+                    order_id: Some(format!("order-{deployment_id}")),
+                    account_id: Some("account-e2e".to_string()),
+                    venue: Some("binance".to_string()),
+                    symbol: Some("BTCUSDT".to_string()),
+                    metrics: BTreeMap::from([("fill_quantity".to_string(), 1.0)]),
+                    reason: None,
+                    observed_at: now + Duration::seconds(2),
+                },
+            ]
+        }
+
+        #[test]
+        fn legacy_sealed_record_is_not_reported_as_an_idempotent_current_evaluation() {
+            let db = temp_db_path("alpha-governance-legacy-sealed");
+            let mission_id = "mission-governed";
+            let candidate_id = "candidate-1";
+            let (directory, manifest_path, manifest) = governed_dataset_fixture(mission_id);
+            create_completed_mission_with_engine_and_dataset(
+                &db,
+                mission_id,
+                candidate_id,
+                EngineKind::ManualSeed,
+                &manifest,
+            );
+            let mut store = AlphaStore::open(&db).unwrap();
+            let candidate_hash = store.mission_lineage(mission_id).unwrap().candidates[0]
+                .content_hash
+                .clone();
+            store
+                .put_registry_revision(&RegistryRevision {
+                    revision_id: sealed_evaluation_revision_id(
+                        candidate_id,
+                        SEALED_HOLDOUT_EVALUATOR_VERSION,
+                    ),
+                    registry_kind: "sealed_evaluation".to_string(),
+                    asset_id: candidate_id.to_string(),
+                    parent_revision_id: None,
+                    payload: serde_json::json!({
+                        "mission_id": mission_id,
+                        "candidate_content_hash": candidate_hash,
+                        "dataset_manifest_id": manifest.manifest_id,
+                        "evaluation": {
+                            "passed": true,
+                            "score": 1.0,
+                            "failure_reasons": [],
+                            "evaluator_version": "sealed-holdout-v1"
+                        }
+                    }),
+                    created_at: Utc::now(),
+                })
+                .unwrap();
+            drop(store);
+
+            let error = evaluate(EvaluateArgs {
+                db: db.clone(),
+                mission_id: mission_id.to_string(),
+                candidate_id: candidate_id.to_string(),
+                model_root: None,
+                dataset: DatasetArgs {
+                    dataset_manifest: manifest_path,
+                    validation: default_validation_args(),
+                },
+            })
+            .unwrap_err();
+            assert!(
+                format!("{error:#}").contains("legacy or malformed"),
+                "unexpected error: {error:#}"
+            );
+            let store = AlphaStore::open_read_only(&db).unwrap();
+            assert!(
+                matches!(
+                    store.get_registry_revision(&format!(
+                        "mission-evaluation-protocol:{mission_id}"
+                    )),
+                    Err(StoreError::NotFound)
+                ),
+                "rejecting a legacy sealed record must not bind an evaluation protocol"
+            );
+            drop(store);
+            let _ = std::fs::remove_file(db);
+            let _ = std::fs::remove_dir_all(directory);
+        }
+
+        #[test]
+        fn public_evaluate_cannot_read_sealed_holdout_without_a_global_claim() {
+            let db = temp_db_path("alpha-evaluate-no-claim");
+            let mission_id = "mission-governed";
+            let candidate_id = "candidate-1";
+            let (directory, manifest_path, manifest) = governed_dataset_fixture(mission_id);
+            create_completed_mission_with_engine_and_dataset(
+                &db,
+                mission_id,
+                candidate_id,
+                EngineKind::ManualSeed,
+                &manifest,
+            );
+            let error = evaluate(EvaluateArgs {
+                db: db.clone(),
+                mission_id: mission_id.to_string(),
+                candidate_id: candidate_id.to_string(),
+                model_root: None,
+                dataset: DatasetArgs {
+                    dataset_manifest: manifest_path,
+                    validation: default_validation_args(),
+                },
+            })
+            .unwrap_err();
+            assert!(
+                format!("{error:#}").contains("global create-once claim"),
+                "unexpected error: {error:#}"
+            );
+            let store = AlphaStore::open_read_only(&db).unwrap();
+            assert!(
+                matches!(
+                    store.get_registry_revision(&format!(
+                        "mission-evaluation-protocol:{mission_id}"
+                    )),
+                    Err(StoreError::NotFound)
+                ),
+                "failed public evaluate must not bind an evaluation protocol"
+            );
+            drop(store);
+            let _ = std::fs::remove_file(db);
+            let _ = std::fs::remove_dir_all(directory);
+        }
+
+        #[test]
+        fn offline_rl_candidate_remains_lab_only_with_sealed_evidence_present() {
+            let db = temp_db_path("alpha-governance-offline-rl-lab");
+            let mission_id = "mission-governed";
+            let candidate_id = "candidate-rl";
+            let (directory, manifest_path, manifest) = governed_dataset_fixture(mission_id);
+            create_completed_mission_with_engine_and_dataset(
+                &db,
+                mission_id,
+                candidate_id,
+                EngineKind::OfflineReinforcementLearning,
+                &manifest,
+            );
+            add_sealed_holdout_pass(&db, mission_id, candidate_id);
+            assert_eq!(
+                AlphaStore::open_read_only(&db)
+                    .unwrap()
+                    .sealed_passed_candidate_for_mission(mission_id)
+                    .unwrap(),
+                None
+            );
+
+            let error = evaluate(EvaluateArgs {
+                db: db.clone(),
+                mission_id: mission_id.to_string(),
+                candidate_id: candidate_id.to_string(),
+                model_root: None,
+                dataset: DatasetArgs {
+                    dataset_manifest: manifest_path,
+                    validation: default_validation_args(),
+                },
+            })
+            .unwrap_err();
+            assert!(format!("{error:#}").contains("lab search-policy output"));
+            let _ = std::fs::remove_file(db);
+            let _ = std::fs::remove_dir_all(directory);
+        }
+
+        #[test]
+        fn governed_evidence_reaches_live_small_eligibility_without_live_activation() {
+            let candidate_id = "candidate-e2e";
+            let mission_id = "mission-e2e";
+            let db = temp_db_path("alpha-governance-e2e");
+            let (directory, manifest_path, manifest) = governed_dataset_fixture(mission_id);
+            let now = Utc::now();
+            let mut research_mission = mission_fixture(now, mission_id);
+            research_mission.dataset_manifest_id =
+                serde_json::from_value(serde_json::json!(manifest.manifest_id)).unwrap();
+            let candidate: CandidateArtifact = serde_json::from_value(serde_json::json!({
+                "Formula": {"Terminal": {"Field": "bar_return"}}
+            }))
+            .unwrap();
+            let dataset_args = DatasetArgs {
+                dataset_manifest: manifest_path,
+                validation: ValidationArgs {
+                    initial_train_rows: 100,
+                    validation_rows: 96,
+                    fold_count: 3,
+                    purge_rows: 1,
+                    embargo_rows: 1,
+                    sealed_holdout_rows: 96,
+                    independent_selection_rows: None,
+                    calendar_binding_json: None,
+                    fee_bps: 0.0,
+                    rebate_bps: 0.0,
+                    funding_bps: 0.0,
+                    latency_bps: 0.0,
+                    slippage_bps: 0.0,
+                    cross_spread: false,
+                    position_notional_usd: 0.0,
+                    capacity_depth_levels: 0,
+                    max_book_depth_fraction: 0.0,
+                    label_horizon_buckets: 1,
+                    observation_frequency_millis: 60_000,
+                },
+            };
+            let research_rows = data_mission::load_research_rows(&manifest, 0.0, 0.0, 0.0).unwrap();
+            let prepared = prepare_dataset(
+                research_rows,
+                &dataset_args
+                    .validation
+                    .evaluation_protocol(&EvaluationLabelSpecV1 {
+                        horizon_buckets: 1,
+                        observation_frequency_millis: 60_000,
+                    })
+                    .unwrap(),
+            )
+            .unwrap();
+            let walk_forward_evaluation =
+                FormulaEvaluator::for_trials(research_mission.search_budget.max_candidates)
+                    .unwrap()
+                    .evaluate(
+                        &EngineProposal {
+                            candidate_id: candidate_id.to_string(),
+                            hypothesis: "positive momentum persists".to_string(),
+                            artifact: candidate.clone(),
+                            expansions: 0,
+                            tokens: 0,
+                            elapsed_ms: 0,
+                        },
+                        &prepared.engine_context(),
+                    )
+                    .unwrap();
+            assert!(walk_forward_evaluation.passed);
+            let evaluation_id = "evaluation-e2e".to_string();
+            let iteration = ResearchIteration {
+                iteration_id: "iteration-e2e".to_string(),
+                mission_id: mission_id.to_string(),
+                parent_candidate_ids: vec![],
+                engine: EngineKind::ManualSeed,
+                hypothesis: "positive momentum persists".to_string(),
+                candidate_artifact_id: Some(candidate_id.to_string()),
+                evaluation_artifact_id: Some(evaluation_id.clone()),
+                budget_usage: SearchBudgetUsage::default(),
+                verdict: IterationVerdict::Keep,
+                failure_class: None,
+                failure_explanation: None,
+                created_at: now,
+            };
+            let evaluation = EvaluationRecord {
+                evaluation_id,
+                mission_id: mission_id.to_string(),
+                candidate_id: candidate_id.to_string(),
+                dataset_manifest_id: research_mission.dataset_manifest_id.as_str().to_string(),
+                evaluation_protocol_hash: walk_forward_evaluation
+                    .evaluation_protocol_hash
+                    .clone()
+                    .unwrap(),
+                payload: serde_json::to_value(walk_forward_evaluation).unwrap(),
+                created_at: now,
+            };
+            let walk_forward_protocol_hash = evaluation.evaluation_protocol_hash.clone();
+            {
+                let mut store = AlphaStore::open(&db).unwrap();
+                store
+                    .put_registry_revision(&RegistryRevision {
+                        revision_id: manifest.manifest_id.clone(),
+                        registry_kind: "dataset".to_string(),
+                        asset_id: manifest.symbol.clone(),
+                        parent_revision_id: None,
+                        payload: serde_json::to_value(&manifest).unwrap(),
+                        created_at: manifest.created_at,
+                    })
+                    .unwrap();
+                store.create_mission(&research_mission).unwrap();
+                store
+                    .append_iteration(
+                        &iteration,
+                        Some((candidate_id, &candidate)),
+                        Some(&evaluation),
+                    )
+                    .unwrap();
+                store
+                    .transition_mission(mission_id, MissionStatus::Running, now)
+                    .unwrap();
+                store
+                    .finish_mission(
+                        mission_id,
+                        MissionTerminalReason::CompletionPolicySatisfied { kept_candidates: 1 },
+                        now,
+                    )
+                    .unwrap();
+            }
+
+            let error = evaluate(EvaluateArgs {
+                db: db.clone(),
+                mission_id: mission_id.to_string(),
+                candidate_id: candidate_id.to_string(),
+                model_root: None,
+                dataset: dataset_args.clone(),
+            })
+            .unwrap_err();
+            assert!(
+                format!("{error:#}").contains("global create-once claim"),
+                "unexpected error: {error:#}"
+            );
+            let sealed_evaluation = FormulaEvaluator::for_mission(&research_mission)
+                .unwrap()
+                .evaluate_sealed(
+                    &EngineProposal {
+                        candidate_id: candidate_id.to_string(),
+                        hypothesis: "positive momentum persists".to_string(),
+                        artifact: candidate.clone(),
+                        expansions: 0,
+                        tokens: 0,
+                        elapsed_ms: 0,
+                    },
+                    &prepared,
+                )
+                .unwrap();
+            let candidate_hash = AlphaStore::open(&db)
+                .unwrap()
+                .mission_lineage(mission_id)
+                .unwrap()
+                .candidates
+                .into_iter()
+                .find(|stored| stored.candidate_id == candidate_id)
+                .unwrap()
+                .content_hash;
+            {
+                let mut store = AlphaStore::open(&db).unwrap();
+                store
+                    .bind_mission_evaluation_protocol(
+                        mission_id,
+                        true,
+                        &dataset_args
+                            .validation
+                            .evaluation_protocol(&EvaluationLabelSpecV1 {
+                                horizon_buckets: 1,
+                                observation_frequency_millis: 60_000,
+                            })
+                            .unwrap(),
+                        Utc::now(),
+                    )
+                    .unwrap();
+                store
+                    .put_registry_revision(&RegistryRevision {
+                        revision_id: sealed_evaluation_revision_id(
+                            candidate_id,
+                            SEALED_HOLDOUT_EVALUATOR_VERSION,
+                        ),
+                        registry_kind: "sealed_evaluation".to_string(),
+                        asset_id: candidate_id.to_string(),
+                        parent_revision_id: None,
+                        payload: serde_json::json!({
+                            "mission_id": mission_id,
+                            "candidate_content_hash": candidate_hash,
+                            "dataset_manifest_id": research_mission.dataset_manifest_id.as_str(),
+                            "evaluation_protocol_hash": walk_forward_protocol_hash,
+                            "evaluation": sealed_evaluation,
+                        }),
+                        created_at: Utc::now(),
+                    })
+                    .unwrap();
+            }
+            evaluate(EvaluateArgs {
+                db: db.clone(),
+                mission_id: mission_id.to_string(),
+                candidate_id: candidate_id.to_string(),
+                model_root: None,
+                dataset: dataset_args,
+            })
+            .expect("the same evaluation protocol must reuse sealed evidence idempotently");
+            promote(PromoteArgs {
+                db: db.clone(),
+                mission_id: mission_id.to_string(),
+                candidate_id: candidate_id.to_string(),
+                promotion_id: None,
+                bundle_out: None,
+                model_root: None,
+            })
+            .unwrap();
+            promote(PromoteArgs {
+                db: db.clone(),
+                mission_id: mission_id.to_string(),
+                candidate_id: candidate_id.to_string(),
+                promotion_id: None,
+                bundle_out: None,
+                model_root: None,
+            })
+            .expect("an exact promotion replay must be idempotent");
+            {
+                let store = AlphaStore::open(&db).unwrap();
+                let promotion = store
+                    .get_promotion(&format!("promotion:{candidate_id}"))
+                    .unwrap();
+                let bundle = store
+                    .get_strategy_bundle(&promotion.record.bundle_id)
+                    .unwrap();
+                let sealed = store
+                    .get_registry_revision(&promotion.record.sealed_evaluation_id)
+                    .unwrap();
+                let evaluation = sealed.payload.get("evaluation").unwrap();
+                let typed: CandidateEvaluation =
+                    serde_json::from_value(evaluation.clone()).unwrap();
+                typed.validate().unwrap();
+                let (_, protocol_hash) = typed.protocol_binding().unwrap();
+                assert_eq!(
+                    sealed
+                        .payload
+                        .get("evaluation_protocol_hash")
+                        .and_then(serde_json::Value::as_str),
+                    Some(protocol_hash)
+                );
+                assert_eq!(bundle.evaluation_protocol_hash, protocol_hash);
+                assert_eq!(
+                    promotion.record.evaluation_protocol_hash,
+                    bundle.evaluation_protocol_hash
+                );
+                assert_eq!(
+                    bundle.evaluator_config_hash,
+                    alpha_domain::canonical_json_hash(evaluation.get("evaluator_config").unwrap())
+                        .unwrap()
+                );
+                assert_eq!(
+                    bundle.evaluation_metrics_hash,
+                    alpha_domain::canonical_json_hash(evaluation.get("metrics").unwrap()).unwrap()
+                );
+                assert_eq!(
+                    promotion.record.evaluator_config_hash,
+                    bundle.evaluator_config_hash
+                );
+                assert_eq!(
+                    promotion.record.evaluation_metrics_hash,
+                    bundle.evaluation_metrics_hash
+                );
+            }
+
+            let mut events = Vec::new();
+            let bundle_id;
+            {
+                let (paper_id, paper_bundle_id) = persist_governed_runtime_deployment(
+                    &db,
+                    &directory,
+                    candidate_id,
+                    AttributionMode::Paper,
+                    now,
+                );
+                let (shadow_id, shadow_bundle_id) = persist_governed_runtime_deployment(
+                    &db,
+                    &directory,
+                    candidate_id,
+                    AttributionMode::Shadow,
+                    now,
+                );
+                assert_eq!(paper_bundle_id, shadow_bundle_id);
+                bundle_id = paper_bundle_id;
+                let strategy_id = format!("{bundle_id}:BTCUSDT");
+                events.extend(runtime_health_events(
+                    &paper_id,
+                    candidate_id,
+                    &strategy_id,
+                    AttributionMode::Paper,
+                    now,
+                ));
+                events.extend(runtime_health_events(
+                    &shadow_id,
+                    candidate_id,
+                    &strategy_id,
+                    AttributionMode::Shadow,
+                    now,
+                ));
+            }
+            let feedback_path = directory.join("runtime-feedback.jsonl");
+            let trusted_keys_path = directory.join("runtime-feedback-trusted-keys.json");
+            let feedback_key = SigningKey::from_bytes(&[11_u8; 32]);
+            let mut feedback = Vec::new();
+            for event in &events {
+                let signed = sign_runtime_attribution_event(
+                    event.clone(),
+                    "runtime-feedback-1",
+                    &feedback_key,
+                )
+                .unwrap();
+                serde_json::to_writer(&mut feedback, &signed).unwrap();
+                feedback.push(b'\n');
+            }
+            std::fs::write(&feedback_path, feedback).unwrap();
+            std::fs::write(
+                &trusted_keys_path,
+                serde_json::to_vec(&BTreeMap::from([(
+                    "runtime-feedback-1".to_string(),
+                    hex::encode(feedback_key.verifying_key().to_bytes()),
+                )]))
+                .unwrap(),
+            )
+            .unwrap();
+            ingest_feedback_log(FeedbackLogArgs {
+                db: db.clone(),
+                log: feedback_path,
+                trusted_keys: trusted_keys_path,
+            })
+            .unwrap();
+
+            let mut store = AlphaStore::open(&db).unwrap();
+            let promotion = store
+                .get_promotion(&format!("promotion:{candidate_id}"))
+                .unwrap();
+            let evidence = LiveSmallEligibilityEvidence {
+                candidate_id: candidate_id.to_string(),
+                bundle_id: bundle_id.clone(),
+                reconciliation_evidence_sha256: "a".repeat(64),
+                reduce_only_exit_evidence_sha256: "b".repeat(64),
+                shadow_soak_evidence_sha256: "c".repeat(64),
+            };
+            store
+                .record_approval(&ApprovalRecord {
+                    approval_id: "live-eligibility-e2e".to_string(),
+                    approval_class: "human_live_small".to_string(),
+                    subject_id: promotion.record.promotion_id,
+                    payload: serde_json::json!({"eligibility": evidence}),
+                    signer_id: Some("risk-officer-e2e".to_string()),
+                    valid_from: Some(now),
+                    expires_at: Some(now + Duration::minutes(30)),
+                    revoked_at: None,
+                    revoked_by: None,
+                    revocation_reason: None,
+                    created_at: now,
+                })
+                .unwrap();
+
+            let attributions = store.runtime_attributions_for_mission(mission_id).unwrap();
+            assert!(runtime_stage_is_healthy(
+                &attributions,
+                candidate_id,
+                AttributionMode::Paper
+            ));
+            assert!(runtime_stage_is_healthy(
+                &attributions,
+                candidate_id,
+                AttributionMode::Shadow
+            ));
+            assert!(attributions
+                .iter()
+                .all(|event| event.mode != AttributionMode::LiveSmall));
+            assert_eq!(
+                store
+                    .sealed_passed_candidate_for_mission(mission_id)
+                    .unwrap()
+                    .as_deref(),
+                Some(candidate_id)
+            );
+            assert_eq!(
+                store
+                    .live_small_eligibility_approval(
+                        mission_id,
+                        candidate_id,
+                        now + Duration::seconds(5)
+                    )
+                    .unwrap()
+                    .as_deref(),
+                Some("live-eligibility-e2e")
+            );
+            drop(store);
+            std::fs::remove_dir_all(directory).unwrap();
+            let _ = std::fs::remove_file(&db);
+            let _ = std::fs::remove_file(format!("{}.integrity-key", db.display()));
+        }
+
+        #[test]
+        fn runtime_health_requires_one_deployment_to_carry_all_signals() {
+            let now = Utc::now();
+            let events = vec![
+                RuntimeAttributionEvent {
+                    event_id: "activation-1".to_string(),
+                    deployment_id: "deployment-a".to_string(),
+                    asset_revision_id: "candidate-1".to_string(),
+                    mission_id: Some("mission-1".to_string()),
+                    mode: AttributionMode::Paper,
+                    outcome: AttributionOutcome::Activated,
+                    kind: AttributionKind::Activation,
+                    strategy_id: None,
+                    order_id: None,
+                    account_id: None,
+                    venue: None,
+                    symbol: None,
+                    metrics: BTreeMap::new(),
+                    reason: None,
+                    observed_at: now,
+                },
+                RuntimeAttributionEvent {
+                    event_id: "snapshot-1".to_string(),
+                    deployment_id: "deployment-b".to_string(),
+                    asset_revision_id: "candidate-1".to_string(),
+                    mission_id: Some("mission-1".to_string()),
+                    mode: AttributionMode::Paper,
+                    outcome: AttributionOutcome::Healthy,
+                    kind: AttributionKind::PortfolioSnapshot,
+                    strategy_id: Some("strategy-1".to_string()),
+                    order_id: None,
+                    account_id: Some("account-1".to_string()),
+                    venue: Some("binance".to_string()),
+                    symbol: None,
+                    metrics: BTreeMap::new(),
+                    reason: None,
+                    observed_at: now,
+                },
+                RuntimeAttributionEvent {
+                    event_id: "fill-1".to_string(),
+                    deployment_id: "deployment-b".to_string(),
+                    asset_revision_id: "candidate-1".to_string(),
+                    mission_id: Some("mission-1".to_string()),
+                    mode: AttributionMode::Paper,
+                    outcome: AttributionOutcome::Healthy,
+                    kind: AttributionKind::Fill,
+                    strategy_id: Some("strategy-1".to_string()),
+                    order_id: Some("order-1".to_string()),
+                    account_id: Some("account-1".to_string()),
+                    venue: Some("binance".to_string()),
+                    symbol: Some("BTCUSDT".to_string()),
+                    metrics: BTreeMap::new(),
+                    reason: None,
+                    observed_at: now,
+                },
+            ];
+
+            assert!(!runtime_stage_is_healthy(
+                &events,
+                "candidate-1",
+                AttributionMode::Paper
+            ));
+
+            let mut same_deployment = events;
+            same_deployment[0].deployment_id = "deployment-b".to_string();
+            same_deployment[2].strategy_id = Some("strategy-2".to_string());
+            assert!(!runtime_stage_is_healthy(
+                &same_deployment,
+                "candidate-1",
+                AttributionMode::Paper
+            ));
+            same_deployment[2].strategy_id = Some("strategy-1".to_string());
+            assert!(runtime_stage_is_healthy(
+                &same_deployment,
+                "candidate-1",
+                AttributionMode::Paper
+            ));
+        }
     }
 }

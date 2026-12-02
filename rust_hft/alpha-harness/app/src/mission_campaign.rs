@@ -74,7 +74,9 @@ use std::{
 };
 use zip::ZipArchive;
 #[cfg(feature = "scientific")]
-use {crate::cli::CampaignExecuteArgs, crate::cli::ExecuteMissionArgs, crate::data_mission};
+use {
+    crate::cli::CampaignExecuteArgs, crate::data_mission, crate::mission_runner::ExecuteMissionArgs,
+};
 
 const CAMPAIGN_FREEZE_SCHEMA_V1: &str = "cex-campaign-freeze-v1";
 const CAMPAIGN_INPUTS_SCHEMA_V1: &str = "monday.cex_campaign_inputs.v1";
@@ -1713,7 +1715,7 @@ fn execute_loaded_request(args: CampaignExecuteArgs, loaded: LoadedRequest) -> a
             }),
         );
 
-        let binding = ExecutionBinding::Campaign {
+        let binding = ExecutionBinding {
             campaign_id: loaded.request.campaign_id.clone(),
             round_id: round.round_id.clone(),
             request_sha256: loaded.sha256.clone(),
@@ -1917,15 +1919,22 @@ fn execute_loaded_request(args: CampaignExecuteArgs, loaded: LoadedRequest) -> a
         }),
     );
     if let Some(output) = platform_output {
-        tokio::runtime::Handle::try_current()
-            .context("platform worker requires the admitted async runtime")?
-            .block_on(output.publish(
-                &loaded,
-                &native_inputs,
-                &result,
-                &result_sha256,
-                &args.work_dir,
-            ))?;
+        let publish_future = output.publish(
+            &loaded,
+            &native_inputs,
+            &result,
+            &result_sha256,
+            &args.work_dir,
+        );
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.block_on(publish_future)?;
+        } else {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .context("failed to build platform output runtime")?
+                .block_on(publish_future)?;
+        }
     }
     print_json(&serde_json::json!({
         "campaign_id": result.campaign_id,
@@ -3588,7 +3597,7 @@ fn readback_pre_holdout_terminal_impl(
                     .join(format!("round-{index}-results.zip"))
             },
         );
-        let binding = ExecutionBinding::Campaign {
+        let binding = ExecutionBinding {
             campaign_id: request.campaign_id.clone(),
             round_id: round.round_id.clone(),
             request_sha256: request_sha256.into(),
@@ -7190,7 +7199,7 @@ pub(crate) mod tests {
         );
 
         let round = &result.rounds[0];
-        let binding = ExecutionBinding::Campaign {
+        let binding = ExecutionBinding {
             campaign_id: fixture.request.campaign_id.clone(),
             round_id: round.round_id.clone(),
             request_sha256: fixture.inputs.request_sha256().into(),
@@ -9530,7 +9539,7 @@ pub(crate) mod tests {
         let mission_sha256 = hft_research_artifacts::sha256_file(&mission_readback).unwrap();
         let request_sha256 =
             hft_research_artifacts::sha256_file(&work_dir.join("campaign-request.json")).unwrap();
-        let binding = ExecutionBinding::Campaign {
+        let binding = ExecutionBinding {
             campaign_id: request.campaign_id.clone(),
             round_id: round.round_id.clone(),
             request_sha256: request_sha256.clone(),

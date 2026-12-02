@@ -105,7 +105,6 @@ fn implementation_sources(tool: RepresentationToolV1) -> Vec<(&'static str, &'st
         source!("baselines/classic.rs"),
         source!("baselines/fitting.rs"),
         source!("engines/mod.rs"),
-        source!("engines/bayesian.rs"),
         source!("../../../research-core/ml/src/lib.rs"),
         source!("formula_evaluator.rs"),
         source!("formula_evaluator/holding_ledger.rs"),
@@ -200,7 +199,6 @@ fn source_reference(id: &str, sources: &[(&str, &[u8])]) -> CexResearchContentRe
         [
             u8::from(cfg!(feature = "offline-diagnostic")),
             u8::from(cfg!(feature = "fitting")),
-            u8::from(cfg!(feature = "llm")),
             u8::from(cfg!(debug_assertions)),
         ],
         [
@@ -214,7 +212,7 @@ fn source_reference(id: &str, sources: &[(&str, &[u8])]) -> CexResearchContentRe
 fn source_reference_for_build(
     id: &str,
     sources: &[(&str, &[u8])],
-    features: [u8; 4],
+    features: [u8; 3],
     target: [&str; 3],
 ) -> CexResearchContentRefV1 {
     let mut digest = Sha256::new();
@@ -1080,8 +1078,8 @@ mod tests {
     #[test]
     fn review_production_tool_closure_ridge_solver() {
         assert_registered_dependency_bound(
-            "engines/bayesian.rs",
-            include_bytes!("engines/bayesian.rs"),
+            "baselines/classic.rs",
+            include_bytes!("baselines/classic.rs"),
             &[
                 RepresentationToolV1::SolSequence,
                 RepresentationToolV1::SolMarketEncoder,
@@ -1130,8 +1128,8 @@ mod tests {
                 include_bytes!("engines/mod.rs").as_slice(),
             ),
             (
-                "engines/bayesian.rs",
-                include_bytes!("engines/bayesian.rs").as_slice(),
+                "baselines/classic.rs",
+                include_bytes!("baselines/classic.rs").as_slice(),
             ),
             (
                 "../../../research-core/ml/src/lib.rs",
@@ -1610,7 +1608,6 @@ mod tests {
         let mut flags = [
             u8::from(cfg!(feature = "offline-diagnostic")),
             u8::from(cfg!(feature = "fitting")),
-            u8::from(cfg!(feature = "llm")),
             u8::from(cfg!(debug_assertions)),
         ];
         flags[1] ^= 1;
