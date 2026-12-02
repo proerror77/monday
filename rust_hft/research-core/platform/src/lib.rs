@@ -18,6 +18,7 @@ pub mod campaign;
 pub mod clickhouse;
 pub mod coding_agent;
 pub mod execution;
+pub mod ontology;
 pub mod orchestrator;
 #[cfg(feature = "control")]
 pub mod postgres;
