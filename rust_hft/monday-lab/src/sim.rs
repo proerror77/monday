@@ -58,6 +58,7 @@ pub fn walk_taker_vwap(
 pub enum ExitMode {
     BreakoutFlowExit,
     HardSLFlowTrail,
+    MakerTrailTP,
     BellmanHybrid,
 }
 
@@ -65,6 +66,7 @@ impl ExitMode {
     pub fn parse(s: &str) -> Self {
         match s {
             "HardSLFlowTrail" => ExitMode::HardSLFlowTrail,
+            "MakerTrailTP" => ExitMode::MakerTrailTP,
             "BellmanHybrid" => ExitMode::BellmanHybrid,
             _ => ExitMode::BreakoutFlowExit,
         }
@@ -372,6 +374,24 @@ impl SimArm {
                         want_exit = true;
                     }
                 }
+                ExitMode::MakerTrailTP => {
+                    // Matches our live-deployed Crypto upgrade:
+                    //   - HardSL -> immediate IOC Taker
+                    //   - Trailing-TP (> +5bp) -> PostOnly Maker Chase (escalates to IOC after 15s)
+                    //   - Trailing-TP (<= +5bp floor) -> immediate IOC safety net
+                    let hsl = (2.2 * vn).clamp(22.0, 65.0);
+                    let tarm = (2.2 * vn).clamp(25.0, 75.0);
+                    let giveback = (0.35 * pk).max(10.0);
+                    if up <= -hsl {
+                        want_exit = true;
+                        urgent_taker = true;
+                    } else if pk >= tarm && up <= pk - giveback {
+                        want_exit = true;
+                        urgent_taker = up <= 5.0;
+                    } else if (hold_s >= 60.0 && side * u <= -0.80) || hold_s >= 600.0 {
+                        want_exit = true;
+                    }
+                }
                 ExitMode::BellmanHybrid => {
                     let hsl = (2.8 * vn).clamp(24.0, 65.0);
                     if up <= -hsl {
@@ -435,6 +455,9 @@ impl SimArm {
         }
 
         if self.pending.is_some() || ts_ms < self.cooldown_until_ms {
+            return;
+        }
+        if cal.min_vol_1m_bps > 0.0 && vol_1m < cal.min_vol_1m_bps {
             return;
         }
         let scaled = (u * vn * cal.pred_bps_mult).abs().min(120.0);

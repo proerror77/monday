@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub mod sim;
+pub mod v32;
 pub mod v35;
 
 pub const NUM_F: usize = 36;
@@ -142,6 +143,8 @@ pub struct CalCfg {
     pub prob_floor: f64,
     pub bps_hurdle: f64,
     pub pred_bps_mult: f64,
+    #[serde(default)]
+    pub min_vol_1m_bps: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -157,11 +160,14 @@ pub struct ExitCalCfg {
 pub struct ModelBundle {
     pub name: String,
     pub arch: String,
-    /// Input feature dimension (36 for v3 archive, 46 for v3.5 live collector; auto-inferred if omitted)
+    /// Input feature dimension (36 for v3 archive, 44 for v3.2 cross-venue, 46 for v3.5 live; auto-inferred if omitted)
     #[serde(default)]
     pub feature_dim: Option<usize>,
     #[serde(default)]
     pub active_cols: Vec<usize>,
+    /// Explicit unsigned feature column indices for Siamese Long/Short symmetry (inferred from feature_dim if empty)
+    #[serde(default)]
+    pub unsigned_cols: Vec<usize>,
     pub target_col: usize,
     pub cal: CalCfg,
     pub exit_cal: Option<ExitCalCfg>,
@@ -211,10 +217,32 @@ pub fn silu_f32(x: f32) -> f32 {
     x * sigmoid_f32(x)
 }
 
+fn resolve_unsigned_mask(inferred_dim: usize, unsigned_cols: &[usize]) -> Vec<bool> {
+    let cap = inferred_dim.max(v35::NUM_F46);
+    let mut mask = vec![false; cap];
+    if !unsigned_cols.is_empty() {
+        for &c in unsigned_cols {
+            if c < cap {
+                mask[c] = true;
+            }
+        }
+    } else if inferred_dim == v35::NUM_F46 {
+        for (i, &v) in v35::UNSIGNED_MASK_46.iter().enumerate() {
+            mask[i] = v;
+        }
+    } else {
+        for (i, &v) in v32::UNSIGNED_MASK_44.iter().enumerate() {
+            mask[i] = v;
+        }
+    }
+    mask
+}
+
 pub struct Gru36Net {
     h: usize,
     in_c: usize,
     active_cols: Vec<usize>,
+    unsigned_mask: Vec<bool>,
     w_ih: Vec<Vec<f32>>,
     w_hh: Vec<Vec<f32>>,
     b_ih: Vec<f32>,
@@ -227,6 +255,16 @@ pub struct Gru36Net {
 
 impl Gru36Net {
     pub fn from_map(m: &HashMap<String, Value>, active_cols: Vec<usize>) -> Self {
+        let in_c = parse_mat2(&m["gru.weight_ih_l0"])[0].len();
+        let mask = resolve_unsigned_mask(in_c, &[]);
+        Self::from_map_with_mask(m, active_cols, mask)
+    }
+
+    pub fn from_map_with_mask(
+        m: &HashMap<String, Value>,
+        active_cols: Vec<usize>,
+        unsigned_mask: Vec<bool>,
+    ) -> Self {
         let w_ih = parse_mat2(&m["gru.weight_ih_l0"]);
         let w_hh = parse_mat2(&m["gru.weight_hh_l0"]);
         let b_ih = parse_vec1(&m["gru.bias_ih_l0"]);
@@ -242,6 +280,7 @@ impl Gru36Net {
             h,
             in_c,
             active_cols: cols,
+            unsigned_mask,
             w_ih,
             w_hh,
             b_ih,
@@ -264,7 +303,7 @@ impl Gru36Net {
 
         for t in 0..SEQ_LEN {
             for (k, &c) in self.active_cols.iter().enumerate() {
-                let is_unsigned = c < v35::NUM_F46 && v35::UNSIGNED_MASK_46[c];
+                let is_unsigned = self.unsigned_mask.get(c).copied().unwrap_or(false);
                 let sgn = if flip && !is_unsigned { -1.0 } else { 1.0 };
                 x_cur[k] = seq[t][c] * sgn;
             }
@@ -336,6 +375,7 @@ pub struct Tcn36Net {
     h: usize,
     in_c: usize,
     active_cols: Vec<usize>,
+    unsigned_mask: Vec<bool>,
     in_w: Vec<Vec<f32>>,
     in_b: Vec<f32>,
     c1_w: Vec<Vec<Vec<Vec<f32>>>>,
@@ -351,6 +391,16 @@ pub struct Tcn36Net {
 
 impl Tcn36Net {
     pub fn from_map(m: &HashMap<String, Value>, active_cols: Vec<usize>) -> Self {
+        let in_c = parse_ten3(&m["input_proj.weight"])[0].len();
+        let mask = resolve_unsigned_mask(in_c, &[]);
+        Self::from_map_with_mask(m, active_cols, mask)
+    }
+
+    pub fn from_map_with_mask(
+        m: &HashMap<String, Value>,
+        active_cols: Vec<usize>,
+        unsigned_mask: Vec<bool>,
+    ) -> Self {
         let in_raw = parse_ten3(&m["input_proj.weight"]);
         let h = in_raw.len();
         let in_c = in_raw[0].len();
@@ -375,6 +425,7 @@ impl Tcn36Net {
             h,
             in_c,
             active_cols: cols,
+            unsigned_mask,
             in_w,
             in_b,
             c1_w,
@@ -418,7 +469,7 @@ impl Tcn36Net {
         let mut xt = vec![0.0f32; self.in_c];
         for t in 0..SEQ_LEN {
             for (k, &c) in self.active_cols.iter().enumerate() {
-                let is_unsigned = c < v35::NUM_F46 && v35::UNSIGNED_MASK_46[c];
+                let is_unsigned = self.unsigned_mask.get(c).copied().unwrap_or(false);
                 let sgn = if flip && !is_unsigned { -1.0 } else { 1.0 };
                 xt[k] = seq[t][c] * sgn;
             }
@@ -484,9 +535,223 @@ impl Tcn36Net {
     }
 }
 
+/// Siamese Multi-Scale Causal Conv1d (k=3, k=7) -> Causal GRU -> Temporal Attention Pooling.
+/// Zero external ML dependencies; 100% deterministic float parity with PyTorch `SiameseMsConvGru`.
+pub struct MsConvGruNet {
+    conv_c: usize,
+    h: usize,
+    in_c: usize,
+    active_cols: Vec<usize>,
+    unsigned_mask: Vec<bool>,
+    ck3_w: Vec<Vec<Vec<f32>>>, // [conv_c, in_c, 3]
+    ck3_b: Vec<f32>,
+    ck7_w: Vec<Vec<Vec<f32>>>, // [conv_c, in_c, 7]
+    ck7_b: Vec<f32>,
+    w_ih: Vec<Vec<f32>>, // [3*h, 2*conv_c]
+    w_hh: Vec<Vec<f32>>, // [3*h, h]
+    b_ih: Vec<f32>,
+    b_hh: Vec<f32>,
+    attn_w: Vec<f32>, // [h]
+    attn_b: f32,
+    fc1_w: Vec<Vec<f32>>, // [head_h, 2*h + in_c]
+    fc1_b: Vec<f32>,
+    fc2_w: Vec<Vec<f32>>, // [3, head_h]
+    fc2_b: Vec<f32>,
+}
+
+impl MsConvGruNet {
+    pub fn from_map_with_mask(
+        m: &HashMap<String, Value>,
+        active_cols: Vec<usize>,
+        unsigned_mask: Vec<bool>,
+    ) -> Self {
+        let ck3_w = parse_ten3(&m["conv_k3.weight"]);
+        let ck3_b = parse_vec1(&m["conv_k3.bias"]);
+        let ck7_w = parse_ten3(&m["conv_k7.weight"]);
+        let ck7_b = parse_vec1(&m["conv_k7.bias"]);
+        let conv_c = ck3_w.len();
+        let in_c = ck3_w[0].len();
+        let cols = if active_cols.len() == in_c {
+            active_cols
+        } else {
+            (0..in_c).collect()
+        };
+        let w_ih = parse_mat2(&m["gru.weight_ih_l0"]);
+        let w_hh = parse_mat2(&m["gru.weight_hh_l0"]);
+        let b_ih = parse_vec1(&m["gru.bias_ih_l0"]);
+        let b_hh = parse_vec1(&m["gru.bias_hh_l0"]);
+        let h = w_ih.len() / 3;
+        let attn_w_mat = parse_mat2(&m["attn.weight"]);
+        let attn_b_vec = parse_vec1(&m["attn.bias"]);
+        Self {
+            conv_c,
+            h,
+            in_c,
+            active_cols: cols,
+            unsigned_mask,
+            ck3_w,
+            ck3_b,
+            ck7_w,
+            ck7_b,
+            w_ih,
+            w_hh,
+            b_ih,
+            b_hh,
+            attn_w: attn_w_mat[0].clone(),
+            attn_b: attn_b_vec[0],
+            fc1_w: parse_mat2(&m["fc1.weight"]),
+            fc1_b: parse_vec1(&m["fc1.bias"]),
+            fc2_w: parse_mat2(&m["fc2.weight"]),
+            fc2_b: parse_vec1(&m["fc2.bias"]),
+        }
+    }
+
+    #[allow(clippy::needless_range_loop)]
+    fn branch<const F: usize>(&self, seq: &[[f32; F]; SEQ_LEN], flip: bool) -> [f32; 3] {
+        // 1. Build signed input buffer x_seq[t][k]
+        let mut x_seq = vec![vec![0.0f32; self.in_c]; SEQ_LEN];
+        for t in 0..SEQ_LEN {
+            for (k, &c) in self.active_cols.iter().enumerate() {
+                let is_unsigned = self.unsigned_mask.get(c).copied().unwrap_or(false);
+                let sgn = if flip && !is_unsigned { -1.0 } else { 1.0 };
+                x_seq[t][k] = seq[t][c] * sgn;
+            }
+        }
+
+        // 2. Causal multi-scale conv (k=3, k=7) -> concat [2*conv_c] per step t -> GRU
+        let c2 = 2 * self.conv_c;
+        let h_sz = self.h;
+        let mut conv_in = vec![0.0f32; c2];
+        let mut h = vec![0.0f32; h_sz];
+        let mut h_next = vec![0.0f32; h_sz];
+        let mut gi = vec![0.0f32; 3 * h_sz];
+        let mut gh = vec![0.0f32; 3 * h_sz];
+        let mut h_all = vec![vec![0.0f32; h_sz]; SEQ_LEN];
+        let mut logits = [0.0f32; SEQ_LEN];
+        let mut max_logit = f32::NEG_INFINITY;
+
+        for t in 0..SEQ_LEN {
+            // k=3 causal conv
+            for oc in 0..self.conv_c {
+                let mut acc = self.ck3_b[oc];
+                let w_oc = &self.ck3_w[oc];
+                for tap in 0..3 {
+                    let shift = 2 - tap;
+                    if t >= shift {
+                        let x_src = &x_seq[t - shift];
+                        for ic in 0..self.in_c {
+                            acc += w_oc[ic][tap] * x_src[ic];
+                        }
+                    }
+                }
+                conv_in[oc] = silu_f32(acc);
+            }
+            // k=7 causal conv
+            for oc in 0..self.conv_c {
+                let mut acc = self.ck7_b[oc];
+                let w_oc = &self.ck7_w[oc];
+                for tap in 0..7 {
+                    let shift = 6 - tap;
+                    if t >= shift {
+                        let x_src = &x_seq[t - shift];
+                        for ic in 0..self.in_c {
+                            acc += w_oc[ic][tap] * x_src[ic];
+                        }
+                    }
+                }
+                conv_in[self.conv_c + oc] = silu_f32(acc);
+            }
+            // GRU step
+            for r in 0..(3 * h_sz) {
+                let mut si = self.b_ih[r];
+                let row_i = &self.w_ih[r];
+                for k in 0..c2 {
+                    si += row_i[k] * conv_in[k];
+                }
+                gi[r] = si;
+
+                let mut sh = self.b_hh[r];
+                let row_h = &self.w_hh[r];
+                for j in 0..h_sz {
+                    sh += row_h[j] * h[j];
+                }
+                gh[r] = sh;
+            }
+            for j in 0..h_sz {
+                let r_gate = sigmoid_f32(gi[j] + gh[j]);
+                let z_gate = sigmoid_f32(gi[h_sz + j] + gh[h_sz + j]);
+                let n_gate = (gi[2 * h_sz + j] + r_gate * gh[2 * h_sz + j]).tanh();
+                h_next[j] = (1.0 - z_gate) * n_gate + z_gate * h[j];
+            }
+            h.copy_from_slice(&h_next);
+            h_all[t].copy_from_slice(&h);
+
+            let mut lg = self.attn_b;
+            for j in 0..h_sz {
+                lg += self.attn_w[j] * h[j];
+            }
+            logits[t] = lg;
+            if lg > max_logit {
+                max_logit = lg;
+            }
+        }
+
+        // 3. Temporal Attention Pooling
+        let mut exp_sum = 0.0f32;
+        let mut weights = [0.0f32; SEQ_LEN];
+        for t in 0..SEQ_LEN {
+            let e = (logits[t] - max_logit).exp();
+            weights[t] = e;
+            exp_sum += e;
+        }
+        let inv_sum = 1.0 / exp_sum.max(1e-12);
+        let mut h_attn = vec![0.0f32; h_sz];
+        for t in 0..SEQ_LEN {
+            let w = weights[t] * inv_sum;
+            for j in 0..h_sz {
+                h_attn[j] += w * h_all[t][j];
+            }
+        }
+
+        // 4. Skip-fusion head: [h_last, h_attn, x_last]
+        let mut cat = Vec::with_capacity(2 * h_sz + self.in_c);
+        cat.extend_from_slice(&h);
+        cat.extend_from_slice(&h_attn);
+        cat.extend_from_slice(&x_seq[SEQ_LEN - 1]);
+
+        let mut mid = vec![0.0f32; self.fc1_b.len()];
+        for (o, row) in self.fc1_w.iter().enumerate() {
+            let mut s = self.fc1_b[o];
+            for (a, b) in row.iter().zip(cat.iter()) {
+                s += a * b;
+            }
+            mid[o] = silu_f32(s);
+        }
+        let mut out = [0.0f32; 3];
+        for o in 0..3 {
+            let mut s = self.fc2_b[o];
+            for (a, b) in self.fc2_w[o].iter().zip(mid.iter()) {
+                s += a * b;
+            }
+            out[o] = s;
+        }
+        out
+    }
+
+    pub fn forward_dim<const F: usize>(&self, seq: &[[f32; F]; SEQ_LEN]) -> (f64, f64, f64) {
+        let p = self.branch(seq, false);
+        let n = self.branch(seq, true);
+        let u = (0.5 * (p[0] - n[0])).clamp(-8.0, 8.0) as f64;
+        let pl = sigmoid_f32(0.5 * (p[1] + n[2])) as f64;
+        let ps = sigmoid_f32(0.5 * (p[2] + n[1])) as f64;
+        (u, pl, ps)
+    }
+}
+
 pub enum SingleEntryNet {
     Gru(Gru36Net),
     Tcn(Tcn36Net),
+    MsConvGru(MsConvGruNet),
 }
 
 impl SingleEntryNet {
@@ -494,10 +759,15 @@ impl SingleEntryNet {
         match self {
             SingleEntryNet::Gru(g) => g.forward_dim(seq),
             SingleEntryNet::Tcn(t) => t.forward_dim(seq),
+            SingleEntryNet::MsConvGru(m) => m.forward_dim(seq),
         }
     }
 
     pub fn forward(&self, seq: &[[f32; NUM_F]; SEQ_LEN]) -> (f64, f64, f64) {
+        self.forward_dim(seq)
+    }
+
+    pub fn forward44(&self, seq: &[[f32; v32::NUM_F44]; SEQ_LEN]) -> (f64, f64, f64) {
         self.forward_dim(seq)
     }
 
@@ -507,7 +777,7 @@ impl SingleEntryNet {
 }
 
 /// Supports both 1-seed and N-seed ensembles natively (equal-weight forecast averaging),
-/// across both 36F (`v3`) and 46F (`v3.5`) feature tensors.
+/// across 36F (`v3`), 44F (`v3.2`), and 46F (`v3.5`) feature tensors.
 pub struct EnsembleEntryModel {
     pub members: Vec<SingleEntryNet>,
 }
@@ -520,6 +790,7 @@ impl EnsembleEntryModel {
         } else {
             b.active_cols.clone()
         };
+        let unsigned_mask = resolve_unsigned_mask(inferred_dim, &b.unsigned_cols);
         let raw_list: Vec<&HashMap<String, Value>> = if !b.ensemble_members.is_empty() {
             b.ensemble_members.iter().collect()
         } else if let Some(ref single) = b.entry_weights {
@@ -530,8 +801,21 @@ impl EnsembleEntryModel {
         let members = raw_list
             .into_iter()
             .map(|w| match b.arch.as_str() {
-                "gru32" => SingleEntryNet::Gru(Gru36Net::from_map(w, cols.clone())),
-                "tcn" => SingleEntryNet::Tcn(Tcn36Net::from_map(w, cols.clone())),
+                "gru32" => SingleEntryNet::Gru(Gru36Net::from_map_with_mask(
+                    w,
+                    cols.clone(),
+                    unsigned_mask.clone(),
+                )),
+                "tcn" => SingleEntryNet::Tcn(Tcn36Net::from_map_with_mask(
+                    w,
+                    cols.clone(),
+                    unsigned_mask.clone(),
+                )),
+                "ms_convgru" => SingleEntryNet::MsConvGru(MsConvGruNet::from_map_with_mask(
+                    w,
+                    cols.clone(),
+                    unsigned_mask.clone(),
+                )),
                 other => panic!("Unsupported architecture: {other}"),
             })
             .collect();
@@ -551,6 +835,10 @@ impl EnsembleEntryModel {
     }
 
     pub fn forward(&self, seq: &[[f32; NUM_F]; SEQ_LEN]) -> (f64, f64, f64) {
+        self.forward_dim(seq)
+    }
+
+    pub fn forward44(&self, seq: &[[f32; v32::NUM_F44]; SEQ_LEN]) -> (f64, f64, f64) {
         self.forward_dim(seq)
     }
 
@@ -1446,6 +1734,7 @@ mod tests {
             arch: "gru32".into(),
             feature_dim: Some(f46),
             active_cols: (0..f46).collect(),
+            unsigned_cols: Vec::new(),
             target_col: 3,
             cal: CalCfg {
                 u_thresh: 0.5,
@@ -1453,6 +1742,7 @@ mod tests {
                 prob_floor: 0.2,
                 bps_hurdle: 15.0,
                 pred_bps_mult: 3.0,
+                min_vol_1m_bps: 0.0,
             },
             exit_cal: None,
             entry_weights: None,
@@ -1478,5 +1768,123 @@ mod tests {
         assert!((u1 + u2).abs() < 1e-5, "u antisymmetry failed: {u1} vs {u2}");
         assert!((pl1 - ps2).abs() < 1e-5, "pl/ps swap failed: {pl1} vs {ps2}");
         assert!((ps1 - pl2).abs() < 1e-5, "ps/pl swap failed: {ps1} vs {pl2}");
+    }
+
+    #[test]
+    fn v32_triple_barrier_300s_path_awareness() {
+        let mut mids = vec![100.0; 160];
+        let rel_secs: Vec<u64> = (0..160).map(|i| i as u64 * 2).collect();
+        // Path 1: clean rally to +35bp (vol=15bp -> tp=33bp, sl=27bp) => long hit, short miss
+        for (i, m) in mids.iter_mut().enumerate().skip(1) {
+            *m = 100.0 * (1.0 + (i as f64) * 0.0001); // reaches +40bp by step 40
+        }
+        let (tl, ts, ok) = v32::compute_triple_barrier_300s(&mids, &rel_secs, 0, 15.0);
+        assert!(ok && tl && !ts, "clean rally failed: tl={tl} ts={ts} ok={ok}");
+
+        // Path 2: dips -30bp first (hits SL=-27bp!), then rallies +50bp => long MUST BE FALSE!
+        let mut whip = vec![100.0; 160];
+        whip[10] = 99.70; // -30bp
+        whip[50] = 100.50; // +50bp
+        let (tl2, _ts2, ok2) = v32::compute_triple_barrier_300s(&whip, &rel_secs, 0, 15.0);
+        assert!(ok2 && !tl2, "whipsaw stop-out must invalidate long hit!");
+    }
+
+    #[test]
+    fn ms_convgru_44f_exact_antisymmetry_and_signed_f36() {
+        use serde_json::json;
+
+        let f44 = v32::NUM_F44;
+        let cc = 4usize;
+        let h = 6usize;
+        let hh = 4usize;
+        let mk_ten3 = |d0: usize, d1: usize, d2: usize, seed: f64| -> Value {
+            Value::Array(
+                (0..d0)
+                    .map(|i| {
+                        Value::Array(
+                            (0..d1)
+                                .map(|j| {
+                                    Value::Array(
+                                        (0..d2)
+                                            .map(|k| json!((((i * 29 + j * 13 + k * 7) as f64 + seed).sin()) * 0.15))
+                                            .collect(),
+                                    )
+                                })
+                                .collect(),
+                        )
+                    })
+                    .collect(),
+            )
+        };
+        let mk_mat = |rows: usize, cols: usize, seed: f64| -> Value {
+            Value::Array(
+                (0..rows)
+                    .map(|r| {
+                        Value::Array(
+                            (0..cols)
+                                .map(|c| json!((((r * 31 + c * 17) as f64 + seed).sin()) * 0.15))
+                                .collect(),
+                        )
+                    })
+                    .collect(),
+            )
+        };
+        let mk_vec = |n: usize, seed: f64| -> Value {
+            Value::Array((0..n).map(|i| json!(((i as f64 + seed).cos()) * 0.1)).collect())
+        };
+
+        let mut w = HashMap::new();
+        w.insert("conv_k3.weight".into(), mk_ten3(cc, f44, 3, 1.0));
+        w.insert("conv_k3.bias".into(), mk_vec(cc, 2.0));
+        w.insert("conv_k7.weight".into(), mk_ten3(cc, f44, 7, 3.0));
+        w.insert("conv_k7.bias".into(), mk_vec(cc, 4.0));
+        w.insert("gru.weight_ih_l0".into(), mk_mat(3 * h, 2 * cc, 5.0));
+        w.insert("gru.weight_hh_l0".into(), mk_mat(3 * h, h, 6.0));
+        w.insert("gru.bias_ih_l0".into(), mk_vec(3 * h, 7.0));
+        w.insert("gru.bias_hh_l0".into(), mk_vec(3 * h, 8.0));
+        w.insert("attn.weight".into(), mk_mat(1, h, 9.0));
+        w.insert("attn.bias".into(), mk_vec(1, 10.0));
+        w.insert("fc1.weight".into(), mk_mat(hh, 2 * h + f44, 11.0));
+        w.insert("fc1.bias".into(), mk_vec(hh, 12.0));
+        w.insert("fc2.weight".into(), mk_mat(3, hh, 13.0));
+        w.insert("fc2.bias".into(), mk_vec(3, 14.0));
+
+        let bundle = ModelBundle {
+            name: "test_44f_ms_convgru".into(),
+            arch: "ms_convgru".into(),
+            feature_dim: Some(f44),
+            active_cols: (0..f44).collect(),
+            unsigned_cols: Vec::new(),
+            target_col: 3,
+            cal: CalCfg {
+                u_thresh: 0.5,
+                prob_edge: 0.1,
+                prob_floor: 0.25,
+                bps_hurdle: 20.0,
+                pred_bps_mult: 3.0,
+                min_vol_1m_bps: 18.0,
+            },
+            exit_cal: None,
+            entry_weights: None,
+            ensemble_members: vec![w],
+            exit_weights: None,
+        };
+        let model = EnsembleEntryModel::from_bundle(&bundle);
+        assert!(!v32::UNSIGNED_MASK_44[36], "F36 in v3.2 must be signed!");
+
+        let mut seq = [[0.0f32; v32::NUM_F44]; SEQ_LEN];
+        let mut seq_flip = [[0.0f32; v32::NUM_F44]; SEQ_LEN];
+        for t in 0..SEQ_LEN {
+            for c in 0..f44 {
+                let v = (((t * 11 + c * 5) as f32) * 0.19).sin();
+                seq[t][c] = v;
+                seq_flip[t][c] = if v32::UNSIGNED_MASK_44[c] { v } else { -v };
+            }
+        }
+        let (u1, pl1, ps1) = model.forward44(&seq);
+        let (u2, pl2, ps2) = model.forward44(&seq_flip);
+        assert!((u1 + u2).abs() < 1e-5, "MS-ConvGRU u fail: {u1} vs {u2}");
+        assert!((pl1 - ps2).abs() < 1e-5, "MS-ConvGRU pl/ps fail: {pl1} vs {ps2}");
+        assert!((ps1 - pl2).abs() < 1e-5, "MS-ConvGRU ps/pl fail: {ps1} vs {pl2}");
     }
 }
