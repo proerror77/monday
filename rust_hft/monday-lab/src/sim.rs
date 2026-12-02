@@ -322,6 +322,21 @@ impl SimArm {
         }
     }
 
+    /// Exact zero-loss check for whether `on_signal` will inspect `(u, pl, ps)` on this tick.
+    #[inline]
+    pub fn needs_signal(&self, ts_ms: u64, vol_1m: f64, vol_burst: f32, cal: &CalCfg) -> bool {
+        if self.pos.is_some() {
+            return true;
+        }
+        if self.pending.is_some() || ts_ms < self.cooldown_until_ms {
+            return false;
+        }
+        if cal.min_vol_1m_bps > 0.0 && vol_1m < cal.min_vol_1m_bps {
+            return false;
+        }
+        vol_burst >= 0.0
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn on_signal(
         &mut self,

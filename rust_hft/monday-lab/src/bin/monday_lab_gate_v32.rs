@@ -178,7 +178,10 @@ fn simulate_partition_v32(
                 seq_ring.copy_within(1..SEQ_LEN, 0);
                 seq_ring[SEQ_LEN - 1] = z44;
             }
-            if fr.rel_sec >= 900 && seq_count == SEQ_LEN {
+            if fr.rel_sec >= 900
+                && seq_count == SEQ_LEN
+                && arms.iter().any(|a| a.needs_signal(ts_ms, fr.vol_1m, fr.z[32], cal))
+            {
                 let (u, pl, ps) = model.forward44(&seq_ring);
                 for arm in &mut arms {
                     arm.on_signal(
