@@ -1307,6 +1307,7 @@ impl OntologyLedger {
                 let rel_obj = Self::get_object_tx(&mut tx, clearance, release_unit_rid)
                     .await?
                     .ok_or_else(|| anyhow::anyhow!("target object missing or unauthorized"))?;
+                let gate_markings = rel_obj.markings.union(&ops_marking);
                 let gate_obj = ObjectEnvelope {
                     schema: SCHEMA_VERSION,
                     rid: gate_rid.clone(),
@@ -1314,7 +1315,7 @@ impl OntologyLedger {
                     plane: Plane::Operations,
                     tenant: clearance.tenant.clone(),
                     interfaces: BTreeSet::from([InterfaceKind::ContentAddressedArtifact]),
-                    markings: ops_marking.clone(),
+                    markings: gate_markings.clone(),
                     content_sha256: Some(gate_verdict_sha256.clone()),
                     revision: 0,
                     observed_at_ms: now_ms,
@@ -1331,7 +1332,7 @@ impl OntologyLedger {
                     link_type: LinkType::CheckedBy,
                     to_rid: gate_rid.clone(),
                     tenant: clearance.tenant.clone(),
-                    markings: rel_obj.markings.union(&ops_marking),
+                    markings: gate_markings,
                     created_at_ms: now_ms,
                 };
                 Self::upsert_object_tx(&mut tx, &gate_obj).await?;

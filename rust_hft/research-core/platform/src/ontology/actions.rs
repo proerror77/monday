@@ -501,8 +501,9 @@ impl ActionEngine {
             let params_sha = request.params_sha256()?;
             ensure!(
                 existing.params_sha256 == params_sha
-                    && existing.principal_id == clearance.principal_id,
-                "idempotency key conflict for action {}",
+                    && existing.principal_id == clearance.principal_id
+                    && clearance.can_read(&existing.markings),
+                "idempotency key conflict or unauthorized replay for action {}",
                 action_type.as_str()
             );
             return Ok(combined_markings);
@@ -619,6 +620,7 @@ impl ActionEngine {
                 let rel_obj = store
                     .get_object(clearance, release_unit_rid)?
                     .ok_or_else(|| anyhow::anyhow!("target object missing or unauthorized"))?;
+                let gate_markings = rel_obj.markings.union(&ops_marking);
                 let gate_obj = ObjectEnvelope {
                     schema: SCHEMA_VERSION,
                     rid: gate_rid.clone(),
@@ -626,7 +628,7 @@ impl ActionEngine {
                     plane: Plane::Operations,
                     tenant: clearance.tenant.clone(),
                     interfaces: BTreeSet::from([InterfaceKind::ContentAddressedArtifact]),
-                    markings: ops_marking.clone(),
+                    markings: gate_markings.clone(),
                     content_sha256: Some(gate_verdict_sha256.clone()),
                     revision: 0,
                     observed_at_ms: now_ms,
@@ -644,7 +646,7 @@ impl ActionEngine {
                     link_type: LinkType::CheckedBy,
                     to_rid: gate_rid.clone(),
                     tenant: clearance.tenant.clone(),
-                    markings: rel_obj.markings.union(&ops_marking),
+                    markings: gate_markings,
                     created_at_ms: now_ms,
                 };
                 store.upsert_link(link)?;
