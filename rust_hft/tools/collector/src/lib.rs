@@ -10,6 +10,7 @@ pub mod binance_usdm_reference_collector;
 pub mod binance_usdm_reference_upload;
 pub mod binance_vision_oi_study;
 pub mod lob_archiver;
+pub mod oi_vol_sequence_study;
 pub mod polymarket_evidence_artifact;
 pub mod polymarket_parity;
 pub mod polymarket_poly_data;
