@@ -55,6 +55,14 @@ impl OntologyLedger {
         Self { pool }
     }
 
+    /// Share the canonical `Ledger` PostgreSQL pool without opening a second pool
+    /// or mutating research authority / schema state.
+    pub fn from_ledger(ledger: &Ledger) -> Self {
+        Self {
+            pool: ledger.pool.clone(),
+        }
+    }
+
     pub fn pool(&self) -> &PgPool {
         &self.pool
     }

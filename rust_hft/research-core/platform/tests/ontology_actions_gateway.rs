@@ -1022,5 +1022,48 @@ fn ontology_gateway_http_broker_capability_and_actions_sql_contract() -> anyhow:
     )
     .is_err());
 
+    // 3. Verify OntologyClient endpoint/token validation and ServiceConfig wiring compatibility.
+    use hft_research_platform::ontology::gateway::OntologyClient;
+    assert!(OntologyClient::new("http://127.0.0.1:8089/ontology", token.into()).is_ok());
+    assert!(OntologyClient::new("https://ontology.internal/ontology", token.into()).is_ok());
+    // Non-loopback HTTP, wrong path, query/fragment, and short tokens MUST fail closed.
+    assert!(OntologyClient::new("http://10.0.0.5:8089/ontology", token.into()).is_err());
+    assert!(OntologyClient::new("http://127.0.0.1:8089/research", token.into()).is_err());
+    assert!(OntologyClient::new("http://127.0.0.1:8089/ontology?x=1", token.into()).is_err());
+    assert!(OntologyClient::new("http://127.0.0.1:8089/ontology", "short".into()).is_err());
+
+    let base_service_cfg = json!({
+        "owner": "orchestrator-1",
+        "cluster": "ack-dev",
+        "kubernetes_endpoint": "https://k8s.local",
+        "kubernetes_ca_file": "/etc/monday/ca.crt",
+        "kubernetes_token_file": "/etc/monday/token",
+        "artifact_gateway": "https://artifacts.local/",
+        "artifact_token_file": "/etc/monday/artifact.token",
+        "build_oss": {
+            "bucket": "monday-builds",
+            "region": "cn-hongkong",
+            "endpoint": "https://oss-cn-hongkong-internal.aliyuncs.com"
+        },
+        "build_oss_session_file": "/etc/monday/oss-session.json",
+        "lease_ms": 120000,
+        "agent_api": {
+            "bind": "127.0.0.1:8081",
+            "capabilities_file": "/etc/monday/agent-caps.json"
+        }
+    });
+    let parsed_without_gw: hft_research_platform::service::ServiceConfig =
+        serde_json::from_value(base_service_cfg.clone())?;
+    assert!(parsed_without_gw.ontology_gateway.is_none());
+
+    let mut cfg_with_gw = base_service_cfg;
+    cfg_with_gw["ontology_gateway"] = json!({
+        "bind": "127.0.0.1:8082",
+        "capabilities_file": cap_path
+    });
+    let parsed_with_gw: hft_research_platform::service::ServiceConfig =
+        serde_json::from_value(cfg_with_gw)?;
+    assert!(parsed_with_gw.ontology_gateway.is_some());
+
     Ok(())
 }

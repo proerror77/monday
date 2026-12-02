@@ -61,6 +61,15 @@ async fn main() -> Result<()> {
             let client = hft_research_platform::session::ResearchClient::from_file(endpoint, token_path.into(), &tls)?;
             println!("{}", client.execute(&tool).await?);
         }
+        ["ontology",endpoint,token_path,path] => {
+            let request: hft_research_platform::ontology::gateway::OntologyToolRequest = read(path)?;
+            let tls = hft_research_worker_io::transport::TlsConfig {
+                ca_file: std::env::var_os("MONDAY_RESEARCH_TOOL_CA_FILE").map(Into::into),
+                identity_file: std::env::var_os("MONDAY_RESEARCH_TOOL_IDENTITY_FILE").map(Into::into),
+            };
+            let client = hft_research_platform::ontology::gateway::OntologyClient::from_file(endpoint, token_path.into(), &tls)?;
+            println!("{}", client.execute(&request).await?);
+        }
         ["plan-build",path]=>{let build:hft_research_platform::build::BuildSpec=read(path)?;println!("{}",serde_json::to_string(&build.cargo_arguments()?)?);}
         ["register-native-admission",path]=>{
             let signed:hft_research_worker_contracts::admission::SignedNativeAdmission=read(path)?;
@@ -110,7 +119,7 @@ async fn main() -> Result<()> {
                 hft_research_platform::service::read_secret(&config.artifact_token_file)?,&config.artifact_tls)?;
             println!("{}",serde_json::to_string(&hft_research_platform::retirement::retire(&config.terminal_retirement,&ledger().await?,&kube,&artifacts,&request).await?)?);
         }
-        _ => bail!("usage: researchctl render-foundation INVENTORY OUTPUT_DIRECTORY | plan-build BUILD | register-native-admission SIGNED_NATIVE_RESERVATION | register-native-request-revocation SIGNED_NATIVE_REVOCATION | register-native-campaign-inputs SIGNED_NATIVE_RESERVATION COLLECTION BLOCK_DIRECTORY | subscribe TENANT SESSION RUN | tool ENDPOINT TOKEN_FILE REQUEST | register-experiment TENANT FILE | register-run TENANT FILE | register-session TENANT FILE | snapshot-session TENANT FILE | validate TASK | submit TENANT KEY TASK | register-plan PLAN | view SPEC | cancel ID | status ID | terminal-snapshot TENANT REQUEST | retire-native-terminal CONFIG REQUEST"),
+        _ => bail!("usage: researchctl render-foundation INVENTORY OUTPUT_DIRECTORY | plan-build BUILD | register-native-admission SIGNED_NATIVE_RESERVATION | register-native-request-revocation SIGNED_NATIVE_REVOCATION | register-native-campaign-inputs SIGNED_NATIVE_RESERVATION COLLECTION BLOCK_DIRECTORY | subscribe TENANT SESSION RUN | tool ENDPOINT TOKEN_FILE REQUEST | ontology ENDPOINT TOKEN_FILE REQUEST | register-experiment TENANT FILE | register-run TENANT FILE | register-session TENANT FILE | snapshot-session TENANT FILE | validate TASK | submit TENANT KEY TASK | register-plan PLAN | view SPEC | cancel ID | status ID | terminal-snapshot TENANT REQUEST | retire-native-terminal CONFIG REQUEST"),
     }
     Ok(())
 }
