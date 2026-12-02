@@ -31,6 +31,9 @@ struct Cli {
     /// Optional comma-separated YYYY-MM-DD holdout dates (defaults to `spec.holdout_days`).
     #[arg(long, default_value = "")]
     holdout_dates: String,
+    /// Optional hour-bucket slice `START:END` (0-based, end-exclusive) over sorted discovered hours.
+    #[arg(long, default_value = "")]
+    bucket_slice: String,
     /// Skip the most recent N hours of the final day (e.g. 1 if reading a live directory).
     #[arg(long, default_value_t = 0)]
     skip_latest_hours: usize,
@@ -394,6 +397,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect()
+    } else if !cli.bucket_slice.trim().is_empty() {
+        Vec::new() // Auto-discover all dates when slicing globally by hour bucket!
     } else {
         spec.holdout_days.clone()
     };
@@ -402,6 +407,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if cli.skip_latest_hours > 0 && buckets.len() > cli.skip_latest_hours {
         let keep = buckets.len() - cli.skip_latest_hours;
         buckets.truncate(keep);
+    }
+    if !cli.bucket_slice.trim().is_empty() {
+        let parts: Vec<&str> = cli.bucket_slice.split(':').collect();
+        if parts.len() == 2 {
+            let st: usize = parts[0].trim().parse().unwrap_or(0);
+            let ed: usize = parts[1].trim().parse().unwrap_or(buckets.len()).min(buckets.len());
+            buckets = if st < ed { buckets[st..ed].to_vec() } else { Vec::new() };
+        }
     }
 
     let mut by_day: BTreeMap<String, Vec<String>> = BTreeMap::new();

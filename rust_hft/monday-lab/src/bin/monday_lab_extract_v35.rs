@@ -32,6 +32,12 @@ struct Cli {
     /// Optional comma-separated YYYY-MM-DD validation dates (marked `is_val=1` in MTCN0046 export).
     #[arg(long, default_value = "")]
     val_dates: String,
+    /// Optional hour-bucket slice `START:END` (0-based, end-exclusive) over sorted discovered hours.
+    #[arg(long, default_value = "")]
+    bucket_slice: String,
+    /// Optional validation split using the last N hours of the selected bucket slice (overrides `val_dates` if > 0).
+    #[arg(long, default_value_t = 0)]
+    val_tail_hours: usize,
     /// Skip the most recent N hours (e.g. 1 to avoid currently open gzip files if live).
     #[arg(long, default_value_t = 0)]
     skip_latest_hours: usize,
@@ -44,7 +50,7 @@ struct Cli {
 }
 
 struct Frame46 {
-    day: String,
+    is_val: bool,
     day_index: u32,
     rel_sec: f32,
     vol_1m: f32,
@@ -128,6 +134,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let keep = buckets.len() - cli.skip_latest_hours;
         buckets.truncate(keep);
     }
+    if !cli.bucket_slice.trim().is_empty() {
+        let parts: Vec<&str> = cli.bucket_slice.split(':').collect();
+        if parts.len() == 2 {
+            let st: usize = parts[0].trim().parse().unwrap_or(0);
+            let ed: usize = parts[1].trim().parse().unwrap_or(buckets.len()).min(buckets.len());
+            buckets = if st < ed { buckets[st..ed].to_vec() } else { Vec::new() };
+        }
+    }
+    let val_start_bucket = if cli.val_tail_hours > 0 && cli.val_tail_hours < buckets.len() {
+        Some(buckets.len() - cli.val_tail_hours)
+    } else {
+        None
+    };
 
     // Assign monotonic 0-based day_index per discovered calendar date (for recency decay weighting)
     let mut unique_days: Vec<String> = buckets.iter().map(|(d, _)| d.clone()).collect();
@@ -140,9 +159,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .collect();
 
     eprintln!(
-        "[v3.5] Discovered {} hour buckets across {} days for {} symbols: {:?}",
+        "[v3.5] Discovered {} hour buckets across {} days (val_start_bucket={:?}) for {} symbols: {:?}",
         buckets.len(),
         unique_days.len(),
+        val_start_bucket,
         syms.len(),
         syms
     );
@@ -161,8 +181,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut b_buf = Vec::with_capacity(256);
     let mut a_buf = Vec::with_capacity(256);
 
-    for (day, hh) in &buckets {
+    for (b_idx, (day, hh)) in buckets.iter().enumerate() {
         let cur_day_idx = *day_idx_map.get(day).unwrap_or(&0);
+        let cur_is_val = match val_start_bucket {
+            Some(vs) => b_idx >= vs,
+            None => val_dates.contains(day),
+        };
         let mut hour_msgs = 0u64;
         for (kind, recv_ms, line) in HourMergeIter::open(&cli.raw_dir, day, hh) {
             hour_msgs += 1;
@@ -212,7 +236,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         z46[..NUM_F].copy_from_slice(&fr.z);
                         z46[NUM_F..].copy_from_slice(&z10);
                         eng.frames.push(Frame46 {
-                            day: day.clone(),
+                            is_val: cur_is_val,
                             day_index: cur_day_idx,
                             rel_sec: fr.rel_sec as f32,
                             vol_1m: fr.vol_1m as f32,
@@ -434,13 +458,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         for i in 0..n {
             let fr = &eng.frames[i];
-            let is_val = val_dates.contains(&fr.day);
+            let is_val = fr.is_val;
             // Strictly prevent forward returns from crossing train -> val boundary!
             let fwd_ret = |step_delta: usize, max_dt: f32| -> f32 {
                 if i + step_delta < n {
                     let fut = &eng.frames[i + step_delta];
-                    let fut_val = val_dates.contains(&fut.day);
-                    if fut_val == is_val && fut.rel_sec - fr.rel_sec <= max_dt {
+                    if fut.is_val == is_val && fut.rel_sec - fr.rel_sec <= max_dt {
                         return (((fut.mid / fr.mid) - 1.0) * 10_000.0) as f32;
                     }
                 }

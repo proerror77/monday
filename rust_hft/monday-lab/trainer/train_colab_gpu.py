@@ -266,7 +266,10 @@ def main():
     gpu_name = torch.cuda.get_device_name(0) if device.type == "cuda" else "CPU"
     print(f"[MONDAY LITE v3.5 GPU TRAINER] device={gpu_name} tensor={tensor_path} cfg={cfg}", flush=True)
 
-    parts, n_feat, rw, z_off = load_mtcn_tensor(tensor_path)
+    parts, raw_n_feat, rw, z_off = load_mtcn_tensor(tensor_path)
+    # Allow apples-to-apples ablation (e.g. max_feat_dim=36 on an MTCN0046 tensor!)
+    n_feat = int(cfg.get("max_feat_dim", raw_n_feat))
+    assert 1 <= n_feat <= raw_n_feat, f"Invalid max_feat_dim={n_feat} for tensor with {raw_n_feat} features"
     h_sec = int(cfg["horizon_secs"])
     if z_off == 9:
         tcol = {15: 2, 60: 3, 180: 4, 300: 5}[h_sec]
