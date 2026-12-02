@@ -33,10 +33,11 @@ export SELECTED_IMAGE_MATRIX
 GITHUB_REF=refs/heads/main bash "$root/select-rust-ci-scope.sh" --event push --base "$live" --head "$head" --metadata "$root/fixtures/rust-ci-scope/metadata.fixture" --output "$scratch/current"
 SELECTED_IMAGE_MATRIX=$(sed -n 's/^image_matrix=//p' "$scratch/current")
 bash "$root/select-main-image-scope.sh" "$head" "$scratch/pending" "$root/fixtures/rust-ci-scope/metadata.fixture"
-sed -n 's/^image_matrix=//p' "$scratch/pending" | jq -e 'any(.include[]; .name=="hft-core") and any(.include[]; .name=="deploy-paper")'
+sed -n 's/^image_matrix=//p' "$scratch/pending" | jq -e '[.include[].name] == ["hft-core"]'
+grep -qx 'security_jobs=,security/container-scan,' "$scratch/pending"
 PUBLISHED_SOURCE=$live
 bash "$root/select-main-image-scope.sh" "$head" "$scratch/core-published" "$root/fixtures/rust-ci-scope/metadata.fixture"
-[[ $(sed -n 's/^image_matrix=//p' "$scratch/core-published" | jq -r '.include[].name') == deploy-paper ]]
+[[ $(sed -n 's/^image_matrix=//p' "$scratch/core-published" | jq '.include|length') == 0 ]]
 PUBLISHED_SOURCE=$head
 SELECTED_IMAGE_MATRIX='{"include":[]}' SELECTED_SECURITY_JOBS=,security/sast-semgrep,security/container-scan, bash "$root/select-main-image-scope.sh" "$head" "$scratch/all-published" "$root/fixtures/rust-ci-scope/metadata.fixture"
 [[ $(sed -n 's/^image_matrix=//p' "$scratch/all-published" | jq '.include|length') == 0 ]]

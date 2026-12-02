@@ -134,7 +134,7 @@ jobs:
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: rust_hft
-          file: rust_hft/docker/Dockerfile
+          file: rust_hft/deployment/docker/Dockerfile.trading
           push: false
           load: true
           tags: monday-tested:hft-core-${{ needs.release-admission.outputs.source_sha }}

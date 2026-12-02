@@ -19,9 +19,7 @@ source_test_dockerfile="$script_dir/../../rust_hft/deployment/docker/Dockerfile.
 source_test_entrypoint="$script_dir/../../rust_hft/deployment/docker/source-test-entrypoint.sh"
 source_test_job="$script_dir/../../deployment/aliyun/research/k8s/source-test-job.example.yaml"
 binance_lob_dockerfile="$script_dir/../../rust_hft/deployment/docker/Dockerfile.binance-lob-archiver"
-market_data_dockerfile="$script_dir/../../rust_hft/deployment/docker/Dockerfile.market-data"
-sentinel_dockerfile="$script_dir/../../rust_hft/deployment/docker/Dockerfile.sentinel"
-hft_live_dockerfile="$script_dir/../../rust_hft/ops/hft-live.Dockerfile"
+trading_dockerfile="$script_dir/../../rust_hft/deployment/docker/Dockerfile.trading"
 emergency_collector="$script_dir/../../rust_hft/tools/collector/local-emergency-collector.sh"
 tmp_dir=$(mktemp -d)
 source_test_tmp_dir=$(mktemp -d)
@@ -233,9 +231,7 @@ grep -Fq 'Revalidate current main before publication' "$workflow"
 grep -Fq '.github/scripts/wait-release-required-checks.sh "$SOURCE_REVISION" current-main' "$workflow"
 if grep -Fq 'research-data-service' "$workflow"; then echo 'release refers to unimplemented data service image' >&2; exit 1; fi
 grep -Fq 'research-image-smoke.sh' "$ploy_workflow"
-grep -Fqx 'FROM rust:1.98.1-bookworm AS builder' "$market_data_dockerfile"
-grep -Fqx 'FROM rust:1.98.1-bookworm AS builder' "$sentinel_dockerfile"
-grep -Fqx 'FROM rust:1.98.1-slim-bookworm AS builder' "$hft_live_dockerfile"
+grep -Fqx 'FROM rust:1.98.1-bookworm AS builder' "$trading_dockerfile"
 for bullseye_builder in "$binance_lob_dockerfile" "$emergency_collector"; do
   grep -Fqx 'FROM rust:1.98-bullseye@sha256:4730e387a220a08a365c77da3096544dde214f9d796c16284d4be45438cad4a9 AS builder' "$bullseye_builder"
   grep -Fqx 'ENV RUST_VERSION=1.98.1' "$bullseye_builder"

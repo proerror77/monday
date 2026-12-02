@@ -57,8 +57,7 @@ printf '%s\n' deployment/aliyun/bybit-options-archiver.service >"$tmp_dir/unowne
 printf '%s\n' rust_hft/deployment/docker/Dockerfile.trading >"$tmp_dir/trading-dockerfile.txt"
 printf '%s\n' rust_hft/docs/README.md >"$tmp_dir/rust-docs.txt"
 printf '%s\n' rust_hft/research-core/README.md >"$tmp_dir/package-readme.txt"
-printf '%s\n' rust_hft/scripts/clickhouse/run_bitget_dedup.sh >"$tmp_dir/rust-shell-script.txt"
-printf '%s\n' rust_hft/scripts/deploy-ecs-tools-collector.sh >"$tmp_dir/rust-deploy-collector.txt"
+printf '%s\n' rust_hft/scripts/blaze-dev.sh >"$tmp_dir/rust-shell-script.txt"
 printf '%s\n' \
   .github/scripts/agent-worktree-preflight.sh \
   .github/scripts/test-agent-worktree-preflight.sh >"$tmp_dir/preflight-only.txt"
@@ -550,9 +549,9 @@ check_documentation_scope
 # package when another changed file requires dependency metadata.
 check_mixed_rust_shell_scope() {
   local event owner order source source_only mixed source_jobs mixed_jobs
-  local helper mode broad unknown collector_scope flag shell_only
+  local helper mode broad unknown flag shell_only
   local metadata="$fixtures/workspace-owners.fixture"
-  local shell_path=rust_hft/scripts/clickhouse/run_bitget_dedup.sh
+  local shell_path=rust_hft/scripts/blaze-dev.sh
 
   for event in pull_request push; do
     shell_only=$(run_case "shell-alone-$event" "$event" rust-shell-script.txt "$metadata")
@@ -606,16 +605,8 @@ check_mixed_rust_shell_scope() {
       for flag in loop handoff collector control; do assert_flag "$broad" "$flag" true; done
       grep -Eq '^jobs=.*,(ci/rust),' "$broad"
     done
-
-    printf '%s\n' rust_hft/scripts/deploy-ecs-tools-collector.sh "$source" >"$tmp_dir/mixed-shell-collector.txt"
-    collector_scope=$(run_case "shell-collector-$event" "$event" mixed-shell-collector.txt "$metadata")
-    for flag in collector control toolchain production_collector_image; do assert_flag "$collector_scope" "$flag" true; done
-    for flag in loop handoff json ondo focused production_trading_image; do assert_flag "$collector_scope" "$flag" false; done
-    grep -Eq '^jobs=.*,(ci/rust-shell-scripts),' "$collector_scope"
-    grep -Eq '^jobs=.*,(ci/polymarket-evidence-compiler-image),' "$collector_scope"
-    grep -Eq '^jobs=.*,(ci/control-contracts),' "$collector_scope"
   done
-  printf 'PASS: mixed shell/source edits preserve owning scope; build drivers, collector deployment and unknown inputs retain required checks\n'
+  printf 'PASS: mixed shell/source edits preserve owning scope; build drivers and unknown inputs retain required checks\n'
 }
 
 check_mixed_rust_shell_scope
@@ -649,7 +640,7 @@ for event in pull_request push; do
   assert_flag "$formula_scope" research_product none
   assert_flag "$formula_scope" production_trading_image true
   grep -Fqx 'loop_packages=,alpha-engine,alpha-harness,hft-cex-research-worker,' "$formula_scope"
-  sed -n 's/^image_matrix=//p' "$formula_scope" | jq -e 'any(.include[]; .name == "deploy-paper")' >/dev/null
+  sed -n 's/^image_matrix=//p' "$formula_scope" | jq -e 'any(.include[]; .name == "hft-core")' >/dev/null
 
   # Normal, build, omitted and unfamiliar kinds cannot suppress releases.
   # Optional and target-specific edges also remain conservative.
@@ -669,7 +660,7 @@ for event in pull_request push; do
     assert_flag "$release_scope" production_collector_image true
     grep -Eq '^jobs=.*,(ploy/research-image-binaries),' "$release_scope"
     grep -Eq '^jobs=.*,(ci/polymarket-evidence-compiler-image),' "$release_scope"
-    sed -n 's/^image_matrix=//p' "$release_scope" | jq -e 'any(.include[]; .name == "deploy-collector")' >/dev/null
+    sed -n 's/^image_matrix=//p' "$release_scope" | jq -e 'any(.include[]; .name == "hft-core")' >/dev/null
   done
 
   engine_scope=$(run_case "engine-$event" "$event" engine-input.txt "$production_metadata")
@@ -686,16 +677,15 @@ for event in pull_request push; do
   fi
 
   # Explicit source, image and host-control rules still override graph narrowing.
-  for path in rust_hft/docker/Dockerfile rust_hft/deployment/docker/Dockerfile.trading \
+  for path in rust_hft/deployment/docker/Dockerfile.trading \
     rust_hft/deployment/docker/Dockerfile.research rust_hft/.dockerignore \
-    rust_hft/scripts/deploy-ecs-tools-collector.sh Makefile; do
+    Makefile; do
     cat "$tmp_dir/dev-input.txt" >"$tmp_dir/explicit-image.txt"
     printf '%s\n' "$path" >>"$tmp_dir/explicit-image.txt"
     explicit_scope=$(run_case "explicit-$event" "$event" explicit-image.txt "$production_metadata")
     case "$path" in
-      rust_hft/docker/Dockerfile)
-        sed -n 's/^image_matrix=//p' "$explicit_scope" | jq -e 'any(.include[]; .name == "hft-core")' >/dev/null ;;
       rust_hft/deployment/docker/Dockerfile.trading)
+        sed -n 's/^image_matrix=//p' "$explicit_scope" | jq -e 'any(.include[]; .name == "hft-core")' >/dev/null
         assert_flag "$explicit_scope" production_trading_image true ;;
       rust_hft/deployment/docker/Dockerfile.research)
         assert_flag "$explicit_scope" research_product cex-runner
@@ -761,7 +751,6 @@ job_cases=(
   'rust-docs|pull_request|rust-docs.txt|'
   'package-readme|pull_request|package-readme.txt|'
   'rust-shell-script|pull_request|rust-shell-script.txt|ci/rust-shell-scripts'
-  'rust-deploy-collector|pull_request|rust-deploy-collector.txt|ci/rust-shell-scripts,ci/rust,ci/polymarket-evidence-compiler-image,ploy/safety-scans,ci/deployment-artifacts'
   'docs|pull_request|docs.txt|ploy/architecture-contracts'
   'unknown-prediction|pull_request|unknown-prediction.txt|ci/rust,ploy/commit-hygiene,ploy/research-image-binaries,ploy/research-image-smoke,ploy/rust-format,ploy/safety-scans,ploy/audit,ploy/rust-control-plane,ploy/rust-runner-lean,ploy/rust-runner-full,ploy/rust-market-data,ploy/rust-research-heavy,ploy/frontend,ploy/integration-regressions,ploy/architecture-contracts|hft-prediction-research-worker,hft-prediction-research-operator'
   'mixed-prediction|pull_request|mixed-prediction.txt|ploy/commit-hygiene,ploy/research-image-binaries,ploy/research-image-smoke,ploy/safety-scans,ploy/rust-format,ploy/rust-research-heavy,ploy/architecture-contracts'
@@ -1190,7 +1179,6 @@ assert_security_jobs "$tmp_dir/root-node.out" 'security/sast-semgrep,security/se
 assert_security_jobs "$tmp_dir/unknown-nested.out" 'security/sast-semgrep,security/secret-presence,security/secret-detection'
 assert_security_jobs "$tmp_dir/lob-control.out" 'security/sast-semgrep,security/secret-presence,security/secret-detection'
 assert_security_jobs "$tmp_dir/rust-shell-script.out" 'security/sast-semgrep,security/secret-presence,security/secret-detection'
-assert_security_jobs "$tmp_dir/rust-deploy-collector.out" "${all_security_jobs/,security\/clippy-strict/}"
 assert_security_jobs "$tmp_dir/trading-dockerfile-push.out" 'security/sast-semgrep,security/secret-presence,security/container-scan,security/secret-detection'
 trading_develop="$tmp_dir/trading-dockerfile-develop.out"
 GITHUB_REF=refs/heads/develop "$selector" --event push \
@@ -1218,10 +1206,6 @@ collector="$tmp_dir/collector.out"
 for flag in collector control toolchain; do assert_flag "$collector" "$flag" true; done
 assert_flag "$collector" loop false
 for flag in handoff json ondo focused; do assert_flag "$collector" "$flag" false; done
-
-rust_deploy_collector="$tmp_dir/rust-deploy-collector.out"
-for flag in collector control toolchain; do assert_flag "$rust_deploy_collector" "$flag" true; done
-for flag in loop handoff json ondo focused; do assert_flag "$rust_deploy_collector" "$flag" false; done
 
 live=$(run_case live pull_request live.txt)
 for flag in handoff json ondo focused toolchain; do assert_flag "$live" "$flag" true; done
@@ -1281,8 +1265,7 @@ for workflow in \
   "$script_dir/../workflows/release-rust.yml" \
   "$script_dir/../workflows/security-enabled.yml" \
   "$script_dir/../workflows/acr-publish.yml" \
-  "$script_dir/../workflows/docker-publish.yml" \
-  "$script_dir/../workflows/docker-smoke.yml"; do
+  "$script_dir/../workflows/docker-publish.yml"; do
   if grep -Fq 'sccache' "$workflow" || grep -Fq 'RUSTC_WRAPPER' "$workflow" || grep -Fq 'mode=max' "$workflow"; then
     echo "sccache or gha mode=max must stay out of $workflow" >&2
     exit 1
@@ -1438,7 +1421,6 @@ done
 for workflow in \
   "$ci_workflow" \
   "$script_dir/../workflows/security-enabled.yml" \
-  "$script_dir/../workflows/docker-smoke.yml" \
   "$script_dir/../workflows/docker-publish.yml" \
   "$script_dir/../workflows/acr-publish.yml"; do
   grep -Fq 'cache-from: type=gha' "$workflow"

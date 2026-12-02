@@ -21,6 +21,7 @@ Cargo.lock
 # IDE files
 .vscode/
 .idea/
+.serena/
 *.swp
 *.swo
 *~
@@ -128,10 +129,8 @@ hft_ui_nextjs/**/*.log
 # Rust target
 **/target/
 
-# Claude Code PM
-.claude/epics/
-.claude/prds/drafts/
-.claude/context/sensitive/
+# Claude local state
+.claude/
 
 # Binary artifacts (should not be in git)
 tools/collector/clickhouse
