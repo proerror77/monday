@@ -17,6 +17,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --release \
     --locked \
     -p hft-live \
+    --bin hft-live \
     --features "clickhouse,redis,grpc,polymarket" \
     && cp /work/target/release/hft-live /work/hft-live
 

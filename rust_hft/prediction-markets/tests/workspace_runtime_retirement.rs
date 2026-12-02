@@ -1349,9 +1349,7 @@ fn standalone_operational_docs_are_explicitly_marked_historical() {
             .to_string_lossy()
             .replace('\\', "/");
         if relative.starts_with("docs/archive/")
-            || relative.starts_with("docs/plans/")
             || relative.starts_with("docs/reviews/")
-            || relative.starts_with("docs/superpowers/")
             || relative.starts_with("tasks/research_evidence/")
             || (relative.starts_with("tasks/") && relative.contains("_audit_"))
             || current_exceptions.contains(&relative.as_str())

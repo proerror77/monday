@@ -218,7 +218,7 @@ emit() {
   # Collector tests retain deployment contracts even when their image is unchanged.
   if [[ $collector == true ]]; then select_job ci/deployment-artifacts; fi
   image_matrix=$(printf '%s\n' "${paths[@]}" | bash "$(dirname "${BASH_SOURCE[0]}")/image-build-plan.sh" "$image_live" "$image_paper" "$image_collector" "$event")
-  production_trading_image=$(jq -r 'any(.include[]; .name=="hft-trading")' <<<"$image_matrix")
+  production_trading_image=$(jq -r 'any(.include[]; .name=="hft-core")' <<<"$image_matrix")
   [[ $image_collector != true ]] || production_collector_image=true
   select_security_scope
   if [[ $event != schedule && ( $clippy_loop == true || $clippy_handoff == true ) ]]; then select_job ci/clippy-strict; fi
@@ -553,7 +553,15 @@ for path in "${paths[@]}"; do
       select_research_image_jobs
       continue
       ;;
-    rust_hft/docker/Dockerfile|rust_hft/deployment/docker/Dockerfile.trading)
+    rust_hft/docker/Dockerfile)
+      if git -C "$repo_root" ls-files --error-unmatch -- "$path" >/dev/null 2>&1; then
+        printf 'retired duplicate Dockerfile remains tracked: %s\n' "$path" >&2
+        exit 2
+      fi
+      select_job ci/deployment-artifacts
+      continue
+      ;;
+    rust_hft/deployment/docker/Dockerfile.trading)
       select_job ci/deployment-artifacts
       continue
       ;;
@@ -778,6 +786,16 @@ for path in "${paths[@]}"; do
       [[ $event == pull_request ]] && select_job ploy/commit-hygiene
       continue
       ;;
+    .github/workflows/docker-smoke.yml)
+      if git -C "$repo_root" ls-files --error-unmatch -- "$path" >/dev/null 2>&1; then
+        printf 'retired CI workflow remains tracked: %s\n' "$path" >&2
+        exit 2
+      fi
+      select_job ci/ci-contracts
+      select_job ploy/workflow-lint
+      [[ $event == pull_request ]] && select_job ploy/commit-hygiene
+      continue
+      ;;
     .github/workflows/market-tape-seal-benchmark.yml|.github/workflows/release-rust.yml|\
     .github/workflows/ci.yml|.github/workflows/ploy-ci.yml|.github/workflows/security-enabled.yml|\
     .github/workflows/test-install-ubuntu-packages.sh|\
@@ -788,7 +806,7 @@ for path in "${paths[@]}"; do
     .github/scripts/save-tested-image.sh|.github/scripts/read-tested-image.sh|.github/scripts/test-tested-image.sh|\
     .github/scripts/read-published-image-source.sh|.github/scripts/select-main-image-scope.sh|\
     .github/scripts/test-main-image-scope.sh|.github/scripts/read-research-publish-baseline.sh|.github/scripts/select-main-research-scope.sh|.github/scripts/test-main-research-scope.sh|\
-    .github/workflows/docker-smoke.yml|.github/workflows/docker-publish.yml|\
+    .github/workflows/docker-publish.yml|\
     .github/scripts/test-select-rust-ci-scope.sh|.github/scripts/fixtures/rust-ci-scope/*|\
     .github/scripts/verify-ci-gate.sh|.github/scripts/test-ci-monitor-scope.sh|\
     .github/scripts/test-agent-validation-gates.sh|.github/scripts/test-workflow-queue-lint.sh)
@@ -884,16 +902,6 @@ for path in "${paths[@]}"; do
       ;;
     rust_hft/docs/*|rust_hft/README*|rust_hft/*/README*)
       ignored_documentation["$path"]=true
-      continue
-      ;;
-    rust_hft/scripts/deploy-ecs-tools-collector.sh)
-      collector=true
-      image_collector=true
-      control=true
-      toolchain=true
-      select_job ci/rust-shell-scripts
-      select_job ci/rust
-      select_job ci/polymarket-evidence-compiler-image
       continue
       ;;
     rust_hft/scripts/workspace-metadata.sh|rust_hft/scripts/cargo-scoped.sh)

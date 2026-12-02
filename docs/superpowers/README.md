@@ -24,6 +24,6 @@ using an entrypoint or making a completion claim.
 
 ## Superseded Documents
 
-The 2026-07-08 Agentic Alpha MVP/contracts/full-architecture documents and the 2026-07-10 v2 design/plan are retained only as implementation history. They contain earlier capability claims and must not be used as production or runtime authority.
+The superseded 2026-07-08 Agentic Alpha MVP/contracts/full-architecture documents and the 2026-07-10 v2 design/plan have been removed from the working tree so they are not mistaken for production or runtime authority.
 
-Git history is the recovery source for removed completion reports and obsolete Agno/OMX documentation.
+Git history is the recovery source for removed designs, completion reports, and obsolete Agno/OMX documentation.

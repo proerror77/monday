@@ -171,8 +171,7 @@ kubectl -n monday-research create configmap monday-backtest-config \
   --from-file=param_grid.yaml=rust_hft/config/backtest/param_grid.yaml
 ```
 
-`backtest-job.example.yaml` is intentionally suspended and references two
-operator-created PVCs:
+Stage backtest inputs and small result files on operator-created PVCs:
 
 - `monday-backtest-cache`: a selected, validated local dataset partition.
 - `monday-backtest-results`: small result files that a single aggregator later
@@ -452,7 +451,7 @@ The image contains eight stable entrypoints:
 - `/usr/local/bin/monday-prediction-evaluator`
 - `/usr/local/bin/monday-prediction-snapshot`
 
-`k8s/alpha-mission-job.example.yaml` is only the generated Pod-shape reference.
+`k8s/campaign-workflow-job.example.yaml` is only the generated Pod-shape reference.
 The production CEX path does not render a Mission or scan feature rows on the
 workstation. Input preparation, freeze, dispatch and evidence processing run
 on the ACK research host with the campaign-root volume. The workstation may
@@ -720,7 +719,7 @@ The printed ACK Job runs `ack-readback` from
 `/campaign-root/cycles/REPLACE_CYCLE_ID`. Its campaign-root PVC must use block storage for the active DuckDB ledger and
 cycle checkpoints. OSS holds immutable published evidence; the OSS CSI example
 is not suitable for the active ledger. The mounted state must not point to a
-laptop path. Do not reuse `k8s/alpha-mission-job.example.yaml`: that Job remains
+laptop path. Do not reuse `k8s/campaign-workflow-job.example.yaml`: that Job remains
 the tokenless `campaign-execute` shape, while the controller Job has a distinct
 image and narrow readback ServiceAccount. On ACK, the controller waits for the
 already-approved Campaign Job, reads the exact Job and Pod provenance, and performs every OSS GET with

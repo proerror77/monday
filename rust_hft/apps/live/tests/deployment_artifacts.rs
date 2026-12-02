@@ -15,11 +15,9 @@ use serde::Deserialize;
 const K8S_CONFIG_MAPS: &str = include_str!("../../../deployment/k8s/configmaps.yaml");
 const K8S_TRADING_ENGINE: &str = include_str!("../../../deployment/k8s/trading-engine.yaml");
 const PRODUCTION_CONFIG: &str = include_str!("../../../config/prod/system.yaml");
-const RUST_HFT_DOCKERFILE: &str = include_str!("../../../docker/Dockerfile");
 const TRADING_DOCKERFILE: &str = include_str!("../../../deployment/docker/Dockerfile.trading");
-const ROOT_DOCKERFILE: &str = include_str!("../../../../deploy/Dockerfile.hft");
-const ROOT_COMPOSE: &str = include_str!("../../../../deploy/docker-compose.yml");
-const ROOT_PROMETHEUS: &str = include_str!("../../../../deploy/prometheus/prometheus.yml");
+const TRADING_PROMETHEUS: &str =
+    include_str!("../../../deployment/docker/prometheus/prometheus.yml");
 const TRADING_COMPOSE: &str = include_str!("../../../deployment/docker/docker-compose.yml");
 const DEPLOY_SCRIPT: &str = include_str!("../../../deployment/scripts/deploy.sh");
 
@@ -225,41 +223,21 @@ fn docker_artifacts_enforce_the_live_runtime_contract() {
         "/readiness",
     ];
 
-    for (label, content) in [
-        ("rust_hft/docker/Dockerfile", RUST_HFT_DOCKERFILE),
-        (
-            "rust_hft/deployment/docker/Dockerfile.trading",
-            TRADING_DOCKERFILE,
-        ),
-    ] {
-        assert_text_contract(
-            label,
-            content,
-            &runtime_image_required,
-            &runtime_image_forbidden,
-        );
-    }
-
     assert_text_contract(
-        "deploy/Dockerfile.hft",
-        ROOT_DOCKERFILE,
-        &[
-            "curl",
-            "http://localhost:9090/health",
-            "EXPOSE 9090 9092",
-            "USER hft",
-        ],
-        &["EXPOSE 9090 9091 9092", "/readiness"],
+        "rust_hft/deployment/docker/Dockerfile.trading",
+        TRADING_DOCKERFILE,
+        &runtime_image_required,
+        &runtime_image_forbidden,
     );
     assert_text_contract(
-        "deploy/docker-compose.yml",
-        ROOT_COMPOSE,
+        "rust_hft/deployment/docker/docker-compose.yml",
+        TRADING_COMPOSE,
         &["19090:9090"],
         &["command: [\"hft-live\"", "command: [\"hft-paper\""],
     );
     assert_text_contract(
-        "deploy/prometheus/prometheus.yml",
-        ROOT_PROMETHEUS,
+        "rust_hft/deployment/docker/prometheus/prometheus.yml",
+        TRADING_PROMETHEUS,
         &["trader:9090"],
         &["trader:8080"],
     );
@@ -270,15 +248,12 @@ fn docker_artifacts_enforce_the_live_runtime_contract() {
         "--deployment-feedback-key-id",
         "/run/secrets/hft/feedback-signing-key.hex",
     ];
-    for (label, content) in [
-        ("deploy/docker-compose.yml", ROOT_COMPOSE),
-        (
-            "rust_hft/deployment/docker/docker-compose.yml",
-            TRADING_COMPOSE,
-        ),
-    ] {
-        assert_text_contract(label, content, &compose_required, &[]);
-    }
+    assert_text_contract(
+        "rust_hft/deployment/docker/docker-compose.yml",
+        TRADING_COMPOSE,
+        &compose_required,
+        &[],
+    );
 }
 
 #[test]
@@ -306,6 +281,10 @@ fn kubernetes_artifacts_enforce_the_live_runtime_contract() {
             "/app/state/audit.jsonl",
             "/app/state/feedback.jsonl",
             "/app/secrets/feedback-signing-key.hex",
+            "serviceAccountName: hft-trading",
+            "eks.amazonaws.com/role-arn: arn:aws:iam::${AWS_ACCOUNT_ID}:role/hft-trading-role",
+            "claimName: models-pvc",
+            "storageClassName: efs",
             "claimName: runtime-state-pvc",
             "prometheus.io/port: \"9090\"",
             "HFT_GRPC_AUTH_TOKEN",
@@ -314,6 +293,38 @@ fn kubernetes_artifacts_enforce_the_live_runtime_contract() {
         ],
         &["path: /ready", "containerPort: 9091", "BITGET_API_SECRET"],
     );
+    let mut resources = Vec::new();
+    for doc in serde_yaml::Deserializer::from_str(K8S_TRADING_ENGINE) {
+        let value = serde_yaml::Value::deserialize(doc).expect("valid trading-engine yaml doc");
+        if value.is_null() {
+            continue;
+        }
+        let kind = value
+            .get("kind")
+            .and_then(serde_yaml::Value::as_str)
+            .expect("k8s resource kind");
+        let name = value
+            .get("metadata")
+            .and_then(|m| m.get("name"))
+            .and_then(serde_yaml::Value::as_str)
+            .expect("k8s resource metadata.name");
+        resources.push(format!("{kind}/{name}"));
+    }
+    for required_resource in [
+        "Deployment/trading-engine",
+        "Service/trading-engine",
+        "PodDisruptionBudget/trading-engine-pdb",
+        "PersistentVolumeClaim/models-pvc",
+        "PersistentVolumeClaim/runtime-state-pvc",
+        "ServiceAccount/hft-trading",
+        "Role/hft-trading-role",
+        "RoleBinding/hft-trading-binding",
+    ] {
+        assert!(
+            resources.iter().any(|r| r == required_resource),
+            "trading-engine.yaml must define {required_resource}; found {resources:?}"
+        );
+    }
     assert_eq!(K8S_TRADING_ENGINE.matches("path: /health").count(), 2);
     assert_eq!(K8S_TRADING_ENGINE.matches("path: /readiness").count(), 1);
     assert_text_contract(
@@ -348,20 +359,12 @@ fn deployment_script_requires_external_authority_and_secrets() {
 
 #[test]
 fn compose_files_have_unique_published_host_ports() {
-    for (label, compose) in [
-        ("deploy/docker-compose.yml", ROOT_COMPOSE),
-        (
-            "rust_hft/deployment/docker/docker-compose.yml",
-            TRADING_COMPOSE,
-        ),
-    ] {
-        let duplicates = duplicate_published_host_ports(compose);
-        assert!(
-            duplicates.is_empty(),
-            "{label} publishes duplicate host ports: {}",
-            duplicates.join(", ")
-        );
-    }
+    let duplicates = duplicate_published_host_ports(TRADING_COMPOSE);
+    assert!(
+        duplicates.is_empty(),
+        "rust_hft/deployment/docker/docker-compose.yml publishes duplicate host ports: {}",
+        duplicates.join(", ")
+    );
 }
 
 #[test]

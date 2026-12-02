@@ -63,7 +63,3 @@ node_modules/
 
 # Ignore logs
 *.log
-
-# Ignore ops folder except Dockerfile
-ops/*
-!ops/hft-live.Dockerfile

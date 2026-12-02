@@ -57,8 +57,8 @@ services:
     ports:
       - "9090:9090"
     volumes:
-      - ../../../deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
-      - ../../../deploy/prometheus/alerts:/etc/prometheus/alerts:ro
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/alerts:/etc/prometheus/alerts:ro
       - prometheus-data:/prometheus
     command:
       - '--config.file=/etc/prometheus/prometheus.yml'
@@ -161,70 +161,6 @@ services:
         reservations:
           cpus: '2'
           memory: 4G
-
-  # ============================================
-  # 市場數據層 (可選, 獨立運行)
-  # ============================================
-
-  market-data-bitget:
-    build:
-      context: ../..
-      dockerfile: deployment/docker/Dockerfile.market-data
-      args:
-        EXCHANGE: bitget
-    container_name: hft-market-data-bitget
-    environment:
-      RUST_LOG: info
-      EXCHANGE: bitget
-      REDIS_URL: redis://redis:6379
-      SYMBOLS: BTCUSDT,ETHUSDT
-    depends_on:
-      - redis
-    networks:
-      - hft-network
-    profiles:
-      - market-data
-
-  market-data-binance:
-    build:
-      context: ../..
-      dockerfile: deployment/docker/Dockerfile.market-data
-      args:
-        EXCHANGE: binance
-    container_name: hft-market-data-binance
-    environment:
-      RUST_LOG: info
-      EXCHANGE: binance
-      REDIS_URL: redis://redis:6379
-      SYMBOLS: BTCUSDT,ETHUSDT
-    depends_on:
-      - redis
-    networks:
-      - hft-network
-    profiles:
-      - market-data
-
-  # ============================================
-  # Sentinel 監控 (可選)
-  # ============================================
-
-  sentinel:
-    build:
-      context: ../..
-      dockerfile: deployment/docker/Dockerfile.sentinel
-    container_name: hft-sentinel
-    environment:
-      RUST_LOG: info
-      REDIS_URL: redis://redis:6379
-      MAX_DRAWDOWN_PCT: 5
-      KILL_SWITCH_ENABLED: "true"
-    depends_on:
-      - redis
-      - trading-engine
-    networks:
-      - hft-network
-    profiles:
-      - sentinel
 
 # ============================================
 # 網路和卷
