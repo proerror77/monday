@@ -1,0 +1,27 @@
+experiment_id = "exp004_crypto_14d_300s_recency"
+track = "crypto"
+symbols = ["ZECUSDT", "HYPEUSDT", "SOLUSDT", "ENAUSDT", "DOGEUSDT", "1000PEPEUSDT"]
+train_days = ["2026-11-17", "2026-11-18", "2026-11-19", "2026-11-20", "2026-11-21", "2026-11-22", "2026-11-23", "2026-11-24", "2026-11-25"]
+val_days = ["2026-11-26", "2026-11-27"]
+holdout_days = ["2026-11-28", "2026-11-29", "2026-11-30", "2026-12-01"]
+arch = "gru32"
+horizon_secs = 300
+seeds = [42, 1337, 2026]
+epochs = 6
+recency_half_life_days = 4.0
+cls_hurdle_bps = 28.0
+maker_fee_bps = 2.0
+taker_fee_bps = 5.5
+clip_usd = 25.0
+exit_mode = "HardSLFlowTrail"
+
+[gate]
+min_holdout_days = 4
+min_net_pnl_usd = 0.0
+min_pos_symbol_ratio = 0.60
+require_positive_ex_best_symbol = true
+max_latency_decay_pct = 15.0
+min_taker_gross_bps = 1.0
+min_taker_net_bps = -999.0
+max_worst_symbol_loss_usd = 2.5
+min_pos_day_ratio = 0.50

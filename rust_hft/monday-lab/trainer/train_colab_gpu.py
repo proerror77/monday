@@ -51,7 +51,9 @@ def load_mtcn0036(path: str):
         head = f.read(2)
         rest = f.read()
     raw = gzip.decompress(head + rest) if head == b"\x1f\x8b" else (head + rest)
-    assert raw[:8] == b"MTCN0036", f"Bad magic: {raw[:8]!r}"
+    magic = raw[:8]
+    assert magic in (b"MTCN0036", b"MTCN036B"), f"Bad magic: {magic!r}"
+    row_w = 45 if magic == b"MTCN036B" else 44
     num_parts, num_f, seq_len, stride = struct.unpack_from("<IIII", raw, 8)
     assert num_f == NUM_F
     off = 24
@@ -59,9 +61,9 @@ def load_mtcn0036(path: str):
     for _ in range(num_parts):
         sid, is_val, nf = struct.unpack_from("<III", raw, off)
         off += 12
-        arr = np.frombuffer(raw, dtype="<f4", count=nf * 44, offset=off).reshape(nf, 44).copy()
-        off += nf * 44 * 4
-        parts.append({"symbol_id": int(sid), "is_val": int(is_val), "frames": arr})
+        arr = np.frombuffer(raw, dtype="<f4", count=nf * row_w, offset=off).reshape(nf, row_w).copy()
+        off += nf * row_w * 4
+        parts.append({"symbol_id": int(sid), "is_val": int(is_val), "frames": arr, "row_w": row_w})
     return parts
 
 
@@ -114,38 +116,48 @@ class SiameseDilatedTcn36(nn.Module):
         return torch.stack([0.5 * (p[:, 0] - n[:, 0]), 0.5 * (p[:, 1] + n[:, 2]), 0.5 * (p[:, 2] + n[:, 1])], dim=1)
 
 
-def build_buffers(parts, target_col: int, hurdle_bps: float):
+def build_buffers(parts, target_col: int, hurdle_bps: float, recency_hl_days: float):
     z_chunks = []
     tr_idx, tr_y, tr_yl, tr_ys, tr_w = [], [], [], [], []
     va_idx, va_ret, va_vol, va_burst = [], [], [], []
+    # Find max train day_index for exponential recency weighting
+    max_tr_day = 0.0
+    for p in parts:
+        if p["is_val"] == 0 and p["row_w"] == 45 and len(p["frames"]) > 0:
+            max_tr_day = max(max_tr_day, float(p["frames"][0, 8]))
+
     base = 0
     for p in parts:
         fr = p["frames"]
+        rw = p["row_w"]
+        z_off = 9 if rw == 45 else 8
         n = fr.shape[0]
         if n <= SEQ_LEN + 200:
             continue
         rel_sec = fr[:, 0]
         vol = np.clip(fr[:, 1], 4.0, 60.0)
         ret = fr[:, target_col]
-        z_chunks.append(np.ascontiguousarray(fr[:, 8:44], dtype=np.float32))
+        z_chunks.append(np.ascontiguousarray(fr[:, z_off : z_off + NUM_F], dtype=np.float32))
         valid = np.arange(SEQ_LEN - 1, n)
         m_ok = (rel_sec[valid] >= 900.0) & np.isfinite(ret[valid])
         if p["is_val"] == 0:
             iv = valid[m_ok]
             if len(iv) > 0:
                 u = np.clip(ret[iv] / vol[iv], -6.0, 6.0)
+                day_idx = float(fr[0, 8]) if rw == 45 else max_tr_day
+                rec_w = (2.0 ** (-(max_tr_day - day_idx) / max(recency_hl_days, 0.5))) if recency_hl_days > 0 else 1.0
                 tr_idx.append(iv + base)
                 tr_y.append(u.astype(np.float32))
                 tr_yl.append((ret[iv] >= hurdle_bps).astype(np.float32))
                 tr_ys.append((ret[iv] <= -hurdle_bps).astype(np.float32))
-                tr_w.append(np.clip(0.5 + 0.5 * np.abs(u), 0.5, 3.0).astype(np.float32))
+                tr_w.append((np.clip(0.5 + 0.5 * np.abs(u), 0.5, 3.0) * rec_w).astype(np.float32))
         else:
             iv = valid[m_ok]
             if len(iv) > 0:
                 va_idx.append(iv + base)
                 va_ret.append(ret[iv].astype(np.float32))
                 va_vol.append(vol[iv].astype(np.float32))
-                va_burst.append(fr[iv, 8 + 32].astype(np.float32))
+                va_burst.append(fr[iv, z_off + 32].astype(np.float32))
         base += n
     return (
         np.concatenate(z_chunks, axis=0),
@@ -193,19 +205,20 @@ def calibrate_thresholds(u_out, pl_out, ps_out, va_ret, va_vol, va_burst, maker_
     dir_ret = np.sign(u_out) * va_ret - 2.0 * maker_fee_bps
 
     best_sc = -1e18
-    best = {"u_thresh": 0.45, "prob_edge": 0.14, "prob_floor": 0.22, "bps_hurdle": 18.0, "pred_bps_mult": round(mult, 4), "val_avg_bps": 0.0, "val_wr": 0.0, "val_n": 0}
-    u_qs = [float(np.quantile(np.abs(u_out), q)) for q in (0.96, 0.975, 0.985, 0.992)]
+    best = {"u_thresh": 0.45, "prob_edge": 0.14, "prob_floor": 0.22, "bps_hurdle": 22.0, "pred_bps_mult": round(mult, 4), "val_avg_bps": 0.0, "val_wr": 0.0, "val_n": 0}
+    u_qs = [float(np.quantile(np.abs(u_out), q)) for q in (0.97, 0.985, 0.992, 0.996)]
+    bps_grid = (18.0, 24.0, 30.0, 36.0) if maker_fee_bps >= 1.5 else (14.0, 18.0, 22.0, 26.0)
     for u_th in u_qs:
-        for pe_th in (0.10, 0.14, 0.18, 0.22):
-            for bps_h in (12.0, 16.0, 20.0, 24.0):
+        for pe_th in (0.12, 0.16, 0.20, 0.24):
+            for bps_h in bps_grid:
                 mask = (np.abs(u_out) >= u_th) & (pe >= pe_th) & (pdir >= 0.22) & (scaled >= bps_h) & (va_burst >= 0.0)
                 cnt = int(mask.sum())
-                if cnt < 100:
+                if cnt < 80:
                     continue
                 r = dir_ret[mask]
                 avg = float(r.mean())
                 wr = float((r > 0.0).mean())
-                sc = avg * math.sqrt(min(cnt, 2500))
+                sc = avg * math.sqrt(min(cnt, 2000))
                 if sc > best_sc:
                     best_sc = sc
                     best = {
@@ -229,11 +242,17 @@ def main():
     print(f"[MONDAY LITE v3 GPU TRAINER] device={gpu_name} cfg={cfg}", flush=True)
 
     parts = load_mtcn0036("/content/dev_36f.bin.gz")
-    tcol = 4 if int(cfg["horizon_secs"]) == 60 else 5
+    rw = parts[0]["row_w"]
+    h_sec = int(cfg["horizon_secs"])
+    if rw == 45:
+        tcol = {15: 2, 60: 3, 180: 4, 300: 5}[h_sec]
+    else:
+        tcol = 4 if h_sec == 60 else 5
     mf = float(cfg["maker_fee_bps"])
-    hurdle = 10.0 if tcol == 4 else (14.0 if mf >= 1.5 else 10.0)
+    hurdle = float(cfg.get("cls_hurdle_bps", 20.0 if h_sec >= 180 else 12.0))
+    rec_hl = float(cfg.get("recency_half_life_days", 4.0))
 
-    z_all, tr_idx, tr_y, tr_yl, tr_ys, tr_w, va_idx, va_ret, va_vol, va_burst = build_buffers(parts, tcol, hurdle)
+    z_all, tr_idx, tr_y, tr_yl, tr_ys, tr_w, va_idx, va_ret, va_vol, va_burst = build_buffers(parts, tcol, hurdle, rec_hl)
     print(f"[DATA] train_rows={len(tr_idx):,} | val_rows={len(va_idx):,} | parts={len(parts)}", flush=True)
 
     z_gpu = torch.from_numpy(z_all).to(device)

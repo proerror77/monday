@@ -38,7 +38,7 @@ struct Cli {
 struct PartitionOut {
     symbol_id: u32,
     is_val: u32,
-    frames: Vec<[f32; 44]>,
+    frames: Vec<[f32; 45]>, // 0=rel_sec, 1=vol_1m, 2=r15, 3=r60, 4=r180, 5=r300, 6=log_mid_bps, 7=spread_bps, 8=day_idx, 9..45=z[36]
 }
 
 fn process_partition(
@@ -48,6 +48,7 @@ fn process_partition(
     day: &str,
     sym_id: u32,
     is_val: u32,
+    day_index: u32,
 ) -> Result<PartitionOut, String> {
     let tick = load_tick_size(data_dir, sym);
     let inv_tick = 1.0 / tick;
@@ -127,16 +128,17 @@ fn process_partition(
                 f32::NAN
             }
         };
-        let mut row = [0.0f32; 44];
+        let mut row = [0.0f32; 45];
         row[0] = fr.rel_sec as f32;
         row[1] = fr.vol_1m as f32;
-        row[2] = fwd_ret(8, 22);
-        row[3] = fwd_ret(15, 38);
-        row[4] = fwd_ret(30, 72);
-        row[5] = fwd_ret(90, 210);
+        row[2] = fwd_ret(8, 22);     // ~16s
+        row[3] = fwd_ret(30, 72);    // ~60s
+        row[4] = fwd_ret(90, 210);   // ~180s
+        row[5] = fwd_ret(150, 340);  // ~300s (5-minute large-move target!)
         row[6] = ((fr.mid / m0).ln() * 10_000.0) as f32;
         row[7] = fr.spread_bps as f32;
-        row[8..44].copy_from_slice(&fr.z);
+        row[8] = day_index as f32;
+        row[9..45].copy_from_slice(&fr.z);
         frames.push(row);
     }
 
@@ -148,9 +150,9 @@ struct FactorIcRow {
     idx: usize,
     name: String,
     ic_15s: f64,
-    ic_30s: f64,
     ic_60s: f64,
     ic_180s: f64,
+    ic_300s: f64,
 }
 
 fn compute_ic_audit(parts: &[PartitionOut]) -> Vec<FactorIcRow> {
@@ -165,7 +167,7 @@ fn compute_ic_audit(parts: &[PartitionOut]) -> Vec<FactorIcRow> {
                 if !ret.is_finite() { continue; }
                 let y = (ret / vol).clamp(-5.0, 5.0);
                 for c in 0..NUM_F {
-                    let x = r[8 + c] as f64;
+                    let x = r[9 + c] as f64;
                     if x.is_finite() {
                         sx[c][h] += x; sy[c][h] += y;
                         sxx[c][h] += x * x; syy[c][h] += y * y;
@@ -187,9 +189,9 @@ fn compute_ic_audit(parts: &[PartitionOut]) -> Vec<FactorIcRow> {
             idx: c,
             name: FACTOR_NAMES[c].to_string(),
             ic_15s: (corr(c, 0) * 10_000.0).round() / 10_000.0,
-            ic_30s: (corr(c, 1) * 10_000.0).round() / 10_000.0,
-            ic_60s: (corr(c, 2) * 10_000.0).round() / 10_000.0,
-            ic_180s: (corr(c, 3) * 10_000.0).round() / 10_000.0,
+            ic_60s: (corr(c, 1) * 10_000.0).round() / 10_000.0,
+            ic_180s: (corr(c, 2) * 10_000.0).round() / 10_000.0,
+            ic_300s: (corr(c, 3) * 10_000.0).round() / 10_000.0,
         })
         .collect()
 }
@@ -198,7 +200,7 @@ fn save_mtcn0036(path: &Path, parts: &[PartitionOut]) -> std::io::Result<()> {
     if let Some(p) = path.parent() { fs::create_dir_all(p)?; }
     let f = File::create(path)?;
     let mut w = GzEncoder::new(BufWriter::with_capacity(256 * 1024, f), Compression::fast());
-    w.write_all(b"MTCN0036")?;
+    w.write_all(b"MTCN036B")?; // v2 header: 45 floats/row (includes 300s return + day_index for recency weighting!)
     w.write_all(&(parts.len() as u32).to_le_bytes())?;
     w.write_all(&(NUM_F as u32).to_le_bytes())?;
     w.write_all(&(SEQ_LEN as u32).to_le_bytes())?;
@@ -223,22 +225,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut tasks = Vec::new();
     for (sid, s) in syms.iter().enumerate() {
-        for d in &days {
+        for (did, d) in days.iter().enumerate() {
             let ob_path = cli.data_dir.join(format!("{s}_{d}_ob200.zip"));
             if !ob_path.exists() {
                 eprintln!("[SKIP MISSING] {}", ob_path.display());
                 continue;
             }
             let iv = if val_days.contains(d) { 1u32 } else { 0u32 };
-            tasks.push((s.clone(), d.clone(), sid as u32, iv));
+            tasks.push((s.clone(), d.clone(), sid as u32, iv, did as u32));
         }
     }
 
     let results: Vec<PartitionOut> = tasks
         .into_par_iter()
-        .filter_map(|(s, d, sid, iv)| match process_partition(&cli.data_dir, &cli.oi_dir, &s, &d, sid, iv) {
+        .filter_map(|(s, d, sid, iv, did)| match process_partition(&cli.data_dir, &cli.oi_dir, &s, &d, sid, iv, did) {
             Ok(r) if r.frames.len() >= 1000 => {
-                eprintln!("[36F] {s:12} {d} (val={iv}) | frames={}", r.frames.len());
+                eprintln!("[36F] {s:12} {d} (day={did}, val={iv}) | frames={}", r.frames.len());
                 Some(r)
             }
             Ok(r) => {

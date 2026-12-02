@@ -85,9 +85,13 @@ pub struct ExperimentSpec {
     pub val_days: Vec<String>,
     pub holdout_days: Vec<String>,
     pub arch: String,        // "gru32" or "tcn"
-    pub horizon_secs: u64,   // 60 or 180
+    pub horizon_secs: u64,   // 60, 180, or 300
     pub seeds: Vec<u64>,     // e.g. [42, 1337, 2026]
     pub epochs: usize,
+    #[serde(default = "default_recency_hl")]
+    pub recency_half_life_days: f64,
+    #[serde(default = "default_cls_hurdle")]
+    pub cls_hurdle_bps: f64,
     pub maker_fee_bps: f64,
     pub taker_fee_bps: f64,
     pub clip_usd: f64,
@@ -95,6 +99,9 @@ pub struct ExperimentSpec {
     #[serde(default)]
     pub gate: GateThresholds,
 }
+
+fn default_recency_hl() -> f64 { 4.0 }
+fn default_cls_hurdle() -> f64 { 20.0 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GateThresholds {
