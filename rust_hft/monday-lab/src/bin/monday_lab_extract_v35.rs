@@ -1,59 +1,38 @@
 //! Monday Lite v3.5 Live-Collector 46-Factor Causal Extractor & IC Auditor (`monday_lab_extract_v35`).
 //!
-//! Strictly causal 7-way K-way merge over live Tokyo collector `.ndjson.gz` streams:
-//!   1. `bybit_ob200`           -> L2 orderbook updates (reuses exact `Factor36State`)
-//!   2. `bybit_trades`          -> Bybit public trades (+ BTC lead trades)
-//!   3. `bybit_tickers_oi`      -> Real-time 1s Open Interest, Mark/Index Basis, Funding
-//!   4. `bybit_liquidations`    -> Real-time Bybit `allLiquidation` forced orders
-//!   5. `binance_bookticker`    -> Real-time same-symbol + BTC Binance L1 BBO & OFI
-//!   6. `binance_aggtrade`      -> Real-time same-symbol Binance aggressive taker flow
-//!   7. `binance_liquidations`  -> Real-time Binance `!forceOrder@arr` forced orders
-//!
-//! Emits 46 strictly causal factors (`F00..F35` + 10 exclusive v3.5 live factors `F36..F45`),
-//! computes a 4-horizon (`15s / 60s / 180s / 300s`) volatility-normalized causal IC audit,
-//! and optionally exports an `MTCN0046` compressed training tensor.
+//! Uses the shared `monday_lab::v35` strictly causal 7-way K-way merge engine (with aligned
+//! Bybit/Binance liquidation market-impact signs) to emit:
+//!   - 46-factor 4-horizon (`15s / 60s / 180s / 300s`) causal IC audit JSON
+//!   - Optional `MTCN0046` compressed training tensor (with `day_index` + `is_val` split per day!)
 
-use std::cmp::Ordering;
-use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, BufWriter, Write};
-use std::path::{Path, PathBuf};
+use std::io::{BufWriter, Write};
+use std::path::PathBuf;
 
 use clap::Parser;
-use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
+use monday_lab::v35::*;
 use monday_lab::*;
 use serde::Serialize;
 use serde_json::Value;
-
-pub const NUM_F46: usize = 46;
-
-pub const EXTRA_FACTOR_NAMES: [&str; 10] = [
-    "F36_RT_OI_Delta_10s",
-    "F37_RT_OI_Signed_Flow_30s",
-    "F38_RT_Basis_1s",
-    "F39_Bybit_Liq_Imb_15s",
-    "F40_Bybit_Liq_DepthPen_60s",
-    "F41_Binance_Lead_Gap_5s",
-    "F42_Binance_Lead_OFI_5s",
-    "F43_Binance_AggTrade_Imb_5s",
-    "F44_Binance_Liq_Imb_15s",
-    "F45_CrossVenue_Liq_Resonance_30s",
-];
 
 #[derive(Parser, Debug)]
 struct Cli {
     /// Root directory containing YYYY-MM-DD folders of `.ndjson.gz` files.
     #[arg(long)]
     raw_dir: PathBuf,
-    /// Comma-separated target Crypto symbols to audit/extract (e.g. ZECUSDT,HYPEUSDT,SOLUSDT,ENAUSDT,DOGEUSDT,1000PEPEUSDT).
+    /// Comma-separated target Crypto symbols (e.g. ZECUSDT,HYPEUSDT,SOLUSDT,ENAUSDT,DOGEUSDT,1000PEPEUSDT).
     #[arg(long)]
     symbols: String,
     /// Optional comma-separated YYYY-MM-DD dates (empty = auto-discover all date folders).
     #[arg(long, default_value = "")]
     dates: String,
-    /// Skip the most recent N hours (default 1 to avoid currently open gzip files if live).
+    /// Optional comma-separated YYYY-MM-DD validation dates (marked `is_val=1` in MTCN0046 export).
+    #[arg(long, default_value = "")]
+    val_dates: String,
+    /// Skip the most recent N hours (e.g. 1 to avoid currently open gzip files if live).
     #[arg(long, default_value_t = 0)]
     skip_latest_hours: usize,
     /// Output JSON path for the 46-factor 4-horizon IC audit.
@@ -64,474 +43,9 @@ struct Cli {
     export_mtcn46: Option<PathBuf>,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum StreamKind {
-    BybitOb,
-    BybitTrades,
-    BybitTickers,
-    BybitLiq,
-    BinanceBbo,
-    BinanceAggTrade,
-    BinanceLiq,
-}
-
-const STREAM_SPECS: [(&str, StreamKind); 7] = [
-    ("bybit_ob200", StreamKind::BybitOb),
-    ("bybit_trades", StreamKind::BybitTrades),
-    ("bybit_tickers_oi", StreamKind::BybitTickers),
-    ("bybit_liquidations", StreamKind::BybitLiq),
-    ("binance_bookticker", StreamKind::BinanceBbo),
-    ("binance_aggtrade", StreamKind::BinanceAggTrade),
-    ("binance_liquidations", StreamKind::BinanceLiq),
-];
-
-struct StreamReader {
-    kind: StreamKind,
-    rdr: BufReader<GzDecoder<File>>,
-}
-
-struct HeapItem {
-    recv_ms: u64,
-    stream_idx: usize,
-    line: String,
-}
-
-impl Eq for HeapItem {}
-impl PartialEq for HeapItem {
-    fn eq(&self, other: &Self) -> bool {
-        self.recv_ms == other.recv_ms && self.stream_idx == other.stream_idx
-    }
-}
-impl Ord for HeapItem {
-    fn cmp(&self, other: &Self) -> Ordering {
-        // Min-heap by recv_ms, tie-break by stream_idx
-        other
-            .recv_ms
-            .cmp(&self.recv_ms)
-            .then_with(|| other.stream_idx.cmp(&self.stream_idx))
-    }
-}
-impl PartialOrd for HeapItem {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-fn read_next_valid_line(sr: &mut StreamReader) -> Option<(u64, String)> {
-    let mut line = String::with_capacity(2048);
-    loop {
-        line.clear();
-        match sr.rdr.read_line(&mut line) {
-            Ok(0) | Err(_) => return None, // Graceful EOF even on partially written gz
-            Ok(_) => {
-                if let Some(r) = extract_u64_field(&line, "\"r\":") {
-                    return Some((r, line));
-                }
-            }
-        }
-    }
-}
-
-fn default_tick_for_symbol(sym: &str) -> f64 {
-    match sym {
-        "BTCUSDT" => 0.1,
-        "ETHUSDT" | "ZECUSDT" => 0.01,
-        "SOLUSDT" => 0.01,
-        "HYPEUSDT" => 0.001,
-        "ENAUSDT" => 0.0001,
-        "DOGEUSDT" => 0.00001,
-        "1000PEPEUSDT" => 0.0000001,
-        "XRPUSDT" | "ADAUSDT" | "SUIUSDT" => 0.0001,
-        _ => 0.0001,
-    }
-}
-
-fn json_f64(v: &Value, key: &str) -> Option<f64> {
-    let x = v.get(key)?;
-    if let Some(f) = x.as_f64() {
-        Some(f)
-    } else if let Some(s) = x.as_str() {
-        s.parse::<f64>().ok()
-    } else {
-        None
-    }
-}
-
-struct LiveExtraState {
-    // 1s Real-time OI & Basis
-    oi_hist: VecDeque<(u64, f64)>,
-    mid_hist: VecDeque<(u64, f64)>,
-    cur_oi: f64,
-    cur_mark: f64,
-    cur_index: f64,
-
-    // Bybit liquidations (ts_ms, signed_usd) where Buy(short liq)=+usd, Sell(long liq)=-usd
-    by_liq_15s: VecDeque<(u64, f64)>,
-    by_liq_15s_sum: f64,
-    by_liq_60s: VecDeque<(u64, f64)>,
-    by_liq_60s_sum: f64,
-    by_liq_30s: VecDeque<(u64, f64)>,
-    by_liq_30s_sum: f64,
-    by_vol_15s: VecDeque<(u64, f64)>,
-    by_vol_15s_sum: f64,
-
-    // Binance same-symbol BBO & OFI
-    bn_bid: f64,
-    bn_bid_q: f64,
-    bn_ask: f64,
-    bn_ask_q: f64,
-    bn_has_bbo: bool,
-    bn_ofi_5s: VecDeque<(u64, f64, f64)>, // (ts, ofi, denom)
-    bn_ofi_num: f64,
-    bn_ofi_den: f64,
-    bn_gap_5s: VecDeque<(u64, f64)>,
-    bn_gap_sum: f64,
-
-    // Binance same-symbol aggTrade
-    bn_tr_5s: VecDeque<(u64, f64, f64)>, // (ts, signed_usd, abs_usd)
-    bn_tr_signed: f64,
-    bn_tr_abs: f64,
-
-    // Binance liquidations (same-symbol + BTC spillover)
-    bn_liq_15s: VecDeque<(u64, f64)>,
-    bn_liq_15s_sum: f64,
-    bn_liq_30s: VecDeque<(u64, f64)>,
-    bn_liq_30s_sum: f64,
-
-    // Causal EWMA z-scorers (240s half-life = 4 minutes, matching Factor36State)
-    ez: [EwmaZ; 10],
-}
-
-impl LiveExtraState {
-    fn new() -> Self {
-        Self {
-            oi_hist: VecDeque::with_capacity(128),
-            mid_hist: VecDeque::with_capacity(128),
-            cur_oi: 0.0,
-            cur_mark: 0.0,
-            cur_index: 0.0,
-            by_liq_15s: VecDeque::with_capacity(64),
-            by_liq_15s_sum: 0.0,
-            by_liq_60s: VecDeque::with_capacity(256),
-            by_liq_60s_sum: 0.0,
-            by_liq_30s: VecDeque::with_capacity(128),
-            by_liq_30s_sum: 0.0,
-            by_vol_15s: VecDeque::with_capacity(512),
-            by_vol_15s_sum: 0.0,
-            bn_bid: 0.0,
-            bn_bid_q: 0.0,
-            bn_ask: 0.0,
-            bn_ask_q: 0.0,
-            bn_has_bbo: false,
-            bn_ofi_5s: VecDeque::with_capacity(512),
-            bn_ofi_num: 0.0,
-            bn_ofi_den: 0.0,
-            bn_gap_5s: VecDeque::with_capacity(128),
-            bn_gap_sum: 0.0,
-            bn_tr_5s: VecDeque::with_capacity(512),
-            bn_tr_signed: 0.0,
-            bn_tr_abs: 0.0,
-            bn_liq_15s: VecDeque::with_capacity(64),
-            bn_liq_15s_sum: 0.0,
-            bn_liq_30s: VecDeque::with_capacity(128),
-            bn_liq_30s_sum: 0.0,
-            ez: std::array::from_fn(|_| EwmaZ::new(240.0)),
-        }
-    }
-
-    fn on_bybit_trade_usd(&mut self, ts: u64, usd: f64) {
-        self.by_vol_15s.push_back((ts, usd));
-        self.by_vol_15s_sum += usd;
-        while let Some(&(t, u)) = self.by_vol_15s.front() {
-            if ts.saturating_sub(t) > 15_000 {
-                self.by_vol_15s.pop_front();
-                self.by_vol_15s_sum -= u;
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn on_ticker_oi(&mut self, ts: u64, oi: Option<f64>, mark: Option<f64>, index: Option<f64>) {
-        if let Some(v) = oi {
-            if v > 0.0 {
-                self.cur_oi = v;
-                self.oi_hist.push_back((ts, v));
-                while let Some(&(t, _)) = self.oi_hist.front() {
-                    if ts.saturating_sub(t) > 65_000 {
-                        self.oi_hist.pop_front();
-                    } else {
-                        break;
-                    }
-                }
-            }
-        }
-        if let Some(m) = mark {
-            if m > 0.0 {
-                self.cur_mark = m;
-            }
-        }
-        if let Some(i) = index {
-            if i > 0.0 {
-                self.cur_index = i;
-            }
-        }
-    }
-
-    fn on_bybit_liq(&mut self, ts: u64, signed_usd: f64) {
-        self.by_liq_15s.push_back((ts, signed_usd));
-        self.by_liq_15s_sum += signed_usd;
-        self.by_liq_30s.push_back((ts, signed_usd));
-        self.by_liq_30s_sum += signed_usd;
-        self.by_liq_60s.push_back((ts, signed_usd));
-        self.by_liq_60s_sum += signed_usd;
-    }
-
-    fn on_binance_bbo(&mut self, ts: u64, b: f64, bq: f64, a: f64, aq: f64) {
-        if b <= 0.0 || a <= 0.0 || b >= a {
-            return;
-        }
-        if self.bn_has_bbo {
-            let db = if b > self.bn_bid {
-                bq
-            } else if b < self.bn_bid {
-                -self.bn_bid_q
-            } else {
-                bq - self.bn_bid_q
-            };
-            let da = if a < self.bn_ask {
-                aq
-            } else if a > self.bn_ask {
-                -self.bn_ask_q
-            } else {
-                aq - self.bn_ask_q
-            };
-            let ofi = db - da;
-            let den = bq + aq + 1e-6;
-            self.bn_ofi_5s.push_back((ts, ofi, den));
-            self.bn_ofi_num += ofi;
-            self.bn_ofi_den += den;
-        }
-        self.bn_bid = b;
-        self.bn_bid_q = bq;
-        self.bn_ask = a;
-        self.bn_ask_q = aq;
-        self.bn_has_bbo = true;
-    }
-
-    fn on_binance_aggtrade(&mut self, ts: u64, signed_usd: f64, abs_usd: f64) {
-        self.bn_tr_5s.push_back((ts, signed_usd, abs_usd));
-        self.bn_tr_signed += signed_usd;
-        self.bn_tr_abs += abs_usd;
-    }
-
-    fn on_binance_liq(&mut self, ts: u64, signed_usd: f64) {
-        self.bn_liq_15s.push_back((ts, signed_usd));
-        self.bn_liq_15s_sum += signed_usd;
-        self.bn_liq_30s.push_back((ts, signed_usd));
-        self.bn_liq_30s_sum += signed_usd;
-    }
-
-    fn prune(&mut self, ts: u64) {
-        while let Some(&(t, u)) = self.by_liq_15s.front() {
-            if ts.saturating_sub(t) > 15_000 {
-                self.by_liq_15s.pop_front();
-                self.by_liq_15s_sum -= u;
-            } else {
-                break;
-            }
-        }
-        while let Some(&(t, u)) = self.by_liq_30s.front() {
-            if ts.saturating_sub(t) > 30_000 {
-                self.by_liq_30s.pop_front();
-                self.by_liq_30s_sum -= u;
-            } else {
-                break;
-            }
-        }
-        while let Some(&(t, u)) = self.by_liq_60s.front() {
-            if ts.saturating_sub(t) > 60_000 {
-                self.by_liq_60s.pop_front();
-                self.by_liq_60s_sum -= u;
-            } else {
-                break;
-            }
-        }
-        while let Some(&(t, u)) = self.by_vol_15s.front() {
-            if ts.saturating_sub(t) > 15_000 {
-                self.by_vol_15s.pop_front();
-                self.by_vol_15s_sum -= u;
-            } else {
-                break;
-            }
-        }
-        while let Some(&(t, o, d)) = self.bn_ofi_5s.front() {
-            if ts.saturating_sub(t) > 5_000 {
-                self.bn_ofi_5s.pop_front();
-                self.bn_ofi_num -= o;
-                self.bn_ofi_den -= d;
-            } else {
-                break;
-            }
-        }
-        while let Some(&(t, g)) = self.bn_gap_5s.front() {
-            if ts.saturating_sub(t) > 5_000 {
-                self.bn_gap_5s.pop_front();
-                self.bn_gap_sum -= g;
-            } else {
-                break;
-            }
-        }
-        while let Some(&(t, s, a)) = self.bn_tr_5s.front() {
-            if ts.saturating_sub(t) > 5_000 {
-                self.bn_tr_5s.pop_front();
-                self.bn_tr_signed -= s;
-                self.bn_tr_abs -= a;
-            } else {
-                break;
-            }
-        }
-        while let Some(&(t, u)) = self.bn_liq_15s.front() {
-            if ts.saturating_sub(t) > 15_000 {
-                self.bn_liq_15s.pop_front();
-                self.bn_liq_15s_sum -= u;
-            } else {
-                break;
-            }
-        }
-        while let Some(&(t, u)) = self.bn_liq_30s.front() {
-            if ts.saturating_sub(t) > 30_000 {
-                self.bn_liq_30s.pop_front();
-                self.bn_liq_30s_sum -= u;
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn oi_at_lag(&self, ts: u64, lag_ms: u64) -> Option<f64> {
-        let target = ts.saturating_sub(lag_ms);
-        let mut best: Option<f64> = None;
-        for &(t, v) in &self.oi_hist {
-            if t <= target {
-                best = Some(v);
-            } else {
-                break;
-            }
-        }
-        best
-    }
-
-    fn mid_at_lag(&self, ts: u64, lag_ms: u64) -> Option<f64> {
-        let target = ts.saturating_sub(lag_ms);
-        let mut best: Option<f64> = None;
-        for &(t, v) in &self.mid_hist {
-            if t <= target {
-                best = Some(v);
-            } else {
-                break;
-            }
-        }
-        best
-    }
-
-    /// Compute the 10 causal v3.5 live factors at a 2s book snapshot.
-    fn snapshot_10f(&mut self, ts: u64, by_mid: f64, top20_depth_usd: f64) -> [f32; 10] {
-        self.prune(ts);
-        self.mid_hist.push_back((ts, by_mid));
-        while let Some(&(t, _)) = self.mid_hist.front() {
-            if ts.saturating_sub(t) > 65_000 {
-                self.mid_hist.pop_front();
-            } else {
-                break;
-            }
-        }
-
-        // F36: Real-time 10s OI delta (bps)
-        let f36_raw = if self.cur_oi > 0.0 {
-            if let Some(prev) = self.oi_at_lag(ts, 10_000) {
-                ((self.cur_oi / prev) - 1.0) * 10_000.0
-            } else {
-                0.0
-            }
-        } else {
-            0.0
-        };
-
-        // F37: Real-time 30s signed OI flow (sign(ret_30s) * oi_delta_30s_bps)
-        let f37_raw = if self.cur_oi > 0.0 {
-            let oi_d30 = self
-                .oi_at_lag(ts, 30_000)
-                .map(|p| ((self.cur_oi / p) - 1.0) * 10_000.0)
-                .unwrap_or(0.0);
-            let ret_30 = self
-                .mid_at_lag(ts, 30_000)
-                .map(|m| ((by_mid / m) - 1.0) * 10_000.0)
-                .unwrap_or(0.0);
-            oi_d30 * ret_30.signum()
-        } else {
-            0.0
-        };
-
-        // F38: Real-time 1s Mark-Index basis (bps)
-        let f38_raw = if self.cur_mark > 0.0 && self.cur_index > 0.0 {
-            ((self.cur_mark / self.cur_index) - 1.0) * 10_000.0
-        } else {
-            0.0
-        };
-
-        // F39: Bybit 15s liquidation imbalance normalized by 15s trade volume
-        let f39_raw = self.by_liq_15s_sum / (self.by_vol_15s_sum.max(0.0) + 1_000.0);
-
-        // F40: Bybit 60s liquidation penetration vs live L2 top-20 USD depth
-        let f40_raw = self.by_liq_60s_sum / (top20_depth_usd.max(0.0) + 2_000.0);
-
-        // F41: Binance same-symbol lead mid gap vs Bybit mid (bps, 5s smoothed)
-        let f41_raw = if self.bn_has_bbo && by_mid > 0.0 {
-            let bn_mid = 0.5 * (self.bn_bid + self.bn_ask);
-            let gap_bps = ((bn_mid / by_mid) - 1.0) * 10_000.0;
-            self.bn_gap_5s.push_back((ts, gap_bps));
-            self.bn_gap_sum += gap_bps;
-            self.bn_gap_sum / (self.bn_gap_5s.len() as f64)
-        } else {
-            0.0
-        };
-
-        // F42: Binance same-symbol 5s L1 OFI
-        let f42_raw = if self.bn_ofi_den > 1e-6 {
-            self.bn_ofi_num / self.bn_ofi_den
-        } else {
-            0.0
-        };
-
-        // F43: Binance same-symbol 5s aggTrade imbalance
-        let f43_raw = self.bn_tr_signed / (self.bn_tr_abs.max(0.0) + 1_000.0);
-
-        // F44: Binance 15s liquidation signed shock (log-compressed USD)
-        let f44_raw = self.bn_liq_15s_sum.signum() * (1.0 + self.bn_liq_15s_sum.abs() / 1_000.0).ln();
-
-        // F45: Cross-venue 30s liquidation resonance (Bybit + Binance signed pressure)
-        let tot30 = self.by_liq_30s_sum + self.bn_liq_30s_sum;
-        let agree_boost = if self.by_liq_30s_sum * self.bn_liq_30s_sum > 0.0 {
-            1.5
-        } else {
-            1.0
-        };
-        let f45_raw = agree_boost * tot30.signum() * (1.0 + tot30.abs() / 2_000.0).ln();
-
-        let raws = [
-            f36_raw, f37_raw, f38_raw, f39_raw, f40_raw, f41_raw, f42_raw, f43_raw, f44_raw,
-            f45_raw,
-        ];
-        let mut out = [0.0f32; 10];
-        for i in 0..10 {
-            out[i] = self.ez[i].update(raws[i]) as f32;
-        }
-        out
-    }
-}
-
 struct Frame46 {
+    day: String,
+    day_index: u32,
     rel_sec: f32,
     vol_1m: f32,
     mid: f64,
@@ -562,7 +76,7 @@ impl SymEngine {
             asks: BTreeMap::new(),
             f36: Factor36State::new(tick, lead_beta, empty_oi),
             extra: LiveExtraState::new(),
-            frames: Vec::with_capacity(32_000),
+            frames: Vec::with_capacity(64_000),
         }
     }
 }
@@ -588,62 +102,6 @@ struct AuditReport46 {
     factors: Vec<FactorIc46Row>,
 }
 
-fn discover_hour_buckets(raw_dir: &Path, date_filter: &[String]) -> Vec<(String, String)> {
-    let mut dates = Vec::new();
-    if let Ok(rd) = fs::read_dir(raw_dir) {
-        for e in rd.flatten() {
-            if e.path().is_dir() {
-                let name = e.file_name().to_string_lossy().to_string();
-                if name.starts_with("20") && (date_filter.is_empty() || date_filter.contains(&name)) {
-                    dates.push(name);
-                }
-            }
-        }
-    }
-    dates.sort();
-
-    let mut buckets = Vec::new();
-    for d in dates {
-        let dp = raw_dir.join(&d);
-        let mut hours = std::collections::BTreeSet::new();
-        if let Ok(rd) = fs::read_dir(&dp) {
-            for e in rd.flatten() {
-                let fnm = e.file_name().to_string_lossy().to_string();
-                if let Some(stem) = fnm.strip_suffix(".ndjson.gz") {
-                    if let Some(pos) = stem.rfind('_') {
-                        let hh = &stem[pos + 1..];
-                        if hh.len() == 2 && hh.chars().all(|c| c.is_ascii_digit()) {
-                            hours.insert(hh.to_string());
-                        }
-                    }
-                }
-            }
-        }
-        for hh in hours {
-            buckets.push((d.clone(), hh));
-        }
-    }
-    buckets
-}
-
-fn extract_topic_symbol<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
-    let p = line.find(prefix)?;
-    let rest = &line[p + prefix.len()..];
-    let end = rest.find('"')?;
-    Some(&rest[..end])
-}
-
-fn top20_depth_usd(bids: &BTreeMap<i64, f64>, asks: &BTreeMap<i64, f64>, tick: f64) -> f64 {
-    let mut sum = 0.0;
-    for (&pt, &q) in bids.iter().rev().take(20) {
-        sum += (pt as f64) * tick * q;
-    }
-    for (&pt, &q) in asks.iter().take(20) {
-        sum += (pt as f64) * tick * q;
-    }
-    sum
-}
-
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     let syms: Vec<String> = cli
@@ -658,15 +116,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
+    let val_dates: Vec<String> = cli
+        .val_dates
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
 
     let mut buckets = discover_hour_buckets(&cli.raw_dir, &date_filter);
     if cli.skip_latest_hours > 0 && buckets.len() > cli.skip_latest_hours {
         let keep = buckets.len() - cli.skip_latest_hours;
         buckets.truncate(keep);
     }
+
+    // Assign monotonic 0-based day_index per discovered calendar date (for recency decay weighting)
+    let mut unique_days: Vec<String> = buckets.iter().map(|(d, _)| d.clone()).collect();
+    unique_days.sort();
+    unique_days.dedup();
+    let day_idx_map: HashMap<String, u32> = unique_days
+        .iter()
+        .enumerate()
+        .map(|(i, d)| (d.clone(), i as u32))
+        .collect();
+
     eprintln!(
-        "[v3.5] Discovered {} hour buckets for {} symbols: {:?}",
+        "[v3.5] Discovered {} hour buckets across {} days for {} symbols: {:?}",
         buckets.len(),
+        unique_days.len(),
         syms.len(),
         syms
     );
@@ -686,48 +162,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut a_buf = Vec::with_capacity(256);
 
     for (day, hh) in &buckets {
-        let mut readers: Vec<StreamReader> = Vec::new();
-        let mut heap: BinaryHeap<HeapItem> = BinaryHeap::new();
-
-        for &(prefix, kind) in &STREAM_SPECS {
-            let p = cli
-                .raw_dir
-                .join(day)
-                .join(format!("{prefix}_{hh}.ndjson.gz"));
-            if let Ok(f) = File::open(&p) {
-                let mut sr = StreamReader {
-                    kind,
-                    rdr: BufReader::with_capacity(128 * 1024, GzDecoder::new(f)),
-                };
-                if let Some((r, line)) = read_next_valid_line(&mut sr) {
-                    let sidx = readers.len();
-                    readers.push(sr);
-                    heap.push(HeapItem {
-                        recv_ms: r,
-                        stream_idx: sidx,
-                        line,
-                    });
-                }
-            }
-        }
-
+        let cur_day_idx = *day_idx_map.get(day).unwrap_or(&0);
         let mut hour_msgs = 0u64;
-        while let Some(item) = heap.pop() {
-            let kind = readers[item.stream_idx].kind;
-            if let Some((nr, nline)) = read_next_valid_line(&mut readers[item.stream_idx]) {
-                heap.push(HeapItem {
-                    recv_ms: nr,
-                    stream_idx: item.stream_idx,
-                    line: nline,
-                });
-            }
+        for (kind, recv_ms, line) in HourMergeIter::open(&cli.raw_dir, day, hh) {
             hour_msgs += 1;
-            let line = &item.line;
-            let recv_ms = item.recv_ms;
-
             match kind {
                 StreamKind::BybitOb => {
-                    let Some(sym) = extract_topic_symbol(line, "\"topic\":\"orderbook.200.") else {
+                    let Some(sym) = extract_topic_symbol(&line, "\"topic\":\"orderbook.200.") else {
                         continue;
                     };
                     let Some(eng) = engines.get_mut(sym) else {
@@ -735,8 +176,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     };
                     *stream_counts.entry("bybit_ob200".into()).or_insert(0) += 1;
                     let is_snap = line.contains("\"type\":\"snapshot\"");
-                    parse_levels_fast(line, "\"b\":[", eng.inv_tick, &mut b_buf);
-                    parse_levels_fast(line, "\"a\":[", eng.inv_tick, &mut a_buf);
+                    parse_levels_fast(&line, "\"b\":[", eng.inv_tick, &mut b_buf);
+                    parse_levels_fast(&line, "\"a\":[", eng.inv_tick, &mut a_buf);
                     if is_snap {
                         eng.bids.clear();
                         eng.asks.clear();
@@ -771,6 +212,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         z46[..NUM_F].copy_from_slice(&fr.z);
                         z46[NUM_F..].copy_from_slice(&z10);
                         eng.frames.push(Frame46 {
+                            day: day.clone(),
+                            day_index: cur_day_idx,
                             rel_sec: fr.rel_sec as f32,
                             vol_1m: fr.vol_1m as f32,
                             mid: fr.mid,
@@ -780,14 +223,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 StreamKind::BybitTrades => {
-                    let Some(sym) = extract_topic_symbol(line, "\"topic\":\"publicTrade.") else {
+                    let Some(sym) = extract_topic_symbol(&line, "\"topic\":\"publicTrade.") else {
                         continue;
                     };
                     let is_btc = sym == "BTCUSDT";
                     if !is_btc && !engines.contains_key(sym) {
                         continue;
                     }
-                    let Ok(v) = serde_json::from_str::<Value>(line) else {
+                    let Ok(v) = serde_json::from_str::<Value>(&line) else {
                         continue;
                     };
                     let Some(arr) = v.pointer("/d/data").and_then(|x| x.as_array()) else {
@@ -821,33 +264,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 StreamKind::BybitTickers => {
-                    let Some(sym) = extract_topic_symbol(line, "\"topic\":\"tickers.") else {
+                    let Some(sym) = extract_topic_symbol(&line, "\"topic\":\"tickers.") else {
                         continue;
                     };
                     let Some(eng) = engines.get_mut(sym) else {
                         continue;
                     };
-                    let Ok(v) = serde_json::from_str::<Value>(line) else {
+                    let Ok(v) = serde_json::from_str::<Value>(&line) else {
                         continue;
                     };
                     let Some(d) = v.pointer("/d/data") else {
                         continue;
                     };
                     *stream_counts.entry("bybit_tickers_oi".into()).or_insert(0) += 1;
-                    let oi = json_f64(d, "openInterest");
-                    let mark = json_f64(d, "markPrice");
-                    let index = json_f64(d, "indexPrice");
-                    eng.extra.on_ticker_oi(recv_ms, oi, mark, index);
+                    eng.extra.on_ticker_oi(
+                        recv_ms,
+                        json_f64(d, "openInterest"),
+                        json_f64(d, "markPrice"),
+                        json_f64(d, "indexPrice"),
+                    );
                 }
                 StreamKind::BybitLiq => {
-                    let Some(sym) = extract_topic_symbol(line, "\"topic\":\"allLiquidation.") else {
+                    let Some(sym) = extract_topic_symbol(&line, "\"topic\":\"allLiquidation.") else {
                         continue;
                     };
                     let is_btc = sym == "BTCUSDT";
                     if !is_btc && !engines.contains_key(sym) {
                         continue;
                     }
-                    let Ok(v) = serde_json::from_str::<Value>(line) else {
+                    let Ok(v) = serde_json::from_str::<Value>(&line) else {
                         continue;
                     };
                     let Some(arr) = v.pointer("/d/data").and_then(|x| x.as_array()) else {
@@ -862,13 +307,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         if px <= 0.0 || qty <= 0.0 {
                             continue;
                         }
-                        // Buy side liquidation = forced buy (short squeezed, upward impulse);
-                        // Sell side liquidation = forced sell (long liquidated, downward impulse).
-                        let sign = if t.get("S").and_then(|x| x.as_str()) == Some("Buy") {
-                            1.0
-                        } else {
-                            -1.0
-                        };
+                        // Aligned Market Execution Impact Sign (Buy=long liq -> -1.0; Sell=short liq -> +1.0)
+                        let sign = bybit_liq_impact_sign(t.get("S").and_then(|x| x.as_str()));
                         let signed_usd = sign * px * qty;
                         if let Some(eng) = engines.get_mut(sym) {
                             eng.extra.on_bybit_liq(recv_ms, signed_usd);
@@ -876,7 +316,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         if is_btc {
                             for (k, eng) in engines.iter_mut() {
                                 if k != "BTCUSDT" {
-                                    // BTC liquidation spillover weighted 0.25x
                                     eng.extra.on_bybit_liq(recv_ms, 0.25 * signed_usd);
                                 }
                             }
@@ -884,7 +323,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 StreamKind::BinanceBbo => {
-                    let Ok(v) = serde_json::from_str::<Value>(line) else {
+                    let Ok(v) = serde_json::from_str::<Value>(&line) else {
                         continue;
                     };
                     let Some(d) = v.pointer("/d/data") else {
@@ -899,14 +338,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     *stream_counts
                         .entry("binance_bookticker".into())
                         .or_insert(0) += 1;
-                    let b = json_f64(d, "b").unwrap_or(0.0);
-                    let bq = json_f64(d, "B").unwrap_or(0.0);
-                    let a = json_f64(d, "a").unwrap_or(0.0);
-                    let aq = json_f64(d, "A").unwrap_or(0.0);
-                    eng.extra.on_binance_bbo(recv_ms, b, bq, a, aq);
+                    eng.extra.on_binance_bbo(
+                        recv_ms,
+                        json_f64(d, "b").unwrap_or(0.0),
+                        json_f64(d, "B").unwrap_or(0.0),
+                        json_f64(d, "a").unwrap_or(0.0),
+                        json_f64(d, "A").unwrap_or(0.0),
+                    );
                 }
                 StreamKind::BinanceAggTrade => {
-                    let Ok(v) = serde_json::from_str::<Value>(line) else {
+                    let Ok(v) = serde_json::from_str::<Value>(&line) else {
                         continue;
                     };
                     let Some(d) = v.pointer("/d/data") else {
@@ -927,7 +368,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     eng.extra.on_binance_aggtrade(recv_ms, signed, usd);
                 }
                 StreamKind::BinanceLiq => {
-                    let Ok(v) = serde_json::from_str::<Value>(line) else {
+                    let Ok(v) = serde_json::from_str::<Value>(&line) else {
                         continue;
                     };
                     let Some(o) = v.pointer("/d/data/o") else {
@@ -951,11 +392,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if px <= 0.0 || qty <= 0.0 {
                         continue;
                     }
-                    let sign = if o.get("S").and_then(|x| x.as_str()) == Some("BUY") {
-                        1.0
-                    } else {
-                        -1.0
-                    };
+                    let sign = binance_liq_impact_sign(o.get("S").and_then(|x| x.as_str()));
                     let signed_usd = sign * px * qty;
                     if let Some(eng) = engines.get_mut(sym) {
                         eng.extra.on_binance_liq(recv_ms, signed_usd);
@@ -973,7 +410,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("[v3.5] Finished {day} {hh}:00 UTC | merged_msgs={hour_msgs}");
     }
 
-    // Compute 4-horizon (15s / 60s / 180s / 300s) causal IC audit across all 46 factors
     let mut sx = [[0.0f64; 4]; NUM_F46];
     let mut sy = [[0.0f64; 4]; NUM_F46];
     let mut sxx = [[0.0f64; 4]; NUM_F46];
@@ -982,11 +418,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut cnt = [[0u64; 4]; NUM_F46];
 
     let mut total_frames = 0usize;
-    let mut ordered_syms: Vec<&String> = syms.iter().collect();
-    ordered_syms.sort();
-
-    // Optional MTCN0046 export (55 floats/row: 9 meta + 46 factors)
-    let mut export_parts: Vec<(u32, Vec<[f32; 55]>)> = Vec::new();
+    // Partition exported MTCN0046 cleanly by (symbol_id, is_val) so train and val never leak across boundary!
+    let mut export_parts: Vec<(u32, u32, Vec<[f32; 55]>)> = Vec::new();
 
     for sym in &syms {
         let Some(eng) = engines.get(sym) else {
@@ -996,26 +429,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         total_frames += n;
         eprintln!("[v3.5] Symbol {sym:12} | 2s_frames={n}");
         let m0 = eng.frames.first().map(|x| x.mid).unwrap_or(1.0).max(1e-12);
-        let mut rows = if cli.export_mtcn46.is_some() {
-            Vec::with_capacity(n)
-        } else {
-            Vec::new()
-        };
+        let mut tr_rows: Vec<[f32; 55]> = Vec::new();
+        let mut va_rows: Vec<[f32; 55]> = Vec::new();
 
         for i in 0..n {
             let fr = &eng.frames[i];
+            let is_val = val_dates.contains(&fr.day);
+            // Strictly prevent forward returns from crossing train -> val boundary!
             let fwd_ret = |step_delta: usize, max_dt: f32| -> f32 {
-                if i + step_delta < n && eng.frames[i + step_delta].rel_sec - fr.rel_sec <= max_dt {
-                    (((eng.frames[i + step_delta].mid / fr.mid) - 1.0) * 10_000.0) as f32
-                } else {
-                    f32::NAN
+                if i + step_delta < n {
+                    let fut = &eng.frames[i + step_delta];
+                    let fut_val = val_dates.contains(&fut.day);
+                    if fut_val == is_val && fut.rel_sec - fr.rel_sec <= max_dt {
+                        return (((fut.mid / fr.mid) - 1.0) * 10_000.0) as f32;
+                    }
                 }
+                f32::NAN
             };
             let rets = [
-                fwd_ret(8, 22.0),    // ~16s
-                fwd_ret(30, 72.0),   // ~60s
-                fwd_ret(90, 210.0),  // ~180s
-                fwd_ret(150, 340.0), // ~300s
+                fwd_ret(8, 22.0),
+                fwd_ret(30, 72.0),
+                fwd_ret(90, 210.0),
+                fwd_ret(150, 340.0),
             ];
 
             if cli.export_mtcn46.is_some() {
@@ -1028,13 +463,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 row[5] = rets[3];
                 row[6] = ((fr.mid / m0).ln() * 10_000.0) as f32;
                 row[7] = fr.spread_bps;
-                row[8] = 0.0; // day_idx placeholder
+                row[8] = fr.day_index as f32;
                 row[9..55].copy_from_slice(&fr.z46);
-                rows.push(row);
+                if is_val {
+                    va_rows.push(row);
+                } else {
+                    tr_rows.push(row);
+                }
             }
 
             if fr.rel_sec < 600.0 {
-                continue; // 10-min warmup
+                continue;
             }
             let vol = (fr.vol_1m as f64).max(4.0);
             for h in 0..4 {
@@ -1056,8 +495,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        if cli.export_mtcn46.is_some() && rows.len() >= 500 {
-            export_parts.push((eng.sym_id, rows));
+        if cli.export_mtcn46.is_some() {
+            if tr_rows.len() >= 256 {
+                export_parts.push((eng.sym_id, 0, tr_rows));
+            }
+            if va_rows.len() >= 256 {
+                export_parts.push((eng.sym_id, 1, va_rows));
+            }
         }
     }
 
@@ -1114,7 +558,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         report.hours_processed,
         report.total_2s_frames
     );
-    println!("--- Top v3.5 Live Factors (F36..F45) ---");
+    println!("--- Top v3.5 Live Factors (F36..F45, Sign-Aligned) ---");
     for f in &report.factors[NUM_F..] {
         println!(
             "  F{:02} {:34} | 15s={:+.4}  60s={:+.4}  180s={:+.4}  300s={:+.4} (n={})",
@@ -1133,9 +577,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         w.write_all(&(NUM_F46 as u32).to_le_bytes())?;
         w.write_all(&(SEQ_LEN as u32).to_le_bytes())?;
         w.write_all(&(STRIDE_SECS as u32).to_le_bytes())?;
-        for (sid, rows) in &export_parts {
+        for (sid, is_val, rows) in &export_parts {
             w.write_all(&sid.to_le_bytes())?;
-            w.write_all(&0u32.to_le_bytes())?; // is_val
+            w.write_all(&is_val.to_le_bytes())?;
             w.write_all(&(rows.len() as u32).to_le_bytes())?;
             for row in rows {
                 for &v in row {

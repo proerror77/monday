@@ -16,6 +16,9 @@ use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub mod sim;
+pub mod v35;
+
 pub const NUM_F: usize = 36;
 pub const SEQ_LEN: usize = 64;
 pub const STRIDE_SECS: usize = 2;
@@ -154,6 +157,9 @@ pub struct ExitCalCfg {
 pub struct ModelBundle {
     pub name: String,
     pub arch: String,
+    /// Input feature dimension (36 for v3 archive, 46 for v3.5 live collector; auto-inferred if omitted)
+    #[serde(default)]
+    pub feature_dim: Option<usize>,
     #[serde(default)]
     pub active_cols: Vec<usize>,
     pub target_col: usize,
@@ -248,7 +254,7 @@ impl Gru36Net {
     }
 
     #[allow(clippy::needless_range_loop)]
-    fn branch(&self, seq: &[[f32; NUM_F]; SEQ_LEN], flip: bool) -> [f32; 3] {
+    fn branch<const F: usize>(&self, seq: &[[f32; F]; SEQ_LEN], flip: bool) -> [f32; 3] {
         let h_sz = self.h;
         let mut h = vec![0.0f32; h_sz];
         let mut h_next = vec![0.0f32; h_sz];
@@ -258,7 +264,8 @@ impl Gru36Net {
 
         for t in 0..SEQ_LEN {
             for (k, &c) in self.active_cols.iter().enumerate() {
-                let sgn = if flip && !UNSIGNED_MASK[c] { -1.0 } else { 1.0 };
+                let is_unsigned = c < v35::NUM_F46 && v35::UNSIGNED_MASK_46[c];
+                let sgn = if flip && !is_unsigned { -1.0 } else { 1.0 };
                 x_cur[k] = seq[t][c] * sgn;
             }
             for r in 0..(3 * h_sz) {
@@ -307,13 +314,21 @@ impl Gru36Net {
         out
     }
 
-    pub fn forward(&self, seq: &[[f32; NUM_F]; SEQ_LEN]) -> (f64, f64, f64) {
+    pub fn forward_dim<const F: usize>(&self, seq: &[[f32; F]; SEQ_LEN]) -> (f64, f64, f64) {
         let p = self.branch(seq, false);
         let n = self.branch(seq, true);
         let u = (0.5 * (p[0] - n[0])).clamp(-8.0, 8.0) as f64;
         let pl = sigmoid_f32(0.5 * (p[1] + n[2])) as f64;
         let ps = sigmoid_f32(0.5 * (p[2] + n[1])) as f64;
         (u, pl, ps)
+    }
+
+    pub fn forward(&self, seq: &[[f32; NUM_F]; SEQ_LEN]) -> (f64, f64, f64) {
+        self.forward_dim(seq)
+    }
+
+    pub fn forward46(&self, seq: &[[f32; v35::NUM_F46]; SEQ_LEN]) -> (f64, f64, f64) {
+        self.forward_dim(seq)
     }
 }
 
@@ -397,13 +412,14 @@ impl Tcn36Net {
     }
 
     #[allow(clippy::needless_range_loop)]
-    fn branch(&self, seq: &[[f32; NUM_F]; SEQ_LEN], flip: bool) -> [f32; 3] {
+    fn branch<const F: usize>(&self, seq: &[[f32; F]; SEQ_LEN], flip: bool) -> [f32; 3] {
         let mut x = vec![vec![0.0f32; SEQ_LEN]; self.h];
         let mut x_last = vec![0.0f32; self.in_c];
         let mut xt = vec![0.0f32; self.in_c];
         for t in 0..SEQ_LEN {
             for (k, &c) in self.active_cols.iter().enumerate() {
-                let sgn = if flip && !UNSIGNED_MASK[c] { -1.0 } else { 1.0 };
+                let is_unsigned = c < v35::NUM_F46 && v35::UNSIGNED_MASK_46[c];
+                let sgn = if flip && !is_unsigned { -1.0 } else { 1.0 };
                 xt[k] = seq[t][c] * sgn;
             }
             if t == SEQ_LEN - 1 {
@@ -450,13 +466,21 @@ impl Tcn36Net {
         out
     }
 
-    pub fn forward(&self, seq: &[[f32; NUM_F]; SEQ_LEN]) -> (f64, f64, f64) {
+    pub fn forward_dim<const F: usize>(&self, seq: &[[f32; F]; SEQ_LEN]) -> (f64, f64, f64) {
         let p = self.branch(seq, false);
         let n = self.branch(seq, true);
         let u = (0.5 * (p[0] - n[0])).clamp(-8.0, 8.0) as f64;
         let pl = sigmoid_f32(0.5 * (p[1] + n[2])) as f64;
         let ps = sigmoid_f32(0.5 * (p[2] + n[1])) as f64;
         (u, pl, ps)
+    }
+
+    pub fn forward(&self, seq: &[[f32; NUM_F]; SEQ_LEN]) -> (f64, f64, f64) {
+        self.forward_dim(seq)
+    }
+
+    pub fn forward46(&self, seq: &[[f32; v35::NUM_F46]; SEQ_LEN]) -> (f64, f64, f64) {
+        self.forward_dim(seq)
     }
 }
 
@@ -466,23 +490,33 @@ pub enum SingleEntryNet {
 }
 
 impl SingleEntryNet {
-    pub fn forward(&self, seq: &[[f32; NUM_F]; SEQ_LEN]) -> (f64, f64, f64) {
+    pub fn forward_dim<const F: usize>(&self, seq: &[[f32; F]; SEQ_LEN]) -> (f64, f64, f64) {
         match self {
-            SingleEntryNet::Gru(g) => g.forward(seq),
-            SingleEntryNet::Tcn(t) => t.forward(seq),
+            SingleEntryNet::Gru(g) => g.forward_dim(seq),
+            SingleEntryNet::Tcn(t) => t.forward_dim(seq),
         }
+    }
+
+    pub fn forward(&self, seq: &[[f32; NUM_F]; SEQ_LEN]) -> (f64, f64, f64) {
+        self.forward_dim(seq)
+    }
+
+    pub fn forward46(&self, seq: &[[f32; v35::NUM_F46]; SEQ_LEN]) -> (f64, f64, f64) {
+        self.forward_dim(seq)
     }
 }
 
-/// Supports both 1-seed and N-seed ensembles natively (equal-weight forecast averaging).
+/// Supports both 1-seed and N-seed ensembles natively (equal-weight forecast averaging),
+/// across both 36F (`v3`) and 46F (`v3.5`) feature tensors.
 pub struct EnsembleEntryModel {
     pub members: Vec<SingleEntryNet>,
 }
 
 impl EnsembleEntryModel {
     pub fn from_bundle(b: &ModelBundle) -> Self {
+        let inferred_dim = b.feature_dim.unwrap_or(NUM_F);
         let cols = if b.active_cols.is_empty() {
-            (0..NUM_F).collect()
+            (0..inferred_dim).collect()
         } else {
             b.active_cols.clone()
         };
@@ -504,16 +538,24 @@ impl EnsembleEntryModel {
         Self { members }
     }
 
-    pub fn forward(&self, seq: &[[f32; NUM_F]; SEQ_LEN]) -> (f64, f64, f64) {
+    pub fn forward_dim<const F: usize>(&self, seq: &[[f32; F]; SEQ_LEN]) -> (f64, f64, f64) {
         let n = self.members.len() as f64;
         let (mut su, mut spl, mut sps) = (0.0, 0.0, 0.0);
         for m in &self.members {
-            let (u, pl, ps) = m.forward(seq);
+            let (u, pl, ps) = m.forward_dim(seq);
             su += u;
             spl += pl;
             sps += ps;
         }
         (su / n, spl / n, sps / n)
+    }
+
+    pub fn forward(&self, seq: &[[f32; NUM_F]; SEQ_LEN]) -> (f64, f64, f64) {
+        self.forward_dim(seq)
+    }
+
+    pub fn forward46(&self, seq: &[[f32; v35::NUM_F46]; SEQ_LEN]) -> (f64, f64, f64) {
+        self.forward_dim(seq)
     }
 }
 
@@ -1341,5 +1383,100 @@ mod tests {
         // Fails latency robustness (50ms loses >15%)
         let v_lat = evaluate_seven_gates(&cfg, 5, 4, 4.5, 3.0, 5, 6, 2.1, 6.2, 1.5, -0.8);
         assert_eq!(v_lat.decision, "REJECT");
+    }
+
+    #[test]
+    fn v35_liquidation_sign_alignment_and_constructive_resonance() {
+        // Long liquidation on BOTH venues must produce negative Market Execution Impact Sign
+        assert_eq!(v35::bybit_liq_impact_sign(Some("Buy")), -1.0);
+        assert_eq!(v35::binance_liq_impact_sign(Some("SELL")), -1.0);
+        // Short squeeze liquidation on BOTH venues must produce positive Market Execution Impact Sign
+        assert_eq!(v35::bybit_liq_impact_sign(Some("Sell")), 1.0);
+        assert_eq!(v35::binance_liq_impact_sign(Some("BUY")), 1.0);
+
+        // Simultaneous long liquidations on Bybit + Binance must constructively boost F45 (1.5x)
+        let mut st_both = v35::LiveExtraState::new();
+        st_both.on_bybit_liq(10_000, v35::bybit_liq_impact_sign(Some("Buy")) * 10_000.0);
+        st_both.on_binance_liq(10_500, v35::binance_liq_impact_sign(Some("SELL")) * 10_000.0);
+        let r_both = st_both.raw_10f(11_000, 100.0, 50_000.0);
+
+        let mut st_single = v35::LiveExtraState::new();
+        st_single.on_bybit_liq(10_000, v35::bybit_liq_impact_sign(Some("Buy")) * 20_000.0);
+        let r_single = st_single.raw_10f(11_000, 100.0, 50_000.0);
+
+        // Same total $20k sell liquidation, but dual-venue resonance is 1.5x stronger!
+        assert!(r_both[3] < 0.0 && r_both[8] < 0.0 && r_both[9] < 0.0);
+        assert!((r_both[9] / r_single[9] - 1.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn siamese_46f_gru_and_tcn_exact_antisymmetry() {
+        use serde_json::json;
+
+        let f46 = v35::NUM_F46;
+        let h = 4usize;
+        let hh = 3usize;
+        let mk_mat = |rows: usize, cols: usize, seed: f64| -> Value {
+            let mut out = Vec::with_capacity(rows);
+            for r in 0..rows {
+                let mut row = Vec::with_capacity(cols);
+                for c in 0..cols {
+                    row.push(json!((((r * 31 + c * 17) as f64 + seed).sin()) * 0.2));
+                }
+                out.push(Value::Array(row));
+            }
+            Value::Array(out)
+        };
+        let mk_vec = |n: usize, seed: f64| -> Value {
+            Value::Array((0..n).map(|i| json!(((i as f64 + seed).cos()) * 0.1)).collect())
+        };
+
+        let mut w_gru = HashMap::new();
+        w_gru.insert("gru.weight_ih_l0".into(), mk_mat(3 * h, f46, 1.0));
+        w_gru.insert("gru.weight_hh_l0".into(), mk_mat(3 * h, h, 2.0));
+        w_gru.insert("gru.bias_ih_l0".into(), mk_vec(3 * h, 3.0));
+        w_gru.insert("gru.bias_hh_l0".into(), mk_vec(3 * h, 4.0));
+        w_gru.insert("fc1.weight".into(), mk_mat(hh, h + f46, 5.0));
+        w_gru.insert("fc1.bias".into(), mk_vec(hh, 6.0));
+        w_gru.insert("fc2.weight".into(), mk_mat(3, hh, 7.0));
+        w_gru.insert("fc2.bias".into(), mk_vec(3, 8.0));
+
+        let bundle = ModelBundle {
+            name: "test_46f_gru".into(),
+            arch: "gru32".into(),
+            feature_dim: Some(f46),
+            active_cols: (0..f46).collect(),
+            target_col: 3,
+            cal: CalCfg {
+                u_thresh: 0.5,
+                prob_edge: 0.1,
+                prob_floor: 0.2,
+                bps_hurdle: 15.0,
+                pred_bps_mult: 3.0,
+            },
+            exit_cal: None,
+            entry_weights: None,
+            ensemble_members: vec![w_gru],
+            exit_weights: None,
+        };
+        let model = EnsembleEntryModel::from_bundle(&bundle);
+
+        let mut seq = [[0.0f32; v35::NUM_F46]; SEQ_LEN];
+        let mut seq_flip = [[0.0f32; v35::NUM_F46]; SEQ_LEN];
+        for t in 0..SEQ_LEN {
+            for c in 0..f46 {
+                let v = (((t * 13 + c * 7) as f32) * 0.17).sin();
+                seq[t][c] = v;
+                seq_flip[t][c] = if v35::UNSIGNED_MASK_46[c] { v } else { -v };
+            }
+        }
+        assert!(v35::UNSIGNED_MASK_46[36], "F36_RT_OI_Delta_10s must be unsigned");
+        assert!(!v35::UNSIGNED_MASK_46[39], "F39_Bybit_Liq_Imb_15s must be signed");
+
+        let (u1, pl1, ps1) = model.forward46(&seq);
+        let (u2, pl2, ps2) = model.forward46(&seq_flip);
+        assert!((u1 + u2).abs() < 1e-5, "u antisymmetry failed: {u1} vs {u2}");
+        assert!((pl1 - ps2).abs() < 1e-5, "pl/ps swap failed: {pl1} vs {ps2}");
+        assert!((ps1 - pl2).abs() < 1e-5, "ps/pl swap failed: {ps1} vs {pl2}");
     }
 }

@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """
-Monday Lite v3 Offline Cloud GPU Trainer (runs exclusively on Colab GPU).
+Monday Lite v3 / v3.5 Offline Cloud GPU Trainer (runs exclusively on Colab GPU).
 
 Inputs:
-  - /content/dev_36f.bin.gz (strictly Dev Train + Dev Val ONLY; Sealed Holdout NEVER uploaded!)
-  - /content/train_cfg.json (arch, horizon_secs, seeds, epochs, maker_fee_bps)
+  - /content/dev_46f.bin.gz (or dev46_part_*) OR /content/dev_36f.bin.gz (or dev36_part_*)
+    Supports `MTCN0036` (36F, 44 cols), `MTCN036B` (36F+r300+day_idx, 45 cols),
+    and `MTCN0046` (46F v3.5 live collector + r300 + day_idx, 55 cols).
+    Sealed Holdout NEVER leaves host / NEVER uploaded!
+  - /content/train_cfg.json (arch, horizon_secs, seeds, epochs, maker_fee_bps, recency_half_life_days, cls_hurdle_bps)
 
 Outputs:
-  - /content/model_bundle.json (portable multi-seed Siamese GRU/TCN weights + calibrated thresholds)
+  - /content/model_bundle.json (portable multi-seed Siamese GRU/TCN weights + feature_dim + calibrated thresholds)
   - /content/train_metrics.json
 """
 
@@ -29,9 +32,9 @@ if torch.cuda.is_available():
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
 
-NUM_F = 36
 SEQ_LEN = 64
-UNSIGNED_IDX = {18, 20, 28, 29, 32, 33, 34, 35}
+# Matches Rust `v35::UNSIGNED_MASK_46` 100% bit-for-bit (0..35 v3 unsigned + 36=F36_RT_OI_Delta_10s)
+UNSIGNED_IDX_46 = {18, 20, 28, 29, 32, 33, 34, 35, 36}
 
 
 def maybe_reassemble(prefix_glob: str, target_path: str):
@@ -46,16 +49,23 @@ def maybe_reassemble(prefix_glob: str, target_path: str):
         print(f"[REASSEMBLED] {target_path} from {len(parts)} chunks", flush=True)
 
 
-def load_mtcn0036(path: str):
+def load_mtcn_tensor(path: str):
     with open(path, "rb") as f:
         head = f.read(2)
         rest = f.read()
     raw = gzip.decompress(head + rest) if head == b"\x1f\x8b" else (head + rest)
     magic = raw[:8]
-    assert magic in (b"MTCN0036", b"MTCN036B"), f"Bad magic: {magic!r}"
-    row_w = 45 if magic == b"MTCN036B" else 44
+    if magic == b"MTCN0036":
+        row_w, z_off = 44, 8
+    elif magic == b"MTCN036B":
+        row_w, z_off = 45, 9
+    elif magic == b"MTCN0046":
+        row_w, z_off = 55, 9
+    else:
+        raise AssertionError(f"Unsupported MTCN magic: {magic!r}")
     num_parts, num_f, seq_len, stride = struct.unpack_from("<IIII", raw, 8)
-    assert num_f == NUM_F
+    assert seq_len == SEQ_LEN, f"Expected SEQ_LEN={SEQ_LEN}, got {seq_len}"
+    assert z_off + num_f == row_w, f"Header mismatch: z_off={z_off} + num_f={num_f} != row_w={row_w}"
     off = 24
     parts = []
     for _ in range(num_parts):
@@ -63,21 +73,31 @@ def load_mtcn0036(path: str):
         off += 12
         arr = np.frombuffer(raw, dtype="<f4", count=nf * row_w, offset=off).reshape(nf, row_w).copy()
         off += nf * row_w * 4
-        parts.append({"symbol_id": int(sid), "is_val": int(is_val), "frames": arr, "row_w": row_w})
-    return parts
+        parts.append({
+            "symbol_id": int(sid),
+            "is_val": int(is_val),
+            "frames": arr,
+            "row_w": row_w,
+            "z_off": z_off,
+            "num_f": int(num_f),
+        })
+    return parts, int(num_f), row_w, z_off
 
 
-def make_sign_mask():
-    return torch.tensor([1.0 if c in UNSIGNED_IDX else -1.0 for c in range(NUM_F)], dtype=torch.float32).view(1, NUM_F, 1)
+def make_sign_mask(n_feat: int):
+    return torch.tensor(
+        [1.0 if c in UNSIGNED_IDX_46 else -1.0 for c in range(n_feat)],
+        dtype=torch.float32,
+    ).view(1, n_feat, 1)
 
 
-class SiameseCausalGru36(nn.Module):
-    def __init__(self, hidden_size=32, head_hidden=16, dropout=0.22):
+class SiameseCausalGru(nn.Module):
+    def __init__(self, n_feat=36, hidden_size=32, head_hidden=16, dropout=0.22):
         super().__init__()
-        self.register_buffer("sign_mask", make_sign_mask())
-        self.gru = nn.GRU(NUM_F, hidden_size, num_layers=1, batch_first=True, bias=True)
+        self.register_buffer("sign_mask", make_sign_mask(n_feat))
+        self.gru = nn.GRU(n_feat, hidden_size, num_layers=1, batch_first=True, bias=True)
         self.drop = nn.Dropout(dropout)
-        self.fc1 = nn.Linear(hidden_size + NUM_F, head_hidden, bias=True)
+        self.fc1 = nn.Linear(hidden_size + n_feat, head_hidden, bias=True)
         self.fc2 = nn.Linear(head_hidden, 3, bias=True)
 
     def branch(self, seq_c_t):
@@ -90,16 +110,16 @@ class SiameseCausalGru36(nn.Module):
         return torch.stack([0.5 * (p[:, 0] - n[:, 0]), 0.5 * (p[:, 1] + n[:, 2]), 0.5 * (p[:, 2] + n[:, 1])], dim=1)
 
 
-class SiameseDilatedTcn36(nn.Module):
-    def __init__(self, hidden_c=16, head_hidden=16, dilations=(1, 2, 4, 8), dropout=0.18):
+class SiameseDilatedTcn(nn.Module):
+    def __init__(self, n_feat=36, hidden_c=16, head_hidden=16, dilations=(1, 2, 4, 8), dropout=0.18):
         super().__init__()
         self.dilations = list(dilations)
-        self.register_buffer("sign_mask", make_sign_mask())
-        self.input_proj = nn.Conv1d(NUM_F, hidden_c, kernel_size=1, bias=True)
+        self.register_buffer("sign_mask", make_sign_mask(n_feat))
+        self.input_proj = nn.Conv1d(n_feat, hidden_c, kernel_size=1, bias=True)
         self.conv1s = nn.ModuleList([nn.Conv1d(hidden_c, hidden_c, kernel_size=3, dilation=d, bias=True) for d in dilations])
         self.conv2s = nn.ModuleList([nn.Conv1d(hidden_c, hidden_c, kernel_size=3, dilation=d, bias=True) for d in dilations])
         self.drop = nn.Dropout(dropout)
-        self.fc1 = nn.Linear(hidden_c + NUM_F, head_hidden, bias=True)
+        self.fc1 = nn.Linear(hidden_c + n_feat, head_hidden, bias=True)
         self.fc2 = nn.Linear(head_hidden, 3, bias=True)
 
     def branch(self, seq_c_t):
@@ -116,36 +136,38 @@ class SiameseDilatedTcn36(nn.Module):
         return torch.stack([0.5 * (p[:, 0] - n[:, 0]), 0.5 * (p[:, 1] + n[:, 2]), 0.5 * (p[:, 2] + n[:, 1])], dim=1)
 
 
-def build_buffers(parts, target_col: int, hurdle_bps: float, recency_hl_days: float):
+def build_buffers(parts, n_feat: int, target_col: int, hurdle_bps: float, recency_hl_days: float, warmup_secs: float = 900.0):
     z_chunks = []
     tr_idx, tr_y, tr_yl, tr_ys, tr_w = [], [], [], [], []
     va_idx, va_ret, va_vol, va_burst = [], [], [], []
-    # Find max train day_index for exponential recency weighting
+
     max_tr_day = 0.0
     for p in parts:
-        if p["is_val"] == 0 and p["row_w"] == 45 and len(p["frames"]) > 0:
-            max_tr_day = max(max_tr_day, float(p["frames"][0, 8]))
+        if p["is_val"] == 0 and p["z_off"] == 9 and len(p["frames"]) > 0:
+            max_tr_day = max(max_tr_day, float(np.max(p["frames"][:, 8])))
 
     base = 0
     for p in parts:
         fr = p["frames"]
-        rw = p["row_w"]
-        z_off = 9 if rw == 45 else 8
+        z_off = p["z_off"]
         n = fr.shape[0]
-        if n <= SEQ_LEN + 200:
+        if n <= SEQ_LEN + 100:
             continue
         rel_sec = fr[:, 0]
         vol = np.clip(fr[:, 1], 4.0, 60.0)
         ret = fr[:, target_col]
-        z_chunks.append(np.ascontiguousarray(fr[:, z_off : z_off + NUM_F], dtype=np.float32))
+        z_chunks.append(np.ascontiguousarray(fr[:, z_off : z_off + n_feat], dtype=np.float32))
         valid = np.arange(SEQ_LEN - 1, n)
-        m_ok = (rel_sec[valid] >= 900.0) & np.isfinite(ret[valid])
+        m_ok = (rel_sec[valid] >= warmup_secs) & np.isfinite(ret[valid])
         if p["is_val"] == 0:
             iv = valid[m_ok]
             if len(iv) > 0:
                 u = np.clip(ret[iv] / vol[iv], -6.0, 6.0)
-                day_idx = float(fr[0, 8]) if rw == 45 else max_tr_day
-                rec_w = (2.0 ** (-(max_tr_day - day_idx) / max(recency_hl_days, 0.5))) if recency_hl_days > 0 else 1.0
+                if z_off == 9 and recency_hl_days > 0:
+                    day_arr = fr[iv, 8]
+                    rec_w = np.power(2.0, -(max_tr_day - day_arr) / max(recency_hl_days, 0.5))
+                else:
+                    rec_w = np.ones(len(iv), dtype=np.float32)
                 tr_idx.append(iv + base)
                 tr_y.append(u.astype(np.float32))
                 tr_yl.append((ret[iv] >= hurdle_bps).astype(np.float32))
@@ -235,25 +257,33 @@ def calibrate_thresholds(u_out, pl_out, ps_out, va_ret, va_vol, va_burst, maker_
 
 
 def main():
+    maybe_reassemble("/content/dev46_part_*", "/content/dev_46f.bin.gz")
     maybe_reassemble("/content/dev36_part_*", "/content/dev_36f.bin.gz")
+    tensor_path = "/content/dev_46f.bin.gz" if os.path.exists("/content/dev_46f.bin.gz") else "/content/dev_36f.bin.gz"
+
     cfg = json.load(open("/content/train_cfg.json", "r", encoding="utf-8"))
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     gpu_name = torch.cuda.get_device_name(0) if device.type == "cuda" else "CPU"
-    print(f"[MONDAY LITE v3 GPU TRAINER] device={gpu_name} cfg={cfg}", flush=True)
+    print(f"[MONDAY LITE v3.5 GPU TRAINER] device={gpu_name} tensor={tensor_path} cfg={cfg}", flush=True)
 
-    parts = load_mtcn0036("/content/dev_36f.bin.gz")
-    rw = parts[0]["row_w"]
+    parts, n_feat, rw, z_off = load_mtcn_tensor(tensor_path)
     h_sec = int(cfg["horizon_secs"])
-    if rw == 45:
+    if z_off == 9:
         tcol = {15: 2, 60: 3, 180: 4, 300: 5}[h_sec]
     else:
         tcol = 4 if h_sec == 60 else 5
     mf = float(cfg["maker_fee_bps"])
     hurdle = float(cfg.get("cls_hurdle_bps", 20.0 if h_sec >= 180 else 12.0))
     rec_hl = float(cfg.get("recency_half_life_days", 4.0))
+    warmup_secs = float(cfg.get("warmup_secs", 600.0 if n_feat == 46 else 900.0))
 
-    z_all, tr_idx, tr_y, tr_yl, tr_ys, tr_w, va_idx, va_ret, va_vol, va_burst = build_buffers(parts, tcol, hurdle, rec_hl)
-    print(f"[DATA] train_rows={len(tr_idx):,} | val_rows={len(va_idx):,} | parts={len(parts)}", flush=True)
+    z_all, tr_idx, tr_y, tr_yl, tr_ys, tr_w, va_idx, va_ret, va_vol, va_burst = build_buffers(
+        parts, n_feat, tcol, hurdle, rec_hl, warmup_secs=warmup_secs
+    )
+    print(
+        f"[DATA] n_feat={n_feat} | train_rows={len(tr_idx):,} | val_rows={len(va_idx):,} | parts={len(parts)}",
+        flush=True,
+    )
 
     z_gpu = torch.from_numpy(z_all).to(device)
     offsets = torch.arange(-(SEQ_LEN - 1), 1, device=device, dtype=torch.int64)
@@ -277,7 +307,11 @@ def main():
         t0 = time.time()
         torch.manual_seed(seed)
         np.random.seed(seed)
-        model = (SiameseCausalGru36(32, 16, dropout=0.22) if arch == "gru32" else SiameseDilatedTcn36(16, 16, dropout=0.18)).to(device)
+        model = (
+            SiameseCausalGru(n_feat=n_feat, hidden_size=32, head_hidden=16, dropout=0.22)
+            if arch == "gru32"
+            else SiameseDilatedTcn(n_feat=n_feat, hidden_c=16, head_hidden=16, dropout=0.18)
+        ).to(device)
         opt = torch.optim.AdamW(model.parameters(), lr=9.5e-4, weight_decay=4.0e-2)
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs, eta_min=1.2e-4)
 
@@ -324,12 +358,13 @@ def main():
     sel = np.abs(ens_u) >= q99
     ens_top1 = float(np.mean(np.sign(ens_u[sel]) * va_ret[sel])) if sel.any() else 0.0
     cal = calibrate_thresholds(ens_u, ens_pl, ens_ps, va_ret, va_vol, va_burst, mf)
-    print(f"[ENSEMBLE ({len(seeds)}x)] val_IC={ens_ic:+.4f} | top1%={ens_top1:+.2f} bps | cal={cal}", flush=True)
+    print(f"[ENSEMBLE ({len(seeds)}x, {n_feat}F)] val_IC={ens_ic:+.4f} | top1%={ens_top1:+.2f} bps | cal={cal}", flush=True)
 
     bundle = {
         "name": cfg["experiment_id"],
         "arch": arch,
-        "active_cols": list(range(NUM_F)),
+        "feature_dim": n_feat,
+        "active_cols": list(range(n_feat)),
         "target_col": tcol,
         "cal": cal,
         "exit_cal": None,
@@ -341,6 +376,7 @@ def main():
     metrics = {
         "gpu": gpu_name,
         "experiment_id": cfg["experiment_id"],
+        "feature_dim": n_feat,
         "train_rows": int(len(tr_idx)),
         "val_rows": int(len(va_idx)),
         "ensemble_val_ic": round(ens_ic, 4),

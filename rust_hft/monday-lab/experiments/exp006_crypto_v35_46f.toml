@@ -1,0 +1,28 @@
+experiment_id = "exp006_crypto_v35_46f_60s"
+track = "crypto"
+symbols = ["ZECUSDT", "HYPEUSDT", "SOLUSDT", "ENAUSDT", "DOGEUSDT", "1000PEPEUSDT"]
+# Populated from 24/7 Tokyo 7-stream live collector (the Tokyo collector host:/data/market_raw) once 3-5 days accumulate:
+train_days = ["2026-12-01", "2026-12-02", "2026-12-03"]
+val_days = ["2026-12-04"]
+holdout_days = ["2026-12-05", "2026-12-06"]
+arch = "gru32"
+horizon_secs = 60
+seeds = [42, 1337, 2026]
+epochs = 6
+recency_half_life_days = 3.0
+cls_hurdle_bps = 16.0
+maker_fee_bps = 2.0
+taker_fee_bps = 5.5
+clip_usd = 25.0
+exit_mode = "BreakoutFlowExit"
+
+[gate]
+min_holdout_days = 2
+min_net_pnl_usd = 0.0
+min_pos_symbol_ratio = 0.60
+require_positive_ex_best_symbol = true
+max_latency_decay_pct = 15.0
+min_taker_gross_bps = 1.0
+min_taker_net_bps = -999.0
+max_worst_symbol_loss_usd = 2.5
+min_pos_day_ratio = 0.50
