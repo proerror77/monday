@@ -45,7 +45,7 @@ pub fn build_worker_launch_spec(
     WorkerLaunchSpec {
         deployment_id: record.deployment_id.clone(),
         bundle_id: record.bundle_id.clone(),
-        runtime_mode: record.runtime_mode.clone(),
+        runtime_mode: record.runtime_mode,
         desired_state: record.desired_state,
         command,
         args,
@@ -195,8 +195,7 @@ pub fn refresh_source_health(control_plane: &mut ControlPlane, listen_addr: &str
             .system
             .source_is_stale(&format!("worker:{}", record.deployment_id));
         let live_source_stale = record.runtime_mode == DeploymentRuntimeMode::Live
-            && (control_plane.system.source_is_stale("live_reconcile")
-                || control_plane.system.source_is_stale("venue:polymarket"));
+            && control_plane.system.source_is_stale("venue:polymarket");
 
         if worker_stale || live_source_stale {
             control_plane
@@ -419,8 +418,8 @@ mod tests {
             observed_state: ObservedState::Running,
         });
         control_plane.system.note_source_failure(
-            "live_reconcile",
-            "live_reconcile",
+            "venue:polymarket",
+            "venue",
             chrono::Duration::seconds(15),
             "offline".to_string(),
         );

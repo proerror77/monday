@@ -6,22 +6,6 @@ use portfolio_core::prediction::{OrderState, TradingRuntime};
 use ports::ExecutionClient;
 use std::io;
 
-fn reject_submission_in_progress(
-    deployment: &DeploymentRecord,
-    order: &portfolio_core::prediction::OrderRecord,
-) -> io::Result<()> {
-    if deployment.runtime_mode == DeploymentRuntimeMode::Live
-        && order.state == OrderState::Pending
-        && order.venue_order_id.is_none()
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("order `{}` submission is in progress", order.order_id),
-        ));
-    }
-    Ok(())
-}
-
 pub async fn cancel_order(
     runtime: &mut TradingRuntime,
     client: &mut dyn ExecutionClient,
@@ -29,12 +13,17 @@ pub async fn cancel_order(
     deployment_id: &str,
     order_id: &str,
 ) -> io::Result<OrderControlResponse> {
+    if deployment.runtime_mode == DeploymentRuntimeMode::Live {
+        let _ = client;
+        return Err(execution_io_error(hft_core::HftError::Config(
+            MONDAY_EXECUTION_DISABLED.to_string(),
+        )));
+    }
+
     let order = runtime
         .order(order_id)
         .cloned()
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "order not found"))?;
-
-    reject_submission_in_progress(deployment, &order)?;
 
     if !matches!(
         order.state,
@@ -47,16 +36,6 @@ pub async fn cancel_order(
                 order_state_wire(order.state)
             ),
         ));
-    }
-
-    match deployment.runtime_mode {
-        DeploymentRuntimeMode::Paper => {}
-        DeploymentRuntimeMode::Live => {
-            let _ = client;
-            return Err(execution_io_error(hft_core::HftError::Config(
-                MONDAY_EXECUTION_DISABLED.to_string(),
-            )));
-        }
     }
 
     let updated = runtime
@@ -77,12 +56,17 @@ pub async fn replace_order(
     request: OrderReplaceRequest,
     current_total_exposure: rust_decimal::Decimal,
 ) -> io::Result<OrderControlResponse> {
+    if deployment.runtime_mode == DeploymentRuntimeMode::Live {
+        let _ = client;
+        return Err(execution_io_error(hft_core::HftError::Config(
+            MONDAY_EXECUTION_DISABLED.to_string(),
+        )));
+    }
+
     let order = runtime
         .order(order_id)
         .cloned()
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "order not found"))?;
-
-    reject_submission_in_progress(deployment, &order)?;
 
     if !matches!(
         order.state,
@@ -116,30 +100,20 @@ pub async fn replace_order(
         current_total_exposure,
     )?;
 
-    match deployment.runtime_mode {
-        DeploymentRuntimeMode::Live => {
-            let _ = client;
-            Err(execution_io_error(hft_core::HftError::Config(
-                MONDAY_EXECUTION_DISABLED.to_string(),
-            )))
-        }
-        DeploymentRuntimeMode::Paper => {
-            let next_revision = order.revision + 1;
-            let venue_order_id = format!("paper-{order_id}-r{next_revision}");
-            let updated = runtime
-                .replace_order(
-                    order_id,
-                    request.quantity,
-                    request.limit_price,
-                    venue_order_id,
-                )
-                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "order not found"))?;
-            Ok(build_order_control_response(
-                deployment_id.to_string(),
-                updated,
-            ))
-        }
-    }
+    let next_revision = order.revision + 1;
+    let venue_order_id = format!("paper-{order_id}-r{next_revision}");
+    let updated = runtime
+        .replace_order(
+            order_id,
+            request.quantity,
+            request.limit_price,
+            venue_order_id,
+        )
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "order not found"))?;
+    Ok(build_order_control_response(
+        deployment_id.to_string(),
+        updated,
+    ))
 }
 
 #[cfg(test)]
@@ -155,7 +129,6 @@ mod tests {
     use portfolio_core::prediction::{
         FillRecord, IntentPurpose, OrderState, TradeSide, TradingIntent, TradingRuntime,
     };
-    use rust_decimal::Decimal;
     use rust_decimal_macros::dec;
     use std::io::ErrorKind;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -196,7 +169,7 @@ mod tests {
         async fn execution_stream(
             &self,
         ) -> Result<ports::BoxStream<ports::ExecutionEvent>, hft_core::HftError> {
-            unreachable!("reconcile is not used")
+            unreachable!("execution stream is not used")
         }
         async fn list_open_orders(&self) -> Result<Vec<ports::OpenOrder>, hft_core::HftError> {
             Ok(Vec::new())
@@ -238,13 +211,26 @@ mod tests {
         }
     }
 
-    fn seeded_runtime() -> TradingRuntime {
+    fn paper_deployment() -> DeploymentRecord {
+        DeploymentRecord {
+            deployment_id: "example.paper".to_string(),
+            bundle_id: "example".to_string(),
+            runtime_mode: ploy_operator_contracts::DeploymentRuntimeMode::Paper,
+            account_id: "paper:test-control".to_string(),
+            max_gross_exposure: Some(dec!(5)),
+            deployment_state: DeploymentState::Enabled,
+            desired_state: DesiredState::Running,
+            observed_state: ObservedState::Running,
+        }
+    }
+
+    fn seeded_runtime(deployment_id: &str) -> TradingRuntime {
         let mut runtime = TradingRuntime::default();
         runtime
             .submit_intent(
                 TradingIntent {
                     intent_id: "intent-1".to_string(),
-                    deployment_id: "example.live".to_string(),
+                    deployment_id: deployment_id.to_string(),
                     market_id: "market-1".to_string(),
                     token_id: "token-1".to_string(),
                     side: TradeSide::Buy,
@@ -263,7 +249,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancel_live_order_is_fail_closed() {
-        let mut runtime = seeded_runtime();
+        let mut runtime = seeded_runtime("example.live");
         let mut gateway = CountingControlGateway::default();
         let error = cancel_order(
             &mut runtime,
@@ -285,7 +271,7 @@ mod tests {
 
     #[tokio::test]
     async fn replace_live_order_is_fail_closed() {
-        let mut runtime = seeded_runtime();
+        let mut runtime = seeded_runtime("example.live");
         let mut gateway = CountingControlGateway::default();
 
         let error = replace_order(
@@ -313,7 +299,7 @@ mod tests {
 
     #[tokio::test]
     async fn replace_rejects_invalid_quantity() {
-        let mut runtime = seeded_runtime();
+        let mut runtime = seeded_runtime("example.paper");
         runtime.record_fill(portfolio_core::prediction::FillRecord {
             fill_id: "fill-1".to_string(),
             order_id: "order-1".to_string(),
@@ -329,8 +315,8 @@ mod tests {
         let error = replace_order(
             &mut runtime,
             &mut gateway,
-            &live_deployment(),
-            "example.live",
+            &paper_deployment(),
+            "example.paper",
             "order-1",
             OrderReplaceRequest {
                 quantity: dec!(1),
@@ -345,7 +331,7 @@ mod tests {
 
     #[tokio::test]
     async fn replace_live_does_not_record_venue_errors_when_disabled() {
-        let mut runtime = seeded_runtime();
+        let mut runtime = seeded_runtime("example.live");
         let mut gateway = CountingControlGateway::default();
 
         let error = replace_order(
@@ -378,7 +364,7 @@ mod tests {
             .submit_intent(
                 TradingIntent {
                     intent_id: "entry-short".to_string(),
-                    deployment_id: "example.live".to_string(),
+                    deployment_id: "example.paper".to_string(),
                     market_id: "market-1".to_string(),
                     token_id: "token-1".to_string(),
                     side: TradeSide::Sell,
@@ -405,7 +391,7 @@ mod tests {
             .submit_intent(
                 TradingIntent {
                     intent_id: "exit-short".to_string(),
-                    deployment_id: "example.live".to_string(),
+                    deployment_id: "example.paper".to_string(),
                     market_id: "market-1".to_string(),
                     token_id: "token-1".to_string(),
                     side: TradeSide::Buy,
@@ -418,12 +404,12 @@ mod tests {
                 None,
             )
             .expect("exit order");
-        runtime.acknowledge_order("order-exit", "venue-exit");
+        runtime.acknowledge_order("order-exit", "paper-exit");
         runtime
             .submit_intent(
                 TradingIntent {
                     intent_id: "reduce-short".to_string(),
-                    deployment_id: "example.live".to_string(),
+                    deployment_id: "example.paper".to_string(),
                     market_id: "market-1".to_string(),
                     token_id: "token-1".to_string(),
                     side: TradeSide::Buy,
@@ -436,15 +422,15 @@ mod tests {
                 None,
             )
             .expect("second reduction reserves remaining position");
-        runtime.acknowledge_order("order-reduce", "venue-reduce");
+        runtime.acknowledge_order("order-reduce", "paper-reduce");
         let before = runtime.snapshot(&std::collections::BTreeMap::new());
         let mut gateway = CountingControlGateway::default();
 
         let error = replace_order(
             &mut runtime,
             &mut gateway,
-            &live_deployment(),
-            "example.live",
+            &paper_deployment(),
+            "example.paper",
             "order-exit",
             OrderReplaceRequest {
                 quantity: dec!(2),
@@ -458,56 +444,5 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
         assert_eq!(gateway.replacements.load(Ordering::SeqCst), 0);
         assert_eq!(runtime.snapshot(&std::collections::BTreeMap::new()), before);
-    }
-
-    #[tokio::test]
-    async fn live_submission_in_progress_cannot_be_canceled_or_replaced() {
-        let runtime = seeded_runtime();
-        let snapshot = runtime.snapshot(&std::collections::BTreeMap::new());
-        let mut pending = TradingRuntime::default();
-        let intent = snapshot.intents[0].clone();
-        pending
-            .submit_intent(intent, "order-1", None)
-            .expect("pending order");
-        let mut gateway = CountingControlGateway::default();
-
-        let cancel_error = cancel_order(
-            &mut pending,
-            &mut gateway,
-            &live_deployment(),
-            "example.live",
-            "order-1",
-        )
-        .await
-        .expect_err("pending live submission cannot be canceled");
-        let replace_error = replace_order(
-            &mut pending,
-            &mut gateway,
-            &live_deployment(),
-            "example.live",
-            "order-1",
-            OrderReplaceRequest {
-                quantity: dec!(2),
-                limit_price: Some(dec!(0.47)),
-            },
-            Decimal::ZERO,
-        )
-        .await
-        .expect_err("pending live submission cannot be replaced");
-
-        assert_eq!(cancel_error.kind(), ErrorKind::InvalidInput);
-        assert!(cancel_error
-            .to_string()
-            .contains("submission is in progress"));
-        assert_eq!(replace_error.kind(), ErrorKind::InvalidInput);
-        assert!(replace_error
-            .to_string()
-            .contains("submission is in progress"));
-        assert_eq!(gateway.cancellations.load(Ordering::SeqCst), 0);
-        assert_eq!(gateway.replacements.load(Ordering::SeqCst), 0);
-        assert_eq!(
-            pending.order("order-1").expect("pending order").state,
-            OrderState::Pending
-        );
     }
 }

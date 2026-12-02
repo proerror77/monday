@@ -12,19 +12,15 @@ autobins = false
 
 [features]
 default = []
-full = ["db", "polars-export", "ml", "rl", "strategy-runtime"]
+full = ["db", "ml"]
 db = ["dep:sqlx-core", "dep:sqlx-postgres", "dep:ploy-feed-loaders"]
-polars-export = ["dep:polars"]
 ml = ["dep:burn", "dep:burn-autodiff", "dep:burn-nn", "dep:burn-optim", "dep:burn-ndarray", "dep:burn-store", "dep:ciborium"]
-rl = []
-strategy-runtime = []
 
 [dependencies]
 hft-research-manifest = { path = "../../../research-core/manifest" }
 data = { package = "hft-data", path = "../../../data-pipelines/core" }
 rand.workspace = true
 chrono.workspace = true
-polars = { workspace = true, optional = true }
 ploy-market-contracts.workspace = true
 ploy-market-data.workspace = true
 hft-portfolio-core = { package = "hft-portfolio-core", path = "../../../risk-control/portfolio-core" }
@@ -41,7 +37,7 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 tracing.workspace = true
 uuid.workspace = true
 anyhow = "1"
-fs2 = "0.4"
+fs4 = "1.1.0"
 hft-search-kernel = { path = "../../../research-core/search-kernel" }
 libc.workspace = true
 # Keep the `burn` name for derive macros; do not resolve unused GPU/Candle backends.
@@ -52,7 +48,6 @@ burn-optim = { version = "0.20.1", default-features = false, features = ["std"],
 burn-ndarray = { version = "0.20.1", optional = true }
 burn-store = { version = "0.20.1", default-features = false, features = ["burnpack", "std"], optional = true }
 ciborium = { version = "0.2", optional = true }
-optimizer.workspace = true
 
 [dev-dependencies]
 ploy-operator-contracts.workspace = true
@@ -61,56 +56,6 @@ tempfile.workspace = true
 
 [build-dependencies]
 sha2.workspace = true
-
-[[example]]
-name = "event_dataset_baseline"
-path = "examples/event_dataset_baseline.rs"
-required-features = ["polars-export"]
-
-[[example]]
-name = "event_dataset_coverage"
-path = "examples/event_dataset_coverage.rs"
-required-features = ["polars-export"]
-
-[[example]]
-name = "event_dataset_rolling_windows"
-path = "examples/event_dataset_rolling_windows.rs"
-required-features = ["polars-export"]
-
-[[example]]
-name = "event_factor_attribution"
-path = "examples/event_factor_attribution.rs"
-required-features = ["polars-export"]
-
-[[example]]
-name = "event_ml_workflow"
-path = "examples/event_ml_workflow.rs"
-required-features = ["polars-export"]
-
-[[example]]
-name = "event_ml_architecture"
-path = "examples/event_ml_architecture.rs"
-
-[[example]]
-name = "event_ml_walk_forward"
-path = "examples/event_ml_walk_forward.rs"
-
-[[example]]
-name = "event_ml_rolling_workflow"
-path = "examples/event_ml_rolling_workflow.rs"
-
-[[example]]
-name = "factor_review_v2"
-path = "examples/factor_review_v2.rs"
-required-features = ["db"]
-
-[[example]]
-name = "factor_evolve_daily_plan"
-path = "examples/factor_evolve_daily_plan.rs"
-
-[[example]]
-name = "factor_portfolio_builder"
-path = "examples/factor_portfolio_builder.rs"
 
 [[bin]]
 name = "monday-prediction-evaluator"
@@ -135,12 +80,3 @@ required-features = ["db"]
 name = "research_trace_plan"
 path = "examples/research_trace_plan.rs"
 required-features = ["db"]
-
-[[example]]
-name = "research_snapshot_parity"
-path = "examples/research_snapshot_parity.rs"
-
-[[example]]
-name = "three_layer_snapshot_optimize"
-path = "examples/three_layer_snapshot_optimize.rs"
-required-features = ["strategy-runtime"]

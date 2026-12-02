@@ -4,8 +4,6 @@ mod historical;
 mod live;
 mod options;
 #[cfg(feature = "parquet-feed")]
-pub mod parquet;
-#[cfg(feature = "parquet-feed")]
 pub mod parquet_stream;
 mod recorded;
 

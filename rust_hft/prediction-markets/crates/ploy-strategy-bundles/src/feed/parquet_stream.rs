@@ -1,9 +1,8 @@
 //! Streaming DuckDB-backed Parquet feed for O(1) memory backtest.
 //!
-//! Unlike [`super::parquet`] which loads all data into a `Vec<MarketUpdate>`,
-//! this feed runs DuckDB in a background thread and streams rows through a
-//! bounded `mpsc` channel. Memory usage is O(channel buffer) regardless of
-//! date range.
+//! Runs DuckDB in a background thread and streams rows through a bounded `mpsc`
+//! channel rather than loading all updates into memory. Memory usage is
+//! O(channel buffer) regardless of date range.
 //!
 //! The main data tables (spot, agg trades, LOB, quotes) are merged via a single
 //! DuckDB `UNION ALL … ORDER BY` query — DuckDB handles the merge sort

@@ -7,7 +7,6 @@ cd "$(dirname "$0")/../../rust_hft/prediction-markets"
 [[ $(sqlx --version) == "sqlx-cli $SQLX_CLI_VERSION" ]] || { echo 'pinned SQLx CLI is not prepared' >&2; exit 2; }
 cargo test --locked -p ploy-feed-loaders --lib
 cargo test --locked -p ploy-research --lib
-cargo test --locked -p ploy-research --no-default-features --features rl --lib model::rl
 cargo test --locked -p ploy-research --features ml --lib
 cargo clippy --locked -p ploy-research --features ml --all-targets --no-deps -- -D warnings
 cargo check --locked -p ploy-research --bin monday-prediction-research
@@ -31,7 +30,7 @@ CODEX_CLI_BIN="$handoff_root/mock-codex" CODEX_CLI_TIMEOUT_SECS=10 \
 test -s "$handoff_root/consumer-proof.json"
 
 sqlx migrate run
-cargo check --locked -p ploy-research --features db,polars-export,ml,rl,strategy-runtime --lib
+cargo check --locked -p ploy-research --features db,ml --lib
 cargo test --locked -p ploy-research --features db --example persist_research_trace
 cargo test --locked -p ploy-research --features db --example persist_research_trace \
   tests::postgres_factor_registry_keeps_pooled_up_down_identity_distinct \

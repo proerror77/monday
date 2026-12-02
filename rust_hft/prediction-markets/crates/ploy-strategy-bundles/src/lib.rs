@@ -1,15 +1,11 @@
-pub mod bundle;
 pub mod config;
 pub mod engine;
 pub mod executor;
 pub mod feed;
 pub mod recorder;
-pub mod runtime;
-pub mod signals;
 pub mod strategies;
 pub mod traits;
 
-pub use bundle::StrategyBundle;
 pub use config::FullConfig;
 pub use engine::{RuntimeConfig, RuntimeMode, RuntimeResult, StrategyRuntime};
 pub use executor::{SimulatedExecutor, SimulatedExecutorConfig};
@@ -21,8 +17,6 @@ pub use feed::{
 };
 pub use ploy_market_contracts::{Feed, InstrumentKind, MarketUpdate, PredictionFamily, VenueKind};
 pub use recorder::BufferedRecorder;
-pub use runtime::emit_intents;
-pub use signals::{MarketSignal, SignalConfig};
 pub use strategies::registry::{build_strategy, canonical_strategy_variant};
 pub use strategies::BayesianDirectionalStrategy;
 pub use strategies::DiffEnhancedStrategy;
@@ -39,12 +33,6 @@ pub use traits::{
     ExecutionPolicy, ExecutionReport, Executor, NullRecorder, Recorder, SignalRecord,
     StrategyDecision, StrategyLogic, SubmitOutcome,
 };
-
-pub const CRATE_MARKER: &str = "ploy-strategy-bundles";
-
-pub fn crate_marker() -> &'static str {
-    CRATE_MARKER
-}
 
 #[cfg(test)]
 pub(crate) mod canonical_test_support {

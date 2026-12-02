@@ -2,7 +2,6 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
-use fs2::FileExt;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -34,7 +33,7 @@ impl OutputLock {
             .write(true)
             .open(&path)
             .map_err(|error| format!("open output lock {}: {error}", path.display()))?;
-        file.try_lock_exclusive().map_err(|error| {
+        fs4::FileExt::try_lock(&file).map_err(|error| {
             format!(
                 "prediction research output is already locked at {}: {error}",
                 output_dir.display()
@@ -46,7 +45,7 @@ impl OutputLock {
 
 impl Drop for OutputLock {
     fn drop(&mut self) {
-        let _ = self.file.unlock();
+        let _ = fs4::FileExt::unlock(&self.file);
     }
 }
 

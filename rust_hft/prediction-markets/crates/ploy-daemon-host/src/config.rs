@@ -31,14 +31,9 @@ pub struct PlatformConfig {
     pub audit_log_file: PathBuf,
     pub agent_runs_file: PathBuf,
     pub proposals_file: PathBuf,
-    pub release_sha: Option<String>,
-    pub live_approval_file: Option<PathBuf>,
     pub tick_interval_ms: u64,
     pub request_rate_limit_per_minute: u32,
-    pub live_reconcile_backoff_base_ms: u64,
-    pub live_reconcile_backoff_max_ms: u64,
     pub worker_heartbeat_stale_after_ms: u64,
-    pub live_reconcile_stale_after_ms: u64,
     pub venue_stale_after_ms: u64,
     pub circuit_breaker_enabled: bool,
 }
@@ -62,15 +57,10 @@ impl Default for PlatformConfig {
             audit_log_file: runtime_root.join("audit-log.jsonl"),
             agent_runs_file: PathBuf::from("run/sidecar/agent-runs.jsonl"),
             proposals_file: runtime_root.join("proposals.json"),
-            release_sha: None,
-            live_approval_file: None,
             runtime_root,
             tick_interval_ms: 1_000,
             request_rate_limit_per_minute: 240,
-            live_reconcile_backoff_base_ms: 1_000,
-            live_reconcile_backoff_max_ms: 30_000,
             worker_heartbeat_stale_after_ms: 15_000,
-            live_reconcile_stale_after_ms: 15_000,
             venue_stale_after_ms: 15_000,
             circuit_breaker_enabled: false,
         }
@@ -186,16 +176,6 @@ impl PlatformConfig {
         } else {
             config.proposals_file = config.runtime_root.join("proposals.json");
         }
-        if let Ok(value) = std::env::var("PLOY_RELEASE_SHA") {
-            if !value.trim().is_empty() {
-                config.release_sha = Some(value);
-            }
-        }
-        if let Ok(value) = std::env::var("PLOY_LIVE_APPROVAL_FILE") {
-            if !value.trim().is_empty() {
-                config.live_approval_file = Some(PathBuf::from(value));
-            }
-        }
         if let Ok(value) = std::env::var("PLOY_TICK_INTERVAL_MS") {
             if let Ok(parsed) = value.parse() {
                 config.tick_interval_ms = parsed;
@@ -206,24 +186,9 @@ impl PlatformConfig {
                 config.request_rate_limit_per_minute = parsed;
             }
         }
-        if let Ok(value) = std::env::var("PLOY_LIVE_RECONCILE_BACKOFF_BASE_MS") {
-            if let Ok(parsed) = value.parse() {
-                config.live_reconcile_backoff_base_ms = parsed;
-            }
-        }
-        if let Ok(value) = std::env::var("PLOY_LIVE_RECONCILE_BACKOFF_MAX_MS") {
-            if let Ok(parsed) = value.parse() {
-                config.live_reconcile_backoff_max_ms = parsed;
-            }
-        }
         if let Ok(value) = std::env::var("PLOY_WORKER_HEARTBEAT_STALE_AFTER_MS") {
             if let Ok(parsed) = value.parse() {
                 config.worker_heartbeat_stale_after_ms = parsed;
-            }
-        }
-        if let Ok(value) = std::env::var("PLOY_LIVE_RECONCILE_STALE_AFTER_MS") {
-            if let Ok(parsed) = value.parse() {
-                config.live_reconcile_stale_after_ms = parsed;
             }
         }
         if let Ok(value) = std::env::var("PLOY_VENUE_STALE_AFTER_MS") {
@@ -309,10 +274,7 @@ mod tests {
         );
         assert_eq!(config.tick_interval_ms, 1_000);
         assert_eq!(config.request_rate_limit_per_minute, 240);
-        assert_eq!(config.live_reconcile_backoff_base_ms, 1_000);
-        assert_eq!(config.live_reconcile_backoff_max_ms, 30_000);
         assert_eq!(config.worker_heartbeat_stale_after_ms, 15_000);
-        assert_eq!(config.live_reconcile_stale_after_ms, 15_000);
         assert_eq!(config.venue_stale_after_ms, 15_000);
         assert!(!config.circuit_breaker_enabled);
     }

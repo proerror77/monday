@@ -13,7 +13,6 @@ full = ["backtest-db", "db-recorder", "live", "replay"]
 backtest-db = ["dep:ploy-feed-loaders", "dep:sqlx-core", "dep:sqlx-postgres"]
 db-recorder = ["dep:sqlx-core", "dep:sqlx-postgres"]
 live = ["db-recorder", "dep:ploy-market-data", "ploy-market-data/live"]
-live-execution = []
 replay = []
 
 [dependencies]
