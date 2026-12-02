@@ -533,6 +533,13 @@ impl ActionEngine {
             action_type.as_str()
         );
 
+        if matches!(request.params, ActionParams::DistillExperienceRecord { .. }) {
+            ensure!(
+                combined_markings == MarkingSet::single(MandatoryMarking::DataDev),
+                "ACO distillation requires effective markings to be strictly M:DATA_DEV"
+            );
+        }
+
         Ok(combined_markings)
     }
 
@@ -601,15 +608,23 @@ impl ActionEngine {
 
         match &request.params {
             ActionParams::DistillExperienceRecord { record } => {
+                ensure!(
+                    audit_markings == MarkingSet::single(MandatoryMarking::DataDev),
+                    "ACO distillation requires effective markings to be strictly M:DATA_DEV"
+                );
                 let exp_rid = store.record_experience(clearance, record.clone(), now_ms)?;
                 receipt_sha256 = Some(exp_rid.identity().to_string());
                 affected_rids.push(exp_rid);
                 status = ActionStatus::Settled;
             }
             ActionParams::RecordRuntimeTwinSnapshot { snapshot } => {
-                let batch = project_runtime_twin_instance(&clearance.tenant, snapshot)?;
-                for obj in &batch.objects {
+                let mut batch = project_runtime_twin_instance(&clearance.tenant, snapshot)?;
+                for obj in &mut batch.objects {
+                    obj.markings = obj.markings.union(&audit_markings);
                     affected_rids.push(obj.rid.clone());
+                }
+                for link in &mut batch.links {
+                    link.markings = link.markings.union(&audit_markings);
                 }
                 store.apply_batch(batch)?;
                 status = ActionStatus::Settled;
@@ -625,7 +640,7 @@ impl ActionEngine {
                 let rel_obj = store
                     .get_object(clearance, release_unit_rid)?
                     .ok_or_else(|| anyhow::anyhow!("target object missing or unauthorized"))?;
-                let gate_markings = rel_obj.markings.union(&ops_marking);
+                let gate_markings = audit_markings.union(&rel_obj.markings).union(&ops_marking);
                 let gate_obj = ObjectEnvelope {
                     schema: SCHEMA_VERSION,
                     rid: gate_rid.clone(),

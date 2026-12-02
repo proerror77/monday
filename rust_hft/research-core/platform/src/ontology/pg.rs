@@ -946,8 +946,9 @@ impl OntologyLedger {
                     bail!("target object missing or unauthorized");
                 };
                 ensure!(
-                    eval_obj.markings == MarkingSet::single(MandatoryMarking::DataDev),
-                    "ACO distillation requires strictly M:DATA_DEV evaluation"
+                    eval_obj.markings == MarkingSet::single(MandatoryMarking::DataDev)
+                        && combined_markings == MarkingSet::single(MandatoryMarking::DataDev),
+                    "ACO distillation requires strictly M:DATA_DEV evaluation and effective markings"
                 );
             }
             ActionParams::ProposeCampaignFreeze { data_view_rid, .. } => {
@@ -1257,6 +1258,10 @@ impl OntologyLedger {
 
         match &request.params {
             ActionParams::DistillExperienceRecord { record } => {
+                ensure!(
+                    audit_markings == MarkingSet::single(MandatoryMarking::DataDev),
+                    "ACO distillation requires effective markings to be strictly M:DATA_DEV"
+                );
                 let batch = project_experience_record(&clearance.tenant, record, now_ms)?;
                 let exp_rid = batch.objects[0].rid.clone();
                 let markings = record.markings.as_pg_array();
@@ -1288,12 +1293,14 @@ impl OntologyLedger {
                 status = ActionStatus::Settled;
             }
             ActionParams::RecordRuntimeTwinSnapshot { snapshot } => {
-                let batch = project_runtime_twin_instance(&clearance.tenant, snapshot)?;
-                for obj in &batch.objects {
+                let mut batch = project_runtime_twin_instance(&clearance.tenant, snapshot)?;
+                for obj in &mut batch.objects {
+                    obj.markings = obj.markings.union(&audit_markings);
                     affected_rids.push(obj.rid.clone());
                     Self::upsert_object_tx(&mut tx, obj).await?;
                 }
-                for link in &batch.links {
+                for link in &mut batch.links {
+                    link.markings = link.markings.union(&audit_markings);
                     Self::upsert_link_tx(&mut tx, link).await?;
                 }
                 for ts in &batch.time_series {
@@ -1313,7 +1320,7 @@ impl OntologyLedger {
                 let rel_obj = Self::get_object_tx(&mut tx, clearance, release_unit_rid)
                     .await?
                     .ok_or_else(|| anyhow::anyhow!("target object missing or unauthorized"))?;
-                let gate_markings = rel_obj.markings.union(&ops_marking);
+                let gate_markings = audit_markings.union(&rel_obj.markings).union(&ops_marking);
                 let gate_obj = ObjectEnvelope {
                     schema: SCHEMA_VERSION,
                     rid: gate_rid.clone(),

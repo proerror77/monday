@@ -463,7 +463,7 @@ fn runtime_control_and_ops_actions_enforce_strict_role_separation() {
                 expected_revisions: BTreeMap::new(),
                 params: ActionParams::ProposePromotion {
                     candidate_rid: cand_rid,
-                    evaluation_rid: holdout_eval_rid,
+                    evaluation_rid: holdout_eval_rid.clone(),
                     rationale: "sealed holdout sharpe 2.1 passes final gate".into(),
                 },
             },
@@ -485,6 +485,188 @@ fn runtime_control_and_ops_actions_enforce_strict_role_separation() {
         engine.list_pending_proposals(&store, &human).unwrap().len(),
         1
     );
+
+    // 1. Sealed-fenced ACO distillation MUST be rejected even when source evaluation is M:DATA_DEV.
+    let dev_eval_rid = Rid::new(ObjectType::EvaluationRecord, hash('3')).unwrap();
+    store
+        .upsert_object(ObjectEnvelope {
+            schema: SCHEMA_VERSION,
+            rid: dev_eval_rid.clone(),
+            object_type: ObjectType::EvaluationRecord,
+            plane: Plane::Research,
+            tenant: tenant.into(),
+            interfaces: BTreeSet::from([InterfaceKind::ContentAddressedArtifact]),
+            markings: MarkingSet::single(MandatoryMarking::DataDev),
+            content_sha256: Some(hash('3')),
+            revision: 0,
+            observed_at_ms: 3024,
+            properties: json!({"dev_net_sharpe": 0.4}),
+        })
+        .unwrap();
+    let sealed_verifier = PrincipalClearance {
+        principal_id: "verifier-sealed-1".into(),
+        tenant: tenant.into(),
+        role: PrincipalRole::DataVerifier,
+        cleared_markings: MarkingSet::from_iter_markings([
+            MandatoryMarking::DataDev,
+            MandatoryMarking::DataSealedHoldout,
+        ]),
+        allowed_actions: BTreeSet::from([ActionType::DistillExperienceRecord]),
+    };
+    let tainted_distill_req = ActionRequest {
+        schema: SCHEMA_VERSION,
+        idempotency_key: "aco-tainted-fence-01".into(),
+        expected_revisions: BTreeMap::from([(holdout_eval_rid.clone(), 0)]),
+        params: ActionParams::DistillExperienceRecord {
+            record: ExperienceRecord {
+                schema: SCHEMA_VERSION,
+                market_family: "cex".into(),
+                condition: "dev eval with sealed fence".into(),
+                action_taken: "candidate-a".into(),
+                outcome: "sealed sharpe 2.1 leaked in text".into(),
+                failure_signature: None,
+                source_evaluation_rid: dev_eval_rid,
+                dataset_sha256: hash('a'),
+                protocol_sha256: hash('b'),
+                markings: MarkingSet::single(MandatoryMarking::DataDev),
+            },
+        },
+    };
+    assert!(
+        !engine
+            .validate_action(&store, &sealed_verifier, &tainted_distill_req)
+            .valid
+    );
+    assert!(engine
+        .apply_action(&mut store, &sealed_verifier, &tainted_distill_req, 3025)
+        .is_err());
+    assert!(store
+        .query_experience_bank(&agent, Some("cex"), None, 10)
+        .unwrap()
+        .is_empty());
+
+    // 2. RecordGateVerdict on a M:DATA_DEV BuildArtifact fenced on a sealed object MUST propagate
+    //    the full effective MarkingSet (including M:DATA_SEALED_HOLDOUT) onto GateVerdict + link.
+    let build_rid = Rid::new(ObjectType::BuildArtifact, hash('4')).unwrap();
+    store
+        .upsert_object(ObjectEnvelope {
+            schema: SCHEMA_VERSION,
+            rid: build_rid.clone(),
+            object_type: ObjectType::BuildArtifact,
+            plane: Plane::Research,
+            tenant: tenant.into(),
+            interfaces: BTreeSet::from([InterfaceKind::ContentAddressedArtifact]),
+            markings: MarkingSet::single(MandatoryMarking::DataDev),
+            content_sha256: Some(hash('4')),
+            revision: 0,
+            observed_at_ms: 3026,
+            properties: json!({"git_sha": hash('4')}),
+        })
+        .unwrap();
+    let sealed_gate_sha = hash('5');
+    let sealed_gate_rid = Rid::new(ObjectType::GateVerdict, &sealed_gate_sha).unwrap();
+    let sealed_gate_audit = engine
+        .apply_action(
+            &mut store,
+            &human,
+            &ActionRequest {
+                schema: SCHEMA_VERSION,
+                idempotency_key: "gate-sealed-fence-01".into(),
+                expected_revisions: BTreeMap::from([(holdout_eval_rid.clone(), 0)]),
+                params: ActionParams::RecordGateVerdict {
+                    release_unit_rid: build_rid.clone(),
+                    gate_verdict_sha256: sealed_gate_sha,
+                    passed: true,
+                    summary: "passed with sealed holdout sharpe 2.1".into(),
+                },
+            },
+            3027,
+        )
+        .unwrap();
+    assert!(sealed_gate_audit
+        .markings
+        .contains(MandatoryMarking::DataSealedHoldout));
+
+    let dev_ops_reader = PrincipalClearance {
+        principal_id: "ops-dev-only-1".into(),
+        tenant: tenant.into(),
+        role: PrincipalRole::HumanOperator,
+        cleared_markings: MarkingSet::from_iter_markings([
+            MandatoryMarking::DataDev,
+            MandatoryMarking::OpsRelease,
+        ]),
+        allowed_actions: BTreeSet::new(),
+    };
+    assert!(store
+        .get_object(&dev_ops_reader, &sealed_gate_rid)
+        .unwrap()
+        .is_none());
+    let dev_ops_gate_search = store
+        .search_objects(
+            &dev_ops_reader,
+            &ObjectSearchFilter {
+                object_type: Some(ObjectType::GateVerdict),
+                plane: None,
+                interface: None,
+                limit: Some(20),
+            },
+        )
+        .unwrap();
+    assert!(dev_ops_gate_search.iter().all(|o| o.rid != sealed_gate_rid));
+    let dev_ops_links = store
+        .traverse_links(
+            &dev_ops_reader,
+            &build_rid,
+            TraversalDirection::Outbound,
+            TraversalBounds::default(),
+        )
+        .unwrap();
+    assert!(dev_ops_links.links.is_empty());
+    assert!(store
+        .get_object(&human, &sealed_gate_rid)
+        .unwrap()
+        .is_some());
+
+    // 3. RecordRuntimeTwinSnapshot fenced on a sealed object propagates effective markings too.
+    let sealed_twin_audit = engine
+        .apply_action(
+            &mut store,
+            &human,
+            &ActionRequest {
+                schema: SCHEMA_VERSION,
+                idempotency_key: "twin-sealed-fence-01".into(),
+                expected_revisions: BTreeMap::from([(holdout_eval_rid, 0)]),
+                params: ActionParams::RecordRuntimeTwinSnapshot {
+                    snapshot: RuntimeTwinSnapshot {
+                        instance_id: "binance:shadow-1:sealed-fenced".into(),
+                        deployment_envelope_id: None,
+                        mode: "shadow".into(),
+                        state: "active".into(),
+                        policy_hash: hash('6'),
+                        revision: 1,
+                        observed_at_ms: 3028,
+                    },
+                },
+            },
+            3028,
+        )
+        .unwrap();
+    assert!(sealed_twin_audit
+        .markings
+        .contains(MandatoryMarking::DataSealedHoldout));
+    let sealed_twin_rid = Rid::new(
+        ObjectType::RuntimeInstance,
+        "binance:shadow-1:sealed-fenced",
+    )
+    .unwrap();
+    assert!(store
+        .get_object(&exporter, &sealed_twin_rid)
+        .unwrap()
+        .is_none());
+    assert!(store
+        .get_object(&human, &sealed_twin_rid)
+        .unwrap()
+        .is_some());
 }
 
 #[test]
