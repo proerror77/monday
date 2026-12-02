@@ -1,7 +1,7 @@
 # data workspace; source paths and runtime behavior are preserved.
 [workspace]
 resolver = "2"
-members = ["cex-preparation", "adapters/adapter-bitget", "adapters-common", "adapters/adapter-binance", "adapters/adapter-binance-prediction", "adapters/adapter-bybit", "adapters/adapter-mock", "adapters/adapter-polymarket", "core", "../tools/collector", "../apps/binance-md", "market-pipeline"]
+members = ["cex-preparation", "adapters/adapter-bitget", "adapters-common", "adapters/adapter-binance", "adapters/adapter-binance-prediction", "adapters/adapter-bybit", "adapters/adapter-mock", "adapters/adapter-polymarket", "core", "../tools/collector", "../tools/binance-md", "market-pipeline"]
 default-members = ["core"]
 
 [workspace.dependencies]

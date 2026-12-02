@@ -362,7 +362,7 @@
     },
     {
       "name": "hft-binance-md",
-      "manifest_path": "rust_hft/apps/binance-md/Cargo.toml",
+      "manifest_path": "rust_hft/tools/binance-md/Cargo.toml",
       "dependencies": [
         {
           "name": "hft-data-adapter-binance",
