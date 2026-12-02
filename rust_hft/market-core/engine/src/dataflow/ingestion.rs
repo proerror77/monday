@@ -8,9 +8,8 @@
 
 use super::ring_buffer::{spsc_ring_buffer, SpscConsumer, SpscProducer};
 use hdrhistogram::Histogram;
-use hft_core::{now_micros, HftError, LatencyStage, LatencyTracker, Symbol};
+use hft_core::{now_micros, HftError, LatencyStage, LatencyTracker};
 use ports::{MarketEvent, TrackedMarketEvent, TradeStreamMode};
-use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::sync::Notify;
@@ -217,8 +216,6 @@ pub struct EventIngester {
     producer: SpscProducer<TrackedMarketEvent>,
     config: IngestionConfig,
     metrics: IngestionMetrics,
-    #[allow(dead_code)]
-    last_flip_time: u64,
     /// 引擎喚醒通知器（可選）：成功入隊時喚醒引擎
     engine_notify: Option<Arc<Notify>>,
     queue_space_notify: Arc<Notify>,
@@ -233,7 +230,6 @@ impl EventIngester {
             producer,
             config: config.clone(),
             metrics: IngestionMetrics::default(),
-            last_flip_time: current_timestamp_us(),
             engine_notify: None,
             queue_space_notify: Arc::clone(&queue_space_notify),
         };
@@ -540,20 +536,11 @@ impl EventIngester {
 pub struct EventConsumer {
     consumer: SpscConsumer<TrackedMarketEvent>,
     config: IngestionConfig,
-    symbol_state: FxHashMap<Symbol, SymbolState>,
     flip_metrics: FlipMetrics,
     /// 引擎唤醒通知器（可选）
     engine_notify: Option<Arc<Notify>>,
     queue_space_notify: Arc<Notify>,
     trade_stream_mode: TradeStreamMode,
-}
-
-#[derive(Debug)]
-#[allow(dead_code)]
-struct SymbolState {
-    last_snapshot_time: u64,
-    last_sequence: u64,
-    events_since_flip: u32,
 }
 
 #[derive(Debug, Default)]
@@ -572,7 +559,6 @@ impl EventConsumer {
         Self {
             consumer,
             config,
-            symbol_state: FxHashMap::default(),
             flip_metrics: FlipMetrics::default(),
             engine_notify: None,
             queue_space_notify,
@@ -617,9 +603,6 @@ impl EventConsumer {
             self.flip_metrics.events_processed += 1;
             events_processed += 1;
 
-            // 更新 symbol 狀態
-            self.update_symbol_state(&tracked_event.event);
-
             // 調用回調處理事件
             let callback_wants_flip = callback(tracked_event);
             should_flip = should_flip || callback_wants_flip;
@@ -653,31 +636,6 @@ impl EventConsumer {
         }
 
         should_flip
-    }
-
-    /// 更新 symbol 狀態
-    fn update_symbol_state(&mut self, event: &MarketEvent) {
-        let (symbol, sequence) = match event {
-            MarketEvent::Snapshot(s) => (s.symbol.clone(), s.sequence),
-            MarketEvent::Update(u) => (u.symbol.clone(), u.sequence),
-            MarketEvent::Quote(q) => (q.symbol.clone(), q.sequence),
-            MarketEvent::Trade(t) => (t.symbol.clone(), 0), // Trade 無序號
-            MarketEvent::Bar(b) => (b.symbol.clone(), 0),
-            MarketEvent::Arbitrage(a) => (a.symbol.clone(), 0),
-            MarketEvent::Disconnect { .. } => return,
-        };
-
-        let state = self
-            .symbol_state
-            .entry(symbol)
-            .or_insert_with(|| SymbolState {
-                last_snapshot_time: current_timestamp_us(),
-                last_sequence: 0,
-                events_since_flip: 0,
-            });
-
-        state.last_sequence = sequence;
-        state.events_since_flip += 1;
     }
 
     /// 檢查是否應該觸發快照發佈

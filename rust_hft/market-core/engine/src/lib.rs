@@ -24,8 +24,8 @@ use hft_core::{
 use latency_monitor::{LatencyMonitor, LatencyMonitorConfig};
 use ports::Trade as MarketTrade;
 use ports::{
-    AccountView, BoxStream, ExecutionClient, ExecutionEvent, OrderManager, PortfolioManager,
-    Strategy, VenueSpec,
+    AccountView, ExecutionClient, ExecutionEvent, OrderManager, PortfolioManager, Strategy,
+    VenueSpec,
 };
 use rust_decimal::Decimal;
 use rustc_hash::FxHashMap;
@@ -276,9 +276,6 @@ pub struct Engine {
     execution_price_protection: HashMap<VenueId, ports::ExecutionPriceProtection>,
     risk_reservations: risk_reservations::RiskReservations,
     final_cancel_venues: HashSet<VenueId>,
-    /// 執行回報流（與 execution_clients 對應）
-    #[allow(dead_code)]
-    execution_streams: Vec<BoxStream<ExecutionEvent>>,
     /// OMS 核心 - 訂單生命週期管理（通過 trait 注入）
     order_manager: Option<Box<dyn OrderManager>>,
     /// Portfolio 核心 - 會計與資金管理（通過 trait 注入）
@@ -375,7 +372,6 @@ impl Engine {
             execution_price_protection: HashMap::new(),
             risk_reservations: Default::default(),
             final_cancel_venues: HashSet::new(),
-            execution_streams: Vec::new(),
             order_manager: None,
             portfolio_manager: None,
             execution_queues: None,

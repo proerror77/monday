@@ -170,6 +170,15 @@ fn validate_runtime_config(config: &SystemConfig) -> Result<(), LoaderError> {
         );
     }
     for venue in &config.venues {
+        if venue.secret_ref_api_key.is_some()
+            || venue.secret_ref_secret.is_some()
+            || venue.secret_ref_passphrase.is_some()
+        {
+            errors.push(format!(
+                "venue '{}' uses retired secret_ref_* credential indirection; supply runtime environment variables directly",
+                venue.name
+            ));
+        }
         if matches!(
             &venue.venue_type,
             VenueType::Hyperliquid | VenueType::Lighter | VenueType::Backpack
@@ -634,9 +643,8 @@ fn normalize_accounts(config: &mut SystemConfig) {
     }
 }
 
-/// 判斷給定的環境變量名是否是秘密管理器參考（不應該展開）
-/// 秘密參考格式：「secret:venue::field」或「secret_ref:venue::field」
-/// 例如：「secret:bitget::api_key」表示在秘密管理器中查找「bitget::api_key」
+/// Returns true for retired `${secret:...}` / `${secret_ref:...}` placeholders so they remain
+/// unexpanded and fail downstream validation instead of expanding from process env.
 fn is_credential_reference(var_name: &str) -> bool {
     var_name.starts_with("secret:") || var_name.starts_with("secret_ref:")
 }
@@ -653,13 +661,13 @@ fn expand_env_vars(content: &str) -> Result<String, Box<dyn std::error::Error>> 
             continue;
         }
 
-        // 跳過秘密管理器參考 - 不在此處展開，而是在模運行時由 SecretsManager 解決
+        // Leave retired `${secret:...}` / `${secret_ref:...}` placeholders unexpanded so
+        // downstream validation rejects them fail-closed.
         if is_credential_reference(var_name) {
-            info!(
-                "跳過秘密參考擴展（稍後由 SecretsManager 解決）: {}",
+            warn!(
+                "leaving retired credential reference unexpanded: {}",
                 var_name
             );
-            // 保留原始格式，不展開
             replacements.insert(full_match.to_string(), full_match.to_string());
             continue;
         }
@@ -1599,5 +1607,42 @@ strategies: []
         let error = load_config_from_str(&live).expect_err("unexpanded signature_type");
 
         assert!(error.to_string().contains("signature_type"));
+    }
+
+    #[test]
+    fn retired_secret_ref_credential_indirection_is_rejected() {
+        for field in [
+            "secret_ref_api_key: BITGET_API_KEY",
+            "secret_ref_secret: BITGET_SECRET",
+            "secret_ref_passphrase: BITGET_PASSPHRASE",
+        ] {
+            let content = format!(
+                r#"
+engine: {{}}
+venues:
+  - name: bitget-paper
+    venue_type: Bitget
+    execution_mode: Paper
+    {field}
+    capabilities:
+      ws_order_placement: false
+      snapshot_crc: false
+      all_in_one_topics: false
+      private_ws_heartbeat: false
+risk:
+  risk_type: Default
+  global_position_limit: 0
+  global_notional_limit: 0
+  max_daily_trades: 0
+  max_orders_per_second: 0
+  staleness_threshold_us: 0
+strategies: []
+"#
+            );
+
+            let error =
+                load_config_from_str(&content).expect_err("retired secret_ref_* must fail closed");
+            assert!(error.to_string().contains("secret_ref_*"));
+        }
     }
 }

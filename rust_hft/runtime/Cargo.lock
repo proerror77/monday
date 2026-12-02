@@ -2481,7 +2481,6 @@ dependencies = [
 name = "hft-engine"
 version = "0.1.0"
 dependencies = [
- "async-stream",
  "async-trait",
  "criterion",
  "crossbeam-utils",
@@ -2495,7 +2494,6 @@ dependencies = [
  "hft-ports",
  "hft-snapshot",
  "loom",
- "num-traits",
  "rust_decimal",
  "rustc-hash 1.1.0",
  "serde",
@@ -2673,9 +2671,6 @@ name = "hft-infra-secrets"
 version = "0.1.0"
 dependencies = [
  "regex",
- "thiserror 2.0.18",
- "tracing",
- "zeroize",
 ]
 
 [[package]]
@@ -2814,7 +2809,6 @@ dependencies = [
  "hft-core",
  "hft-ports",
  "rust_decimal",
- "serde",
  "tracing",
 ]
 
@@ -2842,7 +2836,6 @@ dependencies = [
  "hft-execution-adapter-polymarket",
  "hft-factor-dsl",
  "hft-infra-metrics",
- "hft-infra-secrets",
  "hft-integration",
  "hft-ipc",
  "hft-oms-core",

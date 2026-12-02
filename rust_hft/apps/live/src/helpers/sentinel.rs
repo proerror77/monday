@@ -189,20 +189,6 @@ fn apply_degrade_mode(engine: &mut engine::Engine) {
     engine.enter_degrade_mode();
 }
 
-/// 獲取 Sentinel 當前狀態（用於外部查詢）
-/// (保留供未來 gRPC 控制接口使用)
-#[allow(dead_code)]
-pub struct SentinelHandle {
-    _handle: JoinHandle<()>,
-}
-
-#[allow(dead_code)]
-impl SentinelHandle {
-    pub fn new(handle: JoinHandle<()>) -> Self {
-        Self { _handle: handle }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::apply_degrade_mode;

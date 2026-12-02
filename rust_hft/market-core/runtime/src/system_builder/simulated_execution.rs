@@ -64,7 +64,6 @@ pub struct SimulatedExecutionClient {
 }
 
 impl SimulatedExecutionClient {
-    #[allow(dead_code)]
     pub fn new(venue: VenueId) -> Self {
         Self::new_with_event_queue_capacity(venue, DEFAULT_EVENT_QUEUE_CAPACITY)
     }
