@@ -1,5 +1,5 @@
 // HFT Control Service Protocol Buffer Definition
-// 用於控制交易引擎的 gRPC 接口
+// Authenticated operator control-plane interface for the Monday runtime.
 
 syntax = "proto3";
 
@@ -7,117 +7,98 @@ package hft.control;
 
 option go_package = "hft/control";
 
-// HFT 控制服務
+// HFT operator control service.
+// Direct model load, runtime resume, and risk-limit mutation are intentionally absent;
+// governed runtime transitions require a signed DeploymentEnvelope and process restart.
 service HftControl {
-  // Compatibility endpoint; runtime always rejects direct loads and accepts only signed StrategyBundle handoffs.
-  rpc LoadModel(LoadModelRequest) returns (Ack);
-
-  // 暫停交易
+  // Pause new order intake while preserving reconciliation and cancellations.
   rpc PauseTrading(Empty) returns (Ack);
 
-  // 恢復交易
-  rpc ResumeTrading(Empty) returns (Ack);
-
-  // 進入降頻模式
+  // Reduce trading rate from an active mode without reopening paused/emergency intake.
   rpc EnterDegradeMode(Empty) returns (Ack);
 
-  // 緊急停止 (Kill Switch)
+  // Sticky emergency stop (Kill Switch) with optional open-order cancellation.
   rpc EmergencyStop(EmergencyStopRequest) returns (Ack);
 
-  // 獲取系統狀態
+  // Read engine statistics and current trading mode.
   rpc GetStatus(Empty) returns (SystemStatus);
 
-  // 獲取 Portfolio 狀態
+  // Read local portfolio accounting snapshot.
   rpc GetPortfolioStatus(Empty) returns (PortfolioStatus);
 
-  // 更新風控參數
-  rpc UpdateRiskConfig(RiskConfigUpdate) returns (Ack);
+  // Inspect authoritative venue open orders, balances, asset inventory, positions, and fills.
+  rpc InspectExecutionAccounts(Empty) returns (InspectExecutionAccountsResponse);
 
-  // 取消所有訂單
+  // Cancel all OMS-tracked open orders, optionally filtered by symbol and/or venue.
   rpc CancelAllOrders(CancelAllOrdersRequest) returns (CancelAllOrdersResponse);
 
-  // 健康檢查
+  // Cancel OMS-tracked open orders matching optional symbol and/or venue filters.
+  rpc CancelOrdersFiltered(CancelAllOrdersRequest) returns (CancelAllOrdersResponse);
+
+  // Cancel one order by ID (either OMS-tracked or authoritatively discovered on a venue).
+  rpc CancelOrderById(CancelOrderByIdRequest) returns (CancelAllOrdersResponse);
+
+  // Non-increasing replacement of an OMS-tracked open order.
+  rpc ReplaceOrder(ReplaceOrderRequest) returns (Ack);
+
+  // Runtime health status.
   rpc HealthCheck(Empty) returns (HealthResponse);
 }
 
-// 空請求
 message Empty {}
 
-// 通用確認響應
 message Ack {
   bool ok = 1;
   string message = 2;
   int64 timestamp_us = 3;
 }
 
-// 加載模型請求
-message LoadModelRequest {
-  string url = 1;           // 模型 URL (file:// 或 http://)
-  string sha256 = 2;        // 模型校驗碼
-  string version = 3;       // 模型版本
-  string model_type = 4;    // Compatibility artifact family (ONNX only); direct loading is denied.
-}
-
-// 緊急停止請求
 message EmergencyStopRequest {
-  string reason = 1;        // 停止原因
-  bool cancel_orders = 2;   // 是否取消所有訂單
-  bool close_positions = 3; // 是否平倉
+  string reason = 1;
+  bool cancel_orders = 2;
+  bool close_positions = 3;
 }
 
-// 系統狀態
 message SystemStatus {
-  // 運行狀態
   bool is_running = 1;
   string trading_mode = 2;  // Normal, Degraded, Paused, Emergency
 
-  // 延遲統計 (微秒)
   int64 latency_p50_us = 10;
   int64 latency_p99_us = 11;
   int64 latency_max_us = 12;
 
-  // 交易統計
   int64 orders_submitted = 20;
   int64 orders_filled = 21;
   int64 orders_canceled = 22;
   int64 orders_rejected = 23;
   int64 active_orders = 24;
 
-  // 數據統計
   int64 events_received = 30;
   int64 events_processed = 31;
   int64 events_dropped = 32;
 
-  // WebSocket 狀態
   int32 ws_connections_active = 40;
   int32 ws_reconnect_count = 41;
 
-  // 時間戳
   int64 uptime_seconds = 50;
   int64 timestamp_us = 51;
 }
 
-// Portfolio 狀態
 message PortfolioStatus {
-  // 資金
   double cash_balance = 1;
   double total_equity = 2;
   double unrealized_pnl = 3;
   double realized_pnl = 4;
 
-  // 回撤
   double high_water_mark = 10;
   double drawdown_pct = 11;
   double max_drawdown_pct = 12;
 
-  // 持倉
   repeated Position positions = 20;
 
-  // 時間戳
   int64 timestamp_us = 30;
 }
 
-// 持倉信息
 message Position {
   string symbol = 1;
   string venue = 2;
@@ -127,22 +108,138 @@ message Position {
   double notional_value = 6;
 }
 
-// 風控參數更新
-message RiskConfigUpdate {
-  optional double max_drawdown_pct = 1;
-  optional double max_position_usd = 2;
-  optional double max_order_size_usd = 3;
-  optional int64 latency_threshold_us = 4;
-  optional int32 max_orders_per_second = 5;
+enum SnapshotStatus {
+  SNAPSHOT_STATUS_UNSPECIFIED = 0;
+  SNAPSHOT_STATUS_DATA = 1;
+  SNAPSHOT_STATUS_UNSUPPORTED = 2;
+  SNAPSHOT_STATUS_ERROR = 3;
 }
 
-// 取消訂單請求
+message ExecutionAssetInventoryCapability {
+  string kind = 1;
+  optional string product_type = 2;
+}
+
+message ExecutionOpenOrder {
+  string order_id = 1;
+  optional string client_order_id = 2;
+  string symbol = 3;
+  string side = 4;
+  string order_type = 5;
+  string original_quantity = 6;
+  string remaining_quantity = 7;
+  string filled_quantity = 8;
+  optional string price = 9;
+  string status = 10;
+  uint64 created_at = 11;
+  uint64 updated_at = 12;
+}
+
+message ExecutionOpenOrdersSnapshot {
+  SnapshotStatus status = 1;
+  repeated ExecutionOpenOrder orders = 2;
+  string error = 3;
+}
+
+message ExecutionCancellableOrder {
+  string order_id = 1;
+  optional string client_order_id = 2;
+  string symbol = 3;
+  string order_type = 4;
+  optional uint64 algo_id = 5;
+}
+
+message ExecutionCancellableOrdersSnapshot {
+  SnapshotStatus status = 1;
+  repeated ExecutionCancellableOrder orders = 2;
+  string error = 3;
+}
+
+message ExecutionBalance {
+  string asset = 1;
+  string available = 2;
+  string frozen = 3;
+  string total = 4;
+  optional string usd_value = 5;
+}
+
+message ExecutionBalancesSnapshot {
+  SnapshotStatus status = 1;
+  repeated ExecutionBalance balances = 2;
+  string error = 3;
+}
+
+message ExecutionAssetInventory {
+  string asset = 1;
+  string available = 2;
+  string locked = 3;
+  string total = 4;
+  optional string usd_value = 5;
+}
+
+message ExecutionAssetInventorySnapshot {
+  SnapshotStatus status = 1;
+  repeated ExecutionAssetInventory items = 2;
+  string error = 3;
+}
+
+message ExecutionPosition {
+  string symbol = 1;
+  string quantity = 2;
+  string average_price = 3;
+  string unrealized_pnl = 4;
+}
+
+message ExecutionPositionsSnapshot {
+  SnapshotStatus status = 1;
+  repeated ExecutionPosition positions = 2;
+  string error = 3;
+}
+
+message ExecutionFill {
+  string fill_id = 1;
+  string order_id = 2;
+  string symbol = 3;
+  string side = 4;
+  string price = 5;
+  string quantity = 6;
+  optional string fee = 7;
+  uint64 timestamp = 8;
+}
+
+message ExecutionFillsSnapshot {
+  SnapshotStatus status = 1;
+  repeated ExecutionFill fills = 2;
+  string error = 3;
+}
+
+message ExecutionAccountSnapshot {
+  uint32 client_index = 1;
+  optional string venue = 2;
+  optional string account_id = 3;
+  optional ExecutionAssetInventoryCapability asset_inventory_capability = 4;
+  ExecutionOpenOrdersSnapshot open_orders = 5;
+  ExecutionCancellableOrdersSnapshot cancellable_orders = 6;
+  ExecutionBalancesSnapshot balances = 7;
+  ExecutionAssetInventorySnapshot asset_inventory = 8;
+  ExecutionPositionsSnapshot positions = 9;
+  ExecutionFillsSnapshot recent_fills = 10;
+}
+
+message InspectExecutionAccountsResponse {
+  repeated ExecutionAccountSnapshot clients = 1;
+  int64 timestamp_us = 2;
+}
+
 message CancelAllOrdersRequest {
-  optional string symbol = 1;   // 可選：只取消特定交易對
-  optional string venue = 2;    // 可選：只取消特定交易所
+  optional string symbol = 1;
+  optional string venue = 2;
 }
 
-// 取消訂單響應
+message CancelOrderByIdRequest {
+  string order_id = 1;
+}
+
 message CancelAllOrdersResponse {
   bool ok = 1;
   int32 orders_canceled = 2;
@@ -150,14 +247,19 @@ message CancelAllOrdersResponse {
   repeated string failed_order_ids = 4;
 }
 
-// 健康檢查響應
+message ReplaceOrderRequest {
+  string order_id = 1;
+  string symbol = 2;
+  optional string new_quantity = 3;
+  optional string new_price = 4;
+}
+
 message HealthResponse {
   bool healthy = 1;
   string status = 2;  // "healthy", "degraded", "unhealthy"
   map<string, ComponentHealth> components = 3;
 }
 
-// 組件健康狀態
 message ComponentHealth {
   bool healthy = 1;
   string message = 2;

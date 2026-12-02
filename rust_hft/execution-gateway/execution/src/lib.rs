@@ -5,12 +5,8 @@
 pub mod adapter_common;
 pub mod resilience;
 
-pub use adapter_common::{
-    AdapterResilienceConfig, AlertCallback, ExecutionMode, ResilientAdapter,
-};
+pub use adapter_common::{AlertCallback, ExecutionMode};
 pub use resilience::{
-    CircuitBreaker, CircuitBreakerConfig, CircuitState,
-    ExecutionAlert, ExecutionAlertType, ExecutorStats,
-    ResilientExecutor, RetryConfig,
-    is_retryable, retry_with_backoff,
+    is_retryable, retry_with_backoff, CircuitBreaker, CircuitBreakerConfig, CircuitState,
+    ExecutionAlert, ExecutionAlertType, ExecutorStats, ResilientExecutor, RetryConfig,
 };

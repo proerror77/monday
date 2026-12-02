@@ -12,7 +12,7 @@ engine:
 
 venues:
   - name: binance-prediction-quotes
-    venue_type: BinancePrediction
+    venue_type: BINANCE_PREDICTION
     rest: "https://api.binance.com"
     api_key: "${BINANCE_PREDICTION_API_KEY}"
     secret: "${BINANCE_PREDICTION_API_SECRET}"

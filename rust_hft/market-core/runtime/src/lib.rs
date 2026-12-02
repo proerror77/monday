@@ -8,8 +8,6 @@
 //! - Risk managers
 //! - Event consumers
 
-mod exposure_projection;
-pub mod ipc_handler;
 pub mod portfolio_manager;
 pub mod risk_manager_factory;
 pub mod sharding;
@@ -17,8 +15,6 @@ pub mod system_builder;
 
 // Re-export main types for convenient access
 pub use hft_factor_dsl::{FactorAst, FactorTerminal};
-#[cfg(feature = "infra-ipc")]
-pub use ipc_handler::*;
 pub use portfolio_manager::*;
 pub use risk_manager_factory::*;
 pub use sharding::*;
@@ -65,7 +61,6 @@ mod tests {
             router: None,
             infra: None,
             strategy_accounts: std::collections::HashMap::new(),
-            accounts: Vec::new(),
             portfolios: Vec::new(),
         };
 
@@ -87,6 +82,7 @@ mod tests {
 
         // 創建測試用的最小配置
         let test_config = r#"
+schema_version: v2
 engine:
   queue_capacity: 512
   stale_us: 3000
@@ -131,6 +127,7 @@ risk:
 
         // 創建測試用的最小配置
         let test_config = r#"
+schema_version: v2
 engine:
   queue_capacity: 256
   stale_us: 2000
@@ -194,6 +191,7 @@ risk:
 
         // 創建包含環境變量的測試配置
         let test_config = r#"
+schema_version: v2
 engine:
   queue_capacity: 1024
   stale_us: 3000
@@ -202,7 +200,7 @@ engine:
 
 venues:
   - name: "bitget"
-    venue_type: "Bitget"
+    venue_type: "BITGET"
     api_key: "${TEST_API_KEY}"
     secret: "${TEST_SECRET}"
     passphrase: "${MISSING_VAR}"

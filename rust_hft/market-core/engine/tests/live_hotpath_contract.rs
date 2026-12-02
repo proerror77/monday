@@ -190,25 +190,7 @@ struct PriceCaptureRisk {
 }
 
 impl RiskManager for PriceCaptureRisk {
-    fn review_orders(
-        &mut self,
-        intents: Vec<OrderIntent>,
-        _account: &AccountView,
-        _venue_specs: &HashMap<String, VenueSpec>,
-    ) -> Vec<OrderIntent> {
-        intents
-    }
-
-    fn review(
-        &mut self,
-        intents: Vec<OrderIntent>,
-        _account: &AccountView,
-        _venue: &VenueSpec,
-    ) -> Vec<OrderIntent> {
-        intents
-    }
-
-    fn review_envelopes_with_risk_context(
+    fn review_envelopes_with_venue_specs(
         &mut self,
         envelopes: Vec<ports::OrderIntentEnvelope>,
         _context: ports::RiskReviewContext<'_>,

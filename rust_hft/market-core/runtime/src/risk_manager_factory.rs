@@ -1,29 +1,26 @@
-//! Risk Manager Factory - Creates configurable risk managers with per-strategy overrides
-//!
-//! This module provides a factory for creating risk managers based on configuration,
-//! including support for per-strategy risk overrides.
+//! Risk Manager Factory - Wires runtime `SystemRiskConfig` into canonical `hft-risk`
+//! managers and fail-closed decorators.
 
 use chrono::{DateTime, Utc, Weekday};
-use hft_core::{AssetClass, ProductType, Quantity, VenueId};
+use hft_core::Quantity;
 use ports::RiskManager;
 use risk::{
-    DefaultRiskManager, EnhancedRiskConfig, EnhancedRiskManager, RiskConfig, TradingWindow,
-};
-use std::collections::HashMap;
-use tracing::{debug, info, warn};
-
-use crate::exposure_projection::ExposureProjector;
-use crate::{
-    RiskConfig as SystemRiskConfig, StrategyRiskOverride, TokenizedSecuritiesRiskConfig,
-    TradingWindowConfig,
+    AccountRiskReviewer, DefaultRiskManager, EnhancedRiskConfig, EnhancedRiskManager,
+    PortfolioBudgetRiskManager, ProjectedExposureRiskManager, RiskConfig, StrategyAwareRiskManager,
+    StrategyOverrideLimits, TokenizedSecuritiesPolicy, TokenizedSecuritiesRiskManager,
+    TradingWindow,
 };
 
-/// Risk Manager Factory that creates risk managers with per-strategy overrides
+use crate::portfolio_manager::{to_budget_specs, to_strategy_names};
+use crate::{PortfolioSpec, RiskConfig as SystemRiskConfig, StrategyConfig, TradingWindowConfig};
+
+/// Risk Manager Factory that maps runtime YAML configuration onto `hft-risk` types.
 pub struct RiskManagerFactory;
 
 impl RiskManagerFactory {
-    /// Create a risk manager based on system configuration
-    pub fn create_risk_manager(system_risk_config: &SystemRiskConfig) -> Box<dyn RiskManager> {
+    fn create_account_reviewer(
+        system_risk_config: &SystemRiskConfig,
+    ) -> Box<dyn AccountRiskReviewer> {
         match system_risk_config.risk_type.as_str() {
             "Enhanced" => {
                 let enhanced_config = system_risk_config
@@ -62,7 +59,6 @@ impl RiskManagerFactory {
                 Box::new(EnhancedRiskManager::new(risk_config))
             }
             _ => {
-                // Default risk manager
                 let risk_config = RiskConfig {
                     max_position_per_symbol: Quantity(system_risk_config.global_position_limit),
                     max_global_notional: system_risk_config.global_notional_limit,
@@ -79,11 +75,18 @@ impl RiskManagerFactory {
         }
     }
 
-    /// Create a wrapped risk manager with per-strategy overrides
+    /// Create an unwrapped account-level risk manager (must be wrapped in
+    /// `ProjectedExposureRiskManager` before Engine admission).
+    pub fn create_risk_manager(system_risk_config: &SystemRiskConfig) -> Box<dyn RiskManager> {
+        Self::create_account_reviewer(system_risk_config)
+    }
+
+    /// Create the canonical production risk stack (`ProjectedExposure` -> `StrategyAware` ->
+    /// `TokenizedSecurities`).
     pub fn create_strategy_aware_risk_manager(
         system_risk_config: &SystemRiskConfig,
     ) -> Box<dyn RiskManager> {
-        let base_risk_manager = Self::create_risk_manager(system_risk_config);
+        let base_risk_manager = Self::create_account_reviewer(system_risk_config);
         let max_position = system_risk_config
             .enhanced
             .as_ref()
@@ -97,23 +100,53 @@ impl RiskManagerFactory {
         ));
 
         let strategy_aware = if system_risk_config.strategy_overrides.is_empty() {
-            // No overrides, return base manager
             base_risk_manager
         } else {
-            // Wrap with strategy override manager
-            Box::new(StrategyAwareRiskManager::new(
-                base_risk_manager,
-                system_risk_config.strategy_overrides.clone(),
-            ))
+            let overrides = system_risk_config
+                .strategy_overrides
+                .iter()
+                .map(|(name, cfg)| {
+                    (
+                        name.clone(),
+                        StrategyOverrideLimits {
+                            max_position: cfg.max_position,
+                            max_notional: cfg.max_notional,
+                        },
+                    )
+                })
+                .collect();
+            Box::new(StrategyAwareRiskManager::new(base_risk_manager, overrides))
         };
 
+        let ts = &system_risk_config.tokenized_securities;
         Box::new(TokenizedSecuritiesRiskManager::new(
             strategy_aware,
-            system_risk_config.tokenized_securities.clone(),
+            TokenizedSecuritiesPolicy {
+                allow_trading: ts.allow_trading,
+                evidence_max_age_us: ts.evidence_max_age_us,
+                max_notional_per_symbol: ts.max_notional_per_symbol,
+                max_asset_class_notional: ts.max_asset_class_notional,
+                min_top_depth_usd: ts.min_top_depth_usd,
+                max_spread_bps: ts.max_spread_bps,
+                freeze_on_corporate_action: ts.freeze_on_corporate_action,
+                restricted_jurisdictions: ts.restricted_jurisdictions.clone(),
+            },
         ))
     }
 
-    /// Convert trading window configuration
+    /// Wrap an existing risk manager with cross-strategy portfolio budget enforcement.
+    pub fn create_portfolio_budget_risk_manager(
+        base_risk_manager: Box<dyn RiskManager>,
+        definitions: &[PortfolioSpec],
+        strategies: &[StrategyConfig],
+    ) -> PortfolioBudgetRiskManager {
+        PortfolioBudgetRiskManager::new(
+            base_risk_manager,
+            to_budget_specs(definitions),
+            &to_strategy_names(strategies),
+        )
+    }
+
     fn convert_trading_window(config: &Option<TradingWindowConfig>) -> Option<TradingWindow> {
         config.as_ref().map(|tw| TradingWindow {
             start_hour_utc: tw.start_hour_utc,
@@ -145,761 +178,29 @@ impl RiskManagerFactory {
     }
 }
 
-/// Enforces batch exposure on venue + product + symbol identities before legacy account views can
-/// net same-named instruments across venues.
-pub struct ProjectedExposureRiskManager {
-    base_risk_manager: Box<dyn RiskManager>,
-    max_position_per_symbol: rust_decimal::Decimal,
-    max_global_notional: rust_decimal::Decimal,
-}
-
-impl ProjectedExposureRiskManager {
-    fn new(
-        base_risk_manager: Box<dyn RiskManager>,
-        max_position_per_symbol: rust_decimal::Decimal,
-        max_global_notional: rust_decimal::Decimal,
-    ) -> Self {
-        Self {
-            base_risk_manager,
-            max_position_per_symbol,
-            max_global_notional,
-        }
-    }
-
-    fn filter_items<T>(
-        &self,
-        items: Vec<T>,
-        account: &ports::AccountView,
-        intent_of: impl Fn(&T) -> &ports::OrderIntent,
-    ) -> Vec<T> {
-        let mut projector = ExposureProjector::new(account);
-        let mut approved = Vec::with_capacity(items.len());
-        for item in items {
-            let intent = intent_of(&item);
-            let mut next_projector = projector.clone();
-            let Ok(projected) = next_projector.project(intent) else {
-                warn!(symbol = %intent.symbol, "全局敞口无法投影，拒绝订单意图");
-                continue;
-            };
-            if projected.symbol_gross_quantity > self.max_position_per_symbol
-                || projected.gross_notional > self.max_global_notional
-            {
-                warn!(symbol = %intent.symbol, "跨 venue projected exposure 超过全局限额");
-                continue;
-            }
-            projector = next_projector;
-            approved.push(item);
-        }
-        approved
-    }
-
-    fn filter(
-        &self,
-        intents: Vec<ports::OrderIntent>,
-        account: &ports::AccountView,
-    ) -> Vec<ports::OrderIntent> {
-        self.filter_items(intents, account, |intent| intent)
-    }
-}
-
-impl RiskManager for ProjectedExposureRiskManager {
-    fn review_envelopes_with_risk_context(
-        &mut self,
-        envelopes: Vec<ports::OrderIntentEnvelope>,
-        context: ports::RiskReviewContext<'_>,
-        venue_specs: &HashMap<VenueId, ports::VenueSpec>,
-    ) -> Vec<ports::OrderIntentEnvelope> {
-        let filtered = self.filter_items(envelopes, context.exposure, |envelope| &envelope.intent);
-        // Only the exposure gate consumes the gross projection. Equity and loss controls
-        // must use the real Portfolio, even while unresolved orders reserve the whole budget.
-        self.base_risk_manager.review_envelopes_with_venue_specs(
-            filtered,
-            context.account,
-            venue_specs,
-        )
-    }
-
-    fn review_orders(
-        &mut self,
-        intents: Vec<ports::OrderIntent>,
-        account: &ports::AccountView,
-        venue_specs: &HashMap<String, ports::VenueSpec>,
-    ) -> Vec<ports::OrderIntent> {
-        let filtered = self.filter(intents, account);
-        self.base_risk_manager
-            .review_orders(filtered, account, venue_specs)
-    }
-
-    fn review(
-        &mut self,
-        intents: Vec<ports::OrderIntent>,
-        account: &ports::AccountView,
-        venue: &ports::VenueSpec,
-    ) -> Vec<ports::OrderIntent> {
-        let filtered = self.filter(intents, account);
-        self.base_risk_manager.review(filtered, account, venue)
-    }
-
-    fn review_with_venue_specs(
-        &mut self,
-        intents: Vec<ports::OrderIntent>,
-        account: &ports::AccountView,
-        venue_specs: &HashMap<VenueId, ports::VenueSpec>,
-    ) -> Vec<ports::OrderIntent> {
-        let filtered = self.filter(intents, account);
-        self.base_risk_manager
-            .review_with_venue_specs(filtered, account, venue_specs)
-    }
-
-    fn on_execution_event(&mut self, event: &ports::ExecutionEvent) {
-        self.base_risk_manager.on_execution_event(event)
-    }
-
-    fn on_unsent_intent_rejection(&mut self, reason: &str, timestamp: hft_core::Timestamp) {
-        self.base_risk_manager
-            .on_unsent_intent_rejection(reason, timestamp);
-    }
-
-    fn emergency_stop(&mut self) -> Result<(), hft_core::HftError> {
-        self.base_risk_manager.emergency_stop()
-    }
-
-    fn get_risk_metrics(&self) -> HashMap<String, rust_decimal::Decimal> {
-        self.base_risk_manager.get_risk_metrics()
-    }
-
-    fn should_halt_trading(&self, account: &ports::AccountView) -> bool {
-        self.base_risk_manager.should_halt_trading(account)
-    }
-
-    fn risk_metrics(&self) -> ports::RiskMetrics {
-        self.base_risk_manager.risk_metrics()
-    }
-
-    fn update_config(&mut self, update: ports::RiskConfigUpdate) -> Result<(), hft_core::HftError> {
-        self.base_risk_manager.update_config(update)
-    }
-
-    fn get_config_snapshot(&self) -> ports::RiskConfigSnapshot {
-        self.base_risk_manager.get_config_snapshot()
-    }
-}
-
-/// Fail-closed policy layer for securities-like tokens.
-///
-/// This code-owned source identity cannot be changed through YAML while no runtime attestation
-/// publisher exists.
-const BINANCE_BSTOCKS_EVIDENCE_SOURCE: &str = "licensed-reference-feed";
-
-pub struct TokenizedSecuritiesRiskManager {
-    base_risk_manager: Box<dyn RiskManager>,
-    config: TokenizedSecuritiesRiskConfig,
-}
-
-impl TokenizedSecuritiesRiskManager {
-    fn filter_envelopes(
-        &self,
-        envelopes: Vec<ports::OrderIntentEnvelope>,
-        account: &ports::AccountView,
-        pending: &[ports::PendingRiskExposure],
-    ) -> Vec<ports::OrderIntentEnvelope> {
-        let mut filtered = Vec::with_capacity(envelopes.len());
-        let mut pending_symbol_notionals = HashMap::new();
-        let mut pending_asset_class_notional = rust_decimal::Decimal::ZERO;
-        for exposure in pending {
-            if matches!(exposure.asset_class, AssetClass::TokenizedSecurity)
-                || matches!(exposure.product_type, ProductType::TokenizedSecuritySpot)
-            {
-                if exposure.notional <= rust_decimal::Decimal::ZERO {
-                    return Vec::new();
-                }
-                let symbol_total = pending_symbol_notionals
-                    .entry(exposure.symbol.clone())
-                    .or_insert(rust_decimal::Decimal::ZERO);
-                let Some(next_symbol) = symbol_total.checked_add(exposure.notional) else {
-                    return Vec::new();
-                };
-                let Some(next_asset_class) =
-                    pending_asset_class_notional.checked_add(exposure.notional)
-                else {
-                    return Vec::new();
-                };
-                *symbol_total = next_symbol;
-                pending_asset_class_notional = next_asset_class;
-            }
-        }
-        let mut account_asset_class_notional = None;
-
-        for mut envelope in envelopes {
-            if !Self::is_tokenized(&envelope.intent) {
-                filtered.push(envelope);
-                continue;
-            }
-
-            let pending_symbol_notional = pending_symbol_notionals
-                .get(&envelope.intent.symbol)
-                .copied()
-                .unwrap_or(rust_decimal::Decimal::ZERO);
-            if let Some((notional, attested_asset_class_notional)) = self.admit_tokenized_intent(
-                &mut envelope.intent,
-                account,
-                pending_symbol_notional,
-                pending_asset_class_notional,
-                account_asset_class_notional,
-            ) {
-                *pending_symbol_notionals
-                    .entry(envelope.intent.symbol.clone())
-                    .or_insert(rust_decimal::Decimal::ZERO) += notional;
-                pending_asset_class_notional += notional;
-                account_asset_class_notional = Some(attested_asset_class_notional);
-                filtered.push(envelope);
-            }
-        }
-
-        filtered
-    }
-
-    pub fn new(
-        base_risk_manager: Box<dyn RiskManager>,
-        config: TokenizedSecuritiesRiskConfig,
-    ) -> Self {
-        Self {
-            base_risk_manager,
-            config,
-        }
-    }
-
-    fn is_tokenized(intent: &ports::OrderIntent) -> bool {
-        matches!(intent.asset_class, AssetClass::TokenizedSecurity)
-            || matches!(intent.product_type, ProductType::TokenizedSecuritySpot)
-    }
-
-    fn filter(
-        &self,
-        intents: Vec<ports::OrderIntent>,
-        account: &ports::AccountView,
-    ) -> Vec<ports::OrderIntent> {
-        let mut approved = Vec::with_capacity(intents.len());
-        let mut pending_symbol_notionals = HashMap::new();
-        let mut pending_asset_class_notional = rust_decimal::Decimal::ZERO;
-        let mut account_asset_class_notional = None;
-
-        for mut intent in intents {
-            if !Self::is_tokenized(&intent) {
-                approved.push(intent);
-                continue;
-            }
-
-            let pending_symbol_notional = pending_symbol_notionals
-                .get(&intent.symbol)
-                .copied()
-                .unwrap_or(rust_decimal::Decimal::ZERO);
-            if let Some((notional, attested_asset_class_notional)) = self.admit_tokenized_intent(
-                &mut intent,
-                account,
-                pending_symbol_notional,
-                pending_asset_class_notional,
-                account_asset_class_notional,
-            ) {
-                *pending_symbol_notionals
-                    .entry(intent.symbol.clone())
-                    .or_insert(rust_decimal::Decimal::ZERO) += notional;
-                pending_asset_class_notional += notional;
-                account_asset_class_notional = Some(attested_asset_class_notional);
-                approved.push(intent);
-            }
-        }
-
-        approved
-    }
-
-    fn admit_tokenized_intent(
-        &self,
-        intent: &mut ports::OrderIntent,
-        account: &ports::AccountView,
-        pending_symbol_notional: rust_decimal::Decimal,
-        pending_asset_class_notional: rust_decimal::Decimal,
-        expected_account_asset_class_notional: Option<rust_decimal::Decimal>,
-    ) -> Option<(rust_decimal::Decimal, rust_decimal::Decimal)> {
-        match self.runtime_attestation_context(
-            intent,
-            account,
-            pending_symbol_notional,
-            pending_asset_class_notional,
-            expected_account_asset_class_notional,
-        ) {
-            Ok((context, notional, attested_asset_class_notional)) => {
-                // The base RiskManager's stable admission interface still consumes a
-                // ComplianceContext. Replace every strategy-supplied value only after the
-                // runtime-owned attestation has been verified.
-                intent.compliance_context = context;
-                Some((notional, attested_asset_class_notional))
-            }
-            Err(reason) => {
-                warn!(
-                    symbol = %intent.symbol,
-                    %reason,
-                    "证券 token 运行时证明不足，拒绝意图"
-                );
-                None
-            }
-        }
-    }
-
-    fn runtime_attestation_context(
-        &self,
-        intent: &ports::OrderIntent,
-        account: &ports::AccountView,
-        pending_symbol_notional: rust_decimal::Decimal,
-        pending_asset_class_notional: rust_decimal::Decimal,
-        expected_account_asset_class_notional: Option<rust_decimal::Decimal>,
-    ) -> Result<
-        (
-            hft_core::ComplianceContext,
-            rust_decimal::Decimal,
-            rust_decimal::Decimal,
-        ),
-        &'static str,
-    > {
-        use rust_decimal::Decimal;
-
-        if !self.config.allow_trading {
-            return Err("tokenized trading is disabled");
-        }
-        if !self.config.freeze_on_corporate_action {
-            return Err("corporate-action freeze is not enabled");
-        }
-        if self.config.evidence_max_age_us == 0
-            || self.config.max_notional_per_symbol <= Decimal::ZERO
-            || self.config.max_asset_class_notional <= Decimal::ZERO
-            || self.config.min_top_depth_usd <= Decimal::ZERO
-            || self.config.max_spread_bps <= Decimal::ZERO
-        {
-            return Err("tokenized risk limits are not configured");
-        }
-        if intent.asset_class != AssetClass::TokenizedSecurity
-            || intent.product_type != ProductType::TokenizedSecuritySpot
-            || intent.target_venue != Some(VenueId::BINANCE_TOKENIZED_SECURITIES)
-        {
-            return Err("intent is not a Binance tokenized-security spot order");
-        }
-
-        let account_id = account
-            .account_id
-            .as_ref()
-            .ok_or("runtime account identity is missing")?;
-        let attestation_key = hft_core::InstrumentKey::tokenized_security_spot(
-            intent.symbol.clone(),
-            VenueId::BINANCE_TOKENIZED_SECURITIES,
-        );
-        let attestation = account
-            .tokenized_securities_attestations
-            .get(&attestation_key)
-            .ok_or("runtime tokenized attestation is missing")?;
-        if attestation.account_id != *account_id {
-            return Err("attestation account does not match runtime account");
-        }
-        if attestation.venue != VenueId::BINANCE_TOKENIZED_SECURITIES
-            || attestation.product_type != ProductType::TokenizedSecuritySpot
-            || attestation.symbol != intent.symbol
-        {
-            return Err("attestation scope does not match intent");
-        }
-        if attestation.source_id != BINANCE_BSTOCKS_EVIDENCE_SOURCE {
-            return Err("attestation source is not approved");
-        }
-
-        let now = hft_core::now_micros();
-        if attestation.observed_at > now
-            || now.saturating_sub(attestation.observed_at) > self.config.evidence_max_age_us
-        {
-            return Err("attestation is stale or future dated");
-        }
-
-        let jurisdiction = attestation
-            .jurisdiction
-            .as_deref()
-            .map(str::trim)
-            .filter(|jurisdiction| !jurisdiction.is_empty())
-            .ok_or("attestation jurisdiction is unknown")?;
-        if self
-            .config
-            .restricted_jurisdictions
-            .iter()
-            .any(|restricted| restricted.trim().eq_ignore_ascii_case(jurisdiction))
-        {
-            return Err("attestation jurisdiction is restricted");
-        }
-        if attestation
-            .account_capability
-            .jurisdiction
-            .as_deref()
-            .map(str::trim)
-            != Some(jurisdiction)
-        {
-            return Err("account jurisdiction does not match attestation");
-        }
-        let kyc_level = attestation
-            .account_capability
-            .kyc_level
-            .as_deref()
-            .unwrap_or_default();
-        if !attestation.account_eligible
-            || !attestation
-                .account_capability
-                .can_trade_tokenized_securities
-            || kyc_level.trim().is_empty()
-        {
-            return Err("account is not eligible for tokenized trading");
-        }
-        if attestation.corporate_action_active {
-            return Err("corporate action is active");
-        }
-        if attestation.top_depth_usd < self.config.min_top_depth_usd {
-            return Err("top-of-book depth is insufficient");
-        }
-        if attestation.spread_bps < Decimal::ZERO
-            || attestation.spread_bps > self.config.max_spread_bps
-        {
-            return Err("spread is too wide");
-        }
-        if attestation.account_symbol_notional < Decimal::ZERO
-            || attestation.account_asset_class_notional < Decimal::ZERO
-        {
-            return Err("reconciled tokenized exposure is invalid");
-        }
-        if attestation.account_asset_class_notional < attestation.account_symbol_notional {
-            return Err("tokenized asset-class exposure is inconsistent");
-        }
-        if let Some(expected) = expected_account_asset_class_notional {
-            if attestation.account_asset_class_notional != expected {
-                return Err("tokenized asset-class exposure is inconsistent");
-            }
-        }
-
-        let price = intent
-            .price
-            .ok_or("tokenized admission requires a priced order")?
-            .0;
-        if price <= Decimal::ZERO || intent.quantity.0 <= Decimal::ZERO {
-            return Err("tokenized admission requires positive price and quantity");
-        }
-        let notional = price * intent.quantity.0;
-        let projected_symbol_notional =
-            attestation.account_symbol_notional + pending_symbol_notional + notional;
-        let projected_asset_class_notional =
-            attestation.account_asset_class_notional + pending_asset_class_notional + notional;
-        if projected_symbol_notional > self.config.max_notional_per_symbol
-            || projected_asset_class_notional > self.config.max_asset_class_notional
-        {
-            return Err("order exceeds tokenized notional limit");
-        }
-
-        Ok((
-            hft_core::ComplianceContext {
-                jurisdiction: Some(jurisdiction.to_string()),
-                eligibility_confirmed: true,
-                allow_tokenized_securities: true,
-                top_depth_usd: Some(attestation.top_depth_usd),
-                spread_bps: Some(attestation.spread_bps),
-                corporate_action_active: Some(false),
-                evidence_source: Some(attestation.source_id.clone()),
-                evidence_venue: Some(attestation.venue),
-                evidence_observed_at: Some(attestation.observed_at),
-                ..Default::default()
-            },
-            notional,
-            attestation.account_asset_class_notional,
-        ))
-    }
-}
-
-impl RiskManager for TokenizedSecuritiesRiskManager {
-    fn review_orders(
-        &mut self,
-        intents: Vec<ports::OrderIntent>,
-        account: &ports::AccountView,
-        venue_specs: &HashMap<String, ports::VenueSpec>,
-    ) -> Vec<ports::OrderIntent> {
-        let filtered = self.filter(intents, account);
-        self.base_risk_manager
-            .review_orders(filtered, account, venue_specs)
-    }
-
-    fn review(
-        &mut self,
-        intents: Vec<ports::OrderIntent>,
-        account: &ports::AccountView,
-        venue: &ports::VenueSpec,
-    ) -> Vec<ports::OrderIntent> {
-        let filtered = self.filter(intents, account);
-        self.base_risk_manager.review(filtered, account, venue)
-    }
-
-    fn review_with_venue_specs(
-        &mut self,
-        intents: Vec<ports::OrderIntent>,
-        account: &ports::AccountView,
-        venue_specs: &HashMap<VenueId, ports::VenueSpec>,
-    ) -> Vec<ports::OrderIntent> {
-        let filtered = self.filter(intents, account);
-        self.base_risk_manager
-            .review_with_venue_specs(filtered, account, venue_specs)
-    }
-
-    fn review_envelopes_with_venue_specs(
-        &mut self,
-        envelopes: Vec<ports::OrderIntentEnvelope>,
-        account: &ports::AccountView,
-        venue_specs: &HashMap<VenueId, ports::VenueSpec>,
-    ) -> Vec<ports::OrderIntentEnvelope> {
-        let filtered = self.filter_envelopes(envelopes, account, &[]);
-        self.base_risk_manager
-            .review_envelopes_with_venue_specs(filtered, account, venue_specs)
-    }
-
-    fn review_envelopes_with_risk_context(
-        &mut self,
-        envelopes: Vec<ports::OrderIntentEnvelope>,
-        context: ports::RiskReviewContext<'_>,
-        venue_specs: &HashMap<VenueId, ports::VenueSpec>,
-    ) -> Vec<ports::OrderIntentEnvelope> {
-        let filtered = self.filter_envelopes(envelopes, context.account, context.pending_exposure);
-        self.base_risk_manager
-            .review_envelopes_with_risk_context(filtered, context, venue_specs)
-    }
-
-    fn on_execution_event(&mut self, event: &ports::ExecutionEvent) {
-        self.base_risk_manager.on_execution_event(event)
-    }
-
-    fn on_unsent_intent_rejection(&mut self, reason: &str, timestamp: hft_core::Timestamp) {
-        self.base_risk_manager
-            .on_unsent_intent_rejection(reason, timestamp);
-    }
-
-    fn emergency_stop(&mut self) -> Result<(), hft_core::HftError> {
-        self.base_risk_manager.emergency_stop()
-    }
-
-    fn get_risk_metrics(&self) -> HashMap<String, rust_decimal::Decimal> {
-        self.base_risk_manager.get_risk_metrics()
-    }
-
-    fn should_halt_trading(&self, account: &ports::AccountView) -> bool {
-        self.base_risk_manager.should_halt_trading(account)
-    }
-
-    fn risk_metrics(&self) -> ports::RiskMetrics {
-        self.base_risk_manager.risk_metrics()
-    }
-
-    fn update_config(&mut self, update: ports::RiskConfigUpdate) -> Result<(), hft_core::HftError> {
-        self.base_risk_manager.update_config(update)
-    }
-
-    fn get_config_snapshot(&self) -> ports::RiskConfigSnapshot {
-        self.base_risk_manager.get_config_snapshot()
-    }
-}
-
-/// Strategy-aware risk manager wrapper that applies per-strategy overrides
-pub struct StrategyAwareRiskManager {
-    base_risk_manager: Box<dyn RiskManager>,
-    strategy_overrides: HashMap<String, StrategyRiskOverride>,
-}
-
-impl StrategyAwareRiskManager {
-    pub fn new(
-        base_risk_manager: Box<dyn RiskManager>,
-        strategy_overrides: HashMap<String, StrategyRiskOverride>,
-    ) -> Self {
-        info!(
-            "创建策略感知风控管理器，包含 {} 个策略覆盖配置",
-            strategy_overrides.len()
-        );
-        Self {
-            base_risk_manager,
-            strategy_overrides,
-        }
-    }
-
-    /// Apply strategy-specific overrides to order intents
-    fn apply_strategy_overrides(
-        &self,
-        strategy_name: &str,
-        mut intents: Vec<ports::OrderIntent>,
-    ) -> Vec<ports::OrderIntent> {
-        if let Some(overrides) = self.strategy_overrides.get(strategy_name) {
-            debug!("应用策略 '{}' 的风控覆盖配置", strategy_name);
-
-            // Apply per-strategy limits
-            for intent in &mut intents {
-                // Override position limits
-                if let Some(max_position) = &overrides.max_position {
-                    if intent.quantity.0 > *max_position {
-                        warn!(
-                            "策略 {} 订单数量 {} 超过策略限额 {}，调整至限额内",
-                            strategy_name, intent.quantity.0, max_position
-                        );
-                        intent.quantity = Quantity(*max_position);
-                    }
-                }
-
-                // Override max notional
-                if let Some(max_notional) = &overrides.max_notional {
-                    if let Some(price) = &intent.price {
-                        let notional = price.0 * intent.quantity.0;
-                        if notional > *max_notional {
-                            let adjusted_qty = Quantity(*max_notional / price.0);
-                            warn!(
-                                "策略 {} 订单名义价值 {} 超过策略限额 {}，数量调整为 {}",
-                                strategy_name, notional, max_notional, adjusted_qty.0
-                            );
-                            intent.quantity = adjusted_qty;
-                        }
-                    }
-                }
-            }
-        }
-
-        intents
-    }
-}
-
-impl RiskManager for StrategyAwareRiskManager {
-    fn review_envelopes_with_risk_context(
-        &mut self,
-        envelopes: Vec<ports::OrderIntentEnvelope>,
-        context: ports::RiskReviewContext<'_>,
-        venue_specs: &HashMap<VenueId, ports::VenueSpec>,
-    ) -> Vec<ports::OrderIntentEnvelope> {
-        let processed = envelopes
-            .into_iter()
-            .filter_map(|mut envelope| {
-                let strategy = envelope.intent.strategy_id.clone();
-                let mut intents = self.apply_strategy_overrides(&strategy, vec![envelope.intent]);
-                envelope.intent = intents.pop()?;
-                Some(envelope)
-            })
-            .collect();
-        self.base_risk_manager
-            .review_envelopes_with_risk_context(processed, context, venue_specs)
-    }
-
-    fn review(
-        &mut self,
-        intents: Vec<ports::OrderIntent>,
-        account: &ports::AccountView,
-        venue: &ports::VenueSpec,
-    ) -> Vec<ports::OrderIntent> {
-        // 按策略分組並應用策略級覆蓋
-        let mut processed_intents = Vec::new();
-
-        // 分組處理：按 strategy_id 分組
-        let mut strategy_groups: HashMap<String, Vec<ports::OrderIntent>> = HashMap::new();
-        for intent in intents {
-            strategy_groups
-                .entry(intent.strategy_id.clone())
-                .or_default()
-                .push(intent);
-        }
-
-        // 對每個策略組應用覆蓋後進行風控檢查
-        for (strategy_id, mut strategy_intents) in strategy_groups {
-            // 應用策略級覆蓋
-            strategy_intents = self.apply_strategy_overrides(&strategy_id, strategy_intents);
-
-            // 記錄覆蓋應用結果的指標
-            #[cfg(feature = "metrics")]
-            {
-                let override_applied = self.strategy_overrides.contains_key(&strategy_id);
-                if override_applied {
-                    debug!(
-                        "策略 {} 應用了 {} 個訂單意圖的風控覆蓋",
-                        strategy_id,
-                        strategy_intents.len()
-                    );
-                }
-            }
-
-            // 將處理後的意圖合並到結果中
-            processed_intents.extend(strategy_intents);
-        }
-
-        // 最後通過基礎風控管理器進行統一檢查
-        self.base_risk_manager
-            .review(processed_intents, account, venue)
-    }
-
-    fn review_orders(
-        &mut self,
-        intents: Vec<ports::OrderIntent>,
-        account: &ports::AccountView,
-        venue_specs: &HashMap<String, ports::VenueSpec>,
-    ) -> Vec<ports::OrderIntent> {
-        // 按策略分組並應用策略級覆蓋（與 review 方法相同的邏輯）
-        let mut processed_intents = Vec::new();
-
-        // 分組處理：按 strategy_id 分組
-        let mut strategy_groups: HashMap<String, Vec<ports::OrderIntent>> = HashMap::new();
-        for intent in intents {
-            strategy_groups
-                .entry(intent.strategy_id.clone())
-                .or_default()
-                .push(intent);
-        }
-
-        // 對每個策略組應用覆蓋後進行風控檢查
-        for (strategy_id, mut strategy_intents) in strategy_groups {
-            // 應用策略級覆蓋
-            strategy_intents = self.apply_strategy_overrides(&strategy_id, strategy_intents);
-
-            // 將處理後的意圖合並到結果中
-            processed_intents.extend(strategy_intents);
-        }
-
-        // 最後通過基礎風控管理器進行統一檢查
-        self.base_risk_manager
-            .review_orders(processed_intents, account, venue_specs)
-    }
-
-    fn on_execution_event(&mut self, event: &ports::ExecutionEvent) {
-        self.base_risk_manager.on_execution_event(event)
-    }
-
-    fn on_unsent_intent_rejection(&mut self, reason: &str, timestamp: hft_core::Timestamp) {
-        self.base_risk_manager
-            .on_unsent_intent_rejection(reason, timestamp);
-    }
-
-    fn emergency_stop(&mut self) -> Result<(), hft_core::HftError> {
-        self.base_risk_manager.emergency_stop()
-    }
-
-    fn get_risk_metrics(&self) -> HashMap<String, rust_decimal::Decimal> {
-        self.base_risk_manager.get_risk_metrics()
-    }
-
-    fn should_halt_trading(&self, account: &ports::AccountView) -> bool {
-        self.base_risk_manager.should_halt_trading(account)
-    }
-
-    fn risk_metrics(&self) -> ports::RiskMetrics {
-        self.base_risk_manager.risk_metrics()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::EnhancedRiskSettings;
+    use crate::{EnhancedRiskSettings, StrategyRiskOverride, TokenizedSecuritiesRiskConfig};
     use hft_core::{
-        AccountCapability, AccountId, ComplianceContext, InstrumentKey, OrderType, Price,
-        RegulatoryProfile, Side, Symbol, TimeInForce,
+        AccountCapability, AccountId, AssetClass, ComplianceContext, InstrumentKey, OrderType,
+        Price, ProductType, RegulatoryProfile, Side, Symbol, TimeInForce, VenueId,
     };
+    use risk::BINANCE_BSTOCKS_EVIDENCE_SOURCE;
     use rust_decimal::Decimal;
     use std::collections::HashMap;
+
+    fn to_envelopes(intents: Vec<ports::OrderIntent>, now: u64) -> Vec<ports::OrderIntentEnvelope> {
+        intents
+            .into_iter()
+            .map(|intent| {
+                ports::OrderIntentEnvelope::new(
+                    intent,
+                    ports::OrderIntentLifecycle::new(now, u64::MAX),
+                )
+            })
+            .collect()
+    }
 
     #[test]
     fn pending_gross_exposure_does_not_hide_real_enhanced_drawdown() {
@@ -950,7 +251,7 @@ mod tests {
         );
         let specs = ports::VenueSpec::build_default_venue_specs();
         let mut manager = RiskManagerFactory::create_strategy_aware_risk_manager(&config);
-        let approved = manager.review_envelopes_with_risk_context(
+        let approved = manager.review_envelopes_with_venue_specs(
             vec![envelope],
             ports::RiskReviewContext {
                 account: &account,
@@ -986,7 +287,6 @@ mod tests {
 
         let manager = RiskManagerFactory::create_risk_manager(&risk_config);
 
-        // 產生 Default 風控，且保持風控類型不被意外修改
         assert_eq!(risk_config.risk_type, "Default");
         assert_eq!(manager.get_config_snapshot().max_drawdown_pct, 3.5);
         let losing_account = ports::AccountView {
@@ -1151,7 +451,15 @@ mod tests {
                     ..Default::default()
                 };
                 let mut manager = RiskManagerFactory::create_strategy_aware_risk_manager(config);
-                manager.review_with_venue_specs(vec![intent.clone()], &account, &specs)
+                manager
+                    .review_envelopes_with_venue_specs(
+                        to_envelopes(vec![intent.clone()], now),
+                        ports::RiskReviewContext::from_account(&account),
+                        &specs,
+                    )
+                    .into_iter()
+                    .map(|envelope| envelope.intent)
+                    .collect::<Vec<_>>()
             };
         let review = |attestation| review_with_config(&risk_config, attestation);
 
@@ -1169,11 +477,8 @@ mod tests {
             RiskManagerFactory::create_strategy_aware_risk_manager(&risk_config);
         assert!(
             pending_manager
-                .review_envelopes_with_risk_context(
-                    vec![ports::OrderIntentEnvelope::new(
-                        intent.clone(),
-                        ports::OrderIntentLifecycle::new(now, u64::MAX)
-                    )],
+                .review_envelopes_with_venue_specs(
+                    to_envelopes(vec![intent.clone()], now),
                     ports::RiskReviewContext {
                         account: &pending_account,
                         exposure: &pending_account,
@@ -1337,7 +642,11 @@ mod tests {
         };
         assert!(
             RiskManagerFactory::create_strategy_aware_risk_manager(&risk_config)
-                .review_with_venue_specs(vec![unpriced_intent], &unpriced_account, &specs,)
+                .review_envelopes_with_venue_specs(
+                    to_envelopes(vec![unpriced_intent], now),
+                    ports::RiskReviewContext::from_account(&unpriced_account),
+                    &specs,
+                )
                 .is_empty(),
             "unpriced tokenized intent"
         );
@@ -1371,7 +680,11 @@ mod tests {
         };
         assert!(
             RiskManagerFactory::create_strategy_aware_risk_manager(&risk_config)
-                .review_with_venue_specs(vec![sell_near_limit], &sell_near_limit_account, &specs,)
+                .review_envelopes_with_venue_specs(
+                    to_envelopes(vec![sell_near_limit], now),
+                    ports::RiskReviewContext::from_account(&sell_near_limit_account),
+                    &specs,
+                )
                 .is_empty(),
             "attestation-only admission must not infer covered sells"
         );
@@ -1383,8 +696,8 @@ mod tests {
             "asset-class exposure cannot be below one symbol exposure"
         );
 
-        let mut batched_intent = intent.clone();
-        batched_intent.quantity = Quantity(Decimal::from(6));
+        let mut batched_envelope_intent = intent.clone();
+        batched_envelope_intent.quantity = Quantity(Decimal::from(6));
         let batched_account = ports::AccountView {
             account_id: Some(account_id.clone()),
             tokenized_securities_attestations: HashMap::from([(
@@ -1395,32 +708,12 @@ mod tests {
         };
         assert_eq!(
             RiskManagerFactory::create_strategy_aware_risk_manager(&risk_config)
-                .review_with_venue_specs(
-                    vec![batched_intent.clone(), batched_intent],
-                    &batched_account,
-                    &specs,
-                )
-                .len(),
-            1,
-            "cumulative batch notional must not exceed the symbol cap"
-        );
-
-        let mut batched_envelope_intent = intent.clone();
-        batched_envelope_intent.quantity = Quantity(Decimal::from(6));
-        assert_eq!(
-            RiskManagerFactory::create_strategy_aware_risk_manager(&risk_config)
                 .review_envelopes_with_venue_specs(
-                    vec![
-                        ports::OrderIntentEnvelope::new(
-                            batched_envelope_intent.clone(),
-                            ports::OrderIntentLifecycle::new(now, u64::MAX),
-                        ),
-                        ports::OrderIntentEnvelope::new(
-                            batched_envelope_intent,
-                            ports::OrderIntentLifecycle::new(now, u64::MAX),
-                        ),
-                    ],
-                    &batched_account,
+                    to_envelopes(
+                        vec![batched_envelope_intent.clone(), batched_envelope_intent],
+                        now
+                    ),
+                    ports::RiskReviewContext::from_account(&batched_account),
                     &specs,
                 )
                 .len(),
@@ -1447,9 +740,9 @@ mod tests {
         };
         assert_eq!(
             RiskManagerFactory::create_strategy_aware_risk_manager(&risk_config)
-                .review_with_venue_specs(
-                    vec![intent.clone(), second_intent],
-                    &inconsistent_asset_class_account,
+                .review_envelopes_with_venue_specs(
+                    to_envelopes(vec![intent.clone(), second_intent], now),
+                    ports::RiskReviewContext::from_account(&inconsistent_asset_class_account),
                     &specs,
                 )
                 .len(),
@@ -1469,11 +762,12 @@ mod tests {
         );
         let non_tokenized_specs =
             HashMap::from([(VenueId::BINANCE, ports::VenueSpec::binance_spot())]);
+        let empty_account = ports::AccountView::default();
         assert_eq!(
             RiskManagerFactory::create_strategy_aware_risk_manager(&risk_config)
-                .review_with_venue_specs(
-                    vec![non_tokenized],
-                    &ports::AccountView::default(),
+                .review_envelopes_with_venue_specs(
+                    to_envelopes(vec![non_tokenized], now),
+                    ports::RiskReviewContext::from_account(&empty_account),
                     &non_tokenized_specs,
                 )
                 .len(),
@@ -1565,12 +859,13 @@ mod tests {
             max_drawdown_pct: 5.0,
             ..Default::default()
         };
-        let base = RiskManagerFactory::create_risk_manager(&config);
+        let base = RiskManagerFactory::create_account_reviewer(&config);
         let manager = ProjectedExposureRiskManager::new(
             base,
             config.global_position_limit,
             config.global_notional_limit,
         );
+        let now = hft_core::now_micros();
         let intent = |venue, side| {
             ports::OrderIntent::crypto_spot(
                 Symbol::new("BTCUSDT"),
@@ -1584,11 +879,14 @@ mod tests {
             )
         };
 
-        let approved = manager.filter(
-            vec![
-                intent(VenueId::BINANCE, Side::Buy),
-                intent(VenueId::BITGET, Side::Sell),
-            ],
+        let approved = manager.filter_envelopes(
+            to_envelopes(
+                vec![
+                    intent(VenueId::BINANCE, Side::Buy),
+                    intent(VenueId::BITGET, Side::Sell),
+                ],
+                now,
+            ),
             &ports::AccountView::default(),
         );
 

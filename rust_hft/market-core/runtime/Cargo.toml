@@ -42,10 +42,6 @@ adapter-polymarket-execution = { package = "hft-execution-adapter-polymarket", p
 strategy-formula = { package = "hft-strategy-formula", path = "../../strategy-framework/strategies/formula", optional = true }
 strategy-probability-reversal = { package = "hft-strategy-probability-reversal", path = "../../strategy-framework/strategies/probability_reversal", optional = true }
 
-# Infrastructure (optional)
-infra-metrics = { package = "hft-infra-metrics", path = "../../infra-services/core/metrics", optional = true }
-infra-ipc = { package = "hft-ipc", path = "../../infra-services/core/ipc", optional = true }
-
 # Serialization and async
 serde = { workspace = true }
 serde_yaml = "0.9"
@@ -62,7 +58,6 @@ async-trait = "0.1"
 futures = { workspace = true }
 core_affinity = "0.8"
 thiserror = "1.0"
-sysinfo = "0.30"
 secrecy = { version = "0.10", optional = true }
 
 [dev-dependencies]
@@ -106,8 +101,7 @@ strategy-probability-reversal = ["dep:strategy-probability-reversal"]
 # Infrastructure
 clickhouse = ["dep:clickhouse"]
 redis = ["dep:redis", "dep:serde_json"]
-metrics = ["dep:infra-metrics", "engine/metrics"]
-infra-ipc = ["dep:infra-ipc", "infra-ipc/ipc"]
+metrics = ["engine/metrics"]
 
 # Convenience features
 bitget = ["adapter-bitget-data", "adapter-bitget-execution"]

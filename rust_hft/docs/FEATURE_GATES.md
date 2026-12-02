@@ -22,7 +22,7 @@
 
 - 适配器特性：`adapter-*-data`、`adapter-*-execution`
 - 策略特性：`strategy-*`
-- 基础设施：`clickhouse`、`redis`、`metrics`、`infra-ipc`、`recovery`
+- 基础设施：`clickhouse`、`redis`、`metrics`
 - 便捷聚合：`bitget`、`binance`、`bybit`、`polymarket`、`binance-prediction`、`all-strategies`、`full`
 
 注意：`metrics` 会转发到 `engine/metrics` 并引入 `hft-infra-metrics`。如需开启 HTTP 暴露端口，请在应用层额外启用 `infra-metrics/http-server` 特性（runtime 的 `metrics` 不会自动打开 http-server）。

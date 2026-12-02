@@ -754,159 +754,37 @@ pub struct RiskReviewContext<'a> {
     pub pending_exposure: &'a [PendingRiskExposure],
 }
 
+impl<'a> RiskReviewContext<'a> {
+    pub fn from_account(account: &'a AccountView) -> Self {
+        Self {
+            account,
+            exposure: account,
+            pending_exposure: &[],
+        }
+    }
+}
+
+/// Returns true unless `intent` is a tokenized-security order lacking explicit compliance flags.
+pub fn intent_has_required_tokenized_compliance(intent: &OrderIntent) -> bool {
+    if matches!(intent.asset_class, AssetClass::TokenizedSecurity)
+        || matches!(intent.product_type, ProductType::TokenizedSecuritySpot)
+    {
+        let ctx = &intent.compliance_context;
+        ctx.allow_tokenized_securities && ctx.eligibility_confirmed
+    } else {
+        true
+    }
+}
+
 /// 風控管理器接口
 pub trait RiskManager: Send + Sync {
-    /// 審核訂單意圖，返回風控決策（舊版 - 字符串映射）
-    fn review_orders(
-        &mut self,
-        intents: Vec<OrderIntent>,
-        account: &AccountView,
-        venue_specs: &std::collections::HashMap<String, VenueSpec>,
-    ) -> Vec<OrderIntent>;
-
-    /// 審核訂單意圖（使用單個 VenueSpec）
-    fn review(
-        &mut self,
-        intents: Vec<OrderIntent>,
-        account: &AccountView,
-        venue: &VenueSpec,
-    ) -> Vec<OrderIntent>;
-
-    /// Phase 1 重構：審核訂單意圖（使用 VenueId 映射）
-    fn review_with_venue_specs(
-        &mut self,
-        intents: Vec<OrderIntent>,
-        account: &AccountView,
-        venue_specs: &std::collections::HashMap<VenueId, VenueSpec>,
-    ) -> Vec<OrderIntent> {
-        // Keep a projected account across the whole batch. Calling review() with the same
-        // account snapshot for every intent lets individually-valid orders exceed aggregate
-        // position/notional limits when they are emitted in one engine tick.
-        let mut approved_intents = Vec::new();
-        let mut projected_account = account.clone();
-
-        for intent in intents {
-            if matches!(intent.asset_class, AssetClass::TokenizedSecurity)
-                || matches!(intent.product_type, ProductType::TokenizedSecuritySpot)
-            {
-                let ctx = &intent.compliance_context;
-                if !ctx.allow_tokenized_securities || !ctx.eligibility_confirmed {
-                    eprintln!(
-                        "Warning: tokenized security intent rejected before risk review: {:?}",
-                        intent
-                    );
-                    continue;
-                }
-            }
-
-            // 1. 優先使用 intent.target_venue
-            let venue_spec = if let Some(target_venue) = intent.target_venue {
-                venue_specs.get(&target_venue)
-            } else {
-                // 2. 回退到從 symbol 推斷 venue（簡單實現）
-                // 這裡假設 symbol 格式為 "VENUE:SYMBOL" 或純 symbol
-                let _base_symbol = BaseSymbol::from_venue_symbol(intent.symbol.as_str());
-                // 簡化處理：使用第一個可用的 VenueSpec
-                venue_specs.values().next()
-            };
-
-            if let Some(spec) = venue_spec {
-                let reviewed = self.review(vec![intent], &projected_account, spec);
-                for approved in &reviewed {
-                    let signed_quantity = match approved.side {
-                        Side::Buy => approved.quantity.0,
-                        Side::Sell => -approved.quantity.0,
-                    };
-                    let position = projected_account
-                        .positions
-                        .entry(approved.symbol.clone())
-                        .or_insert_with(|| Position {
-                            symbol: approved.symbol.clone(),
-                            quantity: Quantity::zero(),
-                            avg_price: approved.price.unwrap_or_else(Price::zero),
-                            unrealized_pnl: rust_decimal::Decimal::ZERO,
-                            realized_pnl: rust_decimal::Decimal::ZERO,
-                        });
-                    position.quantity.0 += signed_quantity;
-                    if let Some(price) = approved.price {
-                        position.avg_price = price;
-                    }
-                }
-                approved_intents.extend(reviewed);
-            } else {
-                // 沒有找到對應的 VenueSpec，拒絕此訂單
-                eprintln!("Warning: No VenueSpec found for intent: {:?}", intent);
-            }
-        }
-
-        approved_intents
-    }
-
-    /// Review Engine admission with both real account and unresolved gross exposure.
-    /// Engine admission requires an explicit implementation; legacy net-position review
-    /// cannot prove the gross exposure of even the first opposite-side pending order.
-    fn review_envelopes_with_risk_context(
-        &mut self,
-        _envelopes: Vec<OrderIntentEnvelope>,
-        _context: RiskReviewContext<'_>,
-        _venue_specs: &std::collections::HashMap<VenueId, VenueSpec>,
-    ) -> Vec<OrderIntentEnvelope> {
-        Vec::new()
-    }
-
-    /// Review intents without detaching their execution lifecycle metadata.
+    /// Review order envelopes against real account state, gross reserved exposure, and venue specs.
     fn review_envelopes_with_venue_specs(
         &mut self,
         envelopes: Vec<OrderIntentEnvelope>,
-        account: &AccountView,
+        context: RiskReviewContext<'_>,
         venue_specs: &std::collections::HashMap<VenueId, VenueSpec>,
-    ) -> Vec<OrderIntentEnvelope> {
-        let mut approved_envelopes = Vec::new();
-        let mut projected_account = account.clone();
-
-        for envelope in envelopes {
-            let OrderIntentEnvelope {
-                intent,
-                lifecycle,
-                client_order_id,
-                account_id,
-                price_reference,
-                source_book_identity,
-            } = envelope;
-            let reviewed =
-                self.review_with_venue_specs(vec![intent], &projected_account, venue_specs);
-            for approved in reviewed {
-                let signed_quantity = match approved.side {
-                    Side::Buy => approved.quantity.0,
-                    Side::Sell => -approved.quantity.0,
-                };
-                let position = projected_account
-                    .positions
-                    .entry(approved.symbol.clone())
-                    .or_insert_with(|| Position {
-                        symbol: approved.symbol.clone(),
-                        quantity: Quantity::zero(),
-                        avg_price: approved.price.unwrap_or_else(Price::zero),
-                        unrealized_pnl: rust_decimal::Decimal::ZERO,
-                        realized_pnl: rust_decimal::Decimal::ZERO,
-                    });
-                position.quantity.0 += signed_quantity;
-                if let Some(price) = approved.price {
-                    position.avg_price = price;
-                }
-                approved_envelopes.push(OrderIntentEnvelope {
-                    intent: approved,
-                    lifecycle,
-                    client_order_id: client_order_id.clone(),
-                    account_id: account_id.clone(),
-                    price_reference: price_reference.clone(),
-                    source_book_identity: source_book_identity.clone(),
-                });
-            }
-        }
-
-        approved_envelopes
-    }
+    ) -> Vec<OrderIntentEnvelope>;
 
     /// 處理執行事件
     fn on_execution_event(&mut self, event: &ExecutionEvent);

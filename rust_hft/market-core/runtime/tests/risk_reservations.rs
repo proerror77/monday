@@ -734,7 +734,7 @@ impl Harness {
             max_drawdown_pct: 5.0,
             ..Default::default()
         };
-        let portfolios = ["alpha-a", "alpha-b"]
+        let portfolios: Vec<_> = ["alpha-a", "alpha-b"]
             .into_iter()
             .map(|strategy| runtime::PortfolioSpec {
                 name: strategy.into(),
@@ -765,11 +765,13 @@ impl Harness {
         self.engine
             .lock()
             .await
-            .register_risk_manager_boxed(Box::new(runtime::PortfolioBudgetRiskManager::new(
-                RiskManagerFactory::create_strategy_aware_risk_manager(&config),
-                portfolios,
-                &strategies,
-            )));
+            .register_risk_manager_boxed(Box::new(
+                RiskManagerFactory::create_portfolio_budget_risk_manager(
+                    RiskManagerFactory::create_strategy_aware_risk_manager(&config),
+                    &portfolios,
+                    &strategies,
+                ),
+            ));
     }
 }
 

@@ -55,7 +55,7 @@ bybit-execution = ["runtime/adapter-bybit-execution"]
 bybit = ["bybit-data", "bybit-execution"]
 polymarket-data = ["runtime/adapter-polymarket-data"]
 polymarket-execution = ["runtime/adapter-polymarket-execution"]
-polymarket = ["polymarket-data", "polymarket-execution", "ipc"]
+polymarket = ["polymarket-data", "polymarket-execution"]
 all-exchanges = ["bitget", "binance", "binance-prediction", "bybit", "polymarket"]
 
 # 策略 (轉發到 runtime)
@@ -75,8 +75,7 @@ metrics = [
   "infra-metrics/http-server"
 ]
 grpc = ["dep:hft-grpc-server"]
-ipc = ["runtime/infra-ipc"]
-full-infra = ["clickhouse", "redis", "metrics", "grpc", "ipc"]
+full-infra = ["clickhouse", "redis", "metrics", "grpc"]
 
 # SIMD 優化 (生產環境應默認啟用)
 simd = ["runtime/json-simd"]

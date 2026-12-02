@@ -2,10 +2,10 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
+use serde::Deserialize;
 use serde_yaml::Value as YamlValue;
-use tracing::{info, warn};
-
 use thiserror::Error;
+use tracing::{info, warn};
 
 use engine::dataflow::FlipPolicy;
 use hft_core::{Symbol, VenueId};
@@ -15,13 +15,11 @@ use shared_config::SystemConfig as SharedSystemConfig;
 use shared_instrument::{InstrumentCatalog, InstrumentCatalogConfig, VenueMeta};
 
 use super::{
-    CpuAffinityConfig, ExecutionQueueSettings, PortfolioSpec, RiskConfig, StrategyConfig,
-    StrategyParams, StrategyRiskLimits, StrategyRiskOverride, StrategyType, SystemConfig,
-    SystemEngineConfig, TokenizedSecuritiesRiskConfig, VenueCapabilities, VenueConfig, VenueType,
+    CpuAffinityConfig, ExecutionQueueSettings, InfraConfig, PortfolioSpec, RiskConfig,
+    StrategyConfig, StrategyParams, StrategyRiskLimits, StrategyRiskOverride, StrategyType,
+    SystemConfig, SystemEngineConfig, TokenizedSecuritiesRiskConfig, VenueCapabilities,
+    VenueConfig, VenueType,
 };
-
-use serde::{Deserialize, Serialize};
-use serde_yaml;
 
 #[derive(Debug, Error)]
 enum LoaderError {
@@ -57,6 +55,76 @@ impl ValidationContext {
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct RuntimeV2Overlay {
+    #[serde(default)]
+    quotes_only: bool,
+    #[serde(default)]
+    engine: RuntimeEngineOverlay,
+    #[serde(default)]
+    venues: Vec<RuntimeVenueOverlay>,
+    #[serde(default)]
+    router: Option<ports::RouterConfig>,
+    #[serde(default)]
+    infra: Option<InfraConfig>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RuntimeEngineOverlay {
+    #[serde(default)]
+    intent_max_latency_us: Option<u64>,
+    #[serde(default)]
+    intent_max_slippage_bps: Option<i32>,
+    #[serde(default)]
+    intent_max_order_notional: Option<Decimal>,
+    #[serde(default)]
+    intent_max_order_quantity: Option<Decimal>,
+    #[serde(default)]
+    flip_policy: Option<FlipPolicy>,
+    #[serde(default)]
+    cpu_affinity: Option<CpuAffinityConfig>,
+    #[serde(default)]
+    execution_queue: Option<ExecutionQueueSettings>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RuntimeVenueOverlay {
+    #[serde(default)]
+    ws_public: Option<String>,
+    #[serde(default)]
+    ws_private: Option<String>,
+    #[serde(default)]
+    rest: Option<String>,
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    secret: Option<String>,
+    #[serde(default)]
+    passphrase: Option<String>,
+    #[serde(default)]
+    secret_ref_api_key: Option<String>,
+    #[serde(default)]
+    secret_ref_secret: Option<String>,
+    #[serde(default)]
+    secret_ref_passphrase: Option<String>,
+    #[serde(default)]
+    capabilities: RuntimeVenueCapabilitiesOverlay,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RuntimeVenueCapabilitiesOverlay {
+    #[serde(default)]
+    ws_order_placement: Option<bool>,
+    #[serde(default)]
+    snapshot_crc: Option<bool>,
+    #[serde(default)]
+    all_in_one_topics: Option<bool>,
+    #[serde(default)]
+    private_ws_heartbeat: Option<bool>,
+    #[serde(default)]
+    use_incremental_books: Option<bool>,
+}
+
 pub(crate) fn load_config_from_yaml(
     path: &str,
 ) -> Result<SystemConfig, Box<dyn std::error::Error>> {
@@ -68,38 +136,31 @@ pub(crate) fn load_config_from_str(
     content: &str,
 ) -> Result<SystemConfig, Box<dyn std::error::Error>> {
     let expanded_content = expand_env_vars(content)?;
-
-    // Legacy path first for backwards compatibility
-    if let Ok(mut config) = serde_yaml::from_str::<SystemConfig>(&expanded_content) {
-        normalize_accounts(&mut config);
-        normalize_execution_modes(&mut config);
-        validate_runtime_config(&config)
-            .map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) })?;
-        return Ok(config);
-    }
-
-    // New schema (v2) using shared_config crate
-    if let Ok(shared_cfg) = shared::SystemConfig::from_yaml_str(&expanded_content) {
-        if shared_cfg.schema_version.as_deref() == Some("v2") {
-            reject_unsupported_shared_venue_ids(&shared_cfg)?;
-            // 嘗試直接從原始 YAML 讀取 quotes_only（shared schema 可能未定義該欄位）
-            let quotes_only_flag = serde_yaml::from_str::<serde_yaml::Value>(&expanded_content)
-                .ok()
-                .and_then(|v| v.get("quotes_only").and_then(|b| b.as_bool()))
-                .unwrap_or(false);
-
-            let mut cfg = convert_shared_config(shared_cfg)
-                .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })?;
-            cfg.quotes_only = quotes_only_flag;
-            normalize_execution_modes(&mut cfg);
-            validate_runtime_config(&cfg)
-                .map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) })?;
-            return Ok(cfg);
+    let root: YamlValue = serde_yaml::from_str(&expanded_content)?;
+    match root.get("schema_version").and_then(YamlValue::as_str) {
+        Some("v2") => {}
+        Some(other) => {
+            return Err(Box::new(LoaderError::Validation(vec![format!(
+                "unsupported runtime config schema_version '{other}'; expected 'v2'"
+            )])));
+        }
+        None => {
+            return Err(Box::new(LoaderError::Validation(vec![
+                "runtime config requires explicit schema_version: v2".to_string(),
+            ])));
         }
     }
 
-    // Fallback to legacy template expansion flow
-    legacy_load_with_templates(&expanded_content)
+    let shared_cfg = shared::SystemConfig::from_yaml_str(&expanded_content)?;
+    reject_unsupported_shared_venue_ids(&shared_cfg)?;
+    let overlay: RuntimeV2Overlay = serde_yaml::from_str(&expanded_content)?;
+
+    let mut cfg = convert_shared_config(shared_cfg, overlay)
+        .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })?;
+    normalize_execution_modes(&mut cfg);
+    validate_runtime_config(&cfg)
+        .map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) })?;
+    Ok(cfg)
 }
 
 fn reject_unsupported_shared_venue_ids(shared_cfg: &SharedSystemConfig) -> Result<(), LoaderError> {
@@ -119,25 +180,6 @@ fn reject_unsupported_shared_venue_ids(shared_cfg: &SharedSystemConfig) -> Resul
     } else {
         Err(LoaderError::Validation(errors))
     }
-}
-
-fn legacy_load_with_templates(content: &str) -> Result<SystemConfig, Box<dyn std::error::Error>> {
-    let mut root: YamlValue = serde_yaml::from_str(content)?;
-    if let Some(expanded) = expand_templates_into_strategies(&root)? {
-        if let YamlValue::Mapping(ref mut map) = root {
-            map.insert(
-                YamlValue::from("strategies"),
-                serde_yaml::to_value(&expanded)?,
-            );
-            map.remove(YamlValue::from("instruments"));
-        }
-    }
-    let mut config: SystemConfig = serde_yaml::from_value(root)?;
-    normalize_accounts(&mut config);
-    normalize_execution_modes(&mut config);
-    validate_runtime_config(&config)
-        .map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) })?;
-    Ok(config)
 }
 
 fn normalize_execution_modes(config: &mut SystemConfig) {
@@ -244,22 +286,25 @@ fn validate_runtime_config(config: &SystemConfig) -> Result<(), LoaderError> {
     }
 }
 
-fn convert_shared_config(shared_cfg: SharedSystemConfig) -> Result<SystemConfig, LoaderError> {
+fn convert_shared_config(
+    shared_cfg: SharedSystemConfig,
+    overlay: RuntimeV2Overlay,
+) -> Result<SystemConfig, LoaderError> {
     let engine = SystemEngineConfig {
         queue_capacity: shared_cfg.engine.queue_capacity,
         stale_us: shared_cfg.engine.stale_us,
-        intent_max_latency_us: 3_000,
-        intent_max_slippage_bps: None,
-        intent_max_order_notional: None,
-        intent_max_order_quantity: None,
+        intent_max_latency_us: overlay.engine.intent_max_latency_us.unwrap_or(3_000),
+        intent_max_slippage_bps: overlay.engine.intent_max_slippage_bps,
+        intent_max_order_notional: overlay.engine.intent_max_order_notional,
+        intent_max_order_quantity: overlay.engine.intent_max_order_quantity,
         top_n: shared_cfg.engine.top_n,
-        flip_policy: FlipPolicy::OnUpdate,
-        cpu_affinity: CpuAffinityConfig::default(),
+        flip_policy: overlay.engine.flip_policy.unwrap_or(FlipPolicy::OnUpdate),
+        cpu_affinity: overlay.engine.cpu_affinity.unwrap_or_default(),
         ack_timeout_ms: shared_cfg.engine.ack_timeout_ms,
         reconcile_interval_ms: shared_cfg.engine.reconcile_interval_ms,
         balance_reconcile_tolerance_usd: shared_cfg.engine.balance_reconcile_tolerance_usd,
         auto_cancel_exchange_only: shared_cfg.engine.auto_cancel_exchange_only,
-        execution_queue: ExecutionQueueSettings::default(),
+        execution_queue: overlay.engine.execution_queue.unwrap_or_default(),
     };
 
     let strict = is_strict_mode();
@@ -269,12 +314,15 @@ fn convert_shared_config(shared_cfg: SharedSystemConfig) -> Result<SystemConfig,
 
     let mut validation = ValidationContext::new(strict);
 
+    let mut venue_overlays = overlay.venues.into_iter();
     let venues: Vec<VenueConfig> = shared_cfg
         .venues
         .into_iter()
         .map(|cfg| {
+            let venue_overlay = venue_overlays.next().unwrap_or_default();
             convert_venue_config(
                 cfg,
+                venue_overlay,
                 instrument_catalog.as_ref(),
                 venue_catalog.as_ref(),
                 auto_fill,
@@ -323,17 +371,17 @@ fn convert_shared_config(shared_cfg: SharedSystemConfig) -> Result<SystemConfig,
         venues,
         strategies,
         risk,
-        quotes_only: false,
-        router: None,
-        infra: None,
+        quotes_only: overlay.quotes_only,
+        router: overlay.router,
+        infra: overlay.infra,
         strategy_accounts: shared_cfg.strategy_accounts,
-        accounts: Vec::new(),
         portfolios,
     })
 }
 
 fn convert_venue_config(
     cfg: shared::VenueConfig,
+    venue_overlay: RuntimeVenueOverlay,
     instrument_catalog: Option<&InstrumentCatalog>,
     venue_catalog: Option<&HashMap<VenueId, VenueMeta>>,
     auto_fill: bool,
@@ -425,34 +473,48 @@ fn convert_venue_config(
         .unwrap_or_default();
 
     let combined_caps = VenueCapabilities {
-        ws_order_placement: cfg_caps.supports_private_ws || capabilities.supports_private_ws,
-        snapshot_crc: false,
-        all_in_one_topics: cfg_caps.supports_incremental_book
-            || capabilities.supports_incremental_book,
-        private_ws_heartbeat: false,
-        use_incremental_books: cfg_caps.supports_incremental_book
-            || capabilities.supports_incremental_book,
+        ws_order_placement: venue_overlay
+            .capabilities
+            .ws_order_placement
+            .unwrap_or(cfg_caps.supports_private_ws || capabilities.supports_private_ws),
+        snapshot_crc: venue_overlay.capabilities.snapshot_crc.unwrap_or(false),
+        all_in_one_topics: venue_overlay.capabilities.all_in_one_topics.unwrap_or(
+            cfg_caps.supports_incremental_book || capabilities.supports_incremental_book,
+        ),
+        private_ws_heartbeat: venue_overlay
+            .capabilities
+            .private_ws_heartbeat
+            .unwrap_or(false),
+        use_incremental_books: venue_overlay.capabilities.use_incremental_books.unwrap_or(
+            cfg_caps.supports_incremental_book || capabilities.supports_incremental_book,
+        ),
     };
 
     VenueConfig {
         name,
         account_id,
         venue_type: map_venue_type(venue_type),
-        ws_public: venue_meta
-            .as_ref()
-            .and_then(|meta| meta.ws_public_endpoint.clone()),
-        ws_private: venue_meta
-            .as_ref()
-            .and_then(|meta| meta.ws_private_endpoint.clone()),
-        rest: venue_meta
-            .as_ref()
-            .and_then(|meta| meta.rest_endpoint.clone()),
-        api_key: None,
-        secret: None,
-        passphrase: None,
-        secret_ref_api_key: None,
-        secret_ref_secret: None,
-        secret_ref_passphrase: None,
+        ws_public: venue_overlay.ws_public.or_else(|| {
+            venue_meta
+                .as_ref()
+                .and_then(|meta| meta.ws_public_endpoint.clone())
+        }),
+        ws_private: venue_overlay.ws_private.or_else(|| {
+            venue_meta
+                .as_ref()
+                .and_then(|meta| meta.ws_private_endpoint.clone())
+        }),
+        rest: venue_overlay.rest.or_else(|| {
+            venue_meta
+                .as_ref()
+                .and_then(|meta| meta.rest_endpoint.clone())
+        }),
+        api_key: venue_overlay.api_key,
+        secret: venue_overlay.secret,
+        passphrase: venue_overlay.passphrase,
+        secret_ref_api_key: venue_overlay.secret_ref_api_key,
+        secret_ref_secret: venue_overlay.secret_ref_secret,
+        secret_ref_passphrase: venue_overlay.secret_ref_passphrase,
         execution_mode,
         capabilities: combined_caps,
         inst_type,
@@ -470,6 +532,7 @@ fn map_strategy_type(strategy_type: shared::StrategyType) -> StrategyType {
         shared::StrategyType::ProbabilityReversal => StrategyType::ProbabilityReversal,
     }
 }
+
 fn convert_strategy_config(
     cfg: shared::StrategyConfig,
     catalog: Option<&InstrumentCatalog>,
@@ -610,39 +673,6 @@ fn map_venue_type(venue_id: VenueId) -> VenueType {
     }
 }
 
-fn normalize_accounts(config: &mut SystemConfig) {
-    if config.venues.is_empty() && !config.accounts.is_empty() {
-        let mut venues = Vec::new();
-        for acc in &config.accounts {
-            venues.push(VenueConfig {
-                name: acc.id.clone(),
-                account_id: Some(acc.id.clone()),
-                venue_type: acc.venue_type.clone(),
-                ws_public: acc.ws_public.clone(),
-                ws_private: acc.ws_private.clone(),
-                rest: acc.rest.clone(),
-                api_key: acc.credentials.as_ref().and_then(|c| c.api_key.clone()),
-                secret: acc.credentials.as_ref().and_then(|c| c.secret.clone()),
-                passphrase: acc.credentials.as_ref().and_then(|c| c.passphrase.clone()),
-                secret_ref_api_key: None,
-                secret_ref_secret: None,
-                secret_ref_passphrase: None,
-                execution_mode: acc.execution_mode.clone(),
-                capabilities: acc
-                    .capabilities
-                    .clone()
-                    .unwrap_or_else(VenueCapabilities::default),
-                inst_type: acc.inst_type.clone(),
-                simulate_execution: false,
-                symbol_catalog: Vec::new(),
-                data_config: None,
-                execution_config: None,
-            });
-        }
-        config.venues = venues;
-    }
-}
-
 /// Returns true for retired `${secret:...}` / `${secret_ref:...}` placeholders so they remain
 /// unexpanded and fail downstream validation instead of expanding from process env.
 fn is_credential_reference(var_name: &str) -> bool {
@@ -688,136 +718,6 @@ fn expand_env_vars(content: &str) -> Result<String, Box<dyn std::error::Error>> 
     }
 
     Ok(result)
-}
-
-fn expand_templates_into_strategies(
-    root: &YamlValue,
-) -> Result<Option<Vec<StrategyConfig>>, Box<dyn std::error::Error>> {
-    let mut group_map: HashMap<String, Vec<Symbol>> = HashMap::new();
-    if let Some(instruments) = root.get("instruments") {
-        if let Ok(sec) = serde_yaml::from_value::<InstrumentsSection>(instruments.clone()) {
-            for g in sec.groups {
-                if g.selector.is_some() {
-                    warn!(
-                        "instrument group '{}' 使用 selector 暫未實作，請使用 symbols 顯式列出",
-                        g.name
-                    );
-                }
-                group_map.insert(g.name, g.symbols);
-            }
-        }
-    }
-
-    let Some(node) = root.get("strategies") else {
-        return Ok(None);
-    };
-    if node.is_sequence() {
-        return Ok(None);
-    }
-
-    let sec: StrategiesSection = match serde_yaml::from_value(node.clone()) {
-        Ok(s) => s,
-        Err(_) => return Ok(None),
-    };
-    if sec.templates.is_empty() || sec.bindings.is_empty() {
-        return Ok(None);
-    }
-
-    let tpl_map: HashMap<String, StrategyTemplate> = sec
-        .templates
-        .into_iter()
-        .map(|t| (t.id.clone(), t))
-        .collect();
-    let mut out: Vec<StrategyConfig> = Vec::new();
-
-    for binding in sec.bindings {
-        let Some(tpl) = tpl_map.get(&binding.template) else {
-            warn!("找不到策略模板: {}，跳過綁定", binding.template);
-            continue;
-        };
-
-        let mut symbols = Vec::new();
-        for target in &binding.apply_to {
-            if let Some(rest) = target.strip_prefix("group:") {
-                if let Some(gs) = group_map.get(rest) {
-                    symbols.extend(gs.clone());
-                } else {
-                    warn!("未定義的商品組: {}，跳過", rest);
-                }
-            } else if let Some(sym) = target.strip_prefix("symbol:") {
-                symbols.push(Symbol::new(sym));
-            } else {
-                warn!(
-                    "未知的 apply_to 項: {}，應為 group:<name> 或 symbol:<SYM>",
-                    target
-                );
-            }
-        }
-
-        for sym in symbols {
-            let risk = binding
-                .overrides
-                .get(sym.as_str())
-                .and_then(|o| o.risk.clone())
-                .unwrap_or_else(|| tpl.risk.clone());
-            out.push(StrategyConfig {
-                name: format!("{}:{}", tpl.id, sym.as_str()),
-                strategy_type: tpl.strategy_type.clone(),
-                symbols: vec![sym],
-                params: tpl.params.clone(),
-                risk_limits: risk,
-            });
-        }
-    }
-
-    Ok(Some(out))
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-struct InstrumentsSection {
-    pub groups: Vec<InstrumentGroup>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct InstrumentGroup {
-    pub name: String,
-    #[serde(default)]
-    pub symbols: Vec<Symbol>,
-    #[serde(default)]
-    pub selector: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-struct StrategiesSection {
-    pub templates: Vec<StrategyTemplate>,
-    pub bindings: Vec<StrategyBinding>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct StrategyTemplate {
-    pub id: String,
-    #[serde(rename = "type")]
-    pub strategy_type: StrategyType,
-    pub params: StrategyParams,
-    #[serde(default)]
-    pub risk: StrategyRiskLimits,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-struct StrategyBinding {
-    pub template: String,
-    #[serde(default)]
-    pub apply_to: Vec<String>,
-    #[serde(default)]
-    pub overrides: HashMap<String, StrategyOverride>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-struct StrategyOverride {
-    #[serde(default)]
-    pub params: Option<StrategyParams>,
-    #[serde(default)]
-    pub risk: Option<StrategyRiskLimits>,
 }
 
 fn load_instrument_catalog() -> Option<InstrumentCatalog> {
@@ -898,7 +798,6 @@ mod tests {
     use std::fs;
     use tempfile::tempdir;
 
-    // 初始化 tracing subscriber，避免測試卡住
     #[allow(dead_code)]
     fn init_test_tracing() {
         let _ = tracing_subscriber::fmt()
@@ -922,6 +821,44 @@ mod tests {
         fn drop(&mut self) {
             std::env::remove_var(self.key);
         }
+    }
+
+    #[test]
+    fn v1_and_template_configs_are_rejected_without_schema_v2() {
+        let missing_version = r#"
+engine:
+  queue_capacity: 1024
+  stale_us: 5000
+  top_n: 10
+venues: []
+strategies: []
+risk:
+  risk_type: Default
+"#;
+        let err = load_config_from_str(missing_version).expect_err("missing schema_version");
+        assert!(err.to_string().contains("schema_version: v2"));
+
+        let v1_version = format!("schema_version: v1\n{missing_version}");
+        let err = load_config_from_str(&v1_version).expect_err("v1 schema_version");
+        assert!(err.to_string().contains("expected 'v2'"));
+
+        let legacy_templates = r#"
+schema_version: v2
+engine:
+  queue_capacity: 1024
+  stale_us: 5000
+  top_n: 10
+venues: []
+strategies:
+  templates: []
+  bindings: []
+risk:
+  risk_type: Default
+"#;
+        assert!(
+            load_config_from_str(legacy_templates).is_err(),
+            "legacy strategy template blocks must be rejected"
+        );
     }
 
     #[test]
@@ -1275,12 +1212,53 @@ risk:
     #[test]
     #[serial]
     fn load_bstocks_quotes_only_config_preserves_tokenized_risk_boundary() {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../config/dev/binance_bstocks_quotes_only.yaml"
-        );
+        let bstocks_yaml = r#"
+schema_version: v2
+quotes_only: true
+engine:
+  queue_capacity: 16384
+  stale_us: 500000
+  top_n: 10
+  ack_timeout_ms: 3000
+  reconcile_interval_ms: 5000
+  balance_reconcile_tolerance_usd: 1
+  auto_cancel_exchange_only: false
 
-        let config = load_config_from_yaml(path).expect("load bstocks config");
+venues:
+  - name: binance-bstocks
+    venue_type: Binance
+    ws_public: "wss://stream.binance.com:9443/ws"
+    rest: "https://api.binance.com"
+    symbol_catalog:
+      - TSLABUSDT@BINANCE_TOKENIZED_SECURITIES
+      - NVDABUSDT@BINANCE_TOKENIZED_SECURITIES
+    capabilities:
+      supports_incremental_book: true
+      supports_private_ws: true
+      allows_post_only: true
+    simulate_execution: false
+
+strategies: []
+
+risk:
+  risk_type: Default
+  global_position_limit: 0.0
+  global_notional_limit: 0.0
+  max_daily_trades: 0
+  max_orders_per_second: 0
+  staleness_threshold_us: 5000
+  tokenized_securities:
+    allow_trading: false
+    max_notional_per_symbol: 0.0
+    max_asset_class_notional: 0.0
+    min_top_depth_usd: 0.0
+    max_spread_bps: 0.0
+    freeze_on_corporate_action: true
+    restricted_jurisdictions:
+      - US
+"#;
+
+        let config = load_config_from_str(bstocks_yaml).expect("load bstocks config");
 
         assert!(config.quotes_only);
         assert_eq!(config.venues.len(), 1);
@@ -1297,11 +1275,20 @@ risk:
 
     #[test]
     fn negative_balance_reconciliation_tolerance_is_rejected() {
-        let mut config = SystemConfig::default();
-        config.engine.balance_reconcile_tolerance_usd = Decimal::NEGATIVE_ONE;
-        let yaml = serde_yaml::to_string(&config).expect("serialize config");
+        let yaml = r#"
+schema_version: v2
+engine:
+  queue_capacity: 1024
+  stale_us: 5000
+  top_n: 10
+  balance_reconcile_tolerance_usd: -1
+venues: []
+strategies: []
+risk:
+  risk_type: Default
+"#;
 
-        let error = load_config_from_str(&yaml).expect_err("negative tolerance");
+        let error = load_config_from_str(yaml).expect_err("negative tolerance");
         assert!(error
             .to_string()
             .contains("balance_reconcile_tolerance_usd"));
@@ -1309,32 +1296,46 @@ risk:
 
     #[test]
     fn invalid_intent_execution_limits_are_rejected() {
-        let mut config = SystemConfig::default();
-        config.engine.intent_max_slippage_bps = Some(0);
-        let yaml = serde_yaml::to_string(&config).expect("serialize config");
-        let error = load_config_from_str(&yaml).expect_err("invalid slippage limit");
-        assert!(error.to_string().contains("intent_max_slippage_bps"));
-
-        let mut config = SystemConfig::default();
-        config.engine.intent_max_order_notional = Some(Decimal::ZERO);
-        let yaml = serde_yaml::to_string(&config).expect("serialize config");
-        let error = load_config_from_str(&yaml).expect_err("invalid order-notional limit");
-        assert!(error.to_string().contains("intent_max_order_notional"));
-
-        let mut config = SystemConfig::default();
-        config.engine.intent_max_order_quantity = Some(Decimal::ZERO);
-        let yaml = serde_yaml::to_string(&config).expect("serialize config");
-        let error = load_config_from_str(&yaml).expect_err("invalid order-quantity limit");
-        assert!(error.to_string().contains("intent_max_order_quantity"));
+        for (field, expected) in [
+            ("intent_max_slippage_bps: 0", "intent_max_slippage_bps"),
+            ("intent_max_order_notional: 0", "intent_max_order_notional"),
+            ("intent_max_order_quantity: 0", "intent_max_order_quantity"),
+        ] {
+            let yaml = format!(
+                r#"
+schema_version: v2
+engine:
+  queue_capacity: 1024
+  stale_us: 5000
+  top_n: 10
+  {field}
+venues: []
+strategies: []
+risk:
+  risk_type: Default
+"#
+            );
+            let error = load_config_from_str(&yaml).expect_err("invalid intent execution limit");
+            assert!(error.to_string().contains(expected));
+        }
     }
 
     #[test]
     fn unsafe_worker_only_exchange_order_auto_cancel_is_rejected() {
-        let mut config = SystemConfig::default();
-        config.engine.auto_cancel_exchange_only = true;
-        let yaml = serde_yaml::to_string(&config).expect("serialize config");
+        let yaml = r#"
+schema_version: v2
+engine:
+  queue_capacity: 1024
+  stale_us: 5000
+  top_n: 10
+  auto_cancel_exchange_only: true
+venues: []
+strategies: []
+risk:
+  risk_type: Default
+"#;
 
-        let error = load_config_from_str(&yaml).expect_err("unsupported auto-cancel");
+        let error = load_config_from_str(yaml).expect_err("unsupported auto-cancel");
         assert!(error.to_string().contains("auto_cancel_exchange_only"));
         assert!(error.to_string().contains("deprecated and unsupported"));
     }
@@ -1343,13 +1344,14 @@ risk:
     fn loads_binance_prediction_with_an_explicit_execution_boundary() {
         let config = load_config_from_str(
             r#"
+schema_version: v2
 engine:
   queue_capacity: 1024
   stale_us: 1000000
   top_n: 20
 venues:
   - name: binance-prediction
-    venue_type: BinancePrediction
+    venue_type: BINANCE_PREDICTION
     rest: https://api.binance.com
     api_key: test-key
     secret: test-secret
@@ -1443,6 +1445,11 @@ strategies: []
         assert!(!live.quotes_only);
         assert_eq!(live.venues[0].venue_type, VenueType::Polymarket);
         assert_eq!(live.venues[0].execution_mode.as_deref(), Some("Live"));
+        assert_eq!(
+            live.venues[0].secret.as_deref(),
+            Some("not-a-real-private-key")
+        );
+        assert_eq!(live.engine.intent_max_latency_us, 1_000_000);
         assert!(live.strategies.is_empty());
         assert_eq!(live.risk.global_notional_limit, Decimal::ZERO);
     }
@@ -1505,10 +1512,14 @@ strategies: []
     fn testnet_execution_mode_remains_available_for_supported_venues() {
         let config = load_config_from_str(
             r#"
-engine: {}
+schema_version: v2
+engine:
+  queue_capacity: 1024
+  stale_us: 5000
+  top_n: 10
 venues:
   - name: binance-test
-    venue_type: Binance
+    venue_type: BINANCE
     execution_mode: tEsTnEt
     capabilities:
       ws_order_placement: false
@@ -1516,7 +1527,7 @@ venues:
       all_in_one_topics: false
       private_ws_heartbeat: false
   - name: binance-prediction-test
-    venue_type: BinancePrediction
+    venue_type: BINANCE_PREDICTION
     execution_mode: tEsTnEt
     capabilities:
       ws_order_placement: false
@@ -1524,7 +1535,7 @@ venues:
       all_in_one_topics: false
       private_ws_heartbeat: false
   - name: bybit-test
-    venue_type: Bybit
+    venue_type: BYBIT
     execution_mode: tEsTnEt
     capabilities:
       ws_order_placement: false
@@ -1548,22 +1559,6 @@ strategies: []
             .venues
             .iter()
             .all(|venue| venue.execution_mode.as_deref() == Some("Testnet")));
-    }
-
-    #[test]
-    fn account_driven_config_preserves_testnet_execution_mode() {
-        let config: YamlValue =
-            serde_yaml::from_str(include_str!("../../../../config/dev/system_accounts.yaml"))
-                .expect("parse account-driven config");
-        let bybit = config["accounts"]
-            .as_sequence()
-            .expect("accounts list")
-            .iter()
-            .find(|account| account["id"].as_str() == Some("bybit_test"))
-            .expect("Bybit account");
-
-        assert_eq!(bybit["venue_type"].as_str(), Some("Bybit"));
-        assert_eq!(bybit["execution_mode"].as_str(), Some("Testnet"));
     }
 
     #[test]
@@ -1618,10 +1613,14 @@ strategies: []
         ] {
             let content = format!(
                 r#"
-engine: {{}}
+schema_version: v2
+engine:
+  queue_capacity: 1024
+  stale_us: 5000
+  top_n: 10
 venues:
   - name: bitget-paper
-    venue_type: Bitget
+    venue_type: BITGET
     execution_mode: Paper
     {field}
     capabilities:

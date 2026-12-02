@@ -86,7 +86,7 @@ pub struct FillReconciliationReport {
     pub healthy: bool,
 }
 
-/// Shared control plane for Sentinel, IPC, and gRPC.
+/// Shared control plane for Sentinel and gRPC.
 ///
 /// The engine lock covers local state changes and atomic reconciliation comparisons.
 /// All exchange I/O remains exclusively owned by the execution worker.
