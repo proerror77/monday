@@ -12,6 +12,7 @@ CREATE TABLE IF NOT EXISTS ontology.action_audits (
   idempotency_key text NOT NULL CHECK (length(idempotency_key) BETWEEN 1 AND 128),
   params_sha256 text NOT NULL CHECK (params_sha256 ~ '^[0-9a-f]{64}$'),
   status text NOT NULL CHECK (status IN ('applied', 'pending_approval', 'settled')),
+  markings text[] NOT NULL CHECK (cardinality(markings) >= 1),
   target_rids text[] NOT NULL DEFAULT ARRAY[]::text[],
   affected_rids text[] NOT NULL DEFAULT ARRAY[]::text[],
   receipt_sha256 text CHECK (receipt_sha256 IS NULL OR receipt_sha256 ~ '^[0-9a-f]{64}$'),
@@ -23,6 +24,9 @@ CREATE TABLE IF NOT EXISTS ontology.action_audits (
 
 CREATE INDEX IF NOT EXISTS ontology_action_audits_tenant_type_idx
   ON ontology.action_audits (tenant, action_type, created_at_ms DESC);
+
+CREATE INDEX IF NOT EXISTS ontology_action_audits_markings_gin_idx
+  ON ontology.action_audits USING GIN (markings);
 
 -- Human-gated proposals submitted via Ontology Actions (e.g., ResearchAgent campaign freeze
 -- or promotion proposals). Proposals never grant compute budget, holdout access, or signing authority.

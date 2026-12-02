@@ -752,6 +752,26 @@ impl OntologyLedger {
         Ok(out)
     }
 
+    async fn get_object_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        clearance: &PrincipalClearance,
+        rid: &Rid,
+    ) -> Result<Option<ObjectEnvelope>> {
+        clearance.validate()?;
+        let cleared = clearance.cleared_markings.as_pg_array();
+        let row = query(
+            "SELECT rid, object_type, plane, tenant, interfaces, markings, content_sha256, revision, observed_at_ms, properties
+             FROM ontology.objects
+             WHERE tenant = $1 AND rid = $2 AND markings <@ $3::text[]",
+        )
+        .bind(&clearance.tenant)
+        .bind(rid.as_str())
+        .bind(&cleared)
+        .fetch_optional(&mut **tx)
+        .await?;
+        row.as_ref().map(Self::decode_object_row).transpose()
+    }
+
     async fn fetch_existing_audit(
         &self,
         tenant: &str,
@@ -759,7 +779,7 @@ impl OntologyLedger {
         idempotency_key: &str,
     ) -> Result<Option<ActionAuditRecord>> {
         let row = query(
-            "SELECT action_id, principal_id, principal_role, params_sha256, status, target_rids, affected_rids, receipt_sha256, created_at_ms, payload
+            "SELECT action_id, principal_id, principal_role, params_sha256, status, markings, target_rids, affected_rids, receipt_sha256, created_at_ms, payload
              FROM ontology.action_audits
              WHERE tenant = $1 AND action_type = $2 AND idempotency_key = $3",
         )
@@ -775,6 +795,11 @@ impl OntologyLedger {
         let principal_role: PrincipalRole = serde_json::from_value(Value::String(role_str))?;
         let status_str: String = row.get("status");
         let status: ActionStatus = serde_json::from_value(Value::String(status_str))?;
+        let markings_raw: Vec<String> = row.get("markings");
+        let mut markings = BTreeSet::new();
+        for item in markings_raw {
+            markings.insert(MandatoryMarking::parse(&item)?);
+        }
         let target_raw: Vec<String> = row.get("target_rids");
         let affected_raw: Vec<String> = row.get("affected_rids");
         let mut target_rids = Vec::with_capacity(target_raw.len());
@@ -795,6 +820,7 @@ impl OntologyLedger {
             idempotency_key: idempotency_key.to_string(),
             params_sha256: row.get("params_sha256"),
             status,
+            markings: MarkingSet(markings),
             target_rids,
             affected_rids,
             receipt_sha256: row.get("receipt_sha256"),
@@ -807,7 +833,7 @@ impl OntologyLedger {
         &self,
         clearance: &PrincipalClearance,
         request: &ActionRequest,
-    ) -> Result<()> {
+    ) -> Result<MarkingSet> {
         clearance.validate()?;
         request.validate()?;
         let action_type = request.params.action_type();
@@ -844,7 +870,7 @@ impl OntologyLedger {
                 clearance.principal_id,
                 action_type.as_str()
             );
-            return Ok(());
+            return Ok(combined_markings);
         }
 
         let mut combined_markings = MarkingSet::default();
@@ -913,7 +939,7 @@ impl OntologyLedger {
             _ => {}
         }
 
-        Ok(())
+        Ok(combined_markings)
     }
 
     pub async fn validate_action(
@@ -925,7 +951,7 @@ impl OntologyLedger {
         let mode = request.params.execution_mode();
         let target_rids = request.params.target_rids();
         match self.check_action_preconditions(clearance, request).await {
-            Ok(()) => ActionValidationVerdict {
+            Ok(_) => ActionValidationVerdict {
                 valid: true,
                 action_type,
                 mode,
@@ -946,6 +972,7 @@ impl OntologyLedger {
         tx: &mut Transaction<'_, Postgres>,
         audit: &ActionAuditRecord,
     ) -> Result<bool> {
+        let markings = audit.markings.as_pg_array();
         let target_strs: Vec<String> = audit
             .target_rids
             .iter()
@@ -957,8 +984,8 @@ impl OntologyLedger {
             .map(|r| r.as_str().to_string())
             .collect();
         let res = query(
-            "INSERT INTO ontology.action_audits (tenant, action_id, action_type, principal_id, principal_role, idempotency_key, params_sha256, status, target_rids, affected_rids, receipt_sha256, created_at_ms, payload)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+            "INSERT INTO ontology.action_audits (tenant, action_id, action_type, principal_id, principal_role, idempotency_key, params_sha256, status, markings, target_rids, affected_rids, receipt_sha256, created_at_ms, payload)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
              ON CONFLICT (tenant, action_type, idempotency_key) DO NOTHING",
         )
         .bind(&audit.tenant)
@@ -969,6 +996,7 @@ impl OntologyLedger {
         .bind(&audit.idempotency_key)
         .bind(&audit.params_sha256)
         .bind(audit.status.as_str())
+        .bind(&markings)
         .bind(&target_strs)
         .bind(&affected_strs)
         .bind(&audit.receipt_sha256)
@@ -979,41 +1007,13 @@ impl OntologyLedger {
         Ok(res.rows_affected() == 1)
     }
 
-    /// Executes an Ontology Action against PostgreSQL, delegating compute submission
-    /// and cancellation to the canonical `Ledger` so native PG admission and fencing
-    /// are never bypassed.
-    pub async fn apply_action(
-        &self,
-        research_ledger: &Ledger,
+    async fn lock_expected_revisions_tx(
+        tx: &mut Transaction<'_, Postgres>,
         clearance: &PrincipalClearance,
-        request: &ActionRequest,
-        now_ms: i64,
-    ) -> Result<ActionAuditRecord> {
-        ensure!(now_ms >= 0, "invalid negative timestamp");
-        self.check_action_preconditions(clearance, request).await?;
-
-        let action_type = request.params.action_type();
-        if let Some(existing) = self
-            .fetch_existing_audit(&clearance.tenant, action_type, &request.idempotency_key)
-            .await?
-        {
-            return Ok(existing);
-        }
-
-        let params_sha256 = request.params_sha256()?;
-        let action_id = request.action_id(&clearance.tenant, &clearance.principal_id)?;
-        let target_rids = request.params.target_rids();
-        let mut affected_rids = Vec::new();
-        let mut receipt_sha256 = None;
-        let status;
-
-        // External Ledger calls (native PG admission/cancel) execute outside ontology tx;
-        // pure ontology writes (Twin, GateVerdict, Proposals, ACO) commit atomically with their audit row.
-        let mut tx = self.pool.begin().await?;
-
-        // Re-verify optimistic revision fences under row locks inside the transaction.
+        expected_revisions: &BTreeMap<Rid, i64>,
+    ) -> Result<()> {
         let cleared = clearance.cleared_markings.as_pg_array();
-        for (rid, expected_rev) in &request.expected_revisions {
+        for (rid, expected_rev) in expected_revisions {
             let row = query(
                 "SELECT revision FROM ontology.objects
                  WHERE tenant = $1 AND rid = $2 AND markings <@ $3::text[]
@@ -1022,7 +1022,7 @@ impl OntologyLedger {
             .bind(&clearance.tenant)
             .bind(rid.as_str())
             .bind(&cleared)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await?;
             let Some(row) = row else {
                 bail!("fenced object missing or unauthorized");
@@ -1036,14 +1036,48 @@ impl OntologyLedger {
                 current_rev
             );
         }
+        Ok(())
+    }
 
+    /// Executes an Ontology Action against PostgreSQL, delegating compute submission
+    /// and cancellation to the canonical `Ledger` so native PG admission and fencing
+    /// are never bypassed. External `Ledger` side effects reserve their idempotency key
+    /// atomically BEFORE invoking `Ledger::submit` / `Ledger::cancel`, and pure-ontology
+    /// writes reuse a single transaction connection to prevent single-connection deadlocks.
+    pub async fn apply_action(
+        &self,
+        research_ledger: &Ledger,
+        clearance: &PrincipalClearance,
+        request: &ActionRequest,
+        now_ms: i64,
+    ) -> Result<ActionAuditRecord> {
+        ensure!(now_ms >= 0, "invalid negative timestamp");
+        let effective_markings = self.check_action_preconditions(clearance, request).await?;
+
+        let action_type = request.params.action_type();
+        if let Some(existing) = self
+            .fetch_existing_audit(&clearance.tenant, action_type, &request.idempotency_key)
+            .await?
+        {
+            return Ok(existing);
+        }
+
+        let params_sha256 = request.params_sha256()?;
+        let action_id = request.action_id(&clearance.tenant, &clearance.principal_id)?;
+        let target_rids = request.params.target_rids();
+        let audit_markings = effective_markings.union(&MarkingSet::from_iter_markings(
+            action_type.descriptor().required_markings.iter().copied(),
+        ));
+
+        // External Ledger path: atomically claim the idempotency key and release `tx`
+        // BEFORE issuing any external `Ledger::submit` / `Ledger::cancel` side effect.
         match &request.params {
             ActionParams::SubmitResearchRun {
                 request_sha256,
                 run_rid,
                 data_view_rid,
             } => {
-                // Delegate strictly through native PG admission; Ontology never bypasses admissions.
+                // Validate native PG admission read-only BEFORE consuming the idempotency key.
                 let spec = research_ledger
                     .approved_request(&clearance.tenant, request_sha256)
                     .await?;
@@ -1052,18 +1086,110 @@ impl OntologyLedger {
                         && spec.view_manifest_sha256 == data_view_rid.identity(),
                     "approved request does not match declared run_rid/data_view_rid"
                 );
+                let audit = ActionAuditRecord {
+                    schema: SCHEMA_VERSION,
+                    tenant: clearance.tenant.clone(),
+                    action_id,
+                    action_type,
+                    principal_id: clearance.principal_id.clone(),
+                    principal_role: clearance.role,
+                    idempotency_key: request.idempotency_key.clone(),
+                    params_sha256: params_sha256.clone(),
+                    status: ActionStatus::Applied,
+                    markings: audit_markings,
+                    target_rids,
+                    affected_rids: vec![Rid::new(ObjectType::ComputeTask, request_sha256)?],
+                    receipt_sha256: Some(request_sha256.clone()),
+                    created_at_ms: now_ms,
+                    payload: serde_json::to_value(&request.params)?,
+                };
+                let mut tx = self.pool.begin().await?;
+                Self::lock_expected_revisions_tx(&mut tx, clearance, &request.expected_revisions)
+                    .await?;
+                let claimed = Self::insert_audit_tx(&mut tx, &audit).await?;
+                if !claimed {
+                    tx.rollback().await?;
+                    let existing = self
+                        .fetch_existing_audit(
+                            &clearance.tenant,
+                            action_type,
+                            &request.idempotency_key,
+                        )
+                        .await?
+                        .ok_or_else(|| anyhow::anyhow!("concurrent audit conflict disappeared"))?;
+                    ensure!(
+                        existing.params_sha256 == params_sha256
+                            && existing.principal_id == clearance.principal_id,
+                        "concurrent idempotency key conflict for action {}",
+                        action_type.as_str()
+                    );
+                    return Ok(existing);
+                }
+                tx.commit().await?;
                 let task_id = research_ledger
                     .submit(&clearance.tenant, &request.idempotency_key, spec)
                     .await?;
-                affected_rids.push(Rid::new(ObjectType::ComputeTask, &task_id)?);
-                receipt_sha256 = Some(request_sha256.clone());
-                status = ActionStatus::Applied;
+                ensure!(
+                    task_id == *request_sha256,
+                    "submitted task_id diverged from request_sha256"
+                );
+                return Ok(audit);
             }
             ActionParams::CancelComputeTask { task_rid, .. } => {
+                let audit = ActionAuditRecord {
+                    schema: SCHEMA_VERSION,
+                    tenant: clearance.tenant.clone(),
+                    action_id,
+                    action_type,
+                    principal_id: clearance.principal_id.clone(),
+                    principal_role: clearance.role,
+                    idempotency_key: request.idempotency_key.clone(),
+                    params_sha256: params_sha256.clone(),
+                    status: ActionStatus::Applied,
+                    markings: audit_markings,
+                    target_rids,
+                    affected_rids: vec![task_rid.clone()],
+                    receipt_sha256: None,
+                    created_at_ms: now_ms,
+                    payload: serde_json::to_value(&request.params)?,
+                };
+                let mut tx = self.pool.begin().await?;
+                Self::lock_expected_revisions_tx(&mut tx, clearance, &request.expected_revisions)
+                    .await?;
+                let claimed = Self::insert_audit_tx(&mut tx, &audit).await?;
+                if !claimed {
+                    tx.rollback().await?;
+                    let existing = self
+                        .fetch_existing_audit(
+                            &clearance.tenant,
+                            action_type,
+                            &request.idempotency_key,
+                        )
+                        .await?
+                        .ok_or_else(|| anyhow::anyhow!("concurrent audit conflict disappeared"))?;
+                    ensure!(
+                        existing.params_sha256 == params_sha256
+                            && existing.principal_id == clearance.principal_id,
+                        "concurrent idempotency key conflict for action {}",
+                        action_type.as_str()
+                    );
+                    return Ok(existing);
+                }
+                tx.commit().await?;
                 research_ledger.cancel(task_rid.identity()).await?;
-                affected_rids.push(task_rid.clone());
-                status = ActionStatus::Applied;
+                return Ok(audit);
             }
+            _ => {}
+        }
+
+        // Pure-ontology atomic transaction path (single connection; no nested pool acquisition).
+        let mut affected_rids = Vec::new();
+        let mut receipt_sha256 = None;
+        let status;
+        let mut tx = self.pool.begin().await?;
+        Self::lock_expected_revisions_tx(&mut tx, clearance, &request.expected_revisions).await?;
+
+        match &request.params {
             ActionParams::DistillExperienceRecord { record } => {
                 let batch = project_experience_record(&clearance.tenant, record, now_ms)?;
                 let exp_rid = batch.objects[0].rid.clone();
@@ -1117,8 +1243,8 @@ impl OntologyLedger {
             } => {
                 let gate_rid = Rid::new(ObjectType::GateVerdict, gate_verdict_sha256)?;
                 let ops_marking = MarkingSet::single(MandatoryMarking::OpsRelease);
-                let rel_obj = self
-                    .get_object(clearance, release_unit_rid)
+                // Reuse the open transaction connection to avoid single-connection pool deadlock.
+                let rel_obj = Self::get_object_tx(&mut tx, clearance, release_unit_rid)
                     .await?
                     .ok_or_else(|| anyhow::anyhow!("target object missing or unauthorized"))?;
                 let gate_obj = ObjectEnvelope {
@@ -1193,6 +1319,9 @@ impl OntologyLedger {
                 affected_rids.push(runtime_instance_rid.clone());
                 status = ActionStatus::Applied;
             }
+            ActionParams::SubmitResearchRun { .. } | ActionParams::CancelComputeTask { .. } => {
+                unreachable!("handled in pre-reserved external ledger path above");
+            }
         }
 
         let audit = ActionAuditRecord {
@@ -1205,6 +1334,7 @@ impl OntologyLedger {
             idempotency_key: request.idempotency_key.clone(),
             params_sha256: params_sha256.clone(),
             status,
+            markings: audit_markings,
             target_rids,
             affected_rids,
             receipt_sha256,

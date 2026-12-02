@@ -140,6 +140,7 @@ fn human_operator(tenant: &str) -> PrincipalClearance {
         ]),
         allowed_actions: BTreeSet::from([
             ActionType::ProposeCampaignFreeze,
+            ActionType::ProposePromotion,
             ActionType::RequestRuntimePause,
             ActionType::RequestRuntimeResume,
             ActionType::RecordGateVerdict,
@@ -416,9 +417,72 @@ fn runtime_control_and_ops_actions_enforce_strict_role_separation() {
         .unwrap();
     assert_eq!(gate_audit.status, ActionStatus::Settled);
 
-    // ResearchAgent's audit view excludes Ops and Runtime audits completely.
-    assert!(engine.list_audits(&agent).unwrap().is_empty());
-    assert!(engine.list_audits(&human).unwrap().len() >= 3);
+    // HumanOperator proposes promotion against a sealed-holdout EvaluationRecord;
+    // ResearchAgent MUST NOT see this audit or proposal (effective target marking redaction).
+    let cand_rid = Rid::new(ObjectType::Candidate, hash('1')).unwrap();
+    let holdout_eval_rid = Rid::new(ObjectType::EvaluationRecord, hash('2')).unwrap();
+    store
+        .upsert_object(ObjectEnvelope {
+            schema: SCHEMA_VERSION,
+            rid: cand_rid.clone(),
+            object_type: ObjectType::Candidate,
+            plane: Plane::Research,
+            tenant: tenant.into(),
+            interfaces: BTreeSet::from([InterfaceKind::ContentAddressedArtifact]),
+            markings: MarkingSet::single(MandatoryMarking::DataDev),
+            content_sha256: Some(hash('1')),
+            revision: 0,
+            observed_at_ms: 3021,
+            properties: json!({"formula": "ofi_lag60s"}),
+        })
+        .unwrap();
+    store
+        .upsert_object(ObjectEnvelope {
+            schema: SCHEMA_VERSION,
+            rid: holdout_eval_rid.clone(),
+            object_type: ObjectType::EvaluationRecord,
+            plane: Plane::Research,
+            tenant: tenant.into(),
+            interfaces: BTreeSet::from([InterfaceKind::ContentAddressedArtifact]),
+            markings: MarkingSet::single(MandatoryMarking::DataSealedHoldout),
+            content_sha256: Some(hash('2')),
+            revision: 0,
+            observed_at_ms: 3022,
+            properties: json!({"sealed_net_sharpe": 2.1}),
+        })
+        .unwrap();
+    let holdout_promo = engine
+        .apply_action(
+            &mut store,
+            &human,
+            &ActionRequest {
+                schema: SCHEMA_VERSION,
+                idempotency_key: "promo-holdout-01".into(),
+                expected_revisions: BTreeMap::new(),
+                params: ActionParams::ProposePromotion {
+                    candidate_rid: cand_rid,
+                    evaluation_rid: holdout_eval_rid,
+                    rationale: "sealed holdout sharpe 2.1 passes final gate".into(),
+                },
+            },
+            3023,
+        )
+        .unwrap();
+    assert!(holdout_promo
+        .markings
+        .contains(MandatoryMarking::DataSealedHoldout));
+
+    // ResearchAgent's audit & proposal views exclude Ops, Runtime, AND holdout-targeted actions.
+    assert!(engine.list_audits(&store, &agent).unwrap().is_empty());
+    assert!(engine
+        .list_pending_proposals(&store, &agent)
+        .unwrap()
+        .is_empty());
+    assert!(engine.list_audits(&store, &human).unwrap().len() >= 4);
+    assert_eq!(
+        engine.list_pending_proposals(&store, &human).unwrap().len(),
+        1
+    );
 }
 
 #[test]

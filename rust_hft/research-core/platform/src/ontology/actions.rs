@@ -358,6 +358,8 @@ pub struct ActionAuditRecord {
     pub idempotency_key: String,
     pub params_sha256: String,
     pub status: ActionStatus,
+    /// Effective mandatory markings covering the action descriptor and all target/fenced objects.
+    pub markings: MarkingSet,
     pub target_rids: Vec<Rid>,
     pub affected_rids: Vec<Rid>,
     pub receipt_sha256: Option<String>,
@@ -576,7 +578,7 @@ impl ActionEngine {
 
         // Verify clearance & preconditions BEFORE checking idempotent replay so a
         // revoked or unauthorized principal cannot read back a prior audit record.
-        self.check_preconditions(store, clearance, request)?;
+        let effective_markings = self.check_preconditions(store, clearance, request)?;
 
         if let Some(existing) = self.audits.get(&idemp_key) {
             return Ok(existing.clone());
@@ -705,6 +707,9 @@ impl ActionEngine {
             idempotency_key: request.idempotency_key.clone(),
             params_sha256,
             status,
+            markings: effective_markings.union(&MarkingSet::from_iter_markings(
+                action_type.descriptor().required_markings.iter().copied(),
+            )),
             target_rids,
             affected_rids,
             receipt_sha256,
@@ -751,21 +756,28 @@ impl ActionEngine {
         Ok(out)
     }
 
-    pub fn list_audits(&self, clearance: &PrincipalClearance) -> Result<Vec<ActionAuditRecord>> {
+    pub fn list_audits(
+        &self,
+        store: &OntologyStore,
+        clearance: &PrincipalClearance,
+    ) -> Result<Vec<ActionAuditRecord>> {
         clearance.validate()?;
-        Ok(self
-            .audits
-            .values()
-            .filter(|a| {
-                if a.tenant != clearance.tenant {
-                    return false;
+        let mut out = Vec::new();
+        for audit in self.audits.values() {
+            if audit.tenant != clearance.tenant || !clearance.can_read(&audit.markings) {
+                continue;
+            }
+            let mut all_targets_visible = true;
+            for rid in &audit.target_rids {
+                if store.get_object(clearance, rid)?.is_none() {
+                    all_targets_visible = false;
+                    break;
                 }
-                let req_markings = MarkingSet::from_iter_markings(
-                    a.action_type.descriptor().required_markings.iter().copied(),
-                );
-                clearance.can_read(&req_markings)
-            })
-            .cloned()
-            .collect())
+            }
+            if all_targets_visible {
+                out.push(audit.clone());
+            }
+        }
+        Ok(out)
     }
 }
