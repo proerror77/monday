@@ -8,6 +8,7 @@ pub mod binance_spot_reference_collector;
 pub mod binance_usdm_reference_artifact;
 pub mod binance_usdm_reference_collector;
 pub mod binance_usdm_reference_upload;
+pub mod binance_vision_oi_study;
 pub mod lob_archiver;
 pub mod polymarket_evidence_artifact;
 pub mod polymarket_parity;
