@@ -50,7 +50,6 @@ checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 name = "alpha-domain"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "chrono",
  "ed25519-dalek",
  "hex",
@@ -60,7 +59,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "tempfile",
  "thiserror 2.0.18",
 ]
 
@@ -75,12 +73,10 @@ dependencies = [
  "hft-cex-research-input",
  "hft-core",
  "hft-factor-dsl",
- "hft-governance-contracts",
  "hft-research-manifest",
  "hft-research-ml",
  "hft-search-kernel",
  "hft-strategy-formula",
- "reqwest",
  "rust_decimal",
  "serde",
  "serde_json",
@@ -2286,7 +2282,6 @@ version = "0.1.0"
 dependencies = [
  "alpha-harness",
  "anyhow",
- "tokio",
 ]
 
 [[package]]
@@ -2464,12 +2459,10 @@ dependencies = [
  "burn-nn",
  "burn-optim",
  "burn-store",
- "clap",
  "hex",
  "hft-cex-research-input",
  "hft-prepared-market-io",
  "hft-research-manifest",
- "rustix 0.38.44",
  "serde",
  "serde_json",
  "sha2 0.10.9",

@@ -15,18 +15,12 @@ burn-nn.workspace = true
 burn-optim.workspace = true
 burn-ndarray.workspace = true
 burn-store.workspace = true
-clap.workspace = true
 hex.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 sha2.workspace = true
 thiserror.workspace = true
-rustix = { version = "0.38", features = ["fs"] }
 
 [dev-dependencies]
 hft-prepared-market-io = { path = "../prepared-market-io" }
 tempfile = "3"
-
-[[bin]]
-name = "train-contract-model"
-path = "src/bin/train_contract_model.rs"

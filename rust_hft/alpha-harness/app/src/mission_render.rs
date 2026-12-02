@@ -1183,7 +1183,6 @@ fn sealed_holdout_cohort_sha256(materialization: &Materialization) -> anyhow::Re
     }))?)
 }
 
-#[allow(dead_code)]
 pub(crate) fn render_cex_bundle(
     feature: &Path,
     materialization_path: &Path,
@@ -1663,15 +1662,6 @@ pub(crate) fn approved_evaluation_protocol_for_plan(
         bail!("calendar protocol differs from the prechecked data, costs or holding policy");
     }
     Ok(expected)
-}
-
-#[cfg(test)]
-#[allow(dead_code)]
-pub(crate) fn validate_render_materialization_scope(
-    materialization: &Materialization,
-) -> anyhow::Result<()> {
-    validate_render_materialization_scope_for_horizon(materialization, None, None)?;
-    Ok(())
 }
 
 pub(crate) fn validate_render_materialization_scope_for_horizon(
@@ -2966,7 +2956,12 @@ pub(crate) mod tests {
             let materialization =
                 decode_materialization(&std::fs::read(&fixture.materialization_path).unwrap())
                     .unwrap();
-            assert!(validate_render_materialization_scope(&materialization).is_err());
+            assert!(validate_render_materialization_scope_for_horizon(
+                &materialization,
+                None,
+                None
+            )
+            .is_err());
         }
     }
 

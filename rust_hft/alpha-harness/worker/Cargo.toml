@@ -8,7 +8,6 @@ publish = false
 [dependencies]
 alpha-harness = { path = "../app", default-features = false, features = ["scientific"] }
 anyhow = "1"
-tokio = { workspace = true, features = ["macros", "rt"] }
 
 [[bin]]
 name = "monday-cex-worker"

@@ -7,9 +7,6 @@ pub mod engines;
 pub mod evaluation;
 pub mod final_models;
 pub mod formula_evaluator;
-pub mod learning;
-#[cfg(feature = "llm")]
-pub mod llm;
 pub mod market_encoder_study;
 pub mod model_metrics;
 pub mod prediction_diagnostics;
@@ -259,18 +256,14 @@ where
             .protocol()
             .content_hash()
             .map_err(|error| EngineError::Evaluation(error.to_string()))?;
-        if checkpoint
-            .as_ref()
-            .and_then(|checkpoint| checkpoint.evaluation_protocol_hash.as_deref())
-            .is_some_and(|hash| hash != evaluation_protocol_hash.as_str())
-        {
+        if checkpoint.as_ref().is_some_and(|checkpoint| {
+            checkpoint.evaluation_protocol_hash.as_deref()
+                != Some(evaluation_protocol_hash.as_str())
+        }) {
             return Err(EngineError::Checkpoint(
                 "checkpoint evaluation protocol does not match this run".to_string(),
             ));
         }
-        let mut allow_legacy_checkpoint_upgrade = checkpoint
-            .as_ref()
-            .is_some_and(|checkpoint| checkpoint.evaluation_protocol_hash.is_none());
         let expected_last_iteration = lineage
             .iterations
             .last()
@@ -572,22 +565,12 @@ where
             let candidate = candidate
                 .as_ref()
                 .map(|(candidate_id, artifact)| (candidate_id.as_str(), artifact));
-            if allow_legacy_checkpoint_upgrade {
-                self.store.append_iteration_with_legacy_checkpoint_upgrade(
-                    &iteration,
-                    candidate,
-                    evaluation.as_ref(),
-                    &checkpoint,
-                )?;
-                allow_legacy_checkpoint_upgrade = false;
-            } else {
-                self.store.append_iteration_with_checkpoint(
-                    &iteration,
-                    candidate,
-                    evaluation.as_ref(),
-                    &checkpoint,
-                )?;
-            }
+            self.store.append_iteration_with_checkpoint(
+                &iteration,
+                candidate,
+                evaluation.as_ref(),
+                &checkpoint,
+            )?;
             let evaluation_evidence = evaluation.as_ref().and_then(|record| {
                 serde_json::from_value::<CandidateEvaluation>(record.payload.clone()).ok()
             });
@@ -830,10 +813,7 @@ fn remaining_limit(limit: u64, used: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engines::{
-        BayesianOptimizerEngine, GeneticProgrammingEngine, MctsEngine, OfflineRlEngine,
-        OfflineTrace,
-    };
+    use crate::engines::GeneticProgrammingEngine;
     use crate::evaluation::{prepare_dataset, ResearchRow};
     use alpha_domain::{
         EvaluationCostsV1, EvaluationLabelSpecV1, EvaluationProtocolV1, EvaluationWalkForwardV1,
@@ -1448,14 +1428,6 @@ mod tests {
                 &checkpoint,
             )
             .unwrap();
-        store
-            .rewrite_checkpoint_as_legacy_unbound_test_fixture("mission-1")
-            .unwrap();
-        assert!(store
-            .get_checkpoint("mission-1")
-            .unwrap()
-            .evaluation_protocol_hash
-            .is_none());
 
         let outcome = AutoResearchKernel::new(
             &mut store,
@@ -1769,46 +1741,6 @@ mod tests {
         let gp_right = run_single_engine(GeneticProgrammingEngine::new(3, fields, 4, 4).unwrap());
         assert_eq!(gp_left, gp_right);
         assert!(gp_left.is_some());
-
-        let mcts_left =
-            run_single_engine(MctsEngine::new_live(9, "best_bid", "best_ask", 1.4, 3).unwrap());
-        let mcts_right =
-            run_single_engine(MctsEngine::new_live(9, "best_bid", "best_ask", 1.4, 3).unwrap());
-        assert_eq!(mcts_left, mcts_right);
-        assert!(mcts_left.is_some());
-
-        assert!(run_single_engine(
-            BayesianOptimizerEngine::new("oi", 5.0, 60.0, 12, 1e-6, 10.0, 0.01).unwrap()
-        )
-        .is_none());
-
-        let traces = vec![
-            OfflineTrace {
-                state: "positive".to_string(),
-                action: "rank".to_string(),
-                reward: 1.0,
-                next_state: "positive".to_string(),
-                terminal: false,
-            },
-            OfflineTrace {
-                state: "positive".to_string(),
-                action: "mean".to_string(),
-                reward: -1.0,
-                next_state: "flat".to_string(),
-                terminal: true,
-            },
-            OfflineTrace {
-                state: "flat".to_string(),
-                action: "rank".to_string(),
-                reward: 0.2,
-                next_state: "positive".to_string(),
-                terminal: false,
-            },
-        ];
-        assert!(run_single_engine(
-            OfflineRlEngine::train("oi", "policy-1", &traces, 3, 0.2, 0.9, 20).unwrap()
-        )
-        .is_none());
     }
 
     #[test]
@@ -1886,85 +1818,20 @@ mod tests {
             GeneticProgrammingEngine::new(3, vec!["book_imbalance".to_string()], 4, 4).unwrap(),
             true,
         );
+        let non_live_ast = FactorAst::call(
+            FactorOperator::Rank,
+            vec![FactorAst::Terminal(FactorTerminal::Field(
+                "book_imbalance".to_string(),
+            ))],
+        )
+        .unwrap();
         check(
-            MctsEngine::new_live(4, "book_imbalance", "book_imbalance", 1.4, 3).unwrap(),
-            true,
-        );
-        check(
-            BayesianOptimizerEngine::new("book_imbalance", 5.0, 60.0, 12, 1e-6, 10.0, 0.01)
-                .unwrap(),
+            FixedFormulaEngine {
+                ast: non_live_ast,
+                kind: EngineKind::ManualSeed,
+            },
             false,
         );
-        let traces = vec![
-            OfflineTrace {
-                state: "negative".to_string(),
-                action: "rank".to_string(),
-                reward: 1.0,
-                next_state: "negative".to_string(),
-                terminal: false,
-            },
-            OfflineTrace {
-                state: "negative".to_string(),
-                action: "mean".to_string(),
-                reward: -1.0,
-                next_state: "flat".to_string(),
-                terminal: true,
-            },
-            OfflineTrace {
-                state: "flat".to_string(),
-                action: "rank".to_string(),
-                reward: 0.2,
-                next_state: "negative".to_string(),
-                terminal: false,
-            },
-        ];
-        check(
-            OfflineRlEngine::train("book_imbalance", "policy-1", &traces, 3, 0.2, 0.9, 20).unwrap(),
-            false,
-        );
-    }
-
-    #[test]
-    fn mcts_kernel_resume_matches_uninterrupted_run() {
-        fn candidates(split_after: Option<usize>) -> Vec<String> {
-            let mut store = AlphaStore::open_in_memory().unwrap();
-            let mut mission = mission();
-            mission.search_budget.max_candidates = 4;
-            mission.search_budget.max_expansions = 100;
-            mission.completion_policy.min_kept_candidates = 4;
-            store.create_mission(&mission).unwrap();
-            if let Some(limit) = split_after {
-                AutoResearchKernel::new(
-                    &mut store,
-                    MctsEngine::new(9, "signal", "signal", 1.4, 4).unwrap(),
-                    PassingEvaluator,
-                )
-                .run(
-                    "mission-1",
-                    &dataset(),
-                    RunControl {
-                        max_new_iterations: Some(limit),
-                    },
-                )
-                .unwrap();
-            }
-            AutoResearchKernel::new(
-                &mut store,
-                MctsEngine::new(9, "signal", "signal", 1.4, 4).unwrap(),
-                PassingEvaluator,
-            )
-            .run("mission-1", &dataset(), RunControl::default())
-            .unwrap();
-            store
-                .mission_lineage("mission-1")
-                .unwrap()
-                .candidates
-                .into_iter()
-                .map(|candidate| serde_json::to_string(&candidate.artifact).unwrap())
-                .collect()
-        }
-
-        assert_eq!(candidates(Some(2)), candidates(None));
     }
 
     fn run_single_engine<P: ProposalEngine>(engine: P) -> Option<String> {

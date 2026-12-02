@@ -1,6 +1,5 @@
 //! Trust-boundary contracts for bounded Loop Engineer research and runtime deployment.
 
-pub mod campaign_checkpoint;
 pub mod campaign_control;
 pub mod campaign_finalization;
 pub mod campaign_horizon;
@@ -18,7 +17,6 @@ pub mod sequence_study;
 pub use evaluation_calendar::{EvaluationCalendarBindingV1, EvaluationCalendarV1};
 pub use evaluation_partition::{EvaluationRowPartitionsV1, EvaluationSelectionV1};
 pub use mlp_training::{CexMlpFoldObservationV1, CexMlpTrainingPlanV1, CexMlpTrainingProfileV1};
-pub mod runtime_latency_evidence;
 mod runtime_projection;
 use governance::attribution::{
     AttributionKind, AttributionMode, AttributionOutcome, RuntimeAttributionEvent,
@@ -34,9 +32,7 @@ use chrono::{DateTime, Utc};
 #[cfg(test)]
 use ed25519_dalek::{SigningKey, VerifyingKey};
 #[cfg(test)]
-use governance::attribution::{
-    sign_runtime_attribution_event, verify_runtime_attribution_event, SignedRuntimeAttributionEvent,
-};
+use governance::attribution::{sign_runtime_attribution_event, verify_runtime_attribution_event};
 use hft_factor_dsl::{
     validate_live_formula, FactorAst, FactorOperator, FactorTerminal, LiveFormulaCapability,
     LiveFormulaCapabilityError,
@@ -56,7 +52,6 @@ pub const ONNX_SEALED_HOLDOUT_EVALUATOR_VERSION: &str = "onnx-sealed-holdout-v4"
 pub const EVALUATION_PROTOCOL_VERSION_V1: &str = "evaluation-protocol-v1";
 pub const EVALUATION_PROTOCOL_VERSION_V2: &str = "evaluation-protocol-v2";
 pub const EVALUATION_PROTOCOL_VERSION_V3: &str = "evaluation-protocol-v3-calendar";
-pub const CEX_MCTS_RESEARCH_RECEIPT_VERSION_V1: &str = "cex-mcts-research-receipt-v1";
 pub const CEX_RESEARCH_MISSION_SCHEMA_V1: &str = "cex-research-mission-v1";
 pub const CEX_RESEARCH_AGGREGATE_TRADE_FLOW_IMBALANCE_FIELD: &str =
     "aggregate_trade_flow_imbalance";
@@ -66,7 +61,6 @@ pub const CEX_GP_POLICY_SCHEMA_V2: &str = "cex-gp-policy-v2";
 pub const CEX_GP_POLICY_SCHEMA_V3: &str = "cex-gp-policy-v3";
 pub const CEX_GP_POLICY_SCHEMA_V4: &str = "cex-gp-policy-v4";
 pub const CEX_GP_POLICY_SCHEMA_V5: &str = "cex-gp-policy-v5";
-pub const CEX_FACTOR_BANK_SCHEMA_V1: &str = "cex-factor-bank-v1";
 pub const CEX_FACTOR_BANK_SCHEMA_V2: &str = "cex-factor-bank-v2";
 pub const CEX_FACTOR_BANK_SCHEMA_V3: &str = "cex-factor-bank-v3";
 pub const CEX_FOUR_STAGE_STRATEGY_CANDIDATE_SCHEMA_V1: &str =
@@ -92,8 +86,6 @@ pub enum DomainError {
     InvalidMissionCompletionPolicy,
     #[error("mission terminal reason does not match its status or policy")]
     InvalidMissionTerminalReason,
-    #[error("loop run is invalid")]
-    InvalidLoopRun,
     #[error("canonical serialization failed")]
     CanonicalSerialization,
     #[error("search-policy validator scores must be finite")]
@@ -106,10 +98,6 @@ pub enum DomainError {
     InvalidStrategyBundle,
     #[error("strategy bundle hash does not match its canonical payload")]
     StrategyBundleHashMismatch,
-    #[error("CEX MCTS research receipt is invalid")]
-    InvalidCexMctsResearchReceipt,
-    #[error("CEX MCTS research receipt hash does not match its canonical payload")]
-    CexMctsResearchReceiptHashMismatch,
     #[error("promotion record does not match its candidate, evidence, or bundle")]
     PromotionBindingMismatch,
     #[error("evaluation evidence is inconsistent")]
@@ -2534,19 +2522,6 @@ pub enum CexFactorRejectionCodeV1 {
     EngineFailure,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CexFactorScreeningAttemptV1 {
-    pub candidate_id: String,
-    pub canonical_ast: FactorAst,
-    pub ast_sha256: String,
-    pub post_warmup_coverage_rows: usize,
-    pub verdict: CexFactorScreeningVerdictV1,
-    pub rejection_codes: Vec<CexFactorRejectionCodeV1>,
-    pub rejection_details: Vec<String>,
-    pub evaluation: Option<CandidateEvaluation>,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CexFactorOrientationV1 {
@@ -2563,161 +2538,6 @@ pub struct CexFactorBankEntryV1 {
     pub ast_sha256: String,
     pub orientation: CexFactorOrientationV1,
     pub source_features: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CexFactorBankRevisionV1 {
-    pub schema_version: String,
-    pub revision_id: String,
-    pub search_lineage_id: String,
-    pub gp_policy: CexResearchContentRefV1,
-    pub screening_policy: CexResearchContentRefV1,
-    pub evaluation_policy: CexResearchContentRefV1,
-    pub research_dataset_id: String,
-    pub walk_forward_partition_id: String,
-    pub attempts: Vec<CexFactorScreeningAttemptV1>,
-    pub entries: Vec<CexFactorBankEntryV1>,
-}
-
-impl CexFactorBankRevisionV1 {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        search_lineage_id: String,
-        gp_policy: CexResearchContentRefV1,
-        screening_policy: CexResearchContentRefV1,
-        evaluation_policy: CexResearchContentRefV1,
-        research_dataset_id: String,
-        walk_forward_partition_id: String,
-        attempts: Vec<CexFactorScreeningAttemptV1>,
-    ) -> Result<Self, DomainError> {
-        let entries = attempts
-            .iter()
-            .filter(|attempt| attempt.verdict == CexFactorScreeningVerdictV1::Accepted)
-            .map(|attempt| CexFactorBankEntryV1 {
-                factor_id: format!("cex-factor-{}", attempt.ast_sha256),
-                candidate_id: attempt.candidate_id.clone(),
-                canonical_ast: attempt.canonical_ast.clone(),
-                ast_sha256: attempt.ast_sha256.clone(),
-                orientation: CexFactorOrientationV1::Positive,
-                source_features: factor_ast_source_features(&attempt.canonical_ast),
-            })
-            .collect();
-        let mut revision = Self {
-            schema_version: CEX_FACTOR_BANK_SCHEMA_V1.to_string(),
-            revision_id: String::new(),
-            search_lineage_id,
-            gp_policy,
-            screening_policy,
-            evaluation_policy,
-            research_dataset_id,
-            walk_forward_partition_id,
-            attempts,
-            entries,
-        };
-        revision.revision_id = revision.expected_revision_id()?;
-        revision.validate()?;
-        Ok(revision)
-    }
-
-    pub fn validate(&self) -> Result<(), DomainError> {
-        if self.schema_version != CEX_FACTOR_BANK_SCHEMA_V1
-            || self.revision_id != self.expected_revision_id()?
-            || [
-                self.search_lineage_id.as_str(),
-                self.research_dataset_id.as_str(),
-                self.walk_forward_partition_id.as_str(),
-            ]
-            .iter()
-            .any(|value| value.trim().is_empty())
-            || self.attempts.is_empty()
-        {
-            return Err(DomainError::InvalidCexFactorBank(
-                "schema, semantic identity, or required lineage is invalid",
-            ));
-        }
-        self.gp_policy.validate()?;
-        self.screening_policy.validate()?;
-        self.evaluation_policy.validate()?;
-        let mut candidate_ids = BTreeSet::new();
-        let mut accepted_ids = BTreeSet::new();
-        for attempt in &self.attempts {
-            if attempt.candidate_id.trim().is_empty()
-                || attempt.ast_sha256 != canonical_json_hash(&attempt.canonical_ast)?
-                || !candidate_ids.insert(attempt.candidate_id.as_str())
-            {
-                return Err(DomainError::InvalidCexFactorBank(
-                    "screening attempt identity or AST binding is invalid",
-                ));
-            }
-            if let Some(evaluation) = &attempt.evaluation {
-                evaluation.validate()?;
-                if evaluation.protocol_binding()?.1 != self.evaluation_policy.content_sha256
-                    || canonical_json_hash(&evaluation.formula_config()?)?
-                        != self.screening_policy.content_sha256
-                {
-                    return Err(DomainError::InvalidCexFactorBank(
-                        "screening evaluation policy binding is invalid",
-                    ));
-                }
-            }
-            match attempt.verdict {
-                CexFactorScreeningVerdictV1::Accepted
-                    if attempt
-                        .evaluation
-                        .as_ref()
-                        .is_some_and(|value| value.passed)
-                        && attempt.rejection_codes.is_empty()
-                        && attempt.post_warmup_coverage_rows > 0 =>
-                {
-                    accepted_ids.insert(attempt.candidate_id.as_str());
-                }
-                CexFactorScreeningVerdictV1::Rejected
-                    if !attempt.rejection_codes.is_empty()
-                        && attempt
-                            .evaluation
-                            .as_ref()
-                            .is_none_or(|evaluation| !evaluation.passed) => {}
-                _ => {
-                    return Err(DomainError::InvalidCexFactorBank(
-                        "screening verdict and evidence are inconsistent",
-                    ));
-                }
-            }
-        }
-        if self.entries.len() != accepted_ids.len()
-            || self
-                .entries
-                .iter()
-                .map(|entry| entry.candidate_id.as_str())
-                .collect::<BTreeSet<_>>()
-                != accepted_ids
-            || self.entries.iter().any(|entry| {
-                !accepted_ids.contains(entry.candidate_id.as_str())
-                    || entry.factor_id != format!("cex-factor-{}", entry.ast_sha256)
-                    || entry.source_features != factor_ast_source_features(&entry.canonical_ast)
-                    || self.attempts.iter().all(|attempt| {
-                        attempt.candidate_id != entry.candidate_id
-                            || attempt.canonical_ast != entry.canonical_ast
-                            || attempt.ast_sha256 != entry.ast_sha256
-                    })
-            })
-        {
-            return Err(DomainError::InvalidCexFactorBank(
-                "entries do not exactly bind accepted screening attempts",
-            ));
-        }
-        Ok(())
-    }
-
-    fn expected_revision_id(&self) -> Result<String, DomainError> {
-        let mut semantic = self.clone();
-        semantic.revision_id.clear();
-        Ok(format!(
-            "cex-factor-bank-{}",
-            canonical_json_hash(&semantic)?
-        ))
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4185,197 +4005,6 @@ fn validate_mission_terminal_reason(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum LoopTargetStage {
-    Researching,
-    WalkForwardKept,
-    HoldoutPassed,
-    PaperHealthy,
-    ShadowHealthy,
-    LiveSmallEligible,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LoopCompletionPolicy {
-    pub target_stage: LoopTargetStage,
-    pub max_research_missions: usize,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum LoopRunStatus {
-    Pending,
-    Running,
-    Paused,
-    Completed,
-    BudgetExhausted,
-    Failed,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum LoopStage {
-    Researching,
-    WalkForwardKept,
-    HoldoutPassed,
-    PaperHealthy,
-    ShadowHealthy,
-    LiveSmallEligible,
-    Learning,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum LoopStageStatus {
-    Completed,
-    Paused,
-    BudgetExhausted,
-    Failed,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LoopStageRecord {
-    pub record_id: String,
-    pub mission_id: String,
-    pub stage: LoopStage,
-    pub status: LoopStageStatus,
-    pub reason: String,
-    pub recorded_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum LoopStopReason {
-    TargetStageReached {
-        mission_id: String,
-        stage: LoopTargetStage,
-    },
-    AwaitingEvidence {
-        mission_id: String,
-        stage: LoopTargetStage,
-    },
-    MissionPaused {
-        mission_id: String,
-    },
-    ResearchBudgetExhausted {
-        mission_id: String,
-    },
-    MissionFailed {
-        mission_id: String,
-        code: String,
-    },
-    MissionLimitReached {
-        attempted: usize,
-    },
-}
-
-impl LoopStopReason {
-    pub fn status(&self) -> LoopRunStatus {
-        match self {
-            Self::TargetStageReached { .. } => LoopRunStatus::Completed,
-            Self::AwaitingEvidence { .. } | Self::MissionPaused { .. } => LoopRunStatus::Paused,
-            Self::ResearchBudgetExhausted { .. } | Self::MissionLimitReached { .. } => {
-                LoopRunStatus::BudgetExhausted
-            }
-            Self::MissionFailed { .. } => LoopRunStatus::Failed,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LoopRun {
-    pub loop_run_id: String,
-    pub root_mission_id: String,
-    pub completion_policy: LoopCompletionPolicy,
-    pub child_mission_ids: Vec<String>,
-    pub stage_records: Vec<LoopStageRecord>,
-    pub status: LoopRunStatus,
-    pub stop_reason: Option<LoopStopReason>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-}
-
-impl LoopRun {
-    pub fn validate(&self) -> Result<(), DomainError> {
-        require_text("loop_run_id", &self.loop_run_id)?;
-        require_text("loop root_mission_id", &self.root_mission_id)?;
-        if self.completion_policy.max_research_missions == 0
-            || self
-                .child_mission_ids
-                .iter()
-                .any(|mission_id| mission_id.trim().is_empty())
-            || self
-                .child_mission_ids
-                .iter()
-                .collect::<std::collections::BTreeSet<_>>()
-                .len()
-                != self.child_mission_ids.len()
-        {
-            return Err(DomainError::InvalidLoopRun);
-        }
-        let mut record_ids = std::collections::BTreeSet::new();
-        for record in &self.stage_records {
-            if record.record_id.trim().is_empty()
-                || record.mission_id.trim().is_empty()
-                || record.reason.trim().is_empty()
-                || !record_ids.insert(&record.record_id)
-                || (record.mission_id != self.root_mission_id
-                    && !self.child_mission_ids.contains(&record.mission_id))
-            {
-                return Err(DomainError::InvalidLoopRun);
-            }
-        }
-        match (&self.status, &self.stop_reason) {
-            (LoopRunStatus::Pending | LoopRunStatus::Running, None) => Ok(()),
-            (status, Some(reason)) if *status == reason.status() => Ok(()),
-            _ => Err(DomainError::InvalidLoopRun),
-        }
-    }
-
-    pub fn start(&mut self, at: DateTime<Utc>) -> Result<(), DomainError> {
-        if !matches!(self.status, LoopRunStatus::Pending | LoopRunStatus::Paused) {
-            return Err(DomainError::InvalidLoopRun);
-        }
-        self.status = LoopRunStatus::Running;
-        self.stop_reason = None;
-        self.updated_at = at;
-        self.validate()
-    }
-
-    pub fn add_child_mission(&mut self, mission_id: String) -> Result<(), DomainError> {
-        require_text("loop child mission_id", &mission_id)?;
-        if mission_id == self.root_mission_id {
-            return Err(DomainError::InvalidLoopRun);
-        }
-        if !self.child_mission_ids.contains(&mission_id) {
-            self.child_mission_ids.push(mission_id);
-            if let Err(error) = self.validate() {
-                self.child_mission_ids.pop();
-                return Err(error);
-            }
-        }
-        Ok(())
-    }
-
-    pub fn append_stage(&mut self, record: LoopStageRecord) -> Result<(), DomainError> {
-        if self.status != LoopRunStatus::Running {
-            return Err(DomainError::InvalidLoopRun);
-        }
-        self.stage_records.push(record);
-        if let Err(error) = self.validate() {
-            self.stage_records.pop();
-            return Err(error);
-        }
-        Ok(())
-    }
-
-    pub fn stop(&mut self, reason: LoopStopReason, at: DateTime<Utc>) -> Result<(), DomainError> {
-        if self.status != LoopRunStatus::Running {
-            return Err(DomainError::InvalidLoopRun);
-        }
-        self.status = reason.status();
-        self.stop_reason = Some(reason);
-        self.updated_at = at;
-        self.validate()
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EngineKind {
     GeneticProgramming,
     Mcts,
@@ -5474,100 +5103,6 @@ impl StrategyBundleArtifact {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CexMctsResearchReceiptV1 {
-    pub schema_version: String,
-    pub mission_id: String,
-    pub dataset_manifest_id: ManifestId,
-    pub search_identity_hash: String,
-    pub checkpoint_hash: String,
-    pub selected_candidate_id: String,
-    pub selected_candidate_content_hash: String,
-    pub training_evaluation_id: String,
-    pub training_evaluation_hash: String,
-    pub evaluation_protocol_hash: String,
-    pub sealed_revision_id: String,
-    pub sealed_revision_hash: String,
-    pub receipt_hash: String,
-}
-
-impl CexMctsResearchReceiptV1 {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        mission_id: String,
-        dataset_manifest_id: ManifestId,
-        search_identity_hash: String,
-        checkpoint_hash: String,
-        selected_candidate_id: String,
-        selected_candidate_content_hash: String,
-        training_evaluation_id: String,
-        training_evaluation_hash: String,
-        evaluation_protocol_hash: String,
-        sealed_revision_id: String,
-        sealed_revision_hash: String,
-    ) -> Result<Self, DomainError> {
-        let mut receipt = Self {
-            schema_version: CEX_MCTS_RESEARCH_RECEIPT_VERSION_V1.to_string(),
-            mission_id,
-            dataset_manifest_id,
-            search_identity_hash,
-            checkpoint_hash,
-            selected_candidate_id,
-            selected_candidate_content_hash,
-            training_evaluation_id,
-            training_evaluation_hash,
-            evaluation_protocol_hash,
-            sealed_revision_id,
-            sealed_revision_hash,
-            receipt_hash: String::new(),
-        };
-        receipt.validate_fields()?;
-        receipt.receipt_hash = receipt.calculated_hash()?;
-        Ok(receipt)
-    }
-
-    pub fn validate(&self) -> Result<(), DomainError> {
-        self.validate_fields()?;
-        validate_cex_receipt_sha256(&self.receipt_hash)?;
-        if self.receipt_hash != self.calculated_hash()? {
-            return Err(DomainError::CexMctsResearchReceiptHashMismatch);
-        }
-        Ok(())
-    }
-
-    fn validate_fields(&self) -> Result<(), DomainError> {
-        if self.schema_version != CEX_MCTS_RESEARCH_RECEIPT_VERSION_V1
-            || self.mission_id.trim().is_empty()
-            || self.selected_candidate_id.trim().is_empty()
-            || self.training_evaluation_id.trim().is_empty()
-            || self.sealed_revision_id.trim().is_empty()
-        {
-            return Err(DomainError::InvalidCexMctsResearchReceipt);
-        }
-        self.dataset_manifest_id
-            .validate()
-            .map_err(|_| DomainError::InvalidCexMctsResearchReceipt)?;
-        for hash in [
-            &self.search_identity_hash,
-            &self.checkpoint_hash,
-            &self.selected_candidate_content_hash,
-            &self.training_evaluation_hash,
-            &self.evaluation_protocol_hash,
-            &self.sealed_revision_hash,
-        ] {
-            validate_cex_receipt_sha256(hash)?;
-        }
-        Ok(())
-    }
-
-    pub fn calculated_hash(&self) -> Result<String, DomainError> {
-        let mut signable = self.clone();
-        signable.receipt_hash.clear();
-        canonical_json_hash(&signable)
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StrategyBundle {
     pub bundle_id: String,
@@ -5877,17 +5412,6 @@ fn validate_sha256(value: &str) -> Result<(), DomainError> {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
     {
         return Err(DomainError::InvalidStrategyBundle);
-    }
-    Ok(())
-}
-
-fn validate_cex_receipt_sha256(value: &str) -> Result<(), DomainError> {
-    if value.len() != 64
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        return Err(DomainError::InvalidCexMctsResearchReceipt);
     }
     Ok(())
 }
@@ -6348,59 +5872,6 @@ mod tests {
     }
 
     #[test]
-    fn loop_run_persists_stage_history_and_explicit_stop_reason() {
-        let now = Utc::now();
-        let mut run = LoopRun {
-            loop_run_id: "loop-1".to_string(),
-            root_mission_id: "mission-1".to_string(),
-            completion_policy: LoopCompletionPolicy {
-                target_stage: LoopTargetStage::ShadowHealthy,
-                max_research_missions: 2,
-            },
-            child_mission_ids: vec![],
-            stage_records: vec![],
-            status: LoopRunStatus::Pending,
-            stop_reason: None,
-            created_at: now,
-            updated_at: now,
-        };
-        run.start(now).unwrap();
-        run.append_stage(LoopStageRecord {
-            record_id: "loop-1:mission-1:researching".to_string(),
-            mission_id: "mission-1".to_string(),
-            stage: LoopStage::Researching,
-            status: LoopStageStatus::Completed,
-            reason: "completion policy satisfied".to_string(),
-            recorded_at: now,
-        })
-        .unwrap();
-        run.stop(
-            LoopStopReason::TargetStageReached {
-                mission_id: "mission-1".to_string(),
-                stage: LoopTargetStage::Researching,
-            },
-            now,
-        )
-        .unwrap();
-
-        assert_eq!(run.status, LoopRunStatus::Completed);
-        assert_eq!(run.stage_records.len(), 1);
-        assert!(run.validate().is_ok());
-    }
-
-    #[test]
-    fn awaiting_evidence_pauses_loop_runs() {
-        assert_eq!(
-            LoopStopReason::AwaitingEvidence {
-                mission_id: "mission-1".to_string(),
-                stage: LoopTargetStage::PaperHealthy,
-            }
-            .status(),
-            LoopRunStatus::Paused
-        );
-    }
-
-    #[test]
     fn order_attribution_requires_complete_strategy_scope() {
         let now = Utc::now();
         let mut event = RuntimeAttributionEvent {
@@ -6843,41 +6314,6 @@ mod tests {
         rebind_factor_bank(&mut revision);
 
         revision.validate().unwrap();
-    }
-
-    #[test]
-    fn legacy_factor_bank_v1_json_remains_readable() {
-        let current = factor_bank();
-        let attempt = &current.attempts[0];
-        let legacy = serde_json::json!({
-            "schema_version": CEX_FACTOR_BANK_SCHEMA_V1,
-            "revision_id": "legacy-revision-id",
-            "search_lineage_id": current.search_lineage_id,
-            "gp_policy": {
-                "id": "gp-policy-1",
-                "content_sha256": "1".repeat(64),
-            },
-            "screening_policy": current.screening_policy,
-            "evaluation_policy": current.evaluation_policy,
-            "research_dataset_id": "dataset-1",
-            "walk_forward_partition_id": "partition-1",
-            "attempts": [{
-                "candidate_id": attempt.candidate_id,
-                "canonical_ast": attempt.canonical_ast,
-                "ast_sha256": attempt.ast_sha256,
-                "post_warmup_coverage_rows": attempt.post_warmup_coverage_rows,
-                "verdict": attempt.verdict,
-                "rejection_codes": attempt.rejection_codes,
-                "rejection_details": attempt.rejection_details,
-                "evaluation": attempt.evaluation.as_ref().unwrap().evidence,
-            }],
-            "entries": current.entries,
-        });
-
-        let mut restored: CexFactorBankRevisionV1 = serde_json::from_value(legacy).unwrap();
-        restored.revision_id = restored.expected_revision_id().unwrap();
-
-        assert!(restored.validate().is_ok());
     }
 
     #[test]
@@ -7971,31 +7407,6 @@ mod tests {
         legacy.bundle_hash = legacy.calculated_legacy_hash().unwrap();
         assert!(legacy.validate_for_readback().is_ok());
         assert_eq!(legacy.validate(), Err(DomainError::InvalidStrategyBundle));
-    }
-
-    #[test]
-    fn cex_mcts_research_receipt_rejects_tampered_bindings() {
-        let mut receipt = CexMctsResearchReceiptV1::new(
-            "mission-1".to_string(),
-            ManifestId::new("dataset-1").unwrap(),
-            "a".repeat(64),
-            "b".repeat(64),
-            "candidate-1".to_string(),
-            "c".repeat(64),
-            "evaluation-1".to_string(),
-            "d".repeat(64),
-            "e".repeat(64),
-            "sealed-1".to_string(),
-            "f".repeat(64),
-        )
-        .unwrap();
-        assert!(receipt.validate().is_ok());
-
-        receipt.checkpoint_hash = "0".repeat(64);
-        assert_eq!(
-            receipt.validate(),
-            Err(DomainError::CexMctsResearchReceiptHashMismatch)
-        );
     }
 
     #[test]
