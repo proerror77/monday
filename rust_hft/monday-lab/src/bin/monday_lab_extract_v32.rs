@@ -116,6 +116,7 @@ fn process_partition(
     let mut mids: Vec<f64> = Vec::with_capacity(44_000);
     let mut rel_secs: Vec<u64> = Vec::with_capacity(44_000);
     let mut vols: Vec<f32> = Vec::with_capacity(44_000);
+    let mut spreads: Vec<f32> = Vec::with_capacity(44_000);
     let mut zs: Vec<[i8; NUM_F44]> = Vec::with_capacity(44_000);
 
     let mut line = String::with_capacity(16_384);
@@ -183,6 +184,7 @@ fn process_partition(
             mids.push(fr.mid);
             rel_secs.push(fr.rel_sec);
             vols.push(fr.vol_1m as f32);
+            spreads.push(fr.spread_bps as f32);
             zs.push(z44_i8);
         }
     }
@@ -209,6 +211,9 @@ fn process_partition(
         }
         if tb_ok {
             flags |= 4;
+        }
+        if spreads[i] <= 2.5 {
+            flags |= 8;
         }
         rows.push(Row44 {
             rel_sec: rel_secs[i] as f32,

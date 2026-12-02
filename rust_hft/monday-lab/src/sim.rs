@@ -135,6 +135,7 @@ pub struct SimArm {
     taker_fills: u64,
     missed_entries: u64,
     hold_sum_secs: f64,
+    last_spread_bps: f64,
 }
 
 impl SimArm {
@@ -165,6 +166,7 @@ impl SimArm {
             taker_fills: 0,
             missed_entries: 0,
             hold_sum_secs: 0.0,
+            last_spread_bps: 0.0,
         }
     }
 
@@ -248,6 +250,9 @@ impl SimArm {
         tick: f64,
     ) {
         let mid = 0.5 * (bt + at) as f64 * tick;
+        if mid > 0.0 {
+            self.last_spread_bps = ((at - bt) as f64 * tick / mid) * 10_000.0;
+        }
         let mut fill_px = None;
         let mut cancel_missed = false;
         if let Some(ref mut ord) = self.pending {
@@ -331,10 +336,13 @@ impl SimArm {
         if self.pending.is_some() || ts_ms < self.cooldown_until_ms {
             return false;
         }
+        if cal.max_spread_bps > 0.0 && self.last_spread_bps > cal.max_spread_bps {
+            return false;
+        }
         if cal.min_vol_1m_bps > 0.0 && vol_1m < cal.min_vol_1m_bps {
             return false;
         }
-        vol_burst >= 0.0
+        (vol_burst as f64) >= cal.min_vol_burst_z
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -472,19 +480,22 @@ impl SimArm {
         if self.pending.is_some() || ts_ms < self.cooldown_until_ms {
             return;
         }
+        if cal.max_spread_bps > 0.0 && self.last_spread_bps > cal.max_spread_bps {
+            return;
+        }
         if cal.min_vol_1m_bps > 0.0 && vol_1m < cal.min_vol_1m_bps {
             return;
         }
         let scaled = (u * vn * cal.pred_bps_mult).abs().min(120.0);
         let vol_burst = z36[32] as f64;
-        let side = if vol_burst >= 0.0
+        let side = if vol_burst >= cal.min_vol_burst_z
             && u >= cal.u_thresh
             && scaled >= cal.bps_hurdle
             && pl >= cal.prob_floor
             && (pl - ps) >= cal.prob_edge
         {
             1.0
-        } else if vol_burst >= 0.0
+        } else if vol_burst >= cal.min_vol_burst_z
             && u <= -cal.u_thresh
             && scaled >= cal.bps_hurdle
             && ps >= cal.prob_floor

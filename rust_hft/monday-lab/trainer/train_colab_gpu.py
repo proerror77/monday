@@ -203,11 +203,11 @@ class SiameseMsConvGru(nn.Module):
         return torch.stack([0.5 * (p[:, 0] - n[:, 0]), 0.5 * (p[:, 1] + n[:, 2]), 0.5 * (p[:, 2] + n[:, 1])], dim=1)
 
 
-def build_buffers_i8(parts, n_feat: int, h_sec: int, recency_hl_days: float, use_triple_barrier: bool, min_vol_train: float, warmup_secs: float):
-    """Memory-lean int8 buffer builder for Top-45 multi-day MTCN44I8 tensors (~13M rows in <600MB GPU VRAM!)."""
+def build_buffers_i8(parts, n_feat: int, h_sec: int, recency_hl_days: float, use_triple_barrier: bool, min_vol_train: float, warmup_secs: float, use_spread_mask: bool = False):
+    """Memory-lean int8 buffer builder for Top-45/Top-30 multi-day MTCN44I8 tensors (~9-13M rows in <600MB GPU VRAM!)."""
     z_chunks = []
     tr_idx, tr_y, tr_yl, tr_ys, tr_w = [], [], [], [], []
-    va_idx, va_ret, va_vol, va_burst, va_tbl, va_tbs = [], [], [], [], [], []
+    va_idx, va_ret, va_vol, va_burst, va_tbl, va_tbs, va_sp_ok = [], [], [], [], [], [], []
 
     ret_col = {60: 2, 180: 3, 300: 4}[h_sec]
     max_tr_day = max((p["day_index"] for p in parts if p["is_val"] == 0), default=0)
@@ -229,12 +229,15 @@ def build_buffers_i8(parts, n_feat: int, h_sec: int, recency_hl_days: float, use
         r300 = meta[:, 4]
         valid = np.arange(SEQ_LEN - 1, n)
         tb_ok = (tb[valid] & 4) != 0 if use_triple_barrier else np.ones(len(valid), dtype=bool)
+        sp_ok = ((tb[valid] & 8) != 0) if use_spread_mask else np.ones(len(valid), dtype=bool)
         m_ok = (rel_sec[valid] >= warmup_secs) & np.isfinite(ret[valid]) & tb_ok
 
         if p["is_val"] == 0:
+            if use_spread_mask:
+                m_ok = m_ok & sp_ok
             if min_vol_train > 0:
-                # Focus training capacity on active volatility frames (keep 25% of calm frames as negative context)
-                active_m = (meta[valid, 1] >= min_vol_train) | ((valid % 4) == 0)
+                burst_v = (z_i8[valid, 32].astype(np.float32)) * 0.04
+                active_m = ((meta[valid, 1] >= min_vol_train) & (burst_v >= 0.0)) | ((valid % 4) == 0)
                 m_ok = m_ok & active_m
             iv = valid[m_ok]
             if len(iv) > 0:
@@ -246,7 +249,8 @@ def build_buffers_i8(parts, n_feat: int, h_sec: int, recency_hl_days: float, use
                 else:
                     yl = (r300[iv] >= 25.0).astype(np.float32)
                     ys = (r300[iv] <= -25.0).astype(np.float32)
-                vol_boost = np.where(meta[iv, 1] >= max(min_vol_train, 16.0), 1.35, 0.65)
+                burst_iv = (z_i8[iv, 32].astype(np.float32)) * 0.04
+                vol_boost = np.where((meta[iv, 1] >= max(min_vol_train, 8.0)) & (burst_iv >= 0.25), 1.35, 0.70)
                 tr_idx.append(iv + base)
                 tr_y.append(u.astype(np.float32))
                 tr_yl.append(yl)
@@ -261,6 +265,7 @@ def build_buffers_i8(parts, n_feat: int, h_sec: int, recency_hl_days: float, use
                 va_burst.append((z_i8[iv, 32].astype(np.float32)) * 0.04)
                 va_tbl.append(((tb[iv] & 1) != 0).astype(np.float32))
                 va_tbs.append(((tb[iv] & 2) != 0).astype(np.float32))
+                va_sp_ok.append(((tb[iv] & 8) != 0) if use_spread_mask else np.ones(len(iv), dtype=bool))
         base += n
 
     return (
@@ -276,6 +281,7 @@ def build_buffers_i8(parts, n_feat: int, h_sec: int, recency_hl_days: float, use
         np.concatenate(va_burst),
         np.concatenate(va_tbl),
         np.concatenate(va_tbs),
+        np.concatenate(va_sp_ok),
     )
 
 
@@ -366,7 +372,7 @@ def eval_val(model, z_gpu, offsets, va_idx_gpu, va_ret, va_vol, is_i8: bool):
     return ic, top1, u_out, pl_out, ps_out
 
 
-def calibrate_thresholds(u_out, pl_out, ps_out, va_ret, va_vol, va_burst, maker_fee_bps, min_vol_gate=0.0):
+def calibrate_thresholds(u_out, pl_out, ps_out, va_ret, va_vol, va_burst, maker_fee_bps, min_vol_gate=0.0, max_spread_bps=0.0, va_sp_ok=None, burst_grid=(0.0,)):
     x = u_out * va_vol
     mult = float(np.clip(np.dot(x, va_ret) / (np.dot(x, x) + 1e-6), 2.5, 14.0))
     scaled = np.abs(x * mult)
@@ -374,6 +380,8 @@ def calibrate_thresholds(u_out, pl_out, ps_out, va_ret, va_vol, va_burst, maker_
     pdir = np.where(u_out >= 0.0, pl_out, ps_out)
     dir_ret = np.sign(u_out) * va_ret - 2.0 * maker_fee_bps
     vol_ok = (va_vol >= min_vol_gate) if min_vol_gate > 0 else np.ones(len(va_vol), dtype=bool)
+    sp_ok = va_sp_ok if va_sp_ok is not None else np.ones(len(va_vol), dtype=bool)
+    base_ok = vol_ok & sp_ok
     min_cnt = max(25, min(100, int(len(va_ret) // 1200)))
 
     best_sc = -1e18
@@ -384,44 +392,49 @@ def calibrate_thresholds(u_out, pl_out, ps_out, va_ret, va_vol, va_burst, maker_
         "bps_hurdle": 22.0,
         "pred_bps_mult": round(mult, 4),
         "min_vol_1m_bps": round(float(min_vol_gate), 2),
+        "max_spread_bps": round(float(max_spread_bps), 2),
+        "min_vol_burst_z": round(float(burst_grid[0]), 2),
         "val_avg_bps": 0.0,
         "val_wr": 0.0,
         "val_n": 0,
     }
-    u_qs = [float(np.quantile(np.abs(u_out), q)) for q in (0.975, 0.988, 0.994, 0.997)]
-    bps_grid = (18.0, 24.0, 30.0, 38.0) if maker_fee_bps >= 1.5 else (14.0, 18.0, 22.0, 26.0)
-    for u_th in u_qs:
-        for pe_th in (0.10, 0.15, 0.20, 0.26):
-            for pf_th in (0.25, 0.35):
-                for bps_h in bps_grid:
-                    mask = (
-                        (np.abs(u_out) >= u_th)
-                        & (pe >= pe_th)
-                        & (pdir >= pf_th)
-                        & (scaled >= bps_h)
-                        & (va_burst >= 0.0)
-                        & vol_ok
-                    )
-                    cnt = int(mask.sum())
-                    if cnt < min_cnt:
-                        continue
-                    r = dir_ret[mask]
-                    avg = float(r.mean())
-                    wr = float((r > 0.0).mean())
-                    sc = avg * math.sqrt(min(cnt, 2500))
-                    if sc > best_sc:
-                        best_sc = sc
-                        best = {
-                            "u_thresh": round(u_th, 4),
-                            "prob_edge": pe_th,
-                            "prob_floor": pf_th,
-                            "bps_hurdle": bps_h,
-                            "pred_bps_mult": round(mult, 4),
-                            "min_vol_1m_bps": round(float(min_vol_gate), 2),
-                            "val_avg_bps": round(avg, 3),
-                            "val_wr": round(wr, 4),
-                            "val_n": cnt,
-                        }
+    u_qs = [float(np.quantile(np.abs(u_out[base_ok]) if base_ok.any() else np.abs(u_out), q)) for q in (0.975, 0.988, 0.994, 0.997)]
+    bps_grid = (14.0, 18.0, 24.0, 30.0) if maker_fee_bps >= 1.5 else (12.0, 16.0, 20.0, 24.0)
+    for vb_th in burst_grid:
+        vb_ok = base_ok & (va_burst >= vb_th)
+        for u_th in u_qs:
+            for pe_th in (0.10, 0.15, 0.20, 0.26):
+                for pf_th in (0.25, 0.35):
+                    for bps_h in bps_grid:
+                        mask = (
+                            (np.abs(u_out) >= u_th)
+                            & (pe >= pe_th)
+                            & (pdir >= pf_th)
+                            & (scaled >= bps_h)
+                            & vb_ok
+                        )
+                        cnt = int(mask.sum())
+                        if cnt < min_cnt:
+                            continue
+                        r = dir_ret[mask]
+                        avg = float(r.mean())
+                        wr = float((r > 0.0).mean())
+                        sc = avg * math.sqrt(min(cnt, 2500))
+                        if sc > best_sc:
+                            best_sc = sc
+                            best = {
+                                "u_thresh": round(u_th, 4),
+                                "prob_edge": pe_th,
+                                "prob_floor": pf_th,
+                                "bps_hurdle": bps_h,
+                                "pred_bps_mult": round(mult, 4),
+                                "min_vol_1m_bps": round(float(min_vol_gate), 2),
+                                "max_spread_bps": round(float(max_spread_bps), 2),
+                                "min_vol_burst_z": round(float(vb_th), 2),
+                                "val_avg_bps": round(avg, 3),
+                                "val_wr": round(wr, 4),
+                                "val_n": cnt,
+                            }
     return best
 
 
@@ -450,16 +463,19 @@ def main():
     rec_hl = float(cfg.get("recency_half_life_days", 4.0))
     warmup_secs = float(cfg.get("warmup_secs", 900.0))
     min_vol_gate = float(cfg.get("min_vol_1m_bps", 0.0))
+    max_spread_bps = float(cfg.get("max_spread_bps", 0.0))
+    burst_grid = tuple(float(x) for x in cfg.get("vol_burst_grid", [0.0]))
     use_tb = bool(cfg.get("use_triple_barrier", magic == "MTCN44I8"))
     is_i8 = magic == "MTCN44I8"
 
+    va_sp_ok = None
     if is_i8:
         tcol = {60: 2, 180: 3, 300: 4}[h_sec]
-        z_all, tr_idx, tr_y, tr_yl, tr_ys, tr_w, va_idx, va_ret, va_vol, va_burst, va_tbl, va_tbs = build_buffers_i8(
-            parts, n_feat, h_sec, rec_hl, use_tb, min_vol_gate, warmup_secs
+        z_all, tr_idx, tr_y, tr_yl, tr_ys, tr_w, va_idx, va_ret, va_vol, va_burst, va_tbl, va_tbs, va_sp_ok = build_buffers_i8(
+            parts, n_feat, h_sec, rec_hl, use_tb, min_vol_gate, warmup_secs, use_spread_mask=(max_spread_bps > 0.0)
         )
         print(
-            f"[DATA MTCN44I8] n_feat={n_feat} | train={len(tr_idx):,} (tb_L={tr_yl.mean():.3f}, tb_S={tr_ys.mean():.3f}) | val={len(va_idx):,} | parts={len(parts)}",
+            f"[DATA MTCN44I8] n_feat={n_feat} | train={len(tr_idx):,} (tb_L={tr_yl.mean():.3f}, tb_S={tr_ys.mean():.3f}) | val={len(va_idx):,} (sp_ok={va_sp_ok.mean():.3f}) | parts={len(parts)}",
             flush=True,
         )
     else:
@@ -550,7 +566,10 @@ def main():
     q99 = float(np.quantile(np.abs(ens_u), 0.99))
     sel = np.abs(ens_u) >= q99
     ens_top1 = float(np.mean(np.sign(ens_u[sel]) * va_ret[sel])) if sel.any() else 0.0
-    cal = calibrate_thresholds(ens_u, ens_pl, ens_ps, va_ret, va_vol, va_burst, mf, min_vol_gate=min_vol_gate)
+    cal = calibrate_thresholds(
+        ens_u, ens_pl, ens_ps, va_ret, va_vol, va_burst, mf,
+        min_vol_gate=min_vol_gate, max_spread_bps=max_spread_bps, va_sp_ok=va_sp_ok, burst_grid=burst_grid,
+    )
     print(f"[ENSEMBLE ({len(seeds)}x, {arch}, {n_feat}F)] val_IC={ens_ic:+.4f} | top1%={ens_top1:+.2f} bps | cal={cal}", flush=True)
 
     bundle = {

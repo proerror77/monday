@@ -145,6 +145,10 @@ pub struct CalCfg {
     pub pred_bps_mult: f64,
     #[serde(default)]
     pub min_vol_1m_bps: f64,
+    #[serde(default)]
+    pub max_spread_bps: f64,
+    #[serde(default)]
+    pub min_vol_burst_z: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1760,6 +1764,8 @@ mod tests {
                 bps_hurdle: 15.0,
                 pred_bps_mult: 3.0,
                 min_vol_1m_bps: 0.0,
+                max_spread_bps: 0.0,
+                min_vol_burst_z: 0.0,
             },
             exit_cal: None,
             entry_weights: None,
@@ -1880,6 +1886,8 @@ mod tests {
                 bps_hurdle: 20.0,
                 pred_bps_mult: 3.0,
                 min_vol_1m_bps: 18.0,
+                max_spread_bps: 2.5,
+                min_vol_burst_z: 0.35,
             },
             exit_cal: None,
             entry_weights: None,
