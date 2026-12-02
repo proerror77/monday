@@ -1,6 +1,5 @@
-use ploy_deployments::{WorkerLaunchSpec, WorkerSupervisor};
 use ploy_operator_contracts::{DeploymentState, DesiredState, ObservedState};
-use ploy_platform::{ControlPlane, DeploymentRecord};
+use ploy_platform_runtime::{ControlPlane, DeploymentRecord, WorkerLaunchSpec, WorkerSupervisor};
 use std::path::PathBuf;
 
 #[test]

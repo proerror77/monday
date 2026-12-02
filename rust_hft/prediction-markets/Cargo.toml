@@ -7,12 +7,10 @@ members = [
     "apps/ploytui",
     "crates/ploy-control-client",
     "crates/ploy-daemon-host",
-    "crates/ploy-deployments",
     "crates/ploy-feed-loaders",
     "crates/ploy-market-contracts",
     "crates/ploy-market-data",
     "crates/ploy-operator-contracts",
-    "crates/ploy-platform",
     "crates/ploy-platform-runtime",
     "crates/ploy-research",
     "crates/research-worker",
@@ -28,10 +26,8 @@ default-members = [
     "apps/ployctl",
     "apps/ploytui",
     "crates/ploy-control-client",
-    "crates/ploy-deployments",
     "crates/ploy-daemon-host",
     "crates/ploy-operator-contracts",
-    "crates/ploy-platform",
     "crates/ploy-platform-runtime",
     "crates/ploy-runner-host",
 ]
@@ -49,14 +45,12 @@ chrono = { version = "0.4", features = ["serde"] }
 libc = "0.2"
 hmac = "0.12"
 ploy-control-client = { path = "crates/ploy-control-client" }
-ploy-deployments = { path = "crates/ploy-deployments" }
 ploy-daemon-host = { path = "crates/ploy-daemon-host" }
 ploy-feed-loaders = { path = "crates/ploy-feed-loaders" }
 ploy-market-contracts = { path = "crates/ploy-market-contracts" }
 ploy-market-data = { path = "crates/ploy-market-data" }
 portfolio-core = { package = "hft-portfolio-core", path = "../risk-control/portfolio-core" }
 ploy-operator-contracts = { path = "crates/ploy-operator-contracts" }
-ploy-platform = { path = "crates/ploy-platform" }
 ploy-platform-runtime = { path = "crates/ploy-platform-runtime" }
 ploy-research = { path = "crates/ploy-research" }
 ploy-runner-host = { path = "crates/ploy-runner-host" }

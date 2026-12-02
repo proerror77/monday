@@ -1,7 +1,9 @@
 use crate::runtime_support::verify_persisted_trading_state_snapshot;
-use crate::{restore_persisted_trading_runtime, PersistedTradingStateSnapshot, ProposalStore};
+use crate::{
+    restore_persisted_trading_runtime, DeploymentRecord, PersistedTradingStateSnapshot,
+    ProposalStore,
+};
 use ploy_operator_contracts::DeploymentRuntimeMode;
-use ploy_platform::DeploymentRecord;
 use portfolio_core::prediction::TradingRuntime;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -80,9 +82,9 @@ pub fn load_proposal_store(path: &Path) -> io::Result<ProposalStore> {
 #[cfg(test)]
 mod tests {
     use super::{load_proposal_store, load_registry_records, load_trading_runtimes};
+    use crate::DeploymentRecord;
     use chrono::Utc;
     use ploy_operator_contracts::DeploymentRuntimeMode;
-    use ploy_platform::DeploymentRecord;
     use portfolio_core::prediction::{
         FillRecord, IntentPurpose, TradeSide, TradingIntent, TradingRuntime,
     };
@@ -255,7 +257,7 @@ mod tests {
                     .expect("serialize"),
             )
             .expect("snapshot");
-            let runtimes = load_trading_runtimes(&path, |_| Some(registry_mode.clone()))
+            let runtimes = load_trading_runtimes(&path, |_| Some(registry_mode))
                 .expect("load mode-aware runtimes");
             assert_eq!(runtimes.len(), expected);
             let _ = fs::remove_file(path);

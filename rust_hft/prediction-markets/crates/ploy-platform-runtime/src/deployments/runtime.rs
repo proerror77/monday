@@ -1,4 +1,4 @@
-use crate::protocol::{WorkerLaunchSpec, WorkerStatus, CANONICAL_CONTROL_GENERATION};
+use super::protocol::{WorkerLaunchSpec, WorkerStatus, CANONICAL_CONTROL_GENERATION};
 use chrono::Utc;
 use ploy_operator_contracts::ObservedState;
 use std::fs;
@@ -372,9 +372,9 @@ fn kill_pid(pid: u32) {
 #[cfg(test)]
 mod tests {
     use super::{configure_worker_command, process_alive, DeploymentRuntime};
-    use crate::protocol::WorkerLaunchSpec;
+    use crate::deployments::protocol::WorkerLaunchSpec;
     #[cfg(target_os = "linux")]
-    use crate::protocol::WorkerStatus;
+    use crate::deployments::protocol::WorkerStatus;
     use crate::CANONICAL_CONTROL_GENERATION;
     #[cfg(target_os = "linux")]
     use chrono::Utc;

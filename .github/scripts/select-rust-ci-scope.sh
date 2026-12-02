@@ -1152,8 +1152,7 @@ if [[ $prediction_package_affected == true ]]; then
   select_job ploy/safety-scans
 fi
 select_job_if_affected ploy/rust-control-plane ploy-agent-sidecar ploy-daemon-host new-ployd \
-  ployctl ploy-control-client ploytui ploy-deployments ploy-operator-contracts ploy-platform \
-  ploy-platform-runtime
+  ployctl ploy-control-client ploytui ploy-operator-contracts ploy-platform-runtime
 select_job_if_affected ploy/rust-runner-lean ploy-strategy-bundles ploy-market-data \
   ploy-strategy-runtime new-ploy-runner ploy-runner-host
 select_job_if_affected ploy/rust-runner-full new-ploy-runner ploy-runner-host \

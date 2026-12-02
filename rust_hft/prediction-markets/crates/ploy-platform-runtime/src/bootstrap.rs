@@ -1,11 +1,10 @@
 use crate::{
-    build_worker_launch_spec, deployment_control::validate_live_account_scope, WorkerTickConfig,
+    build_worker_launch_spec, deployment_control::validate_live_account_scope, DeploymentRecord,
+    DeploymentRegistry, WorkerSupervisor, WorkerTickConfig,
 };
-use ploy_deployments::WorkerSupervisor;
 use ploy_operator_contracts::{
     DeploymentRuntimeMode, DeploymentState, DesiredState, ObservedState,
 };
-use ploy_platform::{DeploymentRecord, DeploymentRegistry};
 use portfolio_core::prediction::TradingRuntime;
 use std::collections::BTreeMap;
 
@@ -78,10 +77,8 @@ pub fn apply_loaded_registry_state(
 #[cfg(test)]
 mod tests {
     use super::apply_loaded_registry_state;
-    use crate::WorkerTickConfig;
-    use ploy_deployments::WorkerSupervisor;
+    use crate::{DeploymentRecord, DeploymentRegistry, WorkerSupervisor, WorkerTickConfig};
     use ploy_operator_contracts::{DeploymentState, DesiredState, ObservedState};
-    use ploy_platform::{DeploymentRecord, DeploymentRegistry};
     use portfolio_core::prediction::TradingRuntime;
     use rust_decimal_macros::dec;
     use std::collections::{BTreeMap, BTreeSet};

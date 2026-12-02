@@ -425,22 +425,8 @@
           "optional": false
         },
         {
-          "name": "ploy-deployments",
-          "path": "rust_hft/prediction-markets/crates/ploy-deployments",
-          "kind": null,
-          "target": null,
-          "optional": false
-        },
-        {
           "name": "ploy-operator-contracts",
           "path": "rust_hft/prediction-markets/crates/ploy-operator-contracts",
-          "kind": null,
-          "target": null,
-          "optional": false
-        },
-        {
-          "name": "ploy-platform",
-          "path": "rust_hft/prediction-markets/crates/ploy-platform",
           "kind": null,
           "target": null,
           "optional": false
@@ -483,19 +469,6 @@
       ]
     },
     {
-      "name": "ploy-deployments",
-      "manifest_path": "rust_hft/prediction-markets/crates/ploy-deployments/Cargo.toml",
-      "dependencies": [
-        {
-          "name": "ploy-operator-contracts",
-          "path": "rust_hft/prediction-markets/crates/ploy-operator-contracts",
-          "kind": null,
-          "target": null,
-          "optional": false
-        }
-      ]
-    },
-    {
       "name": "ploy-operator-contracts",
       "manifest_path": "rust_hft/prediction-markets/crates/ploy-operator-contracts/Cargo.toml",
       "dependencies": [
@@ -514,19 +487,6 @@
       "dependencies": []
     },
     {
-      "name": "ploy-platform",
-      "manifest_path": "rust_hft/prediction-markets/crates/ploy-platform/Cargo.toml",
-      "dependencies": [
-        {
-          "name": "ploy-operator-contracts",
-          "path": "rust_hft/prediction-markets/crates/ploy-operator-contracts",
-          "kind": null,
-          "target": null,
-          "optional": false
-        }
-      ]
-    },
-    {
       "name": "ploy-platform-runtime",
       "manifest_path": "rust_hft/prediction-markets/crates/ploy-platform-runtime/Cargo.toml",
       "dependencies": [
@@ -538,22 +498,8 @@
           "optional": false
         },
         {
-          "name": "ploy-deployments",
-          "path": "rust_hft/prediction-markets/crates/ploy-deployments",
-          "kind": null,
-          "target": null,
-          "optional": false
-        },
-        {
           "name": "ploy-operator-contracts",
           "path": "rust_hft/prediction-markets/crates/ploy-operator-contracts",
-          "kind": null,
-          "target": null,
-          "optional": false
-        },
-        {
-          "name": "ploy-platform",
-          "path": "rust_hft/prediction-markets/crates/ploy-platform",
           "kind": null,
           "target": null,
           "optional": false
@@ -817,8 +763,8 @@
       "manifest_path": "rust_hft/prediction-markets/crates/ploy-runner-host/Cargo.toml",
       "dependencies": [
         {
-          "name": "ploy-deployments",
-          "path": "rust_hft/prediction-markets/crates/ploy-deployments",
+          "name": "ploy-platform-runtime",
+          "path": "rust_hft/prediction-markets/crates/ploy-platform-runtime",
           "kind": null,
           "target": null,
           "optional": false
@@ -1071,13 +1017,6 @@
           "optional": false
         },
         {
-          "name": "hft-governance-contracts",
-          "path": "rust_hft/governance-contracts",
-          "kind": null,
-          "target": null,
-          "optional": false
-        },
-        {
           "name": "hft-cex-research-input",
           "path": "rust_hft/research-core/cex-input",
           "kind": null,
@@ -1109,13 +1048,6 @@
           "name": "hft-search-kernel",
           "path": "rust_hft/research-core/search-kernel",
           "kind": null,
-          "target": null,
-          "optional": false
-        },
-        {
-          "name": "alpha-store",
-          "path": "rust_hft/alpha-harness/store",
-          "kind": "dev",
           "target": null,
           "optional": false
         },
@@ -1161,6 +1093,13 @@
           "optional": false
         },
         {
+          "name": "hft-data",
+          "path": "rust_hft/data-pipelines/core",
+          "kind": null,
+          "target": null,
+          "optional": false
+        },
+        {
           "name": "hft-governance-contracts",
           "path": "rust_hft/governance-contracts",
           "kind": null,
@@ -1187,13 +1126,6 @@
           "kind": null,
           "target": null,
           "optional": true
-        },
-        {
-          "name": "hft-data",
-          "path": "rust_hft/data-pipelines/core",
-          "kind": null,
-          "target": null,
-          "optional": false
         },
         {
           "name": "hft-factor-dsl",
@@ -1584,13 +1516,6 @@
           "optional": true
         },
         {
-          "name": "hft-infra-secrets",
-          "path": "rust_hft/infra-services/core/secrets",
-          "kind": null,
-          "target": null,
-          "optional": true
-        },
-        {
           "name": "hft-integration",
           "path": "rust_hft/market-core/integration",
           "kind": null,
@@ -1845,11 +1770,6 @@
       ]
     },
     {
-      "name": "hft-infra-secrets",
-      "manifest_path": "rust_hft/infra-services/core/secrets/Cargo.toml",
-      "dependencies": []
-    },
-    {
       "name": "hft-risk",
       "manifest_path": "rust_hft/risk-control/risk/Cargo.toml",
       "dependencies": [
@@ -1929,6 +1849,11 @@
           "optional": false
         }
       ]
+    },
+    {
+      "name": "hft-infra-secrets",
+      "manifest_path": "rust_hft/infra-services/core/secrets/Cargo.toml",
+      "dependencies": []
     },
     {
       "name": "hft-grpc-server",

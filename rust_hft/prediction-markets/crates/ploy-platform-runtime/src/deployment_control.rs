@@ -2,7 +2,6 @@ use ploy_operator_contracts::{
     DeploymentApplyRequest, DeploymentControlRequest, DeploymentRuntimeMode, DeploymentState,
     DesiredState, ObservedState,
 };
-use ploy_platform::{DeploymentRecord, DeploymentRegistry};
 use portfolio_core::prediction::{IntentPurpose, OrderRecord, TradingIntent};
 use rust_decimal::Decimal;
 use std::io;
@@ -10,6 +9,7 @@ use std::io;
 use crate::{
     intent_counts_toward_exposure, observed_state_for_desired,
     runtime_support::{IntentAdmissionSource, IntentRiskEffect},
+    DeploymentRecord, DeploymentRegistry,
 };
 
 pub fn normalize_live_account_id(raw: &str) -> io::Result<String> {
@@ -444,18 +444,20 @@ mod tests {
         DeploymentApplyRequest, DeploymentControlRequest, DeploymentState, DesiredState,
         ObservedState,
     };
-    use ploy_platform::DeploymentRegistry;
     use portfolio_core::prediction::{IntentPurpose, TradeSide, TradingIntent};
     use rust_decimal_macros::dec;
 
-    use crate::runtime_support::{IntentAdmissionSource, IntentRiskEffect};
+    use crate::{
+        runtime_support::{IntentAdmissionSource, IntentRiskEffect},
+        DeploymentRecord, DeploymentRegistry,
+    };
 
     fn live_deployment(
         deployment_state: DeploymentState,
         desired_state: DesiredState,
         observed_state: ObservedState,
-    ) -> ploy_platform::DeploymentRecord {
-        ploy_platform::DeploymentRecord {
+    ) -> DeploymentRecord {
+        DeploymentRecord {
             deployment_id: "example.live".to_string(),
             bundle_id: "example".to_string(),
             runtime_mode: ploy_operator_contracts::DeploymentRuntimeMode::Live,
@@ -733,7 +735,7 @@ mod tests {
 
     #[test]
     fn intent_checks_and_exposure_limits_hold() {
-        let deployment = ploy_platform::DeploymentRecord {
+        let deployment = DeploymentRecord {
             deployment_id: "example.paper".to_string(),
             bundle_id: "example".to_string(),
             runtime_mode: ploy_operator_contracts::DeploymentRuntimeMode::Paper,

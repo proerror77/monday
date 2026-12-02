@@ -1,7 +1,7 @@
-use crate::health::heartbeat;
-use crate::protocol::{WorkerLaunchSpec, WorkerStatus};
-use crate::runtime::terminate_pidfile_worker;
-use crate::runtime::DeploymentRuntime;
+use super::health::heartbeat;
+use super::protocol::{WorkerLaunchSpec, WorkerStatus};
+use super::runtime::terminate_pidfile_worker;
+use super::runtime::DeploymentRuntime;
 use std::collections::BTreeMap;
 
 #[derive(Debug, Default)]
@@ -76,7 +76,7 @@ impl WorkerSupervisor {
 #[cfg(test)]
 mod tests {
     use super::WorkerSupervisor;
-    use crate::protocol::WorkerLaunchSpec;
+    use crate::deployments::protocol::WorkerLaunchSpec;
     use ploy_operator_contracts::{DeploymentRuntimeMode, DesiredState, ObservedState};
     use std::path::PathBuf;
 

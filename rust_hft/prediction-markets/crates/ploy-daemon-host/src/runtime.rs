@@ -2,14 +2,12 @@ use crate::config::PlatformConfig;
 use crate::events::EventBroker;
 use crate::http::publish_snapshot_events;
 use chrono::{DateTime, Utc};
-use ploy_deployments::WorkerSupervisor;
 use ploy_operator_contracts::{
     ActiveAlert, DeploymentApplyRequest, DeploymentControlRequest, DeploymentRuntimeMode,
     DeploymentState, DesiredState, ObservedState, OrderControlResponse, OrderReplaceRequest,
     PaperIntentResponse, PlatformMetrics, ProposalActionKind, ProposalCreateRequest,
     ProposalDecisionRequest, SafetyProposal, TradingStateSnapshot,
 };
-use ploy_platform::{ControlPlane, DeploymentRecord};
 use ploy_platform_runtime::execution_client::{
     disabled_execution_client, execution_io_error, lock_execution_client, SharedExecutionClient,
     MONDAY_EXECUTION_DISABLED,
@@ -29,7 +27,8 @@ use ploy_platform_runtime::{
     replace_order as replace_runtime_order,
     set_deployment_max_gross_exposure as set_record_max_gross_exposure,
     submit_paper_intent as submit_paper_runtime_intent, tick_workers as tick_platform_workers,
-    write_json, LiveHealthConfig, ProposalStore, WorkerTickConfig,
+    write_json, ControlPlane, DeploymentRecord, LiveHealthConfig, ProposalStore, WorkerSupervisor,
+    WorkerTickConfig,
 };
 use portfolio_core::prediction::{TradingIntent, TradingRuntime, TradingRuntimeSnapshot};
 #[cfg(test)]
@@ -1172,7 +1171,7 @@ mod tests {
         DeploymentApplyRequest, DeploymentControlRequest, DeploymentRuntimeMode, DeploymentState,
         DesiredState, ObservedState, PaperIntentResponse,
     };
-    use ploy_platform::DeploymentRecord;
+    use ploy_platform_runtime::DeploymentRecord;
     use portfolio_core::prediction::{
         FillRecord, IntentPurpose, OrderState, TradeSide, TradingIntent, TradingRuntime,
     };

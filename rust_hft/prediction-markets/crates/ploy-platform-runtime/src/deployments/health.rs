@@ -1,4 +1,4 @@
-use crate::protocol::WorkerStatus;
+use super::protocol::WorkerStatus;
 use chrono::Utc;
 use ploy_operator_contracts::ObservedState;
 

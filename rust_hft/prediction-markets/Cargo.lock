@@ -4641,10 +4641,8 @@ dependencies = [
  "hft-portfolio-core",
  "hft-ports",
  "hmac 0.12.1",
- "ploy-deployments",
  "ploy-market-contracts",
  "ploy-operator-contracts",
- "ploy-platform",
  "ploy-platform-runtime",
  "ploy-strategy-bundles",
  "rand 0.8.7",
@@ -4658,15 +4656,6 @@ dependencies = [
  "sqlx-postgres",
  "tokio",
  "uuid",
-]
-
-[[package]]
-name = "ploy-deployments"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "ploy-operator-contracts",
- "serde",
 ]
 
 [[package]]
@@ -4734,35 +4723,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "ploy-platform"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "ploy-operator-contracts",
- "rust_decimal",
- "serde",
-]
-
-[[package]]
 name = "ploy-platform-runtime"
 version = "0.1.0"
 dependencies = [
  "async-trait",
  "chrono",
- "futures",
  "hft-core",
  "hft-portfolio-core",
  "hft-ports",
- "ploy-deployments",
  "ploy-operator-contracts",
- "ploy-platform",
  "rust_decimal",
  "rust_decimal_macros",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "syn 2.0.119",
- "thiserror 1.0.69",
  "tokio",
  "uuid",
 ]
@@ -4810,7 +4785,7 @@ dependencies = [
 name = "ploy-runner-host"
 version = "0.1.0"
 dependencies = [
- "ploy-deployments",
+ "ploy-platform-runtime",
  "ploy-strategy-bundles",
  "ploy-strategy-runtime",
  "rustls",
