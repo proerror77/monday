@@ -1025,6 +1025,7 @@ fn ontology_gateway_http_broker_capability_and_actions_sql_contract() -> anyhow:
     // 3. Verify OntologyClient endpoint/token validation and ServiceConfig wiring compatibility.
     use hft_research_platform::ontology::gateway::OntologyClient;
     assert!(OntologyClient::new("http://127.0.0.1:8089/ontology", token.into()).is_ok());
+    assert!(OntologyClient::new("http://[::1]:8089/ontology", token.into()).is_ok());
     assert!(OntologyClient::new("https://ontology.internal/ontology", token.into()).is_ok());
     // Non-loopback HTTP, wrong path, query/fragment, and short tokens MUST fail closed.
     assert!(OntologyClient::new("http://10.0.0.5:8089/ontology", token.into()).is_err());

@@ -275,20 +275,59 @@ async fn ontology_projection_actions_and_gateway_real_postgres_e2e() -> Result<(
         )
         .await?;
 
+    // Insert parent ExperienceRecord into ontology.objects first so FK (tenant, experience_rid)
+    // is satisfied and the rejection specifically proves the markings CHECK constraint (SQLSTATE 23514).
+    let raw_exp_rid = Rid::new(ObjectType::ExperienceRecord, hash('e'))?;
+    ontology
+        .apply_batch(
+            tenant,
+            &hft_research_platform::ontology::projection::ProjectedBatch {
+                objects: vec![ObjectEnvelope {
+                    schema: SCHEMA_VERSION,
+                    rid: raw_exp_rid.clone(),
+                    object_type: ObjectType::ExperienceRecord,
+                    plane: Plane::Research,
+                    tenant: tenant.into(),
+                    interfaces: BTreeSet::from([InterfaceKind::ContentAddressedArtifact]),
+                    markings: MarkingSet::single(MandatoryMarking::DataDev),
+                    content_sha256: Some(hash('e')),
+                    revision: 0,
+                    observed_at_ms: 1_012,
+                    properties: json!({"market_family": "cex"}),
+                }],
+                links: vec![],
+                time_series: vec![],
+            },
+        )
+        .await?;
     let raw_sql_holdout_insert = sqlx_core::query::query(
         "INSERT INTO ontology.experience_records (tenant, experience_rid, market_family, failure_signature, source_evaluation_rid, dataset_sha256, protocol_sha256, markings, document)
          VALUES ($1, $2, 'cex', NULL, $3, $4, $5, ARRAY['M:DATA_SEALED_HOLDOUT'], '{}'::jsonb)",
     )
     .bind(tenant)
-    .bind(format!("ri.monday.research.experience_record.{}", hash('e')))
+    .bind(raw_exp_rid.as_str())
     .bind(holdout_eval_rid.as_str())
     .bind(hash('a'))
     .bind(hash('b'))
     .execute(&pool)
     .await;
+    let check_err = raw_sql_holdout_insert.expect_err(
+        "PostgreSQL CHECK constraint must block non-M:DATA_DEV experience_records inserts",
+    );
+    let db_err = check_err
+        .as_database_error()
+        .expect("expected PostgreSQL database error for markings CHECK violation");
+    assert_eq!(
+        db_err.code().as_deref(),
+        Some("23514"),
+        "expected SQLSTATE 23514 check_violation, got: {db_err}"
+    );
     assert!(
-        raw_sql_holdout_insert.is_err(),
-        "PostgreSQL CHECK constraint must block non-M:DATA_DEV experience_records inserts"
+        db_err
+            .constraint()
+            .is_some_and(|name| name.contains("markings")),
+        "expected markings CHECK constraint, got: {:?}",
+        db_err.constraint()
     );
 
     // 4. DistillExperienceRecord: dev-only succeeds, sealed-fenced rejected by PG preconditions.

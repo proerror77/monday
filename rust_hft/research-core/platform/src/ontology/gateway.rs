@@ -640,7 +640,7 @@ impl OntologyClient {
         ensure!(
             (endpoint.scheme() == "https"
                 || (endpoint.scheme() == "http"
-                    && matches!(endpoint.host_str(), Some("127.0.0.1" | "::1"))))
+                    && matches!(endpoint.host_str(), Some("127.0.0.1" | "[::1]"))))
                 && endpoint.host_str().is_some()
                 && endpoint.path() == "/ontology"
                 && endpoint.query().is_none()
