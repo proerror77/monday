@@ -999,6 +999,21 @@ pub fn default_lead(sym: &str) -> (&'static str, f64) {
 }
 
 pub fn load_tick_size(data_dir: &Path, sym: &str) -> f64 {
+    let ticks_p = data_dir.join("ticks.json");
+    if let Ok(txt) = fs::read_to_string(ticks_p) {
+        if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+            if let Some(entry) = v.get(sym) {
+                if let Some(ts) = entry
+                    .as_f64()
+                    .or_else(|| entry.as_str().and_then(|s| s.parse::<f64>().ok()))
+                {
+                    if ts > 0.0 {
+                        return ts;
+                    }
+                }
+            }
+        }
+    }
     let p = data_dir.join(format!("{sym}_instrument.json"));
     if let Ok(txt) = fs::read_to_string(p) {
         if let Ok(v) = serde_json::from_str::<Value>(&txt) {
@@ -1007,7 +1022,9 @@ pub fn load_tick_size(data_dir: &Path, sym: &str) -> f64 {
                 .and_then(|x| x.as_str())
                 .and_then(|s| s.parse::<f64>().ok())
             {
-                if ts > 0.0 { return ts; }
+                if ts > 0.0 {
+                    return ts;
+                }
             }
         }
     }
