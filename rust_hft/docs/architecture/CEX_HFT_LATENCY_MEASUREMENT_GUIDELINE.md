@@ -162,7 +162,7 @@ unit, and rollback boundary.
 | P1 | `WsFrameMetrics.received_at_us` is recorded after Tungstenite yields a complete message, while comments/metric help describe epoll or receive latency. | Rename/document it as userspace frame delivery, or implement real kernel/hardware timestamps before making a lower-layer claim. | #396 |
 | P1 | `LatencyStageStats` and `LatencyMonitor` report only through p99; the default rolling window is 200 samples. | Add evidence-grade p99.9 storage/export with sufficient retention and explicit sample sufficiency. Keep the small health window only if it is labeled operational, not benchmark evidence. | #398 |
 | P1 | Default `MarketStream::subscribe_tracked` starts tracking at the adapter publish boundary, and snapshot events can use that fallback. | Attach capture provenance to tracked events and reject mixed-boundary benchmark cohorts. | #396 |
-| P1 | The optimized `binance-md` app records receive time after `ws.next()` and message-to-bytes conversion; its depth pipeline ends at signal generation. | Label the actual userspace boundary and extend only the missing spans required by a separately scoped benchmark issue. | #396, #399 |
+| P1 | The optimized `binance-md` tool records receive time after `ws.next()` and message-to-bytes conversion; its depth pipeline ends at signal generation. | Label the actual userspace boundary and extend only the missing spans required by a separately scoped benchmark issue. | #396, #399 |
 | P2 | Prometheus latency buckets top out at 10 ms for generic stages and current metric names do not encode capture provenance. | Define venue/stage-appropriate buckets and provenance labels without unbounded cardinality after the timestamp contract is fixed. | #398 |
 
 ## Code anchors
@@ -179,7 +179,7 @@ All paths below are relative to the repository's `rust_hft/` directory.
   `WsFrameMetrics`.
 - Binance event semantics: `data-pipelines/adapters/adapter-binance/src/message_types.rs` and
   `converter.rs`, `convert_depth_update`, `convert_trade_event`, `convert_book_ticker_event`.
-- Binance optimized lane: `apps/binance-md/src/main.rs` and
+- Binance optimized lane: `tools/binance-md/src/main.rs` and
   `market-core/engine/src/binance_md/pipeline.rs`.
 - Collector receive boundary: `tools/collector/src/bin/binance-lob-archiver.rs`; the timestamp is
   recorded after the WS library returns a text message and before JSON parsing.

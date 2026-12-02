@@ -1036,7 +1036,7 @@ assert_owning_packages "$preflight_and_rust" 'future-rust-tool'
 assert_flag "$preflight_and_rust" toolchain true
 
 owning_package_cases=(
-  'hft-binance-md|rust_hft/apps/binance-md/src/main.rs'
+  'hft-binance-md|rust_hft/tools/binance-md/src/main.rs'
   'future-rust-tool|rust_hft/tools/future-rust-tool/src/lib.rs'
 )
 for owning_case in "${owning_package_cases[@]}"; do
