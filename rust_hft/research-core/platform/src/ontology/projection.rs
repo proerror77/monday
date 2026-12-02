@@ -2,6 +2,7 @@
 //! `OntologyStore`, and read-only Functions on Objects (FoO).
 use crate::{
     build::BuildArtifact,
+    identity,
     ontology::schema::{
         ActionType, ExperienceRecord, InterfaceKind, LineageGraph, LinkRecord, LinkType,
         MandatoryMarking, MarkingSet, ObjectEnvelope, ObjectType, Plane, PrincipalClearance, Rid,
@@ -91,7 +92,8 @@ pub fn project_published_view(
     source_receipt_sha256: &str,
     observed_at_ms: i64,
 ) -> Result<ProjectedBatch> {
-    let view_id = view.spec.id()?;
+    let spec_id = view.spec.id()?;
+    let manifest_sha256 = identity(view)?;
     ensure!(
         valid_digest(source_receipt_sha256) && view.source_receipt_sha256 == source_receipt_sha256,
         "source_receipt_sha256 mismatch for PublishedView projection"
@@ -100,7 +102,9 @@ pub fn project_published_view(
     let receipt_marking = MarkingSet::single(MandatoryMarking::DataDev);
 
     let receipt_rid = Rid::new(ObjectType::VerificationReceipt, source_receipt_sha256)?;
-    let view_rid = Rid::new(ObjectType::CexDataView, &view_id)?;
+    // Bind CexDataView RID to canonical manifest_sha256 = identity(view), matching
+    // research.views.manifest_sha256, Run.data_manifest_sha256, and TaskSpec.view_manifest_sha256.
+    let view_rid = Rid::new(ObjectType::CexDataView, &manifest_sha256)?;
 
     let receipt_obj = build_envelope(
         receipt_rid.clone(),
@@ -121,10 +125,14 @@ pub fn project_published_view(
         view_rid.clone(),
         tenant,
         view_marking.clone(),
-        Some(view_id.clone()),
+        Some(manifest_sha256.clone()),
         0,
         observed_at_ms,
-        serde_json::to_value(view)?,
+        json!({
+            "view_id": spec_id,
+            "manifest_sha256": manifest_sha256,
+            "published_view": view,
+        }),
     )?;
 
     let link = build_link(
@@ -140,7 +148,10 @@ pub fn project_published_view(
     let ts = TimeSeriesBinding {
         rid: view_rid,
         table_name: "research.prepared_features".to_string(),
-        series_key: format!("{}:{}:{}", view.spec.venue, view.spec.instrument, view_id),
+        series_key: format!(
+            "{}:{}:{}",
+            view.spec.venue, view.spec.instrument, manifest_sha256
+        ),
         metric_names: view.spec.feature_names.clone(),
     };
     ts.validate()?;
@@ -505,12 +516,14 @@ pub struct ObjectSearchFilter {
 
 /// In-memory Marking-enforced Semantic Graph Engine for Phase 2 verification
 /// and deterministic offline Functions on Objects (FoO).
+/// Storage is tenant-scoped so shared content-addressed artifacts can be
+/// projected independently per tenant without cross-tenant interference.
 #[derive(Debug, Default)]
 pub struct OntologyStore {
-    objects: BTreeMap<Rid, ObjectEnvelope>,
-    links: BTreeMap<(Rid, LinkType, Rid), LinkRecord>,
-    time_series: BTreeMap<Rid, TimeSeriesBinding>,
-    experiences: BTreeMap<Rid, ExperienceRecord>,
+    objects: BTreeMap<(String, Rid), ObjectEnvelope>,
+    links: BTreeMap<(String, Rid, LinkType, Rid), LinkRecord>,
+    time_series: BTreeMap<(String, Rid), TimeSeriesBinding>,
+    experiences: BTreeMap<(String, Rid), ExperienceRecord>,
 }
 
 impl OntologyStore {
@@ -519,6 +532,7 @@ impl OntologyStore {
     }
 
     pub fn apply_batch(&mut self, batch: ProjectedBatch) -> Result<()> {
+        let batch_tenant = batch.objects.first().map(|o| o.tenant.clone());
         for obj in batch.objects {
             self.upsert_object(obj)?;
         }
@@ -526,17 +540,26 @@ impl OntologyStore {
             self.upsert_link(link)?;
         }
         for ts in batch.time_series {
-            self.register_time_series(ts)?;
+            let tenant = batch_tenant.as_deref().ok_or_else(|| {
+                anyhow::anyhow!("time-series batch requires a tenant-scoped object")
+            })?;
+            self.register_time_series(tenant, ts)?;
         }
         Ok(())
     }
 
     pub fn upsert_object(&mut self, obj: ObjectEnvelope) -> Result<()> {
         obj.validate()?;
-        if let Some(existing) = self.objects.get(&obj.rid) {
+        let key = (obj.tenant.clone(), obj.rid.clone());
+        if let Some(existing) = self.objects.get(&key) {
+            // Enforce monotonic revision across ALL object types (including state-tracked
+            // content-keyed projections such as ComputeTask).
             ensure!(
-                existing.tenant == obj.tenant,
-                "cannot reassign object RID across tenants"
+                obj.revision >= existing.revision,
+                "stale revision {} < {} for {}",
+                obj.revision,
+                existing.revision,
+                obj.rid
             );
             if obj.object_type.is_content_addressed() {
                 ensure!(
@@ -545,53 +568,74 @@ impl OntologyStore {
                     "cannot mutate immutable content-addressed ontology object {}",
                     obj.rid
                 );
-            } else {
-                ensure!(
-                    obj.revision >= existing.revision,
-                    "stale revision {} < {} for {}",
-                    obj.revision,
-                    existing.revision,
-                    obj.rid
-                );
+                if obj.object_type != ObjectType::ComputeTask {
+                    ensure!(
+                        existing.properties == obj.properties,
+                        "cannot mutate properties of immutable object {}",
+                        obj.rid
+                    );
+                } else if obj.revision == existing.revision {
+                    ensure!(
+                        existing.properties == obj.properties,
+                        "conflicting ComputeTask payload at same revision {} for {}",
+                        obj.revision,
+                        obj.rid
+                    );
+                }
             }
         }
-        self.objects.insert(obj.rid.clone(), obj);
+        self.objects.insert(key, obj);
         Ok(())
     }
 
     pub fn upsert_link(&mut self, link: LinkRecord) -> Result<()> {
         link.validate()?;
-        let from = self.objects.get(&link.from_rid).ok_or_else(|| {
-            anyhow::anyhow!("link source object does not exist: {}", link.from_rid)
-        })?;
+        let from = self
+            .objects
+            .get(&(link.tenant.clone(), link.from_rid.clone()))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "link source object does not exist in tenant {}: {}",
+                    link.tenant,
+                    link.from_rid
+                )
+            })?;
         let to = self
             .objects
-            .get(&link.to_rid)
-            .ok_or_else(|| anyhow::anyhow!("link target object does not exist: {}", link.to_rid))?;
-        ensure!(
-            from.tenant == link.tenant && to.tenant == link.tenant,
-            "ontology links cannot cross tenant boundaries"
-        );
+            .get(&(link.tenant.clone(), link.to_rid.clone()))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "link target object does not exist in tenant {}: {}",
+                    link.tenant,
+                    link.to_rid
+                )
+            })?;
         // Mandatory Marking propagation: link markings must cover both endpoints.
         ensure!(
             from.markings.is_subset_of(&link.markings) && to.markings.is_subset_of(&link.markings),
             "link markings must be a superset of both source and target markings"
         );
         self.links.insert(
-            (link.from_rid.clone(), link.link_type, link.to_rid.clone()),
+            (
+                link.tenant.clone(),
+                link.from_rid.clone(),
+                link.link_type,
+                link.to_rid.clone(),
+            ),
             link,
         );
         Ok(())
     }
 
-    pub fn register_time_series(&mut self, binding: TimeSeriesBinding) -> Result<()> {
+    pub fn register_time_series(&mut self, tenant: &str, binding: TimeSeriesBinding) -> Result<()> {
         binding.validate()?;
+        let key = (tenant.to_string(), binding.rid.clone());
         ensure!(
-            self.objects.contains_key(&binding.rid),
-            "time-series binding target object missing: {}",
+            self.objects.contains_key(&key),
+            "time-series binding target object missing in tenant {tenant}: {}",
             binding.rid
         );
-        self.time_series.insert(binding.rid.clone(), binding);
+        self.time_series.insert(key, binding);
         Ok(())
     }
 
@@ -610,7 +654,10 @@ impl OntologyStore {
         );
         let source_eval = self
             .objects
-            .get(&record.source_evaluation_rid)
+            .get(&(
+                clearance.tenant.clone(),
+                record.source_evaluation_rid.clone(),
+            ))
             .ok_or_else(|| {
                 anyhow::anyhow!(
                     "source evaluation object missing: {}",
@@ -618,14 +665,14 @@ impl OntologyStore {
                 )
             })?;
         ensure!(
-            source_eval.tenant == clearance.tenant
-                && source_eval.markings == MarkingSet::single(MandatoryMarking::DataDev),
+            source_eval.markings == MarkingSet::single(MandatoryMarking::DataDev),
             "ACO experience can only be distilled from M:DATA_DEV evaluations in the same tenant"
         );
         let batch = project_experience_record(&clearance.tenant, &record, observed_at_ms)?;
         let exp_rid = batch.objects[0].rid.clone();
         self.apply_batch(batch)?;
-        self.experiences.insert(exp_rid.clone(), record);
+        self.experiences
+            .insert((clearance.tenant.clone(), exp_rid.clone()), record);
         Ok(exp_rid)
     }
 
@@ -635,10 +682,10 @@ impl OntologyStore {
         rid: &Rid,
     ) -> Result<Option<ObjectEnvelope>> {
         clearance.validate()?;
-        let Some(obj) = self.objects.get(rid) else {
+        let Some(obj) = self.objects.get(&(clearance.tenant.clone(), rid.clone())) else {
             return Ok(None);
         };
-        if obj.tenant != clearance.tenant || !clearance.can_read(&obj.markings) {
+        if !clearance.can_read(&obj.markings) {
             return Ok(None);
         }
         Ok(Some(obj.clone()))
@@ -656,8 +703,8 @@ impl OntologyStore {
             "search limit must be in 1..={MAX_SEARCH_LIMIT}"
         );
         let mut results = Vec::new();
-        for obj in self.objects.values() {
-            if obj.tenant != clearance.tenant || !clearance.can_read(&obj.markings) {
+        for ((tenant, _), obj) in &self.objects {
+            if tenant != &clearance.tenant || !clearance.can_read(&obj.markings) {
                 continue;
             }
             if filter.plane.is_some_and(|p| obj.plane != p) {
@@ -711,8 +758,8 @@ impl OntologyStore {
             if depth >= bounds.max_depth {
                 continue;
             }
-            for link in self.links.values() {
-                if link.tenant != clearance.tenant {
+            for ((tenant, _, _, _), link) in &self.links {
+                if tenant != &clearance.tenant {
                     continue;
                 }
                 let next_rid = match direction {
@@ -722,19 +769,22 @@ impl OntologyStore {
                     TraversalDirection::Both if link.to_rid == current => &link.from_rid,
                     _ => continue,
                 };
-                let Some(next_obj) = self.objects.get(next_rid) else {
+                if !visited.contains_key(next_rid) && visited.len() >= bounds.max_nodes {
+                    if clearance.can_read(&link.markings) {
+                        truncated = true;
+                    }
+                    continue;
+                }
+                let Some(next_obj) = self
+                    .objects
+                    .get(&(clearance.tenant.clone(), next_rid.clone()))
+                else {
                     continue;
                 };
-                if next_obj.tenant != clearance.tenant
-                    || !clearance.can_traverse(&link.markings, &next_obj.markings)
-                {
+                if !clearance.can_traverse(&link.markings, &next_obj.markings) {
                     continue;
                 }
                 if !visited.contains_key(next_rid) {
-                    if visited.len() >= bounds.max_nodes {
-                        truncated = true;
-                        continue;
-                    }
                     visited.insert(next_rid.clone(), next_obj.clone());
                     queue.push_back((next_rid.clone(), depth + 1));
                 }
@@ -780,11 +830,14 @@ impl OntologyStore {
             return Ok(Vec::new());
         }
         let mut out = Vec::new();
-        for (rid, rec) in &self.experiences {
-            let Some(obj) = self.objects.get(rid) else {
+        for ((tenant, rid), rec) in &self.experiences {
+            if tenant != &clearance.tenant {
+                continue;
+            }
+            let Some(obj) = self.objects.get(&(tenant.clone(), rid.clone())) else {
                 continue;
             };
-            if obj.tenant != clearance.tenant || !clearance.can_read(&obj.markings) {
+            if !clearance.can_read(&obj.markings) {
                 continue;
             }
             if market_family.is_some_and(|mf| rec.market_family != mf) {
@@ -809,7 +862,10 @@ impl OntologyStore {
         if self.get_object(clearance, rid)?.is_none() {
             return Ok(None);
         }
-        Ok(self.time_series.get(rid).cloned())
+        Ok(self
+            .time_series
+            .get(&(clearance.tenant.clone(), rid.clone()))
+            .cloned())
     }
 
     pub fn object_count(&self) -> usize {

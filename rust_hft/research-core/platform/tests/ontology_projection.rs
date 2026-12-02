@@ -13,12 +13,13 @@ use hft_research_platform::{
             TraversalBounds, SCHEMA_VERSION,
         },
     },
-    orchestrator::Task,
+    orchestrator::{State, Task},
     preparation::PREPARE_SQL,
     research::{CodingAgent, Experiment, Session, SessionSnapshot},
 };
 use hft_research_worker_contracts::{
     execution::{Backend, Profile},
+    identity,
     research::Run,
     sha256,
     task::{Artifact, TaskKind, TaskSpec},
@@ -129,7 +130,7 @@ fn make_run(exp: &Experiment, build: &BuildArtifact, view: &PublishedView, seed:
         code_commit: build.build.code_commit.clone(),
         source_manifest_sha256: build.build.source_manifest_sha256.clone(),
         image: build.image.clone(),
-        data_manifest_sha256: view.spec.id().expect("view id"),
+        data_manifest_sha256: identity(view).expect("published view manifest sha256"),
         seed,
         evaluator_sha256: hash('7'),
         evaluation_protocol_sha256: hash('8'),
@@ -412,8 +413,9 @@ fn end_to_end_five_plane_lineage_and_holdout_marking_isolation() {
     let other_tenant_op = operator_clearance("tenant-other");
 
     let exp_rid = Rid::new(ObjectType::Experiment, exp.id().unwrap()).unwrap();
-    let holdout_view_rid =
-        Rid::new(ObjectType::CexDataView, holdout_view.spec.id().unwrap()).unwrap();
+    let holdout_manifest_sha = identity(&holdout_view).unwrap();
+    assert_ne!(holdout_manifest_sha, holdout_view.spec.id().unwrap());
+    let holdout_view_rid = Rid::new(ObjectType::CexDataView, holdout_manifest_sha).unwrap();
     let holdout_run_rid = Rid::new(ObjectType::ResearchRun, holdout_run.id().unwrap()).unwrap();
     let rt_rid = Rid::new(ObjectType::RuntimeInstance, "binance:paper-1:inst-01").unwrap();
 
@@ -629,13 +631,90 @@ fn traversal_bounds_immutability_and_link_marking_superset_enforced() {
     assert!(store.upsert_link(laundered_link).is_err());
 }
 
+#[test]
+fn multi_tenant_shared_artifacts_and_compute_task_monotonic_revision_enforced() {
+    let mut store = OntologyStore::new();
+    let shared_view = make_published_view(Split::Train);
+    let shared_build = make_build_artifact();
+    let exp = make_experiment();
+    let run = make_run(&exp, &shared_build, &shared_view, 11);
+
+    // Project the SAME shared PublishedView & BuildArtifact into TWO tenants independently.
+    for tenant in ["tenant-a", "tenant-b"] {
+        store
+            .apply_batch(project_published_view(tenant, &shared_view, &hash('9'), 3000).unwrap())
+            .unwrap();
+        store
+            .upsert_object(project_build_artifact(tenant, &shared_build, 3001).unwrap())
+            .unwrap();
+        store
+            .upsert_object(project_experiment(tenant, &exp, 3002).unwrap())
+            .unwrap();
+        store
+            .apply_batch(project_run(tenant, &run, Split::Train, 3003).unwrap())
+            .unwrap();
+    }
+
+    let view_rid = Rid::new(ObjectType::CexDataView, identity(&shared_view).unwrap()).unwrap();
+    let build_rid = Rid::new(ObjectType::BuildArtifact, shared_build.id().unwrap()).unwrap();
+
+    // Both tenants can read their own projected shared artifacts without colliding.
+    for tenant in ["tenant-a", "tenant-b"] {
+        let agent = agent_clearance(tenant);
+        assert!(store.get_object(&agent, &view_rid).unwrap().is_some());
+        assert!(store.get_object(&agent, &build_rid).unwrap().is_some());
+        let graph = store
+            .trace_full_lineage(
+                &agent,
+                &build_rid,
+                TraversalBounds {
+                    max_depth: 2,
+                    max_nodes: 1,
+                },
+            )
+            .unwrap();
+        assert_eq!(graph.objects.len(), 1);
+        assert!(graph.truncated);
+    }
+
+    // ComputeTask must enforce monotonic revision so out-of-order replays cannot roll back state.
+    let mut task_v2 = make_task(&run);
+    task_v2.state = State::Succeeded;
+    task_v2.attempt = 2;
+    store
+        .apply_batch(project_task("tenant-a", &task_v2, Split::Train, 2, 3010).unwrap())
+        .unwrap();
+
+    let mut stale_task_v1 = make_task(&run);
+    stale_task_v1.state = State::Queued;
+    stale_task_v1.attempt = 1;
+    assert!(
+        store
+            .apply_batch(project_task("tenant-a", &stale_task_v1, Split::Train, 1, 3011).unwrap())
+            .is_err(),
+        "stale ComputeTask revision must be rejected"
+    );
+
+    // Same revision with identical payload is idempotent; conflicting payload at same revision fails.
+    assert!(store
+        .apply_batch(project_task("tenant-a", &task_v2, Split::Train, 2, 3012).unwrap())
+        .is_ok());
+    let mut conflicting_v2 = task_v2.clone();
+    conflicting_v2.state = State::Failed;
+    assert!(store
+        .apply_batch(project_task("tenant-a", &conflicting_v2, Split::Train, 2, 3013).unwrap())
+        .is_err());
+}
+
 #[cfg(feature = "control")]
 #[test]
 fn pg_migration_sql_preserves_additive_isolation_and_dev_only_aco_constraint() {
     let sql = hft_research_platform::ontology::pg::ONTOLOGY_PROJECTION_MIGRATION;
     assert!(sql.contains("CREATE SCHEMA IF NOT EXISTS ontology;"));
     assert!(sql.contains("CREATE TABLE IF NOT EXISTS ontology.objects"));
+    assert!(sql.contains("PRIMARY KEY (tenant, rid)"));
     assert!(sql.contains("CREATE TABLE IF NOT EXISTS ontology.links"));
+    assert!(sql.contains("FOREIGN KEY (tenant, from_rid) REFERENCES ontology.objects(tenant, rid)"));
     assert!(sql.contains("CREATE TABLE IF NOT EXISTS ontology.time_series_bindings"));
     assert!(sql.contains("CREATE TABLE IF NOT EXISTS ontology.experience_records"));
     assert!(sql.contains("CHECK (markings = ARRAY['M:DATA_DEV'])"));

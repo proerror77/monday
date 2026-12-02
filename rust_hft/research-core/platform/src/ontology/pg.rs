@@ -1,8 +1,9 @@
 //! Phase 2 PostgreSQL Object Storage V2 projection adapter (`control` feature).
 //! Reads existing `research.*` tables strictly read-only and projects them into
-//! additive `ontology.*` tables with SQL-layer Mandatory Marking enforcement.
+//! tenant-scoped additive `ontology.*` tables with SQL-layer Mandatory Marking enforcement.
 use crate::{
     build::BuildArtifact,
+    identity,
     ontology::{
         projection::{
             project_build_artifact, project_experience_record, project_experiment,
@@ -20,7 +21,7 @@ use crate::{
 };
 use anyhow::{ensure, Result};
 use hft_cex_research_input::data::{PublishedView, Split};
-use hft_research_worker_contracts::research::Run;
+use hft_research_worker_contracts::{research::Run, task::TaskKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx_core::{query::query, row::Row, transaction::Transaction};
@@ -61,22 +62,27 @@ impl OntologyLedger {
             .map(|i| i.as_str().to_string())
             .collect();
         let markings = obj.markings.as_pg_array();
-        query(
-            "INSERT INTO ontology.objects (rid, object_type, plane, tenant, interfaces, markings, content_sha256, revision, observed_at_ms, properties)
+        let result = query(
+            "INSERT INTO ontology.objects (tenant, rid, object_type, plane, interfaces, markings, content_sha256, revision, observed_at_ms, properties)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-             ON CONFLICT (rid) DO UPDATE SET
+             ON CONFLICT (tenant, rid) DO UPDATE SET
                revision = EXCLUDED.revision,
                observed_at_ms = EXCLUDED.observed_at_ms,
                properties = EXCLUDED.properties
-             WHERE ontology.objects.tenant = EXCLUDED.tenant
-               AND ontology.objects.markings = EXCLUDED.markings
+             WHERE ontology.objects.markings = EXCLUDED.markings
                AND ontology.objects.content_sha256 IS NOT DISTINCT FROM EXCLUDED.content_sha256
-               AND EXCLUDED.revision >= ontology.objects.revision",
+               AND (
+                 EXCLUDED.revision > ontology.objects.revision
+                 OR (
+                   EXCLUDED.revision = ontology.objects.revision
+                   AND ontology.objects.properties = EXCLUDED.properties
+                 )
+               )",
         )
+        .bind(&obj.tenant)
         .bind(obj.rid.as_str())
         .bind(obj.object_type.as_str())
         .bind(obj.plane.as_str())
-        .bind(&obj.tenant)
         .bind(&interfaces)
         .bind(&markings)
         .bind(&obj.content_sha256)
@@ -85,6 +91,11 @@ impl OntologyLedger {
         .bind(&obj.properties)
         .execute(&mut **tx)
         .await?;
+        ensure!(
+            result.rows_affected() == 1,
+            "rejected stale or conflicting ontology object upsert for {}",
+            obj.rid
+        );
         Ok(())
     }
 
@@ -92,14 +103,14 @@ impl OntologyLedger {
         link.validate()?;
         let markings = link.markings.as_pg_array();
         query(
-            "INSERT INTO ontology.links (from_rid, link_type, to_rid, tenant, markings, created_at_ms)
+            "INSERT INTO ontology.links (tenant, from_rid, link_type, to_rid, markings, created_at_ms)
              VALUES ($1, $2, $3, $4, $5, $6)
-             ON CONFLICT (from_rid, link_type, to_rid) DO NOTHING",
+             ON CONFLICT (tenant, from_rid, link_type, to_rid) DO NOTHING",
         )
+        .bind(&link.tenant)
         .bind(link.from_rid.as_str())
         .bind(link.link_type.as_str())
         .bind(link.to_rid.as_str())
-        .bind(&link.tenant)
         .bind(&markings)
         .bind(link.created_at_ms)
         .execute(&mut **tx)
@@ -109,17 +120,19 @@ impl OntologyLedger {
 
     async fn upsert_ts_tx(
         tx: &mut Transaction<'_, Postgres>,
+        tenant: &str,
         ts: &TimeSeriesBinding,
     ) -> Result<()> {
         ts.validate()?;
         query(
-            "INSERT INTO ontology.time_series_bindings (rid, table_name, series_key, metric_names)
-             VALUES ($1, $2, $3, $4)
-             ON CONFLICT (rid) DO UPDATE SET
+            "INSERT INTO ontology.time_series_bindings (tenant, rid, table_name, series_key, metric_names)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (tenant, rid) DO UPDATE SET
                table_name = EXCLUDED.table_name,
                series_key = EXCLUDED.series_key,
                metric_names = EXCLUDED.metric_names",
         )
+        .bind(tenant)
         .bind(ts.rid.as_str())
         .bind(&ts.table_name)
         .bind(&ts.series_key)
@@ -129,16 +142,23 @@ impl OntologyLedger {
         Ok(())
     }
 
-    pub async fn apply_batch(&self, batch: &ProjectedBatch) -> Result<ProjectionSummary> {
+    pub async fn apply_batch(
+        &self,
+        tenant: &str,
+        batch: &ProjectedBatch,
+    ) -> Result<ProjectionSummary> {
+        ensure!(!tenant.is_empty() && tenant.len() <= 128, "invalid tenant");
         let mut tx = self.pool.begin().await?;
         for obj in &batch.objects {
+            ensure!(obj.tenant == tenant, "batch object tenant mismatch");
             Self::upsert_object_tx(&mut tx, obj).await?;
         }
         for link in &batch.links {
+            ensure!(link.tenant == tenant, "batch link tenant mismatch");
             Self::upsert_link_tx(&mut tx, link).await?;
         }
         for ts in &batch.time_series {
-            Self::upsert_ts_tx(&mut tx, ts).await?;
+            Self::upsert_ts_tx(&mut tx, tenant, ts).await?;
         }
         tx.commit().await?;
         Ok(ProjectionSummary {
@@ -160,25 +180,33 @@ impl OntologyLedger {
             "invalid projection parameters"
         );
         let mut combined = ProjectedBatch::default();
-        let mut view_splits: HashMap<String, Split> = HashMap::new();
+        // Map authoritative published manifest_sha256 -> Split (NOT spec view_id).
+        let mut published_view_splits: HashMap<String, Split> = HashMap::new();
 
-        // 1. Published DataViews
-        let view_rows = query("SELECT manifest, source_receipt_sha256 FROM research.views")
-            .fetch_all(&self.pool)
-            .await?;
+        // 1. Published DataViews (shared across tenants, stored tenant-scoped)
+        let view_rows = query(
+            "SELECT view_id, manifest_sha256, manifest, source_receipt_sha256 FROM research.views",
+        )
+        .fetch_all(&self.pool)
+        .await?;
         for row in view_rows {
+            let stored_view_id: String = row.get("view_id");
+            let stored_manifest_sha: String = row.get("manifest_sha256");
             let manifest: Value = row.get("manifest");
             let receipt_sha: String = row.get("source_receipt_sha256");
             let view: PublishedView = serde_json::from_value(manifest)?;
-            let view_id = view.spec.id()?;
-            view_splits.insert(view_id, view.spec.split);
+            ensure!(
+                view.spec.id()? == stored_view_id && identity(&view)? == stored_manifest_sha,
+                "research.views manifest_sha256/view_id digest mismatch"
+            );
+            published_view_splits.insert(stored_manifest_sha, view.spec.split);
             let batch = project_published_view(tenant, &view, &receipt_sha, observed_at_ms)?;
             combined.objects.extend(batch.objects);
             combined.links.extend(batch.links);
             combined.time_series.extend(batch.time_series);
         }
 
-        // 2. BuildArtifacts
+        // 2. BuildArtifacts (shared across tenants, stored tenant-scoped)
         let build_rows = query("SELECT document FROM research.build_artifacts")
             .fetch_all(&self.pool)
             .await?;
@@ -203,7 +231,7 @@ impl OntologyLedger {
                 .push(project_experiment(tenant, &exp, observed_at_ms)?);
         }
 
-        // 4. Runs
+        // 4. Runs (fail-closed if a non-Prepare run references an unknown PublishedView)
         let run_rows = query("SELECT document FROM research.runs WHERE tenant = $1")
             .bind(tenant)
             .fetch_all(&self.pool)
@@ -211,18 +239,25 @@ impl OntologyLedger {
         for row in run_rows {
             let doc: Value = row.get("document");
             let run: Run = serde_json::from_value(doc)?;
-            let published_split = view_splits.get(&run.data_manifest_sha256).copied();
-            let split = published_split.unwrap_or(Split::Train);
+            let (split, has_published_view) =
+                match published_view_splits.get(&run.data_manifest_sha256) {
+                    Some(&split) => (split, true),
+                    None if run.kind == TaskKind::Prepare => (Split::Train, false),
+                    None => anyhow::bail!(
+                        "non-prepare run {} references unpublished DataView manifest {}",
+                        run.id()?,
+                        run.data_manifest_sha256
+                    ),
+                };
             let mut batch = project_run(tenant, &run, split, observed_at_ms)?;
-            if published_split.is_none() {
-                // Prepare runs reference an unpublished plan rather than a published CexDataView.
+            if !has_published_view {
                 batch.links.retain(|l| l.link_type != LinkType::InputTo);
             }
             combined.objects.extend(batch.objects);
             combined.links.extend(batch.links);
         }
 
-        // 5. Tasks
+        // 5. Tasks (fail-closed if a non-Prepare task references an unknown PublishedView)
         let task_rows = query("SELECT document, revision FROM research.tasks WHERE tenant = $1")
             .bind(tenant)
             .fetch_all(&self.pool)
@@ -231,10 +266,18 @@ impl OntologyLedger {
             let doc: Value = row.get("document");
             let revision: i64 = row.get("revision");
             let task: Task = serde_json::from_value(doc)?;
-            let published_split = view_splits.get(&task.spec.view_manifest_sha256).copied();
-            let split = published_split.unwrap_or(Split::Train);
+            let (split, has_published_view) =
+                match published_view_splits.get(&task.spec.view_manifest_sha256) {
+                    Some(&split) => (split, true),
+                    None if task.spec.kind == TaskKind::Prepare => (Split::Train, false),
+                    None => anyhow::bail!(
+                        "non-prepare task {} references unpublished DataView manifest {}",
+                        task.id,
+                        task.spec.view_manifest_sha256
+                    ),
+                };
             let mut batch = project_task(tenant, &task, split, revision, observed_at_ms)?;
-            if published_split.is_none() {
+            if !has_published_view {
                 batch.links.retain(|l| l.link_type != LinkType::InputTo);
             }
             combined.objects.extend(batch.objects);
@@ -271,7 +314,7 @@ impl OntologyLedger {
             combined.links.extend(batch.links);
         }
 
-        self.apply_batch(&combined).await
+        self.apply_batch(tenant, &combined).await
     }
 
     fn decode_object_row(row: &sqlx_postgres::PgRow) -> Result<ObjectEnvelope> {
@@ -347,10 +390,10 @@ impl OntologyLedger {
         let row = query(
             "SELECT rid, object_type, plane, tenant, interfaces, markings, content_sha256, revision, observed_at_ms, properties
              FROM ontology.objects
-             WHERE rid = $1 AND tenant = $2 AND markings <@ $3::text[]",
+             WHERE tenant = $1 AND rid = $2 AND markings <@ $3::text[]",
         )
-        .bind(rid.as_str())
         .bind(&clearance.tenant)
+        .bind(rid.as_str())
         .bind(&cleared)
         .fetch_optional(&self.pool)
         .await?;
@@ -396,6 +439,10 @@ impl OntologyLedger {
         rows.iter().map(Self::decode_object_row).collect()
     }
 
+    /// Bounded bidirectional/directed lineage trace with SQL-layer pagination cap
+    /// (`LIMIT` tied to `bounds.max_nodes`) and pre-fetch budget checks so small
+    /// `max_nodes` queries never load unbounded adjacency lists or perform
+    /// extra `get_object` round-trips.
     pub async fn trace_full_lineage(
         &self,
         clearance: &PrincipalClearance,
@@ -423,6 +470,10 @@ impl OntologyLedger {
         visited.insert(root_obj.rid.clone(), root_obj);
         queue.push_back((root.clone(), 0));
 
+        // Fetch at most (max_nodes + 1) edges per hop so memory and DB round-trips
+        // stay strictly bounded by traversal budget.
+        let edge_fetch_limit = (bounds.max_nodes + 1) as i64;
+
         while let Some((current, depth)) = queue.pop_front() {
             if depth >= bounds.max_depth {
                 continue;
@@ -431,27 +482,38 @@ impl OntologyLedger {
                 TraversalDirection::Outbound => {
                     "SELECT from_rid, link_type, to_rid, tenant, markings, created_at_ms
                      FROM ontology.links
-                     WHERE tenant = $1 AND from_rid = $2 AND markings <@ $3::text[]"
+                     WHERE tenant = $1 AND from_rid = $2 AND markings <@ $3::text[]
+                     ORDER BY from_rid ASC, link_type ASC, to_rid ASC
+                     LIMIT $4"
                 }
                 TraversalDirection::Inbound => {
                     "SELECT from_rid, link_type, to_rid, tenant, markings, created_at_ms
                      FROM ontology.links
-                     WHERE tenant = $1 AND to_rid = $2 AND markings <@ $3::text[]"
+                     WHERE tenant = $1 AND to_rid = $2 AND markings <@ $3::text[]
+                     ORDER BY from_rid ASC, link_type ASC, to_rid ASC
+                     LIMIT $4"
                 }
                 TraversalDirection::Both => {
                     "SELECT from_rid, link_type, to_rid, tenant, markings, created_at_ms
                      FROM ontology.links
-                     WHERE tenant = $1 AND (from_rid = $2 OR to_rid = $2) AND markings <@ $3::text[]"
+                     WHERE tenant = $1 AND (from_rid = $2 OR to_rid = $2) AND markings <@ $3::text[]
+                     ORDER BY from_rid ASC, link_type ASC, to_rid ASC
+                     LIMIT $4"
                 }
             };
             let link_rows = query(sql)
                 .bind(&clearance.tenant)
                 .bind(current.as_str())
                 .bind(&cleared)
+                .bind(edge_fetch_limit)
                 .fetch_all(&self.pool)
                 .await?;
 
-            for row in &link_rows {
+            if link_rows.len() > bounds.max_nodes {
+                truncated = true;
+            }
+
+            for row in link_rows.iter().take(bounds.max_nodes) {
                 let link = Self::decode_link_row(row)?;
                 let next_rid = if link.from_rid == current {
                     link.to_rid.clone()
@@ -459,13 +521,14 @@ impl OntologyLedger {
                     link.from_rid.clone()
                 };
                 if !visited.contains_key(&next_rid) {
-                    let Some(next_obj) = self.get_object(clearance, &next_rid).await? else {
-                        continue;
-                    };
+                    // Check node budget BEFORE issuing any additional database query.
                     if visited.len() >= bounds.max_nodes {
                         truncated = true;
                         continue;
                     }
+                    let Some(next_obj) = self.get_object(clearance, &next_rid).await? else {
+                        continue;
+                    };
                     visited.insert(next_rid.clone(), next_obj);
                     queue.push_back((next_rid, depth + 1));
                 }
@@ -524,12 +587,12 @@ impl OntologyLedger {
             Self::upsert_link_tx(&mut tx, link).await?;
         }
         query(
-            "INSERT INTO ontology.experience_records (experience_rid, tenant, market_family, failure_signature, source_evaluation_rid, dataset_sha256, protocol_sha256, markings, document)
+            "INSERT INTO ontology.experience_records (tenant, experience_rid, market_family, failure_signature, source_evaluation_rid, dataset_sha256, protocol_sha256, markings, document)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-             ON CONFLICT (experience_rid) DO NOTHING",
+             ON CONFLICT (tenant, experience_rid) DO NOTHING",
         )
-        .bind(exp_rid.as_str())
         .bind(&clearance.tenant)
+        .bind(exp_rid.as_str())
         .bind(&record.market_family)
         .bind(&record.failure_signature)
         .bind(record.source_evaluation_rid.as_str())
