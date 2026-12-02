@@ -1023,30 +1023,30 @@ token_windows AS (
 ),
 expected AS (
     SELECT
-        window.market_slug,
-        window.token_id,
+        tw.market_slug,
+        tw.token_id,
         bucket
-    FROM token_windows window
+    FROM token_windows tw
     CROSS JOIN params p
     CROSS JOIN LATERAL generate_series(
-        window.window_start,
-        window.window_end - interval '1 microsecond',
+        tw.window_start,
+        tw.window_end - interval '1 microsecond',
         p.bucket_width
     ) bucket
 ),
 raw AS (
     SELECT
-        window.market_slug,
-        window.token_id,
-        window.window_start,
+        tw.market_slug,
+        tw.token_id,
+        tw.window_start,
         snapshot.received_at AS source_time,
         snapshot.bids,
         snapshot.asks
-    FROM token_windows window
+    FROM token_windows tw
     JOIN clob_orderbook_snapshots snapshot
-      ON snapshot.token_id = window.token_id
-     AND snapshot.received_at >= window.window_start
-     AND snapshot.received_at < window.window_end
+      ON snapshot.token_id = tw.token_id
+     AND snapshot.received_at >= tw.window_start
+     AND snapshot.received_at < tw.window_end
 ),
 usable AS (
     SELECT *
