@@ -197,6 +197,7 @@ async fn run_bybit_ws(
                 ok = false;
                 break;
             }
+            tokio::time::sleep(Duration::from_millis(40)).await;
         }
         if !ok {
             continue;
