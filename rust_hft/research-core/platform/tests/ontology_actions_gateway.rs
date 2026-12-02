@@ -376,9 +376,10 @@ fn runtime_control_and_ops_actions_enforce_strict_role_separation() {
             reason: "reconciliation drift detected".into(),
         },
     };
-    assert!(engine
+    let pause_audit = engine
         .apply_action(&mut store, &sentinel, &pause_req, 3010)
-        .is_ok());
+        .unwrap();
+    assert_eq!(pause_audit.status, ActionStatus::Reserved);
 
     let resume_req = ActionRequest {
         schema: SCHEMA_VERSION,
@@ -396,9 +397,10 @@ fn runtime_control_and_ops_actions_enforce_strict_role_separation() {
     assert!(engine
         .apply_action(&mut store, &agent, &resume_req, 3012)
         .is_err());
-    assert!(engine
+    let resume_audit = engine
         .apply_action(&mut store, &human, &resume_req, 3013)
-        .is_ok());
+        .unwrap();
+    assert_eq!(resume_audit.status, ActionStatus::Reserved);
 
     // HumanOperator records GateVerdict; ResearchAgent cannot read Ops/Runtime audits.
     let gate_req = ActionRequest {

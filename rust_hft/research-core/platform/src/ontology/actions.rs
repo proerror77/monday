@@ -685,8 +685,10 @@ impl ActionEngine {
                 runtime_instance_rid,
                 ..
             } => {
+                // Offline contract engine records a validated intent as `Reserved` (never
+                // `Applied`); actual runtime dispatch requires Phase 4 runtime control bridge.
                 affected_rids.push(runtime_instance_rid.clone());
-                status = ActionStatus::Applied;
+                status = ActionStatus::Reserved;
             }
             ActionParams::RequestRuntimeResume {
                 runtime_instance_rid,
@@ -695,7 +697,7 @@ impl ActionEngine {
             } => {
                 receipt_sha256 = Some(approval_receipt_sha256.clone());
                 affected_rids.push(runtime_instance_rid.clone());
-                status = ActionStatus::Applied;
+                status = ActionStatus::Reserved;
             }
         }
 

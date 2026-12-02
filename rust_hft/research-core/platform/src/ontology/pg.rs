@@ -953,10 +953,13 @@ impl OntologyLedger {
                     "campaign freeze proposal requires M:DATA_DEV view"
                 );
             }
-            ActionParams::RequestRuntimeResume { .. } => {
-                ensure!(
-                    clearance.role == PrincipalRole::HumanOperator,
-                    "runtime resume is strictly restricted to human_operator"
+            ActionParams::RequestRuntimePause { .. }
+            | ActionParams::RequestRuntimeResume { .. } => {
+                // Fail closed until Phase 4 wires a verified runtime control consumer;
+                // never report `Applied` for an unconsumed runtime control intent.
+                bail!(
+                    "runtime control action {} is disabled until Phase 4 runtime control bridge is integrated",
+                    action_type.as_str()
                 );
             }
             _ => {}
@@ -1360,21 +1363,12 @@ impl OntologyLedger {
                 receipt_sha256 = Some(params_sha256.clone());
                 status = ActionStatus::PendingApproval;
             }
-            ActionParams::RequestRuntimePause {
-                runtime_instance_rid,
-                ..
-            } => {
-                affected_rids.push(runtime_instance_rid.clone());
-                status = ActionStatus::Applied;
-            }
-            ActionParams::RequestRuntimeResume {
-                runtime_instance_rid,
-                approval_receipt_sha256,
-                ..
-            } => {
-                receipt_sha256 = Some(approval_receipt_sha256.clone());
-                affected_rids.push(runtime_instance_rid.clone());
-                status = ActionStatus::Applied;
+            ActionParams::RequestRuntimePause { .. }
+            | ActionParams::RequestRuntimeResume { .. } => {
+                bail!(
+                    "runtime control action {} is disabled until Phase 4 runtime control bridge is integrated",
+                    action_type.as_str()
+                );
             }
             ActionParams::SubmitResearchRun { .. } | ActionParams::CancelComputeTask { .. } => {
                 unreachable!("handled in pre-reserved external ledger path above");
