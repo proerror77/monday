@@ -10,9 +10,9 @@ use alpha_domain::{
     canonical_json_hash, CandidateArtifact, CandidateEvaluation, CexBaselineArtifactV1,
     CexFactorBankRevisionV2, CexFinalPrecommitV1, CexFourStageStrategyCandidateV1,
     CexResearchContentRefV1, CexResearchMissionArtifactV1, CexSealedHoldoutClaimV1, EngineKind,
-    EvaluationProtocolV1, FormulaEvaluatorConfig, IterationVerdict, LearningDirective, LoopRun,
-    MissionStatus, MissionTerminalReason, PromotionRecord, ResearchIteration, ResearchMission,
-    SearchBudgetUsage, SearchPolicyRevision, StrategyBundle, StrategyBundleArtifact,
+    EvaluationProtocolV1, FormulaEvaluatorConfig, IterationVerdict, MissionStatus,
+    MissionTerminalReason, PromotionRecord, ResearchIteration, ResearchMission, SearchBudgetUsage,
+    SearchPolicyRevision, StrategyBundle, StrategyBundleArtifact,
     CEX_FINAL_PRECOMMIT_REGISTRY_KIND, CEX_SEALED_HOLDOUT_CLAIM_REGISTRY_KIND,
     ONNX_SEALED_HOLDOUT_EVALUATOR_VERSION, ONNX_WALK_FORWARD_EVALUATOR_VERSION,
     SEALED_HOLDOUT_EVALUATOR_VERSION, WALK_FORWARD_EVALUATOR_VERSION,
@@ -345,8 +345,6 @@ pub enum StoreError {
     DuplicateRecord,
     #[error("record was not found")]
     NotFound,
-    #[error("nonce has already been consumed")]
-    NonceReplay,
     #[error("invalid domain record: {0}")]
     Domain(String),
     #[error("DuckDB error: {0}")]
@@ -359,9 +357,7 @@ pub enum StoreError {
     AuthenticityMismatch,
     #[error("stored record has no authenticity tag and cannot be trusted")]
     MissingAuthenticityTag,
-    #[error(
-        "legacy checkpoint has no exact engine state; use mission recover-legacy-checkpoint with a new mission id"
-    )]
+    #[error("legacy checkpoint has no exact engine state")]
     LegacyCheckpoint,
     #[error("checkpoint does not match its mission iteration")]
     CheckpointMismatch,
@@ -749,116 +745,6 @@ impl AlphaStore {
         Ok(mission)
     }
 
-    pub fn create_loop_run(&mut self, run: &LoopRun) -> Result<(), StoreError> {
-        run.validate().map_err(domain_error)?;
-        let (json, hash) = encoded(run)?;
-        let auth_tag =
-            authentication_tag(&self.integrity_key, "loop_run", &run.loop_run_id, &json)?;
-        let transaction = self.connection.transaction().map_err(database_error)?;
-        ensure_present(&transaction, "missions", "mission_id", &run.root_mission_id)?;
-        ensure_absent(&transaction, "loop_runs", "loop_run_id", &run.loop_run_id)?;
-        transaction
-            .execute(
-                "INSERT INTO loop_runs (
-                    loop_run_id, root_mission_id, status, payload_json, content_hash, auth_tag,
-                    created_at, updated_at
-                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                params![
-                    run.loop_run_id,
-                    run.root_mission_id,
-                    enum_name(&run.status)?,
-                    json,
-                    hash,
-                    auth_tag,
-                    run.created_at.to_rfc3339(),
-                    run.updated_at.to_rfc3339(),
-                ],
-            )
-            .map_err(database_error)?;
-        append_journal(
-            &transaction,
-            Some(&run.root_mission_id),
-            "loop_run_created",
-            &run.loop_run_id,
-            &hash,
-            run.created_at,
-        )?;
-        transaction.commit().map_err(database_error)
-    }
-
-    pub fn save_loop_run(&mut self, run: &LoopRun) -> Result<(), StoreError> {
-        run.validate().map_err(domain_error)?;
-        let existing = self.get_loop_run(&run.loop_run_id)?;
-        if existing.root_mission_id != run.root_mission_id
-            || existing.completion_policy != run.completion_policy
-            || existing.created_at != run.created_at
-            || !run
-                .child_mission_ids
-                .starts_with(&existing.child_mission_ids)
-            || !run.stage_records.starts_with(&existing.stage_records)
-        {
-            return Err(StoreError::Domain(
-                "loop run history is immutable and may only be appended".to_string(),
-            ));
-        }
-        for mission_id in &run.child_mission_ids {
-            ensure_present(&self.connection, "missions", "mission_id", mission_id)?;
-        }
-        let (json, hash) = encoded(run)?;
-        let auth_tag =
-            authentication_tag(&self.integrity_key, "loop_run", &run.loop_run_id, &json)?;
-        let transaction = self.connection.transaction().map_err(database_error)?;
-        transaction
-            .execute(
-                "UPDATE loop_runs SET status = ?, payload_json = ?, content_hash = ?, auth_tag = ?, updated_at = ?
-                 WHERE loop_run_id = ?",
-                params![
-                    enum_name(&run.status)?,
-                    json,
-                    hash,
-                    auth_tag,
-                    run.updated_at.to_rfc3339(),
-                    run.loop_run_id,
-                ],
-            )
-            .map_err(database_error)?;
-        append_journal(
-            &transaction,
-            Some(&run.root_mission_id),
-            "loop_run_saved",
-            &run.loop_run_id,
-            &hash,
-            run.updated_at,
-        )?;
-        transaction.commit().map_err(database_error)
-    }
-
-    pub fn get_loop_run(&self, loop_run_id: &str) -> Result<LoopRun, StoreError> {
-        let (json, hash, auth_tag) = self
-            .connection
-            .query_row(
-                "SELECT payload_json, content_hash, auth_tag FROM loop_runs WHERE loop_run_id = ?",
-                params![loop_run_id],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, Option<String>>(2)?,
-                    ))
-                },
-            )
-            .map_err(map_query_error)?;
-        let auth_tag = auth_tag.ok_or(StoreError::MissingAuthenticityTag)?;
-        decode_authenticated(
-            &self.integrity_key,
-            "loop_run",
-            loop_run_id,
-            &json,
-            &hash,
-            &auth_tag,
-        )
-    }
-
     pub fn append_iteration(
         &mut self,
         iteration: &ResearchIteration,
@@ -888,43 +774,13 @@ impl AlphaStore {
         evaluation: Option<&EvaluationRecord>,
         checkpoint: &RunCheckpoint,
     ) -> Result<(), StoreError> {
-        self.append_iteration_with_checkpoint_mode(
-            iteration, candidate, evaluation, checkpoint, false,
-        )
-    }
-
-    pub fn append_iteration_with_legacy_checkpoint_upgrade(
-        &mut self,
-        iteration: &ResearchIteration,
-        candidate: Option<(&str, &CandidateArtifact)>,
-        evaluation: Option<&EvaluationRecord>,
-        checkpoint: &RunCheckpoint,
-    ) -> Result<(), StoreError> {
-        self.append_iteration_with_checkpoint_mode(
-            iteration, candidate, evaluation, checkpoint, true,
-        )
-    }
-
-    fn append_iteration_with_checkpoint_mode(
-        &mut self,
-        iteration: &ResearchIteration,
-        candidate: Option<(&str, &CandidateArtifact)>,
-        evaluation: Option<&EvaluationRecord>,
-        checkpoint: &RunCheckpoint,
-        allow_legacy_protocol_upgrade: bool,
-    ) -> Result<(), StoreError> {
         ensure_cex_search_open(&self.connection, &iteration.mission_id)?;
         validate_iteration_records(iteration, candidate, evaluation)?;
         validate_checkpoint_for_iteration(checkpoint, iteration)?;
         let transaction = self.connection.transaction().map_err(database_error)?;
         let iteration_hash =
             insert_iteration_records(&transaction, iteration, candidate, evaluation)?;
-        let checkpoint_hash = upsert_checkpoint(
-            &transaction,
-            checkpoint,
-            &self.integrity_key,
-            allow_legacy_protocol_upgrade,
-        )?;
+        let checkpoint_hash = upsert_checkpoint(&transaction, checkpoint, &self.integrity_key)?;
         append_journal(
             &transaction,
             Some(&iteration.mission_id),
@@ -939,21 +795,6 @@ impl AlphaStore {
             "checkpoint_saved",
             &checkpoint.mission_id,
             &checkpoint_hash,
-            checkpoint.updated_at,
-        )?;
-        transaction.commit().map_err(database_error)
-    }
-
-    pub fn save_checkpoint(&mut self, checkpoint: &RunCheckpoint) -> Result<(), StoreError> {
-        ensure_cex_search_open(&self.connection, &checkpoint.mission_id)?;
-        let transaction = self.connection.transaction().map_err(database_error)?;
-        let hash = upsert_checkpoint(&transaction, checkpoint, &self.integrity_key, false)?;
-        append_journal(
-            &transaction,
-            Some(&checkpoint.mission_id),
-            "checkpoint_saved",
-            &checkpoint.mission_id,
-            &hash,
             checkpoint.updated_at,
         )?;
         transaction.commit().map_err(database_error)
@@ -986,195 +827,6 @@ impl AlphaStore {
                     &auth_tag,
                 )
             })
-    }
-
-    #[cfg(feature = "test-support")]
-    #[doc(hidden)]
-    pub fn rewrite_checkpoint_as_legacy_unbound_test_fixture(
-        &mut self,
-        mission_id: &str,
-    ) -> Result<(), StoreError> {
-        let checkpoint = self.get_checkpoint(mission_id)?;
-        let mut value = serde_json::to_value(checkpoint).map_err(serialization_error)?;
-        value
-            .as_object_mut()
-            .ok_or_else(|| StoreError::Serialization("checkpoint is not an object".to_string()))?
-            .remove("evaluation_protocol_hash");
-        let checkpoint_json = serde_json::to_string(&value).map_err(serialization_error)?;
-        let content_hash = hex::encode(Sha256::digest(checkpoint_json.as_bytes()));
-        let auth_tag = authentication_tag(
-            &self.integrity_key,
-            "checkpoint",
-            mission_id,
-            &checkpoint_json,
-        )?;
-        let transaction = self.connection.transaction().map_err(database_error)?;
-        transaction
-            .execute(
-                "UPDATE checkpoints SET checkpoint_json = ?, content_hash = ?, auth_tag = ? WHERE mission_id = ?",
-                params![checkpoint_json, content_hash, auth_tag, mission_id],
-            )
-            .map_err(database_error)?;
-        transaction
-            .execute(
-                "DELETE FROM registry_revisions WHERE revision_id = ?",
-                params![mission_evaluation_protocol_revision_id(mission_id)],
-            )
-            .map_err(database_error)?;
-        transaction.commit().map_err(database_error)
-    }
-
-    pub fn fork_legacy_checkpoint(
-        &mut self,
-        mission_id: &str,
-        replacement_mission_id: &str,
-        at: DateTime<Utc>,
-    ) -> Result<ResearchMission, StoreError> {
-        require_text(mission_id)?;
-        require_text(replacement_mission_id)?;
-        if mission_id == replacement_mission_id {
-            return Err(StoreError::Domain(
-                "legacy checkpoint recovery requires a new mission id".to_string(),
-            ));
-        }
-        let recovery_reason = match self.get_checkpoint(mission_id) {
-            Err(StoreError::LegacyCheckpoint | StoreError::MissingAuthenticityTag) => {
-                "legacy checkpoint lacks exact engine state and cannot be resumed safely"
-                    .to_string()
-            }
-            Ok(checkpoint)
-                if checkpoint.engine_kind == EngineKind::Mcts && checkpoint.engine_version < 2 =>
-            {
-                format!(
-                    "MCTS checkpoint version {} predates the live-only checkpoint contract and cannot be resumed safely",
-                    checkpoint.engine_version
-                )
-            }
-            Ok(_) => return Err(StoreError::Domain(
-                "checkpoint is resumable; recovery forks only legacy or pre-v2 MCTS checkpoints"
-                    .to_string(),
-            )),
-            Err(error) => return Err(error),
-        };
-
-        let mut source = self.get_mission(mission_id)?;
-        let mut replacement = source.clone();
-        replacement.mission_id = replacement_mission_id.to_string();
-        replacement.status = MissionStatus::Pending;
-        replacement.terminal_reason = None;
-        replacement.created_at = at;
-        replacement.updated_at = at;
-        replacement.validate().map_err(domain_error)?;
-
-        if matches!(
-            source.status,
-            MissionStatus::Pending | MissionStatus::Paused
-        ) {
-            source
-                .transition_to(MissionStatus::Running, at)
-                .map_err(domain_error)?;
-        }
-        source
-            .finish(
-                MissionTerminalReason::Failed {
-                    code: format!("legacy_checkpoint_forked_to:{replacement_mission_id}"),
-                },
-                at,
-            )
-            .map_err(domain_error)?;
-
-        let (source_json, source_hash) = encoded(&source)?;
-        let (replacement_json, replacement_hash) = encoded(&replacement)?;
-        let recovery = MemoryRecord {
-            event_id: format!("legacy-checkpoint-fork:{mission_id}:{replacement_mission_id}"),
-            mission_id: Some(mission_id.to_string()),
-            payload: serde_json::json!({
-                "kind": "legacy_checkpoint_fork",
-                "source_mission_id": mission_id,
-                "replacement_mission_id": replacement_mission_id,
-                "reason": recovery_reason,
-            }),
-            created_at: at,
-        };
-        let (recovery_json, recovery_hash) = encoded(&recovery)?;
-
-        let transaction = self.connection.transaction().map_err(database_error)?;
-        ensure_absent(
-            &transaction,
-            "missions",
-            "mission_id",
-            replacement_mission_id,
-        )?;
-        ensure_absent(
-            &transaction,
-            "research_memory",
-            "event_id",
-            &recovery.event_id,
-        )?;
-        transaction
-            .execute(
-                "UPDATE missions SET status = ?, payload_json = ?, content_hash = ?, updated_at = ?
-                 WHERE mission_id = ?",
-                params![
-                    enum_name(&source.status)?,
-                    source_json,
-                    source_hash,
-                    source.updated_at.to_rfc3339(),
-                    mission_id,
-                ],
-            )
-            .map_err(database_error)?;
-        transaction
-            .execute(
-                "INSERT INTO missions VALUES (?, ?, ?, ?, ?, ?)",
-                params![
-                    replacement.mission_id,
-                    enum_name(&replacement.status)?,
-                    replacement_json,
-                    replacement_hash,
-                    replacement.created_at.to_rfc3339(),
-                    replacement.updated_at.to_rfc3339(),
-                ],
-            )
-            .map_err(database_error)?;
-        transaction
-            .execute(
-                "INSERT INTO research_memory VALUES (?, ?, ?, ?, ?)",
-                params![
-                    recovery.event_id,
-                    recovery.mission_id,
-                    recovery_json,
-                    recovery_hash,
-                    recovery.created_at.to_rfc3339(),
-                ],
-            )
-            .map_err(database_error)?;
-        append_journal(
-            &transaction,
-            Some(mission_id),
-            "mission_finished",
-            mission_id,
-            &source_hash,
-            at,
-        )?;
-        append_journal(
-            &transaction,
-            Some(replacement_mission_id),
-            "mission_created",
-            replacement_mission_id,
-            &replacement_hash,
-            at,
-        )?;
-        append_journal(
-            &transaction,
-            Some(mission_id),
-            "legacy_checkpoint_forked",
-            &recovery.event_id,
-            &recovery_hash,
-            at,
-        )?;
-        transaction.commit().map_err(database_error)?;
-        Ok(replacement)
     }
 
     pub fn mission_lineage(&self, mission_id: &str) -> Result<MissionLineage, StoreError> {
@@ -2058,10 +1710,7 @@ impl AlphaStore {
         Ok(bundle)
     }
 
-    pub fn get_canonical_strategy_bundle(
-        &self,
-        bundle_id: &str,
-    ) -> Result<StrategyBundle, StoreError> {
+    fn get_canonical_strategy_bundle(&self, bundle_id: &str) -> Result<StrategyBundle, StoreError> {
         let bundle = self.get_strategy_bundle(bundle_id)?;
         bundle.validate().map_err(domain_error)?;
         Ok(bundle)
@@ -2083,10 +1732,7 @@ impl AlphaStore {
         })
     }
 
-    pub fn get_canonical_promotion(
-        &self,
-        promotion_id: &str,
-    ) -> Result<StoredPromotion, StoreError> {
+    fn get_canonical_promotion(&self, promotion_id: &str) -> Result<StoredPromotion, StoreError> {
         let promotion = self.get_promotion(promotion_id)?;
         let bundle = self.get_canonical_strategy_bundle(&promotion.record.bundle_id)?;
         promotion.record.validate(&bundle).map_err(domain_error)?;
@@ -2150,7 +1796,7 @@ impl AlphaStore {
         Ok(revision)
     }
 
-    pub fn get_search_policy_revision(
+    fn get_search_policy_revision(
         &self,
         revision_id: &str,
     ) -> Result<SearchPolicyRevision, StoreError> {
@@ -2161,36 +1807,6 @@ impl AlphaStore {
             ));
         }
         serde_json::from_value(revision.payload).map_err(serialization_error)
-    }
-
-    pub fn find_adopted_search_policy_child(
-        &self,
-        parent_revision_id: &str,
-        evidence_event_ids: &[String],
-    ) -> Result<Option<SearchPolicyRevision>, StoreError> {
-        if evidence_event_ids.is_empty() {
-            return Ok(None);
-        }
-        let revisions: Vec<RegistryRevision> = read_json_rows(
-            &self.connection,
-            "SELECT payload_json, content_hash FROM registry_revisions
-             WHERE registry_kind = 'search_policy' AND parent_revision_id = ?
-             ORDER BY created_at DESC, revision_id DESC",
-            parent_revision_id,
-        )?;
-        for record in revisions {
-            let revision: SearchPolicyRevision =
-                serde_json::from_value(record.payload).map_err(serialization_error)?;
-            if revision.adopted
-                && revision
-                    .evidence_event_ids
-                    .iter()
-                    .any(|event_id| evidence_event_ids.contains(event_id))
-            {
-                return Ok(Some(revision));
-            }
-        }
-        Ok(None)
     }
 
     pub fn append_memory(&mut self, record: &MemoryRecord) -> Result<(), StoreError> {
@@ -2238,22 +1854,6 @@ impl AlphaStore {
             }
             Err(error) => Err(error),
         }
-    }
-
-    pub fn append_learning_directive(
-        &mut self,
-        directive: &LearningDirective,
-    ) -> Result<bool, StoreError> {
-        directive.validate().map_err(domain_error)?;
-        self.append_memory_idempotent(&MemoryRecord {
-            event_id: directive.directive_id.clone(),
-            mission_id: Some(directive.mission_id.clone()),
-            payload: serde_json::json!({
-                "kind": "learning_directive",
-                "directive": directive,
-            }),
-            created_at: directive.created_at,
-        })
     }
 
     pub fn ingest_runtime_attribution(
@@ -2609,36 +2209,6 @@ impl AlphaStore {
                 Ok(())
             },
         )
-    }
-
-    pub fn get_deployment(
-        &self,
-        deployment_id: &str,
-    ) -> Result<SignedDeploymentEnvelope, StoreError> {
-        read_json_row(
-            &self.connection,
-            "SELECT payload_json, content_hash FROM deployment_envelopes WHERE deployment_id = ?",
-            deployment_id,
-        )
-    }
-
-    pub fn consume_nonce(&mut self, nonce: &str, at: DateTime<Utc>) -> Result<(), StoreError> {
-        require_text(nonce)?;
-        let transaction = self.connection.transaction().map_err(database_error)?;
-        if record_exists(&transaction, "consumed_nonces", "nonce", nonce)? {
-            return Err(StoreError::NonceReplay);
-        }
-        transaction
-            .execute(
-                "INSERT INTO consumed_nonces VALUES (?, ?)",
-                params![nonce, at.to_rfc3339()],
-            )
-            .map_err(database_error)?;
-        transaction.commit().map_err(database_error)
-    }
-
-    pub fn nonce_consumed(&self, nonce: &str) -> Result<bool, StoreError> {
-        record_exists(&self.connection, "consumed_nonces", "nonce", nonce)
     }
 
     fn insert_json_record<T, F>(
@@ -3050,7 +2620,6 @@ fn upsert_checkpoint(
     transaction: &Transaction<'_>,
     checkpoint: &RunCheckpoint,
     integrity_key: &[u8; INTEGRITY_KEY_BYTES],
-    allow_legacy_protocol_upgrade: bool,
 ) -> Result<String, StoreError> {
     require_text(&checkpoint.mission_id)?;
     let evaluation_protocol_hash = checkpoint
@@ -3104,16 +2673,8 @@ fn upsert_checkpoint(
                     .as_deref()
                     .ok_or(StoreError::MissingAuthenticityTag)?,
             )?;
-            match existing.evaluation_protocol_hash.as_deref() {
-                Some(existing_hash) if existing_hash != evaluation_protocol_hash => {
-                    return Err(StoreError::CheckpointMismatch)
-                }
-                None if !allow_legacy_protocol_upgrade
-                    || !mission_binding.legacy_history_unbound =>
-                {
-                    return Err(StoreError::CheckpointMismatch)
-                }
-                Some(_) | None => {}
+            if existing.evaluation_protocol_hash.as_deref() != Some(evaluation_protocol_hash) {
+                return Err(StoreError::CheckpointMismatch);
             }
         }
         Err(StoreError::NotFound) => {}
@@ -3483,9 +3044,9 @@ mod tests {
     use super::*;
     use alpha_domain::{
         canonical_json_hash, EngineKind, EvaluationCostsV1, EvaluationLabelSpecV1,
-        EvaluationProtocolV1, EvaluationWalkForwardV1, IterationVerdict, LoopCompletionPolicy,
-        LoopRunStatus, LoopTargetStage, MissionCompletionPolicy, MissionStatus, PromotionRecord,
-        SearchBudget, SearchPolicyRevision, StrategyBundle, StrategyBundleArtifact, ValidatorMode,
+        EvaluationProtocolV1, EvaluationWalkForwardV1, IterationVerdict, MissionCompletionPolicy,
+        MissionStatus, PromotionRecord, SearchBudget, SearchPolicyRevision, StrategyBundle,
+        StrategyBundleArtifact, ValidatorMode,
     };
     use ed25519_dalek::SigningKey;
     use governance::attribution::{
@@ -4020,7 +3581,12 @@ mod tests {
         drop(connection);
 
         let store = AlphaStore::open(&path).unwrap();
-        let signed = store.get_deployment("legacy-deployment").unwrap();
+        let signed: SignedDeploymentEnvelope = read_json_row(
+            &store.connection,
+            "SELECT payload_json, content_hash FROM deployment_envelopes WHERE deployment_id = ?",
+            "legacy-deployment",
+        )
+        .unwrap();
         assert!(signed.envelope.promotion_id.is_empty());
         assert!(signed.envelope.bundle_id.is_empty());
         assert!(signed.envelope.bundle_hash.is_empty());
@@ -4827,8 +4393,9 @@ mod tests {
             let mut store = AlphaStore::open(&path).unwrap();
             store.create_mission(&mission()).unwrap();
             bind_evaluation_protocol(&mut store);
-            store.append_iteration(&iteration, None, None).unwrap();
-            store.save_checkpoint(&checkpoint).unwrap();
+            store
+                .append_iteration_with_checkpoint(&iteration, None, None, &checkpoint)
+                .unwrap();
         }
         let reopened = AlphaStore::open(&path).unwrap();
         assert_eq!(reopened.get_checkpoint("mission-1").unwrap(), checkpoint);
@@ -4864,8 +4431,13 @@ mod tests {
             .append_iteration_with_checkpoint(&iteration, None, None, &checkpoint)
             .unwrap();
         let canonical = store.get_checkpoint("mission-1").unwrap();
+        let mut next_iteration = iteration_without_candidate();
+        next_iteration.iteration_id = "iteration-2".to_string();
+        checkpoint.last_iteration_id = Some(next_iteration.iteration_id.clone());
         checkpoint.evaluation_protocol_hash = Some("f".repeat(64));
-        assert!(store.save_checkpoint(&checkpoint).is_err());
+        assert!(store
+            .append_iteration_with_checkpoint(&next_iteration, None, None, &checkpoint)
+            .is_err());
         assert_eq!(store.get_checkpoint("mission-1").unwrap(), canonical);
     }
 
@@ -4906,18 +4478,19 @@ mod tests {
         store.create_mission(&mission()).unwrap();
         bind_evaluation_protocol(&mut store);
         let iteration = iteration_without_candidate();
-        store.append_iteration(&iteration, None, None).unwrap();
         let checkpoint = RunCheckpoint {
             mission_id: iteration.mission_id.clone(),
             last_iteration_id: Some(iteration.iteration_id.clone()),
             budget_usage: iteration.budget_usage.clone(),
             evaluation_protocol_hash: Some(evaluation_protocol().content_hash().unwrap()),
-            engine_kind: iteration.engine,
+            engine_kind: iteration.engine.clone(),
             engine_version: 1,
             engine_state: serde_json::json!({"mode": "exact"}),
             updated_at: iteration.created_at,
         };
-        store.save_checkpoint(&checkpoint).unwrap();
+        store
+            .append_iteration_with_checkpoint(&iteration, None, None, &checkpoint)
+            .unwrap();
         store
             .connection
             .execute(
@@ -4943,23 +4516,24 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_and_loop_run_require_keyed_authenticity() {
+    fn checkpoint_requires_keyed_authenticity() {
         let mut store = AlphaStore::open_in_memory().unwrap();
         store.create_mission(&mission()).unwrap();
         bind_evaluation_protocol(&mut store);
         let iteration = iteration_without_candidate();
-        store.append_iteration(&iteration, None, None).unwrap();
         let mut checkpoint = RunCheckpoint {
             mission_id: iteration.mission_id.clone(),
             last_iteration_id: Some(iteration.iteration_id.clone()),
             budget_usage: iteration.budget_usage.clone(),
             evaluation_protocol_hash: Some(evaluation_protocol().content_hash().unwrap()),
-            engine_kind: iteration.engine,
+            engine_kind: iteration.engine.clone(),
             engine_version: 1,
             engine_state: serde_json::json!({"mode": "exact"}),
             updated_at: iteration.created_at,
         };
-        store.save_checkpoint(&checkpoint).unwrap();
+        store
+            .append_iteration_with_checkpoint(&iteration, None, None, &checkpoint)
+            .unwrap();
         checkpoint.engine_state = serde_json::json!({"mode": "forged"});
         let checkpoint_json = serde_json::to_string(&checkpoint).unwrap();
         let checkpoint_hash = hex::encode(Sha256::digest(checkpoint_json.as_bytes()));
@@ -4974,38 +4548,6 @@ mod tests {
             store.get_checkpoint("mission-1"),
             Err(StoreError::AuthenticityMismatch)
         ));
-
-        let now = Utc::now();
-        let run = LoopRun {
-            loop_run_id: "loop-auth".to_string(),
-            root_mission_id: "mission-1".to_string(),
-            completion_policy: LoopCompletionPolicy {
-                target_stage: LoopTargetStage::ShadowHealthy,
-                max_research_missions: 2,
-            },
-            child_mission_ids: vec![],
-            stage_records: vec![],
-            status: LoopRunStatus::Pending,
-            stop_reason: None,
-            created_at: now,
-            updated_at: now,
-        };
-        store.create_loop_run(&run).unwrap();
-        let mut forged = run.clone();
-        forged.updated_at = now + chrono::Duration::seconds(1);
-        let loop_json = serde_json::to_string(&forged).unwrap();
-        let loop_hash = hex::encode(Sha256::digest(loop_json.as_bytes()));
-        store
-            .connection
-            .execute(
-                "UPDATE loop_runs SET payload_json = ?, content_hash = ? WHERE loop_run_id = ?",
-                params![loop_json, loop_hash, "loop-auth"],
-            )
-            .unwrap();
-        assert!(matches!(
-            store.get_loop_run("loop-auth"),
-            Err(StoreError::AuthenticityMismatch)
-        ));
     }
 
     #[test]
@@ -5016,18 +4558,18 @@ mod tests {
             store.create_mission(&mission()).unwrap();
             bind_evaluation_protocol(&mut store);
             let iteration = iteration_without_candidate();
-            store.append_iteration(&iteration, None, None).unwrap();
+            let checkpoint = RunCheckpoint {
+                mission_id: iteration.mission_id.clone(),
+                last_iteration_id: Some(iteration.iteration_id.clone()),
+                budget_usage: iteration.budget_usage.clone(),
+                evaluation_protocol_hash: Some(evaluation_protocol().content_hash().unwrap()),
+                engine_kind: iteration.engine.clone(),
+                engine_version: 1,
+                engine_state: serde_json::json!({"mode": "exact"}),
+                updated_at: iteration.created_at,
+            };
             store
-                .save_checkpoint(&RunCheckpoint {
-                    mission_id: iteration.mission_id.clone(),
-                    last_iteration_id: Some(iteration.iteration_id.clone()),
-                    budget_usage: iteration.budget_usage.clone(),
-                    evaluation_protocol_hash: Some(evaluation_protocol().content_hash().unwrap()),
-                    engine_kind: iteration.engine,
-                    engine_version: 1,
-                    engine_state: serde_json::json!({"mode": "exact"}),
-                    updated_at: iteration.created_at,
-                })
+                .append_iteration_with_checkpoint(&iteration, None, None, &checkpoint)
                 .unwrap();
             store
                 .connection
@@ -5043,152 +4585,6 @@ mod tests {
     }
 
     #[test]
-    fn legacy_checkpoint_can_be_forked_without_destroying_evidence() {
-        let path = temp_db("legacy-checkpoint-recovery");
-        let connection = Connection::open(&path).unwrap();
-        connection.execute_batch(MIGRATION_001).unwrap();
-        connection.execute_batch(MIGRATION_002).unwrap();
-        let now = Utc::now();
-        let mut legacy_mission = mission();
-        legacy_mission.status = MissionStatus::Paused;
-        legacy_mission.updated_at = now;
-        let (mission_json, mission_hash) = encoded(&legacy_mission).unwrap();
-        connection
-            .execute(
-                "INSERT INTO missions VALUES (?, ?, ?, ?, ?, ?)",
-                params![
-                    legacy_mission.mission_id,
-                    "Paused",
-                    mission_json,
-                    mission_hash,
-                    legacy_mission.created_at.to_rfc3339(),
-                    legacy_mission.updated_at.to_rfc3339(),
-                ],
-            )
-            .unwrap();
-        let legacy_iteration = iteration_without_candidate();
-        let (iteration_json, iteration_hash) = encoded(&legacy_iteration).unwrap();
-        connection
-            .execute(
-                "INSERT INTO iterations VALUES (?, ?, ?, ?, ?, ?)",
-                params![
-                    legacy_iteration.iteration_id,
-                    legacy_iteration.mission_id,
-                    "Keep",
-                    iteration_json,
-                    iteration_hash,
-                    legacy_iteration.created_at.to_rfc3339(),
-                ],
-            )
-            .unwrap();
-        connection
-            .execute(
-                "INSERT INTO checkpoints VALUES (?, ?, ?, ?)",
-                params![
-                    "mission-1",
-                    "iteration-1",
-                    serde_json::to_string(&legacy_iteration.budget_usage).unwrap(),
-                    legacy_iteration.created_at.to_rfc3339(),
-                ],
-            )
-            .unwrap();
-        drop(connection);
-
-        let mut store = AlphaStore::open(&path).unwrap();
-        assert!(matches!(
-            store.get_checkpoint("mission-1"),
-            Err(StoreError::LegacyCheckpoint)
-        ));
-        let replacement = store
-            .fork_legacy_checkpoint("mission-1", "mission-recovered", now)
-            .unwrap();
-        assert_eq!(replacement.mission_id, "mission-recovered");
-        assert_eq!(replacement.status, MissionStatus::Pending);
-        assert!(store
-            .mission_lineage("mission-recovered")
-            .unwrap()
-            .iterations
-            .is_empty());
-        assert_eq!(
-            store.mission_lineage("mission-1").unwrap().iterations.len(),
-            1
-        );
-        assert_eq!(
-            store.get_mission("mission-1").unwrap().status,
-            MissionStatus::Failed
-        );
-        assert!(matches!(
-            store.get_checkpoint("mission-recovered"),
-            Err(StoreError::NotFound)
-        ));
-    }
-
-    #[test]
-    fn pre_live_mcts_checkpoint_can_be_forked_without_resume() {
-        let mut store = AlphaStore::open_in_memory().unwrap();
-        store.create_mission(&mission()).unwrap();
-        bind_evaluation_protocol(&mut store);
-        let mut iteration = iteration_without_candidate();
-        iteration.engine = EngineKind::Mcts;
-        let checkpoint = RunCheckpoint {
-            mission_id: iteration.mission_id.clone(),
-            last_iteration_id: Some(iteration.iteration_id.clone()),
-            budget_usage: iteration.budget_usage.clone(),
-            evaluation_protocol_hash: Some(evaluation_protocol().content_hash().unwrap()),
-            engine_kind: EngineKind::Mcts,
-            engine_version: 1,
-            engine_state: serde_json::json!({"mode": "pre-live-only"}),
-            updated_at: iteration.created_at,
-        };
-        store.append_iteration(&iteration, None, None).unwrap();
-        store.save_checkpoint(&checkpoint).unwrap();
-
-        let replacement = store
-            .fork_legacy_checkpoint("mission-1", "mission-v2", Utc::now())
-            .unwrap();
-
-        assert_eq!(replacement.mission_id, "mission-v2");
-        assert_eq!(replacement.status, MissionStatus::Pending);
-        assert_eq!(
-            store.get_mission("mission-1").unwrap().status,
-            MissionStatus::Failed
-        );
-        assert!(matches!(
-            store.get_checkpoint("mission-v2"),
-            Err(StoreError::NotFound)
-        ));
-    }
-
-    #[test]
-    fn loop_run_round_trips_and_rejects_history_rewrite() {
-        let mut store = AlphaStore::open_in_memory().unwrap();
-        store.create_mission(&mission()).unwrap();
-        let now = Utc::now();
-        let mut run = LoopRun {
-            loop_run_id: "loop-1".to_string(),
-            root_mission_id: "mission-1".to_string(),
-            completion_policy: LoopCompletionPolicy {
-                target_stage: LoopTargetStage::ShadowHealthy,
-                max_research_missions: 2,
-            },
-            child_mission_ids: vec![],
-            stage_records: vec![],
-            status: LoopRunStatus::Pending,
-            stop_reason: None,
-            created_at: now,
-            updated_at: now,
-        };
-        store.create_loop_run(&run).unwrap();
-        run.start(now).unwrap();
-        store.save_loop_run(&run).unwrap();
-        assert_eq!(store.get_loop_run("loop-1").unwrap(), run);
-
-        let mut rewritten = run.clone();
-        rewritten.created_at = now + chrono::Duration::seconds(1);
-        assert!(store.save_loop_run(&rewritten).is_err());
-    }
-
-    #[test]
     fn lineage_returns_candidate_artifact() {
         let mut store = AlphaStore::open_in_memory().unwrap();
         store.create_mission(&mission()).unwrap();
@@ -5200,21 +4596,6 @@ mod tests {
         let lineage = store.mission_lineage("mission-1").unwrap();
         assert_eq!(lineage.iterations, vec![iteration]);
         assert_eq!(lineage.candidates[0].artifact, candidate);
-    }
-
-    #[test]
-    fn nonce_is_durable_and_single_use() {
-        let path = temp_db("nonce");
-        AlphaStore::open(&path)
-            .unwrap()
-            .consume_nonce("nonce-1", Utc::now())
-            .unwrap();
-        let mut reopened = AlphaStore::open(&path).unwrap();
-        assert!(reopened.nonce_consumed("nonce-1").unwrap());
-        assert!(matches!(
-            reopened.consume_nonce("nonce-1", Utc::now()),
-            Err(StoreError::NonceReplay)
-        ));
     }
 
     #[test]

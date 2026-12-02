@@ -4,8 +4,6 @@ mod data_mission;
 pub mod diagnostic_input;
 #[cfg(any(feature = "operator", test))]
 mod governance;
-#[cfg(feature = "operator")]
-mod loop_control;
 mod mission;
 mod mission_calendar;
 mod mission_campaign;
@@ -24,8 +22,8 @@ pub use mission_campaign::representation::{
 use clap::Parser;
 
 #[cfg(feature = "operator")]
-pub async fn operator_main() -> anyhow::Result<()> {
-    let result = cli::run(cli::Cli::parse()).await;
+pub fn operator_main() -> anyhow::Result<()> {
+    let result = cli::run(cli::Cli::parse());
     if result.is_err() {
         mission_runner::research_event(
             "alpha-harness",
@@ -37,7 +35,7 @@ pub async fn operator_main() -> anyhow::Result<()> {
 }
 
 #[cfg(feature = "scientific")]
-pub async fn worker_main() -> anyhow::Result<()> {
+pub fn worker_main() -> anyhow::Result<()> {
     let argv = std::env::args_os().collect::<Vec<_>>();
     if argv
         .get(1)
@@ -49,7 +47,7 @@ pub async fn worker_main() -> anyhow::Result<()> {
         let context = hft_research_worker_io::configuration::attempt_context_from_environment()?;
         return hft_research_worker_io::configuration::stage_configuration(&context);
     }
-    let result = cli::run_worker(cli::WorkerCli::parse()).await;
+    let result = cli::run_worker(cli::WorkerCli::parse());
     if result.is_err() {
         mission_runner::research_event(
             "monday-cex-worker",

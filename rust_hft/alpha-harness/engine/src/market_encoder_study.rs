@@ -293,7 +293,7 @@ fn fit_market_ridge(
         for (j, row) in matrix.iter_mut().enumerate() {
             row[j] += 1e-6;
         }
-        let fitted = crate::engines::solve(matrix, rhs)?;
+        let fitted = crate::baselines::solve(matrix, rhs)?;
         for ((j, mean), coefficient) in varying.iter().zip(column_means).zip(fitted) {
             coefficients[*j] = coefficient;
             intercept -= coefficient * (mean - means[*j]) / scales[*j];

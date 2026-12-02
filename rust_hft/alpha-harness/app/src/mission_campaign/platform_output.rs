@@ -384,7 +384,7 @@ pub(super) async fn publish(
             &round.result_readback_bundle_sha256,
             &round.mission_id,
             &round.mission_sha256,
-            &ExecutionBinding::Campaign {
+            &ExecutionBinding {
                 campaign_id: loaded.request.campaign_id.clone(),
                 round_id: round.round_id.clone(),
                 request_sha256: loaded.sha256.clone(),

@@ -1,7 +1,6 @@
 //! Deterministic Ridge/CART refits used by independent control verification.
 use super::*;
 use crate::{
-    engines::bayesian::solve,
     evaluation::WalkForwardFold,
     formula_evaluator::{evaluate_ast, FormulaEvaluator},
 };
@@ -387,6 +386,41 @@ pub(crate) fn fit_ridge(
         scales: scales.into_iter().map(normalize_zero).collect(),
         coefficients: coefficients.into_iter().map(normalize_zero).collect(),
     })
+}
+
+pub(crate) fn solve(mut matrix: Vec<Vec<f64>>, mut values: Vec<f64>) -> Result<Vec<f64>, String> {
+    let size = values.len();
+    for pivot in 0..size {
+        let best = (pivot..size)
+            .max_by(|left, right| {
+                matrix[*left][pivot]
+                    .abs()
+                    .total_cmp(&matrix[*right][pivot].abs())
+            })
+            .ok_or_else(|| "empty Gaussian process matrix".to_string())?;
+        matrix.swap(pivot, best);
+        values.swap(pivot, best);
+        let divisor = matrix[pivot][pivot];
+        if divisor.abs() < 1e-12 {
+            return Err("singular Gaussian process matrix".to_string());
+        }
+        for value in matrix[pivot].iter_mut().skip(pivot) {
+            *value /= divisor;
+        }
+        values[pivot] /= divisor;
+        let pivot_values = matrix[pivot].clone();
+        for (row, row_values) in matrix.iter_mut().enumerate() {
+            if row == pivot {
+                continue;
+            }
+            let factor = row_values[pivot];
+            for (column, value) in row_values.iter_mut().enumerate().skip(pivot) {
+                *value -= factor * pivot_values[column];
+            }
+            values[row] -= factor * values[pivot];
+        }
+    }
+    Ok(values)
 }
 
 pub(crate) fn predict_ridge(model: &RidgeFit, features: &[f64]) -> Result<f64, String> {

@@ -1,40 +1,9 @@
 //! CEX Campaign result and sealed holdout object identities.
 use anyhow::{bail, Context};
-#[cfg(any(feature = "scientific", test))]
-use hft_research_artifacts::identity::validate_dns_label;
 use hft_research_artifacts::identity::{canonical_tokyo_oss_internal_object, sha256_text};
 
 pub(crate) const CEX_GLOBAL_HOLDOUT_CLAIM_ROOT: &str =
     "https://monday-lob-apne1-1045353359.oss-ap-northeast-1-internal.aliyuncs.com/artifacts/alpha-results/cex-holdout-claims";
-
-#[cfg(any(feature = "scientific", test))]
-pub(crate) fn cex_result_attempt_and_holdout_claim(
-    result_object: &str,
-    mission_id: &str,
-    holdout_id: &str,
-) -> anyhow::Result<(String, String)> {
-    let segment = format!("/mission-id={mission_id}/");
-    let mut matches = result_object.match_indices(&segment);
-    let (index, _) = matches
-        .next()
-        .context("result object must bind the exact Mission ID")?;
-    if matches.next().is_some() || result_object[..index].contains("/mission-id=") {
-        bail!("result object contains duplicate Mission ID bindings");
-    }
-    let attempt_id = result_object[index + segment.len()..]
-        .strip_prefix("attempt=")
-        .and_then(|value| value.strip_suffix("/results.zip"))
-        .context("CEX result object must end with mission-id=<id>/attempt=<id>/results.zip")?;
-    validate_dns_label("attempt id", attempt_id)?;
-    Ok((
-        attempt_id.to_string(),
-        format!(
-            "{}/holdout-id-sha256={}/sealed-holdout-claim.json",
-            result_object[..index].trim_end_matches('/'),
-            sha256_text(holdout_id),
-        ),
-    ))
-}
 
 pub(crate) fn cex_campaign_round_root(
     object: &str,

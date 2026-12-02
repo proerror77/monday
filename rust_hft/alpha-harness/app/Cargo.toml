@@ -8,7 +8,7 @@ publish = false
 [features]
 offline-diagnostic = ["alpha-engine/offline-diagnostic"]
 default = ["operator"]
-operator = ["hft-cex-research-input/preparation-cli", "alpha-engine/llm", "dep:hft-research-dispatch-io", "dep:hft-research-platform"]
+operator = ["hft-cex-research-input/preparation-cli", "dep:hft-research-dispatch-io", "dep:hft-research-platform"]
 scientific = ["alpha-engine/fitting", "dep:hft-cex-search-driver", "offline-diagnostic"]
 
 [dependencies]
@@ -28,9 +28,9 @@ rustix = { version = "0.38", features = ["fs"] }
 chrono = { workspace = true, features = ["serde"] }
 clap = { workspace = true }
 ed25519-dalek = { workspace = true }
+data = { package = "hft-data", path = "../../data-pipelines/core" }
 governance = { package = "hft-governance-contracts", path = "../../governance-contracts" }
 hex = { workspace = true }
-hft-data = { path = "../../data-pipelines/core" }
 hft-factor-dsl = { path = "../../research-core/factor-dsl" }
 hft-backtest = { path = "../../apps/backtest" }
 hft-research-manifest = { path = "../../research-core/manifest" }
@@ -39,7 +39,7 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 tempfile = "3"
-tokio = { workspace = true, features = ["macros", "rt", "sync"] }
+tokio = { workspace = true, features = ["rt", "sync"] }
 zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 
 [[bin]]

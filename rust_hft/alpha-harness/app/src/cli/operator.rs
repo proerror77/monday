@@ -1,12 +1,8 @@
 use super::*;
-#[cfg(feature = "scientific")]
-use crate::mission_runner;
 use crate::{
-    data_mission, governance, loop_control, mission, mission_campaign, mission_dispatch,
-    mission_metrics,
+    data_mission, governance, mission, mission_campaign, mission_dispatch, mission_metrics,
 };
 use alpha_store::AlphaStore;
-use anyhow::Context;
 use clap::{Parser, Subcommand};
 use hft_cex_research_input::preparation::{verify_prepared_inputs, PreparationArgs};
 
@@ -26,10 +22,6 @@ enum Command {
     Mission {
         #[command(subcommand)]
         command: MissionCommand,
-    },
-    Loop {
-        #[command(subcommand)]
-        command: LoopCommand,
     },
     Data {
         #[command(subcommand)]
@@ -82,11 +74,6 @@ pub struct SecOrderflowAuditArgs {
 
 #[derive(Debug, Subcommand)]
 enum MissionCommand {
-    #[command(hide = true)]
-    Create(CreateMissionArgs),
-    #[command(hide = true)]
-    #[cfg(feature = "scientific")]
-    Execute(Box<ExecuteMissionArgs>),
     CampaignFreeze(CampaignFreezeArgs),
     /// Emit a development-only label report and bound plan before any freeze or fit.
     CampaignPrecheck(CampaignPrecheckArgs),
@@ -107,22 +94,7 @@ enum MissionCommand {
         #[command(subcommand)]
         command: MissionDispatchCommand,
     },
-    #[command(hide = true)]
-    Run(RunMissionArgs),
-    #[command(hide = true)]
-    Resume(RunMissionArgs),
     Status(MissionStatusArgs),
-    #[command(hide = true)]
-    Learn(LearnMissionArgs),
-    #[command(hide = true)]
-    RecoverLegacyCheckpoint(RecoverLegacyCheckpointArgs),
-}
-
-#[derive(Debug, Subcommand)]
-enum LoopCommand {
-    #[command(hide = true)]
-    Run(Box<LoopRunArgs>),
-    Status(LoopStatusArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -190,14 +162,6 @@ enum ApprovalCommand {
 }
 
 #[derive(Debug, Args)]
-struct CreateMissionArgs {
-    #[arg(long)]
-    db: PathBuf,
-    #[arg(long)]
-    mission: PathBuf,
-}
-
-#[derive(Debug, Args)]
 struct RegisterDatasetArgs {
     #[arg(long)]
     db: PathBuf,
@@ -219,24 +183,9 @@ struct ImportFeatureDataArgs {
     manifest_out: PathBuf,
 }
 
-pub async fn run(cli: Cli) -> anyhow::Result<()> {
+pub fn run(cli: Cli) -> anyhow::Result<()> {
     match cli.command {
         Command::Mission { command } => match command {
-            MissionCommand::Create(args) => {
-                let bytes = std::fs::read(&args.mission).with_context(|| {
-                    format!("failed to read mission {}", args.mission.display())
-                })?;
-                let mission: alpha_domain::ResearchMission = serde_json::from_slice(&bytes)?;
-                let mut store = AlphaStore::open(args.db)?;
-                store.create_mission(&mission)?;
-                print_json(&mission)
-            }
-            #[cfg(feature = "scientific")]
-            MissionCommand::Execute(args) => {
-                tokio::task::spawn_blocking(move || mission_runner::execute(*args))
-                    .await
-                    .context("mission execution worker failed")?
-            }
             MissionCommand::CampaignFreeze(args) => {
                 require_cloud_data_host(std::env::consts::OS)?;
                 mission_campaign::freeze(args)
@@ -244,80 +193,50 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             MissionCommand::CampaignPrepare(args) => mission_campaign::preparation::prepare(args),
             MissionCommand::CampaignPrecheck(args) => crate::mission_calendar::precheck(args),
             MissionCommand::CampaignWorkflow(args) => mission_campaign::workflow::run(args),
-            MissionCommand::CampaignLearn(args) => {
-                tokio::task::spawn_blocking(move || mission_campaign::learn(args))
-                    .await
-                    .context("campaign learning worker failed")?
-            }
+            MissionCommand::CampaignLearn(args) => mission_campaign::learn(args),
             MissionCommand::CampaignStudyPropose(args) => {
-                tokio::task::spawn_blocking(move || mission_campaign::propose_next_family(args))
-                    .await
-                    .context("next-family Campaign proposal worker failed")?
+                mission_campaign::propose_next_family(args)
             }
             MissionCommand::CampaignFinalize(args) => mission_campaign::finalize(args),
             MissionCommand::CampaignId(args) => mission_campaign::print_expected_id(args),
             MissionCommand::ModelMetrics(args) => {
                 require_cloud_data_host(std::env::consts::OS)?;
-                tokio::task::spawn_blocking(move || mission_metrics::run(args))
-                    .await
-                    .context("model metrics reporting worker failed")?
+                mission_metrics::run(args)
             }
             MissionCommand::VerifyPreparedInputs(mut args) => {
                 require_cloud_data_host(std::env::consts::OS)?;
                 args.source_revision = BUILD_SOURCE_REVISION.into();
-                let verified = tokio::task::spawn_blocking(move || verify_prepared_inputs(&args))
-                    .await
-                    .context("prepared Campaign input verification worker failed")??;
+                let verified = verify_prepared_inputs(&args)?;
                 print_json(&verified)
             }
             MissionCommand::PrepareSequenceCohort(args) => {
                 require_cloud_data_host(std::env::consts::OS)?;
-                tokio::task::spawn_blocking(move || {
-                    let request: serde_json::Value =
-                        mission_campaign::sequence::read_json(&args.request)?;
-                    if matches!(
-                        request["schema_version"].as_str(),
-                        Some(
-                            "monday.sol_market_encoder_cohort_request.v1"
-                                | "monday.sol_market_encoder_cohort_request.v2"
-                        )
-                    ) {
-                        mission_campaign::market_encoder::cohort::prepare(args)
-                    } else {
-                        mission_campaign::sequence::cohort::prepare(args)
-                    }
-                })
-                .await
-                .context("sequence cohort preparation worker failed")?
+                let request: serde_json::Value =
+                    mission_campaign::sequence::read_json(&args.request)?;
+                if matches!(
+                    request["schema_version"].as_str(),
+                    Some(
+                        "monday.sol_market_encoder_cohort_request.v1"
+                            | "monday.sol_market_encoder_cohort_request.v2"
+                    )
+                ) {
+                    mission_campaign::market_encoder::cohort::prepare(args)
+                } else {
+                    mission_campaign::sequence::cohort::prepare(args)
+                }
             }
             MissionCommand::Dispatch { command } => match command {
                 MissionDispatchCommand::PreparePlatform(args) => {
-                    tokio::task::spawn_blocking(move || {
-                        mission_dispatch::platform_admission::prepare(args)
-                    })
-                    .await
-                    .context("platform Campaign budget preparation task failed")?
+                    mission_dispatch::platform_admission::prepare(args)
                 }
                 MissionDispatchCommand::ExportPlatform(args) => {
-                    tokio::task::spawn_blocking(move || {
-                        mission_dispatch::platform_admission::export(args)
-                    })
-                    .await
-                    .context("native platform signed export task failed")?
+                    mission_dispatch::platform_admission::export(args)
                 }
                 MissionDispatchCommand::ExportPlatformRevocations(args) => {
-                    tokio::task::spawn_blocking(move || {
-                        mission_dispatch::platform_admission::export_revocations(args)
-                    })
-                    .await
-                    .context("native platform revocation export task failed")?
+                    mission_dispatch::platform_admission::export_revocations(args)
                 }
                 MissionDispatchCommand::AuditPlatformTerminal(args) => {
-                    tokio::task::spawn_blocking(move || {
-                        mission_dispatch::platform_terminal::audit(args)
-                    })
-                    .await
-                    .context("native platform terminal observation failed")?
+                    mission_dispatch::platform_terminal::audit(args)
                 }
                 MissionDispatchCommand::DescribeStudy(args) => {
                     mission_dispatch::sequence_admission::describe(args)
@@ -330,19 +249,11 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
                 }
                 MissionDispatchCommand::RegisterStudy(args) => {
                     require_cloud_data_host(std::env::consts::OS)?;
-                    tokio::task::spawn_blocking(move || {
-                        mission_dispatch::study_authority::register(args)
-                    })
-                    .await
-                    .context("Campaign Study registration failed")?
+                    mission_dispatch::study_authority::register(args)
                 }
                 MissionDispatchCommand::InspectStudy(args) => {
                     require_cloud_data_host(std::env::consts::OS)?;
-                    tokio::task::spawn_blocking(move || {
-                        mission_dispatch::study_authority::inspect(args)
-                    })
-                    .await
-                    .context("Campaign Study readback failed")?
+                    mission_dispatch::study_authority::inspect(args)
                 }
                 MissionDispatchCommand::InitStageAuthority(args) => {
                     require_cloud_data_host(std::env::consts::OS)?;
@@ -350,17 +261,11 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
                 }
                 MissionDispatchCommand::StageController(args) => {
                     require_cloud_data_host(std::env::consts::OS)?;
-                    tokio::task::spawn_blocking(move || {
-                        mission_dispatch::stage_controller::run(args)
-                    })
-                    .await
-                    .context("Campaign stage controller failed")?
+                    mission_dispatch::stage_controller::run(args)
                 }
                 MissionDispatchCommand::Submit(args) => {
                     require_cloud_data_host(std::env::consts::OS)?;
-                    tokio::task::spawn_blocking(move || mission_dispatch::submit(args))
-                        .await
-                        .context("Campaign dispatch worker failed")?
+                    mission_dispatch::submit(args)
                 }
                 MissionDispatchCommand::Inspect(args) => mission_dispatch::inspect(args),
                 MissionDispatchCommand::Status(args) => mission_dispatch::status(args),
@@ -375,22 +280,10 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
                 }
                 MissionDispatchCommand::Settle(args) => {
                     require_cloud_data_host(std::env::consts::OS)?;
-                    tokio::task::spawn_blocking(move || mission_dispatch::settle(args))
-                        .await
-                        .context("Campaign settlement worker failed")?
+                    mission_dispatch::settle(args)
                 }
             },
-            MissionCommand::Run(args) => mission::run_mission(args, false),
-            MissionCommand::Resume(args) => mission::run_mission(args, true),
             MissionCommand::Status(args) => mission::mission_status(args),
-            MissionCommand::Learn(args) => mission::learn_mission(args),
-            MissionCommand::RecoverLegacyCheckpoint(args) => {
-                loop_control::recover_legacy_checkpoint(args)
-            }
-        },
-        Command::Loop { command } => match command {
-            LoopCommand::Run(args) => loop_control::run_loop(*args),
-            LoopCommand::Status(args) => loop_control::loop_status(args),
         },
         Command::Data { command } => match command {
             DataCommand::RegisterDataset(args) => {
@@ -487,21 +380,9 @@ mod tests {
     fn help_defaults_to_the_campaign_surface() {
         let mut root = Cli::command();
         let root_help = root.render_help().to_string();
-        assert!(root_help
+        assert!(!root_help
             .lines()
             .any(|line| line.split_whitespace().next() == Some("loop")));
-
-        let loop_help = root
-            .find_subcommand_mut("loop")
-            .unwrap()
-            .render_help()
-            .to_string();
-        assert!(!loop_help
-            .lines()
-            .any(|line| line.split_whitespace().next() == Some("run")));
-        assert!(loop_help
-            .lines()
-            .any(|line| line.split_whitespace().next() == Some("status")));
 
         let mission_help = root
             .find_subcommand_mut("mission")
@@ -522,7 +403,10 @@ mod tests {
             "recover-legacy-checkpoint",
             "campaign-execute",
         ] {
-            assert!(!listed(command), "{command} must stay diagnostic-only");
+            assert!(
+                !listed(command),
+                "{command} must not be exposed on the operator CLI"
+            );
         }
         for command in [
             "campaign-freeze",
@@ -547,82 +431,31 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn mission_execute_runs_blocking_pipeline_outside_async_runtime() {
-        let root = tempfile::tempdir().unwrap();
-        let work_dir = root.path().join("work").display().to_string();
-        let missing_mission = root
-            .path()
-            .join("missing-mission.json")
-            .display()
-            .to_string();
-        let missing_features = root
-            .path()
-            .join("missing-features.jsonl")
-            .display()
-            .to_string();
-        let missing_materialization = root
-            .path()
-            .join("missing-materialization.json")
-            .display()
-            .to_string();
-        let mission_id = format!("cex-mission-{}", "a".repeat(64));
-        let holdout_id = "holdout-test".to_string();
-        let mission_result_dir = root.path().join(format!("mission-id={mission_id}"));
-        let result = mission_result_dir
-            .join("attempt=test/results.zip")
-            .display()
-            .to_string();
-        let (_, holdout_claim) = crate::mission_objects::cex_result_attempt_and_holdout_claim(
-            &result,
-            &mission_id,
-            &holdout_id,
-        )
-        .unwrap();
-        let cli = Cli::try_parse_from(vec![
-            "alpha-harness".to_owned(),
-            "mission".to_owned(),
-            "execute".to_owned(),
-            "--work-dir".to_owned(),
-            work_dir,
-            "--mission-id".to_owned(),
-            mission_id,
-            "--holdout-id".to_owned(),
-            holdout_id,
-            "--mission-url".to_owned(),
-            missing_mission.clone(),
-            "--mission-sha256".to_owned(),
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-            "--feature-url".to_owned(),
-            missing_features,
-            "--materialization-url".to_owned(),
-            missing_materialization,
-            "--replay-artifact-url".to_owned(),
-            "missing-replay.parquet".to_owned(),
-            "--replay-artifact-sha256".to_owned(),
-            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
-            "--replay-manifest-url".to_owned(),
-            "missing-replay-manifest.json".to_owned(),
-            "--replay-manifest-sha256".to_owned(),
-            "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc".to_owned(),
-            "--result-put-url".to_owned(),
-            result.clone(),
-            "--result-readback-url".to_owned(),
-            result,
-            "--holdout-claim-put-url".to_owned(),
-            holdout_claim.clone(),
-            "--holdout-claim-readback-url".to_owned(),
-            holdout_claim,
-        ])
-        .unwrap();
-
-        let error = run(cli).await.unwrap_err();
-
-        assert!(
-            format!("{error:#}")
-                .contains(&format!("failed to open local source {missing_mission}")),
-            "unexpected error: {error:#}"
-        );
+    #[test]
+    fn retired_direct_mission_and_loop_subcommands_are_rejected() {
+        for subcommand in [
+            "create",
+            "execute",
+            "run",
+            "resume",
+            "learn",
+            "recover-legacy-checkpoint",
+        ] {
+            let error = Cli::try_parse_from(["alpha-harness", "mission", subcommand]).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::InvalidSubcommand,
+                "mission {subcommand} must be rejected"
+            );
+        }
+        for subcommand in ["run", "status"] {
+            let error = Cli::try_parse_from(["alpha-harness", "loop", subcommand]).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::InvalidSubcommand,
+                "loop {subcommand} must be rejected"
+            );
+        }
     }
 
     #[test]
@@ -976,153 +809,36 @@ mod tests {
             "results.zip",
         ])
         .unwrap_err().kind(), clap::error::ErrorKind::InvalidSubcommand);
-        assert!(Cli::try_parse_from([
-            "alpha-harness",
-            "mission",
-            "execute",
-            "--work-dir",
-            "work",
-            "--mission-id",
-            "cex-mission-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "--holdout-id",
-            "holdout-test",
-            "--mission-url",
-            "mission.json",
-            "--mission-sha256",
-            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-            "--feature-url",
-            "features.jsonl",
-            "--materialization-url",
-            "materialization.json",
-            "--replay-artifact-url",
-            "replay.parquet",
-            "--replay-artifact-sha256",
-            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
-            "--replay-manifest-url",
-            "replay-manifest.json",
-            "--replay-manifest-sha256",
-            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
-            "--resume-url",
-            "checkpoint.json",
-            "--resume-sha256",
-            "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
-            "--result-put-url",
-            "results.zip",
-            "--result-readback-url",
-            "results.zip",
-            "--holdout-claim-put-url",
-            "sealed-holdout-claim.json",
-            "--holdout-claim-readback-url",
-            "sealed-holdout-claim.json",
-        ])
-        .is_ok());
-        assert!(Cli::try_parse_from([
-            "alpha-harness",
-            "mission",
-            "recover-legacy-checkpoint",
-            "--db",
-            "alpha.duckdb",
-            "--mission-id",
-            "mission-1",
-            "--replacement-mission-id",
-            "mission-1-recovered",
-        ])
-        .is_ok());
-    }
-
-    #[test]
-    #[cfg(feature = "scientific")]
-    fn mission_execute_accepts_only_content_bound_mission_transport() {
-        let cli = Cli::try_parse_from([
-            "alpha-harness",
-            "mission",
-            "execute",
-            "--work-dir",
-            "work",
-            "--mission-id",
-            "cex-mission-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "--holdout-id",
-            "holdout-test",
-            "--mission-url",
-            "mission.json",
-            "--mission-sha256",
-            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-            "--feature-url",
-            "features.jsonl",
-            "--materialization-url",
-            "materialization.json",
-            "--replay-artifact-url",
-            "replay.parquet",
-            "--replay-artifact-sha256",
-            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
-            "--replay-manifest-url",
-            "replay-manifest.json",
-            "--replay-manifest-sha256",
-            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
-            "--result-put-url",
-            "results.zip",
-            "--result-readback-url",
-            "results.zip",
-            "--holdout-claim-put-url",
-            "sealed-holdout-claim.json",
-            "--holdout-claim-readback-url",
-            "sealed-holdout-claim.json",
-        ])
-        .expect("content-bound Mission transport must be accepted");
-
-        let Command::Mission {
-            command: MissionCommand::Execute(args),
-        } = cli.command
-        else {
-            panic!("expected mission execute command")
-        };
-        assert_eq!(args.mission_url, "mission.json");
         assert_eq!(
-            args.mission_id,
-            "cex-mission-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            Cli::try_parse_from([
+                "alpha-harness",
+                "mission",
+                "execute",
+                "--work-dir",
+                "work",
+                "--mission-id",
+                "cex-mission-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ])
+            .unwrap_err()
+            .kind(),
+            clap::error::ErrorKind::InvalidSubcommand
         );
-        assert_eq!(args.mission_sha256, "b".repeat(64));
-        assert!(args.resume_url.is_none());
-        assert!(args.resume_sha256.is_none());
-
-        assert!(Cli::try_parse_from([
-            "alpha-harness",
-            "mission",
-            "execute",
-            "--work-dir",
-            "work",
-            "--mission-id",
-            "cex-mission-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "--holdout-id",
-            "holdout-test",
-            "--mission-url",
-            "mission.json",
-            "--mission-sha256",
-            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-            "--feature-url",
-            "features.jsonl",
-            "--materialization-url",
-            "materialization.json",
-            "--replay-artifact-url",
-            "replay.parquet",
-            "--replay-artifact-sha256",
-            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
-            "--replay-manifest-url",
-            "replay-manifest.json",
-            "--replay-manifest-sha256",
-            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
-            "--result-put-url",
-            "results.zip",
-            "--result-readback-url",
-            "results.zip",
-            "--holdout-claim-put-url",
-            "sealed-holdout-claim.json",
-            "--holdout-claim-readback-url",
-            "sealed-holdout-claim.json",
-            "--objective",
-            "alternate authority",
-        ])
-        .is_err());
+        assert_eq!(
+            Cli::try_parse_from([
+                "alpha-harness",
+                "mission",
+                "recover-legacy-checkpoint",
+                "--db",
+                "alpha.duckdb",
+                "--mission-id",
+                "mission-1",
+                "--replacement-mission-id",
+                "mission-1-recovered",
+            ])
+            .unwrap_err()
+            .kind(),
+            clap::error::ErrorKind::InvalidSubcommand
+        );
     }
 
     #[test]
@@ -1183,98 +899,6 @@ mod tests {
         };
         assert_eq!(args.config, PathBuf::from("sec-orderflow.json"));
         assert!(args.input_root.is_none());
-    }
-
-    #[test]
-    fn parses_bounded_loop_run_without_execution_authority() {
-        let cli = Cli::try_parse_from([
-            "alpha-harness",
-            "loop",
-            "run",
-            "--db",
-            "alpha.duckdb",
-            "--mission-id",
-            "mission-1",
-            "--engine",
-            "mcts",
-            "--feature-fields",
-            "book_imbalance",
-            "--dataset-manifest",
-            "dataset.json",
-            "--loop-run-id",
-            "loop-1",
-            "--target-stage",
-            "shadow-healthy",
-            "--label-horizon-buckets",
-            "1",
-            "--observation-frequency-millis",
-            "60000",
-            "--max-research-missions",
-            "2",
-        ])
-        .unwrap();
-        let Command::Loop {
-            command: LoopCommand::Run(args),
-        } = cli.command
-        else {
-            panic!("expected loop run command")
-        };
-        assert_eq!(args.mission.feature_fields, ["book_imbalance"]);
-        assert_eq!(args.mission.dataset.validation.fee_bps, 2.0);
-        assert_eq!(args.mission.dataset.validation.latency_bps, 0.5);
-        assert_eq!(args.mission.dataset.validation.slippage_bps, 0.0);
-    }
-
-    #[test]
-    fn loop_run_requires_explicit_live_feature_fields() {
-        assert!(Cli::try_parse_from([
-            "alpha-harness",
-            "loop",
-            "run",
-            "--db",
-            "alpha.duckdb",
-            "--mission-id",
-            "mission-1",
-            "--engine",
-            "mcts",
-            "--dataset-manifest",
-            "dataset.json",
-            "--loop-run-id",
-            "loop-1",
-            "--label-horizon-buckets",
-            "1",
-            "--observation-frequency-millis",
-            "60000",
-        ])
-        .is_err());
-    }
-
-    #[test]
-    fn parses_staged_loop_targets() {
-        assert!(Cli::try_parse_from([
-            "alpha-harness",
-            "loop",
-            "run",
-            "--db",
-            "alpha.duckdb",
-            "--mission-id",
-            "mission-1",
-            "--engine",
-            "mcts",
-            "--feature-fields",
-            "book_imbalance",
-            "--dataset-manifest",
-            "dataset.json",
-            "--loop-run-id",
-            "loop-1",
-            "--target-stage",
-            "live-small-eligible",
-            "--label-horizon-buckets",
-            "1",
-            "--observation-frequency-millis",
-            "60000",
-        ])
-        .is_ok());
     }
 
     #[test]
