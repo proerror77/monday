@@ -393,10 +393,14 @@ pub fn parse_metrics_5m_csv(
         }
         let dt = NaiveDateTime::parse_from_str(cols[0].trim(), "%Y-%m-%d %H:%M:%S")
             .with_context(|| format!("invalid metrics create_time on line {}", line_idx + 1))?;
-        let available_time_ms = Utc.from_utc_datetime(&dt).timestamp_millis();
-        if available_time_ms % BAR_INTERVAL_MS != 0 {
+        let bucket_open_ms = Utc.from_utc_datetime(&dt).timestamp_millis();
+        if bucket_open_ms % BAR_INTERVAL_MS != 0 {
             continue;
         }
+        // Binance Vision daily `metrics` spans 288 rows (`00:00:00 .. 23:55:00`) labeled by
+        // 5m bucket open time (`open_time_ms`), with `sum_open_interest_value / sum_open_interest`
+        // matching `kline[create_time].close`; true PIT availability is `bucket_open_ms + 5m`.
+        let available_time_ms = bucket_open_ms + BAR_INTERVAL_MS;
         if cols[2].trim().is_empty() || cols[3].trim().is_empty() {
             continue;
         }
@@ -3594,11 +3598,11 @@ mod tests {
     #[test]
     fn metrics_parser_matches_candle_close_availability_and_rejects_wrong_symbol() {
         let metrics_csv = b"create_time,symbol,sum_open_interest,sum_open_interest_value,count_toptrader_long_short_ratio\n\
-2026-11-30 00:05:00,SOLUSDT,7500000.0,535000000.0,4.5\n\
-2026-11-30 00:10:00,SOLUSDT,7495761.43,535114598.12,4.55\n";
+2026-11-30 00:00:00,SOLUSDT,7500000.0,535000000.0,4.5\n\
+2026-11-30 00:05:00,SOLUSDT,7495761.43,535114598.12,4.55\n";
         let rows = parse_metrics_5m_csv(metrics_csv, "SOLUSDT").unwrap();
         assert_eq!(rows.len(), 2);
-        // 2026-11-30 00:05:00 UTC == 1795997100000 ms (availability of [00:00, 00:05) candle)
+        // `create_time = 00:00:00` is bucket `[00:00, 00:05)`, available at `00:05:00` (1795997100000 ms)
         assert_eq!(rows[0].available_time_ms, 1_795_997_100_000);
         assert!(parse_metrics_5m_csv(metrics_csv, "BTCUSDT").is_err());
     }

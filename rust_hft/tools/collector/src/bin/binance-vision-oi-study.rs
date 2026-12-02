@@ -6,6 +6,9 @@ use hft_collector::binance_vision_oi_study::{
     evaluate_refined_substrategies, warn_if_empty_arms, CollectConfig, CollectionManifest,
     RefinementStudyReport, StudyEvaluationReport,
 };
+use hft_collector::oi_vol_sequence_study::{
+    export_causal_sequence_shards, verify_frozen_bundle_on_sealed_holdout, SealedVerificationReport,
+};
 use std::fs;
 use std::path::PathBuf;
 use tracing::info;
@@ -78,6 +81,24 @@ enum Command {
         max_symbols: usize,
         #[arg(long, default_value_t = 24)]
         concurrency: usize,
+    },
+    /// Export causal [64, 22] OI×Volatility sequence shards with strict Sealed Holdout isolation
+    ExportSeq {
+        #[arg(long)]
+        cache_dir: PathBuf,
+        #[arg(long)]
+        out_dir: PathBuf,
+        #[arg(long, default_value = "2026-11-01")]
+        holdout_split_date: String,
+    },
+    /// Verify frozen sequence model bundle (PyTorch parity + untouched local Sealed Holdout replay)
+    VerifySeq {
+        #[arg(long)]
+        seq_dir: PathBuf,
+        #[arg(long)]
+        bundle: PathBuf,
+        #[arg(long)]
+        report_out: PathBuf,
     },
 }
 
@@ -281,6 +302,91 @@ fn print_refinement_tables(report: &RefinementStudyReport) {
     }
 }
 
+fn print_sealed_seq_report(report: &SealedVerificationReport) {
+    println!(
+        "\n=== 0. PyTorch ↔ Pure-Rust 数值一致性与隔离回读 (Holdout: {} .. {}) ===",
+        report.holdout_split_date, report.eval_end_date
+    );
+    println!(
+        "校验向量数: {} | 最大绝对误差: {:.7} | Dev SHA256: {} | Sealed SHA256: {}",
+        report.parity_vectors_checked,
+        report.max_parity_abs_diff,
+        &report.dev_shard_sha256[..16],
+        &report.sealed_shard_sha256[..16]
+    );
+
+    println!("\n=== 1. 开发期滚动验证 (Purged Walk-Forward: Sep + Oct OOS, 扣 20bps) ===");
+    println!(
+        "{:<24} {:>5} {:>4} {:<12} {:>6} {:>7} {:>8} {:>9}",
+        "Model", "Side", "Hold", "Tier", "WF_N", "WF_Win", "WF_PF", "WF_EV20"
+    );
+    for w in &report.walk_forward_dev_summaries {
+        let s_str = if w.side > 0 { "LONG" } else { "SHORT" };
+        println!(
+            "{:<24} {:>5} {:>3}h {:<12} {:>6} {:>6.1}% {:>8.2} {:>+7.1}bp",
+            w.model_key,
+            s_str,
+            w.horizon_hours,
+            w.selectivity_tier,
+            w.wf_trades,
+            w.wf_win_rate_20bps * 100.0,
+            w.wf_profit_factor_20bps,
+            w.wf_ev_net_20bps,
+        );
+    }
+
+    println!(
+        "\n=== 2. 封存盲测集规则基线 vs 序列模型策略 ({} .. {}, 严禁接触训练) ===",
+        report.holdout_split_date, report.eval_end_date
+    );
+    println!(
+        "{:<42} {:>5} {:>4} {:>6} {:>7} {:>7} {:>7} {:>6} {:>9} {:>9}",
+        "Policy", "Side", "Hold", "N", "Win20%", "AvgWin", "AvgLos", "PF20", "EV_20bp", "EV_30bp"
+    );
+    for row in report
+        .sealed_rule_baselines
+        .iter()
+        .chain(report.sealed_model_policies.iter())
+    {
+        let s_str = if row.side > 0 { "LONG" } else { "SHORT" };
+        println!(
+            "{:<42} {:>5} {:>3}h {:>6} {:>6.1}% {:>5.0}bp {:>5.0}bp {:>6.2} {:>+7.1}bp {:>+7.1}bp",
+            row.label,
+            s_str,
+            row.horizon_hours,
+            row.trades,
+            row.win_rate_20bps * 100.0,
+            row.avg_win_bps,
+            row.avg_loss_bps,
+            row.profit_factor_20bps,
+            row.ev_net_20bps,
+            row.ev_net_30bps,
+        );
+    }
+
+    println!(
+        "\n=== 3. 封存盲测集双向时序组合验证 (最多 4 币并发, 无杠杆总敞口 <= 1.0x, 已实现损益回撤, 扣 20bps) ==="
+    );
+    println!(
+        "{:<50} {:>5} {:>5} {:>5} {:>7} {:>9} {:>8} {:>7} {:>6}",
+        "Portfolio", "Exec", "Long", "Shrt", "Win%", "NetRet", "RealDD", "Ret/DD", "AvgWt"
+    );
+    for p in &report.sealed_portfolios {
+        println!(
+            "{:<50} {:>5} {:>5} {:>5} {:>6.1}% {:>+8.2}% {:>7.2}% {:>7.2} {:>5.1}%",
+            p.portfolio_name,
+            p.executed_trades,
+            p.long_executed,
+            p.short_executed,
+            p.win_rate * 100.0,
+            p.compounded_return_pct,
+            p.realized_max_drawdown_pct,
+            p.return_to_realized_max_dd,
+            p.mean_weight_pct,
+        );
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -385,6 +491,33 @@ async fn main() -> Result<()> {
             fs::write(&report_out, serde_json::to_vec_pretty(&report)?)?;
             info!(report = %report_out.display(), "Wrote evaluation report JSON");
             print_summary_tables(&report);
+        }
+        Command::ExportSeq {
+            cache_dir,
+            out_dir,
+            holdout_split_date,
+        } => {
+            let manifest_path = cache_dir.join("collection_manifest.json");
+            let manifest: CollectionManifest = serde_json::from_slice(
+                &fs::read(&manifest_path)
+                    .with_context(|| format!("read {}", manifest_path.display()))?,
+            )?;
+            let split_date = NaiveDate::parse_from_str(&holdout_split_date, "%Y-%m-%d")
+                .context("invalid --holdout-split-date (expected YYYY-MM-DD)")?;
+            export_causal_sequence_shards(&cache_dir, &manifest, split_date, &out_dir)?;
+        }
+        Command::VerifySeq {
+            seq_dir,
+            bundle,
+            report_out,
+        } => {
+            let report = verify_frozen_bundle_on_sealed_holdout(&seq_dir, &bundle)?;
+            if let Some(parent) = report_out.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&report_out, serde_json::to_vec_pretty(&report)?)?;
+            info!(report = %report_out.display(), "Wrote sealed verification report JSON");
+            print_sealed_seq_report(&report);
         }
     }
     Ok(())

@@ -2,7 +2,7 @@
 
 Date: 2026-12-02 (Asia/Shanghai).
 
-Status: Offline historical event-study and purged out-of-sample refinement report. This report records verified public-archive evidence from [`binance_vision_oi_study.rs`](../../rust_hft/tools/collector/src/binance_vision_oi_study.rs) and [`binance-vision-oi-study.rs`](../../rust_hft/tools/collector/src/bin/binance-vision-oi-study.rs). It is not a CEX Campaign winner, sealed holdout claim, or live deployment authorization.
+Status: Offline historical event-study and purged out-of-sample refinement report (superseded on `metrics` timestamp alignment by [`2026-12-02-oi-volatility-sequence-ml-study.md`](2026-12-02-oi-volatility-sequence-ml-study.md): subsequent ML weight auditing proved Binance `metrics.create_time` labels the 5m bucket open `[T, T+5m)`, requiring `available_time_ms = create_time + 5m` now enforced in [`binance_vision_oi_study.rs`](../../rust_hft/tools/collector/src/binance_vision_oi_study.rs)). It is not a CEX Campaign winner, sealed holdout claim, or live deployment authorization.
 
 ## Summary of Results
 
