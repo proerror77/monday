@@ -14,6 +14,10 @@ Current architecture and ADRs live in:
 - [AX agent execution ADR](../architecture/ADR-0003-ax-agent-execution.md)
   records the 2026-09-25 decision not to adopt AX. Parallel slices use
   `task-batch`. The [workflow](ax-workflow.md) remains the research handoff.
+- [Monday V3 Ontology ADR](../architecture/ADR-0004-monday-v3-palantir-ontology-architecture.md)
+  defines the dual-tier Palantir-style Ontology control plane (Semantic,
+  Kinetic, Dynamic AI Gateway, Mandatory Markings, and off-hot-path Runtime
+  Digital Twin) while preserving Monday's deterministic static Rust hot path.
 - [Research contracts](../research/) for Campaign workflows, evaluation,
   holding/accounting and training; use only the files relevant to the task.
 

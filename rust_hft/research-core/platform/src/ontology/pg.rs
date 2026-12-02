@@ -33,10 +33,32 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx_core::{query::query, row::Row, transaction::Transaction};
 use sqlx_postgres::{PgPool, Postgres};
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    future::Future,
+    pin::Pin,
+    sync::Arc,
+};
 
 pub const ONTOLOGY_PROJECTION_MIGRATION: &str = include_str!("../../sql/ontology_projection.sql");
 pub const ONTOLOGY_ACTIONS_MIGRATION: &str = include_str!("../../sql/ontology_actions.sql");
+
+pub type PauseFuture<'a> = Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>>;
+
+/// Controlled runtime de-escalation bridge for Phase 4 (`RequestRuntimePause` only).
+/// `RequestRuntimeResume` intentionally has no in-band RPC because `hft_control.proto`
+/// permanently omits `ResumeTrading`; resuming requires a newly signed DeploymentEnvelope
+/// and governed process restart.
+pub trait RuntimeControlBridge: Send + Sync {
+    /// Dispatch an authenticated, idempotent pause request for `runtime_instance_rid`
+    /// and return a 64-hex SHA-256 receipt digest proving runtime acknowledgement.
+    fn pause_runtime<'a>(
+        &'a self,
+        runtime_instance_rid: &'a Rid,
+        reason: &'a str,
+        idempotency_key: &'a str,
+    ) -> PauseFuture<'a>;
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectionSummary {
@@ -48,11 +70,15 @@ pub struct ProjectionSummary {
 #[derive(Clone)]
 pub struct OntologyLedger {
     pool: PgPool,
+    runtime_bridge: Option<Arc<dyn RuntimeControlBridge>>,
 }
 
 impl OntologyLedger {
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            runtime_bridge: None,
+        }
     }
 
     /// Share the canonical `Ledger` PostgreSQL pool without opening a second pool
@@ -60,7 +86,15 @@ impl OntologyLedger {
     pub fn from_ledger(ledger: &Ledger) -> Self {
         Self {
             pool: ledger.pool.clone(),
+            runtime_bridge: None,
         }
+    }
+
+    /// Attach a verified runtime de-escalation bridge so `RequestRuntimePause`
+    /// executes through the 2-phase recoverable `reserved -> applied` state machine.
+    pub fn with_runtime_bridge(mut self, bridge: Arc<dyn RuntimeControlBridge>) -> Self {
+        self.runtime_bridge = Some(bridge);
+        self
     }
 
     pub fn pool(&self) -> &PgPool {
@@ -871,6 +905,29 @@ impl OntologyLedger {
         Ok(())
     }
 
+    async fn mark_audit_applied_with_receipt(
+        &self,
+        tenant: &str,
+        action_id: &str,
+        receipt_sha256: &str,
+    ) -> Result<()> {
+        ensure!(
+            crate::valid_digest(receipt_sha256),
+            "runtime pause bridge returned invalid receipt digest"
+        );
+        query(
+            "UPDATE ontology.action_audits
+             SET status = 'applied', receipt_sha256 = $3
+             WHERE tenant = $1 AND action_id = $2 AND status = 'reserved'",
+        )
+        .bind(tenant)
+        .bind(action_id)
+        .bind(receipt_sha256)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     async fn check_action_preconditions(
         &self,
         clearance: &PrincipalClearance,
@@ -907,6 +964,19 @@ impl OntologyLedger {
                 clearance.principal_id,
                 action_type.as_str()
             );
+            if matches!(request.params, ActionParams::RequestRuntimeResume { .. }) {
+                bail!(
+                    "request_runtime_resume is permanently disabled over in-band RPC; issue a signed DeploymentEnvelope and restart"
+                );
+            }
+            if existing.status == ActionStatus::Reserved
+                && matches!(request.params, ActionParams::RequestRuntimePause { .. })
+            {
+                ensure!(
+                    self.runtime_bridge.is_some(),
+                    "runtime control bridge is not configured for request_runtime_pause"
+                );
+            }
             return Ok(combined_markings);
         }
 
@@ -968,13 +1038,17 @@ impl OntologyLedger {
                     "campaign freeze proposal requires M:DATA_DEV view"
                 );
             }
-            ActionParams::RequestRuntimePause { .. }
-            | ActionParams::RequestRuntimeResume { .. } => {
-                // Fail closed until Phase 4 wires a verified runtime control consumer;
-                // never report `Applied` for an unconsumed runtime control intent.
+            ActionParams::RequestRuntimePause { .. } => {
+                ensure!(
+                    self.runtime_bridge.is_some(),
+                    "runtime control bridge is not configured for request_runtime_pause"
+                );
+            }
+            ActionParams::RequestRuntimeResume { .. } => {
+                // `hft_control.proto` permanently omits `ResumeTrading`; runtime resume
+                // requires a newly signed DeploymentEnvelope and governed process restart.
                 bail!(
-                    "runtime control action {} is disabled until Phase 4 runtime control bridge is integrated",
-                    action_type.as_str()
+                    "request_runtime_resume is permanently disabled over in-band RPC; issue a signed DeploymentEnvelope and restart"
                 );
             }
             _ => {}
@@ -1254,6 +1328,79 @@ impl OntologyLedger {
                 audit.status = ActionStatus::Applied;
                 return Ok(audit);
             }
+            ActionParams::RequestRuntimePause {
+                runtime_instance_rid,
+                reason,
+            } => {
+                let bridge = self.runtime_bridge.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "runtime control bridge is not configured for request_runtime_pause"
+                    )
+                })?;
+                let mut audit = match existing_audit {
+                    Some(reserved) => reserved,
+                    None => {
+                        let reserved = ActionAuditRecord {
+                            schema: SCHEMA_VERSION,
+                            tenant: clearance.tenant.clone(),
+                            action_id,
+                            action_type,
+                            principal_id: clearance.principal_id.clone(),
+                            principal_role: clearance.role,
+                            idempotency_key: request.idempotency_key.clone(),
+                            params_sha256: params_sha256.clone(),
+                            status: ActionStatus::Reserved,
+                            markings: audit_markings,
+                            target_rids,
+                            affected_rids: vec![runtime_instance_rid.clone()],
+                            receipt_sha256: None,
+                            created_at_ms: now_ms,
+                            payload: serde_json::to_value(&request.params)?,
+                        };
+                        let mut tx = self.pool.begin().await?;
+                        Self::lock_expected_revisions_tx(
+                            &mut tx,
+                            clearance,
+                            &request.expected_revisions,
+                        )
+                        .await?;
+                        let claimed = Self::insert_audit_tx(&mut tx, &reserved).await?;
+                        if !claimed {
+                            tx.rollback().await?;
+                            let existing = self
+                                .fetch_existing_audit(
+                                    &clearance.tenant,
+                                    action_type,
+                                    &request.idempotency_key,
+                                )
+                                .await?
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!("concurrent audit conflict disappeared")
+                                })?;
+                            Self::verify_replay_match(clearance, &existing, &params_sha256)?;
+                            if existing.status != ActionStatus::Reserved {
+                                return Ok(existing);
+                            }
+                            existing
+                        } else {
+                            tx.commit().await?;
+                            reserved
+                        }
+                    }
+                };
+                let pause_receipt = bridge
+                    .pause_runtime(runtime_instance_rid, reason, &request.idempotency_key)
+                    .await?;
+                self.mark_audit_applied_with_receipt(
+                    &clearance.tenant,
+                    &audit.action_id,
+                    &pause_receipt,
+                )
+                .await?;
+                audit.status = ActionStatus::Applied;
+                audit.receipt_sha256 = Some(pause_receipt);
+                return Ok(audit);
+            }
             _ => {}
         }
 
@@ -1387,15 +1534,15 @@ impl OntologyLedger {
                 receipt_sha256 = Some(params_sha256.clone());
                 status = ActionStatus::PendingApproval;
             }
-            ActionParams::RequestRuntimePause { .. }
-            | ActionParams::RequestRuntimeResume { .. } => {
+            ActionParams::RequestRuntimeResume { .. } => {
                 bail!(
-                    "runtime control action {} is disabled until Phase 4 runtime control bridge is integrated",
-                    action_type.as_str()
+                    "request_runtime_resume is permanently disabled over in-band RPC; issue a signed DeploymentEnvelope and restart"
                 );
             }
-            ActionParams::SubmitResearchRun { .. } | ActionParams::CancelComputeTask { .. } => {
-                unreachable!("handled in pre-reserved external ledger path above");
+            ActionParams::SubmitResearchRun { .. }
+            | ActionParams::CancelComputeTask { .. }
+            | ActionParams::RequestRuntimePause { .. } => {
+                unreachable!("handled in pre-reserved external dispatch path above");
             }
         }
 

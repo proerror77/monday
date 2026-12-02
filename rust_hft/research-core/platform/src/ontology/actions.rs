@@ -212,9 +212,13 @@ impl ActionParams {
                     Rid::new(ObjectType::DeploymentEnvelope, env_id)?;
                 }
                 ensure!(
-                    matches!(snapshot.mode.as_str(), "paper" | "shadow" | "live_small")
-                        && matches!(snapshot.state.as_str(), "active" | "paused" | "emergency")
-                        && valid_digest(&snapshot.policy_hash)
+                    matches!(
+                        snapshot.mode.as_str(),
+                        "quotes_only" | "paper" | "shadow" | "live_small"
+                    ) && matches!(
+                        snapshot.state.as_str(),
+                        "active" | "degraded" | "paused" | "emergency"
+                    ) && valid_digest(&snapshot.policy_hash)
                         && snapshot.revision >= 0
                         && snapshot.observed_at_ms >= 0,
                     "invalid record_runtime_twin_snapshot parameters"
