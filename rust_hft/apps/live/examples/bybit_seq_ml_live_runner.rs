@@ -807,19 +807,23 @@ async fn cancel_symbol_orders(
     venue_state: &mut VenueReconciledState,
     sym: &str,
     orders_cancelled: &mut u64,
-) {
+) -> bool {
     let to_cancel: Vec<String> = venue_state
         .open_orders
         .iter()
         .filter(|o| o.symbol == sym)
         .map(|o| o.order_id.clone())
         .collect();
+    let mut all_ok = true;
     for oid in to_cancel {
         if client.cancel_single_order(sym, &oid).await.is_ok() {
             *orders_cancelled += 1;
             venue_state.open_orders.retain(|x| x.order_id != oid);
+        } else {
+            all_ok = false;
         }
     }
+    all_ok
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1692,10 +1696,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     } else if st.peak_upnl_bps >= trail_arm
                                         && upnl_bps <= st.peak_upnl_bps - giveback
                                     {
-                                        urgent_ioc_reason = Some(format!(
-                                            "Crypto移动止盈触发(峰值{:+.1}bp 回撤至{:+.1}bp)",
-                                            st.peak_upnl_bps, upnl_bps
-                                        ));
+                                        if upnl_bps <= 5.0 {
+                                            urgent_ioc_reason = Some(format!(
+                                                "Crypto移动止盈保底IOC(峰值{:+.1}bp 回撤至{:+.1}bp)",
+                                                st.peak_upnl_bps, upnl_bps
+                                            ));
+                                        } else {
+                                            start_maker_exit_reason = Some(format!(
+                                                "Crypto移动止盈Maker追单(峰值{:+.1}bp 回撤至{:+.1}bp)",
+                                                st.peak_upnl_bps, upnl_bps
+                                            ));
+                                        }
                                     } else if age_ms >= MAX_HOLD_MS {
                                         start_maker_exit_reason = Some("达到20分钟最大持仓超时平仓".into());
                                     } else if age_ms >= 90_000
@@ -1768,18 +1779,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                             }
 
-                            // Drive active Reduce-Only Maker Chase at BBO (escalate to IOC only after 15s on max-hold!)
+                            // Drive active Reduce-Only Maker Chase at BBO (escalate to IOC after 15s unfilled!)
                             if let Some(ch) = st.active_chase.clone() {
                                 if ch.reduce_only {
-                                    if age_ms >= MAX_HOLD_MS
-                                        && ts.saturating_sub(ch.started_ms) >= EXIT_CHASE_ESCALATE_MS
+                                    if ts.saturating_sub(ch.started_ms) >= EXIT_CHASE_ESCALATE_MS
                                     {
+                                        let esc_reason = format!(
+                                            "{} (Maker追单15s未成交升级IOC)",
+                                            ch.reason
+                                        );
                                         let _ = emergency_flatten_symbol(
                                             client,
                                             &mut venue_state,
                                             &st.spec,
                                             pos.signed_qty,
-                                            "超时Maker平仓15s未成交升级IOC",
+                                            &esc_reason,
                                             &mut orders_cancelled,
                                             &mut emergency_flattens,
                                             &ui,
@@ -1960,20 +1974,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     .cloned();
                                 let need_replace = match existing {
                                     None => true,
-                                    Some(o) => {
+                                    Some(ref o) => {
                                         (o.price - target_px).abs() >= 0.5 * st.spec.tick_size
                                             && ts.saturating_sub(ch.last_requote_ms)
                                                 >= MIN_REQUOTE_MS
                                     }
                                 };
                                 if need_replace && target_px > 0.0 {
-                                    cancel_symbol_orders(
+                                    let had_existing = existing.is_some();
+                                    let cancelled_cleanly = cancel_symbol_orders(
                                         client,
                                         &mut venue_state,
                                         &sym,
                                         &mut orders_cancelled,
                                     )
                                     .await;
+                                    if had_existing && !cancelled_cleanly {
+                                        // Prior entry order may have already filled on exchange; wait for next reconcile instead of double-sizing!
+                                        st.active_chase = None;
+                                        continue;
+                                    }
                                     // Dynamically scale order clip & live leverage ceiling to actual real-time equity
                                     // (supports starting at $100 and seamlessly scaling when +$100 top-up arrives!)
                                     let eq_now = venue_state.current_equity_usd.max(50.0);
