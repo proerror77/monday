@@ -365,11 +365,11 @@ fn print_sealed_seq_report(report: &SealedVerificationReport) {
     }
 
     println!(
-        "\n=== 3. 封存盲测集双向时序组合验证 (最多 4 币并发, 无杠杆总敞口 <= 1.0x, 扣 20bps) ==="
+        "\n=== 3. 封存盲测集双向时序组合验证 (最多 4 币并发, 无杠杆总敞口 <= 1.0x, 已实现损益回撤, 扣 20bps) ==="
     );
     println!(
         "{:<50} {:>5} {:>5} {:>5} {:>7} {:>9} {:>8} {:>7} {:>6}",
-        "Portfolio", "Exec", "Long", "Shrt", "Win%", "NetRet", "MaxDD", "Ret/DD", "AvgWt"
+        "Portfolio", "Exec", "Long", "Shrt", "Win%", "NetRet", "RealDD", "Ret/DD", "AvgWt"
     );
     for p in &report.sealed_portfolios {
         println!(
@@ -380,8 +380,8 @@ fn print_sealed_seq_report(report: &SealedVerificationReport) {
             p.short_executed,
             p.win_rate * 100.0,
             p.compounded_return_pct,
-            p.max_drawdown_pct,
-            p.return_to_max_dd,
+            p.realized_max_drawdown_pct,
+            p.return_to_realized_max_dd,
             p.mean_weight_pct,
         );
     }

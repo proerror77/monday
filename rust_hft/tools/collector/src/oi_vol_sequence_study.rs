@@ -27,7 +27,7 @@ use parquet::file::writer::{SerializedFileWriter, SerializedRowGroupWriter};
 use parquet::schema::parser::parse_message_type;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
@@ -451,10 +451,10 @@ fn simulate_gap_aware_stop_hold(
         let bar = slots[signal_idx + step].perp?;
         let avail_ms = slots[signal_idx + step].available_time_ms;
         if side > 0 {
-            let bar_mae = ((entry_price - bar.low) / entry_price * 10_000.0).max(0.0);
-            worst_adverse_bps = worst_adverse_bps.max(bar_mae);
             if bar.low <= stop_price {
                 let exec_px = bar.open.min(stop_price);
+                let stop_mae = ((entry_price - exec_px) / entry_price * 10_000.0).max(0.0);
+                worst_adverse_bps = worst_adverse_bps.max(stop_mae);
                 let gross_bps = (exec_px / entry_price - 1.0) * 10_000.0;
                 return Some(GapAwareOutcome {
                     net_ret_bps: gross_bps - cost_bps,
@@ -462,11 +462,13 @@ fn simulate_gap_aware_stop_hold(
                     exit_avail_ms: avail_ms,
                 });
             }
-        } else {
-            let bar_mae = ((bar.high - entry_price) / entry_price * 10_000.0).max(0.0);
+            let bar_mae = ((entry_price - bar.low) / entry_price * 10_000.0).max(0.0);
             worst_adverse_bps = worst_adverse_bps.max(bar_mae);
+        } else {
             if bar.high >= stop_price {
                 let exec_px = bar.open.max(stop_price);
+                let stop_mae = ((exec_px - entry_price) / entry_price * 10_000.0).max(0.0);
+                worst_adverse_bps = worst_adverse_bps.max(stop_mae);
                 let gross_bps = (entry_price - exec_px) / entry_price * 10_000.0;
                 return Some(GapAwareOutcome {
                     net_ret_bps: gross_bps - cost_bps,
@@ -474,6 +476,8 @@ fn simulate_gap_aware_stop_hold(
                     exit_avail_ms: avail_ms,
                 });
             }
+            let bar_mae = ((bar.high - entry_price) / entry_price * 10_000.0).max(0.0);
+            worst_adverse_bps = worst_adverse_bps.max(bar_mae);
         }
     }
 
@@ -1873,8 +1877,8 @@ pub struct SealedPortfolioEvalRow {
     pub skipped_capacity: usize,
     pub win_rate: f64,
     pub compounded_return_pct: f64,
-    pub max_drawdown_pct: f64,
-    pub return_to_max_dd: f64,
+    pub realized_max_drawdown_pct: f64,
+    pub return_to_realized_max_dd: f64,
     pub mean_weight_pct: f64,
 }
 
@@ -2006,7 +2010,6 @@ fn simulate_volatility_targeted_portfolio(
     struct ActiveSlot {
         symbol_rank: u32,
         exit_avail_ms: i64,
-        weight_at_entry: f64,
         locked_notional: f64,
         net_ret_frac: f64,
     }
@@ -2062,8 +2065,9 @@ fn simulate_volatility_targeted_portfolio(
             skipped += 1;
             continue;
         }
-        let used_weight: f64 = active.iter().map(|p| p.weight_at_entry).sum();
-        let free_weight = (1.0 - used_weight).max(0.0);
+        let open_notional: f64 = active.iter().map(|p| p.locked_notional).sum();
+        let free_notional = (equity - open_notional).max(0.0);
+        let free_weight = free_notional / equity.max(1e-9);
         if free_weight < 0.02 {
             skipped += 1;
             continue;
@@ -2078,8 +2082,7 @@ fn simulate_volatility_targeted_portfolio(
         active.push(ActiveSlot {
             symbol_rank: c.symbol_rank,
             exit_avail_ms: c.exit_avail_ms,
-            weight_at_entry: w,
-            locked_notional: equity * w,
+            locked_notional: (equity * w).min(free_notional),
             net_ret_frac: c.net_ret_bps / 10_000.0,
         });
         executed += 1;
@@ -2111,8 +2114,8 @@ fn simulate_volatility_targeted_portfolio(
             0.0
         },
         compounded_return_pct: ret_pct,
-        max_drawdown_pct: dd_pct,
-        return_to_max_dd: ret_dd,
+        realized_max_drawdown_pct: dd_pct,
+        return_to_realized_max_dd: ret_dd,
         mean_weight_pct: if executed > 0 {
             (weight_sum / (executed as f64)) * 100.0
         } else {
@@ -2140,10 +2143,14 @@ pub fn verify_frozen_bundle_on_sealed_holdout(
         );
     }
 
-    // 1. Verify numerical float parity between PyTorch and pure-Rust forward pass
+    // 1. Verify numerical float parity between PyTorch and pure-Rust forward pass for EVERY model
+    if bundle.models.is_empty() {
+        bail!("bundle contains zero models");
+    }
     if bundle.parity_vectors.is_empty() {
         bail!("bundle contains zero parity_vectors; refusing unverified inference");
     }
+    let mut verified_model_keys: BTreeSet<String> = BTreeSet::new();
     let mut max_diff = 0.0_f32;
     for pv in &bundle.parity_vectors {
         let model = bundle
@@ -2165,6 +2172,12 @@ pub fn verify_frozen_bundle_on_sealed_holdout(
                 );
             }
             max_diff = max_diff.max(d);
+        }
+        verified_model_keys.insert(pv.model_key.clone());
+    }
+    for mkey in bundle.models.keys() {
+        if !verified_model_keys.contains(mkey) {
+            bail!("model {mkey} in bundle lacks any verified PyTorch parity reference vector");
         }
     }
 
@@ -2583,6 +2596,223 @@ mod tests {
         assert!(p_tcn.score.is_finite() && p_tcn.mae_atr > 0.15);
         assert!(p_gt.score.is_finite() && p_gt.mae_atr > 0.15);
         seq_a.clear();
+        Ok(())
+    }
+
+    #[test]
+    fn stop_truncates_mae_and_portfolio_enforces_current_equity_notional_cap() -> Result<()> {
+        use crate::binance_vision_oi_study::Kline5m;
+
+        // 1. Long enters at 100.0, stop at 98.0 (-200 bps); bar drops to 90.0 (-1000 bps).
+        //    MAE must truncate at executable stop price 98.0 (200 bps), excluding post-stop move to 90.0.
+        let slots = vec![
+            AlignedSlot5m {
+                available_time_ms: 300_000,
+                perp: Some(Kline5m {
+                    open_time_ms: 0,
+                    open: 100.0,
+                    high: 101.0,
+                    low: 99.0,
+                    close: 100.0,
+                    quote_volume: 1e6,
+                    taker_buy_quote_volume: 5e5,
+                }),
+                ..AlignedSlot5m::default()
+            },
+            AlignedSlot5m {
+                available_time_ms: 600_000,
+                perp: Some(Kline5m {
+                    open_time_ms: 300_000,
+                    open: 100.0,
+                    high: 100.5,
+                    low: 90.0,
+                    close: 92.0,
+                    quote_volume: 1e6,
+                    taker_buy_quote_volume: 4e5,
+                }),
+                ..AlignedSlot5m::default()
+            },
+            AlignedSlot5m {
+                available_time_ms: 900_000,
+                perp: Some(Kline5m {
+                    open_time_ms: 600_000,
+                    open: 92.0,
+                    high: 93.0,
+                    low: 91.0,
+                    close: 92.5,
+                    quote_volume: 1e6,
+                    taker_buy_quote_volume: 5e5,
+                }),
+                ..AlignedSlot5m::default()
+            },
+        ];
+        let out = simulate_gap_aware_stop_hold(&slots, 0, 1, 0.02, 2, 20.0).expect("outcome");
+        assert!((out.mae_bps - 200.0).abs() < 1e-6);
+        assert!((out.net_ret_bps - (-220.0)).abs() < 1e-6);
+
+        // Short enters at 100.0, stop at 102.0 (+200 bps); bar spikes to 110.0 (+1000 bps).
+        let short_slots = vec![
+            slots[0],
+            AlignedSlot5m {
+                available_time_ms: 600_000,
+                perp: Some(Kline5m {
+                    open_time_ms: 300_000,
+                    open: 100.0,
+                    high: 110.0,
+                    low: 99.5,
+                    close: 108.0,
+                    quote_volume: 1e6,
+                    taker_buy_quote_volume: 6e5,
+                }),
+                ..AlignedSlot5m::default()
+            },
+            slots[2],
+        ];
+        let short_out =
+            simulate_gap_aware_stop_hold(&short_slots, 0, -1, 0.02, 2, 20.0).expect("short");
+        assert!((short_out.mae_bps - 200.0).abs() < 1e-6);
+        assert!((short_out.net_ret_bps - (-220.0)).abs() < 1e-6);
+
+        // 2. Portfolio capacity: 4 positions of 25% (=0.25 notional each) open at t=1000;
+        //    slot 0 loses -20% at t=2000 -> equity drops from 1.00 to 0.95 while 0.75 notional stays open.
+        //    Remaining free notional at t=2500 must be 0.95 - 0.75 = 0.20 (NOT 0.25 * 0.95 = 0.2375!).
+        let cands = vec![
+            PortfolioCandidateTrade {
+                symbol_rank: 0,
+                side: 1,
+                entry_avail_ms: 1_000,
+                exit_avail_ms: 2_000,
+                rank_score: 4.0,
+                effective_stop_bps: 100.0,
+                confidence_scale: 1.0,
+                net_ret_bps: -2_000.0, // -20%
+            },
+            PortfolioCandidateTrade {
+                symbol_rank: 1,
+                side: 1,
+                entry_avail_ms: 1_000,
+                exit_avail_ms: 5_000,
+                rank_score: 3.0,
+                effective_stop_bps: 100.0,
+                confidence_scale: 1.0,
+                net_ret_bps: 0.0,
+            },
+            PortfolioCandidateTrade {
+                symbol_rank: 2,
+                side: 1,
+                entry_avail_ms: 1_000,
+                exit_avail_ms: 5_000,
+                rank_score: 2.0,
+                effective_stop_bps: 100.0,
+                confidence_scale: 1.0,
+                net_ret_bps: 0.0,
+            },
+            PortfolioCandidateTrade {
+                symbol_rank: 3,
+                side: 1,
+                entry_avail_ms: 1_000,
+                exit_avail_ms: 5_000,
+                rank_score: 1.0,
+                effective_stop_bps: 100.0,
+                confidence_scale: 1.0,
+                net_ret_bps: 0.0,
+            },
+            PortfolioCandidateTrade {
+                symbol_rank: 4,
+                side: 1,
+                entry_avail_ms: 2_500,
+                exit_avail_ms: 5_000,
+                rank_score: 5.0,
+                effective_stop_bps: 100.0,
+                confidence_scale: 1.0,
+                net_ret_bps: 1_000.0, // +10% on max 0.20 free notional -> +0.02 -> final equity = 0.97 (-3.00%)
+            },
+        ];
+        let row = simulate_volatility_targeted_portfolio("cap_test", cands, 0.05, 0.25, 4);
+        assert_eq!(row.executed_trades, 5);
+        assert!((row.compounded_return_pct - (-3.0)).abs() < 1e-6);
+        assert!((row.realized_max_drawdown_pct - 5.0).abs() < 1e-6);
+
+        // 3. Per-model parity check: bundle with 2 models ("m1", "m2") where parity_vectors only
+        //    covers "m1" must fail closed before scoring holdout records.
+        let dir = tempfile::tempdir()?;
+        let sealed_path = dir.path().join("sealed.seqbin");
+        let sealed_sha = write_sequence_shard(&sealed_path, &[])?;
+        let exp_manifest = SequenceExportManifest {
+            schema: "monday.oi_vol_seq_export.v1".to_string(),
+            source_collection_manifest_sha256: "a".repeat(64),
+            eval_start_date: "2026-08-01".to_string(),
+            holdout_split_date: "2026-11-01".to_string(),
+            eval_end_date: "2026-11-30".to_string(),
+            embargo_hours: 4.0,
+            seq_len: SEQ_LEN,
+            seq_channels: SEQ_CHANNELS,
+            channel_names: Vec::new(),
+            dev_records: 0,
+            dev_long_records: 0,
+            dev_short_records: 0,
+            purged_straddling_records: 0,
+            sealed_records: 0,
+            sealed_long_records: 0,
+            sealed_short_records: 0,
+            dev_shard_filename: "dev.seqbin".to_string(),
+            dev_shard_sha256: "b".repeat(64),
+            sealed_shard_filename: "sealed.seqbin".to_string(),
+            sealed_shard_sha256: sealed_sha,
+            panel_parquet_filename: "panel.parquet".to_string(),
+            panel_parquet_rows: 0,
+            panel_parquet_sha256: "c".repeat(64),
+            dev_parquet_filename: "dev.parquet".to_string(),
+            dev_parquet_sha256: "d".repeat(64),
+            sealed_parquet_filename: "sealed.parquet".to_string(),
+            sealed_parquet_sha256: "e".repeat(64),
+        };
+        fs::write(
+            dir.path().join("seq_export_manifest.json"),
+            serde_json::to_vec(&exp_manifest)?,
+        )?;
+        let ridge_member = RidgeMember {
+            scaler: ChannelScalerParams {
+                mean: vec![0.0; SEQ_CHANNELS],
+                std: vec![1.0; SEQ_CHANNELS],
+            },
+            edge_linear: dummy_linear(4 * SEQ_CHANNELS + 6, 1, 0.0),
+            mae_linear: dummy_linear(4 * SEQ_CHANNELS + 6, 1, 0.0),
+            win_linear: dummy_linear(4 * SEQ_CHANNELS + 6, 1, 0.0),
+        };
+        let raw_zero = vec![0.0_f32; SEQ_LEN * SEQ_CHANNELS];
+        let expected_m1 = ridge_member.forward(&raw_zero)?;
+        let mut models = BTreeMap::new();
+        models.insert(
+            "m1".to_string(),
+            FrozenEnsembleArch::Ridge {
+                members: vec![ridge_member.clone()],
+            },
+        );
+        models.insert(
+            "m2".to_string(),
+            FrozenEnsembleArch::Ridge {
+                members: vec![ridge_member],
+            },
+        );
+        let bundle = FrozenSeqModelBundleV1 {
+            schema: "monday.frozen_seq_model_bundle.v1".to_string(),
+            dev_shard_sha256: "b".repeat(64),
+            seeds: vec![7],
+            models,
+            frozen_policies: Vec::new(),
+            walk_forward_summaries: Vec::new(),
+            parity_vectors: vec![ParityCheckVector {
+                model_key: "m1".to_string(),
+                raw_seq_flat: raw_zero,
+                expected: expected_m1,
+            }],
+        };
+        let bundle_path = dir.path().join("bundle.json");
+        fs::write(&bundle_path, serde_json::to_vec(&bundle)?)?;
+        let err = verify_frozen_bundle_on_sealed_holdout(dir.path(), &bundle_path)
+            .expect_err("unverified m2 must fail closed");
+        assert!(err.to_string().contains("m2"));
         Ok(())
     }
 }
