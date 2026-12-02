@@ -95,6 +95,10 @@ pub fn project_published_view(
     let spec_id = view.spec.id()?;
     let manifest_sha256 = identity(view)?;
     ensure!(
+        valid_digest(&view.prepared_id),
+        "invalid prepared_id physical ClickHouse generation"
+    );
+    ensure!(
         valid_digest(source_receipt_sha256) && view.source_receipt_sha256 == source_receipt_sha256,
         "source_receipt_sha256 mismatch for PublishedView projection"
     );
@@ -145,13 +149,12 @@ pub fn project_published_view(
         observed_at_ms,
     )?;
 
+    // Bind ClickHouse `research.prepared_features.view_id` directly to the physical
+    // generation (`view.prepared_id`) used by `clickhouse.rs::query`.
     let ts = TimeSeriesBinding {
         rid: view_rid,
         table_name: "research.prepared_features".to_string(),
-        series_key: format!(
-            "{}:{}:{}",
-            view.spec.venue, view.spec.instrument, manifest_sha256
-        ),
+        series_key: view.prepared_id.clone(),
         metric_names: view.spec.feature_names.clone(),
     };
     ts.validate()?;

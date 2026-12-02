@@ -62,6 +62,8 @@ impl OntologyLedger {
             .map(|i| i.as_str().to_string())
             .collect();
         let markings = obj.markings.as_pg_array();
+        let allow_state_mutation =
+            !obj.object_type.is_content_addressed() || obj.object_type == ObjectType::ComputeTask;
         let result = query(
             "INSERT INTO ontology.objects (tenant, rid, object_type, plane, interfaces, markings, content_sha256, revision, observed_at_ms, properties)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
@@ -72,7 +74,7 @@ impl OntologyLedger {
              WHERE ontology.objects.markings = EXCLUDED.markings
                AND ontology.objects.content_sha256 IS NOT DISTINCT FROM EXCLUDED.content_sha256
                AND (
-                 EXCLUDED.revision > ontology.objects.revision
+                 ($11::boolean AND EXCLUDED.revision > ontology.objects.revision)
                  OR (
                    EXCLUDED.revision = ontology.objects.revision
                    AND ontology.objects.properties = EXCLUDED.properties
@@ -89,6 +91,7 @@ impl OntologyLedger {
         .bind(obj.revision)
         .bind(obj.observed_at_ms)
         .bind(&obj.properties)
+        .bind(allow_state_mutation)
         .execute(&mut **tx)
         .await?;
         ensure!(

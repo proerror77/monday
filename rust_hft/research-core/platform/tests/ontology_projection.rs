@@ -478,6 +478,13 @@ fn end_to_end_five_plane_lineage_and_holdout_marking_isolation() {
         .time_series_binding(&agent, &rt_rid)
         .unwrap()
         .is_none());
+    let dev_view_rid = Rid::new(ObjectType::CexDataView, identity(&dev_view).unwrap()).unwrap();
+    let dev_view_ts = store
+        .time_series_binding(&agent, &dev_view_rid)
+        .unwrap()
+        .expect("dev view ClickHouse time-series binding");
+    assert_eq!(dev_view_ts.table_name, "research.prepared_features");
+    assert_eq!(dev_view_ts.series_key, dev_view.prepared_id);
 
     // Interface search returns CexDataView filtered by markings.
     let agent_views = store
