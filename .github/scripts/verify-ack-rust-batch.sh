@@ -2,7 +2,7 @@
 # Called only after the receipt signature and producer identity are verified.
 ack_verify_rust_batch() {
   local receipt=$1 selected=$2 expected='{}' flag value required
-  for flag in loop handoff json ondo collector control focused toolchain clippy_loop clippy_handoff owning_packages loop_packages; do
+  for flag in loop handoff json collector control focused toolchain clippy_loop clippy_handoff owning_packages loop_packages; do
     value=$(awk -F= -v key="$flag" '$1==key {print $2}' "$selected")
     if [[ $flag == *_packages ]]; then
       [[ $value =~ ^(,,|,([A-Za-z0-9_-]+,)+)$ ]] || return 1
@@ -12,7 +12,7 @@ ack_verify_rust_batch() {
       expected=$(jq -c --arg key "$flag" --argjson value "$value" '.+{($key):$value}' <<<"$expected")
     fi
   done
-  required=$(jq -c '["collector","loop","owning","handoff","json","ondo","control","focused","clippy_loop","clippy_handoff"] |
+  required=$(jq -c '["collector","loop","owning","handoff","json","control","focused","clippy_loop","clippy_handoff"] |
     map(. as $stage | select(if $stage=="owning" then $scope.owning_packages!=",," else $scope[$stage]==true end))' --argjson scope "$expected" <<<null)
   jq -e --argjson expected "$expected" --argjson required "$required" '
     .profile=="ci-rust" and .terminal_result=="success" and

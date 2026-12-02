@@ -9,18 +9,14 @@ description = "CLI host crate for the Ploy strategy runner"
 
 [features]
 default = ["lean-replay"]
-full = ["ops", "run-full"]
+full = ["run-full"]
 lean-backtest = ["ploy-strategy-runtime/backtest-db"]
 lean-replay = ["ploy-strategy-runtime/replay"]
-ops = ["dep:ploy-market-data", "dep:sqlx-core", "dep:sqlx-postgres", "ploy-market-data/live"]
 run-full = ["ploy-strategy-runtime/full"]
 
 [dependencies]
 ploy-deployments.workspace = true
-ploy-market-data = { path = "../ploy-market-data", optional = true, default-features = false }
 ploy-strategy-bundles = { path = "../ploy-strategy-bundles", default-features = false }
 ploy-strategy-runtime = { path = "../ploy-strategy-runtime", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
-sqlx-core = { workspace = true, optional = true }
-sqlx-postgres = { workspace = true, optional = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

@@ -100,13 +100,7 @@ impl CommandHandler for SystemCommandHandler {
             Command::GetStatus => {
                 let runtime = self.runtime.lock().await;
                 let account_view = runtime.get_account_view().await;
-                let model_version = runtime.config.strategies.iter().find_map(|strategy| {
-                    if let crate::StrategyParams::Onnx { model_version, .. } = &strategy.params {
-                        Some(model_version.clone())
-                    } else {
-                        None
-                    }
-                });
+                let model_version = None;
                 let engine_guard = runtime.engine.lock().await;
                 let engine_stats = engine_guard.get_statistics();
                 let latency_stats = engine_guard.get_latency_stats();

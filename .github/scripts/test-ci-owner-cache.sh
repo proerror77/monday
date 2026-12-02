@@ -55,7 +55,7 @@ native_after=$(PATH="$work/native-bin:$PATH" CXXFLAGS=-DFIXTURE_NATIVE_INPUT_CHA
 native_duckdb=$(PATH="$work/native-bin:$PATH" DUCKDB_LIB_DIR=/fixture/other-duckdb bash "$root/.github/scripts/ci-owner-cache.sh" native-input)
 [[ $native_before != "$native_duckdb" ]]
 # A narrow first save must not become an exact hit for wider coverage.
-plan=$(jq -cn '{handoff:"false",json:"false",ondo:"false",collector:"false",control:"false",focused:"true",loop:"false",owning_packages:",,",focused_packages:",hft-live,",loop_packages:""}')
+plan=$(jq -cn '{handoff:"false",json:"false",collector:"false",control:"false",focused:"true",loop:"false",owning_packages:",,",focused_packages:",hft-live,",loop_packages:""}')
 coverage() { MONDAY_CI_CACHE_PLAN="$1" bash "$root/.github/scripts/ci-owner-cache.sh" coverage-input; }
 narrow=$(coverage "$plan")
 wide=$(coverage "$(jq -c '.handoff="true" | .focused_packages=",hft-live,hft-cex-research-worker,"' <<<"$plan")")
@@ -63,9 +63,9 @@ wide=$(coverage "$(jq -c '.handoff="true" | .focused_packages=",hft-live,hft-cex
 [[ $(coverage "$(jq -c '.focused_packages=",hft-live,hft-cex-research-worker,"' <<<"$plan")") != "$narrow" ]]
 owning=$(jq -c '.owning_packages=",hft-live,"' <<<"$plan")
 [[ $(coverage "$owning") != "$narrow" ]]
-[[ $(coverage "$(jq -c '.owning_packages=",hft-paper,"' <<<"$owning")") != "$(coverage "$owning")" ]]
+[[ $(coverage "$(jq -c '.owning_packages=",hft-core,"' <<<"$owning")") != "$(coverage "$owning")" ]]
 [[ $(coverage "$(jq -c '.loop_packages="hft-live"' <<<"$owning")") != "$(coverage "$owning")" ]]
-for flag in handoff json ondo collector control focused loop; do
+for flag in handoff json collector control focused loop; do
   changed=$(jq -c --arg flag "$flag" '.[$flag]=(if .[$flag]=="true" then "false" else "true" end) | .loop_packages="alpha-harness"' <<<"$plan")
   [[ $(coverage "$changed") != "$narrow" ]]
 done
@@ -273,8 +273,8 @@ end
 fields = compile_steps.flat_map do |step|
   [step['if'], step['run'], *step.fetch('env', {}).values].join.scan(/needs\.scope\.outputs\.([a-z_]+)/).flatten
 end.uniq
-plan = %w[handoff json ondo collector control focused loop].to_h { |name| [name, 'true'] }
-plan.merge!('owning_packages' => 'hft-paper', 'focused_packages' => 'hft-live', 'loop_packages' => 'alpha-harness')
+plan = %w[handoff json collector control focused loop].to_h { |name| [name, 'true'] }
+plan.merge!('owning_packages' => 'hft-core', 'focused_packages' => 'hft-live', 'loop_packages' => 'alpha-harness')
 fields.each { |name| plan[name] ||= 'false' }
 coverage_digest = lambda do |selected|
   output, _, status = Open3.capture3({'MONDAY_CI_CACHE_PLAN' => JSON.generate(selected)},
@@ -351,8 +351,8 @@ Dir.mktmpdir('ci-cache-coverage') do |fixture|
   change.call('.github/workflows/ci.yml', '--features formula-strategy,binance ',
     '--features formula-strategy,binance,cache-fixture-feature ', true)
   change.call('.github/scripts/select-rust-ci-scope.sh',
-    'focused_packages=hft-live,hft-paper,hft-all-in-one,alpha-harness,hft-harnessctl',
-    'focused_packages=hft-live,hft-paper,hft-all-in-one,alpha-harness,hft-harnessctl,hft-cex-research-worker', true)
+    'focused_packages=hft-live,alpha-harness',
+    'focused_packages=hft-live,alpha-harness,hft-cex-research-worker', true)
   change.call('rust_hft/scripts/workspace-metadata.sh', '.workspace_members | index($id)',
     '(.workspace_members + ["cache-fixture-member"]) | index($id)', true)
   change.call('rust_hft/shared/Cargo.toml', '[workspace.dependencies]', "# changed dependency declaration\n[workspace.dependencies]", true)

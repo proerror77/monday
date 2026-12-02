@@ -1,7 +1,7 @@
 # data workspace; source paths and runtime behavior are preserved.
 [workspace]
 resolver = "2"
-members = ["cex-preparation", "adapters/adapter-bitget", "adapters-common", "adapters/adapter-asterdex", "adapters/adapter-binance", "adapters/adapter-binance-prediction", "adapters/adapter-bybit", "adapters/adapter-grvt", "adapters/adapter-mock", "adapters/adapter-ondo-perps", "adapters/adapter-polymarket", "core", "adapters/adapter-predict-fun", "adapters/adapter-deribit-reference", "../tools/collector", "../apps/binance-md", "../tools/ws_test", "../tools/listing-monitor", "market-pipeline"]
+members = ["cex-preparation", "adapters/adapter-bitget", "adapters-common", "adapters/adapter-binance", "adapters/adapter-binance-prediction", "adapters/adapter-bybit", "adapters/adapter-mock", "adapters/adapter-polymarket", "core", "../tools/collector", "../apps/binance-md", "market-pipeline"]
 default-members = ["core"]
 
 [workspace.dependencies]
@@ -62,5 +62,4 @@ alloy-primitives = { path = "../patches/alloy-primitives" }
 alloy-signer = { path = "../patches/alloy-signer" }
 alloy-signer-local = { path = "../patches/alloy-signer-local" }
 ed25519-dalek = { path = "../patches/ed25519-dalek" }
-libduckdb-sys = { path = "../native/libduckdb-sys" }
 rust_decimal = { git = "https://github.com/proerror77/monday-rust-decimal-security-694", rev = "4f7bc6f02d7920b6416988914ae86d25f6670b22" }

@@ -49,7 +49,7 @@ Create the runtime feedback key outside Git with restrictive permissions, then d
 ```bash
 umask 077
 openssl rand -hex 32 > /secure/feedback-signing-key.hex
-cargo run -p hft-harnessctl -- feedback-public-key \
+cargo run --manifest-path rust_hft/research-core/Cargo.toml -p alpha-harness -- feedback public-key \
   --signing-key /secure/feedback-signing-key.hex \
   --key-id runtime-feedback-1 \
   > /secure/runtime-feedback-trusted-keys.json
@@ -62,8 +62,8 @@ The mounted secret key is referenced by `--deployment-feedback-signing-key`; `--
 From the repository root:
 
 ```bash
-cargo test --manifest-path rust_hft/Cargo.toml -p hft-infra-secrets --test tracked_secrets_contract --locked -- --nocapture
-cargo test --manifest-path rust_hft/Cargo.toml -p hft-live --no-default-features --test deployment_artifacts --locked
+cargo test --manifest-path rust_hft/runtime/Cargo.toml -p hft-infra-secrets --test tracked_secrets_contract --locked -- --nocapture
+cargo test --manifest-path rust_hft/runtime/Cargo.toml -p hft-live --no-default-features --test deployment_artifacts --locked
 kubectl apply --dry-run=client -f rust_hft/deployment/k8s/
 ```
 

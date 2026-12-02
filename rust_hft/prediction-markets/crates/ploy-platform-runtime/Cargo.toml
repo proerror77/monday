@@ -28,6 +28,7 @@ uuid.workspace = true
 [dev-dependencies]
 rust_decimal.workspace = true
 rust_decimal_macros.workspace = true
+syn = { version = "2", features = ["full", "visit"] }
 
 [features]
 default = []

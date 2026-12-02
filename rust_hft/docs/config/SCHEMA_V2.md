@@ -21,14 +21,16 @@ venues:
     simulate_execution: false
 
 strategies:
-  - name: trend_btc
-    strategy_type: Trend
+  - name: formula_btc
+    strategy_type: Formula
     symbols: [BTCUSDT]
     params:
-      kind: trend
-      ema_fast: 12
-      ema_slow: 26
-      rsi_period: 14
+      kind: formula
+      ast:
+        Terminal:
+          Field: book_imbalance
+      max_order_notional: 100000.0
+      signal_threshold: 0.1
     risk_limits:
       max_notional: 100000.0
       max_position: 2.0
@@ -48,7 +50,7 @@ risk:
 - `schema_version`：未設定或非 `v2` 時會回到舊版解析路徑。
 - `venue_type`：可填寫交易所字串（如 `BINANCE`、`BITGET`），也接受舊版數值 ID。
 - `symbol_catalog`：對應 `shared/instrument` 的 `InstrumentId`，會透過 `config/instruments.yaml` 驗證；若省略且 Instrument catalog 含有對應 venue 的商品，設定 `HFT_AUTOFILL_SYMBOLS=1` 可讓 Runtime 自動補上該 venue 的商品清單。
-- `params.kind`：目前支援 `trend`, `imbalance`, `dl`, `lob_flow_grid`，未填則為 `none`。
+- `params.kind`：目前支援 `formula`、`frozen_model`、`probability_reversal`，未填則為 `none`。
 - `risk`：目前保留原有欄位，`enhanced` 與 `strategy_overrides` 預計後續強型別化。
 - `instrument catalog`：預設從 `config/instruments.yaml` 載入，可由環境變數 `HFT_INSTRUMENT_CATALOG` 指定自訂路徑。
 - `venue catalog`：建議同步維護 `config/venues.yaml`，提供 endpoint 與能力旗標，可透過環境變數 `HFT_VENUE_CATALOG` 指定自訂路徑，後續 loader 會自動合併。

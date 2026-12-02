@@ -17,7 +17,7 @@ cp "$helper" "$compat_repo/.github/scripts/"
 cp "$root/.github/scripts/research-release-products.json" "$compat_repo/.github/scripts/"
 mkdir -p "$compat_repo/.github/scripts/vendor"
 cp -R "$root/.github/scripts/vendor/tomlrb" "$compat_repo/.github/scripts/vendor/"
-cp "$root/rust_hft/"{Cargo.toml,workspaces.json} "$compat_repo/rust_hft/"
+cp "$root/rust_hft/workspaces.json" "$compat_repo/rust_hft/"
 while IFS= read -r manifest; do
   mkdir -p "$compat_repo/rust_hft/${manifest%/Cargo.toml}"
   cp "$root/rust_hft/$manifest" "$compat_repo/rust_hft/$manifest"
@@ -36,7 +36,7 @@ git -C "$compat_repo" add rust_hft
 compat_helper="$compat_repo/.github/scripts/research-cache-layout.sh"
 fixture_inputs() {
   local profiles='{}' manifest digest
-  cat "$compat_repo/rust_hft/Cargo.toml" "$compat_repo/rust_hft/workspaces.json" >"$work/profiles"
+  cat "$compat_repo/rust_hft/workspaces.json" >"$work/profiles"
   while IFS= read -r manifest; do
     digest=$(sha256sum "$compat_repo/rust_hft/$manifest" | awk '{print $1}')
     profiles=$(jq -c --arg manifest "$manifest" --arg digest "$digest" '. + {($manifest):$digest}' <<<"$profiles")
@@ -267,8 +267,8 @@ for table in 'profile.release.package.cache-fixture' '"profile"."release"."packa
   check_identity_change isolate
   cp "$work/owner-before" "$owner"
 done
-# Whitespace and inactive legacy workspace bytes do not change profiles.
-for path in research-core/Cargo.toml Cargo.toml workspaces.json; do
+# Whitespace in workspace manifests and registry bytes do not change profiles.
+for path in research-core/Cargo.toml workspaces.json; do
   cp "$compat_repo/rust_hft/$path" "$work/root-before"
   printf '\n' >>"$compat_repo/rust_hft/$path"
   fixture_inputs >"$work/changed.json"

@@ -19,13 +19,9 @@ impl VenueId {
     pub const BINANCE: VenueId = VenueId(1);
     pub const BITGET: VenueId = VenueId(2);
     pub const BYBIT: VenueId = VenueId(3);
-    pub const OKX: VenueId = VenueId(4);
     pub const HYPERLIQUID: VenueId = VenueId(5);
-    pub const ASTERDEX: VenueId = VenueId(6);
     pub const LIGHTER: VenueId = VenueId(7);
     pub const BACKPACK: VenueId = VenueId(8);
-    pub const GRVT: VenueId = VenueId(9);
-    pub const ONDO_PERPS: VenueId = VenueId(10);
     pub const POLYMARKET: VenueId = VenueId(11);
     pub const BINANCE_SPOT: VenueId = VenueId(101);
     pub const BINANCE_TOKENIZED_SECURITIES: VenueId = VenueId(102);
@@ -40,13 +36,9 @@ impl VenueId {
             Self::BINANCE => "BINANCE",
             Self::BITGET => "BITGET",
             Self::BYBIT => "BYBIT",
-            Self::OKX => "OKX",
             Self::HYPERLIQUID => "HYPERLIQUID",
-            Self::ASTERDEX => "ASTERDEX",
             Self::LIGHTER => "LIGHTER",
             Self::BACKPACK => "BACKPACK",
-            Self::GRVT => "GRVT",
-            Self::ONDO_PERPS => "ONDO_PERPS",
             Self::POLYMARKET => "POLYMARKET",
             Self::BINANCE_SPOT => "BINANCE_SPOT",
             Self::BINANCE_TOKENIZED_SECURITIES => "BINANCE_TOKENIZED_SECURITIES",
@@ -64,13 +56,9 @@ impl VenueId {
             "BINANCE" => Some(Self::BINANCE),
             "BITGET" => Some(Self::BITGET),
             "BYBIT" => Some(Self::BYBIT),
-            "OKX" => Some(Self::OKX),
             "HYPERLIQUID" => Some(Self::HYPERLIQUID),
-            "ASTERDEX" => Some(Self::ASTERDEX),
             "LIGHTER" => Some(Self::LIGHTER),
             "BACKPACK" => Some(Self::BACKPACK),
-            "GRVT" => Some(Self::GRVT),
-            "ONDO_PERPS" | "ONDO-PERPS" => Some(Self::ONDO_PERPS),
             "POLYMARKET" | "POLY_MARKET" | "POLY-MARKET" => Some(Self::POLYMARKET),
             "BINANCE_SPOT" | "BINANCE-SPOT" => Some(Self::BINANCE_SPOT),
             "BINANCE_TOKENIZED_SECURITIES" | "BINANCE-TOKENIZED-SECURITIES" | "BINANCE_BSTOCKS" => {
@@ -476,19 +464,6 @@ impl InstrumentSpec {
         }
     }
 
-    pub fn ondo_perp(symbol: Symbol) -> Self {
-        Self {
-            symbol,
-            venue: VenueId::ONDO_PERPS,
-            asset_class: AssetClass::TokenizedSecurity,
-            product_type: ProductType::Perp,
-            regulatory_profile: RegulatoryProfile::RestrictedJurisdiction,
-            underlying_symbol: None,
-            issuer: Some("Ondo".to_string()),
-            quote_currency: Some("USD".to_string()),
-        }
-    }
-
     pub fn tokenized_security_spot(symbol: Symbol, venue: VenueId) -> Self {
         Self {
             symbol,
@@ -596,21 +571,6 @@ mod instrument_key_tests {
             spec.instrument_key().storage_key(),
             "BINANCE_TOKENIZED_SECURITIES:TOKENIZED_SECURITY_SPOT:AAPLUSDT"
         );
-    }
-
-    #[test]
-    fn ondo_perp_uses_existing_perp_product_boundary() {
-        let spec = InstrumentSpec::ondo_perp(Symbol::new("TSLA"));
-
-        assert_eq!(VenueId::from_str("ondo-perps"), Some(VenueId::ONDO_PERPS));
-        assert_eq!(spec.venue, VenueId::ONDO_PERPS);
-        assert_eq!(spec.asset_class, AssetClass::TokenizedSecurity);
-        assert_eq!(spec.product_type, ProductType::Perp);
-        assert_eq!(
-            spec.regulatory_profile,
-            RegulatoryProfile::RestrictedJurisdiction
-        );
-        assert_eq!(spec.instrument_key().storage_key(), "ONDO_PERPS:PERP:TSLA");
     }
 
     #[test]

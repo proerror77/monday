@@ -13,7 +13,6 @@ ports = { package = "hft-ports", path = "../../market-core/ports" }
 runtime = { package = "hft-runtime", path = "../../market-core/runtime" }
 engine = { package = "hft-engine", path = "../../market-core/engine" }
 snapshot = { package = "hft-snapshot", path = "../../market-core/snapshot" }
-data = { package = "hft-data", path = "../../data-pipelines/core" }
 rust_decimal = { version = "1.33", features = ["serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 ed25519-dalek = { workspace = true }
@@ -32,7 +31,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = "0.9"
 thiserror = { workspace = true }
-prometheus = { workspace = true, optional = true }
 infra-metrics = { package = "hft-infra-metrics", path = "../../infra-services/core/metrics", features = ["http-server"], optional = true }
 risk = { package = "hft-risk", path = "../../risk-control/risk" }
 hft-grpc-server = { path = "../../infra-services/core/grpc-server", optional = true }
@@ -55,35 +53,17 @@ binance-prediction = ["binance-prediction-data", "binance-prediction-execution"]
 bybit-data = ["runtime/adapter-bybit-data"]
 bybit-execution = ["runtime/adapter-bybit-execution"]
 bybit = ["bybit-data", "bybit-execution"]
-okx = ["runtime/okx"]
-ondo-perps-data = ["runtime/adapter-ondo-perps-data"]
-ondo-perps-execution = ["runtime/adapter-ondo-perps-execution"]
-ondo-perps = ["ondo-perps-data", "ondo-perps-execution"]
 polymarket-data = ["runtime/adapter-polymarket-data"]
 polymarket-execution = ["runtime/adapter-polymarket-execution"]
 polymarket = ["polymarket-data", "polymarket-execution", "ipc"]
-asterdex-data = ["runtime/adapter-asterdex-data"]
-asterdex-execution = ["runtime/adapter-asterdex-execution"]
-asterdex = ["asterdex-data", "asterdex-execution"]
-mock = ["runtime/mock"]
-all-exchanges = ["bitget", "binance", "binance-prediction", "bybit", "okx", "ondo-perps", "polymarket", "asterdex"]
+all-exchanges = ["bitget", "binance", "binance-prediction", "bybit", "polymarket"]
 
 # 策略 (轉發到 runtime)
-trend-strategy = ["runtime/strategy-trend"]
-arbitrage-strategy = ["runtime/strategy-arbitrage"]
-imbalance-strategy = ["runtime/strategy-imbalance"]
 formula-strategy = ["runtime/strategy-formula"]
 probability-reversal-strategy = ["runtime/strategy-probability-reversal"]
-dl-strategy = ["runtime/strategy-dl"]
-lob-flow-grid-strategy = ["runtime/strategy-lob-flow-grid"]
 all-strategies = [
-  "trend-strategy",
-  "arbitrage-strategy",
-  "imbalance-strategy",
   "formula-strategy",
-  "probability-reversal-strategy",
-  "dl-strategy",
-  "lob-flow-grid-strategy"
+  "probability-reversal-strategy"
 ]
 
 # 基礎設施 (轉發到 runtime)
@@ -91,7 +71,6 @@ clickhouse = ["runtime/clickhouse"]
 redis = ["runtime/redis"]
 metrics = [
   "runtime/metrics",
-  "dep:prometheus",
   "dep:infra-metrics",
   "infra-metrics/http-server"
 ]
@@ -103,7 +82,7 @@ full-infra = ["clickhouse", "redis", "metrics", "grpc", "ipc"]
 simd = ["runtime/json-simd"]
 
 # 完整特性集
-full = ["all-exchanges", "all-strategies", "full-infra", "simd", "mock"]
+full = ["all-exchanges", "all-strategies", "full-infra", "simd"]
 
 [lib]
 name = "hft_live"

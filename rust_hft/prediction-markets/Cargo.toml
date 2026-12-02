@@ -1,11 +1,8 @@
 [workspace]
 members = [
-    ".",
     "apps/new-ployd",
     "apps/ploy-agent-sidecar",
-    "apps/ploy-backtest",
     "apps/new-ploy-runner",
-    "apps/ploy-replay",
     "apps/ployctl",
     "apps/ploytui",
     "crates/ploy-control-client",
@@ -25,7 +22,6 @@ members = [
     "crates/ploy-strategy-bundles",
 ]
 default-members = [
-    ".",
     "apps/new-ployd",
     "apps/ploy-agent-sidecar",
     "apps/new-ploy-runner",
@@ -86,22 +82,6 @@ tracing = "0.1"
 uuid = { version = "1", features = ["v4"] }
 optimizer = "1"
 polars = { version = "0.46", default-features = false, features = ["lazy", "fmt", "strings", "dtype-datetime", "dtype-date", "parquet"] }
-
-[package]
-name = "ploy"
-version.workspace = true
-edition.workspace = true
-description = "Compatibility shim for the ploy workspace layout"
-authors.workspace = true
-license.workspace = true
-repository.workspace = true
-
-[dev-dependencies]
-ploy-deployments.workspace = true
-ploy-operator-contracts.workspace = true
-ploy-platform.workspace = true
-rust_decimal.workspace = true
-syn = { version = "2", features = ["full", "visit"] }
 
 [profile.release]
 lto = "thin"

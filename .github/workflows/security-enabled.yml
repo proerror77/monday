@@ -190,11 +190,11 @@ jobs:
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
-          workspaces: rust_hft
+          workspaces: rust_hft/runtime
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check tracked secrets
-        run: cargo test --manifest-path rust_hft/Cargo.toml -p hft-infra-secrets --test tracked_secrets_contract --locked -- --nocapture
+        run: cargo test --manifest-path rust_hft/runtime/Cargo.toml -p hft-infra-secrets --test tracked_secrets_contract --locked -- --nocapture
 
   # ============================================================================
   # License Compliance
@@ -289,7 +289,9 @@ jobs:
         if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
-          workspaces: rust_hft
+          workspaces: |
+            rust_hft/research-core
+            rust_hft/runtime
           shared-key: strict-alpha-research-ml-v1
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -300,10 +302,10 @@ jobs:
             -p alpha-domain \
             -p alpha-store \
             -p alpha-engine \
-            -p alpha-onnx-evaluator \
             -p alpha-harness \
-            -p hft-harnessctl \
+            -p hft-cex-research-worker \
             -p hft-research-ml \
+            -p hft-search-kernel \
             --all-targets \
             --locked \
             -- \
@@ -356,11 +358,13 @@ jobs:
             alpha-harness/domain \
             alpha-harness/store \
             alpha-harness/engine \
-            alpha-harness/onnx-evaluator \
             alpha-harness/app \
-            tools/harnessctl \
-            data-pipelines/adapters/adapter-ondo-perps \
-            execution-gateway/adapters/adapter-ondo-perps; do
+            governance-contracts \
+            research-core/factor-dsl \
+            research-core/manifest \
+            research-core/search-kernel \
+            data-pipelines/adapters/adapter-binance-prediction \
+            execution-gateway/adapters/adapter-binance-prediction; do
             (cd "$crate" && cargo machete --with-metadata)
           done
 

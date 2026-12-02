@@ -1734,4 +1734,31 @@ mod tests {
             assert!(sql.contains("venue = 'binance'"));
         }
     }
+
+    #[cfg(feature = "audit")]
+    #[tokio::test]
+    #[ignore = "requires the migrated PostgreSQL service in rust-market-data"]
+    async fn postgres_diagnostics_runs_against_migrated_schema() {
+        let database_url = std::env::var("PLOY_TEST_DATABASE_URL")
+            .expect("PLOY_TEST_DATABASE_URL is required for the migrated PostgreSQL audit test");
+        let pool = sqlx_postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&database_url)
+            .await
+            .expect("connect to migrated PostgreSQL");
+        let report = super::audit_prediction_market_data(&pool, request()).await;
+        assert!(report.read_only);
+        assert_eq!(
+            report.surface_results.len(),
+            super::REQUIRED_PREDICTION_SURFACES.len()
+        );
+        assert!(
+            !report
+                .blockers
+                .iter()
+                .chain(report.surface_results.iter().flat_map(|res| &res.findings))
+                .any(|finding| finding.code == AuditFindingCode::QueryFailed),
+            "migrated PostgreSQL schema failed read-only surface audit: {report:?}"
+        );
+    }
 }

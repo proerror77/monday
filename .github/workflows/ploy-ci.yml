@@ -746,7 +746,8 @@ jobs:
           cargo check --locked -p ploy-strategy-bundles --no-default-features --lib
           cargo check --locked -p ploy-market-data --no-default-features --lib
           cargo check --locked -p ploy-strategy-runtime --no-default-features --lib
-          cargo check --locked -p ploy-replay
+          cargo check --locked -p new-ploy-runner --no-default-features --features lean-replay
+          cargo check --locked -p new-ploy-runner --no-default-features --features lean-backtest
           echo "### Rust runner lean lane" >> "$GITHUB_STEP_SUMMARY"
           echo "Elapsed seconds: ${SECONDS}" >> "$GITHUB_STEP_SUMMARY"
 
@@ -787,7 +788,6 @@ jobs:
           SECONDS=0
           cargo test --locked \
             -p new-ploy-runner \
-            -p ploy-backtest \
             -p ploy-runner-host \
             -p ploy-strategy-runtime \
             -p ploy-strategy-bundles
@@ -795,7 +795,6 @@ jobs:
             -p new-ploy-runner \
             --features full
           cargo check --locked \
-            -p ploy-backtest \
             -p ploy-runner-host \
             -p ploy-strategy-runtime \
             -p ploy-strategy-bundles \
@@ -1014,7 +1013,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check the complete architecture scan domain
-        run: cargo test --locked -p ploy --test workspace_runtime_retirement
+        run: cargo test --locked -p ploy-platform-runtime --test workspace_runtime_retirement
 
   integration-regressions:
     name: Rust integration regressions

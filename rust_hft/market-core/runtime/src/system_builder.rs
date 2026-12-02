@@ -34,10 +34,10 @@ mod venue_registry; // 預留：後續搬移 Redis/ClickHouse 導出
 // 將部分配置型別從子模組對外公開
 pub use config_types::{
     ClickHouseConfig, CpuAffinityConfig, EnhancedRiskSettings, ExecutionQueueSettings,
-    FormulaExecutionContract, InfraConfig, LobFlowGridParams, PortfolioSpec, RedisConfig,
-    RiskConfig, StrategyConfig, StrategyEnhancedRiskOverride, StrategyParams, StrategyRiskLimits,
-    StrategyRiskOverride, StrategyType, SystemEngineConfig, TokenizedSecuritiesRiskConfig,
-    TradingWindow, TradingWindowConfig, VenueCapabilities, VenueConfig, VenueType,
+    FormulaExecutionContract, InfraConfig, PortfolioSpec, RedisConfig, RiskConfig, StrategyConfig,
+    StrategyEnhancedRiskOverride, StrategyParams, StrategyRiskLimits, StrategyRiskOverride,
+    StrategyType, SystemEngineConfig, TokenizedSecuritiesRiskConfig, TradingWindow,
+    TradingWindowConfig, VenueCapabilities, VenueConfig, VenueType,
 };
 
 // ClickHouse 行結構已移至 system_builder::infra_exporters（feature = "clickhouse"）
@@ -93,126 +93,6 @@ pub struct AccountConfig {
     pub inst_type: Option<String>,
     #[serde(default)]
     pub credentials: Option<AccountCredentials>,
-}
-
-#[cfg(feature = "strategy-lob-flow-grid")]
-fn apply_lob_flow_overrides(
-    cfg: &mut strategy_lob_flow_grid::LobFlowGridConfig,
-    params: &LobFlowGridParams,
-) {
-    if let Some(venue_str) = &params.venue {
-        if let Some(venue) = VenueId::from_str(venue_str) {
-            cfg.venue = venue;
-        }
-    }
-    if let Some(v) = params.base_order_size {
-        cfg.base_order_size = v;
-    }
-    if let Some(v) = params.max_long_position {
-        cfg.max_long_position = v;
-    }
-    if let Some(v) = params.max_short_position {
-        cfg.max_short_position = v;
-    }
-    if let Some(v) = params.maker_fee_bps {
-        cfg.maker_fee_bps = v;
-    }
-    if let Some(v) = params.slippage_bps {
-        cfg.slippage_bps = v;
-    }
-    if let Some(v) = params.safety_bps {
-        cfg.safety_bps = v;
-    }
-    if let Some(v) = params.min_margin_bps {
-        cfg.min_margin_bps = v;
-    }
-    if let Some(v) = params.volatility_alpha {
-        cfg.volatility_alpha = v;
-    }
-    if let Some(v) = params.asr_gamma {
-        cfg.asr_gamma = v;
-    }
-    if let Some(v) = params.asr_micro_coeff {
-        cfg.asr_micro_coeff = v;
-    }
-    if let Some(v) = params.asr_ai_coeff {
-        cfg.asr_ai_coeff = v;
-    }
-    if let Some(v) = params.asr_ofi_coeff {
-        cfg.asr_ofi_coeff = v;
-    }
-    if let Some(v) = params.top_levels {
-        cfg.top_levels = v;
-    }
-    if let Some(v) = params.ai_window_secs {
-        cfg.ai_window_secs = v;
-    }
-    if let Some(v) = params.ofi_halflife_secs {
-        cfg.ofi_halflife_secs = v;
-    }
-    if let Some(v) = params.mid_return_halflife_secs {
-        cfg.mid_return_halflife_secs = v;
-    }
-    if let Some(v) = params.refresh_interval_secs {
-        cfg.refresh_interval_secs = v;
-    }
-    if let Some(v) = params.tick_size {
-        cfg.tick_size = v;
-    }
-    if let Some(v) = params.lot_size {
-        cfg.lot_size = v;
-    }
-    if let Some(v) = params.core_levels {
-        cfg.core_levels = v;
-    }
-    if let Some(v) = params.buffer_levels {
-        cfg.buffer_levels = v;
-    }
-    if let Some(v) = params.tail_levels {
-        cfg.tail_levels = v;
-    }
-    if let Some(v) = params.core_weight {
-        cfg.core_weight = v;
-    }
-    if let Some(v) = params.buffer_weight {
-        cfg.buffer_weight = v;
-    }
-    if let Some(v) = params.tail_weight {
-        cfg.tail_weight = v;
-    }
-    if let Some(v) = params.core_spacing_multiplier {
-        cfg.core_spacing_multiplier = v;
-    }
-    if let Some(v) = params.buffer_spacing_multiplier {
-        cfg.buffer_spacing_multiplier = v;
-    }
-    if let Some(v) = params.tail_spacing_multiplier {
-        cfg.tail_spacing_multiplier = v;
-    }
-    if let Some(v) = params.target_depth_usd {
-        cfg.target_depth_usd = v;
-    }
-    if let Some(v) = params.max_depth_steps {
-        cfg.max_depth_steps = v;
-    }
-    if let Some(v) = params.min_top_depth_usd {
-        cfg.min_top_depth_usd = v;
-    }
-    if let Some(v) = params.min_spread_bps {
-        cfg.min_spread_bps = v;
-    }
-    if let Some(v) = params.max_spread_bps {
-        cfg.max_spread_bps = v;
-    }
-    if let Some(v) = params.bias_micro_threshold_bps {
-        cfg.bias_micro_threshold_bps = v;
-    }
-    if let Some(v) = params.bias_ai_threshold {
-        cfg.bias_ai_threshold = v;
-    }
-    if let Some(v) = params.bias_extra_ticks {
-        cfg.bias_extra_ticks = v;
-    }
 }
 
 // RiskConfig 與相關型別已移至 config_types 模組
@@ -810,13 +690,9 @@ fn venue_type_to_venue_id(venue_type: &VenueType) -> VenueId {
         VenueType::BinancePrediction => VenueId::BINANCE_PREDICTION,
         VenueType::Bitget => VenueId::BITGET,
         VenueType::Bybit => VenueId::BYBIT,
-        VenueType::Okx => VenueId::OKX,
         VenueType::Hyperliquid => VenueId::HYPERLIQUID,
-        VenueType::Grvt => VenueId::GRVT,
-        VenueType::Asterdex => VenueId::ASTERDEX,
         VenueType::Lighter => VenueId::LIGHTER,
         VenueType::Backpack => VenueId::BACKPACK,
-        VenueType::OndoPerps => VenueId::ONDO_PERPS,
         VenueType::Polymarket => VenueId::POLYMARKET,
         VenueType::Mock => VenueId::MOCK,
     }
@@ -1093,21 +969,12 @@ fn validate_market_data_plans(plans: &[(VenueType, String, Vec<InstrumentSpec>)]
                 cfg!(feature = "adapter-binance-prediction-data"),
             ),
             VenueType::Bybit => ("adapter-bybit-data", cfg!(feature = "adapter-bybit-data")),
-            VenueType::Grvt => ("adapter-grvt-data", cfg!(feature = "adapter-grvt-data")),
-            VenueType::Asterdex => (
-                "adapter-asterdex-data",
-                cfg!(feature = "adapter-asterdex-data"),
-            ),
-            VenueType::OndoPerps => (
-                "adapter-ondo-perps-data",
-                cfg!(feature = "adapter-ondo-perps-data"),
-            ),
             VenueType::Polymarket => (
                 "adapter-polymarket-data",
                 cfg!(feature = "adapter-polymarket-data"),
             ),
             VenueType::Mock => ("adapter-mock-data", cfg!(feature = "adapter-mock-data")),
-            VenueType::Okx | VenueType::Hyperliquid | VenueType::Lighter | VenueType::Backpack => {
+            VenueType::Hyperliquid | VenueType::Lighter | VenueType::Backpack => {
                 return Err(HftError::Config(format!(
                     "market data for venue '{venue_name}' ({venue_type:?}) is not implemented"
                 )));
@@ -1288,34 +1155,6 @@ impl SystemRuntime {
                         info!("Bybit 行情已橋接至引擎");
                     }
                 }
-                VenueType::Grvt => {
-                    #[cfg(feature = "adapter-grvt-data")]
-                    {
-                        let mut stream = adapter_grvt_data::GrvtMarketStream::new();
-                        if let Some(cfg) = &venue_cfg {
-                            if let Some(ws_url) = &cfg.ws_public {
-                                stream = stream.with_ws_url(ws_url.clone());
-                            }
-                        }
-                        let consumer = bridge.bridge_stream(stream, plan_symbols.clone()).await?;
-                        self.engine.lock().await.register_event_consumer(consumer);
-                        info!("GRVT 行情已橋接至引擎");
-                    }
-                }
-                VenueType::OndoPerps => {
-                    #[cfg(feature = "adapter-ondo-perps-data")]
-                    {
-                        let mut stream = adapter_ondo_perps_data::OndoPerpsMarketStream::new();
-                        if let Some(cfg) = &venue_cfg {
-                            if let Some(ws_url) = &cfg.ws_public {
-                                stream = stream.with_ws_url(ws_url.clone());
-                            }
-                        }
-                        let consumer = bridge.bridge_instrument_stream(stream, instruments).await?;
-                        self.engine.lock().await.register_event_consumer(consumer);
-                        info!("Ondo Perps 行情已橋接至引擎");
-                    }
-                }
                 VenueType::Polymarket => {
                     #[cfg(feature = "adapter-polymarket-data")]
                     {
@@ -1336,15 +1175,6 @@ impl SystemRuntime {
                         let stream = adapter_mock_data::MockMarketStream::new();
                         let consumer = bridge.bridge_stream(stream, symbols).await?;
                         self.engine.lock().await.register_event_consumer(consumer);
-                    }
-                }
-                VenueType::Asterdex => {
-                    #[cfg(feature = "adapter-asterdex-data")]
-                    {
-                        let stream = adapter_asterdex_data::AsterdexMarketStream::new();
-                        let consumer = bridge.bridge_stream(stream, symbols).await?;
-                        self.engine.lock().await.register_event_consumer(consumer);
-                        info!("Aster DEX 行情已橋接至引擎");
                     }
                 }
                 _ => {}
@@ -2854,12 +2684,17 @@ mod tests {
     fn configured_strategy() -> StrategyConfig {
         StrategyConfig {
             name: "startup-authority-test".to_string(),
-            strategy_type: StrategyType::Trend,
+            strategy_type: StrategyType::Formula,
             symbols: vec![Symbol::new("BTCUSDT")],
-            params: StrategyParams::Trend {
-                ema_fast: 12,
-                ema_slow: 26,
-                rsi_period: 14,
+            params: StrategyParams::Formula {
+                ast: hft_factor_dsl::FactorAst::Terminal(hft_factor_dsl::FactorTerminal::Field(
+                    "book_imbalance".into(),
+                )),
+                max_order_notional: Decimal::from(100),
+                signal_threshold: 0.1,
+                target_position: false,
+                evaluation_interval_millis: None,
+                execution_contract: None,
             },
             risk_limits: StrategyRiskLimits::default(),
         }
@@ -3563,17 +3398,17 @@ mod tests {
     #[tokio::test]
     async fn test_credential_resolution_partial_update() {
         // Setup: Mix of plaintext and reference credentials
-        std::env::set_var("HFT_SECRET_OKX_SECRET", "resolved_secret_value");
+        std::env::set_var("HFT_SECRET_BITGET_SECRET", "resolved_secret_value");
 
         let config = SystemConfig {
             engine: SystemEngineConfig::default(),
             venues: vec![VenueConfig {
-                name: "okx".to_string(),
+                name: "bitget".to_string(),
                 account_id: None,
-                venue_type: VenueType::Okx,
-                ws_public: Some("wss://ws.okex.com".to_string()),
+                venue_type: VenueType::Bitget,
+                ws_public: Some("wss://ws.bitget.com/v2/ws/public".to_string()),
                 ws_private: None,
-                rest: Some("https://www.okex.com".to_string()),
+                rest: Some("https://api.bitget.com".to_string()),
                 api_key: Some("plaintext_api_key".to_string()), // Plaintext
                 secret: None,                                   // Will be resolved
                 passphrase: Some("plaintext_passphrase".to_string()), // Plaintext
@@ -3585,7 +3420,7 @@ mod tests {
                 data_config: None,
                 execution_config: None,
                 secret_ref_api_key: None, // No reference
-                secret_ref_secret: Some("OKX_SECRET".to_string()), // Reference
+                secret_ref_secret: Some("BITGET_SECRET".to_string()), // Reference
                 secret_ref_passphrase: None, // No reference
             }],
             strategies: Vec::new(),
@@ -3605,31 +3440,31 @@ mod tests {
             .await
             .expect("Credential resolution should succeed");
 
-        let okx_venue = &builder.config.venues[0];
+        let bitget_venue = &builder.config.venues[0];
 
         // Verify: Only the referenced field was updated
         assert_eq!(
-            okx_venue.api_key,
+            bitget_venue.api_key,
             Some("plaintext_api_key".to_string()),
             "api_key should remain unchanged (no reference)"
         );
         assert_eq!(
-            okx_venue.secret,
+            bitget_venue.secret,
             Some("resolved_secret_value".to_string()),
             "secret should be resolved from reference"
         );
         assert_eq!(
-            okx_venue.passphrase,
+            bitget_venue.passphrase,
             Some("plaintext_passphrase".to_string()),
             "passphrase should remain unchanged (no reference)"
         );
         assert!(
-            okx_venue.secret_ref_secret.is_none(),
+            bitget_venue.secret_ref_secret.is_none(),
             "secret reference should be cleared"
         );
 
         // Cleanup
-        std::env::remove_var("HFT_SECRET_OKX_SECRET");
+        std::env::remove_var("HFT_SECRET_BITGET_SECRET");
     }
 
     #[cfg(feature = "infra-secrets")]
@@ -3859,18 +3694,18 @@ mod tests {
     #[test]
     fn unsupported_market_data_rejects_strict_quotes_registration() {
         let mut venue = live_venue_config();
-        venue.name = "okx-quotes".into();
-        venue.venue_type = VenueType::Okx;
-        venue.symbol_catalog = vec![InstrumentId::new("BTCUSDT@OKX")];
+        venue.name = "hyperliquid-quotes".into();
+        venue.venue_type = VenueType::Hyperliquid;
+        venue.symbol_catalog = vec![InstrumentId::new("BTCUSDT@HYPERLIQUID")];
         let config = SystemConfig {
             quotes_only: true,
             venues: vec![venue],
             ..Default::default()
         };
         let Err(error) = SystemBuilder::new(config).auto_register_adapters_strict() else {
-            panic!("strict startup accepted an unimplemented OKX market stream");
+            panic!("strict startup accepted an unimplemented Hyperliquid market stream");
         };
-        assert!(error.to_string().contains("okx-quotes"));
+        assert!(error.to_string().contains("hyperliquid-quotes"));
         assert!(error.to_string().contains("not implemented"));
     }
 
@@ -3987,14 +3822,14 @@ mod tests {
     fn market_data_intent_keeps_unrelated_venue_control_only() {
         let mut binance = live_venue_config();
         binance.account_id = Some("binance-account".into());
-        let mut okx = live_venue_config();
-        okx.name = "okx-control".into();
-        okx.account_id = Some("okx-account".into());
-        okx.venue_type = VenueType::Okx;
-        okx.symbol_catalog.clear();
+        let mut bybit = live_venue_config();
+        bybit.name = "bybit-control".into();
+        bybit.account_id = Some("bybit-account".into());
+        bybit.venue_type = VenueType::Bybit;
+        bybit.symbol_catalog.clear();
         let strategy = configured_strategy();
         let config = SystemConfig {
-            venues: vec![binance, okx],
+            venues: vec![binance, bybit],
             strategy_accounts: HashMap::from([(
                 format!("{}:BTCUSDT", strategy.name),
                 "binance-account".into(),
@@ -4012,11 +3847,11 @@ mod tests {
     async fn market_data_planning_rejection_survives_runtime_and_ipc_clone() {
         let mut binance = live_venue_config();
         binance.simulate_execution = true;
-        let mut okx = binance.clone();
-        okx.name = "okx-control".into();
-        okx.venue_type = VenueType::Okx;
+        let mut bybit = binance.clone();
+        bybit.name = "bybit-control".into();
+        bybit.venue_type = VenueType::Bybit;
         let config = SystemConfig {
-            venues: vec![binance, okx],
+            venues: vec![binance, bybit],
             router: Some(ports::RouterConfig::SameVenue {
                 default_venue: "unknown-market-data-venue".into(),
             }),
@@ -4046,12 +3881,12 @@ mod tests {
     fn market_data_scope_rejects_account_and_actual_instance_route_conflict() {
         let mut binance = live_venue_config();
         binance.account_id = Some("binance-account".into());
-        let mut okx = binance.clone();
-        okx.name = "okx-control".into();
-        okx.account_id = Some("okx-account".into());
-        okx.venue_type = VenueType::Okx;
+        let mut bybit = binance.clone();
+        bybit.name = "bybit-control".into();
+        bybit.account_id = Some("bybit-account".into());
+        bybit.venue_type = VenueType::Bybit;
         let config = SystemConfig {
-            venues: vec![binance, okx],
+            venues: vec![binance, bybit],
             strategy_accounts: HashMap::from([(
                 "manual-market-plan:BTCUSDT".into(),
                 "binance-account".into(),
@@ -4059,7 +3894,7 @@ mod tests {
             router: Some(ports::RouterConfig::StrategyMap {
                 strategy_venues: HashMap::from([(
                     "manual-market-plan:BTCUSDT".into(),
-                    "OKX".into(),
+                    "BYBIT".into(),
                 )]),
                 default_venue: "BINANCE".into(),
             }),

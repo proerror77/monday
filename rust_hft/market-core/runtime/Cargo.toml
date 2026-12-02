@@ -29,9 +29,6 @@ adapter-binance-data = { package = "hft-data-adapter-binance", path = "../../dat
 adapter-binance-prediction-data = { package = "hft-data-adapter-binance-prediction", path = "../../data-pipelines/adapters/adapter-binance-prediction", optional = true }
 adapter-bybit-data = { package = "hft-data-adapter-bybit", path = "../../data-pipelines/adapters/adapter-bybit", optional = true }
 adapter-mock-data = { package = "hft-data-adapter-mock", path = "../../data-pipelines/adapters/adapter-mock", optional = true }
-adapter-asterdex-data = { package = "hft-data-adapter-asterdex", path = "../../data-pipelines/adapters/adapter-asterdex", optional = true }
-adapter-grvt-data = { package = "hft-data-adapter-grvt", path = "../../data-pipelines/adapters/adapter-grvt", optional = true }
-adapter-ondo-perps-data = { package = "hft-data-adapter-ondo-perps", path = "../../data-pipelines/adapters/adapter-ondo-perps", optional = true }
 adapter-polymarket-data = { package = "hft-data-adapter-polymarket", path = "../../data-pipelines/adapters/adapter-polymarket", optional = true }
 
 # Execution adapters (optional)
@@ -39,24 +36,13 @@ adapter-bitget-execution = { package = "hft-execution-adapter-bitget", path = ".
 adapter-binance-execution = { package = "hft-execution-adapter-binance", path = "../../execution-gateway/adapters/adapter-binance", optional = true }
 adapter-binance-prediction-execution = { package = "hft-execution-adapter-binance-prediction", path = "../../execution-gateway/adapters/adapter-binance-prediction", optional = true }
 adapter-bybit-execution = { package = "hft-execution-adapter-bybit", path = "../../execution-gateway/adapters/adapter-bybit", optional = true }
-adapter-okx-execution = { package = "hft-execution-adapter-okx", path = "../../execution-gateway/adapters/adapter-okx", optional = true }
-adapter-asterdex-execution = { package = "hft-execution-adapter-asterdex", path = "../../execution-gateway/adapters/adapter-asterdex", optional = true }
-adapter-grvt-execution = { package = "hft-execution-adapter-grvt", path = "../../execution-gateway/adapters/adapter-grvt", optional = true }
-adapter-ondo-perps-execution = { package = "hft-execution-adapter-ondo-perps", path = "../../execution-gateway/adapters/adapter-ondo-perps", optional = true }
 adapter-polymarket-execution = { package = "hft-execution-adapter-polymarket", path = "../../execution-gateway/adapters/adapter-polymarket", optional = true }
 
 # Strategy libraries (optional)
-strategy-trend = { package = "hft-strategy-trend", path = "../../strategy-framework/strategies/trend", optional = true }
-strategy-arbitrage = { package = "hft-strategy-arbitrage", path = "../../strategy-framework/strategies/arbitrage", optional = true }
-strategy-dl = { package = "hft-strategy-dl", path = "../../strategy-framework/strategy-dl", optional = true }
-strategy-imbalance = { package = "hft-strategy-imbalance", path = "../../strategy-framework/strategies/imbalance", optional = true }
 strategy-formula = { package = "hft-strategy-formula", path = "../../strategy-framework/strategies/formula", optional = true }
-strategy-lob-flow-grid = { package = "hft-strategy-lob-flow-grid", path = "../../strategy-framework/strategies/lob_flow_grid", optional = true }
 strategy-probability-reversal = { package = "hft-strategy-probability-reversal", path = "../../strategy-framework/strategies/probability_reversal", optional = true }
 
 # Infrastructure (optional)
-infra-clickhouse = { package = "hft-infra-clickhouse", path = "../../infra-services/core/clickhouse", optional = true }
-infra-redis = { package = "hft-infra-redis", path = "../../infra-services/core/redis", optional = true }
 infra-metrics = { package = "hft-infra-metrics", path = "../../infra-services/core/metrics", optional = true }
 infra-ipc = { package = "hft-ipc", path = "../../infra-services/core/ipc", optional = true }
 infra-secrets = { package = "hft-infra-secrets", path = "../../infra-services/core/secrets", optional = true }
@@ -72,7 +58,7 @@ chrono = { workspace = true }
 regex = "1.5"
 redis = { workspace = true, features = ["tokio-comp", "aio"], optional = true }
 serde_json = { version = "1.0", optional = true }
-clickhouse = { version = "0.12", optional = true }
+clickhouse = { workspace = true, optional = true }
 async-trait = "0.1"
 futures = { workspace = true }
 core_affinity = "0.8"
@@ -97,8 +83,6 @@ json-simd = [
     "adapter-bitget-data?/json-simd",
     "adapter-binance-data?/json-simd",
     "adapter-bybit-data?/json-simd",
-    "adapter-asterdex-data?/json-simd",
-    "adapter-grvt-data?/json-simd",
 ]
 
 # Data adapters
@@ -107,9 +91,6 @@ adapter-binance-data = ["dep:adapter-binance-data"]
 adapter-binance-prediction-data = ["dep:adapter-binance-prediction-data"]
 adapter-bybit-data = ["dep:adapter-bybit-data"]
 adapter-mock-data = ["dep:adapter-mock-data"]
-adapter-asterdex-data = ["dep:adapter-asterdex-data"]
-adapter-grvt-data = ["dep:adapter-grvt-data"]
-adapter-ondo-perps-data = ["dep:adapter-ondo-perps-data"]
 adapter-polymarket-data = ["dep:adapter-polymarket-data"]
 
 # Execution adapters
@@ -117,24 +98,15 @@ adapter-bitget-execution = ["dep:adapter-bitget-execution"]
 adapter-binance-execution = ["dep:adapter-binance-execution"]
 adapter-binance-prediction-execution = ["dep:adapter-binance-prediction-execution"]
 adapter-bybit-execution = ["dep:adapter-bybit-execution"]
-adapter-okx-execution = ["dep:adapter-okx-execution"]
-adapter-asterdex-execution = ["dep:adapter-asterdex-execution"]
-adapter-grvt-execution = ["dep:adapter-grvt-execution"]
-adapter-ondo-perps-execution = ["dep:adapter-ondo-perps-execution"]
 adapter-polymarket-execution = ["dep:adapter-polymarket-execution", "dep:secrecy"]
 
 # Strategies
-strategy-trend = ["dep:strategy-trend"]
-strategy-arbitrage = ["dep:strategy-arbitrage"]
-strategy-dl = ["dep:strategy-dl"]
-strategy-imbalance = ["dep:strategy-imbalance"]
 strategy-formula = ["dep:strategy-formula"]
-strategy-lob-flow-grid = ["dep:strategy-lob-flow-grid"]
 strategy-probability-reversal = ["dep:strategy-probability-reversal"]
 
 # Infrastructure
-clickhouse = ["dep:infra-clickhouse", "dep:clickhouse"]
-redis = ["dep:infra-redis", "dep:redis", "dep:serde_json"]
+clickhouse = ["dep:clickhouse"]
+redis = ["dep:redis", "dep:serde_json"]
 metrics = ["dep:infra-metrics", "engine/metrics"]
 infra-ipc = ["dep:infra-ipc", "infra-ipc/ipc"]
 infra-secrets = ["dep:infra-secrets"]
@@ -144,11 +116,7 @@ bitget = ["adapter-bitget-data", "adapter-bitget-execution"]
 binance = ["adapter-binance-data", "adapter-binance-execution"]
 binance-prediction = ["adapter-binance-prediction-data", "adapter-binance-prediction-execution"]
 bybit = ["adapter-bybit-data", "adapter-bybit-execution"]
-okx = ["adapter-okx-execution"]
-asterdex = ["adapter-asterdex-data", "adapter-asterdex-execution"]
-grvt = ["adapter-grvt-data", "adapter-grvt-execution"]
-ondo-perps = ["adapter-ondo-perps-data", "adapter-ondo-perps-execution"]
 polymarket = ["adapter-polymarket-data", "adapter-polymarket-execution"]
 mock = ["adapter-mock-data"]
-all-strategies = ["strategy-trend", "strategy-arbitrage", "strategy-imbalance", "strategy-formula", "strategy-dl", "strategy-lob-flow-grid"]
-full = ["bitget", "binance", "binance-prediction", "bybit", "okx", "asterdex", "grvt", "ondo-perps", "polymarket", "all-strategies", "adapter-mock-data"]
+all-strategies = ["strategy-formula", "strategy-probability-reversal"]
+full = ["bitget", "binance", "binance-prediction", "bybit", "polymarket", "all-strategies", "adapter-mock-data"]

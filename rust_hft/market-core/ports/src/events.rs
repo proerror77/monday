@@ -1315,10 +1315,7 @@ mod tests {
             Some(VenueId::BINANCE_FUTURES),
             Some(VenueId::BYBIT),
             Some(VenueId::HYPERLIQUID),
-            Some(VenueId::ASTERDEX),
             Some(VenueId::LIGHTER),
-            Some(VenueId::GRVT),
-            Some(VenueId::ONDO_PERPS),
             Some(VenueId::MOCK),
             Some(VenueId(u16::MAX)),
         ] {

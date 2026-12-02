@@ -1,11 +1,5 @@
 #[cfg(feature = "live")]
 pub mod binance_collectors;
-#[cfg(feature = "live")]
-pub mod cex_collectors;
-#[cfg(feature = "live")]
-pub mod collector;
-#[cfg(feature = "live")]
-pub mod deribit_collectors;
 pub mod diagnostics;
 #[cfg(feature = "live")]
 pub mod discovery;
@@ -13,11 +7,7 @@ pub mod discovery;
 pub mod feeds;
 #[cfg(feature = "live")]
 mod gamma_keyset;
-#[cfg(feature = "live")]
-pub mod pm_trades;
 pub mod polymarket_evidence;
-#[cfg(feature = "live")]
-pub mod predict_fun;
 #[cfg(feature = "live")]
 pub mod reference_prices;
 #[cfg(feature = "live")]

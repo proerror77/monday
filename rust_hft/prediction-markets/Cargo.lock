@@ -3321,19 +3321,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hft-data-adapter-deribit-reference"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "hft-core",
- "hft-data",
- "reqwest 0.12.28",
- "serde_json",
- "thiserror 2.0.18",
- "url",
-]
-
-[[package]]
 name = "hft-data-adapter-polymarket"
 version = "0.1.0"
 dependencies = [
@@ -3348,25 +3335,6 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tokio-tungstenite 0.26.2",
- "url",
-]
-
-[[package]]
-name = "hft-data-adapter-predict-fun"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "futures",
- "hft-core",
- "hft-ports",
- "reqwest 0.12.28",
- "rust_decimal",
- "secrecy 0.10.3",
- "serde",
- "serde_json",
- "thiserror 2.0.18",
- "tokio",
- "tracing",
  "url",
 ]
 
@@ -4857,17 +4825,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ploy"
-version = "0.1.0"
-dependencies = [
- "ploy-deployments",
- "ploy-operator-contracts",
- "ploy-platform",
- "rust_decimal",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "ploy-agent-sidecar"
 version = "0.1.0"
 dependencies = [
@@ -4882,14 +4839,6 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "uuid",
-]
-
-[[package]]
-name = "ploy-backtest"
-version = "0.1.0"
-dependencies = [
- "ploy-runner-host",
- "tokio",
 ]
 
 [[package]]
@@ -4972,29 +4921,22 @@ name = "ploy-market-data"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "chrono",
- "crc32fast",
  "futures",
- "hft-data",
  "hft-data-adapter-binance",
- "hft-data-adapter-deribit-reference",
  "hft-data-adapter-polymarket",
- "hft-data-adapter-predict-fun",
  "libc",
  "ploy-market-contracts",
  "polymarket_client_sdk_v2",
  "reqwest 0.13.4",
  "rust_decimal",
  "rust_decimal_macros",
- "secrecy 0.10.3",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "sqlx-core",
  "sqlx-postgres",
  "tempfile",
- "thiserror 1.0.69",
  "tokio",
  "tokio-tungstenite 0.28.0",
  "tracing",
@@ -5040,17 +4982,10 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "syn 2.0.119",
  "thiserror 1.0.69",
  "tokio",
  "uuid",
-]
-
-[[package]]
-name = "ploy-replay"
-version = "0.1.0"
-dependencies = [
- "ploy-runner-host",
- "tokio",
 ]
 
 [[package]]
@@ -5099,12 +5034,9 @@ name = "ploy-runner-host"
 version = "0.1.0"
 dependencies = [
  "ploy-deployments",
- "ploy-market-data",
  "ploy-strategy-bundles",
  "ploy-strategy-runtime",
  "rustls",
- "sqlx-core",
- "sqlx-postgres",
  "tracing-subscriber",
 ]
 

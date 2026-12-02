@@ -8,7 +8,6 @@ cat >"$scratch/scope" <<'SCOPE'
 loop=true
 handoff=false
 json=false
-ondo=false
 collector=false
 control=false
 focused=false
@@ -20,7 +19,7 @@ loop_packages=,alpha-harness,
 SCOPE
 jq -n --arg key "$(printf a%.0s {1..64})" '{profile:"ci-rust",terminal_result:"success",public_job_id:789,
   validation:{schema_version:"monday.ack_rust_batch.v1",
-    scope:{loop:true,handoff:false,json:false,ondo:false,collector:false,control:false,focused:false,
+    scope:{loop:true,handoff:false,json:false,collector:false,control:false,focused:false,
       toolchain:true,clippy_loop:true,clippy_handoff:false,owning_packages:",,",loop_packages:",alpha-harness,"},
     stages:["loop","clippy_loop"]|map({stage:.,input_sha256:$key,private_run_id:"901",exit_code:0,completed_epoch:123,reused:false})}}' >"$scratch/receipt"
 ack_verify_rust_batch "$scratch/receipt" "$scratch/scope"

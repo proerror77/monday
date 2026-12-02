@@ -9,6 +9,7 @@ description = "Shared config schema for system, strategies, venues"
 serde = { workspace = true, features = ["derive"] }
 serde_yaml = "0.9"
 hft-core = { package = "hft-core", path = "../../market-core/core" }
+hft-factor-dsl = { path = "../../research-core/factor-dsl" }
 shared_instrument = { package = "hft-shared-instrument", path = "../instrument" }
 thiserror = { workspace = true }
 rust_decimal = { workspace = true }

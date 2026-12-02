@@ -364,7 +364,7 @@ fi
 printf 'migrated\n' >"$CONTRACT_FIXTURE/migrated"
 SH
   chmod +x "$fixture/bin/cargo" "$fixture/bin/sqlx"
-  local pg_test=predict_fun::tests::postgres_predict_fun_restart_restores_clock_and_persists_failure_readiness
+  local pg_test=diagnostics::tests::postgres_diagnostics_runs_against_migrated_schema
   local scenario
   for scenario in success missing migration-failure test-failure version-failure; do
     rm -f "$fixture/migrated" "$fixture/calls" "$fixture/cwd"
@@ -499,7 +499,7 @@ check_documentation_scope() {
       expected_loop=',hft-cex-research-worker,'
       [[ $package != app ]] || expected_loop=',alpha-harness,hft-cex-research-worker,'
       assert_flag "$mixed" loop_packages "$expected_loop"
-      for flag in handoff json ondo collector control focused production_trading_image production_collector_image; do
+      for flag in handoff json collector control focused production_trading_image production_collector_image; do
         assert_flag "$mixed" "$flag" false
       done
     done
@@ -509,7 +509,7 @@ check_documentation_scope() {
       printf '%s\n' "rust_hft/unknown-input/$input" rust_hft/alpha-harness/README.md \
         >"$tmp_dir/docs-unknown-rust.txt"
       unknown=$(run_case "docs-unknown-rust-$event" "$event" docs-unknown-rust.txt "$metadata")
-      for flag in loop handoff json ondo collector control focused production_trading_image production_collector_image; do
+      for flag in loop handoff json collector control focused production_trading_image production_collector_image; do
         assert_flag "$unknown" "$flag" true
       done
     done
@@ -557,7 +557,7 @@ check_mixed_rust_shell_scope() {
     shell_only=$(run_case "shell-alone-$event" "$event" rust-shell-script.txt "$metadata")
     assert_jobs "$shell_only" ci/rust-shell-scripts
     assert_flag "$shell_only" research_product none
-    for flag in loop handoff json ondo collector control focused toolchain production_trading_image production_collector_image; do
+    for flag in loop handoff json collector control focused toolchain production_trading_image production_collector_image; do
       assert_flag "$shell_only" "$flag" false
     done
 
@@ -819,11 +819,24 @@ if [[ ${1:-} == --strategy-config ]]; then
   exit 0
 fi
 
-# The fixed probability inference is a runtime owner with a real live-intake consumer.
-printf '%s\n' rust_hft/strategy-framework/strategies/probability_reversal/src/lib.rs >"$tmp_dir/probability-strategy.txt"
-probability_scope=$(run_case probability-strategy pull_request probability-strategy.txt)
-assert_owning_packages "$probability_scope" hft-strategy-probability-reversal
-assert_flag "$probability_scope" handoff true
+# The fixed probability inference and shared/prediction-venue contracts are runtime owners with real live-intake consumers.
+for runtime_contract in \
+  'hft-strategy-probability-reversal|rust_hft/strategy-framework/strategies/probability_reversal/src/lib.rs' \
+  'hft-factor-dsl|rust_hft/research-core/factor-dsl/src/lib.rs' \
+  'hft-research-manifest|rust_hft/research-core/manifest/src/lib.rs' \
+  'hft-governance-contracts|rust_hft/governance-contracts/src/lib.rs' \
+  'hft-data-adapter-binance-prediction|rust_hft/data-pipelines/adapters/adapter-binance-prediction/src/lib.rs' \
+  'hft-execution-adapter-binance-prediction|rust_hft/execution-gateway/adapters/adapter-binance-prediction/src/lib.rs'; do
+  IFS='|' read -r package path <<<"$runtime_contract"
+  printf '%s\n' "$path" >"$tmp_dir/runtime-contract-$package.txt"
+  contract_scope=$(run_case "runtime-contract-$package" pull_request "runtime-contract-$package.txt")
+  assert_owning_packages "$contract_scope" "$package"
+  assert_flag "$contract_scope" handoff true
+done
+printf '%s\n' rust_hft/research-core/search-kernel/src/lib.rs >"$tmp_dir/search-kernel.txt"
+search_kernel_scope=$(run_case search-kernel pull_request search-kernel.txt)
+assert_flag "$search_kernel_scope" loop true
+assert_flag "$search_kernel_scope" loop_packages ',hft-search-kernel,'
 
 # Known ACK metadata helpers must select their owning shell/workflow contracts
 # without setting Cargo-impact flags or selecting images on main push. The
@@ -874,7 +887,7 @@ for kind in ack release; do
       [[ $event == pull_request ]] && expected+=',ploy/commit-hygiene'
       assert_jobs "$scoped" "$expected"
       assert_owning_packages "$scoped" ''
-      for flag in loop handoff json ondo collector control focused toolchain clippy_loop clippy_handoff; do
+      for flag in loop handoff json collector control focused toolchain clippy_loop clippy_handoff; do
         assert_flag "$scoped" "$flag" false
       done
       # Policy-only source still receives repository security scans; it has no
@@ -898,7 +911,7 @@ for event in pull_request push; do
   assert_jobs "$ack_flow_pr" "$expected"
   assert_security_jobs "$ack_flow_pr" 'security/sast-semgrep,security/cargo-audit,security/secret-presence,security/license-check,security/cargo-machete,security/secret-detection'
   assert_owning_packages "$ack_flow_pr" ''
-  for flag in loop handoff json ondo collector control focused toolchain clippy_loop clippy_handoff; do
+  for flag in loop handoff json collector control focused toolchain clippy_loop clippy_handoff; do
     assert_flag "$ack_flow_pr" "$flag" false
   done
   cat "$fixtures/ack-flow-pr-1266.txt" "$fixtures/collector.txt" >"$tmp_dir/ack-flow-pr-with-collector.txt"
@@ -923,7 +936,7 @@ for event in pull_request push; do
   [[ $event == pull_request ]] && expected+=',ploy/commit-hygiene'
   assert_jobs "$image_scope" "$expected"
   grep -Fqx research_product=none "$image_scope"
-  for flag in loop handoff json ondo collector control focused toolchain; do assert_flag "$image_scope" "$flag" false; done
+  for flag in loop handoff json collector control focused toolchain; do assert_flag "$image_scope" "$flag" false; done
 done
 for helper in verify-research-controller-image.sh test-research-controller-image.sh; do
   printf '%s\n' ".github/scripts/$helper" >"$tmp_dir/controller-image-helper.txt"
@@ -1024,9 +1037,6 @@ assert_flag "$preflight_and_rust" toolchain true
 
 owning_package_cases=(
   'hft-binance-md|rust_hft/apps/binance-md/src/main.rs'
-  'hft-replay|rust_hft/apps/replay/src/main.rs'
-  'ws-connection-test|rust_hft/tools/ws_test/src/main.rs'
-  'listing-monitor|rust_hft/tools/listing-monitor/src/main.rs'
   'future-rust-tool|rust_hft/tools/future-rust-tool/src/lib.rs'
 )
 for owning_case in "${owning_package_cases[@]}"; do
@@ -1048,7 +1058,7 @@ architecture_paths=(
   rust_hft/prediction-markets/config/default.toml
   rust_hft/prediction-markets/docs/OPENCLAW_INTEGRATION.md
   rust_hft/prediction-markets/.env
-  rust_hft/prediction-markets/tests/workspace_runtime_retirement.rs
+  rust_hft/prediction-markets/crates/ploy-platform-runtime/tests/workspace_runtime_retirement.rs
   rust_hft/data-pipelines/adapters/adapter-polymarket/Cargo.toml
   rust_hft/execution-gateway/adapters/adapter-polymarket/Cargo.toml
   deployment/aliyun/polymarket-market-tape.service
@@ -1096,7 +1106,7 @@ known_and_future=$(run_case known-and-future pull_request known-and-future.txt)
 assert_jobs "$known_and_future" 'ci/rust,ci/polymarket-evidence-compiler-image,ci/deployment-artifacts'
 assert_owning_packages "$known_and_future" 'future-rust-tool'
 
-printf '%s\n' rust_hft/apps/live/src/lib.rs rust_hft/apps/paper/src/main.rs \
+printf '%s\n' rust_hft/apps/live/src/lib.rs rust_hft/apps/live/src/main.rs \
   >"$tmp_dir/same-suite.txt"
 printf '%s\n' rust_hft/data-pipelines/market-pipeline/src/market_import.rs >"$tmp_dir/market-pipeline.txt"
 pipeline=$(run_case market-pipeline pull_request market-pipeline.txt)
@@ -1109,10 +1119,10 @@ import_driver=$(run_case market-import-driver pull_request market-import-driver.
 assert_jobs "$import_driver" 'ci/research-foundation,ci/ci-contracts,ploy/workflow-lint'
 
 # This graph contains every member and local dependency of the six locked owners,
-# including control -> backtest -> Alpha. Keep the smaller fixture for its existing
+# including control -> Alpha. Keep the smaller fixture for its existing
 # scenarios, which deliberately model a different dependency graph.
 owners_metadata="$fixtures/workspace-owners.fixture"
-jq -e '.packages | length == 93 and (map(.name) | unique | length == 93)' "$owners_metadata" >/dev/null
+jq -e '.packages | length == 79 and (map(.name) | unique | length == 79)' "$owners_metadata" >/dev/null
 workspace_inputs=(
   rust_hft/Cargo.toml
   rust_hft/workspaces.json
@@ -1143,8 +1153,7 @@ for event in pull_request push; do
   fi
   grep -Fqx 'loop_packages=,alpha-harness,hft-cex-research-worker,' "$control_owner"
   grep -Eq '^jobs=.*,(ci/research-foundation),' "$control_owner"
-  grep -Eq '^jobs=.*,(ploy/research-image-binaries),' "$control_owner"
-  if [[ $event == push ]]; then grep -Eq '^jobs=.*,(ploy/research-image-smoke),' "$control_owner"; fi
+  grep -Eq '^jobs=.*,(ploy/research-release-tools),' "$control_owner"
   owner_docs=$(run_case "owner-docs-$event" "$event" docs.txt "$owners_metadata")
   assert_flag "$owner_docs" toolchain false
   if grep -Eq '^jobs=.*,(ci/rust|ci/research-foundation|ploy/research-image-binaries|ploy/research-image-smoke),' "$owner_docs"; then
@@ -1205,26 +1214,26 @@ assert_security_jobs "$security_manual" "$all_security_jobs"
 collector="$tmp_dir/collector.out"
 for flag in collector control toolchain; do assert_flag "$collector" "$flag" true; done
 assert_flag "$collector" loop false
-for flag in handoff json ondo focused; do assert_flag "$collector" "$flag" false; done
+for flag in handoff json focused; do assert_flag "$collector" "$flag" false; done
 
 live=$(run_case live pull_request live.txt)
-for flag in handoff json ondo focused toolchain; do assert_flag "$live" "$flag" true; done
+for flag in handoff json focused toolchain; do assert_flag "$live" "$flag" true; done
 for flag in loop collector control; do assert_flag "$live" "$flag" false; done
 
 control=$(run_case control pull_request control.txt)
 assert_jobs "$control" 'ploy/integration-regressions,ci/rust,ploy/safety-scans,ploy/architecture-contracts'
 for flag in control toolchain; do assert_flag "$control" "$flag" true; done
-for flag in loop handoff json ondo collector focused; do assert_flag "$control" "$flag" false; done
+for flag in loop handoff json collector focused; do assert_flag "$control" "$flag" false; done
 
 docs="$tmp_dir/docs.out"
-for flag in loop handoff json ondo collector control focused toolchain; do
+for flag in loop handoff json collector control focused toolchain; do
   assert_flag "$docs" "$flag" false
 done
 
 full="$tmp_dir/full.out"
 for flag in collector control toolchain; do assert_flag "$full" "$flag" true; done
 assert_flag "$full" loop false
-for flag in handoff json ondo focused; do assert_flag "$full" "$flag" false; done
+for flag in handoff json focused; do assert_flag "$full" "$flag" false; done
 
 ci_workflow="$script_dir/../workflows/ci.yml"
 root_toolchain="$script_dir/../../rust-toolchain.toml"
@@ -1433,7 +1442,7 @@ ci,security,ploy=ARGV.map{|p| YAML.safe_load(File.read(p)).fetch('jobs')}
 [ci,security,ploy].each do |jobs|
   abort 'active cloud execution relay' if jobs.to_s.include?('wait-ack-') || jobs.to_s.include?('ack_research')
 end
-abort 'missing selected Rust domain tests' unless %w[loop owning handoff json ondo collector control focused clippy_loop clippy_handoff].all?{|id|ci.fetch('rust').fetch('steps').any?{|s|s['id']==id}}
+abort 'missing selected Rust domain tests' unless %w[loop owning handoff json collector control focused clippy_loop clippy_handoff].all?{|id|ci.fetch('rust').fetch('steps').any?{|s|s['id']==id}}
 abort 'missing shared producer evidence' unless ci.fetch('rust').to_s.include?('write-ci-rust-evidence.sh')
 abort 'Security duplicates Clippy on PR/push' unless security.fetch('clippy-strict').fetch('steps').select{|s|s.fetch('run','').include?('cargo-scoped.sh" clippy')}.all?{|s|s.fetch('if','').include?("github.event_name == 'schedule'")}
 abort 'Clippy lacks same-run dependency' unless ci.fetch('clippy_strict').fetch('needs').include?('rust') && ci.fetch('clippy_strict').to_s.include?('verify-ci-rust-same-run.sh')
@@ -1592,22 +1601,10 @@ security_gate_line=$(grep -nF '      - name: Require selected security jobs to p
 # test-research-image-release-artifact.sh, including test-release-once.sh.
 # Keep this selector suite focused on scheduling; do not repeat admission here.
 
-listing_monitor_workflow="$script_dir/../workflows/deploy-listing-monitor.yml"
-expected_listing_monitor_triggers=$(printf '%s\n' 'on:' '  workflow_dispatch:')
-assert_listing_monitor_triggers() {
-  local trigger_block
-  trigger_block=$(sed -n '/^on:$/,/^env:$/p' "$1" | sed '$d')
-  [[ $trigger_block == "$expected_listing_monitor_triggers" ]]
-}
-assert_listing_monitor_triggers "$listing_monitor_workflow"
-
-listing_monitor_counterexample="$tmp_dir/listing-monitor-push.yml"
-awk '1; $0 == "on:" { print "  push:"; print "    branches: [main]" }' \
-  "$listing_monitor_workflow" >"$listing_monitor_counterexample"
-if assert_listing_monitor_triggers "$listing_monitor_counterexample"; then
-  echo 'Listing Monitor trigger contract accepted an automatic push' >&2
-  exit 1
-fi
+test ! -e "$script_dir/../workflows/deploy-listing-monitor.yml"
+printf '%s\n' .github/workflows/deploy-listing-monitor.yml >"$tmp_dir/retired-listing-monitor.txt"
+retired_listing_monitor=$(run_case retired-listing-monitor pull_request retired-listing-monitor.txt)
+assert_jobs "$retired_listing_monitor" 'ci/ci-contracts,ploy/workflow-lint,ploy/commit-hygiene'
 
 # Parser source and provenance must produce complete plans in both workflows.
 for event in pull_request push; do
@@ -1647,7 +1644,7 @@ output=$(run_case alpha-leaf pull_request alpha-leaf.txt)
 assert_flag "$output" loop_packages ',alpha-harness,hft-cex-research-worker,'
 assert_flag "$output" clippy_loop true
 output=$(run_case schedule schedule alpha-leaf.txt)
-assert_flag "$output" loop_packages ',alpha-domain,alpha-store,alpha-engine,alpha-onnx-evaluator,alpha-harness,hft-cex-research-worker,hft-harnessctl,hft-research-ml,'
+assert_flag "$output" loop_packages ',alpha-domain,alpha-store,alpha-engine,alpha-harness,hft-cex-research-worker,hft-research-ml,hft-search-kernel,'
 
 # The data CLI has its own source boundary and reuses only the existing CEX image wrapper.
 printf '%s\n' rust_hft/data-pipelines/cex-preparation/src/prepare.rs >"$tmp_dir/cex-preparation.txt"

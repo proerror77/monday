@@ -67,7 +67,7 @@ and Session transport still require integration before cutover. See
 - `market-core` and `data-pipelines`: events, runtime construction, venue market data, and replay.
   The live quote/depth/recovery contract is defined in
   [`docs/architecture/MARKET_DATA_HOT_PATH.md`](docs/architecture/MARKET_DATA_HOT_PATH.md).
-- `strategy-framework`: deterministic Formula strategies and ONNX runtime compatibility.
+- `strategy-framework`: deterministic Formula, FrozenModel (Burnpack/Ridge/CART), and ProbabilityReversal strategies.
 - `risk-control`: risk checks, OMS, portfolio accounting, reconciliation policy, and sentinel controls.
 - `execution-gateway`: venue-specific execution adapters.
 - `apps/live`: signed envelope intake, runtime startup, nonce ledger, audit, and attribution output.
@@ -97,7 +97,7 @@ sealed holdout and signed bundle intake must separately establish that authority
 
 Monday is one trading system. Venue variation lives behind the market-data and
 execution interfaces, with one Adapter per exchange. The existing Binance,
-Polymarket, OKX, and other Adapters share the same runtime-owned
+Bybit, Bitget, Polymarket, and Binance Prediction Adapters share the same runtime-owned
 risk, OMS, reconciliation, cancellation, and execution authority.
 
 Prediction markets are a market-family module at `prediction-markets`, not a
@@ -173,7 +173,7 @@ Streaming connector availability is a runtime capability, not proof that the sam
 - Domain and store layers recompute evidence, evaluator config/metrics hashes, candidate binding, and bundle hash before promotion.
 - Legacy Formula promotion requires a canonical Formula v3 candidate with predictive and trading gates. Native supervised promotion evidence belongs to the separately granted closed-family final-evaluation path above; pre-holdout scores do not supply it.
 - Offline RL remains lab-only and is blocked from holdout and promotion.
-- ONNX remains runtime schema compatibility only until point-in-time training lineage and a governed model evaluator are implemented.
+- ONNX runtime execution is retired; `hft-live` fail-closed rejects ONNX bundles while retaining read-only serde schema tags for historical ledger decoding.
 
 No passing result, candidate count, or profitability claim is fabricated. DuckDB replay proves plumbing and lineage, not alpha.
 

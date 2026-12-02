@@ -1,16 +1,13 @@
 use chrono::{DateTime, Utc};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use governance::attribution::{sign_runtime_attribution_event, RuntimeAttributionEvent};
-use governance::runtime_bundle::{
-    RuntimeArtifact, RuntimeBundle, RuntimeCosts, MAX_ONNX_ARTIFACT_BYTES, MAX_ONNX_TENSOR_ELEMENTS,
-};
+use governance::runtime_bundle::{RuntimeArtifact, RuntimeBundle, RuntimeCosts};
 use governance::{
     verify_envelope, AllowedIntentType, ApprovalClass, GovernanceError, RuntimeApprovalEvidence,
     RuntimeEnvelopePolicy, SignedDeploymentEnvelope, VerifiedDeploymentEnvelope,
 };
 use rust_decimal::prelude::ToPrimitive;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{File, OpenOptions},
@@ -54,7 +51,6 @@ pub enum ActivationMode {
 pub enum ActivationArtifact {
     ProbabilityReversal,
     Formula,
-    Onnx,
     FrozenModel,
 }
 
@@ -296,10 +292,7 @@ fn apply_strategy_bundle(
                 .runtime_contract()
                 .map_err(|error| error.to_string())?,
         ),
-        (
-            ActivationArtifact::Onnx | ActivationArtifact::FrozenModel,
-            RuntimeArtifact::FrozenModel { strategy },
-        ) => Some(
+        (ActivationArtifact::FrozenModel, RuntimeArtifact::FrozenModel { strategy }) => Some(
             strategy
                 .runtime_contract()
                 .map_err(|error| error.to_string())?,
@@ -329,7 +322,14 @@ fn apply_strategy_bundle(
         cooldown_ms: 100,
     };
 
+    let _ = bundle_path;
     let (strategy, strategy_ids) = match (&request.artifact, &bundle.artifact) {
+        (_, RuntimeArtifact::Onnx { .. }) => {
+            return Err(
+                "ONNX runtime activation is retired; deploy a FrozenModel or Formula bundle"
+                    .to_string(),
+            )
+        }
         (
             ActivationArtifact::ProbabilityReversal,
             RuntimeArtifact::ProbabilityReversal { spec },
@@ -414,10 +414,7 @@ fn apply_strategy_bundle(
                 ids,
             )
         }
-        (
-            ActivationArtifact::Onnx | ActivationArtifact::FrozenModel,
-            RuntimeArtifact::FrozenModel { strategy },
-        ) => {
+        (ActivationArtifact::FrozenModel, RuntimeArtifact::FrozenModel { strategy }) => {
             let contract = cex_contract
                 .as_ref()
                 .expect("validated frozen runtime contract");
@@ -430,8 +427,6 @@ fn apply_strategy_bundle(
                 &program.symbol,
                 contract,
             )?;
-            // LoadModel selects the concrete, verified model format here.
-            request.artifact = ActivationArtifact::FrozenModel;
             let ids = symbols
                 .iter()
                 .map(|symbol| format!("{strategy_name}:{}", symbol.as_str()))
@@ -449,28 +444,6 @@ fn apply_strategy_bundle(
                     },
                 },
                 ids,
-            )
-        }
-        (ActivationArtifact::Onnx, RuntimeArtifact::Onnx { model }) => {
-            let (model_path, top_n, window_size, checksum) =
-                verify_onnx_artifact(model, bundle_path)?;
-            (
-                runtime::StrategyConfig {
-                    name: strategy_name.clone(),
-                    strategy_type: runtime::StrategyType::Onnx,
-                    symbols,
-                    params: runtime::StrategyParams::Onnx {
-                        model_path: model_path.to_string_lossy().into_owned(),
-                        model_version: bundle.bundle_hash.clone(),
-                        model_sha256: checksum,
-                        top_n,
-                        window_size,
-                        max_order_notional: total_notional,
-                        output_threshold: 0.0,
-                    },
-                    risk_limits,
-                },
-                vec![strategy_name.clone()],
             )
         }
         _ => {
@@ -609,89 +582,6 @@ fn integer_slippage_bps(value: f64) -> Result<i32, String> {
         );
     }
     Ok(value as i32)
-}
-
-fn verify_onnx_artifact(
-    model: &governance::runtime_bundle::RuntimeOnnxModel,
-    bundle_path: &Path,
-) -> Result<(PathBuf, usize, usize, String), String> {
-    let input = match model.inputs.as_slice() {
-        [input] => input,
-        _ => return Err("ONNX runtime supports exactly one input tensor".to_string()),
-    };
-    let [Some(batch), Some(channels), Some(window_size), Some(top_n)] = input.dimensions.as_slice()
-    else {
-        return Err("ONNX input shape must be static [1, 4, L, K]".to_string());
-    };
-    if *batch != 1 || *channels != 4 || *window_size == 0 || *top_n == 0 {
-        return Err("ONNX input shape must be static [1, 4, L, K]".to_string());
-    }
-    let input_elements = window_size
-        .checked_mul(*top_n)
-        .and_then(|elements| elements.checked_mul(4))
-        .ok_or_else(|| "ONNX input shape exceeds runtime limits".to_string())?;
-    if input_elements > MAX_ONNX_TENSOR_ELEMENTS {
-        return Err("ONNX input shape exceeds runtime limits".to_string());
-    }
-    if !matches!(
-        model.output.dimensions.as_slice(),
-        [Some(1)] | [Some(1), Some(1)]
-    ) {
-        return Err("ONNX output shape must be [1] or [1, 1]".to_string());
-    }
-
-    let uri = model.artifact.uri.as_str();
-    if uri.contains("://") {
-        return Err("ONNX artifact must use a bundle-relative path".to_string());
-    }
-    let relative_path = Path::new(uri);
-    if relative_path.is_absolute()
-        || relative_path.components().any(|component| {
-            matches!(
-                component,
-                std::path::Component::ParentDir
-                    | std::path::Component::RootDir
-                    | std::path::Component::Prefix(_)
-            )
-        })
-    {
-        return Err("ONNX artifact must stay inside the strategy bundle directory".to_string());
-    }
-    let bundle_directory =
-        std::fs::canonicalize(bundle_path.parent().unwrap_or_else(|| Path::new(".")))
-            .map_err(|error| format!("failed to resolve strategy bundle directory: {error}"))?;
-    let unresolved_path = bundle_directory.join(relative_path);
-    let metadata = std::fs::symlink_metadata(&unresolved_path).map_err(|error| {
-        format!(
-            "failed to inspect ONNX artifact {}: {error}",
-            unresolved_path.display()
-        )
-    })?;
-    if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
-        return Err("ONNX artifact must be a regular non-symlink file".to_string());
-    }
-    let path = std::fs::canonicalize(&unresolved_path).map_err(|error| {
-        format!(
-            "failed to resolve ONNX artifact {}: {error}",
-            unresolved_path.display()
-        )
-    })?;
-    if !path.starts_with(&bundle_directory) {
-        return Err("ONNX artifact must stay inside the strategy bundle directory".to_string());
-    }
-    if metadata.len() > MAX_ONNX_ARTIFACT_BYTES {
-        return Err("ONNX artifact exceeds the runtime byte limit".to_string());
-    }
-    if metadata.len() != model.byte_len {
-        return Err("ONNX artifact byte length does not match the bundle".to_string());
-    }
-    let bytes = std::fs::read(&path)
-        .map_err(|error| format!("failed to read ONNX artifact {}: {error}", path.display()))?;
-    let checksum = hex::encode(Sha256::digest(&bytes));
-    if model.artifact.checksum.as_deref() != Some(checksum.as_str()) {
-        return Err("ONNX artifact checksum does not match the bundle".to_string());
-    }
-    Ok((path, *top_n, *window_size, checksum))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1016,7 +906,7 @@ fn activation_request(
         .iter()
         .filter_map(|intent| match intent {
             AllowedIntentType::LoadFactor => Some(ActivationArtifact::Formula),
-            AllowedIntentType::LoadModel => Some(ActivationArtifact::Onnx),
+            AllowedIntentType::LoadModel => Some(ActivationArtifact::FrozenModel),
             AllowedIntentType::LoadProbabilityReversal => {
                 Some(ActivationArtifact::ProbabilityReversal)
             }
@@ -1140,7 +1030,7 @@ mod tests {
     }
 
     #[test]
-    fn canonical_cross_spread_is_supported_but_nonzero_funding_is_not() {
+    fn cross_spread_and_nonzero_funding_are_rejected_for_cex_execution() {
         let mut costs = RuntimeCosts {
             fee_bps: 2.0,
             rebate_bps: 0.0,
@@ -1154,14 +1044,14 @@ mod tests {
         };
         assert!(require_supported_cex_execution(&costs).is_ok());
         costs.cross_spread = true;
-        assert!(require_supported_cex_execution(&costs).is_ok());
+        assert!(require_supported_cex_execution(&costs)
+            .unwrap_err()
+            .contains("does not support cross-spread execution"));
+        costs.cross_spread = false;
         costs.funding_bps = 0.1;
-        for crossing in [false, true] {
-            costs.cross_spread = crossing;
-            assert!(require_supported_cex_execution(&costs)
-                .unwrap_err()
-                .contains("does not support non-zero funding costs"));
-        }
+        assert!(require_supported_cex_execution(&costs)
+            .unwrap_err()
+            .contains("does not support non-zero funding costs"));
     }
 
     #[test]

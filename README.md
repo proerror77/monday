@@ -58,8 +58,8 @@ control, runtime, and prediction owners. Use an owning manifest or
 | OpenAI-compatible hypothesis/failure critic | `lab-only` | Optional `ALPHA_LLM_*` calls; outputs remain evidence/proposals |
 | Prediction-market probability-blend LoopRun | `governed-research` | BTC/SOL five-minute event lane only; Rust schema, budget, event-disjoint evaluator, and content-addressed ledger; no order authority |
 | Purged walk-forward and sealed evaluation | `governed` | Legacy Formula and separate supervised closed-family contracts; search results alone cannot open holdout or authorize runtime |
-| Native Rust contract-model training | `governed-lab` | Burn 0.20.1, point-in-time rows, immutable dataset binding, deterministic seed, Burnpack artifact; never self-promotes |
-| ONNX loading | `runtime-compatibility` | Read-only compatibility for already governed artifacts; native training uses Burnpack |
+| Native Rust contract-model training | `governed-lab` | Burn 0.20.1, point-in-time rows, immutable dataset binding, deterministic seed, Burnpack (`FrozenModel`) artifact; never self-promotes |
+| ONNX runtime loading | `retired` | `DeploymentIntake` fail-closed rejects ONNX bundles; historical ONNX bundle tags remain read-only ledger metadata |
 | Signed Formula Paper/Shadow handoff | `implemented` | Ed25519 verification, runtime-owned approval evidence, policy binding, durable nonce and audit records |
 | Runtime attribution and follow-up learning | `implemented` | Signed deployment/strategy-scoped events; validator-gated lab policy adoption |
 | Live-small runtime activation | `disabled` | Human eligibility evidence does not bypass the runtime fail-closed gate |
@@ -97,7 +97,6 @@ cargo test --manifest-path rust_hft/research-core/Cargo.toml --locked -p alpha-d
 cargo test --manifest-path rust_hft/research-core/Cargo.toml --locked -p hft-research-ml
 cargo clippy --manifest-path rust_hft/research-core/Cargo.toml --locked -p alpha-domain -p alpha-store -p alpha-engine -p alpha-harness --all-targets --no-deps -- -D warnings
 cargo clippy --manifest-path rust_hft/data-pipelines/Cargo.toml --locked -p hft-collector --all-targets --features collector-binance --no-deps -- -D warnings
-cargo test --manifest-path rust_hft/runtime/Cargo.toml --locked -p hft-live --features dl-strategy
 cargo test --manifest-path rust_hft/runtime/Cargo.toml --locked -p hft-live --no-default-features --features formula-strategy,binance --test deployment_envelope
 cargo test --manifest-path rust_hft/runtime/Cargo.toml --locked -p hft-execution-adapter-binance-prediction
 cargo test --manifest-path rust_hft/runtime/Cargo.toml --locked -p hft-runtime --features binance-prediction

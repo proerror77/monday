@@ -13,9 +13,6 @@ tokio = { workspace = true }
 
 [features]
 default = []
-live = []
-paper = []
-replay = []
 
 [lib]
 name = "execution"

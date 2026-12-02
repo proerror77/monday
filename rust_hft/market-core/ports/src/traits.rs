@@ -705,35 +705,6 @@ impl VenueSpec {
         }
     }
 
-    pub fn okx_spot() -> Self {
-        Self {
-            name: "OKX".to_string(),
-            tick_size: Price::from_f64(0.01).unwrap(),
-            lot_size: Quantity::from_f64(0.000001).unwrap(),
-            min_qty: Quantity::from_f64(0.000001).unwrap(),
-            max_quantity: Some(Quantity::from_f64(500000.0).unwrap()),
-            min_notional: rust_decimal::Decimal::from(5),
-            maker_fee_bps: Some(rust_decimal::Decimal::new(8, 4)), // 0.08%
-            taker_fee_bps: Some(rust_decimal::Decimal::new(10, 4)), // 0.10%
-            rate_limit: Some(180),
-        }
-    }
-
-    pub fn grvt_perp() -> Self {
-        // GRVT 預設合約規格（暫以保守數值，實際可依 instrument API 覆寫）
-        Self {
-            name: "GRVT".to_string(),
-            tick_size: Price::from_f64(0.01).unwrap(),
-            lot_size: Quantity::from_f64(0.0001).unwrap(),
-            min_qty: Quantity::from_f64(0.0001).unwrap(),
-            max_quantity: Some(Quantity::from_f64(1_000_000.0).unwrap()),
-            min_notional: rust_decimal::Decimal::from(5),
-            maker_fee_bps: None,
-            taker_fee_bps: None,
-            rate_limit: None,
-        }
-    }
-
     /// Polymarket tick size and minimum order size are market-specific and fetched by the live
     /// adapter immediately before signing. Zero precision/minimum values deliberately preserve
     /// the risk-reviewed intent here; the venue adapter remains the authoritative precision gate.
@@ -757,8 +728,6 @@ impl VenueSpec {
         specs.insert(VenueId::BINANCE, Self::binance_spot());
         specs.insert(VenueId::BITGET, Self::bitget_spot());
         specs.insert(VenueId::BYBIT, Self::bybit_spot());
-        specs.insert(VenueId::OKX, Self::okx_spot());
-        specs.insert(hft_core::VenueId::GRVT, Self::grvt_perp());
         specs.insert(hft_core::VenueId::POLYMARKET, Self::polymarket_outcome());
         specs
     }

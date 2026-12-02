@@ -5,37 +5,19 @@
 //! This module is only the durable sink and the legacy `MarketUpdate` bridge.
 
 pub use adapter_binance_data::BinanceMarketKind;
-use adapter_binance_data::{
-    BinanceBook, BinanceTradeStreams, MarketEvent, MarketStream, Symbol, TrackedMarketEvent,
-};
+use adapter_binance_data::{BinanceBook, BinanceTradeStreams, MarketEvent, MarketStream, Symbol};
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use ploy_market_contracts::{l2_updates_from_depth_totals, MarketUpdate};
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
-use serde_json::Value;
-use sqlx_postgres::PgPool;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
-use tracing::{error, info, warn};
-
-#[derive(Debug, Clone, Copy)]
-enum CollectionSurface {
-    SpotTrade,
-    AggregateTrade,
-    Lob,
-}
+use tracing::{error, warn};
 
 type CollectorResult<T> = Result<T, String>;
-
-fn parse_symbols(raw: &str) -> Vec<String> {
-    raw.split(',')
-        .map(|symbol| symbol.trim().to_ascii_uppercase())
-        .filter(|symbol| !symbol.is_empty())
-        .collect()
-}
 
 fn utc_from_micros(micros: u64) -> CollectorResult<DateTime<Utc>> {
     i64::try_from(micros)
@@ -44,41 +26,7 @@ fn utc_from_micros(micros: u64) -> CollectorResult<DateTime<Utc>> {
         .ok_or_else(|| format!("Binance timestamp is out of range: {micros}"))
 }
 
-fn market_type(kind: BinanceMarketKind) -> &'static str {
-    kind.market_type()
-}
-
-fn venue(kind: BinanceMarketKind) -> &'static str {
-    match kind {
-        BinanceMarketKind::Spot => "binance",
-        BinanceMarketKind::UsdM => "binance_futures",
-    }
-}
-
-fn depth_mode() -> &'static str {
-    let mode = std::env::var("COLLECTOR_DEPTH_MODE")
-        .or_else(|_| std::env::var("BINANCE_DEPTH_MODE"))
-        .unwrap_or_else(|_| "partial20".to_string())
-        .to_ascii_lowercase();
-    let force_partial = matches!(
-        std::env::var("BINANCE_USE_LIMITED")
-            .unwrap_or_default()
-            .to_ascii_lowercase()
-            .as_str(),
-        "1" | "true" | "yes"
-    );
-    if !force_partial
-        && matches!(
-            mode.as_str(),
-            "diff" | "diff-depth" | "full" | "incremental"
-        )
-    {
-        "diff"
-    } else {
-        "partial"
-    }
-}
-
+#[cfg(test)]
 fn validate_depth_levels(depth_levels: usize) -> CollectorResult<()> {
     if matches!(depth_levels, 5 | 10 | 20) {
         Ok(())
@@ -104,13 +52,6 @@ fn event_timestamps(event: &MarketEvent) -> (Option<u64>, Option<u64>, Option<u6
     )
 }
 
-fn event_receive_time(event: &MarketEvent) -> CollectorResult<DateTime<Utc>> {
-    let local_receive = event_timestamps(event)
-        .2
-        .ok_or_else(|| "Binance canonical event omitted local receive timestamp".to_string())?;
-    utc_from_micros(local_receive)
-}
-
 fn trade_times(
     trade: &adapter_binance_data::Trade,
 ) -> CollectorResult<(DateTime<Utc>, DateTime<Utc>, DateTime<Utc>)> {
@@ -128,112 +69,9 @@ fn trade_times(
     Ok((trade_time, event_time, received_at))
 }
 
-fn trade_id_i64(trade_id: &str) -> CollectorResult<i64> {
-    trade_id
-        .parse::<i64>()
-        .map_err(|error| format!("Binance trade ID is not an i64: {trade_id}: {error}"))
-}
-
-fn sequence_i64(sequence: Option<u64>, field: &str) -> CollectorResult<Option<i64>> {
-    sequence
-        .map(|value| {
-            i64::try_from(value)
-                .map_err(|_| format!("Binance {field} sequence is not an i64: {value}"))
-        })
-        .transpose()
-}
-
-async fn persist_raw_trade(
-    pool: &PgPool,
-    kind: BinanceMarketKind,
-    trade: &adapter_binance_data::Trade,
-) -> CollectorResult<()> {
-    if trade.aggregate.is_some() {
-        return Ok(());
-    }
-    let (trade_time, event_time, received_at) = trade_times(trade)?;
-    sqlx_core::query::query(
-        "INSERT INTO binance_price_ticks \
-         (market_type, venue, symbol, trade_id, price, quantity, trade_time, event_time, received_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT DO NOTHING",
-    )
-    .bind(market_type(kind))
-    .bind(venue(kind))
-    .bind(trade.symbol.as_str())
-    .bind(trade_id_i64(&trade.trade_id)?)
-    .bind(trade.price.0)
-    .bind(trade.quantity.0)
-    .bind(trade_time)
-    .bind(event_time)
-    .bind(received_at)
-    .execute(pool)
-    .await
-    .map_err(|error| error.to_string())?;
-    Ok(())
-}
-
-async fn persist_aggregate_trade(
-    pool: &PgPool,
-    kind: BinanceMarketKind,
-    trade: &adapter_binance_data::Trade,
-) -> CollectorResult<()> {
-    let Some(metadata) = trade.aggregate.as_ref() else {
-        return Ok(());
-    };
-    let (trade_time, event_time, received_at) = trade_times(trade)?;
-    sqlx_core::query::query(
-        "INSERT INTO binance_agg_trade_ticks \
-         (market_type, venue, symbol, agg_trade_id, first_trade_id, last_trade_id, \
-          price, quantity, trade_time, event_time, is_buyer_maker, source, received_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) \
-         ON CONFLICT DO NOTHING",
-    )
-    .bind(market_type(kind))
-    .bind(venue(kind))
-    .bind(trade.symbol.as_str())
-    .bind(
-        i64::try_from(metadata.aggregate_trade_id)
-            .map_err(|_| "aggregate trade ID overflow".to_string())?,
-    )
-    .bind(
-        i64::try_from(metadata.first_trade_id)
-            .map_err(|_| "first trade ID overflow".to_string())?,
-    )
-    .bind(i64::try_from(metadata.last_trade_id).map_err(|_| "last trade ID overflow".to_string())?)
-    .bind(trade.price.0)
-    .bind(trade.quantity.0)
-    .bind(trade_time)
-    .bind(event_time)
-    .bind(metadata.is_buyer_maker)
-    .bind("binance_canonical_agg_trade")
-    .bind(received_at)
-    .execute(pool)
-    .await
-    .map_err(|error| error.to_string())?;
-    Ok(())
-}
-
-fn level_json(levels: &[adapter_binance_data::BookLevel]) -> Value {
-    Value::Array(
-        levels
-            .iter()
-            .map(|level| {
-                serde_json::json!({
-                    "price": level.price.to_string(),
-                    "size": level.quantity.to_string()
-                })
-            })
-            .collect(),
-    )
-}
-
 struct LobMetrics {
-    best_bid: Decimal,
-    best_ask: Decimal,
-    mid_price: Decimal,
     spread_bps: Decimal,
     obi_5: Decimal,
-    obi_10: Decimal,
     bid_volume_5: Decimal,
     ask_volume_5: Decimal,
 }
@@ -254,8 +92,6 @@ fn lob_metrics(snapshot: &adapter_binance_data::MarketSnapshot) -> Option<LobMet
     };
     let bid_volume_5 = volume(&snapshot.bids, 5);
     let ask_volume_5 = volume(&snapshot.asks, 5);
-    let bid_volume_10 = volume(&snapshot.bids, 10);
-    let ask_volume_10 = volume(&snapshot.asks, 10);
     let imbalance = |bid: Decimal, ask: Decimal| {
         let total = bid + ask;
         if total.is_zero() {
@@ -265,240 +101,11 @@ fn lob_metrics(snapshot: &adapter_binance_data::MarketSnapshot) -> Option<LobMet
         }
     };
     Some(LobMetrics {
-        best_bid,
-        best_ask,
-        mid_price,
         spread_bps: (best_ask - best_bid) / mid_price * Decimal::from(10_000),
         obi_5: imbalance(bid_volume_5, ask_volume_5),
-        obi_10: imbalance(bid_volume_10, ask_volume_10),
         bid_volume_5,
         ask_volume_5,
     })
-}
-
-async fn persist_lob(
-    pool: &PgPool,
-    kind: BinanceMarketKind,
-    tracked: &TrackedMarketEvent,
-    snapshot: &adapter_binance_data::MarketSnapshot,
-    depth_levels: usize,
-) -> CollectorResult<()> {
-    let Some(metrics) = lob_metrics(snapshot) else {
-        return Ok(());
-    };
-    let (first_sequence, update_sequence) = match &tracked.event {
-        MarketEvent::Update(update) => (update.first_sequence, Some(update.sequence)),
-        MarketEvent::Snapshot(snapshot) => (None, Some(snapshot.sequence)),
-        _ => (None, None),
-    };
-    let received_at = event_receive_time(&tracked.event)?;
-    let event_time = snapshot
-        .timestamps
-        .exchange_event
-        .map(|value| utc_from_micros(value.as_micros()))
-        .transpose()?;
-    let bids = snapshot.bids[..snapshot.bids.len().min(depth_levels)].to_vec();
-    let asks = snapshot.asks[..snapshot.asks.len().min(depth_levels)].to_vec();
-    sqlx_core::query::query(
-        "INSERT INTO binance_lob_ticks \
-         (market_type, venue, symbol, depth_mode, update_id, first_sequence, previous_sequence, \
-          best_bid, best_ask, mid_price, spread_bps, obi_5, obi_10, bid_volume_5, ask_volume_5, \
-          bids, asks, event_time, source, received_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)",
-    )
-    .bind(market_type(kind))
-    .bind(venue(kind))
-    .bind(snapshot.symbol.as_str())
-    .bind(depth_mode())
-    .bind(sequence_i64(update_sequence, "update")?)
-    .bind(sequence_i64(first_sequence, "first")?)
-    .bind(sequence_i64(tracked.previous_sequence, "previous")?)
-    .bind(metrics.best_bid)
-    .bind(metrics.best_ask)
-    .bind(metrics.mid_price)
-    .bind(metrics.spread_bps)
-    .bind(metrics.obi_5)
-    .bind(metrics.obi_10)
-    .bind(metrics.bid_volume_5)
-    .bind(metrics.ask_volume_5)
-    .bind(level_json(&bids))
-    .bind(level_json(&asks))
-    .bind(event_time)
-    .bind("binance_canonical_depth")
-    .bind(received_at)
-    .execute(pool)
-    .await
-    .map_err(|error| error.to_string())?;
-    Ok(())
-}
-
-async fn run_database_collector(
-    pool: PgPool,
-    symbols_raw: &str,
-    kind: BinanceMarketKind,
-    surface: CollectionSurface,
-    depth_levels: usize,
-    _batch_size: usize,
-) -> CollectorResult<()> {
-    let symbols = parse_symbols(symbols_raw);
-    if symbols.is_empty() {
-        return Err("Binance collector requires at least one symbol".to_string());
-    }
-    let trade_streams = match surface {
-        CollectionSurface::SpotTrade => BinanceTradeStreams::Raw,
-        CollectionSurface::AggregateTrade => BinanceTradeStreams::Aggregate,
-        CollectionSurface::Lob => BinanceTradeStreams::None,
-    };
-    let adapter = kind
-        .stream()
-        .with_trade_streams(trade_streams)
-        .with_depth_stream(matches!(surface, CollectionSurface::Lob))
-        .with_book_ticker(false);
-    let adapter = if matches!(surface, CollectionSurface::Lob) {
-        adapter
-            .with_depth_levels(depth_levels)
-            .map_err(|error| error.to_string())?
-    } else {
-        adapter
-    };
-    let mut stream = adapter
-        .subscribe_tracked(symbols.iter().map(Symbol::new).collect())
-        .await
-        .map_err(|error| error.to_string())?;
-    let mut books = HashMap::<String, BinanceBook>::new();
-    while let Some(result) = stream.next().await {
-        match result {
-            Ok(tracked) => match &tracked.event {
-                MarketEvent::Trade(trade) => match surface {
-                    CollectionSurface::SpotTrade => persist_raw_trade(&pool, kind, trade).await?,
-                    CollectionSurface::AggregateTrade => {
-                        persist_aggregate_trade(&pool, kind, trade).await?
-                    }
-                    CollectionSurface::Lob => {}
-                },
-                MarketEvent::Snapshot(_) | MarketEvent::Update(_)
-                    if matches!(surface, CollectionSurface::Lob) =>
-                {
-                    let symbol = match &tracked.event {
-                        MarketEvent::Snapshot(snapshot) => snapshot.symbol.as_str().to_string(),
-                        MarketEvent::Update(update) => update.symbol.as_str().to_string(),
-                        _ => return Err("Binance depth event omitted symbol".to_string()),
-                    };
-                    let book = books.entry(symbol).or_default();
-                    if let Some(snapshot) = book
-                        .apply(&tracked.event)
-                        .map_err(|error| error.to_string())?
-                    {
-                        persist_lob(&pool, kind, &tracked, &snapshot, depth_levels).await?;
-                    }
-                }
-                MarketEvent::Disconnect { .. } => books.clear(),
-                _ => {}
-            },
-            Err(error) => {
-                books.clear();
-                warn!(error = %error, "Canonical Binance stream rejected a frame; awaiting adapter recovery");
-            }
-        }
-    }
-    Ok(())
-}
-
-async fn run_until_reconnect(
-    pool: PgPool,
-    symbols: &str,
-    kind: BinanceMarketKind,
-    surface: CollectionSurface,
-    depth_levels: usize,
-    batch_size: usize,
-) {
-    loop {
-        let collection = run_database_collector(
-            pool.clone(),
-            symbols,
-            kind,
-            surface,
-            depth_levels,
-            batch_size,
-        );
-        tokio::pin!(collection);
-        tokio::select! {
-            result = &mut collection => {
-                if let Err(error) = result {
-                    error!(%error, market_type = kind.market_type(), "Canonical Binance collector stopped; reconnecting");
-                    tokio::select! {
-                        _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
-                        _ = tokio::signal::ctrl_c() => {
-                            info!(market_type = kind.market_type(), "Canonical Binance collector stopped by Ctrl-C");
-                            break;
-                        }
-                    }
-                } else {
-                    break;
-                }
-            }
-            _ = tokio::signal::ctrl_c() => {
-                info!(market_type = kind.market_type(), "Canonical Binance collector stopped by Ctrl-C");
-                break;
-            }
-        }
-    }
-}
-
-pub async fn collect_binance_price(
-    pool: PgPool,
-    symbols_raw: &str,
-    batch_size: usize,
-    kind: BinanceMarketKind,
-) {
-    run_until_reconnect(
-        pool,
-        symbols_raw,
-        kind,
-        CollectionSurface::SpotTrade,
-        20,
-        batch_size,
-    )
-    .await;
-}
-
-pub async fn collect_binance_aggtrade(
-    pool: PgPool,
-    symbols_raw: &str,
-    batch_size: usize,
-    kind: BinanceMarketKind,
-) {
-    run_until_reconnect(
-        pool,
-        symbols_raw,
-        kind,
-        CollectionSurface::AggregateTrade,
-        20,
-        batch_size,
-    )
-    .await;
-}
-
-pub async fn collect_binance_lob(
-    pool: PgPool,
-    symbols_raw: &str,
-    depth_levels: usize,
-    batch_size: usize,
-    kind: BinanceMarketKind,
-) {
-    if let Err(error) = validate_depth_levels(depth_levels) {
-        error!(%error, "Canonical Binance LOB collector depth configuration rejected");
-        return;
-    }
-    run_until_reconnect(
-        pool,
-        symbols_raw,
-        kind,
-        CollectionSurface::Lob,
-        depth_levels,
-        batch_size,
-    )
-    .await;
 }
 
 fn unavailable_spot_ticks(tx: &broadcast::Sender<MarketUpdate>, symbols: &[String]) -> bool {

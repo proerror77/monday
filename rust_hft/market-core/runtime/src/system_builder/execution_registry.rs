@@ -204,9 +204,6 @@ impl SystemBuilder {
             VenueType::Binance => self.register_binance_adapters(venue),
             VenueType::BinancePrediction => self.register_binance_prediction_adapters(venue),
             VenueType::Bybit => self.register_bybit_adapters(venue),
-            VenueType::Okx => self.register_okx_adapters(venue),
-            VenueType::Grvt => self.register_grvt_adapters(venue),
-            VenueType::Asterdex => self.register_asterdex_adapters(venue),
             VenueType::Hyperliquid | VenueType::Lighter | VenueType::Backpack => {
                 warn!(
                     "已退役的 runtime venue 不註冊執行客戶端: {:?}",
@@ -214,7 +211,6 @@ impl SystemBuilder {
                 );
                 self
             }
-            VenueType::OndoPerps => self.register_ondo_perps_adapters(venue),
             VenueType::Polymarket => self.register_polymarket_adapters(venue),
             VenueType::Mock => {
                 if venue.simulate_execution {
@@ -576,156 +572,6 @@ impl SystemBuilder {
         self
     }
 
-    #[cfg(feature = "adapter-grvt-execution")]
-    pub(crate) fn register_grvt_adapters(mut self, venue: &VenueConfig) -> Self {
-        info!("註冊 GRVT 適配器");
-        #[cfg(feature = "adapter-grvt-execution")]
-        {
-            use adapter_grvt_execution as grvt_exec;
-            let exec_mode = match venue.execution_mode.as_deref().unwrap_or("Paper") {
-                "Live" => grvt_exec::ExecutionMode::Live,
-                _ => grvt_exec::ExecutionMode::Testnet,
-            };
-            let cfg = grvt_exec::GrvtExecutionConfig {
-                auth_endpoint: std::env::var("GRVT_AUTH_ENDPOINT").ok(),
-                rest_base_url: venue.rest.clone().unwrap_or_else(|| {
-                    std::env::var("GRVT_REST")
-                        .unwrap_or_else(|_| "https://api.testnet.grvt.io".to_string())
-                }),
-                ws_private_url: venue
-                    .ws_private
-                    .clone()
-                    .or_else(|| std::env::var("GRVT_WS_PRIVATE").ok()),
-                api_key: venue
-                    .api_key
-                    .clone()
-                    .or_else(|| std::env::var("GRVT_API_KEY").ok()),
-                timeout_ms: 5000,
-                mode: exec_mode,
-            };
-            let client = grvt_exec::GrvtExecutionClient::new(cfg);
-            let account = venue
-                .account_id
-                .as_ref()
-                .map(|s| hft_core::AccountId(s.clone()));
-            self =
-                self.register_execution_client_with_key(client, hft_core::VenueId::GRVT, account);
-        }
-        self
-    }
-
-    #[cfg(not(feature = "adapter-grvt-execution"))]
-    pub(crate) fn register_grvt_adapters(self, _venue: &VenueConfig) -> Self {
-        warn!("GRVT 適配器未啟用 (缺少 feature flag)");
-        self
-    }
-
-    #[cfg(feature = "adapter-ondo-perps-execution")]
-    pub(crate) fn register_ondo_perps_adapters(mut self, venue: &VenueConfig) -> Self {
-        info!("註冊 Ondo Perps 適配器");
-        #[cfg(feature = "adapter-ondo-perps-execution")]
-        {
-            use adapter_ondo_perps_execution::{
-                OndoPerpsExecutionClient, OndoPerpsExecutionConfig,
-            };
-            let cfg = OndoPerpsExecutionConfig {
-                rest_base_url: venue
-                    .rest
-                    .clone()
-                    .unwrap_or_else(|| "https://api.ondoperps.xyz".to_string()),
-                key_id: venue.api_key.clone().unwrap_or_default(),
-                api_secret: venue.secret.clone().unwrap_or_default(),
-                timeout_ms: 5_000,
-            };
-            match OndoPerpsExecutionClient::new(cfg) {
-                Ok(client) => {
-                    let account = venue
-                        .account_id
-                        .as_ref()
-                        .map(|id| hft_core::AccountId(id.clone()));
-                    self = self.register_execution_client_with_key(
-                        client,
-                        hft_core::VenueId::ONDO_PERPS,
-                        account,
-                    );
-                }
-                Err(error) => warn!("Ondo Perps 執行未註冊: {}", error),
-            }
-        }
-        self
-    }
-
-    #[cfg(not(feature = "adapter-ondo-perps-execution"))]
-    pub(crate) fn register_ondo_perps_adapters(self, _venue: &VenueConfig) -> Self {
-        warn!("Ondo Perps 適配器未啟用 (缺少 feature flag)");
-        self
-    }
-
-    #[cfg(any(
-        feature = "adapter-asterdex-data",
-        feature = "adapter-asterdex-execution"
-    ))]
-    pub(crate) fn register_asterdex_adapters(self, venue: &VenueConfig) -> Self {
-        info!("註冊 Aster DEX 適配器");
-
-        #[cfg(feature = "adapter-asterdex-execution")]
-        {
-            use adapter_asterdex_execution as ast_exec;
-            let exec_mode = match venue.execution_mode.as_deref().unwrap_or("Paper") {
-                "Live" => ast_exec::ExecutionMode::Live,
-                _ => ast_exec::ExecutionMode::Paper,
-            };
-            let api_key = venue.api_key.clone().unwrap_or_default();
-            let secret = venue.secret.clone().unwrap_or_default();
-            let has_credentials = !api_key.trim().is_empty()
-                && !secret.trim().is_empty()
-                && !api_key.contains("${")
-                && !secret.contains("${");
-
-            if has_credentials {
-                let cfg = ast_exec::AsterdexExecutionConfig {
-                    credentials: integration::signing::AsterdexCredentials::new(api_key, secret),
-                    rest_base_url: venue
-                        .rest
-                        .clone()
-                        .unwrap_or_else(|| "https://fapi.asterdex.com".to_string()),
-                    ws_base_url: venue
-                        .ws_private
-                        .clone()
-                        .unwrap_or_else(|| "wss://fstream.asterdex.com/ws".to_string()),
-                    timeout_ms: 5000,
-                    mode: exec_mode,
-                };
-                let execution_client = ast_exec::AsterdexExecutionClient::new(cfg);
-                let account = venue
-                    .account_id
-                    .as_ref()
-                    .map(|s| hft_core::AccountId(s.clone()));
-                return self.register_execution_client_with_key(
-                    execution_client,
-                    hft_core::VenueId::ASTERDEX,
-                    account,
-                );
-            }
-        }
-
-        if venue.simulate_execution {
-            info!("Aster DEX: 使用模擬執行客戶端 (dry-run)");
-            return self.register_simulated_execution_client(hft_core::VenueId::ASTERDEX);
-        }
-        info!("Aster DEX: 未提供有效 API 憑證，僅註冊行情");
-        self
-    }
-
-    #[cfg(not(any(
-        feature = "adapter-asterdex-data",
-        feature = "adapter-asterdex-execution"
-    )))]
-    pub(crate) fn register_asterdex_adapters(self, _venue: &VenueConfig) -> Self {
-        warn!("Aster DEX 適配器未啟用 (缺少 feature flag)");
-        self
-    }
-
     #[cfg(feature = "adapter-bybit-execution")]
     pub(crate) fn register_bybit_adapters(mut self, venue: &VenueConfig) -> Self {
         #[cfg(feature = "adapter-bybit-execution")]
@@ -773,53 +619,6 @@ impl SystemBuilder {
     #[cfg(not(feature = "adapter-bybit-execution"))]
     pub(crate) fn register_bybit_adapters(self, _venue: &VenueConfig) -> Self {
         warn!("Bybit 適配器未啟用 (缺少 feature flag)");
-        self
-    }
-
-    #[cfg(feature = "adapter-okx-execution")]
-    pub(crate) fn register_okx_adapters(mut self, venue: &VenueConfig) -> Self {
-        use adapter_okx_execution as okx_exec;
-        let exec_mode = match venue.execution_mode.as_deref().unwrap_or("Paper") {
-            "Live" => okx_exec::ExecutionMode::Live,
-            _ => okx_exec::ExecutionMode::Paper,
-        };
-        let cfg = okx_exec::OkxExecutionConfig {
-            credentials: integration::signing::OkxCredentials::new(
-                venue.api_key.clone().unwrap_or_default(),
-                venue.secret.clone().unwrap_or_default(),
-                venue.passphrase.clone().unwrap_or_default(),
-            ),
-            rest_base_url: venue
-                .rest
-                .clone()
-                .unwrap_or_else(|| "https://www.okx.com".to_string()),
-            ws_private_url: venue
-                .ws_private
-                .clone()
-                .unwrap_or_else(|| "wss://ws.okx.com:8443/ws/v5/private".to_string()),
-            timeout_ms: 5000,
-            mode: exec_mode,
-        };
-        match okx_exec::OkxExecutionClient::new(cfg) {
-            Ok(client) => {
-                let account = venue
-                    .account_id
-                    .as_ref()
-                    .map(|s| hft_core::AccountId(s.clone()));
-                self = self.register_execution_client_with_key(
-                    client,
-                    hft_core::VenueId::OKX,
-                    account,
-                );
-            }
-            Err(e) => warn!("無法創建 OKX 執行客戶端: {}", e),
-        }
-        self
-    }
-
-    #[cfg(not(feature = "adapter-okx-execution"))]
-    pub(crate) fn register_okx_adapters(self, _venue: &VenueConfig) -> Self {
-        warn!("OKX 適配器未啟用 (缺少 feature flag)");
         self
     }
 }
