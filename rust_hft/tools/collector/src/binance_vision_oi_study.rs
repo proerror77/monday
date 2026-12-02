@@ -747,13 +747,22 @@ pub async fn collect_cross_sectional_dataset(cfg: &CollectConfig) -> Result<Coll
         "Discovered paired USD-M + Spot altcoin candidates"
     );
 
-    let listing_gate_date = cfg.eval_start - chrono::Duration::days(cfg.min_listing_age_days);
-    let anchor_date = cfg.eval_start;
+    let anchor_date = cfg
+        .eval_start
+        .pred_opt()
+        .context("eval_start has no preceding completed calendar day")?;
+    if anchor_date < cfg.warmup_start {
+        bail!(
+            "warmup_start ({}) must be on or before anchor_date ({anchor_date})",
+            cfg.warmup_start
+        );
+    }
+    let listing_gate_date = anchor_date - chrono::Duration::days(cfg.min_listing_age_days);
 
     info!(
         anchor_date = %anchor_date,
         listing_gate_date = %listing_gate_date,
-        "Screening point-in-time eligibility & 24h volume on anchor_date..."
+        "Screening point-in-time eligibility & 24h volume on completed pre-eval anchor_date..."
     );
 
     let mut eligible: Vec<SymbolPairBinding> = stream::iter(candidates)
@@ -994,6 +1003,8 @@ pub async fn collect_cross_sectional_dataset(cfg: &CollectConfig) -> Result<Coll
     atomic_write(&manifest_path, &serde_json::to_vec_pretty(&manifest)?)?;
     let ledger_path = cfg.cache_dir.join("verified_archives.json");
     atomic_write(&ledger_path, &serde_json::to_vec_pretty(&records_vec)?)?;
+    let missing_path = cfg.cache_dir.join("missing_archives.json");
+    atomic_write(&missing_path, &serde_json::to_vec_pretty(&missing_paths)?)?;
     info!(
         verified_archives = manifest.verified_archives_count,
         missing_archives = manifest.missing_archives_count,
@@ -1054,23 +1065,125 @@ fn partition_months_and_days(start: NaiveDate, end: NaiveDate) -> (Vec<String>, 
     (full_months, partial_days)
 }
 
-fn read_verified_cached_zip(cache_dir: &Path, relative_path: &str) -> Result<Option<Vec<u8>>> {
-    let zip_disk = cache_dir.join("raw").join(relative_path);
-    let cs_disk = cache_dir
-        .join("raw")
-        .join(format!("{relative_path}.CHECKSUM"));
-    if !zip_disk.exists() || !cs_disk.exists() {
-        return Ok(None);
+#[derive(Debug, Clone)]
+pub struct VerifiedCacheIndex {
+    verified: BTreeMap<String, ArchiveVerificationRecord>,
+    missing: BTreeSet<String>,
+}
+
+/// Cryptographically bind `verified_archives.json` and `missing_archives.json` to `manifest.manifest_sha256`
+/// and verify that `anchor_date` strictly precedes `eval_start_date`.
+pub fn verify_cache_against_manifest(
+    cache_dir: &Path,
+    manifest: &CollectionManifest,
+) -> Result<VerifiedCacheIndex> {
+    let anchor_date = NaiveDate::parse_from_str(&manifest.anchor_date, "%Y-%m-%d")
+        .context("invalid anchor_date in manifest")?;
+    let eval_start = NaiveDate::parse_from_str(&manifest.eval_start_date, "%Y-%m-%d")
+        .context("invalid eval_start_date in manifest")?;
+    if anchor_date >= eval_start {
+        bail!(
+            "manifest anchor_date ({anchor_date}) must strictly precede eval_start_date ({eval_start})"
+        );
     }
-    let zip_bytes = fs::read(&zip_disk)?;
-    let cs_text = fs::read_to_string(&cs_disk)?;
-    verify_bytes_sha256(&zip_bytes, &cs_text)
-        .with_context(|| format!("cached SHA-256 verification failed for {relative_path}"))?;
-    Ok(Some(zip_bytes))
+
+    let ledger_path = cache_dir.join("verified_archives.json");
+    let missing_path = cache_dir.join("missing_archives.json");
+    let records_vec: Vec<ArchiveVerificationRecord> = serde_json::from_slice(
+        &fs::read(&ledger_path)
+            .with_context(|| format!("missing verified ledger {}", ledger_path.display()))?,
+    )
+    .context("invalid verified_archives.json")?;
+    let missing_paths: BTreeSet<String> = serde_json::from_slice(
+        &fs::read(&missing_path)
+            .with_context(|| format!("missing absence ledger {}", missing_path.display()))?,
+    )
+    .context("invalid missing_archives.json")?;
+
+    if records_vec.len() != manifest.verified_archives_count {
+        bail!(
+            "verified archive count mismatch: ledger has {}, manifest expects {}",
+            records_vec.len(),
+            manifest.verified_archives_count
+        );
+    }
+    if missing_paths.len() != manifest.missing_archives_count {
+        bail!(
+            "missing archive count mismatch: ledger has {}, manifest expects {}",
+            missing_paths.len(),
+            manifest.missing_archives_count
+        );
+    }
+
+    let digest_payload =
+        serde_json::to_vec(&(&manifest.selected_symbols, &records_vec, &missing_paths))?;
+    let recomputed_sha256 = hex::encode(Sha256::digest(&digest_payload));
+    if recomputed_sha256 != manifest.manifest_sha256 {
+        bail!(
+            "manifest_sha256 mismatch: recomputed {recomputed_sha256}, manifest declares {}",
+            manifest.manifest_sha256
+        );
+    }
+
+    let mut verified = BTreeMap::new();
+    for rec in records_vec {
+        if missing_paths.contains(&rec.relative_path) {
+            bail!(
+                "archive {} appears in both verified and missing ledgers",
+                rec.relative_path
+            );
+        }
+        if verified.insert(rec.relative_path.clone(), rec).is_some() {
+            bail!("duplicate archive path in verified_archives.json");
+        }
+    }
+    Ok(VerifiedCacheIndex {
+        verified,
+        missing: missing_paths,
+    })
+}
+
+fn read_verified_cached_zip(
+    cache_dir: &Path,
+    index: &VerifiedCacheIndex,
+    relative_path: &str,
+) -> Result<Option<Vec<u8>>> {
+    if let Some(expected) = index.verified.get(relative_path) {
+        let zip_disk = cache_dir.join("raw").join(relative_path);
+        let cs_disk = cache_dir
+            .join("raw")
+            .join(format!("{relative_path}.CHECKSUM"));
+        if !zip_disk.exists() || !cs_disk.exists() {
+            bail!("verified archive missing from disk cache: {relative_path}");
+        }
+        let zip_bytes = fs::read(&zip_disk)?;
+        if zip_bytes.len() as u64 != expected.bytes {
+            bail!(
+                "verified archive byte length mismatch for {relative_path}: expected {}, got {}",
+                expected.bytes,
+                zip_bytes.len()
+            );
+        }
+        let cs_text = fs::read_to_string(&cs_disk)?;
+        let actual_sha = verify_bytes_sha256(&zip_bytes, &cs_text)
+            .with_context(|| format!("cached SHA-256 verification failed for {relative_path}"))?;
+        if actual_sha != expected.sha256 {
+            bail!(
+                "verified archive SHA-256 drift vs manifest ledger for {relative_path}: expected {}, got {actual_sha}",
+                expected.sha256
+            );
+        }
+        Ok(Some(zip_bytes))
+    } else if index.missing.contains(relative_path) {
+        Ok(None)
+    } else {
+        bail!("archive path {relative_path} is not bound in collection manifest ledgers")
+    }
 }
 
 pub fn load_aligned_symbol_series(
     cache_dir: &Path,
+    index: &VerifiedCacheIndex,
     binding: &SymbolPairBinding,
     warmup_start: NaiveDate,
     eval_end: NaiveDate,
@@ -1103,6 +1216,7 @@ pub fn load_aligned_symbol_series(
     for ym in &full_months {
         if let Some(zb) = read_verified_cached_zip(
             cache_dir,
+            index,
             &usdm_klines_monthly_path(&binding.usdm_symbol, ym),
         )? {
             for b in parse_kline_5m_csv(&extract_single_csv_from_zip(&zb)?, true)? {
@@ -1112,6 +1226,7 @@ pub fn load_aligned_symbol_series(
             for d in days_in_year_month(ym)? {
                 if let Some(zb) = read_verified_cached_zip(
                     cache_dir,
+                    index,
                     &usdm_klines_daily_path(&binding.usdm_symbol, d),
                 )? {
                     for b in parse_kline_5m_csv(&extract_single_csv_from_zip(&zb)?, true)? {
@@ -1123,6 +1238,7 @@ pub fn load_aligned_symbol_series(
 
         if let Some(zb) = read_verified_cached_zip(
             cache_dir,
+            index,
             &spot_klines_monthly_path(&binding.spot_symbol, ym),
         )? {
             for b in parse_kline_5m_csv(&extract_single_csv_from_zip(&zb)?, true)? {
@@ -1132,6 +1248,7 @@ pub fn load_aligned_symbol_series(
             for d in days_in_year_month(ym)? {
                 if let Some(zb) = read_verified_cached_zip(
                     cache_dir,
+                    index,
                     &spot_klines_daily_path(&binding.spot_symbol, d),
                 )? {
                     for b in parse_kline_5m_csv(&extract_single_csv_from_zip(&zb)?, true)? {
@@ -1143,6 +1260,7 @@ pub fn load_aligned_symbol_series(
 
         if let Some(zb) = read_verified_cached_zip(
             cache_dir,
+            index,
             &premium_klines_monthly_path(&binding.usdm_symbol, ym),
         )? {
             for b in parse_kline_5m_csv(&extract_single_csv_from_zip(&zb)?, false)? {
@@ -1152,6 +1270,7 @@ pub fn load_aligned_symbol_series(
             for d in days_in_year_month(ym)? {
                 if let Some(zb) = read_verified_cached_zip(
                     cache_dir,
+                    index,
                     &premium_klines_daily_path(&binding.usdm_symbol, d),
                 )? {
                     for b in parse_kline_5m_csv(&extract_single_csv_from_zip(&zb)?, false)? {
@@ -1163,22 +1282,27 @@ pub fn load_aligned_symbol_series(
     }
 
     for &d in &partial_days {
-        if let Some(zb) =
-            read_verified_cached_zip(cache_dir, &usdm_klines_daily_path(&binding.usdm_symbol, d))?
-        {
+        if let Some(zb) = read_verified_cached_zip(
+            cache_dir,
+            index,
+            &usdm_klines_daily_path(&binding.usdm_symbol, d),
+        )? {
             for b in parse_kline_5m_csv(&extract_single_csv_from_zip(&zb)?, true)? {
                 put_perp_bar(&mut slots, start_open_ms, b);
             }
         }
-        if let Some(zb) =
-            read_verified_cached_zip(cache_dir, &spot_klines_daily_path(&binding.spot_symbol, d))?
-        {
+        if let Some(zb) = read_verified_cached_zip(
+            cache_dir,
+            index,
+            &spot_klines_daily_path(&binding.spot_symbol, d),
+        )? {
             for b in parse_kline_5m_csv(&extract_single_csv_from_zip(&zb)?, true)? {
                 put_spot_bar(&mut slots, start_open_ms, b);
             }
         }
         if let Some(zb) = read_verified_cached_zip(
             cache_dir,
+            index,
             &premium_klines_daily_path(&binding.usdm_symbol, d),
         )? {
             for b in parse_kline_5m_csv(&extract_single_csv_from_zip(&zb)?, false)? {
@@ -1188,9 +1312,11 @@ pub fn load_aligned_symbol_series(
     }
 
     for &d in &all_days {
-        if let Some(zb) =
-            read_verified_cached_zip(cache_dir, &usdm_metrics_daily_path(&binding.usdm_symbol, d))?
-        {
+        if let Some(zb) = read_verified_cached_zip(
+            cache_dir,
+            index,
+            &usdm_metrics_daily_path(&binding.usdm_symbol, d),
+        )? {
             for m in parse_metrics_5m_csv(&extract_single_csv_from_zip(&zb)?, &binding.usdm_symbol)?
             {
                 let open_equivalent = m.available_time_ms - BAR_INTERVAL_MS;
@@ -1411,10 +1537,31 @@ struct ManagedOutcome {
     reason: ExitReason,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitBucket {
+    Dev,
+    PurgedBoundary,
+    Oos,
+}
+
+pub fn classify_purged_split(
+    signal_avail_ms: i64,
+    exit_avail_ms: i64,
+    split_boundary_ms: i64,
+) -> SplitBucket {
+    if signal_avail_ms >= split_boundary_ms {
+        SplitBucket::Oos
+    } else if exit_avail_ms <= split_boundary_ms {
+        SplitBucket::Dev
+    } else {
+        SplitBucket::PurgedBoundary
+    }
+}
+
 #[derive(Clone)]
 struct TradeEventRecord {
     direction: i8, // +1 Long, -1 Short
-    is_period2: bool,
+    split_1h: SplitBucket,
     horizon_obs: [ForwardHorizonObservation; 5],
     tb_2h: ManagedOutcome,
     tb_oi_decay: ManagedOutcome,
@@ -1432,20 +1579,20 @@ pub fn evaluate_cross_sectional_study(
     cache_dir: &Path,
     manifest: &CollectionManifest,
 ) -> Result<StudyEvaluationReport> {
+    let cache_index = verify_cache_against_manifest(cache_dir, manifest)?;
     let warmup_start = NaiveDate::parse_from_str(&manifest.warmup_start_date, "%Y-%m-%d")?;
     let eval_start = NaiveDate::parse_from_str(&manifest.eval_start_date, "%Y-%m-%d")?;
     let eval_end = NaiveDate::parse_from_str(&manifest.eval_end_date, "%Y-%m-%d")?;
     let eval_days = (eval_end - eval_start).num_days() + 1;
-    let midpoint_date = eval_start + chrono::Duration::days(eval_days / 2);
+    let midpoint_date = eval_start + chrono::Duration::days((eval_days + 1) / 2);
 
     let eval_start_avail_ms = Utc
         .from_utc_datetime(&eval_start.and_hms_opt(0, 0, 0).expect("valid"))
         .timestamp_millis()
         + BAR_INTERVAL_MS;
-    let midpoint_avail_ms = Utc
+    let midpoint_boundary_ms = Utc
         .from_utc_datetime(&midpoint_date.and_hms_opt(0, 0, 0).expect("valid"))
-        .timestamp_millis()
-        + BAR_INTERVAL_MS;
+        .timestamp_millis();
 
     let mut total_aligned_eval_bars = 0_u64;
     let mut total_valid_15m_oi_bars = 0_u64;
@@ -1466,7 +1613,8 @@ pub fn evaluate_cross_sectional_study(
     let tier_size = n_syms.clamp(1, 10);
 
     for (sym_rank, binding) in manifest.selected_symbols.iter().enumerate() {
-        let slots = load_aligned_symbol_series(cache_dir, binding, warmup_start, eval_end)?;
+        let slots =
+            load_aligned_symbol_series(cache_dir, &cache_index, binding, warmup_start, eval_end)?;
         let len = slots.len();
 
         let mut doi_10m = vec![None; len];
@@ -1736,14 +1884,12 @@ pub fn evaluate_cross_sectional_study(
             if !triggers.iter().any(|&t| t) {
                 continue;
             }
-            let event = build_trade_event_record(
-                &slots,
-                &doi_10m,
-                i,
-                dir,
-                atr_15m_pct,
-                slot.available_time_ms >= midpoint_avail_ms,
+            let split_1h = classify_purged_split(
+                slot.available_time_ms,
+                slots[i + 12].available_time_ms,
+                midpoint_boundary_ms,
             );
+            let event = build_trade_event_record(&slots, &doi_10m, i, dir, atr_15m_pct, split_1h);
             for arm_idx in 0..7 {
                 if triggers[arm_idx] && i >= next_allowed_arm_bar[arm_idx] {
                     arm_events[arm_idx].push(event.clone());
@@ -1881,7 +2027,7 @@ fn build_trade_event_record(
     i: usize,
     dir: i8,
     atr_15m_pct: f64,
-    is_period2: bool,
+    split_1h: SplitBucket,
 ) -> TradeEventRecord {
     let entry_px = slots[i + 1].perp.expect("checked").open;
     let d_sign = f64::from(dir);
@@ -1919,17 +2065,53 @@ fn build_trade_event_record(
 
     TradeEventRecord {
         direction: dir,
-        is_period2,
+        split_1h,
         horizon_obs,
         tb_2h,
         tb_oi_decay,
     }
 }
 
+/// Compute executable stop-loss / take-profit fill bps accounting for bar-open gaps past the trigger level.
+/// Returns `Some((gross_bps, is_stop_loss))` if either stop-loss or take-profit triggered on `bar`.
+/// When both SL and TP touch within the same bar, SL takes precedence (conservative).
+fn executable_barrier_exit_bps(
+    entry_px: f64,
+    dir: i8,
+    sl_px: f64,
+    tp_px: Option<f64>,
+    bar: &Kline5m,
+) -> Option<(f64, bool)> {
+    if dir > 0 {
+        if bar.low <= sl_px {
+            let fill_px = bar.open.min(sl_px);
+            return Some(((fill_px / entry_px - 1.0) * 10_000.0, true));
+        }
+        if let Some(tp) = tp_px {
+            if bar.high >= tp {
+                let fill_px = bar.open.max(tp);
+                return Some(((fill_px / entry_px - 1.0) * 10_000.0, false));
+            }
+        }
+    } else {
+        if bar.high >= sl_px {
+            let fill_px = bar.open.max(sl_px);
+            return Some(((1.0 - fill_px / entry_px) * 10_000.0, true));
+        }
+        if let Some(tp) = tp_px {
+            if bar.low <= tp {
+                let fill_px = bar.open.min(tp);
+                return Some(((1.0 - fill_px / entry_px) * 10_000.0, false));
+            }
+        }
+    }
+    None
+}
+
 /// Fail-closed intrabar Triple-Barrier simulation:
 /// - Entry at `open[i + 1]`.
 /// - SL = `1.5 * atr_15m_pct`, TP = `3.5 * atr_15m_pct`, Max hold = 24 bars (2h).
-/// - If both SL and TP touch within the same 5m bar, SL wins (conservative).
+/// - Uses gap-aware executable exit prices (`open.min(sl)` / `open.max(sl)`), SL wins same-bar ties.
 /// - When `enable_oi_decay_exit` is true, if at bar close `k` unrealized profit >= `0.5 * atr_15m_pct`
 ///   and `doi_10m[i + k] <= -0.005` (-0.5% 10m OI unwind), exit at next bar open `open[i + k + 1]`.
 fn simulate_managed_trade(
@@ -1941,43 +2123,34 @@ fn simulate_managed_trade(
     enable_oi_decay_exit: bool,
 ) -> ManagedOutcome {
     let entry_px = slots[i + 1].perp.expect("checked").open;
+    let d_sign = f64::from(dir);
     let sl_dist = 1.5 * atr_15m_pct;
     let tp_dist = 3.5 * atr_15m_pct;
+    let sl_px = entry_px * (1.0 - d_sign * sl_dist);
+    let tp_px = entry_px * (1.0 + d_sign * tp_dist);
     let decay_profit_gate = 0.5 * atr_15m_pct;
     let max_bars = 24_usize;
 
     for step in 1..=max_bars {
         let p = slots[i + step].perp.expect("checked");
-        let (sl_hit, tp_hit) = if dir > 0 {
-            (
-                p.low <= entry_px * (1.0 - sl_dist),
-                p.high >= entry_px * (1.0 + tp_dist),
-            )
-        } else {
-            (
-                p.high >= entry_px * (1.0 + sl_dist),
-                p.low <= entry_px * (1.0 - tp_dist),
-            )
-        };
-        if sl_hit {
+        if let Some((gross_bps, is_sl)) =
+            executable_barrier_exit_bps(entry_px, dir, sl_px, Some(tp_px), &p)
+        {
             return ManagedOutcome {
-                gross_bps: -sl_dist * 10_000.0,
+                gross_bps,
                 hold_bars: step,
-                reason: ExitReason::StopLoss,
-            };
-        }
-        if tp_hit {
-            return ManagedOutcome {
-                gross_bps: tp_dist * 10_000.0,
-                hold_bars: step,
-                reason: ExitReason::TakeProfit,
+                reason: if is_sl {
+                    ExitReason::StopLoss
+                } else {
+                    ExitReason::TakeProfit
+                },
             };
         }
         if enable_oi_decay_exit && step < max_bars {
-            let unrealized = f64::from(dir) * (p.close / entry_px - 1.0);
+            let unrealized = d_sign * (p.close / entry_px - 1.0);
             if unrealized >= decay_profit_gate && doi_10m[i + step].is_some_and(|d| d <= -0.005) {
                 let next_open = slots[i + step + 1].perp.expect("checked").open;
-                let gross_bps = f64::from(dir) * (next_open / entry_px - 1.0) * 10_000.0;
+                let gross_bps = d_sign * (next_open / entry_px - 1.0) * 10_000.0;
                 return ManagedOutcome {
                     gross_bps,
                     hold_bars: step,
@@ -1989,7 +2162,7 @@ fn simulate_managed_trade(
 
     let final_close = slots[i + max_bars].perp.expect("checked").close;
     ManagedOutcome {
-        gross_bps: f64::from(dir) * (final_close / entry_px - 1.0) * 10_000.0,
+        gross_bps: d_sign * (final_close / entry_px - 1.0) * 10_000.0,
         hold_bars: max_bars,
         reason: ExitReason::TimeStop,
     }
@@ -2059,12 +2232,12 @@ fn summarize_directional_arm(
         .collect();
     let p1_vals_1h: Vec<f64> = events
         .iter()
-        .filter(|e| !e.is_period2)
+        .filter(|e| e.split_1h == SplitBucket::Dev)
         .map(|e| e.horizon_obs[2].gross_bps - 20.0)
         .collect();
     let p2_vals_1h: Vec<f64> = events
         .iter()
-        .filter(|e| e.is_period2)
+        .filter(|e| e.split_1h == SplitBucket::Oos)
         .map(|e| e.horizon_obs[2].gross_bps - 20.0)
         .collect();
 
@@ -2367,13 +2540,16 @@ struct CascadeExitSpec {
 pub struct ChronologicalTrade {
     pub entry_avail_ms: i64,
     pub exit_avail_ms: i64,
-    pub is_oos: bool,
+    /// Pre-evaluation `anchor_date` liquidity rank (`0..N`), strictly known before `eval_start`.
+    pub symbol_rank: usize,
+    pub split_bucket: SplitBucket,
     pub net_return_frac: f64,
     pub sl_distance_frac: f64,
 }
 
 /// Simulate passive limit or next-open market entry followed by fast Triple-Barrier + 10m OI-decay exit.
-/// Returns `None` if a passive limit order did not trade through by at least 5 bps within 2 bars (10m).
+/// Returns `Some((gross_bps, hold_bars, exit_avail_ms))`, or `None` if a passive limit order did not
+/// trade through by at least 5 bps within 2 bars (10m).
 fn simulate_maker_fast_trade(
     slots: &[AlignedSlot5m],
     doi_10m: &[Option<f64>],
@@ -2382,7 +2558,7 @@ fn simulate_maker_fast_trade(
     atr_15m_pct: f64,
     entry_spec: MakerEntrySpec,
     exit_spec: FastExitSpec,
-) -> Option<(f64, usize)> {
+) -> Option<(f64, usize, i64)> {
     let close_sig = slots[sig_idx].perp?.close;
     let d_sign = f64::from(dir);
     let trade_through = 0.0005_f64; // 5 bps strict trade-through requirement
@@ -2404,7 +2580,6 @@ fn simulate_maker_fast_trade(
                     p.high >= limit_px * (1.0 + trade_through)
                 };
                 if hit {
-                    // If the bar gapped favorably past our limit on open, fill at the better of open/limit
                     let fill_px = if dir > 0 {
                         p.open.min(limit_px)
                     } else {
@@ -2420,6 +2595,8 @@ fn simulate_maker_fast_trade(
 
     let sl_dist = exit_spec.sl_mult * atr_15m_pct;
     let tp_dist = exit_spec.tp_mult * atr_15m_pct;
+    let sl_px = entry_px * (1.0 - d_sign * sl_dist);
+    let tp_px = entry_px * (1.0 + d_sign * tp_dist);
     let decay_gate = 0.4 * atr_15m_pct;
 
     // Conservative same-bar adverse-selection check on `fill_bar` for limit orders:
@@ -2427,12 +2604,18 @@ fn simulate_maker_fast_trade(
     if !matches!(entry_spec, MakerEntrySpec::MarketNextOpen) {
         let p_fill = slots[fill_bar].perp?;
         let same_bar_sl = if dir > 0 {
-            p_fill.low <= entry_px * (1.0 - sl_dist)
+            p_fill.low <= sl_px
         } else {
-            p_fill.high >= entry_px * (1.0 + sl_dist)
+            p_fill.high >= sl_px
         };
         if same_bar_sl {
-            return Some((-sl_dist * 10_000.0, 1));
+            let fill_px = if dir > 0 {
+                p_fill.open.min(sl_px)
+            } else {
+                p_fill.open.max(sl_px)
+            };
+            let gross_bps = d_sign * (fill_px / entry_px - 1.0) * 10_000.0;
+            return Some((gross_bps, 1, slots[fill_bar].available_time_ms));
         }
     }
 
@@ -2446,22 +2629,10 @@ fn simulate_maker_fast_trade(
         let idx = fill_bar + step;
         let p = slots.get(idx)?.perp?;
         let hold_bars = step + 1;
-        let (sl_hit, tp_hit) = if dir > 0 {
-            (
-                p.low <= entry_px * (1.0 - sl_dist),
-                p.high >= entry_px * (1.0 + tp_dist),
-            )
-        } else {
-            (
-                p.high >= entry_px * (1.0 + sl_dist),
-                p.low <= entry_px * (1.0 - tp_dist),
-            )
-        };
-        if sl_hit {
-            return Some((-sl_dist * 10_000.0, hold_bars));
-        }
-        if tp_hit {
-            return Some((tp_dist * 10_000.0, hold_bars));
+        if let Some((gross_bps, _is_sl)) =
+            executable_barrier_exit_bps(entry_px, dir, sl_px, Some(tp_px), &p)
+        {
+            return Some((gross_bps, hold_bars, slots[idx].available_time_ms));
         }
         if step + 1 < exit_spec.max_bars {
             let unreal = d_sign * (p.close / entry_px - 1.0);
@@ -2472,234 +2643,290 @@ fn simulate_maker_fast_trade(
                     .flatten()
                     .is_some_and(|d| d <= -0.005)
             {
-                let next_open = slots.get(idx + 1)?.perp?.open;
-                return Some((d_sign * (next_open / entry_px - 1.0) * 10_000.0, hold_bars));
+                let next_slot = slots.get(idx + 1)?;
+                let next_open = next_slot.perp?.open;
+                // `open[idx + 1]` executes at `slots[idx].available_time_ms` (`open_time_ms(idx + 1)`).
+                return Some((
+                    d_sign * (next_open / entry_px - 1.0) * 10_000.0,
+                    hold_bars,
+                    slots[idx].available_time_ms,
+                ));
             }
         }
     }
 
     let last_idx = fill_bar + exit_spec.max_bars - 1;
-    let final_close = slots.get(last_idx)?.perp?.close;
+    let last_slot = slots.get(last_idx)?;
+    let final_close = last_slot.perp?.close;
     Some((
         d_sign * (final_close / entry_px - 1.0) * 10_000.0,
         exit_spec.max_bars,
+        last_slot.available_time_ms,
     ))
 }
 
 /// Simulate short liquidation cascade trade from `open[sig_idx + 1]` with fixed SL, optional
 /// causal Chandelier trailing stop (anchored on prior completed bars' lowest low), and max hold.
-fn simulate_short_cascade_trade(
+/// Gap-opens above `active_stop_px` fill at `bar.open.max(active_stop_px)`.
+pub fn simulate_short_cascade_trade(
     slots: &[AlignedSlot5m],
     sig_idx: usize,
     atr_15m_pct: f64,
-    spec: CascadeExitSpec,
+    sl_mult: f64,
+    trail_mult: Option<f64>,
+    max_bars: usize,
 ) -> Option<(f64, usize)> {
     let entry_px = slots.get(sig_idx + 1)?.perp?.open;
-    let sl_dist = spec.sl_mult * atr_15m_pct;
+    let sl_dist = sl_mult * atr_15m_pct;
     let initial_stop_px = entry_px * (1.0 + sl_dist);
     let mut active_stop_px = initial_stop_px;
     let mut lowest_low = entry_px;
 
-    for step in 1..=spec.max_bars {
+    for step in 1..=max_bars {
         let p = slots.get(sig_idx + step)?.perp?;
         // Check stop against active_stop_px updated strictly from PRIOR bars (causal!)
         if p.high >= active_stop_px {
-            let gross_bps = (1.0 - active_stop_px / entry_px) * 10_000.0;
+            let fill_px = p.open.max(active_stop_px);
+            let gross_bps = (1.0 - fill_px / entry_px) * 10_000.0;
             return Some((gross_bps, step));
         }
         lowest_low = lowest_low.min(p.low);
-        if let Some(t_mult) = spec.trail_mult {
+        if let Some(t_mult) = trail_mult {
             let candidate_stop = lowest_low * (1.0 + t_mult * atr_15m_pct);
             active_stop_px = active_stop_px.min(candidate_stop);
         }
     }
 
-    let final_close = slots.get(sig_idx + spec.max_bars)?.perp?.close;
-    Some(((1.0 - final_close / entry_px) * 10_000.0, spec.max_bars))
+    let final_close = slots.get(sig_idx + max_bars)?.perp?.close;
+    Some(((1.0 - final_close / entry_px) * 10_000.0, max_bars))
 }
 
-/// Chronological unlevered portfolio simulator enforcing `max_concurrent_positions` and per-trade
-/// notional cap. Position PnL settles into equity in chronological order of trade exits.
-pub fn simulate_chronological_portfolio(
-    sizing_name: &str,
-    description: &str,
+#[derive(Clone, Copy)]
+struct SinglePeriodLedgerStats {
+    executed: usize,
+    skipped: usize,
+    return_pct: f64,
+    max_drawdown_pct: f64,
+    weights_sum: f64,
+    worst_losing_streak: usize,
+}
+
+fn run_single_period_ledger(
     trades: &[ChronologicalTrade],
     max_concurrent: usize,
     single_cap: f64,
-    risk_budget_frac: Option<f64>, // None => fixed `single_cap` equal notional
-) -> PortfolioSizingSummary {
+    risk_budget_frac: Option<f64>,
+) -> SinglePeriodLedgerStats {
+    // Candidate ordering uses ONLY entry-time-known fields: `(entry_avail_ms, symbol_rank)`.
+    // Future `exit_avail_ms` is NEVER consulted when prioritizing concurrent entries.
     let mut sorted = trades.to_vec();
-    sorted.sort_by_key(|t| (t.entry_avail_ms, t.exit_avail_ms));
+    sorted.sort_by_key(|t| (t.entry_avail_ms, t.symbol_rank));
 
-    let mut active_exits: Vec<(i64, f64, bool)> = Vec::new();
-    let mut dev_equity = 1.0_f64;
-    let mut dev_peak = 1.0_f64;
-    let mut dev_max_dd = 0.0_f64;
+    #[derive(Clone, Copy)]
+    struct OpenPosition {
+        exit_avail_ms: i64,
+        symbol_rank: usize,
+        locked_notional: f64,
+        dollar_pnl: f64,
+    }
 
-    let mut oos_equity = 1.0_f64;
-    let mut oos_peak = 1.0_f64;
-    let mut oos_max_dd = 0.0_f64;
-
-    let mut full_equity = 1.0_f64;
-    let mut full_peak = 1.0_f64;
-    let mut full_max_dd = 0.0_f64;
-
-    let mut dev_exec = 0_usize;
-    let mut dev_skip = 0_usize;
-    let mut oos_exec = 0_usize;
-    let mut oos_skip = 0_usize;
+    let mut active: Vec<OpenPosition> = Vec::new();
+    let mut equity = 1.0_f64;
+    let mut peak = 1.0_f64;
+    let mut max_dd = 0.0_f64;
+    let mut executed = 0_usize;
+    let mut skipped = 0_usize;
     let mut weights_sum = 0.0_f64;
-    let mut cur_loss_streak = 0_usize;
-    let mut worst_loss_streak = 0_usize;
+    let mut cur_streak = 0_usize;
+    let mut worst_streak = 0_usize;
 
-    let settle_up_to = |now_ms: i64,
-                        active: &mut Vec<(i64, f64, bool)>,
-                        dev_eq: &mut f64,
-                        dev_pk: &mut f64,
-                        dev_dd: &mut f64,
-                        oos_eq: &mut f64,
-                        oos_pk: &mut f64,
-                        oos_dd: &mut f64,
-                        full_eq: &mut f64,
-                        full_pk: &mut f64,
-                        full_dd: &mut f64,
-                        streak: &mut usize,
-                        worst: &mut usize| {
-        active.sort_by_key(|x| x.0);
-        let mut remaining = Vec::with_capacity(active.len());
-        for (exit_ms, pnl_frac, is_oos) in active.drain(..) {
-            if exit_ms <= now_ms {
-                *full_eq *= (1.0 + pnl_frac).max(0.01);
-                *full_pk = full_pk.max(*full_eq);
-                *full_dd = full_dd.max(1.0 - *full_eq / *full_pk);
-                if is_oos {
-                    *oos_eq *= (1.0 + pnl_frac).max(0.01);
-                    *oos_pk = oos_pk.max(*oos_eq);
-                    *oos_dd = oos_dd.max(1.0 - *oos_eq / *oos_pk);
-                } else {
-                    *dev_eq *= (1.0 + pnl_frac).max(0.01);
-                    *dev_pk = dev_pk.max(*dev_eq);
-                    *dev_dd = dev_dd.max(1.0 - *dev_eq / *dev_pk);
+    let settle_closed = |now_ms: i64,
+                         open_pos: &mut Vec<OpenPosition>,
+                         eq: &mut f64,
+                         pk: &mut f64,
+                         dd: &mut f64,
+                         streak: &mut usize,
+                         worst: &mut usize| {
+        open_pos.sort_by_key(|p| (p.exit_avail_ms, p.symbol_rank));
+        let mut still_open = Vec::with_capacity(open_pos.len());
+        for pos in open_pos.drain(..) {
+            if pos.exit_avail_ms <= now_ms {
+                *eq = (*eq + pos.dollar_pnl).max(0.0);
+                *pk = pk.max(*eq);
+                if *pk > 0.0 {
+                    *dd = dd.max(1.0 - *eq / *pk);
                 }
-                if pnl_frac < 0.0 {
+                if pos.dollar_pnl < 0.0 {
                     *streak += 1;
                     *worst = (*worst).max(*streak);
                 } else {
                     *streak = 0;
                 }
             } else {
-                remaining.push((exit_ms, pnl_frac, is_oos));
+                still_open.push(pos);
             }
         }
-        *active = remaining;
+        *open_pos = still_open;
     };
 
     for tr in &sorted {
-        settle_up_to(
+        settle_closed(
             tr.entry_avail_ms,
-            &mut active_exits,
-            &mut dev_equity,
-            &mut dev_peak,
-            &mut dev_max_dd,
-            &mut oos_equity,
-            &mut oos_peak,
-            &mut oos_max_dd,
-            &mut full_equity,
-            &mut full_peak,
-            &mut full_max_dd,
-            &mut cur_loss_streak,
-            &mut worst_loss_streak,
+            &mut active,
+            &mut equity,
+            &mut peak,
+            &mut max_dd,
+            &mut cur_streak,
+            &mut worst_streak,
         );
 
-        if active_exits.len() >= max_concurrent {
-            if tr.is_oos {
-                oos_skip += 1;
-            } else {
-                dev_skip += 1;
-            }
+        if active.len() >= max_concurrent || equity <= 1e-9 {
+            skipped += 1;
             continue;
         }
-
-        let weight = match risk_budget_frac {
+        let target_weight = match risk_budget_frac {
             None => single_cap,
             Some(rb) => (rb / tr.sl_distance_frac.max(0.002)).min(single_cap),
         };
-        weights_sum += weight;
-        if tr.is_oos {
-            oos_exec += 1;
-        } else {
-            dev_exec += 1;
+        let committed_notional: f64 = active.iter().map(|p| p.locked_notional).sum();
+        let remaining_unlevered = (equity - committed_notional).max(0.0);
+        let locked_notional = (equity * target_weight).min(remaining_unlevered);
+        if locked_notional <= 1e-9 {
+            skipped += 1;
+            continue;
         }
-        let portfolio_pnl_frac = weight * tr.net_return_frac;
-        active_exits.push((tr.exit_avail_ms, portfolio_pnl_frac, tr.is_oos));
+        let actual_weight = locked_notional / equity;
+        weights_sum += actual_weight;
+        executed += 1;
+        active.push(OpenPosition {
+            exit_avail_ms: tr.exit_avail_ms,
+            symbol_rank: tr.symbol_rank,
+            locked_notional,
+            dollar_pnl: locked_notional * tr.net_return_frac,
+        });
     }
 
-    settle_up_to(
+    settle_closed(
         i64::MAX,
-        &mut active_exits,
-        &mut dev_equity,
-        &mut dev_peak,
-        &mut dev_max_dd,
-        &mut oos_equity,
-        &mut oos_peak,
-        &mut oos_max_dd,
-        &mut full_equity,
-        &mut full_peak,
-        &mut full_max_dd,
-        &mut cur_loss_streak,
-        &mut worst_loss_streak,
+        &mut active,
+        &mut equity,
+        &mut peak,
+        &mut max_dd,
+        &mut cur_streak,
+        &mut worst_streak,
     );
 
-    let total_exec = dev_exec + oos_exec;
-    let full_ret_pct = (full_equity - 1.0) * 100.0;
-    let full_dd_pct = full_max_dd * 100.0;
+    SinglePeriodLedgerStats {
+        executed,
+        skipped,
+        return_pct: (equity - 1.0) * 100.0,
+        max_drawdown_pct: max_dd * 100.0,
+        weights_sum,
+        worst_losing_streak: worst_streak,
+    }
+}
+
+/// Chronological unlevered portfolio simulator enforcing `max_concurrent_positions`, entry-time
+/// `symbol_rank` priority, and entry-locked dollar notional settlement (`locked_notional * return`).
+pub fn simulate_chronological_portfolio(
+    sizing_name: &str,
+    description: &str,
+    trades: &[ChronologicalTrade],
+    max_concurrent: usize,
+    single_cap: f64,
+    risk_budget_frac: Option<f64>,
+) -> PortfolioSizingSummary {
+    let dev_trades: Vec<ChronologicalTrade> = trades
+        .iter()
+        .copied()
+        .filter(|t| t.split_bucket == SplitBucket::Dev)
+        .collect();
+    let oos_trades: Vec<ChronologicalTrade> = trades
+        .iter()
+        .copied()
+        .filter(|t| t.split_bucket == SplitBucket::Oos)
+        .collect();
+
+    let dev = run_single_period_ledger(&dev_trades, max_concurrent, single_cap, risk_budget_frac);
+    let oos = run_single_period_ledger(&oos_trades, max_concurrent, single_cap, risk_budget_frac);
+    let full = run_single_period_ledger(trades, max_concurrent, single_cap, risk_budget_frac);
 
     PortfolioSizingSummary {
         sizing_name: sizing_name.to_owned(),
         description: description.to_owned(),
         max_concurrent_positions: max_concurrent,
         single_coin_cap_pct: single_cap * 100.0,
-        dev_executed_trades: dev_exec,
-        dev_skipped_by_cap: dev_skip,
-        dev_compounded_return_pct: (dev_equity - 1.0) * 100.0,
-        dev_max_drawdown_pct: dev_max_dd * 100.0,
-        oos_executed_trades: oos_exec,
-        oos_skipped_by_cap: oos_skip,
-        oos_compounded_return_pct: (oos_equity - 1.0) * 100.0,
-        oos_max_drawdown_pct: oos_max_dd * 100.0,
-        full_compounded_return_pct: full_ret_pct,
-        full_max_drawdown_pct: full_dd_pct,
-        return_to_max_dd: if full_dd_pct > 1e-6 {
-            full_ret_pct / full_dd_pct
+        dev_executed_trades: dev.executed,
+        dev_skipped_by_cap: dev.skipped,
+        dev_compounded_return_pct: dev.return_pct,
+        dev_max_drawdown_pct: dev.max_drawdown_pct,
+        oos_executed_trades: oos.executed,
+        oos_skipped_by_cap: oos.skipped,
+        oos_compounded_return_pct: oos.return_pct,
+        oos_max_drawdown_pct: oos.max_drawdown_pct,
+        full_compounded_return_pct: full.return_pct,
+        full_max_drawdown_pct: full.max_drawdown_pct,
+        return_to_max_dd: if full.max_drawdown_pct > 1e-6 {
+            full.return_pct / full.max_drawdown_pct
         } else {
             0.0
         },
-        mean_notional_weight_pct: if total_exec > 0 {
-            weights_sum / (total_exec as f64) * 100.0
+        mean_notional_weight_pct: if full.executed > 0 {
+            full.weights_sum / (full.executed as f64) * 100.0
         } else {
             0.0
         },
-        worst_losing_streak: worst_loss_streak,
+        worst_losing_streak: full.worst_losing_streak,
     }
+}
+
+pub fn resolve_and_validate_split_date(
+    eval_start: NaiveDate,
+    eval_end: NaiveDate,
+    split_date_override: Option<NaiveDate>,
+) -> Result<NaiveDate> {
+    let eval_days = (eval_end - eval_start).num_days() + 1;
+    if eval_days < 4 {
+        bail!(
+            "evaluation window {}..{} ({eval_days} days) is too short for purged Dev/OOS split (need >= 4 days)",
+            eval_start,
+            eval_end
+        );
+    }
+    let split_date = match split_date_override {
+        Some(d) => d,
+        None => eval_start + chrono::Duration::days((eval_days + 1) / 2),
+    };
+    if split_date <= eval_start || split_date > eval_end {
+        bail!(
+            "split_date ({split_date}) must satisfy eval_start ({eval_start}) < split_date <= eval_end ({eval_end})"
+        );
+    }
+    Ok(split_date)
 }
 
 pub fn evaluate_refined_substrategies(
     cache_dir: &Path,
     manifest: &CollectionManifest,
+    split_date_override: Option<NaiveDate>,
 ) -> Result<RefinementStudyReport> {
+    let cache_index = verify_cache_against_manifest(cache_dir, manifest)?;
     let warmup_start = NaiveDate::parse_from_str(&manifest.warmup_start_date, "%Y-%m-%d")?;
     let eval_start = NaiveDate::parse_from_str(&manifest.eval_start_date, "%Y-%m-%d")?;
     let eval_end = NaiveDate::parse_from_str(&manifest.eval_end_date, "%Y-%m-%d")?;
-    // Clean calendar month split: Oct 2026 (2026-10-01..2026-10-31) = Dev, Nov 2026 (2026-11-01..2026-11-30) = OOS
-    let oos_start = NaiveDate::from_ymd_opt(2026, 11, 1).expect("valid date");
+    let split_date = resolve_and_validate_split_date(eval_start, eval_end, split_date_override)?;
+    let dev_end_date = split_date.pred_opt().context("invalid split_date")?;
+
     let eval_start_avail_ms = Utc
         .from_utc_datetime(&eval_start.and_hms_opt(0, 0, 0).expect("valid"))
         .timestamp_millis()
         + BAR_INTERVAL_MS;
-    let oos_start_avail_ms = Utc
-        .from_utc_datetime(&oos_start.and_hms_opt(0, 0, 0).expect("valid"))
-        .timestamp_millis()
-        + BAR_INTERVAL_MS;
+    // Exact UTC midnight of `split_date` (e.g. `2026-11-01 00:00:00.000 UTC`).
+    // Dev trades must have `exit_avail_ms <= split_boundary_ms` (zero post-split price exposure).
+    // OOS trades must have `signal_avail_ms >= split_boundary_ms`.
+    let split_boundary_ms = Utc
+        .from_utc_datetime(&split_date.and_hms_opt(0, 0, 0).expect("valid"))
+        .timestamp_millis();
 
     let maker_entries = [
         MakerEntrySpec::MarketNextOpen,
@@ -2721,7 +2948,6 @@ pub fn evaluate_refined_substrategies(
         },
     ];
     let dir_filters = ["Both", "ShortOnly", "AsymSpotLong+Short"];
-    // 3 dir * 3 entry * 2 exit = 18 Maker/Fast configs
     #[derive(Default)]
     struct MakerAcc {
         dev_signals: usize,
@@ -2770,7 +2996,6 @@ pub fn evaluate_refined_substrategies(
             max_bars: 24,
         },
     ];
-    // 4 signals * 5 exits = 20 Short-Cascade configs
     #[derive(Default)]
     struct CascadeAcc {
         dev_gross: Vec<f64>,
@@ -2780,8 +3005,9 @@ pub fn evaluate_refined_substrategies(
     }
     let mut cascade_accs: Vec<CascadeAcc> = (0..20).map(|_| CascadeAcc::default()).collect();
 
-    for binding in &manifest.selected_symbols {
-        let slots = load_aligned_symbol_series(cache_dir, binding, warmup_start, eval_end)?;
+    for (sym_rank, binding) in manifest.selected_symbols.iter().enumerate() {
+        let slots =
+            load_aligned_symbol_series(cache_dir, &cache_index, binding, warmup_start, eval_end)?;
         let len = slots.len();
 
         let mut doi_10m = vec![None; len];
@@ -2841,7 +3067,6 @@ pub fn evaluate_refined_substrategies(
             if !slots[i - 51..=i + 26].iter().all(|s| s.perp.is_some()) {
                 continue;
             }
-            let is_oos = slot.available_time_ms >= oos_start_avail_ms;
 
             let mut tr_15m_sum = 0.0_f64;
             for blk in 0..16 {
@@ -2927,28 +3152,45 @@ pub fn evaluate_refined_substrategies(
                                 continue;
                             }
                             let acc = &mut maker_accs[cfg_idx];
-                            if is_oos {
-                                acc.oos_signals += 1;
-                            } else {
-                                acc.dev_signals += 1;
-                            }
-                            if let Some((gross_bps, held)) = simulate_maker_fast_trade(
-                                &slots,
-                                &doi_10m,
-                                i,
-                                dir,
-                                atr_15m_pct,
-                                entry_spec,
-                                exit_spec,
-                            ) {
-                                if is_oos {
-                                    acc.oos_gross.push(gross_bps);
-                                } else {
-                                    acc.dev_gross.push(gross_bps);
+                            if let Some((gross_bps, held, exit_avail_ms)) =
+                                simulate_maker_fast_trade(
+                                    &slots,
+                                    &doi_10m,
+                                    i,
+                                    dir,
+                                    atr_15m_pct,
+                                    entry_spec,
+                                    exit_spec,
+                                )
+                            {
+                                match classify_purged_split(
+                                    slot.available_time_ms,
+                                    exit_avail_ms,
+                                    split_boundary_ms,
+                                ) {
+                                    SplitBucket::Dev => {
+                                        acc.dev_signals += 1;
+                                        acc.dev_gross.push(gross_bps);
+                                    }
+                                    SplitBucket::Oos => {
+                                        acc.oos_signals += 1;
+                                        acc.oos_gross.push(gross_bps);
+                                    }
+                                    SplitBucket::PurgedBoundary => {}
                                 }
                                 acc.hold_bars.push(held);
                                 next_maker_bar[cfg_idx] = i + exit_spec.max_bars + 3;
                             } else {
+                                let wait_end_avail_ms = slots[i + 2].available_time_ms;
+                                match classify_purged_split(
+                                    slot.available_time_ms,
+                                    wait_end_avail_ms,
+                                    split_boundary_ms,
+                                ) {
+                                    SplitBucket::Dev => acc.dev_signals += 1,
+                                    SplitBucket::Oos => acc.oos_signals += 1,
+                                    SplitBucket::PurgedBoundary => {}
+                                }
                                 next_maker_bar[cfg_idx] = i + 3;
                             }
                         }
@@ -2978,21 +3220,33 @@ pub fn evaluate_refined_substrategies(
                         if i < next_cascade_bar[cfg_idx] {
                             continue;
                         }
-                        if let Some((gross_bps, held)) =
-                            simulate_short_cascade_trade(&slots, i, atr_15m_pct, x_spec)
-                        {
+                        if let Some((gross_bps, held)) = simulate_short_cascade_trade(
+                            &slots,
+                            i,
+                            atr_15m_pct,
+                            x_spec.sl_mult,
+                            x_spec.trail_mult,
+                            x_spec.max_bars,
+                        ) {
                             let acc = &mut cascade_accs[cfg_idx];
-                            if is_oos {
-                                acc.oos_gross.push(gross_bps);
-                            } else {
-                                acc.dev_gross.push(gross_bps);
+                            let exit_avail_ms = slots[i + held].available_time_ms;
+                            let bucket = classify_purged_split(
+                                slot.available_time_ms,
+                                exit_avail_ms,
+                                split_boundary_ms,
+                            );
+                            match bucket {
+                                SplitBucket::Dev => acc.dev_gross.push(gross_bps),
+                                SplitBucket::Oos => acc.oos_gross.push(gross_bps),
+                                SplitBucket::PurgedBoundary => {}
                             }
                             let sl_frac = x_spec.sl_mult * atr_15m_pct;
                             acc.sl_bps.push(sl_frac * 10_000.0);
                             acc.chrono_trades.push(ChronologicalTrade {
-                                entry_avail_ms: slots[i + 1].available_time_ms - BAR_INTERVAL_MS,
-                                exit_avail_ms: slots[i + held].available_time_ms,
-                                is_oos,
+                                entry_avail_ms: slot.available_time_ms,
+                                exit_avail_ms,
+                                symbol_rank: sym_rank,
+                                split_bucket: bucket,
                                 net_return_frac: (gross_bps - 20.0) / 10_000.0,
                                 sl_distance_frac: sl_frac,
                             });
@@ -3016,7 +3270,6 @@ pub fn evaluate_refined_substrategies(
                 let cost = entry_spec.base_cost_bps();
                 let (dev_wr, dev_rr, _, dev_ev) = stats_at_cost(&acc.dev_gross, cost);
                 let (oos_wr, oos_rr, _, oos_ev) = stats_at_cost(&acc.oos_gross, cost);
-                // Require at least 40 Dev fills to avoid noisy tiny-sample selection
                 if acc.dev_gross.len() >= 40 && dev_ev > best_maker_dev_score {
                     best_maker_dev_score = dev_ev;
                     best_maker_idx = cfg_idx;
@@ -3067,6 +3320,10 @@ pub fn evaluate_refined_substrategies(
         }
     }
 
+    if best_maker_dev_score.is_infinite() {
+        bail!("no Maker fast-trend configuration had >= 40 purged Dev fills in {eval_start}..{dev_end_date}");
+    }
+
     let mut short_cascade_grid = Vec::with_capacity(20);
     let mut best_cascade_idx = 0_usize;
     let mut best_cascade_dev_score = f64::NEG_INFINITY;
@@ -3077,7 +3334,6 @@ pub fn evaluate_refined_substrategies(
             let acc = &cascade_accs[cfg_idx];
             let (dev_wr, dev_rr, dev_pf, dev_ev) = stats_at_cost(&acc.dev_gross, 20.0);
             let (oos_wr, oos_rr, oos_pf, oos_ev) = stats_at_cost(&acc.oos_gross, 20.0);
-            // Select strictly on October Dev (require >= 150 Dev trades for statistical power)
             if acc.dev_gross.len() >= 150 && dev_ev > best_cascade_dev_score {
                 best_cascade_dev_score = dev_ev;
                 best_cascade_idx = cfg_idx;
@@ -3106,6 +3362,10 @@ pub fn evaluate_refined_substrategies(
                 mean_sl_distance_bps: mean(&acc.sl_bps),
             });
         }
+    }
+
+    if best_cascade_dev_score.is_infinite() {
+        bail!("no Short cascade configuration had >= 150 purged Dev events in {eval_start}..{dev_end_date}");
     }
 
     let winner_trades = &cascade_accs[best_cascade_idx].chrono_trades;
@@ -3139,8 +3399,16 @@ pub fn evaluate_refined_substrategies(
     Ok(RefinementStudyReport {
         schema: "monday.binance_vision_oi_refinement_report.v1".to_owned(),
         manifest_sha256: manifest.manifest_sha256.clone(),
-        dev_window: "2026-10-01..2026-10-31".to_owned(),
-        oos_window: "2026-11-01..2026-11-30".to_owned(),
+        dev_window: format!(
+            "{}..{}",
+            eval_start.format("%Y-%m-%d"),
+            dev_end_date.format("%Y-%m-%d")
+        ),
+        oos_window: format!(
+            "{}..{}",
+            split_date.format("%Y-%m-%d"),
+            eval_end.format("%Y-%m-%d")
+        ),
         selected_maker_fast_config_id: maker_fast_grid[best_maker_idx].config_id.clone(),
         maker_fast_grid,
         selected_short_cascade_config_id: short_cascade_grid[best_cascade_idx].config_id.clone(),
@@ -3329,36 +3597,201 @@ mod tests {
     }
 
     #[test]
-    fn chronological_portfolio_enforces_concurrency_cap_and_inverse_atr_sizing() {
-        let trades = vec![
-            ChronologicalTrade {
+    fn chronological_portfolio_enforces_concurrency_cap_entry_rank_and_locked_notional() {
+        // 1. Four simultaneous trades at 20% weight and +10% return must yield +8.0000% (additive
+        //    entry-locked notional), NOT (1.02)^4 - 1 = 8.2432% retroactive compounding.
+        let simultaneous = (0..4)
+            .map(|r| ChronologicalTrade {
                 entry_avail_ms: 1_000,
                 exit_avail_ms: 5_000,
-                is_oos: false,
+                symbol_rank: r,
+                split_bucket: SplitBucket::Dev,
+                net_return_frac: 0.10,
+                sl_distance_frac: 0.02,
+            })
+            .collect::<Vec<_>>();
+        let sim_summary =
+            simulate_chronological_portfolio("eq", "eq", &simultaneous, 4, 0.20, None);
+        assert_eq!(sim_summary.dev_executed_trades, 4);
+        assert!((sim_summary.dev_compounded_return_pct - 8.0).abs() < 1e-9);
+
+        // 2. Same-bar tie-breaking must select lower `symbol_rank` (known pre-eval), NOT earlier `exit_avail_ms`.
+        let tie_trades = vec![
+            ChronologicalTrade {
+                entry_avail_ms: 1_000,
+                exit_avail_ms: 2_000, // exits earlier, but worse symbol_rank == 5
+                symbol_rank: 5,
+                split_bucket: SplitBucket::Dev,
+                net_return_frac: 0.50,
+                sl_distance_frac: 0.02,
+            },
+            ChronologicalTrade {
+                entry_avail_ms: 1_000,
+                exit_avail_ms: 9_000, // exits later, but higher priority symbol_rank == 0
+                symbol_rank: 0,
+                split_bucket: SplitBucket::Dev,
                 net_return_frac: 0.02,
-                sl_distance_frac: 0.05, // 0.005 / 0.05 = 10% weight
+                sl_distance_frac: 0.05, // 0.005 / 0.05 = 10% weight -> +0.20%
             },
             ChronologicalTrade {
-                entry_avail_ms: 2_000,
-                exit_avail_ms: 6_000,
-                is_oos: false,
-                net_return_frac: 0.04,
-                sl_distance_frac: 0.02, // capped by max_concurrent == 1!
-            },
-            ChronologicalTrade {
-                entry_avail_ms: 5_000,
-                exit_avail_ms: 9_000,
-                is_oos: true,
+                entry_avail_ms: 9_000,
+                exit_avail_ms: 12_000,
+                symbol_rank: 1,
+                split_bucket: SplitBucket::Oos,
                 net_return_frac: -0.01,
-                sl_distance_frac: 0.01, // 0.005 / 0.01 = 50% -> clamped to 25% single_cap
+                sl_distance_frac: 0.01, // 0.005 / 0.01 = 50% -> clamped to 25% -> -0.25%
             },
         ];
         let summary =
-            simulate_chronological_portfolio("test", "test", &trades, 1, 0.25, Some(0.005));
+            simulate_chronological_portfolio("test", "test", &tie_trades, 1, 0.25, Some(0.005));
         assert_eq!(summary.dev_executed_trades, 1);
         assert_eq!(summary.dev_skipped_by_cap, 1);
         assert_eq!(summary.oos_executed_trades, 1);
         assert!((summary.dev_compounded_return_pct - 0.20).abs() < 1e-9);
         assert!((summary.oos_compounded_return_pct - (-0.25)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn gap_open_above_short_stop_uses_executable_open_price() {
+        let slots = vec![
+            AlignedSlot5m {
+                available_time_ms: 300_000,
+                perp: Some(Kline5m {
+                    open_time_ms: 0,
+                    open: 100.0,
+                    high: 100.5,
+                    low: 99.5,
+                    close: 100.0,
+                    quote_volume: 1000.0,
+                    taker_buy_quote_volume: 500.0,
+                }),
+                ..AlignedSlot5m::default()
+            },
+            AlignedSlot5m {
+                available_time_ms: 600_000,
+                perp: Some(Kline5m {
+                    open_time_ms: 300_000,
+                    open: 100.0, // entry_px = 100.0, stop = 102.0 (sl_mult=2.0, atr=0.01)
+                    high: 101.0,
+                    low: 99.0,
+                    close: 100.5,
+                    quote_volume: 1000.0,
+                    taker_buy_quote_volume: 500.0,
+                }),
+                ..AlignedSlot5m::default()
+            },
+            AlignedSlot5m {
+                available_time_ms: 900_000,
+                perp: Some(Kline5m {
+                    open_time_ms: 600_000,
+                    open: 105.0, // Gaps above stop=102.0; never trades at 102.0 (low=104.0)!
+                    high: 106.0,
+                    low: 104.0,
+                    close: 104.5,
+                    quote_volume: 1000.0,
+                    taker_buy_quote_volume: 500.0,
+                }),
+                ..AlignedSlot5m::default()
+            },
+        ];
+        let (gross_bps, held) =
+            simulate_short_cascade_trade(&slots, 0, 0.01, 2.0, None, 2).unwrap();
+        assert_eq!(held, 2);
+        // Must record -500 bps (exit at 105.0 open), NOT -200 bps (102.0 stop)!
+        assert!((gross_bps - (-500.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn purged_split_and_split_date_validation_prevent_boundary_leakage() {
+        assert_eq!(classify_purged_split(900, 1_000, 1_000), SplitBucket::Dev);
+        assert_eq!(
+            classify_purged_split(900, 1_001, 1_000),
+            SplitBucket::PurgedBoundary
+        );
+        assert_eq!(classify_purged_split(1_000, 1_300, 1_000), SplitBucket::Oos);
+
+        let s = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let e = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+        let auto_split = resolve_and_validate_split_date(s, e, None).unwrap();
+        assert_eq!(auto_split, NaiveDate::from_ymd_opt(2026, 12, 17).unwrap());
+        assert!(resolve_and_validate_split_date(
+            s,
+            e,
+            Some(NaiveDate::from_ymd_opt(2026, 11, 1).unwrap())
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn manifest_cache_binding_rejects_deleted_verified_archive_or_post_eval_anchor() {
+        let dir = tempfile::tempdir().unwrap();
+        let rel = "data/futures/um/daily/metrics/SOLUSDT/SOLUSDT-metrics-2026-09-30.zip";
+        let zip_bytes = build_test_zip(
+            "s.csv",
+            b"create_time,symbol,sum_open_interest,sum_open_interest_value\n",
+        );
+        let sha = hex::encode(Sha256::digest(&zip_bytes));
+        let raw_zip = dir.path().join("raw").join(rel);
+        fs::create_dir_all(raw_zip.parent().unwrap()).unwrap();
+        fs::write(&raw_zip, &zip_bytes).unwrap();
+        fs::write(
+            dir.path().join("raw").join(format!("{rel}.CHECKSUM")),
+            format!("{sha}  SOLUSDT-metrics-2026-09-30.zip\n"),
+        )
+        .unwrap();
+
+        let syms = vec![SymbolPairBinding {
+            usdm_symbol: "SOLUSDT".to_owned(),
+            spot_symbol: "SOLUSDT".to_owned(),
+            anchor_date: "2026-09-30".to_owned(),
+            anchor_usdm_quote_volume: 100_000_000.0,
+        }];
+        let recs = vec![ArchiveVerificationRecord {
+            relative_path: rel.to_owned(),
+            sha256: sha,
+            bytes: zip_bytes.len() as u64,
+        }];
+        let missing: BTreeSet<String> = BTreeSet::new();
+        let m_sha = hex::encode(Sha256::digest(
+            serde_json::to_vec(&(&syms, &recs, &missing)).unwrap(),
+        ));
+        fs::write(
+            dir.path().join("verified_archives.json"),
+            serde_json::to_vec(&recs).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("missing_archives.json"),
+            serde_json::to_vec(&missing).unwrap(),
+        )
+        .unwrap();
+
+        let mut manifest = CollectionManifest {
+            schema: "monday.binance_vision_oi_study_manifest.v1".to_owned(),
+            source_origin: BINANCE_VISION_ORIGIN.to_owned(),
+            anchor_date: "2026-09-30".to_owned(),
+            warmup_start_date: "2026-09-23".to_owned(),
+            eval_start_date: "2026-10-01".to_owned(),
+            eval_end_date: "2026-10-10".to_owned(),
+            min_listing_age_days: 14,
+            min_anchor_quote_volume: 25_000_000.0,
+            selected_symbols: syms,
+            verified_archives_count: 1,
+            missing_archives_count: 0,
+            manifest_sha256: m_sha,
+        };
+
+        let idx = verify_cache_against_manifest(dir.path(), &manifest).unwrap();
+        assert!(read_verified_cached_zip(dir.path(), &idx, rel)
+            .unwrap()
+            .is_some());
+
+        // Deleting a verified file from disk must fail closed rather than returning Ok(None)
+        fs::remove_file(&raw_zip).unwrap();
+        assert!(read_verified_cached_zip(dir.path(), &idx, rel).is_err());
+
+        // Same-day anchor_date == eval_start_date must fail closed
+        manifest.anchor_date = "2026-10-01".to_owned();
+        assert!(verify_cache_against_manifest(dir.path(), &manifest).is_err());
     }
 }

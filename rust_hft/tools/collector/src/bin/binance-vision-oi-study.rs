@@ -48,12 +48,15 @@ enum Command {
         #[arg(long)]
         report_out: PathBuf,
     },
-    /// Run strict Oct-Dev -> Nov-OOS refinement & position-sizing verification on cached archives
+    /// Run strict Dev -> OOS refinement & position-sizing verification on cached archives
     Refine {
         #[arg(long)]
         cache_dir: PathBuf,
         #[arg(long)]
         report_out: PathBuf,
+        /// Optional Dev/OOS split date (`YYYY-MM-DD`); defaults to calendar midpoint of manifest window
+        #[arg(long)]
+        split_date: Option<String>,
     },
     /// Collect and immediately evaluate in one pass
     Run {
@@ -332,13 +335,19 @@ async fn main() -> Result<()> {
         Command::Refine {
             cache_dir,
             report_out,
+            split_date,
         } => {
             let manifest_path = cache_dir.join("collection_manifest.json");
             let manifest: CollectionManifest = serde_json::from_slice(
                 &fs::read(&manifest_path)
                     .with_context(|| format!("read {}", manifest_path.display()))?,
             )?;
-            let report = evaluate_refined_substrategies(&cache_dir, &manifest)?;
+            let parsed_split = split_date
+                .as_deref()
+                .map(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d"))
+                .transpose()
+                .context("invalid --split-date (expected YYYY-MM-DD)")?;
+            let report = evaluate_refined_substrategies(&cache_dir, &manifest, parsed_split)?;
             if let Some(parent) = report_out.parent() {
                 fs::create_dir_all(parent)?;
             }
