@@ -11,7 +11,7 @@ tonic = "0.12"
 prost = "0.13"
 
 # Async runtime
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "net"] }
 
 # Internal crates
 hft-core = { path = "../../../market-core/core" }

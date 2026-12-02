@@ -809,23 +809,65 @@ impl HftControl for HftControlService {
     }
 }
 
+/// Pre-bound, bearer-token-validated gRPC operator control listener.
+pub struct PreparedGrpcServer {
+    incoming: tonic::transport::server::TcpIncoming,
+    local_addr: std::net::SocketAddr,
+    auth_token: String,
+}
+
+impl PreparedGrpcServer {
+    pub fn local_addr(&self) -> std::net::SocketAddr {
+        self.local_addr
+    }
+
+    pub fn start(
+        self,
+        execution_control: ExecutionControlHandle,
+    ) -> tokio::task::JoinHandle<anyhow::Result<()>> {
+        let Self {
+            incoming,
+            local_addr,
+            auth_token,
+        } = self;
+        let service = HftControlService::with_execution_control(execution_control);
+        let service =
+            HftControlServer::with_interceptor(service, grpc_auth_interceptor(auth_token));
+        info!("啟動 gRPC 控制服務: {}", local_addr);
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(service)
+                .serve_with_incoming(incoming)
+                .await
+                .map_err(|error| {
+                    error!("gRPC 服務器錯誤: {}", error);
+                    anyhow::Error::from(error)
+                })
+        })
+    }
+}
+
+/// Validate `HFT_GRPC_AUTH_TOKEN` and bind `addr` before starting runtime execution.
+pub async fn prepare_grpc_server(addr: std::net::SocketAddr) -> anyhow::Result<PreparedGrpcServer> {
+    let auth_token = grpc_auth_token()?;
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let local_addr = listener.local_addr()?;
+    let incoming = tonic::transport::server::TcpIncoming::from_listener(listener, true, None)
+        .map_err(|error| anyhow::anyhow!("failed to configure gRPC TCP listener: {error}"))?;
+    Ok(PreparedGrpcServer {
+        incoming,
+        local_addr,
+        auth_token,
+    })
+}
+
 /// Start the authenticated gRPC control server on `addr`.
 pub async fn start_grpc_server(
     execution_control: ExecutionControlHandle,
     addr: std::net::SocketAddr,
 ) -> anyhow::Result<()> {
-    let service = HftControlService::with_execution_control(execution_control);
-    let auth_token = grpc_auth_token()?;
-    let service = HftControlServer::with_interceptor(service, grpc_auth_interceptor(auth_token));
-
-    info!("啟動 gRPC 控制服務: {}", addr);
-
-    tonic::transport::Server::builder()
-        .add_service(service)
-        .serve(addr)
-        .await?;
-
-    Ok(())
+    let prepared = prepare_grpc_server(addr).await?;
+    prepared.start(execution_control).await?
 }
 
 /// Spawn the authenticated gRPC control server in the background.
@@ -1235,5 +1277,34 @@ mod tests {
         assert!(!response.healthy);
         assert_eq!(response.status, "unhealthy");
         assert!(response.components["engine"].message.contains("Paused"));
+    }
+
+    #[tokio::test]
+    async fn prepare_grpc_server_validates_token_and_binds_before_start() {
+        let previous = std::env::var_os("HFT_GRPC_AUTH_TOKEN");
+        std::env::remove_var("HFT_GRPC_AUTH_TOKEN");
+        let missing_err = prepare_grpc_server(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .err()
+            .expect("missing token must fail before runtime start");
+        assert!(missing_err
+            .to_string()
+            .contains("HFT_GRPC_AUTH_TOKEN is required"));
+
+        std::env::set_var("HFT_GRPC_AUTH_TOKEN", "0123456789abcdef0123456789abcdef");
+        let prepared = prepare_grpc_server(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("valid token and ephemeral loopback port must bind");
+        let bound_addr = prepared.local_addr();
+        assert!(
+            prepare_grpc_server(bound_addr).await.is_err(),
+            "occupied port must fail closed before runtime start"
+        );
+        drop(prepared);
+
+        match previous {
+            Some(value) => std::env::set_var("HFT_GRPC_AUTH_TOKEN", value),
+            None => std::env::remove_var("HFT_GRPC_AUTH_TOKEN"),
+        }
     }
 }

@@ -218,6 +218,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
+    #[cfg(feature = "grpc")]
+    let prepared_grpc =
+        if !system.config.quotes_only || std::env::var_os("HFT_GRPC_AUTH_TOKEN").is_some() {
+            match helpers::prepare_grpc_server(args.grpc_port).await {
+                Ok(prepared) => Some(prepared),
+                Err(error) => {
+                    if let Some(deployment) = activation.as_mut() {
+                        deployment
+                            .reservation
+                            .record_startup_failed(chrono::Utc::now(), error.to_string())?;
+                    }
+                    return Err(error.into());
+                }
+            }
+        } else {
+            None
+        };
+
     // 啟動系統
     if let Err(error) = system.start().await {
         if let Some(deployment) = activation.as_mut() {
@@ -228,6 +246,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = system.stop().await;
         return Err(error);
     }
+    #[cfg(feature = "grpc")]
+    let grpc_handle =
+        prepared_grpc.map(|prepared| prepared.start(system.execution_control_handle()));
     if let Some(deployment) = activation.as_mut() {
         if let Err(error) = append_activation_feedback(&args, &deployment.request) {
             let _ = deployment.reservation.record_startup_failed(
@@ -236,11 +257,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
             let _ = system.execution_control_handle().emergency_stop(true).await;
             let _ = system.stop().await;
+            #[cfg(feature = "grpc")]
+            if let Some(handle) = grpc_handle {
+                handle.abort();
+                let _ = handle.await;
+            }
             return Err(error.into());
         }
         if let Err(error) = deployment.reservation.record_activated(chrono::Utc::now()) {
             let _ = system.execution_control_handle().emergency_stop(true).await;
             let _ = system.stop().await;
+            #[cfg(feature = "grpc")]
+            if let Some(handle) = grpc_handle {
+                handle.abort();
+                let _ = handle.await;
+            }
             return Err(error.into());
         }
     }
@@ -278,11 +309,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "metrics")]
     let _metrics_handle = helpers::spawn_metrics_server(system.engine.clone(), args.metrics_port);
 
-    // 啟動 gRPC 控制服務（如果啟用 grpc feature）
-    #[cfg(feature = "grpc")]
-    let _grpc_handle =
-        helpers::spawn_grpc_server(system.execution_control_handle(), args.grpc_port);
-
     // 保持運行直到收到停止信號、到達自動退出時間或歸因 observer 退出。
     let shutdown_signal = async {
         if let Some(ms) = args.exit_after_ms {
@@ -311,6 +337,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Keep attribution alive while the runtime cancels and reconciles outstanding orders.
     let stop_result = system.stop().await;
+    #[cfg(feature = "grpc")]
+    if let Some(handle) = grpc_handle {
+        handle.abort();
+        let _ = handle.await;
+    }
 
     let attribution_result = if attribution_result.is_some() {
         attribution_result.map(|result| (false, result))
@@ -367,6 +398,17 @@ fn validate_startup_authority(
     // strategy remains deployment-governed, including Paper and Shadow modes.
     if !has_signed_activation && !config.strategies.is_empty() {
         anyhow::bail!("strategy-capable hft-live startup requires a signed deployment envelope");
+    }
+    if !config.quotes_only
+        && config
+            .venues
+            .iter()
+            .any(|venue| venue.venue_type == runtime::VenueType::Polymarket)
+        && !cfg!(feature = "grpc")
+    {
+        anyhow::bail!(
+            "Polymarket execution startup requires the 'grpc' operator control-plane feature"
+        );
     }
     Ok(())
 }
@@ -575,5 +617,23 @@ mod tests {
         });
         assert!(validate_startup_authority(&config, false).is_err());
         assert!(validate_startup_authority(&config, true).is_ok());
+
+        let pm_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../config/dev/polymarket_live.yaml.example");
+        let pm_raw = std::fs::read_to_string(pm_path)
+            .unwrap()
+            .replace("${POLYMARKET_TOKEN_ID}", "123456789")
+            .replace("${POLYMARKET_PRIVATE_KEY}", "not-a-real-private-key")
+            .replace("${POLYMARKET_SIGNATURE_TYPE}", "eoa");
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(tmp.path(), pm_raw).unwrap();
+        let pm_config = SystemBuilder::from_yaml(tmp.path().to_str().unwrap())
+            .unwrap()
+            .config()
+            .clone();
+        assert_eq!(
+            validate_startup_authority(&pm_config, false).is_ok(),
+            cfg!(feature = "grpc")
+        );
     }
 }

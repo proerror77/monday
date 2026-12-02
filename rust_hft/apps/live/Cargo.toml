@@ -55,7 +55,7 @@ bybit-execution = ["runtime/adapter-bybit-execution"]
 bybit = ["bybit-data", "bybit-execution"]
 polymarket-data = ["runtime/adapter-polymarket-data"]
 polymarket-execution = ["runtime/adapter-polymarket-execution"]
-polymarket = ["polymarket-data", "polymarket-execution"]
+polymarket = ["polymarket-data", "polymarket-execution", "grpc"]
 all-exchanges = ["bitget", "binance", "binance-prediction", "bybit", "polymarket"]
 
 # 策略 (轉發到 runtime)

@@ -86,14 +86,15 @@ token ID as `Symbol`. A condition ID, Gamma slug, or display label is not an exe
 - Periodic authoritative reconciliation is a placement barrier: Monday pauses the engine, disables
   worker intake, rejects already queued intents, and only then reads the venue snapshot. It restores
   the prior Normal/Degraded mode only for a complete healthy report.
-- The `grpc` feature exposes Monday's bearer-token-authenticated gRPC operator control surface
-  (`hft-grpc-server` binds `0.0.0.0:9092` inside the process/container and is gated by
-  `HFT_GRPC_AUTH_TOKEN` or `HFT_GRPC_AUTH_TOKEN_FILE`; loopback-only network isolation must be
-  enforced by deployment port publishing or host firewall rules, such as `127.0.0.1:9092:9092` on
-  trading ECS). Operators can inspect authoritative balances/positions/open orders/recent fills,
-  cancel by ID or filter, and perform non-increasing replacement. There is deliberately no raw
-  place-order RPC, and retired mutation RPCs (`LoadModel`, `ResumeTrading`, `UpdateRiskConfig`) are
-  absent from the schema.
+- The `grpc` feature (included automatically by the composite `polymarket` feature in `hft-live`)
+  exposes Monday's bearer-token-authenticated gRPC operator control surface (`hft-grpc-server` binds
+  `0.0.0.0:9092` inside the process/container and is gated by `HFT_GRPC_AUTH_TOKEN`, verified and
+  bound before non-quotes-only execution startup; loopback-only network isolation must be enforced
+  by deployment port publishing or host firewall rules, such as `127.0.0.1:9092:9092` on trading
+  ECS). Operators can inspect authoritative balances/positions/open orders/recent fills, cancel by
+  ID or filter, and perform non-increasing replacement. There is deliberately no raw place-order
+  RPC, and retired mutation RPCs (`LoadModel`, `ResumeTrading`, `UpdateRiskConfig`) are absent from
+  the schema.
 
 On-chain inventory operations (`approve`, `split`, `merge`, and `redeem`) are intentionally outside
 this adapter. They require a separate custody and relayer review.
@@ -136,9 +137,9 @@ not own enough restored OMS context to classify exchange-only orders safely afte
 authenticated runtime cancellation commands after authoritative inspection instead.
 
 With the `grpc` feature, `hft-live` listens on `0.0.0.0:9092` (deployments must restrict published
-ports or network reachability, e.g., `127.0.0.1:9092:9092`), requires `HFT_GRPC_AUTH_TOKEN` or
-`HFT_GRPC_AUTH_TOKEN_FILE` (minimum 32 non-whitespace-edged characters, verified via SHA-256
-constant-width digest comparison on `Authorization: Bearer <token>`), and serves
+ports or network reachability, e.g., `127.0.0.1:9092:9092`), requires `HFT_GRPC_AUTH_TOKEN`
+(minimum 32 non-whitespace-edged characters, verified via SHA-256 constant-width digest comparison
+on `Authorization: Bearer <token>` and bound before execution startup), and serves
 `hft.control.HftControl` (`hft_control.proto`):
 
 - `InspectExecutionAccounts` for authoritative open orders, cancellable orders, balances, asset
