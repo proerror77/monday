@@ -1,8 +1,8 @@
+use crate::ControlPlane;
 use chrono::{DateTime, Duration, Utc};
 use ploy_operator_contracts::{
     DeploymentRuntimeMode, DeploymentState, DesiredState, ObservedState,
 };
-use ploy_platform::ControlPlane;
 use std::io;
 
 #[derive(Debug, Clone)]
@@ -65,9 +65,9 @@ mod tests {
     use super::{
         mark_live_runtime_degraded, mark_runtime_healthy, mark_venue_healthy, LiveHealthConfig,
     };
+    use crate::{ControlPlane, DeploymentRecord};
     use chrono::Utc;
     use ploy_operator_contracts::{DeploymentState, DesiredState, ObservedState};
-    use ploy_platform::{ControlPlane, DeploymentRecord};
     use rust_decimal_macros::dec;
     use std::io;
 

@@ -1439,6 +1439,8 @@ fn prediction_market_workspace_is_a_monday_module() {
         "ploy-connectivity",
         "ploy-backtest",
         "ploy-replay",
+        "ploy-platform",
+        "ploy-deployments",
     ] {
         assert!(
             !workspace_root.join("crates").join(retired).exists()

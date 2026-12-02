@@ -1,9 +1,11 @@
+use crate::{
+    ControlPlane, DeploymentRecord, WorkerLaunchSpec, WorkerSupervisor,
+    CANONICAL_CONTROL_GENERATION,
+};
 use chrono::Duration;
-use ploy_deployments::{WorkerLaunchSpec, WorkerSupervisor, CANONICAL_CONTROL_GENERATION};
 use ploy_operator_contracts::{
     DeploymentRuntimeMode, DeploymentState, DesiredState, ObservedState,
 };
-use ploy_platform::{ControlPlane, DeploymentRecord};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -227,9 +229,8 @@ pub fn refresh_source_health(control_plane: &mut ControlPlane, listen_addr: &str
 #[cfg(test)]
 mod tests {
     use super::{refresh_source_health, tick_workers, WorkerTickConfig};
-    use ploy_deployments::WorkerSupervisor;
+    use crate::{ControlPlane, DeploymentRecord, WorkerSupervisor, CANONICAL_CONTROL_GENERATION};
     use ploy_operator_contracts::{DeploymentState, DesiredState, ObservedState};
-    use ploy_platform::{ControlPlane, DeploymentRecord};
     use rust_decimal_macros::dec;
     use std::collections::BTreeSet;
     use std::fs;
@@ -462,8 +463,7 @@ mod tests {
         assert!(spec.args.contains(&"--dry-run".to_string()));
         assert!(!spec.args.contains(&"--foreground".to_string()));
         assert!(spec.args.windows(2).any(|window| {
-            window[0] == "--control-generation"
-                && window[1] == ploy_deployments::CANONICAL_CONTROL_GENERATION
+            window[0] == "--control-generation" && window[1] == CANONICAL_CONTROL_GENERATION
         }));
     }
 

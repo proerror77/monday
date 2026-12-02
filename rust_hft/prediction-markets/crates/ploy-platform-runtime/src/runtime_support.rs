@@ -1,9 +1,9 @@
+use crate::DeploymentRecord;
 use ploy_operator_contracts::{
     DeploymentState, DesiredState, FillSnapshot, IntentPurpose, ObservedState,
     OrderControlResponse, OrderSnapshot, PnlSnapshotResponse, PositionSnapshotResponse,
     RiskSnapshotResponse, TradingIntentSnapshot, TradingStateSnapshot,
 };
-use ploy_platform::DeploymentRecord;
 use portfolio_core::prediction::{
     OrderState, PnlSnapshot, PositionSnapshot, RiskSnapshot, TradeSide, TradingIntent,
     TradingRuntime, TradingRuntimeSnapshot,
@@ -663,12 +663,12 @@ mod tests {
         observed_state_for_desired, order_state_from_wire, order_state_wire,
         restore_trading_runtime, trade_side_from_wire, trade_side_wire, IntentRiskEffect,
     };
+    use crate::DeploymentRecord;
     use ploy_operator_contracts::{
         DeploymentState, DesiredState, FillSnapshot, IntentPurpose, ObservedState, OrderSnapshot,
         PnlSnapshotResponse, PositionSnapshotResponse, RiskSnapshotResponse, TradingIntentSnapshot,
         TradingStateSnapshot,
     };
-    use ploy_platform::DeploymentRecord;
     use portfolio_core::prediction::{
         FillRecord, IntentPurpose as TradingIntentPurpose, OrderRecord, OrderState, TradeSide,
         TradingIntent, TradingRuntime,

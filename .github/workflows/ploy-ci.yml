@@ -689,9 +689,7 @@ jobs:
             -p ployctl \
             -p ploy-control-client \
             -p ploytui \
-            -p ploy-deployments \
             -p ploy-operator-contracts \
-            -p ploy-platform \
             -p ploy-platform-runtime
           cargo test --locked \
             -p ploy-agent-sidecar \
@@ -700,9 +698,7 @@ jobs:
             -p ployctl \
             -p ploy-control-client \
             -p ploytui \
-            -p ploy-deployments \
             -p ploy-operator-contracts \
-            -p ploy-platform \
             -p ploy-platform-runtime
           cargo clippy --locked -p ploy-agent-sidecar --all-targets --no-deps -- -D warnings
           echo "### Rust control-plane/core lane" >> "$GITHUB_STEP_SUMMARY"

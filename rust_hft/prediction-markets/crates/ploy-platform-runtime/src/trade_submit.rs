@@ -1,7 +1,6 @@
 use crate::execution_client::{execution_io_error, MONDAY_EXECUTION_DISABLED};
-use crate::order_state_wire;
+use crate::{order_state_wire, DeploymentRecord};
 use ploy_operator_contracts::{DeploymentRuntimeMode, PaperIntentResponse};
-use ploy_platform::DeploymentRecord;
 use portfolio_core::prediction::{TradingIntent, TradingRuntime};
 use ports::ExecutionClient;
 use std::io;
@@ -67,9 +66,9 @@ pub async fn submit_live_intent(
 mod tests {
     use super::{submit_live_intent, submit_paper_intent};
     use crate::execution_client::MONDAY_EXECUTION_DISABLED;
+    use crate::DeploymentRecord;
     use async_trait::async_trait;
     use ploy_operator_contracts::{DeploymentState, DesiredState, ObservedState};
-    use ploy_platform::DeploymentRecord;
     use portfolio_core::prediction::{IntentPurpose, TradeSide, TradingIntent, TradingRuntime};
     use rust_decimal_macros::dec;
     use std::io;

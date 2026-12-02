@@ -3,7 +3,7 @@ use ploy_strategy_runtime::run_strategy_with_deployment_id_and_output;
 use std::path::PathBuf;
 
 use crate::print_usage;
-use ploy_deployments::CANONICAL_CONTROL_GENERATION;
+use ploy_platform_runtime::CANONICAL_CONTROL_GENERATION;
 
 pub async fn run_command(args: &[String], command: Option<&str>) {
     let mut config_path: Option<String> = None;

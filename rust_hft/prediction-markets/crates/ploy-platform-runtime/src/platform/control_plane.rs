@@ -1,7 +1,7 @@
-use crate::audit::AuditLog;
-use crate::deployments::DeploymentRegistry;
-use crate::health::{snapshot, HealthSnapshot};
-use crate::system::SystemService;
+use super::audit::AuditLog;
+use super::deployments::DeploymentRegistry;
+use super::health::{snapshot, HealthSnapshot};
+use super::system::SystemService;
 
 #[derive(Debug, Default)]
 pub struct ControlPlane {
