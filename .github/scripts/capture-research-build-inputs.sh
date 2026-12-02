@@ -58,7 +58,7 @@ printf '%s\n' "${RUSTFLAGS:-}" "${CARGO_ENCODED_RUSTFLAGS:-}" "${RUSTC_WRAPPER:-
 for config in "$root/.cargo/config.toml" "$root/rust_hft/.cargo/config.toml" "$root/rust_hft/prediction-markets/.cargo/config.toml"; do
   if [[ -f $config ]]; then cat "$config" >>"$work/flags"; fi
 done
-cat "$root/rust_hft/Cargo.toml" "$root/rust_hft/workspaces.json" >"$work/profiles"
+cat "$root/rust_hft/workspaces.json" >"$work/profiles"
 while IFS= read -r manifest; do
   printf '%s\n' "$manifest" >>"$work/profiles"
   cat "$root/rust_hft/$manifest" >>"$work/profiles"

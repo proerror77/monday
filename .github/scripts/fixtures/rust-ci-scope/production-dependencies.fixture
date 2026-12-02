@@ -50,14 +50,6 @@
       ]
     },
     {
-      "name": "hft-paper",
-      "manifest_path": "rust_hft/apps/paper/Cargo.toml",
-      "dependencies": [
-        {"name": "hft-runtime", "path": "rust_hft/market-core/runtime", "kind": null},
-        {"name": "hft-ci-test-input", "path": "rust_hft/selector-fixtures/test-input", "kind": "dev"}
-      ]
-    },
-    {
       "name": "hft-collector",
       "manifest_path": "rust_hft/tools/collector/Cargo.toml",
       "dependencies": [

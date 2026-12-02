@@ -232,7 +232,8 @@ grep -Fq '.github/scripts/wait-release-required-checks.sh "$SOURCE_REVISION" cur
 if grep -Fq 'research-data-service' "$workflow"; then echo 'release refers to unimplemented data service image' >&2; exit 1; fi
 grep -Fq 'research-image-smoke.sh' "$ploy_workflow"
 grep -Fqx 'FROM rust:1.98.1-bookworm AS builder' "$trading_dockerfile"
-for bullseye_builder in "$binance_lob_dockerfile" "$emergency_collector"; do
+test ! -e "$emergency_collector"
+for bullseye_builder in "$binance_lob_dockerfile"; do
   grep -Fqx 'FROM rust:1.98-bullseye@sha256:4730e387a220a08a365c77da3096544dde214f9d796c16284d4be45438cad4a9 AS builder' "$bullseye_builder"
   grep -Fqx 'ENV RUST_VERSION=1.98.1' "$bullseye_builder"
   grep -Fq 'rustup toolchain install 1.98.1 --profile minimal --no-self-update \' "$bullseye_builder"

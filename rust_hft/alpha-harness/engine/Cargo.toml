@@ -7,16 +7,15 @@ publish = false
 
 [features]
 offline-diagnostic = []
-default = ["kernel", "fitting"]
+default = ["fitting"]
 fitting = ["dep:hft-research-ml"]
-kernel = ["dep:alpha-store"]
 llm = ["dep:reqwest"]
 
 [dependencies]
 hft-cex-research-input = { path = "../../research-core/cex-input", features = ["streaming"] }
 governance = { package = "hft-governance-contracts", path = "../../governance-contracts" }
 alpha-domain = { path = "../domain" }
-alpha-store = { path = "../store", optional = true }
+alpha-store = { path = "../store" }
 chrono = { workspace = true, features = ["serde"] }
 hex = { workspace = true }
 hft-factor-dsl = { path = "../../research-core/factor-dsl" }

@@ -15,8 +15,8 @@ abort 'architecture checks must not need a database service' if architecture.key
 abort 'architecture failures must fail their lane' if architecture['continue-on-error']
 steps = architecture.fetch('steps')
 command = steps.find { |step| step['run']&.include?('--test workspace_runtime_retirement') }
-abort 'architecture suite must run as the standalone ploy test' unless command &&
-  command['run'].strip == 'cargo test --locked -p ploy --test workspace_runtime_retirement' &&
+abort 'architecture suite must run as the standalone ploy-platform-runtime test' unless command &&
+  command['run'].strip == 'cargo test --locked -p ploy-platform-runtime --test workspace_runtime_retirement' &&
   !command['continue-on-error']
 abort 'architecture lane missing from required gate' unless
   prediction.fetch('prediction-markets-gate').fetch('needs').include?('architecture-contracts')

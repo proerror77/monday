@@ -15,7 +15,125 @@ use rust_decimal::Decimal;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use strategy_imbalance::{ImbalanceParams, ImbalanceStrategy};
+
+struct TestObiStrategy {
+    symbol: Symbol,
+    obi_threshold: f64,
+    lot: f64,
+    top_levels: usize,
+    name: String,
+    last_side: Option<Side>,
+}
+
+impl TestObiStrategy {
+    fn new(symbol: Symbol, obi_threshold: f64, lot: f64, top_levels: usize, name: &str) -> Self {
+        Self {
+            symbol,
+            obi_threshold,
+            lot,
+            top_levels,
+            name: name.to_string(),
+            last_side: None,
+        }
+    }
+
+    fn emit_for_obi(&mut self, obi: f64, venue: Option<VenueId>) -> Vec<OrderIntent> {
+        let next = if obi > self.obi_threshold {
+            Some(Side::Buy)
+        } else if obi < -self.obi_threshold {
+            Some(Side::Sell)
+        } else {
+            self.last_side = None;
+            return Vec::new();
+        };
+        if next == self.last_side {
+            return Vec::new();
+        }
+        let side = next.expect("checked side");
+        self.last_side = next;
+        vec![OrderIntent {
+            symbol: self.symbol.clone(),
+            asset_class: AssetClass::Crypto,
+            product_type: ProductType::Spot,
+            compliance_context: ComplianceContext::default(),
+            side,
+            quantity: Quantity::from_f64(self.lot).expect("valid lot"),
+            order_type: OrderType::Market,
+            price: None,
+            time_in_force: TimeInForce::IOC,
+            strategy_id: self.name.clone(),
+            target_venue: venue,
+        }]
+    }
+}
+
+impl Strategy for TestObiStrategy {
+    fn id(&self) -> &str {
+        &self.name
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn venue_scope(&self) -> ports::VenueScope {
+        ports::VenueScope::Single
+    }
+
+    fn on_market_event(
+        &mut self,
+        _event: &MarketEvent,
+        _account: &AccountView,
+    ) -> Vec<OrderIntent> {
+        Vec::new()
+    }
+
+    fn on_market_event_with_context(
+        &mut self,
+        event: &MarketEvent,
+        context: &StrategyContext<'_>,
+    ) -> Vec<OrderIntent> {
+        let matches_symbol = match event {
+            MarketEvent::Snapshot(snapshot) => snapshot.symbol == self.symbol,
+            MarketEvent::Update(update) => update.symbol == self.symbol,
+            MarketEvent::Quote(quote) => quote.symbol == self.symbol,
+            _ => false,
+        };
+        if !matches_symbol {
+            return Vec::new();
+        }
+        let Some(book) = context.book.filter(|book| book.symbol == &self.symbol) else {
+            return Vec::new();
+        };
+        let bid_sum: i128 = book
+            .bid_quantities
+            .iter()
+            .take(self.top_levels)
+            .map(|qty| i128::from(qty.raw()))
+            .sum();
+        let ask_sum: i128 = book
+            .ask_quantities
+            .iter()
+            .take(self.top_levels)
+            .map(|qty| i128::from(qty.raw()))
+            .sum();
+        let total = (bid_sum + ask_sum) as f64;
+        let obi = if total > 0.0 {
+            (bid_sum - ask_sum) as f64 / total
+        } else {
+            0.0
+        };
+        self.emit_for_obi(obi, Some(book.venue))
+    }
+
+    fn on_execution_event(
+        &mut self,
+        _event: &ExecutionEvent,
+        _account: &AccountView,
+    ) -> Vec<OrderIntent> {
+        Vec::new()
+    }
+}
 
 struct CountingStrategy {
     calls: Arc<AtomicUsize>,
@@ -676,14 +794,12 @@ fn realtime_quote_drives_production_imbalance_strategy_with_quote_sequence() {
     let (engine_queues, mut worker_queues) =
         create_execution_queues(ExecutionQueueConfig::default());
     engine.set_execution_queues(engine_queues);
-    engine.register_strategy(ImbalanceStrategy::with_name(
+    engine.register_strategy(TestObiStrategy::new(
         Symbol::new("BTCUSDT"),
-        Some(ImbalanceParams {
-            obi_threshold: 0.5,
-            lot: 0.01,
-            top_levels: 1,
-        }),
-        "quote-obi".to_string(),
+        0.5,
+        0.01,
+        1,
+        "quote-obi",
     ));
 
     ingester
@@ -793,14 +909,12 @@ fn rebuilt_lob_delta_drives_production_imbalance_strategy() {
     let (engine_queues, mut worker_queues) =
         create_execution_queues(ExecutionQueueConfig::default());
     engine.set_execution_queues(engine_queues);
-    engine.register_strategy(ImbalanceStrategy::with_name(
+    engine.register_strategy(TestObiStrategy::new(
         Symbol::new("BTCUSDT"),
-        Some(ImbalanceParams {
-            obi_threshold: 0.5,
-            lot: 0.01,
-            top_levels: 1,
-        }),
-        "production-obi".to_string(),
+        0.5,
+        0.01,
+        1,
+        "production-obi",
     ));
 
     ingester

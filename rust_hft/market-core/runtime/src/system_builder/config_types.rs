@@ -446,13 +446,9 @@ pub enum VenueType {
     Binance,
     BinancePrediction,
     Bybit,
-    Okx,
     Hyperliquid,
-    Grvt,
-    Asterdex,
     Lighter,
     Backpack,
-    OndoPerps,
     Polymarket,
     Mock,
 }
@@ -480,15 +476,9 @@ pub struct StrategyConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum StrategyType {
-    Trend,
-    Arbitrage,
-    MarketMaking,
     Formula,
     FrozenModel,
     ProbabilityReversal,
-    Onnx,
-    Imbalance,
-    LobFlowGrid,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -504,26 +494,6 @@ pub enum StrategyParams {
         spec: Box<hft_research_manifest::prediction_probability::ProbabilityReversalSpecV1>,
         max_order_notional: Decimal,
         max_order_quantity: Decimal,
-    },
-    Trend {
-        ema_fast: u32,
-        ema_slow: u32,
-        rsi_period: u32,
-    },
-    Arbitrage {
-        min_spread_bps: Decimal,
-        max_position: Decimal,
-        execution_timeout_ms: u64,
-    },
-    Imbalance {
-        obi_threshold: f64,
-        lot: Decimal,
-        top_levels: usize,
-    },
-    MarketMaking {
-        spread_bps: Decimal,
-        max_inventory: Decimal,
-        skew_factor: Decimal,
     },
     Formula {
         ast: FactorAst,
@@ -541,95 +511,4 @@ pub enum StrategyParams {
         max_order_notional: Decimal,
         execution_contract: FormulaExecutionContract,
     },
-    Onnx {
-        model_path: String,
-        model_version: String,
-        model_sha256: String,
-        top_n: usize,
-        window_size: usize,
-        max_order_notional: Decimal,
-        output_threshold: f64,
-    },
-    LobFlowGrid {
-        #[serde(flatten)]
-        config: Box<LobFlowGridParams>,
-    },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct LobFlowGridParams {
-    #[serde(default)]
-    pub venue: Option<String>,
-    #[serde(default)]
-    pub base_order_size: Option<f64>,
-    #[serde(default)]
-    pub max_long_position: Option<f64>,
-    #[serde(default)]
-    pub max_short_position: Option<f64>,
-    #[serde(default)]
-    pub maker_fee_bps: Option<f64>,
-    #[serde(default)]
-    pub slippage_bps: Option<f64>,
-    #[serde(default)]
-    pub safety_bps: Option<f64>,
-    #[serde(default)]
-    pub min_margin_bps: Option<f64>,
-    #[serde(default)]
-    pub volatility_alpha: Option<f64>,
-    #[serde(default)]
-    pub asr_gamma: Option<f64>,
-    #[serde(default)]
-    pub asr_micro_coeff: Option<f64>,
-    #[serde(default)]
-    pub asr_ai_coeff: Option<f64>,
-    #[serde(default)]
-    pub asr_ofi_coeff: Option<f64>,
-    #[serde(default)]
-    pub top_levels: Option<usize>,
-    #[serde(default)]
-    pub ai_window_secs: Option<u64>,
-    #[serde(default)]
-    pub ofi_halflife_secs: Option<f64>,
-    #[serde(default)]
-    pub mid_return_halflife_secs: Option<f64>,
-    #[serde(default)]
-    pub refresh_interval_secs: Option<f64>,
-    #[serde(default)]
-    pub tick_size: Option<f64>,
-    #[serde(default)]
-    pub lot_size: Option<f64>,
-    #[serde(default)]
-    pub core_levels: Option<usize>,
-    #[serde(default)]
-    pub buffer_levels: Option<usize>,
-    #[serde(default)]
-    pub tail_levels: Option<usize>,
-    #[serde(default)]
-    pub core_weight: Option<f64>,
-    #[serde(default)]
-    pub buffer_weight: Option<f64>,
-    #[serde(default)]
-    pub tail_weight: Option<f64>,
-    #[serde(default)]
-    pub core_spacing_multiplier: Option<f64>,
-    #[serde(default)]
-    pub buffer_spacing_multiplier: Option<f64>,
-    #[serde(default)]
-    pub tail_spacing_multiplier: Option<f64>,
-    #[serde(default)]
-    pub target_depth_usd: Option<f64>,
-    #[serde(default)]
-    pub max_depth_steps: Option<usize>,
-    #[serde(default)]
-    pub min_top_depth_usd: Option<f64>,
-    #[serde(default)]
-    pub min_spread_bps: Option<f64>,
-    #[serde(default)]
-    pub max_spread_bps: Option<f64>,
-    #[serde(default)]
-    pub bias_micro_threshold_bps: Option<f64>,
-    #[serde(default)]
-    pub bias_ai_threshold: Option<f64>,
-    #[serde(default)]
-    pub bias_extra_ticks: Option<i32>,
 }

@@ -105,7 +105,7 @@ programs through existing Build/Run/Task/Attempt boundaries; it does not import
 
 Venue ownership does not combine quote transport with account mutation.
 `hft-live` exposes separate `*-data` and `*-execution` features for its Binance,
-Binance Prediction, Bitget, Bybit, Ondo Perps, Asterdex and Polymarket adapters.
+Binance Prediction, Bitget, Bybit, and Polymarket adapters.
 The existing venue feature selects both. Build with `--no-default-features`
 when selecting a single function; defaults include Bitget execution.
 

@@ -192,10 +192,6 @@ impl BinanceSigner {
     }
 }
 
-// Aster DEX API 與 Binance 期貨簽名機制一致，提供型別別名便於語義區分
-pub type AsterdexCredentials = BinanceCredentials;
-pub type AsterdexSigner = BinanceSigner;
-
 ///// BYBIT API 签名 /////
 
 #[derive(Clone, Debug)]
@@ -274,92 +270,6 @@ impl BybitSigner {
         let result = mac.finalize();
 
         hex::encode(result.into_bytes())
-    }
-}
-
-///// OKX API 簽名 /////
-
-#[derive(Clone, Debug)]
-pub struct OkxCredentials {
-    pub api_key: String,
-    pub secret_key: String,
-    pub passphrase: String,
-}
-
-impl OkxCredentials {
-    pub fn new(api_key: String, secret_key: String, passphrase: String) -> Self {
-        Self {
-            api_key,
-            secret_key,
-            passphrase,
-        }
-    }
-}
-
-/// OKX API 簽名生成器 (REST/WS 通用)
-#[derive(Clone)]
-pub struct OkxSigner {
-    credentials: OkxCredentials,
-}
-
-impl OkxSigner {
-    pub fn new(credentials: OkxCredentials) -> Self {
-        Self { credentials }
-    }
-
-    /// 生成當前時間戳（ISO8601，毫秒級；OKX REST 接受 RFC3339 或毫秒數字，WS 登入要求 RFC3339）
-    pub fn rfc3339_timestamp() -> String {
-        // RFC3339 nano → trim to milliseconds for compatibility
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("Time went backwards");
-        // Use chrono to format
-        let ts = chrono::DateTime::<chrono::Utc>::from(UNIX_EPOCH + now);
-        ts.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-    }
-
-    /// 生成 REST 簽名標頭
-    /// 簽名字串: timestamp + method + request_path + body
-    pub fn generate_headers(
-        &self,
-        method: &str,
-        request_path: &str,
-        body: &str,
-        timestamp: Option<String>,
-    ) -> HashMap<String, String> {
-        let ts = timestamp.unwrap_or_else(Self::rfc3339_timestamp);
-        let sign_string = format!("{}{}{}{}", ts, method.to_uppercase(), request_path, body);
-        let signature = self.sign_hmac_sha256_base64(&sign_string);
-
-        let mut headers = HashMap::new();
-        headers.insert(
-            "OK-ACCESS-KEY".to_string(),
-            self.credentials.api_key.clone(),
-        );
-        headers.insert("OK-ACCESS-SIGN".to_string(), signature);
-        headers.insert("OK-ACCESS-TIMESTAMP".to_string(), ts);
-        headers.insert(
-            "OK-ACCESS-PASSPHRASE".to_string(),
-            self.credentials.passphrase.clone(),
-        );
-        headers.insert("Content-Type".to_string(), "application/json".to_string());
-        headers
-    }
-
-    /// 生成 WS 登入所需的 (ts, sign)
-    /// OKX WS: sign = Base64(HMAC_SHA256(secret, ts + "GET" + "/users/self/verify" + ""))
-    pub fn ws_login_signature(&self, timestamp: &str) -> String {
-        let msg = format!("{}GET/users/self/verify", timestamp);
-        self.sign_hmac_sha256_base64(&msg)
-    }
-
-    fn sign_hmac_sha256_base64(&self, message: &str) -> String {
-        let mut mac = HmacSha256::new_from_slice(self.credentials.secret_key.as_bytes())
-            .expect("HMAC can take key of any size");
-        mac.update(message.as_bytes());
-        let result = mac.finalize();
-        use base64::prelude::*;
-        BASE64_STANDARD.encode(result.into_bytes())
     }
 }
 

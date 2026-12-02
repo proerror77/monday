@@ -198,7 +198,7 @@ fn source_reference(id: &str, sources: &[(&str, &[u8])]) -> CexResearchContentRe
         id,
         sources,
         [
-            u8::from(cfg!(feature = "kernel")),
+            u8::from(cfg!(feature = "offline-diagnostic")),
             u8::from(cfg!(feature = "fitting")),
             u8::from(cfg!(feature = "llm")),
             u8::from(cfg!(debug_assertions)),
@@ -1608,7 +1608,7 @@ mod tests {
         let tool = RepresentationToolV1::SolSequence;
         let current = implementation(tool);
         let mut flags = [
-            u8::from(cfg!(feature = "kernel")),
+            u8::from(cfg!(feature = "offline-diagnostic")),
             u8::from(cfg!(feature = "fitting")),
             u8::from(cfg!(feature = "llm")),
             u8::from(cfg!(debug_assertions)),

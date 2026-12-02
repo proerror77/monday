@@ -14,7 +14,7 @@ cargo test --locked -p ploy-market-data --features live --lib
 sqlx migrate run
 
 # Reuse the live lib test above. Missing or renamed tests must fail this lane.
-pg_test=predict_fun::tests::postgres_predict_fun_restart_restores_clock_and_persists_failure_readiness
+pg_test=diagnostics::tests::postgres_diagnostics_runs_against_migrated_schema
 cargo test --locked -p ploy-market-data --features live --lib -- --ignored --list \
   | grep -Fx "$pg_test: test"
 cargo test --locked -p ploy-market-data --features live --lib "$pg_test" -- --ignored --exact

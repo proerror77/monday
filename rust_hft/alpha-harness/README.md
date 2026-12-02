@@ -670,18 +670,16 @@ this ledger.
 Native contract models are trained by `hft-research-ml` with Burn. The trainer
 requires point-in-time rows, an exact feature order, a content-addressed dataset
 manifest, a fixed split identifier, purge/embargo metadata, and a deterministic
-seed. It writes a Burnpack artifact plus a typed manifest and is lab-only:
-training never creates promotion evidence. ONNX remains a read-only compatibility
-ingress for already governed artifacts; `candidate register-onnx` still verifies
-the bundle-relative checksum, byte length, tensor schema, preprocessing version,
-registered PIT feature matrix, and Rust walk-forward results.
+seed. It writes a Burnpack artifact (`FrozenModel`) plus a typed manifest and is
+lab-only: training never creates promotion evidence. ONNX evaluation and runtime
+activation are retired.
 
 For paper/shadow runtime intake, first obtain current hashes:
 
 ```bash
-cargo run -p hft-live --no-default-features -- \
+cargo run --manifest-path runtime/Cargo.toml -p hft-live --no-default-features -- \
   --config config/dev/binance_quotes_only.yaml \
   --deployment-hashes-only
 ```
 
-Then start `hft-live` with the signed envelope, runtime policy, trusted deployment public keys, nonce ledger, audit log, feedback log, and a separate runtime feedback signing key. `policy.json` is runtime-owned and read-only; its `approvals` array is the independent approval authority. Formula and ONNX files must be relative to and contained by the bundle directory. Runtime verification occurs before startup configuration changes.
+Then start `hft-live` with the signed envelope, runtime policy, trusted deployment public keys, nonce ledger, audit log, feedback log, and a separate runtime feedback signing key. `policy.json` is runtime-owned and read-only; its `approvals` array is the independent approval authority. Governed `Formula` and `FrozenModel` bundles are verified before startup configuration changes.

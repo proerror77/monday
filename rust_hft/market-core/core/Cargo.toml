@@ -13,11 +13,9 @@ rust_decimal = { version = "1.33", features = ["serde"] }
 
 # Optional dependencies
 hdrhistogram = { version = "7", optional = true }
-serde_json = { workspace = true, optional = true }
 
 [features]
 default = []
-json = ["serde_json"]
 histogram = ["hdrhistogram"]
 
 [lib]

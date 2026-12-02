@@ -7,7 +7,7 @@ publish = false
 
 [dependencies]
 alpha-domain = { path = "../domain" }
-alpha-engine = { path = "../engine", default-features = false, features = ["kernel"] }
+alpha-engine = { path = "../engine", default-features = false }
 alpha-store = { path = "../store" }
 anyhow = "1"
 serde_json = { workspace = true }

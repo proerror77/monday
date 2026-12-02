@@ -8,7 +8,6 @@ cat >"$work/scope" <<'SCOPE'
 loop=true
 handoff=false
 json=false
-ondo=false
 collector=false
 control=false
 focused=false

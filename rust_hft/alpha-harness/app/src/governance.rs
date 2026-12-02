@@ -3,12 +3,11 @@ use crate::cli::CandidateShowArgs;
 use crate::cli::EnvelopeArgs;
 use crate::cli::EvaluateArgs;
 use crate::cli::FeedbackLogArgs;
+use crate::cli::FeedbackPublicKeyArgs;
 use crate::cli::FeedbackRecordArgs;
 use crate::cli::JsonRecordArgs;
 use crate::cli::MissionStatusArgs;
 use crate::cli::PromoteArgs;
-#[cfg(feature = "onnx-compatibility")]
-use crate::cli::RegisterOnnxArgs;
 use crate::cli::RevokeApprovalArgs;
 use crate::cli::SignDeploymentArgs;
 use crate::data_mission;
@@ -27,16 +26,12 @@ use alpha_domain::StrategyBundle;
 use alpha_domain::ONNX_SEALED_HOLDOUT_EVALUATOR_VERSION;
 use alpha_domain::ONNX_WALK_FORWARD_EVALUATOR_VERSION;
 use alpha_domain::SEALED_HOLDOUT_EVALUATOR_VERSION;
-#[cfg(feature = "onnx-compatibility")]
-use alpha_engine::evaluation::prepare_dataset;
 use alpha_engine::formula_evaluator::FormulaEvaluator;
 use alpha_engine::formula_evaluator::WALK_FORWARD_EVALUATOR_VERSION;
 use alpha_engine::CandidateEvaluation;
-#[cfg(feature = "onnx-compatibility")]
-use alpha_onnx_evaluator::OnnxEvaluator;
 use alpha_store::AlphaStore;
 use alpha_store::ApprovalRecord;
-#[cfg(any(feature = "onnx-compatibility", test))]
+#[cfg(test)]
 use alpha_store::EvaluationRecord;
 use alpha_store::MissionLineage;
 use alpha_store::RegistryRevision;
@@ -54,7 +49,7 @@ use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
-#[cfg(any(feature = "onnx-compatibility", test))]
+#[cfg(test)]
 use {
     alpha_domain::EngineKind, alpha_domain::MissionStatus, alpha_domain::ResearchIteration,
     alpha_domain::SearchBudgetUsage,
@@ -329,90 +324,6 @@ fn validated_walk_forward_evidence_in_lineage(
     candidates.sort();
     candidates.dedup();
     Ok(candidates)
-}
-
-#[cfg(feature = "onnx-compatibility")]
-pub fn register_onnx_candidate(args: RegisterOnnxArgs) -> anyhow::Result<()> {
-    let mut store = AlphaStore::open(&args.db)?;
-    let mission = store.get_mission(&args.mission_id)?;
-    let lineage = store.mission_lineage(&args.mission_id)?;
-    if mission.status != MissionStatus::Pending
-        || mission.completion_policy.min_kept_candidates != 1
-        || !lineage.iterations.is_empty()
-    {
-        bail!("ONNX registration requires an empty pending one-candidate mission");
-    }
-    let model: OnnxModelCandidate = serde_json::from_slice(
-        &std::fs::read(&args.model)
-            .with_context(|| format!("failed to read ONNX candidate {}", args.model.display()))?,
-    )?;
-    model.validate().map_err(anyhow::Error::new)?;
-    let model_path = verified_model_path(&model, &args.model_root)?;
-    let manifest =
-        data_mission::read_registered_research_dataset(&store, &args.dataset.dataset_manifest)?;
-    if mission.dataset_manifest_id.as_str() != manifest.manifest_id() {
-        bail!("mission dataset id does not match the supplied manifest");
-    }
-    let labels = manifest.evaluation_label_spec()?;
-    let protocol = args.dataset.validation.evaluation_protocol(&labels)?;
-    let dataset = prepare_dataset(manifest.load_rows(&protocol.costs)?, &protocol)?;
-    let evaluation = OnnxEvaluator::for_mission(&mission)
-        .map_err(anyhow::Error::msg)?
-        .evaluate(&model, &model_path, &dataset.engine_context())
-        .map_err(anyhow::Error::msg)?;
-    let now = Utc::now();
-    store.bind_mission_evaluation_protocol(&mission.mission_id, false, &protocol, now)?;
-    let evaluation_id = format!("{}-onnx-evaluation-1", args.mission_id);
-    let iteration = ResearchIteration {
-        iteration_id: format!("{}-onnx-iteration-1", args.mission_id),
-        mission_id: args.mission_id.clone(),
-        parent_candidate_ids: vec![],
-        engine: EngineKind::ManualSeed,
-        hypothesis: args.hypothesis,
-        candidate_artifact_id: Some(args.candidate_id.clone()),
-        evaluation_artifact_id: Some(evaluation_id.clone()),
-        budget_usage: SearchBudgetUsage {
-            candidates: 1,
-            ..SearchBudgetUsage::default()
-        },
-        verdict: if evaluation.passed {
-            IterationVerdict::Keep
-        } else {
-            IterationVerdict::Discard
-        },
-        failure_class: None,
-        failure_explanation: (!evaluation.passed).then(|| evaluation.failure_reasons.join("; ")),
-        created_at: now,
-    };
-    let candidate = CandidateArtifact::OnnxModel(model);
-    let record = EvaluationRecord {
-        evaluation_id,
-        mission_id: args.mission_id.clone(),
-        candidate_id: args.candidate_id.clone(),
-        dataset_manifest_id: mission.dataset_manifest_id.as_str().to_string(),
-        evaluation_protocol_hash: protocol.content_hash()?.to_string(),
-        payload: serde_json::to_value(&evaluation)?,
-        created_at: now,
-    };
-    store.transition_mission(&args.mission_id, MissionStatus::Running, now)?;
-    store.append_iteration(
-        &iteration,
-        Some((&args.candidate_id, &candidate)),
-        Some(&record),
-    )?;
-    let reason = if evaluation.passed {
-        MissionTerminalReason::CompletionPolicySatisfied { kept_candidates: 1 }
-    } else {
-        MissionTerminalReason::SearchBudgetExhausted {
-            exhausted_limits: vec![SearchBudgetLimit::Candidates],
-        }
-    };
-    store.finish_mission(&args.mission_id, reason, Utc::now())?;
-    print_json(&serde_json::json!({
-        "candidate_id": args.candidate_id,
-        "evaluation": evaluation,
-        "model_path": model_path,
-    }))
 }
 
 pub fn evaluate(args: EvaluateArgs) -> anyhow::Result<()> {
@@ -1099,6 +1010,37 @@ pub fn ingest_feedback_log(args: FeedbackLogArgs) -> anyhow::Result<()> {
         "inserted": inserted,
         "duplicates": records - inserted,
     }))
+}
+
+pub fn print_feedback_public_key(args: FeedbackPublicKeyArgs) -> anyhow::Result<()> {
+    let encoded = std::fs::read_to_string(&args.signing_key).with_context(|| {
+        format!(
+            "failed to read feedback signing key {}",
+            args.signing_key.display()
+        )
+    })?;
+    println!("{}", feedback_public_key_json(&args.key_id, &encoded)?);
+    Ok(())
+}
+
+pub(crate) fn feedback_public_key_json(
+    key_id: &str,
+    encoded_private_key: &str,
+) -> anyhow::Result<String> {
+    if key_id.trim().is_empty() {
+        bail!("feedback key id cannot be empty");
+    }
+    let bytes = hex::decode(encoded_private_key.trim())
+        .map_err(|_| anyhow::anyhow!("feedback signing key must be hex encoded"))?;
+    let bytes: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("feedback signing key must contain exactly 32 bytes"))?;
+    let key = SigningKey::from_bytes(&bytes);
+    serde_json::to_string_pretty(&BTreeMap::from([(
+        key_id.to_string(),
+        hex::encode(key.verifying_key().to_bytes()),
+    )]))
+    .map_err(Into::into)
 }
 
 fn parse_runtime_attribution_log(
@@ -2213,7 +2155,25 @@ mod tests {
             .to_string()
             .contains("does not match candidate identity"));
     }
-}
 
-#[cfg(feature = "onnx-compatibility")]
-use alpha_domain::{MissionTerminalReason, SearchBudgetLimit};
+    #[test]
+    fn derives_the_feedback_public_key_without_exposing_private_material() {
+        let private = hex::encode([7_u8; 32]);
+        let output = feedback_public_key_json("runtime-feedback-1", &private).unwrap();
+        let parsed: BTreeMap<String, String> = serde_json::from_str(&output).unwrap();
+        let expected = SigningKey::from_bytes(&[7_u8; 32]).verifying_key();
+
+        assert_eq!(
+            parsed.get("runtime-feedback-1"),
+            Some(&hex::encode(expected.to_bytes()))
+        );
+        assert!(!output.contains(&private));
+    }
+
+    #[test]
+    fn rejects_invalid_feedback_key_inputs() {
+        assert!(feedback_public_key_json("", &hex::encode([7_u8; 32])).is_err());
+        assert!(feedback_public_key_json("runtime-feedback-1", "not-hex").is_err());
+        assert!(feedback_public_key_json("runtime-feedback-1", "00").is_err());
+    }
+}

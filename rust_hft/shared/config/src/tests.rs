@@ -17,14 +17,16 @@ venues:
     symbol_catalog: [ "BTCUSDT@BINANCE" ]
 
 strategies:
-  - name: trend_btc
-    strategy_type: Trend
+  - name: formula_btc
+    strategy_type: Formula
     symbols: [ "BTCUSDT" ]
     params:
-      kind: trend
-      ema_fast: 12
-      ema_slow: 26
-      rsi_period: 14
+      kind: formula
+      ast:
+        Terminal:
+          Field: book_imbalance
+      max_order_notional: 100
+      signal_threshold: 0.1
 
 risk:
   global_position_limit: 1000

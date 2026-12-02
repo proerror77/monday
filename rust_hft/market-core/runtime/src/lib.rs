@@ -16,6 +16,7 @@ pub mod sharding;
 pub mod system_builder;
 
 // Re-export main types for convenient access
+pub use hft_factor_dsl::{FactorAst, FactorTerminal};
 #[cfg(feature = "infra-ipc")]
 pub use ipc_handler::*;
 pub use portfolio_manager::*;

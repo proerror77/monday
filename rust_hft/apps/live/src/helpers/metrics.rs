@@ -1,8 +1,6 @@
-use std::fmt::Write as _;
 use std::sync::Arc;
 
 use engine::Engine;
-use prometheus::Encoder;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tracing::info;
@@ -15,7 +13,6 @@ pub fn spawn_metrics_server(
     tokio::spawn(run_axum_metrics_server(engine_arc, port))
 }
 
-#[allow(dead_code)]
 async fn run_axum_metrics_server(
     engine_arc: Arc<Mutex<Engine>>,
     port: u16,
@@ -49,139 +46,4 @@ async fn run_axum_metrics_server(
     });
 
     server.start().await
-}
-
-#[allow(dead_code)]
-async fn generate_basic_metrics(engine_arc: Arc<Mutex<Engine>>) -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-
-    let (account_view, stats) = {
-        let engine = engine_arc.lock().await;
-        #[cfg(feature = "metrics")]
-        {
-            engine.sync_metrics_to_prometheus();
-        }
-        (engine.get_account_view(), engine.get_statistics())
-    };
-
-    let mut position_lines = String::new();
-    for (sym, pos) in &account_view.positions {
-        let _ = writeln!(
-            position_lines,
-            "hft_position_quantity{{symbol=\"{}\"}} {}",
-            sym.as_str(),
-            pos.quantity.0
-        );
-        let _ = writeln!(
-            position_lines,
-            "hft_position_avg_price{{symbol=\"{}\"}} {}",
-            sym.as_str(),
-            pos.avg_price.0
-        );
-    }
-
-    let total_pnl = account_view.realized_pnl + account_view.unrealized_pnl;
-    let equity = account_view.equity();
-
-    let custom = format!(
-        r#"# HELP hft_system_uptime_seconds HFT system uptime in seconds
-# TYPE hft_system_uptime_seconds counter
-hft_system_uptime_seconds {}
-
-# HELP hft_build_info Build information
-# TYPE hft_build_info gauge
-hft_build_info{{version="{}"}} 1
-
-# HELP hft_account_cash_balance Account cash balance
-# TYPE hft_account_cash_balance gauge
-hft_account_cash_balance {}
-
-# HELP hft_account_unrealized_pnl Account unrealized PnL
-# TYPE hft_account_unrealized_pnl gauge
-hft_account_unrealized_pnl {}
-
-# HELP hft_account_realized_pnl Account realized PnL
-# TYPE hft_account_realized_pnl gauge
-hft_account_realized_pnl {}
-
-# HELP hft_account_total_pnl Account total PnL (realized + unrealized)
-# TYPE hft_account_total_pnl gauge
-hft_account_total_pnl {}
-
-# HELP hft_account_equity Account equity (cash + marked positions)
-# TYPE hft_account_equity gauge
-hft_account_equity {}
-
-# HELP hft_account_positions Number of open positions
-# TYPE hft_account_positions gauge
-hft_account_positions {}
-
-# HELP hft_engine_cycles_total Engine tick cycles total
-# TYPE hft_engine_cycles_total counter
-hft_engine_cycles_total {}
-
-# HELP hft_engine_exec_events_total Execution events processed total
-# TYPE hft_engine_exec_events_total counter
-hft_engine_exec_events_total {}
-
-# HELP hft_orders_submitted_total Orders submitted (OrderNew)
-# TYPE hft_orders_submitted_total counter
-hft_orders_submitted_total {}
-
-# HELP hft_orders_ack_total Orders acknowledged
-# TYPE hft_orders_ack_total counter
-hft_orders_ack_total {}
-
-# HELP hft_orders_filled_total Orders filled
-# TYPE hft_orders_filled_total counter
-hft_orders_filled_total {}
-
-# HELP hft_orders_rejected_total Orders rejected
-# TYPE hft_orders_rejected_total counter
-hft_orders_rejected_total {}
-
-# HELP hft_orders_canceled_total Orders canceled
-# TYPE hft_orders_canceled_total counter
-hft_orders_canceled_total {}
-
-# HELP hft_position_quantity Per-symbol position quantity
-# TYPE hft_position_quantity gauge
-# HELP hft_position_avg_price Per-symbol average price
-# TYPE hft_position_avg_price gauge
-{}
-"#,
-        now / 1000,
-        env!("CARGO_PKG_VERSION"),
-        account_view.cash_balance,
-        account_view.unrealized_pnl,
-        account_view.realized_pnl,
-        total_pnl,
-        equity,
-        account_view.positions.len(),
-        stats.cycle_count,
-        stats.execution_events_processed,
-        stats.orders_submitted,
-        stats.orders_ack,
-        stats.orders_filled,
-        stats.orders_rejected,
-        stats.orders_canceled,
-        position_lines,
-    );
-
-    let mut combined = custom;
-    {
-        let mf = infra_metrics::MetricsRegistry::global().registry().gather();
-        let mut buf = Vec::new();
-        let encoder = prometheus::TextEncoder::new();
-        if encoder.encode(&mf, &mut buf).is_ok() {
-            let text = String::from_utf8_lossy(&buf);
-            combined.push('\n');
-            combined.push_str(&text);
-        }
-    }
-
-    combined
 }

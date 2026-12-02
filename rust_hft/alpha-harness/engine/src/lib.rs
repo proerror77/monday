@@ -7,7 +7,6 @@ pub mod engines;
 pub mod evaluation;
 pub mod final_models;
 pub mod formula_evaluator;
-#[cfg(feature = "kernel")]
 pub mod learning;
 #[cfg(feature = "llm")]
 pub mod llm;
@@ -18,34 +17,25 @@ pub mod representation_plan;
 pub mod sec_orderflow;
 pub mod sequence_study;
 
-#[cfg(feature = "kernel")]
 use alpha_domain::{
-    canonical_json_hash, IterationVerdict, MissionStatus, MissionTerminalReason, ResearchIteration,
-    SearchBudgetLimit,
+    canonical_json_hash, CandidateArtifact, EngineKind, IterationVerdict, MissionStatus,
+    MissionTerminalReason, ResearchIteration, SearchBudgetLimit,
 };
-use alpha_domain::{CandidateArtifact, EngineKind};
 pub use alpha_domain::{
     CandidateEvaluation, EvaluationMetrics, FoldEvaluationMetrics, FoldPredictiveMetrics,
     PredictiveMetrics,
 };
-#[cfg(feature = "kernel")]
 use alpha_store::{AlphaStore, EvaluationRecord, MissionLineage, RunCheckpoint, StoreError};
-#[cfg(feature = "kernel")]
 use chrono::Utc;
-#[cfg(feature = "kernel")]
-use evaluation::PreparedDataset;
-use evaluation::{EngineContext, ProposalContext};
+use evaluation::{EngineContext, PreparedDataset, ProposalContext};
 use hft_factor_dsl::validate_live_formula;
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "kernel")]
 use thiserror::Error;
 
-#[cfg(feature = "kernel")]
 fn kernel_research_event(event: &str, details: serde_json::Value) {
     research_event("alpha-engine-kernel", event, details);
 }
 
-#[cfg(any(feature = "fitting", feature = "kernel"))]
 pub(crate) fn research_event(component: &str, event: &str, details: serde_json::Value) {
     eprintln!(
         "{}",
@@ -60,7 +50,6 @@ pub(crate) fn research_event(component: &str, event: &str, details: serde_json::
 }
 
 #[derive(Debug, Error)]
-#[cfg(feature = "kernel")]
 pub enum EngineError {
     #[error("control-plane store failed: {0}")]
     Store(#[from] StoreError),
@@ -214,13 +203,11 @@ pub trait CandidateEvaluator {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[cfg(feature = "kernel")]
 pub struct RunControl {
     pub max_new_iterations: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg(feature = "kernel")]
 pub struct RunOutcome {
     pub status: MissionStatus,
     pub terminal_reason: Option<MissionTerminalReason>,
@@ -228,14 +215,12 @@ pub struct RunOutcome {
     pub new_iterations: usize,
 }
 
-#[cfg(feature = "kernel")]
 pub struct AutoResearchKernel<'a, P, E> {
     store: &'a mut AlphaStore,
     proposal_engine: P,
     evaluator: E,
 }
 
-#[cfg(feature = "kernel")]
 impl<'a, P, E> AutoResearchKernel<'a, P, E>
 where
     P: ProposalEngine,
@@ -653,7 +638,6 @@ where
     }
 }
 
-#[cfg(feature = "kernel")]
 fn historical_observations(
     lineage: &MissionLineage,
     engine_kind: &EngineKind,
@@ -701,7 +685,6 @@ fn historical_observations(
     Ok(observations)
 }
 
-#[cfg(feature = "kernel")]
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LegacyEvaluationCostsV1 {
@@ -720,7 +703,6 @@ struct LegacyEvaluationCostsV1 {
     max_book_depth_fraction: f64,
 }
 
-#[cfg(feature = "kernel")]
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LegacyEvaluationProtocolV1 {
@@ -731,29 +713,24 @@ struct LegacyEvaluationProtocolV1 {
     metrics: alpha_domain::EvaluationMetricDefinitionsV1,
 }
 
-#[cfg(feature = "kernel")]
 fn legacy_zero_f64(value: &f64) -> bool {
     *value == 0.0
 }
 
-#[cfg(feature = "kernel")]
 fn legacy_false(value: &bool) -> bool {
     !*value
 }
 
-#[cfg(feature = "kernel")]
 fn legacy_zero_usize(value: &usize) -> bool {
     *value == 0
 }
 
-#[cfg(feature = "kernel")]
 fn legacy_protocol_hash(protocol: &serde_json::Value) -> Result<String, String> {
     let protocol: LegacyEvaluationProtocolV1 =
         serde_json::from_value(protocol.clone()).map_err(|error| error.to_string())?;
     canonical_json_hash(&protocol).map_err(|error| error.to_string())
 }
 
-#[cfg(feature = "kernel")]
 fn historical_evaluation(payload: &serde_json::Value) -> Result<CandidateEvaluation, String> {
     let evaluator_version = payload
         .get("evaluator_version")
@@ -800,7 +777,6 @@ fn historical_evaluation(payload: &serde_json::Value) -> Result<CandidateEvaluat
     Ok(evaluation)
 }
 
-#[cfg(feature = "kernel")]
 fn budget_exhausted(
     budget: &alpha_domain::SearchBudget,
     usage: &alpha_domain::SearchBudgetUsage,
@@ -811,7 +787,6 @@ fn budget_exhausted(
         || (budget.max_seconds > 0 && usage.elapsed_ms >= budget.max_seconds.saturating_mul(1_000))
 }
 
-#[cfg(feature = "kernel")]
 fn exhausted_budget_limits(
     budget: &alpha_domain::SearchBudget,
     usage: &alpha_domain::SearchBudgetUsage,
@@ -832,7 +807,6 @@ fn exhausted_budget_limits(
     limits
 }
 
-#[cfg(feature = "kernel")]
 fn remaining_budget(
     budget: &alpha_domain::SearchBudget,
     usage: &alpha_domain::SearchBudgetUsage,
@@ -845,7 +819,6 @@ fn remaining_budget(
     }
 }
 
-#[cfg(feature = "kernel")]
 fn remaining_limit(limit: u64, used: u64) -> u64 {
     if limit == 0 {
         u64::MAX
@@ -854,7 +827,7 @@ fn remaining_limit(limit: u64, used: u64) -> u64 {
     }
 }
 
-#[cfg(all(test, feature = "kernel"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::engines::{

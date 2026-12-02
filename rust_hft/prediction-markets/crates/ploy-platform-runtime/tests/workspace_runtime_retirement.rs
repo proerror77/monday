@@ -5,12 +5,22 @@ use std::process::Command;
 use syn::visit::{self, Visit};
 use syn::{Attribute, Item, ItemImpl, Type};
 
+fn prediction_workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("ploy-platform-runtime must live under prediction-markets/crates/")
+        .to_path_buf()
+}
+
 const RETIRED_SOURCE_PATHS: &[&str] = &[
     ".dockerignore",
     ".env.production.example",
     "Dockerfile.collector",
     "Dockerfile.research",
     "Dockerfile.runner",
+    "apps/ploy-backtest",
+    "apps/ploy-replay",
     "apps/ploy-runner",
     "config/production.example.toml",
     "deployment",
@@ -47,6 +57,8 @@ const RETIRED_SOURCE_PATHS: &[&str] = &[
     "src/domain",
     "src/error.rs",
     "src/exchange",
+    "src/lib.rs",
+    "src/main.rs",
     "src/main_agent_mode",
     "src/main_agent_mode.rs",
     "src/main_commands",
@@ -649,7 +661,7 @@ fn collect_gateway_sources(
             continue;
         }
 
-        if path == workspace_root.join("tests/workspace_runtime_retirement.rs")
+        if path.ends_with("tests/workspace_runtime_retirement.rs")
             || path.extension().and_then(|value| value.to_str()) != Some("rs")
         {
             continue;
@@ -1007,7 +1019,7 @@ fn canonical_execution_has_no_legacy_test_support_feature() {
         }
     }
 
-    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workspace_root = &prediction_workspace_root();
     let mut entries = Vec::new();
     collect_registry_entries(workspace_root, workspace_root, &mut entries);
     entries.sort();
@@ -1148,7 +1160,7 @@ fn gateway_defining_crate_has_a_pinned_production_macro_surface() {
         }
     }
 
-    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workspace_root = &prediction_workspace_root();
     let source = fs::read_to_string(
         workspace_root.join("crates/ploy-platform-runtime/src/execution_client.rs"),
     )
@@ -1188,7 +1200,7 @@ fn gateway_defining_crate_has_a_pinned_production_macro_surface() {
 
 #[test]
 fn workspace_is_rust_only_outside_the_frontend() {
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = &prediction_workspace_root();
     let mut forbidden = Vec::new();
     collect_forbidden_language_paths(repo_root, &mut forbidden);
     assert!(
@@ -1204,7 +1216,7 @@ fn workspace_is_rust_only_outside_the_frontend() {
 
 #[test]
 fn workspace_root_keeps_only_the_shim_surface() {
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = &prediction_workspace_root();
 
     let mut still_present = Vec::new();
     for relative_path in RETIRED_SOURCE_PATHS
@@ -1225,7 +1237,7 @@ fn workspace_root_keeps_only_the_shim_surface() {
 
 #[test]
 fn standalone_platform_installer_is_a_fail_closed_tombstone() {
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = &prediction_workspace_root();
     let installer = repo_root.join("scripts/install-platform-service.sh");
     let body = fs::read_to_string(&installer).expect("read retired platform installer");
 
@@ -1247,7 +1259,7 @@ fn standalone_platform_installer_is_a_fail_closed_tombstone() {
 
 #[test]
 fn openclaw_compatibility_example_rejects_remote_mutations() {
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = &prediction_workspace_root();
     let rpc = repo_root.join("examples/openclaw/skill-ploy-rpc/bin/ployrpc");
     let ctl = repo_root.join("examples/openclaw/skill-ploy-rpc/bin/ployctl");
 
@@ -1312,7 +1324,7 @@ fn collect_markdown_files(root: &Path, files: &mut Vec<std::path::PathBuf>) {
 
 #[test]
 fn standalone_operational_docs_are_explicitly_marked_historical() {
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = &prediction_workspace_root();
     let mut files = Vec::new();
     for relative_root in [
         "docs",
@@ -1374,7 +1386,7 @@ fn standalone_operational_docs_are_explicitly_marked_historical() {
 
 #[test]
 fn default_config_does_not_advertise_live_enablement() {
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = &prediction_workspace_root();
     let body = fs::read_to_string(repo_root.join("config/default.toml"))
         .expect("read default configuration");
 
@@ -1395,7 +1407,7 @@ fn default_config_does_not_advertise_live_enablement() {
 
 #[test]
 fn prediction_market_workspace_is_a_monday_module() {
-    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workspace_root = &prediction_workspace_root();
     let monday_root = workspace_root
         .parent()
         .and_then(Path::parent)
@@ -1422,9 +1434,15 @@ fn prediction_market_workspace_is_a_monday_module() {
             "Monday must own the Polymarket adapter seam: {adapter}"
         );
     }
-    for retired in ["ploy-trading", "ploy-connectivity"] {
+    for retired in [
+        "ploy-trading",
+        "ploy-connectivity",
+        "ploy-backtest",
+        "ploy-replay",
+    ] {
         assert!(
-            !workspace_root.join("crates").join(retired).exists(),
+            !workspace_root.join("crates").join(retired).exists()
+                && !workspace_root.join("apps").join(retired).exists(),
             "the canonical state migration must retire package {retired}"
         );
         for ci_surface in [
@@ -1443,7 +1461,7 @@ fn prediction_market_workspace_is_a_monday_module() {
 
 #[test]
 fn compatibility_connectivity_has_no_concrete_polymarket_execution_adapter() {
-    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workspace_root = &prediction_workspace_root();
     let manifest =
         fs::read_to_string(workspace_root.join("crates/ploy-platform-runtime/Cargo.toml"))
             .expect("read compatibility connectivity manifest");
@@ -1483,7 +1501,7 @@ fn compatibility_connectivity_has_no_concrete_polymarket_execution_adapter() {
 
 #[test]
 fn active_compatibility_source_has_no_authenticated_venue_execution_surface() {
-    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workspace_root = &prediction_workspace_root();
     let mut findings = Vec::new();
     collect_authenticated_execution_surfaces(workspace_root, &mut findings);
     assert!(
@@ -1530,7 +1548,7 @@ fn active_compatibility_source_has_no_authenticated_venue_execution_surface() {
 
 #[test]
 fn monday_polymarket_data_service_is_read_only_and_fail_closed() {
-    let ploy_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let ploy_root = &prediction_workspace_root();
     let monday_root = ploy_root
         .parent()
         .and_then(Path::parent)

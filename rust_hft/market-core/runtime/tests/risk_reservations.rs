@@ -747,12 +747,17 @@ impl Harness {
             .into_iter()
             .map(|name| runtime::StrategyConfig {
                 name: name.into(),
-                strategy_type: runtime::StrategyType::Imbalance,
+                strategy_type: runtime::StrategyType::Formula,
                 symbols: vec![],
-                params: runtime::StrategyParams::Imbalance {
-                    obi_threshold: 0.5,
-                    lot: Decimal::ONE,
-                    top_levels: 1,
+                params: runtime::StrategyParams::Formula {
+                    ast: hft_factor_dsl::FactorAst::Terminal(
+                        hft_factor_dsl::FactorTerminal::Field("book_imbalance".into()),
+                    ),
+                    max_order_notional: Decimal::from(100),
+                    signal_threshold: 0.5,
+                    target_position: false,
+                    evaluation_interval_millis: None,
+                    execution_contract: None,
                 },
                 risk_limits: Default::default(),
             })

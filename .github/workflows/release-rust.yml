@@ -20,7 +20,7 @@ env:
   LC_ALL: C
   LANG: C
   CARGO_TARGET_DIR: ${{ github.workspace }}/rust_hft/target
-  RELEASE_PACKAGES: hft-live hft-paper hft-all-in-one hft-replay hft-backtest hft-collector
+  RELEASE_PACKAGES: hft-live hft-backtest
 
 jobs:
   release-admission:

@@ -42,19 +42,6 @@ venues:
       allows_post_only: true
     simulate_execution: false
 
-  - name: aster_main
-    account_id: aster_main
-    venue_type: ASTERDEX
-    # Aster DEX 行情適配器使用內建默認端點，可不填 ws_public/rest
-    symbol_catalog:
-      - BTCUSDT@ASTERDEX
-      - ETHUSDT@ASTERDEX
-    capabilities:
-      supports_incremental_book: true
-      supports_private_ws: true
-      allows_post_only: true
-    simulate_execution: false
-
 strategies: []
 
 risk:

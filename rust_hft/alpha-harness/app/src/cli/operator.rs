@@ -162,8 +162,6 @@ enum MissionDispatchCommand {
 enum CandidateCommand {
     List(MissionStatusArgs),
     Show(CandidateShowArgs),
-    #[cfg(feature = "onnx-compatibility")]
-    RegisterOnnx(Box<RegisterOnnxArgs>),
 }
 
 #[derive(Debug, Subcommand)]
@@ -176,6 +174,8 @@ enum DeploymentCommand {
 enum FeedbackCommand {
     Ingest(FeedbackRecordArgs),
     IngestLog(FeedbackLogArgs),
+    /// Print the trusted-key JSON entry for a runtime feedback signing key.
+    PublicKey(FeedbackPublicKeyArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -416,8 +416,6 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Candidate { command } => match command {
             CandidateCommand::List(args) => governance::candidate_list(args),
             CandidateCommand::Show(args) => governance::candidate_show(args),
-            #[cfg(feature = "onnx-compatibility")]
-            CandidateCommand::RegisterOnnx(args) => governance::register_onnx_candidate(*args),
         },
         Command::Evaluate(args) => governance::evaluate(args),
         Command::Promote(args) => governance::promote(args),
@@ -428,6 +426,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Feedback { command } => match command {
             FeedbackCommand::Ingest(args) => governance::ingest_feedback(args),
             FeedbackCommand::IngestLog(args) => governance::ingest_feedback_log(args),
+            FeedbackCommand::PublicKey(args) => governance::print_feedback_public_key(args),
         },
         Command::Policy { command } => match command {
             PolicyCommand::Propose(args) => governance::propose_policy(args),

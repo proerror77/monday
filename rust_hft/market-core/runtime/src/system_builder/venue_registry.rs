@@ -100,19 +100,10 @@ impl SystemBuilder {
                     ..
                 } => Some(contract.venue),
                 StrategyParams::ProbabilityReversal { .. } => Some(VenueId::POLYMARKET),
-                StrategyParams::LobFlowGrid { config } => config
-                    .venue
-                    .as_deref()
-                    .map(parse_router_venue)
-                    .transpose()?,
                 _ => None,
             };
             let instances = match strategy.strategy_type {
-                StrategyType::Trend
-                | StrategyType::Imbalance
-                | StrategyType::LobFlowGrid
-                | StrategyType::Formula
-                | StrategyType::FrozenModel => strategy
+                StrategyType::Formula | StrategyType::FrozenModel => strategy
                     .symbols
                     .iter()
                     .map(|symbol| {
@@ -631,7 +622,6 @@ fn instrument_for_venue(symbol: Symbol, venue: VenueId) -> InstrumentSpec {
         VenueId::BINANCE_TOKENIZED_SECURITIES => {
             InstrumentSpec::tokenized_security_spot(symbol, venue)
         }
-        VenueId::ONDO_PERPS => InstrumentSpec::ondo_perp(symbol),
         VenueId::POLYMARKET => InstrumentSpec::polymarket_outcome(symbol),
         VenueId::BINANCE_PREDICTION => InstrumentSpec::prediction_market_outcome(symbol),
         _ => InstrumentSpec::crypto_spot(symbol, venue),
@@ -819,44 +809,6 @@ mod tests {
     }
 
     #[test]
-    fn ondo_catalog_drives_restricted_perp_market_plan() {
-        let mut config = SystemConfig {
-            quotes_only: true,
-            ..Default::default()
-        };
-        config.venues.push(VenueConfig {
-            name: "ondo-perps".into(),
-            account_id: None,
-            venue_type: VenueType::OndoPerps,
-            ws_public: None,
-            ws_private: None,
-            rest: None,
-            api_key: None,
-            secret: None,
-            passphrase: None,
-            execution_mode: None,
-            capabilities: VenueCapabilities::default(),
-            inst_type: None,
-            simulate_execution: false,
-            symbol_catalog: vec![InstrumentId::new("TSLA@ONDO_PERPS")],
-            data_config: None,
-            execution_config: None,
-            secret_ref_api_key: None,
-            secret_ref_secret: None,
-            secret_ref_passphrase: None,
-        });
-
-        let builder = SystemBuilder::new(config).register_market_streams_from_config();
-        let (venue, _, instruments) = &builder.market_stream_plans[0];
-
-        assert_eq!(*venue, VenueType::OndoPerps);
-        assert_eq!(
-            instruments,
-            &[InstrumentSpec::ondo_perp(Symbol::new("TSLA"))]
-        );
-    }
-
-    #[test]
     fn binance_prediction_catalog_drives_prediction_market_plan() {
         let mut config = SystemConfig::default();
         config.venues.push(VenueConfig {
@@ -1018,13 +970,18 @@ mod tests {
             secret_ref_passphrase: None,
         });
         config.strategies.push(StrategyConfig {
-            name: "trend".into(),
-            strategy_type: StrategyType::Trend,
+            name: "formula".into(),
+            strategy_type: StrategyType::Formula,
             symbols: vec![Symbol::new("BTCUSDT")],
-            params: StrategyParams::Trend {
-                ema_fast: 12,
-                ema_slow: 26,
-                rsi_period: 14,
+            params: StrategyParams::Formula {
+                ast: hft_factor_dsl::FactorAst::Terminal(hft_factor_dsl::FactorTerminal::Field(
+                    "book_imbalance".into(),
+                )),
+                max_order_notional: Decimal::from(100),
+                signal_threshold: 0.1,
+                target_position: false,
+                evaluation_interval_millis: None,
+                execution_contract: None,
             },
             risk_limits: empty_risk_limits(),
         });
@@ -1066,7 +1023,7 @@ mod tests {
         SystemConfig {
             venues: vec![
                 demand_venue("binance", VenueType::Binance, "binance-account"),
-                demand_venue("okx-control", VenueType::Okx, "okx-account"),
+                demand_venue("bybit-control", VenueType::Bybit, "bybit-account"),
             ],
             ..Default::default()
         }
@@ -1155,7 +1112,7 @@ mod tests {
         );
         config
             .strategy_accounts
-            .insert("factor:BTCUSDT".into(), "okx-account".into());
+            .insert("factor:BTCUSDT".into(), "bybit-account".into());
         assert!(SystemBuilder::new(config)
             .requested_market_venues()
             .unwrap_err()
@@ -1176,7 +1133,7 @@ mod tests {
         );
         config
             .strategy_accounts
-            .insert("factor".into(), "okx-account".into());
+            .insert("factor".into(), "bybit-account".into());
         assert!(SystemBuilder::new(config.clone())
             .requested_market_venues()
             .is_err());
@@ -1200,7 +1157,7 @@ mod tests {
         config.router = Some(ports::RouterConfig::StrategyMap {
             strategy_venues: std::collections::HashMap::from([(
                 "factor:BTCUSDT".into(),
-                "OKX".into(),
+                "BYBIT".into(),
             )]),
             default_venue: "BINANCE".into(),
         });
@@ -1222,7 +1179,7 @@ mod tests {
         *execution_contract = None;
         config.router = Some(ports::RouterConfig::StrategyMap {
             strategy_venues: std::collections::HashMap::from([("factor".into(), "BINANCE".into())]),
-            default_venue: "OKX".into(),
+            default_venue: "BYBIT".into(),
         });
         assert_eq!(
             SystemBuilder::new(config)
@@ -1278,7 +1235,7 @@ mod tests {
                 "manual-instance".into(),
                 "BINANCE".into(),
             )]),
-            default_venue: "OKX".into(),
+            default_venue: "BYBIT".into(),
         });
         let builder = SystemBuilder::new(config.clone())
             .register_strategy(ManualDemandStrategy(ports::VenueScope::Single))
@@ -1428,7 +1385,7 @@ mod tests {
         assert!(!builder
             .market_stream_plans
             .iter()
-            .any(|(_, name, _)| name == "okx-control"));
+            .any(|(_, name, _)| name == "bybit-control"));
     }
 
     #[test]

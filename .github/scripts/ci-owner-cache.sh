@@ -159,7 +159,7 @@ if [[ $mode == coverage-input ]]; then
   # Bind only the commands this Rust job executes, excluding source/event IDs.
   ruby -rjson -rdigest <<'RUBY'
 plan = JSON.parse(ENV.fetch('MONDAY_CI_CACHE_PLAN'))
-flags = %w[handoff json ondo collector control focused loop]
+flags = %w[handoff json collector control focused loop]
 coverage = flags.to_h do |name|
   value = plan.fetch(name)
   abort 'invalid Rust cache coverage flag' unless %w[true false].include?(value)

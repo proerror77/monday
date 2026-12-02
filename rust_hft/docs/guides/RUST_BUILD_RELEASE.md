@@ -86,13 +86,13 @@ split-debuginfo = "packed"
 ```bash
 export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
 export TZ=UTC LC_ALL=C LANG=C
-cargo build --release -p hft-live
+cargo build --manifest-path runtime/Cargo.toml --release -p hft-live
 ```
 
 每個發布產物旁邊都生成 checksum：
 
 ```bash
-shasum -a 256 target/release/hft-live > hft-live.sha256
+shasum -a 256 runtime/target/release/hft-live > hft-live.sha256
 ```
 
 ## 可攜 Linux 二進制
@@ -101,7 +101,7 @@ shasum -a 256 target/release/hft-live > hft-live.sha256
 
 ```bash
 rustup target add x86_64-unknown-linux-musl
-cargo build --release --target x86_64-unknown-linux-musl -p hft-live
+cargo build --manifest-path runtime/Cargo.toml --release --target x86_64-unknown-linux-musl -p hft-live
 ```
 
 依賴 OpenSSL、zlib 或其他 C library 的 crate，需要對應 `*-sys` 依賴支持靜態構建。能用純 Rust TLS stack 時，優先用 rustls。
@@ -126,11 +126,7 @@ The Debian runtime layer contains CA certificates, `curl` for `/readiness`, and 
 倉庫根目錄 `.github/workflows/release-rust.yml` 會在 `v*` tag 或手動 dispatch 時發布核心二進制：
 
 - `hft-live`
-- `hft-paper`
-- `hft-all-in-one`
-- `hft-replay`
 - `hft-backtest`
-- `hft-collector`
 
 每個平台產出一個 `tar.gz` 和一個 `.sha256`。發布 job 使用 `--locked`，所以 `Cargo.lock` 必須納入版本控制；這是 release 可復現的基本邊界。
 
@@ -139,8 +135,8 @@ The Debian runtime layer contains CA certificates, `curl` for `/readiness`, and 
 Release packaging is not deployment approval. Before a Paper/Shadow deployment, run from the repository root:
 
 ```bash
-cargo test --manifest-path rust_hft/Cargo.toml -p hft-infra-secrets --test tracked_secrets_contract --locked -- --nocapture
-cargo test --manifest-path rust_hft/Cargo.toml -p hft-live --no-default-features --test deployment_artifacts --locked
+cargo test --manifest-path rust_hft/runtime/Cargo.toml -p hft-infra-secrets --test tracked_secrets_contract --locked -- --nocapture
+cargo test --manifest-path rust_hft/runtime/Cargo.toml -p hft-live --no-default-features --test deployment_artifacts --locked
 kubectl apply --dry-run=client -f rust_hft/deployment/k8s/
 ```
 

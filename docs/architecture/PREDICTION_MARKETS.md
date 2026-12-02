@@ -26,7 +26,7 @@ Monday remains the repository and production authority. In particular:
 | Capability | Canonical Monday owner | Migration rule |
 | --- | --- | --- |
 | Shared instruments, orders, fills, and venue capabilities | `rust_hft/market-core` | Prediction-market types cross this interface; venue wire types stay behind an Adapter |
-| Polymarket/Predict/Kalshi market data | `rust_hft/data-pipelines/adapters` | Split imported collectors by actual venue; do not grow a generic PLOY data plane |
+| Polymarket / Binance Prediction market data | `rust_hft/data-pipelines/adapters` | Keep venue-specific adapters (`adapter-polymarket`, `adapter-binance-prediction`) behind `hft-ports::MarketStream`; do not grow a generic PLOY data plane |
 | Event-settlement datasets, models, and evaluation | `rust_hft/prediction-markets` | Keep Brier/log-loss/calibration and settlement evidence local to this deep module |
 | Strategies and typed intents | `rust_hft/strategy-framework` plus the prediction-market research module | Research emits typed intents only; runtime applies risk and policy |
 | Orders, cancellation, reconciliation, and account truth | `rust_hft/execution-gateway` and `rust_hft/risk-control` | Exactly one execution path per venue; no compatibility fallback |
@@ -404,7 +404,7 @@ deployed collector coverage, runtime acceptance, or live trading authority.
 - Prediction-market-only changes do not run Monday's main Rust or Docker build matrices; repository-wide security checks still scan the full diff.
 - Root workflows and active source remain scanned, and tracked-secret detection
   covers the complete repository tree. There is no nested prediction-market workflow surface.
-- The active compatibility entrypoints are `new-ployd`, `ploy-agent-sidecar`, `new-ploy-runner`, `ployctl`, and `ploytui`. The root `ploy` crate is a compatibility shim; new entrypoints use functional Monday names.
+- The active compatibility entrypoints are `new-ployd`, `ploy-agent-sidecar`, `new-ploy-runner`, `ployctl`, and `ploytui`. `rust_hft/prediction-markets/Cargo.toml` is a pure virtual workspace manifest; `ploy-platform-runtime` owns the `workspace_runtime_retirement` and `platform_smoke` contract suites, and Binance W3W Prediction lives in `hft-data-adapter-binance-prediction` and `hft-execution-adapter-binance-prediction` (activation disabled).
 - `PloyDaemon::boot` installs `DisabledExecutionClient`, which implements canonical
   `hft-ports::ExecutionClient` and rejects order operations. The former private Polymarket gateway
   and its SDK/private-key dependencies have been removed from the compatibility

@@ -15,10 +15,9 @@ use shared_config::SystemConfig as SharedSystemConfig;
 use shared_instrument::{InstrumentCatalog, InstrumentCatalogConfig, VenueMeta};
 
 use super::{
-    CpuAffinityConfig, ExecutionQueueSettings, LobFlowGridParams, PortfolioSpec, RiskConfig,
-    StrategyConfig, StrategyParams, StrategyRiskLimits, StrategyRiskOverride, StrategyType,
-    SystemConfig, SystemEngineConfig, TokenizedSecuritiesRiskConfig, VenueCapabilities,
-    VenueConfig, VenueType,
+    CpuAffinityConfig, ExecutionQueueSettings, PortfolioSpec, RiskConfig, StrategyConfig,
+    StrategyParams, StrategyRiskLimits, StrategyRiskOverride, StrategyType, SystemConfig,
+    SystemEngineConfig, TokenizedSecuritiesRiskConfig, VenueCapabilities, VenueConfig, VenueType,
 };
 
 use serde::{Deserialize, Serialize};
@@ -291,7 +290,7 @@ fn convert_shared_config(shared_cfg: SharedSystemConfig) -> Result<SystemConfig,
                 &mut validation,
             )
         })
-        .collect();
+        .collect::<Result<Vec<_>, _>>()?;
 
     let risk = convert_risk_config(shared_cfg.risk);
 
@@ -457,11 +456,9 @@ fn convert_venue_config(
 
 fn map_strategy_type(strategy_type: shared::StrategyType) -> StrategyType {
     match strategy_type {
-        shared::StrategyType::Trend => StrategyType::Trend,
-        shared::StrategyType::Arbitrage => StrategyType::Arbitrage,
-        shared::StrategyType::MarketMaking => StrategyType::MarketMaking,
-        shared::StrategyType::Imbalance => StrategyType::Imbalance,
-        shared::StrategyType::LobFlowGrid => StrategyType::LobFlowGrid,
+        shared::StrategyType::Formula => StrategyType::Formula,
+        shared::StrategyType::FrozenModel => StrategyType::FrozenModel,
+        shared::StrategyType::ProbabilityReversal => StrategyType::ProbabilityReversal,
     }
 }
 fn convert_strategy_config(
@@ -469,7 +466,7 @@ fn convert_strategy_config(
     catalog: Option<&InstrumentCatalog>,
     venue_symbols: Option<&std::collections::HashSet<Symbol>>,
     ctx: &mut ValidationContext,
-) -> StrategyConfig {
+) -> Result<StrategyConfig, LoaderError> {
     let name = cfg.name;
     let strategy_type = cfg.strategy_type;
     let symbols = cfg.symbols;
@@ -515,24 +512,16 @@ fn convert_strategy_config(
             cooldown_ms: 0,
         });
 
-    let params = match convert_strategy_params(&strategy_type, params) {
-        Ok(p) => p,
-        Err(msg) => {
-            ctx.warn(format!("策略 {} 參數配置錯誤: {}", name, msg));
-            StrategyParams::Trend {
-                ema_fast: 12,
-                ema_slow: 26,
-                rsi_period: 14,
-            }
-        }
-    };
-    StrategyConfig {
+    let params = convert_strategy_params(&strategy_type, params).map_err(|msg| {
+        LoaderError::Validation(vec![format!("策略 {} 參數配置錯誤: {}", name, msg)])
+    })?;
+    Ok(StrategyConfig {
         name,
         strategy_type: map_strategy_type(strategy_type),
         symbols,
         params,
         risk_limits,
-    }
+    })
 }
 
 pub(super) fn convert_strategy_params(
@@ -541,47 +530,19 @@ pub(super) fn convert_strategy_params(
 ) -> Result<StrategyParams, String> {
     match (strategy_type, params) {
         (
-            shared::StrategyType::Trend,
-            shared::StrategyParams::Trend {
-                ema_fast,
-                ema_slow,
-                rsi_period,
+            shared::StrategyType::Formula,
+            shared::StrategyParams::Formula {
+                ast,
+                max_order_notional,
+                signal_threshold,
             },
-        ) => Ok(StrategyParams::Trend {
-            ema_fast,
-            ema_slow,
-            rsi_period,
-        }),
-        (
-            shared::StrategyType::Imbalance,
-            shared::StrategyParams::Imbalance {
-                obi_threshold,
-                lot,
-                top_levels,
-            },
-        ) => Ok(StrategyParams::Imbalance {
-            obi_threshold,
-            lot,
-            top_levels,
-        }),
-        (shared::StrategyType::LobFlowGrid, shared::StrategyParams::LobFlowGrid { config }) => {
-            let lob_params: LobFlowGridParams = serde_yaml::to_value(config)
-                .ok()
-                .and_then(|value| serde_yaml::from_value(value).ok())
-                .unwrap_or_default();
-            Ok(StrategyParams::LobFlowGrid {
-                config: Box::new(lob_params),
-            })
-        }
-        (shared::StrategyType::Arbitrage, _) => Ok(StrategyParams::Arbitrage {
-            min_spread_bps: Decimal::ZERO,
-            max_position: Decimal::ZERO,
-            execution_timeout_ms: 0,
-        }),
-        (shared::StrategyType::MarketMaking, _) => Ok(StrategyParams::MarketMaking {
-            spread_bps: Decimal::ZERO,
-            max_inventory: Decimal::ZERO,
-            skew_factor: Decimal::ZERO,
+        ) => Ok(StrategyParams::Formula {
+            ast,
+            max_order_notional,
+            signal_threshold,
+            target_position: false,
+            evaluation_interval_millis: None,
+            execution_contract: None,
         }),
         (_, _) => Err(format!(
             "strategy_type {:?} 與提供的參數不匹配",
@@ -631,12 +592,9 @@ fn map_venue_type(venue_id: VenueId) -> VenueType {
         VenueId::BINANCE_PREDICTION => VenueType::BinancePrediction,
         VenueId::BITGET => VenueType::Bitget,
         VenueId::BYBIT => VenueType::Bybit,
-        VenueId::OKX => VenueType::Okx,
         VenueId::HYPERLIQUID => VenueType::Hyperliquid,
-        VenueId::GRVT => VenueType::Grvt,
-        VenueId::ASTERDEX => VenueType::Asterdex,
+        VenueId::LIGHTER => VenueType::Lighter,
         VenueId::BACKPACK => VenueType::Backpack,
-        VenueId::ONDO_PERPS => VenueType::OndoPerps,
         VenueId::POLYMARKET => VenueType::Polymarket,
         VenueId::MOCK => VenueType::Mock,
         _ => VenueType::Mock,
@@ -1010,14 +968,16 @@ venues:
     simulate_execution: false
 
 strategies:
-  - name: trend_btc
-    strategy_type: Trend
+  - name: formula_btc
+    strategy_type: Formula
     symbols: [BTCUSDT]
     params:
-      kind: trend
-      ema_fast: 12
-      ema_slow: 26
-      rsi_period: 14
+      kind: formula
+      ast:
+        Terminal:
+          Field: book_imbalance
+      max_order_notional: 100
+      signal_threshold: 0.1
 
 risk:
   risk_type: Default
@@ -1094,14 +1054,16 @@ venues:
     simulate_execution: false
 
 strategies:
-  - name: trend_btc
-    strategy_type: Trend
+  - name: formula_btc
+    strategy_type: Formula
     symbols: [BTCUSDT]
     params:
-      kind: trend
-      ema_fast: 12
-      ema_slow: 26
-      rsi_period: 14
+      kind: formula
+      ast:
+        Terminal:
+          Field: book_imbalance
+      max_order_notional: 100
+      signal_threshold: 0.1
 
 risk:
   risk_type: Default
@@ -1207,14 +1169,16 @@ venues:
       supports_incremental_book: true
 
 strategies:
-  - name: trend_btc
-    strategy_type: Trend
+  - name: formula_btc
+    strategy_type: Formula
     symbols: [BTCUSDT]
     params:
-      kind: trend
-      ema_fast: 12
-      ema_slow: 26
-      rsi_period: 14
+      kind: formula
+      ast:
+        Terminal:
+          Field: book_imbalance
+      max_order_notional: 100
+      signal_threshold: 0.1
 
 risk:
   risk_type: Default
@@ -1276,14 +1240,16 @@ venues:
       - BTCUSDT@BINANCE
 
 strategies:
-  - name: trend_eth
-    strategy_type: Trend
+  - name: formula_eth
+    strategy_type: Formula
     symbols: [ETHUSDT]
     params:
-      kind: trend
-      ema_fast: 12
-      ema_slow: 26
-      rsi_period: 14
+      kind: formula
+      ast:
+        Terminal:
+          Field: book_imbalance
+      max_order_notional: 100
+      signal_threshold: 0.1
 
 risk:
   risk_type: Default
@@ -1319,23 +1285,6 @@ risk:
             .all(|id| id.venue_id() == Some(VenueId::BINANCE_TOKENIZED_SECURITIES)));
         assert!(!config.risk.tokenized_securities.allow_trading);
         assert!(config.strategies.is_empty());
-    }
-
-    #[test]
-    fn load_ondo_perps_quotes_only_config_preserves_restricted_risk_boundary() {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../config/dev/ondo_perps_quotes_only.yaml"
-        );
-        let config = load_config_from_yaml(path).expect("load Ondo Perps config");
-
-        assert!(config.quotes_only);
-        assert_eq!(config.venues[0].venue_type, VenueType::OndoPerps);
-        assert!(config.venues[0]
-            .symbol_catalog
-            .iter()
-            .all(|id| id.venue_id() == Some(VenueId::ONDO_PERPS)));
-        assert!(!config.risk.tokenized_securities.allow_trading);
     }
 
     #[test]

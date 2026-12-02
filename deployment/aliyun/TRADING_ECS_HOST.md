@@ -228,9 +228,9 @@ enable the service or resume trading.
 
 ```bash
 deployment/aliyun/test-trading-ecs-host-contract.sh
-cargo test --manifest-path rust_hft/Cargo.toml \
+cargo test --manifest-path rust_hft/runtime/Cargo.toml \
   -p hft-live --no-default-features --test deployment_envelope --locked
-cargo test --manifest-path rust_hft/Cargo.toml \
+cargo test --manifest-path rust_hft/runtime/Cargo.toml \
   -p hft-live --no-default-features --test deployment_artifacts --locked
 ```
 

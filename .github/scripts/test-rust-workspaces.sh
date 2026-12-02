@@ -82,7 +82,6 @@ check_cex_products() {
     cex_graph_failure 'worker must use direct CPU components without the backend facade' "$work/cex-worker.tree"
   fi
   check_cex_feature worker "$work/cex-worker.tree" alpha-harness scientific enabled
-  check_cex_feature worker "$work/cex-worker.tree" alpha-engine kernel enabled
   check_cex_feature worker "$work/cex-worker.tree" alpha-engine fitting enabled
   check_cex_feature worker "$work/cex-worker.tree" alpha-harness default disabled
   check_cex_feature worker "$work/cex-worker.tree" alpha-harness operator disabled

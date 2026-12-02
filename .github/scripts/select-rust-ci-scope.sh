@@ -23,7 +23,6 @@ done
 loop=false
 handoff=false
 json=false
-ondo=false
 collector=false
 control=false
 focused=false
@@ -69,7 +68,7 @@ select_security_job() {
 select_all_security_jobs() {
   clippy_loop=true
   clippy_handoff=true
-  loop_packages=alpha-domain,alpha-store,alpha-engine,alpha-onnx-evaluator,alpha-harness,hft-cex-research-worker,hft-harnessctl,hft-research-ml
+  loop_packages=alpha-domain,alpha-store,alpha-engine,alpha-harness,hft-cex-research-worker,hft-research-ml,hft-search-kernel
   select_security_job security/sast-semgrep
   select_security_job security/cargo-audit
   select_security_job security/secret-presence
@@ -186,14 +185,13 @@ select_main_research_image_jobs() {
 select_all_rust_validation() {
   select_prediction_tools
   loop=true
-  loop_packages=alpha-domain,alpha-store,alpha-engine,alpha-onnx-evaluator,alpha-harness,hft-cex-research-worker,hft-harnessctl,hft-research-ml
+  loop_packages=alpha-domain,alpha-store,alpha-engine,alpha-harness,hft-cex-research-worker,hft-research-ml,hft-search-kernel
   handoff=true
   json=true
-  ondo=true
   collector=true
   control=true
   focused=true
-  focused_packages=hft-live,hft-paper,hft-all-in-one,alpha-harness,hft-harnessctl
+  focused_packages=hft-live,alpha-harness
   toolchain=true
 }
 
@@ -222,7 +220,7 @@ emit() {
   [[ $image_collector != true ]] || production_collector_image=true
   select_security_scope
   if [[ $event != schedule && ( $clippy_loop == true || $clippy_handoff == true ) ]]; then select_job ci/clippy-strict; fi
-  for value in "$loop" "$handoff" "$json" "$ondo" "$collector" "$control" "$focused" "$toolchain"; do
+  for value in "$loop" "$handoff" "$json" "$collector" "$control" "$focused" "$toolchain"; do
     [[ $value == true || $value == false ]] || { printf 'invalid boolean selector output: %s\n' "$value" >&2; exit 1; }
   done
   [[ $jobs =~ ^((ci|ploy)/[a-z0-9/-]+(,(ci|ploy)/[a-z0-9/-]+)*)?$ ]] || { printf 'invalid job selector output: %s\n' "$jobs" >&2; exit 1; }
@@ -242,7 +240,6 @@ emit() {
     "loop=$loop" \
     "handoff=$handoff" \
     "json=$json" \
-    "ondo=$ondo" \
     "collector=$collector" \
     "control=$control" \
     "focused=$focused" \
@@ -713,10 +710,10 @@ for path in "${paths[@]}"; do
       ;;
     .github/scripts/ci-owner-cache.sh)
       loop=true
-      loop_packages=alpha-domain,alpha-store,alpha-engine,alpha-onnx-evaluator,alpha-harness,hft-cex-research-worker,hft-harnessctl,hft-research-ml
-      handoff=true; json=true; ondo=true; collector=true; control=true
+      loop_packages=alpha-domain,alpha-store,alpha-engine,alpha-harness,hft-cex-research-worker,hft-research-ml,hft-search-kernel
+      handoff=true; json=true; collector=true; control=true
       focused=true; toolchain=true; clippy_loop=true; clippy_handoff=true
-      focused_packages=hft-live,hft-paper,hft-all-in-one,alpha-harness,hft-harnessctl
+      focused_packages=hft-live,alpha-harness
       select_job ci/rust
       select_job ci/ci-contracts
       select_job ploy/workflow-lint
@@ -786,7 +783,7 @@ for path in "${paths[@]}"; do
       [[ $event == pull_request ]] && select_job ploy/commit-hygiene
       continue
       ;;
-    .github/workflows/docker-smoke.yml)
+    .github/workflows/docker-smoke.yml|.github/workflows/deploy-listing-monitor.yml)
       if git -C "$repo_root" ls-files --error-unmatch -- "$path" >/dev/null 2>&1; then
         printf 'retired CI workflow remains tracked: %s\n' "$path" >&2
         exit 2
@@ -1027,10 +1024,10 @@ for path in "${paths[@]}"; do
     continue
   fi
   if [[ -z $owner || $owner == rust-hft-workspace ]]; then
-    select_all
     if [[ $path == rust_hft/prediction-markets/* ]]; then
       select_all_ploy_jobs
     else
+      select_all
       select_all_rust_ci_jobs
     fi
     continue
@@ -1099,7 +1096,6 @@ select_if_affected() {
     loop) loop=true ;;
     handoff) handoff=true ;;
     json) json=true ;;
-    ondo) ondo=true ;;
     collector) collector=true ;;
     focused) focused=true ;;
   esac
@@ -1120,21 +1116,19 @@ select_job_if_affected() {
   return 0
 }
 
-select_if_affected loop alpha-domain alpha-store alpha-engine alpha-onnx-evaluator \
-  alpha-harness hft-cex-research-worker hft-harnessctl hft-research-ml
+select_if_affected loop alpha-domain alpha-store alpha-engine \
+  alpha-harness hft-cex-research-worker hft-research-ml hft-search-kernel
 select_if_affected handoff hft-live
-select_if_affected json hft-integration hft-data-adapter-binance hft-infra-redis hft-live
-select_if_affected ondo hft-data-adapter-ondo-perps hft-execution-adapter-ondo-perps hft-live
+select_if_affected json hft-integration hft-data-adapter-binance hft-live
 select_if_affected collector hft-collector hft-cex-data-preparation
-select_if_affected focused hft-live hft-paper hft-all-in-one
+select_if_affected focused hft-live
 if [[ $focused == true && -z $focused_packages ]]; then
-  for package in hft-live hft-paper hft-all-in-one alpha-harness hft-harnessctl; do
+  for package in hft-live alpha-harness; do
     if is_affected "$package"; then focused_packages=${focused_packages:+$focused_packages,}$package; fi
   done
 fi
 
 is_production_affected hft-live && image_live=true
-is_production_affected hft-paper && image_paper=true
 is_production_affected hft-collector && image_collector=true
 
 # Collector source and its host controls are one release boundary.
@@ -1161,13 +1155,13 @@ select_job_if_affected ploy/rust-control-plane ploy-agent-sidecar ploy-daemon-ho
   ployctl ploy-control-client ploytui ploy-deployments ploy-operator-contracts ploy-platform \
   ploy-platform-runtime
 select_job_if_affected ploy/rust-runner-lean ploy-strategy-bundles ploy-market-data \
-  ploy-strategy-runtime ploy-replay
-select_job_if_affected ploy/rust-runner-full new-ploy-runner ploy-backtest ploy-runner-host \
+  ploy-strategy-runtime new-ploy-runner ploy-runner-host
+select_job_if_affected ploy/rust-runner-full new-ploy-runner ploy-runner-host \
   ploy-strategy-runtime ploy-strategy-bundles
 select_job_if_affected ploy/rust-market-data ploy-market-data
 select_job_if_affected ploy/rust-research-heavy ploy-feed-loaders ploy-research ploy-market-data ploy-agent-sidecar
 select_job_if_affected ploy/frontend ploy-operator-contracts
-select_job_if_affected ploy/integration-regressions ploy
+select_job_if_affected ploy/integration-regressions ploy-platform-runtime
 
 if is_production_affected ploy-research || is_production_affected hft-prediction-research-worker || is_production_affected hft-prediction-research-operator; then
   research_product=$(bash "$products" merge "$research_product" prediction-runner)

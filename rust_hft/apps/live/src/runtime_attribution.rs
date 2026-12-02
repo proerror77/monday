@@ -1078,9 +1078,7 @@ fn expected_strategy_id(activation: &ActivationRequest, symbol: &str) -> Option<
         ActivationArtifact::Formula | ActivationArtifact::FrozenModel => {
             format!("{}:{symbol}", activation.bundle_id)
         }
-        ActivationArtifact::Onnx | ActivationArtifact::ProbabilityReversal => {
-            activation.bundle_id.clone()
-        }
+        ActivationArtifact::ProbabilityReversal => activation.bundle_id.clone(),
     })
 }
 
@@ -1107,7 +1105,7 @@ fn strategy_targets(
                 );
             }
         }
-        ActivationArtifact::Onnx | ActivationArtifact::ProbabilityReversal => {
+        ActivationArtifact::ProbabilityReversal => {
             targets.insert(
                 activation.bundle_id.clone(),
                 StrategyTarget {
@@ -1313,9 +1311,9 @@ mod tests {
         }
     }
 
-    fn onnx_activation(symbols: &[&str]) -> ActivationRequest {
+    fn probability_reversal_activation(symbols: &[&str]) -> ActivationRequest {
         let mut activation = formula_activation(symbols);
-        activation.artifact = ActivationArtifact::Onnx;
+        activation.artifact = ActivationArtifact::ProbabilityReversal;
         activation
     }
 
@@ -1848,8 +1846,8 @@ mod tests {
     }
 
     #[test]
-    fn onnx_strategy_aggregates_symbols_under_bundle_id() {
-        let activation = onnx_activation(&["BTCUSDT", "ETHUSDT"]);
+    fn probability_reversal_strategy_aggregates_symbols_under_bundle_id() {
+        let activation = probability_reversal_activation(&["BTCUSDT", "ETHUSDT"]);
         let mut state = AttributionState::new(&activation).unwrap();
 
         for (order_id, symbol, price, quantity) in [

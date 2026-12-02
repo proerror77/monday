@@ -19,16 +19,6 @@ accounts:
       api_key: "${BINANCE_API_KEY}"
       secret: "${BINANCE_SECRET}"
 
-  - id: okx_prod
-    venue_type: Okx
-    rest: "https://www.okx.com"
-    ws_private: "wss://ws.okx.com:8443/ws/v5/private"
-    execution_mode: "Live"
-    credentials:
-      api_key: "${OKX_API_KEY}"
-      secret: "${OKX_SECRET}"
-      passphrase: "${OKX_PASSPHRASE}"
-
   - id: bybit_test
     venue_type: Bybit
     rest: "https://api-testnet.bybit.com"

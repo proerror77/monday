@@ -1379,160 +1379,44 @@ fn deployment_slippage_requires_a_finite_integer_bps() {
 }
 
 #[test]
-fn onnx_handoff_rejects_bad_schema_and_checksum_before_runtime_build() {
+fn onnx_handoff_is_fail_closed_rejected_before_runtime_build() {
     use sha2::{Digest, Sha256};
 
     let now = Utc::now();
     let key = SigningKey::from_bytes(&[7_u8; 32]);
     let trusted = trusted(&key);
-    let directory = directory("onnx-validation");
+    let directory = directory("onnx-retired");
     let model_path = directory.join("model.onnx");
-    let bytes = b"not an onnx model";
+    let bytes = b"retired onnx payload";
     std::fs::write(&model_path, bytes).unwrap();
+    let checksum = hex::encode(Sha256::digest(bytes));
+    let bundle = onnx_bundle(now, "model.onnx", bytes.len() as u64, &checksum, 4);
+    let runtime_bundle = bundle.to_runtime_bundle().unwrap();
+    assert!(matches!(
+        runtime_bundle.artifact,
+        governance::runtime_bundle::RuntimeArtifact::Onnx { .. }
+    ));
 
-    for (suffix, checksum, channels) in [
-        ("checksum", "f".repeat(64), 4),
-        ("schema", hex::encode(Sha256::digest(bytes)), 3),
+    for (suffix, artifact_intent) in [
+        ("load-model", AllowedIntentType::LoadModel),
+        ("load-factor", AllowedIntentType::LoadFactor),
     ] {
-        let bundle = onnx_bundle(now, "model.onnx", bytes.len() as u64, &checksum, channels);
         let mut unsigned = envelope(
             now,
-            &format!("onnx-{suffix}"),
-            &format!("nonce-onnx-{suffix}"),
+            &format!("onnx-retired-{suffix}"),
+            &format!("nonce-onnx-retired-{suffix}"),
             AllowedIntentType::StartPaper,
             ApprovalClass::Paper,
         );
         unsigned.asset_revision_id = bundle.candidate_id.clone();
         unsigned.bundle_id = bundle.bundle_id.clone();
-        unsigned.bundle_hash = bundle.to_runtime_bundle().unwrap().bundle_hash.clone();
-        unsigned.allowed_intent_types =
-            vec![AllowedIntentType::LoadModel, AllowedIntentType::StartPaper];
+        unsigned.bundle_hash = runtime_bundle.bundle_hash.clone();
+        unsigned.allowed_intent_types = vec![artifact_intent, AllowedIntentType::StartPaper];
         let signed = sign_envelope(unsigned, "key-1", &key).unwrap();
         let mut config = configured_runtime();
         let bundle_path = directory.join(format!("bundle-{suffix}.json"));
-        let mut adapter = SystemConfigActivationAdapter::new(
-            &mut config,
-            bundle.to_runtime_bundle().unwrap(),
-            &bundle_path,
-        );
-
-        assert!(intake(
-            &signed,
-            &trusted,
-            &policy(&signed.envelope),
-            now,
-            &directory,
-            &mut adapter,
-        )
-        .is_err());
-        drop(adapter);
-        assert!(config.strategies.is_empty());
-    }
-
-    let checksum = hex::encode(Sha256::digest(bytes));
-    let bundle = onnx_bundle(now, "model.onnx", bytes.len() as u64, &checksum, 4);
-    let mut unsigned = envelope(
-        now,
-        "onnx-malformed",
-        "nonce-onnx-malformed",
-        AllowedIntentType::StartPaper,
-        ApprovalClass::Paper,
-    );
-    unsigned.asset_revision_id = bundle.candidate_id.clone();
-    unsigned.bundle_id = bundle.bundle_id.clone();
-    unsigned.bundle_hash = bundle.to_runtime_bundle().unwrap().bundle_hash.clone();
-    unsigned.allowed_intent_types =
-        vec![AllowedIntentType::LoadModel, AllowedIntentType::StartPaper];
-    let signed = sign_envelope(unsigned, "key-1", &key).unwrap();
-    let mut config = configured_runtime();
-    let bundle_path = directory.join("bundle-valid-metadata.json");
-    let mut adapter = SystemConfigActivationAdapter::new(
-        &mut config,
-        bundle.to_runtime_bundle().unwrap(),
-        &bundle_path,
-    );
-    let (_, reservation) = prepare_intake(
-        &signed,
-        &trusted,
-        &policy(&signed.envelope),
-        now,
-        &directory,
-        &mut adapter,
-    )
-    .unwrap();
-    drop(adapter);
-    assert!(matches!(
-        config.strategies[0].strategy_type,
-        runtime::StrategyType::Onnx
-    ));
-    #[cfg(feature = "dl-strategy")]
-    {
-        let mut reservation = reservation;
-        let error = runtime::SystemBuilder::new(config)
-            .auto_register_adapters_strict()
-            .err()
-            .unwrap();
-        reservation
-            .record_startup_failed(now, error.to_string())
-            .unwrap();
-        drop(reservation);
-        assert!(!RuntimeNonceLedger::open(directory.join("nonces.jsonl"))
-            .unwrap()
-            .contains("nonce-onnx-malformed"));
-        let audit = std::fs::read_to_string(directory.join("audit.jsonl")).unwrap();
-        assert!(audit.contains("\"phase\":\"startup\""));
-        assert!(!audit.contains("\"result\":\"prepared\""));
-    }
-    #[cfg(not(feature = "dl-strategy"))]
-    drop(reservation);
-
-    std::fs::remove_dir_all(directory).unwrap();
-}
-
-#[test]
-fn onnx_handoff_rejects_absolute_file_and_parent_paths() {
-    use sha2::{Digest, Sha256};
-
-    let now = Utc::now();
-    let key = SigningKey::from_bytes(&[7_u8; 32]);
-    let trusted = trusted(&key);
-    let directory = directory("onnx-containment");
-    let bundle_directory = directory.join("bundle");
-    std::fs::create_dir_all(&bundle_directory).unwrap();
-    let outside_path = directory.join("outside.onnx");
-    let bytes = b"outside bundle";
-    std::fs::write(&outside_path, bytes).unwrap();
-    let checksum = hex::encode(Sha256::digest(bytes));
-
-    for (suffix, uri) in [
-        ("parent", "../outside.onnx".to_string()),
-        ("absolute", outside_path.to_string_lossy().into_owned()),
-        (
-            "file-uri",
-            format!("file://{}", outside_path.to_string_lossy()),
-        ),
-    ] {
-        let bundle = onnx_bundle(now, &uri, bytes.len() as u64, &checksum, 4);
-        let mut unsigned = envelope(
-            now,
-            &format!("onnx-containment-{suffix}"),
-            &format!("nonce-onnx-containment-{suffix}"),
-            AllowedIntentType::StartPaper,
-            ApprovalClass::Paper,
-        );
-        unsigned.asset_revision_id = bundle.candidate_id.clone();
-        unsigned.bundle_id = bundle.bundle_id.clone();
-        unsigned.bundle_hash = bundle.to_runtime_bundle().unwrap().bundle_hash.clone();
-        unsigned.allowed_intent_types =
-            vec![AllowedIntentType::LoadModel, AllowedIntentType::StartPaper];
-        let signed = sign_envelope(unsigned, "key-1", &key).unwrap();
-        let mut config = configured_runtime();
-        let bundle_path = bundle_directory.join(format!("bundle-{suffix}.json"));
-        let mut adapter = SystemConfigActivationAdapter::new(
-            &mut config,
-            bundle.to_runtime_bundle().unwrap(),
-            &bundle_path,
-        );
+        let mut adapter =
+            SystemConfigActivationAdapter::new(&mut config, runtime_bundle.clone(), &bundle_path);
 
         let error = intake(
             &signed,
@@ -1545,12 +1429,20 @@ fn onnx_handoff_rejects_absolute_file_and_parent_paths() {
         .unwrap_err()
         .to_string();
         assert!(
-            error.contains("bundle-relative") || error.contains("bundle directory"),
-            "unexpected containment error: {error}"
+            error.contains("ONNX runtime activation is retired"),
+            "unexpected rejection error: {error}"
         );
         drop(adapter);
         assert!(config.strategies.is_empty());
+        assert!(!RuntimeNonceLedger::open(directory.join("nonces.jsonl"))
+            .unwrap()
+            .contains(&format!("nonce-onnx-retired-{suffix}")));
     }
+
+    let audit = std::fs::read_to_string(directory.join("audit.jsonl")).unwrap();
+    assert!(audit.contains("\"phase\":\"configuration\""));
+    assert!(audit.contains("\"result\":\"failed\""));
+    assert!(!audit.contains("\"result\":\"committed\""));
 
     std::fs::remove_dir_all(directory).unwrap();
 }

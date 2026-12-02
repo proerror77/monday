@@ -128,7 +128,6 @@ mod redis_export {
         match venue {
             hft_core::VenueId::BINANCE_TOKENIZED_SECURITIES => ProductType::TokenizedSecuritySpot,
             hft_core::VenueId::BINANCE_FUTURES => ProductType::Perp,
-            hft_core::VenueId::ONDO_PERPS => ProductType::Perp,
             _ => ProductType::Spot,
         }
     }
@@ -255,7 +254,9 @@ mod clickhouse_export {
                     }
                 }
                 if !batch.is_empty() {
-                    if let Ok(mut inserter) = client_for_lob.insert::<LobDepthRow>("hft.lob_depth")
+                    if let Ok(mut inserter) = client_for_lob
+                        .insert_unescaped::<LobDepthRow>("hft.lob_depth")
+                        .await
                     {
                         for r in &batch {
                             let _ = inserter.write(r).await;
@@ -374,7 +375,10 @@ mod clickhouse_export {
                     });
                 }
                 if !f_rows.is_empty() {
-                    if let Ok(mut inserter) = factors_client.insert::<FactorRow>("hft.factors") {
+                    if let Ok(mut inserter) = factors_client
+                        .insert_unescaped::<FactorRow>("hft.factors")
+                        .await
+                    {
                         for r in &f_rows {
                             let _ = inserter.write(r).await;
                         }
@@ -407,7 +411,10 @@ mod clickhouse_export {
                 prev_filled = stats.orders_filled;
                 _prev_exec_processed = stats.execution_events_processed;
 
-                if let Ok(mut inserter) = client.insert::<EngineStatsRow>("hft.engine_stats") {
+                if let Ok(mut inserter) = client
+                    .insert_unescaped::<EngineStatsRow>("hft.engine_stats")
+                    .await
+                {
                     let _ = inserter.write(&row).await;
                     let _ = inserter.end().await;
                 }
@@ -431,7 +438,7 @@ mod clickhouse_export {
                 tokio::select! {
                     _ = ticker.tick() => {
                         if !batch.is_empty() {
-                            if let Ok(mut inserter) = trades_client.insert::<(u64, String, String, String, f64, f64, String)>("hft.trade_data") {
+                            if let Ok(mut inserter) = trades_client.insert_unescaped::<(u64, String, String, String, f64, f64, String)>("hft.trade_data").await {
                                 for row in &batch { let _ = inserter.write(row).await; }
                                 let _ = inserter.end().await;
                             }
@@ -466,7 +473,6 @@ mod clickhouse_export {
         match venue {
             hft_core::VenueId::BINANCE_TOKENIZED_SECURITIES => ProductType::TokenizedSecuritySpot,
             hft_core::VenueId::BINANCE_FUTURES => ProductType::Perp,
-            hft_core::VenueId::ONDO_PERPS => ProductType::Perp,
             _ => ProductType::Spot,
         }
     }
@@ -515,7 +521,7 @@ mod clickhouse_export {
                     _ = ticker.tick() => {
                         // 定期刷新批量到 ClickHouse
                         if !batch.is_empty() {
-                            if let Ok(mut inserter) = order_client.insert::<OrderHistoryRow>("hft.order_history") {
+                            if let Ok(mut inserter) = order_client.insert_unescaped::<OrderHistoryRow>("hft.order_history").await {
                                 for row in &batch {
                                     let _ = inserter.write(row).await;
                                 }
@@ -621,8 +627,9 @@ mod clickhouse_export {
 
             // 最後刷新剩餘批量
             if !batch.is_empty() {
-                if let Ok(mut inserter) =
-                    order_client.insert::<OrderHistoryRow>("hft.order_history")
+                if let Ok(mut inserter) = order_client
+                    .insert_unescaped::<OrderHistoryRow>("hft.order_history")
+                    .await
                 {
                     for row in &batch {
                         let _ = inserter.write(row).await;

@@ -10,7 +10,6 @@ offline-diagnostic = ["alpha-engine/offline-diagnostic"]
 default = ["operator"]
 operator = ["hft-cex-research-input/preparation-cli", "alpha-engine/llm", "dep:hft-research-dispatch-io", "dep:hft-research-platform"]
 scientific = ["alpha-engine/fitting", "dep:hft-cex-search-driver", "offline-diagnostic"]
-onnx-compatibility = ["operator", "dep:alpha-onnx-evaluator"]
 
 [dependencies]
 hft-cex-search-driver = { path = "../search-driver", optional = true }
@@ -21,8 +20,7 @@ hft-cex-research-input = { path = "../../research-core/cex-input", features = ["
 hft-research-artifacts = { path = "../../research-core/artifacts" }
 hft-research-dispatch-io = { path = "../../research-core/dispatch-io", optional = true }
 alpha-domain = { path = "../domain" }
-alpha-engine = { path = "../engine", default-features = false, features = ["kernel"] }
-alpha-onnx-evaluator = { path = "../onnx-evaluator", optional = true }
+alpha-engine = { path = "../engine", default-features = false }
 alpha-store = { path = "../store" }
 anyhow = "1"
 base64 = "0.22"

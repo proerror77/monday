@@ -1023,30 +1023,30 @@ token_windows AS (
 ),
 expected AS (
     SELECT
-        window.market_slug,
-        window.token_id,
+        tw.market_slug,
+        tw.token_id,
         bucket
-    FROM token_windows window
+    FROM token_windows tw
     CROSS JOIN params p
     CROSS JOIN LATERAL generate_series(
-        window.window_start,
-        window.window_end - interval '1 microsecond',
+        tw.window_start,
+        tw.window_end - interval '1 microsecond',
         p.bucket_width
     ) bucket
 ),
 raw AS (
     SELECT
-        window.market_slug,
-        window.token_id,
-        window.window_start,
+        tw.market_slug,
+        tw.token_id,
+        tw.window_start,
         snapshot.received_at AS source_time,
         snapshot.bids,
         snapshot.asks
-    FROM token_windows window
+    FROM token_windows tw
     JOIN clob_orderbook_snapshots snapshot
-      ON snapshot.token_id = window.token_id
-     AND snapshot.received_at >= window.window_start
-     AND snapshot.received_at < window.window_end
+      ON snapshot.token_id = tw.token_id
+     AND snapshot.received_at >= tw.window_start
+     AND snapshot.received_at < tw.window_end
 ),
 usable AS (
     SELECT *
@@ -1733,5 +1733,31 @@ mod tests {
             assert!(sql.contains("market_type = 'spot'"));
             assert!(sql.contains("venue = 'binance'"));
         }
+    }
+
+    #[cfg(feature = "audit")]
+    #[tokio::test]
+    #[ignore = "requires the migrated PostgreSQL service in rust-market-data"]
+    async fn postgres_diagnostics_runs_against_migrated_schema() {
+        let database_url = std::env::var("PLOY_TEST_DATABASE_URL")
+            .expect("PLOY_TEST_DATABASE_URL is required for the migrated PostgreSQL audit test");
+        let pool = sqlx_postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&database_url)
+            .await
+            .expect("connect to migrated PostgreSQL");
+        let req = request();
+        let expected_results = req.symbols.len() * super::REQUIRED_PREDICTION_SURFACES.len();
+        let report = super::audit_prediction_market_data(&pool, req).await;
+        assert!(report.read_only);
+        assert_eq!(report.surface_results.len(), expected_results);
+        assert!(
+            !report
+                .blockers
+                .iter()
+                .chain(report.surface_results.iter().flat_map(|res| &res.findings))
+                .any(|finding| finding.code == AuditFindingCode::QueryFailed),
+            "migrated PostgreSQL schema failed read-only surface audit: {report:?}"
+        );
     }
 }

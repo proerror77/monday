@@ -513,36 +513,16 @@ fn show_available_adapters() {
         ),
         ("Bybit 行情", cfg!(feature = "bybit-data")),
         ("Bybit 執行適配器", cfg!(feature = "bybit-execution")),
-        ("Ondo Perps 行情", cfg!(feature = "ondo-perps-data")),
-        (
-            "Ondo Perps 執行適配器",
-            cfg!(feature = "ondo-perps-execution"),
-        ),
         ("Polymarket 行情", cfg!(feature = "polymarket-data")),
         (
             "Polymarket 執行適配器",
             cfg!(feature = "polymarket-execution"),
         ),
-        ("Aster DEX 行情", cfg!(feature = "asterdex-data")),
-        ("Aster DEX 執行適配器", cfg!(feature = "asterdex-execution")),
-        ("OKX 執行適配器", cfg!(feature = "okx")),
     ] {
         if included {
             info!("  ✓ {name}");
         }
     }
-
-    #[cfg(feature = "mock")]
-    info!("  ✓ 模擬交易所");
-
-    #[cfg(feature = "trend-strategy")]
-    info!("  ✓ 趨勢策略");
-
-    #[cfg(feature = "arbitrage-strategy")]
-    info!("  ✓ 套利策略");
-
-    #[cfg(feature = "dl-strategy")]
-    info!("  ✓ 深度學習策略");
 
     #[cfg(feature = "metrics")]
     info!("  ✓ 指標監控");
@@ -574,12 +554,17 @@ mod tests {
         assert!(validate_startup_authority(&config, false).is_ok());
         config.strategies.push(runtime::StrategyConfig {
             name: "unsigned".to_string(),
-            strategy_type: runtime::StrategyType::Imbalance,
+            strategy_type: runtime::StrategyType::Formula,
             symbols: vec![hft_core::Symbol::new("BTCUSDT")],
-            params: runtime::StrategyParams::Imbalance {
-                obi_threshold: 0.1,
-                lot: rust_decimal::Decimal::ONE,
-                top_levels: 1,
+            params: runtime::StrategyParams::Formula {
+                ast: runtime::FactorAst::Terminal(runtime::FactorTerminal::Field(
+                    "book_imbalance".into(),
+                )),
+                max_order_notional: rust_decimal::Decimal::ONE,
+                signal_threshold: 0.1,
+                target_position: false,
+                evaluation_interval_millis: None,
+                execution_contract: None,
             },
             risk_limits: runtime::StrategyRiskLimits {
                 max_notional: rust_decimal::Decimal::ONE,

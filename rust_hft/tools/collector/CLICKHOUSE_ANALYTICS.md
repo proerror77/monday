@@ -4,7 +4,7 @@
 emits JSONEachRow payloads for the optional analytics plane:
 
 ```text
-cargo run --manifest-path rust_hft/Cargo.toml -p hft-collector --bin \
+cargo run --manifest-path rust_hft/data-pipelines/Cargo.toml -p hft-collector --bin \
   clickhouse-analytics-materializer -- \
   --manifest /path/to/canonical-manifest.json \
   --manifest-sha256 <expected-manifest-sha256> \
@@ -33,7 +33,7 @@ Before claiming, it reads `system.tables` and rejects a missing or incompatible
 registry/data table rather than relying on an operator assertion.
 
 The replay manifest filename is not part of the trust boundary. A verified
-cache entry produced by `binance-replay-parquet-cache-warmer` may therefore be
+cache entry may therefore be
 passed as `--manifest /path/to/cache/<manifest-sha>/canonical-manifest.json`;
 the writer authenticates the manifest bytes and referenced Parquet SHA instead
 of requiring a content-addressed manifest filename.

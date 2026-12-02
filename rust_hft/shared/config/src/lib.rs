@@ -101,11 +101,9 @@ pub struct PortfolioSpec {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum StrategyType {
-    Trend,
-    Arbitrage,
-    MarketMaking,
-    Imbalance,
-    LobFlowGrid,
+    Formula,
+    FrozenModel,
+    ProbabilityReversal,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -113,19 +111,10 @@ pub enum StrategyType {
 pub enum StrategyParams {
     #[default]
     None,
-    Trend {
-        ema_fast: u32,
-        ema_slow: u32,
-        rsi_period: u32,
-    },
-    Imbalance {
-        obi_threshold: f64,
-        lot: Decimal,
-        top_levels: usize,
-    },
-    LobFlowGrid {
-        #[serde(flatten)]
-        config: HashMap<String, serde_yaml::Value>,
+    Formula {
+        ast: hft_factor_dsl::FactorAst,
+        max_order_notional: Decimal,
+        signal_threshold: f64,
     },
 }
 

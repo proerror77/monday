@@ -36,7 +36,6 @@ jobs:
       loop: ${{ steps.scope.outputs.loop }}
       handoff: ${{ steps.scope.outputs.handoff }}
       json: ${{ steps.scope.outputs.json }}
-      ondo: ${{ steps.scope.outputs.ondo }}
       collector: ${{ steps.scope.outputs.collector }}
       control: ${{ steps.scope.outputs.control }}
       focused: ${{ steps.scope.outputs.focused }}
@@ -78,7 +77,6 @@ jobs:
       loop: ${{ steps.scope.outputs.loop }}
       handoff: ${{ steps.scope.outputs.handoff }}
       json: ${{ steps.scope.outputs.json }}
-      ondo: ${{ steps.scope.outputs.ondo }}
       collector: ${{ steps.scope.outputs.collector }}
       control: ${{ steps.scope.outputs.control }}
       focused: ${{ steps.scope.outputs.focused }}
@@ -99,7 +97,6 @@ jobs:
           SELECTED_LOOP: ${{ needs.selector.outputs.loop }}
           SELECTED_HANDOFF: ${{ needs.selector.outputs.handoff }}
           SELECTED_JSON: ${{ needs.selector.outputs.json }}
-          SELECTED_ONDO: ${{ needs.selector.outputs.ondo }}
           SELECTED_COLLECTOR: ${{ needs.selector.outputs.collector }}
           SELECTED_CONTROL: ${{ needs.selector.outputs.control }}
           SELECTED_FOCUSED: ${{ needs.selector.outputs.focused }}
@@ -113,7 +110,7 @@ jobs:
              [[ "$SELECTED_OWNING_PACKAGES" =~ ^,[A-Za-z0-9_-]*(,[A-Za-z0-9_-]+)*,$ ]] &&
              [[ "$SELECTED_FOCUSED_PACKAGES" =~ ^,[A-Za-z0-9_-]*(,[A-Za-z0-9_-]+)*,$ ]] &&
              [[ "$SELECTED_LOOP_PACKAGES" =~ ^,[A-Za-z0-9_-]*(,[A-Za-z0-9_-]+)*,$ ]] &&
-             [[ "${SELECTED_CLIPPY_LOOP},${SELECTED_CLIPPY_HANDOFF},$SELECTED_LOOP,$SELECTED_HANDOFF,$SELECTED_JSON,$SELECTED_ONDO,$SELECTED_COLLECTOR,$SELECTED_CONTROL,$SELECTED_FOCUSED,$SELECTED_TOOLCHAIN,$SELECTED_PRODUCTION_TRADING_IMAGE,$SELECTED_PRODUCTION_COLLECTOR_IMAGE" =~ ^(true|false)(,(true|false)){11}$ ]]; then
+             [[ "${SELECTED_CLIPPY_LOOP},${SELECTED_CLIPPY_HANDOFF},$SELECTED_LOOP,$SELECTED_HANDOFF,$SELECTED_JSON,$SELECTED_COLLECTOR,$SELECTED_CONTROL,$SELECTED_FOCUSED,$SELECTED_TOOLCHAIN,$SELECTED_PRODUCTION_TRADING_IMAGE,$SELECTED_PRODUCTION_COLLECTOR_IMAGE" =~ ^(true|false)(,(true|false)){10}$ ]]; then
             printf '%s\n' \
               "jobs=$SELECTED_JOBS" \
               "owning_packages=$SELECTED_OWNING_PACKAGES" \
@@ -124,7 +121,6 @@ jobs:
               "loop=$SELECTED_LOOP" \
               "handoff=$SELECTED_HANDOFF" \
               "json=$SELECTED_JSON" \
-              "ondo=$SELECTED_ONDO" \
               "collector=$SELECTED_COLLECTOR" \
               "control=$SELECTED_CONTROL" \
               "focused=$SELECTED_FOCUSED" \
@@ -508,6 +504,9 @@ jobs:
           "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" clippy -p hft-live --no-default-features --features probability-reversal-strategy --all-targets --locked --no-deps -- -D warnings
           "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" test -p hft-runtime --no-default-features --features adapter-binance-execution,adapter-binance-prediction-execution --lib system_builder::execution_registry::tests --locked
           "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" clippy -p hft-live --no-default-features --features binance-data,binance-prediction-data,polymarket-data --all-targets --locked --no-deps -- -D warnings
+          "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" check -p hft-live --no-default-features --features binance-prediction --locked
+          "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" test -p hft-factor-dsl -p hft-research-manifest -p hft-governance-contracts -p hft-data-adapter-binance-prediction -p hft-execution-adapter-binance-prediction --locked
+          "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" clippy -p hft-factor-dsl -p hft-research-manifest -p hft-governance-contracts -p hft-data-adapter-binance-prediction -p hft-execution-adapter-binance-prediction --all-targets --locked --no-deps -- -D warnings
 
       - name: Check JSON feature matrix
         id: json
@@ -517,16 +516,7 @@ jobs:
           "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" test -p hft-integration --no-default-features --features json-simd --locked
           "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" test -p hft-data-adapter-binance --no-default-features --locked
           "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" test -p hft-data-adapter-binance --no-default-features --features json-simd --locked
-          "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" test -p hft-infra-redis --features redis --locked
           "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" check -p hft-live --features clickhouse,redis,grpc,polymarket --locked
-
-      - name: Verify Ondo Perps feature boundary
-        id: ondo
-        if: ${{ (needs.scope.outputs.ondo == 'true') }}
-        run: |
-          "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" test -p hft-data-adapter-ondo-perps -p hft-execution-adapter-ondo-perps --locked
-          "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" clippy -p hft-data-adapter-ondo-perps -p hft-execution-adapter-ondo-perps --all-targets --no-deps --locked -- -D warnings
-          "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" check -p hft-live --features ondo-perps --locked
 
       - name: Verify governed collector and data preparation
         id: collector
@@ -562,7 +552,7 @@ jobs:
         if: ${{ (github.event_name == 'push') }}
         run: |
           mkdir -p dist
-          for bin in hft-live hft-paper hft-all-in-one hft-replay; do
+          for bin in hft-live; do
             if [ -f runtime/target/debug/$bin ]; then
               cp runtime/target/debug/$bin dist/
             elif [ -f target/debug/$bin ]; then
@@ -700,7 +690,9 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
-          workspaces: rust_hft
+          workspaces: |
+            rust_hft/research-core/platform -> rust_hft/target
+            rust_hft/data-pipelines -> rust_hft/target
           key: research-foundation-contracts
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Validate workspace ownership and dependency closures
@@ -912,10 +904,10 @@ jobs:
           "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" fmt --check --package alpha-domain
           "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" fmt --check --package alpha-store
           "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" fmt --check --package alpha-engine
-          "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" fmt --check --package alpha-onnx-evaluator
           "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" fmt --check --package alpha-harness
-          "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" fmt --check --package hft-harnessctl
+          "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" fmt --check --package hft-cex-research-worker
           "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" fmt --check --package hft-research-ml
+          "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" fmt --check --package hft-search-kernel
 
   market_recorder_contract:
     name: Market Recorder Release Contract

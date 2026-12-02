@@ -15,8 +15,6 @@ chrono = { version = "0.4", features = ["serde"] }
 
 [features]
 default = []
-live = []
-paper = []
 metrics = []
 
 [lib]

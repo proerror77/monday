@@ -733,6 +733,14 @@ pub struct FeedbackLogArgs {
 }
 
 #[derive(Debug, Clone, Args)]
+pub struct FeedbackPublicKeyArgs {
+    #[arg(long)]
+    pub signing_key: PathBuf,
+    #[arg(long)]
+    pub key_id: String,
+}
+
+#[derive(Debug, Clone, Args)]
 pub struct EvaluateArgs {
     #[arg(long)]
     pub db: PathBuf,
@@ -742,24 +750,6 @@ pub struct EvaluateArgs {
     pub candidate_id: String,
     #[arg(long)]
     pub model_root: Option<PathBuf>,
-    #[command(flatten)]
-    pub dataset: DatasetArgs,
-}
-
-#[derive(Debug, Clone, Args)]
-pub struct RegisterOnnxArgs {
-    #[arg(long)]
-    pub db: PathBuf,
-    #[arg(long)]
-    pub mission_id: String,
-    #[arg(long)]
-    pub candidate_id: String,
-    #[arg(long)]
-    pub hypothesis: String,
-    #[arg(long)]
-    pub model: PathBuf,
-    #[arg(long)]
-    pub model_root: PathBuf,
     #[command(flatten)]
     pub dataset: DatasetArgs,
 }

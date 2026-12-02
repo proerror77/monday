@@ -3,6 +3,10 @@
     { "name": "hft-core", "manifest_path": "rust_hft/market-core/core/Cargo.toml", "dependencies": [] },
     { "name": "hft-ports", "manifest_path": "rust_hft/market-core/ports/Cargo.toml", "dependencies": [{ "name": "hft-core", "path": "../core" }] },
     { "name": "hft-engine", "manifest_path": "rust_hft/market-core/engine/Cargo.toml", "dependencies": [{ "name": "hft-ports", "path": "../ports" }] },
+    { "name": "hft-factor-dsl", "manifest_path": "rust_hft/research-core/factor-dsl/Cargo.toml", "dependencies": [] },
+    { "name": "hft-research-manifest", "manifest_path": "rust_hft/research-core/manifest/Cargo.toml", "dependencies": [] },
+    { "name": "hft-governance-contracts", "manifest_path": "rust_hft/governance-contracts/Cargo.toml", "dependencies": [] },
+    { "name": "hft-search-kernel", "manifest_path": "rust_hft/research-core/search-kernel/Cargo.toml", "dependencies": [] },
     { "name": "hft-collector", "manifest_path": "rust_hft/tools/collector/Cargo.toml", "dependencies": [] },
     { "name": "hft-cex-data-preparation", "manifest_path": "rust_hft/data-pipelines/cex-preparation/Cargo.toml", "dependencies": [{ "name": "hft-collector", "path": "rust_hft/tools/collector" }] },
     {
@@ -15,28 +19,41 @@
       "manifest_path": "rust_hft/alpha-harness/worker/Cargo.toml",
       "dependencies": [{ "name": "alpha-harness", "path": "rust_hft/alpha-harness/app" }]
     },
+    { "name": "hft-data-adapter-binance-prediction", "manifest_path": "rust_hft/data-pipelines/adapters/adapter-binance-prediction/Cargo.toml", "dependencies": [] },
+    { "name": "hft-execution-adapter-binance-prediction", "manifest_path": "rust_hft/execution-gateway/adapters/adapter-binance-prediction/Cargo.toml", "dependencies": [] },
     { "name": "hft-strategy-probability-reversal", "manifest_path": "rust_hft/strategy-framework/strategies/probability_reversal/Cargo.toml", "dependencies": [{ "name": "hft-ports", "path": "../../../market-core/ports" }] },
-    { "name": "hft-runtime", "manifest_path": "rust_hft/market-core/runtime/Cargo.toml", "dependencies": [{ "name": "hft-strategy-probability-reversal", "path": "../../../strategy-framework/strategies/probability_reversal" }] },
-    { "name": "hft-live", "manifest_path": "rust_hft/apps/live/Cargo.toml", "dependencies": [{ "name": "hft-runtime", "path": "../../market-core/runtime" }] },
+    {
+      "name": "hft-runtime",
+      "manifest_path": "rust_hft/market-core/runtime/Cargo.toml",
+      "dependencies": [
+        { "name": "hft-factor-dsl", "path": "../../research-core/factor-dsl" },
+        { "name": "hft-research-manifest", "path": "../../research-core/manifest" },
+        { "name": "hft-data-adapter-binance-prediction", "path": "../../data-pipelines/adapters/adapter-binance-prediction" },
+        { "name": "hft-execution-adapter-binance-prediction", "path": "../../execution-gateway/adapters/adapter-binance-prediction" },
+        { "name": "hft-strategy-probability-reversal", "path": "../../strategy-framework/strategies/probability_reversal" }
+      ]
+    },
+    {
+      "name": "hft-live",
+      "manifest_path": "rust_hft/apps/live/Cargo.toml",
+      "dependencies": [
+        { "name": "hft-governance-contracts", "path": "../../governance-contracts" },
+        { "name": "hft-runtime", "path": "../../market-core/runtime" }
+      ]
+    },
     { "name": "hft-integration", "manifest_path": "rust_hft/market-core/integration/Cargo.toml", "dependencies": [] },
-    { "name": "hft-data-adapter-ondo-perps", "manifest_path": "rust_hft/data-pipelines/adapters/adapter-ondo-perps/Cargo.toml", "dependencies": [] },
-    { "name": "hft-paper", "manifest_path": "rust_hft/apps/paper/Cargo.toml", "dependencies": [] },
     { "name": "hft-backtest", "manifest_path": "rust_hft/apps/backtest/Cargo.toml", "dependencies": [] },
     { "name": "hft-binance-md", "manifest_path": "rust_hft/apps/binance-md/Cargo.toml", "dependencies": [] },
-    { "name": "hft-replay", "manifest_path": "rust_hft/apps/replay/Cargo.toml", "dependencies": [] },
-    { "name": "ws-connection-test", "manifest_path": "rust_hft/tools/ws_test/Cargo.toml", "dependencies": [] },
-    { "name": "listing-monitor", "manifest_path": "rust_hft/tools/listing-monitor/Cargo.toml", "dependencies": [] },
     { "name": "future-rust-tool", "manifest_path": "rust_hft/tools/future-rust-tool/Cargo.toml", "dependencies": [] },
     { "name": "ploy-market-contracts", "manifest_path": "rust_hft/prediction-markets/crates/ploy-market-contracts/Cargo.toml", "dependencies": [] },
     { "name": "ploy-operator-contracts", "manifest_path": "rust_hft/prediction-markets/crates/ploy-operator-contracts/Cargo.toml", "dependencies": [{ "name": "ploy-market-contracts", "path": "../ploy-market-contracts" }] },
+    { "name": "ploy-platform-runtime", "manifest_path": "rust_hft/prediction-markets/crates/ploy-platform-runtime/Cargo.toml", "dependencies": [{ "name": "ploy-operator-contracts", "path": "../ploy-operator-contracts" }] },
     { "name": "ploy-feed-loaders", "manifest_path": "rust_hft/prediction-markets/crates/ploy-feed-loaders/Cargo.toml", "dependencies": [{ "name": "ploy-market-contracts", "path": "../ploy-market-contracts" }] },
     { "name": "ploy-market-data", "manifest_path": "rust_hft/prediction-markets/crates/ploy-market-data/Cargo.toml", "dependencies": [{ "name": "ploy-market-contracts", "path": "../ploy-market-contracts" }] },
     { "name": "ploy-strategy-bundles", "manifest_path": "rust_hft/prediction-markets/crates/ploy-strategy-bundles/Cargo.toml", "dependencies": [{ "name": "ploy-market-contracts", "path": "../ploy-market-contracts" }] },
     { "name": "ploy-agent-sidecar", "manifest_path": "rust_hft/prediction-markets/apps/ploy-agent-sidecar/Cargo.toml", "dependencies": [{ "name": "ploy-operator-contracts", "path": "../../crates/ploy-operator-contracts" }] },
-    { "name": "ploy-replay", "manifest_path": "rust_hft/prediction-markets/apps/ploy-replay/Cargo.toml", "dependencies": [{ "name": "ploy-market-data", "path": "../../crates/ploy-market-data" }] },
     { "name": "new-ploy-runner", "manifest_path": "rust_hft/prediction-markets/apps/new-ploy-runner/Cargo.toml", "dependencies": [{ "name": "ploy-strategy-bundles", "path": "../../crates/ploy-strategy-bundles" }] },
     { "name": "ploy-research", "manifest_path": "rust_hft/prediction-markets/crates/ploy-research/Cargo.toml", "dependencies": [{ "name": "ploy-feed-loaders", "path": "../ploy-feed-loaders" }] },
-    { "name": "ploy", "manifest_path": "rust_hft/prediction-markets/Cargo.toml", "dependencies": [{ "name": "ploy-operator-contracts", "path": "crates/ploy-operator-contracts" }] },
     { "name": "hft-market-pipeline", "manifest_path": "rust_hft/data-pipelines/market-pipeline/Cargo.toml", "dependencies": [] }
   ]
 }
