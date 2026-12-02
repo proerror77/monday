@@ -329,13 +329,6 @@ impl Default for TokenizedSecuritiesRiskConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(dead_code)]
-pub struct TradingWindow {
-    pub start_hhmm: String,
-    pub end_hhmm: String,
-}
-
 /// Trading window configuration（舊版 runtime 使用的時段結構）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TradingWindowConfig {

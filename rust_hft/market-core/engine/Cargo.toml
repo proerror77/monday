@@ -23,44 +23,19 @@ smallvec = { version = "1.15", features = ["serde"] }
 
 [features]
 default = []
-# 僅在基準測試或實驗時啟用 lockfree_queue 模組導出
-bench-lockfree = []
 # 指標收集開關：顯式開啟才連帶引入 infra-metrics 依賴
 metrics = ["dep:infra-metrics"]
-legacy-sdk = []
 
 [dev-dependencies]
 hft-oms-core = { path = "../../risk-control/oms-core" }
 hft-portfolio-core = { path = "../../risk-control/portfolio-core" }
 hft-data-adapter-bitget = { path = "../../data-pipelines/adapters/adapter-bitget" }
-async-stream = "0.3"
-num-traits = "0.2"
 async-trait = "0.1"
 criterion = { version = "0.5", features = ["html_reports"] }
 loom = { version = "0.7", features = ["checkpoint"] }
 
 [lib]
 name = "engine"
-
-[[example]]
-name = "s1_adapter_engine_demo"
-path = "examples/s1_adapter_engine_demo.rs"
-required-features = ["legacy-sdk"]
-
-[[example]]
-name = "s1_aggregation_test"
-path = "examples/s1_aggregation_test.rs"
-required-features = ["legacy-sdk"]
-
-[[example]]
-name = "s1_bitget_real_stream_demo"
-path = "examples/s1_bitget_real_stream_demo.rs"
-required-features = ["legacy-sdk"]
-
-[[example]]
-name = "s1_simple_demo"
-path = "examples/s1_simple_demo.rs"
-required-features = ["legacy-sdk"]
 
 [[bench]]
 name = "engine_hotpath"
