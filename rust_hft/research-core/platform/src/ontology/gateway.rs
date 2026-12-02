@@ -551,3 +551,143 @@ pub fn router(
             research_ledger,
         }))
 }
+
+/// Start the loopback `/ontology` HTTP gateway, validating the bind address and
+/// private broker capabilities file before binding.
+#[cfg(feature = "control")]
+pub async fn start(
+    config: OntologyGatewayConfig,
+    ontology: OntologyLedger,
+    research_ledger: Ledger,
+) -> Result<tokio::task::JoinHandle<Result<()>>> {
+    let bind = config.validate()?;
+    read_ontology_capabilities(&config.capabilities_file)?;
+    let app = router(config, ontology, research_ledger);
+    let listener = tokio::net::TcpListener::bind(bind).await?;
+    Ok(tokio::spawn(async move {
+        axum::serve(listener, app).await?;
+        Ok(())
+    }))
+}
+
+#[cfg(feature = "control")]
+const MAX_ONTOLOGY_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+#[cfg(feature = "control")]
+enum OntologyClientToken {
+    Inline(String),
+    File(PathBuf),
+}
+
+#[cfg(feature = "control")]
+impl OntologyClientToken {
+    fn read(&self) -> Result<String> {
+        let token = match self {
+            Self::Inline(token) => token.clone(),
+            Self::File(path) => {
+                String::from_utf8(hft_research_worker_io::transport::read_private_file(path)?)?
+                    .trim()
+                    .to_owned()
+            }
+        };
+        ensure!(
+            (32..=4096).contains(&token.len()),
+            "invalid ontology capability token"
+        );
+        Ok(token)
+    }
+}
+
+/// Bounded capability client for calling the `/ontology` gateway from
+/// `researchctl` or an isolated agent host without direct PostgreSQL credentials.
+#[cfg(feature = "control")]
+pub struct OntologyClient {
+    client: reqwest::Client,
+    endpoint: reqwest::Url,
+    token: OntologyClientToken,
+}
+
+#[cfg(feature = "control")]
+impl OntologyClient {
+    pub fn new(endpoint: &str, token: String) -> Result<Self> {
+        Self::connect(
+            endpoint,
+            OntologyClientToken::Inline(token),
+            &hft_research_worker_io::transport::TlsConfig::default(),
+        )
+    }
+
+    /// Reload the broker-issued private token file on every call so rotation and
+    /// revocation take effect without restarting the caller.
+    pub fn from_file(
+        endpoint: &str,
+        token_file: PathBuf,
+        tls: &hft_research_worker_io::transport::TlsConfig,
+    ) -> Result<Self> {
+        ensure!(
+            token_file.is_absolute(),
+            "absolute host token path required"
+        );
+        Self::connect(endpoint, OntologyClientToken::File(token_file), tls)
+    }
+
+    fn connect(
+        endpoint: &str,
+        token: OntologyClientToken,
+        tls: &hft_research_worker_io::transport::TlsConfig,
+    ) -> Result<Self> {
+        let endpoint = reqwest::Url::parse(endpoint)?;
+        ensure!(
+            (endpoint.scheme() == "https"
+                || (endpoint.scheme() == "http"
+                    && matches!(endpoint.host_str(), Some("127.0.0.1" | "[::1]"))))
+                && endpoint.host_str().is_some()
+                && endpoint.path() == "/ontology"
+                && endpoint.query().is_none()
+                && endpoint.fragment().is_none()
+                && endpoint.username().is_empty()
+                && endpoint.password().is_none(),
+            "invalid ontology gateway endpoint"
+        );
+        token.read()?;
+        Ok(Self {
+            client: tls.client(
+                std::time::Duration::from_secs(15),
+                endpoint.scheme() == "https",
+            )?,
+            endpoint,
+            token,
+        })
+    }
+
+    pub async fn execute(&self, request: &OntologyToolRequest) -> Result<Value> {
+        request.validate()?;
+        let mut response = self
+            .client
+            .post(self.endpoint.clone())
+            .bearer_auth(self.token.read()?)
+            .json(request)
+            .send()
+            .await
+            .map_err(|_| anyhow::anyhow!("ontology gateway unavailable"))?;
+        let status = response.status();
+        ensure!(
+            status.is_success(),
+            "ontology gateway rejected request with HTTP {}",
+            status.as_u16()
+        );
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| anyhow::anyhow!("ontology gateway response interrupted"))?
+        {
+            ensure!(
+                bytes.len() + chunk.len() <= MAX_ONTOLOGY_RESPONSE_BYTES,
+                "ontology response exceeds bound"
+            );
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+}
