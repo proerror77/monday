@@ -87,10 +87,13 @@ token ID as `Symbol`. A condition ID, Gamma slug, or display label is not an exe
   worker intake, rejects already queued intents, and only then reads the venue snapshot. It restores
   the prior Normal/Degraded mode only for a complete healthy report.
 - The `grpc` feature exposes Monday's bearer-token-authenticated gRPC operator control surface
-  (`hft-grpc-server` on `127.0.0.1`, port `9092`, gated by `HFT_GRPC_AUTH_TOKEN`). Operators can
-  inspect authoritative balances/positions/open orders/recent fills, cancel by ID or filter, and
-  perform non-increasing replacement. There is deliberately no raw place-order RPC, and retired
-  mutation RPCs (`LoadModel`, `ResumeTrading`, `UpdateRiskConfig`) are absent from the schema.
+  (`hft-grpc-server` binds `0.0.0.0:9092` inside the process/container and is gated by
+  `HFT_GRPC_AUTH_TOKEN` or `HFT_GRPC_AUTH_TOKEN_FILE`; loopback-only network isolation must be
+  enforced by deployment port publishing or host firewall rules, such as `127.0.0.1:9092:9092` on
+  trading ECS). Operators can inspect authoritative balances/positions/open orders/recent fills,
+  cancel by ID or filter, and perform non-increasing replacement. There is deliberately no raw
+  place-order RPC, and retired mutation RPCs (`LoadModel`, `ResumeTrading`, `UpdateRiskConfig`) are
+  absent from the schema.
 
 On-chain inventory operations (`approve`, `split`, `merge`, and `redeem`) are intentionally outside
 this adapter. They require a separate custody and relayer review.
@@ -132,9 +135,11 @@ The legacy `engine.auto_cancel_exchange_only` option is rejected when set to `tr
 not own enough restored OMS context to classify exchange-only orders safely after restart; use the
 authenticated runtime cancellation commands after authoritative inspection instead.
 
-With the `grpc` feature, `hft-live` requires `HFT_GRPC_AUTH_TOKEN` (minimum 32 non-whitespace-edged
-characters, verified via SHA-256 constant-width digest comparison on `Authorization: Bearer <token>`)
-and serves `hft.control.HftControl` (`hft_control.proto`):
+With the `grpc` feature, `hft-live` listens on `0.0.0.0:9092` (deployments must restrict published
+ports or network reachability, e.g., `127.0.0.1:9092:9092`), requires `HFT_GRPC_AUTH_TOKEN` or
+`HFT_GRPC_AUTH_TOKEN_FILE` (minimum 32 non-whitespace-edged characters, verified via SHA-256
+constant-width digest comparison on `Authorization: Bearer <token>`), and serves
+`hft.control.HftControl` (`hft_control.proto`):
 
 - `InspectExecutionAccounts` for authoritative open orders, cancellable orders, balances, asset
   inventory, positions, and recent fills;

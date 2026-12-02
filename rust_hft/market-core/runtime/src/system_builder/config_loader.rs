@@ -155,10 +155,13 @@ pub(crate) fn load_config_from_str(
     reject_unsupported_shared_venue_ids(&shared_cfg)?;
     let overlay: RuntimeV2Overlay = serde_yaml::from_str(&expanded_content)?;
 
-    let mut cfg = convert_shared_config(shared_cfg, overlay)
-        .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })?;
+    let (mut cfg, validation) = convert_shared_config(shared_cfg, overlay)
+        .map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) })?;
     normalize_execution_modes(&mut cfg);
     validate_runtime_config(&cfg)
+        .map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) })?;
+    validation
+        .finalize()
         .map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) })?;
     Ok(cfg)
 }
@@ -289,7 +292,7 @@ fn validate_runtime_config(config: &SystemConfig) -> Result<(), LoaderError> {
 fn convert_shared_config(
     shared_cfg: SharedSystemConfig,
     overlay: RuntimeV2Overlay,
-) -> Result<SystemConfig, LoaderError> {
+) -> Result<(SystemConfig, ValidationContext), LoaderError> {
     let engine = SystemEngineConfig {
         queue_capacity: shared_cfg.engine.queue_capacity,
         stale_us: shared_cfg.engine.stale_us,
@@ -364,19 +367,20 @@ fn convert_shared_config(
         })
         .collect();
 
-    validation.finalize()?;
-
-    Ok(SystemConfig {
-        engine,
-        venues,
-        strategies,
-        risk,
-        quotes_only: overlay.quotes_only,
-        router: overlay.router,
-        infra: overlay.infra,
-        strategy_accounts: shared_cfg.strategy_accounts,
-        portfolios,
-    })
+    Ok((
+        SystemConfig {
+            engine,
+            venues,
+            strategies,
+            risk,
+            quotes_only: overlay.quotes_only,
+            router: overlay.router,
+            infra: overlay.infra,
+            strategy_accounts: shared_cfg.strategy_accounts,
+            portfolios,
+        },
+        validation,
+    ))
 }
 
 fn convert_venue_config(
@@ -824,6 +828,7 @@ mod tests {
     }
 
     #[test]
+    #[serial]
     fn v1_and_template_configs_are_rejected_without_schema_v2() {
         let missing_version = r#"
 engine:
@@ -1274,6 +1279,7 @@ risk:
     }
 
     #[test]
+    #[serial]
     fn negative_balance_reconciliation_tolerance_is_rejected() {
         let yaml = r#"
 schema_version: v2
@@ -1295,6 +1301,7 @@ risk:
     }
 
     #[test]
+    #[serial]
     fn invalid_intent_execution_limits_are_rejected() {
         for (field, expected) in [
             ("intent_max_slippage_bps: 0", "intent_max_slippage_bps"),
@@ -1321,6 +1328,7 @@ risk:
     }
 
     #[test]
+    #[serial]
     fn unsafe_worker_only_exchange_order_auto_cancel_is_rejected() {
         let yaml = r#"
 schema_version: v2
@@ -1341,6 +1349,7 @@ risk:
     }
 
     #[test]
+    #[serial]
     fn loads_binance_prediction_with_an_explicit_execution_boundary() {
         let config = load_config_from_str(
             r#"
@@ -1390,6 +1399,7 @@ strategies: []
     }
 
     #[test]
+    #[serial]
     fn binance_prediction_quotes_example_keeps_execution_disabled() {
         let content =
             include_str!("../../../../config/dev/binance_prediction_quotes_only.yaml.example")
@@ -1410,6 +1420,7 @@ strategies: []
     }
 
     #[test]
+    #[serial]
     fn binance_prediction_live_example_stays_loadable() {
         let content = include_str!("../../../../config/dev/binance_prediction_live.yaml.example")
             .replace("${BINANCE_PREDICTION_API_KEY}", "test-key")
@@ -1426,6 +1437,7 @@ strategies: []
     }
 
     #[test]
+    #[serial]
     fn polymarket_examples_keep_token_identity_and_live_fail_closed() {
         let quotes = include_str!("../../../../config/dev/polymarket_quotes_only.yaml.example")
             .replace("${POLYMARKET_TOKEN_ID}", "123456789");
@@ -1455,6 +1467,7 @@ strategies: []
     }
 
     #[test]
+    #[serial]
     fn polymarket_live_requires_explicit_signature_type() {
         let live = include_str!("../../../../config/dev/polymarket_live.yaml.example")
             .replace("${POLYMARKET_TOKEN_ID}", "123456789")
@@ -1470,6 +1483,7 @@ strategies: []
     }
 
     #[test]
+    #[serial]
     fn retired_runtime_venues_are_rejected() {
         let base = include_str!("../../../../config/dev/polymarket_quotes_only.yaml.example")
             .replace("${POLYMARKET_TOKEN_ID}", "123456789");
@@ -1482,6 +1496,7 @@ strategies: []
     }
 
     #[test]
+    #[serial]
     fn unknown_execution_mode_is_rejected() {
         let live = include_str!("../../../../config/dev/polymarket_live.yaml.example")
             .replace("${POLYMARKET_TOKEN_ID}", "123456789")
@@ -1496,6 +1511,7 @@ strategies: []
     }
 
     #[test]
+    #[serial]
     fn execution_mode_is_case_insensitive() {
         let live = include_str!("../../../../config/dev/polymarket_live.yaml.example")
             .replace("${POLYMARKET_TOKEN_ID}", "123456789")
@@ -1509,6 +1525,7 @@ strategies: []
     }
 
     #[test]
+    #[serial]
     fn testnet_execution_mode_remains_available_for_supported_venues() {
         let config = load_config_from_str(
             r#"
@@ -1562,6 +1579,7 @@ strategies: []
     }
 
     #[test]
+    #[serial]
     fn polymarket_testnet_execution_mode_is_rejected() {
         let live = include_str!("../../../../config/dev/polymarket_live.yaml.example")
             .replace("${POLYMARKET_TOKEN_ID}", "123456789")
@@ -1577,6 +1595,7 @@ strategies: []
     }
 
     #[test]
+    #[serial]
     fn polymarket_live_cannot_skip_reconciliation_via_simulation_flag() {
         let live = include_str!("../../../../config/dev/polymarket_live.yaml.example")
             .replace("${POLYMARKET_TOKEN_ID}", "123456789")
@@ -1590,6 +1609,7 @@ strategies: []
     }
 
     #[test]
+    #[serial]
     fn polymarket_live_rejects_unexpanded_signature_type() {
         let live = include_str!("../../../../config/dev/polymarket_live.yaml.example")
             .replace("${POLYMARKET_TOKEN_ID}", "123456789")
@@ -1605,6 +1625,7 @@ strategies: []
     }
 
     #[test]
+    #[serial]
     fn retired_secret_ref_credential_indirection_is_rejected() {
         for field in [
             "secret_ref_api_key: BITGET_API_KEY",

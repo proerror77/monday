@@ -77,6 +77,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn test_system_runtime_build_only() {
         // 簡化測試：僅測試從 YAML 載入和構建，不涉及 async 啟動
 
@@ -184,6 +185,7 @@ risk:
     }
 
     #[test]
+    #[serial_test::serial]
     fn test_env_var_expansion() {
         // 設置測試環境變量
         std::env::set_var("TEST_API_KEY", "test_key_123");
