@@ -5,30 +5,38 @@ use crate::{
     build::BuildArtifact,
     identity,
     ontology::{
+        actions::{
+            ActionAuditRecord, ActionParams, ActionRequest, ActionStatus, ActionValidationVerdict,
+            PendingProposal, ProposalStatus,
+        },
         projection::{
             project_build_artifact, project_experience_record, project_experiment,
-            project_published_view, project_run, project_session, project_session_snapshot,
-            project_task, ObjectSearchFilter, ProjectedBatch, MAX_SEARCH_LIMIT,
+            project_published_view, project_run, project_runtime_twin_instance, project_session,
+            project_session_snapshot, project_task, ObjectSearchFilter, ProjectedBatch,
+            MAX_SEARCH_LIMIT,
         },
         schema::{
             ActionType, ExperienceRecord, InterfaceKind, LineageGraph, LinkRecord, LinkType,
             MandatoryMarking, MarkingSet, ObjectEnvelope, ObjectType, Plane, PrincipalClearance,
-            Rid, TimeSeriesBinding, TraversalBounds, TraversalDirection, SCHEMA_VERSION,
+            PrincipalRole, Rid, TimeSeriesBinding, TraversalBounds, TraversalDirection,
+            SCHEMA_VERSION,
         },
     },
     orchestrator::Task,
+    postgres::Ledger,
     research::{Experiment, Session, SessionSnapshot},
 };
-use anyhow::{ensure, Result};
+use anyhow::{bail, ensure, Result};
 use hft_cex_research_input::data::{PublishedView, Split};
 use hft_research_worker_contracts::{research::Run, task::TaskKind};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use sqlx_core::{query::query, row::Row, transaction::Transaction};
 use sqlx_postgres::{PgPool, Postgres};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 pub const ONTOLOGY_PROJECTION_MIGRATION: &str = include_str!("../../sql/ontology_projection.sql");
+pub const ONTOLOGY_ACTIONS_MIGRATION: &str = include_str!("../../sql/ontology_actions.sql");
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectionSummary {
@@ -607,5 +615,633 @@ impl OntologyLedger {
         .await?;
         tx.commit().await?;
         Ok(exp_rid)
+    }
+
+    pub async fn query_experience_bank(
+        &self,
+        clearance: &PrincipalClearance,
+        market_family: Option<&str>,
+        failure_signature: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ExperienceRecord>> {
+        clearance.validate()?;
+        ensure!(
+            (1..=MAX_SEARCH_LIMIT).contains(&limit),
+            "experience query limit must be in 1..={MAX_SEARCH_LIMIT}"
+        );
+        if !clearance.can_read(&MarkingSet::single(MandatoryMarking::DataDev)) {
+            return Ok(Vec::new());
+        }
+        let cleared = clearance.cleared_markings.as_pg_array();
+        let rows = query(
+            "SELECT document
+             FROM ontology.experience_records
+             WHERE tenant = $1
+               AND markings <@ $2::text[]
+               AND ($3::text IS NULL OR market_family = $3)
+               AND ($4::text IS NULL OR failure_signature = $4)
+             ORDER BY experience_rid ASC
+             LIMIT $5",
+        )
+        .bind(&clearance.tenant)
+        .bind(&cleared)
+        .bind(market_family)
+        .bind(failure_signature)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let doc: Value = row.get("document");
+            let rec: ExperienceRecord = serde_json::from_value(doc)?;
+            rec.validate()?;
+            out.push(rec);
+        }
+        Ok(out)
+    }
+
+    pub async fn summarize_runtime_twin(
+        &self,
+        clearance: &PrincipalClearance,
+        runtime_instance_rid: &Rid,
+    ) -> Result<Option<Value>> {
+        ensure!(
+            runtime_instance_rid.object_type() == ObjectType::RuntimeInstance,
+            "summarize_runtime_twin requires a runtime_instance RID"
+        );
+        let Some(instance) = self.get_object(clearance, runtime_instance_rid).await? else {
+            return Ok(None);
+        };
+        let ts_row = query(
+            "SELECT table_name, series_key, metric_names
+             FROM ontology.time_series_bindings
+             WHERE tenant = $1 AND rid = $2",
+        )
+        .bind(&clearance.tenant)
+        .bind(runtime_instance_rid.as_str())
+        .fetch_optional(&self.pool)
+        .await?;
+        let time_series = ts_row
+            .map(|row| TimeSeriesBinding {
+                rid: runtime_instance_rid.clone(),
+                table_name: row.get("table_name"),
+                series_key: row.get("series_key"),
+                metric_names: row.get("metric_names"),
+            })
+            .transpose_validate()?;
+        Ok(Some(json!({
+            "instance": instance,
+            "time_series": time_series,
+        })))
+    }
+
+    pub async fn list_pending_proposals(
+        &self,
+        clearance: &PrincipalClearance,
+    ) -> Result<Vec<PendingProposal>> {
+        clearance.validate()?;
+        let rows = query(
+            "SELECT proposal_id, action_type, proposer_principal_id, idempotency_key, target_rids, status, proposal_sha256, created_at_ms, payload
+             FROM ontology.pending_proposals
+             WHERE tenant = $1 AND status = 'pending'
+             ORDER BY created_at_ms DESC, proposal_id ASC
+             LIMIT 256",
+        )
+        .bind(&clearance.tenant)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let action_type_str: String = row.get("action_type");
+            let action_type = ActionType::parse(&action_type_str)?;
+            let req_markings = MarkingSet::from_iter_markings(
+                action_type.descriptor().required_markings.iter().copied(),
+            );
+            if !clearance.can_read(&req_markings) {
+                continue;
+            }
+            let target_raw: Vec<String> = row.get("target_rids");
+            let mut target_rids = Vec::with_capacity(target_raw.len());
+            let mut visible = true;
+            for raw in target_raw {
+                let rid = Rid::parse(&raw)?;
+                if self.get_object(clearance, &rid).await?.is_none() {
+                    visible = false;
+                    break;
+                }
+                target_rids.push(rid);
+            }
+            if !visible {
+                continue;
+            }
+            out.push(PendingProposal {
+                schema: SCHEMA_VERSION,
+                tenant: clearance.tenant.clone(),
+                proposal_id: row.get("proposal_id"),
+                action_type,
+                proposer_principal_id: row.get("proposer_principal_id"),
+                idempotency_key: row.get("idempotency_key"),
+                target_rids,
+                status: ProposalStatus::Pending,
+                proposal_sha256: row.get("proposal_sha256"),
+                created_at_ms: row.get("created_at_ms"),
+                payload: row.get("payload"),
+            });
+        }
+        Ok(out)
+    }
+
+    async fn fetch_existing_audit(
+        &self,
+        tenant: &str,
+        action_type: ActionType,
+        idempotency_key: &str,
+    ) -> Result<Option<ActionAuditRecord>> {
+        let row = query(
+            "SELECT action_id, principal_id, principal_role, params_sha256, status, target_rids, affected_rids, receipt_sha256, created_at_ms, payload
+             FROM ontology.action_audits
+             WHERE tenant = $1 AND action_type = $2 AND idempotency_key = $3",
+        )
+        .bind(tenant)
+        .bind(action_type.as_str())
+        .bind(idempotency_key)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let role_str: String = row.get("principal_role");
+        let principal_role: PrincipalRole = serde_json::from_value(Value::String(role_str))?;
+        let status_str: String = row.get("status");
+        let status: ActionStatus = serde_json::from_value(Value::String(status_str))?;
+        let target_raw: Vec<String> = row.get("target_rids");
+        let affected_raw: Vec<String> = row.get("affected_rids");
+        let mut target_rids = Vec::with_capacity(target_raw.len());
+        for raw in target_raw {
+            target_rids.push(Rid::parse(&raw)?);
+        }
+        let mut affected_rids = Vec::with_capacity(affected_raw.len());
+        for raw in affected_raw {
+            affected_rids.push(Rid::parse(&raw)?);
+        }
+        Ok(Some(ActionAuditRecord {
+            schema: SCHEMA_VERSION,
+            tenant: tenant.to_string(),
+            action_id: row.get("action_id"),
+            action_type,
+            principal_id: row.get("principal_id"),
+            principal_role,
+            idempotency_key: idempotency_key.to_string(),
+            params_sha256: row.get("params_sha256"),
+            status,
+            target_rids,
+            affected_rids,
+            receipt_sha256: row.get("receipt_sha256"),
+            created_at_ms: row.get("created_at_ms"),
+            payload: row.get("payload"),
+        }))
+    }
+
+    async fn check_action_preconditions(
+        &self,
+        clearance: &PrincipalClearance,
+        request: &ActionRequest,
+    ) -> Result<()> {
+        clearance.validate()?;
+        request.validate()?;
+        let action_type = request.params.action_type();
+        let target_rids = request.params.target_rids();
+
+        if let Some(existing) = self
+            .fetch_existing_audit(&clearance.tenant, action_type, &request.idempotency_key)
+            .await?
+        {
+            let params_sha = request.params_sha256()?;
+            ensure!(
+                existing.params_sha256 == params_sha
+                    && existing.principal_id == clearance.principal_id,
+                "idempotency key conflict for action {}",
+                action_type.as_str()
+            );
+            // Verify caller still holds authorization and read clearance on all targets,
+            // skipping expected_revisions so legitimate retries after a state transition succeed.
+            let mut combined_markings = MarkingSet::default();
+            for rid in &target_rids {
+                let Some(obj) = self.get_object(clearance, rid).await? else {
+                    bail!("target object missing or unauthorized");
+                };
+                combined_markings = combined_markings.union(&obj.markings);
+            }
+            if combined_markings.is_empty() {
+                combined_markings = MarkingSet::from_iter_markings(
+                    action_type.descriptor().required_markings.iter().copied(),
+                );
+            }
+            ensure!(
+                clearance.can_apply_action(action_type, &combined_markings),
+                "principal {} is not authorized to replay action {}",
+                clearance.principal_id,
+                action_type.as_str()
+            );
+            return Ok(());
+        }
+
+        let mut combined_markings = MarkingSet::default();
+        for rid in &target_rids {
+            let Some(obj) = self.get_object(clearance, rid).await? else {
+                bail!("target object missing or unauthorized");
+            };
+            combined_markings = combined_markings.union(&obj.markings);
+        }
+
+        for (rid, expected_rev) in &request.expected_revisions {
+            let Some(obj) = self.get_object(clearance, rid).await? else {
+                bail!("fenced object missing or unauthorized");
+            };
+            ensure!(
+                obj.revision == *expected_rev,
+                "optimistic revision mismatch for {}: expected {}, actual {}",
+                rid,
+                expected_rev,
+                obj.revision
+            );
+            combined_markings = combined_markings.union(&obj.markings);
+        }
+
+        if combined_markings.is_empty() {
+            combined_markings = MarkingSet::from_iter_markings(
+                action_type.descriptor().required_markings.iter().copied(),
+            );
+        }
+
+        ensure!(
+            clearance.can_apply_action(action_type, &combined_markings),
+            "principal {} is not authorized to apply action {}",
+            clearance.principal_id,
+            action_type.as_str()
+        );
+
+        match &request.params {
+            ActionParams::DistillExperienceRecord { record } => {
+                let Some(eval_obj) = self
+                    .get_object(clearance, &record.source_evaluation_rid)
+                    .await?
+                else {
+                    bail!("target object missing or unauthorized");
+                };
+                ensure!(
+                    eval_obj.markings == MarkingSet::single(MandatoryMarking::DataDev),
+                    "ACO distillation requires strictly M:DATA_DEV evaluation"
+                );
+            }
+            ActionParams::ProposeCampaignFreeze { data_view_rid, .. } => {
+                let Some(view_obj) = self.get_object(clearance, data_view_rid).await? else {
+                    bail!("target object missing or unauthorized");
+                };
+                ensure!(
+                    view_obj.markings == MarkingSet::single(MandatoryMarking::DataDev),
+                    "campaign freeze proposal requires M:DATA_DEV view"
+                );
+            }
+            ActionParams::RequestRuntimeResume { .. } => {
+                ensure!(
+                    clearance.role == PrincipalRole::HumanOperator,
+                    "runtime resume is strictly restricted to human_operator"
+                );
+            }
+            _ => {}
+        }
+
+        Ok(())
+    }
+
+    pub async fn validate_action(
+        &self,
+        clearance: &PrincipalClearance,
+        request: &ActionRequest,
+    ) -> ActionValidationVerdict {
+        let action_type = request.params.action_type();
+        let mode = request.params.execution_mode();
+        let target_rids = request.params.target_rids();
+        match self.check_action_preconditions(clearance, request).await {
+            Ok(()) => ActionValidationVerdict {
+                valid: true,
+                action_type,
+                mode,
+                target_rids,
+                rejection_reason: None,
+            },
+            Err(err) => ActionValidationVerdict {
+                valid: false,
+                action_type,
+                mode,
+                target_rids,
+                rejection_reason: Some(err.to_string()),
+            },
+        }
+    }
+
+    async fn insert_audit_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        audit: &ActionAuditRecord,
+    ) -> Result<bool> {
+        let target_strs: Vec<String> = audit
+            .target_rids
+            .iter()
+            .map(|r| r.as_str().to_string())
+            .collect();
+        let affected_strs: Vec<String> = audit
+            .affected_rids
+            .iter()
+            .map(|r| r.as_str().to_string())
+            .collect();
+        let res = query(
+            "INSERT INTO ontology.action_audits (tenant, action_id, action_type, principal_id, principal_role, idempotency_key, params_sha256, status, target_rids, affected_rids, receipt_sha256, created_at_ms, payload)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+             ON CONFLICT (tenant, action_type, idempotency_key) DO NOTHING",
+        )
+        .bind(&audit.tenant)
+        .bind(&audit.action_id)
+        .bind(audit.action_type.as_str())
+        .bind(&audit.principal_id)
+        .bind(audit.principal_role.as_str())
+        .bind(&audit.idempotency_key)
+        .bind(&audit.params_sha256)
+        .bind(audit.status.as_str())
+        .bind(&target_strs)
+        .bind(&affected_strs)
+        .bind(&audit.receipt_sha256)
+        .bind(audit.created_at_ms)
+        .bind(&audit.payload)
+        .execute(&mut **tx)
+        .await?;
+        Ok(res.rows_affected() == 1)
+    }
+
+    /// Executes an Ontology Action against PostgreSQL, delegating compute submission
+    /// and cancellation to the canonical `Ledger` so native PG admission and fencing
+    /// are never bypassed.
+    pub async fn apply_action(
+        &self,
+        research_ledger: &Ledger,
+        clearance: &PrincipalClearance,
+        request: &ActionRequest,
+        now_ms: i64,
+    ) -> Result<ActionAuditRecord> {
+        ensure!(now_ms >= 0, "invalid negative timestamp");
+        self.check_action_preconditions(clearance, request).await?;
+
+        let action_type = request.params.action_type();
+        if let Some(existing) = self
+            .fetch_existing_audit(&clearance.tenant, action_type, &request.idempotency_key)
+            .await?
+        {
+            return Ok(existing);
+        }
+
+        let params_sha256 = request.params_sha256()?;
+        let action_id = request.action_id(&clearance.tenant, &clearance.principal_id)?;
+        let target_rids = request.params.target_rids();
+        let mut affected_rids = Vec::new();
+        let mut receipt_sha256 = None;
+        let status;
+
+        // External Ledger calls (native PG admission/cancel) execute outside ontology tx;
+        // pure ontology writes (Twin, GateVerdict, Proposals, ACO) commit atomically with their audit row.
+        let mut tx = self.pool.begin().await?;
+
+        // Re-verify optimistic revision fences under row locks inside the transaction.
+        let cleared = clearance.cleared_markings.as_pg_array();
+        for (rid, expected_rev) in &request.expected_revisions {
+            let row = query(
+                "SELECT revision FROM ontology.objects
+                 WHERE tenant = $1 AND rid = $2 AND markings <@ $3::text[]
+                 FOR UPDATE",
+            )
+            .bind(&clearance.tenant)
+            .bind(rid.as_str())
+            .bind(&cleared)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some(row) = row else {
+                bail!("fenced object missing or unauthorized");
+            };
+            let current_rev: i64 = row.get("revision");
+            ensure!(
+                current_rev == *expected_rev,
+                "optimistic revision mismatch for {}: expected {}, actual {}",
+                rid,
+                expected_rev,
+                current_rev
+            );
+        }
+
+        match &request.params {
+            ActionParams::SubmitResearchRun {
+                request_sha256,
+                run_rid,
+                data_view_rid,
+            } => {
+                // Delegate strictly through native PG admission; Ontology never bypasses admissions.
+                let spec = research_ledger
+                    .approved_request(&clearance.tenant, request_sha256)
+                    .await?;
+                ensure!(
+                    spec.run_manifest_sha256 == run_rid.identity()
+                        && spec.view_manifest_sha256 == data_view_rid.identity(),
+                    "approved request does not match declared run_rid/data_view_rid"
+                );
+                let task_id = research_ledger
+                    .submit(&clearance.tenant, &request.idempotency_key, spec)
+                    .await?;
+                affected_rids.push(Rid::new(ObjectType::ComputeTask, &task_id)?);
+                receipt_sha256 = Some(request_sha256.clone());
+                status = ActionStatus::Applied;
+            }
+            ActionParams::CancelComputeTask { task_rid, .. } => {
+                research_ledger.cancel(task_rid.identity()).await?;
+                affected_rids.push(task_rid.clone());
+                status = ActionStatus::Applied;
+            }
+            ActionParams::DistillExperienceRecord { record } => {
+                let batch = project_experience_record(&clearance.tenant, record, now_ms)?;
+                let exp_rid = batch.objects[0].rid.clone();
+                let markings = record.markings.as_pg_array();
+                let doc = serde_json::to_value(record)?;
+                for obj in &batch.objects {
+                    Self::upsert_object_tx(&mut tx, obj).await?;
+                }
+                for link in &batch.links {
+                    Self::upsert_link_tx(&mut tx, link).await?;
+                }
+                query(
+                    "INSERT INTO ontology.experience_records (tenant, experience_rid, market_family, failure_signature, source_evaluation_rid, dataset_sha256, protocol_sha256, markings, document)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                     ON CONFLICT (tenant, experience_rid) DO NOTHING",
+                )
+                .bind(&clearance.tenant)
+                .bind(exp_rid.as_str())
+                .bind(&record.market_family)
+                .bind(&record.failure_signature)
+                .bind(record.source_evaluation_rid.as_str())
+                .bind(&record.dataset_sha256)
+                .bind(&record.protocol_sha256)
+                .bind(&markings)
+                .bind(&doc)
+                .execute(&mut *tx)
+                .await?;
+                receipt_sha256 = Some(exp_rid.identity().to_string());
+                affected_rids.push(exp_rid);
+                status = ActionStatus::Settled;
+            }
+            ActionParams::RecordRuntimeTwinSnapshot { snapshot } => {
+                let batch = project_runtime_twin_instance(&clearance.tenant, snapshot)?;
+                for obj in &batch.objects {
+                    affected_rids.push(obj.rid.clone());
+                    Self::upsert_object_tx(&mut tx, obj).await?;
+                }
+                for link in &batch.links {
+                    Self::upsert_link_tx(&mut tx, link).await?;
+                }
+                for ts in &batch.time_series {
+                    Self::upsert_ts_tx(&mut tx, &clearance.tenant, ts).await?;
+                }
+                status = ActionStatus::Settled;
+            }
+            ActionParams::RecordGateVerdict {
+                release_unit_rid,
+                gate_verdict_sha256,
+                passed,
+                summary,
+            } => {
+                let gate_rid = Rid::new(ObjectType::GateVerdict, gate_verdict_sha256)?;
+                let ops_marking = MarkingSet::single(MandatoryMarking::OpsRelease);
+                let rel_obj = self
+                    .get_object(clearance, release_unit_rid)
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("target object missing or unauthorized"))?;
+                let gate_obj = ObjectEnvelope {
+                    schema: SCHEMA_VERSION,
+                    rid: gate_rid.clone(),
+                    object_type: ObjectType::GateVerdict,
+                    plane: Plane::Operations,
+                    tenant: clearance.tenant.clone(),
+                    interfaces: BTreeSet::from([InterfaceKind::ContentAddressedArtifact]),
+                    markings: ops_marking.clone(),
+                    content_sha256: Some(gate_verdict_sha256.clone()),
+                    revision: 0,
+                    observed_at_ms: now_ms,
+                    properties: json!({
+                        "release_unit_rid": release_unit_rid.as_str(),
+                        "gate_verdict_sha256": gate_verdict_sha256,
+                        "passed": passed,
+                        "summary": summary,
+                    }),
+                };
+                let link = LinkRecord {
+                    schema: SCHEMA_VERSION,
+                    from_rid: release_unit_rid.clone(),
+                    link_type: LinkType::CheckedBy,
+                    to_rid: gate_rid.clone(),
+                    tenant: clearance.tenant.clone(),
+                    markings: rel_obj.markings.union(&ops_marking),
+                    created_at_ms: now_ms,
+                };
+                Self::upsert_object_tx(&mut tx, &gate_obj).await?;
+                Self::upsert_link_tx(&mut tx, &link).await?;
+                receipt_sha256 = Some(gate_verdict_sha256.clone());
+                affected_rids.push(gate_rid);
+                status = ActionStatus::Settled;
+            }
+            ActionParams::ProposeCampaignFreeze { .. } | ActionParams::ProposePromotion { .. } => {
+                let target_strs: Vec<String> =
+                    target_rids.iter().map(|r| r.as_str().to_string()).collect();
+                let payload = serde_json::to_value(&request.params)?;
+                query(
+                    "INSERT INTO ontology.pending_proposals (tenant, proposal_id, action_type, proposer_principal_id, idempotency_key, target_rids, status, proposal_sha256, created_at_ms, payload)
+                     VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8, $9)
+                     ON CONFLICT (tenant, action_type, idempotency_key) DO NOTHING",
+                )
+                .bind(&clearance.tenant)
+                .bind(&action_id)
+                .bind(action_type.as_str())
+                .bind(&clearance.principal_id)
+                .bind(&request.idempotency_key)
+                .bind(&target_strs)
+                .bind(&params_sha256)
+                .bind(now_ms)
+                .bind(&payload)
+                .execute(&mut *tx)
+                .await?;
+                receipt_sha256 = Some(params_sha256.clone());
+                status = ActionStatus::PendingApproval;
+            }
+            ActionParams::RequestRuntimePause {
+                runtime_instance_rid,
+                ..
+            } => {
+                affected_rids.push(runtime_instance_rid.clone());
+                status = ActionStatus::Applied;
+            }
+            ActionParams::RequestRuntimeResume {
+                runtime_instance_rid,
+                approval_receipt_sha256,
+                ..
+            } => {
+                receipt_sha256 = Some(approval_receipt_sha256.clone());
+                affected_rids.push(runtime_instance_rid.clone());
+                status = ActionStatus::Applied;
+            }
+        }
+
+        let audit = ActionAuditRecord {
+            schema: SCHEMA_VERSION,
+            tenant: clearance.tenant.clone(),
+            action_id,
+            action_type,
+            principal_id: clearance.principal_id.clone(),
+            principal_role: clearance.role,
+            idempotency_key: request.idempotency_key.clone(),
+            params_sha256: params_sha256.clone(),
+            status,
+            target_rids,
+            affected_rids,
+            receipt_sha256,
+            created_at_ms: now_ms,
+            payload: serde_json::to_value(&request.params)?,
+        };
+
+        let inserted = Self::insert_audit_tx(&mut tx, &audit).await?;
+        if inserted {
+            tx.commit().await?;
+            Ok(audit)
+        } else {
+            tx.rollback().await?;
+            let existing = self
+                .fetch_existing_audit(&clearance.tenant, action_type, &request.idempotency_key)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("concurrent audit conflict disappeared"))?;
+            ensure!(
+                existing.params_sha256 == params_sha256
+                    && existing.principal_id == clearance.principal_id,
+                "concurrent idempotency key conflict for action {}",
+                action_type.as_str()
+            );
+            Ok(existing)
+        }
+    }
+}
+
+trait TransposeValidate {
+    fn transpose_validate(self) -> Result<Option<TimeSeriesBinding>>;
+}
+
+impl TransposeValidate for Option<TimeSeriesBinding> {
+    fn transpose_validate(self) -> Result<Option<TimeSeriesBinding>> {
+        if let Some(ref ts) = self {
+            ts.validate()?;
+        }
+        Ok(self)
     }
 }
