@@ -88,12 +88,24 @@ struct Cli {
     /// Maximum concurrent open positions + active entry chases.
     #[arg(long, default_value_t = DEFAULT_MAX_CONCURRENT)]
     max_concurrent: usize,
+    /// Maximum concurrent open positions + active entries on the SAME side (prevents stacking correlated directional bets).
+    #[arg(long, default_value_t = 3)]
+    max_same_side: usize,
     /// Portfolio net directional exposure cap |Long - Short| as multiple of live equity.
     #[arg(long, default_value_t = 1.8)]
     max_net_exposure_ratio: f64,
     /// Maximum allowed L1 spread (bps) for opening a new Crypto position (2x relaxed for ZeroFee).
     #[arg(long, default_value_t = 3.0)]
     max_entry_spread_bps: f64,
+    /// Maximum allowed 1-minute volatility (bps) for opening a new Crypto position (avoids <2.5-sigma SL whipsaw).
+    #[arg(long, default_value_t = 26.0)]
+    max_entry_vol_1m_bps: f64,
+    /// BTC 5-minute macro impulse guard (bps): blocks counter-trend alt entries when |BTC 5m ret| >= threshold (0 = disabled).
+    #[arg(long, default_value_t = 35.0)]
+    btc_guard_5m_bps: f64,
+    /// BTC 15-minute macro impulse guard (bps): blocks counter-trend alt entries when |BTC 15m ret| >= threshold (0 = disabled).
+    #[arg(long, default_value_t = 60.0)]
+    btc_guard_15m_bps: f64,
     /// Per-symbol UTC daily realized loss threshold to cut sizing to 0.5x.
     #[arg(long, default_value_t = 2.0)]
     symbol_daily_shrink_usd: f64,
@@ -426,6 +438,143 @@ fn net_directional_room_usd(net_signed: f64, side: Side, max_net_usd: f64) -> f6
     } else {
         (max_net_usd + net_signed).max(0.0)
     }
+}
+
+/// Count currently open positions and resting entry orders on `side`.
+fn count_same_side_active(venue_state: &VenueReconciledState, side: Side) -> usize {
+    let pos_cnt = venue_state
+        .positions
+        .values()
+        .filter(|p| {
+            (side == Side::Buy && p.signed_qty > 1e-12)
+                || (side == Side::Sell && p.signed_qty < -1e-12)
+        })
+        .count();
+    let ord_cnt = venue_state
+        .open_orders
+        .iter()
+        .filter(|o| !o.reduce_only && o.side == side && o.leaves_qty > 0.0)
+        .count();
+    pos_cnt + ord_cnt
+}
+
+/// Compute BTC rolling return (in bps) over `lookback_ms` from 1s sampled `(ts_ms, price)` ring.
+fn rolling_return_bps(ring: &VecDeque<(u64, f64)>, now_ms: u64, lookback_ms: u64) -> f64 {
+    let Some(&(_, cur_px)) = ring.back() else {
+        return 0.0;
+    };
+    if cur_px <= 0.0 {
+        return 0.0;
+    }
+    let target_ts = now_ms.saturating_sub(lookback_ms);
+    // Find earliest point at or after target_ts (require at least 60% of window populated)
+    let Some(&(first_ts, _)) = ring.front() else {
+        return 0.0;
+    };
+    if now_ms.saturating_sub(first_ts) < (lookback_ms * 6 / 10) {
+        return 0.0;
+    }
+    for &(t, px) in ring {
+        if t >= target_ts && px > 0.0 {
+            return (cur_px / px - 1.0) * 10_000.0;
+        }
+    }
+    0.0
+}
+
+/// Macro BTC waterfall/squeeze guard: blocks counter-trend alt entries during sharp BTC moves.
+fn btc_allows_entry_side(
+    btc_ret_5m_bps: f64,
+    btc_ret_15m_bps: f64,
+    side: Side,
+    lim_5m_bps: f64,
+    lim_15m_bps: f64,
+) -> bool {
+    let dump_5m = lim_5m_bps > 0.0 && btc_ret_5m_bps <= -lim_5m_bps;
+    let dump_15m = lim_15m_bps > 0.0 && btc_ret_15m_bps <= -lim_15m_bps;
+    let pump_5m = lim_5m_bps > 0.0 && btc_ret_5m_bps >= lim_5m_bps;
+    let pump_15m = lim_15m_bps > 0.0 && btc_ret_15m_bps >= lim_15m_bps;
+    match side {
+        Side::Buy => !(dump_5m || dump_15m),
+        Side::Sell => !(pump_5m || pump_15m),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CryptoExitDecision {
+    Hold,
+    MakerChase(String),
+    UrgentIoc(String),
+}
+
+/// Deterministic Crypto exit engine with Hard-SL, tightened Trailing-TP, and Profit Breakeven Lock.
+fn eval_crypto_exit_decision(
+    vol_1m: f64,
+    upnl_bps: f64,
+    peak_upnl_bps: f64,
+    age_ms: u64,
+    side_s: f64,
+    u_hat: f64,
+) -> (CryptoExitDecision, String) {
+    let hard_sl = (2.8 * vol_1m).clamp(24.0, 65.0);
+    let be_arm = (1.6 * vol_1m).clamp(24.0, 40.0);
+    let trail_arm = (2.6 * vol_1m).clamp(24.0, 55.0);
+    let giveback = (0.32 * peak_upnl_bps).clamp(10.0, 28.0);
+    let note = format!("SL -{hard_sl:.0}bp | BE +{be_arm:.0}bp | Trail +{trail_arm:.0}bp");
+
+    if upnl_bps <= -hard_sl {
+        return (
+            CryptoExitDecision::UrgentIoc(format!(
+                "Crypto硬止损触发({upnl_bps:+.1}bp <= -{hard_sl:.1}bp)"
+            )),
+            note,
+        );
+    }
+    if peak_upnl_bps >= trail_arm && upnl_bps <= peak_upnl_bps - giveback {
+        if upnl_bps <= 5.0 {
+            return (
+                CryptoExitDecision::UrgentIoc(format!(
+                    "Crypto移动止盈保底IOC(峰值{peak_upnl_bps:+.1}bp 回撤至{upnl_bps:+.1}bp)"
+                )),
+                note,
+            );
+        }
+        return (
+            CryptoExitDecision::MakerChase(format!(
+                "Crypto移动止盈Maker追单(峰值{peak_upnl_bps:+.1}bp 回撤至{upnl_bps:+.1}bp)"
+            )),
+            note,
+        );
+    }
+    if peak_upnl_bps >= be_arm && upnl_bps <= 8.0 {
+        if upnl_bps <= 2.0 {
+            return (
+                CryptoExitDecision::UrgentIoc(format!(
+                    "Crypto盈利保本IOC(峰值{peak_upnl_bps:+.1}bp 回撤至{upnl_bps:+.1}bp)"
+                )),
+                note,
+            );
+        }
+        return (
+            CryptoExitDecision::MakerChase(format!(
+                "Crypto盈利保本Maker追单(峰值{peak_upnl_bps:+.1}bp 回撤至{upnl_bps:+.1}bp)"
+            )),
+            note,
+        );
+    }
+    if age_ms >= MAX_HOLD_MS {
+        return (
+            CryptoExitDecision::MakerChase("达到20分钟最大持仓超时平仓".into()),
+            note,
+        );
+    }
+    if age_ms >= 90_000 && ((side_s > 0.0 && u_hat <= -0.95) || (side_s < 0.0 && u_hat >= 0.95)) {
+        return (
+            CryptoExitDecision::MakerChase(format!("GRU信号强反转(u={u_hat:+.2})Maker平仓")),
+            note,
+        );
+    }
+    (CryptoExitDecision::Hold, note)
 }
 
 fn calc_spread_bps(bbo: Option<(i64, f64, i64, f64)>, tick_size: f64) -> f64 {
@@ -1422,6 +1571,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut bid_buf = Vec::with_capacity(256);
     let mut ask_buf = Vec::with_capacity(256);
+    let mut btc_price_ring: VecDeque<(u64, f64)> = VecDeque::with_capacity(1024);
 
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -1615,6 +1765,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 qty,
                                 is_buyer_maker,
                             });
+                        }
+                        if sym == "BTCUSDT" && price > 0.0 {
+                            let push_now = btc_price_ring
+                                .back()
+                                .map(|&(last_t, _)| ts_ms.saturating_sub(last_t) >= 1_000)
+                                .unwrap_or(true);
+                            if push_now {
+                                btc_price_ring.push_back((ts_ms, price));
+                                while btc_price_ring
+                                    .front()
+                                    .map(|&(t0, _)| ts_ms.saturating_sub(t0) > 1_000_000)
+                                    .unwrap_or(false)
+                                {
+                                    btc_price_ring.pop_front();
+                                }
+                            }
                         }
                         if let Some(targets) = lead_routes.get(&sym) {
                             for tgt in targets {
@@ -1901,33 +2067,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                             match st.track {
                                 TrackKind::Crypto => {
-                                    let hard_sl = (2.8 * vol_1m).clamp(24.0, 65.0);
-                                    let trail_arm = (3.0 * vol_1m).clamp(24.0, 75.0);
-                                    let giveback = (0.35 * st.peak_upnl_bps).max(10.0);
-                                    st.last_exit_note = format!("HardSL -{hard_sl:.0}bp | Trail +{trail_arm:.0}bp");
-                                    if upnl_bps <= -hard_sl {
-                                        urgent_ioc_reason = Some(format!("Crypto硬止损触发({upnl_bps:+.1}bp <= -{hard_sl:.1}bp)"));
-                                    } else if st.peak_upnl_bps >= trail_arm
-                                        && upnl_bps <= st.peak_upnl_bps - giveback
-                                    {
-                                        if upnl_bps <= 5.0 {
-                                            urgent_ioc_reason = Some(format!(
-                                                "Crypto移动止盈保底IOC(峰值{:+.1}bp 回撤至{:+.1}bp)",
-                                                st.peak_upnl_bps, upnl_bps
-                                            ));
-                                        } else {
-                                            start_maker_exit_reason = Some(format!(
-                                                "Crypto移动止盈Maker追单(峰值{:+.1}bp 回撤至{:+.1}bp)",
-                                                st.peak_upnl_bps, upnl_bps
-                                            ));
+                                    let (decision, note) = eval_crypto_exit_decision(
+                                        vol_1m,
+                                        upnl_bps,
+                                        st.peak_upnl_bps,
+                                        age_ms,
+                                        side_s,
+                                        u_hat,
+                                    );
+                                    st.last_exit_note = note;
+                                    match decision {
+                                        CryptoExitDecision::UrgentIoc(r) => {
+                                            urgent_ioc_reason = Some(r);
                                         }
-                                    } else if age_ms >= MAX_HOLD_MS {
-                                        start_maker_exit_reason = Some("达到20分钟最大持仓超时平仓".into());
-                                    } else if age_ms >= 90_000
-                                        && ((side_s > 0.0 && u_hat <= -0.95)
-                                            || (side_s < 0.0 && u_hat >= 0.95))
-                                    {
-                                        start_maker_exit_reason = Some(format!("GRU信号强反转(u={u_hat:+.2})Maker平仓"));
+                                        CryptoExitDecision::MakerChase(r) => {
+                                            start_maker_exit_reason = Some(r);
+                                        }
+                                        CryptoExitDecision::Hold => {}
                                     }
                                 }
                                 TrackKind::ZeroFee => {
@@ -2163,6 +2319,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         TrackKind::ZeroFee => cli.max_entry_spread_bps * 2.0,
                     };
                     let spread_ok = max_sp <= 0.0 || (spread_bps > 0.0 && spread_bps <= max_sp);
+                    let vol_ok = st.track != TrackKind::Crypto
+                        || cli.max_entry_vol_1m_bps <= 0.0
+                        || vol_1m <= cli.max_entry_vol_1m_bps;
+                    let side = if u_hat >= 0.0 { Side::Buy } else { Side::Sell };
+                    let same_side_ok = cli.max_same_side == 0
+                        || count_same_side_active(&venue_state, side) < cli.max_same_side;
+                    let btc_ret_5m = rolling_return_bps(&btc_price_ring, ts, 300_000);
+                    let btc_ret_15m = rolling_return_bps(&btc_price_ring, ts, 900_000);
+                    let btc_ok = st.track != TrackKind::Crypto
+                        || btc_allows_entry_side(
+                            btc_ret_5m,
+                            btc_ret_15m,
+                            side,
+                            cli.btc_guard_5m_bps,
+                            cli.btc_guard_15m_bps,
+                        );
                     let sym_throttle = SymbolRiskThrottle::from_daily_pnl(
                         st.daily_realized_pnl_usd,
                         cli.symbol_daily_shrink_usd,
@@ -2172,13 +2344,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         && st.hub.grid_secs_elapsed >= cli.warmup_secs
                         && gate_open
                         && spread_ok
+                        && vol_ok
+                        && same_side_ok
+                        && btc_ok
                         && sym_throttle != SymbolRiskThrottle::Halted
                         && cooldown_ok
                         && st.active_chase.is_none()
                         && (venue_state.positions.len() + active_entries)
                             < cli.max_concurrent.max(1)
                     {
-                        let side = if u_hat >= 0.0 { Side::Buy } else { Side::Sell };
                         st.active_chase = Some(ActiveChase {
                             side,
                             reduce_only: false,
@@ -2711,5 +2885,38 @@ mod tests {
             SymbolRiskThrottle::from_daily_pnl(-4.1, 2.0, 4.0),
             SymbolRiskThrottle::Halted
         );
+    }
+
+    #[test]
+    fn btc_macro_guard_blocks_counter_trend_only() {
+        // BTC dumping -40bp in 5m -> block Long, allow Short
+        assert!(!btc_allows_entry_side(-40.0, -20.0, Side::Buy, 35.0, 60.0));
+        assert!(btc_allows_entry_side(-40.0, -20.0, Side::Sell, 35.0, 60.0));
+        // BTC ripping +65bp in 15m -> block Short, allow Long
+        assert!(btc_allows_entry_side(10.0, 65.0, Side::Buy, 35.0, 60.0));
+        assert!(!btc_allows_entry_side(10.0, 65.0, Side::Sell, 35.0, 60.0));
+        // Normal chop -> both allowed
+        assert!(btc_allows_entry_side(-15.0, 20.0, Side::Buy, 35.0, 60.0));
+        assert!(btc_allows_entry_side(-15.0, 20.0, Side::Sell, 35.0, 60.0));
+    }
+
+    #[test]
+    fn crypto_exit_locks_breakeven_and_tightened_trail_profit() {
+        // ZEC-style case: vol_1m=23bp -> trail_arm capped at 55bp (not 69bp!).
+        // Peak +67.9bp pulling back to +45bp triggers Maker trailing exit instead of giving it all back!
+        let (dec, _) = eval_crypto_exit_decision(23.0, 45.0, 67.9, 120_000, 1.0, 0.2);
+        assert!(matches!(dec, CryptoExitDecision::MakerChase(_)), "got {dec:?}");
+
+        // Breakeven lock: vol_1m=20bp -> be_arm=32bp. Peak +38bp pulling back to +7bp triggers Maker BE exit!
+        let (dec_be_mkr, _) = eval_crypto_exit_decision(20.0, 7.0, 38.0, 120_000, 1.0, 0.2);
+        assert!(matches!(dec_be_mkr, CryptoExitDecision::MakerChase(_)), "got {dec_be_mkr:?}");
+
+        // Pullback to +1.5bp triggers urgent IOC so winner never flips negative!
+        let (dec_be_ioc, _) = eval_crypto_exit_decision(20.0, 1.5, 38.0, 120_000, 1.0, 0.2);
+        assert!(matches!(dec_be_ioc, CryptoExitDecision::UrgentIoc(_)), "got {dec_be_ioc:?}");
+
+        // Normal healthy trade (+20bp, peak +25bp, vol=20bp -> be_arm=32bp) keeps holding
+        let (dec_hold, _) = eval_crypto_exit_decision(20.0, 20.0, 25.0, 120_000, 1.0, 0.2);
+        assert_eq!(dec_hold, CryptoExitDecision::Hold);
     }
 }
