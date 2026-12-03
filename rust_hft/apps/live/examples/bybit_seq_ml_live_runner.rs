@@ -2205,6 +2205,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     .iter()
                                     .find(|o| o.symbol == sym && !o.reduce_only)
                                     .cloned();
+                                if ch.last_requote_ms > 0 && existing.is_none() {
+                                    // We already placed an entry order in this chase and it disappeared from open_orders
+                                    // without us cancelling it (either filled in a split reconcile snapshot or PostOnly-cancelled).
+                                    // Terminate chase and wait >=2 reconcile cycles so we can NEVER double-fill!
+                                    st.active_chase = None;
+                                    st.entry_requote_blocked_until_ms = ts + 8_000;
+                                    continue;
+                                }
                                 let need_replace = match existing {
                                     None => true,
                                     Some(ref o) => {

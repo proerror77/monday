@@ -615,6 +615,42 @@ impl BybitLinearPerpClient {
             .and_then(pf)
             .unwrap_or(equity);
 
+        // Query open_orders BEFORE positions so an order filling between the two REST calls
+        // can NEVER disappear from both snapshots simultaneously (eliminates split-snapshot 0/0 blind spot).
+        let ord_v = self
+            .signed_get("/v5/order/realtime", "category=linear&settleCoin=USDT&limit=50")
+            .await?;
+        let mut open_orders = Vec::new();
+        if let Some(arr) = ord_v["result"]["list"].as_array() {
+            for o in arr {
+                let Some(sym) = o.get("symbol").and_then(|s| s.as_str()) else {
+                    continue;
+                };
+                let Some(oid) = o.get("orderId").and_then(|s| s.as_str()) else {
+                    continue;
+                };
+                let side = match o.get("side").and_then(|s| s.as_str()) {
+                    Some("Buy") => Side::Buy,
+                    Some("Sell") => Side::Sell,
+                    _ => continue,
+                };
+                open_orders.push(ReconciledOpenOrder {
+                    order_id: oid.to_string(),
+                    order_link_id: o
+                        .get("orderLinkId")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    symbol: sym.to_string(),
+                    side,
+                    price: o.get("price").and_then(pf).unwrap_or(0.0),
+                    qty: o.get("qty").and_then(pf).unwrap_or(0.0),
+                    leaves_qty: o.get("leavesQty").and_then(pf).unwrap_or(0.0),
+                    reduce_only: o.get("reduceOnly").and_then(|b| b.as_bool()).unwrap_or(false),
+                });
+            }
+        }
+
         let pos_v = self
             .signed_get("/v5/position/list", "category=linear&settleCoin=USDT&limit=50")
             .await?;
@@ -650,40 +686,6 @@ impl BybitLinearPerpClient {
                         unrealized_pnl_usd: p.get("unrealisedPnl").and_then(pf).unwrap_or(0.0),
                     },
                 );
-            }
-        }
-
-        let ord_v = self
-            .signed_get("/v5/order/realtime", "category=linear&settleCoin=USDT&limit=50")
-            .await?;
-        let mut open_orders = Vec::new();
-        if let Some(arr) = ord_v["result"]["list"].as_array() {
-            for o in arr {
-                let Some(sym) = o.get("symbol").and_then(|s| s.as_str()) else {
-                    continue;
-                };
-                let Some(oid) = o.get("orderId").and_then(|s| s.as_str()) else {
-                    continue;
-                };
-                let side = match o.get("side").and_then(|s| s.as_str()) {
-                    Some("Buy") => Side::Buy,
-                    Some("Sell") => Side::Sell,
-                    _ => continue,
-                };
-                open_orders.push(ReconciledOpenOrder {
-                    order_id: oid.to_string(),
-                    order_link_id: o
-                        .get("orderLinkId")
-                        .and_then(|s| s.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                    symbol: sym.to_string(),
-                    side,
-                    price: o.get("price").and_then(pf).unwrap_or(0.0),
-                    qty: o.get("qty").and_then(pf).unwrap_or(0.0),
-                    leaves_qty: o.get("leavesQty").and_then(pf).unwrap_or(0.0),
-                    reduce_only: o.get("reduceOnly").and_then(|b| b.as_bool()).unwrap_or(false),
-                });
             }
         }
 
