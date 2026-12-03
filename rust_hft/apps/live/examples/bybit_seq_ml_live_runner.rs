@@ -702,9 +702,50 @@ fn calc_spread_bps(bbo: Option<(i64, f64, i64, f64)>, tick_size: f64) -> f64 {
     0.0
 }
 
-/// Tick-aware entry spread check matching backtester parity (`max_sp.max(2.2 * tick_bps)`),
-/// so liquid symbols whose 1-tick spread is 3–4.5 bps (e.g. ONDO/1000PEPE/WLD/STRK/ATOM)
-/// are not falsely blocked while genuinely gapped orderbooks (>= 3 ticks) stay blocked.
+/// Portfolio-level same-side Hard-SL wave guard:
+/// If >= 2 positions on the SAME side hit Hard-SL within 5 minutes (e.g. a correlated waterfall crash),
+/// pause new entries on that exact side for 3 minutes while allowing opposite-side entries normally.
+#[derive(Debug, Default)]
+struct SideSlWaveGuard {
+    long_sl_ms: VecDeque<u64>,
+    short_sl_ms: VecDeque<u64>,
+    long_cooldown_until_ms: u64,
+    short_cooldown_until_ms: u64,
+}
+
+impl SideSlWaveGuard {
+    fn record_hard_sl(&mut self, side_s: f64, ts_ms: u64) -> Option<u64> {
+        const WINDOW_MS: u64 = 300_000;
+        const COOLDOWN_MS: u64 = 180_000;
+        let (q, cd) = if side_s > 0.0 {
+            (&mut self.long_sl_ms, &mut self.long_cooldown_until_ms)
+        } else {
+            (&mut self.short_sl_ms, &mut self.short_cooldown_until_ms)
+        };
+        while q.front().map(|&t| ts_ms.saturating_sub(t) > WINDOW_MS).unwrap_or(false) {
+            q.pop_front();
+        }
+        q.push_back(ts_ms);
+        if q.len() >= 2 {
+            let until = ts_ms.saturating_add(COOLDOWN_MS);
+            *cd = (*cd).max(until);
+            Some(*cd)
+        } else {
+            None
+        }
+    }
+
+    fn allows_side(&self, side: Side, ts_ms: u64) -> bool {
+        match side {
+            Side::Buy => ts_ms >= self.long_cooldown_until_ms,
+            Side::Sell => ts_ms >= self.short_cooldown_until_ms,
+        }
+    }
+}
+
+/// Tick-aware entry spread check matching backtester parity (`max_sp.max((2.2 * tick_bps).min(6.0))`),
+/// so tight 1-tick liquid symbols (3–4.5 bp like ONDO/1000PEPE/WLD/STRK) pass while coarse-tick
+/// wide-spread books (>= 6.0 bp like 9bp ATOM) or gapped books (>= 3 ticks) stay blocked.
 fn tick_aware_spread_ok(spread_bps: f64, mid: f64, tick_size: f64, max_sp_bps: f64) -> bool {
     if max_sp_bps <= 0.0 {
         return true;
@@ -713,7 +754,7 @@ fn tick_aware_spread_ok(spread_bps: f64, mid: f64, tick_size: f64, max_sp_bps: f
         return false;
     }
     let tick_bps = (tick_size / mid) * 10_000.0;
-    let eff_max = max_sp_bps.max(2.2 * tick_bps);
+    let eff_max = max_sp_bps.max((2.2 * tick_bps).min(6.0));
     spread_bps <= eff_max
 }
 
@@ -1705,6 +1746,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut bid_buf = Vec::with_capacity(256);
     let mut ask_buf = Vec::with_capacity(256);
     let mut btc_price_ring: VecDeque<(u64, f64)> = VecDeque::with_capacity(1024);
+    let mut sl_wave_guard = SideSlWaveGuard::default();
 
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -1982,10 +2024,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .map(|p| p.unrealized_pnl_usd)
                             .sum();
                         let eq_jump = venue_state.current_equity_usd - prev_eq;
-                        if prev_eq > 0.0 && eq_jump >= 25.0 && (eq_jump - (cur_upl - prev_upl)).abs() >= 20.0 {
+                        if prev_eq > 0.0 && eq_jump >= 15.0 && (eq_jump - (cur_upl - prev_upl)).abs() >= 12.0 {
                             if let Some(a) = venue_state.anchor_equity_usd.as_mut() {
                                 *a += eq_jump;
                             }
+                            venue_state.peak_equity_usd = venue_state
+                                .peak_equity_usd
+                                .max(venue_state.current_equity_usd);
                             venue_state.session_pnl_usd = venue_state.current_equity_usd
                                 - venue_state.anchor_equity_usd.unwrap_or(venue_state.current_equity_usd);
                             push_audit(
@@ -2328,6 +2373,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     st.pos_first_seen_ms = None;
                                     st.peak_upnl_bps = 0.0;
                                     st.last_trade_close_ms = ts;
+                                    if reason.contains("硬止损") {
+                                        if let Some(until_ms) = sl_wave_guard.record_hard_sl(side_s, ts) {
+                                            let dir_lbl = if side_s > 0.0 { "多头Buy" } else { "空头Sell" };
+                                            push_audit(
+                                                &ui,
+                                                &cli.audit_jsonl,
+                                                json!({
+                                                    "event": "SIDE_HARD_SL_WAVE_COOLDOWN",
+                                                    "ts_ms": ts, "ts_iso": fmt_iso_ms(ts),
+                                                    "symbol": sym,
+                                                    "cooldown_until_iso": fmt_iso_ms(until_ms),
+                                                    "summary": format!("5分钟内{}连续触发2笔硬止损（瀑布保护），暂停该方向开新仓3分钟", dir_lbl),
+                                                }),
+                                            )
+                                            .await;
+                                        }
+                                    }
                                 }
                                 continue;
                             }
@@ -2545,6 +2607,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let side = if u_hat >= 0.0 { Side::Buy } else { Side::Sell };
                     let same_side_ok = cli.max_same_side == 0
                         || count_same_side_active(&venue_state, side) < cli.max_same_side;
+                    let sl_wave_ok = sl_wave_guard.allows_side(side, ts);
                     let btc_ret_5m = rolling_return_bps(&btc_price_ring, ts, 300_000);
                     let btc_ret_15m = rolling_return_bps(&btc_price_ring, ts, 900_000);
                     let btc_ok = st.track != TrackKind::Crypto
@@ -2566,6 +2629,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         && spread_ok
                         && vol_ok
                         && same_side_ok
+                        && sl_wave_ok
                         && btc_ok
                         && sym_throttle != SymbolRiskThrottle::Halted
                         && cooldown_ok
@@ -3188,6 +3252,23 @@ mod tests {
         // Narrow-tick coin (ETH mid=3000, tick=0.01 -> 0.03bp): max_sp=5.0 blocks 6.0bp gap cleanly.
         assert!(tick_aware_spread_ok(1.2, 3000.0, 0.01, 5.0));
         assert!(!tick_aware_spread_ok(6.0, 3000.0, 0.01, 5.0));
+        // Coarse-tick coin (ATOM mid=1.102, tick=0.001 -> 9.07bp 1-tick spread): hard-capped at 6.0bp!
+        assert!(!tick_aware_spread_ok(9.07, 1.102, 0.001, 5.0));
+    }
+
+    #[test]
+    fn side_sl_wave_guard_pauses_only_crashing_side_for_3_minutes() {
+        let mut g = SideSlWaveGuard::default();
+        assert!(g.allows_side(Side::Buy, 1_000_000));
+        // First Long SL -> still allowed
+        assert!(g.record_hard_sl(1.0, 1_000_000).is_none());
+        assert!(g.allows_side(Side::Buy, 1_010_000));
+        // Second Long SL within 5m -> blocks Buy for 3m, still allows Sell!
+        assert!(g.record_hard_sl(1.0, 1_060_000).is_some());
+        assert!(!g.allows_side(Side::Buy, 1_120_000));
+        assert!(g.allows_side(Side::Sell, 1_120_000));
+        // After 3 minutes (1_060_000 + 180_000 = 1_240_000) -> Buy allowed again
+        assert!(g.allows_side(Side::Buy, 1_240_000));
     }
 
     #[test]
