@@ -14,10 +14,12 @@ Current architecture and ADRs live in:
 - [AX agent execution ADR](../architecture/ADR-0003-ax-agent-execution.md)
   records the 2026-09-25 decision not to adopt AX. Parallel slices use
   `task-batch`. The [workflow](ax-workflow.md) remains the research handoff.
-- [Monday V3 Ontology ADR](../architecture/ADR-0004-monday-v3-palantir-ontology-architecture.md)
-  defines the dual-tier Palantir-style Ontology control plane (Semantic,
-  Kinetic, Dynamic AI Gateway, Mandatory Markings, and off-hot-path Runtime
-  Digital Twin) while preserving Monday's deterministic static Rust hot path.
+- [Foundry Ontology ADR](../architecture/ADR-0005-foundry-ontology.md) makes MDN
+  Foundry the only Ontology engine. Monday's definitions live in the separate
+  [`monday-foundry-solution`](https://github.com/proerror77/monday-foundry-solution)
+  repository. The Rust V3 Ontology of
+  [ADR-0004](../architecture/ADR-0004-monday-v3-palantir-ontology-architecture.md)
+  is frozen; do not extend it.
 - [Research contracts](../research/) for Campaign workflows, evaluation,
   holding/accounting and training; use only the files relevant to the task.
 
