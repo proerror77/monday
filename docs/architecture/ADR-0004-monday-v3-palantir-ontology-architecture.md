@@ -1,6 +1,7 @@
 # ADR-0004: Monday V3 Full-Stack Palantir Ontology Architecture
 
-- **Status:** Accepted for Phase 1+2 parallel `control`-workspace bootstrap (based on post-Wave-2 `main` `93cb457e8`). Does not authorize production DB activation, cloud deployment, Gate execution, or `LiveSmall` activation.
+- **Status:** Superseded on 2026-12-03 by [ADR-0005](ADR-0005-foundry-ontology.md). MDN Foundry is the only Ontology engine. The V3 code is frozen and retires in steps. The text below is a historical record, not a current instruction.
+- **Earlier status:** Accepted for Phase 1+2 parallel `control`-workspace bootstrap (based on post-Wave-2 `main` `93cb457e8`). Does not authorize production DB activation, cloud deployment, Gate execution, or `LiveSmall` activation.
 - **Date:** 2026-12-02
 - **Scope:** Full-stack architectural evolution from Monday V2 ([ADR-0001](ADR-0001-monday-v2-system-boundaries.md)) to a Palantir-style Ontology-driven control, semantic, and decision architecture spanning Data, Research, Governance, Runtime Control Views, and Operations. Reflects Wave 2 (#1451) retirement of ONNX, Ondo Perps, dead crates, retired adapters, and Gen-1 collector; defers `alpha-harness`, `prediction-markets`, and `runtime` wiring until Wave 3 merges.
 - **Supersedes / Amends:** Amends [ADR-0001](ADR-0001-monday-v2-system-boundaries.md) on cross-plane modeling and control seams; preserves [ADR-0002](ADR-0002-rust-lob-release-identities.md), [ADR-0003](ADR-0003-ax-agent-execution.md) (closed without AX adoption), and all cryptographic, holdout, and deterministic execution safety invariants.
