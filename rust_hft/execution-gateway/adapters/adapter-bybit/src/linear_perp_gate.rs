@@ -81,9 +81,9 @@ impl LinearPerpRuntimeContract {
         if uniq.len() != self.allowed_symbols.len() {
             return Err("allowed_symbols must be unique".into());
         }
-        if self.max_leverage == 0 || self.max_leverage > 5 {
+        if self.max_leverage == 0 || self.max_leverage > 10 {
             return Err(format!(
-                "LiveSmall requires 1 <= max_leverage <= 5, got {}",
+                "LiveSmall requires 1 <= max_leverage <= 10, got {}",
                 self.max_leverage
             ));
         }
@@ -514,7 +514,7 @@ impl BybitLinearPerpClient {
         self.initialize_symbol_leverage_exact(symbol, 1).await
     }
 
-    /// Lock one-way mode (`mode = 0`) and contract `max_leverage` (`1..=5`) on `symbol` before trading.
+    /// Lock one-way mode (`mode = 0`) and contract `max_leverage` (`1..=10`) on `symbol` before trading.
     pub async fn initialize_symbol_contract_leverage(&self, symbol: &str) -> Result<(), String> {
         self.initialize_symbol_leverage_exact(symbol, self.contract.max_leverage)
             .await
@@ -790,9 +790,25 @@ mod tests {
         bad.max_slippage_bps = 5.0; // Non-zero slippage forbidden on PostOnly contract
         assert!(bad.validate().is_err());
 
-        let mut bad_kill = c;
+        let mut bad_kill = c.clone();
         bad_kill.tier3_hard_kill_loss_usd = 20.0; // > 15% of $100
         assert!(bad_kill.validate().is_err());
+
+        // 10x hedged contract passes when nested inside allocated_capital * 10; 11x is rejected
+        let mut lev10 = c.clone();
+        lev10.allocated_capital_usd = 200.0;
+        lev10.max_leverage = 10;
+        lev10.max_order_notional_usd = 450.0;
+        lev10.max_symbol_exposure_usd = 500.0;
+        lev10.max_total_exposure_usd = 1600.0;
+        lev10.tier1_shrink_loss_usd = 12.0;
+        lev10.tier2_reduce_only_loss_usd = 22.0;
+        lev10.tier3_hard_kill_loss_usd = 30.0;
+        assert!(lev10.validate().is_ok());
+
+        let mut lev11 = lev10;
+        lev11.max_leverage = 11;
+        assert!(lev11.validate().is_err());
     }
 
     #[test]

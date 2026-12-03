@@ -48,7 +48,8 @@ const MAX_HOLD_MS: u64 = 1_200_000; // 20 min max hold
 const ENTRY_CHASE_WINDOW_MS: u64 = 5_000;
 const EXIT_CHASE_ESCALATE_MS: u64 = 15_000;
 const MIN_REQUOTE_MS: u64 = 1_200;
-const MAX_CONCURRENT_POS_AND_ENTRIES: usize = 4;
+const DEFAULT_MAX_CONCURRENT: usize = 4;
+const MAX_WS_TOPICS_PER_CONN: usize = 30;
 const MAX_LOG_RING: usize = 400;
 
 #[derive(Parser, Debug)]
@@ -81,6 +82,12 @@ struct Cli {
     min_clip_usd: f64,
     #[arg(long, default_value_t = 160.0)]
     max_clip_usd: f64,
+    /// Dynamic single-clip upper bound as a multiple of live equity (e.g. 0.80 for 5x conservative, 2.2 for 10x hedged).
+    #[arg(long, default_value_t = 0.80)]
+    max_clip_equity_ratio: f64,
+    /// Maximum concurrent open positions + active entry chases.
+    #[arg(long, default_value_t = DEFAULT_MAX_CONCURRENT)]
+    max_concurrent: usize,
     /// Portfolio net directional exposure cap |Long - Short| as multiple of live equity.
     #[arg(long, default_value_t = 1.8)]
     max_net_exposure_ratio: f64,
@@ -93,6 +100,25 @@ struct Cli {
     /// Per-symbol UTC daily realized loss threshold to halt new entries until UTC midnight.
     #[arg(long, default_value_t = 4.0)]
     symbol_daily_halt_usd: f64,
+    /// Contract fields used only with `--emit-contract-to`.
+    #[arg(long, default_value = "monday-bybit-linear-200usd-5x-dual-ml-v1")]
+    contract_id: String,
+    #[arg(long, default_value_t = 5)]
+    contract_leverage: u32,
+    #[arg(long, default_value_t = 200.0)]
+    contract_capital_usd: f64,
+    #[arg(long, default_value_t = 200.0)]
+    contract_max_order_usd: f64,
+    #[arg(long, default_value_t = 250.0)]
+    contract_max_symbol_usd: f64,
+    #[arg(long, default_value_t = 900.0)]
+    contract_max_total_usd: f64,
+    #[arg(long, default_value_t = 10.0)]
+    contract_tier1_loss_usd: f64,
+    #[arg(long, default_value_t = 20.0)]
+    contract_tier2_loss_usd: f64,
+    #[arg(long, default_value_t = 30.0)]
+    contract_tier3_loss_usd: f64,
     #[arg(long, default_value_t = 0)]
     duration_secs: u64,
     #[arg(long, default_value = "0.0.0.0:8787")]
@@ -333,6 +359,7 @@ fn compute_inverse_vol_clip_usd(
     risk_per_trade_pct: f64,
     min_clip_usd: f64,
     max_clip_usd: f64,
+    max_clip_equity_ratio: f64,
     account_scale: f64,
     symbol_throttle: SymbolRiskThrottle,
 ) -> f64 {
@@ -340,7 +367,7 @@ fn compute_inverse_vol_clip_usd(
     if sym_scale <= 0.0 || account_scale <= 0.0 {
         return 0.0;
     }
-    let eq_cap = (eq_now * 0.80).max(min_clip_usd);
+    let eq_cap = (eq_now * max_clip_equity_ratio.max(0.1)).max(min_clip_usd);
     let base_notional = if risk_per_trade_pct > 0.0 {
         let vn = vol_1m_bps.clamp(4.0, 60.0);
         let hard_sl_bps = match track {
@@ -1071,17 +1098,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if let Some(path) = &cli.emit_contract_to {
         let mut c = LinearPerpRuntimeContract::default_100usd_crypto_contract();
-        c.contract_id = "monday-bybit-linear-200usd-5x-dual-ml-v1".to_string();
+        c.contract_id = cli.contract_id.clone();
         c.allowed_symbols = all_syms.clone();
-        c.max_leverage = 5;
-        c.allocated_capital_usd = 200.0;
-        c.max_order_notional_usd = 200.0;
-        c.max_symbol_exposure_usd = 250.0;
-        c.max_total_exposure_usd = 900.0;
+        c.max_leverage = cli.contract_leverage;
+        c.allocated_capital_usd = cli.contract_capital_usd;
+        c.max_order_notional_usd = cli.contract_max_order_usd;
+        c.max_symbol_exposure_usd = cli.contract_max_symbol_usd;
+        c.max_total_exposure_usd = cli.contract_max_total_usd;
         c.max_slippage_bps = 0.0;
-        c.tier1_shrink_loss_usd = 10.0;
-        c.tier2_reduce_only_loss_usd = 20.0;
-        c.tier3_hard_kill_loss_usd = 30.0;
+        c.tier1_shrink_loss_usd = cli.contract_tier1_loss_usd;
+        c.tier2_reduce_only_loss_usd = cli.contract_tier2_loss_usd;
+        c.tier3_hard_kill_loss_usd = cli.contract_tier3_loss_usd;
         c.dcp_window_secs = 15;
         let sha = c.contract_sha256()?;
         if let Some(p) = path.parent() {
@@ -1292,9 +1319,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(client) = &live_client {
         let _ = client.cancel_all_linear_orders().await?;
         let _ = client.arm_dcp_deadman_switch().await;
-        for s in &all_syms {
+        for (idx, s) in all_syms.iter().enumerate() {
+            if idx > 0 {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
             if let Err(e) = client.initialize_symbol_contract_leverage(s).await {
-                eprintln!("[WARN] initialize_symbol_contract_leverage({s}): {e}");
+                eprintln!("[WARN] initialize_symbol_contract_leverage({s}) attempt 1: {e} — retrying after 1s");
+                tokio::time::sleep(Duration::from_millis(1000)).await;
+                if let Err(e2) = client.initialize_symbol_contract_leverage(s).await {
+                    eprintln!("[WARN] initialize_symbol_contract_leverage({s}) attempt 2 failed: {e2}");
+                }
             }
         }
         if let Ok(prior_execs) = client.fetch_recent_executions().await {
@@ -1340,15 +1374,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ws_last_msg_ms = Arc::new(AtomicU64::new(session_start_ms));
     let ws_reconnects = Arc::new(AtomicU64::new(0));
     let (ws_tx, mut ws_rx) = mpsc::unbounded_channel::<WsEvent>();
-    tokio::spawn(ws_stream_loop(
-        topics.into_iter().collect(),
-        inv_ticks,
-        ws_tx,
-        ws_msgs.clone(),
-        ws_last_msg_ms.clone(),
-        ws_reconnects.clone(),
-        stop.clone(),
-    ));
+    let all_topics: Vec<String> = topics.into_iter().collect();
+    for shard in all_topics.chunks(MAX_WS_TOPICS_PER_CONN) {
+        tokio::spawn(ws_stream_loop(
+            shard.to_vec(),
+            inv_ticks.clone(),
+            ws_tx.clone(),
+            ws_msgs.clone(),
+            ws_last_msg_ms.clone(),
+            ws_reconnects.clone(),
+            stop.clone(),
+        ));
+    }
 
     let started = Instant::now();
     let deadline = if cli.duration_secs > 0 {
@@ -1748,6 +1785,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                         // 3c. Hard -15% (-$15) Drawdown Kill-Switch
                         if venue_state.hard_kill_latched {
+                            let hk_usd = client.contract().tier3_hard_kill_loss_usd;
                             let _ = client.cancel_all_linear_orders().await;
                             for (s, pos) in venue_state.positions.clone() {
                                 if let Some(st) = states.get(&s) {
@@ -1757,7 +1795,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             &mut venue_state,
                                             &st.spec,
                                             pos.signed_qty,
-                                            "触发 -$15 (-15%) 硬熔断停机",
+                                            &format!("触发 -${hk_usd:.0} (-15%) 硬熔断停机"),
                                             &mut orders_cancelled,
                                             &mut emergency_flattens,
                                             &ui,
@@ -1773,7 +1811,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 "anchor_equity_usd": venue_state.anchor_equity_usd,
                                 "current_equity_usd": venue_state.current_equity_usd,
                                 "max_drawdown_usd": venue_state.max_drawdown_usd,
-                                "summary": format!("触发 -$15 (-15%) 硬熔断！已全撤全平并锁死停机，当前权益=${:.4}", venue_state.current_equity_usd),
+                                "summary": format!("触发 -${:.0} (-15%) 硬熔断！已全撤全平并锁死停机，当前权益=${:.4}", hk_usd, venue_state.current_equity_usd),
                             });
                             let _ = std::fs::write(&cli.kill_latch_file, serde_json::to_string_pretty(&latch)?);
                             push_audit(&ui, &cli.audit_jsonl, latch).await;
@@ -2119,7 +2157,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         && cooldown_ok
                         && st.active_chase.is_none()
                         && (venue_state.positions.len() + active_entries)
-                            < MAX_CONCURRENT_POS_AND_ENTRIES
+                            < cli.max_concurrent.max(1)
                     {
                         let side = if u_hat >= 0.0 { Side::Buy } else { Side::Sell };
                         st.active_chase = Some(ActiveChase {
@@ -2194,6 +2232,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         cli.risk_per_trade_pct,
                                         cli.min_clip_usd,
                                         cli.max_clip_usd,
+                                        cli.max_clip_equity_ratio,
                                         venue_state.clip_scale(),
                                         sym_throttle,
                                     );
@@ -2374,6 +2413,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         cli.risk_per_trade_pct,
                         cli.min_clip_usd,
                         cli.max_clip_usd,
+                        cli.max_clip_equity_ratio,
                         venue_state.clip_scale(),
                         throttle,
                     );
@@ -2511,6 +2551,7 @@ mod tests {
             0.004,
             35.0,
             160.0,
+            0.80,
             1.0,
             SymbolRiskThrottle::Normal,
         );
@@ -2523,6 +2564,7 @@ mod tests {
             0.004,
             35.0,
             160.0,
+            0.80,
             1.0,
             SymbolRiskThrottle::Normal,
         );
@@ -2531,6 +2573,42 @@ mod tests {
             "Low-vol blue-chip ({low_vol:.1}) should size meaningfully larger than high-vol alt ({high_vol:.1})"
         );
         assert!(low_vol <= 160.0 && high_vol >= 35.0);
+
+        // 10x hedged option-B profile unlocks low-vol blue-chip clip up to $420 while scaling down high-vol alts
+        let b_low_vol = compute_inverse_vol_clip_usd(
+            TrackKind::Crypto,
+            7.5,
+            0.8,
+            205.0,
+            100.0,
+            0.0085,
+            80.0,
+            420.0,
+            2.20,
+            1.0,
+            SymbolRiskThrottle::Normal,
+        );
+        let b_high_vol = compute_inverse_vol_clip_usd(
+            TrackKind::Crypto,
+            25.0,
+            0.8,
+            205.0,
+            100.0,
+            0.0085,
+            80.0,
+            420.0,
+            2.20,
+            1.0,
+            SymbolRiskThrottle::Normal,
+        );
+        assert!(
+            b_low_vol >= 350.0 && b_low_vol <= 420.0,
+            "Option-B low-vol clip should reach [$350, $420], got {b_low_vol:.1}"
+        );
+        assert!(
+            b_high_vol < b_low_vol * 0.75 && b_high_vol >= 200.0,
+            "Option-B high-vol clip should scale down vs low-vol, got {b_high_vol:.1}"
+        );
 
         let half = compute_inverse_vol_clip_usd(
             TrackKind::Crypto,
@@ -2541,6 +2619,7 @@ mod tests {
             0.004,
             35.0,
             160.0,
+            0.80,
             1.0,
             SymbolRiskThrottle::HalfThrottle,
         );
@@ -2553,6 +2632,7 @@ mod tests {
             0.004,
             35.0,
             160.0,
+            0.80,
             1.0,
             SymbolRiskThrottle::Normal,
         );
@@ -2567,6 +2647,7 @@ mod tests {
             0.004,
             35.0,
             160.0,
+            0.80,
             1.0,
             SymbolRiskThrottle::Halted,
         );
