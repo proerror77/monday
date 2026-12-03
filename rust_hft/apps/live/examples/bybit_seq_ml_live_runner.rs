@@ -174,6 +174,8 @@ struct SymbolLiveState {
     active_chase: Option<ActiveChase>,
     last_exit_note: String,
     last_trade_close_ms: u64,
+    last_flatten_ms: u64,
+    entry_requote_blocked_until_ms: u64,
 }
 
 #[derive(Debug)]
@@ -979,6 +981,9 @@ async fn ws_stream_loop(
     }
 }
 
+/// Returns `true` ONLY when every open order on `sym` was confirmed cancelled (`retCode == 0`).
+/// If any order returns `110001` (already filled/gone) or an HTTP error, returns `false` so
+/// entry-chase requotes MUST abort and wait for exchange reconciliation instead of double-filling!
 async fn cancel_symbol_orders(
     client: &BybitLinearPerpClient,
     venue_state: &mut VenueReconciledState,
@@ -991,16 +996,25 @@ async fn cancel_symbol_orders(
         .filter(|o| o.symbol == sym)
         .map(|o| o.order_id.clone())
         .collect();
-    let mut all_ok = true;
+    let mut all_confirmed_cancelled = true;
     for oid in to_cancel {
-        if client.cancel_single_order(sym, &oid).await.is_ok() {
-            *orders_cancelled += 1;
-            venue_state.open_orders.retain(|x| x.order_id != oid);
-        } else {
-            all_ok = false;
+        match client.cancel_single_order_confirmed(sym, &oid).await {
+            Ok(true) => {
+                *orders_cancelled += 1;
+                venue_state.open_orders.retain(|x| x.order_id != oid);
+            }
+            Ok(false) => {
+                // retCode=110001: order already gone on exchange (most likely FILLED!).
+                // Remove from local open_orders, but signal caller NOT to place a second entry!
+                venue_state.open_orders.retain(|x| x.order_id != oid);
+                all_confirmed_cancelled = false;
+            }
+            Err(_) => {
+                all_confirmed_cancelled = false;
+            }
         }
     }
-    all_ok
+    all_confirmed_cancelled
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1274,6 +1288,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 active_chase: None,
                 last_exit_note: "-".into(),
                 last_trade_close_ms: 0,
+                last_flatten_ms: 0,
+                entry_requote_blocked_until_ms: 0,
             },
         );
     }
@@ -1944,19 +1960,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
 
                             if let Some(reason) = urgent_ioc_reason {
-                                if emergency_flatten_symbol(
-                                    client,
-                                    &mut venue_state,
-                                    &st.spec,
-                                    pos.signed_qty,
-                                    &reason,
-                                    &mut orders_cancelled,
-                                    &mut emergency_flattens,
-                                    &ui,
-                                    &cli.audit_jsonl,
-                                )
-                                .await
+                                if ts.saturating_sub(st.last_flatten_ms) >= 5_000
+                                    && emergency_flatten_symbol(
+                                        client,
+                                        &mut venue_state,
+                                        &st.spec,
+                                        pos.signed_qty,
+                                        &reason,
+                                        &mut orders_cancelled,
+                                        &mut emergency_flattens,
+                                        &ui,
+                                        &cli.audit_jsonl,
+                                    )
+                                    .await
                                 {
+                                    st.last_flatten_ms = ts;
                                     st.active_chase = None;
                                     st.daily_realized_pnl_usd += st.last_open_upnl_usd;
                                     st.last_open_upnl_usd = 0.0;
@@ -2138,7 +2156,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .iter()
                         .filter(|o| !o.reduce_only)
                         .count();
-                    let cooldown_ok = ts.saturating_sub(st.last_trade_close_ms) >= 30_000;
+                    let cooldown_ok = ts.saturating_sub(st.last_trade_close_ms) >= 30_000
+                        && ts >= st.entry_requote_blocked_until_ms;
                     let max_sp = match st.track {
                         TrackKind::Crypto => cli.max_entry_spread_bps,
                         TrackKind::ZeroFee => cli.max_entry_spread_bps * 2.0,
@@ -2204,8 +2223,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     )
                                     .await;
                                     if had_existing && !cancelled_cleanly {
-                                        // Prior entry order may have already filled on exchange; wait for next reconcile instead of double-sizing!
+                                        // Prior entry order returned 110001 (already filled!) or cancel failed.
+                                        // Block new entries for 8s (>=2 REST reconcile cycles) so we NEVER double-fill!
                                         st.active_chase = None;
+                                        st.entry_requote_blocked_until_ms = ts + 8_000;
                                         continue;
                                     }
                                     // Volatility-targeted inverse-vol sizing + portfolio gross & net directional exposure caps

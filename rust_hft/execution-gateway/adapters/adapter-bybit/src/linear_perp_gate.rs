@@ -572,15 +572,27 @@ impl BybitLinearPerpClient {
         Ok(n)
     }
 
-    pub async fn cancel_single_order(&self, symbol: &str, order_id: &str) -> Result<(), String> {
-        // 110001 = order does not exist / already filled or cancelled
-        let _ = self
+    /// Cancel one linear order. Returns `Ok(true)` ONLY when Bybit returned `retCode == 0`
+    /// (order was actually cancelled on the book), and `Ok(false)` when Bybit returned `110001`
+    /// (order already gone — typically ALREADY FILLED, so callers MUST NOT requote an entry!).
+    pub async fn cancel_single_order_confirmed(
+        &self,
+        symbol: &str,
+        order_id: &str,
+    ) -> Result<bool, String> {
+        let v = self
             .signed_post(
                 "/v5/order/cancel",
                 &json!({"category": "linear", "symbol": symbol, "orderId": order_id}),
                 &[110001],
             )
             .await?;
+        let code = v.get("retCode").and_then(|c| c.as_i64()).unwrap_or(-1);
+        Ok(code == 0)
+    }
+
+    pub async fn cancel_single_order(&self, symbol: &str, order_id: &str) -> Result<(), String> {
+        let _ = self.cancel_single_order_confirmed(symbol, order_id).await?;
         Ok(())
     }
 
