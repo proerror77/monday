@@ -2,6 +2,22 @@
 
 Date: 2026-12-02 (Asia/Shanghai).
 
+Correction (2026-12-03): November 2026 was not an untouched holdout, and this study scored it
+twice. Read "Untouched Sealed Holdout" below as "November, withheld from training". The text and
+figures below are unchanged.
+
+| Time (UTC) | Look at November 2026 | Evidence |
+| --- | --- | --- |
+| 2026-12-02 00:28 | #1450 publishes November as out of sample. It merges at 02:01 as `aa9e73b51` | PR commit `d72d44f23`; [merged report](2026-12-02-binance-vision-oi-altcoin-fast-trend-study.md) |
+| 2026-12-02 08:12 | This study publishes its first November scores | PR commit `2260a4b88`; model bundle `79cfda71af5b…`; verification report `3241f63b9992…` |
+| 2026-12-02 14:43 | This study publishes its second November scores | PR commit `9650c4a76`; model bundle `e8d5de6546a5…`; verification report `5d7c0f6e0031…` |
+
+Between the two scores, review findings changed the `mae_bps` labels and the portfolio accounting. The
+model bundle changed, and the walk-forward result of `gated_transformer_long` (selected) changed from
++20.2 bps to -9.0 bps. This report contains only the second scores. The record does not show that a
+November result selected a model, and it cannot exclude that. Do not use these results as evidence
+from an untouched or single-use holdout.
+
 Status: Retained negative/diagnostic research record from a one-off, user-directed ad-hoc out-of-boundary run (`2026-08-01` through `2026-11-30`). **Boundary violation & governance notice**: running data preparation on GCP, training on Google Colab, and storing artifacts in GCS deviated from repository `AGENTS.md` and [`deployment/aliyun/research/README.md`](../../deployment/aliyun/research/README.md), which require CEX research preparation, training, verification, settlement, and artifacts to remain inside the ACK/OSS boundary. This document preserves the historical diagnostic observations only; it does **not** establish GCP/Colab/GCS as a verified or admitted Monday research seam, and governed CEX research execution reverts to the canonical ACK/OSS `campaign-freeze -> campaign-finalize -> dispatch submit -> campaign-execute` path unless a separate architecture contract changes that boundary. Implementers of the offline CLI helpers: [`oi_vol_sequence_study.rs`](../../rust_hft/tools/collector/src/oi_vol_sequence_study.rs) and [`binance_vision_oi_study.rs`](../../rust_hft/tools/collector/src/binance_vision_oi_study.rs).
 
 ## Summary of Results
