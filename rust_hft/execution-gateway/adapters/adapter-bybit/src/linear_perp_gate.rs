@@ -180,6 +180,8 @@ pub struct BybitExecutionFill {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VenueReconciledState {
     pub anchor_equity_usd: Option<f64>,
+    #[serde(default)]
+    pub anchor_utc_day: u64,
     pub current_equity_usd: f64,
     pub available_balance_usd: f64,
     pub session_pnl_usd: f64,
@@ -196,6 +198,7 @@ impl Default for VenueReconciledState {
     fn default() -> Self {
         Self {
             anchor_equity_usd: None,
+            anchor_utc_day: 0,
             current_equity_usd: 0.0,
             available_balance_usd: 0.0,
             session_pnl_usd: 0.0,
@@ -215,6 +218,32 @@ impl VenueReconciledState {
         self.positions.values().map(|p| p.position_value_usd.abs()).sum()
     }
 
+    /// Total gross exposure including resting non-reduceOnly entry orders.
+    pub fn total_exposure_with_entries_usd(&self) -> f64 {
+        let pos_exp = self.total_exposure_usd();
+        let entry_exp: f64 = self
+            .open_orders
+            .iter()
+            .filter(|o| !o.reduce_only && o.leaves_qty > 0.0 && o.price > 0.0)
+            .map(|o| o.leaves_qty * o.price)
+            .sum();
+        pos_exp + entry_exp
+    }
+
+    /// Effective 3-tier loss limits scaled proportionally upward when anchor equity grows above
+    /// `contract.allocated_capital_usd` (never loosened below contract USD floor when equity falls).
+    pub fn effective_tier_losses(&self, contract: &LinearPerpRuntimeContract) -> (f64, f64, f64) {
+        let anchor = self
+            .anchor_equity_usd
+            .unwrap_or(self.current_equity_usd.max(contract.allocated_capital_usd));
+        let scale = (anchor / contract.allocated_capital_usd.max(1.0)).max(1.0);
+        (
+            contract.tier1_shrink_loss_usd * scale,
+            contract.tier2_reduce_only_loss_usd * scale,
+            contract.tier3_hard_kill_loss_usd * scale,
+        )
+    }
+
     pub fn clip_scale(&self) -> f64 {
         match self.tier {
             LiveRiskTier::Normal => 1.0,
@@ -232,6 +261,19 @@ impl VenueReconciledState {
         open_orders: Vec<ReconciledOpenOrder>,
         now_ms: u64,
     ) {
+        // Daily UTC midnight re-anchor (only for real epoch timestamps >= 1 day and when not hard-killed)
+        // so multi-day profitable compounding does not self-kill on a normal peak pullback.
+        let utc_day = now_ms / 86_400_000;
+        if utc_day > 0 {
+            if self.anchor_utc_day == 0 {
+                self.anchor_utc_day = utc_day;
+            } else if utc_day != self.anchor_utc_day && !self.hard_kill_latched {
+                self.anchor_utc_day = utc_day;
+                self.anchor_equity_usd = Some(equity_usd);
+                self.peak_equity_usd = equity_usd;
+                self.max_drawdown_usd = 0.0;
+            }
+        }
         let anchor = *self.anchor_equity_usd.get_or_insert(equity_usd);
         self.current_equity_usd = equity_usd;
         self.available_balance_usd = available_usd;
@@ -245,12 +287,13 @@ impl VenueReconciledState {
         self.open_orders = open_orders;
         self.last_reconciled_ms = now_ms;
 
-        let computed = if worst_loss >= contract.tier3_hard_kill_loss_usd || self.hard_kill_latched {
+        let (t1, t2, t3) = self.effective_tier_losses(contract);
+        let computed = if worst_loss >= t3 || self.hard_kill_latched {
             self.hard_kill_latched = true;
             LiveRiskTier::HardKill15Pct
-        } else if worst_loss >= contract.tier2_reduce_only_loss_usd {
+        } else if worst_loss >= t2 {
             LiveRiskTier::ReduceOnly10Pct
-        } else if worst_loss >= contract.tier1_shrink_loss_usd {
+        } else if worst_loss >= t1 {
             LiveRiskTier::Warn5Pct
         } else {
             LiveRiskTier::Normal
@@ -390,12 +433,21 @@ impl LinearPerpOrderGate {
                     contract.max_symbol_exposure_usd
                 ));
             }
-            let other_exp: f64 = state
+            let other_pos_exp: f64 = state
                 .positions
                 .iter()
                 .filter(|(s, _)| *s != &req.symbol)
                 .map(|(_, p)| p.position_value_usd.abs())
                 .sum();
+            let other_entry_ord_exp: f64 = state
+                .open_orders
+                .iter()
+                .filter(|o| {
+                    !o.reduce_only && o.symbol != req.symbol && o.leaves_qty > 0.0 && o.price > 0.0
+                })
+                .map(|o| o.leaves_qty * o.price)
+                .sum();
+            let other_exp = other_pos_exp + other_entry_ord_exp;
             if other_exp + proj_sym_abs > contract.max_total_exposure_usd + 1e-6 {
                 return Err(format!(
                     "projected total exposure ${:.2} exceeds cap ${:.2}",
@@ -973,5 +1025,62 @@ mod tests {
         st.apply_snapshot(&c, 92.0, 78.0, pos, Vec::new(), 5_000);
         assert_eq!(st.tier, LiveRiskTier::HardKill15Pct);
         assert!(LinearPerpOrderGate::validate_and_build_order(&c, &st, &ro_close).is_err());
+    }
+
+    #[test]
+    fn utc_midnight_reanchors_daily_drawdown_and_scales_tiers_when_profitable() {
+        let c = LinearPerpRuntimeContract::default_100usd_crypto_contract(); // $100 cap, tiers $5/$10/$15
+        let mut st = VenueReconciledState::default();
+        let day1 = 20_000u64 * 86_400_000 + 1_000;
+        let day2 = 20_001u64 * 86_400_000 + 1_000;
+
+        // Day 1 starts at $100, grows to $200 (2x initial capital!)
+        st.apply_snapshot(&c, 100.0, 95.0, BTreeMap::new(), Vec::new(), day1);
+        st.apply_snapshot(&c, 200.0, 195.0, BTreeMap::new(), Vec::new(), day1 + 60_000);
+        assert_eq!(st.tier, LiveRiskTier::Normal);
+
+        // Day 2 UTC midnight re-anchors at $200 -> proportional 5%/10%/15% tiers become $10/$20/$30!
+        st.apply_snapshot(&c, 200.0, 195.0, BTreeMap::new(), Vec::new(), day2);
+        let (t1, t2, t3) = st.effective_tier_losses(&c);
+        assert!((t1 - 10.0).abs() < 1e-6 && (t2 - 20.0).abs() < 1e-6 && (t3 - 30.0).abs() < 1e-6);
+
+        // A -$16 pullback from $200 to $184 is only -8% -> Warn5Pct (NOT HardKill, unlike old fixed -$15!)
+        st.apply_snapshot(&c, 184.0, 179.0, BTreeMap::new(), Vec::new(), day2 + 60_000);
+        assert_eq!(st.tier, LiveRiskTier::Warn5Pct);
+        assert!(!st.hard_kill_latched);
+    }
+
+    #[test]
+    fn order_gate_counts_resting_entry_orders_in_total_exposure() {
+        let c = LinearPerpRuntimeContract::default_100usd_crypto_contract(); // max_total = $60, max_order = $16
+        let mut st = VenueReconciledState::default();
+        let open_ords = vec![
+            ReconciledOpenOrder {
+                order_id: "o1".into(),
+                order_link_id: "l1".into(),
+                symbol: "SOLUSDT".into(),
+                side: Side::Buy,
+                price: 100.0,
+                qty: 0.50,
+                leaves_qty: 0.50, // $50 resting entry order
+                reduce_only: false,
+            },
+        ];
+        st.apply_snapshot(&c, 100.0, 95.0, BTreeMap::new(), open_ords, 1_000);
+        assert!((st.total_exposure_with_entries_usd() - 50.0).abs() < 1e-6);
+
+        // $15 new order on XRP would push total exposure with entries to $65 > $60 -> rejected!
+        let req = LinearOrderRequest {
+            symbol: "XRPUSDT".into(),
+            side: Side::Buy,
+            price: 1.0,
+            qty: 15.0,
+            price_str: "1.0000".into(),
+            qty_str: "15".into(),
+            reduce_only: false,
+            client_order_id: "xrp-over".into(),
+            now_us: 1_000_000,
+        };
+        assert!(LinearPerpOrderGate::validate_and_build_order(&c, &st, &req).is_err());
     }
 }

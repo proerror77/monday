@@ -174,6 +174,7 @@ struct ActiveChase {
     reduce_only: bool,
     started_ms: u64,
     last_requote_ms: u64,
+    target_notional_usd: f64,
     reason: String,
 }
 
@@ -185,6 +186,7 @@ struct SymbolLiveState {
     trades: u64,
     lead_trades: u64,
     pos_first_seen_ms: Option<u64>,
+    last_entry_avg_price: f64,
     peak_upnl_bps: f64,
     last_open_upnl_usd: f64,
     daily_realized_pnl_usd: f64,
@@ -444,6 +446,84 @@ fn net_directional_room_usd(net_signed: f64, side: Side, max_net_usd: f64) -> f6
     } else {
         (max_net_usd + net_signed).max(0.0)
     }
+}
+
+/// Expiring-hedge-resistant net directional room + same-side gross cap:
+/// Excludes opposite-side positions that are actively exiting or nearing 20m timeout (>=17m old)
+/// from providing temporary hedge credit, and enforces an independent same-side gross ceiling.
+fn compute_effective_entry_net_room_usd(
+    venue_state: &VenueReconciledState,
+    expiring_or_exiting_syms: &HashSet<String>,
+    side: Side,
+    max_net_usd: f64,
+) -> f64 {
+    if max_net_usd <= 0.0 {
+        return f64::INFINITY;
+    }
+    let new_dir = if side == Side::Buy { 1.0 } else { -1.0 };
+    let mut eff_net = 0.0;
+    let mut same_side_gross = 0.0;
+
+    for (sym, pos) in &venue_state.positions {
+        if pos.signed_qty.abs() <= 1e-12 {
+            continue;
+        }
+        let px = if pos.mark_price > 0.0 {
+            pos.mark_price
+        } else {
+            pos.avg_entry_price
+        };
+        let signed_val = pos.signed_qty * px;
+        let is_same_side = signed_val * new_dir > 0.0;
+        if is_same_side {
+            eff_net += signed_val;
+            same_side_gross += signed_val.abs();
+        } else if !expiring_or_exiting_syms.contains(sym) {
+            eff_net += signed_val;
+        }
+    }
+    for ord in &venue_state.open_orders {
+        if !ord.reduce_only && ord.leaves_qty > 0.0 && ord.price > 0.0 {
+            let sign = if ord.side == Side::Buy { 1.0 } else { -1.0 };
+            let signed_val = sign * ord.leaves_qty * ord.price;
+            eff_net += signed_val;
+            if ord.side == side {
+                same_side_gross += signed_val.abs();
+            }
+        }
+    }
+    let net_room = net_directional_room_usd(eff_net, side, max_net_usd);
+    let same_side_gross_room = (max_net_usd * 1.05 - same_side_gross).max(0.0);
+    net_room.min(same_side_gross_room)
+}
+
+/// Available-balance margin room (prevents Bybit `110007: ab not enough` rejections),
+/// preserving a 5% ($8..$25) cash buffer and deducting entries already submitted in the same 1s tick.
+fn compute_margin_room_usd(
+    avail_balance_usd: f64,
+    eq_now: f64,
+    max_leverage: u32,
+    same_tick_reserved_usd: f64,
+) -> f64 {
+    let cash_buffer = (eq_now * 0.05).clamp(8.0, 25.0);
+    let lev = (max_leverage as f64).max(1.0);
+    (((avail_balance_usd - cash_buffer).max(0.0) * lev * 0.90) - same_tick_reserved_usd).max(0.0)
+}
+
+/// Preserve resting entry orders briefly after a small partial fill (e.g. $14 out of $392)
+/// while still inside the 5s `ENTRY_CHASE_WINDOW_MS`, so the remainder fills instead of leaving a dust position.
+fn should_keep_partial_entry_order(
+    active_chase: Option<&ActiveChase>,
+    ts_ms: u64,
+    pos_value_usd: f64,
+) -> bool {
+    let Some(ch) = active_chase else {
+        return false;
+    };
+    !ch.reduce_only
+        && ts_ms.saturating_sub(ch.started_ms) < ENTRY_CHASE_WINDOW_MS
+        && ch.target_notional_usd > 0.0
+        && pos_value_usd < ch.target_notional_usd * 0.85
 }
 
 /// Count currently open positions and resting entry orders on `side`.
@@ -1482,6 +1562,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 trades: 0,
                 lead_trades: 0,
                 pos_first_seen_ms: None,
+                last_entry_avg_price: 0.0,
                 peak_upnl_bps: 0.0,
                 last_open_upnl_usd: 0.0,
                 daily_realized_pnl_usd: 0.0,
@@ -1931,6 +2012,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     continue;
                                 }
                                 real_fills_logged += 1;
+                                // Exact fee-adjusted per-symbol daily realized PnL from real exchange fills
+                                if let Some(st) = states.get_mut(&ex.symbol) {
+                                    let fill_day = ex.exec_time_ms / 86_400_000;
+                                    if fill_day > 0 && st.daily_pnl_utc_day != fill_day {
+                                        st.daily_pnl_utc_day = fill_day;
+                                        st.daily_realized_pnl_usd = 0.0;
+                                    }
+                                    st.daily_realized_pnl_usd -= ex.exec_fee_usd;
+                                    if ex.closed_size > 0.0 && st.last_entry_avg_price > 0.0 {
+                                        let closed_dir = if ex.side.eq_ignore_ascii_case("Sell") {
+                                            1.0
+                                        } else {
+                                            -1.0
+                                        };
+                                        st.daily_realized_pnl_usd += closed_dir
+                                            * (ex.exec_price - st.last_entry_avg_price)
+                                            * ex.closed_size;
+                                    } else if ex.closed_size <= 0.0 && ex.exec_price > 0.0 {
+                                        // Opening fill: capture fallback entry price immediately in case position closes fast
+                                        if st.last_entry_avg_price <= 0.0 {
+                                            st.last_entry_avg_price = ex.exec_price;
+                                        }
+                                    }
+                                }
                                 let pos_after = venue_state
                                     .positions
                                     .get(&ex.symbol)
@@ -2019,9 +2124,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
 
-                        // 3c. Hard -15% (-$15) Drawdown Kill-Switch
+                        // 3c. Hard -15% Drawdown Kill-Switch (uses equity-proportional scaled tier3)
                         if venue_state.hard_kill_latched {
-                            let hk_usd = client.contract().tier3_hard_kill_loss_usd;
+                            let (_, _, hk_usd) = venue_state.effective_tier_losses(client.contract());
                             let _ = client.cancel_all_linear_orders().await;
                             for (s, pos) in venue_state.positions.clone() {
                                 if let Some(st) = states.get(&s) {
@@ -2071,6 +2176,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mut sym_list: Vec<String> = states.keys().cloned().collect();
                 // Process symbols holding active positions FIRST for exit protection
                 sym_list.sort_by_key(|s| (!venue_state.positions.contains_key(s)) as u8);
+                let expiring_or_exiting_syms: HashSet<String> = states
+                    .iter()
+                    .filter(|(_, s)| {
+                        let near_timeout = s
+                            .pos_first_seen_ms
+                            .map(|t0| ts.saturating_sub(t0) >= MAX_HOLD_MS.saturating_sub(180_000))
+                            .unwrap_or(false);
+                        let exiting = matches!(&s.active_chase, Some(c) if c.reduce_only);
+                        near_timeout || exiting
+                    })
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                let mut same_tick_reserved_entry_usd = 0.0_f64;
 
                 for sym in sym_list {
                     let st = states.get_mut(&sym).unwrap();
@@ -2100,19 +2218,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             };
                             st.peak_upnl_bps = st.peak_upnl_bps.max(upnl_bps);
                             st.last_open_upnl_usd = pos.unrealized_pnl_usd;
+                            if pos.avg_entry_price > 0.0 {
+                                st.last_entry_avg_price = pos.avg_entry_price;
+                            }
                             let close_side = if side_s > 0.0 { Side::Sell } else { Side::Buy };
 
-                            // Cancel any stale non-reduceOnly order on this symbol
-                            let stray_entry: Vec<String> = venue_state
-                                .open_orders
-                                .iter()
-                                .filter(|o| o.symbol == sym && !o.reduce_only)
-                                .map(|o| o.order_id.clone())
-                                .collect();
-                            for oid in stray_entry {
-                                if client.cancel_single_order(&sym, &oid).await.is_ok() {
-                                    orders_cancelled += 1;
-                                    venue_state.open_orders.retain(|x| x.order_id != oid);
+                            // Preserve resting entry order briefly after a small partial fill (e.g. $14 of $392)
+                            // while still inside ENTRY_CHASE_WINDOW_MS (5s), so the remainder fills instead of stranding dust.
+                            let keep_partial_entry = should_keep_partial_entry_order(
+                                st.active_chase.as_ref(),
+                                ts,
+                                pos.position_value_usd,
+                            );
+                            if !keep_partial_entry {
+                                if matches!(&st.active_chase, Some(c) if !c.reduce_only) {
+                                    st.active_chase = None;
+                                }
+                                // Cancel any stale non-reduceOnly order on this symbol
+                                let stray_entry: Vec<String> = venue_state
+                                    .open_orders
+                                    .iter()
+                                    .filter(|o| o.symbol == sym && !o.reduce_only)
+                                    .map(|o| o.order_id.clone())
+                                    .collect();
+                                for oid in stray_entry {
+                                    if client.cancel_single_order(&sym, &oid).await.is_ok() {
+                                        orders_cancelled += 1;
+                                        venue_state.open_orders.retain(|x| x.order_id != oid);
+                                    }
                                 }
                             }
 
@@ -2191,7 +2324,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 {
                                     st.last_flatten_ms = ts;
                                     st.active_chase = None;
-                                    st.daily_realized_pnl_usd += st.last_open_upnl_usd;
                                     st.last_open_upnl_usd = 0.0;
                                     st.pos_first_seen_ms = None;
                                     st.peak_upnl_bps = 0.0;
@@ -2212,6 +2344,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         reduce_only: true,
                                         started_ms: ts,
                                         last_requote_ms: 0,
+                                        target_notional_usd: 0.0,
                                         reason,
                                     });
                                 }
@@ -2240,7 +2373,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         .await
                                         {
                                             st.last_flatten_ms = ts;
-                                            st.daily_realized_pnl_usd += st.last_open_upnl_usd;
                                             st.last_open_upnl_usd = 0.0;
                                             st.pos_first_seen_ms = None;
                                             st.peak_upnl_bps = 0.0;
@@ -2352,7 +2484,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                     // --- B. Flat Position: Reset trackers & manage Entry Maker Chase ---
                     if st.pos_first_seen_ms.is_some() {
-                        st.daily_realized_pnl_usd += st.last_open_upnl_usd;
                         st.last_open_upnl_usd = 0.0;
                         st.pos_first_seen_ms = None;
                         st.peak_upnl_bps = 0.0;
@@ -2447,6 +2578,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             reduce_only: false,
                             started_ms: ts,
                             last_requote_ms: 0,
+                            target_notional_usd: 0.0,
                             reason: format!(
                                 "{:?}入场 u={:+.2} pred={:+.1}bps vol={:.1}bp sp={:.2}bp",
                                 st.track, u_hat, scaled_bps, vol_1m, spread_bps
@@ -2500,16 +2632,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         st.entry_requote_blocked_until_ms = ts + 8_000;
                                         continue;
                                     }
-                                    // Volatility-targeted inverse-vol sizing + portfolio gross & net directional exposure caps
+                                    // Volatility-targeted inverse-vol sizing + pending-entry gross, expiring-hedge net, and margin caps
                                     let eq_now = venue_state.current_equity_usd.max(50.0);
                                     let dyn_total_cap = client
                                         .contract()
                                         .max_total_exposure_usd
                                         .min(eq_now * (client.contract().max_leverage as f64 - 0.2).max(1.0));
-                                    let gross_room = (dyn_total_cap - venue_state.total_exposure_usd()).max(0.0);
+                                    let total_with_entries = venue_state.total_exposure_with_entries_usd();
+                                    let gross_room = (dyn_total_cap - total_with_entries).max(0.0);
                                     let max_net_usd = (eq_now * cli.max_net_exposure_ratio).min(dyn_total_cap);
-                                    let net_signed = compute_net_signed_exposure_usd(&venue_state);
-                                    let net_room = net_directional_room_usd(net_signed, ch.side, max_net_usd);
+                                    let net_room = compute_effective_entry_net_room_usd(
+                                        &venue_state,
+                                        &expiring_or_exiting_syms,
+                                        ch.side,
+                                        max_net_usd,
+                                    );
+                                    let margin_room = compute_margin_room_usd(
+                                        venue_state.available_balance_usd,
+                                        eq_now,
+                                        client.contract().max_leverage,
+                                        same_tick_reserved_entry_usd,
+                                    );
                                     let sym_throttle = SymbolRiskThrottle::from_daily_pnl(
                                         st.daily_realized_pnl_usd,
                                         cli.symbol_daily_shrink_usd,
@@ -2532,8 +2675,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         .min(client.contract().max_order_notional_usd - 0.5)
                                         .min(gross_room)
                                         .min(net_room)
+                                        .min(margin_room)
                                         .max(0.0);
-                                    // Refuse tiny residual dust entries (e.g. $37 when net_room is nearly full)
+                                    // Refuse tiny residual dust entries (e.g. $37 when net_room/margin is nearly full)
                                     // that waste a concurrency slot; require >= 60% of min_clip_usd!
                                     let min_effective_clip = (cli.min_clip_usd * 0.6)
                                         .max(st.spec.min_notional_usd + 0.5);
@@ -2547,7 +2691,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     };
                                     if q > 0.0
                                         && q * target_px <= client.contract().max_order_notional_usd
-                                        && venue_state.total_exposure_usd() + q * target_px <= dyn_total_cap
+                                        && total_with_entries + q * target_px <= dyn_total_cap + 1e-6
                                     {
                                         live_seq += 1;
                                         let cid = format!(
@@ -2575,6 +2719,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         {
                                             Ok(oid) => {
                                                 orders_submitted += 1;
+                                                same_tick_reserved_entry_usd += q * target_px;
                                                 order_placed_ms.insert(oid.clone(), ts);
                                                 venue_state.open_orders.push(ReconciledOpenOrder {
                                                     order_id: oid.clone(),
@@ -2588,6 +2733,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 });
                                                 if let Some(c_mut) = st.active_chase.as_mut() {
                                                     c_mut.last_requote_ms = ts;
+                                                    c_mut.target_notional_usd = q * target_px;
                                                 }
                                                 push_audit(
                                                     &ui,
@@ -2617,6 +2763,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 )
                                                 .await;
                                                 st.active_chase = None;
+                                                st.entry_requote_blocked_until_ms = ts + 15_000;
                                             }
                                         }
                                     }
@@ -2754,15 +2901,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 max_drawdown_usd: venue_state.max_drawdown_usd,
                 tier1_loss_usd: live_client
                     .as_ref()
-                    .map(|c| c.contract().tier1_shrink_loss_usd)
+                    .map(|c| venue_state.effective_tier_losses(c.contract()).0)
                     .unwrap_or(10.0),
                 tier2_loss_usd: live_client
                     .as_ref()
-                    .map(|c| c.contract().tier2_reduce_only_loss_usd)
+                    .map(|c| venue_state.effective_tier_losses(c.contract()).1)
                     .unwrap_or(20.0),
                 hard_kill_loss_usd: live_client
                     .as_ref()
-                    .map(|c| c.contract().tier3_hard_kill_loss_usd)
+                    .map(|c| venue_state.effective_tier_losses(c.contract()).2)
                     .unwrap_or(30.0),
                 max_leverage: live_client
                     .as_ref()
@@ -3051,5 +3198,78 @@ mod tests {
         // Still floors genuine fractions cleanly
         assert_eq!(format_decimal(round_qty_down(0.9569, 0.001), 3), "0.956");
         assert_eq!(format_decimal(round_qty_down(3.38, 0.01), 2), "3.38");
+    }
+
+    #[test]
+    fn margin_room_preserves_cash_buffer_and_deducts_same_tick_reservations() {
+        // $200 eq -> cash_buffer=$10. At avail=$50, lev=10x -> ($40)*10*0.90 = $360 room.
+        let r0 = compute_margin_room_usd(50.0, 200.0, 10, 0.0);
+        assert!((r0 - 360.0).abs() < 1e-6, "got {r0}");
+        // After reserving $365 in same 1s tick -> 0 room left (prevents 110007 spam!)
+        assert_eq!(compute_margin_room_usd(50.0, 200.0, 10, 365.0), 0.0);
+        // Below $10 cash buffer -> 0 room
+        assert_eq!(compute_margin_room_usd(9.5, 200.0, 10, 0.0), 0.0);
+    }
+
+    #[test]
+    fn partial_entry_fill_preserved_inside_chase_window_and_cancelled_after() {
+        let ch = ActiveChase {
+            side: Side::Sell,
+            reduce_only: false,
+            started_ms: 10_000,
+            last_requote_ms: 10_000,
+            target_notional_usd: 392.0,
+            reason: "entry".into(),
+        };
+        // $14.16 partial fill at t+2s (< 5s, < 85% of $392) -> KEEP resting entry order!
+        assert!(should_keep_partial_entry_order(Some(&ch), 12_000, 14.16));
+        // Once >= 85% filled ($340) -> cancel any leftover dust
+        assert!(!should_keep_partial_entry_order(Some(&ch), 12_000, 340.0));
+        // After 5s entry chase window expires -> cancel residual
+        assert!(!should_keep_partial_entry_order(Some(&ch), 15_100, 14.16));
+    }
+
+    #[test]
+    fn expiring_opposite_hedge_cannot_inflate_same_side_net_room() {
+        let mut st = VenueReconciledState::default();
+        st.positions.insert(
+            "AAVEUSDT".into(),
+            adapter_bybit_execution::linear_perp_gate::ReconciledPosition {
+                symbol: "AAVEUSDT".into(),
+                signed_qty: 6.58,
+                avg_entry_price: 91.0,
+                mark_price: 91.0,
+                position_value_usd: 598.78,
+                unrealized_pnl_usd: 0.0,
+            },
+        );
+        st.positions.insert(
+            "LINKUSDT".into(),
+            adapter_bybit_execution::linear_perp_gate::ReconciledPosition {
+                symbol: "LINKUSDT".into(),
+                signed_qty: 70.4,
+                avg_entry_price: 8.51,
+                mark_price: 8.51,
+                position_value_usd: 599.10,
+                unrealized_pnl_usd: 0.0,
+            },
+        );
+        // ENA Short ($390) is about to expire at 20m timeout!
+        st.positions.insert(
+            "ENAUSDT".into(),
+            adapter_bybit_execution::linear_perp_gate::ReconciledPosition {
+                symbol: "ENAUSDT".into(),
+                signed_qty: -3900.0,
+                avg_entry_price: 0.10,
+                mark_price: 0.10,
+                position_value_usd: 390.0,
+                unrealized_pnl_usd: 0.0,
+            },
+        );
+        let mut expiring = HashSet::new();
+        expiring.insert("ENAUSDT".to_string());
+        // With max_net=$1351, AAVE+LINK = $1197.88; excluding expiring ENA leaves only $153.12 room (NOT $543!)
+        let room = compute_effective_entry_net_room_usd(&st, &expiring, Side::Buy, 1351.0);
+        assert!(room < 154.0 && room > 152.0, "expected ~$153.12, got {room}");
     }
 }
