@@ -111,22 +111,6 @@ struct Args {
     #[cfg(feature = "grpc")]
     #[arg(long, default_value = "9092")]
     grpc_port: u16,
-
-    /// Optional Monday V3 Ontology `/ontology` gateway endpoint for off-hot-path Runtime Twin export.
-    #[arg(long, requires = "ontology_token_file")]
-    ontology_gateway_endpoint: Option<String>,
-
-    /// Private (0600) bearer token file for RuntimeTwinExporter (reloaded on every export).
-    #[arg(long, requires = "ontology_gateway_endpoint")]
-    ontology_token_file: Option<std::path::PathBuf>,
-
-    /// Optional Ontology RuntimeInstance identifier; defaults from deployment or mode.
-    #[arg(long, requires = "ontology_gateway_endpoint")]
-    ontology_instance_id: Option<String>,
-
-    /// Export interval in milliseconds for RuntimeTwinExporter (1000..=300000).
-    #[arg(long, default_value_t = 5000)]
-    ontology_export_interval_ms: u64,
 }
 
 #[tokio::main]
@@ -163,61 +147,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         return Ok(());
     }
-    let mut activation = apply_deployment_if_present(
-        &args,
-        &mut cfg,
-        runtime_config_hash,
-        risk_policy_hash.clone(),
-    )?;
-    let prepared_runtime_twin = if let (Some(endpoint), Some(token_file)) = (
-        args.ontology_gateway_endpoint.clone(),
-        args.ontology_token_file.clone(),
-    ) {
-        let quotes_only_env = std::env::var("HFT_QUOTES_ONLY")
-            .map(|value| matches!(value.as_str(), "1" | "true" | "TRUE"))
-            .unwrap_or(false);
-        let effective_quotes_only = args.quotes_only || cfg.quotes_only || quotes_only_env;
-        let mode_label = if effective_quotes_only {
-            "quotes_only".to_string()
-        } else if let Some(deployment) = &activation {
-            match deployment.request.mode {
-                hft_live::deployment_envelope::ActivationMode::Paper => "paper",
-                hft_live::deployment_envelope::ActivationMode::Shadow => "shadow",
-                hft_live::deployment_envelope::ActivationMode::LiveSmall => "live_small",
-            }
-            .to_string()
-        } else {
-            "paper".to_string()
-        };
-        let instance_id = args.ontology_instance_id.clone().unwrap_or_else(|| {
-            if let Some(deployment) = &activation {
-                format!(
-                    "{}:{}:{}",
-                    deployment.request.venue.to_ascii_lowercase(),
-                    mode_label,
-                    deployment.request.deployment_id.to_ascii_lowercase()
-                )
-            } else {
-                format!("runtime:{mode_label}:local")
-            }
-        });
-        let exporter = hft_live::runtime_twin::RuntimeTwinExporter::new(
-            hft_live::runtime_twin::RuntimeTwinExporterConfig {
-                endpoint,
-                token_file,
-                instance_id,
-                deployment_envelope_id: activation
-                    .as_ref()
-                    .map(|d| d.request.deployment_id.to_ascii_lowercase()),
-                mode: mode_label,
-                policy_hash: risk_policy_hash,
-                interval_ms: args.ontology_export_interval_ms,
-            },
-        )?;
-        Some(exporter)
-    } else {
-        None
-    };
+    let mut activation =
+        apply_deployment_if_present(&args, &mut cfg, runtime_config_hash, risk_policy_hash)?;
     if let Some(deployment) = &activation {
         info!(
             deployment_id = deployment.request.deployment_id,
@@ -378,14 +309,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "metrics")]
     let _metrics_handle = helpers::spawn_metrics_server(system.engine.clone(), args.metrics_port);
 
-    // 啟動非熱路徑異步只讀 Ontology Runtime Digital Twin 導出器（如已配置）
-    let runtime_twin_handle = prepared_runtime_twin.map(|exporter| {
-        hft_live::runtime_twin::spawn_runtime_twin_exporter(
-            system.execution_control_handle(),
-            exporter,
-        )
-    });
-
     // 保持運行直到收到停止信號、到達自動退出時間或歸因 observer 退出。
     let shutdown_signal = async {
         if let Some(ms) = args.exit_after_ms {
@@ -414,10 +337,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Keep attribution alive while the runtime cancels and reconciles outstanding orders.
     let stop_result = system.stop().await;
-    if let Some(handle) = runtime_twin_handle {
-        handle.abort();
-        let _ = handle.await;
-    }
     #[cfg(feature = "grpc")]
     if let Some(handle) = grpc_handle {
         handle.abort();
