@@ -53,32 +53,10 @@ async fn main() -> Result<()> {
             .map(hft_research_platform::artifact_identity::AttemptIdentityIssuer::new)
             .transpose()?,
     };
-    let api_bind = config
-        .agent_api
-        .as_ref()
-        .map(hft_research_platform::agent_api::AgentApiConfig::validate)
-        .transpose()?;
-    let ontology_bind = config
-        .ontology_gateway
-        .as_ref()
-        .map(hft_research_platform::ontology::gateway::OntologyGatewayConfig::validate)
-        .transpose()?;
-    if let (Some(a), Some(o)) = (api_bind, ontology_bind) {
-        anyhow::ensure!(
-            a != o,
-            "agent_api and ontology_gateway cannot share the same bind address"
-        );
-    }
     let api_handle = if let Some(api) = config.agent_api {
+        api.validate()?;
         let ledger = reconciler.ledger.clone();
         Some(hft_research_platform::agent_api::start(api, ledger).await?)
-    } else {
-        None
-    };
-    let ontology_handle = if let Some(gw) = config.ontology_gateway {
-        let ledger = reconciler.ledger.clone();
-        let ontology = hft_research_platform::ontology::pg::OntologyLedger::from_ledger(&ledger);
-        Some(hft_research_platform::ontology::gateway::start(gw, ontology, ledger).await?)
     } else {
         None
     };
@@ -86,10 +64,6 @@ async fn main() -> Result<()> {
         anyhow::ensure!(
             !api_handle.as_ref().is_some_and(|h| h.is_finished()),
             "research tool API stopped"
-        );
-        anyhow::ensure!(
-            !ontology_handle.as_ref().is_some_and(|h| h.is_finished()),
-            "ontology gateway stopped"
         );
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
@@ -106,9 +80,6 @@ async fn main() -> Result<()> {
         }
     }
     if let Some(handle) = api_handle {
-        handle.abort();
-    }
-    if let Some(handle) = ontology_handle {
         handle.abort();
     }
     Ok(())

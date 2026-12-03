@@ -56,7 +56,7 @@ Source paths remain stable. Each package declares exactly one workspace owner.
 | `shared/Cargo.toml` | Shared market, governance, configuration, research contracts, and the frozen V3 Ontology schema (`hft-ontology-schema`, [ADR-0005](ADR-0005-foundry-ontology.md)) |
 | `data-pipelines/Cargo.toml` | Protocols, adapters, acquisition tools, and the independent market conversion/import pipeline |
 | `research-core/Cargo.toml` | Scientific search, training, backtest, and Alpha harness |
-| `research-core/platform/Cargo.toml` | Thin PG/CH research control, compute lifecycle, and the frozen V3 Ontology projection/actions/gateway ([ADR-0005](ADR-0005-foundry-ontology.md)) |
+| `research-core/platform/Cargo.toml` | Thin PG/CH research control and compute lifecycle |
 | `runtime/Cargo.toml` | Live composition, strategy runtime, risk, OMS, execution, and gRPC operator control |
 | `prediction-markets/Cargo.toml` | Existing event-settlement research and operator tooling |
 
