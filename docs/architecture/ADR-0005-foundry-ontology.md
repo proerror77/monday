@@ -11,9 +11,8 @@
 
 ## Problem
 
-Monday has two Ontology engines. MDN Foundry is a general engine with the same owner. It
-has typed objects and links, governed actions, field history, markings that PostgreSQL
-enforces, process analysis and a workbench. ADR-0004 builds a second engine in Rust.
+Monday has two Ontology engines. MDN Foundry is a general engine with the same owner.
+ADR-0004 builds a second engine in Rust.
 
 Two engines give one object two definitions, two permission models, and two places to
 correct a defect. The owner decided on 2026-12-03 not to maintain both.
@@ -38,8 +37,7 @@ an "Untouched Sealed Holdout". Nothing related the two looks.
 1. MDN Foundry is the only Ontology engine. It owns storage, history, permissions, actions,
    process analysis and the workbench. Do not implement these in Monday.
 2. Keep Monday's definitions in a separate repository, `monday-foundry-solution`. MDN
-   Foundry installs them as a Solution. The repository pins one engine build by source
-   commit and package digest.
+   Foundry installs them as a Solution. That repository records the exact engine build.
 3. Freeze V3. Do not add an object type, action, link, endpoint, exporter or consumer.
    Accept only a change that keeps `main` building or corrects a security defect.
 4. Retire V3 in the order below. Use one PR for each step.
@@ -83,11 +81,10 @@ No arrow returns from MDN Foundry to Monday. `hft-live` never depends on MDN Fou
 | Part | State on 2026-12-03 |
 | --- | --- |
 | `monday-foundry-solution` 0.1.0 | Implemented in a local repository without a remote |
-| Engine | MDN Foundry v0.14.0, source `a81c1ec7246a3317c947f416b7f3bb40d744505f`, package SHA-256 `fcc8114c464f9657553044af38234d7b086d91a9cadd40d869e15869a0733534` |
-| Isolated Docker environment | Runs on the owner's computer. It has no backup and no TLS. It is not the durable record |
+| Isolated Docker environment | Implemented for local tests. It is not the durable record |
 | First slice | Records the December studies. It shows the November claim of #1456 as disputed by the earlier look of #1450 |
 | Read-only projections from Monday | Proposed |
-| Cloud deployment, MDN Agents, MDN Apollo | Not decided |
+| Cloud deployment | Not decided |
 
 ## Retirement of V3
 
