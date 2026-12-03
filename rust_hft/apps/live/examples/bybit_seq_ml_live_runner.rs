@@ -118,6 +118,45 @@ struct Cli {
     /// Per-symbol UTC daily realized loss threshold to halt new entries until UTC midnight.
     #[arg(long, default_value_t = 4.0)]
     symbol_daily_halt_usd: f64,
+    /// Enable Track 2 Bi-Directional Trend Breakout PostOnly Maker-Retest engine (180d 6/6 plateau verified).
+    #[arg(long, default_value_t = false)]
+    enable_track2_trend: bool,
+    /// Track 2 single-trade notional clip as fraction of live equity (e.g. 0.45 -> ~$94 on $208 equity).
+    #[arg(long, default_value_t = 0.45)]
+    track2_clip_equity_ratio: f64,
+    /// Track 2 minimum single-trade notional clip (USD).
+    #[arg(long, default_value_t = 50.0)]
+    track2_min_clip_usd: f64,
+    /// Track 2 maximum single-trade notional clip (USD).
+    #[arg(long, default_value_t = 150.0)]
+    track2_max_clip_usd: f64,
+    /// Track 2 maximum combined open positions + resting PostOnly retest orders.
+    #[arg(long, default_value_t = 3)]
+    track2_max_concurrent: usize,
+    /// Track 2 breakout channel lookback in 1h bars (default 24h).
+    #[arg(long, default_value_t = 24)]
+    track2_ch_hours: usize,
+    /// Track 2 resting PostOnly retest order validity window in hours (default 4h).
+    #[arg(long, default_value_t = 4)]
+    track2_retest_wait_hours: u64,
+    /// Track 2 minimum 1h breakout turnover multiple vs channel average (default 1.5x).
+    #[arg(long, default_value_t = 1.5)]
+    track2_vol_mult: f64,
+    /// Track 2 hard stop-loss fraction from entry (default 0.030 = 3.0%).
+    #[arg(long, default_value_t = 0.030)]
+    track2_sl_pct: f64,
+    /// Track 2 favorable excursion to arm trailing stop (default 0.020 = 2.0%).
+    #[arg(long, default_value_t = 0.020)]
+    track2_trail_act_pct: f64,
+    /// Track 2 trailing giveback from running peak/trough (default 0.040 = 4.0%).
+    #[arg(long, default_value_t = 0.040)]
+    track2_trail_give_pct: f64,
+    /// Track 2 maximum position hold duration in hours (default 72h).
+    #[arg(long, default_value_t = 72)]
+    track2_max_hold_hours: u64,
+    /// Atomic persistence file for open Track 2 position ownership across restarts.
+    #[arg(long, default_value = "/opt/bybit-paper/out/track2_positions.json")]
+    track2_state_file: PathBuf,
     /// Contract fields used only with `--emit-contract-to`.
     #[arg(long, default_value = "monday-bybit-linear-200usd-5x-dual-ml-v1")]
     contract_id: String,
@@ -178,6 +217,47 @@ struct ActiveChase {
     reason: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum PositionOwner {
+    Track1MeanRev,
+    Track2TrendRetest,
+}
+
+#[derive(Debug, Clone)]
+struct Track2PendingRetest {
+    side: Side,
+    limit_px: f64,
+    order_id: String,
+    expires_ms: u64,
+    missing_since_ms: Option<u64>,
+    target_notional_usd: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Track2PersistedPos {
+    side_sign: f64,
+    entry_px: f64,
+    best_px: f64,
+    trail_armed: bool,
+    entered_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+struct OhlcvBar {
+    start_ms: u64,
+    high: f64,
+    low: f64,
+    close: f64,
+    turnover: f64,
+}
+
+#[derive(Debug, Clone)]
+struct Track2ScanResult {
+    btc_dir: i8,
+    scanned_syms: usize,
+    candidates: Vec<(String, Side, f64, f64)>, // (symbol, side, raw_break_px, vol_ratio)
+}
+
 struct SymbolLiveState {
     spec: InstrumentSpec,
     track: TrackKind,
@@ -185,6 +265,7 @@ struct SymbolLiveState {
     ob_updates: u64,
     trades: u64,
     lead_trades: u64,
+    pos_owner: Option<PositionOwner>,
     pos_first_seen_ms: Option<u64>,
     last_entry_avg_price: f64,
     peak_upnl_bps: f64,
@@ -192,6 +273,11 @@ struct SymbolLiveState {
     daily_realized_pnl_usd: f64,
     daily_pnl_utc_day: u64,
     active_chase: Option<ActiveChase>,
+    track2_pending: Option<Track2PendingRetest>,
+    track2_side_sign: f64,
+    track2_best_px: f64,
+    track2_trail_armed: bool,
+    track2_cooldown_until_ms: u64,
     last_exit_note: String,
     last_trade_close_ms: u64,
     last_flatten_ms: u64,
@@ -286,6 +372,9 @@ struct UiSnapshot {
     ws_reconnects: u64,
     ws_age_secs: u64,
     reconcile_error_streak: u64,
+    track2_enabled: bool,
+    track2_btc_regime: i8,
+    track2_active_slots: usize,
     positions: Vec<UiPositionRow>,
     open_orders: Vec<UiOrderRow>,
     symbols: Vec<UiSymbolRow>,
@@ -526,24 +615,6 @@ fn should_keep_partial_entry_order(
         && pos_value_usd < ch.target_notional_usd * 0.85
 }
 
-/// Count currently open positions and resting entry orders on `side`.
-fn count_same_side_active(venue_state: &VenueReconciledState, side: Side) -> usize {
-    let pos_cnt = venue_state
-        .positions
-        .values()
-        .filter(|p| {
-            (side == Side::Buy && p.signed_qty > 1e-12)
-                || (side == Side::Sell && p.signed_qty < -1e-12)
-        })
-        .count();
-    let ord_cnt = venue_state
-        .open_orders
-        .iter()
-        .filter(|o| !o.reduce_only && o.side == side && o.leaves_qty > 0.0)
-        .count();
-    pos_cnt + ord_cnt
-}
-
 /// Compute BTC rolling return (in bps) over `lookback_ms` from 1s sampled `(ts_ms, price)` ring.
 fn rolling_return_bps(ring: &VecDeque<(u64, f64)>, now_ms: u64, lookback_ms: u64) -> f64 {
     let Some(&(_, cur_px)) = ring.back() else {
@@ -769,6 +840,371 @@ fn round_qty_down(qty: f64, step: f64) -> f64 {
     // Add 1e-9 epsilon before floor so exact decimal multiples like 0.956 / 0.001 (= 955.9999999999999)
     // never truncate down to 0.955 and leave 0.001 dust positions on the exchange!
     (((qty / step) + 1e-9).floor() * step).max(0.0)
+}
+
+fn round_px_to_tick(px: f64, tick_size: f64) -> f64 {
+    if tick_size <= 0.0 || !px.is_finite() || px <= 0.0 {
+        return 0.0;
+    }
+    ((px / tick_size).round() * tick_size).max(tick_size)
+}
+
+/// Distinguish Track 2 passive retest entry orders (`t2en-*`) from Track 1 BBO chase orders (`mlen-*`).
+fn is_track2_entry_order(ord: &ReconciledOpenOrder) -> bool {
+    !ord.reduce_only && ord.order_link_id.starts_with("t2en-")
+}
+
+/// Count Track 1 open positions + Track 1 resting entry orders on `side` (excluding Track 2 owned slots).
+fn count_track1_same_side_active(
+    venue_state: &VenueReconciledState,
+    t2_owned_syms: &HashSet<String>,
+    side: Side,
+) -> usize {
+    let pos_cnt = venue_state
+        .positions
+        .iter()
+        .filter(|(sym, p)| {
+            !t2_owned_syms.contains(*sym)
+                && ((side == Side::Buy && p.signed_qty > 1e-12)
+                    || (side == Side::Sell && p.signed_qty < -1e-12))
+        })
+        .count();
+    let ord_cnt = venue_state
+        .open_orders
+        .iter()
+        .filter(|o| !o.reduce_only && !is_track2_entry_order(o) && o.side == side && o.leaves_qty > 0.0)
+        .count();
+    pos_cnt + ord_cnt
+}
+
+/// Compute BTCUSDT 4h EMA(fast/slow) macro trend regime with hysteresis buffer (`+1` bull, `-1` bear, `0` neutral).
+fn compute_btc_ema4h_regime(bars: &[OhlcvBar], fast: usize, slow: usize, buf: f64) -> i8 {
+    if bars.len() <= slow || fast == 0 || slow <= fast {
+        return 0;
+    }
+    let af = 2.0 / (fast as f64 + 1.0);
+    let as_ = 2.0 / (slow as f64 + 1.0);
+    let mut ef = bars[0].close;
+    let mut es = bars[0].close;
+    let mut cur = 0_i8;
+    for (i, b) in bars.iter().enumerate() {
+        if !(b.close.is_finite() && b.close > 0.0) {
+            continue;
+        }
+        if i > 0 {
+            ef = af * b.close + (1.0 - af) * ef;
+            es = as_ * b.close + (1.0 - as_) * es;
+        }
+        if i >= slow {
+            if ef > es * (1.0 + buf) {
+                cur = 1;
+            } else if ef < es * (1.0 - buf) {
+                cur = -1;
+            }
+        }
+    }
+    cur
+}
+
+/// Detect 24h breakout + volume expansion aligned with `btc_dir` on strictly closed 1h bars.
+/// Returns `Some((side, raw_breakout_px, vol_ratio))` when triggered.
+fn detect_track2_retest_signal(
+    bars_1h: &[OhlcvBar],
+    ch_hours: usize,
+    vol_mult: f64,
+    btc_dir: i8,
+) -> Option<(Side, f64, f64)> {
+    if btc_dir == 0 || ch_hours < 4 || bars_1h.len() < ch_hours + 1 {
+        return None;
+    }
+    let last = bars_1h.last()?;
+    let prior = &bars_1h[bars_1h.len() - 1 - ch_hours..bars_1h.len() - 1];
+    let mut bh = f64::NEG_INFINITY;
+    let mut bl = f64::INFINITY;
+    let mut sum_tov = 0.0_f64;
+    for b in prior {
+        if !(b.high.is_finite() && b.low.is_finite() && b.high > 0.0 && b.low > 0.0) {
+            return None;
+        }
+        if b.high > bh {
+            bh = b.high;
+        }
+        if b.low < bl {
+            bl = b.low;
+        }
+        sum_tov += b.turnover.max(0.0);
+    }
+    let avg_tov = sum_tov / (prior.len() as f64);
+    if !(avg_tov > 0.0 && bh.is_finite() && bl.is_finite() && bh > 0.0 && bl > 0.0) {
+        return None;
+    }
+    let vr = last.turnover / avg_tov;
+    if vr < vol_mult {
+        return None;
+    }
+    if btc_dir == 1 && last.close > bh && last.close <= bh * 1.030 {
+        return Some((Side::Buy, bh, vr));
+    }
+    if btc_dir == -1 && last.close < bl && last.close >= bl * 0.970 {
+        return Some((Side::Sell, bl, vr));
+    }
+    None
+}
+
+/// Compute strictly passive `PostOnly` retest limit price clamped to BBO, rejecting instant failed breakouts (>1.5% past level).
+fn compute_track2_passive_limit_px(
+    side: Side,
+    raw_break_px: f64,
+    bid_px: f64,
+    ask_px: f64,
+    tick_size: f64,
+) -> Option<f64> {
+    if !(raw_break_px > 0.0 && bid_px > 0.0 && ask_px > 0.0 && tick_size > 0.0) {
+        return None;
+    }
+    let rounded = round_px_to_tick(raw_break_px, tick_size);
+    match side {
+        Side::Buy => {
+            if bid_px < raw_break_px * 0.985 {
+                return None; // Breakout already failed below level before order placement
+            }
+            let px = rounded.min(bid_px);
+            (px > 0.0).then_some(px)
+        }
+        Side::Sell => {
+            if ask_px > raw_break_px * 1.015 {
+                return None; // Breakdown already snapped back above level
+            }
+            let px = rounded.max(ask_px);
+            (px > 0.0).then_some(px)
+        }
+    }
+}
+
+/// Deterministic Track 2 exit evaluator matching 180-day verified `MR_24h_BTCE12_SL3.0_Tr4.0`:
+/// - Hard SL `-sl_pct` -> Urgent IOC
+/// - Trailing stop (when armed at `+trail_act_pct`, retraced `trail_give_pct` from running best) -> Maker Chase
+/// - Max hold (`max_hold_ms`) -> Maker Chase
+#[allow(clippy::too_many_arguments)]
+fn eval_track2_exit_decision(
+    side_s: f64,
+    entry_px: f64,
+    cur_px: f64,
+    best_px: f64,
+    trail_armed: bool,
+    age_ms: u64,
+    sl_pct: f64,
+    trail_give_pct: f64,
+    max_hold_ms: u64,
+) -> (CryptoExitDecision, String) {
+    let note = format!(
+        "T2 SL -{:.1}% | Tr -{:.1}% ({}) | {:.1}h/{:.0}h",
+        sl_pct * 100.0,
+        trail_give_pct * 100.0,
+        if trail_armed { "ARMED" } else { "wait" },
+        age_ms as f64 / 3_600_000.0,
+        max_hold_ms as f64 / 3_600_000.0,
+    );
+    if !(entry_px > 0.0 && cur_px > 0.0 && best_px > 0.0) {
+        return (CryptoExitDecision::Hold, note);
+    }
+    if side_s > 0.0 {
+        let sl_px = entry_px * (1.0 - sl_pct);
+        if cur_px <= sl_px {
+            let ret_pct = (cur_px / entry_px - 1.0) * 100.0;
+            return (
+                CryptoExitDecision::UrgentIoc(format!(
+                    "Track2多头硬止损({ret_pct:+.2}% <= -{:.1}%)",
+                    sl_pct * 100.0
+                )),
+                note,
+            );
+        }
+        if trail_armed && trail_give_pct > 0.0 {
+            let tr_px = best_px * (1.0 - trail_give_pct);
+            if cur_px <= tr_px {
+                let ret_pct = (cur_px / entry_px - 1.0) * 100.0;
+                return (
+                    CryptoExitDecision::MakerChase(format!(
+                        "Track2多头移动止盈({ret_pct:+.2}%, 回撤>{:.1}%)",
+                        trail_give_pct * 100.0
+                    )),
+                    note,
+                );
+            }
+        }
+    } else {
+        let sl_px = entry_px * (1.0 + sl_pct);
+        if cur_px >= sl_px {
+            let ret_pct = (1.0 - cur_px / entry_px) * 100.0;
+            return (
+                CryptoExitDecision::UrgentIoc(format!(
+                    "Track2空头硬止损({ret_pct:+.2}% <= -{:.1}%)",
+                    sl_pct * 100.0
+                )),
+                note,
+            );
+        }
+        if trail_armed && trail_give_pct > 0.0 {
+            let tr_px = best_px * (1.0 + trail_give_pct);
+            if cur_px >= tr_px {
+                let ret_pct = (1.0 - cur_px / entry_px) * 100.0;
+                return (
+                    CryptoExitDecision::MakerChase(format!(
+                        "Track2空头移动止盈({ret_pct:+.2}%, 回撤>{:.1}%)",
+                        trail_give_pct * 100.0
+                    )),
+                    note,
+                );
+            }
+        }
+    }
+    if max_hold_ms > 0 && age_ms >= max_hold_ms {
+        return (
+            CryptoExitDecision::MakerChase(format!(
+                "Track2达到{:.0}h最大持仓Maker平仓",
+                max_hold_ms as f64 / 3_600_000.0
+            )),
+            note,
+        );
+    }
+    (CryptoExitDecision::Hold, note)
+}
+
+fn load_track2_positions(path: &Path) -> HashMap<String, Track2PersistedPos> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|txt| serde_json::from_str::<HashMap<String, Track2PersistedPos>>(&txt).ok())
+        .unwrap_or_default()
+}
+
+fn save_track2_positions(path: &Path, states: &BTreeMap<String, SymbolLiveState>) {
+    let mut map: HashMap<String, Track2PersistedPos> = HashMap::new();
+    for (sym, st) in states {
+        if st.pos_owner == Some(PositionOwner::Track2TrendRetest) {
+            if let Some(t0) = st.pos_first_seen_ms {
+                if st.last_entry_avg_price > 0.0 {
+                    map.insert(
+                        sym.clone(),
+                        Track2PersistedPos {
+                            side_sign: st.track2_side_sign,
+                            entry_px: st.last_entry_avg_price,
+                            best_px: st.track2_best_px,
+                            trail_armed: st.track2_trail_armed,
+                            entered_ms: t0,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    if let Some(p) = path.parent() {
+        let _ = std::fs::create_dir_all(p);
+    }
+    let tmp = path.with_extension("json.tmp");
+    if let Ok(txt) = serde_json::to_string_pretty(&map) {
+        if std::fs::write(&tmp, txt).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+}
+
+async fn fetch_closed_klines(
+    http: &reqwest::Client,
+    base_url: &str,
+    sym: &str,
+    interval: &str,
+    interval_ms: u64,
+    limit: usize,
+) -> Result<Vec<OhlcvBar>, String> {
+    let url = format!(
+        "{}/v5/market/kline?category=linear&symbol={}&interval={}&limit={}",
+        base_url.trim_end_matches('/'),
+        sym,
+        interval,
+        limit
+    );
+    let resp = http
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("kline GET {sym}({interval}) err: {e}"))?;
+    let val: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("kline JSON {sym}({interval}) err: {e}"))?;
+    if val["retCode"].as_i64().unwrap_or(-1) != 0 {
+        return Err(format!("kline {sym}({interval}) retCode={}", val["retCode"]));
+    }
+    let now = now_ms();
+    let mut bars = Vec::with_capacity(limit);
+    if let Some(arr) = val["result"]["list"].as_array() {
+        for r in arr {
+            let start_ms = r[0].as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            if start_ms == 0 || start_ms.saturating_add(interval_ms) > now {
+                continue; // Drop incomplete in-progress bar (strictly closed bars only!)
+            }
+            let high = r[2].as_str().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+            let low = r[3].as_str().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+            let close = r[4].as_str().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+            let turnover = r[6].as_str().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+            if close > 0.0 && high > 0.0 && low > 0.0 {
+                bars.push(OhlcvBar {
+                    start_ms,
+                    high,
+                    low,
+                    close,
+                    turnover,
+                });
+            }
+        }
+    }
+    bars.sort_by_key(|b| b.start_ms);
+    Ok(bars)
+}
+
+fn spawn_track2_hourly_scan(
+    http: reqwest::Client,
+    base_url: String,
+    syms: Vec<String>,
+    ch_hours: usize,
+    vol_mult: f64,
+    tx: mpsc::UnboundedSender<Track2ScanResult>,
+) {
+    tokio::spawn(async move {
+        let btc_bars = match fetch_closed_klines(&http, &base_url, "BTCUSDT", "240", 4 * 3_600_000, 100).await {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("[TRACK2] BTC 4h kline fetch failed: {e}");
+                return;
+            }
+        };
+        let btc_dir = compute_btc_ema4h_regime(&btc_bars, 12, 36, 0.003);
+        let mut cands = Vec::new();
+        let mut scanned = 0usize;
+        if btc_dir != 0 {
+            let need = (ch_hours + 6).min(100);
+            for sym in &syms {
+                if let Ok(bars_1h) =
+                    fetch_closed_klines(&http, &base_url, sym, "60", 3_600_000, need).await
+                {
+                    scanned += 1;
+                    if let Some((side, raw_px, vr)) =
+                        detect_track2_retest_signal(&bars_1h, ch_hours, vol_mult, btc_dir)
+                    {
+                        cands.push((sym.clone(), side, raw_px, vr));
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(35)).await;
+            }
+            cands.sort_by(|a, b| b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal));
+        }
+        let _ = tx.send(Track2ScanResult {
+            btc_dir,
+            scanned_syms: scanned,
+            candidates: cands,
+        });
+    });
 }
 
 fn load_env_map() -> BTreeMap<String, String> {
@@ -1602,6 +2038,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ob_updates: 0,
                 trades: 0,
                 lead_trades: 0,
+                pos_owner: None,
                 pos_first_seen_ms: None,
                 last_entry_avg_price: 0.0,
                 peak_upnl_bps: 0.0,
@@ -1609,6 +2046,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 daily_realized_pnl_usd: 0.0,
                 daily_pnl_utc_day: now_ms() / 86_400_000,
                 active_chase: None,
+                track2_pending: None,
+                track2_side_sign: 0.0,
+                track2_best_px: 0.0,
+                track2_trail_armed: false,
+                track2_cooldown_until_ms: 0,
                 last_exit_note: "-".into(),
                 last_trade_close_ms: 0,
                 last_flatten_ms: 0,
@@ -1748,6 +2190,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut btc_price_ring: VecDeque<(u64, f64)> = VecDeque::with_capacity(1024);
     let mut sl_wave_guard = SideSlWaveGuard::default();
 
+    // Restore persisted Track 2 position ownership across restarts so 72h trend holds are never misclassified as Track 1!
+    let (t2_scan_tx, mut t2_scan_rx) = mpsc::unbounded_channel::<Track2ScanResult>();
+    let mut track2_btc_regime: i8 = 0;
+    let mut track2_last_scan_hour: u64 = 0;
+    let mut track2_initial_scan_sent = false;
+    let mut track2_scan_inflight = false;
+    let mut track2_state_dirty = false;
+    let mut track2_last_persist_ms: u64 = 0;
+    if cli.enable_track2_trend {
+        let persisted = load_track2_positions(&cli.track2_state_file);
+        for (sym, saved) in persisted {
+            if let Some(pos) = venue_state.positions.get(&sym) {
+                if pos.signed_qty.abs() > 1e-12 && pos.signed_qty.signum() * saved.side_sign > 0.0 {
+                    if let Some(st) = states.get_mut(&sym) {
+                        st.pos_owner = Some(PositionOwner::Track2TrendRetest);
+                        st.pos_first_seen_ms = Some(saved.entered_ms);
+                        st.last_entry_avg_price = if pos.avg_entry_price > 0.0 {
+                            pos.avg_entry_price
+                        } else {
+                            saved.entry_px
+                        };
+                        st.track2_side_sign = pos.signed_qty.signum();
+                        st.track2_best_px = saved.best_px;
+                        st.track2_trail_armed = saved.trail_armed;
+                    }
+                }
+            }
+        }
+        save_track2_positions(&cli.track2_state_file, &states);
+    }
+
     loop {
         if stop.load(Ordering::Relaxed) {
             break;
@@ -1820,6 +2293,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     for st in states.values_mut() {
                         st.active_chase = None;
+                        st.track2_pending = None;
                     }
                     push_audit(
                         &ui,
@@ -1886,6 +2360,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "summary": format!("永久熔断停机已锁死: {}", pause_reason),
                     });
                     let _ = std::fs::write(&cli.kill_latch_file, serde_json::to_string_pretty(&latch)?);
+                    let _ = std::fs::remove_file(&cli.track2_state_file);
                     push_audit(&ui, &cli.audit_jsonl, latch).await;
                     stop.store(true, Ordering::SeqCst);
                     break;
@@ -2200,6 +2675,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 "summary": format!("触发 -${:.0} (-15%) 硬熔断！已全撤全平并锁死停机，当前权益=${:.4}", hk_usd, venue_state.current_equity_usd),
                             });
                             let _ = std::fs::write(&cli.kill_latch_file, serde_json::to_string_pretty(&latch)?);
+                    let _ = std::fs::remove_file(&cli.track2_state_file);
                             push_audit(&ui, &cli.audit_jsonl, latch).await;
                             stop.store(true, Ordering::SeqCst);
                             break;
@@ -2224,13 +2700,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let expiring_or_exiting_syms: HashSet<String> = states
                     .iter()
                     .filter(|(_, s)| {
-                        let near_timeout = s
-                            .pos_first_seen_ms
-                            .map(|t0| ts.saturating_sub(t0) >= MAX_HOLD_MS.saturating_sub(180_000))
-                            .unwrap_or(false);
+                        let is_t2 = s.pos_owner == Some(PositionOwner::Track2TrendRetest);
+                        let near_timeout = !is_t2
+                            && s.pos_first_seen_ms
+                                .map(|t0| ts.saturating_sub(t0) >= MAX_HOLD_MS.saturating_sub(180_000))
+                                .unwrap_or(false);
                         let exiting = matches!(&s.active_chase, Some(c) if c.reduce_only);
                         near_timeout || exiting
                     })
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                let t2_owned_syms: HashSet<String> = states
+                    .iter()
+                    .filter(|(_, s)| s.pos_owner == Some(PositionOwner::Track2TrendRetest))
                     .map(|(k, _)| k.clone())
                     .collect();
                 let mut same_tick_reserved_entry_usd = 0.0_f64;
@@ -2252,10 +2734,62 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // --- A. Position Management & Exit Execution ---
                     if let Some(pos) = pos_opt {
                         if pos.signed_qty.abs() > 1e-12 {
+                            let is_newly_seen = st.pos_first_seen_ms.is_none();
                             let t0 = *st.pos_first_seen_ms.get_or_insert(ts);
                             let age_ms = ts.saturating_sub(t0);
                             let side_s = pos.signed_qty.signum();
                             let ref_px = if mid > 0.0 { mid } else { pos.mark_price };
+
+                            // Assign deterministic Track 1 vs Track 2 ownership on first fill sight
+                            if is_newly_seen || st.pos_owner.is_none() {
+                                let matched_t2 = st
+                                    .track2_pending
+                                    .as_ref()
+                                    .map(|p| {
+                                        (p.side == Side::Buy && side_s > 0.0)
+                                            || (p.side == Side::Sell && side_s < 0.0)
+                                    })
+                                    .unwrap_or(false);
+                                if matched_t2 {
+                                    st.pos_owner = Some(PositionOwner::Track2TrendRetest);
+                                    let entry_px = if pos.avg_entry_price > 0.0 {
+                                        pos.avg_entry_price
+                                    } else {
+                                        ref_px
+                                    };
+                                    st.track2_side_sign = side_s;
+                                    st.track2_best_px = entry_px;
+                                    st.track2_trail_armed = false;
+                                    track2_state_dirty = true;
+                                    push_audit(
+                                        &ui,
+                                        &cli.audit_jsonl,
+                                        json!({
+                                            "event": "TRACK2_POSITION_OPENED",
+                                            "ts_ms": ts, "ts_iso": fmt_iso_ms(ts),
+                                            "symbol": sym,
+                                            "side": if side_s > 0.0 { "Buy" } else { "Sell" },
+                                            "entry_price": entry_px,
+                                            "notional_usd": pos.position_value_usd,
+                                            "summary": format!(
+                                                "Track2顺势回踩成交 {} {} @ {:.5} (${:.2} | SL -{:.1}% / Trail +{:.1}%/-{:.1}%)",
+                                                sym,
+                                                if side_s > 0.0 { "做多" } else { "做空" },
+                                                entry_px,
+                                                pos.position_value_usd,
+                                                cli.track2_sl_pct * 100.0,
+                                                cli.track2_trail_act_pct * 100.0,
+                                                cli.track2_trail_give_pct * 100.0,
+                                            ),
+                                        }),
+                                    )
+                                    .await;
+                                } else if st.pos_owner.is_none() {
+                                    st.pos_owner = Some(PositionOwner::Track1MeanRev);
+                                }
+                            }
+
+                            let is_t2_pos = st.pos_owner == Some(PositionOwner::Track2TrendRetest);
                             let upnl_bps = if pos.avg_entry_price > 0.0 && ref_px > 0.0 {
                                 side_s * (ref_px / pos.avg_entry_price - 1.0) * 10_000.0
                             } else {
@@ -2268,16 +2802,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             let close_side = if side_s > 0.0 { Side::Sell } else { Side::Buy };
 
-                            // Preserve resting entry order briefly after a small partial fill (e.g. $14 of $392)
-                            // while still inside ENTRY_CHASE_WINDOW_MS (5s), so the remainder fills instead of stranding dust.
-                            let keep_partial_entry = should_keep_partial_entry_order(
-                                st.active_chase.as_ref(),
-                                ts,
-                                pos.position_value_usd,
-                            );
+                            // Preserve resting entry order briefly after a small partial fill so remainder fills cleanly
+                            let keep_partial_entry = if is_t2_pos {
+                                st.track2_pending
+                                    .as_ref()
+                                    .map(|p| {
+                                        ts.saturating_sub(t0) < 300_000
+                                            && p.target_notional_usd > 0.0
+                                            && pos.position_value_usd < p.target_notional_usd * 0.75
+                                    })
+                                    .unwrap_or(false)
+                            } else {
+                                should_keep_partial_entry_order(
+                                    st.active_chase.as_ref(),
+                                    ts,
+                                    pos.position_value_usd,
+                                )
+                            };
                             if !keep_partial_entry {
                                 if matches!(&st.active_chase, Some(c) if !c.reduce_only) {
                                     st.active_chase = None;
+                                }
+                                if st.track2_pending.is_some() {
+                                    st.track2_pending = None;
                                 }
                                 // Cancel any stale non-reduceOnly order on this symbol
                                 let stray_entry: Vec<String> = venue_state
@@ -2297,57 +2844,112 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             let mut urgent_ioc_reason: Option<String> = None;
                             let mut start_maker_exit_reason: Option<String> = None;
 
-                            match st.track {
-                                TrackKind::Crypto => {
-                                    let fast_flow =
-                                        0.5 * st.hub.latest_z[3] + 0.5 * st.hub.latest_z[7];
-                                    let (decision, note) = eval_crypto_exit_decision(
-                                        vol_1m,
-                                        upnl_bps,
-                                        st.peak_upnl_bps,
-                                        age_ms,
-                                        side_s,
-                                        u_hat,
-                                        fast_flow,
-                                        cli.enable_breakeven_lock,
-                                        !cli.disable_fast_flow_maker_exit,
-                                    );
-                                    st.last_exit_note = note;
-                                    match decision {
-                                        CryptoExitDecision::UrgentIoc(r) => {
-                                            urgent_ioc_reason = Some(r);
+                            if is_t2_pos {
+                                let entry_px = if pos.avg_entry_price > 0.0 {
+                                    pos.avg_entry_price
+                                } else {
+                                    st.last_entry_avg_price
+                                };
+                                if st.track2_best_px <= 0.0 && entry_px > 0.0 {
+                                    st.track2_best_px = entry_px;
+                                }
+                                if ref_px > 0.0 && entry_px > 0.0 {
+                                    if side_s > 0.0 && ref_px > st.track2_best_px {
+                                        st.track2_best_px = ref_px;
+                                        if (st.track2_best_px / entry_px - 1.0)
+                                            >= cli.track2_trail_act_pct
+                                            && !st.track2_trail_armed
+                                        {
+                                            st.track2_trail_armed = true;
+                                            track2_state_dirty = true;
                                         }
-                                        CryptoExitDecision::MakerChase(r) => {
-                                            start_maker_exit_reason = Some(r);
+                                    } else if side_s < 0.0
+                                        && (st.track2_best_px <= 0.0 || ref_px < st.track2_best_px)
+                                    {
+                                        st.track2_best_px = ref_px;
+                                        if (1.0 - st.track2_best_px / entry_px)
+                                            >= cli.track2_trail_act_pct
+                                            && !st.track2_trail_armed
+                                        {
+                                            st.track2_trail_armed = true;
+                                            track2_state_dirty = true;
                                         }
-                                        CryptoExitDecision::Hold => {}
                                     }
                                 }
-                                TrackKind::ZeroFee => {
-                                    let cat_sl = (5.5 * vol_1m).clamp(55.0, 130.0);
-                                    if upnl_bps <= -cat_sl {
-                                        urgent_ioc_reason = Some(format!("ZeroFee黑天鹅熔断({upnl_bps:+.1}bp <= -{cat_sl:.1}bp)"));
-                                    } else if let Some((pm, pu, m_th, u_th, mh_s)) = eval_bellman_exit(
-                                        &st.hub,
-                                        side_s,
-                                        upnl_bps,
-                                        st.peak_upnl_bps,
-                                        age_ms as f64 / 1000.0,
-                                    ) {
-                                        st.last_exit_note = format!("Bellman pM={pm:.2}/{m_th:.2} pU={pu:.2}/{u_th:.2}");
-                                        if age_ms >= mh_s.saturating_mul(1_000) {
-                                            if pu >= u_th {
-                                                urgent_ioc_reason = Some(format!("BellmanV2崩盘紧急离场(pU={pu:.2}>={u_th:.2})"));
-                                            } else if pm >= m_th {
-                                                start_maker_exit_reason = Some(format!("BellmanV2最优停时Maker止盈(pM={pm:.2}>={m_th:.2})"));
+                                let (decision, note) = eval_track2_exit_decision(
+                                    side_s,
+                                    entry_px,
+                                    ref_px,
+                                    st.track2_best_px,
+                                    st.track2_trail_armed,
+                                    age_ms,
+                                    cli.track2_sl_pct,
+                                    cli.track2_trail_give_pct,
+                                    cli.track2_max_hold_hours.saturating_mul(3_600_000),
+                                );
+                                st.last_exit_note = note;
+                                match decision {
+                                    CryptoExitDecision::UrgentIoc(r) => {
+                                        urgent_ioc_reason = Some(r);
+                                    }
+                                    CryptoExitDecision::MakerChase(r) => {
+                                        start_maker_exit_reason = Some(r);
+                                    }
+                                    CryptoExitDecision::Hold => {}
+                                }
+                            } else {
+                                match st.track {
+                                    TrackKind::Crypto => {
+                                        let fast_flow =
+                                            0.5 * st.hub.latest_z[3] + 0.5 * st.hub.latest_z[7];
+                                        let (decision, note) = eval_crypto_exit_decision(
+                                            vol_1m,
+                                            upnl_bps,
+                                            st.peak_upnl_bps,
+                                            age_ms,
+                                            side_s,
+                                            u_hat,
+                                            fast_flow,
+                                            cli.enable_breakeven_lock,
+                                            !cli.disable_fast_flow_maker_exit,
+                                        );
+                                        st.last_exit_note = note;
+                                        match decision {
+                                            CryptoExitDecision::UrgentIoc(r) => {
+                                                urgent_ioc_reason = Some(r);
                                             }
+                                            CryptoExitDecision::MakerChase(r) => {
+                                                start_maker_exit_reason = Some(r);
+                                            }
+                                            CryptoExitDecision::Hold => {}
                                         }
                                     }
-                                    if urgent_ioc_reason.is_none()
-                                        && start_maker_exit_reason.is_none()
-                                        && age_ms >= MAX_HOLD_MS
-                                    {
-                                        start_maker_exit_reason = Some("ZeroFee达到20分钟最大持仓Maker平仓".into());
+                                    TrackKind::ZeroFee => {
+                                        let cat_sl = (5.5 * vol_1m).clamp(55.0, 130.0);
+                                        if upnl_bps <= -cat_sl {
+                                            urgent_ioc_reason = Some(format!("ZeroFee黑天鹅熔断({upnl_bps:+.1}bp <= -{cat_sl:.1}bp)"));
+                                        } else if let Some((pm, pu, m_th, u_th, mh_s)) = eval_bellman_exit(
+                                            &st.hub,
+                                            side_s,
+                                            upnl_bps,
+                                            st.peak_upnl_bps,
+                                            age_ms as f64 / 1000.0,
+                                        ) {
+                                            st.last_exit_note = format!("Bellman pM={pm:.2}/{m_th:.2} pU={pu:.2}/{u_th:.2}");
+                                            if age_ms >= mh_s.saturating_mul(1_000) {
+                                                if pu >= u_th {
+                                                    urgent_ioc_reason = Some(format!("BellmanV2崩盘紧急离场(pU={pu:.2}>={u_th:.2})"));
+                                                } else if pm >= m_th {
+                                                    start_maker_exit_reason = Some(format!("BellmanV2最优停时Maker止盈(pM={pm:.2}>={m_th:.2})"));
+                                                }
+                                            }
+                                        }
+                                        if urgent_ioc_reason.is_none()
+                                            && start_maker_exit_reason.is_none()
+                                            && age_ms >= MAX_HOLD_MS
+                                        {
+                                            start_maker_exit_reason = Some("ZeroFee达到20分钟最大持仓Maker平仓".into());
+                                        }
                                     }
                                 }
                             }
@@ -2373,21 +2975,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     st.pos_first_seen_ms = None;
                                     st.peak_upnl_bps = 0.0;
                                     st.last_trade_close_ms = ts;
-                                    if reason.contains("硬止损") {
-                                        if let Some(until_ms) = sl_wave_guard.record_hard_sl(side_s, ts) {
-                                            let dir_lbl = if side_s > 0.0 { "多头Buy" } else { "空头Sell" };
-                                            push_audit(
-                                                &ui,
-                                                &cli.audit_jsonl,
-                                                json!({
-                                                    "event": "SIDE_HARD_SL_WAVE_COOLDOWN",
-                                                    "ts_ms": ts, "ts_iso": fmt_iso_ms(ts),
-                                                    "symbol": sym,
-                                                    "cooldown_until_iso": fmt_iso_ms(until_ms),
-                                                    "summary": format!("5分钟内{}连续触发2笔硬止损（瀑布保护），暂停该方向开新仓3分钟", dir_lbl),
-                                                }),
-                                            )
-                                            .await;
+                                    if is_t2_pos {
+                                        st.pos_owner = None;
+                                        st.track2_side_sign = 0.0;
+                                        st.track2_best_px = 0.0;
+                                        st.track2_trail_armed = false;
+                                        st.track2_cooldown_until_ms = ts + 2 * 3_600_000;
+                                        track2_state_dirty = true;
+                                    } else {
+                                        st.pos_owner = None;
+                                        if reason.contains("硬止损") {
+                                            if let Some(until_ms) = sl_wave_guard.record_hard_sl(side_s, ts) {
+                                                let dir_lbl = if side_s > 0.0 { "多头Buy" } else { "空头Sell" };
+                                                push_audit(
+                                                    &ui,
+                                                    &cli.audit_jsonl,
+                                                    json!({
+                                                        "event": "SIDE_HARD_SL_WAVE_COOLDOWN",
+                                                        "ts_ms": ts, "ts_iso": fmt_iso_ms(ts),
+                                                        "symbol": sym,
+                                                        "cooldown_until_iso": fmt_iso_ms(until_ms),
+                                                        "summary": format!("5分钟内{}连续触发2笔硬止损（瀑布保护），暂停该方向开新仓3分钟", dir_lbl),
+                                                    }),
+                                                )
+                                                .await;
+                                            }
                                         }
                                     }
                                 }
@@ -2439,6 +3051,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             st.pos_first_seen_ms = None;
                                             st.peak_upnl_bps = 0.0;
                                             st.last_trade_close_ms = ts;
+                                            if is_t2_pos {
+                                                st.pos_owner = None;
+                                                st.track2_side_sign = 0.0;
+                                                st.track2_best_px = 0.0;
+                                                st.track2_trail_armed = false;
+                                                st.track2_cooldown_until_ms = ts + 2 * 3_600_000;
+                                                track2_state_dirty = true;
+                                            } else {
+                                                st.pos_owner = None;
+                                            }
                                         }
                                         st.active_chase = None;
                                         continue;
@@ -2546,6 +3168,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                     // --- B. Flat Position: Reset trackers & manage Entry Maker Chase ---
                     if st.pos_first_seen_ms.is_some() {
+                        if st.pos_owner == Some(PositionOwner::Track2TrendRetest) {
+                            st.track2_cooldown_until_ms = ts + 2 * 3_600_000;
+                            st.track2_side_sign = 0.0;
+                            st.track2_best_px = 0.0;
+                            st.track2_trail_armed = false;
+                            track2_state_dirty = true;
+                        }
+                        st.pos_owner = None;
                         st.last_open_upnl_usd = 0.0;
                         st.pos_first_seen_ms = None;
                         st.peak_upnl_bps = 0.0;
@@ -2563,7 +3193,48 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
 
-                    // Expire entry chase after 5s
+                    // Manage resting Track 2 PostOnly Retest limit order lifecycle (independent of Track 1's 5s chase!)
+                    if let Some(mut pend) = st.track2_pending.clone() {
+                        let still_open = venue_state
+                            .open_orders
+                            .iter()
+                            .any(|o| o.order_id == pend.order_id);
+                        if !still_open {
+                            // Disappeared from open_orders while flat (either just filled before next reconcile, or PostOnly rejected).
+                            // Keep track2_pending armed for 8s (>=2 reconcile cycles) so fill attribution never misses Track 2!
+                            let miss_since = *pend.missing_since_ms.get_or_insert(ts);
+                            if ts.saturating_sub(miss_since) >= 8_000 {
+                                st.track2_pending = None;
+                            } else {
+                                st.track2_pending = Some(pend);
+                            }
+                        } else if !can_open_new || ts >= pend.expires_ms {
+                            if client.cancel_single_order(&sym, &pend.order_id).await.is_ok() {
+                                orders_cancelled += 1;
+                                venue_state
+                                    .open_orders
+                                    .retain(|o| o.order_id != pend.order_id);
+                                push_audit(
+                                    &ui,
+                                    &cli.audit_jsonl,
+                                    json!({
+                                        "event": "TRACK2_RETEST_EXPIRED",
+                                        "ts_ms": ts, "ts_iso": fmt_iso_ms(ts),
+                                        "symbol": sym,
+                                        "order_id": pend.order_id,
+                                        "summary": format!("Track2回踩挂单超时/暂停撤单 {} @ {:.5}", sym, pend.limit_px),
+                                    }),
+                                )
+                                .await;
+                            }
+                            st.track2_pending = None;
+                        } else {
+                            pend.missing_since_ms = None;
+                            st.track2_pending = Some(pend);
+                        }
+                    }
+
+                    // Expire Track 1 entry chase after 5s
                     if let Some(ch) = st.active_chase.clone() {
                         if !ch.reduce_only
                             && (!can_open_new || ts.saturating_sub(ch.started_ms) >= ENTRY_CHASE_WINDOW_MS)
@@ -2571,7 +3242,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             let had_open = venue_state
                                 .open_orders
                                 .iter()
-                                .any(|o| o.symbol == sym && !o.reduce_only);
+                                .any(|o| o.symbol == sym && !o.reduce_only && !is_track2_entry_order(o));
                             let cancelled_cleanly = cancel_symbol_orders(
                                 client,
                                 &mut venue_state,
@@ -2588,11 +3259,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
 
-                    // Trigger new entry when warmed up, flat, signal gate open, spread clean, symbol not halted, and within concurrency/cooldown
-                    let active_entries = venue_state
+                    // Trigger new Track 1 entry when warmed up, flat, no Track 2 order on this symbol, signal gate open, and within caps
+                    let has_t2_order = st.track2_pending.is_some()
+                        || venue_state
+                            .open_orders
+                            .iter()
+                            .any(|o| o.symbol == sym && is_track2_entry_order(o));
+                    let t1_active_positions = venue_state
+                        .positions
+                        .keys()
+                        .filter(|s| !t2_owned_syms.contains(*s))
+                        .count();
+                    let t1_active_entries = venue_state
                         .open_orders
                         .iter()
-                        .filter(|o| !o.reduce_only)
+                        .filter(|o| !o.reduce_only && !is_track2_entry_order(o))
                         .count();
                     let cooldown_ok = ts.saturating_sub(st.last_trade_close_ms) >= 30_000
                         && ts >= st.entry_requote_blocked_until_ms;
@@ -2606,7 +3287,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         || vol_1m <= cli.max_entry_vol_1m_bps;
                     let side = if u_hat >= 0.0 { Side::Buy } else { Side::Sell };
                     let same_side_ok = cli.max_same_side == 0
-                        || count_same_side_active(&venue_state, side) < cli.max_same_side;
+                        || count_track1_same_side_active(&venue_state, &t2_owned_syms, side)
+                            < cli.max_same_side;
                     let sl_wave_ok = sl_wave_guard.allows_side(side, ts);
                     let btc_ret_5m = rolling_return_bps(&btc_price_ring, ts, 300_000);
                     let btc_ret_15m = rolling_return_bps(&btc_price_ring, ts, 900_000);
@@ -2624,6 +3306,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         cli.symbol_daily_halt_usd,
                     );
                     if can_open_new
+                        && !has_t2_order
                         && st.hub.grid_secs_elapsed >= cli.warmup_secs
                         && gate_open
                         && spread_ok
@@ -2634,7 +3317,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         && sym_throttle != SymbolRiskThrottle::Halted
                         && cooldown_ok
                         && st.active_chase.is_none()
-                        && (venue_state.positions.len() + active_entries)
+                        && (t1_active_positions + t1_active_entries)
                             < cli.max_concurrent.max(1)
                     {
                         st.active_chase = Some(ActiveChase {
@@ -2836,6 +3519,238 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                 }
+
+                // --- C. Track 2 Hourly Breakout Scanner & Passive PostOnly Retest Placer (Non-Blocking!) ---
+                if cli.enable_track2_trend {
+                    let cur_utc_hour = ts / 3_600_000;
+                    let sec_of_hour = (ts % 3_600_000) / 1_000;
+                    let due_initial = !track2_initial_scan_sent && started.elapsed() >= Duration::from_secs(20);
+                    let due_hourly = track2_initial_scan_sent
+                        && cur_utc_hour > track2_last_scan_hour
+                        && sec_of_hour >= 10;
+                    if !track2_scan_inflight && (due_initial || due_hourly) {
+                        track2_initial_scan_sent = true;
+                        track2_last_scan_hour = cur_utc_hour;
+                        track2_scan_inflight = true;
+                        let scan_syms: Vec<String> = states
+                            .iter()
+                            .filter(|(_, s)| s.track == TrackKind::Crypto)
+                            .map(|(k, _)| k.clone())
+                            .collect();
+                        spawn_track2_hourly_scan(
+                            http.clone(),
+                            base_url.clone(),
+                            scan_syms,
+                            cli.track2_ch_hours,
+                            cli.track2_vol_mult,
+                            t2_scan_tx.clone(),
+                        );
+                    }
+
+                    while let Ok(scan) = t2_scan_rx.try_recv() {
+                        track2_scan_inflight = false;
+                        track2_btc_regime = scan.btc_dir;
+                        let regime_lbl = match scan.btc_dir {
+                            1 => "多头BULL",
+                            -1 => "空头BEAR",
+                            _ => "中性NEUTRAL",
+                        };
+                        push_audit(
+                            &ui,
+                            &cli.audit_jsonl,
+                            json!({
+                                "event": "TRACK2_HOURLY_SCAN",
+                                "ts_ms": ts, "ts_iso": fmt_iso_ms(ts),
+                                "symbol": "SYSTEM",
+                                "btc_regime": scan.btc_dir,
+                                "scanned": scan.scanned_syms,
+                                "candidates": scan.candidates.len(),
+                                "summary": format!(
+                                    "Track2顺势整点扫描完成 | BTC 4h EMA(12/36)={} | 扫描{}币 | 命中{}个24h放量突破候选",
+                                    regime_lbl, scan.scanned_syms, scan.candidates.len()
+                                ),
+                            }),
+                        )
+                        .await;
+
+                        if can_open_new && scan.btc_dir != 0 {
+                            let mut t2_slots = states
+                                .values()
+                                .filter(|s| {
+                                    s.pos_owner == Some(PositionOwner::Track2TrendRetest)
+                                        || s.track2_pending.is_some()
+                                })
+                                .count();
+                            let eq_now = venue_state.current_equity_usd.max(50.0);
+                            let dyn_total_cap = client
+                                .contract()
+                                .max_total_exposure_usd
+                                .min(eq_now * (client.contract().max_leverage as f64 - 0.2).max(1.0));
+                            let max_net_usd = (eq_now * cli.max_net_exposure_ratio).min(dyn_total_cap);
+
+                            for (sym, side, raw_px, vr) in scan.candidates {
+                                if t2_slots >= cli.track2_max_concurrent.max(1) {
+                                    break;
+                                }
+                                if venue_state.positions.contains_key(&sym) {
+                                    continue;
+                                }
+                                let Some(st) = states.get_mut(&sym) else {
+                                    continue;
+                                };
+                                if st.active_chase.is_some()
+                                    || st.track2_pending.is_some()
+                                    || ts < st.track2_cooldown_until_ms
+                                    || ts < st.entry_requote_blocked_until_ms
+                                {
+                                    continue;
+                                }
+                                let sym_throttle = SymbolRiskThrottle::from_daily_pnl(
+                                    st.daily_realized_pnl_usd,
+                                    cli.symbol_daily_shrink_usd,
+                                    cli.symbol_daily_halt_usd,
+                                );
+                                if sym_throttle == SymbolRiskThrottle::Halted {
+                                    continue;
+                                }
+                                let Some((bt, _, at, _)) = st.hub.best_bbo_ticks() else {
+                                    continue;
+                                };
+                                let bid_px = bt as f64 * st.spec.tick_size;
+                                let ask_px = at as f64 * st.spec.tick_size;
+                                let Some(lim_px) = compute_track2_passive_limit_px(
+                                    side,
+                                    raw_px,
+                                    bid_px,
+                                    ask_px,
+                                    st.spec.tick_size,
+                                ) else {
+                                    continue;
+                                };
+
+                                let total_with_entries = venue_state.total_exposure_with_entries_usd();
+                                let gross_room = (dyn_total_cap - total_with_entries).max(0.0);
+                                let net_room = compute_effective_entry_net_room_usd(
+                                    &venue_state,
+                                    &expiring_or_exiting_syms,
+                                    side,
+                                    max_net_usd,
+                                );
+                                let margin_room = compute_margin_room_usd(
+                                    venue_state.available_balance_usd,
+                                    eq_now,
+                                    client.contract().max_leverage,
+                                    same_tick_reserved_entry_usd,
+                                );
+                                let target_clip = (eq_now * cli.track2_clip_equity_ratio)
+                                    .clamp(cli.track2_min_clip_usd, cli.track2_max_clip_usd)
+                                    * venue_state.clip_scale()
+                                    * sym_throttle.scale();
+                                let clip_usd = target_clip
+                                    .min(client.contract().max_order_notional_usd - 0.5)
+                                    .min(gross_room)
+                                    .min(net_room)
+                                    .min(margin_room)
+                                    .max(0.0);
+                                let min_eff = (cli.track2_min_clip_usd * 0.7)
+                                    .max(st.spec.min_notional_usd + 0.5);
+                                if clip_usd < min_eff {
+                                    continue;
+                                }
+                                let q = round_qty_down(clip_usd / lim_px, st.spec.qty_step)
+                                    .max(st.spec.min_order_qty);
+                                if q <= 0.0
+                                    || q * lim_px > client.contract().max_order_notional_usd
+                                    || total_with_entries + q * lim_px > dyn_total_cap + 1e-6
+                                {
+                                    continue;
+                                }
+
+                                live_seq += 1;
+                                let cid = format!("t2en-{}-{}", sym.to_ascii_lowercase(), live_seq);
+                                let req = LinearOrderRequest {
+                                    symbol: sym.clone(),
+                                    side,
+                                    price: lim_px,
+                                    qty: q,
+                                    price_str: format_decimal(lim_px, st.spec.price_decimals),
+                                    qty_str: format_decimal(q, st.spec.qty_decimals),
+                                    reduce_only: false,
+                                    client_order_id: cid.clone(),
+                                    now_us: now_us(),
+                                };
+                                match client
+                                    .submit_governed_post_only_order(&venue_state, &req)
+                                    .await
+                                {
+                                    Ok(oid) => {
+                                        let notional = q * lim_px;
+                                        orders_submitted += 1;
+                                        t2_slots += 1;
+                                        same_tick_reserved_entry_usd += notional;
+                                        order_placed_ms.insert(oid.clone(), ts);
+                                        venue_state.open_orders.push(ReconciledOpenOrder {
+                                            order_id: oid.clone(),
+                                            order_link_id: cid,
+                                            symbol: sym.clone(),
+                                            side,
+                                            price: lim_px,
+                                            qty: q,
+                                            leaves_qty: q,
+                                            reduce_only: false,
+                                        });
+                                        let exp_ms = ts
+                                            + cli.track2_retest_wait_hours.saturating_mul(3_600_000);
+                                        st.track2_pending = Some(Track2PendingRetest {
+                                            side,
+                                            limit_px: lim_px,
+                                            order_id: oid.clone(),
+                                            expires_ms: exp_ms,
+                                            missing_since_ms: None,
+                                            target_notional_usd: notional,
+                                        });
+                                        push_audit(
+                                            &ui,
+                                            &cli.audit_jsonl,
+                                            json!({
+                                                "event": "TRACK2_RETEST_PLACED",
+                                                "ts_ms": ts, "ts_iso": fmt_iso_ms(ts),
+                                                "symbol": sym, "side": format!("{side:?}"),
+                                                "price": lim_px, "qty": q, "notional_usd": notional,
+                                                "vol_ratio": vr, "order_id": oid,
+                                                "expires_iso": fmt_iso_ms(exp_ms),
+                                                "summary": format!(
+                                                    "Track2顺势24h突破挂回踩单 {:?} {} {} @ {} (${:.2} | 放量{:.1}x | 有效{}h)",
+                                                    side, sym, req.qty_str, req.price_str, notional, vr, cli.track2_retest_wait_hours
+                                                ),
+                                            }),
+                                        )
+                                        .await;
+                                    }
+                                    Err(e) => {
+                                        push_audit(
+                                            &ui,
+                                            &cli.audit_jsonl,
+                                            json!({
+                                                "event": "TRACK2_RETEST_REJECTED",
+                                                "ts_ms": ts, "ts_iso": fmt_iso_ms(ts),
+                                                "symbol": sym, "reason": e,
+                                                "summary": format!("Track2回踩挂单被风控门/交易所拒绝 {}: {}", sym, e),
+                                            }),
+                                        )
+                                        .await;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if track2_state_dirty && ts.saturating_sub(track2_last_persist_ms) >= 5_000 {
+                        save_track2_positions(&cli.track2_state_file, &states);
+                        track2_state_dirty = false;
+                        track2_last_persist_ms = ts;
+                    }
+                }
             }
 
             // 4b. Build Fresh UI Snapshot
@@ -2851,7 +3766,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .values()
                 .map(|p| {
                     let st = states.get(&p.symbol);
-                    let trk = st.map(|s| format!("{:?}", s.track)).unwrap_or_else(|| "External".into());
+                    let trk = st
+                        .map(|s| match s.pos_owner {
+                            Some(PositionOwner::Track2TrendRetest) => "Track2_Trend".to_string(),
+                            _ => format!("Track1_{:?}", s.track),
+                        })
+                        .unwrap_or_else(|| "External".into());
                     let hold_s = st
                         .and_then(|s| s.pos_first_seen_ms)
                         .map(|t0| ts.saturating_sub(t0) / 1000)
@@ -3003,6 +3923,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ws_reconnects: ws_reconnects.load(Ordering::Relaxed),
                 ws_age_secs: ts.saturating_sub(ws_last_msg_ms.load(Ordering::Relaxed)) / 1000,
                 reconcile_error_streak,
+                track2_enabled: cli.enable_track2_trend,
+                track2_btc_regime,
+                track2_active_slots: states
+                    .values()
+                    .filter(|s| {
+                        s.pos_owner == Some(PositionOwner::Track2TrendRetest)
+                            || s.track2_pending.is_some()
+                    })
+                    .count(),
                 positions: pos_rows,
                 open_orders: ord_rows,
                 symbols: sym_rows,
@@ -3352,5 +4281,137 @@ mod tests {
         // With max_net=$1351, AAVE+LINK = $1197.88; excluding expiring ENA leaves only $153.12 room (NOT $543!)
         let room = compute_effective_entry_net_room_usd(&st, &expiring, Side::Buy, 1351.0);
         assert!(room < 154.0 && room > 152.0, "expected ~$153.12, got {room}");
+    }
+
+    #[test]
+    fn track2_btc_ema4h_regime_hysteresis_bull_and_bear() {
+        let mut up_bars = Vec::new();
+        for i in 0..60 {
+            let px = 60_000.0 + (i as f64) * 200.0;
+            up_bars.push(OhlcvBar {
+                start_ms: (i as u64) * 4 * 3_600_000,
+                high: px + 50.0,
+                low: px - 100.0,
+                close: px,
+                turnover: 1_000_000.0,
+            });
+        }
+        assert_eq!(compute_btc_ema4h_regime(&up_bars, 12, 36, 0.003), 1);
+
+        let mut dn_bars = Vec::new();
+        for i in 0..60 {
+            let px = 70_000.0 - (i as f64) * 200.0;
+            dn_bars.push(OhlcvBar {
+                start_ms: (i as u64) * 4 * 3_600_000,
+                high: px + 100.0,
+                low: px - 50.0,
+                close: px,
+                turnover: 1_000_000.0,
+            });
+        }
+        assert_eq!(compute_btc_ema4h_regime(&dn_bars, 12, 36, 0.003), -1);
+    }
+
+    #[test]
+    fn track2_retest_signal_detects_24h_breakout_and_respects_btc_direction() {
+        let mut bars = Vec::new();
+        for i in 0..24 {
+            bars.push(OhlcvBar {
+                start_ms: (i as u64) * 3_600_000,
+                high: 101.0,
+                low: 99.0,
+                close: 100.0,
+                turnover: 1_000_000.0,
+            });
+        }
+        // 25th closed bar breaks above 24h high (101.0) at 102.2 (+1.19% <= 3%) with 2.0x volume!
+        bars.push(OhlcvBar {
+            start_ms: 24 * 3_600_000,
+            high: 102.5,
+            low: 100.4,
+            close: 102.2,
+            turnover: 2_000_000.0,
+        });
+        // Aligned with BTC bull (+1) -> triggers Buy retest at 101.0
+        let sig = detect_track2_retest_signal(&bars, 24, 1.5, 1);
+        assert!(sig.is_some());
+        let (side, bh, vr) = sig.unwrap();
+        assert_eq!(side, Side::Buy);
+        assert!((bh - 101.0).abs() < 1e-9);
+        assert!((vr - 2.0).abs() < 1e-9);
+        // Misaligned with BTC bear (-1) -> blocked!
+        assert!(detect_track2_retest_signal(&bars, 24, 1.5, -1).is_none());
+        // Overextended close (> +3% above 101.0 = 104.5) -> blocked!
+        bars.last_mut().unwrap().close = 104.5;
+        assert!(detect_track2_retest_signal(&bars, 24, 1.5, 1).is_none());
+    }
+
+    #[test]
+    fn track2_passive_limit_px_clamps_strictly_passive_and_rejects_failed_breakout() {
+        // Normal breakout above bh=101.0 with bid=102.0, ask=102.1 -> rests passively at 101.0
+        assert_eq!(
+            compute_track2_passive_limit_px(Side::Buy, 101.0, 102.0, 102.1, 0.1),
+            Some(101.0)
+        );
+        // Slightly pulled back below bh (bid=100.5, still >= 98.5% of 101) -> clamped passive at bid=100.5
+        assert_eq!(
+            compute_track2_passive_limit_px(Side::Buy, 101.0, 100.5, 100.6, 0.1),
+            Some(100.5)
+        );
+        // Collapsed >1.5% below bh (bid=99.0) -> rejected as failed breakout!
+        assert_eq!(
+            compute_track2_passive_limit_px(Side::Buy, 101.0, 99.0, 99.1, 0.1),
+            None
+        );
+        // Short breakdown below bl=99.0 with bid=98.0, ask=98.1 -> rests passively at 99.0
+        assert_eq!(
+            compute_track2_passive_limit_px(Side::Sell, 99.0, 98.0, 98.1, 0.1),
+            Some(99.0)
+        );
+    }
+
+    #[test]
+    fn track2_exit_decision_enforces_hard_sl_trailing_stop_and_max_hold() {
+        // Long entry 100, cur 96.9 (-3.1% <= -3.0%) -> UrgentIoc SL
+        let (d_sl, _) = eval_track2_exit_decision(1.0, 100.0, 96.9, 100.5, false, 60_000, 0.03, 0.04, 72 * 3_600_000);
+        assert!(matches!(d_sl, CryptoExitDecision::UrgentIoc(_)));
+        // Long entry 100, best 106 (armed), cur 102.5 (retrace 3.3% < 4%) -> Hold
+        let (d_hold, _) = eval_track2_exit_decision(1.0, 100.0, 102.5, 106.0, true, 3_600_000, 0.03, 0.04, 72 * 3_600_000);
+        assert_eq!(d_hold, CryptoExitDecision::Hold);
+        // Long entry 100, best 106 (armed), cur 101.7 (retrace 4.06% >= 4%) -> MakerChase Trail
+        let (d_tr, _) = eval_track2_exit_decision(1.0, 100.0, 101.7, 106.0, true, 3_600_000, 0.03, 0.04, 72 * 3_600_000);
+        assert!(matches!(d_tr, CryptoExitDecision::MakerChase(_)));
+        // Max hold 72h reached -> MakerChase
+        let (d_tm, _) = eval_track2_exit_decision(-1.0, 100.0, 99.5, 99.0, false, 72 * 3_600_000, 0.03, 0.04, 72 * 3_600_000);
+        assert!(matches!(d_tm, CryptoExitDecision::MakerChase(_)));
+    }
+
+    #[test]
+    fn track2_order_prefix_separates_track1_and_track2_counts() {
+        let mut st = VenueReconciledState::default();
+        st.open_orders.push(ReconciledOpenOrder {
+            order_id: "o1".into(),
+            order_link_id: "mlen-solusdt-1".into(),
+            symbol: "SOLUSDT".into(),
+            side: Side::Buy,
+            price: 100.0,
+            qty: 1.0,
+            leaves_qty: 1.0,
+            reduce_only: false,
+        });
+        st.open_orders.push(ReconciledOpenOrder {
+            order_id: "o2".into(),
+            order_link_id: "t2en-xrpusdt-2".into(),
+            symbol: "XRPUSDT".into(),
+            side: Side::Buy,
+            price: 1.0,
+            qty: 90.0,
+            leaves_qty: 90.0,
+            reduce_only: false,
+        });
+        assert!(!is_track2_entry_order(&st.open_orders[0]));
+        assert!(is_track2_entry_order(&st.open_orders[1]));
+        let t2_syms = HashSet::new();
+        assert_eq!(count_track1_same_side_active(&st, &t2_syms, Side::Buy), 1);
     }
 }
