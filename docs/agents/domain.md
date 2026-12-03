@@ -16,7 +16,8 @@ Current architecture and ADRs live in:
   `task-batch`. The [workflow](ax-workflow.md) remains the research handoff.
 - [Foundry Ontology ADR](../architecture/ADR-0005-foundry-ontology.md) makes MDN
   Foundry the only Ontology engine. Monday's definitions live in the separate
-  `monday-foundry-solution` repository. The Rust V3 Ontology of
+  [`monday-foundry-solution`](https://github.com/proerror77/monday-foundry-solution)
+  repository. The Rust V3 Ontology of
   [ADR-0004](../architecture/ADR-0004-monday-v3-palantir-ontology-architecture.md)
   is frozen; do not extend it.
 - [Research contracts](../research/) for Campaign workflows, evaluation,

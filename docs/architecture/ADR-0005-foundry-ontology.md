@@ -1,6 +1,6 @@
 # ADR-0005: MDN Foundry is Monday's only Ontology engine
 
-- **Status:** Proposed. This record takes effect when it merges.
+- **Status:** Accepted on 2026-12-03 by the owner.
 - **Date:** 2026-12-03
 - **Scope:** Where Monday's Ontology is defined, stored and served. This record changes
   no research, governance, risk, execution or release behavior.
@@ -36,7 +36,8 @@ an "Untouched Sealed Holdout". Nothing related the two looks.
 
 1. MDN Foundry is the only Ontology engine. It owns storage, history, permissions, actions,
    process analysis and the workbench. Do not implement these in Monday.
-2. Keep Monday's definitions in a separate repository, `monday-foundry-solution`. MDN
+2. Keep Monday's definitions in a separate repository,
+   [`monday-foundry-solution`](https://github.com/proerror77/monday-foundry-solution). MDN
    Foundry installs them as a Solution. That repository records the exact engine build.
 3. Freeze V3. Do not add an object type, action, link, endpoint, exporter or consumer.
    Accept only a change that keeps `main` building or corrects a security defect.
@@ -80,9 +81,9 @@ No arrow returns from MDN Foundry to Monday. `hft-live` never depends on MDN Fou
 
 | Part | State on 2026-12-03 |
 | --- | --- |
-| `monday-foundry-solution` 0.1.0 | Implemented in a local repository without a remote |
+| `monday-foundry-solution` 0.1.0 | Implemented. Public repository with a protected `main`. CI passed at `bf12518cf84e6c25c221e2dcf4637970fa1f8fa6` |
 | Isolated Docker environment | Implemented for local tests. It is not the durable record |
-| First slice | Records the December studies. It shows the November claim of #1456 as disputed by the earlier look of #1450 |
+| First slice | Records the merged December studies. It shows the November claim of #1456 as disputed by the earlier look of #1450 |
 | Read-only projections from Monday | Proposed |
 | Cloud deployment | Not decided |
 
