@@ -58,6 +58,8 @@ struct Cli {
     export_only: bool,
     #[arg(long, default_value_t = false)]
     v2_ablation_only: bool,
+    #[arg(long, default_value_t = false)]
+    v3_opt_ablation: bool,
     #[arg(long)]
     out: Option<PathBuf>,
 }
@@ -317,6 +319,7 @@ fn build_arms(
     has_tcn: bool,
     has_exit_net: bool,
     v2_ablation_only: bool,
+    v3_opt_ablation: bool,
 ) -> Vec<MicroTrendStrategyArm> {
     let mk_cfg = |name: &str,
                   kind: MicroTrendSignalKind,
@@ -425,6 +428,68 @@ fn build_arms(
         return arms;
     }
 
+    if v3_opt_ablation && has_tcn {
+        let base_v3 = |name: &str| {
+            let mut c = mk_cfg(
+                name,
+                MicroTrendSignalKind::ColabGpuDilatedTcn,
+                chase,
+                ExitPolicyKind::HardStopTrail,
+                z_thresh,
+            );
+            c.v2_max_entry_spread_bps = 3.5;
+            c
+        };
+        let mut arms = Vec::new();
+        // 0. Exact live V2_0 champion baseline (spread<=3.5bp, fast_flow exit 0.35)
+        arms.push(MicroTrendStrategyArm::new(base_v3("V3_0_LiveV2_0_Baseline")));
+        // 1. Entry 10s anti-knife Soft: block if adverse fast_flow < -1.20
+        let mut c1 = base_v3("V3_1_EntryKnife_Soft_120");
+        c1.v3_entry_knife_fast_flow_min = 1.20;
+        arms.push(MicroTrendStrategyArm::new(c1));
+        // 2. Entry 10s anti-knife Med: block if adverse fast_flow < -0.60
+        let mut c2 = base_v3("V3_2_EntryKnife_Med_060");
+        c2.v3_entry_knife_fast_flow_min = 0.60;
+        arms.push(MicroTrendStrategyArm::new(c2));
+        // 3. Entry 10s anti-knife Strict: require dir * fast_flow >= 0.0
+        let mut c3 = base_v3("V3_3_EntryKnife_Strict_000");
+        c3.v3_entry_knife_require_nonneg = true;
+        arms.push(MicroTrendStrategyArm::new(c3));
+        // 4. Pure F3_CKS_OFI_10s entry shield: block if dir * z[3] < -0.80
+        let mut c4 = base_v3("V3_4_EntryOFI10s_080");
+        c4.v3_entry_ofi10s_min = 0.80;
+        arms.push(MicroTrendStrategyArm::new(c4));
+        // 5. Relaxed threshold 0.90x full clip
+        let mut c5 = base_v3("V3_5_Thresh_090_Full");
+        c5.v3_thresh_scale = 0.90;
+        arms.push(MicroTrendStrategyArm::new(c5));
+        // 6. Relaxed threshold 0.85x full clip
+        let mut c6 = base_v3("V3_6_Thresh_085_Full");
+        c6.v3_thresh_scale = 0.85;
+        arms.push(MicroTrendStrategyArm::new(c6));
+        // 7. Tiered 0.85x (primary 1.0x clip, soft [0.85..1.0) -> 0.5x clip)
+        let mut c7 = base_v3("V3_7_Tiered_085_HalfClip");
+        c7.v3_thresh_scale = 0.85;
+        c7.v3_soft_tier_clip_mult = 0.50;
+        arms.push(MicroTrendStrategyArm::new(c7));
+        // 8. Tiered 0.80x (primary 1.0x clip, soft [0.80..1.0) -> 0.5x clip)
+        let mut c8 = base_v3("V3_8_Tiered_080_HalfClip");
+        c8.v3_thresh_scale = 0.80;
+        c8.v3_soft_tier_clip_mult = 0.50;
+        arms.push(MicroTrendStrategyArm::new(c8));
+        // 9. Combo: Tiered 0.85x + EntryKnife Soft 1.20
+        let mut c9 = base_v3("V3_9_Tiered085_KnifeSoft");
+        c9.v3_thresh_scale = 0.85;
+        c9.v3_soft_tier_clip_mult = 0.50;
+        c9.v3_entry_knife_fast_flow_min = 1.20;
+        arms.push(MicroTrendStrategyArm::new(c9));
+        // 10. Tighter fast_flow Maker exit threshold (0.20 vs 0.35)
+        let mut c10 = base_v3("V3_10_FastFlowExit_020");
+        c10.v3_fast_flow_exit_thresh = 0.20;
+        arms.push(MicroTrendStrategyArm::new(c10));
+        return arms;
+    }
+
     let mut v = vec![
         mk("A0_Single_L1_OBI_Taker", MicroTrendSignalKind::SingleFactor(0), taker, z_thresh),
         mk("A1_Single_CKS_OFI_10s_Taker", MicroTrendSignalKind::SingleFactor(3), taker, z_thresh),
@@ -506,6 +571,7 @@ fn run_partition(
     record_frames: bool,
     export_only: bool,
     v2_ablation_only: bool,
+    v3_opt_ablation: bool,
 ) -> Result<PartitionResult, String> {
     let t0 = Instant::now();
     let sym = &spec.symbol;
@@ -592,6 +658,7 @@ fn run_partition(
             has_tcn,
             has_exit_net,
             v2_ablation_only,
+            v3_opt_ablation,
         )
     };
 
@@ -715,6 +782,16 @@ fn run_partition(
         eprintln!(
             "[EXPORT] {sym} {day} (is_val={is_val}, {elapsed_secs:.1}s) | frames={}",
             exported_frames.len()
+        );
+    } else if v3_opt_ablation && summaries.len() >= 11 {
+        eprintln!(
+            "[V3-OPT] {sym} {day} ({elapsed_secs:.1}s) | Base=${:+.2} | KnSoft=${:+.2} | KnMed=${:+.2} | Th090=${:+.2} | Tier85=${:+.2} | FF20=${:+.2}",
+            summaries[0].net_pnl_usd,
+            summaries[1].net_pnl_usd,
+            summaries[2].net_pnl_usd,
+            summaries[5].net_pnl_usd,
+            summaries[7].net_pnl_usd,
+            summaries[10].net_pnl_usd,
         );
     } else if v2_ablation_only && summaries.len() >= 10 {
         eprintln!(
@@ -937,6 +1014,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let ex = exit_policy.clone();
                     let eo = cli.export_only;
                     let v2a = cli.v2_ablation_only;
+                    let v3a = cli.v3_opt_ablation;
                     scope.spawn(move || {
                         run_partition(
                             data_dir,
@@ -956,6 +1034,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             record_frames,
                             eo,
                             v2a,
+                            v3a,
                         )
                     })
                 })

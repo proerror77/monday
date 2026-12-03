@@ -884,6 +884,18 @@ pub struct MicroTrendConfig {
     pub v2_max_entry_spread_bps: f64,
     #[serde(default)]
     pub v2_no_fast_flow_exit: bool,
+    #[serde(default)]
+    pub v3_thresh_scale: f64,
+    #[serde(default)]
+    pub v3_soft_tier_clip_mult: f64,
+    #[serde(default)]
+    pub v3_entry_knife_fast_flow_min: f64,
+    #[serde(default)]
+    pub v3_entry_knife_require_nonneg: bool,
+    #[serde(default)]
+    pub v3_entry_ofi10s_min: f64,
+    #[serde(default)]
+    pub v3_fast_flow_exit_thresh: f64,
 }
 
 impl MicroTrendConfig {
@@ -928,6 +940,12 @@ impl MicroTrendConfig {
             v2_max_entry_vol_1m_bps: 0.0,
             v2_max_entry_spread_bps: 0.0,
             v2_no_fast_flow_exit: false,
+            v3_thresh_scale: 1.0,
+            v3_soft_tier_clip_mult: 1.0,
+            v3_entry_knife_fast_flow_min: 0.0,
+            v3_entry_knife_require_nonneg: false,
+            v3_entry_ofi10s_min: 0.0,
+            v3_fast_flow_exit_thresh: 0.35,
         }
     }
 }
@@ -2394,8 +2412,13 @@ impl MicroTrendStrategyArm {
                     }
                     if !self.cfg.v2_no_fast_flow_exit {
                         let fast_flow = 0.5 * hub.latest_z[3] + 0.5 * hub.latest_z[7];
-                        let exhausting = (self.pos_qty > 0.0 && fast_flow <= -0.35)
-                            || (self.pos_qty < 0.0 && fast_flow >= 0.35);
+                        let ff_th = if self.cfg.v3_fast_flow_exit_thresh > 0.0 {
+                            self.cfg.v3_fast_flow_exit_thresh
+                        } else {
+                            0.35
+                        };
+                        let exhausting = (self.pos_qty > 0.0 && fast_flow <= -ff_th)
+                            || (self.pos_qty < 0.0 && fast_flow >= ff_th);
                         if exhausting {
                             self.start_maker_flatten_chase(hub, 4_000);
                         }
@@ -2515,17 +2538,25 @@ impl MicroTrendStrategyArm {
                 let (u_hat, r_hat_bps, p_long, p_short) = hub.latest_tcn_out;
                 let (u_thresh, p_edge_thresh, p_floor, bps_hurdle, bps_mult) =
                     hub.tcn_calibration();
-                let min_bps = bps_hurdle.max(2.0 * self.cfg.maker_fee_bps + 5.0);
+                let sc = if self.cfg.v3_thresh_scale > 0.0 && self.cfg.v3_thresh_scale < 1.0 {
+                    self.cfg.v3_thresh_scale
+                } else {
+                    1.0
+                };
+                let min_bps = (bps_hurdle * sc).max(2.0 * self.cfg.maker_fee_bps + 5.0);
+                let u_eff = u_thresh * sc;
+                let pe_eff = p_edge_thresh * sc;
+                let pf_eff = p_floor * sc.sqrt();
                 let scaled_bps = (r_hat_bps * bps_mult).clamp(-120.0, 120.0);
-                let ok_long = u_hat >= u_thresh
+                let ok_long = u_hat >= u_eff
                     && scaled_bps >= min_bps
-                    && p_long >= p_floor
-                    && (p_long - p_short) >= p_edge_thresh
+                    && p_long >= pf_eff
+                    && (p_long - p_short) >= pe_eff
                     && z[9] >= 0.10;
-                let ok_short = u_hat <= -u_thresh
+                let ok_short = u_hat <= -u_eff
                     && -scaled_bps >= min_bps
-                    && p_short >= p_floor
-                    && (p_short - p_long) >= p_edge_thresh
+                    && p_short >= pf_eff
+                    && (p_short - p_long) >= pe_eff
                     && z[9] >= 0.10;
                 (scaled_bps / vol_1m.max(6.0), ok_long || ok_short)
             }
@@ -2708,8 +2739,46 @@ impl MicroTrendStrategyArm {
                 return;
             }
         }
-        let qty =
-            floor_div(self.cfg.order_clip_usd / mid, self.cfg.lot_size) as f64 * self.cfg.lot_size;
+        let dir_s = if side == QuoteSide::Bid { 1.0 } else { -1.0 };
+        let fast_flow = 0.5 * z[3] + 0.5 * z[7];
+        if self.cfg.v3_entry_knife_require_nonneg && dir_s * fast_flow < 0.0 {
+            return;
+        }
+        if self.cfg.v3_entry_knife_fast_flow_min > 0.0
+            && dir_s * fast_flow < -self.cfg.v3_entry_knife_fast_flow_min
+        {
+            return;
+        }
+        if self.cfg.v3_entry_ofi10s_min > 0.0 && dir_s * z[3] < -self.cfg.v3_entry_ofi10s_min {
+            return;
+        }
+        let mut eff_clip_usd = self.cfg.order_clip_usd;
+        if self.cfg.signal_kind == MicroTrendSignalKind::ColabGpuDilatedTcn
+            && self.cfg.v3_thresh_scale > 0.0
+            && self.cfg.v3_thresh_scale < 1.0
+            && self.cfg.v3_soft_tier_clip_mult > 0.0
+            && self.cfg.v3_soft_tier_clip_mult < 1.0
+        {
+            let (u_hat, r_hat_bps, p_long, p_short) = hub.latest_tcn_out;
+            let (u_thresh, p_edge_thresh, p_floor, bps_hurdle, bps_mult) = hub.tcn_calibration();
+            let min_bps = bps_hurdle.max(2.0 * self.cfg.maker_fee_bps + 5.0);
+            let scaled_bps = (r_hat_bps * bps_mult).clamp(-120.0, 120.0);
+            let primary_ok = if side == QuoteSide::Bid {
+                u_hat >= u_thresh
+                    && scaled_bps >= min_bps
+                    && p_long >= p_floor
+                    && (p_long - p_short) >= p_edge_thresh
+            } else {
+                u_hat <= -u_thresh
+                    && -scaled_bps >= min_bps
+                    && p_short >= p_floor
+                    && (p_short - p_long) >= p_edge_thresh
+            };
+            if !primary_ok {
+                eff_clip_usd *= self.cfg.v3_soft_tier_clip_mult;
+            }
+        }
+        let qty = floor_div(eff_clip_usd / mid, self.cfg.lot_size) as f64 * self.cfg.lot_size;
         if qty < self.cfg.min_order_qty || qty * mid < self.cfg.min_notional_usd {
             return;
         }

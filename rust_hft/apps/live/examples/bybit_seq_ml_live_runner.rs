@@ -622,15 +622,32 @@ fn calc_spread_bps(bbo: Option<(i64, f64, i64, f64)>, tick_size: f64) -> f64 {
     0.0
 }
 
+/// Tick-aware entry spread check matching backtester parity (`max_sp.max(2.2 * tick_bps)`),
+/// so liquid symbols whose 1-tick spread is 3–4.5 bps (e.g. ONDO/1000PEPE/WLD/STRK/ATOM)
+/// are not falsely blocked while genuinely gapped orderbooks (>= 3 ticks) stay blocked.
+fn tick_aware_spread_ok(spread_bps: f64, mid: f64, tick_size: f64, max_sp_bps: f64) -> bool {
+    if max_sp_bps <= 0.0 {
+        return true;
+    }
+    if !(spread_bps > 0.0 && mid > 0.0 && tick_size > 0.0) {
+        return false;
+    }
+    let tick_bps = (tick_size / mid) * 10_000.0;
+    let eff_max = max_sp_bps.max(2.2 * tick_bps);
+    spread_bps <= eff_max
+}
+
 fn format_decimal(val: f64, decimals: usize) -> String {
     format!("{:.prec$}", val, prec = decimals)
 }
 
 fn round_qty_down(qty: f64, step: f64) -> f64 {
-    if step <= 0.0 || !qty.is_finite() {
+    if step <= 0.0 || !qty.is_finite() || qty <= 0.0 {
         return 0.0;
     }
-    ((qty / step).floor() * step).max(0.0)
+    // Add 1e-9 epsilon before floor so exact decimal multiples like 0.956 / 0.001 (= 955.9999999999999)
+    // never truncate down to 0.955 and leave 0.001 dust positions on the exchange!
+    (((qty / step) + 1e-9).floor() * step).max(0.0)
 }
 
 fn load_env_map() -> BTreeMap<String, String> {
@@ -1921,6 +1938,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     .unwrap_or(0.0);
                                 let ev = json!({
                                     "event": "ACTUAL_EXCHANGE_FILL",
+                                    "ts_ms": ex.exec_time_ms,
+                                    "ts_iso": fmt_iso_ms(ex.exec_time_ms),
                                     "fill_ts_ms": ex.exec_time_ms,
                                     "fill_ts_iso": fmt_iso_ms(ex.exec_time_ms),
                                     "symbol": ex.symbol,
@@ -2181,6 +2200,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 continue;
                             }
 
+                            if ts.saturating_sub(st.last_flatten_ms) < 5_000 {
+                                // Recently sent an IOC flatten for this symbol; wait for REST reconcile before new exit actions.
+                                continue;
+                            }
+
                             if let Some(reason) = start_maker_exit_reason {
                                 if !matches!(&st.active_chase, Some(c) if c.reduce_only) {
                                     st.active_chase = Some(ActiveChase {
@@ -2202,7 +2226,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             "{} (Maker追单15s未成交升级IOC)",
                                             ch.reason
                                         );
-                                        let _ = emergency_flatten_symbol(
+                                        if emergency_flatten_symbol(
                                             client,
                                             &mut venue_state,
                                             &st.spec,
@@ -2213,7 +2237,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             &ui,
                                             &cli.audit_jsonl,
                                         )
-                                        .await;
+                                        .await
+                                        {
+                                            st.last_flatten_ms = ts;
+                                            st.daily_realized_pnl_usd += st.last_open_upnl_usd;
+                                            st.last_open_upnl_usd = 0.0;
+                                            st.pos_first_seen_ms = None;
+                                            st.peak_upnl_bps = 0.0;
+                                            st.last_trade_close_ms = ts;
+                                        }
                                         st.active_chase = None;
                                         continue;
                                     }
@@ -2230,20 +2262,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             .cloned();
                                         let need_replace = match existing {
                                             None => true,
-                                            Some(o) => {
+                                            Some(ref o) => {
                                                 (o.price - target_px).abs() >= 0.5 * st.spec.tick_size
                                                     && ts.saturating_sub(ch.last_requote_ms)
                                                         >= MIN_REQUOTE_MS
                                             }
                                         };
                                         if need_replace {
-                                            cancel_symbol_orders(
+                                            let had_existing = existing.is_some();
+                                            let cancelled_cleanly = cancel_symbol_orders(
                                                 client,
                                                 &mut venue_state,
                                                 &sym,
                                                 &mut orders_cancelled,
                                             )
                                             .await;
+                                            if had_existing && !cancelled_cleanly {
+                                                // Prior reduce_only order disappeared (110001 = likely FILLED!).
+                                                // Pause briefly for next REST reconcile instead of firing a redundant exit order.
+                                                st.active_chase = None;
+                                                st.last_flatten_ms = ts;
+                                                continue;
+                                            }
                                             let q = round_qty_down(
                                                 pos.signed_qty.abs(),
                                                 st.spec.qty_step,
@@ -2335,13 +2375,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         if !ch.reduce_only
                             && (!can_open_new || ts.saturating_sub(ch.started_ms) >= ENTRY_CHASE_WINDOW_MS)
                         {
-                            cancel_symbol_orders(
+                            let had_open = venue_state
+                                .open_orders
+                                .iter()
+                                .any(|o| o.symbol == sym && !o.reduce_only);
+                            let cancelled_cleanly = cancel_symbol_orders(
                                 client,
                                 &mut venue_state,
                                 &sym,
                                 &mut orders_cancelled,
                             )
                             .await;
+                            if had_open && !cancelled_cleanly {
+                                // Order disappeared on exchange (110001 = likely FILLED right at timeout!).
+                                // Block new entries for 8s until REST reconcile confirms position so we NEVER double-fill!
+                                st.entry_requote_blocked_until_ms = ts + 8_000;
+                            }
                             st.active_chase = None;
                         }
                     }
@@ -2358,7 +2407,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         TrackKind::Crypto => cli.max_entry_spread_bps,
                         TrackKind::ZeroFee => cli.max_entry_spread_bps * 2.0,
                     };
-                    let spread_ok = max_sp <= 0.0 || (spread_bps > 0.0 && spread_bps <= max_sp);
+                    let spread_ok = tick_aware_spread_ok(spread_bps, mid, st.spec.tick_size, max_sp);
                     let vol_ok = st.track != TrackKind::Crypto
                         || cli.max_entry_vol_1m_bps <= 0.0
                         || vol_1m <= cli.max_entry_vol_1m_bps;
@@ -2484,10 +2533,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         .min(gross_room)
                                         .min(net_room)
                                         .max(0.0);
-                                    let q = if clip_usd >= st.spec.min_notional_usd + 0.5 {
+                                    // Refuse tiny residual dust entries (e.g. $37 when net_room is nearly full)
+                                    // that waste a concurrency slot; require >= 60% of min_clip_usd!
+                                    let min_effective_clip = (cli.min_clip_usd * 0.6)
+                                        .max(st.spec.min_notional_usd + 0.5);
+                                    let q = if clip_usd >= min_effective_clip {
                                         round_qty_down(clip_usd / target_px, st.spec.qty_step)
                                             .max(st.spec.min_order_qty)
                                     } else {
+                                        st.active_chase = None;
+                                        st.entry_requote_blocked_until_ms = ts + 5_000;
                                         0.0
                                     };
                                     if q > 0.0
@@ -2975,5 +3030,26 @@ mod tests {
         let (dec_be_ioc, _) =
             eval_crypto_exit_decision(20.0, 1.5, 38.0, 120_000, 1.0, 0.2, 0.0, true, true);
         assert!(matches!(dec_be_ioc, CryptoExitDecision::UrgentIoc(_)), "got {dec_be_ioc:?}");
+    }
+
+    #[test]
+    fn tick_aware_spread_allows_one_tick_liquid_symbols_and_blocks_gapped_books() {
+        // ONDO-like coin: mid=0.26, tick=0.0001 -> 1 tick = 3.85bp. Tight 1-tick book passes even with max_sp=3.5!
+        assert!(tick_aware_spread_ok(3.85, 0.26, 0.0001, 3.5));
+        // 3-tick gapped ONDO book (11.5bp > 2.2 * 3.85 = 8.46bp) is blocked!
+        assert!(!tick_aware_spread_ok(11.5, 0.26, 0.0001, 3.5));
+        // Narrow-tick coin (ETH mid=3000, tick=0.01 -> 0.03bp): max_sp=5.0 blocks 6.0bp gap cleanly.
+        assert!(tick_aware_spread_ok(1.2, 3000.0, 0.01, 5.0));
+        assert!(!tick_aware_spread_ok(6.0, 3000.0, 0.01, 5.0));
+    }
+
+    #[test]
+    fn round_qty_down_preserves_exact_decimal_multiples_without_dust() {
+        // Real TAOUSDT bug case: 0.956 / 0.001 = 955.9999999999999 in IEEE-754!
+        assert!((round_qty_down(0.956, 0.001) - 0.956).abs() < 1e-12);
+        assert_eq!(format_decimal(round_qty_down(0.956, 0.001), 3), "0.956");
+        // Still floors genuine fractions cleanly
+        assert_eq!(format_decimal(round_qty_down(0.9569, 0.001), 3), "0.956");
+        assert_eq!(format_decimal(round_qty_down(3.38, 0.01), 2), "3.38");
     }
 }
