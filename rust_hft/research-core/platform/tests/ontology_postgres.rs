@@ -14,7 +14,10 @@ use hft_research_platform::{
             router as ontology_router, OntologyCapability, OntologyClient, OntologyFunction,
             OntologyGatewayConfig, OntologyMethod, OntologyToolRequest,
         },
-        pg::{OntologyLedger, ONTOLOGY_ACTIONS_MIGRATION, ONTOLOGY_PROJECTION_MIGRATION},
+        pg::{
+            OntologyLedger, PauseFuture, RuntimeControlBridge, ONTOLOGY_ACTIONS_MIGRATION,
+            ONTOLOGY_PROJECTION_MIGRATION,
+        },
         projection::{
             project_build_artifact, project_experiment, project_published_view, project_run,
             project_task, ObjectSearchFilter, RuntimeTwinSnapshot,
@@ -507,8 +510,8 @@ async fn ontology_projection_actions_and_gateway_real_postgres_e2e() -> Result<(
         idempotency_key: "pg-pause-disabled".into(),
         expected_revisions: BTreeMap::from([(rt_rid.clone(), 1)]),
         params: ActionParams::RequestRuntimePause {
-            runtime_instance_rid: rt_rid,
-            reason: "should fail closed before Phase 4 runtime bridge".into(),
+            runtime_instance_rid: rt_rid.clone(),
+            reason: "should fail closed when no runtime bridge is attached".into(),
         },
     };
     assert!(!ontology.validate_action(&human, &pause_req).await.valid);
@@ -516,6 +519,200 @@ async fn ontology_projection_actions_and_gateway_real_postgres_e2e() -> Result<(
         .apply_action(&ledger, &human, &pause_req, 1_045)
         .await
         .is_err());
+
+    // Attach a verified Phase 4 RuntimeControlBridge: RequestRuntimePause runs through
+    // 2-phase recoverable `reserved -> applied`, while RequestRuntimeResume stays permanently blocked.
+    struct MockPauseBridge {
+        fail_first: std::sync::atomic::AtomicBool,
+        calls: std::sync::atomic::AtomicUsize,
+        receipt: String,
+    }
+    impl RuntimeControlBridge for MockPauseBridge {
+        fn pause_runtime<'a>(
+            &'a self,
+            _runtime_instance_rid: &'a Rid,
+            _reason: &'a str,
+            _idempotency_key: &'a str,
+        ) -> PauseFuture<'a> {
+            Box::pin(async move {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if self
+                    .fail_first
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    anyhow::bail!("transient gRPC pause outage");
+                }
+                Ok(self.receipt.clone())
+            })
+        }
+    }
+    let bridge = std::sync::Arc::new(MockPauseBridge {
+        fail_first: std::sync::atomic::AtomicBool::new(true),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        receipt: hash('9'),
+    });
+    let bridged_ontology = ontology.clone().with_runtime_bridge(bridge.clone());
+
+    // First attempt reserves audit then hits transient outage; retry recovers `reserved -> applied`.
+    let bridged_pause_req = ActionRequest {
+        schema: SCHEMA_VERSION,
+        idempotency_key: "pg-pause-bridged-01".into(),
+        expected_revisions: BTreeMap::from([(rt_rid.clone(), 1)]),
+        params: ActionParams::RequestRuntimePause {
+            runtime_instance_rid: rt_rid.clone(),
+            reason: "sentinel drawdown breach".into(),
+        },
+    };
+    assert!(
+        bridged_ontology
+            .validate_action(&human, &bridged_pause_req)
+            .await
+            .valid
+    );
+    assert!(bridged_ontology
+        .apply_action(&ledger, &human, &bridged_pause_req, 1_046)
+        .await
+        .is_err());
+    let paused_audit = bridged_ontology
+        .apply_action(&ledger, &human, &bridged_pause_req, 1_047)
+        .await?;
+    assert_eq!(paused_audit.status, ActionStatus::Applied);
+    assert_eq!(
+        paused_audit.receipt_sha256.as_deref(),
+        Some(hash('9').as_str())
+    );
+    assert_eq!(bridge.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    // Idempotent replay returns exact Applied audit without invoking the bridge again.
+    let paused_replay = bridged_ontology
+        .apply_action(&ledger, &human, &bridged_pause_req, 1_048)
+        .await?;
+    assert_eq!(paused_replay, paused_audit);
+    assert_eq!(bridge.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+    // Concurrent pause race: if another caller promoted `reserved -> applied` with a winning
+    // receipt while our bridge call was in flight, apply_action MUST return the persisted receipt.
+    let race_req = ActionRequest {
+        schema: SCHEMA_VERSION,
+        idempotency_key: "pg-pause-concurrent-race".into(),
+        expected_revisions: BTreeMap::from([(rt_rid.clone(), 1)]),
+        params: ActionParams::RequestRuntimePause {
+            runtime_instance_rid: rt_rid.clone(),
+            reason: "concurrent pause race check".into(),
+        },
+    };
+    let race_action_id = race_req.action_id(tenant, &human.principal_id)?;
+    let race_params_sha = race_req.params_sha256()?;
+    sqlx_core::query::query(
+        "INSERT INTO ontology.action_audits (tenant, action_id, action_type, principal_id, principal_role, idempotency_key, params_sha256, status, markings, target_rids, affected_rids, receipt_sha256, created_at_ms, payload)
+         VALUES ($1, $2, 'request_runtime_pause', $3, 'human_operator', $4, $5, 'reserved', ARRAY['M:RUNTIME_OBSERVE','M:RUNTIME_DEESCALATE'], $6, $6, NULL, 1048, $7)",
+    )
+    .bind(tenant)
+    .bind(&race_action_id)
+    .bind(&human.principal_id)
+    .bind(&race_req.idempotency_key)
+    .bind(&race_params_sha)
+    .bind(vec![rt_rid.as_str().to_string()])
+    .bind(serde_json::to_value(&race_req.params)?)
+    .execute(&pool)
+    .await?;
+
+    struct RacingPauseBridge {
+        pool: sqlx_postgres::PgPool,
+        tenant: String,
+        action_id: String,
+        winning_receipt: String,
+        losing_receipt: String,
+    }
+    impl RuntimeControlBridge for RacingPauseBridge {
+        fn pause_runtime<'a>(
+            &'a self,
+            _runtime_instance_rid: &'a Rid,
+            _reason: &'a str,
+            _idempotency_key: &'a str,
+        ) -> PauseFuture<'a> {
+            Box::pin(async move {
+                // Simulate a competing worker committing its winning receipt first.
+                sqlx_core::query::query(
+                    "UPDATE ontology.action_audits
+                     SET status = 'applied', receipt_sha256 = $3
+                     WHERE tenant = $1 AND action_id = $2 AND status = 'reserved'",
+                )
+                .bind(&self.tenant)
+                .bind(&self.action_id)
+                .bind(&self.winning_receipt)
+                .execute(&self.pool)
+                .await?;
+                Ok(self.losing_receipt.clone())
+            })
+        }
+    }
+    let racing_ontology =
+        ontology
+            .clone()
+            .with_runtime_bridge(std::sync::Arc::new(RacingPauseBridge {
+                pool: pool.clone(),
+                tenant: tenant.into(),
+                action_id: race_action_id,
+                winning_receipt: hash('1'),
+                losing_receipt: hash('2'),
+            }));
+    let race_result = racing_ontology
+        .apply_action(&ledger, &human, &race_req, 1_049)
+        .await?;
+    assert_eq!(race_result.status, ActionStatus::Applied);
+    assert_eq!(
+        race_result.receipt_sha256.as_deref(),
+        Some(hash('1').as_str()),
+        "losing concurrent pause caller must return the winning persisted receipt_sha256"
+    );
+
+    // RequestRuntimeResume remains permanently disabled even with a bridge attached.
+    let resume_req = ActionRequest {
+        schema: SCHEMA_VERSION,
+        idempotency_key: "pg-resume-forbidden".into(),
+        expected_revisions: BTreeMap::from([(rt_rid.clone(), 1)]),
+        params: ActionParams::RequestRuntimeResume {
+            runtime_instance_rid: rt_rid,
+            approval_receipt_sha256: hash('d'),
+            reason: "in-band resume is forbidden".into(),
+        },
+    };
+    assert!(
+        !bridged_ontology
+            .validate_action(&human, &resume_req)
+            .await
+            .valid
+    );
+    assert!(bridged_ontology
+        .apply_action(&ledger, &human, &resume_req, 1_049)
+        .await
+        .is_err());
+
+    // RecordRuntimeTwinSnapshot accepts hft-live quotes_only + degraded telemetry states.
+    let degraded_audit = ontology
+        .apply_action(
+            &ledger,
+            &human,
+            &ActionRequest {
+                schema: SCHEMA_VERSION,
+                idempotency_key: "pg-rt-snap-quotes-degraded".into(),
+                expected_revisions: BTreeMap::new(),
+                params: ActionParams::RecordRuntimeTwinSnapshot {
+                    snapshot: RuntimeTwinSnapshot {
+                        instance_id: "runtime:quotes_only:local".into(),
+                        deployment_envelope_id: None,
+                        mode: "quotes_only".into(),
+                        state: "degraded".into(),
+                        policy_hash: hash('7'),
+                        revision: 1,
+                        observed_at_ms: 1_049,
+                    },
+                },
+            },
+            1_049,
+        )
+        .await?;
+    assert_eq!(degraded_audit.status, ActionStatus::Settled);
 
     // 7. Pending proposals SQL Marking isolation (dev vs sealed holdout target).
     let cand_rid = Rid::new(ObjectType::Candidate, hash('8'))?;

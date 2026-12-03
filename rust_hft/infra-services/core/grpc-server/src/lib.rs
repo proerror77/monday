@@ -870,6 +870,83 @@ pub async fn start_grpc_server(
     prepared.start(execution_control).await?
 }
 
+/// Verified receipt produced when an authenticated `PauseTrading` RPC succeeds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PauseReceipt {
+    pub endpoint: String,
+    pub timestamp_us: i64,
+    pub message: String,
+    pub receipt_sha256: String,
+}
+
+/// Dispatch an authenticated, bounded-timeout `PauseTrading` RPC to a running
+/// `HftControl` gRPC server (Phase 4 Ontology de-escalation seam).
+///
+/// Only loopback `http://127.0.0.1` / `http://[::1]` endpoints are accepted because
+/// `hft-grpc-server` builds `tonic` without TLS features (loopback/host firewall isolation
+/// is enforced by deployment); `https://` and non-loopback endpoints fail closed so control
+/// bearer tokens can never traverse plaintext TCP over a remote network.
+/// `ResumeTrading` is intentionally absent from `hft_control.proto`.
+pub async fn request_pause_trading(
+    endpoint: &str,
+    auth_token: &str,
+) -> anyhow::Result<PauseReceipt> {
+    validate_grpc_auth_token(auth_token)?;
+    let uri: tonic::transport::Uri = endpoint
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid gRPC control endpoint"))?;
+    let scheme = uri.scheme_str().unwrap_or_default();
+    let host = uri.host().unwrap_or_default();
+    let is_loopback_http = scheme == "http" && matches!(host, "127.0.0.1" | "[::1]" | "::1");
+    anyhow::ensure!(
+        is_loopback_http,
+        "gRPC control pause endpoint must use loopback http://127.0.0.1 or http://[::1] (TLS transport is not enabled in hft-grpc-server)"
+    );
+    let channel = tonic::transport::Endpoint::from_shared(endpoint.to_string())?
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .timeout(std::time::Duration::from_secs(5))
+        .connect()
+        .await
+        .map_err(|_| anyhow::anyhow!("gRPC control server unavailable"))?;
+
+    let mut client = proto::hft_control_client::HftControlClient::new(channel);
+    let mut req = Request::new(Empty {});
+    let header = tonic::metadata::MetadataValue::try_from(format!("Bearer {auth_token}"))
+        .map_err(|_| anyhow::anyhow!("invalid authorization metadata"))?;
+    req.metadata_mut().insert("authorization", header);
+
+    let ack = client
+        .pause_trading(req)
+        .await
+        .map_err(|status| {
+            anyhow::anyhow!(
+                "gRPC PauseTrading rejected: {:?} ({})",
+                status.code(),
+                status.message()
+            )
+        })?
+        .into_inner();
+    anyhow::ensure!(ack.ok, "gRPC PauseTrading returned ok=false");
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"monday.grpc.pause_receipt.v1:");
+    hasher.update(endpoint.as_bytes());
+    hasher.update(b":");
+    hasher.update(ack.timestamp_us.to_string().as_bytes());
+    let receipt_sha256: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+
+    Ok(PauseReceipt {
+        endpoint: endpoint.to_string(),
+        timestamp_us: ack.timestamp_us,
+        message: ack.message,
+        receipt_sha256,
+    })
+}
+
 /// Spawn the authenticated gRPC control server in the background.
 pub fn spawn_grpc_server(
     execution_control: ExecutionControlHandle,
@@ -1306,5 +1383,64 @@ mod tests {
             Some(value) => std::env::set_var("HFT_GRPC_AUTH_TOKEN", value),
             None => std::env::remove_var("HFT_GRPC_AUTH_TOKEN"),
         }
+    }
+
+    #[tokio::test]
+    async fn request_pause_trading_authenticates_pauses_engine_and_returns_receipt() {
+        let token = "grpc-pause-bridge-token-0123456789abcdef";
+        let wrong_token = "wrong-pause-bridge-token-0123456789abcde";
+
+        // Non-loopback plaintext HTTP and unconfigured HTTPS must both fail closed before connecting.
+        assert!(request_pause_trading("http://10.0.0.5:9092", token)
+            .await
+            .is_err());
+        assert!(
+            request_pause_trading("https://control.internal:9092", token)
+                .await
+                .is_err()
+        );
+
+        let engine = Arc::new(Mutex::new(Engine::new(engine::EngineConfig::default())));
+        let control = ExecutionControlHandle::new(engine.clone(), None, false);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming =
+            tonic::transport::server::TcpIncoming::from_listener(listener, true, None).unwrap();
+        let prepared = PreparedGrpcServer {
+            incoming,
+            local_addr: addr,
+            auth_token: token.to_string(),
+        };
+        let server_handle = prepared.start(control);
+        let endpoint = format!("http://{addr}");
+
+        // Wrong token must be rejected with Unauthenticated without pausing the engine.
+        let bad_err = request_pause_trading(&endpoint, wrong_token)
+            .await
+            .expect_err("wrong bearer token must be rejected");
+        assert!(bad_err.to_string().contains("Unauthenticated"));
+        assert_eq!(
+            engine.lock().await.trading_mode(),
+            engine::TradingMode::Normal
+        );
+
+        // Valid token pauses the engine and returns a 64-hex SHA-256 receipt digest.
+        let receipt = request_pause_trading(&endpoint, token)
+            .await
+            .expect("authenticated PauseTrading must succeed");
+        assert_eq!(receipt.endpoint, endpoint);
+        assert_eq!(receipt.receipt_sha256.len(), 64);
+        assert!(receipt
+            .receipt_sha256
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        assert_eq!(
+            engine.lock().await.trading_mode(),
+            engine::TradingMode::Paused
+        );
+
+        server_handle.abort();
+        let _ = server_handle.await;
     }
 }

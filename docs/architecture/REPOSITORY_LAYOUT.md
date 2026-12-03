@@ -56,8 +56,8 @@ Source paths remain stable. Each package declares exactly one workspace owner.
 | `shared/Cargo.toml` | Shared market, governance, configuration, and research contracts |
 | `data-pipelines/Cargo.toml` | Protocols, adapters, acquisition tools, and the independent market conversion/import pipeline |
 | `research-core/Cargo.toml` | Scientific search, training, backtest, and Alpha harness |
-| `research-core/platform/Cargo.toml` | Thin PG/CH research control and compute lifecycle |
-| `runtime/Cargo.toml` | Live composition, strategy runtime, risk, OMS, execution, and runtime infrastructure |
+| `research-core/platform/Cargo.toml` | Thin PG/CH research control, compute lifecycle, and V3 Ontology projection/actions/gateway (`ADR-0004`) |
+| `runtime/Cargo.toml` | Live composition, strategy runtime, risk, OMS, execution, gRPC operator control, and off-hot-path Runtime Twin export |
 | `prediction-markets/Cargo.toml` | Existing event-settlement research and operator tooling |
 
 Use the owning manifest for feature matrices. `scripts/cargo-scoped.sh` routes

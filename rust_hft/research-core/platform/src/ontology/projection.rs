@@ -452,9 +452,13 @@ pub fn project_runtime_twin_instance(
     snapshot: &RuntimeTwinSnapshot,
 ) -> Result<ProjectedBatch> {
     ensure!(
-        matches!(snapshot.mode.as_str(), "paper" | "shadow" | "live_small")
-            && matches!(snapshot.state.as_str(), "active" | "paused" | "emergency")
-            && valid_digest(&snapshot.policy_hash),
+        matches!(
+            snapshot.mode.as_str(),
+            "quotes_only" | "paper" | "shadow" | "live_small"
+        ) && matches!(
+            snapshot.state.as_str(),
+            "active" | "degraded" | "paused" | "emergency"
+        ) && valid_digest(&snapshot.policy_hash),
         "invalid runtime twin snapshot metadata"
     );
     let obs = MarkingSet::single(MandatoryMarking::RuntimeObserve);
