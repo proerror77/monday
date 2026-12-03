@@ -56,6 +56,8 @@ struct Cli {
     export_tensors: Option<PathBuf>,
     #[arg(long, default_value_t = false)]
     export_only: bool,
+    #[arg(long, default_value_t = false)]
+    v2_ablation_only: bool,
     #[arg(long)]
     out: Option<PathBuf>,
 }
@@ -314,12 +316,13 @@ fn build_arms(
     z_thresh: f64,
     has_tcn: bool,
     has_exit_net: bool,
+    v2_ablation_only: bool,
 ) -> Vec<MicroTrendStrategyArm> {
-    let mk_ex = |name: &str,
-                 kind: MicroTrendSignalKind,
-                 exec: DirectionalEntryExec,
-                 exit: ExitPolicyKind,
-                 zt: f64| {
+    let mk_cfg = |name: &str,
+                  kind: MicroTrendSignalKind,
+                  exec: DirectionalEntryExec,
+                  exit: ExitPolicyKind,
+                  zt: f64| {
         let mut c = MicroTrendConfig::base_100usd(
             name,
             &spec.symbol,
@@ -336,7 +339,14 @@ fn build_arms(
         c.entry_exec = exec;
         c.exit_policy = exit;
         c.z_entry_threshold = zt;
-        MicroTrendStrategyArm::new(c)
+        c
+    };
+    let mk_ex = |name: &str,
+                 kind: MicroTrendSignalKind,
+                 exec: DirectionalEntryExec,
+                 exit: ExitPolicyKind,
+                 zt: f64| {
+        MicroTrendStrategyArm::new(mk_cfg(name, kind, exec, exit, zt))
     };
     let mk = |name: &str, kind: MicroTrendSignalKind, exec: DirectionalEntryExec, zt: f64| {
         mk_ex(name, kind, exec, ExitPolicyKind::HardStopTrail, zt)
@@ -345,6 +355,75 @@ fn build_arms(
     let chase = DirectionalEntryExec::AggressiveMakerChase {
         chase_window_ms: 5_000,
     };
+
+    if v2_ablation_only && has_tcn {
+        let base_tcn = |name: &str| {
+            mk_cfg(
+                name,
+                MicroTrendSignalKind::ColabGpuDilatedTcn,
+                chase,
+                ExitPolicyKind::HardStopTrail,
+                z_thresh,
+            )
+        };
+        let mut arms = Vec::new();
+        // 0. Exact original A11 backtester baseline (with fast_flow Maker exit)
+        arms.push(MicroTrendStrategyArm::new(base_tcn("V2_0_BacktestV1_WithFastFlow")));
+        // 1. Exact old live v1 (without fast_flow)
+        let mut c1 = base_tcn("V2_1_LiveV1_Exact_NoFastFlow");
+        c1.v2_no_fast_flow_exit = true;
+        arms.push(MicroTrendStrategyArm::new(c1));
+        // 2. Trail55 + 0.32 giveback only (on LiveV1)
+        let mut c2 = base_tcn("V2_2_Trail55_Only");
+        c2.v2_no_fast_flow_exit = true;
+        c2.v2_trail_55 = true;
+        arms.push(MicroTrendStrategyArm::new(c2));
+        // 3. Breakeven Lock only (on LiveV1)
+        let mut c3 = base_tcn("V2_3_BreakevenLock_Only");
+        c3.v2_no_fast_flow_exit = true;
+        c3.v2_breakeven_lock = true;
+        arms.push(MicroTrendStrategyArm::new(c3));
+        // 4. BTC 5m/15m macro guard only (on LiveV1)
+        let mut c4 = base_tcn("V2_4_BtcGuard_35_60_Only");
+        c4.v2_no_fast_flow_exit = true;
+        c4.v2_btc_guard_5m_bps = 35.0;
+        c4.v2_btc_guard_15m_bps = 60.0;
+        arms.push(MicroTrendStrategyArm::new(c4));
+        // 5. Vol<=26bp & Spread<=2.5bp entry gates only (on LiveV1)
+        let mut c5 = base_tcn("V2_5_Vol26_Spread25_Only");
+        c5.v2_no_fast_flow_exit = true;
+        c5.v2_max_entry_vol_1m_bps = 26.0;
+        c5.v2_max_entry_spread_bps = 2.5;
+        arms.push(MicroTrendStrategyArm::new(c5));
+        // 6. FULL LIVE V2 currently running on bybit-100usd-paper-tokyo
+        let mut c6 = base_tcn("V2_6_FULL_LIVE_V2");
+        c6.v2_no_fast_flow_exit = true;
+        c6.v2_trail_55 = true;
+        c6.v2_breakeven_lock = true;
+        c6.v2_btc_guard_5m_bps = 35.0;
+        c6.v2_btc_guard_15m_bps = 60.0;
+        c6.v2_max_entry_vol_1m_bps = 26.0;
+        c6.v2_max_entry_spread_bps = 2.5;
+        arms.push(MicroTrendStrategyArm::new(c6.clone()));
+        // 7. FULL V2 + fast_flow Maker profit-take
+        let mut c7 = c6.clone();
+        c7.arm_name = "V2_7_FULL_V2_PLUS_FastFlow".into();
+        c7.v2_no_fast_flow_exit = false;
+        arms.push(MicroTrendStrategyArm::new(c7));
+        // 8. V2 WITHOUT Breakeven Lock + fast_flow
+        let mut c8 = c6.clone();
+        c8.arm_name = "V2_8_V2_NO_BE_LOCK_PLUS_FF".into();
+        c8.v2_breakeven_lock = false;
+        c8.v2_no_fast_flow_exit = false;
+        arms.push(MicroTrendStrategyArm::new(c8));
+        // 9. V2 WITHOUT Breakeven Lock (no fast_flow)
+        let mut c9 = c6;
+        c9.arm_name = "V2_9_V2_NO_BE_LOCK_NO_FF".into();
+        c9.v2_breakeven_lock = false;
+        c9.v2_no_fast_flow_exit = true;
+        arms.push(MicroTrendStrategyArm::new(c9));
+        return arms;
+    }
 
     let mut v = vec![
         mk("A0_Single_L1_OBI_Taker", MicroTrendSignalKind::SingleFactor(0), taker, z_thresh),
@@ -426,6 +505,7 @@ fn run_partition(
     exit_policy: Option<LearnedExitPolicyWeights>,
     record_frames: bool,
     export_only: bool,
+    v2_ablation_only: bool,
 ) -> Result<PartitionResult, String> {
     let t0 = Instant::now();
     let sym = &spec.symbol;
@@ -511,6 +591,7 @@ fn run_partition(
             z_thresh,
             has_tcn,
             has_exit_net,
+            v2_ablation_only,
         )
     };
 
@@ -634,6 +715,15 @@ fn run_partition(
         eprintln!(
             "[EXPORT] {sym} {day} (is_val={is_val}, {elapsed_secs:.1}s) | frames={}",
             exported_frames.len()
+        );
+    } else if v2_ablation_only && summaries.len() >= 10 {
+        eprintln!(
+            "[V2-ABL] {sym} {day} ({elapsed_secs:.1}s) | BT_V1=${:+.2} | LiveV1=${:+.2} | LiveV2=${:+.2} | V2+FF=${:+.2} | NoBE+FF=${:+.2}",
+            summaries[0].net_pnl_usd,
+            summaries[1].net_pnl_usd,
+            summaries[6].net_pnl_usd,
+            summaries[7].net_pnl_usd,
+            summaries[8].net_pnl_usd,
         );
     } else if has_tcn && has_exit_net {
         eprintln!(
@@ -825,7 +915,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let record_frames = cli.export_tensors.is_some();
-    let max_parallel = 8usize;
+    let max_parallel = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(8)
+        .min(16);
     let mut partitions = Vec::with_capacity(tasks.len());
     for chunk in tasks.chunks(max_parallel) {
         let chunk_res: Vec<Result<PartitionResult, String>> = std::thread::scope(|scope| {
@@ -843,6 +936,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let tcn = tcn_model.clone();
                     let ex = exit_policy.clone();
                     let eo = cli.export_only;
+                    let v2a = cli.v2_ablation_only;
                     scope.spawn(move || {
                         run_partition(
                             data_dir,
@@ -861,6 +955,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             ex,
                             record_frames,
                             eo,
+                            v2a,
                         )
                     })
                 })

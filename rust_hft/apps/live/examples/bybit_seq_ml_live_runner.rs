@@ -95,17 +95,23 @@ struct Cli {
     #[arg(long, default_value_t = 1.8)]
     max_net_exposure_ratio: f64,
     /// Maximum allowed L1 spread (bps) for opening a new Crypto position (2x relaxed for ZeroFee).
-    #[arg(long, default_value_t = 3.0)]
+    #[arg(long, default_value_t = 3.5)]
     max_entry_spread_bps: f64,
-    /// Maximum allowed 1-minute volatility (bps) for opening a new Crypto position (avoids <2.5-sigma SL whipsaw).
-    #[arg(long, default_value_t = 26.0)]
+    /// Maximum allowed 1-minute volatility (bps) for opening a new Crypto position (0 = disabled; 4d ablation showed 26bp cap halves profit).
+    #[arg(long, default_value_t = 0.0)]
     max_entry_vol_1m_bps: f64,
     /// BTC 5-minute macro impulse guard (bps): blocks counter-trend alt entries when |BTC 5m ret| >= threshold (0 = disabled).
-    #[arg(long, default_value_t = 35.0)]
+    #[arg(long, default_value_t = 0.0)]
     btc_guard_5m_bps: f64,
     /// BTC 15-minute macro impulse guard (bps): blocks counter-trend alt entries when |BTC 15m ret| >= threshold (0 = disabled).
-    #[arg(long, default_value_t = 60.0)]
+    #[arg(long, default_value_t = 0.0)]
     btc_guard_15m_bps: f64,
+    /// Enable Crypto profit breakeven lock (off by default: 4-day ob200 ablation proved BE lock cuts 4d net profit by -67%).
+    #[arg(long, default_value_t = false)]
+    enable_breakeven_lock: bool,
+    /// Disable fast-flow exhaustion Maker profit-taking once peak >= trail_arm (enabled by default: 4-day ob200 ablation champion V2_0).
+    #[arg(long, default_value_t = false)]
+    disable_fast_flow_maker_exit: bool,
     /// Per-symbol UTC daily realized loss threshold to cut sizing to 0.5x.
     #[arg(long, default_value_t = 2.0)]
     symbol_daily_shrink_usd: f64,
@@ -507,7 +513,10 @@ enum CryptoExitDecision {
     UrgentIoc(String),
 }
 
-/// Deterministic Crypto exit engine with Hard-SL, tightened Trailing-TP, and Profit Breakeven Lock.
+/// Deterministic Crypto exit engine adopting the 4-day ob200 ablation champion (`V2_0`):
+/// Hard-SL + `(3.0 * vol_1m).clamp(24, 75)` Trailing-TP + `fast_flow` Maker exhaustion exit,
+/// with optional Breakeven Lock disabled by default.
+#[allow(clippy::too_many_arguments)]
 fn eval_crypto_exit_decision(
     vol_1m: f64,
     upnl_bps: f64,
@@ -515,12 +524,21 @@ fn eval_crypto_exit_decision(
     age_ms: u64,
     side_s: f64,
     u_hat: f64,
+    fast_flow: f64,
+    enable_breakeven_lock: bool,
+    enable_fast_flow_maker_exit: bool,
 ) -> (CryptoExitDecision, String) {
     let hard_sl = (2.8 * vol_1m).clamp(24.0, 65.0);
-    let be_arm = (1.6 * vol_1m).clamp(24.0, 40.0);
-    let trail_arm = (2.6 * vol_1m).clamp(24.0, 55.0);
-    let giveback = (0.32 * peak_upnl_bps).clamp(10.0, 28.0);
-    let note = format!("SL -{hard_sl:.0}bp | BE +{be_arm:.0}bp | Trail +{trail_arm:.0}bp");
+    let trail_arm = (3.0 * vol_1m).clamp(24.0, 75.0);
+    let giveback = (0.35 * peak_upnl_bps).max(10.0);
+    let note = if enable_breakeven_lock {
+        let be_arm = (1.6 * vol_1m).clamp(24.0, 40.0);
+        format!("SL -{hard_sl:.0}bp | Trail +{trail_arm:.0}bp | BE +{be_arm:.0}bp")
+    } else if enable_fast_flow_maker_exit {
+        format!("SL -{hard_sl:.0}bp | Trail +{trail_arm:.0}bp | FlowExit")
+    } else {
+        format!("SL -{hard_sl:.0}bp | Trail +{trail_arm:.0}bp")
+    };
 
     if upnl_bps <= -hard_sl {
         return (
@@ -530,37 +548,54 @@ fn eval_crypto_exit_decision(
             note,
         );
     }
-    if peak_upnl_bps >= trail_arm && upnl_bps <= peak_upnl_bps - giveback {
-        if upnl_bps <= 5.0 {
+    if peak_upnl_bps >= trail_arm {
+        if upnl_bps <= peak_upnl_bps - giveback {
+            if upnl_bps <= 5.0 {
+                return (
+                    CryptoExitDecision::UrgentIoc(format!(
+                        "Crypto移动止盈保底IOC(峰值{peak_upnl_bps:+.1}bp 回撤至{upnl_bps:+.1}bp)"
+                    )),
+                    note,
+                );
+            }
             return (
-                CryptoExitDecision::UrgentIoc(format!(
-                    "Crypto移动止盈保底IOC(峰值{peak_upnl_bps:+.1}bp 回撤至{upnl_bps:+.1}bp)"
+                CryptoExitDecision::MakerChase(format!(
+                    "Crypto移动止盈Maker追单(峰值{peak_upnl_bps:+.1}bp 回撤至{upnl_bps:+.1}bp)"
                 )),
                 note,
             );
         }
-        return (
-            CryptoExitDecision::MakerChase(format!(
-                "Crypto移动止盈Maker追单(峰值{peak_upnl_bps:+.1}bp 回撤至{upnl_bps:+.1}bp)"
-            )),
-            note,
-        );
+        if enable_fast_flow_maker_exit {
+            let exhausting =
+                (side_s > 0.0 && fast_flow <= -0.35) || (side_s < 0.0 && fast_flow >= 0.35);
+            if exhausting {
+                return (
+                    CryptoExitDecision::MakerChase(format!(
+                        "Crypto盘口衰竭Maker止盈(峰值{peak_upnl_bps:+.1}bp flow={fast_flow:+.2})"
+                    )),
+                    note,
+                );
+            }
+        }
     }
-    if peak_upnl_bps >= be_arm && upnl_bps <= 8.0 {
-        if upnl_bps <= 2.0 {
+    if enable_breakeven_lock {
+        let be_arm = (1.6 * vol_1m).clamp(24.0, 40.0);
+        if peak_upnl_bps >= be_arm && upnl_bps <= 8.0 {
+            if upnl_bps <= 2.0 {
+                return (
+                    CryptoExitDecision::UrgentIoc(format!(
+                        "Crypto盈利保本IOC(峰值{peak_upnl_bps:+.1}bp 回撤至{upnl_bps:+.1}bp)"
+                    )),
+                    note,
+                );
+            }
             return (
-                CryptoExitDecision::UrgentIoc(format!(
-                    "Crypto盈利保本IOC(峰值{peak_upnl_bps:+.1}bp 回撤至{upnl_bps:+.1}bp)"
+                CryptoExitDecision::MakerChase(format!(
+                    "Crypto盈利保本Maker追单(峰值{peak_upnl_bps:+.1}bp 回撤至{upnl_bps:+.1}bp)"
                 )),
                 note,
             );
         }
-        return (
-            CryptoExitDecision::MakerChase(format!(
-                "Crypto盈利保本Maker追单(峰值{peak_upnl_bps:+.1}bp 回撤至{upnl_bps:+.1}bp)"
-            )),
-            note,
-        );
     }
     if age_ms >= MAX_HOLD_MS {
         return (
@@ -2067,6 +2102,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                             match st.track {
                                 TrackKind::Crypto => {
+                                    let fast_flow =
+                                        0.5 * st.hub.latest_z[3] + 0.5 * st.hub.latest_z[7];
                                     let (decision, note) = eval_crypto_exit_decision(
                                         vol_1m,
                                         upnl_bps,
@@ -2074,6 +2111,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         age_ms,
                                         side_s,
                                         u_hat,
+                                        fast_flow,
+                                        cli.enable_breakeven_lock,
+                                        !cli.disable_fast_flow_maker_exit,
                                     );
                                     st.last_exit_note = note;
                                     match decision {
@@ -2901,22 +2941,39 @@ mod tests {
     }
 
     #[test]
-    fn crypto_exit_locks_breakeven_and_tightened_trail_profit() {
-        // ZEC-style case: vol_1m=23bp -> trail_arm capped at 55bp (not 69bp!).
-        // Peak +67.9bp pulling back to +45bp triggers Maker trailing exit instead of giving it all back!
-        let (dec, _) = eval_crypto_exit_decision(23.0, 45.0, 67.9, 120_000, 1.0, 0.2);
-        assert!(matches!(dec, CryptoExitDecision::MakerChase(_)), "got {dec:?}");
+    fn crypto_exit_v2_0_fast_flow_and_optional_breakeven_lock() {
+        // Default V2_0 champion: vol_1m=20bp -> trail_arm=60bp, giveback=max(0.35*peak, 10bp).
+        // Peak +65bp with exhausting fast_flow (-0.42 on Long) triggers Maker profit-taking immediately!
+        let (dec_ff, _) =
+            eval_crypto_exit_decision(20.0, 58.0, 65.0, 120_000, 1.0, 0.2, -0.42, false, true);
+        assert!(matches!(dec_ff, CryptoExitDecision::MakerChase(_)), "got {dec_ff:?}");
 
-        // Breakeven lock: vol_1m=20bp -> be_arm=32bp. Peak +38bp pulling back to +7bp triggers Maker BE exit!
-        let (dec_be_mkr, _) = eval_crypto_exit_decision(20.0, 7.0, 38.0, 120_000, 1.0, 0.2);
+        // Same setup on Short side with exhausting positive fast_flow (+0.40) also triggers Maker exit.
+        let (dec_ff_s, _) =
+            eval_crypto_exit_decision(20.0, 58.0, 65.0, 120_000, -1.0, -0.2, 0.40, false, true);
+        assert!(matches!(dec_ff_s, CryptoExitDecision::MakerChase(_)), "got {dec_ff_s:?}");
+
+        // Peak +65bp with healthy flow (+0.10) and minor pullback (+52bp > 65 - 22.75 = 42.25) holds.
+        let (dec_hold_trail, _) =
+            eval_crypto_exit_decision(20.0, 52.0, 65.0, 120_000, 1.0, 0.2, 0.10, false, true);
+        assert_eq!(dec_hold_trail, CryptoExitDecision::Hold);
+
+        // Peak +65bp pulling back past 35% giveback (+40bp <= 42.25) triggers Maker trailing exit.
+        let (dec_tr, _) =
+            eval_crypto_exit_decision(20.0, 40.0, 65.0, 120_000, 1.0, 0.2, 0.10, false, true);
+        assert!(matches!(dec_tr, CryptoExitDecision::MakerChase(_)), "got {dec_tr:?}");
+
+        // With default enable_breakeven_lock=false, peak +38bp (< trail_arm 60bp) pulling back to +7bp HOLDS.
+        let (dec_no_be, _) =
+            eval_crypto_exit_decision(20.0, 7.0, 38.0, 120_000, 1.0, 0.2, 0.0, false, true);
+        assert_eq!(dec_no_be, CryptoExitDecision::Hold);
+
+        // Optional enable_breakeven_lock=true still locks BE via Maker (+7bp) or Urgent IOC (+1.5bp).
+        let (dec_be_mkr, _) =
+            eval_crypto_exit_decision(20.0, 7.0, 38.0, 120_000, 1.0, 0.2, 0.0, true, true);
         assert!(matches!(dec_be_mkr, CryptoExitDecision::MakerChase(_)), "got {dec_be_mkr:?}");
-
-        // Pullback to +1.5bp triggers urgent IOC so winner never flips negative!
-        let (dec_be_ioc, _) = eval_crypto_exit_decision(20.0, 1.5, 38.0, 120_000, 1.0, 0.2);
+        let (dec_be_ioc, _) =
+            eval_crypto_exit_decision(20.0, 1.5, 38.0, 120_000, 1.0, 0.2, 0.0, true, true);
         assert!(matches!(dec_be_ioc, CryptoExitDecision::UrgentIoc(_)), "got {dec_be_ioc:?}");
-
-        // Normal healthy trade (+20bp, peak +25bp, vol=20bp -> be_arm=32bp) keeps holding
-        let (dec_hold, _) = eval_crypto_exit_decision(20.0, 20.0, 25.0, 120_000, 1.0, 0.2);
-        assert_eq!(dec_hold, CryptoExitDecision::Hold);
     }
 }

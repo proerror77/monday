@@ -870,6 +870,20 @@ pub struct MicroTrendConfig {
     pub signal_kind: MicroTrendSignalKind,
     pub entry_exec: DirectionalEntryExec,
     pub exit_policy: ExitPolicyKind,
+    #[serde(default)]
+    pub v2_trail_55: bool,
+    #[serde(default)]
+    pub v2_breakeven_lock: bool,
+    #[serde(default)]
+    pub v2_btc_guard_5m_bps: f64,
+    #[serde(default)]
+    pub v2_btc_guard_15m_bps: f64,
+    #[serde(default)]
+    pub v2_max_entry_vol_1m_bps: f64,
+    #[serde(default)]
+    pub v2_max_entry_spread_bps: f64,
+    #[serde(default)]
+    pub v2_no_fast_flow_exit: bool,
 }
 
 impl MicroTrendConfig {
@@ -907,6 +921,13 @@ impl MicroTrendConfig {
                 chase_window_ms: 5_000,
             },
             exit_policy: ExitPolicyKind::HardStopTrail,
+            v2_trail_55: false,
+            v2_breakeven_lock: false,
+            v2_btc_guard_5m_bps: 0.0,
+            v2_btc_guard_15m_bps: 0.0,
+            v2_max_entry_vol_1m_bps: 0.0,
+            v2_max_entry_spread_bps: 0.0,
+            v2_no_fast_flow_exit: false,
         }
     }
 }
@@ -1120,6 +1141,7 @@ pub struct SharedMicroFeatureHub {
     lead_sec_buy_usd: f64,
     lead_sec_sell_usd: f64,
     lead_px_hist: VecDeque<(u64, f64)>,
+    lead_px_macro_hist: VecDeque<(u64, f64)>,
     lead_buy_30s: f64,
     lead_sell_30s: f64,
 
@@ -1216,6 +1238,7 @@ impl SharedMicroFeatureHub {
             lead_sec_buy_usd: 0.0,
             lead_sec_sell_usd: 0.0,
             lead_px_hist: VecDeque::with_capacity(96),
+            lead_px_macro_hist: VecDeque::with_capacity(1024),
             lead_buy_30s: 100.0,
             lead_sell_30s: 100.0,
             ewma_l1_obi_5s: 0.0,
@@ -2001,6 +2024,37 @@ impl SharedMicroFeatureHub {
         } else if let Some(back) = self.lead_px_hist.back_mut() {
             back.1 = price;
         }
+        if self.lead_px_macro_hist.back().map(|&(s, _)| s) != Some(sec) {
+            self.lead_px_macro_hist.push_back((sec, price));
+            while self
+                .lead_px_macro_hist
+                .front()
+                .is_some_and(|&(s0, _)| s0.saturating_add(1_000) < sec)
+            {
+                self.lead_px_macro_hist.pop_front();
+            }
+        } else if let Some(back) = self.lead_px_macro_hist.back_mut() {
+            back.1 = price;
+        }
+    }
+
+    pub fn lead_macro_ret_bps(&self, lookback_secs: u64) -> f64 {
+        let Some(&(cur_s, cur_px)) = self.lead_px_macro_hist.back() else {
+            return 0.0;
+        };
+        let Some(&(first_s, _)) = self.lead_px_macro_hist.front() else {
+            return 0.0;
+        };
+        if cur_px <= 0.0 || cur_s.saturating_sub(first_s) < (lookback_secs * 6 / 10) {
+            return 0.0;
+        }
+        let target_s = cur_s.saturating_sub(lookback_secs);
+        for &(s, px) in &self.lead_px_macro_hist {
+            if s >= target_s && px > 0.0 {
+                return (cur_px / px - 1.0) * BPS;
+            }
+        }
+        0.0
     }
 
     pub fn factor_horizon_reports(&self) -> Vec<FactorHorizonReport> {
@@ -2313,7 +2367,11 @@ impl MicroTrendStrategyArm {
         match self.cfg.exit_policy {
             ExitPolicyKind::HardStopTrail => {
                 let hard_sl_bps = (2.8 * vol_1m).clamp(24.0, 65.0);
-                let trail_arm_bps = (3.0 * vol_1m).clamp(24.0, 75.0);
+                let trail_arm_bps = if self.cfg.v2_trail_55 {
+                    (2.6 * vol_1m).clamp(24.0, 55.0)
+                } else {
+                    (3.0 * vol_1m).clamp(24.0, 75.0)
+                };
 
                 if upnl_bps <= -hard_sl_bps {
                     self.queue_taker_flatten();
@@ -2321,16 +2379,37 @@ impl MicroTrendStrategyArm {
                 }
 
                 if self.peak_upnl_bps >= trail_arm_bps {
-                    let giveback = (0.35 * self.peak_upnl_bps).max(10.0);
+                    let giveback = if self.cfg.v2_trail_55 {
+                        (0.32 * self.peak_upnl_bps).clamp(10.0, 28.0)
+                    } else {
+                        (0.35 * self.peak_upnl_bps).max(10.0)
+                    };
                     if upnl_bps <= self.peak_upnl_bps - giveback {
-                        self.queue_taker_flatten();
+                        if self.cfg.v2_trail_55 && upnl_bps > 5.0 {
+                            self.start_maker_flatten_chase(hub, 15_000);
+                        } else {
+                            self.queue_taker_flatten();
+                        }
                         return;
                     }
-                    let fast_flow = 0.5 * hub.latest_z[3] + 0.5 * hub.latest_z[7];
-                    let exhausting = (self.pos_qty > 0.0 && fast_flow <= -0.35)
-                        || (self.pos_qty < 0.0 && fast_flow >= 0.35);
-                    if exhausting {
-                        self.start_maker_flatten_chase(hub, 4_000);
+                    if !self.cfg.v2_no_fast_flow_exit {
+                        let fast_flow = 0.5 * hub.latest_z[3] + 0.5 * hub.latest_z[7];
+                        let exhausting = (self.pos_qty > 0.0 && fast_flow <= -0.35)
+                            || (self.pos_qty < 0.0 && fast_flow >= 0.35);
+                        if exhausting {
+                            self.start_maker_flatten_chase(hub, 4_000);
+                        }
+                    }
+                }
+
+                if self.cfg.v2_breakeven_lock {
+                    let be_arm_bps = (1.6 * vol_1m).clamp(24.0, 40.0);
+                    if self.peak_upnl_bps >= be_arm_bps && upnl_bps <= 8.0 {
+                        if upnl_bps <= 2.0 {
+                            self.queue_taker_flatten();
+                        } else {
+                            self.start_maker_flatten_chase(hub, 15_000);
+                        }
                     }
                 }
             }
@@ -2602,6 +2681,12 @@ impl MicroTrendStrategyArm {
         if spread_bps > (12.0_f64).max(2.2 * tick_bps) {
             return;
         }
+        if self.cfg.v2_max_entry_spread_bps > 0.0 && spread_bps > self.cfg.v2_max_entry_spread_bps {
+            return;
+        }
+        if self.cfg.v2_max_entry_vol_1m_bps > 0.0 && vol_1m > self.cfg.v2_max_entry_vol_1m_bps {
+            return;
+        }
 
         if !gate_open || dir_score.abs() < 1e-6 {
             return;
@@ -2612,6 +2697,17 @@ impl MicroTrendStrategyArm {
         } else {
             QuoteSide::Ask
         };
+        if self.cfg.v2_btc_guard_5m_bps > 0.0 || self.cfg.v2_btc_guard_15m_bps > 0.0 {
+            let r5 = hub.lead_macro_ret_bps(300);
+            let r15 = hub.lead_macro_ret_bps(900);
+            let dump = (self.cfg.v2_btc_guard_5m_bps > 0.0 && r5 <= -self.cfg.v2_btc_guard_5m_bps)
+                || (self.cfg.v2_btc_guard_15m_bps > 0.0 && r15 <= -self.cfg.v2_btc_guard_15m_bps);
+            let pump = (self.cfg.v2_btc_guard_5m_bps > 0.0 && r5 >= self.cfg.v2_btc_guard_5m_bps)
+                || (self.cfg.v2_btc_guard_15m_bps > 0.0 && r15 >= self.cfg.v2_btc_guard_15m_bps);
+            if (side == QuoteSide::Bid && dump) || (side == QuoteSide::Ask && pump) {
+                return;
+            }
+        }
         let qty =
             floor_div(self.cfg.order_clip_usd / mid, self.cfg.lot_size) as f64 * self.cfg.lot_size;
         if qty < self.cfg.min_order_qty || qty * mid < self.cfg.min_notional_usd {
