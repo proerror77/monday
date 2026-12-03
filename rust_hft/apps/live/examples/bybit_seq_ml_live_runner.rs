@@ -74,6 +74,25 @@ struct Cli {
     warmup_secs: usize,
     #[arg(long, default_value_t = 100.0)]
     order_clip_usd: f64,
+    /// Per-trade Hard-SL risk budget as a fraction of live equity (inverse-vol sizing; 0 = legacy fixed clip).
+    #[arg(long, default_value_t = 0.004)]
+    risk_per_trade_pct: f64,
+    #[arg(long, default_value_t = 35.0)]
+    min_clip_usd: f64,
+    #[arg(long, default_value_t = 160.0)]
+    max_clip_usd: f64,
+    /// Portfolio net directional exposure cap |Long - Short| as multiple of live equity.
+    #[arg(long, default_value_t = 1.8)]
+    max_net_exposure_ratio: f64,
+    /// Maximum allowed L1 spread (bps) for opening a new Crypto position (2x relaxed for ZeroFee).
+    #[arg(long, default_value_t = 3.0)]
+    max_entry_spread_bps: f64,
+    /// Per-symbol UTC daily realized loss threshold to cut sizing to 0.5x.
+    #[arg(long, default_value_t = 2.0)]
+    symbol_daily_shrink_usd: f64,
+    /// Per-symbol UTC daily realized loss threshold to halt new entries until UTC midnight.
+    #[arg(long, default_value_t = 4.0)]
+    symbol_daily_halt_usd: f64,
     #[arg(long, default_value_t = 0)]
     duration_secs: u64,
     #[arg(long, default_value = "0.0.0.0:8787")]
@@ -123,6 +142,9 @@ struct SymbolLiveState {
     lead_trades: u64,
     pos_first_seen_ms: Option<u64>,
     peak_upnl_bps: f64,
+    last_open_upnl_usd: f64,
+    daily_realized_pnl_usd: f64,
+    daily_pnl_utc_day: u64,
     active_chase: Option<ActiveChase>,
     last_exit_note: String,
     last_trade_close_ms: u64,
@@ -167,7 +189,11 @@ struct UiSymbolRow {
     symbol: String,
     track: String,
     mid: f64,
+    spread_bps: f64,
     vol_1m_bps: f64,
+    dynamic_clip_usd: f64,
+    daily_pnl_usd: f64,
+    risk_state: String,
     u_hat: f64,
     p_long: f64,
     p_short: f64,
@@ -199,6 +225,8 @@ struct UiSnapshot {
     max_leverage: u32,
     risk_tier: String,
     total_exposure_usd: f64,
+    net_exposure_usd: f64,
+    max_net_exposure_usd: f64,
     max_order_usd: f64,
     max_symbol_exposure_usd: f64,
     max_total_exposure_usd: f64,
@@ -257,6 +285,128 @@ fn decimals_from_step_str(s: &str) -> usize {
         Some((_, frac)) => frac.len(),
         None => 0,
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SymbolRiskThrottle {
+    Normal,
+    HalfThrottle,
+    Halted,
+}
+
+impl SymbolRiskThrottle {
+    fn from_daily_pnl(daily_pnl_usd: f64, shrink_loss_usd: f64, halt_loss_usd: f64) -> Self {
+        if halt_loss_usd > 0.0 && daily_pnl_usd <= -halt_loss_usd {
+            Self::Halted
+        } else if shrink_loss_usd > 0.0 && daily_pnl_usd <= -shrink_loss_usd {
+            Self::HalfThrottle
+        } else {
+            Self::Normal
+        }
+    }
+
+    fn scale(self) -> f64 {
+        match self {
+            Self::Normal => 1.0,
+            Self::HalfThrottle => 0.5,
+            Self::Halted => 0.0,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "Normal",
+            Self::HalfThrottle => "HalfThrottle",
+            Self::Halted => "Halted",
+        }
+    }
+}
+
+/// Volatility-targeted inverse-vol sizing with signal-conviction tilt and account/symbol throttles.
+#[allow(clippy::too_many_arguments)]
+fn compute_inverse_vol_clip_usd(
+    track: TrackKind,
+    vol_1m_bps: f64,
+    u_hat: f64,
+    eq_now: f64,
+    legacy_clip_usd: f64,
+    risk_per_trade_pct: f64,
+    min_clip_usd: f64,
+    max_clip_usd: f64,
+    account_scale: f64,
+    symbol_throttle: SymbolRiskThrottle,
+) -> f64 {
+    let sym_scale = symbol_throttle.scale();
+    if sym_scale <= 0.0 || account_scale <= 0.0 {
+        return 0.0;
+    }
+    let eq_cap = (eq_now * 0.80).max(min_clip_usd);
+    let base_notional = if risk_per_trade_pct > 0.0 {
+        let vn = vol_1m_bps.clamp(4.0, 60.0);
+        let hard_sl_bps = match track {
+            TrackKind::Crypto => (2.8 * vn).clamp(24.0, 65.0),
+            TrackKind::ZeroFee => (5.5 * vn).clamp(55.0, 130.0),
+        };
+        let risk_usd = (eq_now * risk_per_trade_pct).clamp(0.25, 25.0);
+        // Conviction tilt in [0.85x, 1.25x] based on signal magnitude
+        let conv_mult = (0.85 + 0.25 * (u_hat.abs() - 0.35).clamp(0.0, 1.6)).clamp(0.85, 1.25);
+        (risk_usd / (hard_sl_bps * 1e-4)) * conv_mult
+    } else {
+        legacy_clip_usd.min(eq_now * 0.55)
+    };
+    let eff_max = max_clip_usd.min(eq_cap);
+    let scaled = base_notional.clamp(min_clip_usd, eff_max) * account_scale * sym_scale;
+    if scaled < min_clip_usd * 0.5 {
+        0.0
+    } else {
+        scaled
+    }
+}
+
+/// Computes live signed net directional exposure across all open positions and resting entry orders.
+fn compute_net_signed_exposure_usd(venue_state: &VenueReconciledState) -> f64 {
+    let mut net = 0.0;
+    for pos in venue_state.positions.values() {
+        if pos.signed_qty.abs() > 1e-12 {
+            let px = if pos.mark_price > 0.0 {
+                pos.mark_price
+            } else {
+                pos.avg_entry_price
+            };
+            net += pos.signed_qty * px;
+        }
+    }
+    for ord in &venue_state.open_orders {
+        if !ord.reduce_only && ord.leaves_qty > 0.0 && ord.price > 0.0 {
+            let sign = if ord.side == Side::Buy { 1.0 } else { -1.0 };
+            net += sign * ord.leaves_qty * ord.price;
+        }
+    }
+    net
+}
+
+/// Maximum new notional allowed on `side` without violating |net_signed + side * notional| <= max_net_usd.
+/// Opposite-side hedge orders that reduce |net_signed| receive full hedge allowance!
+fn net_directional_room_usd(net_signed: f64, side: Side, max_net_usd: f64) -> f64 {
+    if max_net_usd <= 0.0 {
+        return f64::INFINITY;
+    }
+    let dir = if side == Side::Buy { 1.0 } else { -1.0 };
+    if dir > 0.0 {
+        (max_net_usd - net_signed).max(0.0)
+    } else {
+        (max_net_usd + net_signed).max(0.0)
+    }
+}
+
+fn calc_spread_bps(bbo: Option<(i64, f64, i64, f64)>, tick_size: f64) -> f64 {
+    if let Some((bt, _, at, _)) = bbo {
+        let mid = 0.5 * (bt + at) as f64 * tick_size;
+        if mid > 0.0 && at > bt {
+            return ((at - bt) as f64 * tick_size / mid) * 10_000.0;
+        }
+    }
+    0.0
 }
 
 fn format_decimal(val: f64, decimals: usize) -> String {
@@ -1091,6 +1241,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 lead_trades: 0,
                 pos_first_seen_ms: None,
                 peak_upnl_bps: 0.0,
+                last_open_upnl_usd: 0.0,
+                daily_realized_pnl_usd: 0.0,
+                daily_pnl_utc_day: now_ms() / 86_400_000,
                 active_chase: None,
                 last_exit_note: "-".into(),
                 last_trade_close_ms: 0,
@@ -1647,9 +1800,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 for sym in sym_list {
                     let st = states.get_mut(&sym).unwrap();
+                    let cur_utc_day = ts / 86_400_000;
+                    if st.daily_pnl_utc_day != cur_utc_day {
+                        st.daily_pnl_utc_day = cur_utc_day;
+                        st.daily_realized_pnl_usd = 0.0;
+                    }
                     let pos_opt = venue_state.positions.get(&sym).cloned();
                     let bbo = st.hub.best_bbo_ticks();
                     let mid = st.hub.mid_price().unwrap_or(0.0);
+                    let spread_bps = calc_spread_bps(bbo, st.spec.tick_size);
                     let vol_1m = st.hub.mean_1m_vol_bps();
                     let (u_hat, gate_open, scaled_bps) = check_entry_signal(&st.hub);
 
@@ -1666,6 +1825,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 0.0
                             };
                             st.peak_upnl_bps = st.peak_upnl_bps.max(upnl_bps);
+                            st.last_open_upnl_usd = pos.unrealized_pnl_usd;
                             let close_side = if side_s > 0.0 { Side::Sell } else { Side::Buy };
 
                             // Cancel any stale non-reduceOnly order on this symbol
@@ -1760,6 +1920,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 .await
                                 {
                                     st.active_chase = None;
+                                    st.daily_realized_pnl_usd += st.last_open_upnl_usd;
+                                    st.last_open_upnl_usd = 0.0;
                                     st.pos_first_seen_ms = None;
                                     st.peak_upnl_bps = 0.0;
                                     st.last_trade_close_ms = ts;
@@ -1898,6 +2060,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                     // --- B. Flat Position: Reset trackers & manage Entry Maker Chase ---
                     if st.pos_first_seen_ms.is_some() {
+                        st.daily_realized_pnl_usd += st.last_open_upnl_usd;
+                        st.last_open_upnl_usd = 0.0;
                         st.pos_first_seen_ms = None;
                         st.peak_upnl_bps = 0.0;
                         st.last_trade_close_ms = ts;
@@ -1930,16 +2094,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
 
-                    // Trigger new entry when warmed up, flat, signal gate open, and within concurrency/cooldown
+                    // Trigger new entry when warmed up, flat, signal gate open, spread clean, symbol not halted, and within concurrency/cooldown
                     let active_entries = venue_state
                         .open_orders
                         .iter()
                         .filter(|o| !o.reduce_only)
                         .count();
                     let cooldown_ok = ts.saturating_sub(st.last_trade_close_ms) >= 30_000;
+                    let max_sp = match st.track {
+                        TrackKind::Crypto => cli.max_entry_spread_bps,
+                        TrackKind::ZeroFee => cli.max_entry_spread_bps * 2.0,
+                    };
+                    let spread_ok = max_sp <= 0.0 || (spread_bps > 0.0 && spread_bps <= max_sp);
+                    let sym_throttle = SymbolRiskThrottle::from_daily_pnl(
+                        st.daily_realized_pnl_usd,
+                        cli.symbol_daily_shrink_usd,
+                        cli.symbol_daily_halt_usd,
+                    );
                     if can_open_new
                         && st.hub.grid_secs_elapsed >= cli.warmup_secs
                         && gate_open
+                        && spread_ok
+                        && sym_throttle != SymbolRiskThrottle::Halted
                         && cooldown_ok
                         && st.active_chase.is_none()
                         && (venue_state.positions.len() + active_entries)
@@ -1952,8 +2128,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             started_ms: ts,
                             last_requote_ms: 0,
                             reason: format!(
-                                "{:?}入场 u={:+.2} pred={:+.1}bps",
-                                st.track, u_hat, scaled_bps
+                                "{:?}入场 u={:+.2} pred={:+.1}bps vol={:.1}bp sp={:.2}bp",
+                                st.track, u_hat, scaled_bps, vol_1m, spread_bps
                             ),
                         });
                     }
@@ -1994,18 +2170,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         st.active_chase = None;
                                         continue;
                                     }
-                                    // Dynamically scale order clip & live leverage ceiling to actual real-time equity
-                                    // (supports starting at $100 and seamlessly scaling when +$100 top-up arrives!)
+                                    // Volatility-targeted inverse-vol sizing + portfolio gross & net directional exposure caps
                                     let eq_now = venue_state.current_equity_usd.max(50.0);
                                     let dyn_total_cap = client
                                         .contract()
                                         .max_total_exposure_usd
                                         .min(eq_now * (client.contract().max_leverage as f64 - 0.2).max(1.0));
-                                    let rem_room = (dyn_total_cap - venue_state.total_exposure_usd()).max(0.0);
-                                    let clip_usd = (cli.order_clip_usd.min(eq_now * 0.55)
-                                        * venue_state.clip_scale())
+                                    let gross_room = (dyn_total_cap - venue_state.total_exposure_usd()).max(0.0);
+                                    let max_net_usd = (eq_now * cli.max_net_exposure_ratio).min(dyn_total_cap);
+                                    let net_signed = compute_net_signed_exposure_usd(&venue_state);
+                                    let net_room = net_directional_room_usd(net_signed, ch.side, max_net_usd);
+                                    let sym_throttle = SymbolRiskThrottle::from_daily_pnl(
+                                        st.daily_realized_pnl_usd,
+                                        cli.symbol_daily_shrink_usd,
+                                        cli.symbol_daily_halt_usd,
+                                    );
+                                    let target_clip = compute_inverse_vol_clip_usd(
+                                        st.track,
+                                        vol_1m,
+                                        u_hat,
+                                        eq_now,
+                                        cli.order_clip_usd,
+                                        cli.risk_per_trade_pct,
+                                        cli.min_clip_usd,
+                                        cli.max_clip_usd,
+                                        venue_state.clip_scale(),
+                                        sym_throttle,
+                                    );
+                                    let clip_usd = target_clip
                                         .min(client.contract().max_order_notional_usd - 0.5)
-                                        .min(rem_room)
+                                        .min(gross_room)
+                                        .min(net_room)
                                         .max(0.0);
                                     let q = if clip_usd >= st.spec.min_notional_usd + 0.5 {
                                         round_qty_down(clip_usd / target_px, st.spec.qty_step)
@@ -2150,16 +2345,47 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 })
                 .collect();
 
+            let eq_snap = venue_state.current_equity_usd.max(50.0);
+            let net_exp_snap = compute_net_signed_exposure_usd(&venue_state);
+            let max_net_snap = (eq_snap * cli.max_net_exposure_ratio).min(
+                live_client
+                    .as_ref()
+                    .map(|c| c.contract().max_total_exposure_usd)
+                    .unwrap_or(900.0),
+            );
             let sym_rows: Vec<UiSymbolRow> = states
                 .values()
                 .map(|s| {
                     let (u_hat, gate_open, pred_bps) = check_entry_signal(&s.hub);
                     let (_, _, p_l, p_s) = s.hub.latest_tcn_out;
+                    let vol_1m = s.hub.mean_1m_vol_bps();
+                    let sp_bps = calc_spread_bps(s.hub.best_bbo_ticks(), s.spec.tick_size);
+                    let throttle = SymbolRiskThrottle::from_daily_pnl(
+                        s.daily_realized_pnl_usd,
+                        cli.symbol_daily_shrink_usd,
+                        cli.symbol_daily_halt_usd,
+                    );
+                    let dyn_clip = compute_inverse_vol_clip_usd(
+                        s.track,
+                        vol_1m,
+                        u_hat,
+                        eq_snap,
+                        cli.order_clip_usd,
+                        cli.risk_per_trade_pct,
+                        cli.min_clip_usd,
+                        cli.max_clip_usd,
+                        venue_state.clip_scale(),
+                        throttle,
+                    );
                     UiSymbolRow {
                         symbol: s.spec.symbol.clone(),
                         track: format!("{:?}", s.track),
                         mid: s.hub.mid_price().unwrap_or(0.0),
-                        vol_1m_bps: s.hub.mean_1m_vol_bps(),
+                        spread_bps: sp_bps,
+                        vol_1m_bps: vol_1m,
+                        dynamic_clip_usd: dyn_clip,
+                        daily_pnl_usd: s.daily_realized_pnl_usd,
+                        risk_state: throttle.label().to_string(),
                         u_hat,
                         p_long: p_l,
                         p_short: p_s,
@@ -2206,6 +2432,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .unwrap_or(5),
                 risk_tier: format!("{:?}", venue_state.tier),
                 total_exposure_usd: venue_state.total_exposure_usd(),
+                net_exposure_usd: net_exp_snap,
+                max_net_exposure_usd: max_net_snap,
                 max_order_usd: live_client
                     .as_ref()
                     .map(|c| c.contract().max_order_notional_usd)
@@ -2266,4 +2494,112 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let snap = ui.snapshot.read().await.clone();
     let _ = std::fs::write(&cli.out, serde_json::to_string_pretty(&snap)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inverse_vol_sizing_scales_down_high_vol_and_respects_throttles() {
+        let low_vol = compute_inverse_vol_clip_usd(
+            TrackKind::Crypto,
+            6.5,
+            0.8,
+            200.0,
+            100.0,
+            0.004,
+            35.0,
+            160.0,
+            1.0,
+            SymbolRiskThrottle::Normal,
+        );
+        let high_vol = compute_inverse_vol_clip_usd(
+            TrackKind::Crypto,
+            22.0,
+            0.8,
+            200.0,
+            100.0,
+            0.004,
+            35.0,
+            160.0,
+            1.0,
+            SymbolRiskThrottle::Normal,
+        );
+        assert!(
+            low_vol > high_vol * 1.15,
+            "Low-vol blue-chip ({low_vol:.1}) should size meaningfully larger than high-vol alt ({high_vol:.1})"
+        );
+        assert!(low_vol <= 160.0 && high_vol >= 35.0);
+
+        let half = compute_inverse_vol_clip_usd(
+            TrackKind::Crypto,
+            10.0,
+            0.8,
+            200.0,
+            100.0,
+            0.004,
+            35.0,
+            160.0,
+            1.0,
+            SymbolRiskThrottle::HalfThrottle,
+        );
+        let normal = compute_inverse_vol_clip_usd(
+            TrackKind::Crypto,
+            10.0,
+            0.8,
+            200.0,
+            100.0,
+            0.004,
+            35.0,
+            160.0,
+            1.0,
+            SymbolRiskThrottle::Normal,
+        );
+        assert!((half - normal * 0.5).abs() < 1e-6);
+
+        let halted = compute_inverse_vol_clip_usd(
+            TrackKind::Crypto,
+            10.0,
+            0.8,
+            200.0,
+            100.0,
+            0.004,
+            35.0,
+            160.0,
+            1.0,
+            SymbolRiskThrottle::Halted,
+        );
+        assert_eq!(halted, 0.0);
+    }
+
+    #[test]
+    fn net_directional_cap_blocks_same_side_stacking_but_allows_opposite_hedge() {
+        let max_net = 360.0;
+        // Already +$340 net long
+        let same_side_room = net_directional_room_usd(340.0, Side::Buy, max_net);
+        let hedge_side_room = net_directional_room_usd(340.0, Side::Sell, max_net);
+        assert!((same_side_room - 20.0).abs() < 1e-9);
+        assert!((hedge_side_room - 700.0).abs() < 1e-9);
+
+        // Fully saturated long -> zero room for more longs, full room for shorts
+        assert_eq!(net_directional_room_usd(380.0, Side::Buy, max_net), 0.0);
+        assert!(net_directional_room_usd(380.0, Side::Sell, max_net) >= 360.0);
+    }
+
+    #[test]
+    fn symbol_daily_loss_throttle_tiers() {
+        assert_eq!(
+            SymbolRiskThrottle::from_daily_pnl(-1.5, 2.0, 4.0),
+            SymbolRiskThrottle::Normal
+        );
+        assert_eq!(
+            SymbolRiskThrottle::from_daily_pnl(-2.5, 2.0, 4.0),
+            SymbolRiskThrottle::HalfThrottle
+        );
+        assert_eq!(
+            SymbolRiskThrottle::from_daily_pnl(-4.1, 2.0, 4.0),
+            SymbolRiskThrottle::Halted
+        );
+    }
 }
