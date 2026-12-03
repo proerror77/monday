@@ -3234,16 +3234,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hft-ontology-schema"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "serde",
- "serde_json",
- "sha2 0.10.9",
-]
-
-[[package]]
 name = "hft-portfolio-core"
 version = "0.1.0"
 dependencies = [
@@ -4768,7 +4758,6 @@ dependencies = [
  "fs4",
  "hft-core",
  "hft-data",
- "hft-ontology-schema",
  "hft-portfolio-core",
  "hft-ports",
  "hft-research-manifest",
