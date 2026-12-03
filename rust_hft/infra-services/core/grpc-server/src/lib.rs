@@ -882,7 +882,10 @@ pub struct PauseReceipt {
 /// Dispatch an authenticated, bounded-timeout `PauseTrading` RPC to a running
 /// `HftControl` gRPC server (Phase 4 Ontology de-escalation seam).
 ///
-/// Only `https://` or loopback `http://127.0.0.1` / `http://[::1]` endpoints are accepted.
+/// Only loopback `http://127.0.0.1` / `http://[::1]` endpoints are accepted because
+/// `hft-grpc-server` builds `tonic` without TLS features (loopback/host firewall isolation
+/// is enforced by deployment); `https://` and non-loopback endpoints fail closed so control
+/// bearer tokens can never traverse plaintext TCP over a remote network.
 /// `ResumeTrading` is intentionally absent from `hft_control.proto`.
 pub async fn request_pause_trading(
     endpoint: &str,
@@ -896,8 +899,8 @@ pub async fn request_pause_trading(
     let host = uri.host().unwrap_or_default();
     let is_loopback_http = scheme == "http" && matches!(host, "127.0.0.1" | "[::1]" | "::1");
     anyhow::ensure!(
-        scheme == "https" || is_loopback_http,
-        "gRPC control pause endpoint must use https:// or loopback http://"
+        is_loopback_http,
+        "gRPC control pause endpoint must use loopback http://127.0.0.1 or http://[::1] (TLS transport is not enabled in hft-grpc-server)"
     );
     let channel = tonic::transport::Endpoint::from_shared(endpoint.to_string())?
         .connect_timeout(std::time::Duration::from_secs(5))
@@ -1387,10 +1390,15 @@ mod tests {
         let token = "grpc-pause-bridge-token-0123456789abcdef";
         let wrong_token = "wrong-pause-bridge-token-0123456789abcde";
 
-        // Non-loopback plaintext HTTP must fail closed before connecting.
+        // Non-loopback plaintext HTTP and unconfigured HTTPS must both fail closed before connecting.
         assert!(request_pause_trading("http://10.0.0.5:9092", token)
             .await
             .is_err());
+        assert!(
+            request_pause_trading("https://control.internal:9092", token)
+                .await
+                .is_err()
+        );
 
         let engine = Arc::new(Mutex::new(Engine::new(engine::EngineConfig::default())));
         let control = ExecutionControlHandle::new(engine.clone(), None, false);

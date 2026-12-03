@@ -589,6 +589,83 @@ async fn ontology_projection_actions_and_gateway_real_postgres_e2e() -> Result<(
     assert_eq!(paused_replay, paused_audit);
     assert_eq!(bridge.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
 
+    // Concurrent pause race: if another caller promoted `reserved -> applied` with a winning
+    // receipt while our bridge call was in flight, apply_action MUST return the persisted receipt.
+    let race_req = ActionRequest {
+        schema: SCHEMA_VERSION,
+        idempotency_key: "pg-pause-concurrent-race".into(),
+        expected_revisions: BTreeMap::from([(rt_rid.clone(), 1)]),
+        params: ActionParams::RequestRuntimePause {
+            runtime_instance_rid: rt_rid.clone(),
+            reason: "concurrent pause race check".into(),
+        },
+    };
+    let race_action_id = race_req.action_id(tenant, &human.principal_id)?;
+    let race_params_sha = race_req.params_sha256()?;
+    sqlx_core::query::query(
+        "INSERT INTO ontology.action_audits (tenant, action_id, action_type, principal_id, principal_role, idempotency_key, params_sha256, status, markings, target_rids, affected_rids, receipt_sha256, created_at_ms, payload)
+         VALUES ($1, $2, 'request_runtime_pause', $3, 'human_operator', $4, $5, 'reserved', ARRAY['M:RUNTIME_OBSERVE','M:RUNTIME_DEESCALATE'], $6, $6, NULL, 1048, $7)",
+    )
+    .bind(tenant)
+    .bind(&race_action_id)
+    .bind(&human.principal_id)
+    .bind(&race_req.idempotency_key)
+    .bind(&race_params_sha)
+    .bind(vec![rt_rid.as_str().to_string()])
+    .bind(serde_json::to_value(&race_req.params)?)
+    .execute(&pool)
+    .await?;
+
+    struct RacingPauseBridge {
+        pool: sqlx_postgres::PgPool,
+        tenant: String,
+        action_id: String,
+        winning_receipt: String,
+        losing_receipt: String,
+    }
+    impl RuntimeControlBridge for RacingPauseBridge {
+        fn pause_runtime<'a>(
+            &'a self,
+            _runtime_instance_rid: &'a Rid,
+            _reason: &'a str,
+            _idempotency_key: &'a str,
+        ) -> PauseFuture<'a> {
+            Box::pin(async move {
+                // Simulate a competing worker committing its winning receipt first.
+                sqlx_core::query::query(
+                    "UPDATE ontology.action_audits
+                     SET status = 'applied', receipt_sha256 = $3
+                     WHERE tenant = $1 AND action_id = $2 AND status = 'reserved'",
+                )
+                .bind(&self.tenant)
+                .bind(&self.action_id)
+                .bind(&self.winning_receipt)
+                .execute(&self.pool)
+                .await?;
+                Ok(self.losing_receipt.clone())
+            })
+        }
+    }
+    let racing_ontology =
+        ontology
+            .clone()
+            .with_runtime_bridge(std::sync::Arc::new(RacingPauseBridge {
+                pool: pool.clone(),
+                tenant: tenant.into(),
+                action_id: race_action_id,
+                winning_receipt: hash('1'),
+                losing_receipt: hash('2'),
+            }));
+    let race_result = racing_ontology
+        .apply_action(&ledger, &human, &race_req, 1_049)
+        .await?;
+    assert_eq!(race_result.status, ActionStatus::Applied);
+    assert_eq!(
+        race_result.receipt_sha256.as_deref(),
+        Some(hash('1').as_str()),
+        "losing concurrent pause caller must return the winning persisted receipt_sha256"
+    );
+
     // RequestRuntimeResume remains permanently disabled even with a bridge attached.
     let resume_req = ActionRequest {
         schema: SCHEMA_VERSION,

@@ -910,12 +910,12 @@ impl OntologyLedger {
         tenant: &str,
         action_id: &str,
         receipt_sha256: &str,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         ensure!(
             crate::valid_digest(receipt_sha256),
             "runtime pause bridge returned invalid receipt digest"
         );
-        query(
+        let res = query(
             "UPDATE ontology.action_audits
              SET status = 'applied', receipt_sha256 = $3
              WHERE tenant = $1 AND action_id = $2 AND status = 'reserved'",
@@ -925,7 +925,7 @@ impl OntologyLedger {
         .bind(receipt_sha256)
         .execute(&self.pool)
         .await?;
-        Ok(())
+        Ok(res.rows_affected() == 1)
     }
 
     async fn check_action_preconditions(
@@ -1391,12 +1391,25 @@ impl OntologyLedger {
                 let pause_receipt = bridge
                     .pause_runtime(runtime_instance_rid, reason, &request.idempotency_key)
                     .await?;
-                self.mark_audit_applied_with_receipt(
-                    &clearance.tenant,
-                    &audit.action_id,
-                    &pause_receipt,
-                )
-                .await?;
+                let updated = self
+                    .mark_audit_applied_with_receipt(
+                        &clearance.tenant,
+                        &audit.action_id,
+                        &pause_receipt,
+                    )
+                    .await?;
+                if !updated {
+                    let persisted = self
+                        .fetch_existing_audit(
+                            &clearance.tenant,
+                            action_type,
+                            &request.idempotency_key,
+                        )
+                        .await?
+                        .ok_or_else(|| anyhow::anyhow!("concurrent pause audit disappeared"))?;
+                    Self::verify_replay_match(clearance, &persisted, &params_sha256)?;
+                    return Ok(persisted);
+                }
                 audit.status = ActionStatus::Applied;
                 audit.receipt_sha256 = Some(pause_receipt);
                 return Ok(audit);

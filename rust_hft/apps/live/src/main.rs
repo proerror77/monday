@@ -173,7 +173,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.ontology_gateway_endpoint.clone(),
         args.ontology_token_file.clone(),
     ) {
-        let mode_label = if args.quotes_only {
+        let quotes_only_env = std::env::var("HFT_QUOTES_ONLY")
+            .map(|value| matches!(value.as_str(), "1" | "true" | "TRUE"))
+            .unwrap_or(false);
+        let effective_quotes_only = args.quotes_only || cfg.quotes_only || quotes_only_env;
+        let mode_label = if effective_quotes_only {
             "quotes_only".to_string()
         } else if let Some(deployment) = &activation {
             match deployment.request.mode {
@@ -189,7 +193,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(deployment) = &activation {
                 format!(
                     "{}:{}:{}",
-                    deployment.request.venue, mode_label, deployment.request.deployment_id
+                    deployment.request.venue.to_ascii_lowercase(),
+                    mode_label,
+                    deployment.request.deployment_id.to_ascii_lowercase()
                 )
             } else {
                 format!("runtime:{mode_label}:local")
@@ -202,7 +208,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 instance_id,
                 deployment_envelope_id: activation
                     .as_ref()
-                    .map(|d| d.request.deployment_id.clone()),
+                    .map(|d| d.request.deployment_id.to_ascii_lowercase()),
                 mode: mode_label,
                 policy_hash: risk_policy_hash,
                 interval_ms: args.ontology_export_interval_ms,
