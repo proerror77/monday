@@ -32,8 +32,8 @@ use integration::signing::BybitCredentials;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use strategy_lob_flow_grid::{
-    ColabSeqModelWeights, LearnedExitPolicyWeights, SharedMicroFeatureHub, TargetPublicTrade,
-    EXIT_POLICY_DIM,
+    ColabSeqModelWeights, DeepExitV3Weights, DeepMetaCriticV2Weights, LearnedExitPolicyWeights,
+    SharedMicroFeatureHub, TargetPublicTrade, CRITIC_V2_DIM, EXIT_POLICY_DIM, EXIT_V3_DIM,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -67,6 +67,12 @@ struct Cli {
     zerofee_model: Option<PathBuf>,
     #[arg(long)]
     zerofee_exit_policy: Option<PathBuf>,
+    /// Phase 1 Module C: 32D Differentiable Deep Optimal-Exit V3 JSON weights (replaces hardcoded Track 1 exit rules).
+    #[arg(long)]
+    crypto_deep_exit: Option<PathBuf>,
+    /// Phase 1 Module B: 28D OOF Deep Meta-Critic V2 JSON weights (replaces hardcoded Track 1 entry thresholds, sizing & SideSlWaveGuard).
+    #[arg(long)]
+    crypto_meta_critic: Option<PathBuf>,
     #[arg(long)]
     runtime_contract: Option<PathBuf>,
     #[arg(long)]
@@ -214,6 +220,7 @@ struct ActiveChase {
     started_ms: u64,
     last_requote_ms: u64,
     target_notional_usd: f64,
+    critic_size_mult: f64,
     reason: String,
 }
 
@@ -282,6 +289,9 @@ struct SymbolLiveState {
     last_trade_close_ms: u64,
     last_flatten_ms: u64,
     entry_requote_blocked_until_ms: u64,
+    mid_ring: VecDeque<(u64, f64)>,
+    depth_ring: VecDeque<(u64, f64, f64)>,
+    upnl_ring: VecDeque<(u64, f64)>,
 }
 
 #[derive(Debug)]
@@ -375,6 +385,8 @@ struct UiSnapshot {
     track2_enabled: bool,
     track2_btc_regime: i8,
     track2_active_slots: usize,
+    deep_exit_enabled: bool,
+    meta_critic_enabled: bool,
     positions: Vec<UiPositionRow>,
     open_orders: Vec<UiOrderRow>,
     symbols: Vec<UiSymbolRow>,
@@ -1385,6 +1397,359 @@ fn eval_bellman_exit(
     ))
 }
 
+/// Strictly causal cross-market context computed once per 1s tick across BTCUSDT + Liquid-Top28 altcoins.
+#[derive(Debug, Clone, Copy, Default)]
+struct CrossMarketContext {
+    btc_r10: f64,
+    btc_r60: f64,
+    btc_r300: f64,
+    btc_accel: f64,
+    breadth_diff: f64,
+    mkt_abs_r60: f64,
+}
+
+/// Causal log-return (in bps) matching Python `lm[t] - lm[t - dt]` in `train_phase1_exit_and_critic.py`.
+fn rolling_log_return_bps(
+    ring: &VecDeque<(u64, f64)>,
+    now_ms: u64,
+    lookback_ms: u64,
+) -> Option<f64> {
+    let &(_, cur_px) = ring.back()?;
+    if cur_px <= 0.0 {
+        return None;
+    }
+    let &(first_ts, _) = ring.front()?;
+    if now_ms.saturating_sub(first_ts) < (lookback_ms * 6 / 10) {
+        return None;
+    }
+    let target_ts = now_ms.saturating_sub(lookback_ms);
+    for &(t, px) in ring {
+        if t >= target_ts && px > 0.0 {
+            return Some((cur_px / px).ln() * 10_000.0);
+        }
+    }
+    None
+}
+
+fn compute_cross_market_context(
+    btc_ring: &VecDeque<(u64, f64)>,
+    alt_r60s: &[f64],
+    now_ms: u64,
+) -> CrossMarketContext {
+    let btc_ret10 = rolling_log_return_bps(btc_ring, now_ms, 10_000).unwrap_or(0.0);
+    let btc_ret60 = rolling_log_return_bps(btc_ring, now_ms, 60_000).unwrap_or(0.0);
+    let btc_ret300 = rolling_log_return_bps(btc_ring, now_ms, 300_000).unwrap_or(0.0);
+
+    let btc_r10 = (btc_ret10 / 20.0).clamp(-5.0, 5.0);
+    let btc_r60 = (btc_ret60 / 40.0).clamp(-5.0, 5.0);
+    let btc_r300 = (btc_ret300 / 80.0).clamp(-5.0, 5.0);
+    let btc_accel = ((btc_ret10 - btc_ret60 / 6.0) / 15.0).clamp(-5.0, 5.0);
+
+    let mut finite_vals: Vec<f64> = alt_r60s.iter().copied().filter(|v| v.is_finite()).collect();
+    let (breadth_diff, mkt_abs_r60) = if finite_vals.is_empty() {
+        (0.0, 0.0)
+    } else {
+        let n = finite_vals.len() as f64;
+        let up_cnt = finite_vals.iter().filter(|&&v| v >= 15.0).count() as f64;
+        let dn_cnt = finite_vals.iter().filter(|&&v| v <= -15.0).count() as f64;
+        finite_vals.sort_by(|a, b| a.total_cmp(b));
+        let mid = finite_vals.len() / 2;
+        let median = if finite_vals.len() % 2 == 1 {
+            finite_vals[mid]
+        } else {
+            0.5 * (finite_vals[mid - 1] + finite_vals[mid])
+        };
+        ((up_cnt - dn_cnt) / n, (median.abs() / 40.0).clamp(0.0, 5.0))
+    };
+
+    CrossMarketContext {
+        btc_r10,
+        btc_r60,
+        btc_r300,
+        btc_accel,
+        breadth_diff,
+        mkt_abs_r60,
+    }
+}
+
+fn rolling_depth_delta(
+    depth_ring: &VecDeque<(u64, f64, f64)>,
+    now_ms: u64,
+    lookback_ms: u64,
+    side_s: f64,
+) -> f64 {
+    let Some(&(_, lb_now, la_now)) = depth_ring.back() else {
+        return 0.0;
+    };
+    let Some(&(first_ts, _, _)) = depth_ring.front() else {
+        return 0.0;
+    };
+    if now_ms.saturating_sub(first_ts) < (lookback_ms / 2) {
+        return 0.0;
+    }
+    let target_ts = now_ms.saturating_sub(lookback_ms);
+    for &(t, lb0, la0) in depth_ring {
+        if t >= target_ts {
+            return if side_s > 0.0 {
+                lb_now - lb0
+            } else {
+                la_now - la0
+            };
+        }
+    }
+    0.0
+}
+
+fn rolling_upnl_vel10(
+    upnl_ring: &VecDeque<(u64, f64)>,
+    now_ms: u64,
+    age_ms: u64,
+    cur_upnl_bps: f64,
+) -> f64 {
+    if age_ms < 10_000 {
+        return 0.0;
+    }
+    let Some(&(first_ts, _)) = upnl_ring.front() else {
+        return 0.0;
+    };
+    if now_ms.saturating_sub(first_ts) < 8_000 {
+        return 0.0;
+    }
+    let target_ts = now_ms.saturating_sub(10_000);
+    for &(t, u0) in upnl_ring {
+        if t >= target_ts {
+            return cur_upnl_bps - u0;
+        }
+    }
+    0.0
+}
+
+/// Exact 32D feature assembly matching `train_phase1_exit_and_critic.py` (`X_ex`).
+#[allow(clippy::too_many_arguments)]
+fn build_deep_exit_v3_features(
+    latest_z: &[f64; 16],
+    side_s: f64,
+    u_hat: f64,
+    p_dir: f64,
+    p_opp: f64,
+    upnl_bps: f64,
+    peak_upnl_bps: f64,
+    upnl_vel10: f64,
+    hold_secs: f64,
+    vol_1m_bps: f64,
+    spread_bps: f64,
+    log_bid5: f64,
+    log_ask5: f64,
+    same_depth_drop30s: f64,
+    ctx: CrossMarketContext,
+) -> [f32; EXIT_V3_DIM] {
+    let v = vol_1m_bps.clamp(4.0, 60.0);
+    let sp = spread_bps.clamp(0.0, 50.0);
+    let pk = peak_upnl_bps.max(0.0);
+    let mut phi = [0.0f32; EXIT_V3_DIM];
+    for (c, &zv) in latest_z.iter().enumerate() {
+        phi[c] = (if c == 9 || c == 14 { zv } else { side_s * zv }) as f32;
+    }
+    phi[16] = (side_s * u_hat) as f32;
+    phi[17] = (p_dir - p_opp) as f32;
+    phi[18] = p_opp as f32;
+    phi[19] = (upnl_bps / v).clamp(-6.0, 8.0) as f32;
+    phi[20] = ((pk - upnl_bps) / v).clamp(0.0, 6.0) as f32;
+    phi[21] = (pk / v).clamp(0.0, 8.0) as f32;
+    phi[22] = (upnl_vel10 / v).clamp(-5.0, 5.0) as f32;
+    phi[23] = (1.0 + hold_secs.max(0.0) / 60.0).ln().clamp(0.0, 4.0) as f32;
+    phi[24] = (v / 15.0).ln().clamp(-2.0, 2.0) as f32;
+    phi[25] = (sp / v).clamp(0.0, 3.0) as f32;
+    phi[26] = (side_s * (log_bid5 - log_ask5)).clamp(-4.0, 4.0) as f32;
+    phi[27] = same_depth_drop30s.clamp(-4.0, 4.0) as f32;
+    phi[28] = (side_s * ctx.btc_r10) as f32;
+    phi[29] = (side_s * ctx.btc_r60) as f32;
+    phi[30] = (side_s * ctx.btc_accel) as f32;
+    phi[31] = (side_s * ctx.breadth_diff) as f32;
+    phi
+}
+
+/// Exact 28D feature assembly matching `train_phase1_exit_and_critic.py` (`x_cr`).
+#[allow(clippy::too_many_arguments)]
+fn build_meta_critic_v2_features(
+    latest_z: &[f64; 16],
+    side_s: f64,
+    u_hat: f64,
+    p_dir: f64,
+    p_opp: f64,
+    vol_1m_bps: f64,
+    spread_bps: f64,
+    log_bid5: f64,
+    log_ask5: f64,
+    ctx: CrossMarketContext,
+) -> [f32; CRITIC_V2_DIM] {
+    let v = vol_1m_bps.clamp(4.0, 60.0);
+    let sp = spread_bps.clamp(0.0, 50.0);
+    let mut x = [0.0f32; CRITIC_V2_DIM];
+    for (c, &zv) in latest_z.iter().enumerate() {
+        x[c] = (if c == 9 || c == 14 { zv } else { side_s * zv }) as f32;
+    }
+    x[16] = (side_s * u_hat) as f32;
+    x[17] = (p_dir - p_opp) as f32;
+    x[18] = p_opp as f32;
+    x[19] = (v / 15.0).ln().clamp(-2.0, 2.0) as f32;
+    x[20] = (sp / 5.0).clamp(0.0, 3.0) as f32;
+    x[21] = (side_s * (log_bid5 - log_ask5)).clamp(-4.0, 4.0) as f32;
+    x[22] = (0.5 * (log_bid5 + log_ask5) - 10.0).clamp(-5.0, 5.0) as f32;
+    x[23] = (side_s * ctx.btc_r10) as f32;
+    x[24] = (side_s * ctx.btc_r60) as f32;
+    x[25] = (side_s * ctx.btc_r300) as f32;
+    x[26] = (side_s * ctx.breadth_diff) as f32;
+    x[27] = ctx.mkt_abs_r60 as f32;
+    x
+}
+
+/// Phase 1 Module C Exit Engine: 32D `DeepOptimalExitV3` + single-trade physical dollar catastrophe rail.
+/// Replaces all 5 hardcoded Track 1 exit rules (`2.8*vol` SL, `3.0*vol` trail, `35%` giveback, `fast_flow`, `90s` rev).
+#[allow(clippy::too_many_arguments)]
+fn eval_crypto_deep_exit_v3(
+    exit_v3: &DeepExitV3Weights,
+    phi: &[f32; EXIT_V3_DIM],
+    vol_1m_bps: f64,
+    upnl_bps: f64,
+    age_ms: u64,
+    eq_now_usd: f64,
+    pos_notional_usd: f64,
+) -> (CryptoExitDecision, String) {
+    let v = vol_1m_bps.clamp(4.0, 60.0);
+    let cat_usd = (exit_v3.cat_loss_pct_equity.max(0.005) * eq_now_usd.max(50.0)).max(1.0);
+    let cat_bps_cap = (cat_usd / pos_notional_usd.max(50.0)) * 10_000.0;
+    let cat_sl = (3.8 * v).clamp(38.0, 85.0).min(cat_bps_cap);
+    let (p_mkr, p_urg) = exit_v3.forward(phi);
+    let note = format!(
+        "DLv3 pM={p_mkr:.2}/{:.2} pU={p_urg:.2}/{:.2} Cat-{cat_sl:.0}bp(${cat_usd:.1})",
+        exit_v3.maker_thresh, exit_v3.urgent_thresh
+    );
+
+    if upnl_bps <= -cat_sl {
+        return (
+            CryptoExitDecision::UrgentIoc(format!(
+                "DeepExitV3物理外层止损({upnl_bps:+.1}bp <= -{cat_sl:.1}bp, 限损${cat_usd:.2})"
+            )),
+            note,
+        );
+    }
+    if age_ms >= exit_v3.min_hold_secs.saturating_mul(1_000) {
+        if p_urg >= exit_v3.urgent_thresh {
+            return (
+                CryptoExitDecision::UrgentIoc(format!(
+                    "DeepExitV3崩盘急平IOC(pU={p_urg:.2}>={:.2} upnl={upnl_bps:+.1}bp)",
+                    exit_v3.urgent_thresh
+                )),
+                note,
+            );
+        }
+        if p_mkr >= exit_v3.maker_thresh {
+            return (
+                CryptoExitDecision::MakerChase(format!(
+                    "DeepExitV3最优停时Maker离场(pM={p_mkr:.2}>={:.2} upnl={upnl_bps:+.1}bp)",
+                    exit_v3.maker_thresh
+                )),
+                note,
+            );
+        }
+    }
+    if age_ms >= MAX_HOLD_MS {
+        return (
+            CryptoExitDecision::MakerChase("达到20分钟最大持仓超时平仓".into()),
+            note,
+        );
+    }
+    (CryptoExitDecision::Hold, note)
+}
+
+/// Phase 1 Module B Entry & Continuous Sizing Engine: Focused candidate pool -> 28D `DeepMetaCriticV2`.
+/// Returns `(u_hat, accepted, scaled_bps, critic_pred_bps, critic_size_mult)`.
+#[allow(clippy::too_many_arguments)]
+fn eval_crypto_meta_critic_entry(
+    hub: &SharedMicroFeatureHub,
+    spread_bps: f64,
+    log_bid5: f64,
+    log_ask5: f64,
+    ctx: CrossMarketContext,
+    critic: &DeepMetaCriticV2Weights,
+) -> (f64, bool, f64, f64, f64) {
+    let (u_hat, _r_hat, p_long, p_short) = hub.latest_tcn_out;
+    let (u_th, p_edge_th, _p_fl, bps_hurdle, bps_mult) = hub.tcn_calibration();
+    let vol_1m = hub.mean_1m_vol_bps().clamp(4.0, 60.0);
+    let scaled_bps = (u_hat * vol_1m * bps_mult).clamp(-120.0, 120.0);
+    let side_s = if u_hat >= 0.0 { 1.0 } else { -1.0 };
+    let (p_dir, p_opp) = if side_s > 0.0 {
+        (p_long, p_short)
+    } else {
+        (p_short, p_long)
+    };
+    let focused_ok = hub.latest_z[9] >= 0.02
+        && u_hat.abs() >= u_th * 0.78
+        && scaled_bps.abs() >= bps_hurdle * 0.75
+        && (p_dir - p_opp) >= p_edge_th * 0.70;
+    if !focused_ok {
+        return (u_hat, false, scaled_bps, 0.0, 0.0);
+    }
+    let x_cr = build_meta_critic_v2_features(
+        &hub.latest_z,
+        side_s,
+        u_hat,
+        p_dir,
+        p_opp,
+        vol_1m,
+        spread_bps,
+        log_bid5,
+        log_ask5,
+        ctx,
+    );
+    let (pred_bps, size_w) = critic.forward(&x_cr);
+    if size_w < critic.w_min_thresh {
+        return (u_hat, false, scaled_bps, pred_bps, 0.0);
+    }
+    let size_mult = (size_w / critic.w_norm_mean.max(1e-6)).clamp(0.35, 1.35);
+    (u_hat, true, scaled_bps, pred_bps, size_mult)
+}
+
+/// Clean inverse-vol base notional scaled directly by `DeepMetaCriticV2` continuous `critic_size_mult`
+/// (without stacking legacy heuristic `conv_mult`), matching `train_phase1_v2_portfolio.py` 1-to-1.
+#[allow(clippy::too_many_arguments)]
+fn compute_critic_sized_clip_usd(
+    vol_1m_bps: f64,
+    critic_size_mult: f64,
+    eq_now: f64,
+    legacy_clip_usd: f64,
+    risk_per_trade_pct: f64,
+    min_clip_usd: f64,
+    max_clip_usd: f64,
+    max_clip_equity_ratio: f64,
+    account_scale: f64,
+    symbol_throttle: SymbolRiskThrottle,
+) -> f64 {
+    let sym_scale = symbol_throttle.scale();
+    if sym_scale <= 0.0 || account_scale <= 0.0 || critic_size_mult <= 0.0 {
+        return 0.0;
+    }
+    let eq_cap = (eq_now * max_clip_equity_ratio.max(0.1)).max(min_clip_usd);
+    let eff_max = max_clip_usd.min(eq_cap);
+    let base_notional = if risk_per_trade_pct > 0.0 {
+        let vn = vol_1m_bps.clamp(4.0, 60.0);
+        let sl_ref = (2.8 * vn).clamp(24.0, 65.0);
+        let risk_usd = (eq_now * risk_per_trade_pct).clamp(0.25, 25.0);
+        (risk_usd / (sl_ref * 1e-4)).clamp(min_clip_usd, eff_max)
+    } else {
+        legacy_clip_usd.min(eq_now * 0.55)
+    };
+    let sized = (base_notional * critic_size_mult.clamp(0.35, 1.35)).min(eff_max)
+        * account_scale
+        * sym_scale;
+    if sized < min_clip_usd * 0.30 {
+        0.0
+    } else {
+        sized
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Embedded Lightweight Pure-Rust HTTP Server (Dashboard + Tokenized Control API)
 // ---------------------------------------------------------------------------
@@ -1927,6 +2292,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         serde_json::from_str(&std::fs::read_to_string(zf_model_path)?)?;
     let zf_exit_net: LearnedExitPolicyWeights =
         serde_json::from_str(&std::fs::read_to_string(zf_exit_path)?)?;
+    let crypto_deep_exit: Option<DeepExitV3Weights> = match &cli.crypto_deep_exit {
+        Some(p) => {
+            let m: DeepExitV3Weights = serde_json::from_str(&std::fs::read_to_string(p)?)?;
+            m.validate()?;
+            eprintln!(
+                "[LOADED DEEP EXIT V3] version={} path={} m_th={:.2} u_th={:.2} min_hold={}s cat_eq={:.3}",
+                m.version, p.display(), m.maker_thresh, m.urgent_thresh, m.min_hold_secs, m.cat_loss_pct_equity
+            );
+            Some(m)
+        }
+        None => None,
+    };
+    let crypto_meta_critic: Option<DeepMetaCriticV2Weights> = match &cli.crypto_meta_critic {
+        Some(p) => {
+            let m: DeepMetaCriticV2Weights = serde_json::from_str(&std::fs::read_to_string(p)?)?;
+            m.validate()?;
+            eprintln!(
+                "[LOADED META CRITIC V2] version={} path={} w_min={:.4} w_norm={:.4}",
+                m.version, p.display(), m.w_min_thresh, m.w_norm_mean
+            );
+            Some(m)
+        }
+        None => None,
+    };
 
     let env_map = load_env_map();
     let base_url = env_lookup(&env_map, "BYBIT_REST_URL")
@@ -2055,6 +2444,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 last_trade_close_ms: 0,
                 last_flatten_ms: 0,
                 entry_requote_blocked_until_ms: 0,
+                mid_ring: VecDeque::with_capacity(96),
+                depth_ring: VecDeque::with_capacity(48),
+                upnl_ring: VecDeque::with_capacity(24),
             },
         );
     }
@@ -2136,15 +2528,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "equity_usd": venue_state.current_equity_usd,
             "available_balance_usd": venue_state.available_balance_usd,
             "crypto_arch": crypto_model.arch_name(),
+            "crypto_deep_exit_version": crypto_deep_exit.as_ref().map(|m| m.version.as_str()).unwrap_or("rules_v2_0"),
+            "crypto_meta_critic_version": crypto_meta_critic.as_ref().map(|m| m.version.as_str()).unwrap_or("rules_fixed"),
             "zerofee_arch": zf_model.arch_name(),
             "summary": format!(
-                "东京双冠军实盘启动 | 权益=${:.4} 可用=${:.4} | Crypto={}({}) + ZeroFee={}+BellmanV2({}) | 预热{}s",
+                "东京双轨深度学习实盘启动 | 权益=${:.4} 可用=${:.4} | Crypto={}({}) [Exit={} Critic={}] | Track2={} | 预热{}s",
                 venue_state.current_equity_usd,
                 venue_state.available_balance_usd,
                 crypto_model.arch_name(),
                 crypto_syms.len(),
-                zf_model.arch_name(),
-                zerofee_syms.len(),
+                crypto_deep_exit.as_ref().map(|m| m.version.as_str()).unwrap_or("RulesV2"),
+                crypto_meta_critic.as_ref().map(|m| m.version.as_str()).unwrap_or("RulesFixed"),
+                if cli.enable_track2_trend { "ON" } else { "OFF" },
                 cli.warmup_secs
             ),
         });
@@ -2693,6 +3088,46 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 && !venue_state.hard_kill_latched
                 && venue_state.tier < LiveRiskTier::ReduceOnly10Pct;
 
+            // Update causal 1s mid & top-5 L2 depth rings and compute cross-market BTC + 28-coin breadth context
+            let mut alt_r60s: Vec<f64> = Vec::with_capacity(states.len());
+            for (sym_k, st_k) in states.iter_mut() {
+                if let Some(m) = st_k.hub.mid_price() {
+                    if m > 0.0 {
+                        st_k.mid_ring.push_back((ts, m));
+                        while st_k
+                            .mid_ring
+                            .front()
+                            .map(|&(t0, _)| ts.saturating_sub(t0) > 75_000)
+                            .unwrap_or(false)
+                        {
+                            st_k.mid_ring.pop_front();
+                        }
+                        if st_k.track == TrackKind::Crypto && sym_k != "BTCUSDT" {
+                            if let Some(r60) = rolling_log_return_bps(&st_k.mid_ring, ts, 60_000) {
+                                alt_r60s.push(r60);
+                            }
+                        }
+                    }
+                }
+                let (_, bid5_usd, ask5_usd) = st_k.hub.top5_book_depth_usd();
+                if bid5_usd > 0.0 || ask5_usd > 0.0 {
+                    st_k.depth_ring.push_back((
+                        ts,
+                        (1.0 + bid5_usd.max(0.0)).ln(),
+                        (1.0 + ask5_usd.max(0.0)).ln(),
+                    ));
+                    while st_k
+                        .depth_ring
+                        .front()
+                        .map(|&(t0, _, _)| ts.saturating_sub(t0) > 40_000)
+                        .unwrap_or(false)
+                    {
+                        st_k.depth_ring.pop_front();
+                    }
+                }
+            }
+            let cross_ctx = compute_cross_market_context(&btc_price_ring, &alt_r60s, ts);
+
             if let Some(client) = &live_client {
                 let mut sym_list: Vec<String> = states.keys().cloned().collect();
                 // Process symbols holding active positions FIRST for exit protection
@@ -2728,8 +3163,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let bbo = st.hub.best_bbo_ticks();
                     let mid = st.hub.mid_price().unwrap_or(0.0);
                     let spread_bps = calc_spread_bps(bbo, st.spec.tick_size);
+                    let (_, bid5_usd, ask5_usd) = st.hub.top5_book_depth_usd();
+                    let log_bid5 = (1.0 + bid5_usd.max(0.0)).ln();
+                    let log_ask5 = (1.0 + ask5_usd.max(0.0)).ln();
                     let vol_1m = st.hub.mean_1m_vol_bps();
-                    let (u_hat, gate_open, scaled_bps) = check_entry_signal(&st.hub);
+                    let (u_hat, gate_open, scaled_bps, critic_pred_bps, critic_size_mult) =
+                        if st.track == TrackKind::Crypto {
+                            if let Some(ref critic) = crypto_meta_critic {
+                                eval_crypto_meta_critic_entry(
+                                    &st.hub,
+                                    spread_bps,
+                                    log_bid5,
+                                    log_ask5,
+                                    cross_ctx,
+                                    critic,
+                                )
+                            } else {
+                                let (u, g, sb) = check_entry_signal(&st.hub);
+                                (u, g, sb, 0.0, 1.0)
+                            }
+                        } else {
+                            let (u, g, sb) = check_entry_signal(&st.hub);
+                            (u, g, sb, 0.0, 1.0)
+                        };
 
                     // --- A. Position Management & Exit Execution ---
                     if let Some(pos) = pos_opt {
@@ -2796,6 +3252,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 0.0
                             };
                             st.peak_upnl_bps = st.peak_upnl_bps.max(upnl_bps);
+                            st.upnl_ring.push_back((ts, upnl_bps));
+                            while st
+                                .upnl_ring
+                                .front()
+                                .map(|&(t0, _)| ts.saturating_sub(t0) > 15_000)
+                                .unwrap_or(false)
+                            {
+                                st.upnl_ring.pop_front();
+                            }
                             st.last_open_upnl_usd = pos.unrealized_pnl_usd;
                             if pos.avg_entry_price > 0.0 {
                                 st.last_entry_avg_price = pos.avg_entry_price;
@@ -2900,19 +3365,67 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             } else {
                                 match st.track {
                                     TrackKind::Crypto => {
-                                        let fast_flow =
-                                            0.5 * st.hub.latest_z[3] + 0.5 * st.hub.latest_z[7];
-                                        let (decision, note) = eval_crypto_exit_decision(
-                                            vol_1m,
-                                            upnl_bps,
-                                            st.peak_upnl_bps,
-                                            age_ms,
-                                            side_s,
-                                            u_hat,
-                                            fast_flow,
-                                            cli.enable_breakeven_lock,
-                                            !cli.disable_fast_flow_maker_exit,
-                                        );
+                                        let (decision, note) =
+                                            if let Some(ref exit_v3) = crypto_deep_exit {
+                                                let (_, _, p_l, p_s) = st.hub.latest_tcn_out;
+                                                let (p_dir, p_opp) = if side_s > 0.0 {
+                                                    (p_l, p_s)
+                                                } else {
+                                                    (p_s, p_l)
+                                                };
+                                                let upnl_vel10 = rolling_upnl_vel10(
+                                                    &st.upnl_ring,
+                                                    ts,
+                                                    age_ms,
+                                                    upnl_bps,
+                                                );
+                                                let same_depth_drop30s = rolling_depth_delta(
+                                                    &st.depth_ring,
+                                                    ts,
+                                                    30_000,
+                                                    side_s,
+                                                );
+                                                let phi = build_deep_exit_v3_features(
+                                                    &st.hub.latest_z,
+                                                    side_s,
+                                                    u_hat,
+                                                    p_dir,
+                                                    p_opp,
+                                                    upnl_bps,
+                                                    st.peak_upnl_bps,
+                                                    upnl_vel10,
+                                                    age_ms as f64 / 1000.0,
+                                                    vol_1m,
+                                                    spread_bps,
+                                                    log_bid5,
+                                                    log_ask5,
+                                                    same_depth_drop30s,
+                                                    cross_ctx,
+                                                );
+                                                eval_crypto_deep_exit_v3(
+                                                    exit_v3,
+                                                    &phi,
+                                                    vol_1m,
+                                                    upnl_bps,
+                                                    age_ms,
+                                                    venue_state.current_equity_usd,
+                                                    pos.position_value_usd,
+                                                )
+                                            } else {
+                                                let fast_flow = 0.5 * st.hub.latest_z[3]
+                                                    + 0.5 * st.hub.latest_z[7];
+                                                eval_crypto_exit_decision(
+                                                    vol_1m,
+                                                    upnl_bps,
+                                                    st.peak_upnl_bps,
+                                                    age_ms,
+                                                    side_s,
+                                                    u_hat,
+                                                    fast_flow,
+                                                    cli.enable_breakeven_lock,
+                                                    !cli.disable_fast_flow_maker_exit,
+                                                )
+                                            };
                                         st.last_exit_note = note;
                                         match decision {
                                             CryptoExitDecision::UrgentIoc(r) => {
@@ -2974,6 +3487,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     st.last_open_upnl_usd = 0.0;
                                     st.pos_first_seen_ms = None;
                                     st.peak_upnl_bps = 0.0;
+                                    st.upnl_ring.clear();
                                     st.last_trade_close_ms = ts;
                                     if is_t2_pos {
                                         st.pos_owner = None;
@@ -2984,7 +3498,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         track2_state_dirty = true;
                                     } else {
                                         st.pos_owner = None;
-                                        if reason.contains("硬止损") {
+                                        if crypto_meta_critic.is_none() && reason.contains("硬止损") {
                                             if let Some(until_ms) = sl_wave_guard.record_hard_sl(side_s, ts) {
                                                 let dir_lbl = if side_s > 0.0 { "多头Buy" } else { "空头Sell" };
                                                 push_audit(
@@ -3019,6 +3533,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         started_ms: ts,
                                         last_requote_ms: 0,
                                         target_notional_usd: 0.0,
+                                        critic_size_mult: 1.0,
                                         reason,
                                     });
                                 }
@@ -3050,6 +3565,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             st.last_open_upnl_usd = 0.0;
                                             st.pos_first_seen_ms = None;
                                             st.peak_upnl_bps = 0.0;
+                                            st.upnl_ring.clear();
                                             st.last_trade_close_ms = ts;
                                             if is_t2_pos {
                                                 st.pos_owner = None;
@@ -3179,6 +3695,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         st.last_open_upnl_usd = 0.0;
                         st.pos_first_seen_ms = None;
                         st.peak_upnl_bps = 0.0;
+                        st.upnl_ring.clear();
                         st.last_trade_close_ms = ts;
                         st.last_exit_note = "-".into();
                         if matches!(&st.active_chase, Some(c) if c.reduce_only) {
@@ -3289,7 +3806,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let same_side_ok = cli.max_same_side == 0
                         || count_track1_same_side_active(&venue_state, &t2_owned_syms, side)
                             < cli.max_same_side;
-                    let sl_wave_ok = sl_wave_guard.allows_side(side, ts);
+                    let sl_wave_ok =
+                        crypto_meta_critic.is_some() || sl_wave_guard.allows_side(side, ts);
                     let btc_ret_5m = rolling_return_bps(&btc_price_ring, ts, 300_000);
                     let btc_ret_15m = rolling_return_bps(&btc_price_ring, ts, 900_000);
                     let btc_ok = st.track != TrackKind::Crypto
@@ -3320,16 +3838,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         && (t1_active_positions + t1_active_entries)
                             < cli.max_concurrent.max(1)
                     {
+                        let entry_reason = if st.track == TrackKind::Crypto
+                            && crypto_meta_critic.is_some()
+                        {
+                            format!(
+                                "DL_Critic入场 u={:+.2} pred={:+.1}bp cr={:+.1}bp w={:.2}x vol={:.1}bp sp={:.2}bp",
+                                u_hat, scaled_bps, critic_pred_bps, critic_size_mult, vol_1m, spread_bps
+                            )
+                        } else {
+                            format!(
+                                "{:?}入场 u={:+.2} pred={:+.1}bps vol={:.1}bp sp={:.2}bp",
+                                st.track, u_hat, scaled_bps, vol_1m, spread_bps
+                            )
+                        };
                         st.active_chase = Some(ActiveChase {
                             side,
                             reduce_only: false,
                             started_ms: ts,
                             last_requote_ms: 0,
                             target_notional_usd: 0.0,
-                            reason: format!(
-                                "{:?}入场 u={:+.2} pred={:+.1}bps vol={:.1}bp sp={:.2}bp",
-                                st.track, u_hat, scaled_bps, vol_1m, spread_bps
-                            ),
+                            critic_size_mult,
+                            reason: entry_reason,
                         });
                     }
 
@@ -3405,19 +3934,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         cli.symbol_daily_shrink_usd,
                                         cli.symbol_daily_halt_usd,
                                     );
-                                    let target_clip = compute_inverse_vol_clip_usd(
-                                        st.track,
-                                        vol_1m,
-                                        u_hat,
-                                        eq_now,
-                                        cli.order_clip_usd,
-                                        cli.risk_per_trade_pct,
-                                        cli.min_clip_usd,
-                                        cli.max_clip_usd,
-                                        cli.max_clip_equity_ratio,
-                                        venue_state.clip_scale(),
-                                        sym_throttle,
-                                    );
+                                    let target_clip = if st.track == TrackKind::Crypto
+                                        && crypto_meta_critic.is_some()
+                                    {
+                                        compute_critic_sized_clip_usd(
+                                            vol_1m,
+                                            ch.critic_size_mult,
+                                            eq_now,
+                                            cli.order_clip_usd,
+                                            cli.risk_per_trade_pct,
+                                            cli.min_clip_usd,
+                                            cli.max_clip_usd,
+                                            cli.max_clip_equity_ratio,
+                                            venue_state.clip_scale(),
+                                            sym_throttle,
+                                        )
+                                    } else {
+                                        compute_inverse_vol_clip_usd(
+                                            st.track,
+                                            vol_1m,
+                                            u_hat,
+                                            eq_now,
+                                            cli.order_clip_usd,
+                                            cli.risk_per_trade_pct,
+                                            cli.min_clip_usd,
+                                            cli.max_clip_usd,
+                                            cli.max_clip_equity_ratio,
+                                            venue_state.clip_scale(),
+                                            sym_throttle,
+                                        )
+                                    };
                                     let clip_usd = target_clip
                                         .min(client.contract().max_order_notional_usd - 0.5)
                                         .min(gross_room)
@@ -3824,28 +4370,64 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let sym_rows: Vec<UiSymbolRow> = states
                 .values()
                 .map(|s| {
-                    let (u_hat, gate_open, pred_bps) = check_entry_signal(&s.hub);
                     let (_, _, p_l, p_s) = s.hub.latest_tcn_out;
                     let vol_1m = s.hub.mean_1m_vol_bps();
                     let sp_bps = calc_spread_bps(s.hub.best_bbo_ticks(), s.spec.tick_size);
+                    let (_, bid5_u, ask5_u) = s.hub.top5_book_depth_usd();
+                    let lbid5 = (1.0 + bid5_u.max(0.0)).ln();
+                    let lask5 = (1.0 + ask5_u.max(0.0)).ln();
+                    let (u_hat, gate_open, pred_bps, cr_mult) = if s.track == TrackKind::Crypto {
+                        if let Some(ref critic) = crypto_meta_critic {
+                            let (u, g, sb, _cp, wm) = eval_crypto_meta_critic_entry(
+                                &s.hub,
+                                sp_bps,
+                                lbid5,
+                                lask5,
+                                cross_ctx,
+                                critic,
+                            );
+                            (u, g, sb, if wm > 0.0 { wm } else { 1.0 })
+                        } else {
+                            let (u, g, sb) = check_entry_signal(&s.hub);
+                            (u, g, sb, 1.0)
+                        }
+                    } else {
+                        let (u, g, sb) = check_entry_signal(&s.hub);
+                        (u, g, sb, 1.0)
+                    };
                     let throttle = SymbolRiskThrottle::from_daily_pnl(
                         s.daily_realized_pnl_usd,
                         cli.symbol_daily_shrink_usd,
                         cli.symbol_daily_halt_usd,
                     );
-                    let dyn_clip = compute_inverse_vol_clip_usd(
-                        s.track,
-                        vol_1m,
-                        u_hat,
-                        eq_snap,
-                        cli.order_clip_usd,
-                        cli.risk_per_trade_pct,
-                        cli.min_clip_usd,
-                        cli.max_clip_usd,
-                        cli.max_clip_equity_ratio,
-                        venue_state.clip_scale(),
-                        throttle,
-                    );
+                    let dyn_clip = if s.track == TrackKind::Crypto && crypto_meta_critic.is_some() {
+                        compute_critic_sized_clip_usd(
+                            vol_1m,
+                            cr_mult,
+                            eq_snap,
+                            cli.order_clip_usd,
+                            cli.risk_per_trade_pct,
+                            cli.min_clip_usd,
+                            cli.max_clip_usd,
+                            cli.max_clip_equity_ratio,
+                            venue_state.clip_scale(),
+                            throttle,
+                        )
+                    } else {
+                        compute_inverse_vol_clip_usd(
+                            s.track,
+                            vol_1m,
+                            u_hat,
+                            eq_snap,
+                            cli.order_clip_usd,
+                            cli.risk_per_trade_pct,
+                            cli.min_clip_usd,
+                            cli.max_clip_usd,
+                            cli.max_clip_equity_ratio,
+                            venue_state.clip_scale(),
+                            throttle,
+                        )
+                    };
                     UiSymbolRow {
                         symbol: s.spec.symbol.clone(),
                         track: format!("{:?}", s.track),
@@ -3932,6 +4514,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             || s.track2_pending.is_some()
                     })
                     .count(),
+                deep_exit_enabled: crypto_deep_exit.is_some(),
+                meta_critic_enabled: crypto_meta_critic.is_some(),
                 positions: pos_rows,
                 open_orders: ord_rows,
                 symbols: sym_rows,
@@ -4229,6 +4813,7 @@ mod tests {
             started_ms: 10_000,
             last_requote_ms: 10_000,
             target_notional_usd: 392.0,
+            critic_size_mult: 1.0,
             reason: "entry".into(),
         };
         // $14.16 partial fill at t+2s (< 5s, < 85% of $392) -> KEEP resting entry order!
@@ -4413,5 +4998,154 @@ mod tests {
         assert!(is_track2_entry_order(&st.open_orders[1]));
         let t2_syms = HashSet::new();
         assert_eq!(count_track1_same_side_active(&st, &t2_syms, Side::Buy), 1);
+    }
+
+    #[test]
+    fn deep_exit_v3_enforces_physical_dollar_catastrophe_rail_and_thresholds() {
+        let mk_exit = |b0: f32, b1: f32| DeepExitV3Weights {
+            version: "test_exit_v3".into(),
+            in_dim: EXIT_V3_DIM,
+            h1: 4,
+            h2: 2,
+            ln0_w: vec![1.0; EXIT_V3_DIM],
+            ln0_b: vec![0.0; EXIT_V3_DIM],
+            fc1_w: vec![0.0; 4 * EXIT_V3_DIM],
+            fc1_b: vec![0.0; 4],
+            fc2_w: vec![0.0; 2 * 4],
+            fc2_b: vec![0.0; 2],
+            fc3_w: vec![0.0; 2 * 2],
+            fc3_b: vec![b0, b1],
+            maker_thresh: 0.65,
+            urgent_thresh: 0.45,
+            min_hold_secs: 10,
+            cat_loss_pct_equity: 0.019,
+        };
+        let phi = [0.0f32; EXIT_V3_DIM];
+
+        // 1) Physical dollar catastrophe rail: $200 equity * 0.019 = $3.80 max loss.
+        //    On a $520 notional position, cat_bps_cap = (3.80 / 520.0) * 10000 = 73.08bp (< 85bp!).
+        //    Even at age_ms = 4s (< min_hold 10s), -75bp MUST trigger UrgentIoc (never lose -$7)!
+        let quiet_exit = mk_exit(-4.0, -4.0);
+        assert!(quiet_exit.validate().is_ok());
+        let (d_cat, _) = eval_crypto_deep_exit_v3(&quiet_exit, &phi, 25.0, -75.0, 4_000, 200.0, 520.0);
+        assert!(matches!(d_cat, CryptoExitDecision::UrgentIoc(_)));
+
+        //    At -60bp (< 73.08bp cap) with low probs -> Hold!
+        let (d_hold, _) = eval_crypto_deep_exit_v3(&quiet_exit, &phi, 25.0, -60.0, 20_000, 200.0, 520.0);
+        assert_eq!(d_hold, CryptoExitDecision::Hold);
+
+        // 2) Neural urgent crash head (sigmoid(0.5) = 0.622 >= 0.45): blocked at 5s (< min_hold), fires UrgentIoc at 12s!
+        let urg_exit = mk_exit(-4.0, 0.5);
+        let (d_early, _) = eval_crypto_deep_exit_v3(&urg_exit, &phi, 15.0, -10.0, 5_000, 200.0, 300.0);
+        assert_eq!(d_early, CryptoExitDecision::Hold);
+        let (d_urg, _) = eval_crypto_deep_exit_v3(&urg_exit, &phi, 15.0, -10.0, 12_000, 200.0, 300.0);
+        assert!(matches!(d_urg, CryptoExitDecision::UrgentIoc(_)));
+
+        // 3) Neural optimal-stopping Maker exit head (sigmoid(1.0) = 0.731 >= 0.65) -> MakerChase!
+        let mkr_exit = mk_exit(1.0, -4.0);
+        let (d_mkr, _) = eval_crypto_deep_exit_v3(&mkr_exit, &phi, 15.0, 25.0, 15_000, 200.0, 300.0);
+        assert!(matches!(d_mkr, CryptoExitDecision::MakerChase(_)));
+
+        // 4) Max hold 20m -> MakerChase!
+        let (d_max, _) = eval_crypto_deep_exit_v3(&quiet_exit, &phi, 15.0, 5.0, MAX_HOLD_MS, 200.0, 300.0);
+        assert!(matches!(d_max, CryptoExitDecision::MakerChase(_)));
+    }
+
+    #[test]
+    fn cross_market_context_and_critic_sizing_match_python_formulas() {
+        let mut btc = VecDeque::new();
+        for s in 0..=300u64 {
+            btc.push_back((s * 1_000, 100_000.0 + (s as f64) * (400.0 / 300.0)));
+        }
+        let alts = vec![25.0, 20.0, 18.0, -20.0, 5.0];
+        let ctx = compute_cross_market_context(&btc, &alts, 300_000);
+        assert!((ctx.breadth_diff - 0.4).abs() < 1e-6, "got {}", ctx.breadth_diff);
+        assert!((ctx.mkt_abs_r60 - (18.0 / 40.0)).abs() < 1e-6, "got {}", ctx.mkt_abs_r60);
+        assert!(ctx.btc_r300 > 0.45 && ctx.btc_r300 < 0.55, "got {}", ctx.btc_r300);
+
+        let half = compute_critic_sized_clip_usd(
+            10.0, 0.50, 200.0, 140.0, 0.0125, 90.0, 520.0, 2.6, 1.0, SymbolRiskThrottle::Normal,
+        );
+        assert!((half - 260.0).abs() < 1e-6, "got {half}");
+        let full = compute_critic_sized_clip_usd(
+            10.0, 1.35, 200.0, 140.0, 0.0125, 90.0, 520.0, 2.6, 1.0, SymbolRiskThrottle::Normal,
+        );
+        assert!((full - 520.0).abs() < 1e-6, "got {full}");
+    }
+
+    #[test]
+    fn meta_critic_v2_skip_connection_and_bounds_work_deterministically() {
+        let critic = DeepMetaCriticV2Weights {
+            version: "test_critic_v2".into(),
+            in_dim: CRITIC_V2_DIM,
+            h1: 4,
+            h2: 2,
+            ln0_w: vec![1.0; CRITIC_V2_DIM],
+            ln0_b: vec![0.0; CRITIC_V2_DIM],
+            fc1_w: vec![0.0; 4 * CRITIC_V2_DIM],
+            fc1_b: vec![0.0; 4],
+            fc2_w: vec![0.0; 2 * 4],
+            fc2_b: vec![0.0; 2],
+            fc3_w: vec![0.0; 2 * 2],
+            fc3_b: vec![2.0, 0.0],
+            skip_w: vec![0.0; 2 * CRITIC_V2_DIM],
+            skip_b: vec![4.0, 0.0],
+            w_min_thresh: 0.02,
+            w_norm_mean: 0.14,
+            va_live_w_mean: 0.02,
+        };
+        assert!(critic.validate().is_ok());
+        let x = [0.0f32; CRITIC_V2_DIM];
+        let (pred_bps, size_w) = critic.forward(&x);
+        // out[0] = 2.0 + 0.25 * 4.0 = 3.0; out[1] = 0.0 -> 1.40 * sigmoid(0) = 0.70!
+        assert!((pred_bps - 3.0).abs() < 1e-6, "got {pred_bps}");
+        assert!((size_w - 0.70).abs() < 1e-6, "got {size_w}");
+    }
+
+    #[test]
+    fn phase1_prod_weights_match_pytorch_golden_vectors_within_1e5() {
+        let exit_path = Path::new(
+            "/Users/proerror/.gemini/antigravity-cli/brain/6419417e-3402-46bf-b672-aabf50521060/scratch/phase1_dl/crypto_deep_exit_v3_prod.json",
+        );
+        if exit_path.exists() {
+            let txt = std::fs::read_to_string(exit_path).expect("read exit json");
+            let m: DeepExitV3Weights = serde_json::from_str(&txt).expect("parse exit json");
+            m.validate().expect("validate exit");
+            let mut x = [0.0f32; EXIT_V3_DIM];
+            for (i, v) in x.iter_mut().enumerate() {
+                *v = ((i % 7) as f32 - 3.0) * 0.25;
+            }
+            let (pm, pu) = m.forward(&x);
+            assert!(
+                (pm - 0.4417226).abs() < 1e-5,
+                "DeepExitV3 p_maker parity mismatch: rust={pm:.7} vs pytorch=0.4417226"
+            );
+            assert!(
+                (pu - 0.0097775).abs() < 1e-5,
+                "DeepExitV3 p_urgent parity mismatch: rust={pu:.7} vs pytorch=0.0097775"
+            );
+        }
+
+        let critic_path = Path::new(
+            "/Users/proerror/.gemini/antigravity-cli/brain/6419417e-3402-46bf-b672-aabf50521060/scratch/phase1_dl/crypto_meta_critic_v3_prod.json",
+        );
+        if critic_path.exists() {
+            let txt = std::fs::read_to_string(critic_path).expect("read critic json");
+            let m: DeepMetaCriticV2Weights = serde_json::from_str(&txt).expect("parse critic json");
+            m.validate().expect("validate critic");
+            let mut x = [0.0f32; CRITIC_V2_DIM];
+            for (i, v) in x.iter_mut().enumerate() {
+                *v = ((i % 5) as f32 - 2.0) * 0.30;
+            }
+            let (pred_bps, size_w) = m.forward(&x);
+            assert!(
+                (pred_bps - (-0.4568429)).abs() < 1e-5,
+                "DeepMetaCriticV2 pred_bps parity mismatch: rust={pred_bps:.7} vs pytorch=-0.4568429"
+            );
+            assert!(
+                (size_w - 0.4482885).abs() < 1e-5,
+                "DeepMetaCriticV2 size_w parity mismatch: rust={size_w:.7} vs pytorch=0.4482885"
+            );
+        }
     }
 }

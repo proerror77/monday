@@ -815,6 +815,196 @@ impl LearnedExitPolicyWeights {
     }
 }
 
+/// Phase 1 Module C: 32D Differentiable Deep Optimal-Stopping Exit Policy (`32 -> h1 -> h2 -> 2`).
+/// Trained end-to-end on real `ob200` survival trajectories with realistic 14s Maker chase + IOC escalation.
+/// Outputs `(p_exit_maker, p_exit_urgent)` from 16 microstructure factors, GRU output, position dynamics,
+/// L2 depth collapse, BTC momentum/acceleration, and 28-coin market breadth.
+pub const EXIT_V3_DIM: usize = 32;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeepExitV3Weights {
+    pub version: String,
+    pub in_dim: usize,
+    pub h1: usize,
+    pub h2: usize,
+    pub ln0_w: Vec<f32>,
+    pub ln0_b: Vec<f32>,
+    pub fc1_w: Vec<f32>,
+    pub fc1_b: Vec<f32>,
+    pub fc2_w: Vec<f32>,
+    pub fc2_b: Vec<f32>,
+    pub fc3_w: Vec<f32>,
+    pub fc3_b: Vec<f32>,
+    pub maker_thresh: f64,
+    pub urgent_thresh: f64,
+    pub min_hold_secs: u64,
+    pub cat_loss_pct_equity: f64,
+}
+
+impl DeepExitV3Weights {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.in_dim != EXIT_V3_DIM {
+            return Err(format!("DeepExitV3 in_dim={} != {EXIT_V3_DIM}", self.in_dim));
+        }
+        if self.h1 == 0 || self.h1 > 128 || self.h2 == 0 || self.h2 > 128 {
+            return Err(format!("DeepExitV3 hidden dims out of bounds: h1={}, h2={}", self.h1, self.h2));
+        }
+        if self.ln0_w.len() != self.in_dim || self.ln0_b.len() != self.in_dim {
+            return Err("DeepExitV3 ln0 weight/bias length mismatch".into());
+        }
+        if self.fc1_w.len() != self.h1 * self.in_dim || self.fc1_b.len() != self.h1 {
+            return Err("DeepExitV3 fc1 weight/bias length mismatch".into());
+        }
+        if self.fc2_w.len() != self.h2 * self.h1 || self.fc2_b.len() != self.h2 {
+            return Err("DeepExitV3 fc2 weight/bias length mismatch".into());
+        }
+        if self.fc3_w.len() != 2 * self.h2 || self.fc3_b.len() != 2 {
+            return Err("DeepExitV3 fc3 weight/bias length mismatch".into());
+        }
+        Ok(())
+    }
+
+    /// Bit-exact PyTorch inference matching `DeepOptimalExitV3`:
+    /// `LayerNorm(32, eps=1e-5) -> Linear+SiLU -> Linear+SiLU -> Linear -> Sigmoid`.
+    pub fn forward(&self, feat: &[f32; EXIT_V3_DIM]) -> (f64, f64) {
+        let mut xn = [0.0f32; EXIT_V3_DIM];
+        layer_norm_slice(feat, &self.ln0_w, &self.ln0_b, &mut xn);
+
+        let mut a1 = [0.0f32; 128];
+        for (o, a1_o) in a1.iter_mut().take(self.h1).enumerate() {
+            let mut s = self.fc1_b[o];
+            let row = o * EXIT_V3_DIM;
+            for (i, &xv) in xn.iter().enumerate() {
+                s += self.fc1_w[row + i] * xv;
+            }
+            *a1_o = silu_f32(s);
+        }
+
+        let mut a2 = [0.0f32; 128];
+        for (o, a2_o) in a2.iter_mut().take(self.h2).enumerate() {
+            let mut s = self.fc2_b[o];
+            let row = o * self.h1;
+            for (i, &hv) in a1[..self.h1].iter().enumerate() {
+                s += self.fc2_w[row + i] * hv;
+            }
+            *a2_o = silu_f32(s);
+        }
+
+        let mut out = [0.0f32; 2];
+        for (o, out_o) in out.iter_mut().enumerate() {
+            let mut s = self.fc3_b[o];
+            let row = o * self.h2;
+            for (i, &hv) in a2[..self.h2].iter().enumerate() {
+                s += self.fc3_w[row + i] * hv;
+            }
+            *out_o = s;
+        }
+        (sigmoid_f64(out[0] as f64), sigmoid_f64(out[1] as f64))
+    }
+}
+
+/// Phase 1 Module B: 28D Multi-Dimensional Deep Meta-Critic & Continuous Sizer (`28 -> h1 -> h2 -> 2 + 0.25*skip`).
+/// Trained with strict Leave-One-Day-Out OOF exit labels to output `(pred_bps, size_w)` where `size_w in [0, 1.40]`.
+pub const CRITIC_V2_DIM: usize = 28;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeepMetaCriticV2Weights {
+    pub version: String,
+    pub in_dim: usize,
+    pub h1: usize,
+    pub h2: usize,
+    pub ln0_w: Vec<f32>,
+    pub ln0_b: Vec<f32>,
+    pub fc1_w: Vec<f32>,
+    pub fc1_b: Vec<f32>,
+    pub fc2_w: Vec<f32>,
+    pub fc2_b: Vec<f32>,
+    pub fc3_w: Vec<f32>,
+    pub fc3_b: Vec<f32>,
+    pub skip_w: Vec<f32>,
+    pub skip_b: Vec<f32>,
+    pub w_min_thresh: f64,
+    pub w_norm_mean: f64,
+    #[serde(default)]
+    pub va_live_w_mean: f64,
+}
+
+impl DeepMetaCriticV2Weights {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.in_dim != CRITIC_V2_DIM {
+            return Err(format!("DeepMetaCriticV2 in_dim={} != {CRITIC_V2_DIM}", self.in_dim));
+        }
+        if self.h1 == 0 || self.h1 > 128 || self.h2 == 0 || self.h2 > 128 {
+            return Err(format!("DeepMetaCriticV2 hidden dims out of bounds: h1={}, h2={}", self.h1, self.h2));
+        }
+        if self.ln0_w.len() != self.in_dim || self.ln0_b.len() != self.in_dim {
+            return Err("DeepMetaCriticV2 ln0 weight/bias length mismatch".into());
+        }
+        if self.fc1_w.len() != self.h1 * self.in_dim || self.fc1_b.len() != self.h1 {
+            return Err("DeepMetaCriticV2 fc1 weight/bias length mismatch".into());
+        }
+        if self.fc2_w.len() != self.h2 * self.h1 || self.fc2_b.len() != self.h2 {
+            return Err("DeepMetaCriticV2 fc2 weight/bias length mismatch".into());
+        }
+        if self.fc3_w.len() != 2 * self.h2 || self.fc3_b.len() != 2 {
+            return Err("DeepMetaCriticV2 fc3 weight/bias length mismatch".into());
+        }
+        if self.skip_w.len() != 2 * self.in_dim || self.skip_b.len() != 2 {
+            return Err("DeepMetaCriticV2 skip weight/bias length mismatch".into());
+        }
+        if !(self.w_norm_mean.is_finite() && self.w_norm_mean > 1e-6) {
+            return Err(format!("DeepMetaCriticV2 invalid w_norm_mean={}", self.w_norm_mean));
+        }
+        Ok(())
+    }
+
+    /// Bit-exact PyTorch inference matching `DeepMetaCriticV2`:
+    /// `xn = LayerNorm(28, eps=1e-5); out = fc3(SiLU(fc2(SiLU(fc1(xn))))) + 0.25 * skip(xn);`
+    /// Returns `(pred_bps, size_w)` where `size_w = 1.40 * sigmoid(out[1])`.
+    pub fn forward(&self, feat: &[f32; CRITIC_V2_DIM]) -> (f64, f64) {
+        let mut xn = [0.0f32; CRITIC_V2_DIM];
+        layer_norm_slice(feat, &self.ln0_w, &self.ln0_b, &mut xn);
+
+        let mut a1 = [0.0f32; 128];
+        for (o, a1_o) in a1.iter_mut().take(self.h1).enumerate() {
+            let mut s = self.fc1_b[o];
+            let row = o * CRITIC_V2_DIM;
+            for (i, &xv) in xn.iter().enumerate() {
+                s += self.fc1_w[row + i] * xv;
+            }
+            *a1_o = silu_f32(s);
+        }
+
+        let mut a2 = [0.0f32; 128];
+        for (o, a2_o) in a2.iter_mut().take(self.h2).enumerate() {
+            let mut s = self.fc2_b[o];
+            let row = o * self.h1;
+            for (i, &hv) in a1[..self.h1].iter().enumerate() {
+                s += self.fc2_w[row + i] * hv;
+            }
+            *a2_o = silu_f32(s);
+        }
+
+        let mut out = [0.0f32; 2];
+        for (o, out_o) in out.iter_mut().enumerate() {
+            let mut s = self.fc3_b[o];
+            let row = o * self.h2;
+            for (i, &hv) in a2[..self.h2].iter().enumerate() {
+                s += self.fc3_w[row + i] * hv;
+            }
+            let mut sk = self.skip_b[o];
+            let sk_row = o * CRITIC_V2_DIM;
+            for (i, &xv) in xn.iter().enumerate() {
+                sk += self.skip_w[sk_row + i] * xv;
+            }
+            *out_o = s + 0.25 * sk;
+        }
+        let pred_bps = out[0] as f64;
+        let size_w = 1.40 * sigmoid_f64(out[1] as f64);
+        (pred_bps, size_w)
+    }
+}
+
 /// Exit execution policy architecture (allows apples-to-apples ablation on identical entries).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExitPolicyKind {
@@ -987,6 +1177,12 @@ pub struct ExportedFrameRecord {
     pub ts_sec: u64,
     pub mid: f64,
     pub vol_1m_bps: f32,
+    pub spread_bps: f32,
+    pub log_bid5_usd: f32,
+    pub log_ask5_usd: f32,
+    pub u_hat: f32,
+    pub p_long: f32,
+    pub p_short: f32,
     pub z: [f32; NUM_MICRO_FACTORS],
 }
 
@@ -1325,6 +1521,33 @@ impl SharedMicroFeatureHub {
             return None;
         }
         Some((bt, bq, at, aq))
+    }
+
+    /// Compute real L2 BBO spread (bps) and top-5 resting bid/ask USD liquidity (shared by offline export & live runner).
+    pub fn top5_book_depth_usd(&self) -> (f64, f64, f64) {
+        let Some((bt, _, at, _)) = self.best_bbo_ticks() else {
+            return (0.0, 0.0, 0.0);
+        };
+        let mid = 0.5 * (bt + at) as f64 * self.tick_size;
+        let sp_bps = if mid > 0.0 {
+            ((at - bt) as f64 * self.tick_size / mid) * BPS
+        } else {
+            0.0
+        };
+        let bid5: f64 = self
+            .bids
+            .iter()
+            .rev()
+            .take(5)
+            .map(|(&t, &q)| (t as f64 * self.tick_size) * q)
+            .sum();
+        let ask5: f64 = self
+            .asks
+            .iter()
+            .take(5)
+            .map(|(&t, &q)| (t as f64 * self.tick_size) * q)
+            .sum();
+        (sp_bps, bid5, ask5)
     }
 
     #[inline]
@@ -1713,14 +1936,6 @@ impl SharedMicroFeatureHub {
             while self.tcn_stride_ring.len() > TCN_SEQ_LEN {
                 self.tcn_stride_ring.pop_front();
             }
-            if self.record_frames && self.grid_secs_elapsed >= 700 {
-                self.exported_frames.push(ExportedFrameRecord {
-                    ts_sec: cur_sec,
-                    mid,
-                    vol_1m_bps: vol_1m as f32,
-                    z: z32,
-                });
-            }
             if let Some(tcn) = &self.tcn_model {
                 if self.tcn_stride_ring.len() == TCN_SEQ_LEN {
                     let mut seq = [[0.0f32; NUM_MICRO_FACTORS]; TCN_SEQ_LEN];
@@ -1731,6 +1946,22 @@ impl SharedMicroFeatureHub {
                 } else {
                     self.latest_tcn_out = (0.0, 0.0, 0.5, 0.5);
                 }
+            }
+            if self.record_frames && self.grid_secs_elapsed >= 700 {
+                let (sp_bps, bid5_usd, ask5_usd) = self.top5_book_depth_usd();
+                let (u_h, _, p_l, p_s) = self.latest_tcn_out;
+                self.exported_frames.push(ExportedFrameRecord {
+                    ts_sec: cur_sec,
+                    mid,
+                    vol_1m_bps: vol_1m as f32,
+                    spread_bps: sp_bps as f32,
+                    log_bid5_usd: (1.0 + bid5_usd.max(0.0)).ln() as f32,
+                    log_ask5_usd: (1.0 + ask5_usd.max(0.0)).ln() as f32,
+                    u_hat: u_h as f32,
+                    p_long: p_l as f32,
+                    p_short: p_s as f32,
+                    z: z32,
+                });
             }
         }
 

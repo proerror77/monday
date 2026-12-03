@@ -102,10 +102,6 @@ struct PartitionResult {
     factor_horizon_audit: Vec<FactorHorizonReport>,
     arms: Vec<MicroTrendArmSummary>,
     #[serde(skip)]
-    symbol_id: u32,
-    #[serde(skip)]
-    is_val: u32,
-    #[serde(skip)]
     exported_frames: Vec<ExportedFrameRecord>,
 }
 
@@ -556,7 +552,7 @@ fn build_arms(
 fn run_partition(
     data_dir: &Path,
     spec: &Spec,
-    symbol_id: u32,
+    _symbol_id: u32,
     day: &str,
     is_val: u32,
     split_role: &str,
@@ -843,8 +839,6 @@ fn run_partition(
         elapsed_secs,
         factor_horizon_audit,
         arms: summaries,
-        symbol_id,
-        is_val,
         exported_frames,
     })
 }
@@ -881,7 +875,8 @@ fn write_exported_tensors(path: &Path, partitions: &[PartitionResult]) -> Result
     }
     let file = File::create(path).map_err(|e| e.to_string())?;
     let mut w = BufWriter::with_capacity(1024 * 1024, file);
-    w.write_all(b"MTCN0002").map_err(|e| e.to_string())?;
+    const ROW_FLOATS: u32 = 28;
+    w.write_all(b"MTCN0003").map_err(|e| e.to_string())?;
     w.write_all(&(partitions.len() as u32).to_le_bytes())
         .map_err(|e| e.to_string())?;
     w.write_all(&(NUM_MICRO_FACTORS as u32).to_le_bytes())
@@ -889,6 +884,8 @@ fn write_exported_tensors(path: &Path, partitions: &[PartitionResult]) -> Result
     w.write_all(&(TCN_SEQ_LEN as u32).to_le_bytes())
         .map_err(|e| e.to_string())?;
     w.write_all(&(TCN_STRIDE_SECS as u32).to_le_bytes())
+        .map_err(|e| e.to_string())?;
+    w.write_all(&ROW_FLOATS.to_le_bytes())
         .map_err(|e| e.to_string())?;
 
     let mut total_frames = 0usize;
@@ -900,10 +897,15 @@ fn write_exported_tensors(path: &Path, partitions: &[PartitionResult]) -> Result
             .find(|f| f.mid > 0.0)
             .map(|f| f.mid)
             .unwrap_or(1.0);
-        w.write_all(&p.symbol_id.to_le_bytes())
+        let sym_b = p.symbol.as_bytes();
+        let day_b = p.day.as_bytes();
+        w.write_all(&(sym_b.len() as u32).to_le_bytes())
             .map_err(|e| e.to_string())?;
-        w.write_all(&p.is_val.to_le_bytes())
+        w.write_all(sym_b).map_err(|e| e.to_string())?;
+        w.write_all(&(day_b.len() as u32).to_le_bytes())
             .map_err(|e| e.to_string())?;
+        w.write_all(day_b).map_err(|e| e.to_string())?;
+        w.write_all(&t0.to_le_bytes()).map_err(|e| e.to_string())?;
         w.write_all(&(frames.len() as u32).to_le_bytes())
             .map_err(|e| e.to_string())?;
         for (idx, fr) in frames.iter().enumerate() {
@@ -915,13 +917,25 @@ fn write_exported_tensors(path: &Path, partitions: &[PartitionResult]) -> Result
             } else {
                 0.0
             };
-            let mut row = [0.0f32; 21];
+            let tick_bps = if fr.mid > 0.0 {
+                ((p.spec.tick_size / fr.mid) * 10_000.0) as f32
+            } else {
+                0.0
+            };
+            let mut row = [0.0f32; 28];
             row[0] = rel_sec;
             row[1] = fr.vol_1m_bps;
             row[2] = r180;
             row[3] = r60;
             row[4] = log_mid_bps;
-            row[5..21].copy_from_slice(&fr.z);
+            row[5] = fr.spread_bps;
+            row[6] = fr.log_bid5_usd;
+            row[7] = fr.log_ask5_usd;
+            row[8] = fr.u_hat;
+            row[9] = fr.p_long;
+            row[10] = fr.p_short;
+            row[11] = tick_bps;
+            row[12..28].copy_from_slice(&fr.z);
             for val in &row {
                 w.write_all(&val.to_le_bytes()).map_err(|e| e.to_string())?;
             }
