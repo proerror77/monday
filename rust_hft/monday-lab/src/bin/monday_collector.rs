@@ -6,10 +6,11 @@
 //!     * `publicTrade.{sym}`    (tick-by-tick aggressive trades)
 //!     * `tickers.{sym}`        (1s-5s live Open Interest, Funding Rate, Mark/Index Basis)
 //!     * `allLiquidation.{sym}` (real-time forced liquidation cascade stream)
-//! - Binance USD-M Futures (`wss://fstream.binance.com/stream`):
+//! - Binance USD-M Futures (`wss://fstream.binance.com`):
 //!     * `{sym}@bookTicker`     (cross-exchange lead BBO / OFI)
+//!     * `{sym}@depth20@100ms`  (cross-exchange L2 20-level order book snapshots, sharded dedicated WS)
 //!     * `{sym}@aggTrade`       (cross-exchange lead active trade flow)
-//!     * `{sym}@forceOrder`     (cross-exchange liquidation cascade lead)
+//!     * `!forceOrder@arr`      (cross-exchange liquidation cascade lead)
 //!
 //! Storage format: Hourly gzip-compressed NDJSON (`{data_dir}/{YYYY-MM-DD}/{stream}_{HH}.ndjson.gz`)
 //! with automatic 10-second flush, clean SIGTERM gzip trailer finish, and 85% disk protection.
@@ -103,7 +104,7 @@ impl Rotator {
                 .create(true)
                 .append(true)
                 .open(&path)?;
-            let enc = GzEncoder::new(BufWriter::with_capacity(64 * 1024, file), Compression::fast());
+            let enc = GzEncoder::new(BufWriter::with_capacity(256 * 1024, file), Compression::fast());
             self.writers.insert(
                 msg.stream_tag,
                 HourlyGzWriter {
@@ -148,6 +149,8 @@ fn bybit_stream_tag(raw: &str) -> &'static str {
 fn binance_stream_tag(raw: &str) -> &'static str {
     if raw.contains("@bookTicker") {
         "binance_bookticker"
+    } else if raw.contains("@depth") {
+        "binance_depth20"
     } else if raw.contains("@aggTrade") {
         "binance_aggtrade"
     } else if raw.contains("forceOrder") {
@@ -246,7 +249,7 @@ async fn run_bybit_ws(
 }
 
 async fn run_binance_ws_endpoint(
-    label: &'static str,
+    label: String,
     url: String,
     n_streams: usize,
     tx: mpsc::Sender<RecordMsg>,
@@ -328,25 +331,49 @@ async fn run_binance_ws(
     let pub_url = format!("wss://fstream.binance.com/public/stream?streams={}", pub_streams.join("/"));
     let mkt_url = format!("wss://fstream.binance.com/market/stream?streams={}", mkt_streams.join("/"));
 
-    let t1 = tokio::spawn(run_binance_ws_endpoint(
-        "PUBLIC",
+    let mut handles = Vec::new();
+    handles.push(tokio::spawn(run_binance_ws_endpoint(
+        "PUBLIC".to_string(),
         pub_url,
         pub_streams.len(),
         tx.clone(),
         cnt_msgs.clone(),
         cnt_reconn.clone(),
         stop.clone(),
-    ));
-    let t2 = tokio::spawn(run_binance_ws_endpoint(
-        "MARKET",
+    )));
+    handles.push(tokio::spawn(run_binance_ws_endpoint(
+        "MARKET".to_string(),
         mkt_url,
         mkt_streams.len(),
-        tx,
-        cnt_msgs,
-        cnt_reconn,
-        stop,
-    ));
-    let _ = tokio::join!(t1, t2);
+        tx.clone(),
+        cnt_msgs.clone(),
+        cnt_reconn.clone(),
+        stop.clone(),
+    )));
+    // Dedicated sharded connections (<= 15 symbols/conn) for Binance L2 20-level depth @ 100ms
+    // so high-volume L2 snapshots never head-of-line block L1 bookTicker or liquidations.
+    for (shard_idx, chunk) in symbols.chunks(15).enumerate() {
+        let depth_streams: Vec<String> = chunk
+            .iter()
+            .map(|s| format!("{}@depth20@100ms", s.to_ascii_lowercase()))
+            .collect();
+        let depth_url = format!(
+            "wss://fstream.binance.com/public/stream?streams={}",
+            depth_streams.join("/")
+        );
+        handles.push(tokio::spawn(run_binance_ws_endpoint(
+            format!("DEPTH20-{shard_idx}"),
+            depth_url,
+            depth_streams.len(),
+            tx.clone(),
+            cnt_msgs.clone(),
+            cnt_reconn.clone(),
+            stop.clone(),
+        )));
+    }
+    for h in handles {
+        let _ = h.await;
+    }
 }
 
 fn dir_size_mb(p: &Path) -> f64 {
@@ -406,7 +433,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    let (tx, mut rx) = mpsc::channel::<RecordMsg>(65_536);
+    let (tx, mut rx) = mpsc::channel::<RecordMsg>(131_072);
     let bybit_msgs = Arc::new(AtomicU64::new(0));
     let bybit_reconn = Arc::new(AtomicU64::new(0));
     let binance_msgs = Arc::new(AtomicU64::new(0));
