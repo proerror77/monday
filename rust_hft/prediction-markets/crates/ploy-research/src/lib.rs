@@ -8,6 +8,7 @@ pub mod factors;
 pub mod factors_v2;
 #[cfg(feature = "ml")]
 pub mod model;
+pub mod ontology_projection;
 pub mod polymarket_evidence_projection;
 pub mod polymarket_history;
 pub mod prediction_loop;

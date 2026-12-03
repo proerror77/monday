@@ -666,6 +666,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "hft-ontology-schema"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "hft-research-agent-contracts"
 version = "0.1.0"
 dependencies = [
@@ -697,6 +707,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.2.17",
  "hft-cex-research-input",
+ "hft-ontology-schema",
  "hft-research-agent-contracts",
  "hft-research-agent-improvement",
  "hft-research-worker-contracts",

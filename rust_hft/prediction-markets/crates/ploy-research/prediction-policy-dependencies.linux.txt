@@ -1,9 +1,9 @@
 prediction-policy-dependencies.v6
 target=x86_64-unknown-linux-gnu
 profile=default,db
-input:Cargo.lock=sha256:0acffac30974c207f35cca83717b0c8dca5f994f2e1fd74974e0071aa665cc02
+input:Cargo.lock=sha256:82d8577a97f05623b5077ded164e67b4825abb1e438ecf33b87f05c9e1cad5ae
 input:Cargo.toml=sha256:3b3dee59c8d4f2968f82fd125c3b0457ecc806fc6bc31a8d20f5a659940ad7bf
-input:crates/ploy-research/Cargo.toml=sha256:c1479d19951367b48d1eaf0d5eca2019fb56a9d1ee1bc8c82cd6e952866681ab
+input:crates/ploy-research/Cargo.toml=sha256:c868703823fff8e35adf9ee927338d94805a42db8444eaa7c6ff24b8a0f0b961
 input:crates/ploy-feed-loaders/Cargo.toml=sha256:564a8e9c55aa35d8047a4eba5b3ed6dd4cd3d077015574de74f2d2e987f2271d
 input:crates/ploy-market-contracts/Cargo.toml=sha256:e086ddc8f162ff0abcabe832b1b61549f0daf7e98a78ab96f5512c596c3dc7f0
 input:crates/ploy-market-data/Cargo.toml=sha256:ac21c2df3ce5a6b277025b3ca43af6f6edc213212ccca899ef75025d6dc4f3e2
@@ -14,7 +14,7 @@ input:../market-core/ports/Cargo.toml=sha256:b4a14d8c0da7c5db8b536228012587959de
 input:../market-core/snapshot/Cargo.toml=sha256:2531e664d3e1fb98777215393126c0561d949a15fcf9a412ba6efe217e60a31f
 input:../risk-control/oms-core/Cargo.toml=sha256:62ddf714dfdd4870c2dd2b194ebaa61e3a72e01263a1fceea0cef2f50758f7d9
 input:../risk-control/portfolio-core/Cargo.toml=sha256:7aa5c2f8524cf8007bb84733a2d90280915a74f74ba22020a42745360629c2fe
-input:../shared/Cargo.toml=sha256:81a99056ba97f61f3ec99727de6b4c63415d32660dba886799d0267c1d953404
+input:../shared/Cargo.toml=sha256:aef9fc4698ae11c84fda7bdc9643abdaebf4deb2e4b803b306ab455408f9eb5f
 input:../data-pipelines/Cargo.toml=sha256:255c10b6c6798c5d95028826637a980d26eb55b7cf56043128882a8cc39f7b43
 input:../research-core/Cargo.toml=sha256:2bdcf70b3f827111cf5ed61c40a942200cf128cac73f718283089ca2fb5bc22e
 input:../runtime/Cargo.toml=sha256:4940528b6ddd45d1b31717a1de19dfd3deebe362b7483cc32edadd2c7b0c4756
@@ -72,6 +72,7 @@ package:hft-core@0.1.0|source=path|checksum=none|features=default
 package:hft-data@0.1.0|source=path|checksum=none|features=default
 package:hft-integration@0.1.0|source=path|checksum=none|features=default
 package:hft-oms-core@0.1.0|source=path|checksum=none|features=default
+package:hft-ontology-schema@0.1.0|source=path|checksum=none|features=
 package:hft-portfolio-core@0.1.0|source=path|checksum=none|features=default
 package:hft-ports@0.1.0|source=path|checksum=none|features=default
 package:hft-research-manifest@0.1.0|source=path|checksum=none|features=

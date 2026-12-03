@@ -2,14 +2,29 @@
 //! CBAC clearance rules, and canonical DTOs.
 //!
 //! Zero database, HTTP, async, execution, or ML dependencies by construction so
-//! this module can extract cleanly into `hft-ontology-schema` in `shared` after
-//! Wave 3 completes.
-use crate::{identity, valid_digest};
+//! `control`, `prediction-markets`, `research`, and `runtime` workspaces can share
+//! one canonical Ontology schema without coupling execution or database stacks.
 use anyhow::{bail, ensure, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fmt;
+
+pub fn sha256(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+pub fn identity(value: &impl Serialize) -> Result<String> {
+    Ok(sha256(&serde_json::to_vec(value)?))
+}
+
+pub fn valid_digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
 
 pub const SCHEMA_VERSION: u32 = 1;
 pub const MAX_OBJECT_JSON_BYTES: usize = 256 * 1024;
