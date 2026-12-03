@@ -471,7 +471,7 @@ impl EventCohortPartition {
         )
     }
 
-    pub(crate) fn from_ready_entries<'a>(
+    fn from_ready_entries<'a>(
         ready_entries: impl IntoIterator<Item = &'a PolymarketCatalogReceipt>,
         common_time_boundary_ms: i64,
     ) -> Result<Self, String> {

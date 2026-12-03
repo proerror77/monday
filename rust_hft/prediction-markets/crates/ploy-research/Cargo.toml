@@ -17,7 +17,6 @@ db = ["dep:sqlx-core", "dep:sqlx-postgres", "dep:ploy-feed-loaders"]
 ml = ["dep:burn", "dep:burn-autodiff", "dep:burn-nn", "dep:burn-optim", "dep:burn-ndarray", "dep:burn-store", "dep:ciborium"]
 
 [dependencies]
-hft-ontology-schema = { path = "../../../shared/ontology-schema" }
 hft-research-manifest = { path = "../../../research-core/manifest" }
 data = { package = "hft-data", path = "../../../data-pipelines/core" }
 rand.workspace = true
