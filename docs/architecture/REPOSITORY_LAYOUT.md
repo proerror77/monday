@@ -57,7 +57,7 @@ Source paths remain stable. Each package declares exactly one workspace owner.
 | `data-pipelines/Cargo.toml` | Protocols, adapters, acquisition tools, and the independent market conversion/import pipeline |
 | `research-core/Cargo.toml` | Scientific search, training, backtest, and Alpha harness |
 | `research-core/platform/Cargo.toml` | Thin PG/CH research control, compute lifecycle, and the frozen V3 Ontology projection/actions/gateway ([ADR-0005](ADR-0005-foundry-ontology.md)) |
-| `runtime/Cargo.toml` | Live composition, strategy runtime, risk, OMS, execution, gRPC operator control, and the frozen off-hot-path Runtime Twin export ([ADR-0005](ADR-0005-foundry-ontology.md)) |
+| `runtime/Cargo.toml` | Live composition, strategy runtime, risk, OMS, execution, and gRPC operator control |
 | `prediction-markets/Cargo.toml` | Existing event-settlement research and operator tooling |
 
 Use the owning manifest for feature matrices. `scripts/cargo-scoped.sh` routes

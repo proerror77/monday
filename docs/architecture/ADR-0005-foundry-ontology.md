@@ -92,7 +92,7 @@ No arrow returns from MDN Foundry to Monday. `hft-live` never depends on MDN Fou
 | Step | Remove | Check first | State |
 | --- | --- | --- | --- |
 | 1 | `ploy-research/src/ontology_projection.rs` | No caller outside its tests | Removed on 2026-12-03 |
-| 2 | `apps/live/src/runtime_twin.rs` and the `--ontology-*` options of `hft-live` | No deployed unit passes these options | Pending |
+| 2 | `apps/live/src/runtime_twin.rs` and the `--ontology-*` options of `hft-live` | No deployed unit passes these options | Removed on 2026-12-03 |
 | 3 | `research-core/platform/src/ontology`, `researchctl ontology`, the `ontology_gateway` setting, the V3 tests and their CI step | No database has an `ontology` schema. If one has, keep the applied SQL as a read-only record | Pending |
 | 4 | `rust_hft/shared/ontology-schema` | No dependent crate remains | Pending |
 
