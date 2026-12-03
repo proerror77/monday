@@ -16,6 +16,7 @@ use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub mod portfolio;
 pub mod sim;
 pub mod v32;
 pub mod v35;
