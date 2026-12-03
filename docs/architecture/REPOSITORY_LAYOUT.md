@@ -53,7 +53,7 @@ Source paths remain stable. Each package declares exactly one workspace owner.
 
 | Workspace manifest below `rust_hft` | Responsibility |
 | --- | --- |
-| `shared/Cargo.toml` | Shared market, governance, configuration, and research contracts |
+| `shared/Cargo.toml` | Shared market, governance, configuration, research contracts, and V3 Ontology schema (`hft-ontology-schema`) |
 | `data-pipelines/Cargo.toml` | Protocols, adapters, acquisition tools, and the independent market conversion/import pipeline |
 | `research-core/Cargo.toml` | Scientific search, training, backtest, and Alpha harness |
 | `research-core/platform/Cargo.toml` | Thin PG/CH research control, compute lifecycle, and V3 Ontology projection/actions/gateway (`ADR-0004`) |

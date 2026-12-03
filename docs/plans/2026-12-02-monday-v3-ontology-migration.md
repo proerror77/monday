@@ -1,8 +1,8 @@
 # Monday V3 Full-Stack Palantir Ontology Migration Plan
 
-- **Status:** Active — Phase 1+2 merged (#1452, `4704f6642`); Phase 3 (Kinetic Layer) + Phase 5 (Dynamic Ontology Agent Gateway) landing in `control` workspace on post-Wave-3 `main` (`a1d965c4b`).
-- **Date:** 2026-12-02
-- **Wave 3/4 Coordination Rule:** Wave 3 (#1453, #1454, #1455) has merged. Wave 4 is actively running in `runtime` (wave4a), `prediction-markets` (wave4b, #1457), and `data-pipelines`/`binance-md` (wave4c). Therefore, Phase 3+5 stay strictly scoped to `rust_hft/research-core/platform` (`control` workspace) with **zero edits** to `shared`, `alpha-harness`, `prediction-markets`, `runtime`, `data-pipelines`, or `REPOSITORY_LAYOUT.md`. Phase 4 (`hft-live` Runtime Twin Exporter) and Phase 6 (`hft-ontology-schema` extraction to `shared` + Prediction/Ops convergence) execute cleanly once Wave 4 merges.
+- **Status:** Completed (Code & CI Verification) — Phase 1+2 merged (#1452, `4704f6642`); Phase 3+5 merged (#1458, `f3ff5bc04`); Slice 1 (`/ontology` orchestrator/researchctl wiring + real PG 15 E2E CI gate, #1461, `7649ee3ac`); Slice 2 (Phase 4 `hft-live` off-hot-path `RuntimeTwinExporter` + gRPC `PauseTrading` bridge + `ADR-0004` registration, #1462, `b0d29069c`); Slice 3 (`hft-ontology-schema` extracted to `rust_hft/shared` + `ploy-research` Prediction Cohort / Loop Run onboarding).
+- **Date:** 2026-12-03
+- **Wave 3/4 Coordination Rule:** Wave 3 (#1453, #1454, #1455) and Wave 4 (#1457, #1459, #1460) have merged. `hft_control.proto` permanently omits `ResumeTrading`, so `RequestRuntimeResume` stays permanently fail-closed on in-band RPC (resuming requires a newly signed `DeploymentEnvelope` and governed process restart).
 - **Authority Boundary:** Code and offline migration only. Does not apply production database migrations, deploy cloud infrastructure, authorize research compute, or enable `LiveSmall`.
 - **Target Architecture:** [ADR-0004: Monday V3 Full-Stack Palantir Ontology Architecture](../architecture/ADR-0004-monday-v3-palantir-ontology-architecture.md)
 

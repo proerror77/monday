@@ -12,7 +12,7 @@
 pub mod actions;
 pub mod gateway;
 pub mod projection;
-pub mod schema;
+pub use hft_ontology_schema as schema;
 
 #[cfg(feature = "control")]
 pub mod pg;
