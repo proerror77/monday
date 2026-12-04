@@ -2,7 +2,7 @@
 
 ## Authority
 
-- Monday is one Rust-first, multi-venue system. Research lives in
+- Monday is one multi-venue system. Research lives in
   `rust_hft/alpha-harness`, acquisition in `rust_hft/tools/collector`, prediction
   markets in `rust_hft/prediction-markets`, and runtime/risk/execution in
   `rust_hft/apps/live`, `rust_hft/risk-control`, and `rust_hft/execution-gateway`.
@@ -21,8 +21,10 @@
   Apply it within the assigned goal, existing budgets, and explicit exclusions.
   It does not authorize unrelated actions or bypass signed grants, approval
   revocations, holdout isolation, trading gates, or other technical controls.
-- Research, acquisition, training, evaluation, and runtime production code is
-  Rust-only. Venues share Monday's market-data, order, and risk seams.
+- Research, acquisition, training, evaluation, and runtime production code can
+  use Rust or Python
+  ([ADR-0006](docs/architecture/ADR-0006-python-allowed.md)). Venues share
+  Monday's market-data, order, and risk seams.
 - Research cannot import execution adapters or broadcast transactions. Live-small
   requires enforced envelope order-size and slippage limits on every order path.
 - Follow the nearest nested `AGENTS.md` for local technical differences;

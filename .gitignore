@@ -2,8 +2,7 @@
 .DS_Store
 .cache/
 
-# Python caches and virtual environments are local artifacts. Rust-only CI
-# independently rejects any tracked Python runtime or packaging surface.
+# Python caches and virtual environments are local artifacts.
 __pycache__/
 *.py[cod]
 .pytest_cache/

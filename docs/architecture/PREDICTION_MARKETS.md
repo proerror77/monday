@@ -351,10 +351,11 @@ deployment entrypoints.
 - Durable Monday market data, account, order, reconciliation, sidecar, report,
   backtest, and monitoring paths are Rust. TypeScript is limited to the operator
   frontend.
-- Training and inference use native Rust libraries. Continuous-contract models
-  use the `hft-research-ml` Burn trainer and immutable Burnpack bundles;
+- Current training and inference use native Rust libraries. Continuous-contract
+  models use the `hft-research-ml` Burn trainer and immutable Burnpack bundles;
   prediction-market probability models use the module's event-disjoint Burn trainer.
-  PyTorch/libtorch bindings and tracked Python source are forbidden by root CI.
+  New code can also use Python, including PyTorch
+  ([ADR-0006](ADR-0006-python-allowed.md)).
 - Shell remains for host bootstrap, CI command composition, and package installation;
   no shell script owns trading decisions, risk, OMS, or exchange mutations.
 - The Rust sidecar consumes only parent-produced, typed prediction evidence
