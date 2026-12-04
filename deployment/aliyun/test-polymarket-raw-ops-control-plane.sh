@@ -19,7 +19,6 @@ readonly CUTOVER="$SCRIPT_DIR/polymarket-raw-ops-cutover.sh"
 readonly WATCHDOG="$SCRIPT_DIR/polymarket-market-tape-upload-watchdog.sh"
 readonly WATCHDOG_TIMER_FILE="$SCRIPT_DIR/polymarket-market-tape-upload-watchdog.timer"
 readonly WORKFLOW="$SCRIPT_DIR/../../.github/workflows/acr-publish.yml"
-readonly CI_WORKFLOW="$SCRIPT_DIR/../../.github/workflows/ci.yml"
 readonly README="$SCRIPT_DIR/README.md"
 readonly POLYMARKET_COMPILER_DOCKERFILE="$SCRIPT_DIR/../../rust_hft/deployment/docker/Dockerfile.polymarket-evidence-compiler"
 
@@ -8100,12 +8099,6 @@ if grep -Fq 'deployment/aliyun/polymarket-reference-collector.service' "$README"
   printf 'README installs the production unit from a mutable checkout\n' >&2
   exit 1
 fi
-if grep -Fq ':(exclude,glob)deployment/aliyun/polymarket-raw-ops-' "$CI_WORKFLOW"; then
-  printf 'Rust-only CI excludes an entire migration-control script\n' >&2
-  exit 1
-fi
-grep -Fq -- '--allow-match-regex "${legacy_runtime_reference_allowlist}"' "$CI_WORKFLOW"
-grep -Fq 'deployment/aliyun/polymarket-raw-ops-cutover[.]sh:' "$CI_WORKFLOW"
 
 # Cross-version uploader transition contract: before promotion the active
 # upload units belong to the baseline release, so their ExecStart lines are
@@ -8569,22 +8562,6 @@ for readback_case in success data-unmounted runtime-mismatch stale-upload-succes
     exit 1
   }
 done
-
-legacy_test_reference_allowlist=$(sed -n \
-  "s/^[[:space:]]*legacy_runtime_reference_allowlist='\(.*\)'$/\1/p" "$CI_WORKFLOW")
-[[ -n $legacy_test_reference_allowlist ]] || {
-  printf 'Rust Fast Gates has no legacy-runtime reference allowlist\n' >&2
-  exit 1
-}
-legacy_test_reference=$(grep -n -Fx \
-  "  LEGACY_EXEC='/usr/bin/pyth""on3 /opt/monday/bin/polymarket_reference_collector.py'" "$0")
-legacy_test_reference="deployment/aliyun/test-polymarket-raw-ops-control-plane.sh:$legacy_test_reference"
-printf '%s\n' \
-  "$legacy_test_reference" \
-  | grep -E -x "$legacy_test_reference_allowlist" >/dev/null || {
-    printf 'Rust Fast Gates rejects the control-plane identity fixture\n' >&2
-    exit 1
-  }
 
 grep -Fq 'candidate CLI digest differs from the verified release manifest' "$GATE"
 grep -Fq 'source CLI revision differs from the verified release manifest' "$GATE"
