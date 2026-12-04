@@ -73,14 +73,10 @@ pub use verified_binance_projection::{
 };
 
 pub use alpha_search::{
-    read_formula_mcts_checkpoint, read_mcts_search_state, root_gene, write_alpha_search_artifacts,
-    write_alpha_search_artifacts_with_state,
-    write_alpha_search_artifacts_with_state_and_runtime_feedback,
-    write_side_bound_alpha_search_artifacts_with_state_and_runtime_feedback,
-    AlphaSearchArtifactError, AlphaSearchArtifactSummary, AlphaSearchRuntimeFeedback,
-    AlphaZooEntry, AlphaZooSnapshot, CandidateReplayFactorIdentity, FormulaMctsCheckpoint,
-    FormulaMctsCheckpointNode, MctsSearchStateArtifact, MctsSearchStateNode,
-    FORMULA_MCTS_CHECKPOINT_VERSION, SIDE_BOUND_ALPHA_SEARCH_ARTIFACT_VERSION,
+    root_gene, write_alpha_search_artifacts, write_alpha_search_artifacts_with_runtime_feedback,
+    write_side_bound_alpha_search_artifacts_with_runtime_feedback, AlphaSearchArtifactError,
+    AlphaSearchArtifactSummary, AlphaSearchRuntimeFeedback, AlphaZooEntry, AlphaZooSnapshot,
+    CandidateReplayFactorIdentity, SIDE_BOUND_ALPHA_SEARCH_ARTIFACT_VERSION,
 };
 pub use autofactor::{
     autofactor_labels_from_v2, autofactor_matrix_from_v2, autofactor_runtime_contract_catalog,
@@ -88,12 +84,11 @@ pub use autofactor::{
     domain_seed_candidates, evaluate_named_factor, evaluate_reprice_pilot_selection,
     fit_reprice_pilot_selection, format_autofactor_reports, mine_autofactors,
     mine_domain_autofactors_from_v2, mine_domain_autofactors_from_v2_with_guidance,
-    mine_domain_autofactors_from_v2_with_mcts_plan, split_reprice_rows_by_event_cohort,
-    AutoFactorDecision, AutoFactorError, AutoFactorMatrix, AutoFactorOptions, AutoFactorReport,
-    AutoFactorRuntimeContractCatalog, AutoFactorRuntimeFormulaBlocker,
-    AutoFactorRuntimeInputContract, AutoFactorTargetContract, AutoFactorV2Target, FactorExpr,
-    LlmMutationSpec, LlmPriorSpec, LlmProbabilityBlendSpec, NamedFactorExpr, RepricePilotMetrics,
-    RepricePilotSelection,
+    split_reprice_rows_by_event_cohort, AutoFactorDecision, AutoFactorError, AutoFactorMatrix,
+    AutoFactorOptions, AutoFactorReport, AutoFactorRuntimeContractCatalog,
+    AutoFactorRuntimeFormulaBlocker, AutoFactorRuntimeInputContract, AutoFactorTargetContract,
+    AutoFactorV2Target, FactorExpr, LlmMutationSpec, LlmPriorSpec, LlmProbabilityBlendSpec,
+    NamedFactorExpr, RepricePilotMetrics, RepricePilotSelection,
 };
 pub use factors_v2::SettlementProbabilityTimeCohort;
 pub use factors_v2::{
