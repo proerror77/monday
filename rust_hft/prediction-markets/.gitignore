@@ -1,8 +1,7 @@
 # Rust
 /target/
 
-# Local Python artifacts can still be produced by editors and third-party
-# tooling; the product CI rejects them if they are ever tracked.
+# Python caches and virtual environments are local artifacts.
 __pycache__/
 *.py[cod]
 .pytest_cache/

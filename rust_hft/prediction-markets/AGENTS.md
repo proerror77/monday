@@ -28,7 +28,7 @@ product or execution authority.
 
 Former standalone `deployment` and `infra` material is preserved only under
 `docs/archive/standalone-operations`. It is not a Monday deployment entrypoint.
-This module has no nested workflow authority and no Python compatibility lane.
+This module has no nested workflow authority.
 Do not restore either tree to the module root without an explicit architecture
 and security review.
 

@@ -13,8 +13,9 @@ names are compatibility identifiers; new crates and entrypoints use functional
 Monday names.
 
 The durable runtime, research plane, data diagnostics, training, evaluation, and
-operator utilities are Rust. TypeScript is limited to `ploy-frontend`. There is
-no Python compatibility lane and no nested historical workflow authority.
+operator utilities are Rust today. New code can also use Python
+([ADR-0006](../../docs/architecture/ADR-0006-python-allowed.md)). TypeScript is
+limited to `ploy-frontend`. There is no nested historical workflow authority.
 
 The authoritative prediction-research LoopRun and binary-probability model are
 implemented in `crates/ploy-research`. The LoopRun owns bounded proposal evidence;
