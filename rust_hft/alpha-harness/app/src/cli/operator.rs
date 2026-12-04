@@ -926,4 +926,49 @@ mod tests {
         ])
         .is_ok());
     }
+
+    #[test]
+    fn parses_mission_campaign_study_propose_with_optional_target_research_plan() {
+        let base = [
+            "alpha-harness",
+            "mission",
+            "campaign-study-propose",
+            "--parent-submission",
+            "submission.json",
+            "--parent-result",
+            "result.json",
+            "--parent-settlement",
+            "settlement.json",
+            "--parent-control",
+            "control.json",
+            "--study-id",
+            "study-1",
+            "--output",
+            "proposal.json",
+            "--research-plan-output",
+            "target-plan.json",
+        ];
+        let cli = Cli::try_parse_from(base).unwrap();
+        let Command::Mission {
+            command: MissionCommand::CampaignStudyPropose(args),
+        } = cli.command
+        else {
+            panic!("expected mission campaign-study-propose");
+        };
+        assert!(args.target_research_plan.is_none());
+
+        let mut with_plan = base.to_vec();
+        with_plan.extend(["--target-research-plan", "candidate-root-plan.json"]);
+        let cli = Cli::try_parse_from(with_plan).unwrap();
+        let Command::Mission {
+            command: MissionCommand::CampaignStudyPropose(args),
+        } = cli.command
+        else {
+            panic!("expected mission campaign-study-propose");
+        };
+        assert_eq!(
+            args.target_research_plan,
+            Some(PathBuf::from("candidate-root-plan.json"))
+        );
+    }
 }
