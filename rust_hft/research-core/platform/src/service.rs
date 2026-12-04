@@ -58,8 +58,6 @@ pub struct ServiceConfig {
     pub lease_ms: i64,
     pub agent_api: Option<crate::agent_api::AgentApiConfig>,
     #[serde(default)]
-    pub ontology_gateway: Option<crate::ontology::gateway::OntologyGatewayConfig>,
-    #[serde(default)]
     pub attempt_identity: Option<crate::artifact_identity::AttemptIdentityConfig>,
     #[serde(default)]
     pub terminal_retirement: crate::retirement::RetirementConfig,

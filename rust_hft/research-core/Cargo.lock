@@ -2371,16 +2371,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hft-ontology-schema"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "serde",
- "serde_json",
- "sha2 0.10.9",
-]
-
-[[package]]
 name = "hft-ports"
 version = "0.1.0"
 dependencies = [
@@ -2487,7 +2477,6 @@ dependencies = [
  "anyhow",
  "ed25519-dalek",
  "hft-cex-research-input",
- "hft-ontology-schema",
  "hft-research-agent-contracts",
  "hft-research-worker-contracts",
  "serde",
