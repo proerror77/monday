@@ -22,49 +22,14 @@ hft-research-worker-io = { path = "../worker-io", optional = true }
 ed25519-dalek = { version = "=3.0.0", features = ["alloc"], optional = true }
 tokio = { workspace = true, optional = true, features = ["rt-multi-thread", "macros", "time", "signal", "net", "process", "io-util", "io-std"] }
 reqwest = { workspace = true, optional = true, features = ["rustls-tls", "json"] }
-axum = { workspace = true, optional = true }
 rustix = { version = "0.38", features = ["fs"], optional = true }
 tokio-util = { version = "0.7", features = ["io"], optional = true }
-futures-util = { version = "0.3", optional = true }
-getrandom = { version = "=0.2.17", optional = true }
-jsonwebtoken = { version = "=9.3.1", optional = true, default-features = false }
-# PG only: the umbrella crate resolves unused MySQL/RSA and SQLite drivers.
-sqlx-core = { version = "=0.8.6", optional = true, default-features = false, features = ["_rt-tokio", "_tls-rustls-ring-webpki", "json"] }
-sqlx-postgres = { version = "=0.8.6", optional = true, default-features = false, features = ["json"] }
 
 [features]
 default = []
-control = ["dep:hmac", "dep:chrono", "dep:tokio", "dep:reqwest", "dep:rustix", "dep:tokio-util", "dep:base64", "tokio/fs", "reqwest/stream", "dep:hft-research-worker-io", "dep:sqlx-core", "dep:sqlx-postgres", "dep:axum", "dep:tempfile", "dep:getrandom", "native-admission", "release-verification", "researcher-verification"]
 native-admission = ["dep:ed25519-dalek"]
 release-verification = ["dep:ed25519-dalek"]
-researcher-verification = ["release-verification"]
-publisher = ["dep:hmac", "dep:roxmltree", "dep:chrono", "control", "dep:rustix", "dep:tokio-util", "dep:tempfile", "dep:jsonwebtoken", "tokio/fs", "reqwest/stream"]
-gateway = ["control", "dep:rustix", "dep:tokio-util", "dep:futures-util", "tokio/fs", "reqwest/stream"]
-
-[[bin]]
-name = "research-orchestrator"
-path = "src/bin/research-orchestrator.rs"
-required-features = ["control"]
-
-[[bin]]
-name = "researchctl"
-path = "src/bin/researchctl.rs"
-required-features = ["control"]
-
-[[bin]]
-name = "research-prepare"
-path = "src/bin/research-prepare.rs"
-required-features = ["control"]
-
-[[bin]]
-name = "research-session"
-path = "src/bin/research-session.rs"
-required-features = ["control"]
-
-[[bin]]
-name = "research-artifact-gateway"
-path = "src/bin/research-artifact-gateway.rs"
-required-features = ["gateway"]
+publisher = ["dep:hmac", "dep:roxmltree", "dep:chrono", "dep:base64", "dep:tokio", "dep:reqwest", "dep:rustix", "dep:tokio-util", "dep:tempfile", "dep:hft-research-worker-io", "tokio/fs", "reqwest/stream", "release-verification"]
 
 [[bin]]
 name = "research-release-publisher"
@@ -76,13 +41,7 @@ name = "research-release-capability"
 path = "src/bin/research-release-capability.rs"
 required-features = ["publisher"]
 
-[[bin]]
-name = "research-release-capability-broker"
-path = "src/bin/research-release-capability-broker.rs"
-required-features = ["publisher"]
-
 [dev-dependencies]
-hft-research-agent-improvement = { path = "../agent-improvement" }
 tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }
 
@@ -110,7 +69,6 @@ serde = { version = "1.0", features = ["derive", "rc"] }
 sha2 = "0.10"
 tokio = { version = "1.0", default-features = false }
 reqwest = { version = "0.12", default-features = false }
-axum = "0.7"
 serde_json = "1.0"
 
 [profile.dev]

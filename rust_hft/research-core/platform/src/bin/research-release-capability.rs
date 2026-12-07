@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Exchange job identity for a bounded source/Build capability. Never mint one.
 use anyhow::{bail, ensure, Context, Result};
 use std::{

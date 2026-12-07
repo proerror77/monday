@@ -1673,9 +1673,6 @@ impl VerifiedPublishedBuildRelease {
     pub fn artifact(&self) -> &BuildArtifact {
         self.verified.artifact()
     }
-    pub(crate) fn verified(&self) -> &crate::release::VerifiedBuildRelease {
-        &self.verified
-    }
 }
 
 pub async fn read_build_release(
@@ -1846,10 +1843,9 @@ impl SignedImportAdmission {
         Ok(&self.admission)
     }
 }
-/// Signature-verified independent approval; only its owner may project it to PG.
+/// Signature-verified independent approval.
 pub struct VerifiedImportAdmission {
     signed: SignedImportAdmission,
-    envelope_sha256: String,
 }
 impl VerifiedImportAdmission {
     pub fn from_signed(signed: SignedImportAdmission, policy: &PublisherPolicy) -> Result<Self> {
@@ -1863,37 +1859,11 @@ impl VerifiedImportAdmission {
                 && valid_digest(&a.publication_proof_sha256),
             "exact independent admission selectors required"
         );
-        let envelope_sha256 = identity(&signed)?;
-        Ok(Self {
-            signed,
-            envelope_sha256,
-        })
+        identity(&signed)?;
+        Ok(Self { signed })
     }
     pub fn admission(&self) -> &ImportAdmission {
         &self.signed.admission
-    }
-    pub(crate) fn envelope_sha256(&self) -> &str {
-        &self.envelope_sha256
-    }
-    pub(crate) fn document(&self) -> Result<Value> {
-        Ok(serde_json::to_value(&self.signed)?)
-    }
-    pub(crate) fn validate_release(
-        &self,
-        published: &VerifiedPublishedBuildRelease,
-        now: i64,
-    ) -> Result<()> {
-        let receipt = &published.verified().signed().receipt;
-        self.admission().validate(
-            &receipt.build_sha256,
-            receipt
-                .image
-                .rsplit_once("@sha256:")
-                .context("pinned import image")?
-                .1,
-            &receipt.publication_readback_sha256,
-            now,
-        )
     }
 }
 pub fn read_import_admission(
@@ -1952,6 +1922,7 @@ fn completed_producer(
     Ok(())
 }
 // Issuance binds current main. Later import binds the signed original identities.
+#[cfg(test)]
 fn recheck_import_authority(
     mut read: impl FnMut(&str) -> Result<Value>,
     proof: &PublicationProof,
@@ -1995,75 +1966,6 @@ fn recheck_import_authority(
         );
     }
     Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "control-plane wall-clock boundary"
-)]
-pub async fn import_oss_build(
-    root: &Path,
-    build: &str,
-    image: &str,
-    proof_id: &str,
-    policy: &PublisherPolicy,
-    store: &ReleaseGateway,
-    ledger: &crate::postgres::Ledger,
-    admission_path: &Path,
-) -> Result<String> {
-    store
-        .oss
-        .as_ref()
-        .context("ACK import requires OSS")?
-        .require_reader()?;
-    let admission = read_import_admission(admission_path, policy)?;
-    admission.admission().validate(
-        build,
-        image,
-        proof_id,
-        chrono::Utc::now().timestamp_millis(),
-    )?;
-    let published = read_build_release(build, image, proof_id, &policy.trust, store).await?;
-    let prefix = format!("research/builds/{build}/releases/{image}/{proof_id}");
-    let proof: PublicationProof = store
-        .get_json(&format!("{prefix}/release-proof.json"))
-        .await?;
-    ensure!(
-        identity(&proof)? == proof_id
-            && proof.producer.repository == policy.trust.repository
-            && proof.producer.workflow_path == policy.trust.producer_workflow_path
-            && proof.software_producer.repository == policy.trust.repository
-            && matches!(
-                proof.software_producer.workflow_path.as_str(),
-                ".github/workflows/ploy-ci.yml" | ".github/workflows/acr-publish.yml"
-            )
-            && proof.software_producer.source_sha == proof.source.code_commit
-            && proof.producer.source_sha == proof.source.code_commit
-            && policy.image_repositories.values().any(|repo| proof
-                .image
-                .rsplit_once("@sha256:")
-                .map(|(r, _)| r)
-                == Some(repo.as_str())),
-        "foreign import producer/workflow/image"
-    );
-    recheck_import_authority(
-        |path| api(root, &policy.trust.repository, path, false),
-        &proof,
-    )?;
-    let admission = read_import_admission(admission_path, policy)?;
-    admission.admission().validate(
-        build,
-        image,
-        proof_id,
-        chrono::Utc::now().timestamp_millis(),
-    )?;
-    let id = ledger.register_build(&published, &admission).await?;
-    ensure!(
-        ledger.build_artifact(&id).await? == *published.artifact(),
-        "ACK PG Build readback mismatch"
-    );
-    Ok(id)
 }
 
 #[cfg(test)]

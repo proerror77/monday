@@ -619,7 +619,18 @@ for path in "${paths[@]}"; do
       select_all_ploy_jobs
       continue
       ;;
-    .github/scripts/test-clickhouse-preparation.sh|.github/scripts/test-rust-workspaces.sh|.github/scripts/test-rust-docker-workspaces.rb)
+    .github/scripts/test-clickhouse-preparation.sh)
+      if git -C "$repo_root" ls-files --error-unmatch -- "$path" >/dev/null 2>&1; then
+        printf 'retired CI script remains tracked: %s\n' "$path" >&2
+        exit 2
+      fi
+      select_job ci/research-foundation
+      select_job ci/ci-contracts
+      select_job ploy/workflow-lint
+      [[ $event == pull_request ]] && select_job ploy/commit-hygiene
+      continue
+      ;;
+    .github/scripts/test-rust-workspaces.sh|.github/scripts/test-rust-docker-workspaces.rb)
       select_job ci/research-foundation
       select_job ci/ci-contracts
       select_job ploy/workflow-lint
@@ -741,9 +752,12 @@ for path in "${paths[@]}"; do
       continue
       ;;
     .github/actions/sqlx-cli-tool/*|.github/scripts/sqlx-cli-tool.sh|.github/scripts/test-sqlx-cli-tool.sh|.github/scripts/verify-sqlx-cli-postgres.sh)
+      if git -C "$repo_root" ls-files --error-unmatch -- "$path" >/dev/null 2>&1; then
+        printf 'retired SQLx CI path remains tracked: %s\n' "$path" >&2
+        exit 2
+      fi
       select_job ci/ci-contracts
       select_job ploy/workflow-lint
-      select_job ploy/sqlx-cli-equivalence
       [[ $event == pull_request ]] && select_job ploy/commit-hygiene
       continue
       ;;
@@ -820,6 +834,15 @@ for path in "${paths[@]}"; do
         exit 2
       fi
       select_job ci/deployment-artifacts
+      continue
+      ;;
+    deployment/aliyun/research/foundation/*)
+      if git -C "$repo_root" ls-files --error-unmatch -- "$path" >/dev/null 2>&1; then
+        printf 'retired research foundation path remains tracked: %s\n' "$path" >&2
+        exit 2
+      fi
+      select_job ci/research-foundation
+      select_job ploy/safety-scans
       continue
       ;;
     deployment/aliyun/research/k8s/*)
