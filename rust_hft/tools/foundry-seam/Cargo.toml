@@ -1,0 +1,49 @@
+[package]
+workspace = "../../runtime"
+name = "hft-foundry-seam"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+publish = false
+description = "External read-only Foundry seam exporter, pull-based governance executor, and offline bundle/envelope signer."
+
+[lib]
+name = "hft_foundry_seam"
+path = "src/lib.rs"
+
+[[bin]]
+name = "monday-export-manifests"
+path = "src/bin/monday-export-manifests.rs"
+
+[[bin]]
+name = "monday-executor"
+path = "src/bin/monday-executor.rs"
+
+[[bin]]
+name = "monday-bundle-sign"
+path = "src/bin/monday-bundle-sign.rs"
+
+[dependencies]
+chrono = { workspace = true, features = ["serde"] }
+clap = { workspace = true, features = ["derive"] }
+ed25519-dalek = { workspace = true }
+getrandom = "0.2"
+hex = { workspace = true }
+hft-fs-safety = { path = "../../shared/fs-safety" }
+hft-governance-contracts = { path = "../../governance-contracts" }
+shared_config = { package = "hft-shared-config", path = "../../shared/config" }
+regex = "1"
+reqwest = { workspace = true, features = ["json", "rustls-tls"] }
+rust_decimal = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+url = "2"
+
+[dev-dependencies]
+axum = { workspace = true }
+tempfile = "3"
+
+[lints]
+workspace = true

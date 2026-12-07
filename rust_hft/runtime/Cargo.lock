@@ -2597,6 +2597,44 @@ dependencies = [
 ]
 
 [[package]]
+name = "hft-foundry-seam"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "clap",
+ "ed25519-dalek 3.0.0",
+ "getrandom 0.2.17",
+ "hex",
+ "hft-fs-safety",
+ "hft-governance-contracts",
+ "hft-shared-config",
+ "regex",
+ "reqwest 0.12.28",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "hft-fs-safety"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "libc",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "hft-governance-contracts"
 version = "0.1.0"
 dependencies = [
