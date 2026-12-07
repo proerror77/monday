@@ -21,24 +21,35 @@ use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
 const MAX_RESULT_BUNDLE_BYTES: u64 = 1024 * 1024 * 1024;
 
 pub fn ensure_real_directory(path: &Path, label: &str) -> anyhow::Result<()> {
-    hft_fs_safety::ensure_real_directory(path)
-        .map_err(|error| match error {
-            hft_fs_safety::FsSafetyError::SymlinkRejected(rejected) => anyhow::anyhow!(
-                "{label} directory cannot be a symbolic link: {}",
-                rejected.display()
-            ),
-            hft_fs_safety::FsSafetyError::NotDirectory(rejected) => {
-                anyhow::anyhow!("{label} path must be a directory: {}", rejected.display())
-            }
-            other => anyhow::Error::new(other),
-        })
-        .with_context(|| format!("ensure {label} directory {}", path.display()))
+    hft_fs_safety::ensure_real_directory(path).map_err(|error| match error {
+        hft_fs_safety::FsSafetyError::SymlinkRejected(rejected) => anyhow::anyhow!(
+            "{label} directory cannot be a symbolic link: {}",
+            rejected.display()
+        ),
+        hft_fs_safety::FsSafetyError::NotDirectory(rejected) => {
+            anyhow::anyhow!("{label} path must be a directory: {}", rejected.display())
+        }
+        other => anyhow::Error::new(other)
+            .context(format!("ensure {label} directory {}", path.display())),
+    })
 }
 
 pub fn temporary_output_file(path: &Path, prefix: &str) -> anyhow::Result<tempfile::NamedTempFile> {
     let policy = WritePolicy::default().with_create_parent(true);
-    hft_fs_safety::create_temp_sibling(path, prefix, policy)
-        .with_context(|| format!("create private temporary output for {}", path.display()))
+    hft_fs_safety::create_temp_sibling(path, prefix, policy).map_err(|error| match error {
+        hft_fs_safety::FsSafetyError::SymlinkRejected(rejected) => anyhow::anyhow!(
+            "temporary output parent directory cannot be a symbolic link: {}",
+            rejected.display()
+        ),
+        hft_fs_safety::FsSafetyError::NotDirectory(rejected) => anyhow::anyhow!(
+            "temporary output parent path must be a directory: {}",
+            rejected.display()
+        ),
+        other => anyhow::Error::new(other).context(format!(
+            "create private temporary output for {}",
+            path.display()
+        )),
+    })
 }
 
 pub fn ensure_output_path_is_not_symlink(path: &Path, label: &str) -> anyhow::Result<()> {

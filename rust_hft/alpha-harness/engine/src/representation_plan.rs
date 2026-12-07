@@ -143,11 +143,11 @@ fn implementation_sources(tool: RepresentationToolV1) -> Vec<(&'static str, &'st
         source!("../../../research-core/manifest/src/sequence.rs"),
         source!("../../../research-core/manifest/src/market_encoder.rs"),
         source!("../../../research-core/manifest/src/prepared_market.rs"),
-        source!("../../../research-core/manifest/src/mlp_training.rs"),
-        source!("../../../research-core/manifest/src/model.rs"),
-        source!("../../../research-core/manifest/src/model/holding.rs"),
-        source!("../../../research-core/manifest/src/model/prepared.rs"),
-        source!("../../../research-core/manifest/src/model/numerical.rs"),
+        source!("../../../shared/model-runtime/src/mlp_training.rs"),
+        source!("../../../shared/model-runtime/src/model.rs"),
+        source!("../../../shared/model-runtime/src/model/holding.rs"),
+        source!("../../../shared/model-runtime/src/model/prepared.rs"),
+        source!("../../../shared/model-runtime/src/model/numerical.rs"),
         source!("../../../research-core/cex-input/src/lib.rs"),
         source!("../../../research-core/cex-input/src/campaign.rs"),
         source!("../../../research-core/cex-input/src/data.rs"),
@@ -1382,8 +1382,8 @@ mod tests {
     #[test]
     fn review_mlp_contract_manifest_module_invalidates_registered_tool_identities() {
         assert_mlp_contract_identity_bound(
-            "../../../research-core/manifest/src/mlp_training.rs",
-            include_bytes!("../../../research-core/manifest/src/mlp_training.rs"),
+            "../../../shared/model-runtime/src/mlp_training.rs",
+            include_bytes!("../../../shared/model-runtime/src/mlp_training.rs"),
         );
     }
 
