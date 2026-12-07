@@ -228,6 +228,12 @@ case $1 in
       printf 'Error: recovery parts contain no complete stream-coverage catalog\n' >&2
       exit 71
     fi
+    if [[ -e $SPOOL_DIR/.fixture-watchdog-timeout ]]; then
+      printf 'ERROR binance_lob_archiver: process watchdog exiting after market-data stall watchdog_seconds=%s\n' \
+        "${PROCESS_WATCHDOG_SECONDS:-unset}"
+      exit 75
+    fi
+    printf 'PROCESS_WATCHDOG_SECONDS=%s\n' "${PROCESS_WATCHDOG_SECONDS:-unset}" >>"$fixture_root/recover.env"
     [[ ! -e $RECOVERY_BACKUP_DIR ]] || exit 72
     mkdir "$RECOVERY_BACKUP_DIR"
     find "$SPOOL_DIR" -type f \( -name '*.jsonl.part' -o -name '*.zst.tmp' \) \
@@ -272,6 +278,7 @@ SHARD_ID=all
 SPOOL_DIR=$CANONICAL_SPOOL
 SNAPSHOT_LIMIT=5000
 ZSTD_TIMEOUT_SECONDS=60
+PROCESS_WATCHDOG_SECONDS=95
 OSS_BUCKET=monday-lob-apne1-1045353359
 OSS_ENDPOINT=oss-ap-northeast-1-internal.aliyuncs.com
 OSS_REGION=ap-northeast-1
@@ -551,6 +558,7 @@ fixture_drain >/dev/null
 [[ -f $attempt/recovery-input/part-2.jsonl.part && -f $attempt/recovery-input/part-2.jsonl.zst.tmp ]]
 [[ -d $attempt/spool.done && $(jq -r .result "$attempt/result.json") == passed ]]
 grep -Fq -- '--recover-parts-only' "$fixture/payload.calls"
+grep -Fxq 'PROCESS_WATCHDOG_SECONDS=95' "$fixture/recover.env"
 grep -Fq 'part-3.jsonl.zst' "$fixture/uploaded-files"
 grep -Fq 'part-900.jsonl.zst' "$fixture/uploaded-files"
 if command -v flock >/dev/null 2>&1 && ! declare -F flock >/dev/null; then
@@ -574,6 +582,27 @@ jq -e '.result == "failed" and (.message | contains("Error: recovery parts conta
 recover_log_sha=$(sha256sum "$recover_failed_attempt/recover.stderr" | awk '{print $1}')
 expect_rejected failed-recovery-request-replay fixture_resume
 [[ $(sha256sum "$recover_failed_attempt/recover.stderr" | awk '{print $1}') == "$recover_log_sha" ]]
+
+# Watchdog timeouts write tracing diagnostics to stdout before exit(75), and
+# detached recovery must forward PROCESS_WATCHDOG_SECONDS and retain that
+# stdout diagnostic in both recover.stderr and result.json.
+fixture_job 115 ready
+printf 'raw input\n' >"$fixture_job_dir/part-watchdog.jsonl.part"
+: >"$fixture_job_dir/.fixture-watchdog-timeout"
+fixture_resume >/dev/null
+watchdog_failed_attempt=$(fixture_attempt)
+expect_rejected recover-watchdog-timeout fixture_drain
+[[ -f $QUEUE_MARKET_ROOT/$RESUME_JOB_ID.failed/part-watchdog.jsonl.part ]]
+[[ $(stat -c %a "$watchdog_failed_attempt/recover.stderr") == 440 ]]
+grep -Fq 'process watchdog exiting after market-data stall watchdog_seconds=95' \
+  "$watchdog_failed_attempt/recover.stderr"
+jq -e '.result == "failed" and (.message | contains("process watchdog exiting after market-data stall watchdog_seconds=95"))' \
+  "$watchdog_failed_attempt/result.json" >/dev/null
+missing_watchdog_env="$fixture/missing-watchdog.env"
+grep -Fv 'PROCESS_WATCHDOG_SECONDS=' \
+  "$CONTROLLER_RELEASE_ROOT/$fixture_new_c/deployment/binance-lob-archiver-production-spot.env" \
+  >"$missing_watchdog_env"
+expect_rejected missing-watchdog-env load_allowlisted_env_args "$missing_watchdog_env" "$fixture/unused-spool"
 
 # Failure evidence is immutable.  Replaying a failed request reports the same
 # failure; only a new explicit request creates a separate attempt after repair.

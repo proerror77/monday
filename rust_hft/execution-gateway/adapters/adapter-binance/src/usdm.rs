@@ -30,7 +30,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
 };
 use std::time::Duration;
@@ -46,6 +46,7 @@ const REST_OPEN_ORDERS_PATH: &str = "/fapi/v1/openOrders";
 const REST_OPEN_ALGO_ORDERS_PATH: &str = "/fapi/v1/openAlgoOrders";
 const REST_ALGO_ORDER_PATH: &str = "/fapi/v1/algoOrder";
 const USER_STREAM_KEEPALIVE: Duration = Duration::from_secs(30 * 60);
+const PRIVATE_WS_PING_INTERVAL: Duration = Duration::from_secs(15);
 const DEFAULT_RECV_WINDOW: &str = "5000";
 
 #[derive(Debug, Clone)]
@@ -84,6 +85,7 @@ pub struct BinanceUsdMExecutionClient {
     order_records: std::sync::Mutex<HashMap<String, UsdMOrderRecord>>,
     listen_key: Option<String>,
     private_stream_connected: Arc<AtomicBool>,
+    last_heartbeat: Arc<AtomicU64>,
     resilient_executor: Option<Arc<ResilientExecutor>>,
     alert_callback: Option<AlertCallback>,
     shutdown_tx: Option<watch::Sender<bool>>,
@@ -505,13 +507,39 @@ fn parse_account_update_events(value: &Value) -> HftResult<Vec<ExecutionEvent>> 
     Ok(events)
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_private_stream(
+#[derive(Clone)]
+struct PrivateStreamHealth {
+    connected: Arc<AtomicBool>,
+    last_heartbeat: Arc<AtomicU64>,
+}
+
+impl PrivateStreamHealth {
+    fn mark_connected(&self) {
+        self.last_heartbeat
+            .store(hft_core::now_micros(), Ordering::Release);
+        self.connected.store(true, Ordering::Release);
+    }
+
+    fn mark_heartbeat(&self) {
+        self.last_heartbeat
+            .store(hft_core::now_micros(), Ordering::Release);
+    }
+
+    fn mark_disconnected(&self) {
+        self.connected.store(false, Ordering::Release);
+    }
+}
+
+struct UsdMPrivateStreamContext {
     http: HttpClient,
     signer: BinanceSigner,
     ws_base_url: String,
     event_tx: broadcast::Sender<ExecutionEvent>,
-    private_stream_connected: Arc<AtomicBool>,
+    health: PrivateStreamHealth,
+}
+
+async fn run_private_stream(
+    ctx: UsdMPrivateStreamContext,
     mut shutdown: watch::Receiver<bool>,
     mut socket: BinanceUsdMPrivateSocket,
     mut listen_key: String,
@@ -522,19 +550,34 @@ async fn run_private_stream(
         // `interval` emits immediately; consume that tick so the first keepalive is 30 minutes
         // after creation rather than an unnecessary second request during startup.
         keepalive.tick().await;
+        let mut ping_interval = tokio::time::interval(PRIVATE_WS_PING_INTERVAL);
+        ping_interval.tick().await;
         loop {
             tokio::select! {
                 changed = shutdown.changed() => {
                     if changed.is_err() || *shutdown.borrow() {
-                        private_stream_connected.store(false, Ordering::Release);
+                        ctx.health.mark_disconnected();
                         return;
                     }
                 }
+                _ = ping_interval.tick() => {
+                    if socket
+                        .send(tokio_tungstenite::tungstenite::Message::Ping(
+                            Vec::new().into(),
+                        ))
+                        .await
+                        .is_err()
+                    {
+                        warn!("Binance USD-M private WS ping failed");
+                        break;
+                    }
+                }
                 _ = keepalive.tick() => {
-                    if let Err(error) = keepalive_private_stream(&http, &signer, &listen_key).await {
+                    if let Err(error) = keepalive_private_stream(&ctx.http, &ctx.signer, &listen_key).await {
                         warn!(%error, "Binance USD-M private listenKey keepalive failed");
                         break;
                     }
+                    ctx.health.mark_heartbeat();
                 }
                 message = socket.next() => match message {
                     Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) => {
@@ -542,7 +585,7 @@ async fn run_private_stream(
                         let value = match serde_json::from_str::<Value>(&text) {
                             Ok(value) => value,
                             Err(error) => {
-                                emit_reconciliation(&event_tx, format!("Binance USD-M private event JSON invalid: {error}"));
+                                emit_reconciliation(&ctx.event_tx, format!("Binance USD-M private event JSON invalid: {error}"));
                                 break;
                             }
                         };
@@ -563,12 +606,13 @@ async fn run_private_stream(
                         };
                         match parsed {
                             Ok(events) => {
+                                ctx.health.mark_heartbeat();
                                 for event in events {
-                                    let _ = event_tx.send(event);
+                                    let _ = ctx.event_tx.send(event);
                                 }
                             }
                             Err(error) => {
-                                emit_reconciliation(&event_tx, format!("Binance USD-M private event requires reconciliation: {error}"));
+                                emit_reconciliation(&ctx.event_tx, format!("Binance USD-M private event requires reconciliation: {error}"));
                                 break;
                             }
                         }
@@ -577,6 +621,10 @@ async fn run_private_stream(
                         if socket.send(tokio_tungstenite::tungstenite::Message::Pong(payload)).await.is_err() {
                             break;
                         }
+                        ctx.health.mark_heartbeat();
+                    }
+                    Some(Ok(tokio_tungstenite::tungstenite::Message::Pong(_))) => {
+                        ctx.health.mark_heartbeat();
                     }
                     Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))) | None => {
                         break;
@@ -590,29 +638,29 @@ async fn run_private_stream(
             }
         }
         if *shutdown.borrow() {
-            private_stream_connected.store(false, Ordering::Release);
+            ctx.health.mark_disconnected();
             return;
         }
-        private_stream_connected.store(false, Ordering::Release);
-        let _ = event_tx.send(ExecutionEvent::ConnectionStatus {
+        ctx.health.mark_disconnected();
+        let _ = ctx.event_tx.send(ExecutionEvent::ConnectionStatus {
             connected: false,
             timestamp: hft_core::now_micros(),
         });
         emit_reconciliation(
-            &event_tx,
+            &ctx.event_tx,
             "Binance USD-M private stream disconnected; open orders and positions require reconciliation",
         );
         loop {
             if *shutdown.borrow() {
                 return;
             }
-            match start_private_stream(&http, &signer, &ws_base_url).await {
+            match start_private_stream(&ctx.http, &ctx.signer, &ctx.ws_base_url).await {
                 Ok((new_socket, new_listen_key)) => {
                     socket = new_socket;
                     listen_key = new_listen_key;
-                    private_stream_connected.store(true, Ordering::Release);
+                    ctx.health.mark_connected();
                     backoff = Duration::from_millis(100);
-                    let _ = event_tx.send(ExecutionEvent::ConnectionStatus {
+                    let _ = ctx.event_tx.send(ExecutionEvent::ConnectionStatus {
                         connected: true,
                         timestamp: hft_core::now_micros(),
                     });
@@ -1118,6 +1166,7 @@ impl BinanceUsdMExecutionClient {
             order_records: std::sync::Mutex::new(HashMap::new()),
             listen_key: None,
             private_stream_connected: Arc::new(AtomicBool::new(false)),
+            last_heartbeat: Arc::new(AtomicU64::new(0)),
             resilient_executor: None,
             alert_callback: None,
             shutdown_tx: None,
@@ -1682,16 +1731,22 @@ impl ExecutionClient for BinanceUsdMExecutionClient {
             let (socket, listen_key) =
                 start_private_stream(&http, &signer, &self.ws_base_url).await?;
             self.listen_key = Some(listen_key.clone());
-            self.private_stream_connected.store(true, Ordering::Release);
+            let stream_health = PrivateStreamHealth {
+                connected: Arc::clone(&self.private_stream_connected),
+                last_heartbeat: Arc::clone(&self.last_heartbeat),
+            };
+            stream_health.mark_connected();
             self.connected = true;
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
             self.shutdown_tx = Some(shutdown_tx);
             tokio::spawn(run_private_stream(
-                http,
-                signer,
-                self.ws_base_url.clone(),
-                event_tx,
-                Arc::clone(&self.private_stream_connected),
+                UsdMPrivateStreamContext {
+                    http,
+                    signer,
+                    ws_base_url: self.ws_base_url.clone(),
+                    event_tx,
+                    health: stream_health,
+                },
                 shutdown_rx,
                 socket,
                 listen_key,
@@ -1710,6 +1765,7 @@ impl ExecutionClient for BinanceUsdMExecutionClient {
         }
         self.private_stream_connected
             .store(false, Ordering::Release);
+        self.last_heartbeat.store(0, Ordering::Release);
         self.listen_key = None;
         self.event_tx = None;
         self.private_event_receiver
@@ -1726,7 +1782,7 @@ impl ExecutionClient for BinanceUsdMExecutionClient {
                 && (!uses_exchange_api(self.mode)
                     || self.private_stream_connected.load(Ordering::Acquire)),
             latency_ms: Some(1.0),
-            last_heartbeat: hft_core::now_micros(),
+            last_heartbeat: self.last_heartbeat.load(Ordering::Acquire),
         }
     }
 }
@@ -2589,5 +2645,84 @@ mod tests {
         assert!(requests[2].starts_with("DELETE /fapi/v1/order?"));
         assert!(requests[3].starts_with("DELETE /fapi/v1/algoOrder?"));
         assert!(requests[3].contains("algoId=9002"));
+    }
+
+    #[tokio::test]
+    async fn health_tracks_real_private_stream_heartbeat_without_fabricating() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            ws.send(tokio_tungstenite::tungstenite::Message::Ping(
+                vec![9, 8].into(),
+            ))
+            .await
+            .unwrap();
+            let pong = ws.next().await.unwrap().unwrap();
+            assert!(matches!(
+                pong,
+                tokio_tungstenite::tungstenite::Message::Pong(payload) if payload.as_ref() == [9, 8]
+            ));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+
+        let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+            .await
+            .unwrap();
+        let http = HttpClient::new(HttpClientConfig {
+            base_url: "http://127.0.0.1:1".to_string(),
+            timeout_ms: 500,
+            user_agent: "usdm-hb-test".to_string(),
+        })
+        .unwrap();
+        let signer = BinanceSigner::new(BinanceCredentials::new("k".to_string(), "s".to_string()));
+        let (event_tx, _) = broadcast::channel(16);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let mut client = BinanceUsdMExecutionClient::new(config(ExecutionMode::Testnet));
+        assert_eq!(client.health().await.last_heartbeat, 0);
+        assert!(!client.health().await.connected);
+
+        client.connected = true;
+        client
+            .private_stream_connected
+            .store(true, Ordering::Release);
+        client.last_heartbeat.store(200, Ordering::Release);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert_eq!(client.health().await.last_heartbeat, 200);
+
+        let task = tokio::spawn(run_private_stream(
+            UsdMPrivateStreamContext {
+                http,
+                signer,
+                ws_base_url: format!("ws://{addr}"),
+                event_tx,
+                health: PrivateStreamHealth {
+                    connected: Arc::clone(&client.private_stream_connected),
+                    last_heartbeat: Arc::clone(&client.last_heartbeat),
+                },
+            },
+            shutdown_rx,
+            socket,
+            "listen-key".to_string(),
+        ));
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while client.health().await.last_heartbeat == 200 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("private WS ping/pong must advance last_heartbeat");
+
+        let updated = client.health().await;
+        assert!(updated.connected);
+        assert!(updated.last_heartbeat > 200);
+
+        let _ = shutdown_tx.send(true);
+        let _ = task.await;
+        server.await.unwrap();
+        assert!(!client.health().await.connected);
     }
 }
