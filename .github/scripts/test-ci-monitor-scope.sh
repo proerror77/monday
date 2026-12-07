@@ -31,7 +31,7 @@ ancestors = lambda do |id|
   Array(prediction.fetch(id)['needs']).flat_map { |parent| [parent] + ancestors.call(parent) }.uniq
 end
 %w[workflow-lint commit-hygiene rust-format safety-scans audit rust-runner-lean
-   rust-runner-full rust-market-data rust-research-heavy
+   rust-runner-full rust-market-data
    strategy-config-contracts sqlx-cli-equivalence].each do |id|
   abort "#{id} waits for publication history" if ancestors.call(id).include?('research-image-scope')
 end
@@ -81,7 +81,7 @@ for probe in true false '' invalid; do
     if [[ $probe == true && $event == workflow_dispatch ]]; then
       [[ $code == 0 && ! -e $called ]]
       grep -Fqx 'jobs=,ploy/workflow-lint,ploy/research-image-binaries,ploy/research-image-smoke,' "$output"
-      grep -Fqx 'research_product=cex-runner,controller,prediction-runner' "$output"
+      grep -Fqx 'research_product=cex-runner,controller' "$output"
       grep -Fqx selection_complete=true "$output"
     elif [[ $probe == false || -z $probe ]]; then
       [[ $code == 0 ]]

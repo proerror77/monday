@@ -25,7 +25,7 @@ assert_source() {
   shift 2
   local output="$tmp_dir/$name.out"
   "$selector" "$@" --output "$output"
-  local products=cex-runner,controller,prediction-runner published=none
+  local products=cex-runner,controller published=none
   case "$name" in
     automated) published=$products ;;
     manual-rebuild) products=cex-runner; published=cex-runner ;;

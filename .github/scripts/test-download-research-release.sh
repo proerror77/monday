@@ -42,7 +42,7 @@ case "$endpoint" in
     jq -n --arg conclusion "$conclusion" '{jobs:[]},{jobs:[{id:567,name:"Research image binaries",run_id:1234,run_attempt:2,status:"completed",conclusion:$conclusion}]}' ;;
   */runs/1234/artifacts\?*)
     expired=false; if [[ $mode == expired ]]; then expired=true; fi
-    jq -n --arg sha "$sha" --argjson expired "$expired" '{artifacts:[]},{artifacts:[{id:987,name:("research-image-release-"+$sha+"-cex-runner,controller,prediction-runner"),expired:$expired,workflow_run:{id:1234,head_sha:$sha},size_in_bytes:4096}]}' ;;
+    jq -n --arg sha "$sha" --argjson expired "$expired" '{artifacts:[]},{artifacts:[{id:987,name:("research-image-release-"+$sha+"-cex-runner,controller"),expired:$expired,workflow_run:{id:1234,head_sha:$sha},size_in_bytes:4096}]}' ;;
   */artifacts/987/zip) cat "$MOCK_WORK/release.zip" ;;
   */jobs/567) printf '%s\n' '{run_id:1234,run_attempt:2,status:"completed",conclusion:"success"}' | jq -R 'fromjson' ;;
   *) echo 'unexpected mock API endpoint' >&2; exit 1 ;;

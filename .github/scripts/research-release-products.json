@@ -10,13 +10,6 @@
       "clickhouse-analytics-materializer",
       "monday-cex-prepare"
     ],
-    "prediction-runner": [
-      "monday-prediction-research",
-      "monday-prediction-evaluator",
-      "monday-prediction-snapshot",
-      "monday-prediction-worker",
-      "monday-prediction-operator"
-    ],
     "controller": [
       "alpha-harness"
     ]
@@ -63,32 +56,6 @@
       "features": "",
       "binaries": [
         "monday-cex-prepare"
-      ]
-    },
-    {
-      "manifest": "prediction-markets/Cargo.toml",
-      "package": "ploy-research",
-      "features": "db",
-      "binaries": [
-        "monday-prediction-research",
-        "monday-prediction-evaluator",
-        "monday-prediction-snapshot"
-      ]
-    },
-    {
-      "manifest": "prediction-markets/Cargo.toml",
-      "package": "hft-prediction-research-worker",
-      "features": "",
-      "binaries": [
-        "monday-prediction-worker"
-      ]
-    },
-    {
-      "manifest": "prediction-markets/Cargo.toml",
-      "package": "hft-prediction-research-operator",
-      "features": "",
-      "binaries": [
-        "monday-prediction-operator"
       ]
     }
   ],

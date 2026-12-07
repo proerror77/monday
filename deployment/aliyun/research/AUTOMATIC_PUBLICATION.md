@@ -101,7 +101,6 @@ Each research product references its own existing environment:
 | --- | --- |
 | `cex-runner` | `monday-research-cex` |
 | `controller` | `monday-research-controller` |
-| `prediction-runner` | `monday-research-prediction` |
 
 Each environment permits exactly branch `main`, using a custom branch policy.
 The guard rejects reviewer, wait timer, and unknown rules in its environment
@@ -193,7 +192,7 @@ Run the estimator without cloud access:
 
 ```bash
 bash .github/scripts/research-publication-budget.sh estimate \
-  <exact-source-sha> cex-runner,controller,prediction-runner 744 estimate.json
+  <exact-source-sha> cex-runner,controller 744 estimate.json
 ```
 
 `MONDAY_RESEARCH_PUBLICATION_OPERATIONS_POLICY` is a public operating allowance

@@ -20,7 +20,7 @@ done
 [[ $(classify --job security/clippy-strict --research true) == backend=ack$'\n'profile=ci-rust ]]
 [[ $(bash "$classifier" --repository proerror77/monday --event schedule --job security/clippy-strict --research true) == backend=ack$'\n'profile=security-clippy-research ]]
 for job in ploy/research-image-binaries ploy/research-image-smoke ploy/rust-format \
-  ploy/rust-research-heavy acr/research-runner-binaries acr/research-publish acr/research-source-test; do
+  acr/research-runner-binaries acr/research-publish acr/research-source-test; do
   [[ $(classify --job "$job") == backend=ack$'\n'profile=* ]]
   if bash "$classifier" --repository proerror77/monday --event pull_request \
     --head-repository contributor/monday --job "$job" >"$temporary/output" 2>"$temporary/error"; then

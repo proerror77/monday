@@ -36,7 +36,6 @@ uuid.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-ploy-feed-loaders.workspace = true
 rust_decimal_macros.workspace = true
 serde_json.workspace = true
 sqlx-core.workspace = true

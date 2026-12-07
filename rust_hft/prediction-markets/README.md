@@ -17,10 +17,11 @@ operator utilities are Rust today. New code can also use Python
 ([ADR-0006](../../docs/architecture/ADR-0006-python-allowed.md)). There is no
 nested historical workflow authority.
 
-The authoritative prediction-research LoopRun and binary-probability model are
-implemented in `crates/ploy-research`. The LoopRun owns bounded proposal evidence;
-the Burn model owns only event-disjoint supervised training and out-of-sample
-probability metrics. Neither owns promotion or execution authority.
+The offline Rust prediction-research stack (`ploy-research`, `research-worker`,
+`research-operator`, `ploy-feed-loaders`, and SQL migrations) has been retired
+in favor of Python/PyTorch ([ADR-0006](../../docs/architecture/ADR-0006-python-allowed.md)).
+This workspace now retains only the slim live Polymarket market-tape recorder
+chain (`new-ploy-runner` -> `ploy-market-data`) until its cutover to `hft-collector`.
 
 ## Execution seam
 
@@ -51,12 +52,11 @@ OMS, reconciliation, and approval gates.
 
 ## Workspace layout
 
-- `apps/new-ploy-runner`: replay, backtest, dry-run, and market-recorder runner
-- `crates/ploy-*`: compatibility-named research, strategy, and market-data crates;
+- `apps/new-ploy-runner`: dry-run market-recorder and replay runner
+- `crates/ploy-*`: slim compatibility-named recorder, strategy-bundle, and market-data crates;
   order/account truth lives in `hft-oms-core` and `hft-portfolio-core`
-- `crates/research-worker`, `crates/research-operator`: governed prediction research binaries
 - `config`: retained strategy and deployment examples
-- `docs`: current module docs
+- `docs`: historical module docs
 
 ## Local development
 

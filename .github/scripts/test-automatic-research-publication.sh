@@ -6,8 +6,8 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 sha=1111111111111111111111111111111111111111
 jq -n --arg sha "$sha" '
-  ["cex-runner","controller","prediction-runner"] as $products
-  | {"cex-runner":"monday-research-cex",controller:"monday-research-controller","prediction-runner":"monday-research-prediction"} as $names
+  ["cex-runner","controller"] as $products
+  | {"cex-runner":"monday-research-cex",controller:"monday-research-controller"} as $names
   | {schema:"monday.automatic_research_publication.v1",repository_id:12,owner_id:34,subject_prefix:"repo:fixture/repo",
       products:($products | to_entries | map({key:.value,value:{name:$names[.value],environment_id:(.key+101)}}) | from_entries)} as $config
   | {source_sha:$sha,products:($products|join(",")),repository_name:"fixture/repo",run_id:56,run_attempt:1,config:$config,
@@ -21,7 +21,7 @@ jq -n --arg sha "$sha" '
         policy:{oss:{role_arn:("role/"+$p),publication_namespaces:["research/builds/","research/sources/"],subject:("repo:fixture/repo:environment:"+$names[$p])}}}]}
 ' > "$work/valid.json"
 jq -e -f "$script_dir/automatic-research-publication.jq" "$work/valid.json" > "$work/accepted.json"
-jq -e '.products==["cex-runner","controller","prediction-runner"] and (.environments|length)==3' "$work/accepted.json" >/dev/null
+jq -e '.products==["cex-runner","controller"] and (.environments|length)==2' "$work/accepted.json" >/dev/null
 for mutation in 'del(.oidc.include_claim_keys)' '.oidc={use_default:true,use_immutable_subject:false,sub_claim_prefix:"repo:fixture/repo"}'; do
   jq "$mutation" "$work/valid.json" > "$work/compatible.json"
   jq -e -f "$script_dir/automatic-research-publication.jq" "$work/compatible.json" > "$work/compatible-admission.json"
@@ -70,7 +70,8 @@ del(.oidc.use_default)
 .products=""
 .config.products.controller.environment_id=101
 .config.products.controller.environment_id=0
-del(.config.products["prediction-runner"])
+.products="prediction-runner"
+del(.config.products["controller"])
 .config.products.foreign={name:"foreign",environment_id:104}
 .environments=[]
 .environments[1]=.environments[0]
@@ -120,12 +121,12 @@ GH
 chmod +x "$work/bin/gh"
 export PATH="$work/bin:$PATH" TEST_BUNDLE="$work/valid.json" TEST_API_TRACE="$work/api.log"
 export GITHUB_REPOSITORY=fixture/repo GITHUB_REF=refs/heads/main GITHUB_RUN_ID=56 GITHUB_RUN_ATTEMPT=1
-export RUNNER_TEMP="$work/runner" SOURCE_SHA="$sha" PRODUCTS=cex-runner,controller,prediction-runner
+export RUNNER_TEMP="$work/runner" SOURCE_SHA="$sha" PRODUCTS=cex-runner,controller
 export MONDAY_RESEARCH_AUTOMATIC_PUBLICATION MONDAY_RESEARCH_RELEASE_POLICY
 MONDAY_RESEARCH_AUTOMATIC_PUBLICATION=$(cat "$work/config.json")
 MONDAY_RESEARCH_RELEASE_POLICY=$(cat "$work/policy.json")
 bash "$script_dir/read-automatic-research-publication.sh" "$PRODUCTS" "$sha" "$work/readback.json"
-jq -e '.run_id==56 and (.environments|length)==3' "$work/readback.json" >/dev/null
+jq -e '.run_id==56 and (.environments|length)==2' "$work/readback.json" >/dev/null
 for failure in deleted main-drift; do
   : > "$TEST_API_TRACE"
   if TEST_FAILURE="$failure" bash "$script_dir/read-automatic-research-publication.sh" "$PRODUCTS" "$sha" "$work/rejected.json" >/dev/null 2>&1; then exit 1; fi
@@ -193,7 +194,7 @@ export SOURCE_MATRIX
 SOURCE_MATRIX=$(sed -n 's/^matrix=//p' "$GITHUB_OUTPUT")
 : > "$GITHUB_OUTPUT"
 bash "$work/gate.sh"
-sed -n 's/^matrix=//p' "$GITHUB_OUTPUT" | jq -e '.include|length==3 and all(.[];has("environment_id") and has("environment_name"))' >/dev/null
+sed -n 's/^matrix=//p' "$GITHUB_OUTPUT" | jq -e '.include|length==2 and all(.[];has("environment_id") and has("environment_name"))' >/dev/null
 export EXPECTED_PRODUCT=controller EXPECTED_ENVIRONMENT_ID=102
 bash "$work/recheck.sh" >/dev/null
 rm "$RUNNER_TEMP/automatic-publication-admission.json" "$RUNNER_TEMP/automatic-publication-recheck.json"

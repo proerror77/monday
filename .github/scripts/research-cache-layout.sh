@@ -17,10 +17,9 @@ cache_recipes() {
        (.recipes | all(.[]; (.manifest as $manifest | $registry[0].workspaces | any(.manifest == $manifest)) and
          (.package | name) and (.features | type == "string") and
          (.binaries | type == "array" and length > 0 and all(.[];name))) | not) or
-       (.recipes | map(.manifest) | unique) != ["data-pipelines/Cargo.toml", "prediction-markets/Cargo.toml",
-         "research-core/Cargo.toml"]
+       (.recipes | map(.manifest) | unique) != ["data-pipelines/Cargo.toml", "research-core/Cargo.toml"]
     then error("unadmitted research cache catalog")
-    # Keep the existing fourth cache target and its external dependencies.
+    # Keep the platform cache target and its external dependencies.
     # This descriptor is for metadata cleanup only, never an image build recipe.
     else .recipes + [{manifest:"research-core/platform/Cargo.toml",
       package:"hft-research-platform",features:"publisher",

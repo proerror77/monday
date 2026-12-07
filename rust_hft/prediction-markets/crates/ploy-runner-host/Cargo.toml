@@ -10,7 +10,6 @@ description = "CLI host crate for the Ploy strategy runner"
 [features]
 default = ["lean-replay"]
 full = ["run-full"]
-lean-backtest = ["ploy-strategy-runtime/backtest-db"]
 lean-replay = ["ploy-strategy-runtime/replay"]
 run-full = ["ploy-strategy-runtime/full"]
 

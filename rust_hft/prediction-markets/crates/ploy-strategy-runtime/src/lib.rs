@@ -1,5 +1,3 @@
-#[cfg(feature = "backtest-db")]
-mod backtest;
 #[cfg(feature = "live")]
 mod live;
 #[cfg(feature = "db-recorder")]
@@ -7,15 +5,8 @@ mod recording;
 #[cfg(feature = "replay")]
 mod replay;
 
-#[cfg(feature = "backtest-db")]
-use backtest::run_backtest_entry;
 #[cfg(feature = "live")]
 use live::run_live_or_dry_run_entry;
-#[cfg(any(
-    not(feature = "backtest-db"),
-    not(feature = "live"),
-    not(feature = "replay")
-))]
 use ploy_strategy_bundles::StrategyLogic;
 use ploy_strategy_bundles::{FullConfig, RuntimeMode};
 #[cfg(feature = "replay")]
@@ -494,7 +485,6 @@ fn order_state_label(state: portfolio_core::prediction::OrderState) -> &'static 
     }
 }
 
-#[cfg(not(feature = "backtest-db"))]
 async fn run_backtest_entry(
     _config: &FullConfig,
     _symbols: &[String],
@@ -504,7 +494,9 @@ async fn run_backtest_entry(
     ploy_strategy_bundles::RuntimeResult,
     portfolio_core::prediction::TradingRuntimeSnapshot,
 ) {
-    eprintln!("Backtest mode requires the `backtest-db` feature");
+    eprintln!(
+        "Offline Rust prediction backtest is retired; use Python/PyTorch research (ADR-0006)"
+    );
     std::process::exit(1);
 }
 

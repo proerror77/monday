@@ -7,19 +7,17 @@ product=$(bash "$(dirname "${BASH_SOURCE[0]}")/research-release-products.sh" nor
 context=$(mktemp -d)
 trap 'rm -rf "$context"' EXIT
 source_sha=$(git -C "$root" rev-parse HEAD)
-for runner in cex-runner prediction-runner; do
-  if ! bash "$root/.github/scripts/research-release-products.sh" contains "$product" "$runner"; then continue; fi
-  runner_context="$context/$runner"
+if bash "$root/.github/scripts/research-release-products.sh" contains "$product" cex-runner; then
+  runner_context="$context/cex-runner"
   mkdir -p "$runner_context/research-bin"
   while IFS= read -r binary; do
     install -m 0755 "$release/research-bin/$binary" "$runner_context/research-bin/$binary"
-  done < <(bash "$root/.github/scripts/research-release-products.sh" binaries "$runner")
-  if [[ $runner == cex-runner ]]; then dockerfile=Dockerfile.research; else dockerfile=Dockerfile.prediction-research; fi
-  cp "$root/rust_hft/deployment/docker/$dockerfile" "$runner_context/Dockerfile"
-  image="monday-$runner-ci:$GITHUB_RUN_ID"
+  done < <(bash "$root/.github/scripts/research-release-products.sh" binaries cex-runner)
+  cp "$root/rust_hft/deployment/docker/Dockerfile.research" "$runner_context/Dockerfile"
+  image="monday-cex-runner-ci:$GITHUB_RUN_ID"
   docker build --target prebuilt --label "org.opencontainers.image.revision=$source_sha" -t "$image" "$runner_context"
-  bash "$root/.github/scripts/verify-research-product-image.sh" "$image" "$source_sha" "$release/research-bin" "$runner"
-done
+  bash "$root/.github/scripts/verify-research-product-image.sh" "$image" "$source_sha" "$release/research-bin" cex-runner
+fi
 if bash "$root/.github/scripts/research-release-products.sh" contains "$product" controller; then
 # Package the controller from the same verified binaries; this target contains
 # no Rust compiler. Its scripts and Job template come from this exact checkout.

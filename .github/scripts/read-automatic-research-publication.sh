@@ -17,8 +17,8 @@ printf '%s' "${MONDAY_RESEARCH_AUTOMATIC_PUBLICATION:-null}" > "$work/config.jso
 printf '%s' "${MONDAY_RESEARCH_RELEASE_POLICY:-null}" > "$work/policy.json"
 jq -e --arg products "$products" '
   .schema == "monday.automatic_research_publication.v1"
-  and ($products | split(",") | length > 0 and length <= 3 and . == (unique | sort)
-    and all(.[]; . == "cex-runner" or . == "controller" or . == "prediction-runner"))
+  and ($products | split(",") | length > 0 and length <= 2 and . == (unique | sort)
+    and all(.[]; . == "cex-runner" or . == "controller"))
 ' "$work/config.json" >/dev/null
 gh api --method GET "repos/$GITHUB_REPOSITORY" > "$work/repository.json"
 gh api --method GET "repos/$GITHUB_REPOSITORY/git/ref/heads/main" > "$work/main.json"
@@ -29,7 +29,7 @@ IFS=, read -r -a selected <<< "$products"
 for product in "${selected[@]}"; do
   name=$(jq -er --arg product "$product" '.products[$product].name' "$work/config.json")
   case "$product/$name" in
-    cex-runner/monday-research-cex|controller/monday-research-controller|prediction-runner/monday-research-prediction) ;;
+    cex-runner/monday-research-cex|controller/monday-research-controller) ;;
     *) echo 'unconfigured product environment' >&2; exit 1 ;;
   esac
   gh api --method GET "repos/$GITHUB_REPOSITORY/environments/$name" > "$work/environment.json"

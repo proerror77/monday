@@ -86,11 +86,11 @@ image inputs; changes to that COPY boundary must update the scope mapping.
 
 Research release v6 binds an exact product set to source, compiler/native inputs,
 producer run, attempt, job, owning lockfiles, and executable hashes. The catalog
-has three independently published images: CEX `research-runner`, Prediction
-`prediction-research-runner`, and CEX `campaign-cycle-controller`. A producer
-builds the union once; each image copies only its own executable subset and reads
-those exact bytes back from the registry. Prediction's Job uses
-`monday-prediction-worker`, not the CEX harness.
+has two independently published images: CEX `research-runner` and CEX
+`campaign-cycle-controller` (offline Rust `prediction-research-runner` is
+retired in favor of Python/PyTorch per ADR-0006). A producer builds the union
+once; each image copies only its own executable subset and reads those exact
+bytes back from the registry.
 
 Controller asset changes build only its four required executables.
 Release issuer and capability tools have a separate credential-free producer and

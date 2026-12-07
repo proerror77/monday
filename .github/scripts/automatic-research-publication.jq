@@ -5,7 +5,6 @@ def positive: type == "number" and . > 0 and floor == .;
 def environment_name($product):
   if $product == "cex-runner" then "monday-research-cex"
   elif $product == "controller" then "monday-research-controller"
-  elif $product == "prediction-runner" then "monday-research-prediction"
   else error("unknown product") end;
 . as $b | .config as $c
 | require($c.schema == "monday.automatic_research_publication.v1"; "automatic publication is not configured")
@@ -28,10 +27,11 @@ def environment_name($product):
     and (($b.oidc | has("sub_claim_prefix") | not) or $b.oidc.sub_claim_prefix == $c.subject_prefix);
     "existing OIDC template or subject prefix changed")
 | ($b.products | split(",")) as $products
-| require(($products | length > 0 and length <= 3 and . == (unique | sort)
-    and all(.[]; . == "cex-runner" or . == "controller" or . == "prediction-runner"));
+| require(($products | length > 0 and length <= 2 and . == (unique | sort)
+    and all(.[]; . == "cex-runner" or . == "controller"));
     "invalid canonical products")
-| require(($c.products | keys) == ["cex-runner", "controller", "prediction-runner"]
+| require((($c.products | keys) == ["cex-runner", "controller"]
+    or ($c.products | keys) == ["cex-runner", "controller", "prediction-runner"])
     and ([$c.products[].environment_id] | all(.[]; positive) and length == (unique | length));
     "all product pins must be distinct")
 | require(($b.environments | length) == ($products | length); "environment readback count differs")
