@@ -20,10 +20,6 @@
     {
       "id": "runtime",
       "manifest": "runtime/Cargo.toml"
-    },
-    {
-      "id": "prediction",
-      "manifest": "prediction-markets/Cargo.toml"
     }
   ]
 }

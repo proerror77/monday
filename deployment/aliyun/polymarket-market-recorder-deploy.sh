@@ -9,7 +9,7 @@ readonly ARTIFACT_HELPER="$ARTIFACT_HELPER_DIR/polymarket-market-recorder-releas
 readonly UNIT_NAME=polymarket-market-tape.service
 readonly UNIT_TEMPLATE="$SCRIPT_DIR/$UNIT_NAME"
 readonly CONFIG_TEMPLATE="$SCRIPT_DIR/polymarket-market-tape.toml"
-readonly UNIT_BINARY_MARKER=/opt/monday/releases/polymarket-market-recorder/@POLYMARKET_MARKET_RECORDER_SHA256@/new-ploy-runner
+readonly UNIT_BINARY_MARKER=/opt/monday/releases/polymarket-market-recorder/@POLYMARKET_MARKET_RECORDER_SHA256@/polymarket-market-recorder
 readonly RELEASE_SUBDIR=/opt/monday/releases/polymarket-market-recorder
 readonly UNIT_SUBPATH="/etc/systemd/system/$UNIT_NAME"
 readonly CONFIG_SUBPATH=/etc/monday/polymarket-market-tape.toml
@@ -174,7 +174,7 @@ capture_runtime() {
   runtime_sha=$(sha256sum "$PROC_ROOT/$runtime_pid/exe" | awk '{print $1}') || return 1
   [[ $runtime_sha =~ ^[0-9a-f]{64}$ ]] || return 1
   runtime_source=$(runner_version "$PROC_ROOT/$runtime_pid/exe") || return 1
-  runtime_source=${runtime_source#new-ploy-runner }
+  runtime_source=${runtime_source#polymarket-market-recorder }
   [[ $runtime_source =~ ^[0-9a-f]{40}$ ]] || return 1
   [[ $(systemctl_value "$UNIT_NAME" MainPID) == "$runtime_pid" \
     && $(systemctl_value "$UNIT_NAME" InvocationID) == "$runtime_invocation" \
@@ -185,7 +185,7 @@ capture_runtime() {
 }
 verify_installed_release() {
   local sha=$1 source_revision=$2 expected_image=${3:-}
-  local directory="$RELEASE_ROOT/$sha" binary="$RELEASE_ROOT/$sha/new-ploy-runner"
+  local directory="$RELEASE_ROOT/$sha" binary="$RELEASE_ROOT/$sha/polymarket-market-recorder"
   local image
   [[ $sha =~ ^[0-9a-f]{64}$ && $source_revision =~ ^[0-9a-f]{40}$ ]] || return 1
   [[ -d $directory && ! -L $directory \
@@ -195,7 +195,7 @@ verify_installed_release() {
   [[ $(sha256sum "$binary" | awk '{print $1}') == "$sha" ]] || return 1
   if [[ -e $directory/polymarket-market-recorder-release.json \
     || -L $directory/polymarket-market-recorder-release.json ]]; then
-    secure_regular_file "$directory/new-ploy-runner.sha256" 444 || return 1
+    secure_regular_file "$directory/polymarket-market-recorder.sha256" 444 || return 1
     secure_regular_file "$directory/polymarket-market-recorder-release.json" 444 || return 1
     secure_regular_file "$directory/polymarket-market-recorder-release.json.sha256" 444 \
       || return 1
@@ -206,11 +206,11 @@ verify_installed_release() {
       "$directory" "$source_revision" "$image" "$verify_user" || return 1
   else
     [[ -z $expected_image ]] || return 1
-    [[ $(runner_version "$binary") == "new-ploy-runner $source_revision" ]] || return 1
-    secure_regular_file "$directory/new-ploy-runner.sha256" 444 || return 1
+    [[ $(runner_version "$binary") == "polymarket-market-recorder $source_revision" ]] || return 1
+    secure_regular_file "$directory/polymarket-market-recorder.sha256" 444 || return 1
     secure_regular_file "$directory/source-revision.txt" 444 || return 1
     [[ $(<"$directory/source-revision.txt") == "$source_revision" ]] || return 1
-    [[ $(<"$directory/new-ploy-runner.sha256") == "$sha  new-ploy-runner" ]] \
+    [[ $(<"$directory/polymarket-market-recorder.sha256") == "$sha  polymarket-market-recorder" ]] \
       || return 1
     [[ $(find "$directory" -mindepth 1 -maxdepth 1 -print | wc -l) -eq 3 ]] \
       || return 1
@@ -232,9 +232,9 @@ capture_inactive_runtime() {
   runtime_sha=$(sha256sum "$runtime_binary" | awk '{print $1}') || return 1
   [[ $runtime_sha =~ ^[0-9a-f]{64}$ ]] || return 1
   runtime_source=$(runner_version "$runtime_binary") || return 1
-  runtime_source=${runtime_source#new-ploy-runner }
+  runtime_source=${runtime_source#polymarket-market-recorder }
   [[ $runtime_source =~ ^[0-9a-f]{40}$ ]] || return 1
-  [[ $runtime_binary == "$RELEASE_ROOT/$runtime_sha/new-ploy-runner" ]] || return 1
+  [[ $runtime_binary == "$RELEASE_ROOT/$runtime_sha/polymarket-market-recorder" ]] || return 1
   verify_installed_release "$runtime_sha" "$runtime_source" || return 1
   source_readback=$(runner_version "$runtime_binary") || return 1
   [[ $(systemctl_value "$UNIT_NAME" ActiveState) == inactive \
@@ -243,7 +243,7 @@ capture_inactive_runtime() {
     && $(unit_file_state) == "$expected_unit_state" \
     && $(effective_exec_argv "$UNIT_NAME") == "$configured_exec" \
     && $(sha256sum "$runtime_binary" | awk '{print $1}') == "$runtime_sha" \
-    && $source_readback == "new-ploy-runner $runtime_source" ]]
+    && $source_readback == "polymarket-market-recorder $runtime_source" ]]
 }
 capture_contained_inactive_runtime() { capture_inactive_runtime disabled; }
 publish_runtime_snapshot() {
@@ -254,10 +254,10 @@ publish_runtime_snapshot() {
     return
   fi
   release_staging=$(mktemp -d "$RELEASE_ROOT/.${sha}.new.XXXXXX")
-  install -m 0555 "$proc_exe" "$release_staging/new-ploy-runner"
-  printf '%s  new-ploy-runner\n' "$sha" >"$release_staging/new-ploy-runner.sha256"
+  install -m 0555 "$proc_exe" "$release_staging/polymarket-market-recorder"
+  printf '%s  polymarket-market-recorder\n' "$sha" >"$release_staging/polymarket-market-recorder.sha256"
   printf '%s\n' "$source_revision" >"$release_staging/source-revision.txt"
-  chmod 0444 "$release_staging/new-ploy-runner.sha256" \
+  chmod 0444 "$release_staging/polymarket-market-recorder.sha256" \
     "$release_staging/source-revision.txt"
   chmod 0555 "$release_staging"
   [[ ! -e $destination && ! -L $destination ]] || return 1
@@ -274,12 +274,12 @@ publish_candidate() {
     return
   fi
   release_staging=$(mktemp -d "$RELEASE_ROOT/.${sha}.new.XXXXXX")
-  for file in new-ploy-runner new-ploy-runner.sha256 \
+  for file in polymarket-market-recorder polymarket-market-recorder.sha256 \
     polymarket-market-recorder-release.json \
     polymarket-market-recorder-release.json.sha256; do
     install -m 0444 "$candidate_extract/$file" "$release_staging/$file"
   done
-  chmod 0555 "$release_staging/new-ploy-runner"
+  chmod 0555 "$release_staging/polymarket-market-recorder"
   chmod 0555 "$release_staging"
   [[ ! -e $destination && ! -L $destination ]] || return 1
   mv "$release_staging" "$destination"
@@ -288,7 +288,7 @@ publish_candidate() {
 }
 verify_running_identity() {
   local sha=$1 source_revision=$2 expected_binary
-  expected_binary="$RELEASE_ROOT/$sha/new-ploy-runner"
+  expected_binary="$RELEASE_ROOT/$sha/polymarket-market-recorder"
   verify_installed_release "$sha" "$source_revision" || return 1
   capture_runtime || return 1
   [[ $runtime_binary == "$expected_binary" && $runtime_sha == "$sha" \
@@ -302,7 +302,7 @@ verify_running_release() {
 }
 install_release_unit() {
   local sha=$1 source_revision=$2
-  local binary="$RELEASE_ROOT/$sha/new-ploy-runner"
+  local binary="$RELEASE_ROOT/$sha/polymarket-market-recorder"
   verify_installed_release "$sha" "$source_revision" || return 1
   rendered_unit=$(mktemp "${UNIT_PATH}.new.XXXXXX") || return 1
   render_unit "$binary" "$rendered_unit" || return 1
@@ -417,7 +417,11 @@ prepare_candidate() {
   secure_regular_file "$archive" || die 'artifact archive is missing, indirect, or unsafe'
   [[ $source_revision =~ ^[0-9a-f]{40}$ ]] || die 'expected source revision is invalid'
   [[ $image_digest =~ ^sha256:[0-9a-f]{64}$ ]] || die 'expected image digest is invalid'
-  expected=$'new-ploy-runner\nnew-ploy-runner.sha256\npolymarket-market-recorder-release.json\npolymarket-market-recorder-release.json.sha256'
+  expected=$(printf '%s\n' \
+    polymarket-market-recorder \
+    polymarket-market-recorder.sha256 \
+    polymarket-market-recorder-release.json \
+    polymarket-market-recorder-release.json.sha256 | sort)
   actual=$(tar -tf "$archive" | sed -e '/^[.][\/]$/d' -e 's|^[.]/||' | sort) \
     || die 'artifact archive cannot be listed'
   [[ $actual == "$expected" ]] || die 'artifact archive membership is not exact'
@@ -426,12 +430,12 @@ prepare_candidate() {
   candidate_extract=$(mktemp -d "${TMPDIR:-/tmp}/polymarket-market-recorder.XXXXXX")
   tar -xf "$archive" -C "$candidate_extract"
   chown "$expected_uid" "$candidate_extract" "$candidate_extract"/*
-  chmod 0555 "$candidate_extract" "$candidate_extract/new-ploy-runner"
+  chmod 0555 "$candidate_extract" "$candidate_extract/polymarket-market-recorder"
   chmod 0444 "$candidate_extract"/*.json "$candidate_extract"/*.sha256
   "$ARTIFACT_HELPER" verify \
     "$candidate_extract" "$source_revision" "$image_digest" "$verify_user" \
     || die 'release artifact verification failed'
-  candidate_sha=$(sha256sum "$candidate_extract/new-ploy-runner" | awk '{print $1}')
+  candidate_sha=$(sha256sum "$candidate_extract/polymarket-market-recorder" | awk '{print $1}')
 }
 pre_mutation_feasibility() {
   local source_revision=$1 image_digest=$2 now

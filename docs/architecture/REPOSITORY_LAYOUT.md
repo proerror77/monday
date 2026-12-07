@@ -11,8 +11,7 @@ temporary project name that first introduced the implementation.
 | Path | Owns | Must not own |
 | --- | --- | --- |
 | `rust_hft/market-core` | Shared market, instrument, order, fill, and runtime interfaces | Venue authentication or wire formats |
-| `rust_hft/data-pipelines` | Acquisition, normalization, replay, and venue market-data Adapters | Orders or account mutation |
-| `rust_hft/prediction-markets` | Event-settlement research, probability evaluation, replay, and operator tooling | A second risk, OMS, reconciliation, or execution stack |
+| `rust_hft/data-pipelines` | Acquisition, normalization, live Polymarket market-tape recording, replay, and venue market-data Adapters | Orders or account mutation |
 | `rust_hft/strategy-framework` | Deterministic strategies and typed intent production | Direct venue calls |
 | `rust_hft/risk-control` | Risk, OMS, portfolio truth, and reconciliation policy | LLM or research decisions |
 | `rust_hft/execution-gateway` | Venue execution interfaces and concrete Adapters | Research evaluation |
@@ -22,9 +21,10 @@ temporary project name that first introduced the implementation.
 | `docs/architecture` | Current architecture and ownership contracts | Generated reports or abandoned plans |
 | `docs/reports` | Dated evaluation and operational evidence | Canonical interfaces |
 
-`products/ploy` is retired. PLOY remains only as a compatibility name for
-imported crates, binaries, and provenance records while capabilities migrate to
-their canonical Monday modules.
+`products/ploy` and the transitional `rust_hft/prediction-markets` workspace are
+retired. Live Polymarket market-tape recording runs in canonical `hft-collector`
+(`polymarket-market-recorder`), and venue connectivity uses Monday's canonical
+data and execution adapters.
 
 ## Placement decision
 
@@ -34,11 +34,9 @@ Before creating a directory, answer these questions in order:
    exchange? Put it beside the other Adapters at that seam.
 2. Is it reusable market, order, risk, or strategy behavior? Put it in the
    canonical core module that owns that interface.
-3. Is it specific to event settlement, probability calibration, or prediction
-   research? Put it in `rust_hft/prediction-markets`.
-4. Is it a cloud/runtime asset? Put it under `deployment/aliyun` or the owning
+3. Is it a cloud/runtime asset? Put it under `deployment/aliyun` or the owning
    runtime's `deployment` directory.
-5. Is it generated, cached, downloaded, or local agent state? Ignore it; do not
+4. Is it generated, cached, downloaded, or local agent state? Ignore it; do not
    create a new tracked root.
 
 Do not create root-level `common`, `shared`, `utils`, `misc`, `new`, or
@@ -47,18 +45,17 @@ names its interface, callers, invariants, failure modes, and owner.
 
 ## Cargo build boundaries
 
-`rust_hft/workspaces.json` registers six functional Cargo workspaces. Each owns a
+`rust_hft/workspaces.json` registers five functional Cargo workspaces. Each owns a
 lockfile and resolves features independently with Rust 1.98.1 and resolver 2.
 Source paths remain stable. Each package declares exactly one workspace owner.
 
 | Workspace manifest below `rust_hft` | Responsibility |
 | --- | --- |
 | `shared/Cargo.toml` | Shared market, governance, configuration, research contracts, and the frozen V3 Ontology schema (`hft-ontology-schema`, [ADR-0005](ADR-0005-foundry-ontology.md)) |
-| `data-pipelines/Cargo.toml` | Protocols, adapters, acquisition tools, and the independent market conversion/import pipeline |
+| `data-pipelines/Cargo.toml` | Protocols, adapters, acquisition tools (including `polymarket-market-recorder`), and the independent market conversion/import pipeline |
 | `research-core/Cargo.toml` | Scientific search, training, backtest, and Alpha harness |
 | `research-core/platform/Cargo.toml` | Thin PG/CH research control and compute lifecycle |
 | `runtime/Cargo.toml` | Live composition, strategy runtime, risk, OMS, execution, and gRPC operator control |
-| `prediction-markets/Cargo.toml` | Existing event-settlement research and operator tooling |
 
 Use the owning manifest for feature matrices. `scripts/cargo-scoped.sh` routes
 explicit package lists to their owners. No default command builds all workspaces.
@@ -161,11 +158,11 @@ model, market-specific task, database, or execution dependency.
 
 Offline Rust prediction-market research (`ploy-research`,
 `hft-prediction-research-worker`, `hft-prediction-research-operator`,
-`ploy-feed-loaders`, SQL migrations, and `Dockerfile.prediction-research`) is
-retired in favor of Python/PyTorch ([ADR-0006](ADR-0006-python-allowed.md)) and
-Monday Ontology V2. The slim `rust_hft/prediction-markets` workspace currently
-retains only the live Polymarket market-tape recorder chain until it is cut over
-to `hft-collector`.
+`ploy-feed-loaders`, SQL migrations, and `Dockerfile.prediction-research`) and
+the transitional `rust_hft/prediction-markets` workspace are retired. Live
+Polymarket market-tape recording runs in canonical `hft-collector`
+(`polymarket-market-recorder`), and offline prediction research uses
+Python/PyTorch ([ADR-0006](ADR-0006-python-allowed.md)).
 
 The product catalog publishes CEX `research-runner` and CEX
 `campaign-cycle-controller` independently. Each image contains only its catalog

@@ -905,9 +905,9 @@ jobs:
           mkdir -p polymarket-market-recorder-artifact
           container_id=$(docker create "$IMAGE")
           trap 'docker rm -f "$container_id" >/dev/null 2>&1 || true' EXIT
-          docker cp "$container_id:/usr/local/bin/new-ploy-runner" \
-            polymarket-market-recorder-artifact/new-ploy-runner
-          chmod 0755 polymarket-market-recorder-artifact/new-ploy-runner
+          docker cp "$container_id:/usr/local/bin/polymarket-market-recorder" \
+            polymarket-market-recorder-artifact/polymarket-market-recorder
+          chmod 0755 polymarket-market-recorder-artifact/polymarket-market-recorder
           .github/scripts/polymarket-market-recorder-release-artifact.sh create \
             polymarket-market-recorder-artifact "$SOURCE_REVISION" "$IMAGE_DIGEST"
           .github/scripts/polymarket-market-recorder-release-artifact.sh verify \

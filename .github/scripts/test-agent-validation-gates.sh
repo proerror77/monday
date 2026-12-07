@@ -28,7 +28,7 @@ if [[ $1 == metadata ]]; then
     "$GITHUB_WORKSPACE/rust_hft/runtime/Cargo.toml")
       jq -n --arg workspace "${3%/Cargo.toml}" --arg manifest "$GITHUB_WORKSPACE/rust_hft/market-core/engine/Cargo.toml" \
         '{workspace_root:$workspace,workspace_members:["engine"],packages:[{id:"engine",name:"hft-engine",manifest_path:$manifest}]}' ;;
-    "$GITHUB_WORKSPACE/rust_hft/shared/Cargo.toml"|"$GITHUB_WORKSPACE/rust_hft/data-pipelines/Cargo.toml"|"$GITHUB_WORKSPACE/rust_hft/research-core/Cargo.toml"|"$GITHUB_WORKSPACE/rust_hft/research-core/platform/Cargo.toml"|"$GITHUB_WORKSPACE/rust_hft/prediction-markets/Cargo.toml")
+    "$GITHUB_WORKSPACE/rust_hft/shared/Cargo.toml"|"$GITHUB_WORKSPACE/rust_hft/data-pipelines/Cargo.toml"|"$GITHUB_WORKSPACE/rust_hft/research-core/Cargo.toml"|"$GITHUB_WORKSPACE/rust_hft/research-core/platform/Cargo.toml")
       jq -n --arg workspace "${3%/Cargo.toml}" '{workspace_root:$workspace,workspace_members:[],packages:[]}' ;;
     *) exit 78 ;;
   esac

@@ -25,7 +25,7 @@ permissions:
 
 defaults:
   run:
-    working-directory: rust_hft/prediction-markets
+    working-directory: .
 
 env:
   CARGO_TERM_COLOR: always
@@ -75,12 +75,12 @@ jobs:
               [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]] || {
                 echo 'Research cache probes require workflow_dispatch' >&2; exit 2;
               }
-              product=$(bash ../../.github/scripts/research-release-products.sh normalize all)
+              product=$(bash .github/scripts/research-release-products.sh normalize all)
               printf '%s\n' 'jobs=,ploy/workflow-lint,ploy/research-image-binaries,ploy/research-image-smoke,' \
                 "research_product=$product" 'selection_complete=true' >> "$GITHUB_OUTPUT"
               ;;
             false|'')
-              ../../.github/scripts/select-rust-ci-scope.sh \
+              .github/scripts/select-rust-ci-scope.sh \
                 --event "${GITHUB_EVENT_NAME}" --base "${BASE_SHA}" --head "${HEAD_SHA}"
               ;;
             *) echo 'Invalid research cache probe input' >&2; exit 2 ;;
@@ -290,7 +290,7 @@ jobs:
         run: bash .github/scripts/test-sqlx-cli-tool.sh
 
       - name: Test ACR publish workflow contract
-        run: ../../.github/scripts/test-acr-publish-workflow.sh
+        run: .github/scripts/test-acr-publish-workflow.sh
 
   research-release-tools:
     name: Research release tools
@@ -431,24 +431,35 @@ jobs:
           ruby .github/scripts/research-release-bundle.rb unpack "${RUNNER_TEMP}/research-release-download/research-image-release.tar" "${RUNNER_TEMP}/research-release" "${{ needs.research-image-scope.outputs.research_product }}"
           bash .github/scripts/research-image-smoke.sh "${RUNNER_TEMP}/research-release" "${{ needs.research-image-scope.outputs.research_product }}"
 
-  rust-format:
-    name: Rust formatting
+  retired-prediction-workspace-guard:
+    name: Retired prediction-markets workspace guard
     needs: image-smoke-scope
-    if: ${{ contains(needs.image-smoke-scope.outputs.jobs, ',ploy/rust-format,') }}
+    if: ${{ !cancelled() && needs.image-smoke-scope.result == 'success' && !(github.event_name == 'workflow_dispatch' && (inputs.sqlx_cli_probe || inputs.research_cache_probe)) }}
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
-        with:
-          toolchain: 1.98.1
-          components: rustfmt
-      - name: Check selected Rust formatting
+      - name: Checkout code
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Verify prediction-markets workspace remains retired
         run: |
-          cargo metadata --locked --no-deps --format-version 1 >/tmp/prediction-metadata.json
-          mapfile -t packages < <(jq -r '.packages[].name' /tmp/prediction-metadata.json)
-          args=(); for package in "${packages[@]}"; do args+=(-p "$package"); done
-          cargo fmt "${args[@]}" -- --check
+          set -euo pipefail
+          test ! -e rust_hft/prediction-markets
+          jq -e 'all(.workspaces[]; .id != "prediction" and .manifest != "prediction-markets/Cargo.toml")' \
+            rust_hft/workspaces.json >/dev/null
+          dockerfile=rust_hft/deployment/docker/Dockerfile.polymarket-market-recorder
+          grep -Fq -- '--manifest-path data-pipelines/Cargo.toml' "$dockerfile"
+          grep -Fq -- '-p hft-collector' "$dockerfile"
+          grep -Fq -- '--bin polymarket-market-recorder' "$dockerfile"
+          if grep -Eq 'prediction-markets|ploy-' "$dockerfile"; then
+            echo "Dockerfile.polymarket-market-recorder still references retired prediction-markets" >&2
+            exit 1
+          fi
+          if find rust_hft -name Cargo.toml -print0 \
+            | xargs -0 grep -Eq '^name = "(ploy-|new-ploy-runner)'; then
+            echo "retired ploy-* or new-ploy-runner package remains under rust_hft" >&2
+            exit 1
+          fi
 
   safety-scans:
     name: Retired route and SSH safety scans
@@ -493,198 +504,7 @@ jobs:
           run_forbidden_scan \
             "insecure SSH or reset bypass" \
             'StrictHostKeyChecking[[:space:]=]+no|UserKnownHostsFile[[:space:]=]+/dev/null|allow[_-]?running' \
-            ../../.github/workflows
-
-  audit:
-    name: Dependency audit
-    needs: image-smoke-scope
-    if: ${{ contains(needs.image-smoke-scope.outputs.jobs, ',ploy/audit,') }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 12
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.98.1
-
-      - name: Install cargo-audit
-        uses: taiki-e/install-action@cargo-audit
-
-      - name: Run cargo audit
-        run: cargo audit
-
-  rust-runner-lean:
-    name: Rust runner lean replay/backtest
-    needs: image-smoke-scope
-    if: ${{ contains(needs.image-smoke-scope.outputs.jobs, ',ploy/rust-runner-lean,') }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 18
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.98.1
-
-      - name: Install build dependencies
-        run: bash "$GITHUB_WORKSPACE/.github/workflows/install-ubuntu-packages.sh" pkg-config libssl-dev clang lld
-
-      - name: Record cache dimensions
-        id: cache-info
-        shell: bash
-        run: echo "rust=$(rustc -Vv | awk '/^release:/ {print $2}')" >> "$GITHUB_OUTPUT"
-
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with:
-          workspaces: rust_hft/prediction-markets
-          shared-key: rust-runner-lean-${{ steps.cache-info.outputs.rust }}-${{ hashFiles('rust_hft/prediction-markets/**/Cargo.lock') }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Check lean runner lane
-        run: |
-          set -euo pipefail
-          SECONDS=0
-          cargo check --locked -p ploy-strategy-bundles --no-default-features --lib
-          cargo check --locked -p ploy-market-data --no-default-features --lib
-          cargo check --locked -p ploy-strategy-runtime --no-default-features --lib
-          cargo check --locked -p new-ploy-runner --no-default-features --features lean-replay
-          echo "### Rust runner lean lane" >> "$GITHUB_STEP_SUMMARY"
-          echo "Elapsed seconds: ${SECONDS}" >> "$GITHUB_STEP_SUMMARY"
-
-
-  rust-runner-full:
-    name: Rust runner full/default (live execution disabled)
-    needs: image-smoke-scope
-    if: ${{ contains(needs.image-smoke-scope.outputs.jobs, ',ploy/rust-runner-full,') }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.98.1
-
-      - name: Install build dependencies
-        run: bash "$GITHUB_WORKSPACE/.github/workflows/install-ubuntu-packages.sh" pkg-config libssl-dev clang lld
-
-      - name: Record cache dimensions
-        id: cache-info
-        shell: bash
-        run: echo "rust=$(rustc -Vv | awk '/^release:/ {print $2}')" >> "$GITHUB_OUTPUT"
-
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with:
-          workspaces: rust_hft/prediction-markets
-          shared-key: rust-runner-full-${{ steps.cache-info.outputs.rust }}-${{ hashFiles('rust_hft/prediction-markets/**/Cargo.lock') }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Check runner slim/default and full non-executing contracts
-        run: |
-          set -euo pipefail
-          SECONDS=0
-          cargo test --locked \
-            -p new-ploy-runner \
-            -p ploy-runner-host \
-            -p ploy-strategy-runtime \
-            -p ploy-strategy-bundles
-          cargo check --locked \
-            -p new-ploy-runner \
-            --features full
-          cargo check --locked \
-            -p ploy-runner-host \
-            -p ploy-strategy-runtime \
-            -p ploy-strategy-bundles \
-            --features ploy-runner-host/full,ploy-strategy-runtime/full
-          if cargo tree --locked -p new-ploy-runner --features full -e features \
-            | grep -q 'live-execution'; then
-            echo "new-ploy-runner full feature must not enable live-execution" >&2
-            exit 1
-          fi
-          echo "### Rust runner full/default non-executing lane" >> "$GITHUB_STEP_SUMMARY"
-          echo "Elapsed seconds: ${SECONDS}" >> "$GITHUB_STEP_SUMMARY"
-
-
-  rust-market-data:
-    name: Rust market-data ops
-    needs: image-smoke-scope
-    if: ${{ contains(needs.image-smoke-scope.outputs.jobs, ',ploy/rust-market-data,') }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 18
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.98.1
-
-      - name: Install build dependencies
-        run: bash "$GITHUB_WORKSPACE/.github/workflows/install-ubuntu-packages.sh" pkg-config libssl-dev clang lld
-
-      - name: Record cache dimensions
-        id: cache-info
-        shell: bash
-        run: echo "rust=$(rustc -Vv | awk '/^release:/ {print $2}')" >> "$GITHUB_OUTPUT"
-
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with:
-          workspaces: rust_hft/prediction-markets
-          shared-key: rust-market-data-${{ steps.cache-info.outputs.rust }}-${{ hashFiles('rust_hft/prediction-markets/**/Cargo.lock') }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Verify market-data contracts
-        working-directory: .
-        run: bash .github/scripts/run-prediction-market-data-contracts.sh
-
-  strategy-config-contracts:
-    name: Prediction strategy configuration contracts
-    needs: image-smoke-scope
-    if: ${{ contains(needs.image-smoke-scope.outputs.jobs, ',ploy/strategy-config-contracts,') }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          fetch-depth: 0
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.98.1
-
-      - name: Install build dependencies
-        run: bash "$GITHUB_WORKSPACE/.github/workflows/install-ubuntu-packages.sh" pkg-config libssl-dev clang lld
-
-      - name: Cache configuration test dependencies
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with:
-          workspaces: rust_hft/prediction-markets
-          shared-key: prediction-strategy-config-1.98.1
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Validate changed configuration files and parser contracts
-        working-directory: .
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: >-
-          bash .github/scripts/run-strategy-config-contracts.sh
-          --event "${GITHUB_EVENT_NAME}"
-          --base "${BASE_SHA}"
-          --head "${HEAD_SHA}"
+            .github/workflows
 
   sqlx-cli-equivalence:
     name: SQLx CLI PostgreSQL and TLS equivalence
@@ -730,13 +550,8 @@ jobs:
       - research-image-binaries
       - research-release-tools
       - research-image-smoke
-      - rust-format
+      - retired-prediction-workspace-guard
       - safety-scans
-      - audit
-      - rust-runner-lean
-      - rust-runner-full
-      - rust-market-data
-      - strategy-config-contracts
       - sqlx-cli-equivalence
     if: ${{ always() }}
     runs-on: ubuntu-latest

@@ -50,8 +50,6 @@ tracked('rust_hft/**/Cargo.toml').each do |relative|
             File.expand_path(File.join(declared, 'Cargo.toml'), File.dirname(file))
           elsif text.match?(/^\[workspace\]/)
             file
-          elsif relative.start_with?('rust_hft/prediction-markets/')
-            File.join(RUST, 'prediction-markets/Cargo.toml')
           else
             abort "package has no explicit owner: #{relative}"
           end
