@@ -20,6 +20,7 @@ readonly EXPECTED_ARCH=amd64
 readonly EXPECTED_RAM_ROLE=MondayTradingEcsRole
 readonly HOSTCTL_PROGRAM=/usr/local/sbin/monday-hft-trading-hostctl
 readonly UNIT_PATH=/etc/systemd/system/monday-hft-trading.service
+# shellcheck disable=SC2034 # Consumed by sourced trading-ecs-common-lib.sh.
 readonly SERVICE=monday-hft-trading.service
 
 die() {
@@ -27,55 +28,18 @@ die() {
   exit 1
 }
 
-stat_uid() {
-  if [[ $(uname -s) == Darwin ]]; then
-    stat -f %u -- "$1"
-  else
-    stat -c %u -- "$1"
-  fi
-}
-
-stat_gid() {
-  if [[ $(uname -s) == Darwin ]]; then
-    stat -f %g -- "$1"
-  else
-    stat -c %g -- "$1"
-  fi
-}
-
-stat_mode() {
-  if [[ $(uname -s) == Darwin ]]; then
-    stat -f %Lp -- "$1"
-  else
-    stat -c %a -- "$1"
-  fi
-}
-
-secure_regular_file() {
-  local path=$1 max_mode=$2 expected_uid=${EXPECTED_ROOT_UID:-$EXPECTED_ROOT_UID_DEFAULT}
-  local mode
-  [[ -f $path && ! -L $path ]] || return 1
-  [[ $(stat_uid "$path") == "$expected_uid" ]] || return 1
-  mode=$(stat_mode "$path") || return 1
-  (( (8#$mode & ~8#$max_mode) == 0 ))
-}
-
-secure_directory() {
-  local path=$1 expected_uid=${EXPECTED_ROOT_UID:-$EXPECTED_ROOT_UID_DEFAULT}
-  local mode
-  [[ -d $path && ! -L $path ]] || return 1
-  [[ $(stat_uid "$path") == "$expected_uid" ]] || return 1
-  mode=$(stat_mode "$path") || return 1
-  (( (8#$mode & 8#022) == 0 ))
-}
-
-canonical_directory() {
-  local path=$1 canonical
-  [[ $path == /* ]] || return 1
-  canonical=$(cd -- "$path" 2>/dev/null && pwd -P) || return 1
-  [[ $path == "$canonical" ]] || return 1
-  printf '%s\n' "$canonical"
-}
+TRADING_ECS_SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+if [[ -f "$TRADING_ECS_SCRIPT_DIR/trading-ecs-common-lib.sh" \
+  && ! -L "$TRADING_ECS_SCRIPT_DIR/trading-ecs-common-lib.sh" ]]; then
+  TRADING_ECS_COMMON_LIB="$TRADING_ECS_SCRIPT_DIR/trading-ecs-common-lib.sh"
+else
+  TRADING_ECS_COMMON_LIB="${CONTROL_ROOT:-$CONTROL_ROOT_DEFAULT}/trading-ecs-common-lib.sh"
+fi
+if [[ ! -f $TRADING_ECS_COMMON_LIB || -L $TRADING_ECS_COMMON_LIB ]]; then
+  die "missing direct trading-ecs-common-lib.sh: $TRADING_ECS_COMMON_LIB"
+fi
+# shellcheck disable=SC1090
+source "$TRADING_ECS_COMMON_LIB"
 
 secure_directory_chain() {
   local path=$1 current=/ component
@@ -91,48 +55,6 @@ secure_directory_chain() {
   done
 }
 
-assert_no_service_dropin_directories() {
-  local root
-  for root in "$@"; do
-    [[ ! -e $root/$SERVICE.d ]] || return 1
-  done
-}
-
-effective_exec_matches() {
-  local property=$1 program=$2 argument=$3 value after_open before_close
-  value=$(systemctl show "$SERVICE" --property="$property" --value) || return 1
-  [[ $value == "{ path=$program ; argv[]=$program $argument ;"* \
-    && $value == *'ignore_errors=no'* && $value == *' }' ]] || return 1
-  after_open=${value#*\{}
-  before_close=${value%\}}
-  [[ $after_open != "$value" && $after_open != *'{'* \
-    && $before_close != "$value" && $before_close != *'}'* ]]
-}
-
-assert_service_static() {
-  local state
-  state=$(systemctl is-enabled "$SERVICE" 2>/dev/null) || return 1
-  [[ $state == static ]]
-}
-
-assert_effective_service_contract() {
-  local unit_path=$1 runtime_program=$2 fragment dropins restart start_post
-  assert_no_service_dropin_directories \
-    /etc/systemd/system /run/systemd/system /usr/local/lib/systemd/system \
-    /usr/lib/systemd/system /lib/systemd/system || return 1
-  fragment=$(systemctl show "$SERVICE" --property=FragmentPath --value) || return 1
-  dropins=$(systemctl show "$SERVICE" --property=DropInPaths --value) || return 1
-  restart=$(systemctl show "$SERVICE" --property=Restart --value) || return 1
-  start_post=$(systemctl show "$SERVICE" --property=ExecStartPost --value) || return 1
-  [[ $fragment == "$unit_path" && -z $dropins && $restart == no \
-    && -z $start_post ]] || return 1
-  assert_service_static || return 1
-  effective_exec_matches ExecStartPre "$runtime_program" preflight || return 1
-  effective_exec_matches ExecStart "$runtime_program" run || return 1
-  effective_exec_matches ExecStop "$runtime_program" stop || return 1
-  effective_exec_matches ExecStopPost "$runtime_program" ensure-stopped
-}
-
 validate_bare_host_identity_values() {
   local host_os=$1 host_version=$2 architecture=$3 region=$4 role=$5 instance_id=$6
   [[ $host_os == "$EXPECTED_HOST_OS" \
@@ -141,19 +63,6 @@ validate_bare_host_identity_values() {
     && $region == "$EXPECTED_REGION" \
     && $role == "$EXPECTED_RAM_ROLE" \
     && $instance_id =~ ^i-[a-z0-9]+$ ]]
-}
-
-metadata_token() {
-  curl -fsS --connect-timeout 2 --max-time 5 -X PUT \
-    -H 'X-aliyun-ecs-metadata-token-ttl-seconds: 300' \
-    http://100.100.100.200/latest/api/token
-}
-
-metadata_get() {
-  local token=$1 path=$2
-  curl -fsS --connect-timeout 2 --max-time 5 \
-    -H "X-aliyun-ecs-metadata-token: $token" \
-    "http://100.100.100.200/latest/meta-data/$path"
 }
 
 verify_bare_tokyo_host() {
@@ -174,73 +83,45 @@ verify_bare_tokyo_host() {
 
 validate_selected_control_assets() {
   local manifest=$1 runtime_path=$2 hostctl_path=$3 policy_path=$4 unit_path=$5
-  local control_names runtime_sha hostctl_sha policy_sha unit_sha
+  local common_lib_path=$6
+  local control_names runtime_sha hostctl_sha policy_sha unit_sha common_lib_sha
   secure_regular_file "$manifest" 0444 || return 1
   secure_regular_file "$runtime_path" 0555 || return 1
   secure_regular_file "$hostctl_path" 0555 || return 1
   secure_regular_file "$policy_path" 0444 || return 1
   secure_regular_file "$unit_path" 0444 || return 1
+  secure_regular_file "$common_lib_path" 0444 || return 1
   [[ $(stat_mode "$runtime_path") == 555 \
     && $(stat_mode "$hostctl_path") == 555 \
     && $(stat_mode "$policy_path") == 444 \
-    && $(stat_mode "$unit_path") == 444 ]] || return 1
+    && $(stat_mode "$unit_path") == 444 \
+    && $(stat_mode "$common_lib_path") == 444 ]] || return 1
   control_names=$(awk '
     NF != 2 || $1 !~ /^[0-9a-f]{64}$/ || $2 !~ /^[A-Za-z0-9._-]+$/ { exit 2 }
     { print $2 }
   ' "$manifest") || return 1
-  [[ $control_names == $'hft-trading-ecs.service\ntrading-ecs-hostctl.sh\ntrading-ecs-paper-shadow-policy.jq\ntrading-ecs-runtime.sh' ]] \
+  [[ $control_names == $'hft-trading-ecs.service\ntrading-ecs-common-lib.sh\ntrading-ecs-hostctl.sh\ntrading-ecs-paper-shadow-policy.jq\ntrading-ecs-runtime.sh' ]] \
     || return 1
   runtime_sha=$(awk '$2 == "trading-ecs-runtime.sh" { print $1 }' "$manifest")
   hostctl_sha=$(awk '$2 == "trading-ecs-hostctl.sh" { print $1 }' "$manifest")
   policy_sha=$(awk '$2 == "trading-ecs-paper-shadow-policy.jq" { print $1 }' "$manifest")
   unit_sha=$(awk '$2 == "hft-trading-ecs.service" { print $1 }' "$manifest")
+  common_lib_sha=$(awk '$2 == "trading-ecs-common-lib.sh" { print $1 }' "$manifest")
   [[ $runtime_sha =~ ^[0-9a-f]{64}$ \
     && $hostctl_sha =~ ^[0-9a-f]{64}$ \
     && $policy_sha =~ ^[0-9a-f]{64}$ \
-    && $unit_sha =~ ^[0-9a-f]{64}$ ]] || return 1
+    && $unit_sha =~ ^[0-9a-f]{64}$ \
+    && $common_lib_sha =~ ^[0-9a-f]{64}$ ]] || return 1
   [[ $(sha256sum "$runtime_path" | awk '{print $1}') == "$runtime_sha" \
     && $(sha256sum "$hostctl_path" | awk '{print $1}') == "$hostctl_sha" \
     && $(sha256sum "$policy_path" | awk '{print $1}') == "$policy_sha" \
-    && $(sha256sum "$unit_path" | awk '{print $1}') == "$unit_sha" ]]
+    && $(sha256sum "$unit_path" | awk '{print $1}') == "$unit_sha" \
+    && $(sha256sum "$common_lib_path" | awk '{print $1}') == "$common_lib_sha" ]]
 }
 
 runtime_account_ids() {
-  local runtime_user=$HFT_RUNTIME_USER_DEFAULT
-  local runtime_group=$HFT_RUNTIME_GROUP_DEFAULT
-  local passwd_record group_record all_passwd all_groups uid gid home shell
-  local group_gid group_members other_name other_uid other_gid
-  passwd_record=$(getent passwd "$runtime_user") || return 1
-  group_record=$(getent group "$runtime_group") || return 1
-  IFS=: read -r _ _ uid gid _ home shell <<<"$passwd_record"
-  IFS=: read -r _ _ group_gid group_members <<<"$group_record"
-  [[ $uid =~ ^[0-9]+$ && $gid =~ ^[0-9]+$ ]] || return 1
-  [[ $group_gid =~ ^[0-9]+$ && $group_gid == "$gid" ]] || return 1
-  [[ $uid != 0 && $uid != 1000 && $gid != 0 && $gid != 1000 ]] || return 1
-  [[ $home == /nonexistent ]] || return 1
-  [[ $shell == /usr/sbin/nologin || $shell == /bin/false ]] || return 1
-  [[ ${group_record%%:*} == "$runtime_group" && -z $group_members ]] || return 1
-  [[ $(id -g "$runtime_user") == "$gid" ]] || return 1
-  all_passwd=$(getent passwd) || return 1
-  while IFS=: read -r other_name _ other_uid other_gid _; do
-    [[ $other_name == "$runtime_user" ]] && continue
-    [[ $other_uid != "$uid" && $other_gid != "$gid" ]] || return 1
-  done <<<"$all_passwd"
-  all_groups=$(getent group) || return 1
-  while IFS=: read -r other_name _ other_gid _; do
-    [[ $other_name == "$runtime_group" ]] && continue
-    [[ $other_gid != "$gid" ]] || return 1
-  done <<<"$all_groups"
-  printf '%s\n%s\n' "$uid" "$gid"
-}
-
-valid_image_reference() {
-  local image=$1
-  [[ $image =~ ^crpi-[a-z0-9]+-vpc[.]ap-northeast-1[.]personal[.]cr[.]aliyuncs[.]com/wildcard0923/hft-trading@sha256:[0-9a-f]{64}$ ]]
-}
-
-image_digest_hex() {
-  valid_image_reference "$1" || return 1
-  printf '%s\n' "${1##*@sha256:}"
+  trading_ecs_validate_runtime_account \
+    "$HFT_RUNTIME_USER_DEFAULT" "$HFT_RUNTIME_GROUP_DEFAULT"
 }
 
 validate_activation_manifest() {
@@ -390,15 +271,7 @@ validate_runtime_account_binding() {
 
 load_current() {
   local current_file=${HFT_CURRENT_FILE:-$CURRENT_FILE_DEFAULT}
-  secure_regular_file "$current_file" 0600 || die "invalid current release file"
-  # This file is root-owned, contains identifiers only, and is generated by hostctl.
-  # shellcheck disable=SC1090
-  source "$current_file"
-  : "${HFT_TRADING_IMAGE:?missing HFT_TRADING_IMAGE}"
-  : "${HFT_RELEASE_MANIFEST_SHA256:?missing HFT_RELEASE_MANIFEST_SHA256}"
-  : "${HFT_ACTIVATION_DIR:?missing HFT_ACTIVATION_DIR}"
-  : "${HFT_ACTIVATION_SHA256:?missing HFT_ACTIVATION_SHA256}"
-  : "${HFT_SOURCE_REVISION:?missing HFT_SOURCE_REVISION}"
+  trading_ecs_load_current_env "$current_file" || die "invalid current release file"
 }
 
 preflight() {
@@ -435,7 +308,8 @@ preflight() {
     || die "staged control manifest mismatch"
   validate_selected_control_assets "$control_manifest" "${BASH_SOURCE[0]}" \
     "$HOSTCTL_PROGRAM" "$control_root/trading-ecs-paper-shadow-policy.jq" \
-    "$UNIT_PATH" || die "installed control assets do not match the selected release"
+    "$UNIT_PATH" "$control_root/trading-ecs-common-lib.sh" \
+    || die "installed control assets do not match the selected release"
   validate_activation_manifest "$HFT_ACTIVATION_DIR" || die "activation manifest is invalid"
   activation_sha=$(sha256sum "$HFT_ACTIVATION_DIR/activation.sha256" | awk '{print $1}')
   [[ $activation_sha == "$HFT_ACTIVATION_SHA256" ]] || die "activation identity mismatch"

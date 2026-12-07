@@ -329,7 +329,8 @@ fi
 # Cutover contract: the candidate must clear a full shadow gate before the
 # production unit can be started, and the production env must stay fail-closed.
 grep -Fq 'GATE_ROOT=/data/monday/evidence/bybit-options-shadow-gates' "$cutover"
-grep -Fq 'PASSED.sha256' "$cutover"
+grep -Fq 'cutover_verify_shadow_gate' "$cutover"
+grep -Fq 'PASSED.sha256' "$script_dir/cutover-common-lib.sh"
 grep -Fq 'RuntimeMaxSec=21600' "$script_dir/bybit-options-archiver.service"
 grep -Fq 'RuntimeMaxSec=21600' "$cutover"
 grep -Fq 'MIN_FREE_GB 20.0' "$cutover" \

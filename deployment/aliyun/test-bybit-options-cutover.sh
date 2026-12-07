@@ -14,6 +14,8 @@ trap 'rm -rf "$tmp_dir"' EXIT
 sha256sum_bin=$(command -v gsha256sum || command -v sha256sum)
 sha256sum() { "$sha256sum_bin" "$@"; }
 # shellcheck disable=SC1090,SC1091
+. "$script_dir/cutover-common-lib.sh"
+# shellcheck disable=SC1090,SC1091
 . "$script_dir/bybit-options-control-plane-lib.sh"
 for function in runtime_matches_release capture_rollback_runtime_identity \
   rollback_runtime_identity_matches health_ready_for_release health_ready_for_rollback \
