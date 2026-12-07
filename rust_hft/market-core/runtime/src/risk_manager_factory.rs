@@ -5,8 +5,8 @@ use chrono::{DateTime, Utc, Weekday};
 use hft_core::Quantity;
 use ports::RiskManager;
 use risk::{
-    AccountRiskReviewer, DefaultRiskManager, EnhancedRiskConfig, EnhancedRiskManager,
-    PortfolioBudgetRiskManager, ProjectedExposureRiskManager, RiskConfig, StrategyAwareRiskManager,
+    AccountRiskReviewer, CircuitBreakerPolicy, DefaultRiskManager, PortfolioBudgetRiskManager,
+    ProjectedExposureRiskManager, RiskConfig, StalenessPolicy, StrategyAwareRiskManager,
     StrategyOverrideLimits, TokenizedSecuritiesPolicy, TokenizedSecuritiesRiskManager,
     TradingWindow,
 };
@@ -21,58 +21,73 @@ impl RiskManagerFactory {
     fn create_account_reviewer(
         system_risk_config: &SystemRiskConfig,
     ) -> Box<dyn AccountRiskReviewer> {
-        match system_risk_config.risk_type.as_str() {
-            "Enhanced" => {
-                let enhanced_config = system_risk_config
-                    .enhanced
-                    .as_ref()
-                    .cloned()
-                    .unwrap_or_default();
+        let mut risk_config = RiskConfig {
+            max_position_per_symbol: Quantity(system_risk_config.global_position_limit),
+            max_global_notional: system_risk_config.global_notional_limit,
+            max_orders_per_second: system_risk_config.max_orders_per_second,
+            order_cooldown_ms: 100,
+            staleness_threshold_us: system_risk_config.staleness_threshold_us,
+            max_daily_loss: system_risk_config.max_daily_loss,
+            max_drawdown_pct: system_risk_config.max_drawdown_pct,
+            ..Default::default()
+        };
 
-                let risk_config = EnhancedRiskConfig {
-                    max_position_per_symbol: Quantity(enhanced_config.max_position_per_symbol),
-                    max_global_notional: system_risk_config.global_notional_limit,
-                    max_order_notional: enhanced_config.max_order_notional,
-                    max_orders_per_second: system_risk_config.max_orders_per_second,
-                    max_orders_per_minute: enhanced_config.max_orders_per_minute,
-                    max_orders_per_hour: enhanced_config.max_orders_per_hour,
-                    global_order_cooldown_ms: enhanced_config.global_order_cooldown_ms,
-                    symbol_order_cooldown_ms: enhanced_config.symbol_order_cooldown_ms,
-                    failed_order_penalty_ms: enhanced_config.failed_order_penalty_ms,
-                    market_data_staleness_us: enhanced_config.market_data_staleness_us,
-                    inference_staleness_us: enhanced_config.inference_staleness_us,
-                    execution_report_staleness_us: enhanced_config.execution_report_staleness_us,
-                    max_daily_loss: enhanced_config.max_daily_loss,
-                    max_drawdown_pct: enhanced_config.max_drawdown_pct,
-                    max_consecutive_losses: enhanced_config.max_consecutive_losses,
-                    max_position_loss_pct: enhanced_config.max_position_loss_pct,
-                    circuit_breaker_enabled: enhanced_config.circuit_breaker_enabled,
-                    cb_daily_loss_threshold: enhanced_config.cb_daily_loss_threshold,
-                    cb_drawdown_threshold: enhanced_config.cb_drawdown_threshold,
-                    cb_consecutive_losses: enhanced_config.cb_consecutive_losses,
-                    cb_recovery_time_minutes: enhanced_config.cb_recovery_time_minutes,
-                    trading_window: Self::convert_trading_window(&enhanced_config.trading_window),
-                    aggressive_mode: enhanced_config.aggressive_mode,
-                    dry_run_mode: enhanced_config.dry_run_mode,
-                };
-
-                Box::new(EnhancedRiskManager::new(risk_config))
+        if let Some(enhanced) = system_risk_config.enhanced.as_ref() {
+            if enhanced.max_position_per_symbol > rust_decimal::Decimal::ZERO {
+                risk_config.max_position_per_symbol = Quantity(enhanced.max_position_per_symbol);
             }
-            _ => {
-                let risk_config = RiskConfig {
-                    max_position_per_symbol: Quantity(system_risk_config.global_position_limit),
-                    max_global_notional: system_risk_config.global_notional_limit,
-                    max_orders_per_second: system_risk_config.max_orders_per_second,
-                    order_cooldown_ms: 100,
-                    staleness_threshold_us: system_risk_config.staleness_threshold_us,
-                    max_daily_loss: system_risk_config.max_daily_loss,
-                    max_drawdown_pct: system_risk_config.max_drawdown_pct,
-                    aggressive_mode: false,
-                };
-
-                Box::new(DefaultRiskManager::new(risk_config))
+            if enhanced.max_order_notional > rust_decimal::Decimal::ZERO {
+                risk_config.max_order_notional = Some(enhanced.max_order_notional);
             }
+            if enhanced.max_orders_per_minute > 0 {
+                risk_config.max_orders_per_minute = Some(enhanced.max_orders_per_minute);
+            }
+            if enhanced.max_orders_per_hour > 0 {
+                risk_config.max_orders_per_hour = Some(enhanced.max_orders_per_hour);
+            }
+            risk_config.order_cooldown_ms = enhanced.symbol_order_cooldown_ms;
+            risk_config.global_order_cooldown_ms = enhanced.global_order_cooldown_ms;
+            risk_config.failed_order_penalty_ms = enhanced.failed_order_penalty_ms;
+
+            if enhanced.market_data_staleness_us > 0 {
+                risk_config.staleness_threshold_us = enhanced.market_data_staleness_us;
+            }
+            if enhanced.market_data_staleness_us > 0
+                || enhanced.inference_staleness_us > 0
+                || enhanced.execution_report_staleness_us > 0
+            {
+                risk_config.staleness_policy = Some(StalenessPolicy {
+                    market_data_staleness_us: if enhanced.market_data_staleness_us > 0 {
+                        enhanced.market_data_staleness_us
+                    } else {
+                        system_risk_config.staleness_threshold_us
+                    },
+                    inference_staleness_us: enhanced.inference_staleness_us,
+                    execution_report_staleness_us: enhanced.execution_report_staleness_us,
+                });
+            }
+
+            if enhanced.max_daily_loss > rust_decimal::Decimal::ZERO {
+                risk_config.max_daily_loss = enhanced.max_daily_loss;
+            }
+            if enhanced.max_drawdown_pct > 0.0 {
+                risk_config.max_drawdown_pct = enhanced.max_drawdown_pct;
+            }
+            if enhanced.circuit_breaker_enabled {
+                risk_config.circuit_breaker = Some(CircuitBreakerPolicy {
+                    daily_loss_threshold: enhanced.cb_daily_loss_threshold,
+                    drawdown_threshold_pct: enhanced.cb_drawdown_threshold,
+                    consecutive_losses: enhanced.cb_consecutive_losses,
+                    recovery_time_minutes: enhanced.cb_recovery_time_minutes,
+                    ..Default::default()
+                });
+            }
+            risk_config.trading_window = Self::convert_trading_window(&enhanced.trading_window);
+            risk_config.aggressive_mode = enhanced.aggressive_mode;
+            risk_config.dry_run_mode = enhanced.dry_run_mode;
         }
+
+        Box::new(DefaultRiskManager::new(risk_config))
     }
 
     /// Create an unwrapped account-level risk manager (must be wrapped in

@@ -3,7 +3,6 @@ use data_adapter_bitget::{
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
-use std::cell::UnsafeCell;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
@@ -58,7 +57,7 @@ enum RawFrameSender {
 }
 
 impl RawFrameSender {
-    fn try_send(&self, frame: RawFrame) -> Result<(), FrameSendError> {
+    fn try_send(&mut self, frame: RawFrame) -> Result<(), FrameSendError> {
         match self {
             Self::Sync(tx) => match tx.try_send(frame) {
                 Ok(()) => Ok(()),
@@ -104,136 +103,51 @@ fn create_raw_frame_queue(kind: QueueKind, capacity: usize) -> (RawFrameSender, 
     }
 }
 
-#[repr(align(64))]
-struct CachePaddedAtomicUsize(AtomicUsize);
-
-impl CachePaddedAtomicUsize {
-    fn new(value: usize) -> Self {
-        Self(AtomicUsize::new(value))
-    }
-
-    fn load(&self, ordering: Ordering) -> usize {
-        self.0.load(ordering)
-    }
-
-    fn store(&self, value: usize, ordering: Ordering) {
-        self.0.store(value, ordering);
-    }
-}
-
-struct SpscRingBuffer<T> {
-    buffer: Box<[UnsafeCell<Option<T>>]>,
-    head: CachePaddedAtomicUsize,
-    tail: CachePaddedAtomicUsize,
-    closed: AtomicBool,
-    consumer_thread: OnceLock<thread::Thread>,
-    capacity: usize,
-}
-
-impl<T> SpscRingBuffer<T> {
-    fn new(capacity: usize) -> Self {
-        let actual_capacity = capacity.max(1).saturating_add(1).next_power_of_two();
-        let mut buffer = Vec::with_capacity(actual_capacity);
-        for _ in 0..actual_capacity {
-            buffer.push(UnsafeCell::new(None));
-        }
-
-        Self {
-            buffer: buffer.into_boxed_slice(),
-            head: CachePaddedAtomicUsize::new(0),
-            tail: CachePaddedAtomicUsize::new(0),
-            closed: AtomicBool::new(false),
-            consumer_thread: OnceLock::new(),
-            capacity: actual_capacity,
-        }
-    }
-
-    fn try_push(&self, item: T) -> Result<(), T> {
-        let head = self.head.load(Ordering::Relaxed);
-        let tail = self.tail.load(Ordering::Acquire);
-        let next_head = (head + 1) & (self.capacity - 1);
-        if next_head == tail {
-            return Err(item);
-        }
-
-        unsafe {
-            *self.buffer.get_unchecked(head).get() = Some(item);
-        }
-        self.head.store(next_head, Ordering::Release);
-        Ok(())
-    }
-
-    fn try_pop(&self) -> Option<T> {
-        let tail = self.tail.load(Ordering::Relaxed);
-        let head = self.head.load(Ordering::Acquire);
-        if tail == head {
-            return None;
-        }
-
-        let item = unsafe { (&mut *self.buffer.get_unchecked(tail).get()).take() };
-        let next_tail = (tail + 1) & (self.capacity - 1);
-        self.tail.store(next_tail, Ordering::Release);
-        item
-    }
-
-    fn close(&self) {
-        self.closed.store(true, Ordering::Release);
-    }
-
-    fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
-    }
-
-    fn register_consumer_thread(&self) {
-        let _ = self.consumer_thread.set(thread::current());
-    }
-
-    fn notify_consumer(&self) {
-        if let Some(thread) = self.consumer_thread.get() {
-            thread.unpark();
-        }
-    }
-}
-
-unsafe impl<T: Send> Send for SpscRingBuffer<T> {}
-unsafe impl<T: Send> Sync for SpscRingBuffer<T> {}
-
 struct SpscProducer<T> {
-    ring: Arc<SpscRingBuffer<T>>,
+    inner: rtrb::Producer<T>,
+    consumer_thread: Arc<OnceLock<thread::Thread>>,
 }
 
 impl<T> SpscProducer<T> {
-    fn send(&self, item: T) -> Result<(), T> {
-        match self.ring.try_push(item) {
+    fn send(&mut self, item: T) -> Result<(), T> {
+        match self.inner.push(item) {
             Ok(()) => {
-                self.ring.notify_consumer();
+                if let Some(thread) = self.consumer_thread.get() {
+                    thread.unpark();
+                }
                 Ok(())
             }
-            Err(item) => Err(item),
+            Err(rtrb::PushError::Full(item)) => Err(item),
         }
     }
 }
 
 impl<T> Drop for SpscProducer<T> {
     fn drop(&mut self) {
-        self.ring.close();
+        if let Some(thread) = self.consumer_thread.get() {
+            thread.unpark();
+        }
     }
 }
 
 struct SpscConsumer<T> {
-    ring: Arc<SpscRingBuffer<T>>,
+    inner: rtrb::Consumer<T>,
+    consumer_thread: Arc<OnceLock<thread::Thread>>,
 }
 
 impl<T> SpscConsumer<T> {
     fn register_current_thread(&self) {
-        self.ring.register_consumer_thread();
+        let _ = self.consumer_thread.set(thread::current());
     }
 
-    fn try_recv(&self) -> Result<T, TryRecvError> {
-        if let Some(item) = self.ring.try_pop() {
+    fn try_recv(&mut self) -> Result<T, TryRecvError> {
+        if let Ok(item) = self.inner.pop() {
             return Ok(item);
         }
-        if self.ring.is_closed() {
+        if self.inner.is_abandoned() {
+            if let Ok(item) = self.inner.pop() {
+                return Ok(item);
+            }
             Err(TryRecvError::Disconnected)
         } else {
             Err(TryRecvError::Empty)
@@ -242,12 +156,17 @@ impl<T> SpscConsumer<T> {
 }
 
 fn spsc_ring_buffer<T>(capacity: usize) -> (SpscProducer<T>, SpscConsumer<T>) {
-    let ring = Arc::new(SpscRingBuffer::new(capacity));
+    let (producer, consumer) = rtrb::RingBuffer::new(capacity.max(1));
+    let consumer_thread = Arc::new(OnceLock::new());
     (
         SpscProducer {
-            ring: Arc::clone(&ring),
+            inner: producer,
+            consumer_thread: Arc::clone(&consumer_thread),
         },
-        SpscConsumer { ring },
+        SpscConsumer {
+            inner: consumer,
+            consumer_thread,
+        },
     )
 }
 
@@ -439,7 +358,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
 fn run_engine(
     args: Args,
-    rx: RawFrameReceiver,
+    mut rx: RawFrameReceiver,
     queue_depth: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
 ) -> AuditStats {
@@ -458,7 +377,7 @@ fn run_engine(
         && started.elapsed() < Duration::from_secs(args.max_runtime_secs)
     {
         let frame = match recv_engine_frame(
-            &rx,
+            &mut rx,
             &queue_depth,
             args.spin_polls,
             args.idle_timeout_us,
@@ -522,7 +441,7 @@ enum EngineRecv {
 }
 
 fn recv_engine_frame(
-    rx: &RawFrameReceiver,
+    rx: &mut RawFrameReceiver,
     queue_depth: &AtomicUsize,
     spin_polls: usize,
     idle_timeout_us: u64,
@@ -606,7 +525,7 @@ fn recv_engine_frame(
     }
 }
 
-fn try_recv_raw_frame(rx: &RawFrameReceiver) -> Result<RawFrame, TryRecvError> {
+fn try_recv_raw_frame(rx: &mut RawFrameReceiver) -> Result<RawFrame, TryRecvError> {
     match rx {
         RawFrameReceiver::Sync(rx) => rx.try_recv(),
         RawFrameReceiver::Spsc(rx) => rx.try_recv(),
@@ -615,7 +534,7 @@ fn try_recv_raw_frame(rx: &RawFrameReceiver) -> Result<RawFrame, TryRecvError> {
 
 async fn run_receiver(
     args: Args,
-    tx: RawFrameSender,
+    mut tx: RawFrameSender,
     dropped: Arc<AtomicU64>,
     queue_depth: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
@@ -934,7 +853,7 @@ mod tests {
 
     #[test]
     fn spsc_queue_preserves_fifo_and_reports_full() {
-        let (tx, rx) = spsc_ring_buffer::<u64>(3);
+        let (mut tx, mut rx) = spsc_ring_buffer::<u64>(3);
 
         assert_eq!(tx.send(1), Ok(()));
         assert_eq!(tx.send(2), Ok(()));
@@ -949,7 +868,7 @@ mod tests {
 
     #[test]
     fn spsc_queue_reports_disconnected_after_producer_drop() {
-        let (tx, rx) = spsc_ring_buffer::<u64>(3);
+        let (mut tx, mut rx) = spsc_ring_buffer::<u64>(3);
 
         assert_eq!(tx.send(1), Ok(()));
         drop(tx);

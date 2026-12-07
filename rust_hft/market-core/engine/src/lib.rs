@@ -4,6 +4,8 @@
 //! - Publish snapshots via snapshot crate
 //! - Route: Strategy -> Risk -> Execution
 
+#![forbid(unsafe_code)]
+
 pub mod adapter_bridge;
 pub mod aggregation;
 pub mod dataflow;
