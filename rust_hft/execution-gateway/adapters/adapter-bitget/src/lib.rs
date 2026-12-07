@@ -31,7 +31,10 @@ use ports::{
 };
 use rust_decimal::Decimal;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    Arc,
+};
 use tokio::sync::broadcast;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tracing::{debug, error, info, warn};
@@ -256,7 +259,8 @@ pub struct BitgetExecutionClient {
     event_tx: Option<broadcast::Sender<ExecutionEvent>>,
     ws_handle: Option<tokio::task::JoinHandle<()>>,
     connected: bool,
-    last_heartbeat: Timestamp,
+    private_stream_connected: Arc<AtomicBool>,
+    last_heartbeat: Arc<AtomicU64>,
     // 客戶端訂單 ID 映射表 (用於幂等性與撤單)
     client_order_mapping: std::collections::HashMap<String, String>, // client_order_id -> order_id
     // 訂單記錄 (用於撤單時獲取 symbol)
@@ -576,7 +580,8 @@ impl BitgetExecutionClient {
             event_tx: None,
             ws_handle: None,
             connected: false,
-            last_heartbeat: 0,
+            private_stream_connected: Arc::new(AtomicBool::new(false)),
+            last_heartbeat: Arc::new(AtomicU64::new(0)),
             client_order_mapping: std::collections::HashMap::new(),
             order_records: std::collections::HashMap::new(),
             measured_latency_ms: std::sync::Arc::new(std::sync::Mutex::new(None)),
@@ -753,14 +758,23 @@ impl BitgetExecutionClient {
         let ws_url = self.config.ws_private_url.clone();
         let credentials = self.config.credentials.clone();
         let latency_tracker = self.measured_latency_ms.clone();
+        let private_stream_connected = Arc::clone(&self.private_stream_connected);
+        let last_heartbeat = Arc::clone(&self.last_heartbeat);
 
         info!("啟動 Bitget 私有 WebSocket: {}", ws_url);
 
         let handle = tokio::spawn(async move {
-            if let Err(e) =
-                Self::private_websocket_loop(ws_url, credentials, event_tx.clone(), latency_tracker)
-                    .await
+            if let Err(e) = Self::private_websocket_loop(
+                ws_url,
+                credentials,
+                event_tx.clone(),
+                latency_tracker,
+                Arc::clone(&private_stream_connected),
+                last_heartbeat,
+            )
+            .await
             {
+                private_stream_connected.store(false, Ordering::Release);
                 error!("私有 WebSocket 錯誤: {}", e);
                 let _ = event_tx.send(ExecutionEvent::ConnectionStatus {
                     connected: false,
@@ -779,6 +793,8 @@ impl BitgetExecutionClient {
         credentials: BitgetCredentials,
         event_tx: broadcast::Sender<ExecutionEvent>,
         latency_tracker: std::sync::Arc<std::sync::Mutex<Option<f64>>>,
+        private_stream_connected: Arc<AtomicBool>,
+        last_heartbeat: Arc<AtomicU64>,
     ) -> HftResult<()> {
         let (ws_stream, _) = connect_async(ws_url.as_str())
             .await
@@ -812,12 +828,6 @@ impl BitgetExecutionClient {
             .await
             .map_err(|e| HftError::Network(e.to_string()))?;
 
-        // 發送連接狀態
-        let _ = event_tx.send(ExecutionEvent::ConnectionStatus {
-            connected: true,
-            timestamp: Self::current_timestamp(),
-        });
-
         // 訂閱私有頻道
         let subscription = PrivateSubscription {
             op: "subscribe".to_string(),
@@ -843,34 +853,63 @@ impl BitgetExecutionClient {
             .await
             .map_err(|e| HftError::Network(e.to_string()))?;
 
+        let connected_at = Self::current_timestamp();
+        last_heartbeat.store(connected_at, Ordering::Release);
+        private_stream_connected.store(true, Ordering::Release);
+        let _ = event_tx.send(ExecutionEvent::ConnectionStatus {
+            connected: true,
+            timestamp: connected_at,
+        });
+
         info!("已訂閱 Bitget 私有頻道");
 
+        let mut ping_interval = tokio::time::interval(std::time::Duration::from_secs(15));
+        ping_interval.tick().await;
+
         // 處理消息
-        while let Some(msg) = read.next().await {
-            match msg {
-                Ok(Message::Text(text)) => {
-                    if let Err(e) =
-                        Self::handle_private_message(&text, &event_tx, &latency_tracker).await
-                    {
-                        warn!("處理私有消息失敗: {} - {}", e, text);
+        loop {
+            tokio::select! {
+                _ = ping_interval.tick() => {
+                    if write.send(Message::Text("ping".into())).await.is_err() {
+                        warn!("Bitget 私有 WebSocket ping 發送失敗");
+                        break;
                     }
                 }
-                Ok(Message::Ping(payload)) => {
-                    let _ = write.send(Message::Pong(payload)).await;
-                    debug!("收到 ping，已回應 pong");
+                msg = read.next() => match msg {
+                    Some(Ok(Message::Text(text))) => {
+                        last_heartbeat.store(Self::current_timestamp(), Ordering::Release);
+                        if text.trim() == "pong" {
+                            debug!("收到 Bitget pong");
+                        } else if let Err(e) =
+                            Self::handle_private_message(&text, &event_tx, &latency_tracker).await
+                        {
+                            warn!("處理私有消息失敗: {} - {}", e, text);
+                        }
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        if write.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                        last_heartbeat.store(Self::current_timestamp(), Ordering::Release);
+                        debug!("收到 ping，已回應 pong");
+                    }
+                    Some(Ok(Message::Pong(_))) => {
+                        last_heartbeat.store(Self::current_timestamp(), Ordering::Release);
+                    }
+                    Some(Ok(Message::Close(_))) | None => {
+                        info!("WebSocket 連接關閉");
+                        break;
+                    }
+                    Some(Err(e)) => {
+                        error!("WebSocket 錯誤: {}", e);
+                        break;
+                    }
+                    _ => {}
                 }
-                Ok(Message::Close(_)) => {
-                    info!("WebSocket 連接關閉");
-                    break;
-                }
-                Err(e) => {
-                    error!("WebSocket 錯誤: {}", e);
-                    break;
-                }
-                _ => {}
             }
         }
 
+        private_stream_connected.store(false, Ordering::Release);
         let _ = event_tx.send(ExecutionEvent::ConnectionStatus {
             connected: false,
             timestamp: Self::current_timestamp(),
@@ -1589,11 +1628,16 @@ impl ExecutionClient for BitgetExecutionClient {
 
         // 啟動私有 WebSocket（僅在 Live 模式）
         if self.config.mode == ExecutionMode::Live {
+            self.private_stream_connected
+                .store(false, Ordering::Release);
+            self.last_heartbeat.store(0, Ordering::Release);
             self.start_private_websocket(tx).await?;
+        } else {
+            self.last_heartbeat
+                .store(Self::current_timestamp(), Ordering::Release);
         }
 
         self.connected = true;
-        self.last_heartbeat = Self::current_timestamp();
 
         info!(
             "Bitget 執行客戶端連接成功 ({}模式)",
@@ -1614,6 +1658,9 @@ impl ExecutionClient for BitgetExecutionClient {
             handle.abort();
         }
 
+        self.private_stream_connected
+            .store(false, Ordering::Release);
+        self.last_heartbeat.store(0, Ordering::Release);
         self.connected = false;
         self.event_tx = None;
 
@@ -1783,10 +1830,13 @@ impl ExecutionClient for BitgetExecutionClient {
             .ok()
             .and_then(|guard| *guard);
 
+        let connected = self.connected
+            && (self.config.mode != ExecutionMode::Live
+                || self.private_stream_connected.load(Ordering::Acquire));
         ConnectionHealth {
-            connected: self.connected,
+            connected,
             latency_ms,
-            last_heartbeat: self.last_heartbeat,
+            last_heartbeat: self.last_heartbeat.load(Ordering::Acquire),
         }
     }
 }
@@ -1874,5 +1924,70 @@ mod tests {
 
         let result = parse_bitget_spot_balances(response);
         assert!(matches!(result, Err(HftError::Parse(message)) if message.contains("available")));
+    }
+
+    #[tokio::test]
+    async fn test_private_ws_advances_last_heartbeat_monotonically() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            // Consume login and subscribe messages.
+            let _ = ws.next().await;
+            let _ = ws.next().await;
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            ws.send(Message::Text("pong".into())).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let _ = ws.send(Message::Close(None)).await;
+        });
+
+        let config = BitgetExecutionConfig {
+            mode: ExecutionMode::Live,
+            ws_private_url: format!("ws://{addr}"),
+            credentials: BitgetCredentials::new(
+                "key".to_string(),
+                "secret".to_string(),
+                "pass".to_string(),
+            ),
+            ..Default::default()
+        };
+        let mut client = BitgetExecutionClient::new(config).unwrap();
+        assert_eq!(client.health().await.last_heartbeat, 0);
+        assert!(!client.health().await.connected);
+
+        client.connect().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !client.health().await.connected {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("private WS should connect");
+        let after_connect = client.health().await.last_heartbeat;
+        assert!(after_connect > 0);
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while client.health().await.last_heartbeat <= after_connect {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("incoming Bitget pong frame must advance last_heartbeat");
+
+        let after_pong = client.health().await.last_heartbeat;
+        assert!(after_pong > after_connect);
+
+        server.await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while client.health().await.connected {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("closing WS should clear connected health");
+
+        client.disconnect().await.unwrap();
+        assert_eq!(client.health().await.last_heartbeat, 0);
     }
 }
