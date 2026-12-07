@@ -289,28 +289,9 @@ jobs:
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           workspaces: |
-            rust_hft/research-core
             rust_hft/runtime
-          shared-key: strict-alpha-research-ml-v1
+          shared-key: strict-runtime-handoff-v1
           save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Run research Clippy (strict)
-        if: ${{ (needs.security-scope.outputs.clippy_loop == 'true') && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
-        run: |
-          "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" clippy \
-            -p alpha-domain \
-            -p alpha-store \
-            -p alpha-engine \
-            -p alpha-harness \
-            -p hft-cex-research-worker \
-            -p hft-research-ml \
-            -p hft-search-kernel \
-            --all-targets \
-            --locked \
-            -- \
-            -D warnings \
-            -D clippy::correctness \
-            -D clippy::suspicious
 
       - name: Run runtime handoff Clippy (strict)
         if: ${{ (needs.security-scope.outputs.clippy_handoff == 'true') && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
@@ -354,14 +335,9 @@ jobs:
       - name: Check unused dependencies
         run: |
           for crate in \
-            alpha-harness/domain \
-            alpha-harness/store \
-            alpha-harness/engine \
-            alpha-harness/app \
             governance-contracts \
             research-core/factor-dsl \
             research-core/manifest \
-            research-core/search-kernel \
             data-pipelines/adapters/adapter-binance-prediction \
             execution-gateway/adapters/adapter-binance-prediction; do
             (cd "$crate" && cargo machete --with-metadata)

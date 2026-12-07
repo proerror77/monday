@@ -15,25 +15,13 @@ on:
         type: choice
         options:
           - all
-          - research-products
-          - research-runner
-          - campaign-cycle-controller
+          - research-release-tools
           - research-source-test
           - hft-trading
           - binance-lob-archiver
           - polymarket-raw-ops
           - polymarket-evidence-compiler
           - polymarket-market-recorder
-      rebuild_research_runner:
-        description: Explicitly rebuild research binaries for a manual publish
-        required: true
-        default: false
-        type: boolean
-      build_only:
-        description: Build CEX binaries and release tools without image or signed publication
-        required: true
-        default: false
-        type: boolean
       source_test_source_sha:
         description: Exact source commit for a non-production Cargo source-test image
         required: false
@@ -47,7 +35,6 @@ on:
         options:
           - binance-bstocks-attestation
           - bybit-spot
-
 permissions:
   actions: read
   checks: read
@@ -63,20 +50,11 @@ concurrency:
 
 jobs:
   selector:
-    # Scheduled CI leaves Release skipped. Failed GHCR releases retain independent ACR admission.
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'workflow_run' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.conclusion != 'skipped')
+    if: github.event_name == 'workflow_dispatch' && (inputs.target == 'research-source-test' || inputs.target == 'research-release-tools')
     runs-on: ubuntu-latest
     outputs:
-      matrix: ${{ steps.select.outputs.matrix }}
-      ordinary_matrix: ${{ steps.select.outputs.ordinary_matrix }}
-      research_image_matrix: ${{ steps.select.outputs.research_image_matrix }}
-      research_products: ${{ steps.select.outputs.research_products }}
       publish_target: ${{ steps.source.outputs.publish_target }}
-      research_mode: ${{ steps.source.outputs.research_mode }}
-      research_product: ${{ steps.source.outputs.research_product }}
-      published_products: ${{ steps.source.outputs.published_products }}
       source_sha: ${{ steps.source.outputs.source_sha }}
-      artifact_run_id: ${{ steps.source.outputs.artifact_run_id }}
       source_test_profile: ${{ steps.source.outputs.source_test_profile }}
       source_test_tag: ${{ steps.source.outputs.source_test_tag }}
     steps:
@@ -86,127 +64,44 @@ jobs:
           ref: refs/heads/main
           fetch-depth: 0
 
-      - name: Validate build-only preparation
-        id: build-mode
-        env:
-          BUILD_ONLY: ${{ inputs.build_only }}
-          EVENT_NAME: ${{ github.event_name }}
-          CURRENT_REF: ${{ github.ref }}
-          TARGET: ${{ inputs.target }}
-          REBUILD: ${{ inputs.rebuild_research_runner }}
-        run: |
-          set -euo pipefail
-          case "${BUILD_ONLY:-}" in
-            true)
-              [[ "$EVENT_NAME" == workflow_dispatch && "$CURRENT_REF" == refs/heads/main &&
-                 "$TARGET" == research-runner && "$REBUILD" == true ]] || {
-                echo 'Build-only preparation requires main, research-runner and explicit rebuild' >&2
-                exit 2
-              }
-              ;;
-            false|'') ;;
-            *) echo 'Invalid build-only input' >&2; exit 2 ;;
-          esac
-
-      - name: Read original CI source from Release
-        id: release-source
-        if: github.event_name == 'workflow_run'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: bash .github/scripts/read-release-source.sh "$GITHUB_OUTPUT"
-
-      - name: Read authenticated reusable research source
-        id: source-jobs
-        if: github.event_name == 'workflow_run' || (github.event_name == 'workflow_dispatch' && (inputs.target == 'research-products' || inputs.target == 'research-runner' || inputs.target == 'campaign-cycle-controller' || inputs.target == 'all') && inputs.rebuild_research_runner != true)
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SOURCE_SHA: ${{ github.event_name == 'workflow_dispatch' && github.sha || steps.release-source.outputs.source_sha }}
-          SOURCE_MODE: ${{ github.event_name == 'workflow_dispatch' && 'reuse' || 'automatic' }}
-          MONDAY_RESEARCH_PUBLICATION_OPERATIONS_POLICY: ${{ vars.MONDAY_RESEARCH_PUBLICATION_OPERATIONS_POLICY }}
-        run: |
-          .github/scripts/read-acr-publish-source.sh "$SOURCE_SHA" "$GITHUB_RUN_ID" "$GITHUB_OUTPUT" "$SOURCE_MODE"
-
-      - name: Read authenticated release admission
-        id: admission
-        if: github.event_name == 'workflow_dispatch'
-        env:
-          CURRENT_SHA: ${{ github.sha }}
-          PUBLISH_TARGET: ${{ inputs.target }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          main_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')
-          echo "main_sha=$main_sha" >> "$GITHUB_OUTPUT"
-          if [[ "$PUBLISH_TARGET" != research-source-test && "$CURRENT_SHA" == "$main_sha" ]]; then
-            .github/scripts/wait-release-required-checks.sh "$CURRENT_SHA" current-main
-            checks_json="$RUNNER_TEMP/acr-required-checks.json"
-            gh api --paginate --slurp \
-              "repos/$GITHUB_REPOSITORY/commits/$CURRENT_SHA/check-runs?filter=latest&per_page=100" > "$checks_json"
-            evidence="$RUNNER_TEMP/acr-required-checks.env"
-            .github/scripts/read-release-required-checks.sh "$checks_json" "$evidence"
-            cat "$evidence" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Select authenticated publish source
         id: source
         env:
-          BINARIES_CONCLUSION: ${{ steps.source-jobs.outputs.binaries_conclusion }}
-          SMOKE_CONCLUSION: ${{ steps.source-jobs.outputs.smoke_conclusion }}
-          EVENT_NAME: ${{ github.event_name }}
-          # Release may fail in GHCR. ACR derives admission from the exact CI
-          # checks and Prediction artifact readback, independently of GHCR.
-          SOURCE_CONCLUSION: ${{ github.event_name == 'workflow_run' && 'success' || '' }}
-          SOURCE_EVENT: ${{ github.event_name == 'workflow_run' && 'push' || '' }}
-          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
-          HEAD_SHA: ${{ steps.release-source.outputs.source_sha }}
-          SOURCE_RUN_ID: ${{ steps.source-jobs.outputs.artifact_run_id }}
-          AUTOMATION_STATE: ${{ steps.source-jobs.outputs.automation_state }}
-          RESEARCH_PRODUCT: ${{ steps.source-jobs.outputs.research_product || 'all' }}
+          GH_TOKEN: ${{ github.token }}
           PUBLISH_TARGET: ${{ inputs.target }}
-          REBUILD_RESEARCH_RUNNER: ${{ inputs.rebuild_research_runner }}
           SOURCE_TEST_SOURCE_SHA: ${{ inputs.source_test_source_sha }}
           SOURCE_TEST_PROFILE: ${{ inputs.source_test_profile }}
           CURRENT_SHA: ${{ github.sha }}
-          CURRENT_RUN_ID: ${{ github.run_id }}
           CURRENT_REF: ${{ github.ref }}
-          MAIN_SHA: ${{ steps.source-jobs.outputs.main_sha || steps.admission.outputs.main_sha }}
-          MONOREPO_CONCLUSION: ${{ steps.source-jobs.outputs.monorepo_conclusion || steps.admission.outputs.monorepo_conclusion }}
-          PREDICTION_CONCLUSION: ${{ steps.source-jobs.outputs.prediction_conclusion || steps.admission.outputs.prediction_conclusion }}
-          SECURITY_CONCLUSION: ${{ steps.source-jobs.outputs.security_conclusion || steps.admission.outputs.security_conclusion }}
         run: |
-          .github/scripts/select-acr-publish-source.sh \
-            --product "$RESEARCH_PRODUCT" \
-            --event "$EVENT_NAME" \
-            --conclusion "$SOURCE_CONCLUSION" \
-            --source-event "$SOURCE_EVENT" \
-            --head-branch "$HEAD_BRANCH" \
-            --head-sha "$HEAD_SHA" \
-            --run-id "$SOURCE_RUN_ID" \
-            --automation-state "$AUTOMATION_STATE" \
-            --binaries-conclusion "$BINARIES_CONCLUSION" \
-            --smoke-conclusion "$SMOKE_CONCLUSION" \
-            --target "$PUBLISH_TARGET" \
-            --rebuild "$REBUILD_RESEARCH_RUNNER" \
-            --source-test-sha "$SOURCE_TEST_SOURCE_SHA" \
-            --source-test-profile "$SOURCE_TEST_PROFILE" \
-            --current-sha "$CURRENT_SHA" \
-            --current-run-id "$CURRENT_RUN_ID" \
-            --current-ref "$CURRENT_REF" \
-            --main-sha "$MAIN_SHA" \
-            --monorepo-conclusion "$MONOREPO_CONCLUSION" \
-            --prediction-conclusion "$PREDICTION_CONCLUSION" \
-            --security-conclusion "$SECURITY_CONCLUSION"
-
-      - name: Select publish targets
-        id: select
-        env:
-          TARGET: ${{ steps.source.outputs.publish_target }}
-          PUBLISHED_PRODUCTS: ${{ steps.source.outputs.published_products }}
-        run: |
-          bash .github/scripts/select-acr-image-matrix.sh
+          set -euo pipefail
+          test "$CURRENT_REF" = refs/heads/main
+          main_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')
+          test "$CURRENT_SHA" = "$main_sha"
+          if [[ "$PUBLISH_TARGET" == research-source-test ]]; then
+            target_sha=${SOURCE_TEST_SOURCE_SHA:-$main_sha}
+            [[ $target_sha =~ ^[0-9a-f]{40}$ ]]
+            test "$target_sha" = "$main_sha"
+            case "$SOURCE_TEST_PROFILE" in
+              binance-bstocks-attestation|bybit-spot) ;;
+              *) echo 'unapproved source-test profile' >&2; exit 2 ;;
+            esac
+            printf '%s\n' \
+              "publish_target=$PUBLISH_TARGET" \
+              "source_sha=$target_sha" \
+              "source_test_profile=$SOURCE_TEST_PROFILE" \
+              "source_test_tag=source-test-${target_sha:0:12}-${SOURCE_TEST_PROFILE}" >> "$GITHUB_OUTPUT"
+          else
+            .github/scripts/wait-release-required-checks.sh "$main_sha" current-main
+            printf '%s\n' \
+              "publish_target=$PUBLISH_TARGET" \
+              "source_sha=$main_sha" \
+              "source_test_profile=" \
+              "source_test_tag=" >> "$GITHUB_OUTPUT"
+          fi
 
   ordinary-selector:
-    if: inputs.build_only != true && github.event_name == 'workflow_dispatch' && (inputs.target == 'all' || inputs.target == 'hft-trading' || inputs.target == 'binance-lob-archiver' || inputs.target == 'polymarket-raw-ops' || inputs.target == 'polymarket-evidence-compiler' || inputs.target == 'polymarket-market-recorder')
+    if: github.event_name == 'workflow_dispatch' && (inputs.target == 'all' || inputs.target == 'hft-trading' || inputs.target == 'binance-lob-archiver' || inputs.target == 'polymarket-raw-ops' || inputs.target == 'polymarket-evidence-compiler' || inputs.target == 'polymarket-market-recorder')
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.select.outputs.ordinary_matrix }}
@@ -235,39 +130,11 @@ jobs:
           if [[ "$TARGET" == polymarket-raw-ops ]]; then export TARGET=binance-lob-archiver; fi
           bash .github/scripts/select-acr-image-matrix.sh
 
-  research-environments:
-    needs: selector
-    if: inputs.build_only != true && needs.selector.outputs.research_products != ''
-    runs-on: ubuntu-latest
-    permissions:
-      actions: read
-      contents: read
-    outputs:
-      matrix: ${{ steps.environments.outputs.matrix }}
-      ready: ${{ steps.environments.outputs.ready }}
-      archive_products: ${{ steps.environments.outputs.archive_products }}
-    steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
-        with:
-          ref: ${{ needs.selector.outputs.source_sha }}
-          fetch-depth: 0
-      - name: Read signed archive readiness independently of images
-        id: environments
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SOURCE_SHA: ${{ needs.selector.outputs.source_sha }}
-          PRODUCTS: ${{ needs.selector.outputs.research_products }}
-          SOURCE_MATRIX: ${{ needs.selector.outputs.matrix }}
-          MONDAY_RESEARCH_PUBLICATION_OPERATIONS_POLICY: ${{ vars.MONDAY_RESEARCH_PUBLICATION_OPERATIONS_POLICY }}
-          MONDAY_RESEARCH_AUTOMATIC_PUBLICATION: ${{ vars.MONDAY_RESEARCH_AUTOMATIC_PUBLICATION }}
-          MONDAY_RESEARCH_RELEASE_POLICY: ${{ vars.MONDAY_RESEARCH_RELEASE_POLICY }}
-          MONDAY_RELEASE_SIGNING_KEY_PRESENT: ${{ secrets.MONDAY_RESEARCH_RELEASE_SIGNING_KEY != '' }}
-        run: bash .github/scripts/research-archive-readiness.sh "$SOURCE_SHA" "$PRODUCTS" "$SOURCE_MATRIX" "$GITHUB_OUTPUT"
 
   research-release-tools:
     name: Research release tools
     needs: selector
-    if: needs.selector.outputs.research_mode == 'rebuild'
+    if: needs.selector.outputs.publish_target == 'research-release-tools'
     permissions:
       contents: read
       actions: read
@@ -310,450 +177,6 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  research-runner-binaries:
-    name: Research release binaries
-    needs: selector
-    if: needs.selector.outputs.research_mode == 'rebuild'
-    runs-on: ubuntu-latest
-    container:
-      image: rust:1.98.1-bookworm@sha256:c49256cbe5ea0188bc658a689500d70c41eb51f009a7a7be209caf60a944f3ec
-    timeout-minutes: 90
-    env:
-      CARGO_INCREMENTAL: "0"
-      CARGO_PROFILE_RELEASE_DEBUG: "0"
-      CARGO_TERM_COLOR: always
-      RUST_BACKTRACE: 1
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          ref: ${{ needs.selector.outputs.source_sha }}
-      - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
-        with:
-          toolchain: 1.98.1
-      - name: Install build dependencies
-        run: |
-          apt-get update
-          apt-get install -y --no-install-recommends clang cmake mold pkg-config protobuf-compiler gh jq ruby binutils zstd
-      - name: Capture compiler, native environment and scoped recipe
-        id: build-inputs
-        run: .github/scripts/capture-research-build-inputs.sh "${RUNNER_TEMP}/research-build-inputs.json" "${{ needs.selector.outputs.research_product }}"
-      - name: Select owning-workspace cache targets
-        id: research-cache-layout
-        working-directory: .
-        run: bash .github/scripts/research-cache-layout.sh cache-paths "${RUNNER_TEMP}/research-build-inputs.json" >> "$GITHUB_OUTPUT"
-      - id: research-cache
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ${{ steps.research-cache-layout.outputs.cache_paths }}
-          # Both producers use the same compilation boundary and exact provenance.
-          key: research-dependencies-v2-linux-amd64-${{ steps.build-inputs.outputs.dependency_cache_sha256 }}-${{ steps.build-inputs.outputs.cache_sha256 }}
-          restore-keys: research-dependencies-v2-linux-amd64-${{ steps.build-inputs.outputs.dependency_cache_sha256 }}-
-      - name: Build immutable research release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          MONDAY_CACHE_EXACT_MATCH: ${{ steps.research-cache.outputs.cache-hit || 'unknown' }}
-          MONDAY_BUILD_INPUTS_FILE: ${{ runner.temp }}/research-build-inputs.json
-        run: bash .github/scripts/build-research-release.sh "${{ needs.selector.outputs.research_product }}"
-      - name: Upload research image release
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: research-image-release-${{ needs.selector.outputs.source_sha }}-${{ needs.selector.outputs.research_product }}
-          path: ${{ runner.temp }}/research-image-release.tar
-          if-no-files-found: error
-          retention-days: 7
-
-      - name: Upload recipe timing evidence
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: research-recipe-timings-${{ needs.selector.outputs.source_sha }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/research-recipe-probe/timings.jsonl
-          if-no-files-found: error
-          retention-days: 7
-
-      - name: Retain only dependency compilation bytes for trusted cache saves
-        if: ${{ github.ref == 'refs/heads/main' && success() }}
-        working-directory: .
-        run: bash .github/scripts/research-cache-layout.sh cleanup "${RUNNER_TEMP}/research-build-inputs.json"
-
-      - name: Save trusted research dependency cache
-        if: ${{ github.ref == 'refs/heads/main' && success() && steps.research-cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ${{ steps.research-cache-layout.outputs.cache_paths }}
-          key: ${{ steps.research-cache.outputs.cache-primary-key }}
-
-  publish-research-images:
-    name: Publish OCI ${{ matrix.repository }}
-    permissions:
-      actions: read
-      checks: read
-      contents: read
-      pull-requests: read
-    needs: [selector, research-runner-binaries]
-    if: always() && inputs.build_only != true && needs.selector.result == 'success' && needs.selector.outputs.research_products != '' && (needs.selector.outputs.research_mode == 'artifact' || needs.research-runner-binaries.result == 'success')
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.selector.outputs.research_image_matrix) }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
-        with:
-          ref: ${{ needs.selector.outputs.source_sha }}
-          fetch-depth: 0
-
-      - name: Require selected research release source
-        if: matrix.research_artifact
-        env:
-          RESEARCH_MODE: ${{ needs.selector.outputs.research_mode }}
-          REBUILD_RESULT: ${{ needs.research-runner-binaries.result }}
-        run: |
-          [[ "$RESEARCH_MODE" == artifact ]] || \
-            [[ "$RESEARCH_MODE" == rebuild && "$REBUILD_RESULT" == success ]]
-
-      - name: Download authenticated research release
-        if: matrix.research_artifact
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PRODUCER_RUN: ${{ needs.selector.outputs.artifact_run_id }}
-          SOURCE_SHA: ${{ needs.selector.outputs.source_sha }}
-        run: |
-          .github/scripts/download-research-release.sh "$PRODUCER_RUN" "$SOURCE_SHA" "${RUNNER_TEMP}/research-release" "${{ needs.selector.outputs.research_product }}"
-          test ! -e rust_hft/research-bin
-          mkdir -p rust_hft/research-bin
-          while IFS= read -r binary; do
-            install -m 0755 "${RUNNER_TEMP}/research-release/research-bin/$binary" "rust_hft/research-bin/$binary"
-          done < <(bash .github/scripts/research-release-products.sh binaries "${{ matrix.product }}")
-
-      - name: Read authenticated prior OCI delivery
-        id: prior-image
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SOURCE_SHA: ${{ needs.selector.outputs.source_sha }}
-          PRODUCT: ${{ matrix.product }}
-          IMAGE_REPOSITORY: ${{ vars.ACR_REGISTRY }}/wildcard0923/${{ matrix.repository }}
-        run: ruby .github/scripts/research-oci-delivery.rb reuse "$SOURCE_SHA" "$PRODUCT" "$IMAGE_REPOSITORY" "$RUNNER_TEMP/research-oci-prior.json" "$GITHUB_OUTPUT"
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
-
-      - name: Log in to ACR
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
-        with:
-          registry: ${{ vars.ACR_REGISTRY }}
-          username: ${{ vars.ACR_USERNAME }}
-          password: ${{ secrets.ACR_PASSWORD }}
-
-      - name: Revalidate current main before publication
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_CHECK_TIMEOUT_SECONDS: "0"
-          SOURCE_REVISION: ${{ needs.selector.outputs.source_sha }}
-        run: |
-          current_main=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')
-          test "$SOURCE_REVISION" = "$current_main"
-          .github/scripts/wait-release-required-checks.sh "$SOURCE_REVISION" current-main
-
-      - name: Build and push
-        if: steps.prior-image.outputs.image == ''
-        id: build
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
-        with:
-          context: ${{ matrix.context }}
-          file: ${{ matrix.file }}
-          target: ${{ matrix.target }}
-          platforms: linux/amd64
-          push: true
-          build-args: |
-            SOURCE_REVISION=${{ needs.selector.outputs.source_sha }}
-          tags: |
-            ${{ vars.ACR_REGISTRY }}/wildcard0923/${{ matrix.repository }}:${{ needs.selector.outputs.source_sha }}
-            ${{ vars.ACR_REGISTRY }}/wildcard0923/${{ matrix.repository }}:run-${{ github.run_id }}-${{ github.run_attempt }}
-          cache-from: type=gha,scope=acr-${{ matrix.repository }}
-          # workflow_run cache access is read-only. Manual main runs may save
-          # optional cache bytes; export failures must not cancel image delivery.
-          cache-to: ${{ github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && format('type=gha,mode=min,scope=acr-{0},ignore-error=true', matrix.repository) || '' }}
-          # Alibaba ACR rejects BuildKit's OCI attestation referrer/config media
-          # type; source/artifact identity remains bound by labels and outputs.
-          provenance: false
-          sbom: false
-          labels: |
-            org.opencontainers.image.revision=${{ needs.selector.outputs.source_sha }}
-
-      - name: Record immutable image
-        run: |
-          echo '${{ matrix.repository }}=${{ steps.prior-image.outputs.image || format('{0}/wildcard0923/{1}@{2}', vars.ACR_REGISTRY, matrix.repository, steps.build.outputs.digest) }}' >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Verify Campaign cycle controller image
-        if: matrix.repository == 'campaign-cycle-controller'
-        env:
-          IMAGE: ${{ steps.prior-image.outputs.image || format('{0}/wildcard0923/{1}@{2}', vars.ACR_REGISTRY, matrix.repository, steps.build.outputs.digest) }}
-          SOURCE_REVISION: ${{ needs.selector.outputs.source_sha }}
-        run: |
-          set -euo pipefail
-          docker pull "$IMAGE"
-          bash .github/scripts/verify-research-controller-image.sh \
-            "$IMAGE" "$SOURCE_REVISION" "${RUNNER_TEMP}/research-release/research-bin"
-
-      - name: Read back research image source and executable bytes
-        if: matrix.research_artifact
-        env:
-          IMAGE: ${{ steps.prior-image.outputs.image || format('{0}/wildcard0923/{1}@{2}', vars.ACR_REGISTRY, matrix.repository, steps.build.outputs.digest) }}
-          SOURCE_REVISION: ${{ needs.selector.outputs.source_sha }}
-          IMAGE_REPOSITORY: ${{ matrix.repository }}
-        run: |
-          docker pull "$IMAGE"
-          bash .github/scripts/verify-research-product-image.sh "$IMAGE" "$SOURCE_REVISION" \
-            "${RUNNER_TEMP}/research-release/research-bin" "${{ matrix.product }}"
-
-      - name: Record verified ACR publication
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SOURCE_SHA: ${{ needs.selector.outputs.source_sha }}
-          IMAGE: ${{ steps.prior-image.outputs.image || format('{0}/wildcard0923/{1}@{2}', vars.ACR_REGISTRY, matrix.repository, steps.build.outputs.digest) }}
-        run: |
-          docker pull "$IMAGE"
-          base_digest=$(docker image inspect --format '{{.Id}}' "$IMAGE")
-          .github/scripts/write-release-record.sh "$SOURCE_SHA" "$base_digest" "$IMAGE" "$RUNNER_TEMP/acr-release-record.json"
-
-      - name: Record independent OCI delivery receipt
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SOURCE_SHA: ${{ needs.selector.outputs.source_sha }}
-          PRODUCT: ${{ matrix.product }}
-          IMAGE_REPOSITORY: ${{ vars.ACR_REGISTRY }}/wildcard0923/${{ matrix.repository }}
-        run: ruby .github/scripts/research-oci-delivery.rb record "$SOURCE_SHA" "$PRODUCT" "$IMAGE_REPOSITORY" "$RUNNER_TEMP/research-oci-delivery.json"
-
-      - name: Retain independent OCI delivery receipt
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: research-oci-delivery-${{ matrix.product }}-${{ needs.selector.outputs.source_sha }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/research-oci-delivery.json
-          if-no-files-found: error
-          retention-days: 90
-
-      - name: Retain verified ACR publication record
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: acr-release-record-${{ matrix.repository }}-${{ needs.selector.outputs.source_sha }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/acr-release-record.json
-          if-no-files-found: error
-          retention-days: 90
-
-      - name: Remove ACR credentials
-        if: always()
-        env:
-          ACR_REGISTRY: ${{ vars.ACR_REGISTRY }}
-        run: |
-          docker logout "$ACR_REGISTRY" >/dev/null 2>&1 || true
-          docker_config_root=${DOCKER_CONFIG:-$HOME/.docker}
-          rm -f -- "$docker_config_root/config.json"
-
-
-
-  publish:
-    name: Publish ${{ matrix.repository }}
-    permissions:
-      actions: read
-      checks: read
-      contents: read
-      id-token: write
-      pull-requests: read
-    needs: [selector, research-runner-binaries, research-release-tools, publish-research-images, research-environments]
-    if: always() && inputs.build_only != true && needs.selector.result == 'success' && needs.research-environments.result == 'success' && needs.research-environments.outputs.ready == 'true' && needs.selector.outputs.publish_target != 'none' && needs.selector.outputs.publish_target != 'research-source-test'
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      # Products can share the source archive. Keep first writes serial.
-      max-parallel: 1
-      matrix: ${{ fromJSON(needs.research-environments.outputs.matrix) }}
-
-    # Names are emitted only after the GET-only environment gate succeeds.
-    environment:
-      name: ${{ matrix.environment_name }}
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
-        with:
-          ref: ${{ needs.selector.outputs.source_sha }}
-
-      - name: Recheck automatic publication before credential use
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SOURCE_SHA: ${{ needs.selector.outputs.source_sha }}
-          PRODUCTS: ${{ needs.research-environments.outputs.archive_products }}
-          EXPECTED_PRODUCT: ${{ matrix.product }}
-          EXPECTED_ENVIRONMENT_ID: ${{ matrix.environment_id }}
-          MONDAY_RESEARCH_AUTOMATIC_PUBLICATION: ${{ vars.MONDAY_RESEARCH_AUTOMATIC_PUBLICATION }}
-          MONDAY_RESEARCH_RELEASE_POLICY: ${{ vars.MONDAY_RESEARCH_RELEASE_POLICY }}
-        run: |
-          set -euo pipefail
-          admission="$RUNNER_TEMP/automatic-publication-recheck.json"
-          bash .github/scripts/read-automatic-research-publication.sh "$PRODUCTS" "$SOURCE_SHA" "$admission"
-          jq -e --arg product "$EXPECTED_PRODUCT" --argjson id "$EXPECTED_ENVIRONMENT_ID"             'any(.environments[]; .product == $product and .environment_id == $id)' "$admission"
-
-      - name: Require selected research release source
-        if: matrix.research_artifact
-        env:
-          RESEARCH_MODE: ${{ needs.selector.outputs.research_mode }}
-          REBUILD_RESULT: ${{ needs.research-runner-binaries.result }}
-        run: |
-          [[ "$RESEARCH_MODE" == artifact ]] || \
-            [[ "$RESEARCH_MODE" == rebuild && "$REBUILD_RESULT" == success ]]
-
-      - name: Require research publication settings before preparation
-        if: matrix.research_artifact
-        env:
-          MONDAY_RELEASE_POLICY_PRESENT: ${{ vars.MONDAY_RESEARCH_RELEASE_POLICY != '' }}
-          MONDAY_RELEASE_SIGNING_KEY_PRESENT: ${{ secrets.MONDAY_RESEARCH_RELEASE_SIGNING_KEY != '' }}
-          MONDAY_RELEASE_OSS_PRESENT: ${{ vars.MONDAY_RESEARCH_RELEASE_POLICY != '' }}
-        run: .github/scripts/publish-research-build-release.sh check-presence
-
-      - name: Validate public research publication policy before preparation
-        if: matrix.research_artifact
-        env:
-          MONDAY_RELEASE_POLICY_JSON: ${{ vars.MONDAY_RESEARCH_RELEASE_POLICY }}
-          PRODUCT: ${{ matrix.product }}
-        run: .github/scripts/publish-research-build-release.sh check-public-policy
-
-      - name: Admit OSS operating allowance before cloud use
-        if: matrix.research_artifact
-        env:
-          MONDAY_RESEARCH_PUBLICATION_OPERATIONS_POLICY: ${{ vars.MONDAY_RESEARCH_PUBLICATION_OPERATIONS_POLICY }}
-          MONDAY_RELEASE_POLICY_JSON: ${{ vars.MONDAY_RESEARCH_RELEASE_POLICY }}
-          SOURCE_SHA: ${{ needs.selector.outputs.source_sha }}
-          PRODUCTS: ${{ needs.research-environments.outputs.archive_products }}
-        run: |
-          set -euo pipefail
-          storage_hours=$(jq -er '.storage_hours' <<<"$MONDAY_RESEARCH_PUBLICATION_OPERATIONS_POLICY")
-          bash .github/scripts/research-publication-budget.sh admit-operations "$SOURCE_SHA" "$PRODUCTS" "$storage_hours" "$RUNNER_TEMP/research-publication-budget-admission.json"
-
-      - name: Download authenticated research release
-        if: matrix.research_artifact
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PRODUCER_RUN: ${{ needs.selector.outputs.artifact_run_id }}
-          SOURCE_SHA: ${{ needs.selector.outputs.source_sha }}
-        run: |
-          .github/scripts/download-research-release.sh "$PRODUCER_RUN" "$SOURCE_SHA" "${RUNNER_TEMP}/research-release" "${{ needs.selector.outputs.research_product }}"
-          test ! -e rust_hft/research-bin
-          mkdir -p rust_hft/research-bin
-          while IFS= read -r binary; do
-            install -m 0755 "${RUNNER_TEMP}/research-release/research-bin/$binary" "rust_hft/research-bin/$binary"
-          done < <(bash .github/scripts/research-release-products.sh binaries "${{ matrix.product }}")
-
-      - name: Download authenticated release tools before secret injection
-        if: matrix.research_artifact
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PRODUCER_RUN: ${{ needs.selector.outputs.artifact_run_id }}
-          SOURCE_SHA: ${{ needs.selector.outputs.source_sha }}
-        run: bash .github/scripts/download-research-release-tools.sh "$PRODUCER_RUN" "$SOURCE_SHA" "${RUNNER_TEMP}/research-release-tools"
-
-      - name: Read this run's independent OCI delivery
-        id: delivered-image
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SOURCE_SHA: ${{ needs.selector.outputs.source_sha }}
-          PRODUCT: ${{ matrix.product }}
-          IMAGE_REPOSITORY: ${{ vars.ACR_REGISTRY }}/wildcard0923/${{ matrix.repository }}
-        run: ruby .github/scripts/research-oci-delivery.rb current "$SOURCE_SHA" "$PRODUCT" "$IMAGE_REPOSITORY" "$RUNNER_TEMP/research-oci-delivery.json" "$GITHUB_OUTPUT"
-
-      - name: Log in to ACR
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
-        with:
-          registry: ${{ vars.ACR_REGISTRY }}
-          username: ${{ vars.ACR_USERNAME }}
-          password: ${{ secrets.ACR_PASSWORD }}
-
-      - name: Revalidate current main before publication
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_CHECK_TIMEOUT_SECONDS: "0"
-          SOURCE_REVISION: ${{ needs.selector.outputs.source_sha }}
-        run: |
-          current_main=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')
-          test "$SOURCE_REVISION" = "$current_main"
-          .github/scripts/wait-release-required-checks.sh "$SOURCE_REVISION" current-main
-
-      - name: Read back research image source and executable bytes
-        if: matrix.research_artifact
-        env:
-          IMAGE: ${{ steps.delivered-image.outputs.image }}
-          SOURCE_REVISION: ${{ needs.selector.outputs.source_sha }}
-          IMAGE_REPOSITORY: ${{ matrix.repository }}
-        run: |
-          docker pull "$IMAGE"
-          bash .github/scripts/verify-research-product-image.sh "$IMAGE" "$SOURCE_REVISION" \
-            "${RUNNER_TEMP}/research-release/research-bin" "${{ matrix.product }}"
-
-      - name: Require independent Build signer configuration
-        if: matrix.research_artifact
-        env:
-          GH_TOKEN: ${{ github.token }}
-          MONDAY_RELEASE_POLICY_JSON: ${{ vars.MONDAY_RESEARCH_RELEASE_POLICY }}
-          MONDAY_RELEASE_SIGNING_KEY: ${{ secrets.MONDAY_RESEARCH_RELEASE_SIGNING_KEY }}
-          SOURCE_REVISION: ${{ needs.selector.outputs.source_sha }}
-          PRODUCER_RUN: ${{ needs.selector.outputs.artifact_run_id }}
-          IMAGE_REPOSITORY: ${{ matrix.repository }}
-          PRODUCT: ${{ matrix.product }}
-          SOFTWARE_PRODUCTS: ${{ needs.selector.outputs.research_product }}
-          PUBLISH_IMAGE_REPOSITORY: ${{ vars.ACR_REGISTRY }}/wildcard0923/${{ matrix.repository }}
-        run: .github/scripts/publish-research-build-release.sh check-config
-
-      - name: Issue verified native Build release proofs
-        if: matrix.research_artifact
-        env:
-          GH_TOKEN: ${{ github.token }}
-          MONDAY_RELEASE_POLICY_JSON: ${{ vars.MONDAY_RESEARCH_RELEASE_POLICY }}
-          MONDAY_RELEASE_SIGNING_KEY: ${{ secrets.MONDAY_RESEARCH_RELEASE_SIGNING_KEY }}
-          SOURCE_REVISION: ${{ needs.selector.outputs.source_sha }}
-          PRODUCER_RUN: ${{ needs.selector.outputs.artifact_run_id }}
-          SOFTWARE_PRODUCTS: ${{ needs.selector.outputs.research_product }}
-          PRODUCT: ${{ matrix.product }}
-          IMAGE: ${{ steps.delivered-image.outputs.image }}
-          IMAGE_REPOSITORY: ${{ matrix.repository }}
-        run: .github/scripts/publish-research-build-release.sh publish
-
-      - name: Retain native Build release projection
-        if: matrix.research_artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: research-build-release-${{ needs.selector.outputs.source_sha }}-${{ matrix.product }}
-          path: |
-            ${{ runner.temp }}/research-build-plan.json
-            ${{ runner.temp }}/research-build-artifacts.json
-            ${{ runner.temp }}/research-release-context.json
-            ${{ runner.temp }}/research-publication-budget-admission.json
-            ${{ runner.temp }}/research-publication-native-budget.json
-          if-no-files-found: error
-          retention-days: 7
-
-      - name: Retain public research publication budget consumption
-        if: ${{ always() && matrix.research_artifact }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: research-publication-budget-${{ needs.selector.outputs.source_sha }}-${{ matrix.product }}
-          path: |
-            ${{ runner.temp }}/research-publication-budget-admission.json
-            ${{ runner.temp }}/research-publication-native-budget.json
-            ${{ runner.temp }}/research-publication-budget-usage.json
-          if-no-files-found: warn
-          retention-days: 7
-
-      - name: Remove ACR credentials
-        if: always()
-        env:
-          ACR_REGISTRY: ${{ vars.ACR_REGISTRY }}
-        run: |
-          docker logout "$ACR_REGISTRY" >/dev/null 2>&1 || true
-          docker_config_root=${DOCKER_CONFIG:-$HOME/.docker}
-          rm -f -- "$docker_config_root/config.json"
-
-
 
   publish-ordinary:
     name: Publish ${{ matrix.repository }}
@@ -763,7 +186,7 @@ jobs:
       contents: read
       pull-requests: read
     needs: ordinary-selector
-    if: always() && inputs.build_only != true && needs.ordinary-selector.result == 'success' && needs.ordinary-selector.outputs.matrix != '{"include":[]}'
+    if: always() && needs.ordinary-selector.result == 'success' && needs.ordinary-selector.outputs.matrix != '{"include":[]}'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -1305,24 +728,9 @@ jobs:
           rm -f -- "$docker_config_root/config.json"
 
 
-  research-release-complete:
-    name: Research products published [${{ needs.research-environments.outputs.archive_products }}] (${{ needs.selector.outputs.source_sha }})
-    needs: [selector, publish, research-environments]
-    if: always() && inputs.build_only != true && needs.selector.result == 'success' && needs.publish.result == 'success' && needs.research-environments.outputs.archive_products != ''
-    runs-on: ubuntu-latest
-    steps:
-      - name: Record verified product publication
-        env:
-          SOURCE_SHA: ${{ needs.selector.outputs.source_sha }}
-          PRODUCT: ${{ needs.research-environments.outputs.archive_products }}
-          ARTIFACT_RUN_ID: ${{ needs.selector.outputs.artifact_run_id }}
-        run: |
-          test "$SOURCE_SHA" = "$GITHUB_SHA"
-          printf 'Verified research product=%s source=%s artifact_run=%s\n' "$PRODUCT" "$SOURCE_SHA" "$ARTIFACT_RUN_ID"
-
   publish-source-test:
     needs: selector
-    if: inputs.build_only != true && needs.selector.outputs.publish_target == 'research-source-test'
+    if: needs.selector.outputs.publish_target == 'research-source-test'
     runs-on: ubuntu-latest
     timeout-minutes: 360
     steps:

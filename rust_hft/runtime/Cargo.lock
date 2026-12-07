@@ -225,22 +225,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "alpha-domain"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "ed25519-dalek 3.0.0",
- "hex",
- "hft-factor-dsl",
- "hft-governance-contracts",
- "hft-research-manifest",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "thiserror 2.0.18",
-]
-
-[[package]]
 name = "android_system_properties"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2405,7 +2389,6 @@ dependencies = [
  "anyhow",
  "bincode",
  "chrono",
- "hex",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2832,7 +2815,6 @@ dependencies = [
 name = "hft-live"
 version = "0.1.0"
 dependencies = [
- "alpha-domain",
  "anyhow",
  "chrono",
  "clap",

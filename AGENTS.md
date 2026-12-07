@@ -2,7 +2,7 @@
 
 ## Authority
 
-- Monday is one multi-venue system: research (`rust_hft/alpha-harness`), acquisition (`rust_hft/tools/collector`), prediction adapters (`rust_hft/data-pipelines`, `rust_hft/execution-gateway`), and runtime/risk/execution (`rust_hft/apps/live`, `rust_hft/risk-control`, `rust_hft/execution-gateway`).
+- Monday is one multi-venue system: acquisition (`rust_hft/tools/collector`), replay (`rust_hft/apps/backtest`), foundry seam (`rust_hft/tools/foundry-seam`), prediction adapters (`rust_hft/data-pipelines`, `rust_hft/execution-gateway`), and runtime/risk/execution (`rust_hft/apps/live`, `rust_hft/risk-control`, `rust_hft/execution-gateway`). The legacy Rust CEX offline research workspace (`rust_hft/alpha-harness` + `rust_hft/research-core/Cargo.toml`) and bundled DuckDB (`libduckdb-sys`) are retired.
 - Research emits typed candidates and signed envelopes only; it never imports execution adapters, broadcasts transactions, submits orders, changes risk limits, or resumes a paused runtime (enforced by [test-rust-workspaces.sh](.github/scripts/test-rust-workspaces.sh)).
 - Live stays disabled until a reviewed runtime contract proves every gate; `LiveSmall` enforces envelope order-size and slippage limits on every order path.
 - Production CEX research seam: `mission campaign-freeze` -> `mission campaign-finalize` -> `mission dispatch submit` -> generated `mission campaign-execute`. Direct `mission execute`, `mission run`, and `loop run` are diagnostic only.
@@ -29,7 +29,7 @@
 - Separate `Code`, `CI`, `merge`, `release`, `runtime`, and `readback` evidence with exact identities (uncommitted Code cites base SHA and working-tree/untracked diff). Keep changes independently testable/rollbackable; never mix Research, Governance, and Runtime.
 - Never replace missing real data with fixtures, fabricate completeness, weaken fail-closed gates, or report preparation as terminal evidence. Read back requested identities/properties and terminal async outputs (not just submission).
 - Rust builds follow [ci.yml](.github/workflows/ci.yml), [test-rust-workspaces.sh](.github/scripts/test-rust-workspaces.sh), and `monday-remote-build` (no retired ACK receipt redirection; explicit executor/profile for remote builds; verified Builds only for compute; no toolchains/targets on `ack-system`).
-- CEX cloud research follows [ACK-only evidence boundary](deployment/aliyun/research/README.md#data-flow-review-and-host-lifetime). ACK CEX compute defaults to CPU Spot `workload=backtest`; never provision GPU pools or add `nvidia.com/gpu` ad-hoc—GPU requires `ResearchAcceleratorV1::CudaGpu` ([ACK_RESEARCH_ACCELERATOR.md](docs/research/ACK_RESEARCH_ACCELERATOR.md)).
+- ACK CEX compute defaults to CPU Spot `workload=backtest`; never provision GPU pools or add `nvidia.com/gpu` ad-hoc—GPU requires `ResearchAcceleratorV1::CudaGpu` ([ACK_RESEARCH_ACCELERATOR.md](docs/research/ACK_RESEARCH_ACCELERATOR.md)).
 
 ## Research progression
 

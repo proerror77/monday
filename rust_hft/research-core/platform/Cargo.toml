@@ -16,7 +16,6 @@ chrono = { version = "0.4", optional = true }
 base64 = { version = "0.22", optional = true }
 tempfile = { version = "3", optional = true }
 hft-cex-research-input = { path = "../cex-input" }
-hft-research-agent-contracts = { path = "../agent-contracts" }
 hft-research-worker-contracts = { path = "../worker-contracts" }
 hft-research-worker-io = { path = "../worker-io", optional = true }
 ed25519-dalek = { version = "=3.0.0", features = ["alloc"], optional = true }
@@ -27,7 +26,6 @@ tokio-util = { version = "0.7", features = ["io"], optional = true }
 
 [features]
 default = []
-native-admission = ["dep:ed25519-dalek"]
 release-verification = ["dep:ed25519-dalek"]
 publisher = ["dep:hmac", "dep:roxmltree", "dep:chrono", "dep:base64", "dep:tokio", "dep:reqwest", "dep:rustix", "dep:tokio-util", "dep:tempfile", "dep:hft-research-worker-io", "tokio/fs", "reqwest/stream", "release-verification"]
 

@@ -74,10 +74,6 @@ assert_flag() {
 assert_jobs() {
   local output=$1 expected=$2
   local actual
-  # Every expected image producer also requires its same-source release tools.
-  if [[ ,$expected, == *,ploy/research-image-binaries,* && ,$expected, != *,ploy/research-release-tools,* ]]; then
-    expected+=,ploy/research-release-tools
-  fi
   if grep -Eq '^clippy_(loop|handoff)=true$' "$output" && ! grep -Fqx 'jobs=,,' "$output"; then expected="${expected:+$expected,}ci/clippy-strict"; fi
   if grep -Fqx 'control=true' "$output"; then
     expected="${expected:+$expected,}ci/control-contracts"
@@ -137,8 +133,7 @@ lock = 'rust_hft/research-core/platform/Cargo.lock'
 lib = 'rust_hft/research-core/platform/src/lib.rs'
 source = 'rust_hft/research-core/platform/src/release_oss.rs'
 shared_source = 'rust_hft/research-core/platform/src/build_objects.rs'
-consumer = 'rust_hft/alpha-harness/app/Cargo.toml'
-recipe = '.github/scripts/research-release-products.json'
+consumer = 'rust_hft/synthetic-consumer/Cargo.toml'
 tools_recipe = '.github/scripts/research-release-tools.json'
 def check(value, message)
   raise ArgumentError, message unless value
@@ -161,7 +156,19 @@ end
 git('init', '-q')
 git('config', 'user.name', 'CI scope contract')
 git('config', 'user.email', 'ci@example.invalid')
-current = [platform, lock, lib, consumer, recipe, tools_recipe].map { |p| [p, File.read(File.join(root, p))] }.to_h
+current = [platform, lock, lib, tools_recipe].map { |p| [p, File.read(File.join(root, p))] }.to_h
+current[consumer] = <<~TOML
+  [package]
+  name = "synthetic-consumer"
+  version = "0.1.0"
+  edition = "2021"
+
+  [dependencies]
+  hft-research-platform = { path = "../research-core/platform", default-features = false, features = ["release-verification"] }
+
+  [features]
+  default = []
+TOML
 current[source] = "// publisher source fixture\n"
 current[shared_source] = "// shared OSS transport and Build reader fixture\n"
 publisher_gate = "#[cfg(feature = \"publisher\")]\npub mod release_oss;"
@@ -211,7 +218,7 @@ plan = lambda do |label, starting, edits, expected, event: 'push', supplied_base
       check(values.fetch('jobs').include?(",#{job},"), "#{label}: omitted #{job}")
     end
   else
-    check(values.fetch('research_product').include?('cex-runner') && values['loop'] == 'true', "#{label}: unknown/shared impact narrowed: #{values}")
+    check(values.fetch('jobs').include?(',ci/rust,') && values.fetch('jobs').include?(',ploy/research-release-tools,') && values['toolchain'] == 'true', "#{label}: unknown/shared impact narrowed: #{values}")
   end
   %w[security/sast-semgrep security/cargo-audit security/secret-presence security/license-check security/cargo-machete security/secret-detection].each do |job|
     check(values.fetch('security_jobs').include?(",#{job},"), "#{label}: omitted #{job}")
@@ -251,7 +258,7 @@ end
   shared_base = commit.call
   plan.call('lock-existing-shared-leaf', shared_base, {lock => shared_lock.sub(xml_checksum, 'f' * 64)}, 'broad', event: event)
   plan.call('gate-change', full, {source => current[source] + "// edit\n", lib => ungated_lib}, 'broad', event: event, selected_paths: [source])
-  publisher_consumer = current[consumer].sub('features = ["native-admission",', 'features = ["publisher", "native-admission",')
+  publisher_consumer = current[consumer].sub('features = ["release-verification"]', 'features = ["publisher", "release-verification"]')
   raise 'publisher consumer fixture did not change the active dependency' if publisher_consumer == current[consumer]
   plan.call('consumer-publisher', full, {source => current[source] + "// edit\n", consumer => publisher_consumer}, 'broad', event: event, selected_paths: [source])
   plan.call('consumer-feature-publisher', full, {source => current[source] + "// edit\n", consumer => current[consumer].sub("[features]\n", "[features]\npublisher-client = [\"hft-research-platform/publisher\"]\n")}, 'broad', event: event, selected_paths: [source])
@@ -273,34 +280,6 @@ end
   plan.call('unavailable-parser', full, {platform => changed_manifest}, 'broad', event: event, extra_env: {'PATH' => unavailable + File::PATH_SEPARATOR + ENV.fetch('PATH')})
 end
 puts 'Publisher-only and conservative fallback scope contracts passed'
-
-# Baseline lookup is isolated here. Native signing and publication admission
-# remain in their existing contracts. Test cumulative source impact only.
-isolated = File.join(tmp, 'publisher-carry', '.github', 'scripts')
-FileUtils.mkdir_p(File.join(isolated, 'vendor'))
-%w[select-main-research-scope.sh select-rust-ci-scope.sh image-build-plan.sh research-release-products.sh research-release-products.json research-release-tools.json local-lock-impact.sh].each do |name|
-  FileUtils.cp(File.join(root, '.github', 'scripts', name), File.join(isolated, name))
-end
-FileUtils.cp_r(File.join(root, '.github', 'scripts', 'vendor', 'tomlrb'), File.join(isolated, 'vendor'))
-lookup = File.join(isolated, 'read-research-publish-baseline.sh')
-File.write(lookup, "#!/usr/bin/env bash\nset -euo pipefail\ncp \"$PUBLISHER_BASELINES\" \"$2\"\n")
-baselines = File.join(tmp, 'publisher-carry-baselines.json')
-File.write(baselines, JSON.generate(%w[cex-runner controller].map { |name| [name, full] }.to_h))
-[['publisher', {source => current[source] + "// unpublished XML change\n"}, 'none'],
- ['vendor', {'.github/scripts/vendor/tomlrb/lib/future.rb' => "# parser fixture\n"}, 'cex-runner,controller']].each do |label, edits, expected|
-  git('reset', '--hard', full)
-  edits.each { |path, value| write.call(path, value) }
-  commit.call
-  write.call('README.md', "later documentation change\n")
-  head = commit.call
-  output = File.join(tmp, "publisher-carry-#{label}.out")
-  _, errors, status = Open3.capture3({'PUBLISHER_BASELINES' => baselines, 'SELECTED_JOBS' => ',,', 'SELECTED_RESEARCH_PRODUCT' => 'none'},
-    'bash', File.join(isolated, 'select-main-research-scope.sh'), head, output, metadata, chdir: repo)
-  check(status.success?, "#{label}: cumulative selector failed: #{errors}")
-  values = File.readlines(output).map { |line| line.chomp.split('=', 2) }.to_h
-  check(values['research_product'] == expected && values['research_pending_product'] == expected, "#{label}: unpublished impact lost: #{values}")
-  puts "PASS publisher cumulative scope: #{label} -> #{expected}"
-end
 RUBY
 }
 
@@ -309,10 +288,11 @@ for event in pull_request push; do
   for vendor_path in lib/tomlrb.rb lib/tomlrb/scanner.rb LICENSE.txt; do
     printf '%s\n' ".github/scripts/vendor/tomlrb/$vendor_path" >"$tmp_dir/toml-vendor.txt"
     vendor_scope=$(run_case "toml-vendor-${vendor_path//\//-}-$event" "$event" toml-vendor.txt)
-    assert_flag "$vendor_scope" research_product cex-runner,controller
-    for flag in loop handoff focused collector control; do assert_flag "$vendor_scope" "$flag" true; done
+    assert_flag "$vendor_scope" research_product none
+    assert_flag "$vendor_scope" loop false
+    for flag in handoff focused collector control toolchain; do assert_flag "$vendor_scope" "$flag" true; done
     grep -Fqx 'image_matrix={"include":[]}' "$vendor_scope"
-    for job in ci/rust ci/ci-contracts ploy/workflow-lint ploy/research-image-binaries ploy/research-image-smoke; do
+    for job in ci/rust ci/ci-contracts ploy/workflow-lint ploy/research-release-tools; do
       grep -Fq ",$job," "$vendor_scope"
     done
   done
@@ -357,29 +337,29 @@ check_prediction_contract_runners() {
 check_prediction_contract_runners
 
 check_prediction_tool_scope() {
-  local event entry label path expected_owning expected_loop expected_product scope expected_jobs
+  local event path scope expected_jobs
   local metadata="$fixtures/prediction-tools.fixture"
-  local cases=(
-    "artifacts|rust_hft/research-core/artifacts/src/lib.rs|hft-research-artifacts|true|cex-runner,controller"
-    "dispatch|rust_hft/research-core/dispatch-io/src/lib.rs|hft-research-dispatch-io|true|cex-runner,controller"
-  )
   for event in pull_request push; do
-    for entry in "${cases[@]}"; do
-      IFS='|' read -r label path expected_owning expected_loop expected_product <<<"$entry"
-      printf '%s\n' "$path" >"$tmp_dir/prediction-tool.txt"
-      scope=$(run_case "prediction-tool-$label-$event" "$event" prediction-tool.txt "$metadata")
-      assert_owning_packages "$scope" "$expected_owning"
-      assert_flag "$scope" loop "$expected_loop"
-      assert_flag "$scope" toolchain true
-      assert_flag "$scope" research_product "$expected_product"
-      assert_flag "$scope" production_trading_image false
-      assert_flag "$scope" production_collector_image false
-      expected_jobs='ci/rust'
-      if [[ $event == push ]]; then
-        expected_jobs+=',ploy/research-image-binaries,ploy/research-image-smoke'
-      fi
+    # Retired Wave 4D CEX offline research & DuckDB paths fail closed if tracked and otherwise stay narrow.
+    for path in \
+      rust_hft/alpha-harness/app/src/main.rs \
+      rust_hft/alpha-harness/worker/src/main.rs \
+      rust_hft/native/libduckdb-sys/src/lib.rs \
+      rust_hft/research-core/Cargo.toml \
+      rust_hft/research-core/artifacts/src/lib.rs \
+      rust_hft/research-core/dispatch-io/src/lib.rs \
+      rust_hft/research-core/ml/src/lib.rs \
+      rust_hft/data-pipelines/cex-preparation/src/lib.rs \
+      deployment/aliyun/research/scripts/campaign-cycle-controller.sh; do
+      printf '%s\n' "$path" >"$tmp_dir/wave4d-retired.txt"
+      scope=$(run_case "wave4d-retired-$event" "$event" wave4d-retired.txt "$metadata")
+      expected_jobs='ci/research-foundation,ci/ci-contracts,ploy/safety-scans'
+      [[ $event != pull_request ]] || expected_jobs+=",ploy/commit-hygiene"
       assert_jobs "$scope" "$expected_jobs"
-      assert_flag "$scope" loop_packages ',alpha-harness,hft-cex-research-worker,'
+      assert_owning_packages "$scope" ''
+      assert_flag "$scope" loop false
+      assert_flag "$scope" toolchain false
+      assert_flag "$scope" research_product none
     done
 
     # Retired prediction research paths fail closed if tracked and otherwise stay narrow.
@@ -396,12 +376,10 @@ check_prediction_tool_scope() {
       assert_flag "$scope" research_product none
     done
 
-    # A CEX worker change and Prediction documentation do not pull retired tools.
-    for path in rust_hft/alpha-harness/worker/src/main.rs rust_hft/prediction-markets/README.md; do
-      printf '%s\n' "$path" >"$tmp_dir/prediction-tool-unrelated.txt"
-      scope=$(run_case "prediction-tool-unrelated-$event" "$event" prediction-tool-unrelated.txt "$metadata")
-      assert_owning_packages "$scope" ''
-    done
+    # Retired Prediction documentation does not pull owning packages.
+    printf '%s\n' rust_hft/prediction-markets/README.md >"$tmp_dir/prediction-tool-unrelated.txt"
+    scope=$(run_case "prediction-tool-unrelated-$event" "$event" prediction-tool-unrelated.txt "$metadata")
+    assert_owning_packages "$scope" ''
 
     # Retired prediction-markets manifest/lock paths stay narrow without rebuilding CEX images.
     for path in rust_hft/prediction-markets/Cargo.toml rust_hft/prediction-markets/Cargo.lock \
@@ -415,26 +393,53 @@ check_prediction_tool_scope() {
       assert_jobs "$scope" "$expected_jobs"
     done
   done
-  printf 'Prediction retirement and cross-workspace consumer scope tests passed\n'
+
+  # Tracked retired Wave 4D paths must fail closed with exit 2.
+  local tracked_repo="$tmp_dir/wave4d-tracked-repo"
+  for path in \
+    rust_hft/alpha-harness/app/src/main.rs \
+    rust_hft/native/libduckdb-sys/src/lib.rs \
+    rust_hft/deployment/docker/Dockerfile.research \
+    deployment/aliyun/research/k8s/job.yaml; do
+    rm -rf "$tracked_repo"
+    mkdir -p "$tracked_repo/$(dirname "$path")"
+    git -C "$tracked_repo" init -q
+    printf '// retired\n' >"$tracked_repo/$path"
+    git -C "$tracked_repo" add "$path"
+    git -C "$tracked_repo" -c user.name=CI -c user.email=ci@example.invalid commit -qm tracked
+    printf '%s\n' "$path" >"$tmp_dir/wave4d-tracked.txt"
+    local tracked_status=0
+    (cd "$tracked_repo" && "$selector" --event pull_request --changed-files "$tmp_dir/wave4d-tracked.txt" \
+      --metadata "$metadata" --output "$tmp_dir/wave4d-tracked.out") >"$tmp_dir/wave4d-tracked.log" 2>&1 || tracked_status=$?
+    [[ $tracked_status == 2 ]] || {
+      printf 'tracked retired Wave 4D path did not fail closed: %s (status=%s)\n' "$path" "$tracked_status" >&2
+      cat "$tmp_dir/wave4d-tracked.log" >&2
+      exit 1
+    }
+  done
+  printf 'Prediction and Wave 4D retirement scope tests passed\n'
 }
 
 check_prediction_tool_scope
 [[ ${1:-} != --prediction-tools ]] || exit 0
 
 check_documentation_scope() {
-  local event package source_only mixed unknown expected_loop input
+  local event package source source_only mixed unknown input
   local metadata="$fixtures/workspace-owners.fixture"
   for event in pull_request push; do
-    for package in app worker; do
-      printf '%s\n' "rust_hft/alpha-harness/$package/src/main.rs" >"$tmp_dir/docs-source.txt"
+    for package in live collector; do
+      if [[ $package == live ]]; then
+        source=rust_hft/apps/live/src/main.rs
+      else
+        source=rust_hft/tools/collector/src/polymarket/reference.rs
+      fi
+      printf '%s\n' "$source" >"$tmp_dir/docs-source.txt"
       source_only=$(run_case "docs-$package-$event-source" "$event" docs-source.txt "$metadata")
       cat "$tmp_dir/docs-source.txt" >"$tmp_dir/docs-mixed.txt"
       printf '%s\n' \
-        rust_hft/alpha-harness/README.md \
-        "rust_hft/alpha-harness/$package/README.md" \
         rust_hft/tools/collector/README.md \
         rust_hft/docs/architecture.md \
-        rust_hft/research-core/README \
+        rust_hft/research-core/README.md \
         docs/architecture/REPOSITORY_LAYOUT.md >>"$tmp_dir/docs-mixed.txt"
       mixed=$(run_case "docs-$package-$event-mixed" "$event" docs-mixed.txt "$metadata")
       # Compare every field, including security and publication scope.
@@ -442,41 +447,37 @@ check_documentation_scope() {
         printf 'ignored documentation changed %s %s scope\n' "$package" "$event" >&2
         exit 1
       fi
-      expected_loop=',hft-cex-research-worker,'
-      [[ $package != app ]] || expected_loop=',alpha-harness,hft-cex-research-worker,'
-      assert_flag "$mixed" loop_packages "$expected_loop"
-      for flag in handoff json collector control focused production_trading_image production_collector_image; do
-        assert_flag "$mixed" "$flag" false
-      done
+      assert_flag "$mixed" loop false
     done
 
     # Unknown Rust input still selects the broad safety coverage beside docs.
     for input in src/lib.rs research-schema.json; do
-      printf '%s\n' "rust_hft/unknown-input/$input" rust_hft/alpha-harness/README.md \
+      printf '%s\n' "rust_hft/unknown-input/$input" rust_hft/research-core/README.md \
         >"$tmp_dir/docs-unknown-rust.txt"
       unknown=$(run_case "docs-unknown-rust-$event" "$event" docs-unknown-rust.txt "$metadata")
-      for flag in loop handoff json collector control focused production_trading_image production_collector_image; do
+      assert_flag "$unknown" loop false
+      for flag in handoff json collector control focused production_trading_image production_collector_image; do
         assert_flag "$unknown" "$flag" true
       done
     done
 
     # Non-Rust compile inputs keep their owning package and downstream scope.
-    printf '%s\n' rust_hft/alpha-harness/domain/src/lib.rs >"$tmp_dir/docs-domain-source.txt"
-    printf '%s\n' rust_hft/alpha-harness/domain/tests/fixtures/campaign-checkpoints/learning-follow-up.json \
-      rust_hft/alpha-harness/README.md >"$tmp_dir/docs-domain-input.txt"
-    source_only=$(run_case "docs-domain-source-$event" "$event" docs-domain-source.txt "$metadata")
-    mixed=$(run_case "docs-domain-input-$event" "$event" docs-domain-input.txt "$metadata")
+    printf '%s\n' rust_hft/apps/live/src/lib.rs >"$tmp_dir/docs-live-source.txt"
+    printf '%s\n' rust_hft/apps/live/tests/fixtures/cex-four-stage-bundle.json \
+      rust_hft/research-core/README.md >"$tmp_dir/docs-live-input.txt"
+    source_only=$(run_case "docs-live-source-$event" "$event" docs-live-source.txt "$metadata")
+    mixed=$(run_case "docs-live-input-$event" "$event" docs-live-input.txt "$metadata")
     diff -u "$source_only" "$mixed"
 
     # Prediction docs do not pull in unrelated compilation jobs.
-    printf '%s\n' rust_hft/alpha-harness/worker/src/main.rs rust_hft/prediction-markets/README.md \
+    printf '%s\n' rust_hft/tools/collector/src/polymarket/reference.rs rust_hft/prediction-markets/README.md \
       >"$tmp_dir/docs-prediction.txt"
     mixed=$(run_case "docs-prediction-$event" "$event" docs-prediction.txt "$metadata")
-    assert_flag "$mixed" loop_packages ',hft-cex-research-worker,'
+    assert_flag "$mixed" collector true
     assert_flag "$mixed" handoff false
   done
 
-  printf '%s\n' .github/scripts/unknown-ci-input.sh rust_hft/alpha-harness/README.md \
+  printf '%s\n' .github/scripts/unknown-ci-input.sh rust_hft/research-core/README.md \
     >"$tmp_dir/docs-unknown-ci.txt"
   local status=0
   "$selector" --event pull_request --changed-files "$tmp_dir/docs-unknown-ci.txt" \
@@ -506,11 +507,11 @@ check_mixed_rust_shell_scope() {
       assert_flag "$shell_only" "$flag" false
     done
 
-    for owner in collector cex; do
+    for owner in collector live; do
       if [[ $owner == collector ]]; then
         source=rust_hft/tools/collector/src/polymarket/reference.rs
       else
-        source=rust_hft/alpha-harness/worker/src/main.rs
+        source=rust_hft/apps/live/src/main.rs
       fi
       printf '%s\n' "$source" >"$tmp_dir/mixed-shell-source.txt"
       source_only=$(run_case "mixed-shell-$owner-$event-source" "$event" mixed-shell-source.txt "$metadata")
@@ -536,10 +537,12 @@ check_mixed_rust_shell_scope() {
         printf '%s\n' "rust_hft/scripts/$helper" >"$tmp_dir/mixed-shell-driver.txt"
         [[ $mode != mixed ]] || printf '%s\n' "$source" >>"$tmp_dir/mixed-shell-driver.txt"
         broad=$(run_case "shell-driver-$helper-$event-$mode" "$event" mixed-shell-driver.txt "$metadata")
-        assert_flag "$broad" research_product cex-runner,controller
-        for flag in loop handoff collector control; do assert_flag "$broad" "$flag" true; done
+        assert_flag "$broad" research_product none
+        assert_flag "$broad" loop false
+        for flag in handoff collector control; do assert_flag "$broad" "$flag" true; done
         grep -Eq '^jobs=.*,(ci/rust),' "$broad"
         grep -Eq '^jobs=.*,(ploy/safety-scans),' "$broad"
+        grep -Eq '^jobs=.*,(ploy/research-release-tools),' "$broad"
       done
     done
 
@@ -547,7 +550,8 @@ check_mixed_rust_shell_scope() {
     for unknown in future-input.json future-input.sh.disabled; do
       printf '%s\n' "rust_hft/scripts/$unknown" "$source" >"$tmp_dir/mixed-shell-unknown.txt"
       broad=$(run_case "shell-unknown-$unknown-$event" "$event" mixed-shell-unknown.txt "$metadata")
-      for flag in loop handoff collector control; do assert_flag "$broad" "$flag" true; done
+      assert_flag "$broad" loop false
+      for flag in handoff collector control; do assert_flag "$broad" "$flag" true; done
       grep -Eq '^jobs=.*,(ci/rust),' "$broad"
     done
   done
@@ -561,29 +565,29 @@ check_mixed_rust_shell_scope
 production_metadata="$fixtures/production-dependencies.fixture"
 printf '%s\n' rust_hft/selector-fixtures/test-input/src/lib.rs >"$tmp_dir/dev-input.txt"
 printf '%s\n' rust_hft/strategy-framework/strategies/formula/src/lib.rs >"$tmp_dir/formula-input.txt"
-printf '%s\n' rust_hft/alpha-harness/engine/src/lib.rs >"$tmp_dir/engine-input.txt"
 for event in pull_request push; do
   dev_scope=$(run_case "dev-only-$event" "$event" dev-input.txt "$production_metadata")
-  for flag in loop handoff collector control toolchain; do assert_flag "$dev_scope" "$flag" true; done
+  assert_flag "$dev_scope" loop false
+  for flag in handoff collector control toolchain; do assert_flag "$dev_scope" "$flag" true; done
   assert_owning_packages "$dev_scope" hft-ci-test-input
   assert_flag "$dev_scope" research_product none
   assert_flag "$dev_scope" production_trading_image false
   assert_flag "$dev_scope" production_collector_image false
-  grep -Fqx 'loop_packages=,alpha-engine,alpha-harness,hft-cex-research-worker,' "$dev_scope"
+  grep -Fqx 'loop_packages=,,' "$dev_scope"
   grep -Eq '^jobs=.*,(ci/rust),' "$dev_scope"
   grep -Eq '^jobs=.*,(ci/control-contracts),' "$dev_scope"
   grep -Eq '^jobs=.*,(ci/deployment-artifacts),' "$dev_scope"
   sed -n 's/^image_matrix=//p' "$dev_scope" | jq -e '.include == []' >/dev/null
-  if grep -Eq '^jobs=.*,(ploy/research-image-(binaries|smoke)|ci/polymarket-evidence-compiler-image),' "$dev_scope"; then
+  if grep -Eq '^jobs=.*,(ci/polymarket-evidence-compiler-image),' "$dev_scope"; then
     echo 'test-only consumers selected release compilation' >&2; exit 1
   fi
 
   formula_scope=$(run_case "formula-$event" "$event" formula-input.txt "$production_metadata")
   assert_owning_packages "$formula_scope" hft-strategy-formula
-  assert_flag "$formula_scope" loop true
+  assert_flag "$formula_scope" loop false
   assert_flag "$formula_scope" research_product none
   assert_flag "$formula_scope" production_trading_image true
-  grep -Fqx 'loop_packages=,alpha-engine,alpha-harness,hft-cex-research-worker,' "$formula_scope"
+  grep -Fqx 'loop_packages=,,' "$formula_scope"
   sed -n 's/^image_matrix=//p' "$formula_scope" | jq -e 'any(.include[]; .name == "hft-core")' >/dev/null
 
   # Normal, build, omitted and unfamiliar kinds cannot suppress releases.
@@ -599,30 +603,16 @@ for event in pull_request push; do
         else .kind = $kind end)
       end' "$production_metadata" >"$tmp_dir/$kind.metadata"
     release_scope=$(run_case "release-$kind-$event" "$event" dev-input.txt "$tmp_dir/$kind.metadata")
-    assert_flag "$release_scope" research_product cex-runner,controller
+    assert_flag "$release_scope" research_product none
     assert_flag "$release_scope" production_trading_image true
     assert_flag "$release_scope" production_collector_image true
-    grep -Eq '^jobs=.*,(ploy/research-image-binaries),' "$release_scope"
     grep -Eq '^jobs=.*,(ci/polymarket-evidence-compiler-image),' "$release_scope"
     sed -n 's/^image_matrix=//p' "$release_scope" | jq -e 'any(.include[]; .name == "hft-core")' >/dev/null
   done
 
-  engine_scope=$(run_case "engine-$event" "$event" engine-input.txt "$production_metadata")
-  assert_flag "$engine_scope" research_product cex-runner,controller
-  cat "$tmp_dir/engine-input.txt" >"$tmp_dir/engine-config.txt"
-  printf '%s\n' rust_hft/prediction-markets/config/strategies/new-parameters.toml >>"$tmp_dir/engine-config.txt"
-  mixed_scope=$(run_case "engine-config-$event" "$event" engine-config.txt "$production_metadata")
-  assert_flag "$mixed_scope" research_product cex-runner,controller
-  assert_flag "$mixed_scope" loop true
-  grep -Eq '^jobs=.*,(ploy/safety-scans),' "$mixed_scope"
-  if [[ $event == push ]]; then
-    grep -Eq '^jobs=.*,(ploy/research-image-binaries),' "$mixed_scope"
-    grep -Eq '^jobs=.*,(ploy/research-image-smoke),' "$mixed_scope"
-  fi
-
   # Explicit source, image and host-control rules still override graph narrowing.
   for path in rust_hft/deployment/docker/Dockerfile.trading \
-    rust_hft/deployment/docker/Dockerfile.research rust_hft/.dockerignore \
+    rust_hft/.dockerignore \
     Makefile; do
     cat "$tmp_dir/dev-input.txt" >"$tmp_dir/explicit-image.txt"
     printf '%s\n' "$path" >>"$tmp_dir/explicit-image.txt"
@@ -631,21 +621,22 @@ for event in pull_request push; do
       rust_hft/deployment/docker/Dockerfile.trading)
         sed -n 's/^image_matrix=//p' "$explicit_scope" | jq -e 'any(.include[]; .name == "hft-core")' >/dev/null
         assert_flag "$explicit_scope" production_trading_image true ;;
-      rust_hft/deployment/docker/Dockerfile.research)
-        assert_flag "$explicit_scope" research_product cex-runner
-        grep -Eq '^jobs=.*,(ploy/research-image-binaries),' "$explicit_scope" ;;
       *) assert_flag "$explicit_scope" production_collector_image true ;;
     esac
   done
 done
 manual_scope=$(run_case production-manual workflow_dispatch dev-input.txt "$production_metadata")
-assert_flag "$manual_scope" research_product cex-runner,controller
+assert_flag "$manual_scope" research_product none
+assert_flag "$manual_scope" loop false
+assert_flag "$manual_scope" handoff true
 assert_flag "$manual_scope" production_trading_image true
 assert_flag "$manual_scope" production_collector_image true
 for helper in compile-research-recipe.sh research-native-dependency-inputs.rb prepare-research-native-source.sh test-duckdb-build-modes.sh; do
   printf '%s\n' ".github/scripts/$helper" >"$tmp_dir/native-compile-helper.txt"
   native_output=$(run_case native-compile-helper pull_request native-compile-helper.txt)
-  assert_jobs "$native_output" 'ploy/commit-hygiene,ploy/research-image-binaries,ploy/research-image-smoke,ploy/safety-scans,ci/ci-contracts,ploy/workflow-lint'
+  assert_jobs "$native_output" 'ploy/commit-hygiene,ci/ci-contracts,ploy/workflow-lint'
+  assert_flag "$native_output" research_product none
+  assert_flag "$native_output" toolchain false
 done
 
 if [[ ${1:-} == --production-scope ]]; then
@@ -666,9 +657,9 @@ job_cases=(
   'evaluator|pull_request|evaluator.txt|ploy/commit-hygiene,ploy/safety-scans'
   'shared-prediction|pull_request|shared-prediction.txt|ploy/commit-hygiene,ploy/safety-scans'
   'prediction-lock|pull_request|prediction-lock.txt|ploy/commit-hygiene,ploy/safety-scans'
-  'research-dockerfile|pull_request|research-dockerfile.txt|ploy/commit-hygiene,ploy/research-image-binaries,ploy/research-image-smoke,ploy/safety-scans'
-  'campaign-controller-dockerfile|pull_request|campaign-controller-dockerfile.txt|ploy/commit-hygiene,ploy/research-image-binaries,ploy/research-image-smoke,ploy/safety-scans'
-  'unknown-docker|pull_request|unknown-docker.txt|ci/rust-shell-scripts,ci/rust,ci/research-foundation,ci/market-recorder-contract,ci/deployment-artifacts,ci/polymarket-evidence-compiler-image,ci/rust-hft-engine-fast-lane,ci/node-install,ploy/commit-hygiene,ploy/research-image-binaries,ploy/research-image-smoke,ploy/safety-scans'
+  'research-dockerfile|pull_request|research-dockerfile.txt|ci/ci-contracts,ci/research-foundation'
+  'campaign-controller-dockerfile|pull_request|campaign-controller-dockerfile.txt|ci/research-foundation,ci/ci-contracts,ploy/commit-hygiene,ploy/safety-scans'
+  'unknown-docker|pull_request|unknown-docker.txt|ci/rust-shell-scripts,ci/rust,ci/research-foundation,ci/market-recorder-contract,ci/deployment-artifacts,ci/polymarket-evidence-compiler-image,ci/rust-hft-engine-fast-lane,ci/node-install,ploy/commit-hygiene,ploy/research-release-tools,ploy/safety-scans'
   'prediction-workflow|pull_request|prediction-workflow.txt|ci/ci-contracts,ploy/workflow-lint,ploy/commit-hygiene,ploy/research-release-tools'
   'platform-smoke-runner|pull_request|platform-smoke-runner.txt|ci/ci-contracts,ploy/workflow-lint,ploy/commit-hygiene'
   'platform-smoke-runner-push|push|platform-smoke-runner.txt|ci/ci-contracts,ploy/workflow-lint'
@@ -690,21 +681,21 @@ job_cases=(
   'agent-instructions|pull_request|agent-instructions.txt|ploy/commit-hygiene'
   'agent-instructions-with-code|pull_request|agent-instructions-with-code.txt|ploy/commit-hygiene,ci/rust,ci/polymarket-evidence-compiler-image,ci/deployment-artifacts'
   'preflight-only|pull_request|preflight-only.txt|ploy/commit-hygiene'
-  'unknown-root|pull_request|unknown-root.txt|ci/rust-shell-scripts,ci/rust,ci/research-foundation,ci/market-recorder-contract,ci/deployment-artifacts,ci/polymarket-evidence-compiler-image,ci/rust-hft-engine-fast-lane,ci/node-install,ploy/commit-hygiene,ploy/research-image-binaries,ploy/research-image-smoke,ploy/safety-scans'
+  'unknown-root|pull_request|unknown-root.txt|ci/rust-shell-scripts,ci/rust,ci/research-foundation,ci/market-recorder-contract,ci/deployment-artifacts,ci/polymarket-evidence-compiler-image,ci/rust-hft-engine-fast-lane,ci/node-install,ploy/commit-hygiene,ploy/research-release-tools,ploy/safety-scans'
   'unknown-nested|pull_request|unknown-nested.txt|'
   'rust-docs|pull_request|rust-docs.txt|'
   'package-readme|pull_request|package-readme.txt|'
   'rust-shell-script|pull_request|rust-shell-script.txt|ci/rust-shell-scripts'
   'docs|pull_request|docs.txt|'
   'unknown-prediction|pull_request|unknown-prediction.txt|ploy/commit-hygiene,ploy/safety-scans'
-  'mixed-prediction|pull_request|mixed-prediction.txt|ploy/commit-hygiene,ploy/research-image-binaries,ploy/research-image-smoke,ploy/safety-scans'
+  'mixed-prediction|pull_request|mixed-prediction.txt|ci/ci-contracts,ci/research-foundation,ploy/commit-hygiene,ploy/safety-scans'
   'frontend|pull_request|frontend.txt|ploy/commit-hygiene,ploy/safety-scans'
-  'backtest|pull_request|backtest.txt|ploy/research-image-binaries,ci/rust|hft-backtest'
+  'backtest|pull_request|backtest.txt|ci/rust|hft-backtest'
   'live-push|push|live.txt|ci/rust,ci/deployment-artifacts'
   'trading-dockerfile-push|push|trading-dockerfile.txt|ci/deployment-artifacts'
-  'research-deployment-push|push|research-deployment.txt|ci/deployment-artifacts'
+  'research-deployment-push|push|research-deployment.txt|ci/research-foundation,ci/ci-contracts,ploy/safety-scans'
   'acr-workflow-push|push|acr-workflow.txt|ci/ci-contracts,ploy/workflow-lint,ploy/research-release-tools'
-  'full|push|collector.txt|ci/rust,ci/polymarket-evidence-compiler-image,ploy/research-image-binaries,ploy/research-image-smoke,ci/deployment-artifacts'
+  'full|push|collector.txt|ci/rust,ci/polymarket-evidence-compiler-image,ci/deployment-artifacts'
 )
 for job_case in "${job_cases[@]}"; do
   IFS='|' read -r name event fixture expected expected_owning <<<"$job_case"
@@ -766,8 +757,9 @@ for runtime_contract in \
 done
 printf '%s\n' rust_hft/research-core/search-kernel/src/lib.rs >"$tmp_dir/search-kernel.txt"
 search_kernel_scope=$(run_case search-kernel pull_request search-kernel.txt)
-assert_flag "$search_kernel_scope" loop true
-assert_flag "$search_kernel_scope" loop_packages ',hft-search-kernel,'
+assert_flag "$search_kernel_scope" loop false
+assert_flag "$search_kernel_scope" loop_packages ',,'
+assert_jobs "$search_kernel_scope" 'ci/research-foundation,ci/ci-contracts,ploy/commit-hygiene,ploy/safety-scans'
 
 # Known ACK metadata helpers must select their owning shell/workflow contracts
 # without setting Cargo-impact flags or selecting images on main push. The
@@ -791,21 +783,16 @@ release_metadata_paths=(
   .github/scripts/test-acr-publish-workflow.sh
   .github/scripts/read-release-required-checks.sh
   .github/scripts/wait-release-required-checks.sh
-  .github/scripts/research-image-release-artifact.sh
-  .github/scripts/test-research-image-release-artifact.sh
-  .github/scripts/publish-research-build-release.sh
-  .github/scripts/select-research-oss-policy.jq
-  .github/scripts/migrate-research-oss-policy.sh
-  .github/scripts/test-migrate-research-oss-policy.sh
-  .github/scripts/verify-research-runner-binaries.sh
-  .github/scripts/read-acr-publish-source.sh
-  .github/scripts/select-acr-publish-source.sh
-  .github/scripts/test-acr-publish-source-readback.sh
+  .github/scripts/read-release-source.sh
+  .github/scripts/test-release-source.sh
   .github/workflows/release.yml
   .github/scripts/decide-release-once.sh
   .github/scripts/read-release-published.sh
   .github/scripts/release-orchestrator-admit.sh
   .github/scripts/test-release-once.sh
+  .github/scripts/write-release-record.sh
+  .github/scripts/test-release-record.sh
+  .github/scripts/select-acr-image-matrix.sh
 )
 for kind in ack release; do
   if [[ $kind == ack ]]; then infrastructure_paths=("${ack_metadata_paths[@]}"); else infrastructure_paths=("${release_metadata_paths[@]}"); fi
@@ -848,70 +835,59 @@ for event in pull_request push; do
   cat "$fixtures/ack-flow-pr-1266.txt" "$fixtures/collector.txt" >"$tmp_dir/ack-flow-pr-with-collector.txt"
   ack_flow_mixed=$(run_case "ack-flow-collector-$event" "$event" ack-flow-pr-with-collector.txt)
   expected='ci/ci-contracts,ploy/workflow-lint,ci/rust,ci/polymarket-evidence-compiler-image,ci/deployment-artifacts,ploy/research-release-tools'
-  if [[ $event == pull_request ]]; then expected+=',ploy/commit-hygiene';
-  else expected+=',ploy/research-image-binaries,ploy/research-image-smoke'; fi
+  [[ $event == pull_request ]] && expected+=',ploy/commit-hygiene'
   assert_jobs "$ack_flow_mixed" "$expected"
   for flag in collector control toolchain; do assert_flag "$ack_flow_mixed" "$flag" true; done
   assert_flag "$ack_flow_mixed" loop false
   cat "$fixtures/ack-flow-pr-1266.txt" "$fixtures/research-dockerfile.txt" >"$tmp_dir/ack-flow-pr-with-image.txt"
   ack_flow_image=$(run_case "ack-flow-image-$event" "$event" ack-flow-pr-with-image.txt)
-  expected='ci/ci-contracts,ploy/workflow-lint,ploy/research-image-binaries,ploy/research-image-smoke,ploy/safety-scans'
+  expected='ci/ci-contracts,ci/research-foundation,ploy/workflow-lint,ploy/research-release-tools'
   [[ $event == pull_request ]] && expected+=',ploy/commit-hygiene'
   assert_jobs "$ack_flow_image" "$expected"
 done
 
-printf '%s\n' deployment/aliyun/research/Dockerfile.research-data >"$tmp_dir/research-data-dockerfile.txt"
-for event in pull_request push; do
-  image_scope=$(run_case research-data-dockerfile "$event" research-data-dockerfile.txt)
-  expected='ci/ci-contracts'
-  [[ $event == pull_request ]] && expected+=',ploy/commit-hygiene'
-  assert_jobs "$image_scope" "$expected"
-  grep -Fqx research_product=none "$image_scope"
-  for flag in loop handoff json collector control focused toolchain; do assert_flag "$image_scope" "$flag" false; done
+for retired_asset in \
+  deployment/aliyun/research/Dockerfile.research-data \
+  deployment/aliyun/research/scripts/campaign-cycle-controller.sh \
+  deployment/aliyun/research/scripts/campaign-job-watch.sh \
+  deployment/aliyun/research/scripts/cex-materialization-entrypoint.sh \
+  deployment/aliyun/research/k8s/campaign-cycle-controller-job.example.yaml; do
+  printf '%s\n' "$retired_asset" >"$tmp_dir/retired-research-asset.txt"
+  for event in pull_request push; do
+    asset_scope=$(run_case "retired-asset-$event" "$event" retired-research-asset.txt)
+    expected='ci/research-foundation,ci/ci-contracts,ploy/safety-scans'
+    [[ $event == pull_request ]] && expected+=',ploy/commit-hygiene'
+    assert_jobs "$asset_scope" "$expected"
+    assert_flag "$asset_scope" research_product none
+    for flag in loop handoff json collector control focused toolchain; do assert_flag "$asset_scope" "$flag" false; done
+  done
 done
 for helper in verify-research-controller-image.sh test-research-controller-image.sh; do
   printf '%s\n' ".github/scripts/$helper" >"$tmp_dir/controller-image-helper.txt"
   for event in pull_request push; do
     helper_scope=$(run_case "controller-helper-$event" "$event" controller-image-helper.txt)
-    expected='ci/ci-contracts,ploy/workflow-lint,ploy/research-image-binaries,ploy/research-image-smoke,ploy/safety-scans'
+    expected='ci/ci-contracts,ploy/workflow-lint'
     [[ $event == pull_request ]] && expected+=',ploy/commit-hygiene'
     assert_jobs "$helper_scope" "$expected"
     assert_flag "$helper_scope" toolchain false
   done
 done
-# Controller assets retain their operational contracts when selecting only the
-# controller image. Every copied script and template must exercise this boundary.
-for asset in scripts/campaign-cycle-controller.sh scripts/campaign-job-watch.sh scripts/cex-materialization-entrypoint.sh k8s/campaign-cycle-controller-job.example.yaml; do
-  printf '%s\n' "deployment/aliyun/research/$asset" >"$tmp_dir/controller-asset.txt"
-  for event in pull_request push; do
-    asset_scope=$(run_case "controller-asset-$event" "$event" controller-asset.txt)
-    expected='ploy/research-image-binaries,ploy/research-image-smoke,ploy/safety-scans,ci/deployment-artifacts'
-    [[ $event == pull_request ]] && expected+=',ploy/commit-hygiene'
-    assert_jobs "$asset_scope" "$expected"
-    assert_flag "$asset_scope" control true
-    grep -qx 'research_product=controller' "$asset_scope"
-    assert_flag "$asset_scope" toolchain false
-  done
-done
-# Domain source changes select only their own runner.
+# Backtest lives in runtime and has no retired research image product.
 printf '%s\n' rust_hft/apps/backtest/src/main.rs >"$tmp_dir/domain-image.txt"
 domain_scope=$(run_case cex-image push domain-image.txt)
-grep -Fqx research_product=cex-runner "$domain_scope"
-grep -Fq ',ploy/research-image-binaries,' "$domain_scope"
-# Shared cluster IO reaches CEX and controller consumers through their real dependencies.
+grep -Fqx research_product=none "$domain_scope"
+assert_owning_packages "$domain_scope" hft-backtest
+assert_jobs "$domain_scope" 'ci/rust'
+# Live workspace metadata excludes retired alpha-* crates and preserves surviving owners.
 "$script_dir/../../rust_hft/scripts/workspace-metadata.sh" >"$tmp_dir/operator-metadata.fixture"
-jq -e '.packages[] | select(.name == "alpha-engine") | any(.dependencies[]; .name == "hft-strategy-formula" and .kind == "dev")' "$tmp_dir/operator-metadata.fixture" >/dev/null
+jq -e '[.packages[] | select(.name == "alpha-engine" or .name == "alpha-harness" or .name == "alpha-store" or .name == "alpha-domain")] | length == 0' "$tmp_dir/operator-metadata.fixture" >/dev/null
 for event in pull_request push; do
   native_formula=$(run_case "native-formula-$event" "$event" formula-input.txt "$tmp_dir/operator-metadata.fixture")
   assert_flag "$native_formula" research_product none
-  assert_flag "$native_formula" loop true
+  assert_flag "$native_formula" loop false
   assert_flag "$native_formula" production_trading_image true
-  grep -Eq '^loop_packages=.*[,](alpha-engine),' "$native_formula"
   assert_owning_packages "$native_formula" hft-strategy-formula
 done
-printf '%s\n' rust_hft/research-core/dispatch-io/src/lib.rs >"$tmp_dir/shared-dispatch-image.txt"
-dispatch_scope=$(run_case shared-dispatch push shared-dispatch-image.txt "$tmp_dir/operator-metadata.fixture")
-grep -Fqx research_product=cex-runner,controller "$dispatch_scope"
 # Adding an infrastructure helper to real Rust work must preserve the same
 # source-graph suites; the cheap path is not a short circuit for mixed changes.
 printf '%s\n' .github/scripts/wait-ack-research-receipt.sh >"$tmp_dir/ack-with-collector.txt"
@@ -1003,7 +979,6 @@ workspace_inputs=(
   rust_hft/workspaces.json
   rust_hft/shared/Cargo.toml
   rust_hft/data-pipelines/Cargo.toml
-  rust_hft/research-core/Cargo.toml
   rust_hft/research-core/platform/Cargo.toml
   rust_hft/runtime/Cargo.toml
 )
@@ -1020,17 +995,13 @@ for event in pull_request push; do
   printf '%s\n' rust_hft/research-core/platform/src/build.rs >"$tmp_dir/control-owner.txt"
   control_owner=$(run_case "control-owner-$event" "$event" control-owner.txt "$owners_metadata")
   assert_owning_packages "$control_owner" hft-research-platform
-  grep -Eq '^research_product=(cex-runner,)?controller$' "$control_owner"
-  if [[ $event == push ]]; then
-    grep -Eq '^jobs=.*,(ploy/research-image-binaries),' "$control_owner"
-    grep -Eq '^jobs=.*,(ploy/research-image-smoke),' "$control_owner"
-  fi
-  grep -Fqx 'loop_packages=,alpha-harness,hft-cex-research-worker,' "$control_owner"
+  grep -Fqx 'research_product=none' "$control_owner"
+  grep -Fqx 'loop_packages=,,' "$control_owner"
   grep -Eq '^jobs=.*,(ci/research-foundation),' "$control_owner"
   grep -Eq '^jobs=.*,(ploy/research-release-tools),' "$control_owner"
   owner_docs=$(run_case "owner-docs-$event" "$event" docs.txt "$owners_metadata")
   assert_flag "$owner_docs" toolchain false
-  if grep -Eq '^jobs=.*,(ci/rust|ci/research-foundation|ploy/research-image-binaries|ploy/research-image-smoke),' "$owner_docs"; then
+  if grep -Eq '^jobs=.*,(ci/rust|ci/research-foundation),' "$owner_docs"; then
     echo 'docs-only owner graph selected compilation' >&2; exit 1
   fi
 done
@@ -1122,9 +1093,8 @@ for workflow in \
   pinned_toolchains=$(grep -Fxc '          toolchain: 1.98.1' "$workflow")
   test "$stable_uses" -eq "$pinned_toolchains"
 done
-# Research software runs under the private ACK profile, so public metadata
-# jobs carry neither a compiler container nor its cache/toolchain setup.
-grep -Fq 'bash .github/scripts/build-research-release.sh' "$script_dir/../workflows/ploy-ci.yml"
+# Research release tools are built by ploy-ci's dedicated producer job.
+grep -Fq 'bash .github/scripts/build-research-release-tools.sh' "$script_dir/../workflows/ploy-ci.yml"
 # shellcheck disable=SC2016
 always_condition='    if: ${{ always() }}'
 grep -Fqx '    needs: selector' "$ci_workflow"
@@ -1208,7 +1178,8 @@ grep -Fq 'test-rust-lob-recovery-queue.sh' "$script_dir/run-collector-control-co
 [[ $scope_job_block != *test-* && $scope_job_block != *shellcheck* ]]
 grep -Fq 'test-monday-collector-health.sh' "$script_dir/run-collector-control-contracts.sh"
 grep -Fq 'shellcheck' <<<"$control_job_block"
-grep -Fq 'cargo-scoped.sh" fmt --check' <<<"$fast_gates_block"
+grep -Fq 'test ! -e rust_hft/alpha-harness' <<<"$fast_gates_block"
+grep -Fq 'test ! -e rust_hft/native/libduckdb-sys' <<<"$fast_gates_block"
 grep -Fq 'test-polymarket-raw-ops-control-plane.sh' <<<"$rust_job_block"
 grep -Fqx '      - name: Test directly changed Rust packages' "$ci_workflow"
 grep -Fq 'cargo-scoped.sh" test "${args[@]}" --locked' <<<"$rust_job_block"
@@ -1225,7 +1196,7 @@ if grep -Fq 'test-polymarket-market-recorder-release.sh' <<<"$rust_job_block"; t
 grep -Fq 'ci-owner-cache.sh" cleanup' <<<"$rust_job_block"
 
 ploy_workflow="$script_dir/../workflows/ploy-ci.yml"
-grep -Fqx "  group: prediction-markets-\${{ github.event_name == 'workflow_dispatch' && inputs.research_cache_probe && 'research-cache-probe-' || '' }}\${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}" "$ploy_workflow"
+grep -Fqx "  group: prediction-markets-\${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}" "$ploy_workflow"
 grep -Fqx "  cancel-in-progress: \${{ github.ref != 'refs/heads/main' }}" "$ploy_workflow"
 [[ $(grep -Fxc '    branches: [main, develop]' "$ploy_workflow") -eq 2 ]]
 if sed -n '/^  push:$/,/^  workflow_dispatch:$/p' "$ploy_workflow" \
@@ -1285,6 +1256,11 @@ ploy_job_block() {
 retired_guard_block=$(ploy_job_block retired-prediction-workspace-guard)
 [ -n "$retired_guard_block" ]
 grep -Fq 'test ! -e rust_hft/prediction-markets' <<<"$retired_guard_block"
+grep -Fq 'test ! -e rust_hft/alpha-harness' <<<"$retired_guard_block"
+grep -Fq 'test ! -e rust_hft/native' <<<"$retired_guard_block"
+grep -Fq 'test ! -e rust_hft/research-core/Cargo.toml' <<<"$retired_guard_block"
+grep -Fq 'test ! -e deployment/aliyun/research' <<<"$retired_guard_block"
+grep -Fq 'test ! -e rust_hft/deployment/docker/Dockerfile.research' <<<"$retired_guard_block"
 # Docker GHA cache exports final layers only, and only from main. Pull requests
 # keep cache-from so they can read that cache.
 for workflow in \
@@ -1302,19 +1278,21 @@ ci,security,ploy=ARGV.map{|p| YAML.safe_load(File.read(p)).fetch('jobs')}
 [ci,security,ploy].each do |jobs|
   abort 'active cloud execution relay' if jobs.to_s.include?('wait-ack-') || jobs.to_s.include?('ack_research')
 end
-abort 'missing selected Rust domain tests' unless %w[loop owning handoff json collector control focused clippy_loop clippy_handoff].all?{|id|ci.fetch('rust').fetch('steps').any?{|s|s['id']==id}}
+abort 'missing selected Rust domain tests' unless %w[owning handoff json collector control focused clippy_handoff].all?{|id|ci.fetch('rust').fetch('steps').any?{|s|s['id']==id}}
 abort 'missing shared producer evidence' unless ci.fetch('rust').to_s.include?('write-ci-rust-evidence.sh')
 abort 'Security duplicates Clippy on PR/push' unless security.fetch('clippy-strict').fetch('steps').select{|s|s.fetch('run','').include?('cargo-scoped.sh" clippy')}.all?{|s|s.fetch('if','').include?("github.event_name == 'schedule'")}
 abort 'Clippy lacks same-run dependency' unless ci.fetch('clippy_strict').fetch('needs').include?('rust') && ci.fetch('clippy_strict').to_s.include?('verify-ci-rust-same-run.sh')
 abort 'Security still polls native Clippy' if security.fetch('clippy-strict').to_s.include?('wait-ci-rust-evidence.sh')
-abort 'smoke does not reuse binary job' unless ploy.fetch('research-image-smoke').fetch('needs').include?('research-image-binaries')
-%w[rust-format audit rust-runner-lean rust-runner-full rust-market-data strategy-config-contracts rust-research-heavy].each do |retired_job|
-  abort "retired prediction-markets job must not exist: #{retired_job}" if ploy.key?(retired_job)
+%w[rust_loop_nextest_archive rust_loop_nextest_shard].each do |retired_job|
+  abort "retired loop nextest job must not exist: #{retired_job}" if ci.key?(retired_job)
+end
+%w[rust-format audit rust-runner-lean rust-runner-full rust-market-data strategy-config-contracts rust-research-heavy research-image-binaries research-image-smoke].each do |retired_job|
+  abort "retired ploy job must not exist: #{retired_job}" if ploy.key?(retired_job)
 end
 guard_job = ploy.fetch('retired-prediction-workspace-guard')
 abort 'retired workspace guard must fail closed' if guard_job['continue-on-error']
 abort 'retired workspace guard missing from required gate' unless ploy.fetch('prediction-markets-gate').fetch('needs').include?('retired-prediction-workspace-guard')
-abort 'native compiler absent research-image-binaries' unless ploy.fetch('research-image-binaries').to_s.include?('dtolnay/rust-toolchain@')
+abort 'native compiler absent research-release-tools' unless ploy.fetch('research-release-tools').to_s.include?('dtolnay/rust-toolchain@')
 RUBY
 
 deletion_repo="$tmp_dir/deletion-repo"
@@ -1423,9 +1401,9 @@ grep -Fqx '      - uses: actions/checkout@8ade135a41bc03ea155e62e844d188df1ea186
 grep -Fqx '          EXPECTED_JOBS: ${{ needs.scope.outputs.jobs }}' "$ci_workflow"
 grep -Fqx "        run: printf '%s' \"\$GATE_NEEDS\" | bash .github/scripts/verify-ci-gate.sh --job-prefix ci --expected-jobs \"\$EXPECTED_JOBS\"" "$ci_workflow"
 grep -Fqx '  prediction-markets-gate:' "$ploy_workflow"
-grep -Fqx "    name: \${{ github.event_name == 'workflow_dispatch' && inputs.research_cache_probe && 'Research build A/B diagnostic gate' || 'Prediction Markets CI gate' }}" "$ploy_workflow"
+grep -Fqx '    name: Prediction Markets CI gate' "$ploy_workflow"
 grep -Fqx '      - uses: actions/checkout@8ade135a41bc03ea155e62e844d188df1ea18608 # v4.1.0' "$ploy_workflow"
-grep -Fqx '          EXPECTED_JOBS: ${{ needs.research-image-scope.outputs.jobs }}' "$ploy_workflow"
+grep -Fqx '          EXPECTED_JOBS: ${{ needs.image-smoke-scope.outputs.jobs }}' "$ploy_workflow"
 grep -Fqx "        run: printf '%s' \"\$GATE_NEEDS\" | bash .github/scripts/verify-ci-gate.sh --job-prefix ploy --expected-jobs \"\$EXPECTED_JOBS\"" "$ploy_workflow"
 
 security_workflow="$script_dir/../workflows/security-enabled.yml"
@@ -1457,17 +1435,19 @@ for event in pull_request push; do
     output=$(run_case cache-parser "$event" cache-parser.txt)
     assert_flag "$output" selection_complete true
     assert_flag "$output" toolchain true
-    assert_flag "$output" loop true
-    assert_flag "$output" research_product cex-runner,controller
+    assert_flag "$output" loop false
+    assert_flag "$output" handoff true
+    assert_flag "$output" research_product none
     grep -q '^jobs=.*ci/ci-contracts' "$output"
     grep -q '^jobs=.*ploy/workflow-lint' "$output"
+    grep -q '^jobs=.*ploy/research-release-tools' "$output"
   done
 done
 
 printf 'rust CI scope selector tests passed\n'
 
-# Prediction-only work does not compile the unrelated CEX research/runtime lint
-# profiles. Scheduled audits and unknown root changes retain full coverage.
+# Prediction-only work does not compile the unrelated runtime lint profiles.
+# Scheduled audits and unknown root changes retain full coverage.
 for name in prediction-lock evaluator; do
   assert_flag "$tmp_dir/$name.out" clippy_loop false
   assert_flag "$tmp_dir/$name.out" clippy_handoff false
@@ -1475,28 +1455,8 @@ for name in prediction-lock evaluator; do
     echo 'prediction-only change selected unrelated root Clippy' >&2; exit 1
   fi
 done
-assert_flag "$security_schedule" clippy_loop true
+assert_flag "$security_schedule" clippy_loop false
 assert_flag "$security_schedule" clippy_handoff true
 assert_flag "$live" clippy_loop false
 assert_flag "$live" clippy_handoff true
 assert_flag "$collector" clippy_loop false
-
-# Leaf research changes select the affected package, while shared-domain changes
-# retain reverse-dependency coverage. The same list feeds tests and Clippy.
-printf '%s\n' rust_hft/alpha-harness/app/src/main.rs >"$tmp_dir/alpha-leaf.txt"
-output=$(run_case alpha-leaf pull_request alpha-leaf.txt)
-assert_flag "$output" loop_packages ',alpha-harness,hft-cex-research-worker,'
-assert_flag "$output" clippy_loop true
-output=$(run_case schedule schedule alpha-leaf.txt)
-assert_flag "$output" loop_packages ',alpha-domain,alpha-store,alpha-engine,alpha-harness,hft-cex-research-worker,hft-research-ml,hft-search-kernel,'
-
-# The data CLI has its own source boundary and reuses only the existing CEX image wrapper.
-printf '%s\n' rust_hft/data-pipelines/cex-preparation/src/prepare.rs >"$tmp_dir/cex-preparation.txt"
-data_preparation_scope=$(run_case cex-preparation push cex-preparation.txt)
-assert_flag "$data_preparation_scope" collector true
-assert_flag "$data_preparation_scope" loop false
-assert_flag "$data_preparation_scope" production_collector_image false
-grep -Fqx research_product=cex-runner "$data_preparation_scope"
-grep -Fq ',ci/rust,' "$data_preparation_scope"
-grep -Fq ',ploy/research-image-binaries,' "$data_preparation_scope"
-printf 'PASS: isolated preparation selects data validation and the existing CEX image only\n'

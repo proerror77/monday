@@ -1,12 +1,7 @@
 //! Verified streaming feature/target readers. Pretraining cannot deserialize labels.
 use crate::sequence_storage::{Frame, Frames};
-#[cfg(feature = "market-parquet")]
-use hft_prepared_market_io::{FeatureParquetReader, TargetParquetReader};
 use hft_research_manifest::{market_encoder::*, sequence::SequenceInputSpecV1};
 use std::{collections::VecDeque, fs::File, io::Read, path::Path};
-
-#[cfg(feature = "market-parquet")]
-use std::path::PathBuf;
 
 impl Frame for MarketFeatureFrameV1 {
     fn clock(&self) -> i64 {
@@ -36,36 +31,26 @@ pub struct UnlabeledSequenceExample {
 // target decoder, including when both artifacts live in the same prepared view.
 enum FeatureFrames {
     Jsonl(Box<Frames<MarketFeatureFrameV1>>),
-    #[cfg(feature = "market-parquet")]
-    Parquet(Box<FeatureParquetReader>),
 }
 impl FeatureFrames {
     fn next(&mut self) -> Result<Option<MarketFeatureFrameV1>, String> {
         match self {
             Self::Jsonl(r) => r.next(),
-            #[cfg(feature = "market-parquet")]
-            Self::Parquet(r) => r.next_frame(),
         }
     }
     fn rewind(&mut self) -> Result<(), String> {
         match self {
             Self::Jsonl(r) => r.rewind(),
-            #[cfg(feature = "market-parquet")]
-            Self::Parquet(r) => r.rewind(),
         }
     }
     fn is_at_start(&self) -> bool {
         match self {
             Self::Jsonl(r) => r.is_at_start(),
-            #[cfg(feature = "market-parquet")]
-            Self::Parquet(r) => r.is_at_start(),
         }
     }
 }
 enum TargetFrames {
     Jsonl(Box<Frames<MarketTargetFrameV1>>),
-    #[cfg(feature = "market-parquet")]
-    Parquet(Box<TargetParquetReader>),
 }
 impl TargetFrames {
     fn open(
@@ -79,14 +64,8 @@ impl TargetFrames {
                 targets.shards,
                 input,
             )?))),
-            #[cfg(feature = "market-parquet")]
-            TARGET_PARQUET_SCHEMA => Ok(Self::Parquet(Box::new(TargetParquetReader::open(
-                root,
-                targets.shards,
-            )?))),
-            #[cfg(not(feature = "market-parquet"))]
             TARGET_PARQUET_SCHEMA => {
-                Err("Parquet market targets require the market-parquet feature".into())
+                Err("Parquet market targets are unsupported without a Parquet reader".into())
             }
             _ => Err("unsupported market target storage schema".into()),
         }
@@ -94,22 +73,16 @@ impl TargetFrames {
     fn next(&mut self) -> Result<Option<MarketTargetFrameV1>, String> {
         match self {
             Self::Jsonl(r) => r.next(),
-            #[cfg(feature = "market-parquet")]
-            Self::Parquet(r) => r.next_frame(),
         }
     }
     fn rewind(&mut self) -> Result<(), String> {
         match self {
             Self::Jsonl(r) => r.rewind(),
-            #[cfg(feature = "market-parquet")]
-            Self::Parquet(r) => r.rewind(),
         }
     }
     fn is_at_start(&self) -> bool {
         match self {
             Self::Jsonl(r) => r.is_at_start(),
-            #[cfg(feature = "market-parquet")]
-            Self::Parquet(r) => r.is_at_start(),
         }
     }
 }
@@ -170,15 +143,10 @@ impl MarketFeatureReader {
             FEATURE_SCHEMA => {
                 FeatureFrames::Jsonl(Box::new(Frames::open(root, dataset.shards, dataset.input)?))
             }
-            #[cfg(feature = "market-parquet")]
-            FEATURE_PARQUET_SCHEMA => FeatureFrames::Parquet(Box::new(FeatureParquetReader::open(
-                root,
-                dataset.shards,
-                dataset.input,
-            )?)),
-            #[cfg(not(feature = "market-parquet"))]
             FEATURE_PARQUET_SCHEMA => {
-                return Err("Parquet market features require the market-parquet feature".into())
+                return Err(
+                    "Parquet market features are unsupported without a Parquet reader".into(),
+                )
             }
             _ => return Err("unsupported market feature storage schema".into()),
         };
@@ -563,163 +531,6 @@ pub struct PreparedMarketEquivalenceV1 {
     pub rows: u64,
 }
 
-/// Proves that prepared label-free frames preserve every admitted original row,
-/// including exact recovery identities and Float32 bits. It never reads targets.
-#[cfg(feature = "market-parquet")]
-pub fn verify_prepared_feature_equivalence(
-    sources: &[(PathBuf, MarketFeatureDatasetV1)],
-    prepared_root: &Path,
-    prepared: &MarketFeatureDatasetV1,
-) -> Result<PreparedMarketEquivalenceV1, String> {
-    use sha2::{Digest, Sha256};
-    prepared.validate()?;
-    if prepared.schema_version != FEATURE_PARQUET_SCHEMA
-        || sources.is_empty()
-        || sources.len() > 512
-    {
-        return Err(
-            "feature equivalence requires bounded native sources and prepared Parquet".into(),
-        );
-    }
-    let mut output = FeatureParquetReader::open(
-        prepared_root,
-        prepared.shards.clone(),
-        prepared.input.clone(),
-    )?;
-    let mut decoded = Sha256::new();
-    decoded.update(b"monday.market_feature_equivalence.v1\0");
-    let mut source_hashes = Vec::with_capacity(sources.len());
-    let mut rows = 0_u64;
-    for (root, source) in sources {
-        source.validate()?;
-        if source.schema_version != FEATURE_SCHEMA
-            || source.input != prepared.input
-            || source.venue != prepared.venue
-            || source.symbol != prepared.symbol
-        {
-            return Err("prepared feature conversion changed native input or venue".into());
-        }
-        source_hashes.push(source.digest()?);
-        let mut original = Frames::<MarketFeatureFrameV1>::open(
-            root,
-            source.shards.clone(),
-            source.input.clone(),
-        )?;
-        while let Some(expected) = original.next()? {
-            let actual = output
-                .next_frame()?
-                .ok_or("prepared conversion omitted a native feature")?;
-            if expected.series_id != actual.series_id
-                || expected.observed_at_ms != actual.observed_at_ms
-                || expected.feature_max_available_at_ms != actual.feature_max_available_at_ms
-                || expected.channels.len() != actual.channels.len()
-                || expected
-                    .channels
-                    .iter()
-                    .zip(&actual.channels)
-                    .any(|(left, right)| left.to_bits() != right.to_bits())
-            {
-                return Err(
-                    "prepared conversion changed a native feature clock, series or Float32 value"
-                        .into(),
-                );
-            }
-            decoded.update(expected.series_id.to_le_bytes());
-            decoded.update(expected.observed_at_ms.to_le_bytes());
-            decoded.update(expected.feature_max_available_at_ms.to_le_bytes());
-            for value in expected.channels {
-                decoded.update(value.to_bits().to_le_bytes());
-            }
-            rows = rows
-                .checked_add(1)
-                .ok_or("feature equivalence row overflow")?;
-        }
-        original.finish()?;
-    }
-    if output.next_frame()?.is_some() {
-        return Err("prepared conversion added a native feature".into());
-    }
-    output.finish_pass()?;
-    Ok(PreparedMarketEquivalenceV1 {
-        schema_version: "monday.market_feature_equivalence.v1".into(),
-        source_dataset_sha256: source_hashes,
-        prepared_dataset_sha256: prepared.digest()?,
-        decoded_sha256: format!("{:x}", decoded.finalize()),
-        rows,
-    })
-}
-
-/// Proves exact target values and maturity clocks separately from the feature
-/// proof. The caller retains the original native source and holdout checks.
-#[cfg(feature = "market-parquet")]
-pub fn verify_prepared_target_equivalence(
-    sources: &[(PathBuf, MarketTargetDatasetV1)],
-    prepared_root: &Path,
-    prepared: &MarketTargetDatasetV1,
-) -> Result<PreparedMarketEquivalenceV1, String> {
-    use sha2::{Digest, Sha256};
-    prepared.validate()?;
-    if prepared.schema_version != TARGET_PARQUET_SCHEMA || sources.is_empty() || sources.len() > 512
-    {
-        return Err(
-            "target equivalence requires bounded native sources and prepared Parquet".into(),
-        );
-    }
-    let mut output = TargetParquetReader::open(prepared_root, prepared.shards.clone())?;
-    let mut decoded = Sha256::new();
-    decoded.update(b"monday.market_target_equivalence.v1\0");
-    let mut source_hashes = Vec::with_capacity(sources.len());
-    let mut rows = 0_u64;
-    for (root, source) in sources {
-        source.validate()?;
-        if source.schema_version != TARGET_SCHEMA {
-            return Err("target equivalence source is not original JSONL".into());
-        }
-        source_hashes.push(source.digest()?);
-        let mut original = Frames::<MarketTargetFrameV1>::open(
-            root,
-            source.shards.clone(),
-            SequenceInputSpecV1::sol_lob(),
-        )?;
-        while let Some(expected) = original.next()? {
-            let actual = output
-                .next_frame()?
-                .ok_or("prepared conversion omitted a native target")?;
-            if expected.series_id != actual.series_id
-                || expected.observed_at_ms != actual.observed_at_ms
-                || expected.available_at_ms != actual.available_at_ms
-                || expected.simple_return.to_bits() != actual.simple_return.to_bits()
-                || expected.spread_bps.to_bits() != actual.spread_bps.to_bits()
-            {
-                return Err(
-                    "prepared conversion changed a native target value, series or maturity clock"
-                        .into(),
-                );
-            }
-            decoded.update(expected.series_id.to_le_bytes());
-            decoded.update(expected.observed_at_ms.to_le_bytes());
-            decoded.update(expected.available_at_ms.to_le_bytes());
-            decoded.update(expected.simple_return.to_bits().to_le_bytes());
-            decoded.update(expected.spread_bps.to_bits().to_le_bytes());
-            rows = rows
-                .checked_add(1)
-                .ok_or("target equivalence row overflow")?;
-        }
-        original.finish()?;
-    }
-    if output.next_frame()?.is_some() {
-        return Err("prepared conversion added a native target".into());
-    }
-    output.finish_pass()?;
-    Ok(PreparedMarketEquivalenceV1 {
-        schema_version: "monday.market_target_equivalence.v1".into(),
-        source_dataset_sha256: source_hashes,
-        prepared_dataset_sha256: prepared.digest()?,
-        decoded_sha256: format!("{:x}", decoded.finalize()),
-        rows,
-    })
-}
-
 #[cfg(test)]
 mod format_tests {
     use super::*;
@@ -837,7 +648,6 @@ mod format_tests {
         );
     }
 
-    #[cfg(not(feature = "market-parquet"))]
     #[test]
     fn parquet_schema_cannot_fall_back_to_jsonl_without_format_capability() {
         let root = tempfile::tempdir().unwrap();
@@ -856,7 +666,7 @@ mod format_tests {
             .expect("Parquet features must reject before any JSONL fallback");
         assert_eq!(
             error,
-            "Parquet market features require the market-parquet feature"
+            "Parquet market features are unsupported without a Parquet reader"
         );
 
         std::fs::rename(
@@ -872,7 +682,7 @@ mod format_tests {
             .expect("Parquet targets must reject before any JSONL fallback");
         assert_eq!(
             error,
-            "Parquet market targets require the market-parquet feature"
+            "Parquet market targets are unsupported without a Parquet reader"
         );
     }
 }

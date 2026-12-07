@@ -52,7 +52,7 @@ CI selector 汇总真实 metadata，包括跨域 path dependencies 和 integrati
 
 collector 的 `BookSync` 已由纯 `hft-binance-depth` 提供，不再依赖订单循环 `hft-engine`。独立 `monday-cex-prepare` 拥有采集与数据准备；Alpha operator 只消费已验证结果，其普通依赖图不含 collector。Formula 跨域交接测试与 ONNX 退役 fail-closed 拒绝测试仍然保留。功能拆分本身不提供编译耗时或加速倍数证据。
 
-[发布产品清单](../../.github/scripts/research-release-products.json) 分别选择 CEX runner 八个程序、Prediction runner 五个程序、Campaign controller 一个程序。同一次产品选择按清单合并所需程序；镜像分别消费自己的子集，共用程序不重复构建。CEX runner 暂时包含独立编译的数据准备程序；独立数据镜像及实际迁移仍未启用。
+历史 `research-release-products.json` 与 Rust CEX 离线研究镜像已随 Wave 4D 退役；无状态 CI 发布工具（`research-release-publisher`、`research-release-capability`）继续由 [发布工具配方](../../.github/scripts/research-release-tools.json) 独立构建。
 
 ## Build → Run → Attempt，不在训练 Pod cold build
 

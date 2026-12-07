@@ -217,3 +217,119 @@ pub fn verify_runtime_attribution_event(
         .map_err(|_| AttributionError::InvalidAttributionSignature)?;
     Ok(VerifiedRuntimeAttributionEvent(signed.event.clone()))
 }
+
+const MAX_RUNTIME_RECONCILIATION_AGE_US: f64 = 30_000_000.0;
+
+fn portfolio_snapshot_has_complete_cost_coverage(event: &RuntimeAttributionEvent) -> bool {
+    ["fee_coverage_complete", "execution_cost_coverage_complete"]
+        .iter()
+        .all(|name| {
+            event
+                .metrics
+                .get(*name)
+                .is_some_and(|value| value.is_finite() && *value >= 1.0)
+        })
+}
+
+fn portfolio_snapshot_has_authoritative_truth(event: &RuntimeAttributionEvent) -> bool {
+    let metric_is_one = |name: &str| {
+        event
+            .metrics
+            .get(name)
+            .is_some_and(|value| value.is_finite() && *value >= 1.0)
+    };
+    let age_is_fresh = event
+        .metrics
+        .get("venue_reconciliation_age_us")
+        .is_some_and(|value| {
+            value.is_finite() && *value >= 0.0 && *value <= MAX_RUNTIME_RECONCILIATION_AGE_US
+        });
+    metric_is_one("authoritative_account_snapshot_coverage")
+        && metric_is_one("venue_reconciliation_complete")
+        && metric_is_one("venue_reconciliation_healthy")
+        && age_is_fresh
+}
+
+pub fn runtime_stage_is_healthy(
+    events: &[RuntimeAttributionEvent],
+    candidate_id: &str,
+    mode: AttributionMode,
+) -> bool {
+    #[derive(Default)]
+    struct DeploymentHealth {
+        activated: bool,
+        cost_coverage_required: bool,
+        unhealthy: bool,
+        strategies: BTreeMap<String, StrategyHealth>,
+    }
+
+    #[derive(Default)]
+    struct StrategyHealth {
+        healthy_snapshot: bool,
+        cost_covered_snapshot: bool,
+        fill: bool,
+    }
+
+    let mut by_deployment = BTreeMap::<String, DeploymentHealth>::new();
+    for event in events
+        .iter()
+        .filter(|event| event.asset_revision_id == candidate_id && event.mode == mode)
+    {
+        let health = by_deployment
+            .entry(event.deployment_id.clone())
+            .or_default();
+        if matches!(
+            event.outcome,
+            AttributionOutcome::Failed
+                | AttributionOutcome::Decayed
+                | AttributionOutcome::RolledBack
+        ) || event.kind == AttributionKind::StreamGap
+        {
+            health.unhealthy = true;
+            continue;
+        }
+        if event.kind == AttributionKind::Activation
+            && event.outcome == AttributionOutcome::Activated
+        {
+            health.activated = true;
+            health.cost_coverage_required |= event
+                .metrics
+                .get("sealed_execution_cost_coverage_required")
+                .is_some_and(|value| value.is_finite() && *value >= 1.0);
+        }
+        if event.outcome == AttributionOutcome::Healthy
+            && event.kind == AttributionKind::PortfolioSnapshot
+            && (mode != AttributionMode::LiveSmall
+                || portfolio_snapshot_has_authoritative_truth(event))
+        {
+            if let Some(strategy_id) = event.strategy_id.as_ref() {
+                let strategy = health.strategies.entry(strategy_id.clone()).or_default();
+                strategy.healthy_snapshot = true;
+                strategy.cost_covered_snapshot |=
+                    portfolio_snapshot_has_complete_cost_coverage(event);
+            }
+        }
+        if event.kind == AttributionKind::Fill {
+            if let Some(strategy_id) = event.strategy_id.as_ref() {
+                health
+                    .strategies
+                    .entry(strategy_id.clone())
+                    .or_default()
+                    .fill = true;
+            }
+        }
+    }
+
+    by_deployment.values().any(|health| {
+        !health.unhealthy
+            && health.activated
+            && health.strategies.values().any(|strategy| {
+                strategy.fill
+                    && if health.cost_coverage_required {
+                        strategy.cost_covered_snapshot
+                    } else {
+                        strategy.healthy_snapshot
+                    }
+            })
+    })
+}

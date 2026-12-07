@@ -30,9 +30,7 @@ focused_packages=
 toolchain=false
 jobs=
 security_jobs=
-research_image_relevant=false
 research_product=none
-products="$(dirname "${BASH_SOURCE[0]}")/research-release-products.sh"
 owning_packages=
 loop_packages=
 clippy_loop=false
@@ -60,9 +58,9 @@ select_security_job() {
 }
 
 select_all_security_jobs() {
-  clippy_loop=true
+  clippy_loop=false
   clippy_handoff=true
-  loop_packages=alpha-domain,alpha-store,alpha-engine,alpha-harness,hft-cex-research-worker,hft-research-ml,hft-search-kernel
+  loop_packages=
   select_security_job security/sast-semgrep
   select_security_job security/cargo-audit
   select_security_job security/secret-presence
@@ -92,7 +90,7 @@ select_security_scope() {
 
   case ",$jobs," in
     *",ci/rust,"*|*",ci/market-recorder-contract,"*|*",ci/polymarket-evidence-compiler-image,"*|*",ci/rust-hft-engine-fast-lane,"*|\
-    *",ploy/research-image-"*|*",ploy/research-release-tools,"*)
+    *",ploy/research-release-tools,"*)
       rust_relevant=true
       ;;
   esac
@@ -134,23 +132,8 @@ select_all_rust_ci_jobs() {
 }
 
 select_all_ploy_jobs() {
-  local product=${1:-all}
-  if [[ $product != none ]]; then
-    research_product=$(bash "$products" merge "$research_product" "$product")
-    research_image_relevant=true
-    select_job ploy/research-image-binaries
-    select_job ploy/research-image-smoke
-  fi
+  select_job ploy/research-release-tools
   [[ $event == pull_request ]] && select_job ploy/commit-hygiene
-  select_job ploy/safety-scans
-}
-
-select_research_image_jobs() {
-  research_product=$(bash "$products" merge "$research_product" "${1:-all}")
-  research_image_relevant=true
-  [[ $event == pull_request ]] && select_job ploy/commit-hygiene
-  select_job ploy/research-image-binaries
-  select_job ploy/research-image-smoke
   select_job ploy/safety-scans
 }
 
@@ -160,23 +143,15 @@ select_release_tools_jobs() {
   return 0
 }
 
-select_main_research_image_jobs() {
-  if [[ $event == push && $research_image_relevant == true ]]; then
-    [[ $research_product != none ]] || research_product=$(bash "$products" normalize all)
-    select_job ploy/research-image-binaries
-    select_job ploy/research-image-smoke
-  fi
-}
-
 select_all_rust_validation() {
-  loop=true
-  loop_packages=alpha-domain,alpha-store,alpha-engine,alpha-harness,hft-cex-research-worker,hft-research-ml,hft-search-kernel
+  loop=false
+  loop_packages=
   handoff=true
   json=true
   collector=true
   control=true
   focused=true
-  focused_packages=hft-live,alpha-harness
+  focused_packages=hft-live
   toolchain=true
 }
 
@@ -193,8 +168,6 @@ emit() {
     toolchain=true
     select_job ci/rust
   fi
-  if [[ ,$jobs, == *,ploy/research-image-binaries,* && $research_product == none ]]; then research_product=$(bash "$products" normalize all); fi
-  [[ ,$jobs, != *,ploy/research-image-binaries,* ]] || select_job ploy/research-release-tools
   [[ ,$owning_packages, != *",hft-research-platform,"* ]] || select_job ci/research-foundation
   [[ $control == true ]] && select_job ci/control-contracts
   # Collector tests retain deployment contracts even when their image is unchanged.
@@ -319,10 +292,6 @@ begin
     %w[release_budget release_oss release_publisher].each do |name|
       check(lib.scan(/^#\[cfg\(feature = "publisher"\)\]\n(?:pub )?mod #{name};$/).length == 1)
     end
-    recipe = JSON.parse(content(revision, '.github/scripts/research-release-products.json'))
-    check(recipe.fetch('schema') == 'monday.research-products.v2')
-    check(recipe.fetch('recipes').none? { |r| r.fetch('package') == 'hft-research-platform' || r.fetch('features').split(',').include?('publisher') })
-    check(recipe.fetch('products').values.flatten.none? { |name| name.start_with?('research-release-') })
     tools = JSON.parse(content(revision, '.github/scripts/research-release-tools.json'))
     check(tools.fetch('schema') == 'monday.research-release-tools-recipe.v1' && tools.fetch('manifest') == platform)
     check(tools.fetch('package') == 'hft-research-platform' && tools.fetch('features') == 'publisher' && tools.fetch('default_features') == false)
@@ -349,7 +318,7 @@ begin
       end
     end
   end
-  ['rust_hft/research-core/platform/src/lib.rs', '.github/scripts/research-release-products.json', '.github/scripts/research-release-tools.json'].each do |path|
+  ['rust_hft/research-core/platform/src/lib.rs', '.github/scripts/research-release-tools.json'].each do |path|
     check(content(before, path) == content(after, path))
   end
 rescue StandardError
@@ -469,27 +438,12 @@ for path in "${paths[@]}"; do
       ;;
     .github/workflows/acr-publish.yml|.github/scripts/test-acr-publish-workflow.sh|\
     .github/scripts/read-release-required-checks.sh|.github/scripts/wait-release-required-checks.sh|\
-    .github/scripts/research-image-release-artifact.sh|.github/scripts/test-research-image-release-artifact.sh|\
-    .github/scripts/publish-research-build-release.sh|.github/scripts/select-research-oss-policy.jq|\
-    .github/scripts/migrate-research-oss-policy.sh|.github/scripts/test-migrate-research-oss-policy.sh|\
-    .github/scripts/verify-research-runner-binaries.sh|\
-    .github/scripts/read-acr-publish-source.sh|.github/scripts/select-acr-publish-source.sh|\
     .github/scripts/read-release-source.sh|.github/scripts/test-release-source.sh|\
-    .github/scripts/test-acr-publish-source-readback.sh|\
     .github/workflows/release.yml|.github/scripts/decide-release-once.sh|\
     .github/scripts/read-release-published.sh|.github/scripts/release-orchestrator-admit.sh|\
     .github/scripts/test-release-once.sh|.github/scripts/write-release-record.sh|\
     .github/scripts/test-release-record.sh|\
-    .github/scripts/read-automatic-research-publication.sh|\
-    .github/scripts/automatic-research-publication.jq|\
-    .github/scripts/test-automatic-research-publication.sh|\
-    .github/scripts/research-oci-delivery.rb|\
-    .github/scripts/test-research-oci-delivery.rb|\
-    .github/scripts/research-archive-readiness.sh|\
-    .github/scripts/select-acr-image-matrix.sh|\
-    .github/scripts/research-publication-budget.sh|\
-    .github/scripts/research-publication-budget.jq|\
-    .github/scripts/test-research-publication-budget.sh)
+    .github/scripts/select-acr-image-matrix.sh)
       # Release policy changes run source/signature/manifest contracts on both
       # PR and main push. Only actual image/source/dependency inputs rebuild.
       select_job ci/ci-contracts
@@ -497,25 +451,39 @@ for path in "${paths[@]}"; do
       select_job ploy/workflow-lint
       continue
       ;;
-    rust_hft/deployment/docker/Dockerfile.research)
-      select_research_image_jobs cex-runner
-      continue
-      ;;
+    rust_hft/deployment/docker/Dockerfile.research|\
     rust_hft/deployment/docker/Dockerfile.prediction-research)
       if git -C "$repo_root" ls-files --error-unmatch -- "$path" >/dev/null 2>&1; then
-        printf 'retired prediction-research Dockerfile remains tracked: %s\n' "$path" >&2
+        printf 'retired research Dockerfile remains tracked: %s\n' "$path" >&2
         exit 2
       fi
       select_job ci/ci-contracts
+      select_job ci/research-foundation
       continue
       ;;
-    deployment/aliyun/research/Dockerfile.campaign-cycle-controller)
-      select_research_image_jobs controller
-      continue
-      ;;
-    deployment/aliyun/research/Dockerfile.research-data)
+    rust_hft/alpha-harness/*|\
+    rust_hft/native/*|\
+    rust_hft/research-core/Cargo.toml|\
+    rust_hft/research-core/Cargo.lock|\
+    rust_hft/research-core/.config/*|\
+    rust_hft/research-core/ml/*|\
+    rust_hft/research-core/materializer/*|\
+    rust_hft/research-core/search-kernel/*|\
+    rust_hft/research-core/agent-improvement/*|\
+    rust_hft/research-core/artifacts/*|\
+    rust_hft/research-core/dispatch-io/*|\
+    rust_hft/research-core/prepared-market-io/*|\
+    rust_hft/research-core/agent-contracts/*|\
+    rust_hft/data-pipelines/cex-preparation/*|\
+    deployment/aliyun/research/*)
+      if git -C "$repo_root" ls-files --error-unmatch -- "$path" >/dev/null 2>&1; then
+        printf 'retired Rust CEX offline research or DuckDB path remains tracked: %s\n' "$path" >&2
+        exit 2
+      fi
+      select_job ci/research-foundation
       select_job ci/ci-contracts
       [[ $event == pull_request ]] && select_job ploy/commit-hygiene
+      select_job ploy/safety-scans
       continue
       ;;
     .dockerignore)
@@ -526,7 +494,6 @@ for path in "${paths[@]}"; do
       production_collector_image=true
       select_job ci/deployment-artifacts
       select_job ci/polymarket-evidence-compiler-image
-      select_research_image_jobs
       continue
       ;;
     rust_hft/docker/Dockerfile)
@@ -573,7 +540,7 @@ for path in "${paths[@]}"; do
       select_job ploy/safety-scans
       continue
       ;;
-    rust_hft/Cargo.lock|rust_hft/runtime/Cargo.lock|rust_hft/shared/Cargo.lock|rust_hft/data-pipelines/Cargo.lock|rust_hft/research-core/Cargo.lock|rust_hft/research-core/platform/Cargo.lock)
+    rust_hft/Cargo.lock|rust_hft/runtime/Cargo.lock|rust_hft/shared/Cargo.lock|rust_hft/data-pipelines/Cargo.lock|rust_hft/research-core/platform/Cargo.lock)
       if [[ $path == rust_hft/research-core/platform/Cargo.lock ]] && publisher_only_change "$path"; then
         select_release_tools_jobs
         publisher_paths["$path"]=true
@@ -583,7 +550,7 @@ for path in "${paths[@]}"; do
       else
         select_all
         select_all_rust_ci_jobs
-        select_research_image_jobs
+        select_release_tools_jobs
       fi
       continue
       ;;
@@ -600,14 +567,14 @@ for path in "${paths[@]}"; do
       select_all
       select_all_rust_ci_jobs
       select_job ci/research-foundation
-      select_research_image_jobs
+      select_release_tools_jobs
       continue
       ;;
-    rust_hft/Cargo.toml|rust_hft/workspaces.json|rust_hft/runtime/Cargo.toml|rust_hft/shared/Cargo.toml|rust_hft/data-pipelines/Cargo.toml|rust_hft/research-core/Cargo.toml)
+    rust_hft/Cargo.toml|rust_hft/workspaces.json|rust_hft/runtime/Cargo.toml|rust_hft/shared/Cargo.toml|rust_hft/data-pipelines/Cargo.toml)
       select_all
       select_all_rust_ci_jobs
       select_job ci/research-foundation
-      select_research_image_jobs
+      select_release_tools_jobs
       continue
       ;;
     rust_hft/*/Cargo.toml)
@@ -646,22 +613,39 @@ for path in "${paths[@]}"; do
       [[ $event == pull_request ]] && select_job ploy/commit-hygiene
       continue
       ;;
-    .github/scripts/research-release-tools.json|.github/scripts/build-research-release-tools.sh|.github/scripts/research-release-tools-artifact.rb|.github/scripts/download-research-release-tools.sh|.github/scripts/test-research-release-tools.sh)
+    .github/scripts/research-release-tools.json|.github/scripts/build-research-release-tools.sh|.github/scripts/research-release-tools-artifact.rb|.github/scripts/download-research-release-tools.sh|.github/scripts/test-research-release-tools.sh|.github/scripts/research-release-bundle.rb|.github/scripts/research-release-source-sha.sh)
       select_release_tools_jobs
       select_job ci/ci-contracts
       select_job ploy/workflow-lint
       continue
       ;;
-    rust_hft/native/libduckdb-sys/*|.github/scripts/prepare-research-native-source.sh|.github/scripts/test-duckdb-build-modes.sh|.github/scripts/research-release-products.sh|.github/scripts/research-release-products.json|.github/scripts/test-research-release-products.sh|.github/scripts/research-release-bundle.rb|.github/scripts/research-release-source-sha.sh|.github/scripts/test-research-checkout-ownership.sh|.github/scripts/verify-research-runtime-abi.sh|.github/scripts/test-research-runtime-abi.sh|.github/scripts/research-cache-layout.sh|.github/scripts/test-research-cache-layout.sh|.github/scripts/build-research-release.sh|.github/scripts/build-research-recipes.sh|.github/scripts/compile-research-recipe.sh|.github/scripts/research-native-dependency-inputs.rb|.github/scripts/capture-research-build-inputs.sh|.github/scripts/research-image-smoke.sh|.github/scripts/verify-research-product-image.sh|.github/scripts/test-research-product-image.sh|.github/scripts/verify-research-controller-image.sh|.github/scripts/test-research-controller-image.sh|.github/scripts/download-research-release.sh|.github/scripts/test-download-research-release.sh)
-      select_research_image_jobs
+    .github/scripts/prepare-research-native-source.sh|.github/scripts/test-duckdb-build-modes.sh|\
+    .github/scripts/loop-nextest-archive.sh|.github/scripts/loop-nextest-shard.sh|.github/scripts/loop-nextest-counts.sh|\
+    .github/scripts/loop-nextest-doctests.sh|.github/scripts/loop-nextest-wait.sh|.github/scripts/loop-nextest-gate.sh|.github/scripts/loop-nextest-plan.rb|\
+    .github/scripts/rerun-loop-nextest.sh|.github/scripts/test-rerun-loop-nextest.sh|.github/scripts/install-cargo-nextest.sh|.github/scripts/test-loop-nextest.sh|.github/scripts/test-loop-nextest-doctests.sh|\
+    .github/scripts/research-release-products.sh|.github/scripts/research-release-products.json|.github/scripts/test-research-release-products.sh|\
+    .github/scripts/test-research-checkout-ownership.sh|.github/scripts/verify-research-runtime-abi.sh|.github/scripts/test-research-runtime-abi.sh|\
+    .github/scripts/research-cache-layout.sh|.github/scripts/test-research-cache-layout.sh|\
+    .github/scripts/build-research-release.sh|.github/scripts/build-research-recipes.sh|.github/scripts/compile-research-recipe.sh|\
+    .github/scripts/research-native-dependency-inputs.rb|.github/scripts/capture-research-build-inputs.sh|\
+    .github/scripts/research-image-smoke.sh|.github/scripts/research-image-release-artifact.sh|.github/scripts/test-research-image-release-artifact.sh|\
+    .github/scripts/verify-research-product-image.sh|.github/scripts/test-research-product-image.sh|\
+    .github/scripts/verify-research-controller-image.sh|.github/scripts/test-research-controller-image.sh|\
+    .github/scripts/verify-research-runner-binaries.sh|\
+    .github/scripts/download-research-release.sh|.github/scripts/test-download-research-release.sh|\
+    .github/scripts/select-main-research-scope.sh|.github/scripts/test-main-research-scope.sh|.github/scripts/read-research-publish-baseline.sh|\
+    .github/scripts/read-acr-publish-source.sh|.github/scripts/select-acr-publish-source.sh|.github/scripts/test-acr-publish-source-readback.sh|\
+    .github/scripts/research-archive-readiness.sh|.github/scripts/research-oci-delivery.rb|.github/scripts/test-research-oci-delivery.rb|\
+    .github/scripts/read-automatic-research-publication.sh|.github/scripts/automatic-research-publication.jq|.github/scripts/test-automatic-research-publication.sh|\
+    .github/scripts/research-publication-budget.sh|.github/scripts/research-publication-budget.jq|.github/scripts/test-research-publication-budget.sh|\
+    .github/scripts/publish-research-build-release.sh|.github/scripts/select-research-oss-policy.jq|.github/scripts/migrate-research-oss-policy.sh|.github/scripts/test-migrate-research-oss-policy.sh)
+      if git -C "$repo_root" ls-files --error-unmatch -- "$path" >/dev/null 2>&1; then
+        printf 'retired research/DuckDB/nextest CI script remains tracked: %s\n' "$path" >&2
+        exit 2
+      fi
       select_job ci/ci-contracts
       select_job ploy/workflow-lint
-      continue
-      ;;
-    deployment/aliyun/research/scripts/campaign-cycle-controller.sh|deployment/aliyun/research/scripts/campaign-job-watch.sh|deployment/aliyun/research/scripts/cex-materialization-entrypoint.sh|deployment/aliyun/research/k8s/campaign-cycle-controller-job.example.yaml)
-      select_research_image_jobs controller
-      control=true
-      select_job ci/deployment-artifacts
+      [[ $event == pull_request ]] && select_job ploy/commit-hygiene
       continue
       ;;
     .github/scripts/run-prediction-research-contracts.sh|\
@@ -688,17 +672,15 @@ for path in "${paths[@]}"; do
       # This parser owns both cache compatibility and manifest impact proofs.
       select_all_rust_validation
       select_all_rust_ci_jobs
-      select_research_image_jobs
+      select_release_tools_jobs
       select_job ci/ci-contracts
       select_job ploy/workflow-lint
       continue
       ;;
     .github/scripts/ci-owner-cache.sh)
-      loop=true
-      loop_packages=alpha-domain,alpha-store,alpha-engine,alpha-harness,hft-cex-research-worker,hft-research-ml,hft-search-kernel
       handoff=true; json=true; collector=true; control=true
-      focused=true; toolchain=true; clippy_loop=true; clippy_handoff=true
-      focused_packages=hft-live,alpha-harness
+      focused=true; toolchain=true; clippy_handoff=true
+      focused_packages=hft-live
       select_job ci/rust
       select_job ci/ci-contracts
       select_job ploy/workflow-lint
@@ -743,14 +725,6 @@ for path in "${paths[@]}"; do
       [[ $event == pull_request ]] && select_job ploy/commit-hygiene
       continue
       ;;
-    .github/scripts/loop-nextest-archive.sh|.github/scripts/loop-nextest-shard.sh|.github/scripts/loop-nextest-counts.sh|\
-    .github/scripts/loop-nextest-doctests.sh|.github/scripts/loop-nextest-wait.sh|.github/scripts/loop-nextest-gate.sh|.github/scripts/loop-nextest-plan.rb|\
-    .github/scripts/rerun-loop-nextest.sh|.github/scripts/test-rerun-loop-nextest.sh|.github/scripts/install-cargo-nextest.sh|.github/scripts/test-loop-nextest.sh|.github/scripts/test-loop-nextest-doctests.sh)
-      select_job ci/ci-contracts
-      select_job ploy/workflow-lint
-      [[ $event == pull_request ]] && select_job ploy/commit-hygiene
-      continue
-      ;;
     .github/actions/sqlx-cli-tool/*|.github/scripts/sqlx-cli-tool.sh|.github/scripts/test-sqlx-cli-tool.sh|.github/scripts/verify-sqlx-cli-postgres.sh)
       if git -C "$repo_root" ls-files --error-unmatch -- "$path" >/dev/null 2>&1; then
         printf 'retired SQLx CI path remains tracked: %s\n' "$path" >&2
@@ -787,7 +761,7 @@ for path in "${paths[@]}"; do
     .github/scripts/image-build-plan.sh|.github/scripts/test-image-build-plan.sh|\
     .github/scripts/save-tested-image.sh|.github/scripts/read-tested-image.sh|.github/scripts/test-tested-image.sh|\
     .github/scripts/read-published-image-source.sh|.github/scripts/select-main-image-scope.sh|\
-    .github/scripts/test-main-image-scope.sh|.github/scripts/read-research-publish-baseline.sh|.github/scripts/select-main-research-scope.sh|.github/scripts/test-main-research-scope.sh|\
+    .github/scripts/test-main-image-scope.sh|\
     .github/workflows/docker-publish.yml|\
     .github/scripts/test-select-rust-ci-scope.sh|.github/scripts/fixtures/rust-ci-scope/*|\
     .github/scripts/verify-ci-gate.sh|.github/scripts/test-ci-monitor-scope.sh|\
@@ -836,19 +810,6 @@ for path in "${paths[@]}"; do
       select_job ci/deployment-artifacts
       continue
       ;;
-    deployment/aliyun/research/foundation/*)
-      if git -C "$repo_root" ls-files --error-unmatch -- "$path" >/dev/null 2>&1; then
-        printf 'retired research foundation path remains tracked: %s\n' "$path" >&2
-        exit 2
-      fi
-      select_job ci/research-foundation
-      select_job ploy/safety-scans
-      continue
-      ;;
-    deployment/aliyun/research/k8s/*)
-      select_job ci/deployment-artifacts
-      continue
-      ;;
     deployment/aliyun/polymarket-market-recorder-deploy.sh|\
     deployment/aliyun/test-polymarket-market-recorder-release.sh)
       control=true
@@ -880,18 +841,12 @@ for path in "${paths[@]}"; do
       toolchain=true
       select_job ci/rust
       ;;
-    deployment/aliyun/research/backtest/*|deployment/aliyun/research/examples/*|\
-    deployment/aliyun/research/builder/*)
-      control=true
-      continue
-      ;;
     deployment/aliyun/*.md)
       ignored_documentation["$path"]=true
       continue
       ;;
     deployment/aliyun/*)
       control=true
-      [[ $path == deployment/aliyun/research/* ]] && research_image_relevant=true
       ;;
     docs/*|*.md|LICENSE*)
       ignored_documentation["$path"]=true
@@ -929,7 +884,6 @@ done
 
 if [[ $needs_metadata == false ]]; then
   [[ $toolchain == true ]] && select_job ci/rust
-  select_main_research_image_jobs
   emit
   exit 0
 fi
@@ -955,7 +909,7 @@ while IFS=$'\t' read -r lock_package lock_workspace; do
     else
       select_all
       select_all_rust_ci_jobs
-      select_research_image_jobs
+      select_release_tools_jobs
     fi
   else
     paths+=("$(jq -r '.[0]' <<<"$manifests")")
@@ -998,8 +952,14 @@ for path in "${paths[@]}"; do
   [[ ${publisher_paths[$path]:-} == true ]] && continue
   case "$path" in
     rust_hft/scripts/*.sh|\
-    rust_hft/deployment/docker/*|rust_hft/deployment/k8s/*|rust_hft/.dockerignore|\
+    rust_hft/deployment/docker/*|rust_hft/deployment/k8s/*|rust_hft/.dockerignore|rust_hft/docker/Dockerfile|\
     rust_hft/Cargo.toml|rust_hft/Cargo.lock|rust_hft/prediction-markets/*|\
+    rust_hft/alpha-harness/*|rust_hft/native/*|\
+    rust_hft/research-core/Cargo.toml|rust_hft/research-core/Cargo.lock|rust_hft/research-core/.config/*|\
+    rust_hft/research-core/ml/*|rust_hft/research-core/materializer/*|rust_hft/research-core/search-kernel/*|\
+    rust_hft/research-core/agent-improvement/*|rust_hft/research-core/artifacts/*|rust_hft/research-core/dispatch-io/*|\
+    rust_hft/research-core/prepared-market-io/*|rust_hft/research-core/agent-contracts/*|\
+    rust_hft/data-pipelines/cex-preparation/*|\
     rust_hft/rust-toolchain*|rust_hft/.cargo/*|\
     rust_hft/AGENTS.md|rust_hft/*/AGENTS.md|rust_hft/CLAUDE.md|rust_hft/*/CLAUDE.md)
       continue
@@ -1114,16 +1074,12 @@ select_job_if_affected() {
   return 0
 }
 
-select_if_affected loop alpha-domain alpha-store alpha-engine \
-  alpha-harness hft-cex-research-worker hft-research-ml hft-search-kernel
 select_if_affected handoff hft-live
 select_if_affected json hft-integration hft-data-adapter-binance hft-live
-select_if_affected collector hft-collector hft-cex-data-preparation
+select_if_affected collector hft-collector
 select_if_affected focused hft-live
 if [[ $focused == true && -z $focused_packages ]]; then
-  for package in hft-live alpha-harness; do
-    if is_affected "$package"; then focused_packages=${focused_packages:+$focused_packages,}$package; fi
-  done
+  if is_affected hft-live; then focused_packages=hft-live; fi
 fi
 
 is_production_affected hft-live && image_live=true
@@ -1137,22 +1093,11 @@ if [[ $image_collector == true ]]; then select_job ci/polymarket-evidence-compil
 select_job_if_affected ci/deployment-artifacts hft-live
 select_job_if_affected ci/rust-hft-engine-fast-lane hft-engine hft-binance-depth
 
-if is_production_affected hft-cex-data-preparation || is_production_affected hft-collector || is_production_affected hft-research-materializer || is_production_affected alpha-harness || is_production_affected hft-cex-research-worker || is_production_affected hft-backtest; then
-  research_product=$(bash "$products" merge "$research_product" cex-runner)
-  research_image_relevant=true
-fi
-if is_production_affected alpha-harness; then
-  research_product=$(bash "$products" merge "$research_product" controller)
-fi
 # Shared platform changes still validate the independent release tools.
 if is_production_affected hft-research-platform; then
   select_release_tools_jobs
 fi
-if [[ $event == pull_request ]] && is_production_affected hft-backtest; then
-  select_job ploy/research-image-binaries
-fi
 select_job_if_affected ci/research-foundation hft-data
-select_main_research_image_jobs
 
 while IFS= read -r package; do
   [[ -n $package ]] || continue

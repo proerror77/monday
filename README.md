@@ -17,18 +17,14 @@ Settlement and independent artifact readback complete that research attempt.
 The [Campaign workflow](docs/research/CAMPAIGN_WORKFLOW.md) coordinates bounded
 comparisons and recovery through this same entrypoint.
 
-A supervised Campaign does not open the sealed holdout. The separate
-[closed-family final evaluation](deployment/aliyun/research/README.md#final-evaluation-of-a-closed-family)
+A supervised Campaign does not open the sealed holdout. Closed-family final evaluation
 requires its own grant, independent selection/replay and a single-use holdout
-claim. Its native worker and ledger/dispatch checks do not establish a real
-cloud final-evaluation run or runtime cutover. Promotion and signed runtime
-intake remain separate evidence and authority boundaries.
+claim. Promotion and signed runtime intake remain separate evidence and authority boundaries.
 
-Legacy CEX Mission/`LoopRun` commands remain diagnostic implementation surfaces,
-not alternate production completion paths. Prediction-market research uses
-`prediction execute` and its bounded probability-blend `LoopRun` with an
-event-disjoint evaluator; it grants no order authority. See the
-[Alpha Harness entrypoints](rust_hft/alpha-harness/README.md) for each lane.
+The legacy Rust CEX offline research workspace (`rust_hft/alpha-harness`, `rust_hft/research-core/Cargo.toml`)
+and bundled DuckDB (`libduckdb-sys`) are retired. Governed research now connects through
+`hft-foundry-seam` (`monday-export-manifests`, `monday-executor`, `monday-bundle-sign`) and
+independent replay (`hft-backtest`).
 
 The repository provides durable research coordinators and CLIs. External event
 routing is a separate responsibility. LLMs never receive order, credential,
@@ -39,9 +35,9 @@ Build, Run, Session and compute Attempts with PG/CH contracts. It defaults to
 paused and is not a production Campaign or ledger cutover. Its implementation
 and pending worker/provider acceptance are documented separately.
 
-Cargo builds have six independent functional workspaces and lockfiles. The
-[workspace registry](rust_hft/workspaces.json) selects shared, data, research,
-control, runtime, and prediction owners. Use an owning manifest or
+Cargo builds have four independent functional workspaces and lockfiles. The
+[workspace registry](rust_hft/workspaces.json) selects shared, data, control,
+and runtime owners. Use an owning manifest or
 `rust_hft/scripts/cargo-scoped.sh` with explicit packages. See the
 [repository layout](docs/architecture/REPOSITORY_LAYOUT.md) for dependencies.
 
@@ -93,9 +89,7 @@ package's owning workspace; the list is not a required suite for every change.
 
 ```bash
 cargo test --manifest-path rust_hft/data-pipelines/Cargo.toml --locked -p hft-collector
-cargo test --manifest-path rust_hft/research-core/Cargo.toml --locked -p alpha-domain -p alpha-store -p alpha-engine -p alpha-harness
-cargo test --manifest-path rust_hft/research-core/Cargo.toml --locked -p hft-research-ml
-cargo clippy --manifest-path rust_hft/research-core/Cargo.toml --locked -p alpha-domain -p alpha-store -p alpha-engine -p alpha-harness --all-targets --no-deps -- -D warnings
+cargo test --manifest-path rust_hft/runtime/Cargo.toml --locked -p hft-backtest -p hft-foundry-seam
 cargo clippy --manifest-path rust_hft/data-pipelines/Cargo.toml --locked -p hft-collector --all-targets --features collector-binance --no-deps -- -D warnings
 cargo test --manifest-path rust_hft/runtime/Cargo.toml --locked -p hft-live --no-default-features --features formula-strategy,binance --test deployment_envelope
 cargo test --manifest-path rust_hft/runtime/Cargo.toml --locked -p hft-execution-adapter-binance-prediction
@@ -108,7 +102,7 @@ cargo test --manifest-path rust_hft/runtime/Cargo.toml --locked -p hft-live --no
 Audit the changed owner's lockfile from that workspace, for example:
 
 ```bash
-(cd rust_hft/research-core && cargo audit --no-fetch)
+(cd rust_hft/runtime && cargo audit --no-fetch)
 ```
 
 Use `rust_hft/scripts/cargo-scoped.sh` for explicit package sets across owners.
@@ -122,7 +116,6 @@ CI jobs and the applicable production gate.
 - [Task and symptom navigation](docs/agents/scenarios.md)
 - [Canonical architecture](rust_hft/ARCHITECTURE.md)
 - [Monday V2 system-boundary ADR](docs/architecture/ADR-0001-monday-v2-system-boundaries.md)
-- [Alpha Harness CLI](rust_hft/alpha-harness/README.md)
 - [Production deployment](rust_hft/deployment/PRODUCTION_DEPLOYMENT.md)
 - [Repository layout](docs/architecture/REPOSITORY_LAYOUT.md)
 - [Prediction-market integration](docs/architecture/PREDICTION_MARKETS.md)

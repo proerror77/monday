@@ -2,12 +2,6 @@ name: Monorepo CI
 
 on:
   workflow_dispatch:
-    inputs:
-      loop_partition_mode:
-        description: Archive test membership for controlled timing comparisons
-        type: choice
-        options: [balanced-v1, hash]
-        default: balanced-v1
   push:
     branches: [main, develop]
   pull_request:
@@ -155,17 +149,6 @@ jobs:
       - name: Install shellcheck
         run: bash "$GITHUB_WORKSPACE/.github/workflows/install-ubuntu-packages.sh" shellcheck
 
-      - name: Verify Campaign controller recovery
-        run: |
-          bash -n deployment/aliyun/research/scripts/campaign-cycle-controller.sh \
-            deployment/aliyun/research/scripts/campaign-job-watch.sh \
-            deployment/aliyun/research/test-campaign-cycle-controller.sh
-          shellcheck -x -e SC2154 \
-            deployment/aliyun/research/scripts/campaign-cycle-controller.sh \
-            deployment/aliyun/research/scripts/campaign-job-watch.sh \
-            deployment/aliyun/research/test-campaign-cycle-controller.sh
-          deployment/aliyun/research/test-campaign-cycle-controller.sh
-
       - name: Verify collector release shell contracts
         working-directory: rust_hft
         run: |
@@ -205,27 +188,18 @@ jobs:
         uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
         with:
           toolchain: 1.98.1
-      - name: Verify DuckDB build modes and source freshness guards
-        env:
-          MONDAY_NATIVE_TEST_TARGET: ${{ runner.temp }}/native-mode-target
-        run: bash .github/scripts/test-duckdb-build-modes.sh
       - name: Verify selection, cancellation and aggregate admission
         run: |
           bash .github/scripts/check-docs-hygiene.sh
           bash .github/scripts/check-structural-ratchets.sh
           bash .github/scripts/test-collector-control-scheduling.sh
           bash .github/scripts/test-main-image-scope.sh
-          bash .github/scripts/test-main-research-scope.sh
-          bash .github/scripts/test-research-release-products.sh
           bash .github/scripts/test-image-build-plan.sh
           ruby .github/scripts/test-rust-docker-workspaces.rb --self-test
           bash .github/scripts/test-tested-image.sh
           node .github/scripts/test-local-lock-impact.mjs
           bash .github/scripts/test-ack-rust-batch.sh
           bash .github/scripts/test-ci-rust-evidence.sh
-          bash .github/scripts/test-rerun-loop-nextest.sh
-          bash .github/scripts/test-loop-nextest.sh
-          bash .github/scripts/test-loop-nextest-doctests.sh
           bash .github/scripts/test-ci-owner-cache.sh
           .github/scripts/test-ci-rust-same-run.sh
           .github/scripts/test-select-rust-ci-scope.sh
@@ -234,7 +208,6 @@ jobs:
           .github/scripts/test-classify-ack-research-job.sh
           bash .github/scripts/test-ack-preflight-relay.sh
           bash .github/scripts/test-preflight-workflow-gate.sh
-          .github/scripts/test-research-image-release-artifact.sh
           bash .github/scripts/test-release-record.sh
 
   docs_hygiene:
@@ -262,163 +235,6 @@ jobs:
 
       - name: Check shell syntax
         run: find rust_hft/scripts -type f -name '*.sh' -exec bash -n {} \;
-
-  rust_loop_nextest_archive:
-    name: Loop nextest archive
-    outputs:
-      producer_attempt: ${{ steps.archive.outputs.producer_attempt }}
-    needs: scope
-    if: ${{ !cancelled() && needs.scope.result == 'success' && contains(needs.scope.outputs.jobs, ',ci/rust,') && needs.scope.outputs.loop == 'true' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    env:
-      CARGO_TERM_COLOR: always
-      CARGO_TARGET_DIR: ${{ github.workspace }}/rust_hft/target
-      CARGO_INCREMENTAL: "0"
-      MONDAY_CARGO_TARGET_LAYOUT: owning-workspace-v1
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_PROFILE_TEST_DEBUG: "0"
-    steps:
-      - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          fetch-depth: 1
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
-        with:
-          toolchain: 1.98.1
-
-      - name: Install Linux build tools
-        run: bash "$GITHUB_WORKSPACE/.github/workflows/install-ubuntu-packages.sh" clang mold protobuf-compiler ruby
-
-      - name: Prepare committed native source before cache restore
-        run: bash "$GITHUB_WORKSPACE/.github/scripts/prepare-research-native-source.sh"
-
-      - name: Record cache dimensions
-        id: cache-info
-        env:
-          MONDAY_CI_CACHE_PLAN: ${{ toJSON(needs.scope.outputs) }}
-        run: |
-          native=$(bash "$GITHUB_WORKSPACE/.github/scripts/ci-owner-cache.sh" native-input)
-          coverage=$(bash "$GITHUB_WORKSPACE/.github/scripts/ci-owner-cache.sh" coverage-input)
-          export MONDAY_CI_CACHE_NATIVE=${native#native=}
-          export MONDAY_CI_CACHE_COVERAGE=${coverage#coverage=}
-          bash "$GITHUB_WORKSPACE/.github/scripts/ci-owner-cache.sh" cache-input >> "$GITHUB_OUTPUT"
-
-      - name: Cache Rust
-        id: owner-cache
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ${{ steps.cache-info.outputs.cache_paths }}
-          key: loop-nextest-${{ steps.cache-info.outputs.key }}
-          restore-keys: loop-nextest-${{ steps.cache-info.outputs.compat_prefix }}
-
-      - name: Install cargo-nextest
-        run: bash "$GITHUB_WORKSPACE/.github/scripts/install-cargo-nextest.sh"
-
-      - name: Archive loop tests
-        id: archive
-        env:
-          LOOP_PARTITION_MODE: ${{ inputs.loop_partition_mode || 'balanced-v1' }}
-          LOOP_PACKAGES: ${{ needs.scope.outputs.loop_packages }}
-          LOOP_NEXTEST_WORK: ${{ runner.temp }}/loop-nextest
-        run: bash "$GITHUB_WORKSPACE/.github/scripts/loop-nextest-archive.sh"
-
-      - name: Upload nextest archive
-        if: success()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: loop-nextest-archive-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/loop-nextest/archive.tar.zst
-          if-no-files-found: error
-          retention-days: 1
-
-      - name: Upload expected test counts
-        if: success()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: loop-nextest-expected-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/loop-nextest/expected-counts.json
-            ${{ runner.temp }}/loop-nextest/filter-*.txt
-          if-no-files-found: error
-          retention-days: 7
-
-      - name: Retain dependencies for the trusted archive cache
-        if: success()
-        run: bash "$GITHUB_WORKSPACE/.github/scripts/ci-owner-cache.sh" cleanup
-
-      - name: Save trusted archive dependencies
-        if: ${{ github.ref == 'refs/heads/main' && success() && steps.owner-cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ${{ steps.cache-info.outputs.cache_paths }}
-          key: loop-nextest-${{ steps.cache-info.outputs.key }}
-
-  rust_loop_nextest_shard:
-    name: Loop nextest shard (${{ matrix.shard }})
-    needs: rust_loop_nextest_archive
-    if: ${{ !cancelled() && needs.rust_loop_nextest_archive.result == 'success' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4]
-    steps:
-      - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          fetch-depth: 1
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
-        with:
-          toolchain: 1.98.1
-
-      - name: Install Linux build tools
-        run: bash "$GITHUB_WORKSPACE/.github/workflows/install-ubuntu-packages.sh" clang mold protobuf-compiler
-
-      - name: Install cargo-nextest
-        run: bash "$GITHUB_WORKSPACE/.github/scripts/install-cargo-nextest.sh"
-
-      - name: Download nextest archive
-        id: archive_download
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: loop-nextest-archive-${{ github.run_id }}-${{ needs.rust_loop_nextest_archive.outputs.producer_attempt }}
-          path: ${{ runner.temp }}/loop-nextest-archive
-
-      - name: Download verified partition plan
-        id: plan_download
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: loop-nextest-expected-${{ github.run_id }}-${{ needs.rust_loop_nextest_archive.outputs.producer_attempt }}
-          path: ${{ runner.temp }}/loop-nextest-plan
-
-      - name: Explain recovery when retained producer artifacts are unavailable
-        if: ${{ failure() && (steps.archive_download.conclusion == 'failure' || steps.plan_download.conclusion == 'failure') }}
-        run: |
-          echo "Producer artifact unavailable. After the run finishes, use GITHUB_REPOSITORY=$GITHUB_REPOSITORY bash .github/scripts/rerun-loop-nextest.sh $GITHUB_RUN_ID; expired archive/plan causes a complete producer rerun." >&2
-          exit 1
-
-      - name: Run shard
-        env:
-          LOOP_NEXTEST_PLAN: ${{ runner.temp }}/loop-nextest-plan
-          LOOP_SHARD: ${{ matrix.shard }}
-          LOOP_NEXTEST_ARCHIVE: ${{ runner.temp }}/loop-nextest-archive/archive.tar.zst
-          LOOP_NEXTEST_WORK: ${{ runner.temp }}/loop-nextest-shard
-        run: bash "$GITHUB_WORKSPACE/.github/scripts/loop-nextest-shard.sh"
-
-      - name: Upload shard counts
-        if: ${{ success() || failure() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: loop-nextest-shard-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/loop-nextest-shard/shard-${{ matrix.shard }}.json
-          if-no-files-found: error
-          retention-days: 7
 
   rust:
     name: Rust Workspace
@@ -457,10 +273,6 @@ jobs:
       - name: Install Linux build tools
         if: ${{ (needs.scope.outputs.toolchain == 'true') }}
         run: bash "$GITHUB_WORKSPACE/.github/workflows/install-ubuntu-packages.sh" clang mold protobuf-compiler
-
-      - name: Prepare committed native source before cache restore
-        if: ${{ needs.scope.outputs.toolchain == 'true' }}
-        run: bash "$GITHUB_WORKSPACE/.github/scripts/prepare-research-native-source.sh"
 
       - name: Record cache dimensions
         if: ${{ (needs.scope.outputs.toolchain == 'true') }}
@@ -534,7 +346,7 @@ jobs:
           "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" test -p hft-data-adapter-binance --no-default-features --features json-simd --locked
           "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" check -p hft-live --features grpc,polymarket --locked
 
-      - name: Verify governed collector and data preparation
+      - name: Verify governed collector
         id: collector
         if: ${{ (needs.scope.outputs.collector == 'true') }}
         run: |
@@ -542,8 +354,6 @@ jobs:
           "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" check -p hft-collector --locked
           "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" clippy -p hft-collector --all-targets --features collector-binance --no-deps --locked -- -D warnings
           "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" test -p hft-collector --features collector-binance --locked
-          "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" clippy -p hft-cex-data-preparation --all-targets --no-deps --locked -- -D warnings
-          "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" test -p hft-cex-data-preparation --locked
 
       - name: Verify collector release control plane
         id: control
@@ -585,42 +395,11 @@ jobs:
           path: rust_hft/dist/*
           if-no-files-found: ignore
 
-      - name: Check CEX worker without operator features
-        if: >-
-          ${{ contains(needs.scope.outputs.owning_packages, ',alpha-harness,') ||
-              contains(needs.scope.outputs.owning_packages, ',hft-cex-research-worker,') ||
-              contains(needs.scope.outputs.loop_packages, ',alpha-harness,') ||
-              contains(needs.scope.outputs.loop_packages, ',hft-cex-research-worker,') ||
-              contains(needs.scope.outputs.focused_packages, ',alpha-harness,') ||
-              contains(needs.scope.outputs.focused_packages, ',hft-cex-research-worker,') }}
-        run: |
-          bash "$GITHUB_WORKSPACE/.github/scripts/test-rust-workspaces.sh" --cex-products
-          "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" check -p hft-cex-research-worker --bin monday-cex-worker --locked
-
-      - name: Strict research Clippy
-        id: clippy_loop
-        if: needs.scope.outputs.loop == 'true'
-        env:
-          LOOP_PACKAGES: ${{ needs.scope.outputs.loop_packages }}
-        run: |
-          packages=${LOOP_PACKAGES#,}; packages=${packages%,}
-          IFS=',' read -ra selected <<<"$packages"
-          args=(); for package in "${selected[@]}"; do args+=(-p "$package"); done
-          "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" clippy "${args[@]}" --all-targets --locked -- -D warnings -D clippy::correctness -D clippy::suspicious
-
       - name: Strict runtime handoff Clippy
         id: clippy_handoff
         if: needs.scope.outputs.handoff == 'true'
         run: |
           "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" clippy -p hft-live --no-default-features --test deployment_envelope --locked --no-deps -- -D warnings -D clippy::correctness -D clippy::suspicious
-
-      - name: Test Loop Engineer packages
-        id: loop
-        if: ${{ success() && needs.scope.outputs.loop == 'true' }}
-        working-directory: .
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: bash "$GITHUB_WORKSPACE/.github/scripts/loop-nextest-wait.sh"
 
       - name: Write native validation evidence
         id: rust_evidence
@@ -694,20 +473,24 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Validate workspace ownership and dependency closures
         run: bash .github/scripts/test-rust-workspaces.sh
-      - name: Verify paused PG/CH platform and foundation remain retired
+      - name: Verify retired CEX offline research workspace, DuckDB, and paused PG/CH platform remain absent
         run: |
           set -euo pipefail
-          test ! -e deployment/aliyun/research/foundation
+          test ! -e deployment/aliyun/research
+          test ! -e rust_hft/alpha-harness
+          test ! -e rust_hft/research-core/Cargo.toml
+          test ! -e rust_hft/native/libduckdb-sys
+          test ! -e rust_hft/deployment/docker/Dockerfile.research
           test ! -e rust_hft/research-core/platform/sql
           for bin in research-orchestrator researchctl research-prepare research-session research-artifact-gateway research-release-capability-broker; do
             test ! -e "rust_hft/research-core/platform/src/bin/${bin}.rs"
           done
-      - name: Validate stateless release tools and shared Build/admission contracts
+      - name: Validate stateless release tools and shared Build verification contracts
         working-directory: rust_hft
         run: |
           "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" fmt -p hft-research-platform -- --check
-          "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" test -p hft-research-platform --features native-admission,release-verification,publisher --locked
-          "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" clippy -p hft-research-platform --features native-admission,release-verification,publisher --all-targets --locked -- -D warnings
+          "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" test -p hft-research-platform --features release-verification,publisher --locked
+          "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" clippy -p hft-research-platform --features release-verification,publisher --all-targets --locked -- -D warnings
 
   rust_fast_gates:
     name: Rust Fast Gates
@@ -730,6 +513,8 @@ jobs:
           set -euo pipefail
           test ! -e products/ploy
           test ! -e rust_hft/prediction-markets
+          test ! -e rust_hft/alpha-harness
+          test ! -e rust_hft/native/libduckdb-sys
           test -f rust_hft/data-pipelines/adapters/adapter-polymarket/Cargo.toml
           test -f rust_hft/execution-gateway/adapters/adapter-polymarket/Cargo.toml
 
@@ -738,25 +523,6 @@ jobs:
         run: |
           bash -n .github/scripts/check-structural-ratchets.sh
           bash .github/scripts/check-structural-ratchets.sh
-
-      - name: Setup Rust toolchain (fmt)
-        if: ${{ (needs.scope.outputs.loop == 'true') }}
-        uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
-        with:
-          toolchain: 1.98.1
-          components: rustfmt
-
-      - name: Format Loop Engineer packages
-        if: ${{ (needs.scope.outputs.loop == 'true') }}
-        working-directory: rust_hft
-        run: |
-          "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" fmt --check --package alpha-domain
-          "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" fmt --check --package alpha-store
-          "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" fmt --check --package alpha-engine
-          "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" fmt --check --package alpha-harness
-          "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" fmt --check --package hft-cex-research-worker
-          "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" fmt --check --package hft-research-ml
-          "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" fmt --check --package hft-search-kernel
 
   market_recorder_contract:
     name: Market Recorder Release Contract
@@ -853,14 +619,6 @@ jobs:
           path: tested-collector/
           if-no-files-found: error
           retention-days: 7
-
-      - name: Validate Kubernetes manifests without a cluster
-        run: |
-          docker run --rm \
-            -v "$PWD:/work:ro" \
-            ghcr.io/yannh/kubeconform:v0.7.0 \
-            -strict -summary \
-            /work/deployment/aliyun/research/k8s
 
   polymarket_evidence_compiler_image:
     name: Polymarket Evidence Compiler Image
@@ -1031,8 +789,6 @@ jobs:
       - docs_hygiene
       - rust_shell_scripts
       - rust
-      - rust_loop_nextest_archive
-      - rust_loop_nextest_shard
       - clippy_strict
       - rust_fast_gates
       - research_foundation
@@ -1051,11 +807,3 @@ jobs:
           GATE_NEEDS: ${{ toJson(needs) }}
           EXPECTED_JOBS: ${{ needs.scope.outputs.jobs }}
         run: printf '%s' "$GATE_NEEDS" | bash .github/scripts/verify-ci-gate.sh --job-prefix ci --expected-jobs "$EXPECTED_JOBS"
-      - name: Require loop nextest shards when loop tests are selected
-        working-directory: .
-        env:
-          LOOP: ${{ needs.scope.outputs.loop }}
-          SELECTED_JOBS: ${{ needs.scope.outputs.jobs }}
-          ARCHIVE_RESULT: ${{ needs.rust_loop_nextest_archive.result }}
-          SHARD_RESULT: ${{ needs.rust_loop_nextest_shard.result }}
-        run: bash .github/scripts/loop-nextest-gate.sh
