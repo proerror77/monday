@@ -72,9 +72,11 @@ produced and validated by the research store. `hft-live` reads the resulting
 fixed `RuntimeBundle`; neither side owns the other side's validation policy.
 
 `StrategyBundleArtifact` embeds scientific candidates and evaluator evidence.
-`to_runtime_bundle` validates this evidence before projecting Formula, CEX
-execution, frozen parameters or ONNX metadata. ONNX metadata has one shared
-owner. The projection's hash binds the source bundle, fixed executable payload,
+`to_runtime_bundle` validates this evidence before projecting executable Formula,
+`ProbabilityReversal`, CEX four-stage, or `FrozenModel` payloads; historical
+`RuntimeArtifact::Onnx` metadata remains decodable under `hft-governance-contracts`
+as read-only audit state and is fail-closed rejected by `hft-live` (retired in
+`#1451`). The projection's hash binds the source bundle, fixed executable payload,
 identities and creation time. The envelope and operator approval bind that hash.
 
 ## 3. Regression-vector inventory

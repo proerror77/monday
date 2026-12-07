@@ -211,6 +211,7 @@ jobs:
         run: bash .github/scripts/test-duckdb-build-modes.sh
       - name: Verify selection, cancellation and aggregate admission
         run: |
+          bash .github/scripts/check-docs-hygiene.sh
           bash .github/scripts/test-collector-control-scheduling.sh
           bash .github/scripts/test-main-image-scope.sh
           bash .github/scripts/test-main-research-scope.sh
@@ -234,6 +235,20 @@ jobs:
           bash .github/scripts/test-preflight-workflow-gate.sh
           .github/scripts/test-research-image-release-artifact.sh
           bash .github/scripts/test-release-record.sh
+
+  docs_hygiene:
+    name: Docs hygiene
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - name: Verify docs links and stale-claim hygiene
+        run: |
+          bash -n .github/scripts/check-docs-hygiene.sh
+          bash .github/scripts/check-docs-hygiene.sh
 
   rust_shell_scripts:
     name: Rust shell scripts
@@ -1048,6 +1063,7 @@ jobs:
       - control_contracts
       - monitor_contracts
       - ci_contracts
+      - docs_hygiene
       - rust_shell_scripts
       - rust
       - rust_loop_nextest_archive
