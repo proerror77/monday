@@ -1,6 +1,6 @@
 # Monday — Governed Quant Research & Trading System
 
-Rust-first, multi-venue system for governed market-data acquisition, immutable replay, quantitative research, strategy governance, and deterministic Paper/Shadow execution. The research plane may acquire governed data, propose and evaluate candidates, learn from failures, and prepare signed deployments. Deterministic Rust runtime code alone owns market connectivity, risk, OMS, reconciliation, cancellation, and execution.
+Multi-venue system for governed market-data acquisition, immutable replay, quantitative research, strategy governance, and deterministic Paper/Shadow execution. The research plane may acquire governed data, propose and evaluate candidates, learn from failures, and prepare signed deployments. Deterministic runtime code alone owns market connectivity, risk, OMS, reconciliation, cancellation, and execution.
 
 ## Production Boundary
 
@@ -63,7 +63,7 @@ control, runtime, and prediction owners. Use an owning manifest or
 | Signed Formula Paper/Shadow handoff | `implemented` | Ed25519 verification, runtime-owned approval evidence, policy binding, durable nonce and audit records |
 | Runtime attribution and follow-up learning | `implemented` | Signed deployment/strategy-scoped events; validator-gated lab policy adoption |
 | Live-small runtime activation | `disabled` | Human eligibility evidence does not bypass the runtime fail-closed gate |
-| Repository language boundary | `rust-only` | No tracked Python source, PyTorch, libtorch, `tch`, synthetic trainer fallback, or Python CI/deployment path |
+| Repository language boundary | `rust-and-python` | Research, training, evaluation, and runtime code can use Rust or Python ([ADR-0006](docs/architecture/ADR-0006-python-allowed.md)); no model path has a silent, synthetic, or mock fallback |
 | Prediction-market module | `integrated-market-family` | `rust_hft/prediction-markets` owns event-settlement research and operator tooling; venue connectivity, risk, OMS, and execution use Monday's canonical seams |
 | Real alpha profitability | `not claimed` | Requires real point-in-time data, valid evaluation, and venue soak evidence |
 
@@ -130,7 +130,7 @@ CI jobs and the applicable production gate.
 - [Design document status](docs/superpowers/README.md)
 - [Repository layout](docs/architecture/REPOSITORY_LAYOUT.md)
 - [Prediction-market integration](docs/architecture/PREDICTION_MARKETS.md)
-- [Rust-only research and model boundary](docs/architecture/RUST_ONLY_RESEARCH.md)
+- [Research and model boundary](docs/architecture/RESEARCH_MODEL_BOUNDARY.md)
 - [Prediction-market module](rust_hft/prediction-markets/README.md)
 
 DuckDB is the local research control-plane source of truth. Raw and large derived market data belongs in content-addressed trace/Parquet artifacts; ClickHouse is optional analytics storage, not control-plane authority.

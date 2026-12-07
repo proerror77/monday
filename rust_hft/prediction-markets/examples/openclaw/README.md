@@ -13,7 +13,7 @@ RPC method before opening SSH.
 - collect research evidence for a later typed Monday handoff.
 
 RSS/Atom ingestion is currently unavailable: the former helper was removed by the
-Rust-only consolidation. A future replacement must be a reviewed typed Rust
+Rust-only consolidation. A future replacement must be a reviewed typed
 collector; the retained `ployctl` and `ployrpc` wrappers do not provide ingestion
 or fall back to another runtime.
 

@@ -1304,8 +1304,6 @@ grep -Fq 'check-collector-test-presence.sh' <<<"$rust_job_block"
 grep -Fq "if: \${{ contains(needs.scope.outputs.jobs, ',ci/rust-shell-scripts,') }}" <<<"$rust_shell_scripts_block"
 grep -Fq "uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1" <<<"$rust_shell_scripts_block"
 grep -Fq "find rust_hft/scripts -type f -name '*.sh' -exec bash -n {} \\;" <<<"$rust_shell_scripts_block"
-grep -Fq 'Enforce Rust-only research and runtime source' <<<"$fast_gates_block"
-grep -Fq 'Python runtime or package-manager command' <<<"$fast_gates_block"
 
 # The heavy owning-workspace job restores compatible inputs and saves only
 # cleaned dependency paths from main. The separate fast lane keeps its cache.

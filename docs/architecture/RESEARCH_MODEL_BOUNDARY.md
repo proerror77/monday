@@ -1,16 +1,17 @@
-# Rust-only research and model boundary
+# Research and model boundary
 
 ## Outcome
 
-Monday has two research architectures and one language boundary. Research,
-market-data diagnostics, feature computation, training, evaluation, artifact
-serialization, and runtime integration are Rust. TypeScript remains only in
-operator frontends. Python source, PyTorch/libtorch bindings, and silent model
-fallbacks are not accepted.
+Monday has two research architectures. Their research, market-data diagnostics,
+feature computation, training, evaluation, artifact serialization, and runtime
+integration are Rust today. Since [ADR-0006](ADR-0006-python-allowed.md), new
+code can also use Python, including PyTorch. TypeScript remains only in
+operator frontends. Silent model fallbacks are not accepted in either language.
 
 The 2026-07-15 cutover removed 145 tracked Python files (49,330 lines), the
 `ml_workspace` and `ml_trainer` trees, their CI and container entrypoints, the
 historical nested PLOY workflows, and the mock-capable `tch` strategy path.
+ADR-0006 does not restore them.
 
 ## Separate research architectures
 
@@ -251,6 +252,6 @@ never mutate risk, OMS, credentials, deployment, or live execution.
 | Bitget latency summary script | `hft-data-adapter-bitget --bin latency-report` |
 | `tch`/TorchScript strategy with mock fallback | removed; native Burn research bundles and fail-closed Tract compatibility remain separate |
 
-Repository CI rejects tracked `*.py`, `tch`, and `torch-sys`. A missing Rust
-replacement is an unavailable capability, not permission to restore a second
-language path.
+A missing replacement is an unavailable capability. Add a new one in Rust or
+Python as a reviewed change with one active path. A failed path fails closed; it
+does not fall back to another language, a mock, or synthetic output.

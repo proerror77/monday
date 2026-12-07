@@ -4,7 +4,7 @@
 > below are retained as research-history context and are not executable Monday
 > entrypoints. Current authority is `crates/ploy-research`,
 > `crates/ploy-market-data`, the root PLOY CI workflow, and
-> `docs/architecture/RUST_ONLY_RESEARCH.md` at the Monday repository root.
+> `docs/architecture/RESEARCH_MODEL_BOUNDARY.md` at the Monday repository root.
 
 This document defines Ploy's CI/CD method for mining alpha factors with a
 two-layer search architecture:

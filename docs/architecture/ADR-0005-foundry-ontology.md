@@ -101,8 +101,9 @@ They are not Ontology code. Keep the historical ADR and plan as records.
 
 ## Consequences
 
-- [Rust-only research](RUST_ONLY_RESEARCH.md) does not change. The definitions and guards of
-  the Solution are outside Monday, and no Monday crate depends on them.
+- [Rust-only research](RESEARCH_MODEL_BOUNDARY.md) does not change. Later,
+  [ADR-0006](ADR-0006-python-allowed.md) ended the Rust-only rule. The definitions and
+  guards of the Solution are outside Monday, and no Monday crate depends on them.
 - A Study declares a look before it looks. If the local environment is not available,
   record the look later. A recorded fact is never refused. It disputes or breaks the
   claims that it contradicts.
