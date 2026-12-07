@@ -835,9 +835,7 @@ fn entry_identity(directory: &File, name: &OsStr, path: &Path) -> Result<Option<
     else {
         return Ok(None);
     };
-    #[allow(clippy::unnecessary_cast)]
-    let mode_bits = stat.st_mode as u32;
-    if mode_bits & (libc::S_IFMT as u32) != (libc::S_IFREG as u32) {
+    if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
         bail!(
             "immutable artifact target is not a regular file: {}",
             path.display()
@@ -847,7 +845,8 @@ fn entry_identity(directory: &File, name: &OsStr, path: &Path) -> Result<Option<
     // conversion for the former without turning the latter into a CI-only lint.
     #[allow(clippy::useless_conversion)]
     let device = u64::try_from(stat.st_dev)?;
-    let mode = mode_bits & 0o777;
+    #[allow(clippy::unnecessary_cast)]
+    let mode = (stat.st_mode as u32) & 0o777;
     Ok(Some((
         device,
         stat.st_ino,
