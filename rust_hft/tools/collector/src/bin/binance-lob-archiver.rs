@@ -1623,12 +1623,14 @@ fn recover_parts_only() -> anyhow::Result<()> {
         &spool_dir,
         &backup_dir,
         &recovery_inputs,
-        market,
-        &dataset,
-        &shard_id,
-        &recovery_artifact_sha256,
-        &recovery_deployment_source_revision,
-        &recovery_deployment_bundle_sha256,
+        &RecoveryBackupMeta {
+            market,
+            dataset: &dataset,
+            shard_id: &shard_id,
+            artifact_sha256: &recovery_artifact_sha256,
+            deployment_source_revision: &recovery_deployment_source_revision,
+            deployment_bundle_sha256: &recovery_deployment_bundle_sha256,
+        },
     )?;
     let expected_stream_types = stream_types_for_recovery(market, &dataset)?;
     drop_recovery_privileges(recovery_uid, recovery_gid)?;
@@ -2074,45 +2076,39 @@ fn first_recovery_identity(path: &Path) -> anyhow::Result<(String, u64)> {
     Ok((session_id.to_owned(), received_at_ns))
 }
 
-#[allow(clippy::too_many_arguments)]
+struct RecoveryBackupMeta<'a> {
+    market: Market,
+    dataset: &'a str,
+    shard_id: &'a str,
+    artifact_sha256: &'a str,
+    deployment_source_revision: &'a str,
+    deployment_bundle_sha256: &'a str,
+}
+
 fn backup_recovery_inputs(
     spool_dir: &Path,
     backup_dir: &Path,
     inputs: &[PathBuf],
-    market: Market,
-    dataset: &str,
-    shard_id: &str,
-    artifact_sha256: &str,
-    deployment_source_revision: &str,
-    deployment_bundle_sha256: &str,
+    meta: &RecoveryBackupMeta<'_>,
 ) -> anyhow::Result<()> {
-    backup_recovery_inputs_owned(
-        spool_dir,
-        backup_dir,
-        inputs,
+    backup_recovery_inputs_owned(spool_dir, backup_dir, inputs, meta, 0)
+}
+
+fn backup_recovery_inputs_owned(
+    spool_dir: &Path,
+    backup_dir: &Path,
+    inputs: &[PathBuf],
+    meta: &RecoveryBackupMeta<'_>,
+    required_uid: u32,
+) -> anyhow::Result<()> {
+    let RecoveryBackupMeta {
         market,
         dataset,
         shard_id,
         artifact_sha256,
         deployment_source_revision,
         deployment_bundle_sha256,
-        0,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn backup_recovery_inputs_owned(
-    spool_dir: &Path,
-    backup_dir: &Path,
-    inputs: &[PathBuf],
-    market: Market,
-    dataset: &str,
-    shard_id: &str,
-    artifact_sha256: &str,
-    deployment_source_revision: &str,
-    deployment_bundle_sha256: &str,
-    required_uid: u32,
-) -> anyhow::Result<()> {
+    } = *meta;
     std::fs::create_dir(backup_dir)?;
     std::fs::set_permissions(backup_dir, std::fs::Permissions::from_mode(0o750))?;
     anyhow::ensure!(
@@ -2412,20 +2408,22 @@ async fn run_session(
         let stall_timeout = shard.stall_timeout(config.stall_timeout);
         tasks.spawn(ROTATION_PRODUCER.scope(
             rotation_producers[producer_id].clone(),
-            receive_url(
-                config.market,
+            receive_url(ReceiveUrlParams {
+                market: config.market,
                 shard,
-                sender.clone(),
-                stream_connected_tx.clone(),
-                session_stop_rx.clone(),
-                stall_timeout,
-                config.stall_timeout,
-                SUBSCRIPTION_PROOF_TIMEOUT,
-                watchdog.clone(),
+                sender: sender.clone(),
+                stream_connected: stream_connected_tx.clone(),
+                shutdown: session_stop_rx.clone(),
+                timeouts: StreamTimeouts {
+                    stall_timeout,
+                    reconnect_frame_timeout: config.stall_timeout,
+                    subscription_proof_timeout: SUBSCRIPTION_PROOF_TIMEOUT,
+                },
+                watchdog: watchdog.clone(),
                 producer_id,
-                rotation_pause_rx.clone(),
-                rotation_resume_rx.clone(),
-            ),
+                rotation_pause: rotation_pause_rx.clone(),
+                rotation_resume: rotation_resume_rx.clone(),
+            }),
         ));
     }
     for (index, (symbols, subscription)) in snapshot_shards
@@ -2444,20 +2442,20 @@ async fn run_session(
         }
         tasks.spawn(ROTATION_PRODUCER.scope(
             rotation_producers[expected_shards + index].clone(),
-            produce_snapshots_after_streams_connect(
-                config.clone(),
-                sender.clone(),
-                session_stop_rx.clone(),
-                subscription,
+            produce_snapshots_after_streams_connect(SnapshotProducerParams {
+                config: config.clone(),
+                sender: sender.clone(),
+                shutdown: session_stop_rx.clone(),
+                stream_connected: subscription,
                 expected_shards,
-                expected_shards + index,
-                rotation_pause_rx.clone(),
-                rotation_resume_rx.clone(),
+                producer_id: expected_shards + index,
+                rotation_pause: rotation_pause_rx.clone(),
+                rotation_resume: rotation_resume_rx.clone(),
                 symbols,
-                resync_rx,
-                index == 0,
-                snapshot_rate_limiter.clone(),
-            ),
+                resync_requests: resync_rx,
+                announce_coverage: index == 0,
+                rate_limiter: snapshot_rate_limiter.clone(),
+            }),
         ));
     }
     let mut states = active_symbols
@@ -2653,16 +2651,20 @@ async fn run_session(
                 &config,
                 &mut receiver,
                 &mut tasks,
-                &mut segment,
-                &mut states,
-                &mut budget,
-                &session_id,
-                &mut process_state,
-                &snapshot_resync_queues,
-                expected_rotation_producers,
-                rotation_epoch,
-                Some(&watchdog),
-                &rotation_producers,
+                &mut RotationBarrierState {
+                    segment: &mut segment,
+                    states: &mut states,
+                    budget: &mut budget,
+                    process_state: &mut process_state,
+                    snapshot_resync_queues: &snapshot_resync_queues,
+                },
+                &RotationBarrierSpec {
+                    session_id: &session_id,
+                    expected_producers: expected_rotation_producers,
+                    epoch: rotation_epoch,
+                    watchdog: Some(&watchdog),
+                    rotation_producers: &rotation_producers,
+                },
             )
             .await
             {
@@ -2935,18 +2937,28 @@ fn request_order_book_resync(
     }]))
 }
 
-#[allow(clippy::too_many_arguments)]
+struct OrderBookErrorContext<'a> {
+    session_id: &'a str,
+    symbol: &'a str,
+    received_at_ns: u64,
+    error: anyhow::Error,
+    pending_diff: Option<DepthDiff>,
+}
+
 fn handle_order_book_error(
     segment: &mut Segment,
     states: &mut HashMap<String, OrderBookState>,
     budget: &mut PendingBudget,
-    session_id: &str,
-    symbol: &str,
-    received_at_ns: u64,
-    error: anyhow::Error,
     process_state: &mut ProcessState,
-    pending_diff: Option<DepthDiff>,
+    ctx: OrderBookErrorContext<'_>,
 ) -> anyhow::Result<ProcessAction> {
+    let OrderBookErrorContext {
+        session_id,
+        symbol,
+        received_at_ns,
+        error,
+        pending_diff,
+    } = ctx;
     segment.mark_replay_unsafe();
     segment.write(
         "sequence_gap",
@@ -2969,18 +2981,31 @@ fn handle_order_book_error(
     request_order_book_resync(states, budget, process_state, symbol, pending_diff)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn write_stale_raw_trade(
-    segment: &mut Segment,
-    session_id: &str,
-    trade: &RawTrade,
+struct StaleRawTradeRecord<'a> {
+    session_id: &'a str,
+    trade: &'a RawTrade,
     frame: Value,
     producer_id: usize,
     recv_minus_event_ms: u64,
     event_minus_trade_ms: u64,
     recv_minus_trade_ms: u64,
     archived_only: bool,
+}
+
+fn write_stale_raw_trade(
+    segment: &mut Segment,
+    record: StaleRawTradeRecord<'_>,
 ) -> anyhow::Result<()> {
+    let StaleRawTradeRecord {
+        session_id,
+        trade,
+        frame,
+        producer_id,
+        recv_minus_event_ms,
+        event_minus_trade_ms,
+        recv_minus_trade_ms,
+        archived_only,
+    } = record;
     anyhow::ensure!(
         recv_minus_event_ms > MAX_SOURCE_DELAY_MS,
         "stale raw trade does not exceed the governed delay"
@@ -3128,12 +3153,14 @@ fn process_event(
                     segment,
                     states,
                     budget,
-                    session_id,
-                    &symbol,
-                    received_at_ns,
-                    error,
                     process_state,
-                    Some(diff),
+                    OrderBookErrorContext {
+                        session_id,
+                        symbol: &symbol,
+                        received_at_ns,
+                        error,
+                        pending_diff: Some(diff),
+                    },
                 );
             }
             process_state.mark_stream_observed(&stream_name);
@@ -3279,14 +3306,16 @@ fn process_event(
             let symbol = trade.symbol.clone();
             write_stale_raw_trade(
                 segment,
-                session_id,
-                &trade,
-                frame.clone(),
-                producer_id,
-                recv_minus_event_ms,
-                event_minus_trade_ms,
-                recv_minus_trade_ms,
-                false,
+                StaleRawTradeRecord {
+                    session_id,
+                    trade: &trade,
+                    frame: frame.clone(),
+                    producer_id,
+                    recv_minus_event_ms,
+                    event_minus_trade_ms,
+                    recv_minus_trade_ms,
+                    archived_only: false,
+                },
             )?;
             if let Some((_, previous_stale_id)) =
                 process_state.raw_trade_stale_ranges.get(&symbol).copied()
@@ -3375,12 +3404,14 @@ fn process_event(
                     segment,
                     states,
                     budget,
-                    session_id,
-                    &symbol,
-                    received_at_ns,
-                    error,
                     process_state,
-                    None,
+                    OrderBookErrorContext {
+                        session_id,
+                        symbol: &symbol,
+                        received_at_ns,
+                        error,
+                        pending_diff: None,
+                    },
                 );
             }
             process_state.active_order_book_gaps.remove(&symbol);
@@ -3465,22 +3496,43 @@ fn process_event(
     Ok(ProcessAction::None)
 }
 
-#[allow(clippy::too_many_arguments)]
+struct RotationBarrierState<'a> {
+    segment: &'a mut Segment,
+    states: &'a mut HashMap<String, OrderBookState>,
+    budget: &'a mut PendingBudget,
+    process_state: &'a mut ProcessState,
+    snapshot_resync_queues: &'a HashMap<String, SnapshotResyncSender>,
+}
+
+struct RotationBarrierSpec<'a> {
+    session_id: &'a str,
+    expected_producers: usize,
+    epoch: u64,
+    watchdog: Option<&'a ProcessWatchdog>,
+    rotation_producers: &'a [Arc<RotationProducer>],
+}
+
 async fn await_rotation_barriers(
     config: &Config,
     receiver: &mut mpsc::Receiver<Event>,
     tasks: &mut JoinSet<anyhow::Result<TaskExit>>,
-    segment: &mut Segment,
-    states: &mut HashMap<String, OrderBookState>,
-    budget: &mut PendingBudget,
-    session_id: &str,
-    process_state: &mut ProcessState,
-    snapshot_resync_queues: &HashMap<String, SnapshotResyncSender>,
-    expected_producers: usize,
-    epoch: u64,
-    watchdog: Option<&ProcessWatchdog>,
-    rotation_producers: &[Arc<RotationProducer>],
+    state: &mut RotationBarrierState<'_>,
+    spec: &RotationBarrierSpec<'_>,
 ) -> anyhow::Result<RotationBarrierResult> {
+    let RotationBarrierState {
+        segment,
+        states,
+        budget,
+        process_state,
+        snapshot_resync_queues,
+    } = state;
+    let RotationBarrierSpec {
+        session_id,
+        expected_producers,
+        epoch,
+        watchdog,
+        rotation_producers,
+    } = *spec;
     let acknowledgement_timeout = config
         .stall_timeout
         .max(SUBSCRIPTION_PROOF_TIMEOUT.saturating_add(Duration::from_secs(1)));
@@ -3699,14 +3751,16 @@ fn archive_only(
             anyhow::ensure!(market == Market::Usdm, "stale raw trades are USD-M only");
             write_stale_raw_trade(
                 segment,
-                session_id,
-                &trade,
-                frame,
-                producer_id,
-                recv_minus_event_ms,
-                event_minus_trade_ms,
-                recv_minus_trade_ms,
-                true,
+                StaleRawTradeRecord {
+                    session_id,
+                    trade: &trade,
+                    frame,
+                    producer_id,
+                    recv_minus_event_ms,
+                    event_minus_trade_ms,
+                    recv_minus_trade_ms,
+                    archived_only: true,
+                },
             )
         }
         Event::ForceOrder { order, frame } => segment.write(
@@ -3812,10 +3866,12 @@ fn begin_segment_rotation(
         segment,
         config,
         states,
-        session_id,
-        reason,
         process_state,
-        rotation_boundary_ns,
+        SegmentCloseMeta {
+            session_id,
+            reason,
+            checkpoint_received_at_ns: rotation_boundary_ns,
+        },
     )?;
     let mut next = Segment::create(config.segment_config(), rotation_boundary_ns)?;
     // The verified subscription catalog is recovery evidence even when a
@@ -3947,45 +4003,44 @@ fn close_segment(
         segment,
         config,
         states,
-        session_id,
-        reason,
         process_state,
-        now_ns()?,
+        SegmentCloseMeta {
+            session_id,
+            reason,
+            checkpoint_received_at_ns: now_ns()?,
+        },
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+struct SegmentCloseMeta<'a> {
+    session_id: &'a str,
+    reason: &'a str,
+    checkpoint_received_at_ns: u64,
+}
+
 fn close_segment_at(
     mut segment: Segment,
     config: &Config,
     states: &HashMap<String, OrderBookState>,
-    session_id: &str,
-    reason: &str,
     process_state: &ProcessState,
-    checkpoint_received_at_ns: u64,
+    meta: SegmentCloseMeta<'_>,
 ) -> anyhow::Result<Option<hft_collector::lob_archiver::SegmentArtifacts>> {
-    prepare_segment_for_close(
-        &mut segment,
-        config,
-        states,
-        session_id,
-        reason,
-        process_state,
-        checkpoint_received_at_ns,
-    )?;
+    prepare_segment_for_close(&mut segment, config, states, process_state, meta)?;
     segment.close()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn prepare_segment_for_close(
     segment: &mut Segment,
     config: &Config,
     states: &HashMap<String, OrderBookState>,
-    session_id: &str,
-    reason: &str,
     process_state: &ProcessState,
-    checkpoint_received_at_ns: u64,
+    meta: SegmentCloseMeta<'_>,
 ) -> anyhow::Result<()> {
+    let SegmentCloseMeta {
+        session_id,
+        reason,
+        checkpoint_received_at_ns,
+    } = meta;
     let catalog = config.segment_config();
     segment.update_catalog(
         catalog.symbols,
@@ -4215,21 +4270,43 @@ async fn wait_for_stream_reconnect(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn receive_url(
+struct StreamTimeouts {
+    stall_timeout: Duration,
+    reconnect_frame_timeout: Duration,
+    subscription_proof_timeout: Duration,
+}
+
+struct ReceiveUrlParams {
     market: Market,
     shard: StreamShard,
     sender: mpsc::Sender<Event>,
     stream_connected: broadcast::Sender<Vec<String>>,
-    mut shutdown: watch::Receiver<bool>,
-    stall_timeout: Duration,
-    reconnect_frame_timeout: Duration,
-    subscription_proof_timeout: Duration,
+    shutdown: watch::Receiver<bool>,
+    timeouts: StreamTimeouts,
     watchdog: ProcessWatchdog,
     producer_id: usize,
-    mut rotation_pause: watch::Receiver<u64>,
-    mut rotation_resume: watch::Receiver<u64>,
-) -> anyhow::Result<TaskExit> {
+    rotation_pause: watch::Receiver<u64>,
+    rotation_resume: watch::Receiver<u64>,
+}
+
+async fn receive_url(params: ReceiveUrlParams) -> anyhow::Result<TaskExit> {
+    let ReceiveUrlParams {
+        market,
+        shard,
+        sender,
+        stream_connected,
+        mut shutdown,
+        timeouts:
+            StreamTimeouts {
+                stall_timeout,
+                reconnect_frame_timeout,
+                subscription_proof_timeout,
+            },
+        watchdog,
+        producer_id,
+        mut rotation_pause,
+        mut rotation_resume,
+    } = params;
     let streams = shard.streams.iter().cloned().collect::<Vec<_>>();
     let proof_buffer_budget = shard.reconnect_proof_buffer_budget();
     let mut coverage_announced = false;
@@ -4696,21 +4773,38 @@ where
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn produce_snapshots_after_streams_connect(
+struct SnapshotProducerParams {
     config: Arc<Config>,
     sender: mpsc::Sender<Event>,
-    mut shutdown: watch::Receiver<bool>,
-    mut stream_connected: broadcast::Receiver<Vec<String>>,
+    shutdown: watch::Receiver<bool>,
+    stream_connected: broadcast::Receiver<Vec<String>>,
     expected_shards: usize,
     producer_id: usize,
-    mut rotation_pause: watch::Receiver<u64>,
-    mut rotation_resume: watch::Receiver<u64>,
+    rotation_pause: watch::Receiver<u64>,
+    rotation_resume: watch::Receiver<u64>,
     symbols: Vec<String>,
     resync_requests: SnapshotResyncReceiver,
     announce_coverage: bool,
     rate_limiter: Arc<tokio::sync::Mutex<tokio::time::Interval>>,
+}
+
+async fn produce_snapshots_after_streams_connect(
+    params: SnapshotProducerParams,
 ) -> anyhow::Result<TaskExit> {
+    let SnapshotProducerParams {
+        config,
+        sender,
+        mut shutdown,
+        mut stream_connected,
+        expected_shards,
+        producer_id,
+        mut rotation_pause,
+        mut rotation_resume,
+        symbols,
+        resync_requests,
+        announce_coverage,
+        rate_limiter,
+    } = params;
     let mut shards = Vec::with_capacity(expected_shards);
     let mut last_pause_epoch = 0_u64;
     while shards.len() < expected_shards {
@@ -4755,7 +4849,7 @@ async fn produce_snapshots_after_streams_connect(
             SendOutcome::Shutdown(event) => return Ok(TaskExit::Stopped(Some(event))),
         }
     }
-    produce_snapshots(
+    produce_snapshots(SnapshotLoopParams {
         config,
         sender,
         shutdown,
@@ -4766,7 +4860,7 @@ async fn produce_snapshots_after_streams_connect(
         symbols,
         resync_requests,
         rate_limiter,
-    )
+    })
     .await
 }
 
@@ -4994,19 +5088,34 @@ fn event_from_frame_for_shard(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn send_snapshot_request(
-    client: &reqwest::Client,
-    config: &Config,
-    sender: &mpsc::Sender<Event>,
-    shutdown: &mut watch::Receiver<bool>,
+struct SnapshotRequestContext<'a> {
+    client: &'a reqwest::Client,
+    config: &'a Config,
+    sender: &'a mpsc::Sender<Event>,
+    shutdown: &'a mut watch::Receiver<bool>,
     producer_id: usize,
-    rotation_pause: &mut watch::Receiver<u64>,
-    rotation_resume: &mut watch::Receiver<u64>,
-    last_pause_epoch: &mut u64,
+    rotation_pause: &'a mut watch::Receiver<u64>,
+    rotation_resume: &'a mut watch::Receiver<u64>,
+    last_pause_epoch: &'a mut u64,
+    rate_limiter: &'a Arc<tokio::sync::Mutex<tokio::time::Interval>>,
+}
+
+async fn send_snapshot_request(
+    ctx: &mut SnapshotRequestContext<'_>,
     request: &SnapshotRequest,
-    rate_limiter: &Arc<tokio::sync::Mutex<tokio::time::Interval>>,
 ) -> anyhow::Result<Option<TaskExit>> {
+    let SnapshotRequestContext {
+        client,
+        config,
+        sender,
+        shutdown,
+        producer_id,
+        rotation_pause,
+        rotation_resume,
+        last_pause_epoch,
+        rate_limiter,
+    } = ctx;
+    let producer_id = *producer_id;
     if config.is_excluded(&request.symbol) {
         return Ok(None);
     }
@@ -5108,37 +5217,52 @@ async fn send_snapshot_request(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn produce_snapshots(
+struct SnapshotLoopParams {
     config: Arc<Config>,
     sender: mpsc::Sender<Event>,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
     producer_id: usize,
-    mut rotation_pause: watch::Receiver<u64>,
-    mut rotation_resume: watch::Receiver<u64>,
-    mut last_pause_epoch: u64,
+    rotation_pause: watch::Receiver<u64>,
+    rotation_resume: watch::Receiver<u64>,
+    last_pause_epoch: u64,
     symbols: Vec<String>,
-    mut resync_requests: SnapshotResyncReceiver,
+    resync_requests: SnapshotResyncReceiver,
     rate_limiter: Arc<tokio::sync::Mutex<tokio::time::Interval>>,
-) -> anyhow::Result<TaskExit> {
+}
+
+async fn produce_snapshots(params: SnapshotLoopParams) -> anyhow::Result<TaskExit> {
+    let SnapshotLoopParams {
+        config,
+        sender,
+        mut shutdown,
+        producer_id,
+        mut rotation_pause,
+        mut rotation_resume,
+        mut last_pause_epoch,
+        symbols,
+        mut resync_requests,
+        rate_limiter,
+    } = params;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .build()?;
     for symbol in symbols {
         if let Some(exit) = send_snapshot_request(
-            &client,
-            &config,
-            &sender,
-            &mut shutdown,
-            producer_id,
-            &mut rotation_pause,
-            &mut rotation_resume,
-            &mut last_pause_epoch,
+            &mut SnapshotRequestContext {
+                client: &client,
+                config: &config,
+                sender: &sender,
+                shutdown: &mut shutdown,
+                producer_id,
+                rotation_pause: &mut rotation_pause,
+                rotation_resume: &mut rotation_resume,
+                last_pause_epoch: &mut last_pause_epoch,
+                rate_limiter: &rate_limiter,
+            },
             &SnapshotRequest {
                 symbol,
                 generation: 0,
             },
-            &rate_limiter,
         )
         .await?
         {
@@ -5174,16 +5298,18 @@ async fn produce_snapshots(
             requests = in_rotation_phase(RotationPhase::SnapshotIdle, resync_requests.recv()) => {
                 for request in requests? {
                     if let Some(exit) = send_snapshot_request(
-                        &client,
-                        &config,
-                        &sender,
-                        &mut shutdown,
-                        producer_id,
-                        &mut rotation_pause,
-                        &mut rotation_resume,
-                        &mut last_pause_epoch,
+                        &mut SnapshotRequestContext {
+                            client: &client,
+                            config: &config,
+                            sender: &sender,
+                            shutdown: &mut shutdown,
+                            producer_id,
+                            rotation_pause: &mut rotation_pause,
+                            rotation_resume: &mut rotation_resume,
+                            last_pause_epoch: &mut last_pause_epoch,
+                            rate_limiter: &rate_limiter,
+                        },
                         &request,
-                        &rate_limiter,
                     )
                     .await?
                     {
@@ -6535,12 +6661,14 @@ mod tests {
             &spool,
             &backup,
             &[part.clone(), temporary.clone()],
-            Market::Spot,
-            "spot_all",
-            "all",
-            &"a".repeat(64),
-            &"b".repeat(40),
-            &"c".repeat(64),
+            &RecoveryBackupMeta {
+                market: Market::Spot,
+                dataset: "spot_all",
+                shard_id: "all",
+                artifact_sha256: &"a".repeat(64),
+                deployment_source_revision: &"b".repeat(40),
+                deployment_bundle_sha256: &"c".repeat(64),
+            },
             owner,
         )
         .unwrap();
@@ -8244,20 +8372,22 @@ mod tests {
 
         let error = tokio::time::timeout(
             Duration::from_millis(250),
-            receive_url(
-                Market::Spot,
+            receive_url(ReceiveUrlParams {
+                market: Market::Spot,
                 shard,
                 sender,
                 stream_connected,
                 shutdown,
-                Duration::from_secs(1),
-                Duration::from_secs(1),
-                Duration::from_millis(50),
-                ProcessWatchdog::new_state(),
-                0,
-                pause_rx,
-                resume_rx,
-            ),
+                timeouts: StreamTimeouts {
+                    stall_timeout: Duration::from_secs(1),
+                    reconnect_frame_timeout: Duration::from_secs(1),
+                    subscription_proof_timeout: Duration::from_millis(50),
+                },
+                watchdog: ProcessWatchdog::new_state(),
+                producer_id: 0,
+                rotation_pause: pause_rx,
+                rotation_resume: resume_rx,
+            }),
         )
         .await
         .expect("full archive queue bypassed subscription proof deadline")
@@ -8316,20 +8446,22 @@ mod tests {
             };
             let error = tokio::time::timeout(
                 Duration::from_secs(5),
-                receive_url(
-                    Market::Spot,
+                receive_url(ReceiveUrlParams {
+                    market: Market::Spot,
                     shard,
                     sender,
                     stream_connected,
                     shutdown,
-                    Duration::from_secs(1),
-                    Duration::from_secs(1),
-                    Duration::from_secs(1),
-                    ProcessWatchdog::new_state(),
-                    7,
-                    pause_rx,
-                    resume_rx,
-                ),
+                    timeouts: StreamTimeouts {
+                        stall_timeout: Duration::from_secs(1),
+                        reconnect_frame_timeout: Duration::from_secs(1),
+                        subscription_proof_timeout: Duration::from_secs(1),
+                    },
+                    watchdog: ProcessWatchdog::new_state(),
+                    producer_id: 7,
+                    rotation_pause: pause_rx,
+                    rotation_resume: resume_rx,
+                }),
             )
             .await
             .expect("stale Spot frame must terminate its producer promptly")
@@ -8408,20 +8540,22 @@ mod tests {
             ]),
         };
 
-        let task = tokio::spawn(receive_url(
-            Market::Usdm,
+        let task = tokio::spawn(receive_url(ReceiveUrlParams {
+            market: Market::Usdm,
             shard,
             sender,
             stream_connected,
             shutdown,
-            Duration::from_secs(1),
-            Duration::from_secs(1),
-            Duration::from_secs(1),
-            ProcessWatchdog::new_state(),
-            7,
-            pause_rx,
-            resume_rx,
-        ));
+            timeouts: StreamTimeouts {
+                stall_timeout: Duration::from_secs(1),
+                reconnect_frame_timeout: Duration::from_secs(1),
+                subscription_proof_timeout: Duration::from_secs(1),
+            },
+            watchdog: ProcessWatchdog::new_state(),
+            producer_id: 7,
+            rotation_pause: pause_rx,
+            rotation_resume: resume_rx,
+        }));
         let mut saw_stale = false;
         let mut saw_trade = false;
         tokio::time::timeout(Duration::from_secs(1), async {
@@ -8544,20 +8678,22 @@ mod tests {
             ]),
         };
 
-        let task = tokio::spawn(receive_url(
-            Market::Spot,
+        let task = tokio::spawn(receive_url(ReceiveUrlParams {
+            market: Market::Spot,
             shard,
             sender,
             stream_connected,
             shutdown,
-            Duration::from_secs(1),
-            Duration::from_secs(1),
-            Duration::from_millis(50),
-            ProcessWatchdog::new_state(),
-            0,
-            pause_rx,
-            resume_rx,
-        ));
+            timeouts: StreamTimeouts {
+                stall_timeout: Duration::from_secs(1),
+                reconnect_frame_timeout: Duration::from_secs(1),
+                subscription_proof_timeout: Duration::from_millis(50),
+            },
+            watchdog: ProcessWatchdog::new_state(),
+            producer_id: 0,
+            rotation_pause: pause_rx,
+            rotation_resume: resume_rx,
+        }));
         let mut saw_disconnect = false;
         let mut saw_reconnect = false;
         let mut saw_aggregate_trade = false;
@@ -8659,20 +8795,22 @@ mod tests {
         };
         let diagnostics = Arc::new(ProducerDiagnostics::new(std::slice::from_ref(&shard)));
         let watchdog = ProcessWatchdog::new_with_diagnostics(diagnostics.clone());
-        let task = tokio::spawn(receive_url(
-            Market::Spot,
+        let task = tokio::spawn(receive_url(ReceiveUrlParams {
+            market: Market::Spot,
             shard,
             sender,
             stream_connected,
             shutdown,
-            SPARSE_STREAM_STALL_TIMEOUT,
-            Duration::from_millis(50),
-            Duration::from_secs(1),
+            timeouts: StreamTimeouts {
+                stall_timeout: SPARSE_STREAM_STALL_TIMEOUT,
+                reconnect_frame_timeout: Duration::from_millis(50),
+                subscription_proof_timeout: Duration::from_secs(1),
+            },
             watchdog,
-            0,
-            pause_rx,
-            resume_rx,
-        ));
+            producer_id: 0,
+            rotation_pause: pause_rx,
+            rotation_resume: resume_rx,
+        }));
 
         assert!(matches!(
             tokio::time::timeout(Duration::from_secs(1), receiver.recv())
@@ -8846,23 +8984,25 @@ mod tests {
         let (shutdown_tx, shutdown) = watch::channel(false);
         let (pause_tx, pause_rx) = watch::channel(0_u64);
         let (resume_tx, resume_rx) = watch::channel(0_u64);
-        let task = tokio::spawn(receive_url(
-            Market::Spot,
-            StreamShard {
+        let task = tokio::spawn(receive_url(ReceiveUrlParams {
+            market: Market::Spot,
+            shard: StreamShard {
                 url: format!("ws://{address}"),
                 streams: BTreeSet::from(["btcusdt@aggTrade".to_owned()]),
             },
             sender,
             stream_connected,
             shutdown,
-            SPARSE_STREAM_STALL_TIMEOUT,
-            Duration::from_millis(200),
-            Duration::from_secs(1),
-            ProcessWatchdog::new_state(),
-            0,
-            pause_rx,
-            resume_rx,
-        ));
+            timeouts: StreamTimeouts {
+                stall_timeout: SPARSE_STREAM_STALL_TIMEOUT,
+                reconnect_frame_timeout: Duration::from_millis(200),
+                subscription_proof_timeout: Duration::from_secs(1),
+            },
+            watchdog: ProcessWatchdog::new_state(),
+            producer_id: 0,
+            rotation_pause: pause_rx,
+            rotation_resume: resume_rx,
+        }));
 
         assert!(matches!(
             tokio::time::timeout(Duration::from_secs(1), receiver.recv())
@@ -8928,23 +9068,25 @@ mod tests {
         let (shutdown_tx, shutdown) = watch::channel(false);
         let (pause_tx, pause_rx) = watch::channel(0_u64);
         let (resume_tx, resume_rx) = watch::channel(0_u64);
-        let task = tokio::spawn(receive_url(
-            Market::Spot,
-            StreamShard {
+        let task = tokio::spawn(receive_url(ReceiveUrlParams {
+            market: Market::Spot,
+            shard: StreamShard {
                 url: format!("ws://{address}"),
                 streams: BTreeSet::from(["btcusdt@aggTrade".to_owned()]),
             },
             sender,
             stream_connected,
             shutdown,
-            Duration::from_secs(1),
-            Duration::from_secs(1),
-            Duration::from_secs(1),
-            ProcessWatchdog::new_state(),
-            0,
-            pause_rx,
-            resume_rx,
-        ));
+            timeouts: StreamTimeouts {
+                stall_timeout: Duration::from_secs(1),
+                reconnect_frame_timeout: Duration::from_secs(1),
+                subscription_proof_timeout: Duration::from_secs(1),
+            },
+            watchdog: ProcessWatchdog::new_state(),
+            producer_id: 0,
+            rotation_pause: pause_rx,
+            rotation_resume: resume_rx,
+        }));
         accepted_rx.await.unwrap();
         pause_tx.send(1).unwrap();
         assert!(matches!(
@@ -8983,23 +9125,25 @@ mod tests {
         let (shutdown_tx, shutdown) = watch::channel(false);
         let (pause_tx, pause_rx) = watch::channel(0_u64);
         let (resume_tx, resume_rx) = watch::channel(0_u64);
-        let task = tokio::spawn(receive_url(
-            Market::Spot,
-            StreamShard {
+        let task = tokio::spawn(receive_url(ReceiveUrlParams {
+            market: Market::Spot,
+            shard: StreamShard {
                 url: format!("ws://{address}"),
                 streams: BTreeSet::from(["btcusdt@aggTrade".to_owned()]),
             },
             sender,
             stream_connected,
             shutdown,
-            Duration::from_secs(1),
-            Duration::from_secs(1),
-            Duration::from_secs(20),
-            ProcessWatchdog::new_state(),
-            0,
-            pause_rx,
-            resume_rx,
-        ));
+            timeouts: StreamTimeouts {
+                stall_timeout: Duration::from_secs(1),
+                reconnect_frame_timeout: Duration::from_secs(1),
+                subscription_proof_timeout: Duration::from_secs(20),
+            },
+            watchdog: ProcessWatchdog::new_state(),
+            producer_id: 0,
+            rotation_pause: pause_rx,
+            rotation_resume: resume_rx,
+        }));
         proof_rx.await.unwrap();
         pause_tx.send(1).unwrap();
         assert!(matches!(
@@ -9094,9 +9238,9 @@ mod tests {
         let (shutdown_tx, shutdown) = watch::channel(false);
         let (pause_tx, pause_rx) = watch::channel(0_u64);
         let (resume_tx, resume_rx) = watch::channel(0_u64);
-        let task = tokio::spawn(receive_url(
-            Market::Spot,
-            StreamShard {
+        let task = tokio::spawn(receive_url(ReceiveUrlParams {
+            market: Market::Spot,
+            shard: StreamShard {
                 url: format!("ws://{address}"),
                 streams: BTreeSet::from([
                     "btcusdt@aggTrade".to_owned(),
@@ -9106,14 +9250,16 @@ mod tests {
             sender,
             stream_connected,
             shutdown,
-            Duration::from_secs(1),
-            Duration::from_secs(1),
-            Duration::from_secs(20),
-            ProcessWatchdog::new_state(),
-            0,
-            pause_rx,
-            resume_rx,
-        ));
+            timeouts: StreamTimeouts {
+                stall_timeout: Duration::from_secs(1),
+                reconnect_frame_timeout: Duration::from_secs(1),
+                subscription_proof_timeout: Duration::from_secs(20),
+            },
+            watchdog: ProcessWatchdog::new_state(),
+            producer_id: 0,
+            rotation_pause: pause_rx,
+            rotation_resume: resume_rx,
+        }));
 
         assert!(matches!(
             tokio::time::timeout(Duration::from_secs(2), receiver.recv())
@@ -9210,9 +9356,9 @@ mod tests {
         let (shutdown_tx, shutdown) = watch::channel(false);
         let (pause_tx, pause_rx) = watch::channel(0_u64);
         let (resume_tx, resume_rx) = watch::channel(0_u64);
-        let task = tokio::spawn(receive_url(
-            Market::Spot,
-            StreamShard {
+        let task = tokio::spawn(receive_url(ReceiveUrlParams {
+            market: Market::Spot,
+            shard: StreamShard {
                 url: format!("ws://{address}"),
                 streams: BTreeSet::from([
                     "btcusdt@aggTrade".to_owned(),
@@ -9222,14 +9368,16 @@ mod tests {
             sender,
             stream_connected,
             shutdown,
-            Duration::from_secs(1),
-            Duration::from_secs(1),
-            Duration::from_millis(400),
-            ProcessWatchdog::new_state(),
-            0,
-            pause_rx,
-            resume_rx,
-        ));
+            timeouts: StreamTimeouts {
+                stall_timeout: Duration::from_secs(1),
+                reconnect_frame_timeout: Duration::from_secs(1),
+                subscription_proof_timeout: Duration::from_millis(400),
+            },
+            watchdog: ProcessWatchdog::new_state(),
+            producer_id: 0,
+            rotation_pause: pause_rx,
+            rotation_resume: resume_rx,
+        }));
 
         assert!(matches!(
             tokio::time::timeout(Duration::from_secs(2), receiver.recv())
@@ -11165,18 +11313,20 @@ mod tests {
         let (_resume_tx, resume_rx) = watch::channel(0_u64);
         let (_resync_tx, resync_rx) = snapshot_resync_channel();
         let producer = tokio::spawn(produce_snapshots_after_streams_connect(
-            config,
-            sender,
-            shutdown_rx,
-            connected_tx.subscribe(),
-            2,
-            2,
-            pause_rx,
-            resume_rx,
-            symbols,
-            resync_rx,
-            true,
-            rate_limiter,
+            SnapshotProducerParams {
+                config,
+                sender,
+                shutdown: shutdown_rx,
+                stream_connected: connected_tx.subscribe(),
+                expected_shards: 2,
+                producer_id: 2,
+                rotation_pause: pause_rx,
+                rotation_resume: resume_rx,
+                symbols,
+                resync_requests: resync_rx,
+                announce_coverage: true,
+                rate_limiter,
+            },
         ));
 
         connected_tx
@@ -11245,18 +11395,18 @@ mod tests {
         let (_resync_tx, resync_rx) = snapshot_resync_channel();
         let symbols = config.active_symbols();
         let rate_limiter = snapshot_rate_limiter(config.snapshot_requests_per_second);
-        let producer = tokio::spawn(produce_snapshots(
-            Arc::new(config),
+        let producer = tokio::spawn(produce_snapshots(SnapshotLoopParams {
+            config: Arc::new(config),
             sender,
-            shutdown_rx,
-            0,
-            pause_rx,
-            resume_rx,
-            0,
+            shutdown: shutdown_rx,
+            producer_id: 0,
+            rotation_pause: pause_rx,
+            rotation_resume: resume_rx,
+            last_pause_epoch: 0,
             symbols,
-            resync_rx,
+            resync_requests: resync_rx,
             rate_limiter,
-        ));
+        }));
 
         assert!(matches!(
             receiver.recv().await,
@@ -11309,18 +11459,18 @@ mod tests {
         let symbols = config.active_symbols();
         let rate_limiter = snapshot_rate_limiter(config.snapshot_requests_per_second);
 
-        let producer = tokio::spawn(produce_snapshots(
-            Arc::new(config),
+        let producer = tokio::spawn(produce_snapshots(SnapshotLoopParams {
+            config: Arc::new(config),
             sender,
-            shutdown_rx,
-            0,
-            pause_rx,
-            resume_rx,
-            0,
+            shutdown: shutdown_rx,
+            producer_id: 0,
+            rotation_pause: pause_rx,
+            rotation_resume: resume_rx,
+            last_pause_epoch: 0,
             symbols,
-            resync_rx,
+            resync_requests: resync_rx,
             rate_limiter,
-        ));
+        }));
 
         match receiver.recv().await {
             Some(Event::ExcludeSymbol { symbol, reason }) => {
@@ -11390,18 +11540,18 @@ mod tests {
         let (_resync_tx, resync_rx) = snapshot_resync_channel();
         let symbols = config.active_symbols();
         let rate_limiter = snapshot_rate_limiter(config.snapshot_requests_per_second);
-        let producer = tokio::spawn(produce_snapshots(
-            Arc::new(config),
+        let producer = tokio::spawn(produce_snapshots(SnapshotLoopParams {
+            config: Arc::new(config),
             sender,
-            shutdown_rx,
-            0,
-            pause_rx,
-            resume_rx,
-            0,
+            shutdown: shutdown_rx,
+            producer_id: 0,
+            rotation_pause: pause_rx,
+            rotation_resume: resume_rx,
+            last_pause_epoch: 0,
             symbols,
-            resync_rx,
+            resync_requests: resync_rx,
             rate_limiter,
-        ));
+        }));
 
         first_request_rx.await.unwrap();
         pause_tx.send(1).unwrap();
@@ -11469,18 +11619,18 @@ mod tests {
         let (_resync_tx, resync_rx) = snapshot_resync_channel();
         let symbols = config.active_symbols();
         let rate_limiter = snapshot_rate_limiter(config.snapshot_requests_per_second);
-        let producer = tokio::spawn(produce_snapshots(
-            Arc::new(config),
+        let producer = tokio::spawn(produce_snapshots(SnapshotLoopParams {
+            config: Arc::new(config),
             sender,
-            shutdown_rx,
-            0,
-            pause_rx,
-            resume_rx,
-            0,
+            shutdown: shutdown_rx,
+            producer_id: 0,
+            rotation_pause: pause_rx,
+            rotation_resume: resume_rx,
+            last_pause_epoch: 0,
             symbols,
-            resync_rx,
+            resync_requests: resync_rx,
             rate_limiter,
-        ));
+        }));
 
         first_response_rx.await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -11543,18 +11693,18 @@ mod tests {
         let (_resync_tx, resync_rx) = snapshot_resync_channel();
         let symbols = config.active_symbols();
         let rate_limiter = snapshot_rate_limiter(config.snapshot_requests_per_second);
-        let producer = tokio::spawn(produce_snapshots(
-            Arc::new(config),
+        let producer = tokio::spawn(produce_snapshots(SnapshotLoopParams {
+            config: Arc::new(config),
             sender,
-            shutdown_rx,
-            0,
-            pause_rx,
-            resume_rx,
-            0,
+            shutdown: shutdown_rx,
+            producer_id: 0,
+            rotation_pause: pause_rx,
+            rotation_resume: resume_rx,
+            last_pause_epoch: 0,
             symbols,
-            resync_rx,
+            resync_requests: resync_rx,
             rate_limiter,
-        ));
+        }));
 
         assert!(matches!(
             receiver.recv().await,
@@ -11967,18 +12117,18 @@ mod tests {
         let (resync_tx, resync_rx) = snapshot_resync_channel();
         let symbols = config.active_symbols();
         let rate_limiter = snapshot_rate_limiter(config.snapshot_requests_per_second);
-        let producer = tokio::spawn(produce_snapshots(
-            Arc::new(config),
+        let producer = tokio::spawn(produce_snapshots(SnapshotLoopParams {
+            config: Arc::new(config),
             sender,
-            shutdown_rx,
-            0,
-            pause_rx,
-            resume_rx,
-            0,
+            shutdown: shutdown_rx,
+            producer_id: 0,
+            rotation_pause: pause_rx,
+            rotation_resume: resume_rx,
+            last_pause_epoch: 0,
             symbols,
-            resync_rx,
+            resync_requests: resync_rx,
             rate_limiter,
-        ));
+        }));
 
         assert!(matches!(
             receiver.recv().await,
@@ -13663,16 +13813,20 @@ mod tests {
                 &config,
                 &mut receiver,
                 &mut tasks,
-                &mut segment,
-                &mut states,
-                &mut budget,
-                "session-1",
-                &mut process_state,
-                &resync_queues,
-                1,
-                1,
-                None,
-                &[],
+                &mut RotationBarrierState {
+                    segment: &mut segment,
+                    states: &mut states,
+                    budget: &mut budget,
+                    process_state: &mut process_state,
+                    snapshot_resync_queues: &resync_queues,
+                },
+                &RotationBarrierSpec {
+                    session_id: "session-1",
+                    expected_producers: 1,
+                    epoch: 1,
+                    watchdog: None,
+                    rotation_producers: &[],
+                },
             )
             .await
             .unwrap(),
@@ -13757,16 +13911,20 @@ mod tests {
                 &config,
                 &mut receiver,
                 &mut tasks,
-                &mut segment,
-                &mut states,
-                &mut budget,
-                "session-1",
-                &mut process_state,
-                &HashMap::new(),
-                1,
-                1,
-                None,
-                &[],
+                &mut RotationBarrierState {
+                    segment: &mut segment,
+                    states: &mut states,
+                    budget: &mut budget,
+                    process_state: &mut process_state,
+                    snapshot_resync_queues: &HashMap::new(),
+                },
+                &RotationBarrierSpec {
+                    session_id: "session-1",
+                    expected_producers: 1,
+                    epoch: 1,
+                    watchdog: None,
+                    rotation_producers: &[],
+                },
             ),
         )
         .await
@@ -13826,16 +13984,20 @@ mod tests {
                 &config,
                 &mut receiver,
                 &mut tasks,
-                &mut segment,
-                &mut states,
-                &mut budget,
-                "session-1",
-                &mut process_state,
-                &HashMap::new(),
-                1,
-                1,
-                None,
-                &[],
+                &mut RotationBarrierState {
+                    segment: &mut segment,
+                    states: &mut states,
+                    budget: &mut budget,
+                    process_state: &mut process_state,
+                    snapshot_resync_queues: &HashMap::new(),
+                },
+                &RotationBarrierSpec {
+                    session_id: "session-1",
+                    expected_producers: 1,
+                    epoch: 1,
+                    watchdog: None,
+                    rotation_producers: &[],
+                },
             ),
         )
         .await
@@ -14360,16 +14522,20 @@ mod tests {
                 &config,
                 &mut receiver,
                 &mut JoinSet::new(),
-                &mut segment,
-                &mut states,
-                &mut budget,
-                "missing-producer",
-                &mut process_state,
-                &HashMap::new(),
-                2,
-                1,
-                None,
-                &producers,
+                &mut RotationBarrierState {
+                    segment: &mut segment,
+                    states: &mut states,
+                    budget: &mut budget,
+                    process_state: &mut process_state,
+                    snapshot_resync_queues: &HashMap::new(),
+                },
+                &RotationBarrierSpec {
+                    session_id: "missing-producer",
+                    expected_producers: 2,
+                    epoch: 1,
+                    watchdog: None,
+                    rotation_producers: &producers,
+                },
             ),
         )
         .await

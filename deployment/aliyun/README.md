@@ -1008,7 +1008,7 @@ not duplicate the complete raw OSS tape.
 Production `spot_all`/`usdm_all` hour segments can decompress past the 2 GiB
 market-tape seal bound, which keeps them out of
 `binance-replay-parquet-materializer`. The `binance-market-tape-slicer` binary
-(hft-collector) rewrites one digest-verified segment into disjoint
+(hft-research-materializer) rewrites one digest-verified segment into disjoint
 symbol-subset segments: session rows are rewritten to the subset scope,
 per-slice manifests and digests are recomputed, and every slice is re-sealed
 and re-verified under the unchanged strict market-tape gate while it is still

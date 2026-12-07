@@ -54,17 +54,19 @@ zero_tma_files = %w[
   rust_hft/market-core/ports/src/events.rs
   rust_hft/research-core/manifest/src/lib.rs
   rust_hft/shared/model-runtime/src/model.rs
+  rust_hft/market-core/engine/src/execution_worker.rs
   rust_hft/market-core/runtime/src/system_builder/simulated_execution.rs
   rust_hft/execution-gateway/adapters/adapter-polymarket/src/lib.rs
   rust_hft/apps/backtest/src/config.rs
   rust_hft/tools/collector/src/lob_archiver.rs
   rust_hft/tools/collector/src/polymarket_raw.rs
+  rust_hft/tools/collector/src/bin/binance-lob-archiver.rs
 ].each_with_object({}) { |rel, h| h[rel] = true }
 
 workspace_ceilings = {
   'shared' => 0,
-  'runtime' => 5,
-  'data' => 14,
+  'runtime' => 0,
+  'data' => 0,
   'research' => 32,
   'control' => 4
 }

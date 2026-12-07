@@ -131,10 +131,10 @@ cargo tree --manifest-path "$root/rust_hft/shared/Cargo.toml" \
 if grep -E '^(burn|tract-|ort |sqlx-|axum |reqwest |hft-(collector|research-platform|research-ml|execution-adapter-[a-z-]+) )' "$work/input.tree"; then
   echo 'scientific input pulls database, transport, control, training or execution' >&2; exit 1
 fi
-cargo tree --manifest-path "$root/rust_hft/research-core/Cargo.toml" \
+cargo tree --manifest-path "$root/rust_hft/runtime/Cargo.toml" \
   -p hft-backtest --locked --edges normal --prefix none >"$work/backtest.tree"
-if grep -E '^hft-research-platform ' "$work/backtest.tree"; then
-  echo 'backtest still depends on the control platform' >&2; exit 1
+if grep -E '^(hft-research-platform |alpha-|hft-research-ml |burn|ort )' "$work/backtest.tree"; then
+  echo 'backtest depends on retired research, ML, or control platform crates' >&2; exit 1
 fi
 # CEX control verifies immutable evidence without compiling a fitter or ONNX.
 cargo tree --manifest-path "$root/rust_hft/research-core/Cargo.toml" \
@@ -210,8 +210,11 @@ for selection in 'data-pipelines/Cargo.toml hft-collector' 'data-pipelines/Cargo
   read -r manifest package <<<"$selection"
   cargo tree --manifest-path "$root/rust_hft/$manifest" -p "$package" \
     --locked --edges normal --prefix none >"$work/depth.tree"
-  if grep -E '^(hft-engine |alpha-(domain|engine|onnx-evaluator|harness) |burn(-[a-z-]+)? |ort |hft-(research-ml|research-platform|execution-adapter-[a-z-]+) )' "$work/depth.tree"; then
+  if grep -E '^(hft-engine |alpha-(domain|engine|onnx-evaluator|harness) |burn(-[a-z-]+)? |ort |hft-(research-ml|research-platform|research-materializer|execution-adapter-[a-z-]+) )' "$work/depth.tree"; then
     echo 'depth acquisition imports runtime engine, science or execution authority' >&2; exit 1
+  fi
+  if [[ $package == hft-collector ]] && grep -E '^(parquet |clickhouse |hft-(prepared-market-io|research-artifacts) )' "$work/depth.tree"; then
+    echo 'live edge hft-collector must exclude Parquet, ClickHouse, and offline research materializer crates' >&2; exit 1
   fi
 done
 cargo tree --manifest-path "$root/rust_hft/data-pipelines/Cargo.toml" \

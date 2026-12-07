@@ -4,7 +4,7 @@ name = "hft-collector"
 version = "0.2.0"
 edition = "2021"
 rust-version.workspace = true
-description = "多交易所數據收集器：WebSocket → ClickHouse"
+description = "Live edge market-data, account, reference, and Polymarket capture suite"
 
 [dependencies]
 # 核心異步運行時
@@ -29,7 +29,6 @@ fs4 = { workspace = true }
 libc = "0.2"
 rust_decimal = { version = "1", features = ["serde"] }
 hft-fs-safety = { path = "../../shared/fs-safety" }
-parquet = { version = "59.1", default-features = false, features = ["zstd"] }
 tempfile = "3.10"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -41,10 +40,7 @@ uuid = { version = "1.0", features = ["v4"] }
 adapter-polymarket-data = { package = "hft-data-adapter-polymarket", path = "../../data-pipelines/adapters/adapter-polymarket" }
 adapter-binance-data = { package = "hft-data-adapter-binance", path = "../../data-pipelines/adapters/adapter-binance" }
 hft-research-manifest = { path = "../../research-core/manifest" }
-hft-cex-research-input = { path = "../../research-core/cex-input", features = ["feature-jsonl", "streaming"] }
-hft-research-artifacts = { path = "../../research-core/artifacts" }
-hft-prepared-market-io = { path = "../../research-core/prepared-market-io" }
-hft-core = { path = "../../market-core/core" }
+hft-cex-research-input = { path = "../../research-core/cex-input", features = ["streaming"] }
 integration = { package = "hft-integration", path = "../../market-core/integration" }
 polymarket-tape-contract = { path = "../../shared/polymarket-tape" }
 
@@ -61,7 +57,6 @@ urlencoding = "2"
 http = "0.2"
 
 # 壓縮支持
-flate2 = "1"
 zstd = "0.13"
 
 # WebSocket 握手
@@ -115,14 +110,6 @@ path = "src/bin/binance-fee-snapshot-upload.rs"
 [[bin]]
 name = "binance-fee-snapshot"
 path = "src/bin/binance-fee-snapshot.rs"
-
-[[bin]]
-name = "clickhouse-analytics-materializer"
-path = "src/bin/clickhouse-analytics-materializer.rs"
-
-[[bin]]
-name = "binance-vision-oi-study"
-path = "src/bin/binance-vision-oi-study.rs"
 
 [lib]
 name = "hft_collector"

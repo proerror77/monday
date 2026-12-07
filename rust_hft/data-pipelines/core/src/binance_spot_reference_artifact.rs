@@ -1,14 +1,15 @@
 //! Atomic publication and strict readback for public Binance Spot rules.
 
-use crate::binance_usdm_reference_artifact::{read_bound_file, rename_noreplace, write_new};
-use crate::polymarket_upload::ensure_canonical_directory;
-use anyhow::{bail, Context, Result};
-use chrono::{DateTime, Utc};
-use data::binance_reference_common::validate_source_clock_not_future;
-use data::binance_spot_reference::{
+use crate::binance_reference_common::validate_source_clock_not_future;
+use crate::binance_spot_reference::{
     SpotInstrumentRules, SpotReferenceBatch, EXCHANGE_INFO_ENDPOINT, OFFICIAL_SOURCE_ORIGIN,
     REFERENCE_SCHEMA, SERVER_TIME_ENDPOINT,
 };
+use crate::binance_usdm_reference_artifact::{
+    ensure_canonical_directory, read_bound_file, rename_noreplace, write_new,
+};
+use anyhow::{bail, Context, Result};
+use chrono::{DateTime, Utc};
 use rand::random;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -456,7 +457,7 @@ impl Drop for StagingDir {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use data::binance_spot_reference::{SpotNotionalFilter, SpotPriceFilter, SpotQuantityFilter};
+    use crate::binance_spot_reference::{SpotNotionalFilter, SpotPriceFilter, SpotQuantityFilter};
     use rust_decimal::Decimal;
     use std::os::unix::fs::symlink;
     use tempfile::tempdir;

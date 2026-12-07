@@ -1146,92 +1146,54 @@ impl SystemRuntime {
                 .filter_map(|(index, is_usdm)| (*is_usdm).then_some(index))
                 .collect::<std::collections::HashSet<_>>();
 
-            let (worker_handle, control_tx) = if let Some(router_config) = &self.config.router {
-                // 有路由器配置，創建路由器並使用帶路由器的 worker
-                let router = router_config.clone().build();
+            let strategy_to_client = if !self.config.strategy_accounts.is_empty() {
+                let mut map = std::collections::HashMap::new();
+                for (strategy_key, account_str) in &self.config.strategy_accounts {
+                    let account = hft_core::AccountId(account_str.clone());
+                    if let Some((idx, _)) = self
+                        .execution_client_accounts
+                        .iter()
+                        .enumerate()
+                        .find(|(_, a)| a.as_ref() == Some(&account))
+                    {
+                        map.insert(strategy_key.clone(), idx);
+                    }
+                }
+                if map.is_empty() {
+                    None
+                } else {
+                    Some(map)
+                }
+            } else {
+                None
+            };
 
+            let mut worker_builder = engine::execution_worker::ExecutionWorkerBuilder::new(
+                worker_config,
+                worker_queues,
+                execution_clients,
+            )
+            .with_venue_to_client(venue_to_client.clone())
+            .with_strategy_to_client(strategy_to_client)
+            .with_account_to_client(account_to_client)
+            .with_account_admissions(account_admissions)
+            .with_account_environments(account_environments)
+            .with_binance_usdm_client_indices(binance_usdm_client_indices)
+            .with_rate_budget(rate_budget, account_egress);
+
+            if let Some(router_config) = &self.config.router {
+                let router = router_config.clone().build();
                 info!(
                     "使用路由器: {:?}, venue映射: {:?}, 執行客戶端總數: {}",
                     router.name(),
-                    venue_to_client.clone(),
-                    execution_clients.len()
+                    venue_to_client,
+                    client_count
                 );
-                // 構建策略→客戶端映射（根據 strategy_accounts 與註冊的帳戶）
-                let strategy_to_client = if !self.config.strategy_accounts.is_empty() {
-                    let mut map = std::collections::HashMap::new();
-                    for (strategy_key, account_str) in &self.config.strategy_accounts {
-                        let account = hft_core::AccountId(account_str.clone());
-                        if let Some((idx, _)) = self
-                            .execution_client_accounts
-                            .iter()
-                            .enumerate()
-                            .find(|(_, a)| a.as_ref() == Some(&account))
-                        {
-                            map.insert(strategy_key.clone(), idx);
-                        }
-                    }
-                    if map.is_empty() {
-                        None
-                    } else {
-                        Some(map)
-                    }
-                } else {
-                    None
-                };
-
-                engine::execution_worker::spawn_execution_worker_with_control_and_router_and_capabilities(
-                    worker_config,
-                    worker_queues,
-                    execution_clients,
-                    router,
-                    venue_to_client,
-                    strategy_to_client,
-                    Some(account_to_client.clone()),
-                    Some(account_admissions.clone()),
-                    Some(account_environments.clone()),
-                    binance_usdm_client_indices.clone(),
-                    rate_budget,
-                    account_egress,
-                )
+                worker_builder = worker_builder.with_router(router);
             } else {
-                // 沒有路由器配置，使用預設邏輯
                 info!("未配置路由器，使用預設執行客戶端選擇邏輯");
-                let strategy_to_client = if !self.config.strategy_accounts.is_empty() {
-                    let mut map = std::collections::HashMap::new();
-                    for (strategy_key, account_str) in &self.config.strategy_accounts {
-                        let account = hft_core::AccountId(account_str.clone());
-                        if let Some((idx, _)) = self
-                            .execution_client_accounts
-                            .iter()
-                            .enumerate()
-                            .find(|(_, a)| a.as_ref() == Some(&account))
-                        {
-                            map.insert(strategy_key.clone(), idx);
-                        }
-                    }
-                    if map.is_empty() {
-                        None
-                    } else {
-                        Some(map)
-                    }
-                } else {
-                    None
-                };
-
-                engine::execution_worker::spawn_execution_worker_with_control_and_capabilities(
-                    worker_config,
-                    worker_queues,
-                    execution_clients,
-                    venue_to_client,
-                    strategy_to_client,
-                    Some(account_to_client),
-                    Some(account_admissions),
-                    Some(account_environments),
-                    binance_usdm_client_indices,
-                    rate_budget,
-                    account_egress,
-                )
-            };
+            }
+            let (worker_handle, control_tx) = worker_builder.spawn();
             self.execution_worker_tasks.push(worker_handle);
             self.engine
                 .lock()

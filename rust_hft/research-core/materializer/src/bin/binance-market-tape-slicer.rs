@@ -16,11 +16,10 @@ use data::binance_market_tape::{
     MARKET_TAPE_SCHEMA_V2,
 };
 use data::binance_market_tape_artifact::{
-    seal_binance_market_tape_triplet, verify_binance_market_tape_for_strict_gate,
-    BinanceMarketTapeTriplet, BinanceMarketTapeTrustAnchor,
-};
-use hft_collector::research_inventory::{
-    declared_symbols, manifest_is_usdm_lob_only, validate_source_manifest,
+    declared_symbols, raw_manifest_is_usdm_lob_only as manifest_is_usdm_lob_only,
+    seal_binance_market_tape_triplet, validate_source_manifest,
+    verify_binance_market_tape_for_strict_gate, BinanceMarketTapeTriplet,
+    BinanceMarketTapeTrustAnchor,
 };
 use serde::Serialize;
 use serde_json::{json, Map, Value};

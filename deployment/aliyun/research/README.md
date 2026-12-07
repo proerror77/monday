@@ -1390,7 +1390,7 @@ resumable pause from a terminal failure.
 Run many parameter batches without rebuilding:
 
 ```bash
-cargo run --manifest-path rust_hft/research-core/Cargo.toml --release -p hft-backtest -- \
+cargo run --manifest-path rust_hft/runtime/Cargo.toml --release -p hft-backtest -- \
   --config rust_hft/config/backtest/default.yaml \
   --grid rust_hft/config/backtest/param_grid.yaml \
   --shard-index 0 \

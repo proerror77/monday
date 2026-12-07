@@ -1193,12 +1193,20 @@ async fn verify_actual_plan_rows(
             .context("analytics plan row is missing row_identity")?
             .to_string();
         let encoded_bytes = serde_json::to_vec(&row)?.len();
+        let target = ClickHouseReadbackTarget {
+            client,
+            endpoint,
+            database,
+            user,
+            password,
+            partition_identity,
+        };
         if !batch.is_empty()
             && (table != batch_table
                 || batch.len() >= MAX_READBACK_ROWS
                 || batch_bytes.saturating_add(encoded_bytes) > MAX_PLAN_ROW_BYTES)
         {
-            verify_readback_batch(client, endpoint, database, user, password, partition_identity, &batch_table, &batch).await?;
+            verify_readback_batch(&target, &batch_table, &batch).await?;
             batch.clear();
             batch_bytes = 0;
         }
@@ -1210,7 +1218,15 @@ async fn verify_actual_plan_rows(
         *counts.entry(table).or_default() += 1;
     }
     if !batch.is_empty() {
-        verify_readback_batch(client, endpoint, database, user, password, partition_identity, &batch_table, &batch).await?;
+        let target = ClickHouseReadbackTarget {
+            client,
+            endpoint,
+            database,
+            user,
+            password,
+            partition_identity,
+        };
+        verify_readback_batch(&target, &batch_table, &batch).await?;
     }
     if counts.values().sum::<u64>() != expected_count || expected_count == 0 {
         bail!("analytics plan data row count does not match its registry");
@@ -1237,17 +1253,28 @@ async fn verify_actual_plan_rows(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+struct ClickHouseReadbackTarget<'a> {
+    client: &'a reqwest::Client,
+    endpoint: &'a str,
+    database: &'a str,
+    user: &'a str,
+    password: &'a str,
+    partition_identity: &'a str,
+}
+
 async fn verify_readback_batch(
-    client: &reqwest::Client,
-    endpoint: &str,
-    database: &str,
-    user: &str,
-    password: &str,
-    partition_identity: &str,
+    target: &ClickHouseReadbackTarget<'_>,
     table: &str,
     expected: &BTreeMap<String, Value>,
 ) -> Result<()> {
+    let ClickHouseReadbackTarget {
+        client,
+        endpoint,
+        database,
+        user,
+        password,
+        partition_identity,
+    } = *target;
     let columns = data_columns(table)?;
     let identities = (0..expected.len())
         .map(|index| format!("{{row_{index}:String}}"))

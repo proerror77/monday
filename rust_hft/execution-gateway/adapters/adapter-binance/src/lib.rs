@@ -12,8 +12,8 @@ pub use usdm::{
 
 use async_trait::async_trait;
 use execution::{
-    AlertCallback, CircuitBreakerConfig, CircuitState, ExecutionAlert, ExecutionAlertType,
-    ExecutorStats, ResilientExecutor, RetryConfig,
+    ensure_http_client, validate_cex_envelope_order_id, CircuitState, ExecutionAlert,
+    ExecutionAlertType, ExecutorStats, VenueResilienceBridge,
 };
 // Re-export ExecutionMode for backwards compatibility
 pub use execution::ExecutionMode;
@@ -63,10 +63,8 @@ pub struct BinanceExecutionClient {
     listen_key: Option<String>,
     private_stream_connected: Arc<AtomicBool>,
     last_heartbeat: Arc<AtomicU64>,
-    // 韌性執行器 (重試 + 熔斷器)
-    resilient_executor: Option<Arc<ResilientExecutor>>,
-    // 告警回調
-    alert_callback: Option<AlertCallback>,
+    // 韌性執行器 + 告警橋接
+    resilience: VenueResilienceBridge,
     ws_order: Option<BinanceWsOrderClient>,
     shutdown_tx: Option<watch::Sender<bool>>,
     last_submission_timing: Option<(Option<u64>, Option<u64>, Option<u64>)>,
@@ -755,8 +753,7 @@ impl BinanceExecutionClient {
             listen_key: None,
             private_stream_connected: Arc::new(AtomicBool::new(false)),
             last_heartbeat: Arc::new(AtomicU64::new(0)),
-            resilient_executor: None,
-            alert_callback: None,
+            resilience: VenueResilienceBridge::new("binance"),
             ws_order: None,
             shutdown_tx: None,
             last_submission_timing: None,
@@ -768,43 +765,32 @@ impl BinanceExecutionClient {
     where
         F: Fn(ExecutionAlert) + Send + Sync + 'static,
     {
-        self.alert_callback = Some(Arc::new(callback));
+        self.resilience.set_alert_callback(callback);
         self
     }
 
     /// 獲取韌性執行器統計信息
     pub fn resilience_stats(&self) -> Option<ExecutorStats> {
-        self.resilient_executor.as_ref().map(|e| e.stats())
+        self.resilience.stats()
     }
 
     /// 獲取熔斷器狀態
     pub async fn circuit_state(&self) -> Option<CircuitState> {
-        if let Some(ref executor) = self.resilient_executor {
-            Some(executor.circuit_breaker.state().await)
-        } else {
-            None
-        }
+        self.resilience.circuit_state().await
     }
 
     /// 強制重置熔斷器
     pub async fn reset_circuit_breaker(&self) {
-        if let Some(ref executor) = self.resilient_executor {
-            executor.circuit_breaker.reset().await;
-            info!("[Binance] 熔斷器已手動重置");
-        }
+        self.resilience.reset_circuit_breaker().await;
     }
 
     fn ensure_http(&mut self) -> hft_core::HftResult<()> {
-        if self.http_client.is_none() {
-            let cfg = HttpClientConfig {
-                base_url: self.rest_base_url.clone(),
-                timeout_ms: 5000,
-                user_agent: "hft-binance-exec/1.0".to_string(),
-            };
-            self.http_client =
-                Some(HttpClient::new(cfg).map_err(|e| hft_core::HftError::Network(e.to_string()))?);
-        }
-        Ok(())
+        ensure_http_client(
+            &mut self.http_client,
+            &self.rest_base_url,
+            5000,
+            "hft-binance-exec/1.0",
+        )
     }
 
     /// 獲取 HTTP 客戶端引用
@@ -831,19 +817,7 @@ impl BinanceExecutionClient {
         F: FnMut() -> Fut + Clone,
         Fut: std::future::Future<Output = HftResult<T>>,
     {
-        if let Some(ref executor) = self.resilient_executor {
-            executor.execute(operation).await
-        } else {
-            let mut op = operation;
-            op().await
-        }
-    }
-
-    /// 發送執行告警
-    fn send_execution_alert(&self, alert: ExecutionAlert) {
-        if let Some(ref callback) = self.alert_callback {
-            callback(alert);
-        }
+        self.resilience.execute(operation).await
     }
 
     fn validate_product_gate(&self, intent: &ports::OrderIntent) -> HftResult<()> {
@@ -904,23 +878,11 @@ impl ExecutionClient for BinanceExecutionClient {
         self.last_submission_timing = None;
         let intent = &envelope.intent;
         self.validate_product_gate(intent)?;
-        envelope
-            .validate_cex_pre_execution(hft_core::now_micros(), None)
-            .map_err(|reason| {
-                hft_core::HftError::Execution(format!("execution envelope rejected: {reason:?}"))
-            })?;
-        let client_order_id = envelope.client_order_id.clone();
-        if client_order_id.is_empty()
-            || client_order_id.len() > 36
-            || !client_order_id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"-_.:/".contains(&byte))
-        {
-            return Err(hft_core::HftError::InvalidOrder(
-                "Binance client order id must be 1-36 ASCII characters [A-Za-z0-9-_.:/]"
-                    .to_string(),
-            ));
-        }
+        let client_order_id = validate_cex_envelope_order_id(
+            envelope,
+            b"-_.:/",
+            "Binance client order id must be 1-36 ASCII characters [A-Za-z0-9-_.:/]",
+        )?;
 
         // Live/Testnet 模式都必須有 signer，不能靜默退回 Paper。
         if uses_exchange_api(self.mode) && self.signer.is_none() {
@@ -1120,19 +1082,14 @@ impl ExecutionClient for BinanceExecutionClient {
 
             // 如果熔斷器開啟，發送告警
             if let Err(ref e) = result {
-                if let Some(ref executor) = self.resilient_executor {
-                    if executor.circuit_breaker.state().await == CircuitState::Open {
-                        self.send_execution_alert(
-                            ExecutionAlert::new(
-                                ExecutionAlertType::CircuitOpen,
-                                "binance",
-                                "cancel_order",
-                                format!("撤單失敗且熔斷器已開啟 (order_id={}): {}", order_id.0, e),
-                            )
-                            .with_error(e.to_string()),
-                        );
-                    }
-                }
+                self.resilience
+                    .alert_if_circuit_open(
+                        ExecutionAlertType::CircuitOpen,
+                        "cancel_order",
+                        format!("撤單失敗且熔斷器已開啟 (order_id={}): {}", order_id.0, e),
+                        e,
+                    )
+                    .await;
             }
 
             if result.is_ok() {
@@ -1272,42 +1229,7 @@ impl ExecutionClient for BinanceExecutionClient {
     }
 
     async fn connect(&mut self) -> HftResult<()> {
-        // 初始化韌性執行器
-        let retry_config = RetryConfig {
-            max_retries: 3,
-            initial_delay_ms: 100,
-            max_delay_ms: 5000,
-            backoff_multiplier: 2.0,
-            retry_on_init_error: true,
-        };
-        let cb_config = CircuitBreakerConfig {
-            failure_threshold: 5,
-            open_duration_secs: 30,
-            half_open_max_requests: 3,
-            half_open_success_threshold: 2,
-        };
-
-        let mut executor = ResilientExecutor::new("binance", retry_config, cb_config);
-
-        // 設置熔斷器告警回調
-        if let Some(ref alert_cb) = self.alert_callback {
-            let alert_cb = Arc::clone(alert_cb);
-            executor = executor.with_alert_callback(move |cb_alert| {
-                let alert_type = match cb_alert.state {
-                    CircuitState::Open => ExecutionAlertType::CircuitOpen,
-                    CircuitState::Closed => ExecutionAlertType::CircuitRecovered,
-                    CircuitState::HalfOpen => return,
-                };
-
-                let alert =
-                    ExecutionAlert::new(alert_type, "binance", "execution", &cb_alert.message)
-                        .with_failure_count(cb_alert.failure_count);
-
-                alert_cb(alert);
-            });
-        }
-
-        self.resilient_executor = Some(Arc::new(executor));
+        self.resilience.init_default_executor(true);
 
         let (tx, _rx) = broadcast::channel(1000);
         self.event_tx = Some(tx.clone());
@@ -1943,7 +1865,7 @@ mod tests {
         });
 
         // Alert callback should be set
-        assert!(client.alert_callback.is_some());
+        assert!(client.resilience.has_alert_callback());
     }
 
     #[tokio::test]
@@ -1966,7 +1888,7 @@ mod tests {
         assert!(result.is_ok());
         assert!(client.connected);
         assert!(client.event_tx.is_some());
-        assert!(client.resilient_executor.is_some());
+        assert!(client.resilience.has_executor());
     }
 
     #[tokio::test]

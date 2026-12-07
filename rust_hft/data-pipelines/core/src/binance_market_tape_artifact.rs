@@ -1806,6 +1806,147 @@ fn read_bound(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+pub fn declared_symbols(manifest: &Map<String, Value>) -> Result<Vec<String>> {
+    let symbols = manifest
+        .get("symbols")
+        .and_then(Value::as_array)
+        .context("source manifest is missing symbols")?;
+    let declared = symbols
+        .iter()
+        .map(|symbol| {
+            symbol
+                .as_str()
+                .map(str::to_string)
+                .context("source manifest declares a non-string symbol")
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if declared.is_empty()
+        || declared.iter().collect::<BTreeSet<_>>().len() != declared.len()
+        || declared
+            .iter()
+            .any(|symbol| symbol.is_empty() || symbol != &symbol.to_ascii_uppercase())
+    {
+        bail!("source manifest symbols must be non-empty, unique, and uppercase");
+    }
+    Ok(declared)
+}
+
+pub fn validate_source_manifest(manifest: &Map<String, Value>) -> Result<()> {
+    let schema = required_manifest_string(manifest, "schema", "source manifest")?;
+    if !market_tape_schema(schema) {
+        bail!("source manifest schema is not a binance market tape: {schema}");
+    }
+    if schema == MARKET_TAPE_SCHEMA_V2 {
+        let stream_types = manifest
+            .get("stream_types")
+            .and_then(Value::as_array)
+            .context("v2 source manifest is missing stream_types")?;
+        let valid = !stream_types.is_empty()
+            && stream_types
+                .iter()
+                .all(|value| value.as_str().is_some_and(|kind| !kind.is_empty()))
+            && stream_types
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<BTreeSet<_>>()
+                .len()
+                == stream_types.len();
+        if !valid {
+            bail!("v2 source manifest stream types are malformed");
+        }
+    }
+    let requires_trade_contract = !raw_manifest_is_usdm_lob_only(manifest);
+    if requires_trade_contract
+        && manifest
+            .get("trade_summary_contract")
+            .and_then(Value::as_str)
+            != Some(AGGREGATE_TRADE_SUMMARY_CONTRACT)
+    {
+        bail!("source segment is missing the aggregate-trade summary contract");
+    }
+    if !requires_trade_contract
+        && [
+            "trade_representation",
+            "price_surface_derivation",
+            "trade_summary_contract",
+            "trade_summaries",
+        ]
+        .iter()
+        .any(|field| manifest.contains_key(*field))
+    {
+        bail!("USD-M LOB-only source carries trade-summary metadata");
+    }
+    let flags_ok = manifest
+        .get("has_replay_safe_checkpoint")
+        .and_then(Value::as_bool)
+        == Some(true)
+        && manifest.get("all_symbols_bridged").and_then(Value::as_bool) == Some(true)
+        && manifest
+            .get("all_stream_coverage_verified")
+            .and_then(Value::as_bool)
+            == Some(true)
+        && manifest
+            .get("venue_depth_complete")
+            .and_then(Value::as_bool)
+            == Some(false);
+    if !flags_ok {
+        bail!("source segment is not a fully replayable market-tape segment");
+    }
+    for field in ["snapshot_only_symbols", "raw_trade_incomplete_symbols"] {
+        // Both fields default to an empty scope when the collector omits them.
+        let empty = manifest
+            .get(field)
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty);
+        if !empty {
+            bail!("source manifest field {field} must be an empty array");
+        }
+    }
+    for field in ["dataset", "shard_id", "date", "hour"] {
+        required_manifest_string(manifest, field, "source manifest")?;
+    }
+    if manifest.get("snapshot_limit").and_then(Value::as_u64) == Some(0) {
+        bail!("source manifest snapshot limit must be nonzero");
+    }
+    Ok(())
+}
+
+pub fn raw_manifest_is_usdm_lob_only(manifest: &Map<String, Value>) -> bool {
+    manifest.get("market").and_then(Value::as_str) == Some("usdm")
+        && manifest.get("dataset").and_then(Value::as_str) == Some(USDM_LOB_DATASET)
+        && manifest.get("schema").and_then(Value::as_str) == Some(MARKET_TAPE_SCHEMA_V2)
+        && manifest
+            .get("stream_types")
+            .and_then(Value::as_array)
+            .is_some_and(|stream_types| {
+                let declared = stream_types
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<BTreeSet<_>>();
+                declared
+                    == USDM_LOB_DEPTH_ONLY_STREAM_TYPES
+                        .iter()
+                        .copied()
+                        .collect::<BTreeSet<_>>()
+                    || declared
+                        == USDM_LOB_HISTORICAL_STREAM_TYPES
+                            .iter()
+                            .copied()
+                            .collect::<BTreeSet<_>>()
+            })
+}
+
+fn required_manifest_string<'a>(
+    raw: &'a Map<String, Value>,
+    field: &str,
+    what: &str,
+) -> Result<&'a str> {
+    raw.get(field)
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .with_context(|| format!("{what} is missing {field}"))
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;

@@ -9,8 +9,7 @@
 
 use async_trait::async_trait;
 use execution::{
-    AlertCallback, CircuitBreakerConfig, CircuitState, ExecutionAlert, ExecutionAlertType,
-    ExecutorStats, ResilientExecutor, RetryConfig,
+    ensure_http_client, CircuitState, ExecutionAlert, ExecutorStats, VenueResilienceBridge,
 };
 use futures::{stream, SinkExt, StreamExt};
 use hft_core::{
@@ -86,8 +85,7 @@ pub struct BinanceUsdMExecutionClient {
     listen_key: Option<String>,
     private_stream_connected: Arc<AtomicBool>,
     last_heartbeat: Arc<AtomicU64>,
-    resilient_executor: Option<Arc<ResilientExecutor>>,
-    alert_callback: Option<AlertCallback>,
+    resilience: VenueResilienceBridge,
     shutdown_tx: Option<watch::Sender<bool>>,
     private_event_receiver: std::sync::Mutex<Option<broadcast::Receiver<ExecutionEvent>>>,
 }
@@ -1167,8 +1165,7 @@ impl BinanceUsdMExecutionClient {
             listen_key: None,
             private_stream_connected: Arc::new(AtomicBool::new(false)),
             last_heartbeat: Arc::new(AtomicU64::new(0)),
-            resilient_executor: None,
-            alert_callback: None,
+            resilience: VenueResilienceBridge::new("binance-usdm"),
             shutdown_tx: None,
             private_event_receiver: std::sync::Mutex::new(None),
         }
@@ -1178,42 +1175,29 @@ impl BinanceUsdMExecutionClient {
     where
         F: Fn(ExecutionAlert) + Send + Sync + 'static,
     {
-        self.alert_callback = Some(Arc::new(callback));
+        self.resilience.set_alert_callback(callback);
         self
     }
 
     pub fn resilience_stats(&self) -> Option<ExecutorStats> {
-        self.resilient_executor
-            .as_ref()
-            .map(|executor| executor.stats())
+        self.resilience.stats()
     }
 
     pub async fn circuit_state(&self) -> Option<CircuitState> {
-        if let Some(executor) = &self.resilient_executor {
-            Some(executor.circuit_breaker.state().await)
-        } else {
-            None
-        }
+        self.resilience.circuit_state().await
     }
 
     pub async fn reset_circuit_breaker(&self) {
-        if let Some(executor) = &self.resilient_executor {
-            executor.circuit_breaker.reset().await;
-        }
+        self.resilience.reset_circuit_breaker().await;
     }
 
     fn ensure_http(&mut self) -> HftResult<()> {
-        if self.http_client.is_none() {
-            self.http_client = Some(
-                HttpClient::new(HttpClientConfig {
-                    base_url: self.rest_base_url.clone(),
-                    timeout_ms: self.timeout_ms,
-                    user_agent: "hft-binance-usdm-exec/1.0".to_string(),
-                })
-                .map_err(|error| HftError::Network(error.to_string()))?,
-            );
-        }
-        Ok(())
+        ensure_http_client(
+            &mut self.http_client,
+            &self.rest_base_url,
+            self.timeout_ms,
+            "hft-binance-usdm-exec/1.0",
+        )
     }
 
     fn snapshot_http(&self) -> HftResult<HttpClient> {
@@ -1688,35 +1672,7 @@ impl ExecutionClient for BinanceUsdMExecutionClient {
                 "Binance USD-M Live/Testnet connect requires API credentials".to_string(),
             ));
         }
-        let retry_config = RetryConfig {
-            max_retries: 3,
-            initial_delay_ms: 100,
-            max_delay_ms: 5000,
-            backoff_multiplier: 2.0,
-            retry_on_init_error: false,
-        };
-        let cb_config = CircuitBreakerConfig {
-            failure_threshold: 5,
-            open_duration_secs: 30,
-            half_open_max_requests: 3,
-            half_open_success_threshold: 2,
-        };
-        let mut executor = ResilientExecutor::new("binance-usdm", retry_config, cb_config);
-        if let Some(alert_callback) = &self.alert_callback {
-            let alert_callback = Arc::clone(alert_callback);
-            executor = executor.with_alert_callback(move |cb_alert| {
-                let alert_type = match cb_alert.state {
-                    CircuitState::Open => ExecutionAlertType::CircuitOpen,
-                    CircuitState::Closed => ExecutionAlertType::CircuitRecovered,
-                    CircuitState::HalfOpen => return,
-                };
-                alert_callback(
-                    ExecutionAlert::new(alert_type, "binance-usdm", "execution", &cb_alert.message)
-                        .with_failure_count(cb_alert.failure_count),
-                );
-            });
-        }
-        self.resilient_executor = Some(Arc::new(executor));
+        self.resilience.init_default_executor(false);
         let (event_tx, event_rx) = broadcast::channel(1000);
         self.event_tx = Some(event_tx.clone());
         *self

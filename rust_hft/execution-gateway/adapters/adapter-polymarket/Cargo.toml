@@ -9,6 +9,7 @@ description = "Monday-native Polymarket CLOB live execution adapter"
 [dependencies]
 hft-core = { package = "hft-core", path = "../../../market-core/core" }
 ports = { package = "hft-ports", path = "../../../market-core/ports" }
+execution = { package = "hft-execution", path = "../../execution" }
 alloy = { version = "1.6.3", default-features = false, features = ["signer-local"] }
 async-trait = { workspace = true }
 chrono = { workspace = true }

@@ -23,12 +23,12 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     && cargo test --manifest-path shared/Cargo.toml --locked -p hft-research-manifest prepared \
     && cargo test --manifest-path research-core/Cargo.toml --locked -p hft-research-ml prepared_ \
     && cargo test --manifest-path research-core/Cargo.toml --locked -p alpha-harness prepared_campaign_cohort \
-    && cargo test --manifest-path data-pipelines/Cargo.toml --locked -p hft-collector --bin clickhouse-analytics-materializer \
-    && cargo test --manifest-path data-pipelines/Cargo.toml --locked -p hft-collector --bin research-data-service \
+    && cargo test --manifest-path research-core/Cargo.toml --locked -p hft-research-materializer --bin clickhouse-analytics-materializer \
+    && cargo test --manifest-path research-core/Cargo.toml --locked -p hft-research-materializer --bin research-data-service \
     && mkdir -p /work/test-tmp \
     && TMPDIR=/work/test-tmp /bin/sh /work/source/deployment/aliyun/research/test-cex-materialization-entrypoint.sh \
-    && MONDAY_SOURCE_REVISION="$SOURCE_REVISION" cargo build --manifest-path data-pipelines/Cargo.toml --release --locked \
-       -p hft-collector --bin research-data-service --bin clickhouse-analytics-materializer \
+    && MONDAY_SOURCE_REVISION="$SOURCE_REVISION" cargo build --manifest-path research-core/Cargo.toml --release --locked \
+       -p hft-research-materializer --bin research-data-service --bin clickhouse-analytics-materializer \
        --bin lob-pit-materializer --bin binance-market-tape-slicer --bin binance-replay-parquet-materializer \
     && cargo build --manifest-path data-pipelines/Cargo.toml --release --locked \
        -p hft-cex-data-preparation --bin monday-cex-prepare \

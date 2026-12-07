@@ -1114,7 +1114,7 @@ if [[ $image_collector == true ]]; then select_job ci/polymarket-evidence-compil
 select_job_if_affected ci/deployment-artifacts hft-live
 select_job_if_affected ci/rust-hft-engine-fast-lane hft-engine hft-binance-depth
 
-if is_production_affected hft-cex-data-preparation || is_production_affected hft-collector || is_production_affected alpha-harness || is_production_affected hft-cex-research-worker || is_production_affected hft-backtest; then
+if is_production_affected hft-cex-data-preparation || is_production_affected hft-collector || is_production_affected hft-research-materializer || is_production_affected alpha-harness || is_production_affected hft-cex-research-worker || is_production_affected hft-backtest; then
   research_product=$(bash "$products" merge "$research_product" cex-runner)
   research_image_relevant=true
 fi

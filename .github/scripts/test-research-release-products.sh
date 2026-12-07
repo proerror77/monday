@@ -46,7 +46,7 @@ while IFS= read -r binary; do
 done <"$work/binaries"
 bash "$root/.github/scripts/research-release-products.sh" recipes controller >"$work/recipes"
 jq -s -e 'length==1 and all(.[]; .package!="hft-research-platform") and any(.[]; .package=="alpha-harness") and
-  all(.[]; .package!="hft-collector" and .package!="hft-cex-data-preparation") and
+  all(.[]; .package!="hft-collector" and .package!="hft-research-materializer" and .package!="hft-cex-data-preparation") and
   all(.[]; .package!="hft-backtest" and .package!="ploy-research") and
   all(.[]; .features=="" and .binaries==["alpha-harness"])' "$work/recipes" >/dev/null
 locks=$(bash "$root/.github/scripts/research-workspace-locks.sh" "$root/rust_hft")
@@ -186,10 +186,10 @@ RUBY
     (( released == 1 )) || { echo 'final owner never reclaimed idle CPUs' >&2; exit 95; }
   fi
   if [[ ${MONDAY_TEST_CARGO_MODE:-} == fail-and-cancel || ${MONDAY_TEST_CARGO_MODE:-} == interrupted ]]; then
-    if [[ $package == hft-collector ]]; then
+    if [[ $package == hft-backtest ]]; then
       ruby -e 'Signal.trap("TERM") {}; File.write(ARGV[0], Process.pid.to_s); sleep 30' "${MONDAY_TEST_COMPILER_PID:?}" &
       wait "$!"
-    elif [[ $package == hft-backtest && $MONDAY_TEST_CARGO_MODE == fail-and-cancel ]]; then
+    elif [[ $package == alpha-harness && $MONDAY_TEST_CARGO_MODE == fail-and-cancel ]]; then
       for ((wait_count=0; wait_count<100; wait_count++)); do
         if [[ -f ${MONDAY_TEST_COMPILER_PID:?} ]]; then
           ruby -e 'Signal.trap("TERM") {}; File.write(ARGV[0], Process.pid.to_s); sleep 30' "${MONDAY_TEST_FAILED_COMPILER_PID:?}" &
