@@ -124,7 +124,6 @@ jobs:
           --config p/rust
           --config p/security-audit
           --config p/owasp-top-ten
-          --exclude rust_hft/prediction-markets/docs/archive/standalone-operations/infra
           --sarif
           --output semgrep.sarif
           .

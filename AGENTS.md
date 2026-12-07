@@ -2,7 +2,7 @@
 
 ## Authority
 
-- Monday is one multi-venue system: research (`rust_hft/alpha-harness`), acquisition (`rust_hft/tools/collector`), prediction (`rust_hft/prediction-markets`), and runtime/risk/execution (`rust_hft/apps/live`, `rust_hft/risk-control`, `rust_hft/execution-gateway`).
+- Monday is one multi-venue system: research (`rust_hft/alpha-harness`), acquisition (`rust_hft/tools/collector`), prediction adapters (`rust_hft/data-pipelines`, `rust_hft/execution-gateway`), and runtime/risk/execution (`rust_hft/apps/live`, `rust_hft/risk-control`, `rust_hft/execution-gateway`).
 - Research emits typed candidates and signed envelopes only; it never imports execution adapters, broadcasts transactions, submits orders, changes risk limits, or resumes a paused runtime (enforced by [test-rust-workspaces.sh](.github/scripts/test-rust-workspaces.sh)).
 - Live stays disabled until a reviewed runtime contract proves every gate; `LiveSmall` enforces envelope order-size and slippage limits on every order path.
 - Production CEX research seam: `mission campaign-freeze` -> `mission campaign-finalize` -> `mission dispatch submit` -> generated `mission campaign-execute`. Direct `mission execute`, `mission run`, and `loop run` are diagnostic only.

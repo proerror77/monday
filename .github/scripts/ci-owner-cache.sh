@@ -40,7 +40,7 @@ begin
   registry = JSON.parse(File.read("#{root}/rust_hft/workspaces.json"))
   admitted = {'shared' => 'shared/Cargo.toml', 'data' => 'data-pipelines/Cargo.toml',
     'research' => 'research-core/Cargo.toml', 'control' => 'research-core/platform/Cargo.toml',
-    'runtime' => 'runtime/Cargo.toml', 'prediction' => 'prediction-markets/Cargo.toml'}
+    'runtime' => 'runtime/Cargo.toml'}
   owners = registry.fetch('workspaces')
   abort 'unadmitted workspace registry' unless registry['schema'] == 'monday.cargo_workspaces.v1' &&
     owners.is_a?(Array) && owners.length == admitted.length &&

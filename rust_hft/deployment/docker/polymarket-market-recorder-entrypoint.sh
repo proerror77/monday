@@ -11,7 +11,7 @@ for arg in "$@"; do
 done
 
 if [ "$dry_run" = true ] || [ "$help" = true ]; then
-    exec /usr/local/bin/new-ploy-runner "$@"
+    exec /usr/local/bin/polymarket-market-recorder "$@"
 fi
 
 echo "polymarket-market-recorder requires --dry-run" >&2

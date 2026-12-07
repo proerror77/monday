@@ -120,7 +120,6 @@ struct Config {
     max_pending_diffs: usize,
     stall_timeout: Duration,
     sync_timeout: Duration,
-    process_watchdog_timeout: Duration,
     snapshot_retry_attempts: usize,
     rest_base: String,
     oss_bucket: String,
@@ -435,10 +434,6 @@ impl Config {
             max_pending_diffs: env_parse("MAX_PENDING_DIFFS_TOTAL", 250_000_usize)?.max(1),
             stall_timeout: Duration::from_secs(env_parse("STALL_TIMEOUT_SECONDS", 60_u64)?),
             sync_timeout: Duration::from_secs(env_parse("SYNC_TIMEOUT_SECONDS", 120_u64)?),
-            process_watchdog_timeout: Duration::from_secs(env_parse(
-                "PROCESS_WATCHDOG_SECONDS",
-                180_u64,
-            )?),
             snapshot_retry_attempts: env_parse("SNAPSHOT_RETRY_ATTEMPTS", 6_usize)?.max(1),
             rest_base,
             oss_bucket: env_string("OSS_BUCKET", "monday-lob-apne1-1045353359"),
@@ -891,6 +886,122 @@ enum ProducerWait<T> {
     Stopped,
 }
 
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum RotationPhase {
+    Idle,
+    Connect,
+    ProofWrite,
+    ProofRead,
+    MarketRead,
+    EventSend,
+    RateLock,
+    RateTick,
+    SnapshotFetch,
+    SnapshotIdle,
+    BarrierSend,
+    Resume,
+}
+
+impl RotationPhase {
+    fn name(value: u8) -> &'static str {
+        match value {
+            1 => "connect",
+            2 => "proof_write",
+            3 => "proof_read",
+            4 => "market_read",
+            5 => "event_send",
+            6 => "rate_lock",
+            7 => "rate_tick",
+            8 => "snapshot_fetch",
+            9 => "snapshot_idle",
+            10 => "barrier_send",
+            11 => "resume",
+            _ => "idle",
+        }
+    }
+}
+
+struct RotationProducer {
+    id: usize,
+    role: &'static str,
+    phase: AtomicU8,
+    requested_epoch: AtomicU64,
+    enqueued_epoch: AtomicU64,
+    observed_epoch: AtomicU64,
+}
+
+impl RotationProducer {
+    fn shared(id: usize, role: &'static str) -> Arc<Self> {
+        Arc::new(Self {
+            id,
+            role,
+            phase: AtomicU8::new(RotationPhase::Idle as u8),
+            requested_epoch: AtomicU64::new(0),
+            enqueued_epoch: AtomicU64::new(0),
+            observed_epoch: AtomicU64::new(0),
+        })
+    }
+
+    fn snapshot(&self) -> Value {
+        json!({
+            "id": self.id,
+            "role": self.role,
+            "phase": RotationPhase::name(self.phase.load(Ordering::Relaxed)),
+            "requested_epoch": self.requested_epoch.load(Ordering::Relaxed),
+            "enqueued_epoch": self.enqueued_epoch.load(Ordering::Relaxed),
+            "observed_epoch": self.observed_epoch.load(Ordering::Relaxed),
+        })
+    }
+}
+
+// Each top-level producer owns this diagnostic context. It never controls FIFO or readiness.
+tokio::task_local! {
+    static ROTATION_PRODUCER: Arc<RotationProducer>;
+}
+
+struct RotationPhaseGuard {
+    producer: Arc<RotationProducer>,
+    previous: u8,
+}
+
+impl Drop for RotationPhaseGuard {
+    fn drop(&mut self) {
+        self.producer.phase.store(self.previous, Ordering::Relaxed);
+    }
+}
+
+fn rotation_phase(phase: RotationPhase) -> Option<RotationPhaseGuard> {
+    ROTATION_PRODUCER
+        .try_with(|producer| RotationPhaseGuard {
+            producer: producer.clone(),
+            previous: producer.phase.swap(phase as u8, Ordering::Relaxed),
+        })
+        .ok()
+}
+
+async fn in_rotation_phase<T>(phase: RotationPhase, operation: impl Future<Output = T>) -> T {
+    let _phase = rotation_phase(phase);
+    operation.await
+}
+
+fn rotation_timeout_details(
+    expected: usize,
+    acknowledged: &BTreeSet<usize>,
+    producers: &[Arc<RotationProducer>],
+) -> Value {
+    let missing = (0..expected)
+        .filter(|id| !acknowledged.contains(id))
+        .collect::<Vec<_>>();
+    // Retain every missing ID; bound the detailed records and omit URLs and stream lists.
+    let details = missing
+        .iter()
+        .take(8)
+        .filter_map(|id| producers.get(*id).map(|producer| producer.snapshot()))
+        .collect::<Vec<_>>();
+    json!({"acknowledged": acknowledged, "missing": missing, "producers": details})
+}
+
 #[derive(Debug, Default)]
 struct ProcessState {
     sequence_gaps: u64,
@@ -1019,6 +1130,7 @@ struct ProcessWatchdogInner {
     started: Instant,
     last_data_ms: AtomicU64,
     last_processed_ms: AtomicU64,
+    consumer_started_ms: AtomicU64,
     queue_capacity: AtomicU64,
     queue_remaining_capacity: AtomicU64,
     queue_saturated: AtomicU8,
@@ -1047,6 +1159,7 @@ impl ProcessWatchdog {
                 started: Instant::now(),
                 last_data_ms: AtomicU64::new(0),
                 last_processed_ms: AtomicU64::new(UNKNOWN_ELAPSED_MS),
+                consumer_started_ms: AtomicU64::new(UNKNOWN_ELAPSED_MS),
                 queue_capacity: AtomicU64::new(0),
                 queue_remaining_capacity: AtomicU64::new(0),
                 queue_saturated: AtomicU8::new(0),
@@ -1102,6 +1215,10 @@ impl ProcessWatchdog {
                                 "process watchdog producer diagnostic"
                             );
                         }
+                        // process::exit skips destructors. Flush the synchronous
+                        // tracing output before the service restarts this process.
+                        let _ = std::io::stdout().flush();
+                        let _ = std::io::stderr().flush();
                         std::process::exit(75);
                     }
                 }
@@ -1151,6 +1268,9 @@ impl ProcessWatchdog {
 
     fn reset_session_diagnostics(&self, stream_shards: &[StreamShard]) {
         self.inner.producer_diagnostics.reset(stream_shards);
+        self.inner
+            .consumer_started_ms
+            .store(self.elapsed_ms(), Ordering::Relaxed);
         self.inner
             .last_processed_ms
             .store(UNKNOWN_ELAPSED_MS, Ordering::Relaxed);
@@ -1217,11 +1337,23 @@ impl ProcessWatchdog {
     }
 
     fn try_begin_exit_at(&self, now_ms: u64, timeout: Duration) -> bool {
-        if !process_watchdog_expired(
-            self.inner.last_data_ms.load(Ordering::Relaxed),
-            now_ms,
-            timeout,
-        ) {
+        let last_processed_ms = self.inner.last_processed_ms.load(Ordering::Relaxed);
+        // An unstarted consumer has no deadline during recovery. Once a
+        // session starts, even its first event must be consumed on time.
+        let consumer_progress_ms = if last_processed_ms == UNKNOWN_ELAPSED_MS {
+            self.inner.consumer_started_ms.load(Ordering::Relaxed)
+        } else {
+            last_processed_ms
+        };
+        let consumer_expired = elapsed_age(consumer_progress_ms, now_ms)
+            .is_some_and(|age_ms| age_ms > timeout.as_millis() as u64);
+        if !consumer_expired
+            && !process_watchdog_expired(
+                self.inner.last_data_ms.load(Ordering::Relaxed),
+                now_ms,
+                timeout,
+            )
+        {
             return false;
         }
         self.inner
@@ -1252,6 +1384,23 @@ impl ProcessWatchdog {
 
 fn process_watchdog_expired(last_data_ms: u64, now_ms: u64, timeout: Duration) -> bool {
     now_ms.saturating_sub(last_data_ms) > timeout.as_millis() as u64
+}
+
+fn process_watchdog_timeout() -> anyhow::Result<Duration> {
+    Ok(Duration::from_secs(env_parse(
+        "PROCESS_WATCHDOG_SECONDS",
+        180_u64,
+    )?))
+}
+
+fn with_recovery_watchdog<T>(
+    timeout: Duration,
+    recover: impl FnOnce(&ProcessWatchdog) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let watchdog = ProcessWatchdog::start(timeout, Arc::new(ProducerDiagnostics::default()))?;
+    let result = recover(&watchdog);
+    watchdog.stop();
+    result
 }
 
 fn publish_global_shutdown(shutdown: &watch::Sender<bool>, watchdog: &ProcessWatchdog) -> bool {
@@ -1301,10 +1450,21 @@ async fn main() -> anyhow::Result<()> {
     let spool_dir = PathBuf::from(env_string("SPOOL_DIR", "/data/monday/spool/binance-lob"));
     std::fs::create_dir_all(&spool_dir)?;
     let _spool_lock = SpoolLock::acquire(&spool_dir)?;
-    ensure_startup_spool_ready(&spool_dir)?;
-    let mut config = Arc::new(Config::from_env().await?);
     let producer_diagnostics = Arc::new(ProducerDiagnostics::default());
-    let watchdog = ProcessWatchdog::start(config.process_watchdog_timeout, producer_diagnostics)?;
+    let watchdog = ProcessWatchdog::start(process_watchdog_timeout()?, producer_diagnostics)?;
+    let startup = async {
+        ensure_startup_spool_ready(&spool_dir)?;
+        Config::from_env().await
+    }
+    .await;
+    let mut config = match startup {
+        Ok(config) => Arc::new(config),
+        Err(error) => {
+            watchdog.stop();
+            return Err(error);
+        }
+    };
+    watchdog.mark_data();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let upload_task = tokio::spawn(upload_loop(config.clone(), shutdown_rx.clone()));
     let shutdown_signal = tokio::spawn(wait_for_signal(shutdown_tx.clone(), watchdog.clone()));
@@ -1363,8 +1523,14 @@ async fn refresh_catalog_loop(
             config.with_catalog(catalog.clone())?;
             Ok(catalog)
         }) {
-            Ok(catalog) => { if updates.send(Some(catalog)).is_err() { break; } }
-            Err(error) => warn!(error = %error, "catalog refresh failed; current capture continues"),
+            Ok(catalog) => {
+                if updates.send(Some(catalog)).is_err() {
+                    break;
+                }
+            }
+            Err(error) => {
+                warn!(error = %error, "catalog refresh failed; current capture continues")
+            }
         }
     }
 }
@@ -1478,9 +1644,12 @@ fn recover_parts_only() -> anyhow::Result<()> {
         zstd_timeout: Duration::from_secs(required_env_parse("ZSTD_TIMEOUT_SECONDS")?),
         stream_types: expected_stream_types,
     };
-    let recovery_batches = prepare_recovery_batches(&base_config, &parts, &nonempty_parts)?;
-    remove_recovery_temporaries(&temporaries)?;
-    let recovered = recover_recovery_batches(recovery_batches)?;
+    let recovered = with_recovery_watchdog(process_watchdog_timeout()?, |watchdog| {
+        let recovery_batches = prepare_recovery_batches(&base_config, &parts, &nonempty_parts)?;
+        remove_recovery_temporaries(&temporaries)?;
+        watchdog.mark_data();
+        recover_recovery_batches(recovery_batches, || watchdog.mark_data())
+    })?;
     anyhow::ensure!(
         recovered.len() == nonempty_parts.len()
             && files_with_suffix(&spool_dir, ".jsonl.part")?.is_empty()
@@ -1525,10 +1694,12 @@ fn prepare_recovery_batches(
 
 fn recover_recovery_batches(
     batches: Vec<(SegmentConfig, Vec<PathBuf>)>,
+    mut progress: impl FnMut(),
 ) -> anyhow::Result<Vec<SegmentArtifacts>> {
     let mut recovered = Vec::new();
     for (config, parts) in batches {
         recovered.extend(recover_parts_from_paths(&config, &parts)?);
+        progress();
     }
     Ok(recovered)
 }
@@ -2207,6 +2378,18 @@ async fn run_session(
     let expected_rotation_producers = expected_shards
         .checked_add(snapshot_producers)
         .context("rotation producer count overflow")?;
+    let rotation_producers = (0..expected_rotation_producers)
+        .map(|id| {
+            RotationProducer::shared(
+                id,
+                if id < expected_shards {
+                    "websocket"
+                } else {
+                    "snapshot"
+                },
+            )
+        })
+        .collect::<Vec<_>>();
     let expected_streams = stream_shards
         .iter()
         .map(|shard| shard.streams.len())
@@ -2227,19 +2410,22 @@ async fn run_session(
     let snapshot_rate_limiter = snapshot_rate_limiter(config.snapshot_requests_per_second);
     for (producer_id, shard) in stream_shards.into_iter().enumerate() {
         let stall_timeout = shard.stall_timeout(config.stall_timeout);
-        tasks.spawn(receive_url(
-            config.market,
-            shard,
-            sender.clone(),
-            stream_connected_tx.clone(),
-            session_stop_rx.clone(),
-            stall_timeout,
-            config.stall_timeout,
-            SUBSCRIPTION_PROOF_TIMEOUT,
-            watchdog.clone(),
-            producer_id,
-            rotation_pause_rx.clone(),
-            rotation_resume_rx.clone(),
+        tasks.spawn(ROTATION_PRODUCER.scope(
+            rotation_producers[producer_id].clone(),
+            receive_url(
+                config.market,
+                shard,
+                sender.clone(),
+                stream_connected_tx.clone(),
+                session_stop_rx.clone(),
+                stall_timeout,
+                config.stall_timeout,
+                SUBSCRIPTION_PROOF_TIMEOUT,
+                watchdog.clone(),
+                producer_id,
+                rotation_pause_rx.clone(),
+                rotation_resume_rx.clone(),
+            ),
         ));
     }
     for (index, (symbols, subscription)) in snapshot_shards
@@ -2256,19 +2442,22 @@ async fn run_session(
                 "snapshot producer catalog contains duplicate symbol {symbol}"
             );
         }
-        tasks.spawn(produce_snapshots_after_streams_connect(
-            config.clone(),
-            sender.clone(),
-            session_stop_rx.clone(),
-            subscription,
-            expected_shards,
-            expected_shards + index,
-            rotation_pause_rx.clone(),
-            rotation_resume_rx.clone(),
-            symbols,
-            resync_rx,
-            index == 0,
-            snapshot_rate_limiter.clone(),
+        tasks.spawn(ROTATION_PRODUCER.scope(
+            rotation_producers[expected_shards + index].clone(),
+            produce_snapshots_after_streams_connect(
+                config.clone(),
+                sender.clone(),
+                session_stop_rx.clone(),
+                subscription,
+                expected_shards,
+                expected_shards + index,
+                rotation_pause_rx.clone(),
+                rotation_resume_rx.clone(),
+                symbols,
+                resync_rx,
+                index == 0,
+                snapshot_rate_limiter.clone(),
+            ),
         ));
     }
     let mut states = active_symbols
@@ -2449,6 +2638,11 @@ async fn run_session(
                     break;
                 }
             };
+            for producer in &rotation_producers {
+                producer
+                    .requested_epoch
+                    .store(rotation_epoch, Ordering::Relaxed);
+            }
             if rotation_pause_tx.send(rotation_epoch).is_err() {
                 failure = Some(SessionFailure::new(anyhow::anyhow!(
                     "collector producers stopped before segment rotation"
@@ -2468,6 +2662,7 @@ async fn run_session(
                 expected_rotation_producers,
                 rotation_epoch,
                 Some(&watchdog),
+                &rotation_producers,
             )
             .await
             {
@@ -3284,11 +3479,16 @@ async fn await_rotation_barriers(
     expected_producers: usize,
     epoch: u64,
     watchdog: Option<&ProcessWatchdog>,
+    rotation_producers: &[Arc<RotationProducer>],
 ) -> anyhow::Result<RotationBarrierResult> {
     let acknowledgement_timeout = config
         .stall_timeout
         .max(SUBSCRIPTION_PROOF_TIMEOUT.saturating_add(Duration::from_secs(1)));
-    let deadline = tokio::time::Instant::now() + acknowledgement_timeout;
+    let started = tokio::time::Instant::now();
+    let deadline = started + acknowledgement_timeout;
+    let queue_at_pause = receiver.len();
+    let mut drained_events = 0_u64;
+    let mut processing_elapsed = Duration::ZERO;
     let mut acknowledged = BTreeSet::new();
     let mut initial_snapshots_complete = 0_usize;
     let mut resync_requested = false;
@@ -3330,8 +3530,14 @@ async fn await_rotation_barriers(
             }
             _ = tokio::time::sleep_until(deadline) => {
                 return Err(anyhow::anyhow!(
-                    "collector producers did not acknowledge segment rotation epoch {epoch} within {}s",
-                    acknowledgement_timeout.as_secs()
+                    "collector producers did not acknowledge segment rotation epoch {epoch} within {}s; elapsed_ms={} queue_at_pause={} queue_remaining={} drained_events={} processing_elapsed_ms={} details={}",
+                    acknowledgement_timeout.as_secs(),
+                    started.elapsed().as_millis(),
+                    queue_at_pause,
+                    receiver.len(),
+                    drained_events,
+                    processing_elapsed.as_millis(),
+                    rotation_timeout_details(expected_producers, &acknowledged, rotation_producers)
                 ));
             }
         };
@@ -3352,11 +3558,15 @@ async fn await_rotation_barriers(
                     acknowledged.insert(producer_id),
                     "duplicate rotation barrier from producer {producer_id} for epoch {epoch}"
                 );
+                if let Some(producer) = rotation_producers.get(producer_id) {
+                    producer.observed_epoch.store(epoch, Ordering::Relaxed);
+                }
                 if let Some(watchdog) = watchdog {
                     watchdog.mark_processed();
                 }
             }
             event => {
+                let processing_started = Instant::now();
                 let action = process_event(
                     config,
                     segment,
@@ -3366,6 +3576,8 @@ async fn await_rotation_barriers(
                     event,
                     process_state,
                 )?;
+                drained_events += 1;
+                processing_elapsed += processing_started.elapsed();
                 if let Some(watchdog) = watchdog {
                     watchdog.mark_processed();
                 }
@@ -3804,10 +4016,44 @@ async fn send_stream_event(
     event: Event,
     shutdown: &mut watch::Receiver<bool>,
 ) -> anyhow::Result<Option<TaskExit>> {
-    match send_or_shutdown(sender, event, shutdown).await? {
+    match send_producer_event(sender, event, shutdown).await? {
         SendOutcome::Sent => Ok(None),
         SendOutcome::Shutdown(event) => Ok(Some(TaskExit::Stopped(Some(event)))),
     }
+}
+
+async fn send_producer_event(
+    sender: &mpsc::Sender<Event>,
+    event: Event,
+    shutdown: &mut watch::Receiver<bool>,
+) -> anyhow::Result<SendOutcome<Event>> {
+    in_rotation_phase(
+        RotationPhase::EventSend,
+        send_or_shutdown(sender, event, shutdown),
+    )
+    .await
+}
+
+async fn write_subscription_proof<E>(
+    write: impl Future<Output = Result<(), E>>,
+    deadline: tokio::time::Instant,
+    shutdown: &mut watch::Receiver<bool>,
+    rotation_pause: &mut watch::Receiver<u64>,
+) -> anyhow::Result<ProducerWait<anyhow::Result<()>>>
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    wait_for_rotation_or_shutdown(
+        in_rotation_phase(RotationPhase::ProofWrite, async {
+            tokio::time::timeout_at(deadline, write)
+                .await
+                .context("websocket subscription proof request timed out")?
+                .map_err(anyhow::Error::from)
+        }),
+        shutdown,
+        rotation_pause,
+    )
+    .await
 }
 
 async fn acknowledge_rotation_pause(
@@ -3823,6 +4069,7 @@ async fn acknowledge_rotation_pause(
         return Ok(None);
     }
     *last_pause_epoch = epoch;
+    let _phase = rotation_phase(RotationPhase::BarrierSend);
     // The controller waits for every marker before setting the next boundary.
     match send_or_shutdown(
         sender,
@@ -3834,6 +4081,10 @@ async fn acknowledge_rotation_pause(
         SendOutcome::Sent => {}
         SendOutcome::Shutdown(event) => return Ok(Some(TaskExit::Stopped(Some(event)))),
     }
+    let _ = ROTATION_PRODUCER.try_with(|producer| {
+        producer.enqueued_epoch.store(epoch, Ordering::Relaxed);
+    });
+    let _phase = rotation_phase(RotationPhase::Resume);
     loop {
         if *rotation_resume.borrow_and_update() >= epoch {
             return Ok(None);
@@ -3894,8 +4145,24 @@ async fn wait_for_snapshot_rate_slot(
     shutdown: &mut watch::Receiver<bool>,
     rotation_pause: &mut watch::Receiver<u64>,
 ) -> anyhow::Result<ProducerWait<()>> {
-    let mut limiter = rate_limiter.lock().await;
-    match wait_for_rotation_or_shutdown(limiter.tick(), shutdown, rotation_pause).await? {
+    let mut limiter = match wait_for_rotation_or_shutdown(
+        in_rotation_phase(RotationPhase::RateLock, rate_limiter.lock()),
+        shutdown,
+        rotation_pause,
+    )
+    .await?
+    {
+        ProducerWait::Ready(limiter) => limiter,
+        ProducerWait::PauseRequested => return Ok(ProducerWait::PauseRequested),
+        ProducerWait::Stopped => return Ok(ProducerWait::Stopped),
+    };
+    match wait_for_rotation_or_shutdown(
+        in_rotation_phase(RotationPhase::RateTick, limiter.tick()),
+        shutdown,
+        rotation_pause,
+    )
+    .await?
+    {
         ProducerWait::Ready(_) => Ok(ProducerWait::Ready(())),
         ProducerWait::PauseRequested => Ok(ProducerWait::PauseRequested),
         ProducerWait::Stopped => Ok(ProducerWait::Stopped),
@@ -3983,7 +4250,10 @@ async fn receive_url(
             return Ok(exit);
         }
         let connection = match wait_for_rotation_or_shutdown(
-            tokio::time::timeout(Duration::from_secs(20), connect_async(&shard.url)),
+            in_rotation_phase(
+                RotationPhase::Connect,
+                tokio::time::timeout(Duration::from_secs(20), connect_async(&shard.url)),
+            ),
             &mut shutdown,
             &mut rotation_pause,
         )
@@ -4060,45 +4330,73 @@ async fn receive_url(
             return Ok(exit);
         }
 
-        if let Err(error) = websocket
-            .send(Message::Text(
+        let mut subscription_proof_deadline =
+            tokio::time::Instant::now() + subscription_proof_timeout;
+        let proof_write = write_subscription_proof(
+            websocket.send(Message::Text(
                 json!({"method":"LIST_SUBSCRIPTIONS","id":SUBSCRIPTION_PROOF_ID})
                     .to_string()
                     .into(),
-            ))
-            .await
-        {
-            if !coverage_announced {
-                return Err(error.into());
+            )),
+            subscription_proof_deadline,
+            &mut shutdown,
+            &mut rotation_pause,
+        )
+        .await?;
+        match proof_write {
+            ProducerWait::Ready(Ok(())) => {}
+            ProducerWait::Ready(Err(error)) => {
+                if !coverage_announced {
+                    return Err(error);
+                }
+                warn!(error = %bounded_log_error(&error), "websocket subscription proof request failed");
+                if let Some(exit) = wait_for_stream_reconnect(
+                    &sender,
+                    producer_id,
+                    &mut rotation_pause,
+                    &mut rotation_resume,
+                    &mut last_pause_epoch,
+                    &mut shutdown,
+                    &mut reconnect_backoff,
+                )
+                .await?
+                {
+                    return Ok(exit);
+                }
+                continue;
             }
-            warn!(error = %error, "websocket subscription proof request failed");
-            if let Some(exit) = wait_for_stream_reconnect(
-                &sender,
-                producer_id,
-                &mut rotation_pause,
-                &mut rotation_resume,
-                &mut last_pause_epoch,
-                &mut shutdown,
-                &mut reconnect_backoff,
-            )
-            .await?
-            {
-                return Ok(exit);
+            ProducerWait::PauseRequested => {
+                // A canceled Sink send can leave a partial frame. Never reuse this socket.
+                drop(websocket);
+                if let Some(exit) = acknowledge_rotation_pause(
+                    producer_id,
+                    &sender,
+                    &mut rotation_pause,
+                    &mut rotation_resume,
+                    &mut last_pause_epoch,
+                    &mut shutdown,
+                )
+                .await?
+                {
+                    return Ok(exit);
+                }
+                continue;
             }
-            continue;
+            ProducerWait::Stopped => return Ok(TaskExit::Stopped(None)),
         }
 
         let reconnecting = coverage_announced;
         let mut reconnect_confirmed = !reconnecting;
-        let mut subscription_proof_deadline =
-            tokio::time::Instant::now() + subscription_proof_timeout;
         let mut proof_failure = None;
         let mut proof_events = Vec::new();
         loop {
             let message = match wait_for_rotation_or_shutdown(
-                receive_before_subscription_proof_deadline(
-                    subscription_proof_deadline,
-                    websocket.next(),
+                in_rotation_phase(
+                    RotationPhase::ProofRead,
+                    receive_before_subscription_proof_deadline(
+                        subscription_proof_deadline,
+                        websocket.next(),
+                    ),
                 ),
                 &mut shutdown,
                 &mut rotation_pause,
@@ -4181,7 +4479,7 @@ async fn receive_url(
                     }
                     for event in proof_events.drain(..) {
                         watchdog.record_queue_health(QueueHealth::from_sender(&sender));
-                        match send_or_shutdown(&sender, event, &mut shutdown).await? {
+                        match send_producer_event(&sender, event, &mut shutdown).await? {
                             SendOutcome::Sent => {
                                 watchdog.mark_enqueued_for(producer_id);
                                 watchdog.record_queue_health(QueueHealth::from_sender(&sender));
@@ -4209,7 +4507,7 @@ async fn receive_url(
                     watchdog.record_queue_health(QueueHealth::from_sender(&sender));
                     match receive_before_subscription_proof_deadline(
                         subscription_proof_deadline,
-                        send_or_shutdown(&sender, event, &mut shutdown),
+                        send_producer_event(&sender, event, &mut shutdown),
                     )
                     .await??
                     {
@@ -4290,12 +4588,12 @@ async fn receive_url(
                     changed.context("segment rotation controller stopped before producer pause")?;
                     continue;
                 }
-                message = async {
+                message = in_rotation_phase(RotationPhase::MarketRead, async {
                     match reconnect_frame_deadline {
                         Some(deadline) => tokio::time::timeout_at(deadline, websocket.next()).await,
                         None => tokio::time::timeout(stall_timeout, websocket.next()).await,
                     }
-                } => match message {
+                }) => match message {
                     Ok(Some(Ok(message))) => message,
                     Ok(Some(Err(error))) => break format!("websocket receive failed: {error}"),
                     Ok(None) => break "websocket closed".into(),
@@ -4333,7 +4631,7 @@ async fn receive_url(
                     reconnect_frame_deadline = None;
                 }
                 watchdog.record_queue_health(QueueHealth::from_sender(&sender));
-                match send_or_shutdown(&sender, event, &mut shutdown).await? {
+                match send_producer_event(&sender, event, &mut shutdown).await? {
                     SendOutcome::Sent => {
                         watchdog.mark_enqueued_for(producer_id);
                         watchdog.record_queue_health(QueueHealth::from_sender(&sender));
@@ -4437,7 +4735,7 @@ async fn produce_snapshots_after_streams_connect(
             changed = rotation_pause.changed() => {
                 changed.context("segment rotation controller stopped before snapshot producer pause")?;
             }
-            connected = stream_connected.recv() => {
+            connected = in_rotation_phase(RotationPhase::SnapshotIdle, stream_connected.recv()) => {
                 shards.push(connected.context("websocket producer stopped before connecting")?);
             }
         }
@@ -4446,7 +4744,7 @@ async fn produce_snapshots_after_streams_connect(
     // only wait on the same connection notifications before pulling snapshots.
     if announce_coverage {
         shards.sort();
-        match send_or_shutdown(
+        match send_producer_event(
             &sender,
             Event::StreamCoverageVerified { shards },
             &mut shutdown,
@@ -4750,7 +5048,10 @@ async fn send_snapshot_request(
             ProducerWait::PauseRequested => continue,
         }
         match wait_for_rotation_or_shutdown(
-            fetch_snapshot_attempt(client, config, &request.symbol, attempt),
+            in_rotation_phase(
+                RotationPhase::SnapshotFetch,
+                fetch_snapshot_attempt(client, config, &request.symbol, attempt),
+            ),
             shutdown,
             rotation_pause,
         )
@@ -4769,7 +5070,7 @@ async fn send_snapshot_request(
                         symbol: request.symbol.clone(),
                         reason: error.to_string(),
                     };
-                    return match send_or_shutdown(sender, event, shutdown).await? {
+                    return match send_producer_event(sender, event, shutdown).await? {
                         SendOutcome::Sent => Ok(None),
                         SendOutcome::Shutdown(event) => Ok(Some(TaskExit::Stopped(Some(event)))),
                     };
@@ -4788,7 +5089,7 @@ async fn send_snapshot_request(
             symbol: request.symbol.clone(),
             reason: "one-sided initial snapshot is not replay-complete".to_owned(),
         };
-        return match send_or_shutdown(sender, event, shutdown).await? {
+        return match send_producer_event(sender, event, shutdown).await? {
             SendOutcome::Sent => Ok(None),
             SendOutcome::Shutdown(event) => Ok(Some(TaskExit::Stopped(Some(event)))),
         };
@@ -4801,7 +5102,7 @@ async fn send_snapshot_request(
         request_started_at_ns: started,
         snapshot,
     };
-    match send_or_shutdown(sender, event, shutdown).await? {
+    match send_producer_event(sender, event, shutdown).await? {
         SendOutcome::Sent => Ok(None),
         SendOutcome::Shutdown(event) => Ok(Some(TaskExit::Stopped(Some(event)))),
     }
@@ -4844,7 +5145,7 @@ async fn produce_snapshots(
             return Ok(exit);
         }
     }
-    match send_or_shutdown(&sender, Event::InitialSnapshotsComplete, &mut shutdown).await? {
+    match send_producer_event(&sender, Event::InitialSnapshotsComplete, &mut shutdown).await? {
         SendOutcome::Sent => {}
         SendOutcome::Shutdown(event) => return Ok(TaskExit::Stopped(Some(event))),
     }
@@ -4870,7 +5171,7 @@ async fn produce_snapshots(
             changed = rotation_pause.changed() => {
                 changed.context("segment rotation controller stopped before snapshot producer pause")?;
             }
-            requests = resync_requests.recv() => {
+            requests = in_rotation_phase(RotationPhase::SnapshotIdle, resync_requests.recv()) => {
                 for request in requests? {
                     if let Some(exit) = send_snapshot_request(
                         &client,
@@ -6037,7 +6338,9 @@ mod tests {
         .unwrap();
         assert!(recovery_session_groups(&[parts[0].clone(), parts[1].clone(), repeated]).is_err());
         let batches = prepare_recovery_batches(&base_config, &parts, &parts).unwrap();
-        let artifacts = recover_recovery_batches(batches).unwrap();
+        let mut progress_count = 0;
+        let artifacts = recover_recovery_batches(batches, || progress_count += 1).unwrap();
+        assert_eq!(progress_count, 3);
         assert_eq!(artifacts.len(), parts.len());
         let recovered_sessions = artifacts
             .iter()
@@ -7059,11 +7362,13 @@ mod tests {
         let manifest_sha256 = sha256_file(&fixture.manifest).unwrap();
         let mut fake = FakeOss::default();
 
-        let segment =
-            upload_one_with(&dirs.config(), &fixture.manifest, false, &mut |command, timeout| {
-                fake.run(&dirs.bucket, command, timeout)
-            })
-            .unwrap();
+        let segment = upload_one_with(
+            &dirs.config(),
+            &fixture.manifest,
+            false,
+            &mut |command, timeout| fake.run(&dirs.bucket, command, timeout),
+        )
+        .unwrap();
 
         assert!(!segment.retried);
         assert_eq!(fake.uploads, 3);
@@ -7137,9 +7442,12 @@ mod tests {
             corrupt_segment: Some("1700000000000000000".into()),
         };
 
-        let error = upload_one_with(&dirs.config(), &fixture.manifest, false, &mut |command, timeout| {
-            fake.run(&dirs.bucket, command, timeout)
-        })
+        let error = upload_one_with(
+            &dirs.config(),
+            &fixture.manifest,
+            false,
+            &mut |command, timeout| fake.run(&dirs.bucket, command, timeout),
+        )
         .unwrap_err();
 
         assert!(error.to_string().contains("readback verification"));
@@ -7156,9 +7464,12 @@ mod tests {
         fixture.seed_remote(&dirs.bucket, b"different-remote-bytes");
         let mut fake = FakeOss::default();
 
-        let error = upload_one_with(&dirs.config(), &fixture.manifest, false, &mut |command, timeout| {
-            fake.run(&dirs.bucket, command, timeout)
-        })
+        let error = upload_one_with(
+            &dirs.config(),
+            &fixture.manifest,
+            false,
+            &mut |command, timeout| fake.run(&dirs.bucket, command, timeout),
+        )
         .unwrap_err();
 
         assert!(error.to_string().contains("conflicts"));
@@ -7178,11 +7489,13 @@ mod tests {
         fixture.seed_remote(&dirs.bucket, b"segment-bytes");
         let mut fake = FakeOss::default();
 
-        let segment =
-            upload_one_with(&dirs.config(), &fixture.manifest, false, &mut |command, timeout| {
-                fake.run(&dirs.bucket, command, timeout)
-            })
-            .unwrap();
+        let segment = upload_one_with(
+            &dirs.config(),
+            &fixture.manifest,
+            false,
+            &mut |command, timeout| fake.run(&dirs.bucket, command, timeout),
+        )
+        .unwrap();
 
         assert!(segment.retried);
         assert_eq!(fake.uploads, 0);
@@ -7337,7 +7650,6 @@ mod tests {
             max_pending_diffs: 100,
             stall_timeout: Duration::from_secs(60),
             sync_timeout: Duration::from_secs(120),
-            process_watchdog_timeout: Duration::from_secs(180),
             snapshot_retry_attempts: 3,
             rest_base,
             oss_bucket: "bucket".into(),
@@ -7598,12 +7910,17 @@ mod tests {
         usdm_config.ws_shard_size = 25;
         let usdm = usdm_config.stream_shards();
         assert_eq!(usdm.len(), 4);
-        assert!(usdm
-            .iter()
-            .all(|shard| shard.url.starts_with("wss://fstream.binance.com/public/stream")));
-        assert_eq!(usdm.iter().map(|shard| shard.streams.len()).sum::<usize>(), 100);
+        assert!(usdm.iter().all(|shard| shard
+            .url
+            .starts_with("wss://fstream.binance.com/public/stream")));
         assert_eq!(
-            usdm.iter().map(|shard| shard.streams.len()).collect::<Vec<_>>(),
+            usdm.iter().map(|shard| shard.streams.len()).sum::<usize>(),
+            100
+        );
+        assert_eq!(
+            usdm.iter()
+                .map(|shard| shard.streams.len())
+                .collect::<Vec<_>>(),
             [25, 25, 25, 25]
         );
         assert!(usdm.iter().all(|shard| {
@@ -11845,6 +12162,233 @@ mod tests {
     }
 
     #[test]
+    fn process_watchdog_trips_stalled_consumer_with_fresh_arrivals() {
+        let watchdog = armed_watchdog();
+        watchdog
+            .inner
+            .last_processed_ms
+            .store(1_000, Ordering::Relaxed);
+        watchdog
+            .inner
+            .last_data_ms
+            .store(181_000, Ordering::Relaxed);
+        assert!(!watchdog.try_begin_exit_at(181_000, Duration::from_secs(180)));
+        assert!(watchdog.try_begin_exit_at(181_001, Duration::from_secs(180)));
+        assert_eq!(watchdog.state(), ProcessWatchdogState::Firing);
+    }
+
+    #[test]
+    fn process_watchdog_trips_before_first_event_is_consumed() {
+        let watchdog = armed_watchdog();
+        watchdog.reset_session_diagnostics(&[]);
+        watchdog
+            .inner
+            .consumer_started_ms
+            .store(1_000, Ordering::Relaxed);
+        watchdog
+            .inner
+            .last_data_ms
+            .store(181_000, Ordering::Relaxed);
+        assert_eq!(
+            watchdog.inner.last_processed_ms.load(Ordering::Relaxed),
+            UNKNOWN_ELAPSED_MS
+        );
+        assert!(!watchdog.try_begin_exit_at(181_000, Duration::from_secs(180)));
+        assert!(watchdog.try_begin_exit_at(181_001, Duration::from_secs(180)));
+    }
+
+    #[test]
+    fn process_watchdog_accepts_progress_but_still_trips_arrival_silence() {
+        let watchdog = armed_watchdog();
+        watchdog
+            .inner
+            .last_data_ms
+            .store(181_000, Ordering::Relaxed);
+        watchdog
+            .inner
+            .last_processed_ms
+            .store(181_000, Ordering::Relaxed);
+        assert!(!watchdog.try_begin_exit_at(181_001, Duration::from_secs(180)));
+        watchdog.inner.last_data_ms.store(1_000, Ordering::Relaxed);
+        assert!(watchdog.try_begin_exit_at(181_001, Duration::from_secs(180)));
+    }
+
+    #[test]
+    fn process_watchdog_shutdown_disarms_the_consumer_deadline() {
+        let watchdog = armed_watchdog();
+        watchdog
+            .inner
+            .last_processed_ms
+            .store(1_000, Ordering::Relaxed);
+        watchdog
+            .inner
+            .last_data_ms
+            .store(181_000, Ordering::Relaxed);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        assert!(publish_global_shutdown(&shutdown_tx, &watchdog));
+        assert!(*shutdown_rx.borrow());
+        assert!(!watchdog.try_begin_exit_at(181_001, Duration::from_secs(180)));
+    }
+
+    #[test]
+    fn process_watchdog_recovery_stops_after_success_and_failure() {
+        for fail in [false, true] {
+            let mut observed = None;
+            let result = with_recovery_watchdog(Duration::from_secs(180), |watchdog| {
+                observed = Some(watchdog.clone());
+                assert_eq!(watchdog.state(), ProcessWatchdogState::Armed);
+                assert_eq!(
+                    watchdog.inner.consumer_started_ms.load(Ordering::Relaxed),
+                    UNKNOWN_ELAPSED_MS
+                );
+                if fail {
+                    anyhow::bail!("recovery failed closed");
+                }
+                Ok(17)
+            });
+            assert_eq!(observed.unwrap().state(), ProcessWatchdogState::Stopped);
+            if fail {
+                assert_eq!(result.unwrap_err().to_string(), "recovery failed closed");
+            } else {
+                assert_eq!(result.unwrap(), 17);
+            }
+        }
+    }
+
+    #[test]
+    fn process_watchdog_recovery_progress_does_not_require_a_consumer() {
+        let watchdog = armed_watchdog();
+        watchdog
+            .inner
+            .last_data_ms
+            .store(181_000, Ordering::Relaxed);
+        assert!(!watchdog.try_begin_exit_at(181_001, Duration::from_secs(180)));
+        assert!(watchdog.try_begin_exit_at(361_001, Duration::from_secs(180)));
+    }
+
+    // Run the exit path in a child so exit(75) cannot terminate the test runner.
+    #[test]
+    fn process_watchdog_exit_child() {
+        let Ok(mode) = env::var("MONDAY_WATCHDOG_TEST_CHILD") else {
+            return;
+        };
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::ERROR)
+            .with_ansi(false)
+            .without_time()
+            .init();
+        if mode == "recovery" {
+            let _: anyhow::Result<()> = with_recovery_watchdog(Duration::from_millis(40), |_| {
+                // Recovery has not returned and cannot refresh progress.
+                let (_sender, receiver) = std::sync::mpsc::channel::<()>();
+                receiver.recv().unwrap();
+                Ok(())
+            });
+        } else {
+            let shards = vec![
+                StreamShard {
+                    url: "wss://first".into(),
+                    streams: BTreeSet::from(["btcusdt@trade".into()]),
+                },
+                StreamShard {
+                    url: "wss://second".into(),
+                    streams: BTreeSet::from(["ethusdt@trade".into()]),
+                },
+            ];
+            let watchdog = ProcessWatchdog::start(
+                Duration::from_millis(40),
+                Arc::new(ProducerDiagnostics::new(&shards)),
+            )
+            .unwrap();
+            watchdog.reset_session_diagnostics(&shards);
+            if mode == "consumer" {
+                watchdog.mark_processed();
+            }
+            loop {
+                for producer_id in 0..shards.len() {
+                    watchdog.mark_data_for(producer_id);
+                    watchdog.mark_enqueued_for(producer_id);
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        panic!("watchdog did not terminate the stalled process");
+    }
+
+    fn watchdog_child_output(mode: &str) -> std::process::Output {
+        // nosemgrep: rust.lang.security.current-exe.current-exe
+        let test_binary = env::current_exe().unwrap();
+        let mut child = Command::new(test_binary)
+            .args([
+                "--exact",
+                "tests::process_watchdog_exit_child",
+                "--nocapture",
+            ])
+            .env("MONDAY_WATCHDOG_TEST_CHILD", mode)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if child.try_wait().unwrap().is_some() {
+                return child.wait_with_output().unwrap();
+            }
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                let output = child.wait_with_output().unwrap();
+                panic!("watchdog child {mode} exceeded its deadline: {output:?}");
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn process_watchdog_exits_75_while_recovery_is_blocked() {
+        let output = watchdog_child_output("recovery");
+        assert_eq!(output.status.code(), Some(75));
+        assert!(String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("process watchdog exiting after market-data stall"));
+    }
+
+    #[test]
+    fn process_watchdog_flushes_all_producer_diagnostics_before_exit_75() {
+        for mode in ["consumer", "first-event"] {
+            let output = watchdog_child_output(mode);
+            assert_eq!(output.status.code(), Some(75));
+            let logs = String::from_utf8(output.stdout).unwrap();
+            assert!(
+                logs.contains("process watchdog exiting after market-data stall"),
+                "{logs}"
+            );
+            assert_eq!(
+                logs.matches("process watchdog producer diagnostic").count(),
+                2,
+                "{logs}"
+            );
+            for expected in [
+                "producer_id=0",
+                "producer_id=1",
+                "wss://first",
+                "wss://second",
+                "btcusdt@trade",
+                "ethusdt@trade",
+            ] {
+                assert!(logs.contains(expected), "missing {expected}: {logs}");
+            }
+            assert!(
+                logs.contains(if mode == "consumer" {
+                    "processed_age_ms=Some("
+                } else {
+                    "processed_age_ms=None"
+                }),
+                "{logs}"
+            );
+        }
+    }
+
+    #[test]
     fn producer_watchdog_diagnostics_identify_stale_producer() {
         let shards = vec![
             StreamShard {
@@ -12434,6 +12978,7 @@ mod tests {
         assert_eq!(parts.len(), 1);
         let recovered = recover_recovery_batches(
             prepare_recovery_batches(&config.segment_config(), &parts, &parts).unwrap(),
+            || {},
         )
         .unwrap();
         assert_eq!(recovered.len(), 1);
@@ -13127,6 +13672,7 @@ mod tests {
                 1,
                 1,
                 None,
+                &[],
             )
             .await
             .unwrap(),
@@ -13220,6 +13766,7 @@ mod tests {
                 1,
                 1,
                 None,
+                &[],
             ),
         )
         .await
@@ -13288,6 +13835,7 @@ mod tests {
                 1,
                 1,
                 None,
+                &[],
             ),
         )
         .await
@@ -13475,9 +14023,8 @@ mod tests {
 
     #[tokio::test]
     async fn scheduled_finalizer_error_is_fail_closed() {
-        let finalizer = spawn_segment_finalizer(|| {
-            Err(anyhow::anyhow!("scheduled finalizer test failure"))
-        });
+        let finalizer =
+            spawn_segment_finalizer(|| Err(anyhow::anyhow!("scheduled finalizer test failure")));
         let error = collect_segment_finalizer(finalizer)
             .await
             .expect_err("scheduled finalizer errors must fail closed");
@@ -13554,5 +14101,305 @@ mod tests {
             !segment_due_at(50 * minute_ns, 59 * minute_ns + 58 * 1_000_000_000, 600).unwrap()
         );
         assert!(segment_due_at(50 * minute_ns, 60 * minute_ns, 600).unwrap());
+    }
+    async fn wait_for_rotation_phase(producer: &RotationProducer, phase: RotationPhase) {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while producer.phase.load(Ordering::Relaxed) != phase as u8 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("producer never entered the blocking operation");
+    }
+
+    #[tokio::test]
+    async fn rotation_pause_and_shutdown_interrupt_contended_rate_lock_without_consuming_tick() {
+        for shutdown_requested in [false, true] {
+            let limiter = snapshot_rate_limiter(0.1);
+            let mut held = limiter.lock().await;
+            held.tick().await;
+            let (stop_tx, mut stop_rx) = watch::channel(false);
+            let (pause_tx, mut pause_rx) = watch::channel(0_u64);
+            let producer = RotationProducer::shared(0, "snapshot");
+            let task_limiter = limiter.clone();
+            let task = tokio::spawn(ROTATION_PRODUCER.scope(producer.clone(), async move {
+                wait_for_snapshot_rate_slot(&task_limiter, &mut stop_rx, &mut pause_rx).await
+            }));
+            wait_for_rotation_phase(&producer, RotationPhase::RateLock).await;
+            if shutdown_requested {
+                stop_tx.send(true).unwrap();
+            } else {
+                pause_tx.send(1).unwrap();
+            }
+            let result = tokio::time::timeout(Duration::from_secs(1), task)
+                .await
+                .expect("lock waiter ignored pause or shutdown while another task held the lock")
+                .unwrap()
+                .unwrap();
+            assert!(matches!(result, ProducerWait::Stopped) == shutdown_requested);
+            assert!(matches!(result, ProducerWait::PauseRequested) == !shutdown_requested);
+            // The holder still owns the lock. Cancellation neither takes it nor consumes its next slot.
+            assert!(tokio::time::timeout(Duration::from_millis(20), held.tick())
+                .await
+                .is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn rotation_pause_and_shutdown_interrupt_partial_subscription_write() {
+        use tokio::io::AsyncReadExt;
+        for shutdown_requested in [false, true] {
+            let (client, mut peer) = tokio::io::duplex(1);
+            let mut websocket = tokio_tungstenite::WebSocketStream::from_raw_socket(
+                client,
+                tokio_tungstenite::tungstenite::protocol::Role::Client,
+                None,
+            )
+            .await;
+            let (stop_tx, mut stop_rx) = watch::channel(false);
+            let (pause_tx, mut pause_rx) = watch::channel(0_u64);
+            let producer = RotationProducer::shared(0, "websocket");
+            let task = tokio::spawn(ROTATION_PRODUCER.scope(producer.clone(), async move {
+                let result = write_subscription_proof(
+                    websocket.send(Message::Text("subscription-proof".into())),
+                    tokio::time::Instant::now() + Duration::from_secs(20),
+                    &mut stop_rx,
+                    &mut pause_rx,
+                )
+                .await;
+                // Match receive_url: discard a socket whose frame was only partly written.
+                drop(websocket);
+                result
+            }));
+            wait_for_rotation_phase(&producer, RotationPhase::ProofWrite).await;
+            if shutdown_requested {
+                stop_tx.send(true).unwrap();
+            } else {
+                pause_tx.send(1).unwrap();
+            }
+            let result = tokio::time::timeout(Duration::from_secs(1), task)
+                .await
+                .expect("blocked socket write ignored pause or shutdown")
+                .unwrap()
+                .unwrap();
+            assert!(matches!(result, ProducerWait::Stopped) == shutdown_requested);
+            assert!(matches!(result, ProducerWait::PauseRequested) == !shutdown_requested);
+            let mut partial_frame = Vec::new();
+            tokio::time::timeout(Duration::from_secs(1), peer.read_to_end(&mut partial_frame))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                partial_frame.len(),
+                1,
+                "test must interrupt a real partial frame"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rotation_subscription_write_obeys_existing_absolute_proof_deadline() {
+        let (client, _peer) = tokio::io::duplex(1);
+        let mut websocket = tokio_tungstenite::WebSocketStream::from_raw_socket(
+            client,
+            tokio_tungstenite::tungstenite::protocol::Role::Client,
+            None,
+        )
+        .await;
+        let (_stop_tx, mut stop_rx) = watch::channel(false);
+        let (_pause_tx, mut pause_rx) = watch::channel(0_u64);
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            write_subscription_proof(
+                websocket.send(Message::Text("subscription-proof".into())),
+                tokio::time::Instant::now() + Duration::from_millis(20),
+                &mut stop_rx,
+                &mut pause_rx,
+            ),
+        )
+        .await
+        .expect("proof write escaped its existing deadline")
+        .unwrap();
+        match result {
+            ProducerWait::Ready(Err(error)) => {
+                assert!(error.to_string().contains("proof request timed out"))
+            }
+            _ => panic!("blocked proof write must fail within its deadline"),
+        }
+    }
+
+    #[tokio::test]
+    async fn rotation_partial_write_pause_drains_full_queue_before_barrier_and_keeps_raw_input() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = test_config("http://unused".into());
+        config.spool_dir = root.path().to_path_buf();
+        let mut segment = Segment::create(config.segment_config(), now_ns().unwrap()).unwrap();
+        let received_at_ns = now_ns().unwrap();
+        let event_time_ms = received_at_ns / 1_000_000;
+        let event = event_from_frame(
+            json!({"stream":"btcusdt@aggTrade", "data": {
+                "e":"aggTrade", "E":event_time_ms, "T":event_time_ms, "s":"BTCUSDT",
+                "a":42, "f":100, "l":101, "p":"100", "q":"1", "m":false,
+            }}),
+            received_at_ns,
+        )
+        .unwrap();
+        let (sender, mut receiver) = mpsc::channel(1);
+        sender.send(event).await.unwrap();
+        let (client, _peer) = tokio::io::duplex(1);
+        let mut websocket = tokio_tungstenite::WebSocketStream::from_raw_socket(
+            client,
+            tokio_tungstenite::tungstenite::protocol::Role::Client,
+            None,
+        )
+        .await;
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        let (pause_tx, mut pause_rx) = watch::channel(0_u64);
+        let (_resume_tx, mut resume_rx) = watch::channel(0_u64);
+        let producer = RotationProducer::shared(0, "websocket");
+        let task = tokio::spawn(ROTATION_PRODUCER.scope(producer.clone(), async move {
+            assert!(matches!(
+                write_subscription_proof(
+                    websocket.send(Message::Text("subscription-proof".into())),
+                    tokio::time::Instant::now() + Duration::from_secs(20),
+                    &mut stop_rx,
+                    &mut pause_rx,
+                )
+                .await?,
+                ProducerWait::PauseRequested
+            ));
+            drop(websocket);
+            acknowledge_rotation_pause(
+                0,
+                &sender,
+                &mut pause_rx,
+                &mut resume_rx,
+                &mut 0,
+                &mut stop_rx,
+            )
+            .await
+        }));
+        wait_for_rotation_phase(&producer, RotationPhase::ProofWrite).await;
+        pause_tx.send(1).unwrap();
+        wait_for_rotation_phase(&producer, RotationPhase::BarrierSend).await;
+        assert!(
+            !task.is_finished(),
+            "barrier must wait behind captured data in the full queue"
+        );
+        let captured = receiver.recv().await.unwrap();
+        assert!(matches!(captured, Event::AggregateTrade { .. }));
+        archive_only(&mut segment, "rotation-retention", config.market, captured).unwrap();
+        assert!(matches!(
+            receiver.recv().await,
+            Some(Event::RotationBarrier {
+                producer_id: 0,
+                epoch: 1
+            })
+        ));
+        wait_for_rotation_phase(&producer, RotationPhase::Resume).await;
+        assert_eq!(producer.enqueued_epoch.load(Ordering::Relaxed), 1);
+        stop_tx.send(true).unwrap();
+        assert!(matches!(
+            task.await.unwrap().unwrap(),
+            Some(TaskExit::Stopped(None))
+        ));
+        // BufWriter flushes on drop; retain the actual captured row as a raw recovery input.
+        drop(segment);
+        let parts = files_with_suffix(&config.spool_dir, ".jsonl.part").unwrap();
+        assert_eq!(parts.len(), 1);
+        let contents = std::fs::read_to_string(&parts[0]).unwrap();
+        let row: Value = serde_json::from_str(contents.lines().next().unwrap()).unwrap();
+        assert_eq!(row["received_at_ns"], received_at_ns);
+        assert_eq!(row["frame"]["data"]["a"], 42);
+        assert_eq!(row["session_id"], "rotation-retention");
+        assert_eq!(contents.lines().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn rotation_timeout_identifies_missing_producer_and_logs_primary_before_teardown() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = test_config("http://unused".into());
+        config.spool_dir = root.path().to_path_buf();
+        config.stall_timeout = Duration::from_secs(1);
+        let mut segment = Segment::create(config.segment_config(), now_ns().unwrap()).unwrap();
+        let mut states = HashMap::from([(
+            "BTCUSDT".to_owned(),
+            OrderBookState::new("BTCUSDT", config.market),
+        )]);
+        let mut budget = PendingBudget::new(config.max_pending_diffs);
+        let mut process_state = ProcessState::new(false);
+        let producers = vec![
+            RotationProducer::shared(0, "websocket"),
+            RotationProducer::shared(1, "snapshot"),
+        ];
+        for producer in &producers {
+            producer.requested_epoch.store(1, Ordering::Relaxed);
+        }
+        let limiter = snapshot_rate_limiter(1.0);
+        let held = limiter.lock().await;
+        let (_stop_tx, mut stop_rx) = watch::channel(false);
+        let (_pause_tx, mut pause_rx) = watch::channel(0_u64);
+        let task_limiter = limiter.clone();
+        let task = tokio::spawn(ROTATION_PRODUCER.scope(producers[1].clone(), async move {
+            wait_for_snapshot_rate_slot(&task_limiter, &mut stop_rx, &mut pause_rx).await
+        }));
+        wait_for_rotation_phase(&producers[1], RotationPhase::RateLock).await;
+        let (sender, mut receiver) = mpsc::channel(1);
+        sender
+            .send(Event::RotationBarrier {
+                producer_id: 0,
+                epoch: 1,
+            })
+            .await
+            .unwrap();
+        producers[0].enqueued_epoch.store(1, Ordering::Relaxed);
+        let timeout = SUBSCRIPTION_PROOF_TIMEOUT + Duration::from_secs(1);
+        let error = tokio::time::timeout(
+            timeout + Duration::from_secs(2),
+            await_rotation_barriers(
+                &config,
+                &mut receiver,
+                &mut JoinSet::new(),
+                &mut segment,
+                &mut states,
+                &mut budget,
+                "missing-producer",
+                &mut process_state,
+                &HashMap::new(),
+                2,
+                1,
+                None,
+                &producers,
+            ),
+        )
+        .await
+        .expect("barrier escaped its existing acknowledgement deadline")
+        .unwrap_err();
+        let detail = error.to_string();
+        assert!(detail.contains("\"acknowledged\":[0]"), "{detail}");
+        assert!(detail.contains("\"missing\":[1]"), "{detail}");
+        assert!(detail.contains("\"role\":\"snapshot\""), "{detail}");
+        assert!(detail.contains("\"phase\":\"rate_lock\""), "{detail}");
+        assert!(detail.contains("\"enqueued_epoch\":0"), "{detail}");
+        assert_eq!(producers[0].observed_epoch.load(Ordering::Relaxed), 1);
+        let log = root.path().join("primary.log");
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(std::fs::File::create(&log).unwrap())
+            .finish();
+        let (session_stop_tx, session_stop_rx) = watch::channel(false);
+        tracing::subscriber::with_default(subscriber, || {
+            let failure = SessionFailure::new(error, "rotation_barrier");
+            begin_session_teardown("missing-producer", Some(&failure), &session_stop_tx, sender);
+        });
+        assert!(*session_stop_rx.borrow());
+        let trace = std::fs::read_to_string(log).unwrap();
+        assert!(trace.contains("phase=\"rotation_barrier\""), "{trace}");
+        assert!(trace.contains("failure_role=\"primary\""), "{trace}");
+        assert!(trace.contains("\"missing\":[1]"), "{trace}");
+        task.abort();
+        assert!(matches!(task.await, Err(error) if error.is_cancelled()));
+        drop(held);
     }
 }

@@ -30,9 +30,8 @@ prediction = YAML.safe_load(File.read("#{repo}/.github/workflows/ploy-ci.yml")).
 ancestors = lambda do |id|
   Array(prediction.fetch(id)['needs']).flat_map { |parent| [parent] + ancestors.call(parent) }.uniq
 end
-%w[workflow-lint commit-hygiene rust-format safety-scans audit rust-runner-lean
-   rust-runner-full rust-market-data
-   strategy-config-contracts sqlx-cli-equivalence].each do |id|
+%w[workflow-lint commit-hygiene retired-prediction-workspace-guard safety-scans
+   sqlx-cli-equivalence].each do |id|
   abort "#{id} waits for publication history" if ancestors.call(id).include?('research-image-scope')
 end
 %w[research-image-binaries research-image-smoke prediction-markets-gate].each do |id|
@@ -60,7 +59,7 @@ RUBY
 
 # Execute the real workflow plan. Probe dispatch must never invoke the broad planner.
 probe_repo="$work/probe-repo"
-mkdir -p "$probe_repo/.github/scripts" "$probe_repo/rust_hft/prediction-markets"
+mkdir -p "$probe_repo/.github/scripts"
 cp "$script_dir/research-release-products.sh" "$script_dir/research-release-products.json" "$probe_repo/.github/scripts/"
 cat >"$probe_repo/.github/scripts/select-rust-ci-scope.sh" <<'STUB'
 #!/usr/bin/env bash
@@ -74,7 +73,7 @@ for probe in true false '' invalid; do
     output="$work/probe-$event-${probe:-absent}.out"
     called="$output.ordinary"
     code=0
-    (cd "$probe_repo/rust_hft/prediction-markets" &&
+    (cd "$probe_repo" &&
       SQLX_CLI_PROBE=false RESEARCH_CACHE_PROBE=$probe GITHUB_EVENT_NAME=$event GITHUB_OUTPUT="$output" \
       ORDINARY_PLAN_CALLED="$called" BASE_SHA=base HEAD_SHA=head bash "$work/diagnostic-plan.sh") \
       >"$work/probe.stdout" 2>"$work/probe.stderr" || code=$?
@@ -98,7 +97,7 @@ for probe in true false '' invalid; do
     output="$work/sqlx-$event-${probe:-absent}.out"
     called="$output.ordinary"
     code=0
-    (cd "$probe_repo/rust_hft/prediction-markets" &&
+    (cd "$probe_repo" &&
       SQLX_CLI_PROBE=$probe RESEARCH_CACHE_PROBE=false GITHUB_EVENT_NAME=$event GITHUB_OUTPUT="$output" \
       ORDINARY_PLAN_CALLED="$called" BASE_SHA=base HEAD_SHA=head bash "$work/diagnostic-plan.sh") \
       >"$work/probe.stdout" 2>"$work/probe.stderr" || code=$?
@@ -116,7 +115,7 @@ for probe in true false '' invalid; do
   done
 done
 for other_probe in true invalid; do
-  if (cd "$probe_repo/rust_hft/prediction-markets" &&
+  if (cd "$probe_repo" &&
     SQLX_CLI_PROBE=true RESEARCH_CACHE_PROBE=$other_probe GITHUB_EVENT_NAME=workflow_dispatch \
     GITHUB_OUTPUT="$work/conflicting.out" ORDINARY_PLAN_CALLED="$work/conflicting.ordinary" \
     bash "$work/diagnostic-plan.sh"); then exit 1; fi

@@ -1195,6 +1195,43 @@ fn scan_tape_with_identity(
     )
 }
 
+#[cfg(test)]
+pub(crate) fn scan_market_tape_manifest_for_test(
+    path: &Path,
+    dataset: &str,
+    quote_depth_levels: usize,
+    quote_sample_ms: u64,
+) -> Result<Value> {
+    Ok(scan_tape_with_identity(path, dataset, quote_depth_levels, quote_sample_ms)?.manifest)
+}
+
+#[cfg(test)]
+pub(crate) fn matching_tape_seal_manifest_for_test(
+    source: &Path,
+    dataset: &str,
+    quote_depth_levels: usize,
+    quote_sample_ms: u64,
+) -> Result<Option<Value>> {
+    let config = UploadConfig {
+        spool_dir: source.parent().unwrap_or_else(|| Path::new(".")).to_path_buf(),
+        dataset: dataset.to_owned(),
+        quote_depth_levels,
+        quote_sample_ms,
+        bucket: "test-bucket".to_owned(),
+        endpoint: "https://example.invalid".to_owned(),
+        region: "ap-northeast-1".to_owned(),
+        profile: "test".to_owned(),
+        zstd_timeout: Duration::from_secs(30),
+        oss_timeout: Duration::from_secs(30),
+        max_concurrent_uploads: 1,
+        zstd_threads: 1,
+        oss_parallel: 1,
+        oss_part_size: "32Mi".to_owned(),
+        low_disk_floor_bytes: None,
+    };
+    Ok(matching_tape_seal(source, &config)?.map(|scan| scan.manifest))
+}
+
 fn scan_tape_with_identity_at(
     path: &Path,
     dataset: &str,

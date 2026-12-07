@@ -765,7 +765,7 @@ jobs:
         run: |
           set -euo pipefail
           test ! -e products/ploy
-          test -f rust_hft/prediction-markets/Cargo.toml
+          test ! -e rust_hft/prediction-markets
           test -f rust_hft/data-pipelines/adapters/adapter-polymarket/Cargo.toml
           test -f rust_hft/execution-gateway/adapters/adapter-polymarket/Cargo.toml
 

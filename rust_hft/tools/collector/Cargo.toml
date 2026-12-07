@@ -16,7 +16,7 @@ reqwest = { workspace = true, features = ["json", "rustls-tls"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std"] }
 
 # JSON 處理
-serde = { version = "1", features = ["derive"] }
+serde = { workspace = true }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = { workspace = true }
 hex = { workspace = true }
@@ -35,6 +35,10 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 hft-binance-depth = { path = "../../market-core/binance-depth" }
 data = { package = "hft-data", path = "../../data-pipelines/core" }
+thiserror = { workspace = true }
+toml = "0.8"
+uuid = { version = "1.0", features = ["v4"] }
+adapter-polymarket-data = { package = "hft-data-adapter-polymarket", path = "../../data-pipelines/adapters/adapter-polymarket" }
 adapter-binance-data = { package = "hft-data-adapter-binance", path = "../../data-pipelines/adapters/adapter-binance" }
 hft-research-manifest = { path = "../../research-core/manifest" }
 hft-cex-research-input = { path = "../../research-core/cex-input", features = ["feature-jsonl", "streaming"] }
@@ -83,6 +87,10 @@ path = "src/bin/binance-usdm-account-archiver.rs"
 [[bin]]
 name = "polymarket-raw-ops"
 path = "src/bin/polymarket-raw-ops.rs"
+
+[[bin]]
+name = "polymarket-market-recorder"
+path = "src/bin/polymarket-market-recorder.rs"
 
 [[bin]]
 name = "binance-usdm-reference-collector"

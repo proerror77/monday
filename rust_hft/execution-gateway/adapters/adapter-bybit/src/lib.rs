@@ -24,7 +24,7 @@ use ports::{
 use rust_decimal::Decimal;
 use std::collections::{HashMap, HashSet};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
 };
 use tokio::sync::{broadcast, watch};
@@ -46,6 +46,7 @@ pub struct BybitExecutionClient {
     signer: BybitSigner,
     event_tx: Option<broadcast::Sender<ExecutionEvent>>,
     private_stream_connected: Option<Arc<AtomicBool>>,
+    last_heartbeat: Arc<AtomicU64>,
     connected: bool,
     // 韌性執行器 (重試 + 熔斷器)
     resilient_executor: Option<Arc<ResilientExecutor>>,
@@ -410,6 +411,7 @@ impl BybitExecutionClient {
             config,
             event_tx: None,
             private_stream_connected: None,
+            last_heartbeat: Arc::new(AtomicU64::new(0)),
             connected: false,
             resilient_executor: None,
             alert_callback: None,
@@ -1039,23 +1041,47 @@ async fn connect_bybit_private_ws(
     Ok(ws)
 }
 
+#[derive(Clone)]
+struct PrivateStreamHealth {
+    connected: Arc<AtomicBool>,
+    last_heartbeat: Arc<AtomicU64>,
+}
+
+impl PrivateStreamHealth {
+    fn mark_connected(&self) {
+        self.last_heartbeat
+            .store(hft_core::now_micros(), Ordering::Release);
+        self.connected.store(true, Ordering::Release);
+    }
+
+    fn mark_heartbeat(&self) {
+        self.last_heartbeat
+            .store(hft_core::now_micros(), Ordering::Release);
+    }
+
+    fn mark_disconnected(&self) {
+        self.connected.store(false, Ordering::Release);
+    }
+}
+
 async fn run_bybit_private_ws(
     url: String,
     credentials: BybitCredentials,
     event_tx: broadcast::Sender<ExecutionEvent>,
-    private_stream_connected: Arc<AtomicBool>,
+    health: PrivateStreamHealth,
     mut shutdown: watch::Receiver<bool>,
     initial: BybitPrivateSocket,
 ) {
     let mut ws = initial;
     let mut backoff = std::time::Duration::from_millis(100);
     loop {
-        let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(20));
+        let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(15));
         heartbeat.tick().await;
         let disconnected = loop {
             tokio::select! {
                 changed = shutdown.changed() => {
                     if changed.is_err() || *shutdown.borrow() {
+                        health.mark_disconnected();
                         return;
                     }
                 }
@@ -1069,6 +1095,7 @@ async fn run_bybit_private_ws(
                 message = ws.next() => match message {
                     Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) => {
                         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                            health.mark_heartbeat();
                             publish_private_ws_event(&event_tx, &value);
                         }
                     }
@@ -1076,6 +1103,10 @@ async fn run_bybit_private_ws(
                         if ws.send(tokio_tungstenite::tungstenite::Message::Pong(payload)).await.is_err() {
                             break true;
                         }
+                        health.mark_heartbeat();
+                    }
+                    Some(Ok(tokio_tungstenite::tungstenite::Message::Pong(_))) => {
+                        health.mark_heartbeat();
                     }
                     Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))) | None => break true,
                     Some(Err(error)) => {
@@ -1087,7 +1118,7 @@ async fn run_bybit_private_ws(
             }
         };
         if disconnected {
-            private_stream_connected.store(false, Ordering::Release);
+            health.mark_disconnected();
             let _ = event_tx.send(ExecutionEvent::ConnectionStatus {
                 connected: false,
                 timestamp: hft_core::now_micros(),
@@ -1095,13 +1126,14 @@ async fn run_bybit_private_ws(
         }
         loop {
             if *shutdown.borrow() {
+                health.mark_disconnected();
                 return;
             }
             match connect_bybit_private_ws(&url, &credentials).await {
                 Ok(connected) => {
                     ws = connected;
                     backoff = std::time::Duration::from_millis(100);
-                    private_stream_connected.store(true, Ordering::Release);
+                    health.mark_connected();
                     let _ = event_tx.send(ExecutionEvent::ConnectionStatus {
                         connected: true,
                         timestamp: hft_core::now_micros(),
@@ -1660,16 +1692,24 @@ impl ExecutionClient for BybitExecutionClient {
                     .await?;
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
             let private_stream_connected = Arc::new(AtomicBool::new(true));
+            let stream_health = PrivateStreamHealth {
+                connected: Arc::clone(&private_stream_connected),
+                last_heartbeat: Arc::clone(&self.last_heartbeat),
+            };
+            stream_health.mark_connected();
             self.shutdown_tx = Some(shutdown_tx);
-            self.private_stream_connected = Some(Arc::clone(&private_stream_connected));
+            self.private_stream_connected = Some(private_stream_connected);
             tokio::spawn(run_bybit_private_ws(
                 self.config.ws_private_url.clone(),
                 self.config.credentials.clone(),
                 tx.clone(),
-                private_stream_connected,
+                stream_health,
                 shutdown_rx,
                 ws,
             ));
+        } else {
+            self.last_heartbeat
+                .store(hft_core::now_micros(), Ordering::Release);
         }
 
         self.event_tx = Some(tx);
@@ -1685,14 +1725,24 @@ impl ExecutionClient for BybitExecutionClient {
         self.ws_order = None;
         self.event_tx = None;
         self.private_stream_connected = None;
+        self.last_heartbeat.store(0, Ordering::Release);
         self.connected = false;
         Ok(())
     }
     async fn health(&self) -> ports::ConnectionHealth {
+        let uses_private_stream = matches!(
+            self.config.mode,
+            ExecutionMode::Live | ExecutionMode::Testnet
+        );
+        let private_connected = self
+            .private_stream_connected
+            .as_ref()
+            .map(|flag| flag.load(Ordering::Acquire))
+            .unwrap_or(!uses_private_stream);
         ports::ConnectionHealth {
-            connected: self.connected,
+            connected: self.connected && private_connected,
             latency_ms: Some(1.0),
-            last_heartbeat: hft_core::now_micros(),
+            last_heartbeat: self.last_heartbeat.load(Ordering::Acquire),
         }
     }
 
@@ -1992,7 +2042,7 @@ mod tests {
 
         assert!(!health.connected);
         assert!(health.latency_ms.is_some());
-        assert!(health.last_heartbeat > 0);
+        assert_eq!(health.last_heartbeat, 0);
     }
 
     #[tokio::test]
@@ -3433,6 +3483,67 @@ mod tests {
             .unwrap(),
             OrderId("client-42".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn health_tracks_real_private_ws_heartbeat_without_fabricating() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                r#"{"op":"pong","ret_msg":"pong"}"#.into(),
+            ))
+            .await
+            .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        });
+
+        let (ws_stream, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+            .await
+            .unwrap();
+        let (event_tx, _) = broadcast::channel(16);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let mut client =
+            BybitExecutionClient::new(make_test_config(ExecutionMode::Testnet)).unwrap();
+        let private_connected = Arc::new(AtomicBool::new(true));
+        client.connected = true;
+        client.private_stream_connected = Some(Arc::clone(&private_connected));
+        client.last_heartbeat.store(300, Ordering::Release);
+
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        assert_eq!(client.health().await.last_heartbeat, 300);
+
+        let task = tokio::spawn(run_bybit_private_ws(
+            format!("ws://{addr}"),
+            BybitCredentials::new("k".to_string(), "s".to_string()),
+            event_tx,
+            PrivateStreamHealth {
+                connected: Arc::clone(&private_connected),
+                last_heartbeat: Arc::clone(&client.last_heartbeat),
+            },
+            shutdown_rx,
+            ws_stream,
+        ));
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while client.health().await.last_heartbeat == 300 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("private WS pong text frame must advance last_heartbeat");
+
+        let updated = client.health().await;
+        assert!(updated.connected);
+        assert!(updated.last_heartbeat > 300);
+
+        let _ = shutdown_tx.send(true);
+        let _ = task.await;
+        server.await.unwrap();
+        assert!(!client.health().await.connected);
     }
 }
 #[test]

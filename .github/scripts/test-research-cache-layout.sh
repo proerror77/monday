@@ -276,7 +276,7 @@ for path in research-core/Cargo.toml workspaces.json; do
   cp "$work/root-before" "$compat_repo/rust_hft/$path"
 done
 # Profiles outside the three cached research owners remain unrelated.
-for unrelated_manifest in prediction-markets/Cargo.toml runtime/Cargo.toml; do
+for unrelated_manifest in shared/Cargo.toml runtime/Cargo.toml; do
   cp "$compat_repo/rust_hft/$unrelated_manifest" "$work/unrelated-before"
   printf '\n[profile.release.build-override]\nopt-level=1\n' >>"$compat_repo/rust_hft/$unrelated_manifest"
   fixture_inputs >"$work/changed.json"

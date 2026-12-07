@@ -25,6 +25,10 @@ use ports::{
 };
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
 
@@ -75,6 +79,7 @@ pub struct BinancePredictionExecutionClient {
     config: BinancePredictionExecutionConfig,
     event_tx: broadcast::Sender<ExecutionEvent>,
     connected: bool,
+    last_heartbeat: Arc<AtomicU64>,
 }
 
 impl BinancePredictionExecutionClient {
@@ -118,6 +123,7 @@ impl BinancePredictionExecutionClient {
             config,
             event_tx,
             connected: false,
+            last_heartbeat: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -426,9 +432,11 @@ impl ExecutionClient for BinancePredictionExecutionClient {
                     HftError::Exchange("Binance Prediction response omitted orderId".to_string())
                 })?,
         );
+        let now = hft_core::now_micros();
+        self.last_heartbeat.store(now, Ordering::Release);
         let _ = self.event_tx.send(ExecutionEvent::OrderAck {
             order_id: order_id.clone(),
-            timestamp: hft_core::now_micros(),
+            timestamp: now,
         });
         Ok(order_id)
     }
@@ -485,9 +493,11 @@ impl ExecutionClient for BinancePredictionExecutionClient {
                 order_id.0
             )));
         }
+        let now = hft_core::now_micros();
+        self.last_heartbeat.store(now, Ordering::Release);
         let _ = self.event_tx.send(ExecutionEvent::OrderCanceled {
             order_id: order_id.clone(),
-            timestamp: hft_core::now_micros(),
+            timestamp: now,
         });
         Ok(())
     }
@@ -681,6 +691,8 @@ impl ExecutionClient for BinancePredictionExecutionClient {
                 updated_at,
             });
         }
+        self.last_heartbeat
+            .store(hft_core::now_micros(), Ordering::Release);
         Ok(open_orders)
     }
 
@@ -739,6 +751,8 @@ impl ExecutionClient for BinancePredictionExecutionClient {
                 "Binance Prediction payment balance must be non-negative".to_string(),
             ));
         }
+        self.last_heartbeat
+            .store(hft_core::now_micros(), Ordering::Release);
         Ok(vec![AccountBalance {
             asset: "USDT".to_string(),
             available,
@@ -782,15 +796,18 @@ impl ExecutionClient for BinancePredictionExecutionClient {
             }
         }
         self.connected = true;
+        let now = hft_core::now_micros();
+        self.last_heartbeat.store(now, Ordering::Release);
         let _ = self.event_tx.send(ExecutionEvent::ConnectionStatus {
             connected: true,
-            timestamp: hft_core::now_micros(),
+            timestamp: now,
         });
         Ok(())
     }
 
     async fn disconnect(&mut self) -> HftResult<()> {
         self.connected = false;
+        self.last_heartbeat.store(0, Ordering::Release);
         let _ = self.event_tx.send(ExecutionEvent::ConnectionStatus {
             connected: false,
             timestamp: hft_core::now_micros(),
@@ -802,7 +819,7 @@ impl ExecutionClient for BinancePredictionExecutionClient {
         ConnectionHealth {
             connected: self.connected,
             latency_ms: None,
-            last_heartbeat: hft_core::now_micros(),
+            last_heartbeat: self.last_heartbeat.load(Ordering::Acquire),
         }
     }
 }
@@ -1137,5 +1154,33 @@ mod tests {
 
         assert!(matches!(error, HftError::Network(_)));
         assert!(error.to_string().contains("outcome unknown"));
+    }
+
+    #[tokio::test]
+    async fn health_tracks_authenticated_heartbeat_without_fabricating() {
+        let mut config = live_config();
+        config.rest_base_url = ambiguous_place_server().await;
+        let mut client = BinancePredictionExecutionClient::new(config).unwrap();
+
+        let initial = client.health().await;
+        assert!(!initial.connected);
+        assert_eq!(initial.last_heartbeat, 0);
+
+        client.connect().await.unwrap();
+        let after_connect = client.health().await;
+        assert!(after_connect.connected);
+        assert!(after_connect.last_heartbeat > 0);
+
+        // Repeated health() calls without exchange activity must not fabricate now_micros().
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        assert_eq!(
+            client.health().await.last_heartbeat,
+            after_connect.last_heartbeat
+        );
+
+        client.disconnect().await.unwrap();
+        let disconnected = client.health().await;
+        assert!(!disconnected.connected);
+        assert_eq!(disconnected.last_heartbeat, 0);
     }
 }

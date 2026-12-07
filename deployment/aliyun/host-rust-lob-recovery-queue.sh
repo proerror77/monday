@@ -160,6 +160,7 @@ load_allowlisted_env_args() {
   require_env_value "$file" ALIYUN_PROFILE ecs-role
   for key in \
     MARKET DATASET SHARD_ID SNAPSHOT_LIMIT ZSTD_TIMEOUT_SECONDS \
+    PROCESS_WATCHDOG_SECONDS \
     OSS_BUCKET OSS_ENDPOINT OSS_REGION ALIYUN_PROFILE OSS_COPY_TIMEOUT_SECONDS; do
     value=$(env_value "$file" "$key") \
       || fail "$file must contain exactly one $key setting"
@@ -1302,9 +1303,10 @@ run_logged_recovery_step() {
   local log=$1 message=$2 status=0
   shift 2
   [[ ! -e $log && ! -L $log ]] || fail "refusing to replace recovery stderr: $log"
-  # This directory belongs to the immutable attempt, not the collector. Keep
-  # stderr even when the journal has rotated, without masking the child status.
-  (umask 077; set -o noclobber; "$@" 2>"$log") || status=$?
+  # This directory belongs to the immutable attempt, not the collector. Capture
+  # both stdout (tracing and watchdog diagnostics) and stderr even when the
+  # journal has rotated, without masking the child status.
+  (umask 077; set -o noclobber; "$@" >"$log" 2>&1) || status=$?
   chmod 0440 "$log" || fail 'could not protect recovery stderr'
   recovery_sync_path "$log" || fail 'could not persist recovery stderr'
   cat -- "$log" >&2

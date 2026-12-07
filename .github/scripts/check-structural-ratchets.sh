@@ -31,12 +31,11 @@ disallowed = (clippy_cfg['disallowed-methods'] || []).map { |entry| entry.is_a?(
   abort "rust_hft/clippy.toml missing disallowed method: #{required}" unless disallowed.include?(required)
 end
 
-# 2. Map non-prediction workspace member directories to workspace IDs.
+# 2. Map workspace member directories to workspace IDs.
 registry = JSON.parse(File.read(rust_root.join('workspaces.json')))
 member_owners = []
 registry.fetch('workspaces').each do |entry|
   ws_id = entry.fetch('id')
-  next if ws_id == 'prediction'
 
   manifest_path = rust_root.join(entry.fetch('manifest'))
   data = Tomlrb.parse(File.read(manifest_path))
@@ -78,7 +77,7 @@ Dir.glob(rust_root.join('**/*.rs').to_s).sort.each do |abs|
   path = Pathname.new(abs)
   rel = path.relative_path_from(root).to_s
   parts = rel.split('/')
-  next if parts.include?('prediction-markets') || parts.include?('target') || parts.include?('patches') || parts.include?('native')
+  next if parts.include?('target') || parts.include?('patches') || parts.include?('native')
 
   files_checked += 1
   owner = member_owners.find { |dir, _| abs.start_with?("#{dir}/") }&.last
@@ -108,7 +107,7 @@ workspace_ceilings.each do |ws_id, ceiling|
 end
 
 if workspace_counts['unowned'] > 0
-  errors << "unowned non-prediction files have #{workspace_counts['unowned']} #[allow(clippy::too_many_arguments)] attributes"
+  errors << "unowned files have #{workspace_counts['unowned']} #[allow(clippy::too_many_arguments)] attributes"
 end
 
 if errors.empty?

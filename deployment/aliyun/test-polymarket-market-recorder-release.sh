@@ -8,7 +8,7 @@ readonly SCRIPT_DIR
 readonly WORKFLOW="$SCRIPT_DIR/../../.github/workflows/acr-publish.yml"
 readonly ARTIFACT_HELPER="$SCRIPT_DIR/../../.github/scripts/polymarket-market-recorder-release-artifact.sh"
 readonly DOCKERFILE="$SCRIPT_DIR/../../rust_hft/deployment/docker/Dockerfile.polymarket-market-recorder"
-readonly RUNNER="$SCRIPT_DIR/../../rust_hft/prediction-markets/apps/new-ploy-runner/src/main.rs"
+readonly RUNNER="$SCRIPT_DIR/../../rust_hft/tools/collector/src/bin/polymarket-market-recorder.rs"
 readonly DEPLOY="$SCRIPT_DIR/polymarket-market-recorder-deploy.sh"
 readonly SERVICE="$SCRIPT_DIR/polymarket-market-tape.service"
 readonly CONFIG="$SCRIPT_DIR/polymarket-market-tape.toml"
@@ -18,16 +18,22 @@ test -x "$ARTIFACT_HELPER"
 
 grep -Fq 'ARG SOURCE_REVISION' "$DOCKERFILE"
 grep -Fq "grep -Eq '^[0-9a-f]{40}$'" "$DOCKERFILE"
-grep -Fq 'MONDAY_SOURCE_REVISION="$SOURCE_REVISION" cargo' "$DOCKERFILE"
+grep -Fq 'MONDAY_SOURCE_REVISION="$SOURCE_REVISION"' "$DOCKERFILE"
+grep -Fq -- '--manifest-path data-pipelines/Cargo.toml' "$DOCKERFILE"
+grep -Fq -- '-p hft-collector' "$DOCKERFILE"
+if grep -Eq 'prediction-markets|ploy-' "$DOCKERFILE"; then
+  printf 'market-recorder Dockerfile still references retired prediction-markets workspace\n' >&2
+  exit 1
+fi
 
 grep -Fq 'option_env!("MONDAY_SOURCE_REVISION")' "$RUNNER"
-grep -Fq 'std::env::args_os()' "$RUNNER"
-grep -Fq 'new-ploy-runner {BUILD_SOURCE_REVISION}' "$RUNNER"
+grep -Fq 'name = "polymarket-market-recorder"' "$RUNNER"
+grep -Fq 'version = BUILD_SOURCE_REVISION' "$RUNNER"
 
 grep -Fq 'Extract bare-metal Polymarket market recorder' "$WORKFLOW"
 grep -Fq 'polymarket-market-recorder-release-artifact.sh create' "$WORKFLOW"
 grep -Fq 'polymarket-market-recorder-release-artifact.sh verify' "$WORKFLOW"
-grep -Fq 'new-ploy-runner $source_revision' "$ARTIFACT_HELPER"
+grep -Fq 'polymarket-market-recorder $source_revision' "$ARTIFACT_HELPER"
 grep -Fq 'monday.polymarket_market_recorder_release.v1' "$ARTIFACT_HELPER"
 grep -Fq 'polymarket-market-recorder-linux-amd64-${{ needs.ordinary-selector.outputs.source_sha }}' "$WORKFLOW"
 grep -Fq 'tar --format=ustar -cf polymarket-market-recorder-linux-amd64.tar' "$WORKFLOW"
@@ -61,9 +67,9 @@ if [[ ${MONDAY_TEST_RECORDER_IMAGE:-0} == 1 ]]; then
 
   container_id=$(docker create "$image")
   trap 'docker rm -f "$container_id" >/dev/null 2>&1 || true; rm -rf "$tmp_root"' EXIT
-  docker cp "$container_id:/usr/local/bin/new-ploy-runner" \
-    "$release_dir/new-ploy-runner"
-  chmod 0755 "$release_dir/new-ploy-runner"
+  docker cp "$container_id:/usr/local/bin/polymarket-market-recorder" \
+    "$release_dir/polymarket-market-recorder"
+  chmod 0755 "$release_dir/polymarket-market-recorder"
   image_id=$(docker image inspect --format '{{.Id}}' "$image")
   "$ARTIFACT_HELPER" create "$release_dir" "$SOURCE_REVISION" "$image_id"
   "$ARTIFACT_HELPER" verify "$release_dir" "$SOURCE_REVISION" "$image_id"
@@ -71,12 +77,12 @@ if [[ ${MONDAY_TEST_RECORDER_IMAGE:-0} == 1 ]]; then
   archive="$tmp_root/polymarket-market-recorder-linux-amd64.tar"
   transported_release="$tmp_root/transported-release"
   tar --format=ustar -cf "$archive" -C "$release_dir" .
-  chmod 0644 "$release_dir/new-ploy-runner"
+  chmod 0644 "$release_dir/polymarket-market-recorder"
   mkdir "$transported_release"
   tar -xf "$archive" -C "$transported_release"
   "$ARTIFACT_HELPER" verify \
     "$transported_release" "$SOURCE_REVISION" "$image_id"
-  chmod 0755 "$release_dir/new-ploy-runner"
+  chmod 0755 "$release_dir/polymarket-market-recorder"
 
   cp "$release_dir/polymarket-market-recorder-release.json" \
     "$tmp_root/release.json.good"
@@ -106,7 +112,7 @@ baseline_source=$(printf 'b%.0s' {1..40})
 image_digest="sha256:$(printf 'c%.0s' {1..64})"
 release_dir="$fixture/artifact"
 archive="$fixture/polymarket-market-recorder-linux-amd64.tar"
-baseline_binary="$fixture/opt/monday/bin/new-ploy-runner"
+baseline_binary="$fixture/opt/monday/bin/polymarket-market-recorder"
 unit="$fixture/etc/systemd/system/polymarket-market-tape.service"
 config="$fixture/etc/monday/polymarket-market-tape.toml"
 output="$fixture/data/monday/spool/polymarket/market-updates.ndjson"
@@ -124,7 +130,7 @@ if [ -n "${MONDAY_FAKE_EXPECT_RUNUSER:-}" ] \
   exit 97
 fi
 if [ "${1:-}" = --version ]; then
-  printf '%s\n' 'new-ploy-runner @SOURCE@'
+  printf '%s\n' 'polymarket-market-recorder @SOURCE@'
   exit 0
 fi
 exit 0
@@ -142,19 +148,19 @@ MONDAY_FAKE_RUNNER_AS_USER=$user "$@"
 RUNUSER
 chmod 0755 "$fake_bin/runuser"
 
-write_runner "$release_dir/new-ploy-runner" "$source_revision"
+write_runner "$release_dir/polymarket-market-recorder" "$source_revision"
 "$ARTIFACT_HELPER" create "$release_dir" "$source_revision" "$image_digest"
 COPYFILE_DISABLE=1 tar --format=ustar -cf "$archive" -C "$release_dir" .
-candidate_sha=$(sha256sum "$release_dir/new-ploy-runner" | awk '{print $1}')
+candidate_sha=$(sha256sum "$release_dir/polymarket-market-recorder" | awk '{print $1}')
 runuser_log="$fixture/runuser.log"
 MONDAY_FAKE_EXPECT_RUNUSER=hftcollector FAKE_RUNUSER_LOG="$runuser_log" \
   PATH="$fake_bin:$PATH" "$ARTIFACT_HELPER" verify \
   "$release_dir" "$source_revision" "$image_digest" hftcollector
-grep -Fqx "hftcollector $release_dir/new-ploy-runner --version" "$runuser_log"
+grep -Fqx "hftcollector $release_dir/polymarket-market-recorder --version" "$runuser_log"
 
 write_runner "$baseline_binary" "$baseline_source"
 baseline_sha=$(sha256sum "$baseline_binary" | awk '{print $1}')
-sed "s|/opt/monday/releases/polymarket-market-recorder/@POLYMARKET_MARKET_RECORDER_SHA256@/new-ploy-runner|$baseline_binary|" \
+sed "s|/opt/monday/releases/polymarket-market-recorder/@POLYMARKET_MARKET_RECORDER_SHA256@/polymarket-market-recorder|$baseline_binary|" \
   "$SERVICE" >"$unit"
 chmod 0644 "$unit"
 cp "$CONFIG" "$config"
@@ -311,15 +317,15 @@ jq '.drop_ins="/etc/systemd/system/polymarket-market-tape.service.d/override.con
 run_deploy dry-run "$archive" "$source_revision" "$image_digest" >/dev/null 2>&1 && exit 1
 jq '.drop_ins=""' "$state" >"$state.tmp" && mv "$state.tmp" "$state"
 [[ ! -s $mutation_log ]]
-candidate_binary="$fixture/opt/monday/releases/polymarket-market-recorder/$candidate_sha/new-ploy-runner"
+candidate_binary="$fixture/opt/monday/releases/polymarket-market-recorder/$candidate_sha/polymarket-market-recorder"
 candidate_release=${candidate_binary%/*}
 other_image_digest="sha256:$(printf 'd%.0s' {1..64})"
 mkdir "$candidate_release"
-cp "$release_dir/new-ploy-runner" "$candidate_release/new-ploy-runner"
-chmod 0555 "$candidate_release/new-ploy-runner"
+cp "$release_dir/polymarket-market-recorder" "$candidate_release/polymarket-market-recorder"
+chmod 0555 "$candidate_release/polymarket-market-recorder"
 "$ARTIFACT_HELPER" create "$candidate_release" "$source_revision" "$other_image_digest"
 chmod 0444 "$candidate_release"/*
-chmod 0555 "$candidate_release/new-ploy-runner" "$candidate_release"
+chmod 0555 "$candidate_release/polymarket-market-recorder" "$candidate_release"
 run_deploy preflight "$archive" "$source_revision" "$image_digest" \
   >"$fixture/existing-candidate.out" 2>&1 && exit 1
 grep -Fq 'existing candidate release does not match requested identity' \
@@ -331,7 +337,7 @@ jq -e --arg image "$other_image_digest" '.image_digest == $image' \
 chmod -R u+w "$candidate_release"
 rm -rf "$candidate_release"
 
-cp "$release_dir/new-ploy-runner" "$baseline_binary"
+cp "$release_dir/polymarket-market-recorder" "$baseline_binary"
 run_deploy preflight "$archive" "$source_revision" "$image_digest" \
   >"$fixture/same-sha-preflight.out" 2>&1 && exit 1
 grep -Fq 'candidate matches current runtime; no distinct rollback target' \
@@ -342,7 +348,7 @@ run_deploy install "$archive" "$source_revision" "$image_digest"
 baseline_release="$fixture/opt/monday/releases/polymarket-market-recorder/$baseline_sha"
 state_file="$fixture/opt/monday/state/polymarket-market-recorder-deploy.json"
 [[ -x $candidate_binary && ! -L $candidate_binary ]]
-[[ -x $baseline_release/new-ploy-runner && ! -L $baseline_release/new-ploy-runner ]]
+[[ -x $baseline_release/polymarket-market-recorder && ! -L $baseline_release/polymarket-market-recorder ]]
 [[ $(<"$baseline_release/source-revision.txt") == "$baseline_source" ]]
 grep -Fqx "ExecStart=$candidate_binary \\" "$unit"
 jq -e --arg current "$candidate_sha" --arg previous "$baseline_sha" '
@@ -357,25 +363,25 @@ run_deploy verify
 [[ $(grep -c '^restart polymarket-market-tape.service$' "$mutation_log") == 1 ]]
 
 run_deploy rollback
-grep -Fqx "ExecStart=$baseline_release/new-ploy-runner \\" "$unit"
+grep -Fqx "ExecStart=$baseline_release/polymarket-market-recorder \\" "$unit"
 jq -e --arg current "$baseline_sha" --arg previous "$candidate_sha" '
   .current.sha256 == $current and .current.activity == "active"
   and .previous.sha256 == $previous and .previous.activity == "active"' \
   "$state_file" >/dev/null
 pid=$(jq -r .pid "$state")
-[[ $(readlink -f "$fixture/proc/$pid/exe") == "$baseline_release/new-ploy-runner" ]]
+[[ $(readlink -f "$fixture/proc/$pid/exe") == "$baseline_release/polymarket-market-recorder" ]]
 [[ $(grep -c '^restart polymarket-market-tape.service$' "$mutation_log") == 2 ]]
 
 bad_once="$fixture/fail-candidate-once"
-bad_proc_exe="$baseline_release/new-ploy-runner"
+bad_proc_exe="$baseline_release/polymarket-market-recorder"
 printf '%s\n' "$candidate_binary" >"$bad_once"
 run_deploy install "$archive" "$source_revision" "$image_digest" \
   >"$fixture/failed-install.out" 2>&1 && exit 1
 grep -Fq "restored sha256=$baseline_sha source_revision=$baseline_source" \
   "$fixture/failed-install.out"
-grep -Fqx "ExecStart=$baseline_release/new-ploy-runner \\" "$unit"
+grep -Fqx "ExecStart=$baseline_release/polymarket-market-recorder \\" "$unit"
 pid=$(jq -r .pid "$state")
-[[ $(readlink -f "$fixture/proc/$pid/exe") == "$baseline_release/new-ploy-runner" ]]
+[[ $(readlink -f "$fixture/proc/$pid/exe") == "$baseline_release/polymarket-market-recorder" ]]
 jq -e --arg current "$baseline_sha" '.current.sha256 == $current' \
   "$state_file" >/dev/null
 [[ $(grep -c '^restart polymarket-market-tape.service$' "$mutation_log") == 4 ]]
@@ -387,9 +393,9 @@ grep -Fq 'recovery_status=stop_failed' "$fixture/failed-recovery.out"
 jq -e '.active == false and .enabled == "disabled" and .pid == "0"' "$state" >/dev/null
 
 query_error_property=
-baseline_release_binary="$baseline_release/new-ploy-runner"
+baseline_release_binary="$baseline_release/polymarket-market-recorder"
 baseline_release_exec="$baseline_release_binary $service_args"
-sed "s|/opt/monday/releases/polymarket-market-recorder/@POLYMARKET_MARKET_RECORDER_SHA256@/new-ploy-runner|$baseline_release_binary|" \
+sed "s|/opt/monday/releases/polymarket-market-recorder/@POLYMARKET_MARKET_RECORDER_SHA256@/polymarket-market-recorder|$baseline_release_binary|" \
   "$SERVICE" >"$unit"
 chmod 0644 "$unit"
 jq --arg exec "$baseline_release_exec" '

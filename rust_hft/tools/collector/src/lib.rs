@@ -13,6 +13,7 @@ pub mod binance_vision_oi_study;
 pub mod lob_archiver;
 pub mod oi_vol_sequence_study;
 pub mod polymarket_evidence_artifact;
+pub mod polymarket_live_recorder;
 pub mod polymarket_parity;
 pub mod polymarket_poly_data;
 pub mod polymarket_raw;

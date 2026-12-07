@@ -260,10 +260,13 @@ proposal-provider call.
 
 The former Rust prediction-research LoopRun (`ploy-research`,
 `hft-prediction-research-worker`, `hft-prediction-research-operator`,
-`ploy-feed-loaders`, and 53 SQL migrations) has been retired in favor of
-Python/PyTorch ([ADR-0006](ADR-0006-python-allowed.md)). Only the slim live
-Polymarket market-tape recorder chain (`new-ploy-runner` -> `ploy-market-data`)
-remains in `rust_hft/prediction-markets` until its cutover to `hft-collector`.
+`ploy-feed-loaders`, and 53 SQL migrations) and the transitional
+`rust_hft/prediction-markets` workspace (`new-ploy-runner`, `ploy-runner-host`,
+`ploy-strategy-runtime`, `ploy-strategy-bundles`, `ploy-market-data`, and
+`ploy-market-contracts`) are retired. Live Polymarket market-tape recording now
+runs in canonical `hft-collector` (`polymarket-market-recorder`) with
+broadcast-lag gap records and completeness-seal withholding, while offline
+prediction research uses Python/PyTorch ([ADR-0006](ADR-0006-python-allowed.md)).
 
 Both loops share governance rules, not evaluator code. The derivatives LoopRun
 persists its state in `rust_hft/alpha-harness`; the prediction LoopRun persists
@@ -377,7 +380,7 @@ workspace.
 | 1. Remove credentialed compatibility Adapters | Complete | Compatibility code contains no private-key handling, authenticated client construction, or concrete Polymarket gateway; production boot remains fail closed |
 | 2. Split venue data Adapters | Complete for the migrated collector surfaces | Polymarket and Binance continuous data, Predict.fun catalog/books, Binance USD-M references/liquidations, and Deribit IV/Greeks use canonical `data-pipelines` adapters and typed observations; their superseded transport and normalization copies are removed |
 | 3. Promote shared runtime contracts | Complete for order/account state and research replay | Prediction research and runtime state use `hft-ports`, `hft-oms-core`, and `hft-portfolio-core`; old `ploy-trading` and `ploy-connectivity` packages are removed, and the remaining disabled execution boundary is owned by `ploy-platform-runtime` |
-| 4. Retire the compatibility workspace | Planned | Entrypoints and operator UI compose Monday modules, package names are functional, and the nested Cargo workspace can be removed |
+| 4. Retire the compatibility workspace | Complete | Live Polymarket market-tape recording is cut over to canonical `hft-collector` (`polymarket-market-recorder`), `rust_hft/prediction-markets` is removed, and CI guards against its reintroduction |
 
 Each later phase must add contract tests at the receiving seam before moving an
 implementation. A phase is not complete while both the compatibility copy and
