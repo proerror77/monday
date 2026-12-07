@@ -122,8 +122,6 @@ pub fn sign_revocation(
 pub struct VerifiedNativeRequestRevocation {
     signed: SignedNativeRequestRevocation,
     trust_sha256: String,
-    #[cfg(feature = "control")]
-    pub(crate) trust_document: serde_json::Value,
 }
 impl VerifiedNativeRequestRevocation {
     pub fn evidence(&self) -> &NativeRequestRevocation {
@@ -171,70 +169,5 @@ pub fn verify_revocation(
     Ok(VerifiedNativeRequestRevocation {
         signed: signed.clone(),
         trust_sha256: identity(trust)?,
-        #[cfg(feature = "control")]
-        trust_document: serde_json::to_value(trust)?,
     })
-}
-
-#[cfg(feature = "control")]
-impl crate::postgres::Ledger {
-    /// Append the exact host witness while holding the original admission lock.
-    /// Future effective times remain scheduled; neither budget nor authority moves.
-    pub async fn register_native_request_revocation(
-        &self,
-        verified: &VerifiedNativeRequestRevocation,
-    ) -> Result<String> {
-        use sqlx_core::query::query;
-        let evidence = verified.evidence();
-        let id = evidence.id()?;
-        let mut tx = self.pool.begin().await?;
-        let row = query("SELECT a.document AS admission,n.document AS native_document,n.trust_document,n.trust_sha256,n.evidence_sha256 FROM research.admissions a JOIN research.native_admission_imports n USING(request_sha256) WHERE a.request_sha256=$1 AND n.tenant=$2 FOR UPDATE OF a")
-            .bind(&evidence.request_sha256).bind(&evidence.tenant).fetch_one(&mut *tx).await?;
-        use sqlx_core::row::Row;
-        let native: hft_research_worker_contracts::admission::SignedNativeAdmission =
-            serde_json::from_value(row.get("native_document"))?;
-        let native_trust: NativeAdmissionTrust = serde_json::from_value(row.get("trust_document"))?;
-        let original = native_trust.verify(&native)?;
-        ensure!(
-            original.trust_sha256() == row.get::<String, _>("trust_sha256")
-                && native.evidence_sha256 == row.get::<String, _>("evidence_sha256")
-                && native.evidence.admission
-                    == serde_json::from_value::<hft_research_worker_contracts::task::Admission>(
-                        row.get("admission")
-                    )?,
-            "original native admission import changed"
-        );
-        evidence.matches_admission(original.evidence())?;
-        query("INSERT INTO research.native_request_revocations(evidence_sha256,request_sha256,tenant,operation_sha256,family_id,root_grant_sha256,reason_receipt_sha256,effective_ms,issued_ms,trust_sha256,document,trust_document) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT DO NOTHING")
-            .bind(&id).bind(&evidence.request_sha256).bind(&evidence.tenant).bind(&evidence.operation_sha256)
-            .bind(&evidence.family_id).bind(&evidence.root_grant_sha256).bind(&evidence.reason_receipt_sha256)
-            .bind(evidence.effective_ms).bind(evidence.issued_ms).bind(verified.trust_sha256())
-            .bind(serde_json::to_value(verified.signed())?).bind(verified.trust_document.clone())
-            .execute(&mut *tx).await?;
-        let stored = query("SELECT evidence_sha256,document,trust_sha256,trust_document FROM research.native_request_revocations WHERE request_sha256=$1 AND reason_receipt_sha256=$2")
-            .bind(&evidence.request_sha256).bind(&evidence.reason_receipt_sha256).fetch_one(&mut *tx).await?;
-        ensure!(
-            stored.get::<String, _>("evidence_sha256") == id
-                && serde_json::from_value::<SignedNativeRequestRevocation>(stored.get("document"))?
-                    == *verified.signed()
-                && stored.get::<String, _>("trust_sha256") == verified.trust_sha256()
-                && stored.get::<serde_json::Value, _>("trust_document") == verified.trust_document,
-            "source revocation receipt already has conflicting evidence"
-        );
-        tx.commit().await?;
-        Ok(id)
-    }
-
-    /// This is a fixed execution cap, not an admission or source-ledger claim.
-    /// Callers still validate admission and current time under their own locks.
-    pub async fn native_request_deadline_ms(&self, request: &str) -> Result<Option<i64>> {
-        use sqlx_core::query_scalar::query_scalar;
-        ensure!(valid_digest(request), "invalid native request identity");
-        Ok(
-            query_scalar("SELECT research.native_request_deadline_ms($1)")
-                .bind(request)
-                .fetch_one(&self.pool)
-                .await?,
-        )
-    }
 }

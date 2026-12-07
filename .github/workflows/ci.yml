@@ -676,28 +676,9 @@ jobs:
     needs: scope
     if: ${{ contains(needs.scope.outputs.jobs, ',ci/research-foundation,') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-    services:
-      postgres:
-        image: postgres:15
-        env:
-          POSTGRES_USER: fixture
-          POSTGRES_PASSWORD: ${{ github.run_id }}
-          POSTGRES_DB: monday_foundation_test
-        ports: ["5432:5432"]
-        options: --health-cmd pg_isready --health-interval 10s --health-timeout 5s --health-retries 5
-      clickhouse:
-        image: clickhouse/clickhouse-server:26.8.6.5
-        env:
-          CLICKHOUSE_USER: fixture
-          CLICKHOUSE_PASSWORD: ${{ github.run_id }}
-        ports: ["18123:8123"]
-        options: --health-cmd "clickhouse-client --user fixture --password ${{ github.run_id }} --query 'SELECT 1'" --health-interval 10s --health-timeout 5s --health-retries 5
+    timeout-minutes: 15
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/rust_hft/target
-      MONDAY_TEST_DATABASE_URL: postgres://fixture:${{ github.run_id }}@127.0.0.1:5432/monday_foundation_test
-      MONDAY_TEST_CH_ENDPOINT: http://127.0.0.1:18123
-      MONDAY_TEST_CH_PASSWORD: ${{ github.run_id }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
@@ -713,37 +694,20 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Validate workspace ownership and dependency closures
         run: bash .github/scripts/test-rust-workspaces.sh
-      - name: Validate typed inputs, lifecycle and durable PG claims
+      - name: Verify paused PG/CH platform and foundation remain retired
+        run: |
+          set -euo pipefail
+          test ! -e deployment/aliyun/research/foundation
+          test ! -e rust_hft/research-core/platform/sql
+          for bin in research-orchestrator researchctl research-prepare research-session research-artifact-gateway research-release-capability-broker; do
+            test ! -e "rust_hft/research-core/platform/src/bin/${bin}.rs"
+          done
+      - name: Validate stateless release tools and shared Build/admission contracts
         working-directory: rust_hft
         run: |
           "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" fmt -p hft-research-platform -- --check
-          "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" test -p hft-research-platform --features control,gateway,publisher --locked
-          "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" test -p hft-research-platform --features control,gateway,publisher --test postgres --locked -- --ignored
-          "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" test -p hft-research-platform --features control,gateway,publisher --test native_attempt_identity --locked -- --ignored
-          "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" clippy -p hft-research-platform --features control,gateway,publisher --all-targets --locked -- -D warnings
-      - name: Validate native terminal retirement against isolated PG
-        working-directory: rust_hft
-        run: |
-          docker exec "${{ job.services.postgres.id }}" psql -U fixture -d monday_foundation_test -v ON_ERROR_STOP=1 -c 'CREATE DATABASE monday_foundation_retirement_test'
-          MONDAY_TEST_DATABASE_URL="${MONDAY_TEST_DATABASE_URL%/monday_foundation_test}/monday_foundation_retirement_test" \
-            "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" test -p hft-research-platform --features control,gateway,publisher --lib retirement::tests::native_retirement_real_pg_archive_delete_unknown_and_recovery --locked -- --ignored
-      - name: Validate actual Build import against isolated PG
-        working-directory: rust_hft
-        run: |
-          docker exec "${{ job.services.postgres.id }}" psql -U fixture -d monday_foundation_test -v ON_ERROR_STOP=1 -c 'CREATE DATABASE monday_foundation_build_import_test'
-          MONDAY_TEST_DATABASE_URL="${MONDAY_TEST_DATABASE_URL%/monday_foundation_test}/monday_foundation_build_import_test" \
-            "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" test -p hft-research-platform --features control,gateway,publisher --test build_import signed_release_requires_actual_blob_and_only_strong_import_reaches_pg --locked -- --ignored
-          docker exec "${{ job.services.postgres.id }}" psql -U fixture -d monday_foundation_test -v ON_ERROR_STOP=1 -c 'CREATE DATABASE monday_foundation_build_admission_test'
-          MONDAY_TEST_DATABASE_URL="${MONDAY_TEST_DATABASE_URL%/monday_foundation_test}/monday_foundation_build_admission_test" \
-            "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" test -p hft-research-platform --features control,gateway,publisher --test build_import independent_pg_admission_orders_revocation_and_rejects_replay_and_sql_bypass --locked -- --ignored
-      - name: Validate packaged CH SQL against the fixture server
-        run: bash .github/scripts/test-clickhouse-preparation.sh
-      - name: Validate paused application roles against isolated PG
-        working-directory: rust_hft
-        run: |
-          docker exec "${{ job.services.postgres.id }}" psql -U fixture -d monday_foundation_test -v ON_ERROR_STOP=1 -c 'CREATE DATABASE monday_foundation_roles_test'
-          MONDAY_TEST_DATABASE_URL="${MONDAY_TEST_DATABASE_URL%/monday_foundation_test}/monday_foundation_roles_test" \
-            "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" test -p hft-research-platform --features control,gateway,publisher --test persistent_platform paused_database_roles_enforce_real_read_write_and_lock_boundaries --locked -- --ignored
+          "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" test -p hft-research-platform --features native-admission,release-verification,publisher --locked
+          "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" clippy -p hft-research-platform --features native-admission,release-verification,publisher --all-targets --locked -- -D warnings
 
   rust_fast_gates:
     name: Rust Fast Gates

@@ -54,7 +54,7 @@ Source paths remain stable. Each package declares exactly one workspace owner.
 | `shared/Cargo.toml` | Shared market, governance, configuration, research contracts, and the frozen V3 Ontology schema (`hft-ontology-schema`, [ADR-0005](ADR-0005-foundry-ontology.md)) |
 | `data-pipelines/Cargo.toml` | Protocols, adapters, acquisition tools (including `polymarket-market-recorder`), and the independent market conversion/import pipeline |
 | `research-core/Cargo.toml` | Scientific search, training, backtest, and Alpha harness |
-| `research-core/platform/Cargo.toml` | Thin PG/CH research control and compute lifecycle |
+| `research-core/platform/Cargo.toml` | Stateless CI research release tools (`research-release-publisher`, `research-release-capability`) and shared Build/admission verification contracts |
 | `runtime/Cargo.toml` | Live composition, strategy runtime, risk, OMS, execution, and gRPC operator control |
 
 Use the owning manifest for feature matrices. `scripts/cargo-scoped.sh` routes

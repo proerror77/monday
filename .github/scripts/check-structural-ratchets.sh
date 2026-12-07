@@ -66,7 +66,7 @@ workspace_ceilings = {
   'runtime' => 5,
   'data' => 14,
   'research' => 32,
-  'control' => 4
+  'control' => 2
 }
 workspace_counts = Hash.new(0)
 

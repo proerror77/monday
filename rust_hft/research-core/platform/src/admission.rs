@@ -1,11 +1,9 @@
-//! Native reservation signing and immutable PG import remain control-owned.
+//! Native reservation signing remains control-owned.
 use anyhow::{ensure, Result};
 use ed25519_dalek::{Signer, SigningKey};
 use hft_research_worker_contracts::admission::{
     native_signing_bytes, NativeAdmission, SignedNativeAdmission, NATIVE_ADMISSION_DOMAIN as DOMAIN,
 };
-#[cfg(feature = "control")]
-use hft_research_worker_contracts::{admission::VerifiedNativeAdmission, task::Admission};
 
 /// Only the separately controlled native reservation producer receives this key.
 /// Passing a key never replaces its source ledger's signature, approval and
@@ -33,64 +31,6 @@ pub fn sign(
         evidence_sha256,
         signature_hex,
     })
-}
-
-#[cfg(feature = "control")]
-impl crate::postgres::Ledger {
-    /// Immutable import. It leaves global authority paused and grants no backend
-    /// activation. One native reservation can cover only one PG request/tenant.
-    pub async fn register_native_admission(
-        &self,
-        verified: &VerifiedNativeAdmission,
-    ) -> Result<String> {
-        use sqlx_core::{query::query, query_scalar::query_scalar};
-        let evidence = verified.evidence();
-        let id = evidence.id()?;
-        let run = self
-            .run_for_tenant(&evidence.tenant, &evidence.run.id()?)
-            .await?;
-        ensure!(
-            run == evidence.run,
-            "native projection changed the registered Run"
-        );
-        let build = self.build_artifact(&run.build_artifact_sha256).await?;
-        crate::research::admit_run_build(&run, &build)?;
-        ensure!(
-            evidence.admission.release_admission_receipt_sha256 == build.release_receipt_sha256,
-            "native projection changed admitted release evidence"
-        );
-        let mut tx = self.pool.begin().await?;
-        let now: i64 =
-            query_scalar("SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint")
-                .fetch_one(&mut *tx)
-                .await?;
-        evidence.admits_launch_at(now)?;
-        let request = &evidence.admission.request_sha256;
-        query("INSERT INTO research.native_admission_imports(request_sha256,tenant,operation_sha256,evidence_sha256,trust_sha256,expires_ms,document,trust_document) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING")
-            .bind(request).bind(&evidence.tenant).bind(&evidence.operation_sha256).bind(&id)
-            .bind(verified.trust_sha256()).bind(evidence.expires_ms).bind(serde_json::to_value(verified.signed())?)
-            .bind(verified.trust_document().clone())
-            .execute(&mut *tx).await?;
-        let stored: serde_json::Value = query_scalar("SELECT document FROM research.native_admission_imports WHERE request_sha256=$1 AND tenant=$2")
-            .bind(request).bind(&evidence.tenant).fetch_one(&mut *tx).await?;
-        ensure!(
-            serde_json::from_value::<SignedNativeAdmission>(stored)? == *verified.signed(),
-            "native reservation already covers another request or evidence"
-        );
-        query("INSERT INTO research.admissions(request_sha256,document) VALUES($1,$2) ON CONFLICT DO NOTHING")
-            .bind(request).bind(serde_json::to_value(&evidence.admission)?).execute(&mut *tx).await?;
-        let admitted: serde_json::Value =
-            query_scalar("SELECT document FROM research.admissions WHERE request_sha256=$1")
-                .bind(request)
-                .fetch_one(&mut *tx)
-                .await?;
-        ensure!(
-            serde_json::from_value::<Admission>(admitted)? == evidence.admission,
-            "admission conflicts with native reservation"
-        );
-        tx.commit().await?;
-        Ok(id)
-    }
 }
 
 #[cfg(test)]
