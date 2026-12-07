@@ -13,10 +13,10 @@ use data::binance_market_tape_artifact::{
 };
 use data::binance_spot_reference::SpotInstrumentRules;
 use hft_cex_research_input::feature_matrix::{DataModality, PointInTimeFeatureRow};
-use hft_collector::binance_spot_reference_artifact::{
+use data::binance_spot_reference_artifact::{
     verify_spot_reference_artifact, PublishedSpotReferenceArtifact,
 };
-use hft_collector::binance_usdm_reference_artifact::{
+use data::binance_usdm_reference_artifact::{
     verify_reference_artifact_read_only_current_batch, PublishedReferenceArtifact,
 };
 use hft_core::{top5_book_features, TOP5_DEPTH};
@@ -810,7 +810,6 @@ fn verify_segments(
 /// Re-publish a verified evidence triplet into the materialization artifact
 /// directory under content-addressed names so the digests recorded in the
 /// snapshot resolve to immutable local files.
-#[allow(clippy::too_many_arguments)]
 fn republish_evidence_triplet(
     artifact_dir: &Path,
     kind: &str,
@@ -1975,13 +1974,12 @@ mod tests {
         OpenInterestObservation, EXCHANGE_INFO_ENDPOINT, OPEN_INTEREST_ENDPOINT,
         PREMIUM_INDEX_ENDPOINT, REFERENCE_SCHEMA, SERVER_TIME_ENDPOINT,
     };
-    use hft_collector::binance_spot_reference_artifact::{
+    use data::binance_spot_reference_artifact::{
         publish_spot_reference, PublishedSpotReferenceArtifact, SpotReferenceArtifactConfig,
     };
-    use hft_collector::binance_usdm_reference_artifact::{
-        publish_reference_batch, ReferenceArtifactConfig,
+    use data::binance_usdm_reference_artifact::{
+        publish_reference_batch, ReferenceArtifactConfig, OFFICIAL_USDM_SOURCE_ORIGIN,
     };
-    use hft_collector::binance_usdm_reference_collector::OFFICIAL_USDM_SOURCE_ORIGIN;
     use serde_json::{json, Value};
     use std::fs::File;
     use std::{
@@ -2442,7 +2440,7 @@ mod tests {
                                     observed_at_ns: event_ns(milliseconds),
                                     max_staleness_ms: 1_000,
                                 },
-                                hft_collector::binance_spot_reference_collector::OFFICIAL_SPOT_SOURCE_ORIGIN,
+                                data::binance_spot_reference::OFFICIAL_SOURCE_ORIGIN,
                                 received_at_ns,
                                 received_at_ns,
                                 &batch,

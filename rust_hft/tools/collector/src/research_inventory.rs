@@ -7,8 +7,12 @@ use crate::{
     lob_archiver::files_with_suffix_bounded,
 };
 use anyhow::{bail, Context, Result};
-use data::binance_market_tape::{
-    market_tape_schema, AGGREGATE_TRADE_SUMMARY_CONTRACT, MARKET_TAPE_SCHEMA_V2,
+use data::binance_market_tape::market_tape_schema;
+#[cfg(test)]
+use data::binance_market_tape::{AGGREGATE_TRADE_SUMMARY_CONTRACT, MARKET_TAPE_SCHEMA_V2};
+pub use data::binance_market_tape_artifact::{
+    declared_symbols, raw_manifest_is_usdm_lob_only as manifest_is_usdm_lob_only,
+    validate_source_manifest,
 };
 #[cfg(test)]
 use hft_cex_research_input::inventory::freeze_inventory_from_selection;
@@ -21,7 +25,7 @@ use hft_research_manifest::binance::Market;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::collections::{BTreeMap, BinaryHeap};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::{
     fs::{self, File, OpenOptions},
@@ -32,141 +36,9 @@ use std::{
 const USDM_LOB_DATASET: &str = "usdm_perpetual_top100_lob";
 const USDM_LOB_TRADE_DATASET: &str = "usdm_perpetual_top100_lob_trade";
 const SPOT_LOB_DATASET: &str = "spot_all";
-const USDM_LOB_DEPTH_ONLY_STREAM_TYPES: [&str; 1] = ["depth@100ms"];
-const USDM_LOB_HISTORICAL_STREAM_TYPES: [&str; 2] = ["depth@100ms", "bookTicker"];
 
 const MAX_LATEST_DURATION_NS: u64 = 31 * 24 * 60 * 60 * 1_000_000_000;
 const MAX_LATEST_CANDIDATES: usize = 256;
-
-pub fn declared_symbols(manifest: &Map<String, Value>) -> Result<Vec<String>> {
-    let symbols = manifest
-        .get("symbols")
-        .and_then(Value::as_array)
-        .context("source manifest is missing symbols")?;
-    let declared = symbols
-        .iter()
-        .map(|symbol| {
-            symbol
-                .as_str()
-                .map(str::to_string)
-                .context("source manifest declares a non-string symbol")
-        })
-        .collect::<Result<Vec<_>>>()?;
-    if declared.is_empty()
-        || declared.iter().collect::<BTreeSet<_>>().len() != declared.len()
-        || declared
-            .iter()
-            .any(|symbol| symbol.is_empty() || symbol != &symbol.to_ascii_uppercase())
-    {
-        bail!("source manifest symbols must be non-empty, unique, and uppercase");
-    }
-    Ok(declared)
-}
-
-pub fn validate_source_manifest(manifest: &Map<String, Value>) -> Result<()> {
-    let schema = required_string(manifest, "schema", "source manifest")?;
-    if !market_tape_schema(schema) {
-        bail!("source manifest schema is not a binance market tape: {schema}");
-    }
-    if schema == MARKET_TAPE_SCHEMA_V2 {
-        let stream_types = manifest
-            .get("stream_types")
-            .and_then(Value::as_array)
-            .context("v2 source manifest is missing stream_types")?;
-        let valid = !stream_types.is_empty()
-            && stream_types
-                .iter()
-                .all(|value| value.as_str().is_some_and(|kind| !kind.is_empty()))
-            && stream_types
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<BTreeSet<_>>()
-                .len()
-                == stream_types.len();
-        if !valid {
-            bail!("v2 source manifest stream types are malformed");
-        }
-    }
-    let requires_trade_contract = !manifest_is_usdm_lob_only(manifest);
-    if requires_trade_contract
-        && manifest
-            .get("trade_summary_contract")
-            .and_then(Value::as_str)
-            != Some(AGGREGATE_TRADE_SUMMARY_CONTRACT)
-    {
-        bail!("source segment is missing the aggregate-trade summary contract");
-    }
-    if !requires_trade_contract
-        && [
-            "trade_representation",
-            "price_surface_derivation",
-            "trade_summary_contract",
-            "trade_summaries",
-        ]
-        .iter()
-        .any(|field| manifest.contains_key(*field))
-    {
-        bail!("USD-M LOB-only source carries trade-summary metadata");
-    }
-    let flags_ok = manifest
-        .get("has_replay_safe_checkpoint")
-        .and_then(Value::as_bool)
-        == Some(true)
-        && manifest.get("all_symbols_bridged").and_then(Value::as_bool) == Some(true)
-        && manifest
-            .get("all_stream_coverage_verified")
-            .and_then(Value::as_bool)
-            == Some(true)
-        && manifest
-            .get("venue_depth_complete")
-            .and_then(Value::as_bool)
-            == Some(false);
-    if !flags_ok {
-        bail!("source segment is not a fully replayable market-tape segment");
-    }
-    for field in ["snapshot_only_symbols", "raw_trade_incomplete_symbols"] {
-        // Both fields default to an empty scope when the collector omits them.
-        let empty = manifest
-            .get(field)
-            .and_then(Value::as_array)
-            .is_none_or(Vec::is_empty);
-        if !empty {
-            bail!("source manifest field {field} must be an empty array");
-        }
-    }
-    for field in ["dataset", "shard_id", "date", "hour"] {
-        required_string(manifest, field, "source manifest")?;
-    }
-    if manifest.get("snapshot_limit").and_then(Value::as_u64) == Some(0) {
-        bail!("source manifest snapshot limit must be nonzero");
-    }
-    Ok(())
-}
-
-pub fn manifest_is_usdm_lob_only(manifest: &Map<String, Value>) -> bool {
-    manifest.get("market").and_then(Value::as_str) == Some("usdm")
-        && manifest.get("dataset").and_then(Value::as_str) == Some(USDM_LOB_DATASET)
-        && manifest.get("schema").and_then(Value::as_str) == Some(MARKET_TAPE_SCHEMA_V2)
-        && manifest
-            .get("stream_types")
-            .and_then(Value::as_array)
-            .is_some_and(|stream_types| {
-                let declared = stream_types
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .collect::<BTreeSet<_>>();
-                declared
-                    == USDM_LOB_DEPTH_ONLY_STREAM_TYPES
-                        .iter()
-                        .copied()
-                        .collect::<BTreeSet<_>>()
-                    || declared
-                        == USDM_LOB_HISTORICAL_STREAM_TYPES
-                            .iter()
-                            .copied()
-                            .collect::<BTreeSet<_>>()
-            })
-}
 
 fn required_string<'a>(raw: &'a Map<String, Value>, field: &str, what: &str) -> Result<&'a str> {
     raw.get(field)

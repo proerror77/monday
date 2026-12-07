@@ -11,8 +11,7 @@
 
 use async_trait::async_trait;
 use execution::{
-    AlertCallback, CircuitBreakerConfig, CircuitState, ExecutionAlert, ExecutionAlertType,
-    ExecutorStats, ResilientExecutor, RetryConfig,
+    CircuitState, ExecutionAlert, ExecutionAlertType, ExecutorStats, VenueResilienceBridge,
 };
 // Re-export ExecutionMode for backwards compatibility
 pub use execution::ExecutionMode;
@@ -267,10 +266,8 @@ pub struct BitgetExecutionClient {
     order_records: std::collections::HashMap<String, OrderRecord>, // order_id -> record
     // WebSocket 延遲測量
     measured_latency_ms: std::sync::Arc<std::sync::Mutex<Option<f64>>>,
-    // 韌性執行器 (重試 + 熔斷器)
-    resilient_executor: Option<Arc<ResilientExecutor>>,
-    // 告警回調
-    alert_callback: Option<AlertCallback>,
+    // 韌性執行器 + 告警橋接
+    resilience: VenueResilienceBridge,
 }
 
 fn bitget_mode_label(mode: ExecutionMode) -> &'static str {
@@ -585,8 +582,7 @@ impl BitgetExecutionClient {
             client_order_mapping: std::collections::HashMap::new(),
             order_records: std::collections::HashMap::new(),
             measured_latency_ms: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            resilient_executor: None,
-            alert_callback: None,
+            resilience: VenueResilienceBridge::new("bitget"),
         })
     }
 
@@ -609,30 +605,23 @@ impl BitgetExecutionClient {
     where
         F: Fn(ExecutionAlert) + Send + Sync + 'static,
     {
-        self.alert_callback = Some(Arc::new(callback));
+        self.resilience.set_alert_callback(callback);
         self
     }
 
     /// 獲取韌性執行器統計信息
     pub fn resilience_stats(&self) -> Option<ExecutorStats> {
-        self.resilient_executor.as_ref().map(|e| e.stats())
+        self.resilience.stats()
     }
 
     /// 獲取熔斷器狀態
     pub async fn circuit_state(&self) -> Option<CircuitState> {
-        if let Some(ref executor) = self.resilient_executor {
-            Some(executor.circuit_breaker.state().await)
-        } else {
-            None
-        }
+        self.resilience.circuit_state().await
     }
 
     /// 強制重置熔斷器
     pub async fn reset_circuit_breaker(&self) {
-        if let Some(ref executor) = self.resilient_executor {
-            executor.circuit_breaker.reset().await;
-            info!("[Bitget] 熔斷器已手動重置");
-        }
+        self.resilience.reset_circuit_breaker().await;
     }
 
     /// 生成客戶端訂單 ID (用於幂等性)
@@ -662,20 +651,7 @@ impl BitgetExecutionClient {
         F: FnMut() -> Fut + Clone,
         Fut: std::future::Future<Output = HftResult<T>>,
     {
-        if let Some(ref executor) = self.resilient_executor {
-            executor.execute(operation).await
-        } else {
-            // 未初始化時直接執行
-            let mut op = operation;
-            op().await
-        }
-    }
-
-    /// 發送執行告警
-    fn send_execution_alert(&self, alert: ExecutionAlert) {
-        if let Some(ref callback) = self.alert_callback {
-            callback(alert);
-        }
+        self.resilience.execute(operation).await
     }
 
     /// 校驗訂單參數 (使用 VenueSpec)
@@ -1418,19 +1394,14 @@ impl ExecutionClient for BitgetExecutionClient {
 
         // 如果執行失敗且熔斷器開啟，發送告警
         if let Err(ref e) = result {
-            if let Some(ref executor) = self.resilient_executor {
-                if executor.circuit_breaker.state().await == CircuitState::Open {
-                    self.send_execution_alert(
-                        ExecutionAlert::new(
-                            ExecutionAlertType::RetriesExhausted,
-                            "bitget",
-                            "cancel_order",
-                            format!("撤單失敗: {}", e),
-                        )
-                        .with_error(e.to_string()),
-                    );
-                }
-            }
+            self.resilience
+                .alert_if_circuit_open(
+                    ExecutionAlertType::RetriesExhausted,
+                    "cancel_order",
+                    format!("撤單失敗: {}", e),
+                    e,
+                )
+                .await;
         }
 
         result
@@ -1545,19 +1516,14 @@ impl ExecutionClient for BitgetExecutionClient {
 
         // 如果執行失敗且熔斷器開啟，發送告警
         if let Err(ref e) = result {
-            if let Some(ref executor) = self.resilient_executor {
-                if executor.circuit_breaker.state().await == CircuitState::Open {
-                    self.send_execution_alert(
-                        ExecutionAlert::new(
-                            ExecutionAlertType::RetriesExhausted,
-                            "bitget",
-                            "modify_order",
-                            format!("修改訂單失敗: {}", e),
-                        )
-                        .with_error(e.to_string()),
-                    );
-                }
-            }
+            self.resilience
+                .alert_if_circuit_open(
+                    ExecutionAlertType::RetriesExhausted,
+                    "modify_order",
+                    format!("修改訂單失敗: {}", e),
+                    e,
+                )
+                .await;
         }
 
         result.map(|_| order_id.clone())
@@ -1587,43 +1553,7 @@ impl ExecutionClient for BitgetExecutionClient {
         info!("連接 Bitget 執行客戶端");
 
         self.init_http_client()?;
-
-        // 初始化韌性執行器
-        let retry_config = RetryConfig {
-            max_retries: 3,
-            initial_delay_ms: 100,
-            max_delay_ms: 5000,
-            backoff_multiplier: 2.0,
-            retry_on_init_error: true,
-        };
-        let cb_config = CircuitBreakerConfig {
-            failure_threshold: 5,
-            open_duration_secs: 30,
-            half_open_max_requests: 3,
-            half_open_success_threshold: 2,
-        };
-
-        let mut executor = ResilientExecutor::new("bitget", retry_config, cb_config);
-
-        // 設置熔斷器告警回調
-        if let Some(ref alert_cb) = self.alert_callback {
-            let alert_cb = Arc::clone(alert_cb);
-            executor = executor.with_alert_callback(move |cb_alert| {
-                let alert_type = match cb_alert.state {
-                    CircuitState::Open => ExecutionAlertType::CircuitOpen,
-                    CircuitState::Closed => ExecutionAlertType::CircuitRecovered,
-                    CircuitState::HalfOpen => return, // 半開狀態不發送告警
-                };
-
-                let alert =
-                    ExecutionAlert::new(alert_type, "bitget", "execution", &cb_alert.message)
-                        .with_failure_count(cb_alert.failure_count);
-
-                alert_cb(alert);
-            });
-        }
-
-        self.resilient_executor = Some(Arc::new(executor));
+        self.resilience.init_default_executor(true);
 
         // 創建事件廣播通道
         let (tx, _) = broadcast::channel(1000);

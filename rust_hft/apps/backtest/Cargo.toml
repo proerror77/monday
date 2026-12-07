@@ -1,5 +1,5 @@
 [package]
-workspace = "../../research-core"
+workspace = "../../runtime"
 name = "hft-backtest"
 version = "0.1.0"
 edition = "2021"

@@ -1,12 +1,12 @@
 use anyhow::{Context, Result};
 use chrono::NaiveDate;
 use clap::{Parser, Subcommand};
-use hft_collector::binance_vision_oi_study::{
+use hft_research_materializer::binance_vision_oi_study::{
     collect_cross_sectional_dataset, evaluate_cross_sectional_study,
     evaluate_refined_substrategies, warn_if_empty_arms, CollectConfig, CollectionManifest,
     RefinementStudyReport, StudyEvaluationReport,
 };
-use hft_collector::oi_vol_sequence_study::{
+use hft_research_materializer::oi_vol_sequence_study::{
     export_causal_sequence_shards, verify_frozen_bundle_on_sealed_holdout, SealedVerificationReport,
 };
 use std::fs;

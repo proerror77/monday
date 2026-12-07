@@ -204,7 +204,7 @@ if ARGV == ['--self-test']
     'wrong test owner' => data_source.sub('cargo test --manifest-path shared/Cargo.toml', 'cargo test --manifest-path runtime/Cargo.toml'),
     'missing test owner' => data_source.sub('cargo test --manifest-path shared/Cargo.toml', 'cargo test'),
     'missing source COPY' => data_source.sub('COPY rust_hft/ rust_hft/', 'COPY unrelated/ rust_hft/'),
-    'missing preparation build' => data_source.sub('-p hft-cex-data-preparation --bin monday-cex-prepare', '-p hft-collector --bin research-data-service'),
+    'missing preparation build' => data_source.sub('-p hft-cex-data-preparation --bin monday-cex-prepare', '-p hft-research-materializer --bin research-data-service'),
     'missing preparation install' => data_source.sub('target/release/monday-cex-prepare /out/monday-cex-prepare', 'target/release/alpha-harness /out/alpha-harness'),
     'missing preparation checksum' => data_source.sub('clickhouse-analytics-materializer alpha-harness monday-cex-prepare', 'clickhouse-analytics-materializer alpha-harness'),
     'wrong preparation source' => data_source.sub('export MONDAY_SOURCE_REVISION="$SOURCE_REVISION"', 'export MONDAY_SOURCE_REVISION="unbound"'),

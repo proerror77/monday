@@ -21,10 +21,14 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     test "${#SOURCE_REVISION}" -eq 40 \
     && case "$SOURCE_REVISION" in *[!0-9a-f]*) exit 1 ;; esac \
     && MONDAY_SOURCE_REVISION="$SOURCE_REVISION" cargo --config 'build.rustc-wrapper=""' build \
-    --manifest-path research-core/Cargo.toml \
+    --manifest-path runtime/Cargo.toml \
     --release \
     --locked \
     -p hft-backtest \
+    && MONDAY_SOURCE_REVISION="$SOURCE_REVISION" cargo --config 'build.rustc-wrapper=""' build \
+    --manifest-path research-core/Cargo.toml \
+    --release \
+    --locked \
     -p alpha-harness \
     && MONDAY_SOURCE_REVISION="$SOURCE_REVISION" cargo --config 'build.rustc-wrapper=""' build \
     --manifest-path research-core/Cargo.toml \
@@ -33,10 +37,10 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     -p hft-cex-research-worker \
     --bin monday-cex-worker \
     && cargo --config 'build.rustc-wrapper=""' build \
-    --manifest-path data-pipelines/Cargo.toml \
+    --manifest-path research-core/Cargo.toml \
     --release \
     --locked \
-    -p hft-collector \
+    -p hft-research-materializer \
     --bin lob-pit-materializer \
     --bin binance-market-tape-slicer \
     --bin binance-replay-parquet-materializer \

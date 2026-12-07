@@ -9,7 +9,7 @@ It does not remove the scientific worker's offline-diagnostic library feature.
 
 | Entry | Build owner and features | Packaging decision |
 | --- | --- | --- |
-| `hft-backtest` | research-core; default | Retain the existing Docker entry point. |
+| `hft-backtest` | runtime; default | Retain the existing Docker entry point. |
 | `alpha-harness` | research-core; default operator | Retain Campaign freeze, finalize and dispatch commands. Controller shares these exact bytes. |
 | `monday-cex-worker` | research-core; scientific, without alpha-harness default features | Retain the admitted Campaign execution entry point. |
 | `monday-offline-baseline` | Explicit local alpha-harness offline-diagnostic build, without defaults | Exclude from production images. No production entry point invokes it. |

@@ -8,6 +8,7 @@ description = "公共行情：統一 MarketStream；多交易所 adapters"
 
 [dependencies]
 hft-research-manifest = { path = "../../research-core/manifest" }
+hft-fs-safety = { path = "../../shared/fs-safety" }
 hft-core = { package = "hft-core", path = "../../market-core/core" }
 ports = { package = "hft-ports", path = "../../market-core/ports" }
 integration = { package = "hft-integration", path = "../../market-core/integration" }
@@ -21,6 +22,7 @@ rust_decimal = { workspace = true }
 futures = { workspace = true }
 tracing = { workspace = true }
 libc = "0.2"
+rand = "0.8"
 zstd = "0.13"
 parquet = { version = "59.1", default-features = false, features = ["zstd"], optional = true }
 bytes = { version = "1", optional = true }

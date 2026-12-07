@@ -56,8 +56,10 @@ fn implementation_sources(tool: RepresentationToolV1) -> Vec<(&'static str, &'st
         source!("../../domain/Cargo.toml"),
         source!("../../store/Cargo.toml"),
         source!("../../../research-core/Cargo.toml"),
+        source!("../../../runtime/Cargo.toml"),
         source!("../../../research-core/cex-input/Cargo.toml"),
         source!("../../../research-core/manifest/Cargo.toml"),
+        source!("../../../research-core/materializer/Cargo.toml"),
         source!("../../../research-core/ml/Cargo.toml"),
         source!("../../../tools/collector/Cargo.toml"),
         source!("../../../market-core/core/Cargo.toml"),
@@ -113,8 +115,10 @@ fn implementation_sources(tool: RepresentationToolV1) -> Vec<(&'static str, &'st
         source!("../../../research-core/factor-dsl/src/model_program.rs"),
         source!("label_precheck.rs"),
         source!("model_metrics.rs"),
-        source!("../../../tools/collector/src/bin/lob-pit-materializer.rs"),
-        source!("../../../tools/collector/src/bin/lob-pit-materializer/market_encoder.rs"),
+        source!("../../../research-core/materializer/src/bin/lob-pit-materializer.rs"),
+        source!(
+            "../../../research-core/materializer/src/bin/lob-pit-materializer/market_encoder.rs"
+        ),
         source!("../../../market-core/core/src/book_features.rs"),
         source!("../../../market-core/core/src/lib.rs"),
         source!("../../../data-pipelines/core/src/lib.rs"),
@@ -131,8 +135,8 @@ fn implementation_sources(tool: RepresentationToolV1) -> Vec<(&'static str, &'st
         source!("../../../data-pipelines/adapters/adapter-binance/src/reference.rs"),
         source!("../../../tools/collector/src/binance_usdm_reference_collector.rs"),
         source!("../../../tools/collector/src/polymarket_upload.rs"),
-        source!("../../../tools/collector/src/binance_spot_reference_artifact.rs"),
-        source!("../../../tools/collector/src/binance_usdm_reference_artifact.rs"),
+        source!("../../../data-pipelines/core/src/binance_spot_reference_artifact.rs"),
+        source!("../../../data-pipelines/core/src/binance_usdm_reference_artifact.rs"),
         source!("../../../research-core/cex-input/src/feature_matrix.rs"),
         source!("../../../research-core/cex-input/src/ohlcv.rs"),
         source!("../../../research-core/cex-input/src/materialization.rs"),
@@ -797,7 +801,7 @@ mod tests {
             .unwrap();
         let sources = implementation_sources(RepresentationToolV1::SolMarketEncoder);
         let feature_path =
-            "../../../tools/collector/src/bin/lob-pit-materializer/market_encoder.rs";
+            "../../../research-core/materializer/src/bin/lob-pit-materializer/market_encoder.rs";
         let original = sources
             .iter()
             .find(|(path, _)| *path == feature_path)
@@ -904,7 +908,8 @@ mod tests {
             RepresentationToolV1::SolMarketEncoder,
         ] {
             let sources = implementation_sources(tool);
-            let materializer = "../../../tools/collector/src/bin/lob-pit-materializer.rs";
+            let materializer =
+                "../../../research-core/materializer/src/bin/lob-pit-materializer.rs";
             let body = sources
                 .iter()
                 .find(|(path, _)| *path == materializer)

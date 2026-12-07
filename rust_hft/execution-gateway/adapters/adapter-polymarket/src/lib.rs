@@ -1724,13 +1724,10 @@ fn validate_final_order_notional(
 }
 
 fn validate_live_envelope_fresh(envelope: &OrderIntentEnvelope, stage: &str) -> HftResult<()> {
-    envelope
-        .validate_pre_execution(now_micros(), None)
-        .map_err(|reason| {
-            HftError::InvalidOrder(format!(
-                "Polymarket order failed lifecycle validation {stage}: {reason:?}"
-            ))
-        })
+    execution::validate_prediction_envelope(
+        envelope,
+        &format!("Polymarket order failed lifecycle validation {stage}"),
+    )
 }
 
 fn validate_final_order_quantity(

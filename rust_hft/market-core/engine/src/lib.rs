@@ -45,7 +45,9 @@ pub use execution_control::{ExecutionControlHandle, RuntimeReconciliationReport}
 pub use execution_queues::{
     create_execution_queues, ExecutionQueueConfig, LifecycleIntentSubmitError, WorkerQueues,
 };
-pub use execution_worker::{spawn_execution_worker, ExecutionWorker, ExecutionWorkerConfig};
+pub use execution_worker::{
+    spawn_execution_worker, ExecutionWorker, ExecutionWorkerBuilder, ExecutionWorkerConfig,
+};
 pub use risk_reservations::RiskReservationCheckpoint;
 
 /// 交易狀態模式（由 Sentinel 控制）

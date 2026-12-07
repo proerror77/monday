@@ -493,7 +493,17 @@ pub fn run() -> Result<()> {
             Command::Enqueue {campaign_inputs,campaign_inputs_sha256,materialization_receipt,materialization_receipt_sha256,run_root,artifact_root,admission,admission_sha256,expected_feature_start_received_at_ns,expected_feature_end_received_at_ns} => {
                 let _owner=claim(&state_root.join("controller.lock"))?.context("another controller owns receipt queue")?;
                 let admission:DataAdmission=read_pinned(admission,admission_sha256)?;
-                let receipt=native_receipt(campaign_inputs,campaign_inputs_sha256,materialization_receipt,materialization_receipt_sha256,run_root,artifact_root,admission,*expected_feature_start_received_at_ns,*expected_feature_end_received_at_ns)?;
+                let receipt = native_receipt(NativeReceiptRequest {
+                    campaign_path: campaign_inputs,
+                    campaign_sha: campaign_inputs_sha256,
+                    native_receipt_path: materialization_receipt,
+                    native_receipt_sha: materialization_receipt_sha256,
+                    run_root,
+                    artifact_root,
+                    admission,
+                    expected_feature_start_received_at_ns: *expected_feature_start_received_at_ns,
+                    expected_feature_end_received_at_ns: *expected_feature_end_received_at_ns,
+                })?;
                 let result=enqueue_receipt(&state_root,receipt)?;
                 print_response(&result)?;
             }
@@ -571,18 +581,30 @@ fn validate_queue(receipts: &[IngestReceipt], cursor: &Cursor) -> Result<()> {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn native_receipt(
-    campaign_path: &Path,
-    campaign_sha: &str,
-    native_receipt_path: &Path,
-    native_receipt_sha: &str,
-    run_root: &Path,
-    artifact_root: &Path,
+struct NativeReceiptRequest<'a> {
+    campaign_path: &'a Path,
+    campaign_sha: &'a str,
+    native_receipt_path: &'a Path,
+    native_receipt_sha: &'a str,
+    run_root: &'a Path,
+    artifact_root: &'a Path,
     admission: DataAdmission,
     expected_feature_start_received_at_ns: Option<u64>,
     expected_feature_end_received_at_ns: Option<u64>,
-) -> Result<IngestReceipt> {
+}
+
+fn native_receipt(request: NativeReceiptRequest<'_>) -> Result<IngestReceipt> {
+    let NativeReceiptRequest {
+        campaign_path,
+        campaign_sha,
+        native_receipt_path,
+        native_receipt_sha,
+        run_root,
+        artifact_root,
+        admission,
+        expected_feature_start_received_at_ns,
+        expected_feature_end_received_at_ns,
+    } = request;
     let campaign: NativeCampaignInputs = read_pinned(campaign_path, campaign_sha)?;
     let native: NativeMaterializationReceipt =
         read_pinned(native_receipt_path, native_receipt_sha)?;

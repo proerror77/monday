@@ -2558,161 +2558,151 @@ pub enum ControlCommand {
     },
 }
 
-/// 创建并启动执行 Worker 任务
-#[allow(clippy::too_many_arguments)]
-pub fn spawn_execution_worker_with_control(
+/// Builder for spawning an `ExecutionWorker` with optional router, account routing,
+/// admission policies, USD-M capability proofs, and egress rate budgets.
+pub struct ExecutionWorkerBuilder {
     config: ExecutionWorkerConfig,
     queues: WorkerQueues,
     execution_clients: Vec<Box<dyn ExecutionClient>>,
+    router: Option<Box<dyn ExecutionRouter>>,
     venue_to_client: HashMap<VenueId, usize>,
     strategy_to_client: Option<std::collections::HashMap<String, usize>>,
-    account_to_client: Option<std::collections::HashMap<AccountId, usize>>,
-    account_admissions: Option<std::collections::HashMap<AccountId, AccountExecutionAdmission>>,
-    account_environments: Option<std::collections::HashMap<AccountId, AccountExecutionEnvironment>>,
-    rate_budget: RateBudget,
-    account_egress: HashMap<AccountId, String>,
-) -> (
-    tokio::task::JoinHandle<Result<(), HftError>>,
-    mpsc::UnboundedSender<ControlCommand>,
-) {
-    spawn_execution_worker_with_control_and_capabilities(
-        config,
-        queues,
-        execution_clients,
-        venue_to_client,
-        strategy_to_client,
-        account_to_client,
-        account_admissions,
-        account_environments,
-        HashSet::new(),
-        rate_budget,
-        account_egress,
-    )
-}
-
-/// 创建并启动执行 Worker 任务，并携带由运行时注册阶段产生的专用客户端能力证明。
-#[allow(clippy::too_many_arguments)]
-pub fn spawn_execution_worker_with_control_and_capabilities(
-    config: ExecutionWorkerConfig,
-    queues: WorkerQueues,
-    execution_clients: Vec<Box<dyn ExecutionClient>>,
-    venue_to_client: HashMap<VenueId, usize>,
-    strategy_to_client: Option<std::collections::HashMap<String, usize>>,
-    account_to_client: Option<std::collections::HashMap<AccountId, usize>>,
-    account_admissions: Option<std::collections::HashMap<AccountId, AccountExecutionAdmission>>,
-    account_environments: Option<std::collections::HashMap<AccountId, AccountExecutionEnvironment>>,
+    account_to_client: std::collections::HashMap<AccountId, usize>,
+    account_admissions: std::collections::HashMap<AccountId, AccountExecutionAdmission>,
+    account_environments: std::collections::HashMap<AccountId, AccountExecutionEnvironment>,
     binance_usdm_client_indices: HashSet<usize>,
     rate_budget: RateBudget,
     account_egress: HashMap<AccountId, String>,
-) -> (
-    tokio::task::JoinHandle<Result<(), HftError>>,
-    mpsc::UnboundedSender<ControlCommand>,
-) {
-    let (tx, rx) = mpsc::unbounded_channel();
-    let mut worker = ExecutionWorker::new(config.clone(), queues, execution_clients, rx)
-        .with_rate_budget(rate_budget, account_egress);
-    worker.venue_to_client = venue_to_client;
-    worker.binance_usdm_client_indices = binance_usdm_client_indices;
-    if let Some(map) = strategy_to_client {
-        worker.strategy_to_client = Some(map.into_iter().collect());
-    }
-    if let Some(map) = account_to_client {
-        worker.account_to_client = map.into_iter().collect();
-    }
-    if let Some(map) = account_admissions {
-        worker.account_admissions = map.into_iter().collect();
-    }
-    if let Some(map) = account_environments {
-        worker.account_environments = map.into_iter().collect();
-    }
-    let handle = tokio::spawn(async move {
-        info!("执行 Worker {} 任务启动", config.name);
-        worker.run().await
-    });
-    (handle, tx)
 }
 
-/// 🔥 Phase 1.5: 创建并启动带路由器的执行 Worker 任务
-#[allow(clippy::too_many_arguments)]
-pub fn spawn_execution_worker_with_control_and_router(
-    config: ExecutionWorkerConfig,
-    queues: WorkerQueues,
-    execution_clients: Vec<Box<dyn ExecutionClient>>,
-    router: Box<dyn ExecutionRouter>,
-    venue_to_client: HashMap<VenueId, usize>,
-    strategy_to_client: Option<std::collections::HashMap<String, usize>>,
-    account_to_client: Option<std::collections::HashMap<AccountId, usize>>,
-    account_admissions: Option<std::collections::HashMap<AccountId, AccountExecutionAdmission>>,
-    account_environments: Option<std::collections::HashMap<AccountId, AccountExecutionEnvironment>>,
-    rate_budget: RateBudget,
-    account_egress: HashMap<AccountId, String>,
-) -> (
-    tokio::task::JoinHandle<Result<(), HftError>>,
-    mpsc::UnboundedSender<ControlCommand>,
-) {
-    spawn_execution_worker_with_control_and_router_and_capabilities(
-        config,
-        queues,
-        execution_clients,
-        router,
-        venue_to_client,
-        strategy_to_client,
-        account_to_client,
-        account_admissions,
-        account_environments,
-        HashSet::new(),
-        rate_budget,
-        account_egress,
-    )
-}
+impl ExecutionWorkerBuilder {
+    pub fn new(
+        config: ExecutionWorkerConfig,
+        queues: WorkerQueues,
+        execution_clients: Vec<Box<dyn ExecutionClient>>,
+    ) -> Self {
+        Self {
+            config,
+            queues,
+            execution_clients,
+            router: None,
+            venue_to_client: HashMap::new(),
+            strategy_to_client: None,
+            account_to_client: std::collections::HashMap::new(),
+            account_admissions: std::collections::HashMap::new(),
+            account_environments: std::collections::HashMap::new(),
+            binance_usdm_client_indices: HashSet::new(),
+            rate_budget: RateBudget::default(),
+            account_egress: HashMap::new(),
+        }
+    }
 
-/// 带路由器与专用 USD-M 客户端能力证明的执行 Worker。
-#[allow(clippy::too_many_arguments)]
-pub fn spawn_execution_worker_with_control_and_router_and_capabilities(
-    config: ExecutionWorkerConfig,
-    queues: WorkerQueues,
-    execution_clients: Vec<Box<dyn ExecutionClient>>,
-    router: Box<dyn ExecutionRouter>,
-    venue_to_client: HashMap<VenueId, usize>,
-    strategy_to_client: Option<std::collections::HashMap<String, usize>>,
-    account_to_client: Option<std::collections::HashMap<AccountId, usize>>,
-    account_admissions: Option<std::collections::HashMap<AccountId, AccountExecutionAdmission>>,
-    account_environments: Option<std::collections::HashMap<AccountId, AccountExecutionEnvironment>>,
-    binance_usdm_client_indices: HashSet<usize>,
-    rate_budget: RateBudget,
-    account_egress: HashMap<AccountId, String>,
-) -> (
-    tokio::task::JoinHandle<Result<(), HftError>>,
-    mpsc::UnboundedSender<ControlCommand>,
-) {
-    let (tx, rx) = mpsc::unbounded_channel();
-    let mut worker = ExecutionWorker::new_with_router(
-        config.clone(),
-        queues,
-        execution_clients,
-        rx,
-        router,
-        venue_to_client,
-    )
-    .with_rate_budget(rate_budget, account_egress);
-    worker.binance_usdm_client_indices = binance_usdm_client_indices;
-    if let Some(map) = strategy_to_client {
-        worker.strategy_to_client = Some(map.into_iter().collect());
+    pub fn with_router(mut self, router: Box<dyn ExecutionRouter>) -> Self {
+        self.router = Some(router);
+        self
     }
-    if let Some(map) = account_to_client {
-        worker.account_to_client = map.into_iter().collect();
+
+    pub fn with_venue_to_client(mut self, venue_to_client: HashMap<VenueId, usize>) -> Self {
+        self.venue_to_client = venue_to_client;
+        self
     }
-    if let Some(map) = account_admissions {
-        worker.account_admissions = map.into_iter().collect();
+
+    pub fn with_strategy_to_client(
+        mut self,
+        strategy_to_client: Option<std::collections::HashMap<String, usize>>,
+    ) -> Self {
+        self.strategy_to_client = strategy_to_client;
+        self
     }
-    if let Some(map) = account_environments {
-        worker.account_environments = map.into_iter().collect();
+
+    pub fn with_account_to_client(
+        mut self,
+        account_to_client: std::collections::HashMap<AccountId, usize>,
+    ) -> Self {
+        self.account_to_client = account_to_client;
+        self
     }
-    let handle = tokio::spawn(async move {
-        info!("执行 Worker {} 任务启动 (带路由器)", config.name);
-        worker.run().await
-    });
-    (handle, tx)
+
+    pub fn with_account_admissions(
+        mut self,
+        account_admissions: std::collections::HashMap<AccountId, AccountExecutionAdmission>,
+    ) -> Self {
+        self.account_admissions = account_admissions;
+        self
+    }
+
+    pub fn with_account_environments(
+        mut self,
+        account_environments: std::collections::HashMap<AccountId, AccountExecutionEnvironment>,
+    ) -> Self {
+        self.account_environments = account_environments;
+        self
+    }
+
+    pub fn with_binance_usdm_client_indices(mut self, indices: HashSet<usize>) -> Self {
+        self.binance_usdm_client_indices = indices;
+        self
+    }
+
+    pub fn with_rate_budget(
+        mut self,
+        rate_budget: RateBudget,
+        account_egress: HashMap<AccountId, String>,
+    ) -> Self {
+        self.rate_budget = rate_budget;
+        self.account_egress = account_egress;
+        self
+    }
+
+    pub fn spawn(
+        self,
+    ) -> (
+        tokio::task::JoinHandle<Result<(), HftError>>,
+        mpsc::UnboundedSender<ControlCommand>,
+    ) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let has_router = self.router.is_some();
+        let worker_name = self.config.name.clone();
+        let mut worker = match self.router {
+            Some(router) => ExecutionWorker::new_with_router(
+                self.config,
+                self.queues,
+                self.execution_clients,
+                rx,
+                router,
+                self.venue_to_client,
+            ),
+            None => {
+                let mut worker =
+                    ExecutionWorker::new(self.config, self.queues, self.execution_clients, rx);
+                worker.venue_to_client = self.venue_to_client;
+                worker
+            }
+        }
+        .with_rate_budget(self.rate_budget, self.account_egress);
+        worker.binance_usdm_client_indices = self.binance_usdm_client_indices;
+        if let Some(map) = self.strategy_to_client {
+            worker.strategy_to_client = Some(map.into_iter().collect());
+        }
+        if !self.account_to_client.is_empty() {
+            worker.account_to_client = self.account_to_client.into_iter().collect();
+        }
+        if !self.account_admissions.is_empty() {
+            worker.account_admissions = self.account_admissions.into_iter().collect();
+        }
+        if !self.account_environments.is_empty() {
+            worker.account_environments = self.account_environments.into_iter().collect();
+        }
+        let handle = tokio::spawn(async move {
+            if has_router {
+                info!("执行 Worker {} 任务启动 (带路由器)", worker_name);
+            } else {
+                info!("执行 Worker {} 任务启动", worker_name);
+            }
+            worker.run().await
+        });
+        (handle, tx)
+    }
 }
 
 /// 保留舊接口，沒有控制通道
@@ -2721,19 +2711,9 @@ pub fn spawn_execution_worker(
     queues: WorkerQueues,
     execution_clients: Vec<Box<dyn ExecutionClient>>,
 ) -> tokio::task::JoinHandle<Result<(), HftError>> {
-    let (h, _tx) = spawn_execution_worker_with_control(
-        config,
-        queues,
-        execution_clients,
-        HashMap::new(),
-        None,
-        None,
-        None,
-        None,
-        RateBudget::default(),
-        HashMap::new(),
-    );
-    h
+    ExecutionWorkerBuilder::new(config, queues, execution_clients)
+        .spawn()
+        .0
 }
 
 impl ExecutionWorker {

@@ -1,11 +1,9 @@
 //! Atomic publication and strict readback for Binance USD-M reference batches.
 
-use crate::binance_usdm_reference_collector::OFFICIAL_USDM_SOURCE_ORIGIN;
-use crate::polymarket_upload::ensure_canonical_directory;
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, Utc};
-use data::binance_market_tape::{MAX_SOURCE_DELAY_MS, MAX_SOURCE_LEAD_MS};
-use data::binance_usdm_reference::{
+use crate::binance_market_tape::{MAX_SOURCE_DELAY_MS, MAX_SOURCE_LEAD_MS};
+use crate::binance_usdm_reference::{
     ActivePerpetualContract, CompleteReferenceBatch, MarkIndexFundingObservation,
     OpenInterestObservation, ReferenceCoverage, EXCHANGE_INFO_ENDPOINT, OPEN_INTEREST_ENDPOINT,
     PREMIUM_INDEX_ENDPOINT, REFERENCE_SCHEMA, SERVER_TIME_ENDPOINT,
@@ -19,7 +17,59 @@ use std::collections::BTreeSet;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+
+pub const OFFICIAL_USDM_SOURCE_ORIGIN: &str = "https://fapi.binance.com";
+
+pub(crate) fn ensure_canonical_directory(path: &Path) -> Result<()> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|component| matches!(component, Component::CurDir | Component::ParentDir))
+    {
+        bail!(
+            "directory path must be absolute and canonical: {}",
+            path.display()
+        );
+    }
+    let mut existing = path;
+    while !existing.exists() {
+        existing = existing
+            .parent()
+            .ok_or_else(|| anyhow!("directory has no existing ancestor"))?;
+    }
+    let metadata = fs::symlink_metadata(existing)?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        bail!(
+            "directory ancestor is a symlink or non-directory: {}",
+            existing.display()
+        );
+    }
+    if fs::canonicalize(existing)? != existing {
+        bail!("directory has an indirect ancestor: {}", path.display());
+    }
+    let missing = path.strip_prefix(existing)?;
+    let mut current = existing.to_path_buf();
+    for component in missing.components() {
+        current.push(component.as_os_str());
+        match fs::create_dir(&current) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+        let metadata = fs::symlink_metadata(&current)?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            bail!(
+                "directory path component is a symlink or non-directory: {}",
+                current.display()
+            );
+        }
+    }
+    if fs::canonicalize(path)? != path {
+        bail!("directory has an indirect ancestor: {}", path.display());
+    }
+    Ok(())
+}
 
 const MANIFEST_SCHEMA_V1: &str = "binance.usdm_reference_manifest.v1";
 const MANIFEST_SCHEMA_V2: &str = "binance.usdm_reference_manifest.v2";
@@ -1071,8 +1121,7 @@ fn utc_partition(timestamp_ns: u64) -> Result<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::binance_usdm_reference_collector::OFFICIAL_USDM_SOURCE_ORIGIN;
-    use data::binance_usdm_reference::{
+    use crate::binance_usdm_reference::{
         ActivePerpetualContract, MarkIndexFundingObservation, OpenInterestObservation,
         EXCHANGE_INFO_ENDPOINT, OPEN_INTEREST_ENDPOINT, PREMIUM_INDEX_ENDPOINT, REFERENCE_SCHEMA,
         SERVER_TIME_ENDPOINT,

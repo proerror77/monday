@@ -16,7 +16,7 @@
   },
   "recipes": [
     {
-      "manifest": "research-core/Cargo.toml",
+      "manifest": "runtime/Cargo.toml",
       "package": "hft-backtest",
       "features": "",
       "binaries": [
@@ -40,8 +40,8 @@
       ]
     },
     {
-      "manifest": "data-pipelines/Cargo.toml",
-      "package": "hft-collector",
+      "manifest": "research-core/Cargo.toml",
+      "package": "hft-research-materializer",
       "features": "",
       "binaries": [
         "lob-pit-materializer",

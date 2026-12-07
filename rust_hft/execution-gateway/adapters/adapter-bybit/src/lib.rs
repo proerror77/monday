@@ -6,8 +6,8 @@ mod ws_order;
 
 use async_trait::async_trait;
 use execution::{
-    AlertCallback, CircuitBreakerConfig, CircuitState, ExecutionAlert, ExecutionAlertType,
-    ExecutorStats, ResilientExecutor, RetryConfig,
+    ensure_http_client, validate_cex_envelope_order_id, CircuitState, ExecutionAlert,
+    ExecutionAlertType, ExecutorStats, VenueResilienceBridge,
 };
 // Re-export ExecutionMode for backwards compatibility
 pub use execution::ExecutionMode;
@@ -48,10 +48,8 @@ pub struct BybitExecutionClient {
     private_stream_connected: Option<Arc<AtomicBool>>,
     last_heartbeat: Arc<AtomicU64>,
     connected: bool,
-    // 韌性執行器 (重試 + 熔斷器)
-    resilient_executor: Option<Arc<ResilientExecutor>>,
-    // 告警回調
-    alert_callback: Option<AlertCallback>,
+    // 韌性執行器 + 告警橋接
+    resilience: VenueResilienceBridge,
     ws_order: Option<BybitWsOrderClient>,
     shutdown_tx: Option<watch::Sender<bool>>,
 }
@@ -413,8 +411,7 @@ impl BybitExecutionClient {
             private_stream_connected: None,
             last_heartbeat: Arc::new(AtomicU64::new(0)),
             connected: false,
-            resilient_executor: None,
-            alert_callback: None,
+            resilience: VenueResilienceBridge::new("bybit"),
             ws_order: None,
             shutdown_tx: None,
         })
@@ -425,42 +422,32 @@ impl BybitExecutionClient {
     where
         F: Fn(ExecutionAlert) + Send + Sync + 'static,
     {
-        self.alert_callback = Some(Arc::new(callback));
+        self.resilience.set_alert_callback(callback);
         self
     }
 
     /// 獲取韌性執行器統計信息
     pub fn resilience_stats(&self) -> Option<ExecutorStats> {
-        self.resilient_executor.as_ref().map(|e| e.stats())
+        self.resilience.stats()
     }
 
     /// 獲取熔斷器狀態
     pub async fn circuit_state(&self) -> Option<CircuitState> {
-        if let Some(ref executor) = self.resilient_executor {
-            Some(executor.circuit_breaker.state().await)
-        } else {
-            None
-        }
+        self.resilience.circuit_state().await
     }
 
     /// 強制重置熔斷器
     pub async fn reset_circuit_breaker(&self) {
-        if let Some(ref executor) = self.resilient_executor {
-            executor.circuit_breaker.reset().await;
-            info!("[Bybit] 熔斷器已手動重置");
-        }
+        self.resilience.reset_circuit_breaker().await;
     }
 
     fn ensure_http(&mut self) -> HftResult<()> {
-        if self.http.is_none() {
-            let cfg = HttpClientConfig {
-                base_url: self.config.rest_base_url.clone(),
-                timeout_ms: self.config.timeout_ms,
-                user_agent: "hft-bybit-exec/1.0".to_string(),
-            };
-            self.http = Some(HttpClient::new(cfg).map_err(|e| HftError::Network(e.to_string()))?);
-        }
-        Ok(())
+        ensure_http_client(
+            &mut self.http,
+            &self.config.rest_base_url,
+            self.config.timeout_ms,
+            "hft-bybit-exec/1.0",
+        )
     }
 
     /// 獲取 HTTP 客戶端引用（呼叫前需先 ensure_http）
@@ -785,13 +772,6 @@ impl BybitExecutionClient {
             )));
         }
         Ok(())
-    }
-
-    /// 發送執行告警
-    fn send_execution_alert(&self, alert: ExecutionAlert) {
-        if let Some(ref callback) = self.alert_callback {
-            callback(alert);
-        }
     }
 }
 
@@ -1265,27 +1245,16 @@ impl ExecutionClient for BybitExecutionClient {
     async fn place_order_envelope(&mut self, envelope: &OrderIntentEnvelope) -> HftResult<OrderId> {
         let intent = &envelope.intent;
         require_spot_intent(intent)?;
-        envelope
-            .validate_cex_pre_execution(hft_core::now_micros(), None)
-            .map_err(|reason| {
-                HftError::Execution(format!("execution envelope rejected: {reason:?}"))
-            })?;
+        let client_order_id = validate_cex_envelope_order_id(
+            envelope,
+            b"-_",
+            "Bybit orderLinkId must be 1-36 ASCII characters [A-Za-z0-9-_]",
+        )?;
         if matches!(
             self.config.mode,
             ExecutionMode::Live | ExecutionMode::Testnet
         ) {
             self.require_private_access("place_order")?;
-        }
-        let client_order_id = envelope.client_order_id.clone();
-        if client_order_id.is_empty()
-            || client_order_id.len() > 36
-            || !client_order_id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
-        {
-            return Err(HftError::InvalidOrder(
-                "Bybit orderLinkId must be 1-36 ASCII characters [A-Za-z0-9-_]".to_string(),
-            ));
         }
         if matches!(
             self.config.mode,
@@ -1362,19 +1331,14 @@ impl ExecutionClient for BybitExecutionClient {
 
             // 如果熔斷器開啟，發送告警
             if let Err(ref e) = result {
-                if let Some(ref executor) = self.resilient_executor {
-                    if executor.circuit_breaker.state().await == CircuitState::Open {
-                        self.send_execution_alert(
-                            ExecutionAlert::new(
-                                ExecutionAlertType::CircuitOpen,
-                                "bybit",
-                                "cancel_order",
-                                format!("撤單失敗且熔斷器已開啟 (order_id={}): {}", order_id.0, e),
-                            )
-                            .with_error(e.to_string()),
-                        );
-                    }
-                }
+                self.resilience
+                    .alert_if_circuit_open(
+                        ExecutionAlertType::CircuitOpen,
+                        "cancel_order",
+                        format!("撤單失敗且熔斷器已開啟 (order_id={}): {}", order_id.0, e),
+                        e,
+                    )
+                    .await;
             }
 
             return result;
@@ -1627,42 +1591,7 @@ impl ExecutionClient for BybitExecutionClient {
     }
 
     async fn connect(&mut self) -> HftResult<()> {
-        // 初始化韌性執行器
-        let retry_config = RetryConfig {
-            max_retries: 3,
-            initial_delay_ms: 100,
-            max_delay_ms: 5000,
-            backoff_multiplier: 2.0,
-            retry_on_init_error: true,
-        };
-        let cb_config = CircuitBreakerConfig {
-            failure_threshold: 5,
-            open_duration_secs: 30,
-            half_open_max_requests: 3,
-            half_open_success_threshold: 2,
-        };
-
-        let mut executor = ResilientExecutor::new("bybit", retry_config, cb_config);
-
-        // 設置熔斷器告警回調
-        if let Some(ref alert_cb) = self.alert_callback {
-            let alert_cb = Arc::clone(alert_cb);
-            executor = executor.with_alert_callback(move |cb_alert| {
-                let alert_type = match cb_alert.state {
-                    CircuitState::Open => ExecutionAlertType::CircuitOpen,
-                    CircuitState::Closed => ExecutionAlertType::CircuitRecovered,
-                    CircuitState::HalfOpen => return,
-                };
-
-                let alert =
-                    ExecutionAlert::new(alert_type, "bybit", "execution", &cb_alert.message)
-                        .with_failure_count(cb_alert.failure_count);
-
-                alert_cb(alert);
-            });
-        }
-
-        self.resilient_executor = Some(Arc::new(executor));
+        self.resilience.init_default_executor(true);
 
         self.ensure_http()?;
 
@@ -2031,7 +1960,7 @@ mod tests {
             });
 
         // Alert callback should be set
-        assert!(client.alert_callback.is_some());
+        assert!(client.resilience.has_alert_callback());
     }
 
     #[tokio::test]
@@ -2054,7 +1983,7 @@ mod tests {
         assert!(result.is_ok());
         assert!(client.connected);
         assert!(client.event_tx.is_some());
-        assert!(client.resilient_executor.is_some());
+        assert!(client.resilience.has_executor());
     }
 
     #[tokio::test]
@@ -2877,17 +2806,19 @@ mod tests {
         let mut config = make_test_config(ExecutionMode::Testnet);
         config.rest_base_url = base_url;
         let mut client = BybitExecutionClient::new(config).unwrap();
-        client.resilient_executor = Some(Arc::new(ResilientExecutor::new(
-            "bybit-test",
-            RetryConfig {
-                max_retries: 2,
-                initial_delay_ms: 1,
-                max_delay_ms: 1,
-                backoff_multiplier: 1.0,
-                retry_on_init_error: true,
-            },
-            CircuitBreakerConfig::default(),
-        )));
+        client.resilience.set_executor(Arc::new(
+            execution::ResilientExecutor::new(
+                "bybit-test",
+                execution::RetryConfig {
+                    max_retries: 2,
+                    initial_delay_ms: 1,
+                    max_delay_ms: 1,
+                    backoff_multiplier: 1.0,
+                    retry_on_init_error: true,
+                },
+                execution::CircuitBreakerConfig::default(),
+            ),
+        ));
 
         let error = client
             .submit_order_mutation(
@@ -3163,17 +3094,19 @@ mod tests {
         let mut config = make_test_config(ExecutionMode::Testnet);
         config.rest_base_url = base_url;
         let mut client = BybitExecutionClient::new(config).unwrap();
-        client.resilient_executor = Some(Arc::new(ResilientExecutor::new(
-            "bybit-test",
-            RetryConfig {
-                max_retries: 2,
-                initial_delay_ms: 1,
-                max_delay_ms: 1,
-                backoff_multiplier: 1.0,
-                retry_on_init_error: true,
-            },
-            CircuitBreakerConfig::default(),
-        )));
+        client.resilience.set_executor(Arc::new(
+            execution::ResilientExecutor::new(
+                "bybit-test",
+                execution::RetryConfig {
+                    max_retries: 2,
+                    initial_delay_ms: 1,
+                    max_delay_ms: 1,
+                    backoff_multiplier: 1.0,
+                    retry_on_init_error: true,
+                },
+                execution::CircuitBreakerConfig::default(),
+            ),
+        ));
 
         let error = client
             .submit_order_mutation(

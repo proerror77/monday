@@ -287,11 +287,7 @@ impl ExecutionClient for BinancePredictionExecutionClient {
 
     async fn place_order_envelope(&mut self, envelope: &OrderIntentEnvelope) -> HftResult<OrderId> {
         Self::validate_intent(&envelope.intent)?;
-        envelope
-            .validate_pre_execution(hft_core::now_micros(), None)
-            .map_err(|reason| {
-                HftError::InvalidOrder(format!("stale prediction order: {reason:?}"))
-            })?;
+        execution::validate_prediction_envelope(envelope, "stale prediction order")?;
         let slippage_bps = envelope.lifecycle.max_slippage_bps.ok_or_else(|| {
             HftError::InvalidOrder(
                 "Binance Prediction live orders require max_slippage_bps".to_string(),

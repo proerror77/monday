@@ -4,14 +4,12 @@
 pub mod archive_continuity;
 pub mod binance_fee_artifact;
 pub mod binance_fee_upload;
-pub mod binance_spot_reference_artifact;
+pub use data::binance_spot_reference_artifact;
 pub mod binance_spot_reference_collector;
-pub mod binance_usdm_reference_artifact;
+pub use data::binance_usdm_reference_artifact;
 pub mod binance_usdm_reference_collector;
 pub mod binance_usdm_reference_upload;
-pub mod binance_vision_oi_study;
 pub mod lob_archiver;
-pub mod oi_vol_sequence_study;
 pub mod polymarket_evidence_artifact;
 pub mod polymarket_live_recorder;
 pub mod polymarket_parity;
