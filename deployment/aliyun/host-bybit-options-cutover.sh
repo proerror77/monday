@@ -41,12 +41,16 @@ else
   [[ $# == 1 && $1 =~ ^[A-Fa-f0-9]{64}$ ]] || { usage; exit 2; }
 fi
 
-for command in awk chmod chown cmp date env find flock grep id install jq ln mkdir mountpoint mv paste readlink rm runuser sed sha256sum sleep stat systemctl timeout tr wc; do
-  if ! command -v "$command" >/dev/null 2>&1; then
-    printf 'missing required command: %s\n' "$command" >&2
-    exit 2
-  fi
-done
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+CUTOVER_COMMON_LIB="$SCRIPT_DIR/cutover-common-lib.sh"
+if [[ ! -f $CUTOVER_COMMON_LIB || -L $CUTOVER_COMMON_LIB ]]; then
+  printf 'missing direct cutover-common-lib.sh: %s\n' "$CUTOVER_COMMON_LIB" >&2
+  exit 2
+fi
+# shellcheck disable=SC1090
+source "$CUTOVER_COMMON_LIB"
+
+cutover_require_commands awk chmod chown cmp date env find flock grep id install jq ln mkdir mountpoint mv paste readlink rm runuser sed sha256sum sleep stat systemctl timeout tr wc
 
 if [[ $OPERATION == resume-rollback ]]; then
   [[ -f $FAILED_RECEIPT && ! -L $FAILED_RECEIPT \
@@ -64,10 +68,6 @@ GATE_POLICY="$CANDIDATE_DEPLOYMENT/bybit-options-shadow-gate-policy.jq"
 RUNTIME_HEALTH_POLICY="$CANDIDATE_DEPLOYMENT/bybit-options-runtime-health-policy.jq"
 CONTROL_PLANE_LIB="$CANDIDATE_DEPLOYMENT/bybit-options-control-plane-lib.sh"
 GATE_ROOT=/data/monday/evidence/bybit-options-shadow-gates
-GATE_BUNDLE_DIR=
-GATE_DIR=
-GATE_JSON=
-GATE_MARKER=
 DEPLOYMENT_BUNDLE_SHA256=
 DEPLOYMENT_SOURCE_REVISION=
 PRODUCTION_LINK=/opt/monday/bin/bybit-options-archiver
@@ -133,26 +133,12 @@ if [[ ! -d /data || -L /data ]] || ! mountpoint -q /data; then
   exit 1
 fi
 
-path_is_direct_or_absent() {
-  local path=$1 resolved
-  [[ -e $path || -L $path ]] || return 0
-  [[ -d $path && ! -L $path ]] || return 1
-  resolved=$(readlink -f -- "$path") || return 1
-  [[ $resolved == "$path" ]]
-}
-
 protected_root_directory() {
   [[ -d $1 && ! -L $1 && $(readlink -f "$1") == "$1" && $(stat -c %u "$1") == 0 ]] || return 1
   (( (8#$(stat -c %a "$1") & 022) == 0 ))
 }
 
-for path in /data/monday /data/monday/evidence /data/monday/evidence/bybit-options-cutovers; do
-  if ! path_is_direct_or_absent "$path"; then
-    printf 'evidence path contains a symlink: %s\n' "$path" >&2
-    exit 1
-  fi
-done
-install -d -m 0750 /data/monday/evidence/bybit-options-cutovers
+cutover_prepare_evidence_roots /data/monday/evidence/bybit-options-cutovers
 if [[ $OPERATION == resume-rollback ]]; then
   for path in "${FAILED_RECEIPT%/*}" "${FAILED_RECEIPT%/*}/rollback-recoveries" "$RECOVERY_REQUEST_ROOT" "$RECOVERY_REQUEST_ROOT/runs"; do
     path_is_direct_or_absent "$path" || { printf 'indirect recovery evidence path: %s\n' "$path" >&2; exit 1; }
@@ -162,8 +148,7 @@ if [[ $OPERATION == resume-rollback ]]; then
     || { printf 'rollback recovery already completed; inspect its immutable receipt\n' >&2; exit 1; }
   install -d -m 0750 "$RECOVERY_REQUEST_ROOT/runs"
 fi
-mkdir -m 0750 -- "$EVIDENCE_DIR" \
-  || { printf 'refusing to reuse cutover evidence directory: %s\n' "$EVIDENCE_DIR" >&2; exit 1; }
+cutover_create_evidence_dir "$EVIDENCE_DIR"
 
 STEP=preflight
 RESULT=preflight
@@ -186,21 +171,6 @@ BOOTSTRAP_STARTED_MS=0
 BOOTSTRAP_PREVIOUS_SUCCESS_MS=0
 BOOTSTRAP_UPLOAD_VERIFIED=false
 
-fail() {
-  FAILURE_REASON=$*
-  printf '%s\n' "$FAILURE_REASON" >&2
-  exit 1
-}
-
-secure_regular_file() {
-  local path=$1 mode owner
-  [[ -f $path && ! -L $path ]] || fail "required regular file is missing or a symlink: $path"
-  owner=$(stat -c %u -- "$path")
-  mode=$(stat -c %a -- "$path")
-  [[ $owner == 0 ]] || fail "required file is not root-owned: $path"
-  (( (8#$mode & 022) == 0 )) || fail "required file is group/world writable: $path"
-}
-
 env_value_from_unit() {
   local file=$1
   local key=$2
@@ -217,11 +187,7 @@ env_value_from_unit() {
 }
 
 require_env_value() {
-  local file=$1 key=$2 expected=$3 actual
-  if ! actual=$(env_value_from_unit "$file" "$key"); then
-    fail "$file must contain exactly one $key environment"
-  fi
-  [[ $actual == "$expected" ]] || fail "$file has unsafe $key=$actual (expected $expected)"
+  cutover_require_env_value env_value_from_unit "$1" "$2" "$3" environment
 }
 
 validate_deployment() {
@@ -264,14 +230,6 @@ validate_deployment() {
   fi
 }
 
-atomic_install() {
-  local mode=$1 source=$2 destination=$3 temporary
-  temporary="${destination}.new.$$"
-  [[ ! -e $temporary && ! -L $temporary ]] || return 1
-  install -m "$mode" "$source" "$temporary" || return 1
-  mv -Tf "$temporary" "$destination" || return 1
-}
-
 render_unit() {
   local template=$1 destination=$2 binary=$3 temporary="$2.new.$$"
   [[ ! -e $temporary && ! -L $temporary ]] || return 1
@@ -280,14 +238,6 @@ render_unit() {
   chown root:root "$temporary" || return 1
   chmod 0444 "$temporary" || return 1
   mv -Tf -- "$temporary" "$destination"
-}
-
-atomic_symlink() {
-  local target=$1 link=$2 temporary
-  temporary="${link}.symlink.$$"
-  [[ ! -e $temporary && ! -L $temporary ]] || return 1
-  ln -s "$target" "$temporary" || return 1
-  mv -Tf "$temporary" "$link" || return 1
 }
 
 install_deployment() {
@@ -344,16 +294,6 @@ mask_transition_units() {
   production_is_fail_closed
 }
 
-canonical_spool_paths_safe() {
-  local path
-  for path in \
-    /data/monday \
-    /data/monday/spool \
-    "$CANONICAL_SPOOL"; do
-    path_is_direct_or_absent "$path" || return 1
-  done
-}
-
 segment_artifacts() {
   canonical_spool_paths_safe || return 1
   [[ -d $CANONICAL_SPOOL ]] || return 0
@@ -366,12 +306,7 @@ segment_artifacts() {
 }
 
 require_empty_segment_spool() {
-  local remaining
-  remaining=$(segment_artifacts) || return 1
-  if [[ -n $remaining ]]; then
-    printf '%s\n' "$remaining" >&2
-    return 1
-  fi
+  cutover_require_empty_artifacts segment_artifacts
 }
 
 capture_upload_failure_baseline() {
@@ -451,14 +386,11 @@ unit_active_json() {
 }
 
 copy_health_evidence() {
-  local label=$1 source="$CANONICAL_SPOOL/health.json"
-  if [[ -f $source && ! -L $source ]]; then
-    install -m 0640 "$source" "$EVIDENCE_DIR/$label-health.json"
-  fi
-  source="$CANONICAL_SPOOL/upload-status.json"
-  if [[ -f $source && ! -L $source ]]; then
-    install -m 0640 "$source" "$EVIDENCE_DIR/$label-upload-status.json"
-  fi
+  local label=$1
+  cutover_copy_regular_evidence "$CANONICAL_SPOOL/health.json" \
+    "$EVIDENCE_DIR/$label-health.json"
+  cutover_copy_regular_evidence "$CANONICAL_SPOOL/upload-status.json" \
+    "$EVIDENCE_DIR/$label-upload-status.json"
 }
 
 health_ready_for_release() {
@@ -1014,7 +946,8 @@ resume_rollback() {
   flock -n 7 || fail 'Bybit uploader still owns the spool'
   bybit_immutable_json "$RECOVERY_REQUEST_ROOT/masks-authorized.json" "$(<"$RECOVERY_REQUEST_ROOT/intent.json")" \
     || fail 'cannot bind owned recovery masks'
-  TRANSITION_STARTED=1
+  # shellcheck disable=SC2034 # Consumed by cutover_on_exit in cutover-common-lib.sh.
+TRANSITION_STARTED=1
   STEP=contain-resume-rollback
   mask_transition_units || fail 'could not effectively mask all Bybit units'
   STEP=custody-historical-orphans
@@ -1035,7 +968,8 @@ resume_rollback() {
     --arg sha "$(sha256sum "$EVIDENCE_DIR/cutover.json" | awk '{print $1}')" --arg old "$OLD_SHA256" \
     '{schema:"monday.bybit_rollback_recovery_completed.v1",receipt:$receipt,receipt_sha256:$sha,restored_old_payload_sha256:$old}')" \
     || fail 'cannot commit rollback recovery completion'
-  SUCCESS=1
+  # shellcheck disable=SC2034 # Consumed by cutover_on_exit in cutover-common-lib.sh.
+SUCCESS=1
   trap - EXIT ERR
   printf 'Bybit rollback recovery restored old payload %s\nEvidence: %s/cutover.json\n' "$OLD_SHA256" "$EVIDENCE_DIR"
 }
@@ -1208,38 +1142,8 @@ rollback_after_failure() {
   copy_health_evidence rollback
 }
 
-on_error() {
-  local rc=$?
-  if [[ -z $FAILURE_REASON ]]; then
-    FAILURE_REASON="command failed with exit $rc during $STEP: $BASH_COMMAND"
-  fi
-}
-
-on_exit() {
-  local rc=$?
-  trap - EXIT ERR
-  set +e
-  if (( SUCCESS == 0 )); then
-    RESULT=failed
-    if (( TRANSITION_STARTED )); then
-      if [[ $OPERATION == resume-rollback ]]; then
-        systemctl disable --now "${TRANSITION_MASK_UNITS[@]}" >/dev/null 2>&1 || true
-        mask_transition_units || ROLLBACK_RESULT=resume-containment-failed
-      else
-        rollback_after_failure
-      fi
-    fi
-    if write_evidence; then
-      printf 'cutover failed; evidence: %s/cutover.json\n' "$EVIDENCE_DIR" >&2
-    else
-      printf 'cutover failed and evidence could not be written under %s\n' "$EVIDENCE_DIR" >&2
-    fi
-  fi
-  exit "$rc"
-}
-
 trap on_error ERR
-trap on_exit EXIT
+trap cutover_on_exit EXIT
 
 STEP=validate-candidate-release
 for path in /opt/monday /opt/monday/bin "$RELEASE_ROOT" "$CANDIDATE_RELEASE" "$CANDIDATE_DEPLOYMENT"; do
@@ -1268,7 +1172,6 @@ jq -e --arg sha "$CANDIDATE_SHA256" --arg bundle "$DEPLOYMENT_BUNDLE_SHA256" \
   || fail 'candidate deployment bundle failed its digest check'
 # shellcheck disable=SC1090,SC1091
 . "$CONTROL_PLANE_LIB"
-GATE_BUNDLE_DIR="$GATE_ROOT/$CANDIDATE_SHA256/$DEPLOYMENT_BUNDLE_SHA256"
 validate_deployment "$CANDIDATE_DEPLOYMENT" true
 id hftcollector >/dev/null 2>&1 || fail 'service account hftcollector is missing'
 runuser -u hftcollector -- "$CANDIDATE_BINARY" --self-test
@@ -1277,38 +1180,10 @@ runuser -u hftcollector -- "$CANDIDATE_BINARY" --self-test
   || fail 'shadow symlink does not point to the gated candidate binary'
 
 STEP=validate-shadow-gate
-for path in "$GATE_ROOT" "$GATE_ROOT/$CANDIDATE_SHA256" "$GATE_BUNDLE_DIR" \
-  "$GATE_BUNDLE_DIR/runs"; do
-  path_is_direct_or_absent "$path" || fail "shadow gate path contains a symlink: $path"
-done
-shopt -s nullglob
-gate_markers=("$GATE_BUNDLE_DIR"/runs/*/PASSED.sha256)
-shopt -u nullglob
-(( ${#gate_markers[@]} == 1 )) \
-  || fail "expected exactly one immutable passed shadow gate, found ${#gate_markers[@]}"
-GATE_MARKER=${gate_markers[0]}
-GATE_DIR=${GATE_MARKER%/*}
-GATE_JSON="$GATE_DIR/gate.json"
-path_is_direct_or_absent "$GATE_DIR" \
-  || fail "shadow gate run path contains a symlink: $GATE_DIR"
-secure_regular_file "$GATE_JSON"
-secure_regular_file "$GATE_MARKER"
-[[ $(wc -l < "$GATE_MARKER") -eq 1 ]] || fail 'PASSED.sha256 must contain exactly one entry'
-marker_entry=$(<"$GATE_MARKER")
-[[ $marker_entry =~ ^[A-Fa-f0-9]{64}[[:space:]]+gate\.json$ ]] \
-  || fail 'PASSED.sha256 must contain only the gate.json SHA-256 entry'
-(cd "$GATE_DIR" && sha256sum --check --strict PASSED.sha256)
-jq -e \
-  --arg candidate_sha256 "$CANDIDATE_SHA256" \
-  --arg deployment_bundle_sha256 "$DEPLOYMENT_BUNDLE_SHA256" \
-  --arg deployment_source_revision "$DEPLOYMENT_SOURCE_REVISION" \
-  --argjson minimum_symbols "$MINIMUM_SYMBOLS" \
-  --argjson test_only false \
-  -f "$GATE_POLICY" "$GATE_JSON" >/dev/null \
-  || fail 'candidate shadow gate does not meet production thresholds'
-install -d -m 0750 "$EVIDENCE_DIR/shadow-gate"
-install -m 0640 "$GATE_JSON" "$EVIDENCE_DIR/shadow-gate/gate.json"
-install -m 0640 "$GATE_MARKER" "$EVIDENCE_DIR/shadow-gate/PASSED.sha256"
+cutover_verify_shadow_gate "$GATE_ROOT" "$CANDIDATE_SHA256" \
+  "$DEPLOYMENT_BUNDLE_SHA256" "$DEPLOYMENT_SOURCE_REVISION" "$GATE_POLICY" \
+  "$EVIDENCE_DIR" \
+  --argjson minimum_symbols "$MINIMUM_SYMBOLS" --argjson test_only false
 
 if [[ $OPERATION == resume-rollback ]]; then
   resume_rollback
@@ -1362,6 +1237,7 @@ fi
 copy_health_evidence before-transition
 
 STEP=stop-production
+# shellcheck disable=SC2034 # Consumed by cutover_on_exit in cutover-common-lib.sh.
 TRANSITION_STARTED=1
 if [[ $OLD_MODE == upgrade ]]; then
   systemctl disable --now "${PRODUCTION_UNITS[@]}" "$TIMER"
@@ -1441,6 +1317,7 @@ STEP=write-cutover-evidence
 RESULT=passed
 ROLLBACK_RESULT=not-needed
 write_evidence
+# shellcheck disable=SC2034 # Consumed by cutover_on_exit in cutover-common-lib.sh.
 SUCCESS=1
 trap - EXIT ERR
 printf 'Bybit Options collector cutover passed: %s\nEvidence: %s/cutover.json\n' \

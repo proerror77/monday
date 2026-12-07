@@ -945,6 +945,7 @@ jobs:
           mkdir -p trading-host-artifact
           trading_control_assets=(
             hft-trading-ecs.service
+            trading-ecs-common-lib.sh
             trading-ecs-hostctl.sh
             trading-ecs-paper-shadow-policy.jq
             trading-ecs-runtime.sh
@@ -1069,6 +1070,7 @@ jobs:
               | tee binance-fee-snapshot-upload.sha256
           )
           control_assets=(
+            polymarket-raw-ops-common-lib.sh
             polymarket-raw-ops-gate-control.sh
             polymarket-raw-ops-gate@.service
             polymarket-raw-ops-shadow-gate.sh
@@ -1111,6 +1113,7 @@ jobs:
             binance-usdm-reference-upload.timer
             binance-usdm-reference-upload.env
             binance-usdm-reference-cutover.sh
+            cutover-common-lib.sh
           )
           (
             cd deployment/aliyun

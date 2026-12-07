@@ -8,6 +8,7 @@ SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd)
 readonly SCRIPT_DIR
 readonly HOSTCTL=$SCRIPT_DIR/trading-ecs-hostctl.sh
 readonly RUNTIME=$SCRIPT_DIR/trading-ecs-runtime.sh
+readonly COMMON_LIB=$SCRIPT_DIR/trading-ecs-common-lib.sh
 readonly POLICY=$SCRIPT_DIR/trading-ecs-paper-shadow-policy.jq
 readonly UNIT=$SCRIPT_DIR/hft-trading-ecs.service
 readonly WORKFLOW=$SCRIPT_DIR/../../.github/workflows/acr-publish.yml
@@ -17,8 +18,8 @@ for command in awk chmod cp find grep jq ln mkfifo mktemp rm ruby sed sha256sum 
     || { printf 'missing trading host contract test dependency: %s\n' "$command" >&2; exit 2; }
 done
 
-shellcheck "$HOSTCTL" "$RUNTIME" "$0"
-bash -n "$HOSTCTL" "$RUNTIME" "$0"
+shellcheck "$HOSTCTL" "$RUNTIME" "$COMMON_LIB" "$0"
+bash -n "$HOSTCTL" "$RUNTIME" "$COMMON_LIB" "$0"
 if printf '{}\n' | jq -e -s -f "$POLICY" --argjson policy '[]' \
   >/dev/null 2>&1; then
   printf 'empty policy unexpectedly passed\n' >&2
@@ -727,6 +728,7 @@ artifact_dir=$tmp_dir/artifact
 mkdir "$artifact_dir"
 control_assets=(
   hft-trading-ecs.service
+  trading-ecs-common-lib.sh
   trading-ecs-hostctl.sh
   trading-ecs-paper-shadow-policy.jq
   trading-ecs-runtime.sh
@@ -745,10 +747,12 @@ control_archive_sha=$(sha256sum "$artifact_dir/trading-ecs-control.tar.gz" \
 selected_control_dir=$tmp_dir/selected-control
 mkdir "$selected_control_dir"
 cp "$UNIT" "$selected_control_dir/hft-trading-ecs.service"
+cp "$COMMON_LIB" "$selected_control_dir/trading-ecs-common-lib.sh"
 cp "$HOSTCTL" "$selected_control_dir/trading-ecs-hostctl.sh"
 cp "$POLICY" "$selected_control_dir/trading-ecs-paper-shadow-policy.jq"
 cp "$RUNTIME" "$selected_control_dir/trading-ecs-runtime.sh"
 chmod 0444 "$selected_control_dir/hft-trading-ecs.service" \
+  "$selected_control_dir/trading-ecs-common-lib.sh" \
   "$selected_control_dir/trading-ecs-paper-shadow-policy.jq"
 chmod 0555 "$selected_control_dir/trading-ecs-hostctl.sh" \
   "$selected_control_dir/trading-ecs-runtime.sh"
@@ -765,7 +769,8 @@ chmod 0444 "$selected_control_dir/trading-ecs-control-assets.sha256"
     "$selected_control_dir/trading-ecs-runtime.sh" \
     "$selected_control_dir/trading-ecs-hostctl.sh" \
     "$selected_control_dir/trading-ecs-paper-shadow-policy.jq" \
-    "$selected_control_dir/hft-trading-ecs.service"
+    "$selected_control_dir/hft-trading-ecs.service" \
+    "$selected_control_dir/trading-ecs-common-lib.sh"
   chmod 0755 "$selected_control_dir/trading-ecs-hostctl.sh"
   printf '\n' >>"$selected_control_dir/trading-ecs-hostctl.sh"
   chmod 0555 "$selected_control_dir/trading-ecs-hostctl.sh"
@@ -774,10 +779,24 @@ chmod 0444 "$selected_control_dir/trading-ecs-control-assets.sha256"
     "$selected_control_dir/trading-ecs-runtime.sh" \
     "$selected_control_dir/trading-ecs-hostctl.sh" \
     "$selected_control_dir/trading-ecs-paper-shadow-policy.jq" \
-    "$selected_control_dir/hft-trading-ecs.service"
+    "$selected_control_dir/hft-trading-ecs.service" \
+    "$selected_control_dir/trading-ecs-common-lib.sh"
   chmod 0755 "$selected_control_dir/trading-ecs-hostctl.sh"
   cp "$HOSTCTL" "$selected_control_dir/trading-ecs-hostctl.sh"
   chmod 0555 "$selected_control_dir/trading-ecs-hostctl.sh"
+  chmod 0644 "$selected_control_dir/trading-ecs-common-lib.sh"
+  printf '\n' >>"$selected_control_dir/trading-ecs-common-lib.sh"
+  chmod 0444 "$selected_control_dir/trading-ecs-common-lib.sh"
+  ! validate_selected_control_assets \
+    "$selected_control_dir/trading-ecs-control-assets.sha256" \
+    "$selected_control_dir/trading-ecs-runtime.sh" \
+    "$selected_control_dir/trading-ecs-hostctl.sh" \
+    "$selected_control_dir/trading-ecs-paper-shadow-policy.jq" \
+    "$selected_control_dir/hft-trading-ecs.service" \
+    "$selected_control_dir/trading-ecs-common-lib.sh"
+  chmod 0644 "$selected_control_dir/trading-ecs-common-lib.sh"
+  cp "$COMMON_LIB" "$selected_control_dir/trading-ecs-common-lib.sh"
+  chmod 0444 "$selected_control_dir/trading-ecs-common-lib.sh"
   chmod 0644 "$selected_control_dir/trading-ecs-control-assets.sha256"
   printf '%s  trading-ecs-runtime.sh\n' "$(printf 'f%.0s' {1..64})" \
     >>"$selected_control_dir/trading-ecs-control-assets.sha256"
@@ -787,7 +806,8 @@ chmod 0444 "$selected_control_dir/trading-ecs-control-assets.sha256"
     "$selected_control_dir/trading-ecs-runtime.sh" \
     "$selected_control_dir/trading-ecs-hostctl.sh" \
     "$selected_control_dir/trading-ecs-paper-shadow-policy.jq" \
-    "$selected_control_dir/hft-trading-ecs.service"
+    "$selected_control_dir/hft-trading-ecs.service" \
+    "$selected_control_dir/trading-ecs-common-lib.sh"
 )
 cat >"$artifact_dir/hft-trading-ecs-release.json" <<JSON
 {"schema":"monday.hft_trading_ecs_release.v1","source_revision":"$(printf 'c%.0s' {1..40})","image":{"published_repository":"crpi-ygobwehhof7qs9m3.ap-northeast-1.personal.cr.aliyuncs.com/wildcard0923/hft-trading","repository":"${valid_image%@*}","digest":"${valid_image##*@}","reference":"$valid_image"},"control_manifest":{"file":"trading-ecs-control-assets.sha256","sha256":"$control_manifest_sha"},"control_archive":{"file":"trading-ecs-control.tar.gz","sha256":"$control_archive_sha"},"platform":{"region":"ap-northeast-1","host_os":"ubuntu","host_version":"26.04","architecture":"amd64","orchestrator":"none"}}
@@ -812,6 +832,7 @@ JSON
   cp -R "$artifact_dir" "$malicious_artifact"
   mkdir "$malicious_source" "$malicious_extract"
   cp "$UNIT" "$malicious_source/hft-trading-ecs.service"
+  cp "$COMMON_LIB" "$malicious_source/trading-ecs-common-lib.sh"
   cp "$HOSTCTL" "$malicious_source/trading-ecs-hostctl.sh"
   cp "$POLICY" "$malicious_source/trading-ecs-paper-shadow-policy.jq"
   mkfifo "$malicious_source/trading-ecs-runtime.sh"
@@ -1444,7 +1465,10 @@ grep -Fq "mkdir -m 0700 \"\$evidence_dir\"" "$HOSTCTL"
 grep -Fq 'docker info >/dev/null 2>&1' "$HOSTCTL"
 grep -Fq 'docker info >/dev/null 2>&1' "$RUNTIME"
 grep -Fq 'DOCKER_CONFIG=$docker_config docker login' "$HOSTCTL"
-grep -Fq 'assert_service_static' "$HOSTCTL"
+grep -Fq 'assert_service_static' "$COMMON_LIB"
+grep -Fq 'trading-ecs-common-lib.sh' "$HOSTCTL"
+grep -Fq 'trading-ecs-common-lib.sh' "$RUNTIME"
+grep -Fq 'trading-ecs-common-lib.sh' "$WORKFLOW"
 grep -Fq 'assert_service_boot_disabled_before_stage' "$HOSTCTL"
 grep -Fq 'useradd --system' "$HOSTCTL"
 grep -Fq '[[ $state == absent ]]' "$RUNTIME"
