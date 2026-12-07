@@ -27,8 +27,8 @@ if grep -Eq 'prediction-markets|ploy-' "$DOCKERFILE"; then
 fi
 
 grep -Fq 'option_env!("MONDAY_SOURCE_REVISION")' "$RUNNER"
-grep -Fq 'std::env::args_os()' "$RUNNER"
-grep -Fq 'polymarket-market-recorder {BUILD_SOURCE_REVISION}' "$RUNNER"
+grep -Fq 'name = "polymarket-market-recorder"' "$RUNNER"
+grep -Fq 'version = BUILD_SOURCE_REVISION' "$RUNNER"
 
 grep -Fq 'Extract bare-metal Polymarket market recorder' "$WORKFLOW"
 grep -Fq 'polymarket-market-recorder-release-artifact.sh create' "$WORKFLOW"
