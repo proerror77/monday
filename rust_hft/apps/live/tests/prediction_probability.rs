@@ -9,12 +9,12 @@ use hft_live::deployment_envelope::{
     ActivationMode, DeploymentIntake, RuntimeAuditLog, RuntimeNonceLedger,
     SystemConfigActivationAdapter,
 };
-use hft_research_manifest::ManifestId;
+use hft_model_runtime::ManifestId;
 use rust_decimal::Decimal;
 use std::collections::BTreeMap;
 
-fn specification() -> hft_research_manifest::prediction_probability::ProbabilityReversalSpecV1 {
-    use hft_research_manifest::prediction_probability::*;
+fn specification() -> hft_model_runtime::prediction_probability::ProbabilityReversalSpecV1 {
+    use hft_model_runtime::prediction_probability::*;
     let now = hft_core::now_micros();
     ProbabilityReversalSpecV1 {
         schema: PROBABILITY_REVERSAL_SCHEMA.into(),

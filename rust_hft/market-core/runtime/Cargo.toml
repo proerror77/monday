@@ -18,7 +18,7 @@ snapshot = { package = "hft-snapshot", path = "../snapshot" }
 shared_config = { package = "hft-shared-config", path = "../../shared/config" }
 shared_instrument = { package = "hft-shared-instrument", path = "../../shared/instrument" }
 hft-factor-dsl = { path = "../../research-core/factor-dsl" }
-hft-research-manifest = { path = "../../research-core/manifest" }
+hft-model-runtime = { path = "../../shared/model-runtime" }
 # 🔥 P0: 依賴注入所需 - Runtime 需要創建 OMS 與 Portfolio 實例
 oms_core = { package = "hft-oms-core", path = "../../risk-control/oms-core" }
 portfolio_core = { package = "hft-portfolio-core", path = "../../risk-control/portfolio-core" }

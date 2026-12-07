@@ -39,8 +39,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{File, OpenOptions},
-    io::{Read, Write},
+    fs::OpenOptions,
+    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -1917,17 +1917,7 @@ fn source_revision(segments: &[SourceSegmentEvidence]) -> String {
 }
 
 fn sha256_file(path: &Path) -> Result<String> {
-    let mut source = File::open(path)?;
-    let mut digest = Sha256::new();
-    let mut buffer = [0_u8; 1024 * 1024];
-    loop {
-        let read = source.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        digest.update(&buffer[..read]);
-    }
-    Ok(hex::encode(digest.finalize()))
+    hft_fs_safety::sha256_file(path).map_err(anyhow::Error::new)
 }
 
 fn sibling(path: &Path, suffix: &str) -> Result<PathBuf> {
@@ -1985,6 +1975,7 @@ mod tests {
     };
     use hft_collector::binance_usdm_reference_collector::OFFICIAL_USDM_SOURCE_ORIGIN;
     use serde_json::{json, Value};
+    use std::fs::File;
     use std::{
         io::{BufRead, BufReader},
         process::Command,

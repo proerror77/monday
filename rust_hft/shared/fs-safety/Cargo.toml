@@ -1,0 +1,17 @@
+[package]
+workspace = ".."
+name = "hft-fs-safety"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Foundational zero-network, zero-async filesystem safety and process telemetry primitives."
+
+[dependencies]
+hex = { workspace = true }
+libc = "0.2"
+rustix = { version = "1.1", features = ["fs", "process"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tempfile = "3"
+thiserror = { workspace = true }

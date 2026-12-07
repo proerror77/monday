@@ -1,5 +1,7 @@
 //! Signed runtime admission contracts shared by governance producers and hft-live.
 
+#![forbid(unsafe_code)]
+
 use chrono::{DateTime, Utc};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};

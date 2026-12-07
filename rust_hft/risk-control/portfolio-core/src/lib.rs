@@ -2,6 +2,8 @@
 //! - 根據 ExecutionEvent（fills/fees/funding）更新帳戶狀態
 //! - 發佈只讀 AccountView 快照（Arc 快照）
 
+#![forbid(unsafe_code)]
+
 pub mod prediction;
 
 use rust_decimal::Decimal;

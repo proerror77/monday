@@ -2,7 +2,7 @@
 //! producer; the runtime consumes its sealed projection and deployment approval.
 use chrono::{DateTime, Utc};
 use hft_factor_dsl::{model_program::FrozenFactorModelV1, validate_live_formula, FactorAst};
-use hft_research_manifest::{ArtifactRef, ManifestId};
+use hft_model_runtime::{ArtifactRef, ManifestId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -241,7 +241,7 @@ impl RuntimeOnnxModel {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum RuntimeArtifact {
     ProbabilityReversal {
-        spec: Box<hft_research_manifest::prediction_probability::ProbabilityReversalSpecV1>,
+        spec: Box<hft_model_runtime::prediction_probability::ProbabilityReversalSpecV1>,
     },
     Formula {
         ast: FactorAst,

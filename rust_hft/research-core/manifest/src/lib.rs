@@ -1,20 +1,22 @@
 //! Manifest contracts for reproducible research, evaluation, promotion, and live rollout.
 
+#![forbid(unsafe_code)]
+
 pub mod binance;
 pub mod legacy_cex_replay;
 pub mod source;
 
 pub mod market_encoder;
-pub mod mlp_training;
-pub mod model;
 pub mod portable_market;
 pub mod portable_network;
 pub mod portable_sequence;
-pub mod prediction_probability;
 pub mod prepared_market;
 pub mod sec_orderflow;
 pub mod sequence;
 
+pub use hft_model_runtime::{
+    mlp_training, model, prediction_probability, ArtifactRef, ManifestError, ManifestId,
+};
 pub use legacy_cex_replay::*;
 
 use chrono::{DateTime, Utc};
@@ -22,7 +24,6 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use thiserror::Error;
 
 pub const CEX_REPLAY_SNAPSHOT_SCHEMA_V5: &str = "cex-replay-snapshot-v5";
 pub const CEX_REPLAY_DATASET_KIND: &str = "cex_replay_feature_dataset";
@@ -33,18 +34,6 @@ pub const CEX_FEATURE_AVAILABILITY_POLICY: &str = "feature_available_time_equals
 pub const CEX_MODALITY_LOB: &str = "lob";
 pub const CEX_MODALITY_AGGREGATE_TRADE: &str = "aggregate_trade";
 pub const CEX_DERIVATIVES_MAX_GAP_NS: u64 = 90_000_000_000;
-
-#[derive(Debug, Error, PartialEq, Eq)]
-pub enum ManifestError {
-    #[error("manifest id cannot be empty")]
-    EmptyId,
-    #[error("manifest reference kind cannot be empty")]
-    EmptyKind,
-    #[error("CEX replay snapshot identity is invalid: {0}")]
-    InvalidCexReplaySnapshot(&'static str),
-    #[error("CEX replay dataset identity is invalid: {0}")]
-    InvalidCexReplayDataset(&'static str),
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -586,9 +575,7 @@ impl CexReplayDatasetManifestV5 {
 }
 
 pub(crate) fn valid_sha256(value: &str) -> bool {
-    value.len() == 64
-        && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-        && value == value.to_ascii_lowercase()
+    hft_model_runtime::valid_sha256(value)
 }
 
 pub(crate) fn valid_evidence_set(evidence: &[CexArtifactTripletV2]) -> bool {
@@ -611,29 +598,6 @@ fn positive_decimal(value: &str) -> bool {
     value
         .parse::<Decimal>()
         .is_ok_and(|value| value > Decimal::ZERO)
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct ManifestId(String);
-
-impl ManifestId {
-    pub fn new(value: impl Into<String>) -> Result<Self, ManifestError> {
-        let value = value.into();
-        let id = Self(value);
-        id.validate()?;
-        Ok(id)
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    pub fn validate(&self) -> Result<(), ManifestError> {
-        if self.0.trim().is_empty() {
-            return Err(ManifestError::EmptyId);
-        }
-        Ok(())
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -663,13 +627,6 @@ impl ManifestRef {
 pub struct TimeRange {
     pub start: DateTime<Utc>,
     pub end: DateTime<Utc>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ArtifactRef {
-    pub uri: String,
-    pub content_type: String,
-    pub checksum: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1197,7 +1154,7 @@ mod tests {
 
     #[test]
     fn validate_rejects_deserialized_empty_manifest_id() {
-        let id = ManifestId(" ".to_string());
+        let id: ManifestId = serde_json::from_str("\" \"").unwrap();
         assert_eq!(id.validate().unwrap_err(), ManifestError::EmptyId);
     }
 

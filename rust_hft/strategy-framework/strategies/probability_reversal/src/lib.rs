@@ -1,9 +1,10 @@
 //! Deterministic probability reversal. Execution and account truth remain shared.
+#![forbid(unsafe_code)]
 pub mod logic;
 use hft_core::{
     AssetClass, OrderId, OrderType, Price, Quantity, Side, Symbol, TimeInForce, Timestamp, VenueId,
 };
-use hft_research_manifest::prediction_probability::{BinaryEpisodeV1, ProbabilityReversalSpecV1};
+use hft_model_runtime::prediction_probability::{BinaryEpisodeV1, ProbabilityReversalSpecV1};
 use logic::{Outcome, Thresholds};
 use ports::{AccountView, ExecutionEvent, MarketEvent, OrderIntent, Strategy, StrategyContext};
 use rust_decimal::{prelude::ToPrimitive, Decimal};
@@ -13,7 +14,7 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 pub enum ProbabilityStrategyError {
     #[error("invalid fixed probability specification: {0}")]
-    Spec(#[from] hft_research_manifest::prediction_probability::ProbabilitySpecError),
+    Spec(#[from] hft_model_runtime::prediction_probability::ProbabilitySpecError),
     #[error("strategy name and positive per-order limits are required")]
     Limits,
 }

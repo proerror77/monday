@@ -4,6 +4,8 @@
 //! - Runs in the same single-writer thread as the engine
 //! - Sentinel: automated risk guard (replaces Python control_ws)
 
+#![forbid(unsafe_code)]
+
 pub mod decorators;
 pub mod default_risk_manager;
 pub mod exposure_projection;

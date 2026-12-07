@@ -6,6 +6,8 @@
 //! - Execution clients
 //! - Trading strategies
 //! - Risk managers
+
+#![forbid(unsafe_code)]
 //! - Event consumers
 
 pub mod portfolio_manager;

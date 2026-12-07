@@ -531,7 +531,7 @@ jobs:
           "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" test -p hft-integration --no-default-features --features json-simd --locked
           "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" test -p hft-data-adapter-binance --no-default-features --locked
           "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" test -p hft-data-adapter-binance --no-default-features --features json-simd --locked
-          "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" check -p hft-live --features clickhouse,redis,grpc,polymarket --locked
+          "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" check -p hft-live --features grpc,polymarket --locked
 
       - name: Verify governed collector and data preparation
         id: collector

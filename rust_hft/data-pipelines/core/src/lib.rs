@@ -2,6 +2,8 @@
 //! - adapters 實作 `ports::MarketStream`
 //! - 此處可放 venue 無關的正規化輔助（暫空）
 
+#![forbid(unsafe_code)]
+
 pub mod binance_lob_replay;
 pub mod binance_market_tape;
 pub mod binance_market_tape_artifact;

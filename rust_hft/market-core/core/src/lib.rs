@@ -2,6 +2,8 @@
 //! - Newtypes / IDs / Errors / Constants
 //! - 穩定介面依賴最小化
 
+#![forbid(unsafe_code)]
+
 pub mod book_features;
 pub mod displayed_liquidity;
 pub mod error;

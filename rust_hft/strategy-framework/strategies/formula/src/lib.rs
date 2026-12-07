@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use hft_core::{
     top5_book_features, OrderType, Price, Quantity, Side, Symbol, TimeInForce, Top5BookFeatures,
     TOP5_DEPTH,
@@ -1418,7 +1420,7 @@ mod tests {
 
     fn frozen_model_config(market: &str) -> FormulaStrategyConfig {
         use hft_factor_dsl::model_program::{FrozenModelFactorV1, FROZEN_FACTOR_MODEL_SCHEMA_V1};
-        use hft_research_manifest::model::{
+        use hft_model_runtime::model::{
             CexBaselineModelV1, CexDecisionCostsV1, CexSupervisedDecisionPolicyV2,
         };
         let mut target = sealed_target_config(field("book_imbalance"));
@@ -1459,7 +1461,7 @@ mod tests {
         };
         model.cross_spread = true;
         model.decision_policy =
-            hft_research_manifest::model::CexSupervisedDecisionPolicyV2::hold_to_horizon_v3(5000)
+            hft_model_runtime::model::CexSupervisedDecisionPolicyV2::hold_to_horizon_v3(5000)
                 .unwrap();
         let mut strategy = FormulaStrategy::new(config).unwrap();
         let account = AccountView::default();
@@ -1531,7 +1533,7 @@ mod tests {
             model.cross_spread = true;
             model.label_horizon_buckets = horizon;
             model.decision_policy =
-                hft_research_manifest::model::CexSupervisedDecisionPolicyV2::hold_to_horizon_v3(
+                hft_model_runtime::model::CexSupervisedDecisionPolicyV2::hold_to_horizon_v3(
                     horizon as u64 * 1000,
                 )
                 .unwrap();
@@ -1645,7 +1647,7 @@ mod tests {
             unreachable!()
         };
         model.decision_policy =
-            hft_research_manifest::model::CexSupervisedDecisionPolicyV2::hysteretic_cost_aware_v2();
+            hft_model_runtime::model::CexSupervisedDecisionPolicyV2::hysteretic_cost_aware_v2();
         model.base_costs.one_way_cost_bps = 2_000.0;
         let mut strategy = FormulaStrategy::new(config).unwrap();
         let account = AccountView::default();

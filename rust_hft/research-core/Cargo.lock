@@ -2245,6 +2245,7 @@ dependencies = [
  "hft-cex-research-input",
  "hft-core",
  "hft-data",
+ "hft-fs-safety",
  "hft-research-manifest",
  "itertools 0.12.1",
  "ordered-float 3.9.2",
@@ -2329,8 +2330,22 @@ dependencies = [
 name = "hft-factor-dsl"
 version = "0.1.0"
 dependencies = [
- "hft-research-manifest",
+ "hft-model-runtime",
  "serde",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "hft-fs-safety"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "libc",
+ "rustix 1.1.4",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
  "thiserror 2.0.18",
 ]
 
@@ -2342,7 +2357,7 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "hft-factor-dsl",
- "hft-research-manifest",
+ "hft-model-runtime",
  "rust_decimal",
  "serde",
  "serde_json",
@@ -2368,6 +2383,17 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tracing",
+]
+
+[[package]]
+name = "hft-model-runtime"
+version = "0.1.0"
+dependencies = [
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -2417,8 +2443,7 @@ name = "hft-research-artifacts"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "hex",
- "libc",
+ "hft-fs-safety",
  "reqwest",
  "serde",
  "serde_json",
@@ -2441,6 +2466,7 @@ name = "hft-research-manifest"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "hft-model-runtime",
  "rust_decimal",
  "serde",
  "serde_json",
@@ -4221,9 +4247,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.149"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83fc039473c5595ace860d8c4fafa220ff474b3fc6bfdb4293327f1a37e94d86"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",

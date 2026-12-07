@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -278,17 +278,7 @@ fn cli_rejects_a_corrupted_raw_triplet_without_publishing_a_partition() {
 }
 
 fn sha256_file(path: &Path) -> String {
-    let mut source = File::open(path).unwrap();
-    let mut digest = Sha256::new();
-    let mut buffer = [0_u8; 1024 * 1024];
-    loop {
-        let read = source.read(&mut buffer).unwrap();
-        if read == 0 {
-            break;
-        }
-        digest.update(&buffer[..read]);
-    }
-    hex::encode(digest.finalize())
+    hft_fs_safety::sha256_file(path).unwrap()
 }
 
 fn sibling(path: &Path, suffix: &str) -> PathBuf {

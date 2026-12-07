@@ -2321,15 +2321,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hft-binance-depth"
-version = "0.1.0"
-dependencies = [
- "criterion",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "hft-core"
 version = "0.1.0"
 dependencies = [
@@ -2600,7 +2591,7 @@ dependencies = [
 name = "hft-factor-dsl"
 version = "0.1.0"
 dependencies = [
- "hft-research-manifest",
+ "hft-model-runtime",
  "serde",
  "thiserror 2.0.18",
 ]
@@ -2613,7 +2604,7 @@ dependencies = [
  "ed25519-dalek 3.0.0",
  "hex",
  "hft-factor-dsl",
- "hft-research-manifest",
+ "hft-model-runtime",
  "rust_decimal",
  "serde",
  "serde_json",
@@ -2695,8 +2686,8 @@ dependencies = [
  "hft-governance-contracts",
  "hft-grpc-server",
  "hft-infra-metrics",
+ "hft-model-runtime",
  "hft-ports",
- "hft-research-manifest",
  "hft-risk",
  "hft-runtime",
  "hft-snapshot",
@@ -2710,6 +2701,17 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "hft-model-runtime"
+version = "0.1.0"
+dependencies = [
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -2758,6 +2760,7 @@ name = "hft-research-manifest"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "hft-model-runtime",
  "rust_decimal",
  "serde",
  "serde_json",
@@ -2800,10 +2803,10 @@ dependencies = [
  "hft-execution-adapter-polymarket",
  "hft-factor-dsl",
  "hft-integration",
+ "hft-model-runtime",
  "hft-oms-core",
  "hft-portfolio-core",
  "hft-ports",
- "hft-research-manifest",
  "hft-risk",
  "hft-shared-config",
  "hft-shared-instrument",
@@ -2862,8 +2865,8 @@ version = "0.1.0"
 dependencies = [
  "hft-core",
  "hft-factor-dsl",
+ "hft-model-runtime",
  "hft-ports",
- "hft-research-manifest",
  "rust_decimal",
  "thiserror 2.0.18",
 ]
@@ -2873,8 +2876,8 @@ name = "hft-strategy-probability-reversal"
 version = "0.1.0"
 dependencies = [
  "hft-core",
+ "hft-model-runtime",
  "hft-ports",
- "hft-research-manifest",
  "rust_decimal",
  "serde_json",
  "thiserror 2.0.18",
@@ -5129,9 +5132,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.149"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83fc039473c5595ace860d8c4fafa220ff474b3fc6bfdb4293327f1a37e94d86"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",

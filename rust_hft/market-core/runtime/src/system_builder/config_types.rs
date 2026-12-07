@@ -484,7 +484,7 @@ pub struct FormulaExecutionContract {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum StrategyParams {
     ProbabilityReversal {
-        spec: Box<hft_research_manifest::prediction_probability::ProbabilityReversalSpecV1>,
+        spec: Box<hft_model_runtime::prediction_probability::ProbabilityReversalSpecV1>,
         max_order_notional: Decimal,
         max_order_quantity: Decimal,
     },

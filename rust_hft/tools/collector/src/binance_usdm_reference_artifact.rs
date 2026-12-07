@@ -16,10 +16,8 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
-use std::ffi::CString;
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{Read, Write};
-use std::os::unix::ffi::OsStrExt;
+use std::io::Read;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -799,65 +797,16 @@ impl Drop for StagingDir {
 }
 
 pub(crate) fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    Ok(())
+    hft_fs_safety::write_atomic_noclobber(
+        path,
+        bytes,
+        hft_fs_safety::WritePolicy::default().with_sync_parent(false),
+    )
+    .map_err(anyhow::Error::new)
 }
 
-fn path_c_string(path: &Path) -> Result<CString> {
-    CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| anyhow!("path contains a NUL byte: {}", path.display()))
-}
-
-#[cfg(target_os = "linux")]
 pub(crate) fn rename_noreplace(source: &Path, target: &Path) -> Result<()> {
-    let source = path_c_string(source)?;
-    let target = path_c_string(target)?;
-    // SAFETY: both C strings are NUL-terminated and live for the call.
-    if unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            source.as_ptr(),
-            libc::AT_FDCWD,
-            target.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    } != 0
-    {
-        return Err(std::io::Error::last_os_error()).context("no-clobber rename failed");
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) fn rename_noreplace(source: &Path, target: &Path) -> Result<()> {
-    let source = path_c_string(source)?;
-    let target = path_c_string(target)?;
-    // SAFETY: both C strings are NUL-terminated and live for the call.
-    if unsafe {
-        libc::renameatx_np(
-            libc::AT_FDCWD,
-            source.as_ptr(),
-            libc::AT_FDCWD,
-            target.as_ptr(),
-            libc::RENAME_EXCL,
-        )
-    } != 0
-    {
-        return Err(std::io::Error::last_os_error()).context("no-clobber rename failed");
-    }
-    Ok(())
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub(crate) fn rename_noreplace(_source: &Path, _target: &Path) -> Result<()> {
-    bail!("atomic no-clobber rename is unsupported on this platform")
+    hft_fs_safety::rename_noreplace(source, target, false).context("no-clobber rename failed")
 }
 
 pub(crate) fn read_bound_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {

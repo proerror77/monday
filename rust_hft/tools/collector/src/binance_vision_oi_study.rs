@@ -675,14 +675,12 @@ impl VisionArchiveClient {
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = path.with_extension(format!(
-        "{}.tmp.{}",
-        path.extension().and_then(|e| e.to_str()).unwrap_or("bin"),
-        std::process::id()
-    ));
-    fs::write(&tmp, bytes).with_context(|| format!("write temp {}", tmp.display()))?;
-    fs::rename(&tmp, path).with_context(|| format!("rename temp to {}", path.display()))?;
-    Ok(())
+    hft_fs_safety::write_atomic_replace(
+        path,
+        bytes,
+        hft_fs_safety::WritePolicy::default().with_create_parent(true),
+    )
+    .with_context(|| format!("atomic write {}", path.display()))
 }
 
 pub fn usdm_metrics_daily_path(symbol: &str, date: NaiveDate) -> String {

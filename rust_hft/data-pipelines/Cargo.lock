@@ -1849,7 +1849,7 @@ version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e72ed92b67c146290f88e9c89d60ca163ea417a446f61ffd7b72df3e7f1dfd5"
 dependencies = [
- "rustix 1.1.4",
+ "rustix",
  "windows-sys 0.61.2",
 ]
 
@@ -2224,6 +2224,7 @@ dependencies = [
  "hft-core",
  "hft-data",
  "hft-data-adapter-binance",
+ "hft-fs-safety",
  "hft-integration",
  "hft-prepared-market-io",
  "hft-research-artifacts",
@@ -2235,7 +2236,6 @@ dependencies = [
  "rand 0.8.6",
  "reqwest 0.12.28",
  "rust_decimal",
- "rustix 0.38.44",
  "rustls",
  "serde",
  "serde_json",
@@ -2415,6 +2415,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "hft-fs-safety"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "libc",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "hft-integration"
 version = "0.1.0"
 dependencies = [
@@ -2433,6 +2447,17 @@ dependencies = [
  "tokio",
  "tokio-tungstenite 0.26.2",
  "tracing",
+]
+
+[[package]]
+name = "hft-model-runtime"
+version = "0.1.0"
+dependencies = [
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -2462,8 +2487,7 @@ name = "hft-research-artifacts"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "hex",
- "libc",
+ "hft-fs-safety",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -2477,6 +2501,7 @@ name = "hft-research-manifest"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "hft-model-runtime",
  "rust_decimal",
  "serde",
  "serde_json",
@@ -3040,12 +3065,6 @@ name = "libm"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
-
-[[package]]
-name = "linux-raw-sys"
-version = "0.4.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d26c52dbd32dccf2d10cac7725f8eae5296885fb5703b261f7d0a0739ec807ab"
 
 [[package]]
 name = "linux-raw-sys"
@@ -4261,19 +4280,6 @@ dependencies = [
 
 [[package]]
 name = "rustix"
-version = "0.38.44"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fdb5bc1ae2baa591800df16c9ca78619bf65c0488b41b96ccec5d11220d8c154"
-dependencies = [
- "bitflags",
- "errno",
- "libc",
- "linux-raw-sys 0.4.15",
- "windows-sys 0.52.0",
-]
-
-[[package]]
-name = "rustix"
 version = "1.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6fe4565b9518b83ef4f91bb47ce29620ca828bd32cb7e408f0062e9930ba190"
@@ -4281,7 +4287,7 @@ dependencies = [
  "bitflags",
  "errno",
  "libc",
- "linux-raw-sys 0.12.1",
+ "linux-raw-sys",
  "windows-sys 0.61.2",
 ]
 
@@ -4563,9 +4569,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.149"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83fc039473c5595ace860d8c4fafa220ff474b3fc6bfdb4293327f1a37e94d86"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -4953,7 +4959,7 @@ dependencies = [
  "fastrand",
  "getrandom 0.4.2",
  "once_cell",
- "rustix 1.1.4",
+ "rustix",
  "windows-sys 0.61.2",
 ]
 

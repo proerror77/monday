@@ -12,18 +12,16 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::CString;
-use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::Read;
+use std::ffi::OsStr;
+#[cfg(target_os = "linux")]
+use std::fs;
+use std::fs::{File, Metadata};
 #[cfg(target_os = "linux")]
 use std::io::Write;
-use std::mem::MaybeUninit;
-use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 const SURFACES: [&str; 5] = [
     "chainlink_reference",
@@ -797,7 +795,6 @@ fn candidate_manifest_bytes(
 }
 
 type FileIdentity = (u64, u64, u64, u32);
-type DirectoryIdentity = (u64, u64);
 
 fn file_identity(metadata: &Metadata) -> FileIdentity {
     (
@@ -808,89 +805,36 @@ fn file_identity(metadata: &Metadata) -> FileIdentity {
     )
 }
 
-fn directory_identity(metadata: &Metadata) -> DirectoryIdentity {
-    (metadata.dev(), metadata.ino())
-}
-
-fn component(path: &Path) -> Result<CString> {
-    let name = path
-        .file_name()
-        .ok_or_else(|| anyhow!("artifact target has no file name"))?;
-    component_name(name)
-}
-
-fn component_name(name: &std::ffi::OsStr) -> Result<CString> {
-    CString::new(name.as_bytes()).context("artifact path component contains NUL")
+fn component(path: &Path) -> Result<&OsStr> {
+    path.file_name()
+        .ok_or_else(|| anyhow!("artifact target has no file name"))
 }
 
 fn verify_bound_directory(path: &Path, directory: &File) -> Result<()> {
-    let before = fs::symlink_metadata(path)?;
-    let canonical = fs::canonicalize(path)?;
-    let after = fs::symlink_metadata(path)?;
-    let bound = directory_identity(&directory.metadata()?);
-    if before.file_type().is_symlink()
-        || !before.is_dir()
-        || after.file_type().is_symlink()
-        || !after.is_dir()
-        || directory_identity(&before) != bound
-        || directory_identity(&after) != bound
-        || canonical != path
-    {
-        bail!("artifact directory identity changed: {}", path.display());
-    }
-    Ok(())
+    hft_fs_safety::verify_bound_dir(path, directory).map_err(|error| {
+        if matches!(
+            error,
+            hft_fs_safety::FsSafetyError::DirectoryIdentityChanged(_)
+        ) {
+            anyhow!("artifact directory identity changed: {}", path.display())
+        } else {
+            anyhow::Error::new(error)
+        }
+    })
 }
 
 fn bind_directory(path: &Path) -> Result<File> {
     ensure_canonical_directory(path)?;
-    let mut directory = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open("/")
-        .context("bind artifact filesystem root")?;
-    for part in path.components() {
-        let Component::Normal(name) = part else {
-            if matches!(part, Component::RootDir) {
-                continue;
-            }
-            bail!("artifact directory must contain only absolute normal components");
-        };
-        let name = component_name(name)?;
-        let descriptor = unsafe {
-            libc::openat(
-                directory.as_raw_fd(),
-                name.as_ptr(),
-                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW,
-            )
-        };
-        if descriptor < 0 {
-            return Err(std::io::Error::last_os_error())
-                .with_context(|| format!("bind artifact directory {}", path.display()));
-        }
-        directory = unsafe { File::from_raw_fd(descriptor) };
-    }
-    verify_bound_directory(path, &directory)?;
-    Ok(directory)
+    hft_fs_safety::open_bound_dir(path)
+        .with_context(|| format!("bind artifact directory {}", path.display()))
 }
 
-fn entry_identity(directory: &File, name: &CString, path: &Path) -> Result<Option<FileIdentity>> {
-    let mut stat = MaybeUninit::<libc::stat>::uninit();
-    let result = unsafe {
-        libc::fstatat(
-            directory.as_raw_fd(),
-            name.as_ptr(),
-            stat.as_mut_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
+fn entry_identity(directory: &File, name: &OsStr, path: &Path) -> Result<Option<FileIdentity>> {
+    let Some(stat) = hft_fs_safety::stat_at_nofollow(directory, name)
+        .with_context(|| format!("inspect artifact target {}", path.display()))?
+    else {
+        return Ok(None);
     };
-    if result != 0 {
-        let error = std::io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::ENOENT) {
-            return Ok(None);
-        }
-        return Err(error).with_context(|| format!("inspect artifact target {}", path.display()));
-    }
-    let stat = unsafe { stat.assume_init() };
     if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
         bail!(
             "immutable artifact target is not a regular file: {}",
@@ -915,36 +859,40 @@ fn read_existing(
     directory_path: &Path,
     directory: &File,
     path: &Path,
+    max_bytes: u64,
 ) -> Result<Option<(Vec<u8>, u32)>> {
     verify_bound_directory(directory_path, directory)?;
     let name = component(path)?;
-    let Some(before) = entry_identity(directory, &name, path)? else {
+    let Some(before) = entry_identity(directory, name, path)? else {
         return Ok(None);
     };
-    let descriptor = unsafe {
-        libc::openat(
-            directory.as_raw_fd(),
-            name.as_ptr(),
-            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-        )
-    };
-    if descriptor < 0 {
-        return Err(std::io::Error::last_os_error())
-            .with_context(|| format!("open immutable artifact {}", path.display()));
+    if before.2 > max_bytes {
+        bail!(
+            "immutable artifact differs from expected bytes: {}",
+            path.display()
+        );
     }
-    let mut file = unsafe { File::from_raw_fd(descriptor) };
-    let opened = file_identity(&file.metadata()?);
+    let (bytes, metadata) = match hft_fs_safety::read_regular_at(directory, name, max_bytes) {
+        Ok(result) => result,
+        Err(hft_fs_safety::FsSafetyError::SizeLimitExceeded { .. }) => {
+            bail!(
+                "immutable artifact differs from expected bytes: {}",
+                path.display()
+            );
+        }
+        Err(error) => {
+            return Err(anyhow::Error::new(error))
+                .with_context(|| format!("open immutable artifact {}", path.display()));
+        }
+    };
+    let opened = file_identity(&metadata);
     if opened != before {
         bail!(
             "immutable artifact target identity changed: {}",
             path.display()
         );
     }
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    if file_identity(&file.metadata()?) != opened
-        || entry_identity(directory, &name, path)? != Some(opened)
-    {
+    if bytes.len() as u64 != opened.2 || entry_identity(directory, name, path)? != Some(opened) {
         bail!(
             "immutable artifact target changed while reading: {}",
             path.display()
@@ -960,7 +908,8 @@ fn exact_or_missing(
     path: &Path,
     expected: &[u8],
 ) -> Result<bool> {
-    match read_existing(directory_path, directory, path)? {
+    let max_bytes = u64::try_from(expected.len())?;
+    match read_existing(directory_path, directory, path, max_bytes)? {
         Some((actual, _)) if actual != expected => bail!(
             "immutable artifact differs from expected bytes: {}",
             path.display()
@@ -984,32 +933,16 @@ fn require_secure_publication_platform() -> Result<()> {
 
 #[cfg(target_os = "linux")]
 fn anonymous_file(directory: &File) -> Result<File> {
-    let descriptor = unsafe {
-        libc::openat(
-            directory.as_raw_fd(),
-            c".".as_ptr(),
-            libc::O_WRONLY | libc::O_TMPFILE | libc::O_CLOEXEC,
-            0o600,
-        )
-    };
-    if descriptor < 0 {
-        return Err(std::io::Error::last_os_error()).context("create anonymous artifact file");
-    }
-    Ok(unsafe { File::from_raw_fd(descriptor) })
+    hft_fs_safety::create_anonymous_file(directory, 0o600).context("create anonymous artifact file")
 }
 
 #[cfg(target_os = "linux")]
-fn link_anonymous(directory: &File, output: &File, name: &CString) -> Result<libc::c_int> {
-    let source = CString::new(format!("/proc/self/fd/{}", output.as_raw_fd()))?;
-    Ok(unsafe {
-        libc::linkat(
-            libc::AT_FDCWD,
-            source.as_ptr(),
-            directory.as_raw_fd(),
-            name.as_ptr(),
-            libc::AT_SYMLINK_FOLLOW,
-        )
-    })
+fn link_anonymous(directory: &File, output: &File, name: &OsStr) -> Result<bool> {
+    match hft_fs_safety::link_anonymous_file(directory, output, name) {
+        Ok(()) => Ok(true),
+        Err(error) if error.is_already_exists() => Ok(false),
+        Err(error) => Err(anyhow::Error::new(error)),
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1038,18 +971,13 @@ fn install_no_clobber(
     output.sync_all()?;
     let temporary_identity = file_identity(&output.metadata()?);
     verify_bound_directory(directory_path, directory)?;
-    let created = if link_anonymous(directory, &output, &name)? != 0 {
-        let error = std::io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::EEXIST) {
-            if !exact_or_missing(directory_path, directory, path, bytes)? {
-                bail!("immutable artifact target disappeared during publication");
-            }
-            false
-        } else {
-            return Err(error.into());
+    let created = if !link_anonymous(directory, &output, name)? {
+        if !exact_or_missing(directory_path, directory, path, bytes)? {
+            bail!("immutable artifact target disappeared during publication");
         }
+        false
     } else if file_identity(&output.metadata()?) != temporary_identity
-        || entry_identity(directory, &name, path)? != Some(temporary_identity)
+        || entry_identity(directory, name, path)? != Some(temporary_identity)
     {
         bail!(
             "artifact target is not the anonymous inode: {}",
@@ -1654,7 +1582,7 @@ mod tests {
 
         let poison = root.join(".evidence.ndjson.attacker.tmp");
         fs::write(&poison, b"attacker\n").unwrap();
-        link_anonymous(&directory, &output, &component(&target).unwrap()).unwrap();
+        assert!(link_anonymous(&directory, &output, component(&target).unwrap()).unwrap());
         let published = file_identity(&fs::metadata(target).unwrap());
         assert_eq!(published, file_identity(&output.metadata().unwrap()));
         assert_eq!(fs::read(poison).unwrap(), b"attacker\n");

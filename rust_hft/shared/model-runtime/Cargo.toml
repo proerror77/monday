@@ -1,0 +1,14 @@
+[package]
+workspace = ".."
+name = "hft-model-runtime"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Pure frozen model inference math, decision policies, and runtime strategy specs."
+
+[dependencies]
+rust_decimal = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+sha2 = { workspace = true }
+thiserror = { workspace = true }

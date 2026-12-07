@@ -4,6 +4,8 @@
 //! Binance depth frames to order-book updates, features, expiring signals, and
 //! replay records. It is not wired into live execution.
 
+#![forbid(unsafe_code)]
+
 pub mod book;
 pub mod book_sync;
 pub mod features;

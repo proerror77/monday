@@ -6,6 +6,6 @@ edition = "2021"
 publish = false
 
 [dependencies]
-hft-research-manifest = { path = "../manifest" }
+hft-model-runtime = { path = "../../shared/model-runtime" }
 serde = { workspace = true, features = ["derive"] }
 thiserror = { workspace = true }

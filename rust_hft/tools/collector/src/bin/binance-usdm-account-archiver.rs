@@ -643,28 +643,12 @@ fn verify_spool_ready(root: &Path, max_spool_bytes: u64, min_free_bytes: u64) ->
 }
 
 fn atomic_write_json(path: &Path, value: &Value) -> Result<()> {
-    let temporary = path.with_file_name(format!(
-        ".{}.tmp",
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("account-artifact")
-    ));
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
-        .open(&temporary)?;
-    serde_json::to_writer(&mut file, value)?;
-    file.write_all(b"\n")?;
-    file.sync_all()?;
-    fs::rename(&temporary, path)?;
-    sync_parent(path)
+    hft_fs_safety::write_json_atomic(path, value, hft_fs_safety::WritePolicy::default())
+        .map_err(anyhow::Error::new)
 }
 
 fn sync_parent(path: &Path) -> Result<()> {
-    File::open(path.parent().context("artifact has no parent directory")?)?.sync_all()?;
-    Ok(())
+    hft_fs_safety::sync_parent_dir(path).map_err(anyhow::Error::new)
 }
 
 struct SpoolLock {

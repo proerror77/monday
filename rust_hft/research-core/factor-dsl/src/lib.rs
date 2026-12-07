@@ -1,8 +1,10 @@
 //! Canonical factor DSL and program-factor AST contracts.
 
+#![forbid(unsafe_code)]
+
 pub mod model_program;
 
-use hft_research_manifest::ManifestId;
+use hft_model_runtime::ManifestId;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use thiserror::Error;
