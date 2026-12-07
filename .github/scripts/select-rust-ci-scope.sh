@@ -92,7 +92,7 @@ select_security_scope() {
 
   case ",$jobs," in
     *",ci/rust,"*|*",ci/market-recorder-contract,"*|*",ci/polymarket-evidence-compiler-image,"*|*",ci/rust-hft-engine-fast-lane,"*|\
-    *",ploy/research-image-"*|*",ploy/research-release-tools,"*|*",ploy/rust-"*|*",ploy/audit,"*)
+    *",ploy/research-image-"*|*",ploy/research-release-tools,"*)
       rust_relevant=true
       ;;
   esac
@@ -142,12 +142,7 @@ select_all_ploy_jobs() {
     select_job ploy/research-image-smoke
   fi
   [[ $event == pull_request ]] && select_job ploy/commit-hygiene
-  select_job ploy/rust-format
   select_job ploy/safety-scans
-  select_job ploy/audit
-  select_job ploy/rust-runner-lean
-  select_job ploy/rust-runner-full
-  select_job ploy/rust-market-data
 }
 
 select_research_image_jobs() {
@@ -550,18 +545,26 @@ for path in "${paths[@]}"; do
       select_job ci/polymarket-evidence-compiler-image
       continue
       ;;
+    rust_hft/deployment/docker/Dockerfile.polymarket-market-recorder|\
+    rust_hft/deployment/docker/polymarket-market-recorder-entrypoint.sh)
+      select_job ci/market-recorder-contract
+      continue
+      ;;
     rust_hft/deployment/docker/*)
       select_all
       select_all_ci_jobs
       select_all_ploy_jobs
       continue
       ;;
-    rust_hft/prediction-markets/ploy-frontend/*|\
-    rust_hft/prediction-markets/crates/ploy-research/*|\
-    rust_hft/prediction-markets/crates/research-worker/*|\
-    rust_hft/prediction-markets/crates/research-operator/*|\
-    rust_hft/prediction-markets/crates/ploy-feed-loaders/*|\
-    rust_hft/prediction-markets/migrations/*)
+    rust_hft/prediction-markets/*.md|rust_hft/prediction-markets/docs/*)
+      if git -C "$repo_root" ls-files --error-unmatch -- "$path" >/dev/null 2>&1; then
+        printf 'retired prediction-markets path remains tracked: %s\n' "$path" >&2
+        exit 2
+      fi
+      ignored_documentation["$path"]=true
+      continue
+      ;;
+    rust_hft/prediction-markets/*)
       if git -C "$repo_root" ls-files --error-unmatch -- "$path" >/dev/null 2>&1; then
         printf 'retired prediction-markets path remains tracked: %s\n' "$path" >&2
         exit 2
@@ -570,41 +573,19 @@ for path in "${paths[@]}"; do
       select_job ploy/safety-scans
       continue
       ;;
-    rust_hft/prediction-markets/config/strategies/*.toml|rust_hft/prediction-markets/config/default.toml)
-      # These files configure a Run. Their parser and architecture contracts
-      # validate them without rebuilding research release products.
-      [[ $event == pull_request ]] && select_job ploy/commit-hygiene
-      select_job ploy/strategy-config-contracts
-      continue
-      ;;
-    rust_hft/prediction-markets/*.md)
-      ignored_documentation["$path"]=true
-      continue
-      ;;
-    rust_hft/Cargo.lock|rust_hft/runtime/Cargo.lock|rust_hft/shared/Cargo.lock|rust_hft/data-pipelines/Cargo.lock|rust_hft/research-core/Cargo.lock|rust_hft/research-core/platform/Cargo.lock|rust_hft/prediction-markets/Cargo.lock)
+    rust_hft/Cargo.lock|rust_hft/runtime/Cargo.lock|rust_hft/shared/Cargo.lock|rust_hft/data-pipelines/Cargo.lock|rust_hft/research-core/Cargo.lock|rust_hft/research-core/platform/Cargo.lock)
       if [[ $path == rust_hft/research-core/platform/Cargo.lock ]] && publisher_only_change "$path"; then
         select_release_tools_jobs
         publisher_paths["$path"]=true
       elif [[ -n $lock_base ]] && narrowed=$(bash "$(dirname "${BASH_SOURCE[0]}")/local-lock-impact.sh" "$lock_base" "$lock_head" "$path"); then
         lock_packages=$(jq -cn --argjson prior "$lock_packages" --argjson names "$narrowed" --arg workspace "${path%/Cargo.lock}" '$prior + [$names[] | {name:.,workspace:$workspace}]')
         needs_metadata=true
-      elif [[ $path == rust_hft/prediction-markets/Cargo.lock ]]; then
-        select_all_ploy_jobs none
       else
         select_all
         select_all_rust_ci_jobs
         select_research_image_jobs
       fi
       continue
-      ;;
-    rust_hft/prediction-markets/Cargo.toml)
-      select_all_ploy_jobs none
-      select_job ci/research-foundation
-      continue
-      ;;
-    rust_hft/prediction-markets/*/Cargo.toml)
-      select_job ploy/audit
-      needs_metadata=true
       ;;
     rust_hft/research-core/platform/Cargo.toml|rust_hft/research-core/platform/src/release_oss.rs|rust_hft/research-core/platform/src/release_publisher.rs|rust_hft/research-core/platform/src/release_budget.rs|rust_hft/research-core/platform/src/bin/research-release-publisher.rs|rust_hft/research-core/platform/src/bin/research-release-capability.rs)
       if publisher_only_change "$path"; then
@@ -672,22 +653,21 @@ for path in "${paths[@]}"; do
       select_job ci/deployment-artifacts
       continue
       ;;
-    .github/scripts/run-prediction-research-contracts.sh)
+    .github/scripts/run-prediction-research-contracts.sh|\
+    .github/scripts/run-prediction-market-data-contracts.sh|\
+    .github/scripts/run-strategy-config-contracts.sh|\
+    .github/scripts/test-strategy-config-contracts.sh)
       if git -C "$repo_root" ls-files --error-unmatch -- "$path" >/dev/null 2>&1; then
-        printf 'retired prediction-research contract script remains tracked: %s\n' "$path" >&2
+        printf 'retired prediction-markets contract script remains tracked: %s\n' "$path" >&2
         exit 2
       fi
       select_job ci/ci-contracts
       select_job ploy/workflow-lint
+      [[ $event == pull_request ]] && select_job ploy/commit-hygiene
       continue
       ;;
-    .github/scripts/run-prediction-market-data-contracts.sh)
-      select_job ploy/rust-market-data
-      select_job ploy/workflow-lint
-      continue
-      ;;
-    .github/scripts/run-strategy-config-contracts.sh|.github/scripts/test-strategy-config-contracts.sh)
-      select_job ploy/strategy-config-contracts
+    .github/scripts/polymarket-market-recorder-release-artifact.sh)
+      select_job ci/market-recorder-contract
       select_job ci/ci-contracts
       select_job ploy/workflow-lint
       [[ $event == pull_request ]] && select_job ploy/commit-hygiene
@@ -996,10 +976,8 @@ for path in "${paths[@]}"; do
   case "$path" in
     rust_hft/scripts/*.sh|\
     rust_hft/deployment/docker/*|rust_hft/deployment/k8s/*|rust_hft/.dockerignore|\
-    rust_hft/Cargo.toml|rust_hft/Cargo.lock|rust_hft/prediction-markets/Cargo.toml|\
-    rust_hft/prediction-markets/Cargo.lock|rust_hft/prediction-markets/ploy-frontend/*|\
-    rust_hft/prediction-markets/config/strategies/*.toml|rust_hft/prediction-markets/config/default.toml|\
-    rust_hft/prediction-markets/*.md|rust_hft/rust-toolchain*|rust_hft/.cargo/*|\
+    rust_hft/Cargo.toml|rust_hft/Cargo.lock|rust_hft/prediction-markets/*|\
+    rust_hft/rust-toolchain*|rust_hft/.cargo/*|\
     rust_hft/AGENTS.md|rust_hft/*/AGENTS.md|rust_hft/CLAUDE.md|rust_hft/*/CLAUDE.md)
       continue
       ;;
@@ -1135,24 +1113,6 @@ if [[ $toolchain == true ]]; then select_job ci/rust; fi
 if [[ $image_collector == true ]]; then select_job ci/polymarket-evidence-compiler-image; fi
 select_job_if_affected ci/deployment-artifacts hft-live
 select_job_if_affected ci/rust-hft-engine-fast-lane hft-engine hft-binance-depth
-
-prediction_package_affected=false
-for ((index = 0; index < ${#package_names[@]}; index++)); do
-  if [[ ${package_dirs[$index]} == rust_hft/prediction-markets* ]] && is_affected "${package_names[$index]}"; then
-    prediction_package_affected=true
-    break
-  fi
-done
-if [[ $prediction_package_affected == true ]]; then
-  [[ $event == pull_request ]] && select_job ploy/commit-hygiene
-  select_job ploy/rust-format
-  select_job ploy/safety-scans
-fi
-select_job_if_affected ploy/rust-runner-lean ploy-strategy-bundles ploy-market-data \
-  ploy-strategy-runtime new-ploy-runner ploy-runner-host
-select_job_if_affected ploy/rust-runner-full new-ploy-runner ploy-runner-host \
-  ploy-strategy-runtime ploy-strategy-bundles
-select_job_if_affected ploy/rust-market-data ploy-market-data
 
 if is_production_affected hft-cex-data-preparation || is_production_affected hft-collector || is_production_affected alpha-harness || is_production_affected hft-cex-research-worker || is_production_affected hft-backtest; then
   research_product=$(bash "$products" merge "$research_product" cex-runner)

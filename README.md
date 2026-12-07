@@ -64,7 +64,7 @@ control, runtime, and prediction owners. Use an owning manifest or
 | Runtime attribution and follow-up learning | `implemented` | Signed deployment/strategy-scoped events; validator-gated lab policy adoption |
 | Live-small runtime activation | `disabled` | Human eligibility evidence does not bypass the runtime fail-closed gate |
 | Repository language boundary | `rust-and-python` | Research, training, evaluation, and runtime code can use Rust or Python ([ADR-0006](docs/architecture/ADR-0006-python-allowed.md)); no model path has a silent, synthetic, or mock fallback |
-| Prediction-market module | `integrated-market-family` | `rust_hft/prediction-markets` owns event-settlement research and operator tooling; venue connectivity, risk, OMS, and execution use Monday's canonical seams |
+| Prediction-market live tape recorder | `canonical-collector` | `hft-collector` (`polymarket-market-recorder`) records live Polymarket market tapes with broadcast-lag gap markers; the transitional `rust_hft/prediction-markets` workspace is retired |
 | Real alpha profitability | `not claimed` | Requires real point-in-time data, valid evaluation, and venue soak evidence |
 
 ## Architecture
@@ -127,7 +127,6 @@ CI jobs and the applicable production gate.
 - [Repository layout](docs/architecture/REPOSITORY_LAYOUT.md)
 - [Prediction-market integration](docs/architecture/PREDICTION_MARKETS.md)
 - [Research and model boundary](docs/architecture/RESEARCH_MODEL_BOUNDARY.md)
-- [Prediction-market module](rust_hft/prediction-markets/README.md)
 
 DuckDB is the local research control-plane source of truth. Raw and large derived market data belongs in content-addressed trace/Parquet artifacts; ClickHouse is optional analytics storage, not control-plane authority.
 

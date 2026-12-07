@@ -320,50 +320,38 @@ done
 [[ ${1:-} != --publisher-scope ]] || exit 0
 
 check_prediction_contract_runners() {
-  local event owner output fixture="$tmp_dir/market-contract" result
+  local event output path expected_jobs
   for event in pull_request push; do
-    output=$(run_case "market-data-runner-$event" "$event" market-data-runner.txt)
-    assert_jobs "$output" ploy/rust-market-data,ploy/workflow-lint
-    assert_flag "$output" research_product none
-    output=$(run_case "research-runner-$event" "$event" research-runner.txt)
-    assert_jobs "$output" ci/ci-contracts,ploy/workflow-lint
-    assert_flag "$output" research_product none
-  done
+    for path in \
+      .github/scripts/run-prediction-market-data-contracts.sh \
+      .github/scripts/run-prediction-research-contracts.sh \
+      .github/scripts/run-strategy-config-contracts.sh \
+      .github/scripts/test-strategy-config-contracts.sh; do
+      printf '%s\n' "$path" >"$tmp_dir/retired-contract-runner.txt"
+      output=$(run_case "retired-contract-runner-$event" "$event" retired-contract-runner.txt)
+      expected_jobs='ci/ci-contracts,ploy/workflow-lint'
+      [[ $event != pull_request ]] || expected_jobs+=",ploy/commit-hygiene"
+      assert_jobs "$output" "$expected_jobs"
+      assert_flag "$output" research_product none
+    done
 
-  # These stubs check scheduling and failure propagation for the slim market-data lane.
-  mkdir -p "$fixture/repo/.github/scripts" "$fixture/repo/rust_hft/prediction-markets" "$fixture/bin"
-  cp "$script_dir/run-prediction-market-data-contracts.sh" "$fixture/repo/.github/scripts/"
-  cat >"$fixture/bin/cargo" <<'SH'
-#!/usr/bin/env bash
-set -euo pipefail
-printf 'cargo %s\n' "$*" >>"$CONTRACT_FIXTURE/calls"
-printf '%s\n' "$PWD" >>"$CONTRACT_FIXTURE/cwd"
-[[ $CONTRACT_CASE != test-failure || $1 != test ]] || exit 101
-SH
-  chmod +x "$fixture/bin/cargo"
-  local scenario
-  for scenario in success test-failure; do
-    rm -f "$fixture/calls" "$fixture/cwd"
-    result=0
-    PATH="$fixture/bin:$PATH" CONTRACT_FIXTURE="$fixture" CONTRACT_CASE="$scenario" \
-      GITHUB_STEP_SUMMARY="$fixture/summary" \
-      bash "$fixture/repo/.github/scripts/run-prediction-market-data-contracts.sh" \
-      >"$fixture/output" 2>&1 || result=$?
-    case "$scenario" in
-      success)
-        [[ $result == 0 ]]
-        [[ $(sort -u "$fixture/cwd") == "$fixture/repo/rust_hft/prediction-markets" ]]
-        cat >"$fixture/expected" <<EOF
-cargo check --locked -p ploy-market-data --features live --lib
-cargo test --locked -p ploy-market-data --features live --lib
-cargo test --locked -p ploy-market-data --features audit --lib --examples
-EOF
-        diff -u "$fixture/expected" "$fixture/calls"
-        ;;
-      test-failure) [[ $result == 101 ]] ;;
-    esac
+    for path in \
+      rust_hft/deployment/docker/Dockerfile.polymarket-market-recorder \
+      rust_hft/deployment/docker/polymarket-market-recorder-entrypoint.sh; do
+      printf '%s\n' "$path" >"$tmp_dir/recorder-docker.txt"
+      output=$(run_case "recorder-docker-$event" "$event" recorder-docker.txt)
+      assert_jobs "$output" ci/market-recorder-contract
+      assert_flag "$output" research_product none
+    done
+
+    printf '%s\n' .github/scripts/polymarket-market-recorder-release-artifact.sh >"$tmp_dir/recorder-release-script.txt"
+    output=$(run_case "recorder-release-script-$event" "$event" recorder-release-script.txt)
+    expected_jobs='ci/market-recorder-contract,ci/ci-contracts,ploy/workflow-lint'
+    [[ $event != pull_request ]] || expected_jobs+=",ploy/commit-hygiene"
+    assert_jobs "$output" "$expected_jobs"
+    assert_flag "$output" research_product none
   done
-  printf 'Prediction contract runner ownership and failure propagation passed\n'
+  printf 'Retired prediction contract runner and canonical recorder scope checks passed\n'
 }
 
 check_prediction_contract_runners
@@ -415,14 +403,16 @@ check_prediction_tool_scope() {
       assert_owning_packages "$scope" ''
     done
 
-    # Prediction-markets manifest/lock edits stay in PLOY lanes without rebuilding CEX images.
+    # Retired prediction-markets manifest/lock paths stay narrow without rebuilding CEX images.
     for path in rust_hft/prediction-markets/Cargo.toml rust_hft/prediction-markets/Cargo.lock \
       rust_hft/prediction-markets/new-safety-input.txt; do
       printf '%s\n' "$path" >"$tmp_dir/prediction-tool-broad.txt"
       scope=$(run_case "prediction-tool-broad-$event" "$event" prediction-tool-broad.txt "$metadata")
       assert_owning_packages "$scope" ''
       assert_flag "$scope" research_product none
-      grep -Eq '^jobs=.*,(ploy/rust-market-data),' "$scope"
+      expected_jobs='ploy/safety-scans'
+      [[ $event != pull_request ]] || expected_jobs="ploy/commit-hygiene,$expected_jobs"
+      assert_jobs "$scope" "$expected_jobs"
     done
   done
   printf 'Prediction retirement and cross-workspace consumer scope tests passed\n'
@@ -516,9 +506,9 @@ check_mixed_rust_shell_scope() {
       assert_flag "$shell_only" "$flag" false
     done
 
-    for owner in prediction cex; do
-      if [[ $owner == prediction ]]; then
-        source=rust_hft/prediction-markets/crates/ploy-strategy-bundles/src/lib.rs
+    for owner in collector cex; do
+      if [[ $owner == collector ]]; then
+        source=rust_hft/tools/collector/src/polymarket/reference.rs
       else
         source=rust_hft/alpha-harness/worker/src/main.rs
       fi
@@ -540,7 +530,7 @@ check_mixed_rust_shell_scope() {
     done
 
     # The build drivers retain their explicit broad first-pass checks.
-    source=rust_hft/prediction-markets/crates/ploy-strategy-bundles/src/lib.rs
+    source=rust_hft/tools/collector/src/polymarket/reference.rs
     for helper in cargo-scoped.sh workspace-metadata.sh; do
       for mode in alone mixed; do
         printf '%s\n' "rust_hft/scripts/$helper" >"$tmp_dir/mixed-shell-driver.txt"
@@ -549,7 +539,7 @@ check_mixed_rust_shell_scope() {
         assert_flag "$broad" research_product cex-runner,controller
         for flag in loop handoff collector control; do assert_flag "$broad" "$flag" true; done
         grep -Eq '^jobs=.*,(ci/rust),' "$broad"
-        grep -Eq '^jobs=.*,(ploy/rust-market-data),' "$broad"
+        grep -Eq '^jobs=.*,(ploy/safety-scans),' "$broad"
       done
     done
 
@@ -624,7 +614,7 @@ for event in pull_request push; do
   mixed_scope=$(run_case "engine-config-$event" "$event" engine-config.txt "$production_metadata")
   assert_flag "$mixed_scope" research_product cex-runner,controller
   assert_flag "$mixed_scope" loop true
-  grep -Eq '^jobs=.*,(ploy/strategy-config-contracts),' "$mixed_scope"
+  grep -Eq '^jobs=.*,(ploy/safety-scans),' "$mixed_scope"
   if [[ $event == push ]]; then
     grep -Eq '^jobs=.*,(ploy/research-image-binaries),' "$mixed_scope"
     grep -Eq '^jobs=.*,(ploy/research-image-smoke),' "$mixed_scope"
@@ -674,11 +664,11 @@ job_cases=(
   'market-recorder-unit|pull_request|market-recorder-unit.txt|ci/market-recorder-contract,ci/rust,ploy/safety-scans'
   'unowned-unit|pull_request|unowned-unit.txt|ploy/safety-scans'
   'evaluator|pull_request|evaluator.txt|ploy/commit-hygiene,ploy/safety-scans'
-  'shared-prediction|pull_request|shared-prediction.txt|ploy/commit-hygiene,ploy/rust-format,ploy/safety-scans,ploy/rust-runner-lean,ploy/rust-runner-full,ploy/rust-market-data'
-  'prediction-lock|pull_request|prediction-lock.txt|ploy/commit-hygiene,ploy/rust-format,ploy/safety-scans,ploy/audit,ploy/rust-runner-lean,ploy/rust-runner-full,ploy/rust-market-data'
+  'shared-prediction|pull_request|shared-prediction.txt|ploy/commit-hygiene,ploy/safety-scans'
+  'prediction-lock|pull_request|prediction-lock.txt|ploy/commit-hygiene,ploy/safety-scans'
   'research-dockerfile|pull_request|research-dockerfile.txt|ploy/commit-hygiene,ploy/research-image-binaries,ploy/research-image-smoke,ploy/safety-scans'
   'campaign-controller-dockerfile|pull_request|campaign-controller-dockerfile.txt|ploy/commit-hygiene,ploy/research-image-binaries,ploy/research-image-smoke,ploy/safety-scans'
-  'unknown-docker|pull_request|unknown-docker.txt|ci/rust-shell-scripts,ci/rust,ci/research-foundation,ci/market-recorder-contract,ci/deployment-artifacts,ci/polymarket-evidence-compiler-image,ci/rust-hft-engine-fast-lane,ci/node-install,ploy/commit-hygiene,ploy/research-image-binaries,ploy/research-image-smoke,ploy/rust-format,ploy/safety-scans,ploy/audit,ploy/rust-runner-lean,ploy/rust-runner-full,ploy/rust-market-data'
+  'unknown-docker|pull_request|unknown-docker.txt|ci/rust-shell-scripts,ci/rust,ci/research-foundation,ci/market-recorder-contract,ci/deployment-artifacts,ci/polymarket-evidence-compiler-image,ci/rust-hft-engine-fast-lane,ci/node-install,ploy/commit-hygiene,ploy/research-image-binaries,ploy/research-image-smoke,ploy/safety-scans'
   'prediction-workflow|pull_request|prediction-workflow.txt|ci/ci-contracts,ploy/workflow-lint,ploy/commit-hygiene,ploy/research-release-tools'
   'platform-smoke-runner|pull_request|platform-smoke-runner.txt|ci/ci-contracts,ploy/workflow-lint,ploy/commit-hygiene'
   'platform-smoke-runner-push|push|platform-smoke-runner.txt|ci/ci-contracts,ploy/workflow-lint'
@@ -700,13 +690,13 @@ job_cases=(
   'agent-instructions|pull_request|agent-instructions.txt|ploy/commit-hygiene'
   'agent-instructions-with-code|pull_request|agent-instructions-with-code.txt|ploy/commit-hygiene,ci/rust,ci/polymarket-evidence-compiler-image,ci/deployment-artifacts'
   'preflight-only|pull_request|preflight-only.txt|ploy/commit-hygiene'
-  'unknown-root|pull_request|unknown-root.txt|ci/rust-shell-scripts,ci/rust,ci/research-foundation,ci/market-recorder-contract,ci/deployment-artifacts,ci/polymarket-evidence-compiler-image,ci/rust-hft-engine-fast-lane,ci/node-install,ploy/commit-hygiene,ploy/research-image-binaries,ploy/research-image-smoke,ploy/rust-format,ploy/safety-scans,ploy/audit,ploy/rust-runner-lean,ploy/rust-runner-full,ploy/rust-market-data'
+  'unknown-root|pull_request|unknown-root.txt|ci/rust-shell-scripts,ci/rust,ci/research-foundation,ci/market-recorder-contract,ci/deployment-artifacts,ci/polymarket-evidence-compiler-image,ci/rust-hft-engine-fast-lane,ci/node-install,ploy/commit-hygiene,ploy/research-image-binaries,ploy/research-image-smoke,ploy/safety-scans'
   'unknown-nested|pull_request|unknown-nested.txt|'
   'rust-docs|pull_request|rust-docs.txt|'
   'package-readme|pull_request|package-readme.txt|'
   'rust-shell-script|pull_request|rust-shell-script.txt|ci/rust-shell-scripts'
   'docs|pull_request|docs.txt|'
-  'unknown-prediction|pull_request|unknown-prediction.txt|ploy/commit-hygiene,ploy/rust-format,ploy/safety-scans,ploy/audit,ploy/rust-runner-lean,ploy/rust-runner-full,ploy/rust-market-data'
+  'unknown-prediction|pull_request|unknown-prediction.txt|ploy/commit-hygiene,ploy/safety-scans'
   'mixed-prediction|pull_request|mixed-prediction.txt|ploy/commit-hygiene,ploy/research-image-binaries,ploy/research-image-smoke,ploy/safety-scans'
   'frontend|pull_request|frontend.txt|ploy/commit-hygiene,ploy/safety-scans'
   'backtest|pull_request|backtest.txt|ploy/research-image-binaries,ci/rust|hft-backtest'
@@ -724,7 +714,7 @@ for job_case in "${job_cases[@]}"; do
   assert_flag "$output" selection_complete true
 done
 
-# Parameter edits keep parsing and authority checks, without release products.
+# Retired prediction-markets strategy configs stay narrow without release products.
 for event in pull_request push; do
   for path in \
     rust_hft/prediction-markets/config/strategies/02-pm5d-threelayer.live.toml \
@@ -732,7 +722,7 @@ for event in pull_request push; do
     rust_hft/prediction-markets/config/default.toml; do
     printf '%s\n' "$path" >"$tmp_dir/strategy-config.txt"
     output=$(run_case "strategy-config-$event" "$event" strategy-config.txt)
-    expected='ploy/strategy-config-contracts'
+    expected='ploy/safety-scans'
     [[ $event != pull_request ]] || expected="ploy/commit-hygiene,$expected"
     assert_jobs "$output" "$expected"
     assert_owning_packages "$output" ''
@@ -741,18 +731,6 @@ for event in pull_request push; do
     assert_flag "$output" selection_complete true
   done
 done
-
-# A parameter file must not acquire the root ploy owner during metadata lookup.
-printf '%s\n' rust_hft/prediction-markets/crates/ploy-strategy-bundles/src/lib.rs >"$tmp_dir/strategy-source.txt"
-source_scope=$(run_case strategy-source pull_request strategy-source.txt)
-assert_jobs "$source_scope" 'ploy/commit-hygiene,ploy/rust-format,ploy/safety-scans,ploy/rust-runner-lean,ploy/rust-runner-full'
-source_jobs=$(sed -n 's/^jobs=,\(.*\),$/\1/p' "$source_scope")
-cat "$tmp_dir/strategy-source.txt" >"$tmp_dir/strategy-mixed.txt"
-printf '%s\n' rust_hft/prediction-markets/config/strategies/new-parameters.toml \
-  rust_hft/prediction-markets/config/default.toml >>"$tmp_dir/strategy-mixed.txt"
-mixed_scope=$(run_case strategy-mixed pull_request strategy-mixed.txt)
-assert_jobs "$mixed_scope" "$source_jobs,ploy/strategy-config-contracts"
-assert_flag "$mixed_scope" research_product "$(sed -n 's/^research_product=//p' "$source_scope")"
 
 # The installer contract is CI policy code and must have an executable owner.
 printf '%s\n' .github/workflows/test-install-ubuntu-packages.sh >"$tmp_dir/installer-contract.txt"
@@ -767,7 +745,6 @@ for event in pull_request push; do
   assert_flag "$output" selection_complete true
 done
 bash "$script_dir/../workflows/test-install-ubuntu-packages.sh"
-bash "$script_dir/test-strategy-config-contracts.sh"
 if [[ ${1:-} == --strategy-config ]]; then
   printf 'strategy configuration selector contracts passed\n'
   exit 0
@@ -1029,7 +1006,6 @@ workspace_inputs=(
   rust_hft/research-core/Cargo.toml
   rust_hft/research-core/platform/Cargo.toml
   rust_hft/runtime/Cargo.toml
-  rust_hft/prediction-markets/Cargo.toml
 )
 for event in pull_request push; do
   for path in "${workspace_inputs[@]}"; do
@@ -1266,7 +1242,7 @@ for invalid_jobs in '' ci/rust; do
   [[ $invalid_jobs =~ ^,[a-z0-9/-]*(,[a-z0-9/-]+)*,$ ]] && exit 1
 done
 grep -Fq 'CI selection failed or returned an invalid plan' "$ploy_workflow"
-grep -Fq "contains(needs.image-smoke-scope.outputs.jobs, ',ploy/rust-market-data,')" "$ploy_workflow"
+grep -Fqx '  retired-prediction-workspace-guard:' "$ploy_workflow"
 grep -Fqx "            mapfile -d '' workflow_files < <(" "$ploy_workflow"
 grep -Fq -- '--diff-filter=ACMR -z' "$ploy_workflow"
 grep -Fqx '          if ((${#workflow_files[@]} == 0)); then' "$ploy_workflow"
@@ -1301,24 +1277,14 @@ metadata_case field-type example Audit '' 'interface: {display_name: 42}' fail
 metadata_case short-description example Audit '' 'interface: {short_description: tiny}' fail
 metadata_case prompt example Audit '' 'interface: {default_prompt: Audit this}' fail
 metadata_case color example Audit '' 'interface: {brand_color: red}' fail
-# Prediction-market Rust jobs keep a shared rust-cache key and save only on main.
 # The removed per-job sccache directory cache must not come back.
 if grep -Fq 'path: ~/.cache/sccache' "$ploy_workflow"; then echo "unexpected sccache directory cache" >&2; exit 1; fi
 ploy_job_block() {
   awk -v job="^  $1:" '$0 ~ job {found=1; next} /^  [a-z0-9-]+:/ {found=0} found' "$ploy_workflow"
 }
-for ploy_rust_job in \
-  rust-runner-lean \
-  rust-runner-full \
-  rust-market-data; do
-  ploy_block=$(ploy_job_block "$ploy_rust_job")
-  [ -n "$ploy_block" ]
-  grep -Fq 'uses: Swatinem/rust-cache@' <<<"$ploy_block"
-  grep -Fq "save-if: \${{ github.ref == 'refs/heads/main' }}" <<<"$ploy_block"
-  grep -Fq 'steps.cache-info.outputs.rust' <<<"$ploy_block"
-  if grep -Fq 'steps.cache-info.outputs.sccache' <<<"$ploy_block"; then echo "unexpected sccache cache key" >&2; exit 1; fi
-  if grep -Fq -- '}}-${{ github.sha }}' <<<"$ploy_block"; then echo "unexpected duplicate CI command" >&2; exit 1; fi
-done
+retired_guard_block=$(ploy_job_block retired-prediction-workspace-guard)
+[ -n "$retired_guard_block" ]
+grep -Fq 'test ! -e rust_hft/prediction-markets' <<<"$retired_guard_block"
 # Docker GHA cache exports final layers only, and only from main. Pull requests
 # keep cache-from so they can read that cache.
 for workflow in \
@@ -1342,20 +1308,13 @@ abort 'Security duplicates Clippy on PR/push' unless security.fetch('clippy-stri
 abort 'Clippy lacks same-run dependency' unless ci.fetch('clippy_strict').fetch('needs').include?('rust') && ci.fetch('clippy_strict').to_s.include?('verify-ci-rust-same-run.sh')
 abort 'Security still polls native Clippy' if security.fetch('clippy-strict').to_s.include?('wait-ci-rust-evidence.sh')
 abort 'smoke does not reuse binary job' unless ploy.fetch('research-image-smoke').fetch('needs').include?('research-image-binaries')
-config_job = ploy.fetch('strategy-config-contracts')
-abort 'configuration checks must not start services' if config_job.key?('services')
-abort 'configuration failures must fail their lane' if config_job['continue-on-error']
-abort 'configuration parser is not selected' unless config_job.fetch('steps').any? { |step| step.fetch('run', '').include?('run-strategy-config-contracts.sh') && !step['continue-on-error'] }
-abort 'configuration lane missing from required gate' unless ploy.fetch('prediction-markets-gate').fetch('needs').include?('strategy-config-contracts')
-market = ploy.fetch('rust-market-data')
-abort 'retired rust-research-heavy lane must not exist' if ploy.key?('rust-research-heavy')
-abort 'market-data should not start retired PostgreSQL migrations service' if market.key?('services')
-runner = market.fetch('steps').find { |step| step.fetch('run','')=='bash .github/scripts/run-prediction-market-data-contracts.sh' }
-abort 'market-data contract runner missing or ignores failures' unless runner && runner['working-directory']=='.' && !runner['continue-on-error'] && !market['continue-on-error']
-abort 'market-data lane missing from required gate' unless ploy.fetch('prediction-markets-gate').fetch('needs').include?('rust-market-data')
-%w[research-image-binaries rust-format].each do |id|
-  abort "native compiler absent #{id}" unless ploy.fetch(id).to_s.include?('dtolnay/rust-toolchain@')
+%w[rust-format audit rust-runner-lean rust-runner-full rust-market-data strategy-config-contracts rust-research-heavy].each do |retired_job|
+  abort "retired prediction-markets job must not exist: #{retired_job}" if ploy.key?(retired_job)
 end
+guard_job = ploy.fetch('retired-prediction-workspace-guard')
+abort 'retired workspace guard must fail closed' if guard_job['continue-on-error']
+abort 'retired workspace guard missing from required gate' unless ploy.fetch('prediction-markets-gate').fetch('needs').include?('retired-prediction-workspace-guard')
+abort 'native compiler absent research-image-binaries' unless ploy.fetch('research-image-binaries').to_s.include?('dtolnay/rust-toolchain@')
 RUBY
 
 deletion_repo="$tmp_dir/deletion-repo"
@@ -1399,7 +1358,7 @@ if printf '%s' '{"selector":{"result":"success"},"rust":{"result":"skipped"}}' |
 fi
 printf '%s' '{"selector":{"result":"success"},"rust":{"result":"success"}}' | \
   bash "$gate" --expected-jobs ',ci/rust,'
-for selected in ploy/strategy-config-contracts ploy/rust-market-data ci/rust-hft-engine-fast-lane ci/research-foundation; do
+for selected in ploy/safety-scans ploy/workflow-lint ci/rust-hft-engine-fast-lane ci/research-foundation; do
   job=${selected#*/}
   [[ $selected == ci/* ]] && job=${job//-/_}
   for state in missing skipped failure cancelled; do
@@ -1415,7 +1374,7 @@ for selected in ploy/strategy-config-contracts ploy/rust-market-data ci/rust-hft
 done
 printf '%s' '{"selector":{"result":"success"},"scope":{"result":"success"}}' | \
   bash "$gate" --job-prefix ci --expected-jobs ',ploy/workflow-lint,'
-release_expected=',ci/rust,ci/polymarket-evidence-compiler-image,ploy/rust-market-data,ci/deployment-artifacts,'
+release_expected=',ci/rust,ci/polymarket-evidence-compiler-image,ploy/safety-scans,ci/deployment-artifacts,'
 release_needs='{"selector":{"result":"success"},"scope":{"result":"success"},"rust":{"result":"success"},"polymarket_evidence_compiler_image":{"result":"success"},"deployment_artifacts":{"result":"success"}}'
 printf '%s' "$release_needs" | bash "$gate" --job-prefix ci --expected-jobs "$release_expected"
 for image_state in missing skipped failure; do
@@ -1426,7 +1385,7 @@ for image_state in missing skipped failure; do
     exit 1
   fi
 done
-unrelated_needs='{"image-smoke-selector":{"result":"success"},"image-smoke-scope":{"result":"success"},"rust-market-data":{"result":"failure"}}'
+unrelated_needs='{"image-smoke-selector":{"result":"success"},"image-smoke-scope":{"result":"success"},"safety-scans":{"result":"failure"}}'
 if printf '%s' "$unrelated_needs" | \
   bash "$gate" --job-prefix ploy --expected-jobs "$release_expected" >/dev/null 2>&1; then
   echo 'Prediction gate accepted an unrelated-lane failure' >&2

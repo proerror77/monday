@@ -101,23 +101,21 @@ fi
 if jq -e '.packages[] | select(.name == "hft-ontology-schema")' "$work/metadata.json" >/dev/null; then
   echo 'retired hft-ontology-schema package must not appear in workspace metadata (ADR-0005)' >&2; exit 1
 fi
-# Offline Rust prediction-market research is retired in favor of Python/PyTorch (ADR-0006).
+# Transitional prediction-markets workspace is completely retired (Wave 2C).
+# Live Polymarket market-tape recording now lives in canonical hft-collector.
 for retired_dir in \
-  rust_hft/prediction-markets/crates/ploy-research \
-  rust_hft/prediction-markets/crates/research-worker \
-  rust_hft/prediction-markets/crates/research-operator \
-  rust_hft/prediction-markets/crates/ploy-feed-loaders \
-  rust_hft/prediction-markets/migrations \
+  rust_hft/prediction-markets \
   rust_hft/deployment/docker/Dockerfile.prediction-research; do
   if [[ -e "$root/$retired_dir" ]]; then
-    echo "retired offline prediction-research path must not exist: $retired_dir" >&2; exit 1
+    echo "retired prediction-markets path must not exist: $retired_dir" >&2; exit 1
   fi
 done
-for retired_pkg in ploy-research hft-prediction-research-worker hft-prediction-research-operator ploy-feed-loaders; do
-  if jq -e --arg pkg "$retired_pkg" '.packages[] | select(.name == $pkg)' "$work/metadata.json" >/dev/null; then
-    echo "retired prediction-research package must not appear in workspace metadata: $retired_pkg" >&2; exit 1
-  fi
-done
+if jq -e '.workspaces[] | select(.id == "prediction" or .manifest == "prediction-markets/Cargo.toml")' "$root/rust_hft/workspaces.json" >/dev/null; then
+  echo 'retired prediction workspace must not appear in rust_hft/workspaces.json' >&2; exit 1
+fi
+if jq -e '.packages[] | select(.name == "new-ploy-runner" or (.name | startswith("ploy-")) or (.name | startswith("hft-prediction-research-")))' "$work/metadata.json" >/dev/null; then
+  echo 'retired ploy-* or prediction-research package must not appear in workspace metadata' >&2; exit 1
+fi
 MONDAY_CARGO_DRY_RUN=1 "$root/rust_hft/scripts/cargo-scoped.sh" check \
   -p hft-data -p hft-cex-research-input -p hft-research-platform -p hft-live --locked >"$work/plan.jsonl"
 jq -se 'length==4 and all(.[]; index("--locked")!=null) and
