@@ -8,7 +8,7 @@ description = "單 writer 事件循環：Scheduler/Joiner/BarBuilder/Router"
 [dependencies]
 hft-core = { package = "hft-core", path = "../core", features = ["histogram"] }
 snapshot = { package = "hft-snapshot", path = "../snapshot" }
-rtrb = { workspace = true }
+rtrb = "0.4"
 serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
