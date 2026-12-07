@@ -1,5 +1,5 @@
 [package]
-workspace = "../../runtime"
+workspace = "../../shared"
 name = "hft-binance-depth"
 version = "0.1.0"
 edition = "2021"

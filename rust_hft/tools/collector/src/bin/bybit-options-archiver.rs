@@ -17,7 +17,6 @@ use futures::{SinkExt, StreamExt};
 use reqwest::Client;
 use serde::Serialize;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs::{self, File, OpenOptions};
@@ -914,42 +913,16 @@ async fn run_oss(config: &Config, args: &[&str], source: &Path, destination: &st
 }
 
 fn sha256_file(path: &Path) -> Result<String> {
-    let mut input = File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0_u8; 1024 * 1024];
-    loop {
-        let read = std::io::Read::read(&mut input, &mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    Ok(format!("{:x}", hasher.finalize()))
+    hft_fs_safety::sha256_file(path).map_err(anyhow::Error::new)
 }
 
 fn write_json_atomic(path: &Path, value: &Value) -> Result<()> {
-    let temporary = path.with_file_name(format!(
-        ".{}.tmp",
-        path.file_name().unwrap().to_string_lossy()
-    ));
-    let mut output = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&temporary)?;
-    serde_json::to_writer(&mut output, value)?;
-    output.write_all(b"\n")?;
-    output.sync_all()?;
-    fs::rename(&temporary, path)?;
-    sync_parent(path)?;
-    Ok(())
+    hft_fs_safety::write_json_atomic(path, value, hft_fs_safety::WritePolicy::default())
+        .map_err(anyhow::Error::new)
 }
 
 fn sync_parent(path: &Path) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        File::open(parent)?.sync_all()?;
-    }
-    Ok(())
+    hft_fs_safety::sync_parent_dir(path).map_err(anyhow::Error::new)
 }
 
 /// Free disk on the spool mount in GiB, rounded to one decimal, via `df -Pk`.

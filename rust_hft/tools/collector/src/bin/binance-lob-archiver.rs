@@ -1387,9 +1387,8 @@ fn ensure_startup_spool_ready(spool_dir: &Path) -> anyhow::Result<()> {
 }
 
 fn recover_parts_only() -> anyhow::Result<()> {
-    // SAFETY: this read-only libc call has no preconditions.
     anyhow::ensure!(
-        unsafe { libc::geteuid() } == 0,
+        hft_fs_safety::geteuid() == 0,
         "--recover-parts-only must start as root"
     );
     let spool_dir = PathBuf::from(required_env("SPOOL_DIR")?);
@@ -1687,9 +1686,8 @@ fn drop_recovery_privileges(uid: u32, gid: u32) -> anyhow::Result<()> {
         "set recovery user: {}",
         std::io::Error::last_os_error()
     );
-    // SAFETY: these read-only libc calls have no preconditions.
     anyhow::ensure!(
-        unsafe { libc::geteuid() } == uid && unsafe { libc::getegid() } == gid,
+        hft_fs_safety::geteuid() == uid && hft_fs_safety::getegid() == gid,
         "recovery privilege drop did not take effect"
     );
     Ok(())
@@ -5457,10 +5455,7 @@ fn local_file_name(path: &Path) -> anyhow::Result<&str> {
 }
 
 fn sync_parent_directory(path: &Path) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::File::open(parent)?.sync_all()?;
-    }
-    Ok(())
+    hft_fs_safety::sync_parent_dir(path).map_err(anyhow::Error::new)
 }
 
 #[derive(Debug)]

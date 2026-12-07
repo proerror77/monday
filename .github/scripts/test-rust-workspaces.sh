@@ -182,15 +182,36 @@ cargo tree --manifest-path "$root/rust_hft/research-core/Cargo.toml" \
 if grep -E '^(alpha-|burn|ort |parquet |tokio |reqwest |axum |sqlx|hft-(collector|research-platform|research-ml|data|execution-adapter-[a-z-]+) )' "$work/agent-improvement.tree"; then
   echo 'configuration consumer pulls scientific engines, control, transport or execution' >&2; exit 1
 fi
+cargo tree --manifest-path "$root/rust_hft/shared/Cargo.toml" \
+  -p hft-fs-safety --locked --edges normal --prefix none >"$work/fs-safety.tree"
+if grep -E '^(reqwest |zip |tokio |sqlx-|axum |clickhouse |redis |burn|ort )' "$work/fs-safety.tree"; then
+  echo 'hft-fs-safety must remain zero-network and zero-async' >&2; exit 1
+fi
+cargo tree --manifest-path "$root/rust_hft/shared/Cargo.toml" \
+  -p hft-model-runtime --locked --edges normal --prefix none >"$work/model-runtime.tree"
+if grep -E '^(hft-research-manifest |chrono |reqwest |tokio |burn|ort |sqlx-|axum |clickhouse |redis )' "$work/model-runtime.tree"; then
+  echo 'hft-model-runtime must remain a pure inference runtime without research manifest schemas' >&2; exit 1
+fi
 for features in formula-strategy,binance full; do
   cargo tree --manifest-path "$root/rust_hft/runtime/Cargo.toml" -p hft-live \
     --no-default-features --features "$features" --locked --edges normal --prefix none >"$work/live.tree"
-  if grep -E '^(alpha-(domain|engine|store|onnx-evaluator|harness) |burn(-[a-z-]+)? |hft-(collector|research-platform|research-ml) )' "$work/live.tree"; then
-    echo 'live imports research control, evaluation or training' >&2; exit 1
+  if grep -E '^(alpha-(domain|engine|store|onnx-evaluator|harness) |burn(-[a-z-]+)? |hft-(collector|research-manifest|research-platform|research-ml) )' "$work/live.tree"; then
+    echo 'live imports research manifest, control, evaluation or training' >&2; exit 1
   fi
 done
+# Production Dockerfile.trading profile and default hft-runtime must stay free of research manifest and external DB clients.
+cargo tree --manifest-path "$root/rust_hft/runtime/Cargo.toml" -p hft-live \
+  --features grpc,polymarket --locked --edges normal --prefix none >"$work/live-prod.tree"
+if grep -E '^(hft-research-manifest |clickhouse |redis |alpha-(domain|engine|store|onnx-evaluator|harness) |burn(-[a-z-]+)? |hft-(collector|research-platform|research-ml) )' "$work/live-prod.tree"; then
+  echo 'production hft-live profile imports research manifest, ClickHouse, Redis, or research stacks' >&2; exit 1
+fi
+cargo tree --manifest-path "$root/rust_hft/runtime/Cargo.toml" -p hft-runtime \
+  --locked --edges normal --prefix none >"$work/runtime-default.tree"
+if grep -E '^(hft-research-manifest |clickhouse |redis )' "$work/runtime-default.tree"; then
+  echo 'default hft-runtime imports research manifest, ClickHouse, or Redis' >&2; exit 1
+fi
 # Depth acquisition and book sequencing must not compile the order-loop engine.
-for selection in 'data-pipelines/Cargo.toml hft-collector' 'data-pipelines/Cargo.toml hft-binance-md' 'runtime/Cargo.toml hft-binance-depth'; do
+for selection in 'data-pipelines/Cargo.toml hft-collector' 'data-pipelines/Cargo.toml hft-binance-md' 'shared/Cargo.toml hft-binance-depth'; do
   read -r manifest package <<<"$selection"
   cargo tree --manifest-path "$root/rust_hft/$manifest" -p "$package" \
     --locked --edges normal --prefix none >"$work/depth.tree"
@@ -217,7 +238,12 @@ for package in hft-research-artifacts hft-research-dispatch-io hft-prediction-re
 done
 cargo tree --manifest-path "$root/rust_hft/runtime/Cargo.toml" \
   -p hft-strategy-probability-reversal --locked --edges normal --prefix none >"$work/probability.tree"
-if grep -E '^(alpha-(domain|engine|harness|store|onnx-evaluator) |burn(-[a-z-]+)? |ort |sqlx-|axum |reqwest |hft-(collector|research-platform|research-ml|execution-adapter-[a-z-]+) )' "$work/probability.tree"; then
-  echo 'fixed probability strategy imports science, control, transport or execution' >&2; exit 1
+if grep -E '^(alpha-(domain|engine|harness|store|onnx-evaluator) |burn(-[a-z-]+)? |ort |sqlx-|axum |reqwest |hft-(collector|research-manifest|research-platform|research-ml|execution-adapter-[a-z-]+) )' "$work/probability.tree"; then
+  echo 'fixed probability strategy imports research manifest, science, control, transport or execution' >&2; exit 1
+fi
+cargo tree --manifest-path "$root/rust_hft/runtime/Cargo.toml" \
+  -p hft-strategy-formula --locked --edges normal --prefix none >"$work/formula.tree"
+if grep -E '^(alpha-(domain|engine|harness|store|onnx-evaluator) |burn(-[a-z-]+)? |ort |sqlx-|axum |reqwest |hft-(collector|research-manifest|research-platform|research-ml|execution-adapter-[a-z-]+) )' "$work/formula.tree"; then
+  echo 'formula strategy imports research manifest, science, control, transport or execution' >&2; exit 1
 fi
 printf 'workspace ownership, scoped commands, feature rejection and thin closures passed\n'

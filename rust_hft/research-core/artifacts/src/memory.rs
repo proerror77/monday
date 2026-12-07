@@ -52,22 +52,8 @@ pub fn observe_research_memory() -> ResearchMemoryObservation {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn process_peak_rss_bytes() -> Option<u64> {
-    let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
-    // SAFETY: getrusage writes this valid rusage buffer on success; RUSAGE_SELF
-    // observes this process and does not inspect another tenant's process.
-    if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
-        return None;
-    }
-    // SAFETY: the successful getrusage call initialized usage.
-    let value = u64::try_from(unsafe { usage.assume_init() }.ru_maxrss).ok()?;
-    #[cfg(target_os = "macos")]
-    {
-        Some(value)
-    }
-    #[cfg(target_os = "linux")]
-    {
-        value.checked_mul(1024)
-    }
+    hft_fs_safety::getrusage(hft_fs_safety::ResourceUsageScope::SelfProcess)
+        .and_then(|usage| usage.max_rss_bytes)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]

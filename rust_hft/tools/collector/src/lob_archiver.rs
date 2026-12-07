@@ -10,11 +10,9 @@ use data::binance_market_tape::{
 };
 use hft_research_manifest::binance::Market;
 use hft_binance_depth::{parse_fixed_6, BookSync, SequenceDecision, UpdateMeta};
-use rand::random;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -1010,8 +1008,8 @@ pub fn recover_parts_from_paths(
         anyhow::ensure!(
             named_metadata.file_type().is_file()
                 && metadata.is_file()
-                && metadata.uid() == unsafe { libc::geteuid() }
-                && metadata.gid() == unsafe { libc::getegid() }
+                && metadata.uid() == hft_fs_safety::geteuid()
+                && metadata.gid() == hft_fs_safety::getegid()
                 && recovery_metadata_matches(&metadata, &named_metadata, 1, true)
                 && recovery_metadata_matches(&metadata, &resolved_metadata, 1, true)
                 && resolved.starts_with(&spool_dir)
@@ -1545,17 +1543,7 @@ pub fn segment_partition(timestamp_ns: u64) -> anyhow::Result<(String, String)> 
 }
 
 pub fn sha256_file(path: &Path) -> anyhow::Result<String> {
-    let mut source = File::open(path)?;
-    let mut digest = Sha256::new();
-    let mut buffer = [0_u8; 1024 * 1024];
-    loop {
-        let read = source.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        digest.update(&buffer[..read]);
-    }
-    Ok(hex::encode(digest.finalize()))
+    hft_fs_safety::sha256_file(path).map_err(anyhow::Error::new)
 }
 
 /// Run a child process with a hard deadline so compression or cloud uploads
@@ -1701,53 +1689,17 @@ pub fn bounded_log_error(error: &anyhow::Error) -> String {
 }
 
 fn atomic_write_json(path: &Path, value: &Value) -> anyhow::Result<()> {
-    let mut bytes = serde_json::to_vec(value)?;
-    bytes.push(b'\n');
-    atomic_write(path, &bytes)
+    hft_fs_safety::write_json_atomic(path, value, hft_fs_safety::WritePolicy::default())
+        .map_err(anyhow::Error::new)
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("atomic target has no parent"))?;
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("state");
-    let (temporary, mut output) = (0..32)
-        .find_map(|_| {
-            let temporary = parent.join(format!(".{file_name}.{:016x}.tmp", random::<u64>()));
-            match OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&temporary)
-            {
-                Ok(output) => Some(Ok((temporary, output))),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
-                Err(error) => Some(Err(error)),
-            }
-        })
-        .transpose()?
-        .ok_or_else(|| anyhow::anyhow!("could not allocate exclusive atomic-write temporary"))?;
-    let write_result = (|| -> anyhow::Result<()> {
-        output.write_all(bytes)?;
-        output.sync_all()?;
-        drop(output);
-        fs::rename(&temporary, path)?;
-        Ok(())
-    })();
-    if write_result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    write_result?;
-    sync_parent(path)
+    hft_fs_safety::write_atomic_replace(path, bytes, hft_fs_safety::WritePolicy::default())
+        .map_err(anyhow::Error::new)
 }
 
 fn sync_parent(path: &Path) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() {
-        File::open(parent)?.sync_all()?;
-    }
-    Ok(())
+    hft_fs_safety::sync_parent_dir(path).map_err(anyhow::Error::new)
 }
 
 fn now_ns() -> anyhow::Result<u64> {

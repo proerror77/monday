@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -696,27 +696,11 @@ fn sync_file(path: &Path) -> Result<()> {
 }
 
 fn sync_parent_directory(path: &Path) -> Result<()> {
-    let parent = path
-        .parent()
-        .context("artifact path has no parent directory")?;
-    File::open(parent)
-        .with_context(|| format!("cannot open artifact directory {}", parent.display()))?
-        .sync_all()
-        .with_context(|| format!("cannot sync artifact directory {}", parent.display()))
+    hft_fs_safety::sync_parent_dir(path).map_err(anyhow::Error::new)
 }
 
 fn sha256_file(path: &Path) -> Result<String> {
-    let mut source = File::open(path)?;
-    let mut digest = Sha256::new();
-    let mut buffer = [0_u8; 1024 * 1024];
-    loop {
-        let read = source.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        digest.update(&buffer[..read]);
-    }
-    Ok(hex::encode(digest.finalize()))
+    hft_fs_safety::sha256_file(path).map_err(anyhow::Error::new)
 }
 
 fn sibling(path: &Path, suffix: &str) -> Result<PathBuf> {

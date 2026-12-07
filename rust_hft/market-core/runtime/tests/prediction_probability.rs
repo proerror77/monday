@@ -3,7 +3,7 @@ use hft_core::{
     now_micros, AssetClass, LocalReceiveTimestamp, MarketDataTimestamps, Price, Quantity, Symbol,
     VenueId,
 };
-use hft_research_manifest::prediction_probability::{
+use hft_model_runtime::prediction_probability::{
     BinaryEpisodeV1, ProbabilityReversalSpecV1, PROBABILITY_REVERSAL_SCHEMA,
 };
 use ports::{BookLevel, MarketEvent, MarketSnapshot, ProviderBookIdentity};

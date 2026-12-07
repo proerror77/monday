@@ -7,7 +7,7 @@ publish = false
 
 [dependencies]
 hft-factor-dsl = { path = "../research-core/factor-dsl" }
-hft-research-manifest = { path = "../research-core/manifest" }
+hft-model-runtime = { path = "../shared/model-runtime" }
 chrono = { workspace = true, features = ["serde"] }
 ed25519-dalek = { workspace = true }
 hex = { workspace = true }

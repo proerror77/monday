@@ -3,10 +3,10 @@ use crate::{
     evaluate_live_formula_series, live_evaluation_steps, validate_live_formula, FactorAst,
     LiveEventDomain, LiveFormulaCapability, MAX_LIVE_EVALUATION_STEPS,
 };
-use hft_research_manifest::model::{
+use hft_model_runtime::model::{
     CexBaselineModelV1, CexDecisionCostsV1, CexSupervisedDecisionPolicyV2, PreparedCexBaselineModel,
 };
-pub use hft_research_manifest::model::{
+pub use hft_model_runtime::model::{
     HorizonHoldingPolicyV1, HorizonPositionAction, HorizonPositionState,
 };
 use serde::{Deserialize, Serialize};

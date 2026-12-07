@@ -4,10 +4,9 @@ use data::binance_market_tape::{
 };
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -544,17 +543,7 @@ fn cli_publishes_the_success_marker_after_data_and_manifest() {
 }
 
 fn sha256_file(path: &Path) -> String {
-    let mut source = File::open(path).unwrap();
-    let mut digest = Sha256::new();
-    let mut buffer = [0_u8; 1024 * 1024];
-    loop {
-        let read = source.read(&mut buffer).unwrap();
-        if read == 0 {
-            break;
-        }
-        digest.update(&buffer[..read]);
-    }
-    hex::encode(digest.finalize())
+    hft_fs_safety::sha256_file(path).unwrap()
 }
 
 fn sibling(path: &Path, suffix: &str) -> PathBuf {

@@ -27,7 +27,7 @@ chrono = { version = "0.4", features = ["serde"] }
 fs4 = { workspace = true }
 libc = "0.2"
 rust_decimal = { version = "1", features = ["serde"] }
-rustix = { version = "0.38", features = ["process"] }
+hft-fs-safety = { path = "../../shared/fs-safety" }
 parquet = { version = "59.1", default-features = false, features = ["zstd"] }
 tempfile = "3.10"
 tracing = "0.1"

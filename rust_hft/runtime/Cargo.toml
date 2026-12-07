@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["../market-core/binance-depth", "../market-core/engine", "../infra-services/core/metrics", "../risk-control/oms-core", "../risk-control/portfolio-core", "../market-core/runtime", "../execution-gateway/execution", "../execution-gateway/adapters/adapter-binance", "../execution-gateway/adapters/adapter-binance-prediction", "../execution-gateway/adapters/adapter-bitget", "../execution-gateway/adapters/adapter-bybit", "../execution-gateway/adapters/adapter-polymarket", "../infra-services/core/secrets", "../risk-control/risk", "../strategy-framework/strategies/formula", "../strategy-framework/strategies/probability_reversal", "../infra-services/core/grpc-server", "../apps/live"]
+members = ["../market-core/engine", "../infra-services/core/metrics", "../risk-control/oms-core", "../risk-control/portfolio-core", "../market-core/runtime", "../execution-gateway/execution", "../execution-gateway/adapters/adapter-binance", "../execution-gateway/adapters/adapter-binance-prediction", "../execution-gateway/adapters/adapter-bitget", "../execution-gateway/adapters/adapter-bybit", "../execution-gateway/adapters/adapter-polymarket", "../infra-services/core/secrets", "../risk-control/risk", "../strategy-framework/strategies/formula", "../strategy-framework/strategies/probability_reversal", "../infra-services/core/grpc-server", "../apps/live"]
 default-members = ["../market-core/engine", "../market-core/runtime", "../strategy-framework/strategies/formula", "../apps/live"]
 
 [workspace.dependencies]

@@ -1192,18 +1192,8 @@ fn visit_canonical_parquet(
 }
 
 fn sha256_file(path: &Path) -> anyhow::Result<String> {
-    let mut file = File::open(path)
-        .with_context(|| format!("cannot read canonical replay: {}", path.display()))?;
-    let mut digest = Sha256::new();
-    let mut buffer = [0_u8; 64 * 1024];
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        digest.update(&buffer[..read]);
-    }
-    Ok(hex::encode(digest.finalize()))
+    hft_fs_safety::sha256_file(path)
+        .with_context(|| format!("cannot read canonical replay: {}", path.display()))
 }
 
 fn valid_sha256<'a>(value: &'a str, field: &str) -> anyhow::Result<&'a str> {

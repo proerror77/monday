@@ -2,6 +2,8 @@
 //! - 訂單狀態機（Ack/Partial/Fill/Cancel/Rejected/Expired/Replaced）
 //! - 冪等與路由策略（不含任何網路）
 
+#![forbid(unsafe_code)]
+
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 

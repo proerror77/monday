@@ -1,57 +1,58 @@
 //! Bounded research artifact transport shared by CEX and Prediction workers.
 //! This crate owns no data acquisition, model, market task, or execution adapter.
+#![forbid(unsafe_code)]
+
 pub mod identity;
 pub mod memory;
 
 use anyhow::{bail, Context};
+use hft_fs_safety::WritePolicy;
 use reqwest::{
     blocking::Client,
     header::{HeaderValue, CONTENT_TYPE},
 };
-use sha2::{Digest, Sha256};
 use std::{
     fs::File,
-    io::{Read, Write},
-    path::{Component, Path, PathBuf},
+    io::Read,
+    path::{Path, PathBuf},
 };
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
 
 const MAX_RESULT_BUNDLE_BYTES: u64 = 1024 * 1024 * 1024;
 
 pub fn ensure_real_directory(path: &Path, label: &str) -> anyhow::Result<()> {
-    let absolute_path = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .context("resolve current directory for output safety")?
-            .join(path)
-    };
-    ensure_real_directory_at(&normalize_platform_root_alias(&absolute_path)?, label)
+    hft_fs_safety::ensure_real_directory(path)
+        .map_err(|error| match error {
+            hft_fs_safety::FsSafetyError::SymlinkRejected(rejected) => anyhow::anyhow!(
+                "{label} directory cannot be a symbolic link: {}",
+                rejected.display()
+            ),
+            hft_fs_safety::FsSafetyError::NotDirectory(rejected) => {
+                anyhow::anyhow!("{label} path must be a directory: {}", rejected.display())
+            }
+            other => anyhow::Error::new(other),
+        })
+        .with_context(|| format!("ensure {label} directory {}", path.display()))
 }
 
 pub fn temporary_output_file(path: &Path, prefix: &str) -> anyhow::Result<tempfile::NamedTempFile> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    ensure_real_directory(parent, "temporary output parent")?;
-    tempfile::Builder::new()
-        .prefix(prefix)
-        .tempfile_in(parent)
-        .with_context(|| format!("create private temporary output in {}", parent.display()))
+    let policy = WritePolicy::default().with_create_parent(true);
+    hft_fs_safety::create_temp_sibling(path, prefix, policy)
+        .with_context(|| format!("create private temporary output for {}", path.display()))
 }
 
 pub fn ensure_output_path_is_not_symlink(path: &Path, label: &str) -> anyhow::Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            bail!("{label} path cannot be a symbolic link: {}", path.display());
+    hft_fs_safety::ensure_not_symlink(path).map_err(|error| match error {
+        hft_fs_safety::FsSafetyError::SymlinkRejected(rejected) => {
+            anyhow::anyhow!(
+                "{label} path cannot be a symbolic link: {}",
+                rejected.display()
+            )
         }
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => {
-            Err(error).with_context(|| format!("inspect {label} path {}", path.display()))
+        other => {
+            anyhow::Error::new(other).context(format!("inspect {label} path {}", path.display()))
         }
-    }
+    })
 }
 
 pub fn persist_output_file(
@@ -63,95 +64,8 @@ pub fn persist_output_file(
     file.persist(path)
         .map_err(|error| error.error)
         .with_context(|| format!("atomically publish {label} to {}", path.display()))?;
-    Ok(())
-}
-
-fn normalize_platform_root_alias(path: &Path) -> anyhow::Result<PathBuf> {
-    let mut normalized = PathBuf::new();
-    let mut resolved_root_component = false;
-    for component in path.components() {
-        match component {
-            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
-            Component::RootDir => normalized.push(Path::new(std::path::MAIN_SEPARATOR_STR)),
-            Component::CurDir => {}
-            Component::ParentDir => normalized.push(".."),
-            Component::Normal(component) if !resolved_root_component => {
-                let root_component = normalized.join(component);
-                normalized = if is_platform_root_alias(component) {
-                    match std::fs::symlink_metadata(&root_component) {
-                        Ok(metadata) if metadata.file_type().is_symlink() => {
-                            std::fs::canonicalize(&root_component).with_context(|| {
-                                format!(
-                                    "resolve platform root alias for output safety: {}",
-                                    root_component.display()
-                                )
-                            })?
-                        }
-                        Ok(_) | Err(_) => root_component,
-                    }
-                } else {
-                    root_component
-                };
-                resolved_root_component = true;
-            }
-            Component::Normal(component) => {
-                normalized.push(component);
-                resolved_root_component = true;
-            }
-        }
-    }
-    Ok(normalized)
-}
-
-fn is_platform_root_alias(component: &std::ffi::OsStr) -> bool {
-    // On macOS these are symlinks into /private. They are the only root-level
-    // aliases we normalize; every other symlink must fail the directory walk.
-    #[cfg(target_os = "macos")]
-    {
-        component == std::ffi::OsStr::new("tmp") || component == std::ffi::OsStr::new("var")
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = component;
-        false
-    }
-}
-
-fn ensure_real_directory_at(path: &Path, label: &str) -> anyhow::Result<()> {
-    // Root-level platform aliases (for example macOS /var) are normalized
-    // above. Every remaining component is application-controlled and must not
-    // resolve through a symlink.
-    if let Some(parent) = path.parent().filter(|parent| *parent != path) {
-        ensure_real_directory_at(parent, label)?;
-    }
-    let metadata = match std::fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            match std::fs::create_dir(path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => {
-                    return Err(error)
-                        .with_context(|| format!("create {label} directory {}", path.display()))
-                }
-            }
-            std::fs::symlink_metadata(path)
-                .with_context(|| format!("inspect {label} directory {}", path.display()))?
-        }
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("inspect {label} directory {}", path.display()))
-        }
-    };
-    if metadata.file_type().is_symlink() {
-        bail!(
-            "{label} directory cannot be a symbolic link: {}",
-            path.display()
-        );
-    }
-    if !metadata.is_dir() {
-        bail!("{label} path must be a directory: {}", path.display());
-    }
+    hft_fs_safety::sync_parent_dir(path)
+        .with_context(|| format!("sync parent directory for {label} {}", path.display()))?;
     Ok(())
 }
 
@@ -264,21 +178,22 @@ pub fn publish_immutable_file(
     let mut output = temporary_output_file(path, ".monday-result-")?;
     std::io::copy(&mut File::open(source)?, output.as_file_mut())?;
     output.as_file().sync_all()?;
-    match output.persist_noclobber(path) {
-        Ok(_) => Ok(()),
-        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+    let temp_path = output.into_temp_path();
+    match hft_fs_safety::rename_noreplace(&temp_path, path, true) {
+        Ok(()) => {
+            let _ = temp_path.keep();
+            Ok(())
+        }
+        Err(error) if error.is_already_exists() => {
             bail!("result destination already exists: {}", path.display())
         }
-        Err(error) => Err(error.error)
+        Err(error) => Err(anyhow::Error::new(error))
             .with_context(|| format!("atomically publish result to {}", path.display())),
     }
 }
 
 pub fn sha256_file(path: &Path) -> anyhow::Result<String> {
-    let mut file = File::open(path)?;
-    let mut digest = Sha256::new();
-    std::io::copy(&mut file, &mut digest)?;
-    Ok(hex::encode(digest.finalize()))
+    hft_fs_safety::sha256_file(path).map_err(anyhow::Error::new)
 }
 
 pub fn configured_binary(environment: &str, installed_path: &Path) -> anyhow::Result<PathBuf> {
@@ -333,35 +248,6 @@ pub fn checked_result_bundle_bytes(bundle: &Path) -> anyhow::Result<u64> {
     Ok(bundle_bytes)
 }
 
-struct BoundedWriter<W> {
-    inner: W,
-    remaining: u64,
-    max_bytes: u64,
-}
-
-impl<W: Write> Write for BoundedWriter<W> {
-    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
-        let allowed = buffer
-            .len()
-            .min(usize::try_from(self.remaining).unwrap_or(usize::MAX));
-        if allowed == 0 && !buffer.is_empty() {
-            return Err(std::io::Error::other(format!(
-                "serialized JSON exceeds maximum {} bytes",
-                self.max_bytes
-            )));
-        }
-        let written = self.inner.write(&buffer[..allowed])?;
-        self.remaining = self
-            .remaining
-            .saturating_sub(u64::try_from(written).unwrap_or(u64::MAX));
-        Ok(written)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()
-    }
-}
-
 pub fn write_json_atomic(path: &Path, value: &impl serde::Serialize) -> anyhow::Result<()> {
     write_json_atomic_bounded(path, value, u64::MAX)
 }
@@ -371,17 +257,18 @@ pub fn write_json_atomic_bounded(
     value: &impl serde::Serialize,
     max_bytes: u64,
 ) -> anyhow::Result<()> {
-    let mut temporary = temporary_output_file(path, ".monday-json-")?;
-    serde_json::to_writer_pretty(
-        BoundedWriter {
-            inner: temporary.as_file_mut(),
-            remaining: max_bytes,
-            max_bytes,
+    let policy = WritePolicy::default().with_create_parent(true);
+    hft_fs_safety::write_json_pretty_atomic_bounded(path, value, max_bytes, policy).map_err(
+        |error| match error {
+            hft_fs_safety::FsSafetyError::SymlinkRejected(rejected) => {
+                anyhow::anyhow!(
+                    "JSON evidence path cannot be a symbolic link: {}",
+                    rejected.display()
+                )
+            }
+            other => anyhow::Error::new(other),
         },
-        value,
-    )?;
-    temporary.as_file().sync_all()?;
-    persist_output_file(temporary, path, "JSON evidence")
+    )
 }
 
 #[cfg(test)]
@@ -413,12 +300,18 @@ mod tests {
 
     #[test]
     fn platform_root_aliases_are_explicitly_whitelisted() {
-        assert!(!is_platform_root_alias(std::ffi::OsStr::new("evil")));
+        assert!(!hft_fs_safety::is_platform_root_alias(
+            std::ffi::OsStr::new("evil")
+        ));
 
         #[cfg(target_os = "macos")]
         {
-            assert!(is_platform_root_alias(std::ffi::OsStr::new("tmp")));
-            assert!(is_platform_root_alias(std::ffi::OsStr::new("var")));
+            assert!(hft_fs_safety::is_platform_root_alias(std::ffi::OsStr::new(
+                "tmp"
+            )));
+            assert!(hft_fs_safety::is_platform_root_alias(std::ffi::OsStr::new(
+                "var"
+            )));
         }
     }
 }

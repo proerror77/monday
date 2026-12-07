@@ -4,6 +4,8 @@
 //! - cargo run --features="bitget,trend-strategy,metrics"
 //! - cargo run --features="full"  # 開啟所有特性
 
+#![forbid(unsafe_code)]
+
 mod helpers;
 
 use clap::Parser;

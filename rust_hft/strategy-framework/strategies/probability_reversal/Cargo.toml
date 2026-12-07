@@ -8,7 +8,7 @@ publish = false
 [dependencies]
 hft-core = { path = "../../../market-core/core" }
 ports = { package = "hft-ports", path = "../../../market-core/ports" }
-hft-research-manifest = { path = "../../../research-core/manifest" }
+hft-model-runtime = { path = "../../../shared/model-runtime" }
 rust_decimal = { workspace = true }
 thiserror = { workspace = true }
 

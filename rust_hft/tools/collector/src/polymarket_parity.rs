@@ -5,12 +5,11 @@ use crate::polymarket_upload::{
 };
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, NaiveDateTime};
-use rand::random;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -1285,38 +1284,8 @@ fn atomic_write_json(path: &Path, value: &Value) -> Result<()> {
         .parent()
         .context("parity output has no parent directory")?;
     ensure_direct_directory(parent)?;
-    let name = path
-        .file_name()
-        .and_then(|value| value.to_str())
-        .context("parity output name is not UTF-8")?;
-    let (temporary, mut output) = (0..32)
-        .find_map(|_| {
-            let candidate = parent.join(format!(".{name}.{:016x}.tmp", random::<u64>()));
-            match OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&candidate)
-            {
-                Ok(output) => Some(Ok((candidate, output))),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
-                Err(error) => Some(Err(error)),
-            }
-        })
-        .transpose()?
-        .context("could not allocate parity output temporary")?;
-    let write_result = (|| -> Result<()> {
-        serde_json::to_writer(&mut output, value)?;
-        output.write_all(b"\n")?;
-        output.sync_all()?;
-        drop(output);
-        fs::rename(&temporary, path)?;
-        File::open(parent)?.sync_all()?;
-        Ok(())
-    })();
-    if write_result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    write_result
+    hft_fs_safety::write_json_atomic(path, value, hft_fs_safety::WritePolicy::default())
+        .map_err(anyhow::Error::new)
 }
 
 /// Compare a bounded active Python lane with an isolated Rust shadow, write
@@ -1331,6 +1300,8 @@ pub fn verify_shadow_parity(config: &ShadowParityConfig) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::OpenOptions;
+    use std::io::Write;
     use std::sync::mpsc;
 
     struct TestDir {

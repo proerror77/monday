@@ -89,5 +89,5 @@ path = "src/lib.rs"
 
 [dev-dependencies]
 alpha-domain = { path = "../../alpha-harness/domain" }
-hft-research-manifest = { path = "../../research-core/manifest" }
+hft-model-runtime = { path = "../../shared/model-runtime" }
 tempfile = "3"

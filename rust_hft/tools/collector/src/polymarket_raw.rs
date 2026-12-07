@@ -15,10 +15,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -779,45 +777,12 @@ fn recovered_target(
 }
 
 fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    let mut bytes = serde_json::to_vec(value)?;
-    bytes.push(b'\n');
-    atomic_write(path, &bytes)
-}
-
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path.parent().context("atomic target has no parent")?;
-    fs::create_dir_all(parent)?;
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("state");
-    let (temporary, mut output) = (0..32)
-        .find_map(|_| {
-            let temporary = parent.join(format!(".{name}.{:016x}.tmp", random::<u64>()));
-            match OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&temporary)
-            {
-                Ok(output) => Some(Ok((temporary, output))),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
-                Err(error) => Some(Err(error)),
-            }
-        })
-        .transpose()?
-        .context("could not allocate exclusive atomic-write temporary")?;
-    let result = (|| -> Result<()> {
-        output.write_all(bytes)?;
-        output.sync_all()?;
-        drop(output);
-        fs::rename(&temporary, path)?;
-        File::open(parent)?.sync_all()?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
+    hft_fs_safety::write_json_atomic(
+        path,
+        value,
+        hft_fs_safety::WritePolicy::default().with_create_parent(true),
+    )
+    .map_err(anyhow::Error::new)
 }
 
 fn read_optional_json<T: DeserializeOwned + Default>(path: &Path) -> Result<T> {
@@ -871,73 +836,13 @@ fn open_append_with_create(path: &Path, create: bool) -> Result<File> {
     Ok(file)
 }
 
-#[cfg(target_os = "linux")]
 fn release_clean_file_cache(file: &File) -> Result<()> {
-    use std::os::fd::AsRawFd;
-
     // cgroup v2 charges clean tape pages to the service's memory.current.
-    // SAFETY: `file` owns a valid descriptor for the duration of this call.
-    let result = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
-    if result != 0 {
-        return Err(std::io::Error::from_raw_os_error(result))
-            .context("could not release clean tape pages");
-    }
-    Ok(())
+    hft_fs_safety::evict_clean_page_cache(file, 0).context("could not release clean tape pages")
 }
 
-#[cfg(not(target_os = "linux"))]
-fn release_clean_file_cache(_file: &File) -> Result<()> {
-    Ok(())
-}
-
-fn path_c_string(path: &Path) -> Result<CString> {
-    CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| anyhow!("path contains a NUL byte: {}", path.display()))
-}
-
-#[cfg(target_os = "linux")]
 fn rename_noreplace(source: &Path, target: &Path) -> Result<()> {
-    let source = path_c_string(source)?;
-    let target = path_c_string(target)?;
-    // SAFETY: both C strings are NUL-terminated and live for the call.
-    if unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            source.as_ptr(),
-            libc::AT_FDCWD,
-            target.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    } != 0
-    {
-        return Err(std::io::Error::last_os_error()).context("no-clobber rename failed");
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
-fn rename_noreplace(source: &Path, target: &Path) -> Result<()> {
-    let source = path_c_string(source)?;
-    let target = path_c_string(target)?;
-    // SAFETY: both C strings are NUL-terminated and live for the call.
-    if unsafe {
-        libc::renameatx_np(
-            libc::AT_FDCWD,
-            source.as_ptr(),
-            libc::AT_FDCWD,
-            target.as_ptr(),
-            libc::RENAME_EXCL,
-        )
-    } != 0
-    {
-        return Err(std::io::Error::last_os_error()).context("no-clobber rename failed");
-    }
-    Ok(())
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn rename_noreplace(_source: &Path, _target: &Path) -> Result<()> {
-    bail!("atomic no-clobber rename is unsupported on this platform")
+    hft_fs_safety::rename_noreplace(source, target, false).context("no-clobber rename failed")
 }
 
 struct TapeWriter {
@@ -1726,7 +1631,7 @@ where
 }
 
 fn finalize_reference_tape_at(spool_dir: &Path, now: DateTime<Utc>) -> Result<PathBuf> {
-    finalize_reference_tape_at_as(spool_dir, now, rustix::process::geteuid().as_raw())
+    finalize_reference_tape_at_as(spool_dir, now, hft_fs_safety::geteuid())
 }
 
 pub fn finalize_reference_tape(spool_dir: &Path) -> Result<PathBuf> {

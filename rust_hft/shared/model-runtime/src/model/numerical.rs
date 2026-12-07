@@ -497,6 +497,7 @@ mod tests {
 
     #[test]
     #[cfg(target_arch = "x86_64")]
+    #[allow(unsafe_code)]
     fn daz_and_rounding_domain_checks_run_in_an_isolated_process() {
         const CHILD: &str = "MONDAY_PARITY_FP_CHILD";
         if std::env::var_os(CHILD).is_none() {
@@ -507,7 +508,9 @@ mod tests {
             assert!(status.success());
             return;
         }
-        // Only this subprocess changes its thread-local FP control word.
+        // SAFETY: Runs inside an isolated single-threaded child test subprocess (`--test-threads=1`);
+        // `_mm_getcsr`/`_mm_setcsr` only mutate the current thread's MXCSR control word and restore
+        // the original control word before returning.
         #[allow(deprecated)]
         unsafe {
             use std::arch::x86_64::{_mm_getcsr, _mm_setcsr};

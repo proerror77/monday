@@ -4,7 +4,7 @@ This directory deploys the deterministic Rust runtime. It does not deploy an LLM
 
 ## Supported Artifacts
 
-- `docker/Dockerfile.trading`: release `hft-live` image with Formula strategy, Bitget, Polymarket, metrics, ClickHouse, Redis, and gRPC support.
+- `docker/Dockerfile.trading`: release `hft-live` image with Formula strategy, Bitget, Polymarket, metrics, and gRPC support (zero external database clients).
 - `docker/docker-compose.yml`: local Docker Compose wiring for signed bundle and feedback-key runtime checks.
 
 The research LoopRun is invoked separately and cannot mutate these artifacts or runtime secrets.
@@ -25,7 +25,7 @@ docker build \
   .
 ```
 
-The builder uses Rust 1.98.1, `--release --locked`, and the production `clickhouse,redis,grpc,polymarket` feature graph. BuildKit caches Cargo registry and target artifacts, but the final binary is copied out of the cache before the runtime stage. The runtime image runs as the unprivileged `hft` user and contains only the binary, CA certificates, health-check client, and required runtime libraries.
+The builder uses Rust 1.98.1, `--release --locked`, and the production `grpc,polymarket` feature graph (excluding ClickHouse and Redis). BuildKit caches Cargo registry and target artifacts, but the final binary is copied out of the cache before the runtime stage. The runtime image runs as the unprivileged `hft` user and contains only the binary, CA certificates, health-check client, and required runtime libraries.
 
 ## Required External Inputs
 

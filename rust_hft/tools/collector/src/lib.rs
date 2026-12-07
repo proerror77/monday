@@ -1,4 +1,5 @@
 #![allow(unexpected_cfgs)]
+#![forbid(unsafe_code)]
 
 pub mod archive_continuity;
 pub mod binance_fee_artifact;

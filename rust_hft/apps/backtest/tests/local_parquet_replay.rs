@@ -7,7 +7,6 @@ use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::file::writer::{SerializedFileWriter, SerializedRowGroupWriter};
 use parquet::schema::parser::parse_message_type;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::path::Path;
 use std::process::Command;
@@ -276,11 +275,11 @@ fn write_strings(group: &mut SerializedRowGroupWriter<'_, File>, values: &[Strin
 }
 
 fn sha256_file(path: &Path) -> String {
-    sha256(&fs::read(path).unwrap())
+    hft_fs_safety::sha256_file(path).unwrap()
 }
 
 fn sha256(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
+    hft_fs_safety::sha256_bytes(bytes)
 }
 
 fn spot_rules(symbol: &str) -> hft_research_manifest::CexSpotInstrumentRulesV1 {

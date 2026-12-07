@@ -1,7 +1,7 @@
 prediction-policy-dependencies.v6
 target=x86_64-unknown-linux-gnu
 profile=default,db
-input:Cargo.lock=sha256:afca94491c05d8cebf82a768f9792e425081084bfcc83094cfc79c82de87bc73
+input:Cargo.lock=sha256:2c376c8adc4cd03351698c2505063836bef7c04b05d0a23ee21e4523e4a2b5a6
 input:Cargo.toml=sha256:f03aa8c24f8b50a0a11541bb3776e41a625547a7b3315cc64feaa83dabcba5bc
 input:crates/ploy-research/Cargo.toml=sha256:57f1f7457eb0494ac8e994c7e037ba81591670b1321dc077137e49fc443499c8
 input:crates/ploy-feed-loaders/Cargo.toml=sha256:564a8e9c55aa35d8047a4eba5b3ed6dd4cd3d077015574de74f2d2e987f2271d
@@ -14,12 +14,12 @@ input:../market-core/ports/Cargo.toml=sha256:b4a14d8c0da7c5db8b536228012587959de
 input:../market-core/snapshot/Cargo.toml=sha256:2531e664d3e1fb98777215393126c0561d949a15fcf9a412ba6efe217e60a31f
 input:../risk-control/oms-core/Cargo.toml=sha256:62ddf714dfdd4870c2dd2b194ebaa61e3a72e01263a1fceea0cef2f50758f7d9
 input:../risk-control/portfolio-core/Cargo.toml=sha256:7aa5c2f8524cf8007bb84733a2d90280915a74f74ba22020a42745360629c2fe
-input:../shared/Cargo.toml=sha256:81a99056ba97f61f3ec99727de6b4c63415d32660dba886799d0267c1d953404
+input:../shared/Cargo.toml=sha256:aa4864920229821772be0a741e3c2458a8bc312c52e176b74b13fa41d3e93d80
 input:../data-pipelines/Cargo.toml=sha256:6a5b7197e73fe20efb2bbc77a6eed564cddd11b509aec408f6aea1dbc5da8d0f
 input:../research-core/Cargo.toml=sha256:2bdcf70b3f827111cf5ed61c40a942200cf128cac73f718283089ca2fb5bc22e
-input:../runtime/Cargo.toml=sha256:4940528b6ddd45d1b31717a1de19dfd3deebe362b7483cc32edadd2c7b0c4756
+input:../runtime/Cargo.toml=sha256:25ef20baa9bd6b2fd131ca5ebe1a7acf6f510f0055887eed1659ec12bc247149
 input:../research-core/search-kernel/Cargo.toml=sha256:d5a4731c11fce22c0e358097bd38fb05a674659ac2afbd7c72112285093bdec6
-input:../research-core/manifest/Cargo.toml=sha256:c25c4b13c175a314de43978c8805546d7c9cb89e150681bf1a41706de181acb5
+input:../research-core/manifest/Cargo.toml=sha256:ce5118723d58f7e809c0efe7e5315031d42c76b50be0e73626058b99f6f12da7
 package:allocator-api2@0.2.21|source=registry+https://github.com/rust-lang/crates.io-index|checksum=683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923|features=alloc
 package:anyhow@1.0.103|source=registry+https://github.com/rust-lang/crates.io-index|checksum=2a4385e2e34eb35d6b3efe798b9eb88096925d87726c0798709bf56d9ed84af3|features=default,std
 package:arc-swap@1.9.2|source=registry+https://github.com/rust-lang/crates.io-index|checksum=c049c0be4daef0b145cb3555416b3b8ef5b7888a38aea1a3a155801fe7b0810b|features=
@@ -71,6 +71,7 @@ package:hex@0.4.3|source=registry+https://github.com/rust-lang/crates.io-index|c
 package:hft-core@0.1.0|source=path|checksum=none|features=default
 package:hft-data@0.1.0|source=path|checksum=none|features=default
 package:hft-integration@0.1.0|source=path|checksum=none|features=default
+package:hft-model-runtime@0.1.0|source=path|checksum=none|features=
 package:hft-oms-core@0.1.0|source=path|checksum=none|features=default
 package:hft-portfolio-core@0.1.0|source=path|checksum=none|features=default
 package:hft-ports@0.1.0|source=path|checksum=none|features=default

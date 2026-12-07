@@ -3203,6 +3203,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "hft-fs-safety"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "libc",
+ "rustix 1.1.4",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "hft-integration"
 version = "0.1.0"
 dependencies = [
@@ -3220,6 +3234,17 @@ dependencies = [
  "tokio",
  "tokio-tungstenite 0.26.2",
  "tracing",
+]
+
+[[package]]
+name = "hft-model-runtime"
+version = "0.1.0"
+dependencies = [
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -3297,8 +3322,7 @@ name = "hft-research-artifacts"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "hex",
- "libc",
+ "hft-fs-safety",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -3321,6 +3345,7 @@ name = "hft-research-manifest"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "hft-model-runtime",
  "rust_decimal",
  "serde",
  "serde_json",
@@ -3348,8 +3373,8 @@ name = "hft-strategy-probability-reversal"
 version = "0.1.0"
 dependencies = [
  "hft-core",
+ "hft-model-runtime",
  "hft-ports",
- "hft-research-manifest",
  "rust_decimal",
  "thiserror 2.0.18",
 ]
