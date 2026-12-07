@@ -38,13 +38,6 @@
           "kind": "dev",
           "target": null,
           "optional": false
-        },
-        {
-          "name": "hft-ontology-schema",
-          "path": "rust_hft/shared/ontology-schema",
-          "kind": null,
-          "target": null,
-          "optional": false
         }
       ]
     },
