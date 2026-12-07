@@ -70,7 +70,6 @@ case "$job" in
   ploy/research-image-binaries) backend=ack; profile=research-image-binaries ;;
   ploy/research-image-smoke) backend=ack; profile=research-image-smoke ;;
   ploy/rust-format) backend=ack; profile=prediction-research-format ;;
-  ploy/rust-research-heavy) backend=ack; profile=prediction-research-heavy ;;
   acr/research-runner-binaries) backend=ack; profile=research-release-binaries ;;
   acr/research-publish) backend=ack; profile=research-release-publish ;;
   acr/research-source-test) backend=ack; profile=research-source-test ;;

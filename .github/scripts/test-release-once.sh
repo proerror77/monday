@@ -261,7 +261,7 @@ jq -n --arg sha "$sha" '[{jobs:[
   {run_id:50,run_attempt:1,name:"Admit release",status:"completed",conclusion:"success"}
 ]}]' >"$work/jobs"
 jq -n --arg sha "$sha" '[{total_count:1,workflow_runs:[{id:80,run_attempt:1,head_sha:$sha,head_branch:"main",event:"workflow_run",path:".github/workflows/acr-publish.yml",head_repository:{full_name:"owner/repo"},status:"completed",conclusion:"success"}]}]' >"$work/acr-runs"
-jq -n --arg sha "$sha" '[{jobs:[{run_id:80,run_attempt:1,name:("Research products published [cex-runner,controller,prediction-runner] ("+$sha+")"),status:"completed",conclusion:"success"}]}]' >"$work/acr-jobs"
+jq -n --arg sha "$sha" '[{jobs:[{run_id:80,run_attempt:1,name:("Research products published [cex-runner,controller] ("+$sha+")"),status:"completed",conclusion:"success"}]}]' >"$work/acr-jobs"
 admit "$sha"
 [[ $(field reason) == already-published ]]
 
@@ -269,7 +269,7 @@ reset_api
 jq -n --arg sha "$sha" '[{total_count:1,workflow_runs:[{id:50,run_attempt:1,head_sha:$sha,head_branch:"main",event:"workflow_run",path:".github/workflows/release.yml",head_repository:{full_name:"owner/repo"},status:"completed",conclusion:"success"}]}]' >"$work/runs"
 jq -n --arg sha "$sha" '[{jobs:[
   {run_id:50,run_attempt:1,name:"Publish GHCR / build-and-push",status:"completed",conclusion:"skipped"},
-  {run_id:50,run_attempt:1,name:("Publish ACR / Research products published [cex-runner,controller,prediction-runner] ("+$sha+")"),status:"completed",conclusion:"failure"}
+  {run_id:50,run_attempt:1,name:("Publish ACR / Research products published [cex-runner,controller] ("+$sha+")"),status:"completed",conclusion:"failure"}
 ]}]' >"$work/jobs"
 admit "$sha"
 [[ $(field reason) == publish && $(field publish_ghcr) == true && $(field publish_acr) == true ]]

@@ -10,36 +10,32 @@ sha=1111111111111111111111111111111111111111
 # Domain-only recipes must stay independently buildable. Shared CEX/controller
 # executables appear once when a producer builds more than one product.
 products="$root/.github/scripts/research-release-products.sh"
-bash "$products" recipes prediction-runner >"$work/prediction-recipes"
-jq -s -e 'length==3 and all(.[]; .manifest=="prediction-markets/Cargo.toml") and any(.[]; .package=="ploy-research" and (.binaries|length)==3) and any(.[]; .package=="hft-prediction-research-worker" and .binaries==["monday-prediction-worker"]) and any(.[]; .package=="hft-prediction-research-operator" and .binaries==["monday-prediction-operator"])' "$work/prediction-recipes" >/dev/null
+if bash "$products" recipes prediction-runner >"$work/rejection" 2>&1; then
+  echo 'retired prediction-runner product was accepted' >&2; exit 1
+fi
 bash "$products" recipes cex-runner >"$work/cex-recipes"
 jq -s -e 'length==5 and any(.[]; .package=="hft-cex-data-preparation" and .manifest=="data-pipelines/Cargo.toml" and .binaries==["monday-cex-prepare"]) and any(.[]; .package=="hft-cex-research-worker" and .binaries==["monday-cex-worker"]) and all(.[]; .package!="ploy-research" and .manifest!="prediction-markets/Cargo.toml")' "$work/cex-recipes" >/dev/null
 jq -s -e 'all(.[]; (.binaries|index("monday-offline-baseline"))==null) and any(.[]; .package=="alpha-harness" and .features=="" and .binaries==["alpha-harness"])' "$work/cex-recipes" >/dev/null
 [[ $(bash "$products" binaries cex-runner | wc -l) -eq 8 ]]
-[[ $(bash "$products" binaries all | wc -l) -eq 13 ]]
+[[ $(bash "$products" binaries all | wc -l) -eq 8 ]]
 [[ $(bash "$products" binaries cex-runner,controller | wc -l) -eq 8 ]]
-[[ $(bash "$products" merge controller prediction-runner) == controller,prediction-runner ]]
-for invalid in runner paired '' 'cex-runner,cex-runner' 'prediction-runner,unknown' 'all,controller'; do
+[[ $(bash "$products" merge controller cex-runner) == cex-runner,controller ]]
+for invalid in runner paired '' 'cex-runner,cex-runner' 'prediction-runner' 'prediction-runner,unknown' 'all,controller'; do
   if bash "$products" normalize "$invalid" >"$work/rejection" 2>&1; then
     echo "invalid product selection accepted: $invalid" >&2; exit 1
   fi
 done
-# The real prebuilt Docker targets must copy precisely their catalog subset.
+# The real prebuilt Docker target must copy precisely its catalog subset.
 ruby -rjson - "$root" <<'RUBY'
 root=ARGV.fetch(0)
 catalog=JSON.parse(File.read(File.join(root,'.github/scripts/research-release-products.json'))).fetch('products')
-{'cex-runner'=>'Dockerfile.research','prediction-runner'=>'Dockerfile.prediction-research'}.each do |product,file|
-  text=File.read(File.join(root,'rust_hft/deployment/docker',file))
-  prebuilt=text.split(/^FROM runtime-base AS prebuilt\s*$/,2).fetch(1).split(/^FROM /,2).first
-  copied=prebuilt.scan(/^COPY --chmod=0755 research-bin\/(\S+) \/usr\/local\/bin\/(\S+)$/)
-  abort "unexpected prebuilt COPY: #{product}" unless copied.all? { |source,target| source==target } && copied.map(&:first).sort==catalog.fetch(product).sort
-  builder=text.split(/^FROM .* AS runtime-base\s*$/,2).first
-  installed=builder.scan(/install -D -m 0755 (\S+) \/out\/bin\/(\S+)/)
-  target=product=='cex-runner' ? '/work/target/release' : '/work/target/prediction-markets/release'
-  abort "unexpected source install: #{product}" unless installed.all? { |source,binary| source=="#{target}/#{binary}" } && installed.map(&:last).sort==catalog.fetch(product).sort
-  foreign=catalog.fetch(product=='cex-runner' ? 'prediction-runner' : 'cex-runner')
-  abort "source builder imports another domain: #{product}" if foreign.any? { |binary| text.include?(binary) }
-end
+text=File.read(File.join(root,'rust_hft/deployment/docker/Dockerfile.research'))
+prebuilt=text.split(/^FROM runtime-base AS prebuilt\s*$/,2).fetch(1).split(/^FROM /,2).first
+copied=prebuilt.scan(/^COPY --chmod=0755 research-bin\/(\S+) \/usr\/local\/bin\/(\S+)$/)
+abort 'unexpected prebuilt COPY: cex-runner' unless copied.all? { |source,target| source==target } && copied.map(&:first).sort==catalog.fetch('cex-runner').sort
+builder=text.split(/^FROM .* AS runtime-base\s*$/,2).first
+installed=builder.scan(/install -D -m 0755 (\S+) \/out\/bin\/(\S+)/)
+abort 'unexpected source install: cex-runner' unless installed.all? { |source,binary| source=="/work/target/release/#{binary}" } && installed.map(&:last).sort==catalog.fetch('cex-runner').sort
 RUBY
 mkdir -p "$work/controller/research-bin"
 bash "$root/.github/scripts/research-release-products.sh" binaries controller >"$work/binaries"
@@ -68,7 +64,7 @@ chmod 0755 "$work/roundtrip/research-bin/researchctl"
 if bash "$root/.github/scripts/research-image-release-artifact.sh" verify "$work/roundtrip" "$sha" 42 "$root/rust_hft" 2 7 controller >"$work/rejection" 2>&1; then exit 1; fi
 # Round-trip every nonempty combination; wrong-domain and extra bytes remain
 # rejected even when the producer contains more than one image's programs.
-for selection in cex-runner prediction-runner cex-runner,controller cex-runner,prediction-runner controller,prediction-runner all; do
+for selection in cex-runner cex-runner,controller all; do
   directory="$work/$selection"
   mkdir -p "$directory/research-bin"
   while IFS= read -r binary; do

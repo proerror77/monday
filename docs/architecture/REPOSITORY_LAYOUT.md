@@ -159,20 +159,18 @@ debt; they cannot gain another concrete venue adapter.
 filesystem outputs, and immutable result publication. It has no acquisition,
 model, market-specific task, database, or execution dependency.
 
-`hft-prediction-research-worker` belongs to the Prediction workspace. It owns
-snapshot transport and execution through the existing event-settlement research
-binaries. It cannot import the CEX harness, training engine, backtest, collector,
-or control platform. CEX uses the same artifact interface without importing
-Prediction's worker.
+Offline Rust prediction-market research (`ploy-research`,
+`hft-prediction-research-worker`, `hft-prediction-research-operator`,
+`ploy-feed-loaders`, SQL migrations, and `Dockerfile.prediction-research`) is
+retired in favor of Python/PyTorch ([ADR-0006](ADR-0006-python-allowed.md)) and
+Monday Ontology V2. The slim `rust_hft/prediction-markets` workspace currently
+retains only the live Polymarket market-tape recorder chain until it is cut over
+to `hft-collector`.
 
-The product catalog publishes CEX `research-runner`, Prediction
-`prediction-research-runner`, and CEX `campaign-cycle-controller` independently.
-Each image contains only its catalog programs. The operator's Prediction dispatch
-command belongs to `hft-prediction-research-operator`. Its independently built
-`monday-prediction-operator` renders, submits and reads back Jobs that launch
-`monday-prediction-worker` in the Prediction image. Operator hosts supply the
-existing cluster client and explicit context; scientific Jobs do not receive
-cluster credentials.
+The product catalog publishes CEX `research-runner` and CEX
+`campaign-cycle-controller` independently. Each image contains only its catalog
+programs. Operator hosts supply the existing cluster client and explicit
+context; scientific Jobs do not receive cluster credentials.
 
 `hft-research-dispatch-io` owns shared cluster operations. Pure immutable object
 URL identity belongs to `hft-research-artifacts`, so workers can validate object

@@ -11,7 +11,7 @@ bash "$migrate" "$work/old.json" "$work/map.json" > "$work/new.json"
 jq -e --slurpfile old "$work/old.json" --slurpfile map "$work/map.json" 'del(.oss_by_product)==$old[0] and .oss_by_product==$map[0]' "$work/new.json" >/dev/null
 bash "$migrate" "$work/new.json" "$work/map.json" > "$work/retry.json"
 cmp "$work/new.json" "$work/retry.json"
-jq '.["prediction-runner"] = (.controller | .role_arn="acs:ram::123:role/existing-prediction")' "$work/map.json" > "$work/added-map.json"
+jq '.["cex-runner"] = (.controller | .role_arn="acs:ram::123:role/existing-cex")' "$work/map.json" > "$work/added-map.json"
 bash "$migrate" "$work/new.json" "$work/added-map.json" > "$work/added-policy.json"
 jq -e --slurpfile old "$work/new.json" --slurpfile map "$work/added-map.json" \
   'del(.oss_by_product)==($old[0]|del(.oss_by_product)) and .oss_by_product==$map[0] and .oss_by_product.controller==$old[0].oss_by_product.controller' "$work/added-policy.json" >/dev/null

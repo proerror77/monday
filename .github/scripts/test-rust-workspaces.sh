@@ -101,6 +101,23 @@ fi
 if jq -e '.packages[] | select(.name == "hft-ontology-schema")' "$work/metadata.json" >/dev/null; then
   echo 'retired hft-ontology-schema package must not appear in workspace metadata (ADR-0005)' >&2; exit 1
 fi
+# Offline Rust prediction-market research is retired in favor of Python/PyTorch (ADR-0006).
+for retired_dir in \
+  rust_hft/prediction-markets/crates/ploy-research \
+  rust_hft/prediction-markets/crates/research-worker \
+  rust_hft/prediction-markets/crates/research-operator \
+  rust_hft/prediction-markets/crates/ploy-feed-loaders \
+  rust_hft/prediction-markets/migrations \
+  rust_hft/deployment/docker/Dockerfile.prediction-research; do
+  if [[ -e "$root/$retired_dir" ]]; then
+    echo "retired offline prediction-research path must not exist: $retired_dir" >&2; exit 1
+  fi
+done
+for retired_pkg in ploy-research hft-prediction-research-worker hft-prediction-research-operator ploy-feed-loaders; do
+  if jq -e --arg pkg "$retired_pkg" '.packages[] | select(.name == $pkg)' "$work/metadata.json" >/dev/null; then
+    echo "retired prediction-research package must not appear in workspace metadata: $retired_pkg" >&2; exit 1
+  fi
+done
 MONDAY_CARGO_DRY_RUN=1 "$root/rust_hft/scripts/cargo-scoped.sh" check \
   -p hft-data -p hft-cex-research-input -p hft-research-platform -p hft-live --locked >"$work/plan.jsonl"
 jq -se 'length==4 and all(.[]; index("--locked")!=null) and
@@ -133,26 +150,6 @@ if grep -E '^(burn|ort |alpha-onnx-evaluator |hft-(infer-onnx|research-ml) )' "$
   echo 'Immutable CEX input readers pull a scientific implementation' >&2; exit 1
 fi
 check_cex_products
-for profile in default db full; do
-  options=()
-  [[ $profile == default ]] || options=(--features "$profile")
-  cargo tree --manifest-path "$root/rust_hft/prediction-markets/Cargo.toml" \
-    -p ploy-research "${options[@]}" --locked --edges normal --prefix none >"$work/prediction.tree"
-  if grep -E '^(alpha-(domain|engine|harness|onnx-evaluator) |hft-(cex-research-input|collector|backtest|research-platform) )' "$work/prediction.tree"; then
-    echo 'prediction research pulls the CEX input, evaluator or control chain' >&2; exit 1
-  fi
-  # Prove the full graph includes science beyond the db-only graph.
-  if [[ $profile == full ]]; then
-    for package in burn-core burn-autodiff burn-ndarray burn-nn burn-optim; do
-      if ! grep -q "^$package " "$work/prediction.tree"; then
-        echo "prediction full graph is missing $package" >&2; exit 1
-      fi
-    done
-    if grep -Eq '^burn(-candle|-cuda|-rocm|-wgpu|-router)? ' "$work/prediction.tree"; then
-      echo 'prediction training must use direct CPU components' >&2; exit 1
-    fi
-  fi
-done
 for profile in default researcher-verification control,gateway,publisher,researcher-verification; do
   options=()
   [[ $profile == default ]] || options=(--features "$profile")
@@ -224,16 +221,15 @@ cargo tree --manifest-path "$root/rust_hft/data-pipelines/Cargo.toml" \
 if grep -E '^(burn|ort |hft-(collector|research-ml|execution-adapter-[a-z-]+) )' "$work/data.tree"; then
   echo 'data protocol library pulls acquisition, training or execution' >&2; exit 1
 fi
-for package in hft-research-artifacts hft-research-dispatch-io hft-prediction-research-worker hft-prediction-research-operator; do
-  case $package in hft-research-artifacts|hft-research-dispatch-io) owner=shared ;; *) owner=prediction-markets ;; esac
-  cargo tree --manifest-path "$root/rust_hft/$owner/Cargo.toml" \
+for package in hft-research-artifacts hft-research-dispatch-io; do
+  cargo tree --manifest-path "$root/rust_hft/shared/Cargo.toml" \
     -p "$package" --locked --edges normal --prefix none >"$work/worker.tree"
   if grep -E '^(alpha-(domain|engine|harness|onnx-evaluator) |burn(-[a-z-]+)? |ort |hft-(collector|backtest|research-platform|research-ml|execution-adapter-[a-z-]+) )' "$work/worker.tree"; then
-    echo 'Prediction/artifact worker imports acquisition, CEX research, control, training or execution' >&2; exit 1
+    echo 'artifact/dispatch crate imports acquisition, CEX research, control, training or execution' >&2; exit 1
   fi
-  if [[ $package == hft-research-artifacts || $package == hft-prediction-research-worker ]] &&
+  if [[ $package == hft-research-artifacts ]] &&
     grep -E '^hft-research-dispatch-io ' "$work/worker.tree"; then
-    echo 'artifact transport or scientific worker imports cluster operations' >&2; exit 1
+    echo 'artifact transport imports cluster operations' >&2; exit 1
   fi
 done
 cargo tree --manifest-path "$root/rust_hft/runtime/Cargo.toml" \

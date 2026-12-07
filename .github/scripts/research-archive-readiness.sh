@@ -25,7 +25,7 @@ fi
 IFS=, read -r -a selected <<<"$products"
 eligible=()
 for product in "${selected[@]}"; do
-  repository=$(case "$product" in cex-runner) echo research-runner;; controller) echo campaign-cycle-controller;; prediction-runner) echo prediction-research-runner;; *) exit 1;; esac)
+  repository=$(case "$product" in cex-runner) echo research-runner;; controller) echo campaign-cycle-controller;; *) exit 1;; esac)
   if ! ruby "$script_dir/research-oci-delivery.rb" archive-history "$source" "$product" "${ACR_REGISTRY:-fixture.invalid}/wildcard0923/$repository"; then
     printf 'Signed Build archive pending for %s: prior attempt or unreadable history requires reconciliation.\n' "$product"
     continue

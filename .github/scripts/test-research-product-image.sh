@@ -107,8 +107,8 @@ assert_no_publication() {
   test ! -e "$work/publication-complete"
 }
 
-for product in cex-runner prediction-runner; do
-  rm -f "$work/image/"* "$work/producer/"*
+product=cex-runner
+rm -f "$work/image/"* "$work/producer/"*
   expected=$(bash "$root/.github/scripts/research-release-products.sh" binaries "$product")
   printf '%s\n' "$expected" >"$work/expected-runs"
   while IFS= read -r binary; do
@@ -187,13 +187,8 @@ for product in cex-runner prediction-runner; do
   assert_no_publication
   MOCK_TIMEOUT=false
 
-  if [[ $product == cex-runner ]]; then
-    foreign=monday-prediction-evaluator
-    own=hft-backtest
-  else
-    foreign=alpha-harness
-    own=monday-prediction-research
-  fi
+  foreign=monday-prediction-evaluator
+  own=hft-backtest
   for invalid in foreign tampered source missing nonexecutable cid_injection; do
     reset_probe_evidence
     source=$IMAGE_SHA
@@ -226,6 +221,5 @@ for product in cex-runner prediction-runner; do
     rm -f "$work/image/$foreign" "$work/image/smoke.cid"
     cp -p "$work/producer/$own" "$work/image/$own"
   done
-done
 printf 'PASS: exact product startup, offline arguments, startup failure and timeout cleanup; invalid bytes never execute or select cleanup targets\n'
 printf 'PASS: every runner startup failure blocks downstream proof and publication markers\n'

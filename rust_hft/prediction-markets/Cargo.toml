@@ -1,12 +1,8 @@
 [workspace]
 members = [
     "apps/new-ploy-runner",
-    "crates/ploy-feed-loaders",
     "crates/ploy-market-contracts",
     "crates/ploy-market-data",
-    "crates/ploy-research",
-    "crates/research-worker",
-    "crates/research-operator",
     "crates/ploy-runner-host",
     "crates/ploy-strategy-runtime",
     "crates/ploy-strategy-bundles",
@@ -27,7 +23,6 @@ repository = "https://github.com/proerror77/monday"
 [workspace.dependencies]
 chrono = { version = "0.4", features = ["serde"] }
 libc = "0.2"
-ploy-feed-loaders = { path = "crates/ploy-feed-loaders" }
 ploy-market-contracts = { path = "crates/ploy-market-contracts" }
 ploy-market-data = { path = "crates/ploy-market-data" }
 portfolio-core = { package = "hft-portfolio-core", path = "../risk-control/portfolio-core" }

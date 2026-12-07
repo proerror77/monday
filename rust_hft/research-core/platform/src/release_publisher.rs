@@ -2622,11 +2622,7 @@ mod tests {
         }
         let manifest = SoftwareRelease {
             schema: "monday.research-image-release.v6".into(),
-            products: vec![
-                "cex-runner".into(),
-                "controller".into(),
-                "prediction-runner".into(),
-            ],
+            products: vec!["cex-runner".into(), "controller".into()],
             source_sha: source().code_commit.clone(),
             workflow_run_id: "1".into(),
             workflow_run_attempt: 2,
@@ -2637,11 +2633,9 @@ mod tests {
             binaries,
         };
         let mut calls = 0;
-        for (product, programs, build_count, expected_calls) in [
-            ("cex-runner", 8, 5, 78),
-            ("controller", 1, 1, 21),
-            ("prediction-runner", 5, 3, 51),
-        ] {
+        for (product, programs, build_count, expected_calls) in
+            [("cex-runner", 8, 5, 78), ("controller", 1, 1, 21)]
+        {
             let names =
                 serde_json::from_value::<BTreeSet<String>>(catalog["products"][product].clone())?;
             let builds = project_builds(&source(), &manifest.build_inputs, &names)?;
@@ -2668,7 +2662,7 @@ mod tests {
                 assert_eq!(object.sha256, sha256(&bytes));
             }
         }
-        assert_eq!(calls, 150);
+        assert_eq!(calls, 99);
         let names = BTreeSet::from(["alpha-harness".into()]);
         let builds = project_builds(&source(), &manifest.build_inputs, &names)?;
         std::fs::write(

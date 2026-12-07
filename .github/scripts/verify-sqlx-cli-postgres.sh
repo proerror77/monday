@@ -4,10 +4,9 @@ set -euo pipefail
 [[ ${GITHUB_ACTIONS:-} == true ]] || { echo 'Run this PostgreSQL contract in GitHub Actions' >&2; exit 2; }
 baseline=${1:?baseline sqlx executable}
 candidate=${2:?restored sqlx executable}
-root=$(cd "$(dirname "$0")/../.." && pwd)
 work=$(mktemp -d "${RUNNER_TEMP:?}/sqlx-postgres.XXXXXX")
 evidence=${RUNNER_TEMP}/sqlx-cli-evidence
-mkdir -p "$evidence" "$work/migrations"
+mkdir -p "$evidence" "$work/migrations" "$work/app-migrations"
 tls=sqlx-tls-${GITHUB_RUN_ID:?}-${GITHUB_RUN_ATTEMPT:?}
 plain=sqlx-plain-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}
 cleanup() {
@@ -52,6 +51,16 @@ CREATE TABLE transport_contract(encrypted boolean NOT NULL);
 INSERT INTO transport_contract SELECT ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid();
 SQL
 printf 'DROP TABLE transport_contract;\n' >"$work/migrations/1_transport.down.sql"
+cat >"$work/app-migrations/1_schema.sql" <<'SQL'
+CREATE TABLE contract_events (
+  id BIGSERIAL PRIMARY KEY,
+  payload JSONB NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+SQL
+cat >"$work/app-migrations/2_index.sql" <<'SQL'
+CREATE INDEX idx_contract_events_created_at ON contract_events (created_at);
+SQL
 
 reject() {
   local name=$1; shift
@@ -93,11 +102,11 @@ check_tool() {
     "postgres://ploy:sqlx-contract@localhost:$plain_port/${label}_require?sslmode=require"
   reject "${label}_sqlite_disabled" "$bin" database create --database-url "sqlite://$work/$label.sqlite"
 
-  # Exercise the repository's complete migration set over authenticated TLS.
+  # Exercise a multi-step migration set over authenticated TLS.
   db=${label}_application
   url="postgres://ploy:sqlx-contract@localhost:$tls_port/$db?sslmode=verify-full&sslrootcert=$work/ca.crt"
   "$bin" database create --database-url "$url"
-  (cd "$root/rust_hft/prediction-markets"; DATABASE_URL="$url" "$bin" migrate run)
+  DATABASE_URL="$url" "$bin" migrate run --source "$work/app-migrations"
   docker exec "$tls" psql -U ploy -d "$db" -Atc \
     "SELECT version,description,success,encode(checksum,'hex') FROM _sqlx_migrations ORDER BY version" >"$evidence/$label-migrations.txt"
   docker exec "$tls" pg_dump -U ploy -d "$db" --schema-only --no-owner --no-privileges \

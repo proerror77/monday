@@ -89,7 +89,7 @@ try {
     writeFileSync(`${repo}/scope.out`,'');
     execFileSync('bash',[selector,'--base',scenarioBase,'--head',git('rev-parse','HEAD'),'--event','pull_request','--metadata',metadata,'--output',`${repo}/scope.out`],{cwd:repo,encoding:'utf8'});
     const out=readFileSync(`${repo}/scope.out`,'utf8');
-    if(broad) assert.match(out,/research-image-binaries/);
+    if(broad) assert.match(out, workspace === 'rust_hft/prediction-markets' ? /ploy\/rust-market-data/ : /research-image-binaries/);
     else { assert.match(out,/ci\/rust-hft-engine-fast-lane/); assert.match(out,/owning_packages=,hft-core,/); }
   }
 } finally { rmSync(repo,{recursive:true,force:true}); }

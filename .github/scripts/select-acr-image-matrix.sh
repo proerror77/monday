@@ -4,7 +4,6 @@ set -euo pipefail
 PUBLISHED_PRODUCTS=${PUBLISHED_PRODUCTS:-none}
 matrix=$(jq -cn --arg target "$TARGET" --arg products "$PUBLISHED_PRODUCTS" '
   [{repository:"research-runner",product:"cex-runner",context:"rust_hft",file:"rust_hft/deployment/docker/Dockerfile.research",target:"prebuilt",research_artifact:true},
-   {repository:"prediction-research-runner",product:"prediction-runner",context:"rust_hft",file:"rust_hft/deployment/docker/Dockerfile.prediction-research",target:"prebuilt",research_artifact:true},
    {repository:"campaign-cycle-controller",product:"controller",context:".",file:"deployment/aliyun/research/Dockerfile.campaign-cycle-controller",target:"prebuilt",research_artifact:true},
    {repository:"hft-trading",context:"rust_hft",file:"rust_hft/deployment/docker/Dockerfile.trading",target:"runtime",research_artifact:false},
    {repository:"binance-lob-archiver",context:"rust_hft",file:"rust_hft/deployment/docker/Dockerfile.binance-lob-archiver",target:"runtime",research_artifact:false},

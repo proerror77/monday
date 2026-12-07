@@ -99,7 +99,7 @@ Monday intentionally keeps two evaluation frameworks because the labels, samplin
 | Research lane | Sampling unit and target | Primary evaluation | Owner |
 | --- | --- | --- | --- |
 | Derivatives / continuous contracts | Point-in-time time-series rows predicting future return | Purged walk-forward IC, RankIC, ICIR, post-cost return, turnover, and drawdown | `rust_hft/alpha-harness` |
-| Prediction markets | Event observations predicting an official binary settlement | Event-disjoint walk-forward Brier score, log loss, calibration error, full-depth settlement PnL, and capacity | `rust_hft/prediction-markets/crates/ploy-research` |
+| Prediction markets | Event observations predicting an official binary settlement | Event-disjoint walk-forward Brier score, log loss, calibration error, full-depth settlement PnL, and capacity | Python/PyTorch ([ADR-0006](ADR-0006-python-allowed.md)); Rust `ploy-research` is retired |
 
 The lanes share repository governance, evidence provenance requirements, and the Monday execution-authority boundary. They do not share labels, fold construction, evaluator thresholds, or a Cargo graph. In particular, IC/ICIR may be diagnostic for a prediction-market feature, but it is not a prediction-market promotion gate; prediction rows must not be routed through the derivatives `FormulaEvaluator`.
 
@@ -258,19 +258,12 @@ partition view before invoking the existing bounded MCTS checkpoint and typed
 evaluator path. The current profile is deterministic and makes no external
 proposal-provider call.
 
-The module has its own bounded Rust prediction-research LoopRun in
-`crates/ploy-research`, with `monday-prediction-research` as its precompiled
-process entrypoint, because an event settlement loop cannot reuse the
-derivatives return/IC state machine.
-`alpha-harness prediction` owns only the shared Monday transport, evidence, and
-resume envelope around that process. No compatibility script is an authoritative
-prediction LoopRun or promotion surface. Standalone formula
-mutations may carry a falsifiable hypothesis and compile through AutoFactor as
-IC/ICIR diagnostics, but the prediction LoopRun accepts only typed
-probability-blend candidates. Those candidates enter the module's
-event-disjoint Brier/log-loss/calibration evaluator and return candidate-specific
-deterministic feedback, including conservative-depth capacity failure. The
-evaluator never invokes an LLM or accepts free-form trading instructions.
+The former Rust prediction-research LoopRun (`ploy-research`,
+`hft-prediction-research-worker`, `hft-prediction-research-operator`,
+`ploy-feed-loaders`, and 53 SQL migrations) has been retired in favor of
+Python/PyTorch ([ADR-0006](ADR-0006-python-allowed.md)). Only the slim live
+Polymarket market-tape recorder chain (`new-ploy-runner` -> `ploy-market-data`)
+remains in `rust_hft/prediction-markets` until its cutover to `hft-collector`.
 
 Both loops share governance rules, not evaluator code. The derivatives LoopRun
 persists its state in `rust_hft/alpha-harness`; the prediction LoopRun persists

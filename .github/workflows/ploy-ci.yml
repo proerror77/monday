@@ -554,7 +554,6 @@ jobs:
           cargo check --locked -p ploy-market-data --no-default-features --lib
           cargo check --locked -p ploy-strategy-runtime --no-default-features --lib
           cargo check --locked -p new-ploy-runner --no-default-features --features lean-replay
-          cargo check --locked -p new-ploy-runner --no-default-features --features lean-backtest
           echo "### Rust runner lean lane" >> "$GITHUB_STEP_SUMMARY"
           echo "Elapsed seconds: ${SECONDS}" >> "$GITHUB_STEP_SUMMARY"
 
@@ -621,18 +620,6 @@ jobs:
     if: ${{ contains(needs.image-smoke-scope.outputs.jobs, ',ploy/rust-market-data,') }}
     runs-on: ubuntu-latest
     timeout-minutes: 18
-    services:
-      postgres:
-        image: postgres:15
-        env:
-          POSTGRES_USER: ploy
-          POSTGRES_PASSWORD: ${{ github.run_id }}
-          POSTGRES_DB: ploy_test
-        ports: ["5432:5432"]
-        options: --health-cmd pg_isready --health-interval 10s --health-timeout 5s --health-retries 5
-    env:
-      DATABASE_URL: postgres://ploy:${{ github.run_id }}@localhost:5432/ploy_test
-      PLOY_TEST_DATABASE_URL: postgres://ploy:${{ github.run_id }}@localhost:5432/ploy_test
     steps:
       - name: Checkout code
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -657,51 +644,9 @@ jobs:
           shared-key: rust-market-data-${{ steps.cache-info.outputs.rust }}-${{ hashFiles('rust_hft/prediction-markets/**/Cargo.lock') }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Install SQLx CLI
-        uses: ./.github/actions/sqlx-cli-tool
-
-      - name: Verify market-data and ephemeral database contracts
+      - name: Verify market-data contracts
         working-directory: .
         run: bash .github/scripts/run-prediction-market-data-contracts.sh
-
-
-  rust-research-heavy:
-    name: Rust research heavy features
-    needs: image-smoke-scope
-    if: ${{ contains(needs.image-smoke-scope.outputs.jobs, ',ploy/rust-research-heavy,') }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    services:
-      postgres:
-        image: postgres:15
-        env:
-          POSTGRES_USER: ploy
-          POSTGRES_PASSWORD: ${{ github.run_id }}
-          POSTGRES_DB: ploy_test
-        ports: ["5432:5432"]
-        options: --health-cmd pg_isready --health-interval 10s --health-timeout 5s --health-retries 5
-    env:
-      DATABASE_URL: postgres://ploy:${{ github.run_id }}@localhost:5432/ploy_test
-      PLOY_TEST_DATABASE_URL: postgres://ploy:${{ github.run_id }}@localhost:5432/ploy_test
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
-        with:
-          toolchain: 1.98.1
-          components: clippy
-      - name: Install build dependencies
-        run: bash "$GITHUB_WORKSPACE/.github/workflows/install-ubuntu-packages.sh" pkg-config libssl-dev libpq-dev clang lld
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with:
-          workspaces: rust_hft/prediction-markets
-          key: prediction-research-heavy
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Install SQLx CLI
-        uses: ./.github/actions/sqlx-cli-tool
-
-      - name: Verify research and ephemeral database contracts
-        working-directory: .
-        run: bash .github/scripts/run-prediction-research-contracts.sh
 
   strategy-config-contracts:
     name: Prediction strategy configuration contracts
@@ -791,7 +736,6 @@ jobs:
       - rust-runner-lean
       - rust-runner-full
       - rust-market-data
-      - rust-research-heavy
       - strategy-config-contracts
       - sqlx-cli-equivalence
     if: ${{ always() }}

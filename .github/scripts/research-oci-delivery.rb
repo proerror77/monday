@@ -7,8 +7,7 @@ require 'timeout'
 require 'time'
 
 module ResearchOciDelivery
-  REPOSITORIES = {'cex-runner'=>'research-runner', 'controller'=>'campaign-cycle-controller',
-                  'prediction-runner'=>'prediction-research-runner'}.freeze
+  REPOSITORIES = {'cex-runner'=>'research-runner', 'controller'=>'campaign-cycle-controller'}.freeze
   MAX_BYTES = 1_048_576
   MAX_COLLECTION_ENTRIES = 10_000
 

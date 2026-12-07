@@ -9,8 +9,7 @@ description = "Next-generation strategy runtime ownership boundary for Ploy"
 
 [features]
 default = ["replay"]
-full = ["backtest-db", "db-recorder", "live", "replay"]
-backtest-db = ["dep:ploy-feed-loaders", "dep:sqlx-core", "dep:sqlx-postgres"]
+full = ["db-recorder", "live", "replay"]
 db-recorder = ["dep:sqlx-core", "dep:sqlx-postgres"]
 live = ["db-recorder", "dep:ploy-market-data", "ploy-market-data/live"]
 replay = []
@@ -18,7 +17,6 @@ replay = []
 [dependencies]
 async-trait.workspace = true
 chrono.workspace = true
-ploy-feed-loaders = { workspace = true, optional = true }
 ploy-market-data = { path = "../ploy-market-data", optional = true, default-features = false }
 ploy-strategy-bundles = { path = "../ploy-strategy-bundles", default-features = false }
 portfolio-core.workspace = true

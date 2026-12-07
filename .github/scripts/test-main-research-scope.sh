@@ -73,7 +73,7 @@ git commit -qm 'fixture docs B'
 head=$(git rev-parse HEAD)
 publisher() {
   jq -n --arg sha "$1" '[{total_count:1,workflow_runs:[{id:100,run_attempt:2,head_sha:$sha,head_branch:"main",event:"workflow_run",path:".github/workflows/acr-publish.yml",head_repository:{full_name:"fixture/repo"},status:"completed",conclusion:"success"}]}]' >"$work/runs"
-  jq -n --arg sha "$1" '[{total_count:1,jobs:[{id:7,run_id:100,run_attempt:2,head_sha:$sha,name:("Research products published [cex-runner,controller,prediction-runner] ("+$sha+")"),status:"completed",conclusion:"success"}]}]' >"$work/pair"
+  jq -n --arg sha "$1" '[{total_count:1,jobs:[{id:7,run_id:100,run_attempt:2,head_sha:$sha,name:("Research products published [cex-runner,controller] ("+$sha+")"),status:"completed",conclusion:"success"}]}]' >"$work/pair"
 }
 plan() {
   : >"$work/plan"
@@ -97,7 +97,7 @@ if [[ ${3:-images} == builds && -f $RESEARCH_SCOPE_FIXTURE/archive-baselines ]];
   cp "$RESEARCH_SCOPE_FIXTURE/archive-baselines" "$2"
 else cp "$RESEARCH_SCOPE_FIXTURE/baselines" "$2"; fi
 MOCK
-printf '%s\n' '{"cex-runner":"BOOTSTRAP","controller":"BOOTSTRAP","prediction-runner":"BOOTSTRAP"}' >"$work/baselines"
+printf '%s\n' '{"cex-runner":"BOOTSTRAP","controller":"BOOTSTRAP"}' >"$work/baselines"
 cp "$work/baselines" "$work/baselines-before"
 direct_jobs=,ploy/rust-runner-lean,ploy/research-image-binaries,ploy/research-image-smoke,ploy/research-release-tools,
 focused_plan() {
@@ -112,11 +112,11 @@ focused_plan() {
 for mode in always defer-unconfigured; do
   for policy in '' '{}' '{"oss_by_product":null}' '{"oss_by_product":{}}' 'broken json' '[]' '{"oss_by_product":false}'; do
     focused_plan "$mode" "$policy"
-    grep -Fqx research_product=cex-runner,controller,prediction-runner "$work/focused-plan"
+    grep -Fqx research_product=cex-runner,controller "$work/focused-plan"
     grep -Fqx research_deferred_product=none "$work/focused-plan"
     grep -Fqx research_carry_policy=unchecked "$work/focused-plan"
-    focused_plan "$mode" "$policy" prediction-runner "$direct_jobs"
-    grep -Fqx research_product=cex-runner,controller,prediction-runner "$work/focused-plan"
+    focused_plan "$mode" "$policy" controller "$direct_jobs"
+    grep -Fqx research_product=cex-runner,controller "$work/focused-plan"
     grep -Fqx "jobs=$direct_jobs" "$work/focused-plan"
   done
 done
@@ -124,8 +124,8 @@ cmp "$work/baselines-before" "$work/baselines"
 # A delivered images, but no signed Build. After authority recovers, docs-only
 # B schedules its own verified software and archive from the Build baseline.
 # The image baseline stays at A and no A source is relabeled as current main B.
-jq -n --arg sha "$head" '{"cex-runner":$sha,"controller":$sha,"prediction-runner":$sha}' >"$work/baselines"
-jq -n --arg sha "$base" '{"cex-runner":$sha,"controller":$sha,"prediction-runner":$sha}' >"$work/archive-baselines"
+jq -n --arg sha "$head" '{"cex-runner":$sha,"controller":$sha}' >"$work/baselines"
+jq -n --arg sha "$base" '{"cex-runner":$sha,"controller":$sha}' >"$work/archive-baselines"
 focused_plan always '{}'
 grep -Fqx research_product=none "$work/focused-plan"
 grep -Fqx research_archive_pending_product=not-evaluated "$work/focused-plan"
@@ -171,7 +171,7 @@ cp "$work/baselines" "$work/archive-baselines"
 MONDAY_RESEARCH_PUBLICATION_OPERATIONS_POLICY=$archive_allowance focused_plan always '{}'
 grep -Fqx research_product=none "$work/focused-plan"
 rm "$work/archive-baselines"
-jq -n --arg base "$base" '{"cex-runner":$base,"controller":$base,"prediction-runner":$base}' >"$work/baselines"
+jq -n --arg base "$base" '{"cex-runner":$base,"controller":$base}' >"$work/baselines"
 focused_plan always '{}'
 grep -Fqx research_pending_product=cex-runner "$work/focused-plan"
 grep -Fqx research_product=cex-runner "$work/focused-plan"
@@ -189,11 +189,11 @@ git commit -qm 'fixture cache parser change'
 printf 'docs after parser\n' >>README.md
 git commit -qam 'fixture docs after parser'
 head=$(git rev-parse HEAD)
-jq -n --arg base "$previous_head" '{"cex-runner":$base,"controller":$base,"prediction-runner":$base}' >"$work/baselines"
+jq -n --arg base "$previous_head" '{"cex-runner":$base,"controller":$base}' >"$work/baselines"
 focused_plan always '{}'
-grep -Fqx research_product=cex-runner,controller,prediction-runner "$work/focused-plan"
+grep -Fqx research_product=cex-runner,controller "$work/focused-plan"
 focused_plan defer-unconfigured '{}'
-grep -Fqx research_pending_product=cex-runner,controller,prediction-runner "$work/focused-plan"
+grep -Fqx research_pending_product=cex-runner,controller "$work/focused-plan"
 grep -Fqx research_deferred_product=none "$work/focused-plan"
 git checkout -q --detach "$previous_head"
 head=$previous_head
@@ -222,39 +222,37 @@ mv "$work/edit" "$work/runs"
 jq -n --arg sha "$controller_head" '[{total_count:1,jobs:[{id:8,run_id:200,run_attempt:2,head_sha:$sha,name:("Research products published [controller] ("+$sha+")"),status:"completed",conclusion:"success"}]}]' >"$work/controller"
 plan
 grep -Fqx research_product=none "$work/plan"
-# Prediction impact survives a later documentation commit and a newer CEX-only
+# Controller impact survives a later documentation commit and a newer CEX-only
 # publication. Each product retains its last independently verified source.
 publisher "$head"
-mkdir -p rust_hft/prediction-markets/crates/ploy-research/src
-printf 'prediction change\n' >rust_hft/prediction-markets/crates/ploy-research/src/lib.rs
-git add .
-git commit -qm 'fixture prediction E'
+printf 'controller change 2\n' >deployment/aliyun/research/scripts/campaign-job-watch.sh
+git commit -qam 'fixture controller E'
 printf 'docs F\n' >>README.md
 git commit -qam 'fixture docs F'
 head=$(git rev-parse HEAD)
 plan
-grep -Fqx research_product=prediction-runner "$work/plan"
+grep -Fqx research_product=controller "$work/plan"
 jq --arg sha "$head" '.[0].total_count=2 | .[0].workflow_runs += [.[0].workflow_runs[0] | .id=300 | .head_sha=$sha]' "$work/runs" >"$work/edit"
 mv "$work/edit" "$work/runs"
 jq -n --arg sha "$head" '[{total_count:1,jobs:[{id:9,run_id:300,run_attempt:2,head_sha:$sha,name:("Research products published [cex-runner] ("+$sha+")"),status:"completed",conclusion:"success"}]}]' >"$work/cex"
 plan
-grep -Fqx research_product=prediction-runner "$work/plan"
+grep -Fqx research_product=controller "$work/plan"
 publisher "$pair_head"
 jq '.[0].total_count=2 | .[0].jobs += [.[0].jobs[0] | .id=8]' "$work/pair" >"$work/edit"
 mv "$work/edit" "$work/pair"
 if plan >"$work/rejected" 2>&1; then echo 'ambiguous baseline admitted' >&2; exit 1; fi
 publisher "$pair_head"
-jq '.[0].jobs[0].name="Research products published [cex-runner,controller,prediction-runner] (wrong-source)"' "$work/pair" >"$work/edit"
+jq '.[0].jobs[0].name="Research products published [cex-runner,controller] (wrong-source)"' "$work/pair" >"$work/edit"
 mv "$work/edit" "$work/pair"
 if plan >"$work/rejected" 2>&1; then echo 'wrong baseline source admitted' >&2; exit 1; fi
 publisher "$head"
 jq --arg sha "$head" '.[0].jobs[0].name=("Research release complete [paired] ("+$sha+")")' "$work/pair" >"$work/edit"
 mv "$work/edit" "$work/pair"
 plan
-grep -Fqx research_product=cex-runner,controller,prediction-runner "$work/plan"
+grep -Fqx research_product=cex-runner,controller "$work/plan"
 printf '[{"total_count":0,"workflow_runs":[]}]\n' >"$work/runs"
 plan
-grep -Fqx research_product=cex-runner,controller,prediction-runner "$work/plan"
+grep -Fqx research_product=cex-runner,controller "$work/plan"
 printf '[{}]\n' >"$work/runs"
 if plan >"$work/rejected" 2>&1; then echo 'missing API baseline metadata admitted' >&2; exit 1; fi
 # A helper-only main build fails, then a documentation push must retain its
@@ -271,7 +269,7 @@ printf 'docs H\n' >>README.md
 git commit -qam 'fixture documentation after failed helper build'
 head=$(git rev-parse HEAD)
 plan
-grep -Fqx research_product=cex-runner,controller,prediction-runner "$work/plan"
+grep -Fqx research_product=cex-runner,controller "$work/plan"
 grep -Fq ',ploy/research-image-binaries,ploy/research-image-smoke,' "$work/plan"
 # Only a verified successful publication advances the helper baseline.
 publisher "$head"
@@ -296,7 +294,7 @@ jq -e 'all(.[]; .=="BOOTSTRAP")' "$work/build-baseline" >/dev/null
 jq '.[0].total_count=2 | .[0].jobs=.[0].jobs[0:2] | .[0].jobs[1].conclusion="failure"' "$work/pair" >"$work/edit"
 mv "$work/edit" "$work/pair"
 bash "$root/.github/scripts/read-research-publish-baseline.sh" "$head" "$work/image-baseline" images
-jq -e --arg sha "$head" '."cex-runner"==$sha and .controller=="BOOTSTRAP" and ."prediction-runner"=="BOOTSTRAP"' "$work/image-baseline" >/dev/null
+jq -e --arg sha "$head" '."cex-runner"==$sha and .controller=="BOOTSTRAP"' "$work/image-baseline" >/dev/null
 jq '.[0].total_count=1 | .[0].jobs=.[0].jobs[0:1] | .[0].jobs[0].run_attempt=1' "$work/pair" >"$work/prior-attempt"
 printf '[{"total_count":0,"jobs":[]}]\n' >"$work/pair"
 bash "$root/.github/scripts/read-research-publish-baseline.sh" "$head" "$work/image-baseline" images

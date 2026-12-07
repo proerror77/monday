@@ -57,7 +57,7 @@ reset_fixtures() {
   jq -n '[{jobs:[{run_id:100,run_attempt:2,name:"Research image binaries",status:"completed",conclusion:"success"},
     {run_id:100,run_attempt:2,name:"Research image smoke",status:"completed",conclusion:"success"}]}]' > "$work/jobs"
   jq -n '[{workflow_runs:[]}]' > "$work/publishers"
-  jq -n --arg sha "$source_sha" '[{artifacts:[{name:("research-image-release-"+$sha+"-cex-runner,controller,prediction-runner"),expired:false,workflow_run:{id:100,head_sha:$sha}}]}]' > "$work/artifacts"
+  jq -n --arg sha "$source_sha" '[{artifacts:[{name:("research-image-release-"+$sha+"-cex-runner,controller"),expired:false,workflow_run:{id:100,head_sha:$sha}}]}]' > "$work/artifacts"
 }
 edit_fixture() {
   jq "$2" "$work/$1" > "$work/edited"
@@ -100,18 +100,18 @@ git -C "$scope_repo" -c user.name='CI contract' -c user.email=ci@example.invalid
 original_source=$source_sha
 source_sha=$(git -C "$scope_repo" rev-parse HEAD)
 scope_reader="$scope_repo/.github/scripts/read-acr-publish-source.sh"
-printf '%s\n' '{"cex-runner":"BOOTSTRAP","controller":"BOOTSTRAP","prediction-runner":"BOOTSTRAP"}' >"$work/pending-base"
+printf '%s\n' '{"cex-runner":"BOOTSTRAP","controller":"BOOTSTRAP"}' >"$work/pending-base"
 cp "$work/pending-base" "$work/pending-before"
 for policy in '' '{"oss_by_product":{"controller":{}}}'; do
   reset_fixtures
   edit_fixture jobs '.[0].jobs |= map(.conclusion="skipped")'
   printf '[{"artifacts":[]}]\n' >"$work/artifacts"
   if (cd "$scope_repo" && RESEARCH_CARRY_MODE=defer-unconfigured MONDAY_RELEASE_POLICY_JSON="$policy" \
-      SELECTED_RESEARCH_PRODUCT=prediction-runner SELECTED_JOBS=,ploy/rust-runner-lean, \
+      SELECTED_RESEARCH_PRODUCT=controller SELECTED_JOBS=,ploy/rust-runner-lean, \
       bash "$scope_reader" "$source_sha" 200 "$work/out") >"$work/deferred-log" 2>&1; then
     echo 'pending publication became a successful out-of-scope run' >&2; exit 1
   fi
-  grep -Fq 'pending research products cex-runner,controller,prediction-runner' "$work/deferred-log"
+  grep -Fq 'pending research products cex-runner,controller' "$work/deferred-log"
   if grep -Fq '/artifacts' "$work/calls"; then echo 'skipped producer attempted artifact reuse' >&2; exit 1; fi
 done
 cmp "$work/pending-before" "$work/pending-base"
@@ -125,19 +125,19 @@ if (cd "$scope_repo" && bash "$scope_reader" "$source_sha" 200 "$work/out") >"$w
   echo 'missing pending baseline became out of scope' >&2; exit 1
 fi
 # A fully published source remains a genuine no-op.
-jq -n --arg source "$source_sha" '{"cex-runner":$source,"controller":$source,"prediction-runner":$source}' >"$work/pending-base"
+jq -n --arg source "$source_sha" '{"cex-runner":$source,"controller":$source}' >"$work/pending-base"
 (cd "$scope_repo" && bash "$scope_reader" "$source_sha" 200 "$work/out")
 grep -Fqx automation_state=out_of_scope "$work/out"
 # Delivered images cannot hide an authorized missing signed Build. Use the
 # production reader/planner and a docs-only current-main B: skipped software
 # rejects pending archive; a successful exact-B producer admits B, never A.
-jq -n --arg source "$source_sha" '{"cex-runner":$source,"controller":$source,"prediction-runner":$source}' >"$work/archive-base"
+jq -n --arg source "$source_sha" '{"cex-runner":$source,"controller":$source}' >"$work/archive-base"
 mkdir -p "$scope_repo/rust_hft/apps/backtest/src"
 printf 'new software inputs A\n' >"$scope_repo/rust_hft/apps/backtest/src/example.rs"
 git -C "$scope_repo" add .
 git -C "$scope_repo" -c user.name='CI contract' -c user.email=ci@example.invalid commit -qm 'archive fixture software A'
 delivered_source=$(git -C "$scope_repo" rev-parse HEAD)
-jq -n --arg source "$delivered_source" '{"cex-runner":$source,"controller":$source,"prediction-runner":$source}' >"$work/pending-base"
+jq -n --arg source "$delivered_source" '{"cex-runner":$source,"controller":$source}' >"$work/pending-base"
 printf 'docs B\n' >"$scope_repo/README.md"
 git -C "$scope_repo" add .
 git -C "$scope_repo" -c user.name='CI contract' -c user.email=ci@example.invalid commit -qm 'archive fixture docs B'
@@ -173,7 +173,7 @@ fi
 test ! -e "$work/out"
 mv "$work/metadata-helper" "$scope_repo/rust_hft/scripts/workspace-metadata.sh"
 reset_fixtures
-edit_fixture artifacts '.[0].artifacts[0].name |= sub("cex-runner,controller,prediction-runner$";"cex-runner")'
+edit_fixture artifacts '.[0].artifacts[0].name |= sub("cex-runner,controller$";"cex-runner")'
 (cd "$scope_repo" && MONDAY_RESEARCH_PUBLICATION_OPERATIONS_POLICY=$archive_allowance \
   bash "$scope_reader" "$source_sha" 200 "$work/out")
 grep -Fqx automation_state=ready "$work/out"
@@ -191,13 +191,13 @@ grep -Fqx automation_state=ready "$work/out"
 grep -Fqx artifact_run_id=100 "$work/out"
 grep -Fq '/runs/100/attempts/3/jobs?' "$work/calls"
 # An explicit manual rebuild uses the publisher's own authenticated producer.
-"$script_dir/select-acr-publish-source.sh" --event workflow_dispatch --target prediction-research-runner \
+"$script_dir/select-acr-publish-source.sh" --event workflow_dispatch --target campaign-cycle-controller \
   --rebuild true --current-ref refs/heads/main --current-sha "$source_sha" --current-run-id 200 \
   --main-sha "$source_sha" --monorepo-conclusion success --prediction-conclusion success \
   --security-conclusion success --output "$work/manual-rebuild"
 grep -Fqx research_mode=rebuild "$work/manual-rebuild"
 grep -Fqx artifact_run_id=200 "$work/manual-rebuild"
-grep -Fqx published_products=prediction-runner "$work/manual-rebuild"
+grep -Fqx published_products=controller "$work/manual-rebuild"
 "$script_dir/select-acr-publish-source.sh" --event workflow_dispatch --target research-products \
   --rebuild true --current-ref refs/heads/main --current-sha "$source_sha" --current-run-id 200 \
   --main-sha "$source_sha" --monorepo-conclusion success --prediction-conclusion success \
@@ -206,8 +206,8 @@ grep -Fqx publish_target=research-products "$work/union-rebuild"
 grep -Fqx research_mode=rebuild "$work/union-rebuild"
 grep -Fqx artifact_run_id=200 "$work/union-rebuild"
 grep -Fqx "source_sha=$source_sha" "$work/union-rebuild"
-grep -Fqx research_product=cex-runner,controller,prediction-runner "$work/union-rebuild"
-grep -Fqx published_products=cex-runner,controller,prediction-runner "$work/union-rebuild"
+grep -Fqx research_product=cex-runner,controller "$work/union-rebuild"
+grep -Fqx published_products=cex-runner,controller "$work/union-rebuild"
 source_sha=$original_source
 printf 'PASS: skipped research work retains pending publication failure and exact-source recovery paths\n'
 [[ ${1:-} != --deferred-carry ]] || exit 0
@@ -276,7 +276,7 @@ reject wrong-producer-artifact
 reset_fixtures
 jq -n --arg sha "$source_sha" '[{workflow_runs:[{id:80,run_attempt:3,head_sha:$sha,head_branch:"main",event:"workflow_run",path:".github/workflows/acr-publish.yml",head_repository:{full_name:"owner/repo"},status:"completed",conclusion:"success"}]}]' > "$work/publishers"
 cp "$work/publishers" "$work/publisher-base"
-jq -n --arg sha "$source_sha" '[{jobs:[{run_id:80,run_attempt:3,name:("Research products published [cex-runner,controller,prediction-runner] ("+$sha+")"),status:"completed",conclusion:"success"}]}]' > "$work/prior-jobs"
+jq -n --arg sha "$source_sha" '[{jobs:[{run_id:80,run_attempt:3,name:("Research products published [cex-runner,controller] ("+$sha+")"),status:"completed",conclusion:"success"}]}]' > "$work/prior-jobs"
 cp "$work/prior-jobs" "$work/marker-base"
 # A manual CEX-only publication cannot suppress the pending Prediction product.
 edit_fixture prior-jobs '.[0].jobs[0].name="Research products published [cex-runner] (1111111111111111111111111111111111111111)"'
@@ -303,7 +303,7 @@ for mismatch in skipped-marker other-source previous-attempt wrong-run untrusted
   rm "$work/out"
   case "$mismatch" in
     skipped-marker) edit_fixture prior-jobs '.[0].jobs[0].conclusion="skipped"' ;;
-    other-source) edit_fixture prior-jobs '.[0].jobs[0].name="Research products published [cex-runner,controller,prediction-runner] (2222222222222222222222222222222222222222)"' ;;
+    other-source) edit_fixture prior-jobs '.[0].jobs[0].name="Research products published [cex-runner,controller] (2222222222222222222222222222222222222222)"' ;;
     previous-attempt) edit_fixture prior-jobs '.[0].jobs[0].run_attempt=2' ;;
     wrong-run) edit_fixture prior-jobs '.[0].jobs[0].run_id=79' ;;
     untrusted-workflow) edit_fixture publishers '.[0].workflow_runs[0].path=".github/workflows/foreign.yml"' ;;
@@ -360,15 +360,15 @@ grep -Fqx research_mode=artifact "$work/manual-reuse"
 grep -Fqx artifact_run_id=100 "$work/manual-reuse"
 grep -Fqx "source_sha=$source_sha" "$work/manual-reuse"
 grep -Fqx publish_target=research-products "$work/manual-reuse"
-grep -Fqx published_products=cex-runner,controller,prediction-runner "$work/manual-reuse"
-# The same verified union may publish only Prediction. A CEX-only producer
+grep -Fqx published_products=cex-runner,controller "$work/manual-reuse"
+# The same verified union may publish only controller. A CEX-only producer
 # cannot be reused for that target or for an all-products publication.
-"$script_dir/select-acr-publish-source.sh" --event workflow_dispatch --target prediction-research-runner \
-  --product prediction-runner --rebuild false --current-ref refs/heads/main --current-sha "$source_sha" --current-run-id 200 \
+"$script_dir/select-acr-publish-source.sh" --event workflow_dispatch --target campaign-cycle-controller \
+  --product controller --rebuild false --current-ref refs/heads/main --current-sha "$source_sha" --current-run-id 200 \
   --main-sha "$source_sha" --monorepo-conclusion success --prediction-conclusion success --security-conclusion success \
-  --run-id 100 --automation-state ready --binaries-conclusion success --smoke-conclusion success --output "$work/prediction-reuse"
-grep -Fqx published_products=prediction-runner "$work/prediction-reuse"
-for target in prediction-research-runner research-products all; do
+  --run-id 100 --automation-state ready --binaries-conclusion success --smoke-conclusion success --output "$work/controller-reuse"
+grep -Fqx published_products=controller "$work/controller-reuse"
+for target in campaign-cycle-controller research-products all; do
   if "$script_dir/select-acr-publish-source.sh" --event workflow_dispatch --target "$target" \
     --product cex-runner --rebuild false --current-ref refs/heads/main --current-sha "$source_sha" --current-run-id 200 \
     --main-sha "$source_sha" --monorepo-conclusion success --prediction-conclusion success --security-conclusion success \

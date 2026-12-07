@@ -14,7 +14,7 @@ jobs=${SELECTED_JOBS:-,,}
 pending_since() {
   local baseline=$1 accumulated=none target base impact
   local -a args
-  for target in cex-runner controller prediction-runner; do
+  for target in cex-runner controller; do
     base=$(jq -er --arg target "$target" '.[$target]' "$baseline") || return 1
     if [[ $base == BOOTSTRAP ]]; then impact=$target
     else
@@ -62,7 +62,7 @@ if [[ -n ${MONDAY_RESEARCH_PUBLICATION_OPERATIONS_POLICY:-} ]]; then
     bash "$script_dir/read-research-publish-baseline.sh" "$head" "$work/archive-base" builds
     archive_base=$(jq -c . "$work/archive-base")
     archive_pending=$(pending_since "$work/archive-base")
-    for target in cex-runner controller prediction-runner; do
+    for target in cex-runner controller; do
       if bash "$script_dir/research-release-products.sh" contains "$allowed" "$target" &&
          bash "$script_dir/research-release-products.sh" contains "$archive_pending" "$target"; then
         archive_selected=$(bash "$script_dir/research-release-products.sh" merge "$archive_selected" "$target")
