@@ -32,6 +32,7 @@ futures-util = "0.3"
 chrono = "0.4"
 uuid = { version = "1.0", features = ["v4"] }
 rustls_023 = { package = "rustls", version = "0.23", default-features = false, features = ["ring", "std"] }
+rtrb = { workspace = true }
 
 [lib]
 name = "data_adapter_bitget"
