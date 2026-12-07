@@ -1140,6 +1140,10 @@ impl AppServer {
         );
         Self::resume(config, &native).await
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "control-plane wall-clock boundary"
+    )]
     async fn launch(config: SessionConfig, native: Option<&NativeState>) -> Result<Self> {
         ensure!(
             config.executable.is_absolute()

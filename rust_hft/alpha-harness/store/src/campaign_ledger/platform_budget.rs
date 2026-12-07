@@ -177,6 +177,10 @@ impl AlphaStore {
 
     /// Only an existing reserved and independently published operation can
     /// produce this witness. The callback cannot reserve or refund another run.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     pub fn with_campaign_platform_budget<T, E: From<StoreError>>(
         &mut self,
         verified: &VerifiedCampaignRootGrant,
@@ -224,6 +228,10 @@ impl AlphaStore {
 
     /// Recheck source authority and exact exclusive ownership immediately before
     /// signing/publishing. Unknown export or PG import retains the full charge.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     pub fn with_campaign_platform_export<T, E: From<StoreError>>(
         &mut self,
         verified: &VerifiedCampaignRootGrant,

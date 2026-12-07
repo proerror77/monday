@@ -135,13 +135,15 @@ mod tests {
 
     fn intent(venue: VenueId, side: Side, quantity: i64) -> OrderIntent {
         OrderIntent::crypto_spot(
-            Symbol::new("BTCUSDT"),
-            side,
-            Quantity(Decimal::from(quantity)),
-            OrderType::Limit,
-            Some(Price(Decimal::ONE)),
-            TimeInForce::GTC,
-            "alpha".to_string(),
+            ports::OrderIntentSpec {
+                symbol: Symbol::new("BTCUSDT"),
+                side,
+                quantity: Quantity(Decimal::from(quantity)),
+                order_type: OrderType::Limit,
+                price: Some(Price(Decimal::ONE)),
+                time_in_force: TimeInForce::GTC,
+                strategy_id: "alpha".to_string(),
+            },
             Some(venue),
         )
     }

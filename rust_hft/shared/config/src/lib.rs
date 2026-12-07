@@ -149,9 +149,9 @@ pub struct RiskConfig {
     #[serde(default = "default_max_drawdown_pct")]
     pub max_drawdown_pct: f64,
     #[serde(default)]
-    pub enhanced: Option<serde_yaml::Value>,
+    pub enhanced: Option<EnhancedRiskSettings>,
     #[serde(default)]
-    pub strategy_overrides: HashMap<String, serde_yaml::Value>,
+    pub strategy_overrides: HashMap<String, StrategyRiskOverride>,
     #[serde(default)]
     pub tokenized_securities: TokenizedSecuritiesRiskConfig,
 }
@@ -187,6 +187,95 @@ fn default_max_drawdown_pct() -> f64 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct EnhancedRiskSettings {
+    #[serde(default)]
+    pub max_position_per_symbol: Decimal,
+    #[serde(default)]
+    pub max_order_notional: Decimal,
+    #[serde(default)]
+    pub max_orders_per_minute: u32,
+    #[serde(default)]
+    pub max_orders_per_hour: u32,
+    #[serde(default)]
+    pub global_order_cooldown_ms: u64,
+    #[serde(default)]
+    pub symbol_order_cooldown_ms: u64,
+    #[serde(default)]
+    pub failed_order_penalty_ms: u64,
+    #[serde(default)]
+    pub market_data_staleness_us: u64,
+    #[serde(default)]
+    pub inference_staleness_us: u64,
+    #[serde(default)]
+    pub execution_report_staleness_us: u64,
+    #[serde(default)]
+    pub max_daily_loss: Decimal,
+    #[serde(default)]
+    pub max_drawdown_pct: f64,
+    #[serde(default)]
+    pub max_consecutive_losses: u32,
+    #[serde(default)]
+    pub max_position_loss_pct: f64,
+    #[serde(default)]
+    pub circuit_breaker_enabled: bool,
+    #[serde(default)]
+    pub cb_daily_loss_threshold: Decimal,
+    #[serde(default)]
+    pub cb_drawdown_threshold: f64,
+    #[serde(default)]
+    pub cb_consecutive_losses: u32,
+    #[serde(default)]
+    pub cb_recovery_time_minutes: u64,
+    #[serde(default)]
+    pub trading_window: Option<TradingWindowConfig>,
+    #[serde(default)]
+    pub aggressive_mode: bool,
+    #[serde(default)]
+    pub dry_run_mode: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TradingWindowConfig {
+    pub start_hour_utc: u8,
+    pub end_hour_utc: u8,
+    pub allowed_weekdays: Vec<String>,
+    #[serde(default)]
+    pub market_holidays: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct StrategyRiskOverride {
+    #[serde(default)]
+    pub max_position: Option<Decimal>,
+    #[serde(default)]
+    pub max_notional: Option<Decimal>,
+    #[serde(default)]
+    pub max_orders_per_second: Option<u32>,
+    #[serde(default)]
+    pub order_cooldown_ms: Option<u64>,
+    #[serde(default)]
+    pub staleness_threshold_us: Option<u64>,
+    #[serde(default)]
+    pub max_daily_loss: Option<Decimal>,
+    #[serde(default)]
+    pub aggressive_mode: Option<bool>,
+    #[serde(default)]
+    pub enhanced_overrides: Option<StrategyEnhancedRiskOverride>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct StrategyEnhancedRiskOverride {
+    #[serde(default)]
+    pub max_drawdown_pct: Option<f64>,
+    #[serde(default)]
+    pub max_consecutive_losses: Option<u32>,
+    #[serde(default)]
+    pub circuit_breaker_enabled: Option<bool>,
+    #[serde(default)]
+    pub dry_run_mode: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TokenizedSecuritiesRiskConfig {
     #[serde(default)]
     pub allow_trading: bool,
@@ -204,6 +293,21 @@ pub struct TokenizedSecuritiesRiskConfig {
     pub freeze_on_corporate_action: bool,
     #[serde(default)]
     pub restricted_jurisdictions: Vec<String>,
+}
+
+impl Default for TokenizedSecuritiesRiskConfig {
+    fn default() -> Self {
+        Self {
+            allow_trading: false,
+            evidence_max_age_us: 0,
+            max_notional_per_symbol: Decimal::ZERO,
+            max_asset_class_notional: Decimal::ZERO,
+            min_top_depth_usd: Decimal::ZERO,
+            max_spread_bps: Decimal::ZERO,
+            freeze_on_corporate_action: default_freeze_on_corporate_action(),
+            restricted_jurisdictions: vec!["US".to_string()],
+        }
+    }
 }
 
 fn default_freeze_on_corporate_action() -> bool {

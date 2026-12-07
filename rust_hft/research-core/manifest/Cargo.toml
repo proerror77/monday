@@ -3,6 +3,7 @@ workspace = "../../shared"
 name = "hft-research-manifest"
 version = "0.1.0"
 edition = "2021"
+rust-version.workspace = true
 publish = false
 
 [dependencies]
@@ -13,3 +14,6 @@ serde_json = { workspace = true, features = ["float_roundtrip"] }
 rust_decimal = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
+
+[lints]
+workspace = true

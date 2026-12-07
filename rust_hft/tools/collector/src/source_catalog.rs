@@ -140,6 +140,10 @@ async fn acquire_dataset_inner(
 ) -> Result<DatasetManifest, String> {
     let interval = mission.candle_interval()?;
     let limit = mission.limit.to_string();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "source catalog collector boundary stamps HTTP request wall clock"
+    )]
     let request_time = Utc::now();
     let end_time = (request_time
         .timestamp_millis()
@@ -164,6 +168,10 @@ async fn acquire_dataset_inner(
             response.status().as_u16()
         ));
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "source catalog collector boundary stamps HTTP response wall clock"
+    )]
     let received_at = Utc::now();
     let payload: serde_json::Value = response
         .json()
@@ -283,6 +291,10 @@ fn persist_failure(mission: &DataAcquisitionMission, error: &str) -> Result<Path
         symbol: &mission.symbol,
         interval: &mission.interval,
         error,
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "source catalog failure record stamps wall-clock failure time"
+        )]
         failed_at: Utc::now(),
     };
     let bytes = serde_json::to_vec(&artifact).map_err(|serialization| {
@@ -323,6 +335,10 @@ fn number(value: Option<&serde_json::Value>) -> Result<f64, String> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "source catalog unit tests construct wall-clock fixtures"
+)]
 mod tests {
     use super::*;
 
@@ -428,7 +444,11 @@ mod tests {
 
     #[test]
     fn parses_point_in_time_kline_rows() {
-        let received_at = Utc::now();
+        #[expect(
+        clippy::disallowed_methods,
+        reason = "source catalog collector boundary stamps HTTP response wall clock"
+    )]
+    let received_at = Utc::now();
         let payload = serde_json::json!([[
             1_700_000_000_000_i64,
             "1",
@@ -473,7 +493,11 @@ mod tests {
 
     #[test]
     fn rejects_duplicate_gapped_or_stale_traces() {
-        let received_at = Utc::now();
+        #[expect(
+        clippy::disallowed_methods,
+        reason = "source catalog collector boundary stamps HTTP response wall clock"
+    )]
+    let received_at = Utc::now();
         let start = received_at - chrono::Duration::minutes(3);
         let directory = std::env::temp_dir().join(format!(
             "collector-data-truth-{}-{}",
@@ -503,7 +527,11 @@ mod tests {
 
     #[test]
     fn rejects_invalid_ohlc_prices_volume_and_non_finite_values() {
-        let received_at = Utc::now();
+        #[expect(
+        clippy::disallowed_methods,
+        reason = "source catalog collector boundary stamps HTTP response wall clock"
+    )]
+    let received_at = Utc::now();
         let start = received_at - chrono::Duration::minutes(2);
         let directory = std::env::temp_dir().join(format!(
             "collector-price-truth-{}-{}",
@@ -541,7 +569,11 @@ mod tests {
 
     #[test]
     fn persisted_manifest_carries_interval_bounds_and_typed_quality_facts() {
-        let received_at = Utc::now();
+        #[expect(
+        clippy::disallowed_methods,
+        reason = "source catalog collector boundary stamps HTTP response wall clock"
+    )]
+    let received_at = Utc::now();
         let start = received_at - chrono::Duration::minutes(2);
         let directory = std::env::temp_dir().join(format!(
             "collector-manifest-truth-{}-{}",
@@ -575,7 +607,11 @@ mod tests {
 
     #[test]
     fn quality_reports_non_adjacent_duplicate_timestamps() {
-        let received_at = Utc::now();
+        #[expect(
+        clippy::disallowed_methods,
+        reason = "source catalog collector boundary stamps HTTP response wall clock"
+    )]
+    let received_at = Utc::now();
         let start = received_at - chrono::Duration::minutes(3);
         let rows = [
             trace_row(start, received_at),

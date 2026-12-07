@@ -3,6 +3,7 @@ workspace = "../.."
 name = "hft-data-adapter-bybit"
 version = "0.1.0"
 edition = "2021"
+rust-version.workspace = true
 
 [lib]
 name = "adapter_bybit_data"
@@ -35,3 +36,6 @@ async-trait = "0.1"
 [features]
 default = []
 json-simd = ["dep:simd-json", "integration/json-simd", "adapters-common/json-simd"]
+
+[lints]
+workspace = true

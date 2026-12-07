@@ -3,6 +3,7 @@ workspace = "../../research-core"
 name = "alpha-harness"
 version = "0.1.0"
 edition = "2021"
+rust-version.workspace = true
 publish = false
 
 [features]
@@ -63,3 +64,6 @@ hft-research-dispatch-io = { path = "../../research-core/dispatch-io" }
 hft-prepared-market-io = { path = "../../research-core/prepared-market-io" }
 parquet = { version = "59.1", default-features = false, features = ["zstd"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+
+[lints]
+workspace = true

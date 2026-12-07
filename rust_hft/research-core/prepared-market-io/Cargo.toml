@@ -3,6 +3,7 @@ workspace = "../../shared"
 name = "hft-prepared-market-io"
 version = "0.1.0"
 edition = "2021"
+rust-version.workspace = true
 publish = false
 
 [dependencies]
@@ -13,3 +14,6 @@ sha2 = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"
+
+[lints]
+workspace = true

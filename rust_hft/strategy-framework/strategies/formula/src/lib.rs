@@ -606,24 +606,28 @@ impl FormulaStrategy {
             };
         let mut intent = if target_venue == hft_core::VenueId::POLYMARKET {
             OrderIntent::prediction_market(
-                self.config.symbol.clone(),
-                side,
-                Quantity(quantity),
-                OrderType::Limit,
-                Some(Price(limit_price)),
-                time_in_force,
-                self.config.name.clone(),
+                ports::OrderIntentSpec {
+                    symbol: self.config.symbol.clone(),
+                    side,
+                    quantity: Quantity(quantity),
+                    order_type: OrderType::Limit,
+                    price: Some(Price(limit_price)),
+                    time_in_force,
+                    strategy_id: self.config.name.clone(),
+                },
                 target_venue,
             )
         } else {
             OrderIntent::crypto_spot(
-                self.config.symbol.clone(),
-                side,
-                Quantity(quantity),
-                OrderType::Limit,
-                Some(Price(limit_price)),
-                time_in_force,
-                self.config.name.clone(),
+                ports::OrderIntentSpec {
+                    symbol: self.config.symbol.clone(),
+                    side,
+                    quantity: Quantity(quantity),
+                    order_type: OrderType::Limit,
+                    price: Some(Price(limit_price)),
+                    time_in_force,
+                    strategy_id: self.config.name.clone(),
+                },
                 Some(target_venue),
             )
         };

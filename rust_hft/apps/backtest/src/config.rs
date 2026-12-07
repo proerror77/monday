@@ -37,11 +37,11 @@ message binance_replay {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct BacktestConfig {
     pub data: DataConfig,
-    pub strategy: StrategyConfig,
+    pub strategy: BacktestStrategyConfig,
     #[serde(default)]
     pub execution: ExecutionConfig,
     #[serde(default)]
-    pub risk: RiskConfig,
+    pub risk: BacktestRiskConfig,
     #[serde(default)]
     pub output: OutputConfig,
 }
@@ -922,66 +922,58 @@ pub fn verify_canonical_replay_artifact_streaming(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Verified canonical replay input paths and content digests.
+#[derive(Debug, Clone, Copy)]
+pub struct CanonicalReplaySource<'a> {
+    pub artifact_path: &'a Path,
+    pub manifest_path: &'a Path,
+    pub expected_artifact_sha256: &'a str,
+    pub expected_manifest_sha256: &'a str,
+}
+
+/// Optional replay time bounds (inclusive microseconds).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CanonicalReplayWindow {
+    pub start_ts: Option<i64>,
+    pub end_ts: Option<i64>,
+}
+
 pub fn verify_and_replay_canonical_target_positions(
-    artifact_path: &Path,
-    manifest_path: &Path,
-    expected_artifact_sha256: &str,
-    expected_manifest_sha256: &str,
-    start_ts: Option<i64>,
-    end_ts: Option<i64>,
+    source: CanonicalReplaySource<'_>,
+    window: CanonicalReplayWindow,
     decisions: &[TargetPositionDecision],
     config: &TargetPositionReplayConfig,
 ) -> anyhow::Result<(CanonicalReplayEvidence, TargetPositionReplayMetrics)> {
-    let (evidence, output) = verify_and_replay_canonical_target_positions_with_trace(
-        artifact_path,
-        manifest_path,
-        expected_artifact_sha256,
-        expected_manifest_sha256,
-        start_ts,
-        end_ts,
-        decisions,
-        config,
-    )?;
+    let (evidence, output) =
+        verify_and_replay_canonical_target_positions_with_trace(source, window, decisions, config)?;
     Ok((evidence, output.metrics))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn verify_and_replay_canonical_target_positions_with_trace(
-    artifact_path: &Path,
-    manifest_path: &Path,
-    expected_artifact_sha256: &str,
-    expected_manifest_sha256: &str,
-    start_ts: Option<i64>,
-    end_ts: Option<i64>,
+    source: CanonicalReplaySource<'_>,
+    window: CanonicalReplayWindow,
     decisions: &[TargetPositionDecision],
     config: &TargetPositionReplayConfig,
 ) -> anyhow::Result<(CanonicalReplayEvidence, TargetPositionReplayOutput)> {
     verify_and_replay_canonical_target_positions_with_trace_and_spot_rules(
-        artifact_path,
-        manifest_path,
-        expected_artifact_sha256,
-        expected_manifest_sha256,
-        start_ts,
-        end_ts,
-        decisions,
-        config,
-        None,
+        source, window, decisions, config, None,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn verify_and_replay_canonical_target_positions_with_trace_and_spot_rules(
-    artifact_path: &Path,
-    manifest_path: &Path,
-    expected_artifact_sha256: &str,
-    expected_manifest_sha256: &str,
-    start_ts: Option<i64>,
-    end_ts: Option<i64>,
+    source: CanonicalReplaySource<'_>,
+    window: CanonicalReplayWindow,
     decisions: &[TargetPositionDecision],
     config: &TargetPositionReplayConfig,
     spot_instrument_rules: Option<&CexSpotInstrumentRulesV1>,
 ) -> anyhow::Result<(CanonicalReplayEvidence, TargetPositionReplayOutput)> {
+    let CanonicalReplaySource {
+        artifact_path,
+        manifest_path,
+        expected_artifact_sha256,
+        expected_manifest_sha256,
+    } = source;
+    let CanonicalReplayWindow { start_ts, end_ts } = window;
     let (manifest, manifest_sha256, artifact_sha256) = verify_canonical_manifest_and_artifact(
         artifact_path,
         manifest_path,
@@ -1602,7 +1594,7 @@ fn default_depth_levels() -> usize {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct StrategyConfig {
+pub struct BacktestStrategyConfig {
     #[serde(default = "default_liquidity_window")]
     pub liquidity_window_secs: f64,
     #[serde(default = "default_breakout_window")]
@@ -1720,7 +1712,7 @@ fn default_max_fill_ratio() -> f64 {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct RiskConfig {
+pub struct BacktestRiskConfig {
     #[serde(default = "default_inventory_limit")]
     pub inventory_limit: f64,
     #[serde(default = "default_slippage_ticks")]
@@ -1731,7 +1723,7 @@ pub struct RiskConfig {
     pub daily_loss_limit: Option<f64>,
 }
 
-impl Default for RiskConfig {
+impl Default for BacktestRiskConfig {
     fn default() -> Self {
         Self {
             inventory_limit: default_inventory_limit(),

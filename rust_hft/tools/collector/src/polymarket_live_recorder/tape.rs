@@ -307,6 +307,10 @@ pub(crate) struct MarketUpdateLogWriter {
     gap_recorded: bool,
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "live tape rotation names rotated file with UTC wall-clock timestamp"
+)]
 fn rotation_path(path: &Path) -> PathBuf {
     let ts = Utc::now().format("%Y%m%dT%H%M%S%6f");
     let stem = path
@@ -325,6 +329,10 @@ fn rotation_path(path: &Path) -> PathBuf {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "live tape rotation computes UTC time bucket from wall clock"
+)]
 fn rotation_bucket(rotate_seconds: Option<u64>) -> Option<i64> {
     let seconds = i64::try_from(rotate_seconds.filter(|seconds| *seconds > 0)?).ok()?;
     Some(Utc::now().timestamp().div_euclid(seconds))
@@ -466,6 +474,10 @@ impl MarketUpdateLogWriter {
         })
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "live tape writer stamps recorded_at from wall clock with monotonic clamp"
+    )]
     fn next_recorded_at(&mut self) -> DateTime<Utc> {
         let now = Utc::now();
         let monotonic = match self.last_recorded_at {
@@ -598,6 +610,10 @@ impl MarketUpdateLogWriter {
         Ok(AppendOutcome::Written)
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "live tape writer checks rotation retry deadline against wall clock"
+    )]
     fn rotation_due(&self) -> bool {
         self.rotation_bucket != rotation_bucket(self.rotate_seconds)
             && self
@@ -623,6 +639,10 @@ impl MarketUpdateLogWriter {
         Ok(())
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "live tape writer schedules rotation retry backoff from wall clock"
+    )]
     fn rotate(&mut self) -> io::Result<Option<PathBuf>> {
         self.flush()?;
         self.writer.get_ref().sync_all()?;

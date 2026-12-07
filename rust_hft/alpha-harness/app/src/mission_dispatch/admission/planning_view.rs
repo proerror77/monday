@@ -273,6 +273,10 @@ pub(crate) mod tests {
     use ed25519_dalek::SigningKey;
     use std::{cell::Cell, collections::BTreeSet};
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn authority(
         fixture: &crate::mission_campaign::tests::NativePreparedFixture,
         wrong_view: bool,
@@ -735,6 +739,10 @@ pub(crate) mod tests {
         scope.recheck().unwrap();
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     pub(in crate::mission_dispatch) fn recorded_calendar_failure_for_tests() -> (
         crate::mission_campaign::tests::NativePreparedFixture,
         AlphaStore,
@@ -832,6 +840,10 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn distinct_study_key_removal_denies_planning_without_a_reservation() {
         use alpha_domain::campaign_study::{
             sign_campaign_study_grant, verify_campaign_study_grant, CampaignStudyBudgetV1,

@@ -28,9 +28,7 @@ use std::fmt;
 
 use serde::de::DeserializeOwned;
 
-// ============================================================================
 // 類型定義：根據 feature flag 選擇 JSON 值類型
-// ============================================================================
 
 /// 統一的 JSON 值類型
 ///
@@ -42,9 +40,7 @@ pub use serde_json::Value;
 #[cfg(feature = "json-simd")]
 pub use simd_json::OwnedValue as Value;
 
-// ============================================================================
 // 錯誤類型
-// ============================================================================
 
 /// JSON 解析錯誤
 #[derive(Debug)]
@@ -82,9 +78,7 @@ impl From<simd_json::Error> for JsonError {
     }
 }
 
-// ============================================================================
 // 解析函數：serde_json 實現 (default)
-// ============================================================================
 
 #[cfg(not(feature = "json-simd"))]
 pub fn parse_json_bytes(bytes: &mut [u8]) -> Result<Value, JsonError> {
@@ -99,9 +93,7 @@ pub fn parse_json_str(s: &str) -> Result<Value, JsonError> {
     serde_json::from_str(s).map_err(Into::into)
 }
 
-// ============================================================================
 // 解析函數：simd-json 實現 (feature = "json-simd")
-// ============================================================================
 
 #[cfg(feature = "json-simd")]
 pub fn parse_json_bytes(bytes: &mut [u8]) -> Result<Value, JsonError> {
@@ -116,9 +108,7 @@ pub fn parse_json_str(s: &str) -> Result<Value, JsonError> {
     simd_json::to_owned_value(&mut bytes).map_err(Into::into)
 }
 
-// ============================================================================
 // 便捷方法：從 Bytes 解析
-// ============================================================================
 
 /// 從 `bytes::Bytes` 解析 JSON
 ///
@@ -140,9 +130,7 @@ pub fn from_value<T: DeserializeOwned>(value: Value) -> Result<T, JsonError> {
     simd_json::serde::from_owned_value(value).map_err(Into::into)
 }
 
-// ============================================================================
 // 測試
-// ============================================================================
 
 #[cfg(test)]
 mod tests {

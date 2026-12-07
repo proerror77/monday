@@ -1207,6 +1207,10 @@ mod tests {
         }
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn rows(fee_bps: f64) -> Vec<ResearchRow> {
         let start = Utc::now();
         (0..500)
@@ -1647,6 +1651,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn rolling_state_resets_on_second_series() {
         let start = Utc::now();
         let rows = vec![
@@ -1730,6 +1738,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn series_end_forces_close_and_range_end_flattens() {
         let start = Utc::now();
         let input = vec![

@@ -16,6 +16,10 @@ impl VerifiedCampaignPlanningPermission<'_> {
 
     /// Current authenticated Study signer, when this family has a Study. This
     /// is verification material, not another grant or a transferable permit.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     pub fn study_signer(
         &self,
     ) -> Result<Option<(String, ed25519_dalek::VerifyingKey)>, StoreError> {
@@ -49,6 +53,10 @@ impl VerifiedCampaignPlanningPermission<'_> {
 
     /// Re-read current authenticated authority, rather than trusting the initial
     /// snapshot. Unrelated receipts do not invalidate an otherwise active root.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     pub fn recheck(&self) -> Result<(), StoreError> {
         self.recheck_at(Utc::now())
     }
@@ -59,6 +67,10 @@ impl VerifiedCampaignPlanningPermission<'_> {
 }
 
 impl AlphaStore {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     pub fn inspect_campaign_planning_permission(
         &self,
         root: &VerifiedCampaignRootGrant,

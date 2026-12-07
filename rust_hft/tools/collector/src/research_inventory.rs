@@ -465,6 +465,10 @@ fn reference_manifest_matches_market(manifest: &Map<String, Value>, market: Mark
             })
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "research inventory fresh-window validation reads wall clock"
+)]
 fn validate_fresh_window_request(request: &FreshWindowRequest) -> Result<u64> {
     let now = u64::try_from(
         chrono::Utc::now()
@@ -1065,6 +1069,10 @@ pub fn select_fresh_window(request: &FreshWindowRequest) -> Result<FreshWindowSe
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "research inventory freeze stamps wall-clock observation time"
+)]
 pub fn freeze_inventory(request: &InventoryRequest) -> Result<FrozenInventory> {
     let now = u64::try_from(
         chrono::Utc::now()

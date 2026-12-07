@@ -2214,13 +2214,15 @@ mod tests {
         let mut initial = Engine::new(EngineConfig::default());
         let admitted = ports::OrderIntentEnvelope::new(
             ports::OrderIntent::crypto_spot(
-                Symbol::new("BTCUSDT"),
-                Side::Buy,
-                Quantity(Decimal::ONE),
-                hft_core::OrderType::Limit,
-                Some(Price(Decimal::from(60))),
-                hft_core::TimeInForce::GTC,
-                "degrade-test".into(),
+                ports::OrderIntentSpec {
+                    symbol: Symbol::new("BTCUSDT"),
+                    side: Side::Buy,
+                    quantity: Quantity(Decimal::ONE),
+                    order_type: hft_core::OrderType::Limit,
+                    price: Some(Price(Decimal::from(60))),
+                    time_in_force: hft_core::TimeInForce::GTC,
+                    strategy_id: "degrade-test".into(),
+                },
                 Some(VenueId::MOCK),
             ),
             ports::OrderIntentLifecycle::new(hft_core::now_micros(), u64::MAX),
@@ -3342,13 +3344,15 @@ mod tests {
             } else {
                 let envelope = ports::OrderIntentEnvelope::new(
                     ports::OrderIntent::crypto_spot(
-                        Symbol::new("123"),
-                        Side::Buy,
-                        Quantity(Decimal::ONE),
-                        hft_core::OrderType::Limit,
-                        Some(Price(Decimal::ONE)),
-                        hft_core::TimeInForce::GTC,
-                        "bootstrap-risk".into(),
+                        ports::OrderIntentSpec {
+                            symbol: Symbol::new("123"),
+                            side: Side::Buy,
+                            quantity: Quantity(Decimal::ONE),
+                            order_type: hft_core::OrderType::Limit,
+                            price: Some(Price(Decimal::ONE)),
+                            time_in_force: hft_core::TimeInForce::GTC,
+                            strategy_id: "bootstrap-risk".into(),
+                        },
                         Some(VenueId::POLYMARKET),
                     ),
                     ports::OrderIntentLifecycle::new(hft_core::now_micros(), u64::MAX),
@@ -3463,13 +3467,15 @@ mod tests {
         let mut engine = Engine::new(EngineConfig::default());
         let mut admitted = ports::OrderIntentEnvelope::new(
             ports::OrderIntent::crypto_spot(
-                Symbol::new("123"),
-                Side::Buy,
-                Quantity(Decimal::from(3)),
-                hft_core::OrderType::Limit,
-                Some(Price(Decimal::new(60, 2))),
-                hft_core::TimeInForce::GTC,
-                "test".into(),
+                ports::OrderIntentSpec {
+                    symbol: Symbol::new("123"),
+                    side: Side::Buy,
+                    quantity: Quantity(Decimal::from(3)),
+                    order_type: hft_core::OrderType::Limit,
+                    price: Some(Price(Decimal::new(60, 2))),
+                    time_in_force: hft_core::TimeInForce::GTC,
+                    strategy_id: "test".into(),
+                },
                 Some(VenueId::POLYMARKET),
             ),
             ports::OrderIntentLifecycle::new(hft_core::now_micros(), u64::MAX),
@@ -3677,13 +3683,15 @@ mod tests {
             .or(Some(Price(Decimal::ONE)));
         let mut envelope = ports::OrderIntentEnvelope::new(
             ports::OrderIntent::crypto_spot(
-                order.symbol.clone(),
-                order.side,
-                order.qty,
-                hft_core::OrderType::Limit,
-                order.limit_price,
-                hft_core::TimeInForce::GTC,
-                "replacement-fixture".into(),
+                ports::OrderIntentSpec {
+                    symbol: order.symbol.clone(),
+                    side: order.side,
+                    quantity: order.qty,
+                    order_type: hft_core::OrderType::Limit,
+                    price: order.limit_price,
+                    time_in_force: hft_core::TimeInForce::GTC,
+                    strategy_id: "replacement-fixture".into(),
+                },
                 order.venue,
             ),
             ports::OrderIntentLifecycle::new(hft_core::now_micros(), u64::MAX),

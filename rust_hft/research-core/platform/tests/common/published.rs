@@ -53,6 +53,10 @@ impl Drop for Package {
     }
 }
 impl Package {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "control-plane wall-clock boundary"
+    )]
     pub async fn new(mut input: BuildArtifact) -> Result<Self> {
         let directory = tempfile::tempdir()?;
         let root = directory.path().canonicalize()?;
@@ -266,6 +270,10 @@ impl Package {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "control-plane wall-clock boundary"
+)]
 pub fn admission_fixture(
     artifact: &BuildArtifact,
     proof: &str,

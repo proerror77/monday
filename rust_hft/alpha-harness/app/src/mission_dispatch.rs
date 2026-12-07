@@ -2005,6 +2005,10 @@ mod tests {
             Self::with_job_budget(100_000, chrono::TimeDelta::hours(24))
         }
 
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "legacy research harness wall-clock boundary"
+        )]
         fn with_job_budget(max_job_seconds: u64, valid_for: chrono::TimeDelta) -> Self {
             Self::with_job_budget_at(max_job_seconds, valid_for, chrono::Utc::now())
         }
@@ -2569,6 +2573,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn controller_handoff_binds_existing_volume_authority_and_read_only_cluster_access() {
         let fixture = AdmissionFixture::new();
         let root = fixture.inputs._root.path();
@@ -2828,6 +2836,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn dispatch_root_deadline_is_stable_and_does_not_extend_an_expired_grant() {
         use chrono::{TimeDelta, Utc};
 
@@ -3260,6 +3272,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn historical_settlement_preserves_registered_execution_across_reader_upgrade() {
         use alpha_domain::campaign_control::{
             CampaignAttemptOutcomeV1, CampaignAttemptSettlementV1,
@@ -3425,6 +3441,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn study_admission_accepts_distinct_target_and_rejects_tampered_parent_evidence() {
         use alpha_domain::campaign_control::{
             CampaignAttemptOutcomeV1, CampaignAttemptSettlementV1,
@@ -3649,6 +3669,10 @@ mod tests {
 
     #[cfg(feature = "scientific")]
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn qualified_cost_learning_from_authenticated_negative_source_creates_one_child() {
         // Source data is fixed before the factory derives and signs its Root.
         let inputs = crate::mission_render::tests::Fixture::canonical();
@@ -3715,6 +3739,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn historical_parent_root_auth_accepts_expired_grants_but_rejects_signature_tamper() {
         use alpha_domain::campaign_control::{
             sign_campaign_root_grant, verify_campaign_root_grant, CampaignExecutionScope,

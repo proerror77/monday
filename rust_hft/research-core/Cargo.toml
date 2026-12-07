@@ -5,6 +5,18 @@ members = ["ml", "search-kernel", "agent-improvement", "../alpha-harness/domain"
 default-members = ["search-kernel"]
 exclude = ["artifacts", "dispatch-io", "factor-dsl", "manifest", "prepared-market-io", "platform", "cex-input", "agent-contracts", "worker-contracts", "worker-io"]
 
+[workspace.package]
+rust-version = "1.98.1"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unfulfilled_lint_expectations = "warn"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+disallowed_methods = "deny"
+too_many_arguments = "warn"
+
 [workspace.dependencies]
 serde = { version = "1.0", features = ["derive", "rc"] }
 thiserror = "2.0"

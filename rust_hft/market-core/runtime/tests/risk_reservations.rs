@@ -34,13 +34,15 @@ impl ports::Strategy for BarOrders {
             return Vec::new();
         };
         vec![OrderIntent::crypto_spot(
-            bar.symbol.clone(),
-            Side::Buy,
-            Quantity(Decimal::ONE),
-            OrderType::Limit,
-            Some(Price(Decimal::from(60))),
-            TimeInForce::GTC,
-            self.name().into(),
+            ports::OrderIntentSpec {
+                symbol: bar.symbol.clone(),
+                side: Side::Buy,
+                quantity: Quantity(Decimal::ONE),
+                order_type: OrderType::Limit,
+                price: Some(Price(Decimal::from(60))),
+                time_in_force: TimeInForce::GTC,
+                strategy_id: self.name().into(),
+            },
             Some(VenueId::BINANCE),
         )]
     }
@@ -170,13 +172,15 @@ impl Harness {
         let now = now_micros();
         let envelope = OrderIntentEnvelope::new(
             OrderIntent::crypto_spot(
-                Symbol::new(symbol),
-                side,
-                Quantity(Decimal::ONE),
-                OrderType::Limit,
-                Some(Price(Decimal::from(price))),
-                TimeInForce::GTC,
-                strategy.into(),
+                ports::OrderIntentSpec {
+                    symbol: Symbol::new(symbol),
+                    side,
+                    quantity: Quantity(Decimal::ONE),
+                    order_type: OrderType::Limit,
+                    price: Some(Price(Decimal::from(price))),
+                    time_in_force: TimeInForce::GTC,
+                    strategy_id: strategy.into(),
+                },
                 Some(VenueId::BINANCE),
             ),
             OrderIntentLifecycle::new(now, u64::MAX),
@@ -641,13 +645,15 @@ impl Harness {
     async fn submit_tokenized(&mut self, symbol: &str) -> HftResult<()> {
         let now = now_micros();
         let intent = OrderIntent::crypto_spot(
-            Symbol::new(symbol),
-            Side::Buy,
-            Quantity(Decimal::ONE),
-            OrderType::Limit,
-            Some(Price(Decimal::from(60))),
-            TimeInForce::GTC,
-            "reservation-test".into(),
+            ports::OrderIntentSpec {
+                symbol: Symbol::new(symbol),
+                side: Side::Buy,
+                quantity: Quantity(Decimal::ONE),
+                order_type: OrderType::Limit,
+                price: Some(Price(Decimal::from(60))),
+                time_in_force: TimeInForce::GTC,
+                strategy_id: "reservation-test".into(),
+            },
             Some(VenueId::BINANCE_TOKENIZED_SECURITIES),
         )
         .tokenized_security_spot(hft_core::ComplianceContext::default());
@@ -745,7 +751,7 @@ impl Harness {
             .collect();
         let strategies: Vec<_> = ["alpha-a", "alpha-b", "unassigned"]
             .into_iter()
-            .map(|name| runtime::StrategyConfig {
+            .map(|name| runtime::RuntimeStrategyConfig {
                 name: name.into(),
                 strategy_type: runtime::StrategyType::Formula,
                 symbols: vec![],
@@ -976,13 +982,15 @@ async fn replayed_venue_rejection_cannot_delete_another_queued_client_identity()
     let now = now_micros();
     let mut queued = OrderIntentEnvelope::new(
         OrderIntent::crypto_spot(
-            Symbol::new("ETHUSDT"),
-            Side::Buy,
-            Quantity(Decimal::ONE),
-            OrderType::Limit,
-            Some(Price(Decimal::from(60))),
-            TimeInForce::GTC,
-            "reservation-test".into(),
+            ports::OrderIntentSpec {
+                symbol: Symbol::new("ETHUSDT"),
+                side: Side::Buy,
+                quantity: Quantity(Decimal::ONE),
+                order_type: OrderType::Limit,
+                price: Some(Price(Decimal::from(60))),
+                time_in_force: TimeInForce::GTC,
+                strategy_id: "reservation-test".into(),
+            },
             Some(VenueId::BINANCE),
         ),
         OrderIntentLifecycle::new(now, u64::MAX),
@@ -1085,13 +1093,15 @@ async fn ambiguous_unsent_rejection_cannot_release_an_existing_venue_order() {
     let now = now_micros();
     let mut queued = OrderIntentEnvelope::new(
         OrderIntent::crypto_spot(
-            Symbol::new("ETHUSDT"),
-            Side::Buy,
-            Quantity(Decimal::ONE),
-            OrderType::Limit,
-            Some(Price(Decimal::from(30))),
-            TimeInForce::GTC,
-            "reservation-test".into(),
+            ports::OrderIntentSpec {
+                symbol: Symbol::new("ETHUSDT"),
+                side: Side::Buy,
+                quantity: Quantity(Decimal::ONE),
+                order_type: OrderType::Limit,
+                price: Some(Price(Decimal::from(30))),
+                time_in_force: TimeInForce::GTC,
+                strategy_id: "reservation-test".into(),
+            },
             Some(VenueId::BINANCE),
         ),
         OrderIntentLifecycle::new(now, u64::MAX),
@@ -1483,13 +1493,15 @@ async fn typed_unsent_rejection_releases_only_the_queued_identity() {
     let now = now_micros();
     let mut queued = OrderIntentEnvelope::new(
         OrderIntent::crypto_spot(
-            Symbol::new("ETHUSDT"),
-            Side::Buy,
-            Quantity(Decimal::ONE),
-            OrderType::Limit,
-            Some(Price(Decimal::from(30))),
-            TimeInForce::GTC,
-            "reservation-test".into(),
+            ports::OrderIntentSpec {
+                symbol: Symbol::new("ETHUSDT"),
+                side: Side::Buy,
+                quantity: Quantity(Decimal::ONE),
+                order_type: OrderType::Limit,
+                price: Some(Price(Decimal::from(30))),
+                time_in_force: TimeInForce::GTC,
+                strategy_id: "reservation-test".into(),
+            },
             Some(VenueId::BINANCE),
         ),
         OrderIntentLifecycle::new(now, u64::MAX),

@@ -1,4 +1,7 @@
-use hft_backtest::config::verify_and_replay_canonical_target_positions_with_trace_and_spot_rules;
+use hft_backtest::config::{
+    verify_and_replay_canonical_target_positions_with_trace_and_spot_rules, CanonicalReplaySource,
+    CanonicalReplayWindow,
+};
 use hft_backtest::engine::{TargetPositionDecision, TargetPositionReplayConfig};
 use hft_research_manifest::source::source_revision;
 use parquet::basic::Compression;
@@ -111,12 +114,13 @@ fn cli_replays_local_canonical_parquet_without_raw_sources_and_records_evidence(
     let valid_rules = spot_rules("BTCUSDT");
     let (evidence, output) =
         verify_and_replay_canonical_target_positions_with_trace_and_spot_rules(
-            &canonical_artifact,
-            &manifest,
-            &artifact_sha,
-            &manifest_sha,
-            None,
-            None,
+            CanonicalReplaySource {
+                artifact_path: &canonical_artifact,
+                manifest_path: &manifest,
+                expected_artifact_sha256: &artifact_sha,
+                expected_manifest_sha256: &manifest_sha,
+            },
+            CanonicalReplayWindow::default(),
             &decisions,
             &spot_config,
             Some(&valid_rules),
@@ -128,12 +132,13 @@ fn cli_replays_local_canonical_parquet_without_raw_sources_and_records_evidence(
     let mut usdm_config = spot_config.clone();
     usdm_config.market = "usdm".to_string();
     let error = verify_and_replay_canonical_target_positions_with_trace_and_spot_rules(
-        &canonical_artifact,
-        &manifest,
-        &artifact_sha,
-        &manifest_sha,
-        None,
-        None,
+        CanonicalReplaySource {
+            artifact_path: &canonical_artifact,
+            manifest_path: &manifest,
+            expected_artifact_sha256: &artifact_sha,
+            expected_manifest_sha256: &manifest_sha,
+        },
+        CanonicalReplayWindow::default(),
         &decisions,
         &usdm_config,
         None,
@@ -145,12 +150,13 @@ fn cli_replays_local_canonical_parquet_without_raw_sources_and_records_evidence(
 
     let wrong_rules = spot_rules("ETHUSDT");
     let error = verify_and_replay_canonical_target_positions_with_trace_and_spot_rules(
-        &canonical_artifact,
-        &manifest,
-        &artifact_sha,
-        &manifest_sha,
-        None,
-        None,
+        CanonicalReplaySource {
+            artifact_path: &canonical_artifact,
+            manifest_path: &manifest,
+            expected_artifact_sha256: &artifact_sha,
+            expected_manifest_sha256: &manifest_sha,
+        },
+        CanonicalReplayWindow::default(),
         &decisions,
         &spot_config,
         Some(&wrong_rules),

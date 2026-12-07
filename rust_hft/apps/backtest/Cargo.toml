@@ -3,6 +3,7 @@ workspace = "../../research-core"
 name = "hft-backtest"
 version = "0.1.0"
 edition = "2021"
+rust-version.workspace = true
 publish = false
 description = "Event-driven replay backtest template"
 
@@ -29,3 +30,6 @@ tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3.10"
+
+[lints]
+workspace = true

@@ -293,9 +293,15 @@ pub fn spawn_chainlink_feed(
                     if !symbols_chainlink.contains(&chainlink_price.symbol) {
                         return SessionControl::Continue;
                     }
-                    let ts = DateTime::from_timestamp_millis(chainlink_price.timestamp)
-                        .unwrap_or_else(Utc::now);
-                    let received_at = Utc::now();
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "live RTDS Chainlink feed stamps fallback/receive wall clock"
+                    )]
+                    let (ts, received_at) = (
+                        DateTime::from_timestamp_millis(chainlink_price.timestamp)
+                            .unwrap_or_else(Utc::now),
+                        Utc::now(),
+                    );
                     let normalized = normalize_reference_symbol(&chainlink_price.symbol);
 
                     upsert_reference_price(
@@ -412,12 +418,16 @@ async fn run_pyth_reference_worker(
                     return SessionControl::Continue;
                 };
                 for tick in ticks {
-                    let source_timestamp =
-                        DateTime::from_timestamp_millis(tick.timestamp).unwrap_or_else(Utc::now);
-                    let received_at = tick
-                        .received_at
-                        .and_then(DateTime::from_timestamp_millis)
-                        .unwrap_or_else(Utc::now);
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "live RTDS Pyth feed stamps fallback/receive wall clock"
+                    )]
+                    let (source_timestamp, received_at) = (
+                        DateTime::from_timestamp_millis(tick.timestamp).unwrap_or_else(Utc::now),
+                        tick.received_at
+                            .and_then(DateTime::from_timestamp_millis)
+                            .unwrap_or_else(Utc::now),
+                    );
                     let snapshot = ReferencePriceSnapshot {
                         key: ReferencePriceKey {
                             source: ReferencePriceSource::Pyth,

@@ -261,20 +261,20 @@ impl CexBaselineModelV1 {
                 learning,
                 ..
             } => {
-                validate_burn_training_metadata(
+                validate_burn_training_metadata(BurnTrainingMetadataRef {
                     request_semantic_sha256,
                     semantic_model_sha256,
                     config_sha256,
                     trainer_version,
                     symbol,
                     venue,
-                    *row_count,
-                    *hidden_dim,
-                    *epochs,
-                    *learning_rate,
-                    *min_rows,
-                    features,
-                )?;
+                    row_count: *row_count,
+                    hidden_dim: *hidden_dim,
+                    epochs: *epochs,
+                    learning_rate: *learning_rate,
+                    min_rows: *min_rows,
+                    arity: features,
+                })?;
                 parameters.validate()?;
                 learning.validate()?;
                 if parameters.input_dim != features
@@ -329,36 +329,37 @@ thread_local! {
     static MODEL_ADMISSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-#[allow(clippy::too_many_arguments)]
-fn validate_burn_training_metadata(
-    request_semantic_sha256: &str,
-    semantic_model_sha256: &str,
-    config_sha256: &str,
-    trainer_version: &str,
-    symbol: &str,
-    venue: &str,
+struct BurnTrainingMetadataRef<'a> {
+    request_semantic_sha256: &'a str,
+    semantic_model_sha256: &'a str,
+    config_sha256: &'a str,
+    trainer_version: &'a str,
+    symbol: &'a str,
+    venue: &'a str,
     row_count: usize,
     hidden_dim: usize,
     epochs: usize,
     learning_rate: f64,
     min_rows: usize,
     arity: usize,
-) -> Result<(), String> {
-    if !crate::valid_sha256(request_semantic_sha256)
-        || !crate::valid_sha256(semantic_model_sha256)
-        || !crate::valid_sha256(config_sha256)
-        || trainer_version.trim().is_empty()
-        || symbol.trim().is_empty()
-        || symbol.trim() != symbol
-        || venue.trim().is_empty()
-        || venue.trim() != venue
-        || hidden_dim == 0
-        || epochs == 0
-        || !learning_rate.is_finite()
-        || learning_rate <= 0.0
-        || min_rows == 0
-        || row_count < min_rows
-        || arity == 0
+}
+
+fn validate_burn_training_metadata(meta: BurnTrainingMetadataRef<'_>) -> Result<(), String> {
+    if !crate::valid_sha256(meta.request_semantic_sha256)
+        || !crate::valid_sha256(meta.semantic_model_sha256)
+        || !crate::valid_sha256(meta.config_sha256)
+        || meta.trainer_version.trim().is_empty()
+        || meta.symbol.trim().is_empty()
+        || meta.symbol.trim() != meta.symbol
+        || meta.venue.trim().is_empty()
+        || meta.venue.trim() != meta.venue
+        || meta.hidden_dim == 0
+        || meta.epochs == 0
+        || !meta.learning_rate.is_finite()
+        || meta.learning_rate <= 0.0
+        || meta.min_rows == 0
+        || meta.row_count < meta.min_rows
+        || meta.arity == 0
     {
         return Err("Burn MLP training identity or metadata is invalid".into());
     }

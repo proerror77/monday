@@ -38,6 +38,10 @@ impl AlphaStore {
     /// attempt. Full native approval, cumulative debit and family/study guards
     /// remain the source of authority. A failed PG import keeps the reservation;
     /// retrying this exact transfer is idempotent and cannot allocate it again.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     pub fn transfer_campaign_execution_to_platform(
         &mut self,
         verified: &VerifiedCampaignRootGrant,

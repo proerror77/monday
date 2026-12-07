@@ -8,7 +8,7 @@ pub mod runtime;
 
 pub use fills::{FillLedger, FillRecord};
 pub use intents::{IntentPurpose, TradeSide, TradingIntent};
-pub use orders::{OrderLedger, OrderRecord, OrderState};
+pub use orders::{OrderLedger, OrderRecord, OrderState, PredictionOrderRecord};
 pub use pnl::PnlSnapshot;
 pub use positions::{PositionLedger, PositionSnapshot};
 pub use risk::{snapshot_from_state, RiskSnapshot};

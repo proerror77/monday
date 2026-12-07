@@ -14,19 +14,11 @@ use std::sync::Arc;
 
 use hft_core::{OrderId, Price, Quantity, Side, Symbol};
 use ports::{AccountView, ExecutionEvent, Position};
+pub use ports::ReconciliationException;
 use snapshot::SnapshotContainer;
 use tracing::{info, warn};
 
 const ACCOUNTING_EVENT_REPLAY_CAPACITY: usize = 200_000;
-
-/// An observed accounting event that was intentionally not applied because
-/// the portfolio cannot prove the event belongs to its canonical state.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ReconciliationException {
-    pub order_id: Option<OrderId>,
-    pub reason: String,
-    pub event: Option<ExecutionEvent>,
-}
 
 /// Portfolio state that can be persisted
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -827,15 +819,7 @@ impl ports::PortfolioManager for Portfolio {
             processed_fill_ids: internal_state.processed_fill_ids,
             processed_fee_ids: internal_state.processed_fee_ids,
             recent_accounting_event_ids: internal_state.recent_accounting_event_ids,
-            reconciliation_exceptions: internal_state
-                .reconciliation_exceptions
-                .into_iter()
-                .map(|exception| ports::ReconciliationException {
-                    order_id: exception.order_id,
-                    reason: exception.reason,
-                    event: exception.event,
-                })
-                .collect(),
+            reconciliation_exceptions: internal_state.reconciliation_exceptions,
             canonical_state_digest: internal_state.canonical_state_digest,
         }
     }
@@ -850,15 +834,7 @@ impl ports::PortfolioManager for Portfolio {
             processed_fill_ids: state.processed_fill_ids,
             processed_fee_ids: state.processed_fee_ids,
             recent_accounting_event_ids: state.recent_accounting_event_ids,
-            reconciliation_exceptions: state
-                .reconciliation_exceptions
-                .into_iter()
-                .map(|exception| ReconciliationException {
-                    order_id: exception.order_id,
-                    reason: exception.reason,
-                    event: exception.event,
-                })
-                .collect(),
+            reconciliation_exceptions: state.reconciliation_exceptions,
             canonical_state_digest: state.canonical_state_digest,
         };
         self.import_state(internal_state);
@@ -873,15 +849,7 @@ impl ports::PortfolioManager for Portfolio {
             processed_fill_ids: state.processed_fill_ids,
             processed_fee_ids: state.processed_fee_ids,
             recent_accounting_event_ids: state.recent_accounting_event_ids,
-            reconciliation_exceptions: state
-                .reconciliation_exceptions
-                .into_iter()
-                .map(|exception| ReconciliationException {
-                    order_id: exception.order_id,
-                    reason: exception.reason,
-                    event: exception.event,
-                })
-                .collect(),
+            reconciliation_exceptions: state.reconciliation_exceptions,
             canonical_state_digest: state.canonical_state_digest,
         };
         Portfolio::try_import_state(self, internal_state)

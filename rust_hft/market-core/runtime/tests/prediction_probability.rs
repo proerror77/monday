@@ -8,7 +8,7 @@ use hft_model_runtime::prediction_probability::{
 };
 use ports::{BookLevel, MarketEvent, MarketSnapshot, ProviderBookIdentity};
 use runtime::{
-    StrategyConfig, StrategyParams, StrategyRiskLimits, StrategyType, SystemBuilder, SystemConfig,
+    RuntimeStrategyConfig, StrategyParams, StrategyRiskLimits, StrategyType, SystemBuilder, SystemConfig,
 };
 use rust_decimal::Decimal;
 
@@ -77,7 +77,7 @@ async fn configured_probability_runs_through_shared_engine_risk_oms_and_queue() 
     config.risk.max_daily_trades = 100;
     config.risk.max_orders_per_second = 100;
     config.risk.staleness_threshold_us = 10_000_000;
-    config.strategies = vec![StrategyConfig {
+    config.strategies = vec![RuntimeStrategyConfig {
         name: "probability".into(),
         strategy_type: StrategyType::ProbabilityReversal,
         symbols: vec![Symbol::new("123"), Symbol::new("456")],
@@ -191,13 +191,15 @@ async fn configured_probability_runs_through_shared_engine_risk_oms_and_queue() 
     )]));
     let cex_envelope = ports::OrderIntentEnvelope::new(
         ports::OrderIntent::crypto_spot(
-            Symbol::new("BTCUSDT"),
-            hft_core::Side::Buy,
-            Quantity(Decimal::ONE),
-            hft_core::OrderType::Limit,
-            Some(Price(Decimal::from(10))),
-            hft_core::TimeInForce::GTC,
-            "unrelated-cex".into(),
+            ports::OrderIntentSpec {
+                symbol: Symbol::new("BTCUSDT"),
+                side: hft_core::Side::Buy,
+                quantity: Quantity(Decimal::ONE),
+                order_type: hft_core::OrderType::Limit,
+                price: Some(Price(Decimal::from(10))),
+                time_in_force: hft_core::TimeInForce::GTC,
+                strategy_id: "unrelated-cex".into(),
+            },
             Some(VenueId::BYBIT),
         ),
         ports::OrderIntentLifecycle::new(received, u64::MAX),

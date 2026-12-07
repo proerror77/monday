@@ -936,6 +936,10 @@ pub(crate) fn status_report(args: &crate::cli::MissionDispatchStatusArgs) -> any
 }
 
 #[cfg(any(feature = "operator", test))]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy research harness wall-clock boundary"
+)]
 pub(crate) fn settle(args: MissionDispatchSubmitArgs) -> anyhow::Result<()> {
     validate_cluster_target(&args.context, &args.namespace)?;
     let cache = args
@@ -1188,6 +1192,10 @@ mod tests {
         check_dispatch_case(request, revoke_root, None);
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn check_dispatch_case(
         request: StudyRequest,
         revoke_root: bool,
@@ -2009,6 +2017,10 @@ mod tests {
         .unwrap();
     }
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn market_two_fold_roots_share_one_cumulative_study_without_generation_drift() {
         use alpha_domain::campaign_study::*;
         let first = crate::mission_campaign::market_encoder::request_tests::request();

@@ -8,6 +8,10 @@ use alpha_store::AlphaStore;
 use anyhow::bail;
 use chrono::Utc;
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy research harness wall-clock boundary"
+)]
 pub fn close_family(args: CampaignCloseFamilyArgs) -> anyhow::Result<()> {
     if !args.ledger.is_file() {
         bail!("closing a Campaign family requires an existing local ledger file");

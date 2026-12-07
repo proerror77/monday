@@ -126,6 +126,10 @@ async fn metrics_handler(State(config): State<Arc<MetricsServerConfig>>) -> impl
 }
 
 /// /health 端点处理器 - 简单健康检查
+#[expect(
+    clippy::disallowed_methods,
+    reason = "HTTP /health endpoint stamps wall-clock response time"
+)]
 async fn health_handler() -> impl IntoResponse {
     let health_info = serde_json::json!({
         "status": "healthy",

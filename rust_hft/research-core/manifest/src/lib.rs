@@ -296,24 +296,24 @@ impl CexReplaySnapshotV5 {
                 CEX_MODALITY_AGGREGATE_TRADE.to_string(),
             ])
         };
-        validate_snapshot_core(
-            &self.schema_version,
-            CEX_REPLAY_SNAPSHOT_SCHEMA_V5,
-            &self.venue,
-            &self.instrument_type,
-            &self.symbol,
-            &self.replay_clock,
-            &self.required_modalities,
-            &required,
-            &self.source_segments,
-            self.first_event_time,
-            self.last_event_time,
-            &self.feature_artifact_sha256,
-            &self.feature_availability_policy,
-            self.bucket_ms,
-            self.label_horizon_buckets,
-            self.top_depth,
-        )?;
+        validate_snapshot_core(SnapshotCoreValidation {
+            schema_version: &self.schema_version,
+            expected_schema: CEX_REPLAY_SNAPSHOT_SCHEMA_V5,
+            venue: &self.venue,
+            instrument_type: &self.instrument_type,
+            symbol: &self.symbol,
+            replay_clock: &self.replay_clock,
+            required_modalities: &self.required_modalities,
+            expected_modalities: &required,
+            source_segments: &self.source_segments,
+            first_event_time: self.first_event_time,
+            last_event_time: self.last_event_time,
+            feature_artifact_sha256: &self.feature_artifact_sha256,
+            feature_availability_policy: &self.feature_availability_policy,
+            bucket_ms: self.bucket_ms,
+            label_horizon_buckets: self.label_horizon_buckets,
+            top_depth: self.top_depth,
+        })?;
         let invalid = ManifestError::InvalidCexReplaySnapshot;
         let label_available_through = u64::try_from(self.label_horizon_buckets)
             .ok()
@@ -431,25 +431,46 @@ pub(crate) fn pit_series_covers(
         })
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(crate) struct SnapshotCoreValidation<'a> {
+    pub schema_version: &'a str,
+    pub expected_schema: &'a str,
+    pub venue: &'a str,
+    pub instrument_type: &'a str,
+    pub symbol: &'a str,
+    pub replay_clock: &'a str,
+    pub required_modalities: &'a BTreeSet<String>,
+    pub expected_modalities: &'a BTreeSet<String>,
+    pub source_segments: &'a [CexReplaySegmentIdentity],
+    pub first_event_time: DateTime<Utc>,
+    pub last_event_time: DateTime<Utc>,
+    pub feature_artifact_sha256: &'a str,
+    pub feature_availability_policy: &'a str,
+    pub bucket_ms: u64,
+    pub label_horizon_buckets: usize,
+    pub top_depth: usize,
+}
+
 pub(crate) fn validate_snapshot_core(
-    schema_version: &str,
-    expected_schema: &str,
-    venue: &str,
-    instrument_type: &str,
-    symbol: &str,
-    replay_clock: &str,
-    required_modalities: &BTreeSet<String>,
-    expected_modalities: &BTreeSet<String>,
-    source_segments: &[CexReplaySegmentIdentity],
-    first_event_time: DateTime<Utc>,
-    last_event_time: DateTime<Utc>,
-    feature_artifact_sha256: &str,
-    feature_availability_policy: &str,
-    bucket_ms: u64,
-    label_horizon_buckets: usize,
-    top_depth: usize,
+    spec: SnapshotCoreValidation<'_>,
 ) -> Result<(), ManifestError> {
+    let SnapshotCoreValidation {
+        schema_version,
+        expected_schema,
+        venue,
+        instrument_type,
+        symbol,
+        replay_clock,
+        required_modalities,
+        expected_modalities,
+        source_segments,
+        first_event_time,
+        last_event_time,
+        feature_artifact_sha256,
+        feature_availability_policy,
+        bucket_ms,
+        label_horizon_buckets,
+        top_depth,
+    } = spec;
     let invalid = ManifestError::InvalidCexReplaySnapshot;
     if schema_version != expected_schema
         || venue != "binance"

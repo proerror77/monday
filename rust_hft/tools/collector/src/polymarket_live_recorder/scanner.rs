@@ -384,6 +384,10 @@ fn canonical_quote_event(
         .transpose()
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "live Polymarket scanner stamps quote collection failure with wall clock"
+)]
 fn send_quote_collection_failure_and_empty(
     tx: &broadcast::Sender<MarketUpdate>,
     token_ids: &[String],
@@ -451,6 +455,10 @@ fn connection_started_at(event: &MarketEvent) -> Option<DateTime<Utc>> {
         .and_then(DateTime::from_timestamp_micros)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "live Polymarket market stream checks wall-clock deadlines and subscription start"
+)]
 fn spawn_polymarket_market_stream_until(
     tx: Arc<broadcast::Sender<MarketUpdate>>,
     token_ids: Vec<String>,
@@ -638,6 +646,10 @@ fn expire_tracked_events(
 }
 
 /// Spawn periodic Gamma discovery and Polymarket CLOB quote stream subscriptions.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "live Polymarket scanner polls wall clock for discovery and event expiry"
+)]
 pub fn spawn_market_scanner(
     tx: Arc<broadcast::Sender<MarketUpdate>>,
     reference_prices: ReferencePriceRegistry,

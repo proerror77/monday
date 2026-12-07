@@ -6,13 +6,15 @@ use hft_core::Quantity;
 use ports::RiskManager;
 use risk::{
     AccountRiskReviewer, CircuitBreakerPolicy, DefaultRiskManager, PortfolioBudgetRiskManager,
-    ProjectedExposureRiskManager, RiskConfig, StalenessPolicy, StrategyAwareRiskManager,
+    PreTradeRiskConfig, ProjectedExposureRiskManager, StalenessPolicy, StrategyAwareRiskManager,
     StrategyOverrideLimits, TokenizedSecuritiesPolicy, TokenizedSecuritiesRiskManager,
     TradingWindow,
 };
 
 use crate::portfolio_manager::{to_budget_specs, to_strategy_names};
-use crate::{PortfolioSpec, RiskConfig as SystemRiskConfig, StrategyConfig, TradingWindowConfig};
+use crate::{
+    PortfolioSpec, RiskConfig as SystemRiskConfig, RuntimeStrategyConfig, TradingWindowConfig,
+};
 
 /// Risk Manager Factory that maps runtime YAML configuration onto `hft-risk` types.
 pub struct RiskManagerFactory;
@@ -21,7 +23,7 @@ impl RiskManagerFactory {
     fn create_account_reviewer(
         system_risk_config: &SystemRiskConfig,
     ) -> Box<dyn AccountRiskReviewer> {
-        let mut risk_config = RiskConfig {
+        let mut risk_config = PreTradeRiskConfig {
             max_position_per_symbol: Quantity(system_risk_config.global_position_limit),
             max_global_notional: system_risk_config.global_notional_limit,
             max_orders_per_second: system_risk_config.max_orders_per_second,
@@ -153,7 +155,7 @@ impl RiskManagerFactory {
     pub fn create_portfolio_budget_risk_manager(
         base_risk_manager: Box<dyn RiskManager>,
         definitions: &[PortfolioSpec],
-        strategies: &[StrategyConfig],
+        strategies: &[RuntimeStrategyConfig],
     ) -> PortfolioBudgetRiskManager {
         PortfolioBudgetRiskManager::new(
             base_risk_manager,
@@ -253,13 +255,15 @@ mod tests {
         );
         let envelope = ports::OrderIntentEnvelope::new(
             ports::OrderIntent::crypto_spot(
-                Symbol::new("ETHUSDT"),
-                Side::Buy,
-                Quantity(Decimal::ONE),
-                OrderType::Limit,
-                Some(Price(Decimal::from(10))),
-                TimeInForce::GTC,
-                "pending-risk".into(),
+                ports::OrderIntentSpec {
+                    symbol: Symbol::new("ETHUSDT"),
+                    side: Side::Buy,
+                    quantity: Quantity(Decimal::ONE),
+                    order_type: OrderType::Limit,
+                    price: Some(Price(Decimal::from(10))),
+                    time_in_force: TimeInForce::GTC,
+                    strategy_id: "pending-risk".into(),
+                },
                 Some(VenueId::BINANCE),
             ),
             ports::OrderIntentLifecycle::new(hft_core::now_micros(), u64::MAX),
@@ -403,13 +407,15 @@ mod tests {
         };
 
         let intent = ports::OrderIntent::crypto_spot(
-            Symbol::new("TSLAUSDT"),
-            Side::Buy,
-            Quantity(Decimal::from(1)),
-            OrderType::Limit,
-            Some(Price(Decimal::from(100))),
-            TimeInForce::GTC,
-            "token-alpha".to_string(),
+            ports::OrderIntentSpec {
+                symbol: Symbol::new("TSLAUSDT"),
+                side: Side::Buy,
+                quantity: Quantity(Decimal::from(1)),
+                order_type: OrderType::Limit,
+                price: Some(Price(Decimal::from(100))),
+                time_in_force: TimeInForce::GTC,
+                strategy_id: "token-alpha".to_string(),
+            },
             Some(VenueId::BINANCE_TOKENIZED_SECURITIES),
         )
         .tokenized_security_spot(ComplianceContext {
@@ -766,13 +772,15 @@ mod tests {
         );
 
         let non_tokenized = ports::OrderIntent::crypto_spot(
-            Symbol::new("BTCUSDT"),
-            Side::Buy,
-            Quantity(Decimal::from(1)),
-            OrderType::Limit,
-            Some(Price(Decimal::from(100))),
-            TimeInForce::GTC,
-            "crypto-alpha".to_string(),
+            ports::OrderIntentSpec {
+                symbol: Symbol::new("BTCUSDT"),
+                side: Side::Buy,
+                quantity: Quantity(Decimal::from(1)),
+                order_type: OrderType::Limit,
+                price: Some(Price(Decimal::from(100))),
+                time_in_force: TimeInForce::GTC,
+                strategy_id: "crypto-alpha".to_string(),
+            },
             Some(VenueId::BINANCE),
         );
         let non_tokenized_specs =
@@ -883,13 +891,15 @@ mod tests {
         let now = hft_core::now_micros();
         let intent = |venue, side| {
             ports::OrderIntent::crypto_spot(
-                Symbol::new("BTCUSDT"),
-                side,
-                Quantity(Decimal::from(60)),
-                OrderType::Limit,
-                Some(Price(Decimal::ONE)),
-                TimeInForce::GTC,
-                "cross-venue".to_string(),
+                ports::OrderIntentSpec {
+                    symbol: Symbol::new("BTCUSDT"),
+                    side,
+                    quantity: Quantity(Decimal::from(60)),
+                    order_type: OrderType::Limit,
+                    price: Some(Price(Decimal::ONE)),
+                    time_in_force: TimeInForce::GTC,
+                    strategy_id: "cross-venue".to_string(),
+                },
                 Some(venue),
             )
         };

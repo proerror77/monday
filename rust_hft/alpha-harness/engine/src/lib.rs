@@ -33,6 +33,10 @@ fn kernel_research_event(event: &str, details: serde_json::Value) {
     research_event("alpha-engine-kernel", event, details);
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy research harness wall-clock boundary"
+)]
 pub(crate) fn research_event(component: &str, event: &str, details: serde_json::Value) {
     eprintln!(
         "{}",
@@ -231,6 +235,10 @@ where
         }
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     pub fn run(
         &mut self,
         mission_id: &str,
@@ -985,6 +993,10 @@ mod tests {
         }
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn mission() -> ResearchMission {
         let now = Utc::now();
         ResearchMission {
@@ -1083,6 +1095,10 @@ mod tests {
         .unwrap()
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn live_contract_dataset() -> PreparedDataset {
         let start = Utc::now();
         let rows = (0..500)
@@ -1350,6 +1366,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn resume_replays_unbound_current_history_without_making_it_governance_evidence() {
         let input = dataset();
         let proposal = EngineProposal {

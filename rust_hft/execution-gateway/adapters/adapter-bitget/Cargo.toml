@@ -3,6 +3,7 @@ workspace = "../../../runtime"
 name = "hft-execution-adapter-bitget"
 version = "0.1.0"
 edition = "2021"
+rust-version.workspace = true
 description = "Bitget 私有WS/REST adapter (實作 ExecutionClient)"
 
 [dependencies]
@@ -23,3 +24,6 @@ simd-json = { workspace = true }
 
 [lib]
 name = "execution_adapter_bitget"
+
+[lints]
+workspace = true

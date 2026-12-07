@@ -3,6 +3,7 @@ workspace = "../../runtime"
 name = "hft-risk"
 version = "0.1.0"
 edition = "2021"
+rust-version.workspace = true
 description = "事前風控：額度/速率/冷卻/時間窗/陳舊度/滑點"
 
 [dependencies]
@@ -17,3 +18,6 @@ default = []
 
 [lib]
 name = "risk"
+
+[lints]
+workspace = true

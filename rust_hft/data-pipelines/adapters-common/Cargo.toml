@@ -3,6 +3,7 @@ workspace = ".."
 name = "hft-data-adapters-common"
 version = "0.1.0"
 edition = "2021"
+rust-version.workspace = true
 description = "Shared utilities for market data adapters: parsing, subscriptions, helpers"
 
 [dependencies]
@@ -20,3 +21,6 @@ json-simd = ["dep:simd-json"]
 
 [lib]
 name = "adapters_common"
+
+[lints]
+workspace = true

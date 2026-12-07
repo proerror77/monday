@@ -2131,6 +2131,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn target_positions_reset_history_on_new_series() {
         let rows = vec![
             ResearchRow {

@@ -880,6 +880,10 @@ fn formula_frozen_ref(
 
 #[allow(clippy::too_many_arguments)]
 #[cfg(feature = "scientific")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy research harness wall-clock boundary"
+)]
 fn finalize_supervised_family(
     grant: &alpha_domain::campaign_finalization::VerifiedCampaignFinalEvaluationGrant,
     sources: &[SupervisedWinner],
@@ -1151,6 +1155,10 @@ fn finalize_supervised_family(
 }
 
 #[cfg(feature = "scientific")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy research harness wall-clock boundary"
+)]
 fn finalize_formula_family(
     grant: &alpha_domain::campaign_finalization::VerifiedCampaignFinalEvaluationGrant,
     sources: &[FormulaWinner],
@@ -1686,6 +1694,10 @@ mod tests {
         assert!(source.feature_url.is_empty());
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn request() -> FinalRequest {
         let source = super::super::valid_request_for_tests();
         let operation = format!("campaign-attempt-{}", "a".repeat(64));

@@ -100,6 +100,10 @@ async fn main() -> Result<()> {
         ("recvWindow".to_string(), "5000".to_string()),
     ]);
     let query = signer.sign_request(&mut params);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "fee snapshot CLI boundary stamps HTTP request wall clock"
+    )]
     let requested_at = Utc::now();
     let mut request = client.get(format!("{base}{}?{query}", args.market.endpoint()));
     for (name, value) in signer.generate_headers() {
@@ -111,6 +115,10 @@ async fn main() -> Result<()> {
         .await
         .context("Binance fee response is invalid JSON")?;
     validate_response_symbol(&payload, &symbol)?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "fee snapshot CLI boundary stamps HTTP response wall clock"
+    )]
     let received_at = Utc::now();
     let (maker_fee_bps, taker_fee_bps, calculation) = parse_fees(args.market, &payload)?;
     let published = publish_fee_snapshot(

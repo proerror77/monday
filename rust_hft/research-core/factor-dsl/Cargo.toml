@@ -3,9 +3,13 @@ workspace = "../../shared"
 name = "hft-factor-dsl"
 version = "0.1.0"
 edition = "2021"
+rust-version.workspace = true
 publish = false
 
 [dependencies]
 hft-model-runtime = { path = "../../shared/model-runtime" }
 serde = { workspace = true, features = ["derive"] }
 thiserror = { workspace = true }
+
+[lints]
+workspace = true

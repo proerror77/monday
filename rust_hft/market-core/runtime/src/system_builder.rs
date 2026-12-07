@@ -15,7 +15,6 @@ use engine::{
 use hft_core::HftError;
 use hft_core::*;
 use ports::*;
-// use shared_instrument::InstrumentId; // 已移至 config_types
 use std::collections::HashMap;
 use tokio::sync::{Mutex, Notify};
 
@@ -31,7 +30,7 @@ mod venue_registry; // 預留：後續搬移 Redis/ClickHouse 導出
 // 將部分配置型別從子模組對外公開
 pub use config_types::{
     ClickHouseConfig, CpuAffinityConfig, EnhancedRiskSettings, ExecutionQueueSettings,
-    FormulaExecutionContract, InfraConfig, PortfolioSpec, RedisConfig, RiskConfig, StrategyConfig,
+    FormulaExecutionContract, InfraConfig, PortfolioSpec, RedisConfig, RiskConfig, RuntimeStrategyConfig,
     StrategyEnhancedRiskOverride, StrategyParams, StrategyRiskLimits, StrategyRiskOverride,
     StrategyType, SystemEngineConfig, TokenizedSecuritiesRiskConfig, TradingWindowConfig,
     VenueCapabilities, VenueConfig, VenueType,
@@ -44,7 +43,7 @@ pub use config_types::{
 pub struct SystemConfig {
     pub engine: SystemEngineConfig,
     pub venues: Vec<VenueConfig>,
-    pub strategies: Vec<StrategyConfig>,
+    pub strategies: Vec<RuntimeStrategyConfig>,
     pub risk: RiskConfig,
     /// 僅行情模式（不啟動執行端、不下單）
     #[serde(default)]
@@ -2179,13 +2178,15 @@ mod tests {
             engine.tick().unwrap();
             for _ in 0..2 {
                 let mut intent = ports::OrderIntent::crypto_spot(
-                    Symbol::new("BTCUSDT"),
-                    Side::Buy,
-                    Quantity(Decimal::ONE),
-                    OrderType::Limit,
-                    Some(Price(Decimal::from(100))),
-                    TimeInForce::IOC,
-                    "rate-budget".into(),
+                    ports::OrderIntentSpec {
+                        symbol: Symbol::new("BTCUSDT"),
+                        side: Side::Buy,
+                        quantity: Quantity(Decimal::ONE),
+                        order_type: OrderType::Limit,
+                        price: Some(Price(Decimal::from(100))),
+                        time_in_force: TimeInForce::IOC,
+                        strategy_id: "rate-budget".into(),
+                    },
                     Some(venue),
                 );
                 intent.product_type = product;
@@ -2366,8 +2367,8 @@ mod tests {
         }
     }
 
-    fn configured_strategy() -> StrategyConfig {
-        StrategyConfig {
+    fn configured_strategy() -> RuntimeStrategyConfig {
+        RuntimeStrategyConfig {
             name: "startup-authority-test".to_string(),
             strategy_type: StrategyType::Formula,
             symbols: vec![Symbol::new("BTCUSDT")],
@@ -2399,7 +2400,7 @@ mod tests {
                 "sizing_rule": "prediction_identity", "max_abs_position": 1.0},
             "base_costs": {"one_way_cost_bps": 2.5, "funding_bps": 0.0}, "cross_spread": false,
         })).unwrap();
-        let config = StrategyConfig {
+        let config = RuntimeStrategyConfig {
             name: "frozen-model-test".into(),
             strategy_type: StrategyType::FrozenModel,
             symbols: vec![Symbol::new("BTCUSDT")],
@@ -2558,13 +2559,15 @@ mod tests {
         let mut stream = clients[0].execution_stream().await.unwrap();
         let order_id = clients[0]
             .place_order(ports::OrderIntent::crypto_spot(
-                Symbol::new("BTCUSDT"),
-                Side::Buy,
-                Quantity(Decimal::ONE),
-                OrderType::Market,
-                None,
-                TimeInForce::IOC,
-                "paper-book-test".into(),
+                ports::OrderIntentSpec {
+                    symbol: Symbol::new("BTCUSDT"),
+                    side: Side::Buy,
+                    quantity: Quantity(Decimal::ONE),
+                    order_type: OrderType::Market,
+                    price: None,
+                    time_in_force: TimeInForce::IOC,
+                    strategy_id: "paper-book-test".into(),
+                },
                 Some(VenueId::MOCK),
             ))
             .await
@@ -2612,13 +2615,15 @@ mod tests {
         engine.set_execution_queues(engine_queues);
 
         let mut intent = ports::OrderIntent::crypto_spot(
-            Symbol::new("BTCUSDT"),
-            Side::Buy,
-            Quantity::from_f64(1.0).unwrap(),
-            OrderType::Limit,
-            Some(Price::from_f64(100.0).unwrap()),
-            TimeInForce::GTC,
-            "builder-limits".to_string(),
+            ports::OrderIntentSpec {
+                symbol: Symbol::new("BTCUSDT"),
+                side: Side::Buy,
+                quantity: Quantity::from_f64(1.0).unwrap(),
+                order_type: OrderType::Limit,
+                price: Some(Price::from_f64(100.0).unwrap()),
+                time_in_force: TimeInForce::GTC,
+                strategy_id: "builder-limits".to_string(),
+            },
             Some(VenueId::MOCK),
         );
         assert!(matches!(
@@ -3125,7 +3130,7 @@ mod tests {
         let mut second = first.clone();
         second.name = "binance-second".into();
         second.account_id = Some("binance-second".into());
-        let strategy = StrategyConfig {
+        let strategy = RuntimeStrategyConfig {
             name: "typed-binance".into(),
             strategy_type: StrategyType::Formula,
             symbols: vec![Symbol::new("BTCUSDT")],

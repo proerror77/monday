@@ -534,6 +534,10 @@ mod tests {
     use alpha_domain::{EvaluationCostsV1, EvaluationLabelSpecV1, EvaluationWalkForwardV1};
     use chrono::Duration;
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn rows(count: usize) -> Vec<ResearchRow> {
         let start = Utc::now();
         (0..count)

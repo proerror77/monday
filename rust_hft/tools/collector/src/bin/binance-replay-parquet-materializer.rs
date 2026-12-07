@@ -155,6 +155,10 @@ struct ReplayPayload {
     asks: Vec<[String; 2]>,
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "materializer CLI event log stamps wall-clock emission time"
+)]
 fn log_event(event: &str, details: Value) {
     eprintln!(
         "{}",

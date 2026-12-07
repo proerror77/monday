@@ -92,6 +92,10 @@ fn read_control(path: &Path) -> anyhow::Result<FinalControl> {
     Ok(control)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy research harness wall-clock boundary"
+)]
 fn verified(control: &FinalControl) -> anyhow::Result<VerifiedCampaignFinalEvaluationGrant> {
     let signed: SignedCampaignFinalEvaluationGrantV1 =
         read_bounded_json(&control.signed_final_grant_path)?;
@@ -102,6 +106,10 @@ fn verified(control: &FinalControl) -> anyhow::Result<VerifiedCampaignFinalEvalu
     )?)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy research harness wall-clock boundary"
+)]
 pub(crate) fn read_active_control(
     path: &Path,
 ) -> anyhow::Result<(FinalControl, VerifiedCampaignFinalEvaluationGrant)> {
@@ -267,6 +275,10 @@ struct FinalAdmission {
 }
 
 impl FinalAdmission {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn open(
         control_path: &Path,
         validated: &ValidatedFinalSubmission,
@@ -349,6 +361,10 @@ impl FinalAdmission {
 }
 
 impl DispatchAdmission for FinalAdmission {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn prepare(&mut self) -> anyhow::Result<()> {
         if self.historical {
             bail!("settlement authority cannot dispatch");
@@ -376,6 +392,10 @@ impl DispatchAdmission for FinalAdmission {
             |access, bytes| admission::publish_and_readback(&client, access, bytes),
         )
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn claim(&mut self) -> anyhow::Result<(CampaignDispatchClaimV1, bool)> {
         self.prepare()?;
         let (claim, first) = self.store.claim_campaign_final_dispatch(
@@ -386,6 +406,10 @@ impl DispatchAdmission for FinalAdmission {
         )?;
         Ok((claim.dispatch, first))
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn bind_job(&mut self, uid: &str) -> anyhow::Result<()> {
         self.prepare()?;
         self.store.bind_campaign_final_dispatch_job(
@@ -397,6 +421,10 @@ impl DispatchAdmission for FinalAdmission {
         )?;
         Ok(())
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn guarded<T>(
         &mut self,
         uid: Option<&str>,
@@ -466,6 +494,10 @@ pub(super) fn inspect(args: MissionDispatchInspectArgs) -> anyhow::Result<()> {
 }
 
 #[cfg(any(feature = "scientific", test))]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy research harness wall-clock boundary"
+)]
 pub(crate) fn verify_worker_grant(
     signed: &SignedCampaignFinalEvaluationGrantV1,
     keys: &Path,
@@ -522,6 +554,10 @@ pub(crate) fn validate_worker_dataset_binding(
 }
 
 #[cfg(any(feature = "operator", test))]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy research harness wall-clock boundary"
+)]
 pub(super) fn settle(args: MissionDispatchSubmitArgs) -> anyhow::Result<()> {
     validate_cluster_target(&args.context, &args.namespace)?;
     let validated = validate(read_bounded_json(&args.submission)?)?;
@@ -618,6 +654,10 @@ mod tests {
     use chrono::{TimeDelta, Utc};
     use ed25519_dalek::SigningKey;
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn final_request_fixture() -> (FinalRequest, SigningKey) {
         let source = crate::mission_campaign::valid_request_for_tests();
         let operation = format!("campaign-attempt-{}", "a".repeat(64));
@@ -676,6 +716,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn final_manifest_binds_job_parameters_deadline_and_trusted_key_input() {
         let (request, key, validated) = validated_fixture();
         let verified = verify_campaign_final_evaluation_grant(
@@ -739,6 +783,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn final_job_deadline_rejects_a_start_that_cannot_finish_before_expiry() {
         let (request, key, _) = validated_fixture();
         let verified = verify_campaign_final_evaluation_grant(

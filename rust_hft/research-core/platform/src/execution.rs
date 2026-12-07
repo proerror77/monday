@@ -1014,6 +1014,10 @@ fn quantity_bytes(value: &str) -> Result<u64> {
 }
 
 #[cfg(feature = "control")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "control-plane wall-clock boundary"
+)]
 fn identity_remaining_ms(
     issued: &crate::artifact_identity::IssuedAttemptIdentity,
     lease: &Lease,
@@ -1710,6 +1714,10 @@ mod stop_tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "control-plane wall-clock boundary"
+    )]
     async fn launcher_recovers_original_context_and_cleans_only_owned_secret() -> Result<()> {
         use base64::Engine;
         let mut spec = cex_spec();
@@ -1982,6 +1990,10 @@ mod stop_tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "control-plane wall-clock boundary"
+    )]
     async fn late_secret_unknown_retains_cleanup_and_never_reposts_credentials() -> Result<()> {
         let spec = cex_spec();
         let mut task = crate::orchestrator::Task::new(spec.clone())?;

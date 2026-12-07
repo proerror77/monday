@@ -1,4 +1,11 @@
 #![cfg(feature = "publisher")]
+#![cfg_attr(
+    feature = "publisher",
+    expect(
+        clippy::disallowed_methods,
+        reason = "control-plane build import tests construct wall-clock expiry fixtures"
+    )
+)]
 mod common;
 use anyhow::{ensure, Result};
 use std::process::Command;

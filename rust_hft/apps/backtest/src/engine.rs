@@ -20,8 +20,8 @@ use hft_core::{
 };
 
 use crate::config::{
-    validate_market_identity, BacktestConfig, BacktestInputEvidence, ExecutionConfig, RiskConfig,
-    StrategyConfig,
+    validate_market_identity, BacktestConfig, BacktestInputEvidence, ExecutionConfig, BacktestRiskConfig,
+    BacktestStrategyConfig,
 };
 use crate::event::{EventEnvelope, EventPayload, EventStream, Level, TradeSide};
 use hft_research_manifest::model::{
@@ -1608,7 +1608,7 @@ struct LiquidityLevel {
     depth: f64,
 }
 
-// ----- Order Book -----
+// Order Book
 #[derive(Default)]
 struct OrderBook {
     bids: BTreeMap<OrderedFloat<f64>, f64>,
@@ -1881,9 +1881,9 @@ fn aggregate_displayed_fills(fills: &[hft_core::DisplayedFill]) -> Option<(f64, 
     (quantity > 0.0).then_some((quantity, notional / quantity))
 }
 
-// ----- Liquidity Map -----
+// Liquidity Map
 struct LiquidityMap {
-    cfg: StrategyConfig,
+    cfg: BacktestStrategyConfig,
     tick_size: f64,
     max_levels: usize,
     total_duration: f64,
@@ -1908,7 +1908,7 @@ struct LevelStat {
 }
 
 impl LiquidityMap {
-    fn new(cfg: StrategyConfig, tick_size: f64, max_levels: usize) -> Self {
+    fn new(cfg: BacktestStrategyConfig, tick_size: f64, max_levels: usize) -> Self {
         Self {
             cfg,
             tick_size,
@@ -2094,7 +2094,7 @@ impl LiquidityMap {
     }
 }
 
-// ----- Flow Tracker -----
+// Flow Tracker
 struct FlowTracker {
     trades: VecDeque<TradeSample>,
     ofi: VecDeque<OfiSample>,
@@ -2231,10 +2231,10 @@ impl FlowTracker {
     }
 }
 
-// ----- Execution -----
+// Execution
 struct ExecutionManager {
     cfg: ExecutionConfig,
-    risk: RiskConfig,
+    risk: BacktestRiskConfig,
     market: hft_research_manifest::binance::Market,
     tick_size: f64,
     position: PositionState,
@@ -2299,7 +2299,7 @@ impl PositionState {
 impl ExecutionManager {
     fn new(
         cfg: ExecutionConfig,
-        risk: RiskConfig,
+        risk: BacktestRiskConfig,
         tick_size: f64,
         market: hft_research_manifest::binance::Market,
     ) -> Self {
@@ -2662,7 +2662,7 @@ impl ExecutionManager {
     }
 }
 
-// ----- Backtest Stats -----
+// Backtest Stats
 #[derive(Default)]
 struct BacktestStats {
     pub total_pnl: f64,
@@ -2760,7 +2760,7 @@ pub struct SummaryMetrics {
 mod tests {
     use super::*;
     use crate::config::{
-        BacktestConfig, DataConfig, ExecutionConfig, OutputConfig, RiskConfig, StrategyConfig,
+        BacktestConfig, DataConfig, ExecutionConfig, OutputConfig, BacktestRiskConfig, BacktestStrategyConfig,
     };
 
     fn test_config() -> BacktestConfig {
@@ -2778,7 +2778,7 @@ mod tests {
                 start_ts: None,
                 end_ts: None,
             },
-            strategy: StrategyConfig {
+            strategy: BacktestStrategyConfig {
                 liquidity_window_secs: 1.0,
                 breakout_window_secs: 1.0,
                 price_delta_ticks: 1.0,
@@ -2790,7 +2790,7 @@ mod tests {
                 smoothing_alpha: 0.2,
             },
             execution: ExecutionConfig::default(),
-            risk: RiskConfig::default(),
+            risk: BacktestRiskConfig::default(),
             output: OutputConfig::default(),
         }
     }
@@ -4423,9 +4423,9 @@ mod tests {
                 max_fill_ratio: 1.0,
                 ..ExecutionConfig::default()
             },
-            RiskConfig {
+            BacktestRiskConfig {
                 slippage_limit_ticks: 1.0,
-                ..RiskConfig::default()
+                ..BacktestRiskConfig::default()
             },
             0.1,
             hft_research_manifest::binance::Market::Usdm,
@@ -4461,7 +4461,7 @@ mod tests {
                 fee_bps: 10.0,
                 ..ExecutionConfig::default()
             },
-            RiskConfig::default(),
+            BacktestRiskConfig::default(),
             0.01,
             hft_research_manifest::binance::Market::Usdm,
         );
@@ -4483,9 +4483,9 @@ mod tests {
                 initial_cash: 100.0,
                 ..ExecutionConfig::default()
             },
-            RiskConfig {
+            BacktestRiskConfig {
                 inventory_limit: 2.0,
-                ..RiskConfig::default()
+                ..BacktestRiskConfig::default()
             },
             0.01,
             hft_research_manifest::binance::Market::Spot,
@@ -4507,7 +4507,7 @@ mod tests {
     fn spot_execution_rejects_unfunded_entry() {
         let mut execution = ExecutionManager::new(
             ExecutionConfig::default(),
-            RiskConfig::default(),
+            BacktestRiskConfig::default(),
             0.01,
             hft_research_manifest::binance::Market::Spot,
         );
@@ -4527,9 +4527,9 @@ mod tests {
                 initial_cash: 1_000.0,
                 ..ExecutionConfig::default()
             },
-            RiskConfig {
+            BacktestRiskConfig {
                 inventory_limit: 3.0,
-                ..RiskConfig::default()
+                ..BacktestRiskConfig::default()
             },
             0.01,
             hft_research_manifest::binance::Market::Spot,
@@ -4553,7 +4553,7 @@ mod tests {
                 max_fill_ratio: 0.5,
                 ..ExecutionConfig::default()
             },
-            RiskConfig::default(),
+            BacktestRiskConfig::default(),
             0.01,
             hft_research_manifest::binance::Market::Usdm,
         );
@@ -4630,7 +4630,7 @@ mod tests {
                 fee_bps: 10.0,
                 ..ExecutionConfig::default()
             },
-            RiskConfig::default(),
+            BacktestRiskConfig::default(),
             0.01,
             hft_research_manifest::binance::Market::Usdm,
         );

@@ -295,6 +295,10 @@ impl Drop for ExclusiveTempDir {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Polymarket upload status wall-clock boundary"
+)]
 pub(crate) fn utc_now() -> String {
     Utc::now().format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string()
 }
@@ -1183,6 +1187,10 @@ fn scan_tape_with_identity(
         dataset,
         quote_depth_levels,
         quote_sample_ms,
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Polymarket upload evidence compiler stamps wall-clock time"
+        )]
         Utc::now(),
     )
 }

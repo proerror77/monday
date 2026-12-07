@@ -5460,6 +5460,10 @@ mod tests {
         }
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn policy() -> RuntimeEnvelopePolicy {
         let now = Utc::now();
         let approval_envelope = envelope(now);
@@ -5654,6 +5658,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn cex_mission_identity_ignores_operational_timestamp() {
         let now = Utc::now();
         let first = cex_mission_artifact(now);
@@ -5665,6 +5673,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn cex_mission_rejects_unknown_schema_or_action_field() {
         let mut mission = cex_mission_artifact(Utc::now());
         mission.schema_version = "cex-research-mission-v2".to_string();
@@ -5676,6 +5688,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn cex_mission_rejects_unknown_nested_search_budget_field() {
         let mut value = serde_json::to_value(cex_mission_artifact(Utc::now())).unwrap();
         value["spec"]["search"]["budget"]["open_holdout"] = serde_json::json!(true);
@@ -5686,6 +5702,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn cex_mission_rejects_weight_or_combined_trial_policy_drift() {
         let mut mission = cex_mission_artifact(Utc::now());
         mission.spec.policies.weight.content_sha256 = "4".repeat(64);
@@ -5700,6 +5720,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn cex_mission_rejects_named_template_iteration_budget_drift() {
         let mut mission = cex_mission_artifact(Utc::now());
         mission.spec.feature_fields = [
@@ -5745,6 +5769,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn cex_mission_rejects_hypothesis_features_outside_admission() {
         let mut mission = cex_mission_artifact(Utc::now());
         mission.spec.hypotheses[0].required_feature_families =
@@ -5754,6 +5782,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn cex_mission_requires_a_deterministic_expansion_budget() {
         for (max_expansions, max_seconds) in [(0, 1), (2, 1)] {
             let mut mission = cex_mission_artifact(Utc::now());
@@ -5767,6 +5799,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn cex_mission_rejects_an_oversized_subset_checkpoint_plan_at_admission() {
         let mut mission = cex_mission_artifact(Utc::now());
         mission.spec.search.budget.max_candidates = 64;
@@ -5795,6 +5831,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn cex_mission_semantic_id_rejects_invalid_artifact() {
         let mut mission = cex_mission_artifact(Utc::now());
         mission.schema_version = "cex-research-mission-v2".to_string();
@@ -5803,6 +5843,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn cex_mission_requires_paper_and_shadow_signature_identity() {
         let mut mission = cex_mission_artifact(Utc::now());
         mission.spec.evidence[0].kind = CexResearchEvidenceKindV1::SignedPaper;
@@ -5819,6 +5863,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn cex_mission_accepts_exposed_holdout_only_for_a_new_search_and_holdout() {
         let mut mission = cex_mission_artifact(Utc::now());
         mission.spec.evidence[0].kind = CexResearchEvidenceKindV1::ExposedHoldout;
@@ -5850,6 +5898,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn mission_finishes_only_with_a_policy_bound_reason() {
         let now = Utc::now();
         let mut mission = mission(now);
@@ -5872,6 +5924,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn order_attribution_requires_complete_strategy_scope() {
         let now = Utc::now();
         let mut event = RuntimeAttributionEvent {
@@ -5902,6 +5958,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn portfolio_snapshot_requires_strategy_account_and_venue() {
         let now = Utc::now();
         let mut event = RuntimeAttributionEvent {
@@ -5927,6 +5987,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn runtime_attribution_requires_a_trusted_signature() {
         let key = SigningKey::from_bytes(&[9_u8; 32]);
         let event = RuntimeAttributionEvent {
@@ -5979,6 +6043,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn runtime_health_requires_cost_coverage_and_live_small_reconciliation_truth() {
         let now = Utc::now();
         let scoped = |id: &str,
@@ -6075,6 +6143,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn mission_rejects_empty_id() {
         let mut mission = mission(Utc::now());
         mission.mission_id = " ".to_string();
@@ -7166,6 +7238,10 @@ mod tests {
         }
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn four_stage_walk_forward_fixture(
         selected: CandidateEvaluation,
         ridge: CandidateEvaluation,
@@ -7287,6 +7363,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn mission_can_preregister_a_larger_multiple_testing_family() {
         let mut mission = mission(Utc::now());
         mission.validator_spec = serde_json::json!({"multiple_testing_trials": 100});
@@ -7313,6 +7393,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn mission_can_configure_predictive_quality_gates() {
         let mut mission = mission(Utc::now());
         mission.validator_spec = serde_json::json!({
@@ -7347,6 +7431,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn strategy_bundle_hash_detects_tampering() {
         let mut bundle = StrategyBundle::new(
             "bundle-1".to_string(),
@@ -7410,6 +7498,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn legacy_non_live_formula_remains_readable_for_forensics() {
         let mut legacy = StrategyBundle::new(
             "bundle-legacy".to_string(),
@@ -7440,6 +7532,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn canonical_non_live_formula_is_not_readable_as_valid() {
         let mut canonical = StrategyBundle::new(
             "bundle-canonical".to_string(),
@@ -7468,6 +7564,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn strategy_bundle_hash_is_stable_across_storage_metadata() {
         let artifact = StrategyBundleArtifact::Formula {
             ast: FactorAst::Terminal(hft_factor_dsl::FactorTerminal::Field(
@@ -7544,6 +7644,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn legacy_deployment_envelope_deserializes_but_cannot_be_activated() {
         let now = Utc::now();
         let mut value = serde_json::to_value(envelope(now)).unwrap();
@@ -7641,6 +7745,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn deployment_envelope_round_trips_valid_signature() {
         let now = Utc::now();
         let (signed, trusted) = signed(now);
@@ -7649,6 +7757,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn deployment_envelope_rejects_self_asserted_approval_ids() {
         let now = Utc::now();
         let key = SigningKey::from_bytes(&[7_u8; 32]);
@@ -7664,6 +7776,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn deployment_envelope_rejects_wrong_or_inactive_runtime_approval_evidence() {
         let now = Utc::now();
         let (signed, trusted) = signed(now);
@@ -7688,6 +7804,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn deployment_envelope_rejects_forged_payload() {
         let now = Utc::now();
         let (mut signed, trusted) = signed(now);
@@ -7699,6 +7819,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn deployment_envelope_rejects_invalid_signature() {
         let now = Utc::now();
         let (mut signed, trusted) = signed(now);
@@ -7715,6 +7839,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn deployment_envelope_rejects_unknown_key() {
         let now = Utc::now();
         let (signed, _) = signed(now);
@@ -7725,6 +7853,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn deployment_envelope_rejects_expiry() {
         let now = Utc::now();
         let key = SigningKey::from_bytes(&[7_u8; 32]);
@@ -7740,6 +7872,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn deployment_envelope_rejects_replayed_nonce() {
         let now = Utc::now();
         let (signed, trusted) = signed(now);
@@ -7752,6 +7888,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn deployment_envelope_rejects_runtime_binding_mismatch() {
         let now = Utc::now();
         let (signed, trusted) = signed(now);
@@ -7764,6 +7904,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn deployment_envelope_rejects_runtime_limit_increase() {
         let now = Utc::now();
         let (signed, trusted) = signed(now);
@@ -7776,6 +7920,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn deployment_envelope_rejects_non_finite_runtime_limit() {
         let now = Utc::now();
         let (signed, trusted) = signed(now);
@@ -7788,6 +7936,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn deployment_envelope_rejects_unlisted_instrument() {
         let now = Utc::now();
         let key = SigningKey::from_bytes(&[7_u8; 32]);
@@ -7803,6 +7955,7 @@ mod tests {
 
     #[test]
     #[rustfmt::skip]
+    #[expect(clippy::disallowed_methods, reason = "legacy research harness wall-clock boundary")]
     fn baseline_artifacts_and_joint_gate_are_content_bound() {
         let bank = factor_bank();
         let protocol = evaluation_protocol();

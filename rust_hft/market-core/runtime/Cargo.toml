@@ -3,6 +3,7 @@ workspace = "../../runtime"
 name = "hft-runtime"
 version = "0.1.0"
 edition = "2021"
+rust-version.workspace = true
 
 [lib]
 name = "runtime"
@@ -112,3 +113,6 @@ polymarket = ["adapter-polymarket-data", "adapter-polymarket-execution"]
 mock = ["adapter-mock-data"]
 all-strategies = ["strategy-formula", "strategy-probability-reversal"]
 full = ["bitget", "binance", "binance-prediction", "bybit", "polymarket", "all-strategies", "adapter-mock-data"]
+
+[lints]
+workspace = true

@@ -289,6 +289,10 @@ impl ReferenceSource for HttpReferenceSource {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Binance reference collector boundary records receive wall clock"
+)]
 fn now_ns() -> ReferenceResult<u64> {
     u64::try_from(
         SystemTime::now()

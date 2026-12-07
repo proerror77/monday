@@ -1998,6 +1998,10 @@ fn recheck_import_authority(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "control-plane wall-clock boundary"
+)]
 pub async fn import_oss_build(
     root: &Path,
     build: &str,

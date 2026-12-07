@@ -3,6 +3,7 @@ workspace = ".."
 name = "hft-shared-instrument"
 version = "0.1.0"
 edition = "2021"
+rust-version.workspace = true
 description = "Shared instrument and venue catalog primitives"
 
 [dependencies]
@@ -16,3 +17,6 @@ serde_json = { workspace = true }
 [lib]
 name = "shared_instrument"
 crate-type = ["rlib"]
+
+[lints]
+workspace = true

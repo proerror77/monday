@@ -759,6 +759,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn registered_multimodal_feature_matrix_loads_without_losing_pit_availability() {
         let directory = std::env::temp_dir().join(format!(
             "alpha-feature-data-{}-{}",
@@ -857,6 +861,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn registered_current_cex_replay_v5_loads_as_l2_only_without_pit_funding() {
         let directory = tempfile::tempdir().unwrap();
         let input = directory.path().join("input.jsonl");
@@ -1000,6 +1008,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn current_cex_replay_v5_rejects_series_label_availability_that_stretches_into_gap() {
         let directory = tempfile::tempdir().unwrap();
         let input = directory.path().join("input.jsonl");
@@ -1124,6 +1136,10 @@ mod tests {
         assert!(format!("{error:#}").contains("label horizon"));
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn trace_fixture() -> (std::path::PathBuf, DatasetManifest, Vec<OhlcvTraceRow>) {
         let directory = std::env::temp_dir().join(format!(
             "alpha-harness-data-{}-{}-{}",

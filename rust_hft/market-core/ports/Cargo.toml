@@ -3,6 +3,7 @@ workspace = "../../shared"
 name = "hft-ports"
 version = "0.1.0"
 edition = "2021"
+rust-version.workspace = true
 description = "穩定介面：事件模型 + traits (Never break userspace)"
 
 [dependencies]
@@ -20,3 +21,6 @@ default = []
 
 [lib]
 name = "ports"
+
+[lints]
+workspace = true

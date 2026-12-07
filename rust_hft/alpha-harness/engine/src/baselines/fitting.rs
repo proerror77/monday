@@ -1112,6 +1112,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn supervised_policy_trades_only_excess_edge_and_keeps_fractional_size() {
         let row = crate::evaluation::ResearchRow {
             series_id: 1,
@@ -1149,6 +1153,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn registered_supervised_position_policies_have_distinct_bounded_behavior() {
         let row = crate::evaluation::ResearchRow {
             series_id: 1,

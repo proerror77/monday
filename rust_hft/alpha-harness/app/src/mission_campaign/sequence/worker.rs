@@ -19,7 +19,10 @@ use {
 #[cfg(feature = "scientific")]
 use chrono::Utc;
 use hft_backtest::{
-    config::verify_and_replay_canonical_target_positions_with_trace,
+    config::{
+        verify_and_replay_canonical_target_positions_with_trace, CanonicalReplaySource,
+        CanonicalReplayWindow,
+    },
     engine::{
         TargetPositionDecision, TargetPositionReplayConfig, TargetPositionReplayMetrics,
         TargetPositionReplayTraceEvent,
@@ -65,6 +68,10 @@ pub(crate) struct FoldResult {
 }
 
 #[cfg(feature = "scientific")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy research harness wall-clock boundary"
+)]
 pub(crate) fn execute(args: CampaignExecuteArgs) -> anyhow::Result<()> {
     let request_bytes = crate::mission_dispatch::final_admission::read_bounded_json::<
         serde_json::Value,
@@ -171,6 +178,10 @@ pub(super) fn open_reader(
 }
 
 #[cfg(feature = "scientific")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy research harness wall-clock boundary"
+)]
 fn run_fold(
     request: &SequenceRequest,
     request_hash: &str,
@@ -503,13 +514,19 @@ pub(crate) fn replay_group(
         // canonical L2 parquet; it does not contain an execution trade tape.
         trade_tape_declared: false,
     };
+    let replay_artifact_path = replay_artifact.path(root)?;
+    let replay_manifest_path = replay_manifest.path(root)?;
     let replay = verify_and_replay_canonical_target_positions_with_trace(
-        &replay_artifact.path(root)?,
-        &replay_manifest.path(root)?,
-        &replay_artifact.sha256,
-        &replay_manifest.sha256,
-        None,
-        Some(end_us),
+        CanonicalReplaySource {
+            artifact_path: &replay_artifact_path,
+            manifest_path: &replay_manifest_path,
+            expected_artifact_sha256: &replay_artifact.sha256,
+            expected_manifest_sha256: &replay_manifest.sha256,
+        },
+        CanonicalReplayWindow {
+            start_ts: None,
+            end_ts: Some(end_us),
+        },
         decisions,
         &config,
     );
@@ -892,13 +909,19 @@ fn diagnostic_stresses(
         ("cost_plus_50pct", costly),
         ("slower_latency_1000ms", slower),
     ] {
+        let replay_artifact_path = replay_artifact.path(root)?;
+        let replay_manifest_path = replay_manifest.path(root)?;
         let replay = verify_and_replay_canonical_target_positions_with_trace(
-            &replay_artifact.path(root)?,
-            &replay_manifest.path(root)?,
-            &replay_artifact.sha256,
-            &replay_manifest.sha256,
-            None,
-            Some(end_us),
+            CanonicalReplaySource {
+                artifact_path: &replay_artifact_path,
+                manifest_path: &replay_manifest_path,
+                expected_artifact_sha256: &replay_artifact.sha256,
+                expected_manifest_sha256: &replay_manifest.sha256,
+            },
+            CanonicalReplayWindow {
+                start_ts: None,
+                end_ts: Some(end_us),
+            },
             decisions,
             &config,
         );

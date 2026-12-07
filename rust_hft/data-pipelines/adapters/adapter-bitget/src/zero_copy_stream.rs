@@ -503,6 +503,10 @@ impl MessageHandler for ZeroCopyMessageHandler {
 /// 零拷貝市場流實現
 #[async_trait]
 impl MarketStream for ZeroCopyBitgetStream {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Bitget zero-copy stream health check reports wall-clock heartbeat timestamp"
+    )]
     async fn health(&self) -> ConnectionHealth {
         // 簡單的健康檢查實現
         if self.event_sender.is_some() {

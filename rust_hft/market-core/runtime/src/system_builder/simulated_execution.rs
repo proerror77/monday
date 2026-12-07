@@ -129,10 +129,12 @@ impl SimulatedExecutionClient {
                 if let Err(error) = match_orders(
                     &mut state,
                     &view,
-                    venue,
-                    &sender,
-                    &dropped,
-                    &counter,
+                    &MatchOrderContext {
+                        venue,
+                        sender: &sender,
+                        dropped: &dropped,
+                        counter: &counter,
+                    },
                     Instant::now(),
                     Self::current_timestamp(),
                 ) {
@@ -166,17 +168,24 @@ fn reserve_events<'a>(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+struct MatchOrderContext<'a> {
+    venue: VenueId,
+    sender: &'a Sender<ExecutionEvent>,
+    dropped: &'a AtomicU64,
+    counter: &'a AtomicU64,
+}
+
 fn match_orders(
     state: &mut PaperState,
     view: &MarketView,
-    venue: VenueId,
-    sender: &Sender<ExecutionEvent>,
-    dropped: &AtomicU64,
-    counter: &AtomicU64,
+    ctx: &MatchOrderContext<'_>,
     instant: Instant,
     now: u64,
 ) -> HftResult<()> {
+    let venue = ctx.venue;
+    let sender = ctx.sender;
+    let dropped = ctx.dropped;
+    let counter = ctx.counter;
     // Observe every tracked symbol even during the arrival delay or between
     // orders, so disappearance/reappearance is not mistaken for unchanged depth.
     for (symbol, budget) in &mut state.books {
@@ -534,10 +543,12 @@ mod tests {
         match_orders(
             &mut *client.state.lock().await,
             view,
-            client.venue,
-            &client.events_tx,
-            &client.dropped_events,
-            &client.id_counter,
+            &MatchOrderContext {
+                venue: client.venue,
+                sender: &client.events_tx,
+                dropped: &client.dropped_events,
+                counter: &client.id_counter,
+            },
             Instant::now() + Duration::from_secs(60),
             hft_core::now_micros(),
         )

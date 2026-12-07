@@ -76,6 +76,10 @@ impl FileStageAuthority {
         }
         Ok(())
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     pub(crate) fn authorize(
         &self,
         stage: &MarketTrainingStageV1,
@@ -122,6 +126,10 @@ impl FileStageAuthority {
 }
 
 #[cfg(feature = "scientific")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy research harness wall-clock boundary"
+)]
 pub(crate) fn await_permit(
     request: &MarketRequest,
     challenge: &CampaignStageRequestV1,

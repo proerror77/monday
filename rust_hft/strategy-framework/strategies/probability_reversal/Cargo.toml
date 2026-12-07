@@ -3,6 +3,7 @@ workspace = "../../../runtime"
 name = "hft-strategy-probability-reversal"
 version = "0.1.0"
 edition = "2021"
+rust-version.workspace = true
 publish = false
 
 [dependencies]
@@ -17,3 +18,6 @@ name = "strategy_probability_reversal"
 
 [dev-dependencies]
 serde_json = { workspace = true }
+
+[lints]
+workspace = true

@@ -608,6 +608,10 @@ fn target_processing_chunks<'a>(
     chunks
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Polymarket raw collector ingestion wall-clock boundary"
+)]
 fn utc_now() -> DateTime<Utc> {
     Utc::now()
 }
@@ -2014,7 +2018,6 @@ impl TradeSnapshot {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn parse_trade_snapshot(
     condition_id: &str,
     trades: Vec<Value>,
@@ -2109,16 +2112,41 @@ fn parse_trade_snapshot(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+struct TradeMarketMeta<'a> {
+    market_id: &'a str,
+    condition_id: &'a str,
+    symbol: &'a str,
+    market_window_secs: u64,
+}
+
+struct TradeFinalizationObservation<'a> {
+    now: DateTime<Utc>,
+    retrieved_at: &'a str,
+    settlement_available: bool,
+    snapshot_changed: bool,
+    truncated: bool,
+    malformed: bool,
+    was_settled: bool,
+}
+
+#[derive(Clone, Copy)]
+struct TradeFinalizationPolicy {
+    lag_secs: i64,
+    stable_polls_required: u64,
+}
+
 fn trade_updates(
     state: &CollectorState,
-    market_id: &str,
-    condition_id: &str,
-    symbol: &str,
-    window_secs: u64,
+    meta: &TradeMarketMeta<'_>,
     snapshot: &TradeSnapshot,
     received_at: DateTime<Utc>,
 ) -> Vec<Value> {
+    let TradeMarketMeta {
+        market_id,
+        condition_id,
+        symbol,
+        market_window_secs: window_secs,
+    } = *meta;
     let mut updates = Vec::new();
     let recovered = state.recovered_trade_ids.get(condition_id);
     for trade in &snapshot.trades {
@@ -2159,19 +2187,24 @@ fn trade_updates(
     updates
 }
 
-#[allow(clippy::too_many_arguments)]
 fn advance_trade_finalization(
     tracked: &mut TrackedMarket,
-    now: DateTime<Utc>,
-    retrieved_at: &str,
-    settlement_available: bool,
-    snapshot_changed: bool,
-    truncated: bool,
-    malformed: bool,
-    was_settled: bool,
-    lag_secs: i64,
-    stable_polls_required: u64,
+    obs: &TradeFinalizationObservation<'_>,
+    policy: TradeFinalizationPolicy,
 ) -> bool {
+    let TradeFinalizationObservation {
+        now,
+        retrieved_at,
+        settlement_available,
+        snapshot_changed,
+        truncated,
+        malformed,
+        was_settled,
+    } = *obs;
+    let TradeFinalizationPolicy {
+        lag_secs,
+        stable_polls_required,
+    } = policy;
     if settlement_available && tracked.settlement_seen_at.is_none() {
         tracked.settlement_seen_at = Some(retrieved_at.to_owned());
     }
@@ -2199,18 +2232,23 @@ fn advance_trade_finalization(
     tracked.trade_finalization_stable_polls >= stable_polls_required
 }
 
-#[allow(clippy::too_many_arguments)]
 fn trade_completion_update(
-    market_id: &str,
-    condition_id: &str,
-    symbol: &str,
-    market_window_secs: u64,
+    meta: &TradeMarketMeta<'_>,
     snapshot: &TradeSnapshot,
     recovered_record_ids: Option<&BTreeSet<String>>,
     retrieved_at: DateTime<Utc>,
-    finalization_lag_secs: i64,
-    stable_polls_required: u64,
+    policy: TradeFinalizationPolicy,
 ) -> Value {
+    let TradeMarketMeta {
+        market_id,
+        condition_id,
+        symbol,
+        market_window_secs,
+    } = *meta;
+    let TradeFinalizationPolicy {
+        lag_secs: finalization_lag_secs,
+        stable_polls_required,
+    } = policy;
     let completion_record_ids = snapshot
         .record_ids
         .iter()
@@ -2586,7 +2624,7 @@ impl ReferenceCollector {
                         return Err(error.into());
                     }
                     tokio::time::sleep(
-                        http_retry_delay(None, attempt, Utc::now())
+                        http_retry_delay(None, attempt, utc_now())
                             .expect("retry delay without Retry-After must be bounded"),
                     )
                     .await;
@@ -2611,7 +2649,7 @@ impl ReferenceCollector {
                     .map(|value| value.to_str())
                     .transpose()
                     .context("server returned a non-text Retry-After header")?;
-                let Some(delay) = http_retry_delay(retry_after, attempt, Utc::now()) else {
+                let Some(delay) = http_retry_delay(retry_after, attempt, utc_now()) else {
                     return Err(error).context(
                         "server Retry-After cannot be honored within the bounded retry budget",
                     );
@@ -2626,7 +2664,7 @@ impl ReferenceCollector {
                         return Err(error.into());
                     }
                     tokio::time::sleep(
-                        http_retry_delay(None, attempt, Utc::now())
+                        http_retry_delay(None, attempt, utc_now())
                             .expect("retry delay without Retry-After must be bounded"),
                     )
                     .await;
@@ -3053,37 +3091,47 @@ impl ReferenceCollector {
                             }
                             if advance_trade_finalization(
                                 &mut tracked,
-                                now,
-                                &retrieved_at,
-                                settlement_available,
-                                snapshot_changed,
-                                truncated,
-                                !malformed.is_empty(),
-                                was_settled,
-                                self.config.trade_finalization_lag_secs,
-                                self.config.trade_finalization_stable_polls,
+                                &TradeFinalizationObservation {
+                                    now,
+                                    retrieved_at: &retrieved_at,
+                                    settlement_available,
+                                    snapshot_changed,
+                                    truncated,
+                                    malformed: !malformed.is_empty(),
+                                    was_settled,
+                                },
+                                TradeFinalizationPolicy {
+                                    lag_secs: self.config.trade_finalization_lag_secs,
+                                    stable_polls_required: self.config.trade_finalization_stable_polls,
+                                },
                             ) {
                                 for update in trade_updates(
                                     &next_state,
-                                    market_id,
-                                    &condition_id,
-                                    &target.symbol,
-                                    target.window_secs,
+                                    &TradeMarketMeta {
+                                        market_id,
+                                        condition_id: &condition_id,
+                                        symbol: &target.symbol,
+                                        market_window_secs: target.window_secs,
+                                    },
                                     &snapshot,
                                     trade_received_at,
                                 ) {
                                     updates.push(update)?;
                                 }
                                 updates.push(trade_completion_update(
-                                    market_id,
-                                    &condition_id,
-                                    &target.symbol,
-                                    target.window_secs,
+                                    &TradeMarketMeta {
+                                        market_id,
+                                        condition_id: &condition_id,
+                                        symbol: &target.symbol,
+                                        market_window_secs: target.window_secs,
+                                    },
                                     &snapshot,
                                     next_state.recovered_trade_ids.get(&condition_id),
                                     trade_received_at,
-                                    self.config.trade_finalization_lag_secs,
-                                    self.config.trade_finalization_stable_polls,
+                                    TradeFinalizationPolicy {
+                                        lag_secs: self.config.trade_finalization_lag_secs,
+                                        stable_polls_required: self.config.trade_finalization_stable_polls,
+                                    },
                                 ))?;
                                 tracked.trade_complete = true;
                                 next_state.recovered_trade_ids.remove(&condition_id);
@@ -3412,7 +3460,7 @@ mod tests {
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
-        let now = Utc::now();
+        let now = utc_now();
         let market = serde_json::to_vec(&market(
             "Bitcoin Up or Down - 5 minutes",
             &iso_z(now),
@@ -3765,10 +3813,12 @@ mod tests {
         assert!(malformed.is_empty());
         let mut updates = trade_updates(
             &CollectorState::default(),
-            "market-1",
-            "condition-1",
-            "BTCUSDT",
-            300,
+            &TradeMarketMeta {
+                market_id: "market-1",
+                condition_id: "condition-1",
+                symbol: "BTCUSDT",
+                market_window_secs: 300,
+            },
             &snapshot,
             recorded_at,
         );
@@ -4850,15 +4900,19 @@ mod tests {
             let tracked = state.markets.get_mut("finalizing").unwrap();
             tracked.trade_complete = advance_trade_finalization(
                 tracked,
-                now,
-                &iso_z(now),
-                true,
-                false,
-                false,
-                false,
-                true,
-                config.trade_finalization_lag_secs,
-                config.trade_finalization_stable_polls,
+                &TradeFinalizationObservation {
+                    now,
+                    retrieved_at: &iso_z(now),
+                    settlement_available: true,
+                    snapshot_changed: false,
+                    truncated: false,
+                    malformed: false,
+                    was_settled: true,
+                },
+                TradeFinalizationPolicy {
+                    lag_secs: config.trade_finalization_lag_secs,
+                    stable_polls_required: config.trade_finalization_stable_polls,
+                },
             );
             tracked.last_trade_success_at = Some(iso_z(now));
             assert_eq!(
@@ -4896,15 +4950,19 @@ mod tests {
             tracked.trade_finalization_stable_polls = 2;
             assert!(!advance_trade_finalization(
                 tracked,
-                now,
-                &iso_z(now),
-                settlement_available,
-                snapshot_changed,
-                truncated,
-                malformed,
-                true,
-                config.trade_finalization_lag_secs,
-                config.trade_finalization_stable_polls,
+                &TradeFinalizationObservation {
+                    now,
+                    retrieved_at: &iso_z(now),
+                    settlement_available,
+                    snapshot_changed,
+                    truncated,
+                    malformed,
+                    was_settled: true,
+                },
+                TradeFinalizationPolicy {
+                    lag_secs: config.trade_finalization_lag_secs,
+                    stable_polls_required: config.trade_finalization_stable_polls,
+                },
             ));
             assert_eq!(tracked.trade_finalization_stable_polls, 0);
             assert!(!tracked.trade_complete);
@@ -4914,15 +4972,19 @@ mod tests {
                 let before_lag = now + TimeDelta::seconds(1_799);
                 assert!(!advance_trade_finalization(
                     tracked,
-                    before_lag,
-                    &iso_z(before_lag),
-                    true,
-                    false,
-                    false,
-                    false,
-                    true,
-                    config.trade_finalization_lag_secs,
-                    config.trade_finalization_stable_polls,
+                    &TradeFinalizationObservation {
+                        now: before_lag,
+                        retrieved_at: &iso_z(before_lag),
+                        settlement_available: true,
+                        snapshot_changed: false,
+                        truncated: false,
+                        malformed: false,
+                        was_settled: true,
+                    },
+                    TradeFinalizationPolicy {
+                        lag_secs: config.trade_finalization_lag_secs,
+                        stable_polls_required: config.trade_finalization_stable_polls,
+                    },
                 ));
                 now + TimeDelta::seconds(config.trade_finalization_lag_secs)
             } else {
@@ -4943,15 +5005,19 @@ mod tests {
                 let tracked = state.markets.get_mut("finalizing").unwrap();
                 tracked.trade_complete = advance_trade_finalization(
                     tracked,
-                    now,
-                    &iso_z(now),
-                    true,
-                    false,
-                    false,
-                    false,
-                    true,
-                    config.trade_finalization_lag_secs,
-                    config.trade_finalization_stable_polls,
+                    &TradeFinalizationObservation {
+                        now,
+                        retrieved_at: &iso_z(now),
+                        settlement_available: true,
+                        snapshot_changed: false,
+                        truncated: false,
+                        malformed: false,
+                        was_settled: true,
+                    },
+                    TradeFinalizationPolicy {
+                        lag_secs: config.trade_finalization_lag_secs,
+                        stable_polls_required: config.trade_finalization_stable_polls,
+                    },
                 );
                 tracked.last_trade_success_at = Some(iso_z(now));
                 assert_eq!(tracked.trade_finalization_stable_polls, stable_poll as u64);
@@ -6175,10 +6241,12 @@ mod tests {
         );
         let updates = trade_updates(
             &CollectorState::default(),
-            "market-1",
-            "condition-1",
-            "BTCUSDT",
-            300,
+            &TradeMarketMeta {
+                market_id: "market-1",
+                condition_id: "condition-1",
+                symbol: "BTCUSDT",
+                market_window_secs: 300,
+            },
             &snapshot,
             now,
         );
@@ -6218,48 +6286,62 @@ mod tests {
         let mut tracked = TrackedMarket::default();
         assert!(!advance_trade_finalization(
             &mut tracked,
-            now,
-            &iso_z(now),
-            true,
-            true,
-            false,
-            false,
-            true,
-            0,
-            2,
+            &TradeFinalizationObservation {
+                now,
+                retrieved_at: &iso_z(now),
+                settlement_available: true,
+                snapshot_changed: true,
+                truncated: false,
+                malformed: false,
+                was_settled: true,
+            },
+            TradeFinalizationPolicy {
+                lag_secs: 0,
+                stable_polls_required: 2,
+            },
         ));
         assert!(!advance_trade_finalization(
             &mut tracked,
-            now,
-            &iso_z(now),
-            true,
-            false,
-            false,
-            false,
-            true,
-            0,
-            2,
+            &TradeFinalizationObservation {
+                now,
+                retrieved_at: &iso_z(now),
+                settlement_available: true,
+                snapshot_changed: false,
+                truncated: false,
+                malformed: false,
+                was_settled: true,
+            },
+            TradeFinalizationPolicy {
+                lag_secs: 0,
+                stable_polls_required: 2,
+            },
         ));
         assert!(advance_trade_finalization(
             &mut tracked,
-            now,
-            &iso_z(now),
-            true,
-            false,
-            false,
-            false,
-            true,
-            0,
-            2,
+            &TradeFinalizationObservation {
+                now,
+                retrieved_at: &iso_z(now),
+                settlement_available: true,
+                snapshot_changed: false,
+                truncated: false,
+                malformed: false,
+                was_settled: true,
+            },
+            TradeFinalizationPolicy {
+                lag_secs: 0,
+                stable_polls_required: 2,
+            },
         ));
 
         let mut state = CollectorState::default();
         let first_batch = trade_updates(
             &state,
-            "market-1",
-            "condition-1",
-            "BTCUSDT",
-            300,
+            &TradeMarketMeta {
+                market_id: "market-1",
+                condition_id: "condition-1",
+                symbol: "BTCUSDT",
+                market_window_secs: 300,
+            },
             &snapshot,
             now,
         );
@@ -6269,10 +6351,12 @@ mod tests {
             .insert("condition-1".to_owned(), snapshot.record_ids.clone());
         assert!(trade_updates(
             &state,
-            "market-1",
-            "condition-1",
-            "BTCUSDT",
-            300,
+            &TradeMarketMeta {
+                market_id: "market-1",
+                condition_id: "condition-1",
+                symbol: "BTCUSDT",
+                market_window_secs: 300,
+            },
             &snapshot,
             now,
         )
@@ -6280,15 +6364,19 @@ mod tests {
         state.recovered_trade_ids.remove("condition-1");
 
         let completion = trade_completion_update(
-            "market-1",
-            "condition-1",
-            "BTCUSDT",
-            300,
+            &TradeMarketMeta {
+                market_id: "market-1",
+                condition_id: "condition-1",
+                symbol: "BTCUSDT",
+                market_window_secs: 300,
+            },
             &snapshot,
             None,
             now,
-            0,
-            2,
+            TradeFinalizationPolicy {
+                lag_secs: 0,
+                stable_polls_required: 2,
+            },
         );
         assert_eq!(completion["trade_count"], snapshot.count());
         assert_eq!(completion["trade_record_ids_sha256"], snapshot.ids_sha256);
@@ -6303,39 +6391,51 @@ mod tests {
         };
         assert!(!advance_trade_finalization(
             &mut tracked,
-            now,
-            &iso_z(now),
-            true,
-            false,
-            false,
-            false,
-            true,
-            1_800,
-            2,
+            &TradeFinalizationObservation {
+                now,
+                retrieved_at: &iso_z(now),
+                settlement_available: true,
+                snapshot_changed: false,
+                truncated: false,
+                malformed: false,
+                was_settled: true,
+            },
+            TradeFinalizationPolicy {
+                lag_secs: 1_800,
+                stable_polls_required: 2,
+            },
         ));
         assert!(advance_trade_finalization(
             &mut tracked,
-            now,
-            &iso_z(now),
-            true,
-            false,
-            false,
-            false,
-            true,
-            1_800,
-            2,
+            &TradeFinalizationObservation {
+                now,
+                retrieved_at: &iso_z(now),
+                settlement_available: true,
+                snapshot_changed: false,
+                truncated: false,
+                malformed: false,
+                was_settled: true,
+            },
+            TradeFinalizationPolicy {
+                lag_secs: 1_800,
+                stable_polls_required: 2,
+            },
         ));
         assert!(!advance_trade_finalization(
             &mut tracked,
-            now,
-            &iso_z(now),
-            true,
-            true,
-            false,
-            false,
-            true,
-            1_800,
-            2,
+            &TradeFinalizationObservation {
+                now,
+                retrieved_at: &iso_z(now),
+                settlement_available: true,
+                snapshot_changed: true,
+                truncated: false,
+                malformed: false,
+                was_settled: true,
+            },
+            TradeFinalizationPolicy {
+                lag_secs: 1_800,
+                stable_polls_required: 2,
+            },
         ));
         assert_eq!(tracked.trade_finalization_stable_polls, 0);
     }
@@ -6351,15 +6451,19 @@ mod tests {
         };
         assert!(!advance_trade_finalization(
             &mut tracked,
-            now,
-            &iso_z(now),
-            false,
-            true,
-            false,
-            false,
-            true,
-            0,
-            1,
+            &TradeFinalizationObservation {
+                now,
+                retrieved_at: &iso_z(now),
+                settlement_available: false,
+                snapshot_changed: true,
+                truncated: false,
+                malformed: false,
+                was_settled: true,
+            },
+            TradeFinalizationPolicy {
+                lag_secs: 0,
+                stable_polls_required: 1,
+            },
         ));
         assert_eq!(
             tracked.last_trade_change_at.as_deref(),
@@ -6377,15 +6481,19 @@ mod tests {
             ids_sha256: trade_record_ids_sha256(["trade-a", "trade-b"]),
         };
         let completion = trade_completion_update(
-            "market-1",
-            "condition-1",
-            "BTCUSDT",
-            300,
+            &TradeMarketMeta {
+                market_id: "market-1",
+                condition_id: "condition-1",
+                symbol: "BTCUSDT",
+                market_window_secs: 300,
+            },
             &snapshot,
             None,
             now,
-            60,
-            2,
+            TradeFinalizationPolicy {
+                lag_secs: 60,
+                stable_polls_required: 2,
+            },
         );
         assert_eq!(completion["kind"], TRADE_COMPLETION_KIND);
         assert_eq!(completion["trade_count"], 2);
@@ -6395,15 +6503,19 @@ mod tests {
         );
         let recovered_ids = BTreeSet::from(["trade-a".to_owned(), "trade-c".to_owned()]);
         let recovered_completion = trade_completion_update(
-            "market-1",
-            "condition-1",
-            "BTCUSDT",
-            300,
+            &TradeMarketMeta {
+                market_id: "market-1",
+                condition_id: "condition-1",
+                symbol: "BTCUSDT",
+                market_window_secs: 300,
+            },
             &snapshot,
             Some(&recovered_ids),
             now,
-            60,
-            2,
+            TradeFinalizationPolicy {
+                lag_secs: 60,
+                stable_polls_required: 2,
+            },
         );
         assert_eq!(recovered_completion["trade_count"], 3);
         assert_eq!(
@@ -7746,10 +7858,12 @@ mod tests {
         assert!(malformed.is_empty());
         assert!(trade_updates(
             &restarted_again.state,
-            "market-1",
-            "condition-1",
-            "BTCUSDT",
-            300,
+            &TradeMarketMeta {
+                market_id: "market-1",
+                condition_id: "condition-1",
+                symbol: "BTCUSDT",
+                market_window_secs: 300,
+            },
             &snapshot,
             trade_recorded_at,
         )

@@ -97,6 +97,10 @@ fn lob_metrics(snapshot: &MarketSnapshot) -> Option<LobMetrics> {
     })
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "live Polymarket recorder stamps Binance unavailable spot tick with wall clock"
+)]
 fn unavailable_spot_ticks(tx: &broadcast::Sender<MarketUpdate>, symbols: &[String]) -> bool {
     let ts = Utc::now();
     symbols.iter().all(|symbol| {

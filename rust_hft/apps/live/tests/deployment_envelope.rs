@@ -1,3 +1,8 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "deployment envelope integration tests construct wall-clock expiry fixtures and temp dirs"
+)]
+
 use alpha_domain::{StrategyBundle, SEALED_HOLDOUT_EVALUATOR_VERSION};
 use chrono::{Duration, Utc};
 use ed25519_dalek::{SigningKey, VerifyingKey};

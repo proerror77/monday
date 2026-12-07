@@ -279,7 +279,13 @@ pub fn audit_archive_index(path: &std::path::Path) -> Result<Value> {
         .err()
         .map(|e| json!(e.to_string()))
         .unwrap_or(Value::Null);
-    report["observed_at"] = json!(chrono::Utc::now().to_rfc3339());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "archive continuity report stamps wall-clock observation time"
+    )]
+    {
+        report["observed_at"] = json!(chrono::Utc::now().to_rfc3339());
+    }
     Ok(report)
 }
 

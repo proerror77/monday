@@ -3,6 +3,7 @@ workspace = "../../../runtime"
 name = "hft-execution-adapter-binance"
 version = "0.1.0"
 edition = "2021"
+rust-version.workspace = true
 description = "Binance 私有WS/REST adapter (實作 ExecutionClient)"
 
 [dependencies]
@@ -26,3 +27,6 @@ default = []
 
 [lib]
 name = "execution_adapter_binance"
+
+[lints]
+workspace = true

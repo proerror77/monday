@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::{Duration, TimeZone, Utc};
+use chrono::{DateTime, Duration, TimeZone, Utc};
 use polymarket_tape_contract::{
     tape_seal_path, POLYMARKET_MARKET_TAPE_DATASET, POLYMARKET_MARKET_TAPE_QUOTE_DEPTH_LEVELS,
     POLYMARKET_MARKET_TAPE_QUOTE_SAMPLE_MS,
@@ -144,7 +144,7 @@ symbols = ["BTCUSDT"]
 
 #[tokio::test]
 async fn clean_recording_and_rotation_emit_seal_verified_by_polymarket_upload() {
-    let now = Utc::now();
+    let now = DateTime::from_timestamp(1_740_000_000, 0).expect("fixed test timestamp");
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("market-updates.ndjson");
 
@@ -292,7 +292,7 @@ async fn clean_recording_and_rotation_emit_seal_verified_by_polymarket_upload() 
 
 #[tokio::test]
 async fn lag_spanning_event_discovered_writes_gap_marker_and_round_trips_upload() {
-    let now = Utc::now();
+    let now = DateTime::from_timestamp(1_740_000_000, 0).expect("fixed test timestamp");
     let (tx, rx) = broadcast::channel(1);
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("market-updates.ndjson");
@@ -400,7 +400,7 @@ async fn lag_spanning_event_discovered_writes_gap_marker_and_round_trips_upload(
 #[tokio::test]
 async fn lag_gap_marker_survives_time_and_size_rotation_and_withholds_seal() {
     for rotate_on_limit in [false, true] {
-        let now = Utc::now();
+        let now = DateTime::from_timestamp(1_740_000_000, 0).expect("fixed test timestamp");
         let (tx, rx) = broadcast::channel(1);
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("market-updates.ndjson");
@@ -508,11 +508,12 @@ async fn gap_marker_write_failure_closes_recorder() {
     .expect("recording feed");
     // A read-only handle forces the mandatory gap marker write to fail on every host.
     feed.writer.as_mut().unwrap().writer = BufWriter::new(File::open(&path).unwrap());
+    let ts = DateTime::from_timestamp(1_740_000_000, 0).expect("fixed test timestamp");
     for price in [dec("100000"), dec("100001")] {
         tx.send(MarketUpdate::SpotPrice {
             symbol: Arc::from("BTCUSDT"),
             price,
-            ts: Utc::now(),
+            ts,
         })
         .unwrap();
     }
@@ -540,11 +541,12 @@ async fn cancelled_lagged_poll_persists_gap_marker_on_graceful_shutdown_and_drop
             &path,
         )
         .expect("recording feed");
+        let ts = DateTime::from_timestamp(1_740_000_000, 0).expect("fixed test timestamp");
         for price in [dec("100000"), dec("100001")] {
             tx.send(MarketUpdate::SpotPrice {
                 symbol: Arc::from("BTCUSDT"),
                 price,
-                ts: Utc::now(),
+                ts,
             })
             .unwrap();
         }

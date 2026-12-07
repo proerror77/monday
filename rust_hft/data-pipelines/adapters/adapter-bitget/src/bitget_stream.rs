@@ -692,6 +692,10 @@ impl MarketStream for BitgetMarketStream {
         Ok(Box::pin(stream))
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Bitget stream health check reports wall-clock heartbeat timestamp"
+    )]
     async fn health(&self) -> ConnectionHealth {
         ConnectionHealth {
             connected: self

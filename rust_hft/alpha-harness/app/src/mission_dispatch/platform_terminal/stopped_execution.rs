@@ -30,6 +30,10 @@ pub(super) fn read(
     read_with(&kubectl_binary(), context, spec, lease, handle)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy research harness wall-clock boundary"
+)]
 fn read_with(
     tool: &Path,
     context: &str,

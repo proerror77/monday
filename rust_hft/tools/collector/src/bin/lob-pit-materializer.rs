@@ -226,6 +226,10 @@ struct RuleObservation {
     triplet: CexArtifactTripletV2,
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "PIT materializer CLI event log stamps wall-clock emission time"
+)]
 fn log_event(event: &str, details: Value) {
     eprintln!(
         "{}",
@@ -561,6 +565,10 @@ fn materialize(args: &Args) -> Result<PublishedMaterialization> {
     );
 
     let revision = source_revision(&source_segments);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "PIT materializer stamps artifact creation wall clock"
+    )]
     let created_at = Utc::now();
     let ingestion_time = datetime_ns(
         source_segments

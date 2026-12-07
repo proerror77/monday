@@ -237,6 +237,10 @@ pub(crate) fn run(args: CampaignStageControllerArgs) -> anyhow::Result<()> {
         std::thread::sleep(Duration::from_secs(delay));
     }
 }
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy research harness wall-clock boundary"
+)]
 fn iteration(args: &CampaignStageControllerArgs) -> anyhow::Result<&'static str> {
     // Reopen the existing ledger and current key projection for every boundary.
     let loaded = load(args)?;
@@ -594,6 +598,10 @@ struct CancellationIntent {
     /// Empty response fields are deliberately invalid as completed ledger evidence.
     planned: alpha_store::campaign_ledger::CampaignDispatchCancellationV1,
 }
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy research harness wall-clock boundary"
+)]
 fn cancel_bound_job(
     args: &CampaignStageControllerArgs,
     loaded: &Loaded,
@@ -819,6 +827,10 @@ fn validate_cancelled_terminal(
 mod tests {
     use super::*;
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn stage_controller_cancelled_terminal_accepts_only_attested_deadline_change() {
         let request = crate::mission_campaign::market_encoder::request_tests::request();
         let name = "alpha-campaign-cancellation-test";

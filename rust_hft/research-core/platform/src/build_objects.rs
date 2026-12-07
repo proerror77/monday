@@ -144,6 +144,10 @@ pub(crate) struct SignedTransport {
     client: reqwest::Client,
 }
 impl SignedTransport {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "control-plane wall-clock boundary"
+    )]
     pub(crate) fn from_file(
         config: &OssLocation,
         path: &Path,
@@ -161,6 +165,10 @@ impl SignedTransport {
                 .client(timeout, true)?,
         })
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "control-plane wall-clock boundary"
+    )]
     fn request(
         &self,
         method: reqwest::Method,
@@ -388,6 +396,10 @@ mod build_reader_tests {
         assert_eq!(encode("v+/="), "v%2B%2F%3D");
     }
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "control-plane wall-clock boundary"
+    )]
     fn release_oss_requests_bind_scope_role_version_and_overwrite_header() {
         let prefix = format!("research/builds/{}/", "a".repeat(64));
         let mut oss = SignedTransport {
@@ -493,6 +505,10 @@ mod build_reader_tests {
             endpoint: "https://fixture.oss-ap-northeast-1.aliyuncs.com/".into(),
         }
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "control-plane wall-clock boundary"
+    )]
     fn session(build: &BuildArtifact) -> Session {
         Session {
             access_key_id: "fixture-id".into(),
@@ -507,6 +523,10 @@ mod build_reader_tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "control-plane wall-clock boundary"
+    )]
     fn build_reader_requires_current_private_readonly_projection() -> Result<()> {
         let dir = tempfile::tempdir()?;
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;

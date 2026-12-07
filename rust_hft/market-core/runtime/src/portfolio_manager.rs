@@ -1,6 +1,6 @@
 use risk::{PortfolioBudgetIndex, PortfolioBudgetSpec};
 
-use crate::system_builder::{PortfolioSpec, StrategyConfig};
+use crate::system_builder::{PortfolioSpec, RuntimeStrategyConfig};
 
 pub use risk::PortfolioBudgetRiskManager;
 
@@ -16,7 +16,7 @@ pub(crate) fn to_budget_specs(definitions: &[PortfolioSpec]) -> Vec<PortfolioBud
         .collect()
 }
 
-pub(crate) fn to_strategy_names(strategies: &[StrategyConfig]) -> Vec<String> {
+pub(crate) fn to_strategy_names(strategies: &[RuntimeStrategyConfig]) -> Vec<String> {
     strategies.iter().map(|s| s.name.clone()).collect()
 }
 
@@ -28,7 +28,7 @@ pub struct PortfolioManager {
 }
 
 impl PortfolioManager {
-    pub fn new(definitions: Vec<PortfolioSpec>, strategies: &[StrategyConfig]) -> Self {
+    pub fn new(definitions: Vec<PortfolioSpec>, strategies: &[RuntimeStrategyConfig]) -> Self {
         let index = PortfolioBudgetIndex::new(
             to_budget_specs(&definitions),
             &to_strategy_names(strategies),
@@ -83,13 +83,15 @@ mod tests {
         );
         let intent = |strategy: &str| {
             ports::OrderIntent::crypto_spot(
-                Symbol::new("BTCUSDT"),
-                Side::Buy,
-                Quantity(Decimal::from(60)),
-                OrderType::Limit,
-                Some(Price(Decimal::ONE)),
-                TimeInForce::GTC,
-                strategy.to_string(),
+                ports::OrderIntentSpec {
+                    symbol: Symbol::new("BTCUSDT"),
+                    side: Side::Buy,
+                    quantity: Quantity(Decimal::from(60)),
+                    order_type: OrderType::Limit,
+                    price: Some(Price(Decimal::ONE)),
+                    time_in_force: TimeInForce::GTC,
+                    strategy_id: strategy.to_string(),
+                },
                 Some(VenueId::BINANCE),
             )
         };
