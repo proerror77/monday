@@ -2594,7 +2594,7 @@ mod tests {
             read_json(&root.join(".github/scripts/research-release-products.json"))?;
         let mut compilation = inputs();
         compilation.recipes = serde_json::from_value(catalog["recipes"].clone())?;
-        for workspace in ["prediction-markets", "research-core/platform"] {
+        for workspace in ["prediction-markets", "research-core/platform", "runtime"] {
             compilation
                 .locks
                 .insert(format!("{workspace}/Cargo.lock"), "e".repeat(64));
