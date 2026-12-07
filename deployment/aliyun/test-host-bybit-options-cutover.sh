@@ -8,7 +8,9 @@ SOURCE="$SCRIPT_DIR/host-bybit-options-cutover.sh"
 export PATH="/opt/homebrew/opt/coreutils/libexec/gnubin:$PATH"
 fixture=$(mktemp -d); fixture=$(cd "$fixture" && pwd -P)
 trap 'rm -rf -- "$fixture"' EXIT
-for fn in render_unit atomic_install atomic_symlink install_deployment rendered_unit_sha \
+# shellcheck disable=SC1091
+. "$SCRIPT_DIR/cutover-common-lib.sh"
+for fn in render_unit install_deployment rendered_unit_sha \
   mask_transition_units production_is_fail_closed bybit_path_sync bybit_immutable_json \
   bybit_file_fingerprint bybit_pid_writes_file bybit_no_writer preflight_active_segments \
   resume_units_inactive resume_failed_state_matches admit_resume_rollback orphan_locations_match_inventory \

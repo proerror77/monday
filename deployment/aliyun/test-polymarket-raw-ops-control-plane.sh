@@ -16,6 +16,7 @@ readonly GATE="$SCRIPT_DIR/polymarket-raw-ops-shadow-gate.sh"
 readonly GATE_CONTROL="$SCRIPT_DIR/polymarket-raw-ops-gate-control.sh"
 readonly GATE_UNIT="$SCRIPT_DIR/polymarket-raw-ops-gate@.service"
 readonly CUTOVER="$SCRIPT_DIR/polymarket-raw-ops-cutover.sh"
+readonly COMMON_LIB="$SCRIPT_DIR/polymarket-raw-ops-common-lib.sh"
 readonly WATCHDOG="$SCRIPT_DIR/polymarket-market-tape-upload-watchdog.sh"
 readonly WATCHDOG_TIMER_FILE="$SCRIPT_DIR/polymarket-market-tape-upload-watchdog.timer"
 readonly WORKFLOW="$SCRIPT_DIR/../../.github/workflows/acr-publish.yml"
@@ -62,7 +63,9 @@ join_shell_continuations() {
   }' "$1"
 }
 
-shellcheck "$GATE" "$GATE_CONTROL" "$CUTOVER" "$WATCHDOG" "$0"
+shellcheck "$GATE" "$GATE_CONTROL" "$CUTOVER" "$COMMON_LIB" "$WATCHDOG" "$0"
+grep -Fq 'source "$POLYMARKET_COMMON_LIB"' "$GATE"
+grep -Fq 'source "$POLYMARKET_COMMON_LIB"' "$CUTOVER"
 grep -Fxq 'OnActiveSec=2min' "$WATCHDOG_TIMER_FILE"
 if grep -Fq 'OnBootSec=' "$WATCHDOG_TIMER_FILE"; then
   printf 'watchdog timer must schedule from each activation, not only from boot\n' >&2
@@ -842,7 +845,8 @@ recovery_binding_contract="$supervisor_tmp/recovery-binding-contract.sh"
 {
   sed -n '/^verify_recovery_binding() {$/,/^}$/p' "$GATE"
   sed -n '/^verify_recovery_admission() {$/,/^}$/p' "$GATE"
-  sed -n '/^verify_no_restart_after_cursor() {$/,/^}$/p' "$GATE"
+  sed -n '/^verify_no_restart_after_cursor() {$/,/^}$/p' "$COMMON_LIB"
+  sed -n '/^verify_contained_recovery_unit_state() {$/,/^}$/p' "$COMMON_LIB"
   sed -n '/^verify_contained_recovery_baseline() {$/,/^}$/p' "$GATE"
 } >"$recovery_binding_contract"
 (
@@ -2277,10 +2281,11 @@ grep -Fq 'verify_gate_terminal_receipt() {' "$terminal_receipt_verifier" || {
 (
 release_manifest_verifier="$tmp_dir/verify-release-manifest.sh"
 sed -n \
+  -e '/^polymarket_verify_file() {$/,/^}$/p' \
   -e '/^release_control_assets() {$/,/^}$/p' \
   -e '/^verify_release_manifest() {$/,/^}$/p' \
   -e '/^verify_release_binding() {$/,/^}$/p' \
-  -e '/^verify_control_release() {$/,/^}$/p' "$GATE" \
+  -e '/^verify_control_release() {$/,/^}$/p' "$COMMON_LIB" \
   >"$release_manifest_verifier"
 readonly RELEASE_MANIFEST_SCHEMA=monday.polymarket_raw_ops_release.v1
 readonly RELEASE_MANIFEST="$tmp_dir/polymarket-raw-ops-release.json"
@@ -2964,21 +2969,19 @@ sed -n '/^  elif \[\[ \$baseline_mode == rust_bootstrap \]\]; then$/,/^  fi$/p' 
 )
 
 # The long shadow observation must not start when the production cutover target
-# already contains state that the promotion path will reject. Keep the same
-# read-only contract in both scripts so the Gate and final cutover cannot drift.
-gate_cutover_target_contract=$(sed -n \
-  '/^verify_cutover_target_preflight() {$/,/^}$/p' "$GATE")
-cutover_target_contract=$(sed -n \
-  '/^verify_cutover_target_preflight() {$/,/^}$/p' "$CUTOVER")
-[[ -n $gate_cutover_target_contract \
-  && $gate_cutover_target_contract == "$cutover_target_contract" ]] || {
-  printf 'shadow and cutover target preflight contracts are missing or differ\n' >&2
+# already contains state that the promotion path will reject. Both scripts
+# source the single shared contract from polymarket-raw-ops-common-lib.sh so
+# the Gate and final cutover cannot drift.
+shared_cutover_target_contract=$(sed -n \
+  '/^verify_cutover_target_preflight() {$/,/^}$/p' "$COMMON_LIB")
+[[ -n $shared_cutover_target_contract ]] || {
+  printf 'shared shadow/cutover target preflight contract is missing\n' >&2
   exit 1
 }
 cutover_target_contract_file="$tmp_dir/cutover-target-preflight.sh"
-sed -n '/^release_control_assets() {$/,/^}$/p' "$GATE" \
+sed -n '/^release_control_assets() {$/,/^}$/p' "$COMMON_LIB" \
   >"$cutover_target_contract_file"
-printf '%s\n' "$gate_cutover_target_contract" >>"$cutover_target_contract_file"
+printf '%s\n' "$shared_cutover_target_contract" >>"$cutover_target_contract_file"
 gate_cutover_target_line=$(grep -n '^verify_cutover_target_preflight ' "$GATE" \
   | cut -d: -f1)
 gate_shadow_start_line=$(grep -n '^systemctl start "$shadow_unit"$' "$GATE" \
@@ -3196,17 +3199,14 @@ cutover_transition_line=$(grep -n '^transition_started=true$' "$CUTOVER" \
 # failure clocks into Rust's 180-second stale window. The read-only admission
 # contract is shared by Gate and cutover; only the stopped legacy transition
 # may apply the atomic transform.
-gate_state_handoff_contract=$(sed -n \
-  '/^verify_legacy_state_handoff_preflight() {$/,/^}$/p' "$GATE")
-cutover_state_handoff_contract=$(sed -n \
-  '/^verify_legacy_state_handoff_preflight() {$/,/^}$/p' "$CUTOVER")
-[[ -n $gate_state_handoff_contract \
-  && $gate_state_handoff_contract == "$cutover_state_handoff_contract" ]] || {
-  printf 'Gate and cutover legacy-state handoff preflight contracts differ\n' >&2
+shared_state_handoff_contract=$(sed -n \
+  '/^verify_legacy_state_handoff_preflight() {$/,/^}$/p' "$COMMON_LIB")
+[[ -n $shared_state_handoff_contract ]] || {
+  printf 'shared legacy-state handoff preflight contract is missing\n' >&2
   exit 1
 }
 state_handoff_contract_file="$tmp_dir/legacy-state-handoff.sh"
-printf '%s\n' "$cutover_state_handoff_contract" >"$state_handoff_contract_file"
+printf '%s\n' "$shared_state_handoff_contract" >"$state_handoff_contract_file"
 sed -n '/^apply_legacy_state_handoff() {$/,/^}$/p' "$CUTOVER" \
   >>"$state_handoff_contract_file"
 grep -Fq 'apply_legacy_state_handoff() {' "$state_handoff_contract_file" || {
@@ -3464,24 +3464,17 @@ grep -Fq 'remove_snapshotted_control_files "$rollback_dir/state.json"' "$CUTOVER
 # stat/direct-directory doubles so these macOS-hosted tests cover Linux ownership
 # semantics without requiring local root-owned fixtures.
 root_chain_contract="$tmp_dir/root-chain-contract.sh"
-gate_root_chain_contract=$(sed -n \
+shared_root_chain_contract=$(sed -n \
   -e '/^valid_absolute_path() {$/,/^}$/p' \
   -e '/^secure_root_directory() {$/,/^}$/p' \
   -e '/^secure_root_chain() {$/,/^}$/p' \
   -e '/^secure_root_chain_or_absent() {$/,/^}$/p' \
-  -e '/^secure_collector_directory() {$/,/^}$/p' "$GATE")
-cutover_root_chain_contract=$(sed -n \
-  -e '/^valid_absolute_path() {$/,/^}$/p' \
-  -e '/^secure_root_directory() {$/,/^}$/p' \
-  -e '/^secure_root_chain() {$/,/^}$/p' \
-  -e '/^secure_root_chain_or_absent() {$/,/^}$/p' \
-  -e '/^secure_collector_directory() {$/,/^}$/p' "$CUTOVER")
-[[ -n $gate_root_chain_contract \
-  && $gate_root_chain_contract == "$cutover_root_chain_contract" ]] || {
-  printf 'shadow and cutover trusted-directory contracts differ\n' >&2
+  -e '/^secure_collector_directory() {$/,/^}$/p' "$COMMON_LIB")
+[[ -n $shared_root_chain_contract ]] || {
+  printf 'shared trusted-directory contracts are missing\n' >&2
   exit 1
 }
-printf '%s\n' "$gate_root_chain_contract" >"$root_chain_contract"
+printf '%s\n' "$shared_root_chain_contract" >"$root_chain_contract"
 (
   mock_root_uid=0
   mock_root_mode=755
@@ -3548,21 +3541,18 @@ printf '%s\n' "$gate_root_chain_contract" >"$root_chain_contract"
 # Exercise the journal cursor/restart detector with deterministic journal JSON.
 # Both release scripts must carry the exact same implementation so one behavior
 # test covers the code that guards both the shadow stop and production cutover.
-cutover_journal_contract=$(sed -n \
+shared_journal_contract=$(sed -n \
   -e '/^journal_cursor() {$/,/^}$/p' \
-  -e '/^verify_no_restart_after_cursor() {$/,/^}$/p' "$CUTOVER")
-gate_journal_contract=$(sed -n \
-  -e '/^journal_cursor() {$/,/^}$/p' \
-  -e '/^verify_no_restart_after_cursor() {$/,/^}$/p' "$GATE")
-[[ -n $cutover_journal_contract \
-  && $cutover_journal_contract == "$gate_journal_contract" ]] || {
-  printf 'shadow and cutover journal restart guards are missing or differ\n' >&2
+  -e '/^verify_no_restart_after_cursor() {$/,/^}$/p' "$COMMON_LIB")
+[[ -n $shared_journal_contract ]] || {
+  printf 'shared journal restart guards are missing\n' >&2
   exit 1
 }
-grep -Fq 'verify_no_restart_after_cursor "$LEGACY_UNIT" "$journal_cursor" ""' "$GATE"
-grep -Fq 'verify_no_restart_after_cursor "$COLLECTOR_UNIT" "$journal_cursor" ""' "$CUTOVER"
+grep -Fq 'verify_no_restart_after_cursor "$collector_unit" "$journal_cursor" ""' "$COMMON_LIB"
+grep -Fq 'verify_contained_recovery_unit_state "$expected" "$LEGACY_UNIT"' "$GATE"
+grep -Fq 'verify_contained_recovery_unit_state "$baseline" "$COLLECTOR_UNIT"' "$CUTOVER"
 journal_contract="$tmp_dir/journal-contract.sh"
-printf '%s\n' "$cutover_journal_contract" >"$journal_contract"
+printf '%s\n' "$shared_journal_contract" >"$journal_contract"
 # shellcheck source=/dev/null
 source "$journal_contract"
 
@@ -7251,10 +7241,10 @@ parity_line=$(grep -n '"$release_binary" "${parity_args\[@\]}"' "$GATE" \
 grep -Fq '[[ $shadow_thawed_state == running ]]' "$GATE"
 grep -Fq 'runuser -u hftcollector -- env HOME=/var/lib/hft-collector' "$GATE"
 finalizer_path_contract="$tmp_dir/finalizer-path-contract.sh"
-sed -n \
-  -e '/^valid_absolute_path() {$/,/^}$/p' \
-  -e '/^valid_finalized_reference_tape_path() {$/,/^}$/p' "$GATE" \
-  >"$finalizer_path_contract"
+{
+  sed -n '/^valid_absolute_path() {$/,/^}$/p' "$COMMON_LIB"
+  sed -n '/^valid_finalized_reference_tape_path() {$/,/^}$/p' "$GATE"
+} >"$finalizer_path_contract"
 # shellcheck disable=SC1090
 source "$finalizer_path_contract"
 finalizer_spool="$tmp_dir/finalizer-spool"
@@ -7273,7 +7263,7 @@ if valid_finalized_reference_tape_path "$nested_finalized" "$finalizer_spool"; t
 fi
 
 validator_functions="$tmp_dir/control-group-validator.sh"
-sed -n '/^valid_absolute_path() {$/,/^}$/p' "$GATE" >"$validator_functions"
+sed -n '/^valid_absolute_path() {$/,/^}$/p' "$COMMON_LIB" >"$validator_functions"
 sed -n '/^valid_shadow_control_group() {$/,/^}$/p' "$GATE" >>"$validator_functions"
 grep -Fq 'valid_absolute_path()' "$validator_functions"
 grep -Fq 'valid_shadow_control_group()' "$validator_functions"
@@ -8033,24 +8023,21 @@ extract_array_assets() {
     "/^[[:space:]]*readonly -a $array_name=(\$/,/^[[:space:]]*)\$/p" "$file" \
     | sed '1d;$d;s/^[[:space:]]*//'
 }
-gate_unit_assets=$(extract_array_assets UNIT_ASSETS "$GATE")
-cutover_unit_assets=$(extract_array_assets UNIT_ASSETS "$CUTOVER")
-[[ -n $gate_unit_assets && $gate_unit_assets == "$cutover_unit_assets" ]] || {
-  printf 'Gate and cutover governed unit lists differ\n' >&2
+shared_unit_assets=$(extract_array_assets UNIT_ASSETS "$COMMON_LIB")
+[[ -n $shared_unit_assets ]] || {
+  printf 'Shared governed unit list is missing\n' >&2
   exit 1
 }
 for watchdog_unit in polymarket-market-tape-upload-watchdog.service \
   polymarket-market-tape-upload-watchdog.timer; do
-  grep -Fxq "$watchdog_unit" <<<"$cutover_unit_assets" || {
+  grep -Fxq "$watchdog_unit" <<<"$shared_unit_assets" || {
     printf 'Polymarket governed unit list omits %s\n' "$watchdog_unit" >&2
     exit 1
   }
 done
-gate_baseline_unit_assets=$(extract_array_assets BASELINE_UNIT_ASSETS "$GATE")
-cutover_baseline_unit_assets=$(extract_array_assets BASELINE_UNIT_ASSETS "$CUTOVER")
-[[ -n $gate_baseline_unit_assets \
-  && $gate_baseline_unit_assets == "$cutover_baseline_unit_assets" ]] || {
-  printf 'Gate and cutover baseline unit lists differ\n' >&2
+shared_baseline_unit_assets=$(extract_array_assets BASELINE_UNIT_ASSETS "$COMMON_LIB")
+[[ -n $shared_baseline_unit_assets ]] || {
+  printf 'Shared baseline unit list is missing\n' >&2
   exit 1
 }
 if grep -Fq 'polymarket-market-tape-upload-watchdog.' \
@@ -8172,12 +8159,15 @@ grep -Fxq "readonly MARKET_UPLOAD_EXEC=\"$constant_market_exec\"" "$CUTOVER" || 
 }
 
 upload_unit_functions="$tmp_dir/upload-unit-functions.sh"
-awk '
-  /^effective_exec_argv\(\) \{$/ || /^verify_effective_unit\(\) \{$/ \
-    || /^unit_exec_start\(\) \{$/ || /^verify_upload_units\(\) \{$/ { copy=1 }
-  copy {print}
-  copy && /^\}$/ {copy=0}
-' "$CUTOVER" >"$upload_unit_functions"
+{
+  sed -n '/^effective_exec_argv() {$/,/^}$/p' "$COMMON_LIB"
+  awk '
+    /^verify_effective_unit\(\) \{$/ \
+      || /^unit_exec_start\(\) \{$/ || /^verify_upload_units\(\) \{$/ { copy=1 }
+    copy {print}
+    copy && /^\}$/ {copy=0}
+  ' "$CUTOVER"
+} >"$upload_unit_functions"
 for extracted in effective_exec_argv verify_effective_unit unit_exec_start \
   verify_upload_units; do
   grep -q "^$extracted() {" "$upload_unit_functions" || {

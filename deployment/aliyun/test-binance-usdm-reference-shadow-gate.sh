@@ -171,7 +171,8 @@ for asset in \
   binance-usdm-reference-upload.service \
   binance-usdm-reference-upload.timer \
   binance-usdm-reference-upload.env \
-  binance-usdm-reference-cutover.sh; do
+  binance-usdm-reference-cutover.sh \
+  cutover-common-lib.sh; do
   grep -Fq "$asset" <<<"$reference_production_assets"
   [[ -f $script_dir/$asset ]] || {
     printf 'reference production asset is missing: %s\n' "$asset" >&2

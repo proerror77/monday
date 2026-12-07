@@ -6,6 +6,7 @@ export LC_ALL=C
 SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd)
 readonly SCRIPT_DIR
 readonly CUTOVER="$SCRIPT_DIR/polymarket-raw-ops-cutover.sh"
+readonly COMMON_LIB="$SCRIPT_DIR/polymarket-raw-ops-common-lib.sh"
 
 if command -v gsha256sum >/dev/null 2>&1; then
   sha256sum() { command gsha256sum "$@"; }
@@ -27,20 +28,25 @@ for command in awk basename cat chmod cmp cp find grep id jq ln mkdir mktemp mv 
   }
 done
 
-shellcheck "$CUTOVER" "$0"
+shellcheck "$CUTOVER" "$COMMON_LIB" "$0"
 tmp_dir=$(mktemp -d)
 trap 'rm -rf -- "$tmp_dir"' EXIT
 
 contract="$tmp_dir/stage-contract.sh"
-sed -n \
-  -e '/^readonly RELEASE_MANIFEST_SCHEMA=/p' \
-  -e '/^readonly -a BUNDLE_ASSETS=(/,/^)/p' \
-  -e '/^readonly -a STAGE_ARTIFACT_ASSETS=(/,/^)/p' \
-  -e '/^bundle_sha256() {$/,/^}/p' \
-  -e '/^verify_release_manifest() {$/,/^}/p' \
-  -e '/^verify_release_binding() {$/,/^}/p' \
-  -e '/^stage_release() ($/,/^)/p' \
-  "$CUTOVER" >"$contract"
+{
+  sed -n \
+    -e '/^readonly RELEASE_MANIFEST_SCHEMA=/p' \
+    -e '/^readonly -a BUNDLE_ASSETS=(/,/^)/p' \
+    -e '/^readonly -a STAGE_ARTIFACT_ASSETS=(/,/^)/p' \
+    -e '/^stage_release() ($/,/^)/p' \
+    "$CUTOVER"
+  sed -n \
+    -e '/^polymarket_verify_file() {$/,/^}/p' \
+    -e '/^bundle_sha256() {$/,/^}/p' \
+    -e '/^verify_release_manifest() {$/,/^}/p' \
+    -e '/^verify_release_binding() {$/,/^}/p' \
+    "$COMMON_LIB"
+} >"$contract"
 
 test_uid=$(id -u)
 stat_uid() { stat -c %u "$1" 2>/dev/null || stat -f %u "$1"; }

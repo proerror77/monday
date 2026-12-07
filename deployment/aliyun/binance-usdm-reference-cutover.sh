@@ -17,12 +17,16 @@ if [[ $# -ne 2 || ! $1 =~ ^[A-Fa-f0-9]{64}$ \
   exit 2
 fi
 
-for command in awk chmod cmp date dirname env find flock grep id install jq ln mkdir mountpoint mv readlink rm runuser sha256sum sleep stat systemctl tr wc; do
-  if ! command -v "$command" >/dev/null 2>&1; then
-    printf 'missing required command: %s\n' "$command" >&2
-    exit 2
-  fi
-done
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+CUTOVER_COMMON_LIB="$SCRIPT_DIR/cutover-common-lib.sh"
+if [[ ! -f $CUTOVER_COMMON_LIB || -L $CUTOVER_COMMON_LIB ]]; then
+  printf 'missing direct cutover-common-lib.sh: %s\n' "$CUTOVER_COMMON_LIB" >&2
+  exit 2
+fi
+# shellcheck disable=SC1090
+source "$CUTOVER_COMMON_LIB"
+
+cutover_require_commands awk chmod cmp date dirname env find flock grep id install jq ln mkdir mountpoint mv readlink rm runuser sha256sum sleep stat systemctl tr wc
 
 CANDIDATE_SHA256=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
 CONTROLLER=$2
@@ -36,10 +40,6 @@ CANDIDATE_DEPLOYMENT="$CANDIDATE_RELEASE/deployment"
 GATE_POLICY="$CANDIDATE_DEPLOYMENT/binance-usdm-reference-shadow-gate-policy.jq"
 PRODUCTION_MANIFEST="$CANDIDATE_RELEASE/binance-usdm-reference-production-control-assets.sha256"
 GATE_ROOT=/data/monday/evidence/binance-usdm-reference-shadow-gates
-GATE_BUNDLE_DIR=
-GATE_DIR=
-GATE_JSON=
-GATE_MARKER=
 DEPLOYMENT_BUNDLE_SHA256=
 DEPLOYMENT_SOURCE_REVISION=
 COLLECTOR_LINK=/opt/monday/bin/binance-usdm-reference-collector
@@ -68,6 +68,7 @@ DEPLOYMENT_ASSETS=(
   binance-usdm-reference-upload.timer
   binance-usdm-reference-upload.env
   binance-usdm-reference-cutover.sh
+  cutover-common-lib.sh
 )
 DRAIN_ENV_KEYS=(
   OSS_BUCKET
@@ -94,23 +95,8 @@ if [[ ! -d /data || -L /data ]] || ! mountpoint -q /data; then
   exit 1
 fi
 
-path_is_direct_or_absent() {
-  local path=$1 resolved
-  [[ -e $path || -L $path ]] || return 0
-  [[ -d $path && ! -L $path ]] || return 1
-  resolved=$(readlink -f -- "$path") || return 1
-  [[ $resolved == "$path" ]]
-}
-
-for path in /data/monday /data/monday/evidence "$EVIDENCE_ROOT"; do
-  if ! path_is_direct_or_absent "$path"; then
-    printf 'evidence path contains a symlink: %s\n' "$path" >&2
-    exit 1
-  fi
-done
-install -d -m 0750 "$EVIDENCE_ROOT"
-mkdir -m 0750 -- "$EVIDENCE_DIR" \
-  || { printf 'refusing to reuse cutover evidence directory: %s\n' "$EVIDENCE_DIR" >&2; exit 1; }
+cutover_prepare_evidence_roots "$EVIDENCE_ROOT"
+cutover_create_evidence_dir "$EVIDENCE_DIR"
 
 STEP=preflight
 RESULT=preflight
@@ -127,21 +113,6 @@ OLD_RELEASE_SHA256=
 OLD_UPLOADER_SHA256=
 ROLLBACK_ASSETS_SHA256=
 CANDIDATE_MAY_HAVE_WRITTEN=0
-
-fail() {
-  FAILURE_REASON=$*
-  printf '%s\n' "$FAILURE_REASON" >&2
-  exit 1
-}
-
-secure_regular_file() {
-  local path=$1 mode owner
-  [[ -f $path && ! -L $path ]] || fail "required regular file is missing or a symlink: $path"
-  owner=$(stat -c %u -- "$path")
-  mode=$(stat -c %a -- "$path")
-  [[ $owner == 0 ]] || fail "required file is not root-owned: $path"
-  (( (8#$mode & 022) == 0 )) || fail "required file is group/world writable: $path"
-}
 
 validate_old_release_uploader() {
   local old_release="$RELEASE_ROOT/$OLD_RELEASE_SHA256" sidecar uploader_entry expected_sha256
@@ -173,11 +144,7 @@ env_value() {
 }
 
 require_env_value() {
-  local file=$1 key=$2 expected=$3 actual
-  if ! actual=$(env_value "$file" "$key"); then
-    fail "$file must contain exactly one $key setting"
-  fi
-  [[ $actual == "$expected" ]] || fail "$file has unsafe $key=$actual (expected $expected)"
+  cutover_require_env_value env_value "$1" "$2" "$3" setting
 }
 
 validate_upload_env() {
@@ -225,13 +192,6 @@ validate_deployment() {
     || fail 'candidate cutover script drifted inside the deployment bundle'
 }
 
-atomic_install() {
-  local mode=$1 source=$2 destination=$3 temporary
-  temporary="${destination}.new.$$"
-  install -m "$mode" "$source" "$temporary" || return 1
-  mv -Tf "$temporary" "$destination" || return 1
-}
-
 install_deployment() {
   local directory=$1
   install -d -m 0755 /etc/systemd/system || return 1
@@ -246,21 +206,6 @@ install_deployment() {
     /etc/monday/binance-usdm-reference-upload.env || return 1
 }
 
-atomic_symlink() {
-  local target=$1 link=$2 temporary
-  temporary="${link}.new.$$"
-  rm -f "$temporary" || return 1
-  ln -s "$target" "$temporary" || return 1
-  mv -Tf "$temporary" "$link" || return 1
-}
-
-canonical_spool_paths_safe() {
-  local path
-  for path in /data/monday /data/monday/spool "$CANONICAL_SPOOL"; do
-    path_is_direct_or_absent "$path" || return 1
-  done
-}
-
 lake_artifacts() {
   canonical_spool_paths_safe || return 1
   [[ -d $CANONICAL_SPOOL/lake ]] || return 0
@@ -268,12 +213,7 @@ lake_artifacts() {
 }
 
 require_empty_lake() {
-  local remaining
-  remaining=$(lake_artifacts) || return 1
-  if [[ -n $remaining ]]; then
-    printf '%s\n' "$remaining" >&2
-    return 1
-  fi
+  cutover_require_empty_artifacts lake_artifacts
 }
 
 quarantine_reference_staging() {
@@ -440,10 +380,9 @@ wait_for_release_health() {
 }
 
 copy_health_evidence() {
-  local label=$1 source="$CANONICAL_SPOOL/health.json"
-  if [[ -f $source && ! -L $source ]]; then
-    install -m 0640 "$source" "$EVIDENCE_DIR/$label-health.json"
-  fi
+  local label=$1
+  cutover_copy_regular_evidence "$CANONICAL_SPOOL/health.json" \
+    "$EVIDENCE_DIR/$label-health.json"
 }
 
 production_is_fail_closed() {
@@ -566,36 +505,10 @@ rollback_after_failure() {
   copy_health_evidence rollback
 }
 
-on_error() {
-  local rc=$?
-  if [[ -z $FAILURE_REASON ]]; then
-    FAILURE_REASON="command failed with exit $rc during $STEP: $BASH_COMMAND"
-  fi
-}
-
-on_exit() {
-  local rc=$?
-  trap - EXIT ERR
-  set +e
-  if (( SUCCESS == 0 )); then
-    RESULT=failed
-    if (( TRANSITION_STARTED )); then
-      rollback_after_failure
-    fi
-    if write_evidence; then
-      printf 'cutover failed; evidence: %s/cutover.json\n' "$EVIDENCE_DIR" >&2
-    else
-      printf 'cutover failed and evidence could not be written under %s\n' "$EVIDENCE_DIR" >&2
-    fi
-  fi
-  exit "$rc"
-}
-
 trap on_error ERR
-trap on_exit EXIT
+trap cutover_on_exit EXIT
 
-script_dir=$(cd -- "$(dirname -- "$0")" && pwd -P)
-[[ $script_dir == "$CANDIDATE_DEPLOYMENT" ]] \
+[[ $SCRIPT_DIR == "$CANDIDATE_DEPLOYMENT" ]] \
   || fail 'cutover runner is outside the candidate deployment bundle'
 
 STEP=validate-candidate-release
@@ -655,37 +568,9 @@ validate_deployment "$CANDIDATE_DEPLOYMENT"
 id hftcollector >/dev/null 2>&1 || fail 'service account hftcollector is missing'
 
 STEP=validate-shadow-gate
-GATE_BUNDLE_DIR="$GATE_ROOT/$CANDIDATE_SHA256/$DEPLOYMENT_BUNDLE_SHA256"
-for path in "$GATE_ROOT" "$GATE_ROOT/$CANDIDATE_SHA256" "$GATE_BUNDLE_DIR" \
-  "$GATE_BUNDLE_DIR/runs"; do
-  path_is_direct_or_absent "$path" || fail "shadow gate path contains a symlink: $path"
-done
-shopt -s nullglob
-gate_markers=("$GATE_BUNDLE_DIR"/runs/*/PASSED.sha256)
-shopt -u nullglob
-(( ${#gate_markers[@]} == 1 )) \
-  || fail "expected exactly one immutable passed shadow gate, found ${#gate_markers[@]}"
-GATE_MARKER=${gate_markers[0]}
-GATE_DIR=${GATE_MARKER%/*}
-GATE_JSON="$GATE_DIR/gate.json"
-path_is_direct_or_absent "$GATE_DIR" \
-  || fail "shadow gate run path contains a symlink: $GATE_DIR"
-secure_regular_file "$GATE_JSON"
-secure_regular_file "$GATE_MARKER"
-[[ $(wc -l < "$GATE_MARKER") -eq 1 ]] || fail 'PASSED.sha256 must contain exactly one entry'
-marker_entry=$(<"$GATE_MARKER")
-[[ $marker_entry =~ ^[A-Fa-f0-9]{64}[[:space:]]+gate\.json$ ]] \
-  || fail 'PASSED.sha256 must contain only the gate.json SHA-256 entry'
-(cd "$GATE_DIR" && sha256sum --check --strict PASSED.sha256)
-jq -e \
-  --arg candidate_sha256 "$CANDIDATE_SHA256" \
-  --arg deployment_bundle_sha256 "$DEPLOYMENT_BUNDLE_SHA256" \
-  --arg deployment_source_revision "$DEPLOYMENT_SOURCE_REVISION" \
-  -f "$GATE_POLICY" "$GATE_JSON" >/dev/null \
-  || fail 'candidate shadow gate does not meet production thresholds'
-install -d -m 0750 "$EVIDENCE_DIR/shadow-gate"
-install -m 0640 "$GATE_JSON" "$EVIDENCE_DIR/shadow-gate/gate.json"
-install -m 0640 "$GATE_MARKER" "$EVIDENCE_DIR/shadow-gate/PASSED.sha256"
+cutover_verify_shadow_gate "$GATE_ROOT" "$CANDIDATE_SHA256" \
+  "$DEPLOYMENT_BUNDLE_SHA256" "$DEPLOYMENT_SOURCE_REVISION" "$GATE_POLICY" \
+  "$EVIDENCE_DIR"
 
 STEP=validate-host-state
 canonical_spool_paths_safe || fail 'canonical spool path contains a symlink or escapes /data'
@@ -727,6 +612,7 @@ else
 fi
 
 STEP=stop-production
+# shellcheck disable=SC2034 # Consumed by cutover_on_exit in cutover-common-lib.sh.
 TRANSITION_STARTED=1
 if [[ $OLD_MODE == upgrade ]]; then
   systemctl disable "$COLLECTOR_UNIT" "$UPLOAD_TIMER"
@@ -815,10 +701,9 @@ STEP=write-cutover-evidence
 RESULT=passed
 ROLLBACK_RESULT=not-needed
 write_evidence
-cutover_sha=$(sha256sum "$EVIDENCE_DIR/cutover.json" | awk '{print $1}')
-(set -C; printf '%s  cutover.json\n' "$cutover_sha" >"$EVIDENCE_DIR/PASSED.sha256") \
+cutover_write_sha256_marker "$EVIDENCE_DIR" cutover.json PASSED.sha256 0640 \
   || fail 'could not publish immutable PASSED marker'
-chmod 0640 "$EVIDENCE_DIR/PASSED.sha256"
+# shellcheck disable=SC2034 # Consumed by cutover_on_exit in cutover-common-lib.sh.
 SUCCESS=1
 trap - EXIT ERR
 printf 'USD-M reference cutover passed: %s\nEvidence: %s/cutover.json\n' \
