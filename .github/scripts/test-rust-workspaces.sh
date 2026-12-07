@@ -206,20 +206,42 @@ fi
 for features in formula-strategy,binance full; do
   cargo tree --manifest-path "$root/rust_hft/runtime/Cargo.toml" -p hft-live \
     --no-default-features --features "$features" --locked --edges normal --prefix none >"$work/live.tree"
-  if grep -E '^(alpha-(domain|engine|store|onnx-evaluator|harness) |burn(-[a-z-]+)? |hft-(collector|research-manifest|research-platform|research-ml) )' "$work/live.tree"; then
-    echo 'live imports research manifest, control, evaluation or training' >&2; exit 1
+  if grep -E '^(alpha-(domain|engine|store|onnx-evaluator|harness) |burn(-[a-z-]+)? |hft-(collector|foundry-seam|research-manifest|research-platform|research-ml) )' "$work/live.tree"; then
+    echo 'live imports research manifest, foundry seam, control, evaluation or training' >&2; exit 1
   fi
 done
-# Production Dockerfile.trading profile and default hft-runtime must stay free of research manifest and external DB clients.
+# Production Dockerfile.trading profile and default hft-runtime must stay free of research manifest, foundry seam, and external DB clients.
 cargo tree --manifest-path "$root/rust_hft/runtime/Cargo.toml" -p hft-live \
   --features grpc,polymarket --locked --edges normal --prefix none >"$work/live-prod.tree"
-if grep -E '^(hft-research-manifest |clickhouse |redis |alpha-(domain|engine|store|onnx-evaluator|harness) |burn(-[a-z-]+)? |hft-(collector|research-platform|research-ml) )' "$work/live-prod.tree"; then
-  echo 'production hft-live profile imports research manifest, ClickHouse, Redis, or research stacks' >&2; exit 1
+if grep -E '^(hft-(foundry-seam|research-manifest) |clickhouse |redis |alpha-(domain|engine|store|onnx-evaluator|harness) |burn(-[a-z-]+)? |hft-(collector|research-platform|research-ml) )' "$work/live-prod.tree"; then
+  echo 'production hft-live profile imports foundry seam, research manifest, ClickHouse, Redis, or research stacks' >&2; exit 1
 fi
 cargo tree --manifest-path "$root/rust_hft/runtime/Cargo.toml" -p hft-runtime \
   --locked --edges normal --prefix none >"$work/runtime-default.tree"
-if grep -E '^(hft-research-manifest |clickhouse |redis )' "$work/runtime-default.tree"; then
-  echo 'default hft-runtime imports research manifest, ClickHouse, or Redis' >&2; exit 1
+if grep -E '^(hft-(foundry-seam|research-manifest) |clickhouse |redis )' "$work/runtime-default.tree"; then
+  echo 'default hft-runtime imports foundry seam, research manifest, ClickHouse, or Redis' >&2; exit 1
+fi
+# ADR-0005 & §7.3: no live hot-path crate may ever depend on hft-foundry-seam,
+# and hft-foundry-seam must remain strictly external (zero engine/execution adapters).
+for hotpath_pkg in \
+  hft-engine \
+  hft-runtime \
+  hft-risk \
+  hft-oms-core \
+  hft-portfolio-core \
+  hft-execution \
+  hft-strategy-formula \
+  hft-strategy-probability-reversal; do
+  cargo tree --manifest-path "$root/rust_hft/runtime/Cargo.toml" -p "$hotpath_pkg" \
+    --locked --edges normal --prefix none >"$work/hotpath-${hotpath_pkg}.tree"
+  if grep -E '^hft-foundry-seam ' "$work/hotpath-${hotpath_pkg}.tree"; then
+    echo "live hot-path crate $hotpath_pkg must never depend on hft-foundry-seam (ADR-0005)" >&2; exit 1
+  fi
+done
+cargo tree --manifest-path "$root/rust_hft/runtime/Cargo.toml" -p hft-foundry-seam \
+  --locked --edges normal --prefix none >"$work/foundry-seam.tree"
+if grep -E '^(hft-(live|engine|runtime|execution|execution-adapter-[a-z-]+) |alpha-(domain|engine|harness|store|onnx-evaluator) |burn(-[a-z-]+)? )' "$work/foundry-seam.tree"; then
+  echo 'hft-foundry-seam must remain strictly external to hft-live, engine, execution adapters, and alpha-harness' >&2; exit 1
 fi
 # Depth acquisition and book sequencing must not compile the order-loop engine.
 for selection in 'data-pipelines/Cargo.toml hft-collector' 'data-pipelines/Cargo.toml hft-binance-md' 'shared/Cargo.toml hft-binance-depth'; do
