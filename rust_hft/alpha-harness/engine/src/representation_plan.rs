@@ -116,7 +116,9 @@ fn implementation_sources(tool: RepresentationToolV1) -> Vec<(&'static str, &'st
         source!("label_precheck.rs"),
         source!("model_metrics.rs"),
         source!("../../../research-core/materializer/src/bin/lob-pit-materializer.rs"),
-        source!("../../../research-core/materializer/src/bin/lob-pit-materializer/market_encoder.rs"),
+        source!(
+            "../../../research-core/materializer/src/bin/lob-pit-materializer/market_encoder.rs"
+        ),
         source!("../../../market-core/core/src/book_features.rs"),
         source!("../../../market-core/core/src/lib.rs"),
         source!("../../../data-pipelines/core/src/lib.rs"),
