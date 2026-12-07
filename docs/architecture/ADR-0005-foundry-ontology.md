@@ -5,7 +5,7 @@
 - **Scope:** Where Monday's Ontology is defined, stored and served. This record changes
   no research, governance, risk, execution or release behavior.
 - **Supersedes:** [ADR-0004](ADR-0004-monday-v3-palantir-ontology-architecture.md) and its
-  [migration plan](../plans/2026-12-02-monday-v3-ontology-migration.md).
+  retired 2026-12-02 migration plan (removed from the working tree; recoverable in Git history).
 - **Preserves:** ADR-0001 without the ADR-0004 amendments, ADR-0002, ADR-0003, and every
   holdout, signing, risk and execution invariant.
 
@@ -97,7 +97,7 @@ No arrow returns from MDN Foundry to Monday. `hft-live` never depends on MDN Fou
 | 4 | `rust_hft/shared/ontology-schema` | No dependent crate remains | Pending |
 
 Do not remove `hft_control.proto`, the gRPC operator control from #1460, or `agent_api.rs`.
-They are not Ontology code. Keep the historical ADR and plan as records.
+They are not Ontology code. Keep the superseded ADR-0004 tombstone as a record; the retired migration plan remains in Git history.
 
 ## Consequences
 
