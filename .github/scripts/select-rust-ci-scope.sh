@@ -54,11 +54,6 @@ select_owning_package() {
   [[ ,$owning_packages, == *,$package,* ]] || owning_packages=${owning_packages:+$owning_packages,}$package
 }
 
-select_prediction_tools() {
-  select_owning_package hft-prediction-research-worker
-  select_owning_package hft-prediction-research-operator
-}
-
 select_security_job() {
   local job=$1
   [[ ,$security_jobs, == *,$job,* ]] || security_jobs=${security_jobs:+$security_jobs,}$job
@@ -139,19 +134,20 @@ select_all_rust_ci_jobs() {
 }
 
 select_all_ploy_jobs() {
-  select_prediction_tools
-  research_product=$(bash "$products" merge "$research_product" "${1:-all}")
-  research_image_relevant=true
+  local product=${1:-all}
+  if [[ $product != none ]]; then
+    research_product=$(bash "$products" merge "$research_product" "$product")
+    research_image_relevant=true
+    select_job ploy/research-image-binaries
+    select_job ploy/research-image-smoke
+  fi
   [[ $event == pull_request ]] && select_job ploy/commit-hygiene
-  select_job ploy/research-image-binaries
-  select_job ploy/research-image-smoke
   select_job ploy/rust-format
   select_job ploy/safety-scans
   select_job ploy/audit
   select_job ploy/rust-runner-lean
   select_job ploy/rust-runner-full
   select_job ploy/rust-market-data
-  select_job ploy/rust-research-heavy
 }
 
 select_research_image_jobs() {
@@ -178,7 +174,6 @@ select_main_research_image_jobs() {
 }
 
 select_all_rust_validation() {
-  select_prediction_tools
   loop=true
   loop_packages=alpha-domain,alpha-store,alpha-engine,alpha-harness,hft-cex-research-worker,hft-research-ml,hft-search-kernel
   handoff=true
@@ -512,7 +507,11 @@ for path in "${paths[@]}"; do
       continue
       ;;
     rust_hft/deployment/docker/Dockerfile.prediction-research)
-      select_research_image_jobs prediction-runner
+      if git -C "$repo_root" ls-files --error-unmatch -- "$path" >/dev/null 2>&1; then
+        printf 'retired prediction-research Dockerfile remains tracked: %s\n' "$path" >&2
+        exit 2
+      fi
+      select_job ci/ci-contracts
       continue
       ;;
     deployment/aliyun/research/Dockerfile.campaign-cycle-controller)
@@ -557,9 +556,14 @@ for path in "${paths[@]}"; do
       select_all_ploy_jobs
       continue
       ;;
-    rust_hft/prediction-markets/ploy-frontend/*)
+    rust_hft/prediction-markets/ploy-frontend/*|\
+    rust_hft/prediction-markets/crates/ploy-research/*|\
+    rust_hft/prediction-markets/crates/research-worker/*|\
+    rust_hft/prediction-markets/crates/research-operator/*|\
+    rust_hft/prediction-markets/crates/ploy-feed-loaders/*|\
+    rust_hft/prediction-markets/migrations/*)
       if git -C "$repo_root" ls-files --error-unmatch -- "$path" >/dev/null 2>&1; then
-        printf 'retired frontend path remains tracked: %s\n' "$path" >&2
+        printf 'retired prediction-markets path remains tracked: %s\n' "$path" >&2
         exit 2
       fi
       [[ $event == pull_request ]] && select_job ploy/commit-hygiene
@@ -585,7 +589,7 @@ for path in "${paths[@]}"; do
         lock_packages=$(jq -cn --argjson prior "$lock_packages" --argjson names "$narrowed" --arg workspace "${path%/Cargo.lock}" '$prior + [$names[] | {name:.,workspace:$workspace}]')
         needs_metadata=true
       elif [[ $path == rust_hft/prediction-markets/Cargo.lock ]]; then
-        select_all_ploy_jobs prediction-runner
+        select_all_ploy_jobs none
       else
         select_all
         select_all_rust_ci_jobs
@@ -594,12 +598,11 @@ for path in "${paths[@]}"; do
       continue
       ;;
     rust_hft/prediction-markets/Cargo.toml)
-      select_all_ploy_jobs prediction-runner
+      select_all_ploy_jobs none
       select_job ci/research-foundation
       continue
       ;;
     rust_hft/prediction-markets/*/Cargo.toml)
-      select_research_image_jobs prediction-runner
       select_job ploy/audit
       needs_metadata=true
       ;;
@@ -670,7 +673,11 @@ for path in "${paths[@]}"; do
       continue
       ;;
     .github/scripts/run-prediction-research-contracts.sh)
-      select_job ploy/rust-research-heavy
+      if git -C "$repo_root" ls-files --error-unmatch -- "$path" >/dev/null 2>&1; then
+        printf 'retired prediction-research contract script remains tracked: %s\n' "$path" >&2
+        exit 2
+      fi
+      select_job ci/ci-contracts
       select_job ploy/workflow-lint
       continue
       ;;
@@ -757,8 +764,6 @@ for path in "${paths[@]}"; do
       select_job ci/ci-contracts
       select_job ploy/workflow-lint
       select_job ploy/sqlx-cli-equivalence
-      select_job ploy/rust-market-data
-      select_job ploy/rust-research-heavy
       [[ $event == pull_request ]] && select_job ploy/commit-hygiene
       continue
       ;;
@@ -943,7 +948,7 @@ while IFS=$'\t' read -r lock_package lock_workspace; do
   # deliberately skipped by ordinary ownership, so preserve their broad lane.
   if [[ $(jq length <<<"$manifests") != 1 || $lock_package == rust-hft-workspace || $lock_package == ploy ]]; then
     if [[ $lock_workspace == rust_hft/prediction-markets ]]; then
-      select_all_ploy_jobs
+      select_all_ploy_jobs none
     else
       select_all
       select_all_rust_ci_jobs
@@ -1012,12 +1017,12 @@ for path in "${paths[@]}"; do
     fi
   done
   if [[ $owner == ploy ]]; then
-    select_all_ploy_jobs
+    select_all_ploy_jobs none
     continue
   fi
   if [[ -z $owner || $owner == rust-hft-workspace ]]; then
     if [[ $path == rust_hft/prediction-markets/* ]]; then
-      select_all_ploy_jobs
+      select_all_ploy_jobs none
     else
       select_all
       select_all_rust_ci_jobs
@@ -1148,12 +1153,7 @@ select_job_if_affected ploy/rust-runner-lean ploy-strategy-bundles ploy-market-d
 select_job_if_affected ploy/rust-runner-full new-ploy-runner ploy-runner-host \
   ploy-strategy-runtime ploy-strategy-bundles
 select_job_if_affected ploy/rust-market-data ploy-market-data
-select_job_if_affected ploy/rust-research-heavy ploy-feed-loaders ploy-research ploy-market-data
 
-if is_production_affected ploy-research || is_production_affected hft-prediction-research-worker || is_production_affected hft-prediction-research-operator; then
-  research_product=$(bash "$products" merge "$research_product" prediction-runner)
-  research_image_relevant=true
-fi
 if is_production_affected hft-cex-data-preparation || is_production_affected hft-collector || is_production_affected alpha-harness || is_production_affected hft-cex-research-worker || is_production_affected hft-backtest; then
   research_product=$(bash "$products" merge "$research_product" cex-runner)
   research_image_relevant=true
@@ -1177,11 +1177,5 @@ while IFS= read -r package; do
     select_owning_package "$package"
   fi
 done <<<"$direct_root_packages"
-# These thin Prediction tools have no package tests in the existing PLOY lanes.
-# Include affected consumers of shared artifacts/dispatch IO, not only files
-# directly owned by the tools. cargo-scoped resolves each selected workspace.
-for package in hft-prediction-research-worker hft-prediction-research-operator; do
-  if is_affected "$package"; then select_owning_package "$package"; fi
-done
 
 emit

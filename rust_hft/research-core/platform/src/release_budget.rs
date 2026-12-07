@@ -108,7 +108,7 @@ impl Envelope {
         );
         ensure!(
             !self.allocations.is_empty()
-                && self.allocations.len() <= 3
+                && self.allocations.len() <= 2
                 && self
                     .allocations
                     .windows(2)
@@ -120,10 +120,7 @@ impl Envelope {
             let product = &allocation.product;
             let limits = &allocation.limits;
             ensure!(
-                matches!(
-                    product.as_str(),
-                    "cex-runner" | "controller" | "prediction-runner"
-                ) && limits.requests > 0,
+                matches!(product.as_str(), "cex-runner" | "controller") && limits.requests > 0,
                 "unknown or empty product budget"
             );
             sum = sum.checked_add(*limits)?;
@@ -937,11 +934,7 @@ pub(crate) mod tests {
     fn budget_actual_catalogue_counts_and_aggregate_are_finite() -> Result<()> {
         let mut aggregate = Limits::default();
         let mut alloc = Vec::new();
-        for (p, b, e, calls) in [
-            ("cex-runner", 5, 8, 78),
-            ("controller", 1, 1, 21),
-            ("prediction-runner", 3, 5, 51),
-        ] {
+        for (p, b, e, calls) in [("cex-runner", 5, 8, 78), ("controller", 1, 1, 21)] {
             let (binding, inventory, envelope) = fixture(p, b, e);
             inventory.validate(&binding)?;
             let limits = inventory.publication_limits()?;
@@ -956,7 +949,7 @@ pub(crate) mod tests {
         let (binding, _, mut envelope) = fixture("controller", 1, 1);
         envelope.allocations = alloc;
         envelope.limits = aggregate;
-        assert_eq!(aggregate.requests, 150);
+        assert_eq!(aggregate.requests, 99);
         envelope.validate(&binding, now()?)?;
         envelope.limits.requests -= 1;
         assert!(envelope.validate(&binding, now()?).is_err());

@@ -84,7 +84,7 @@ jq -r --arg repo "$GITHUB_REPOSITORY" '
     .path==".github/workflows/acr-publish.yml" and (.event=="workflow_run" or .event=="workflow_dispatch") and
     .status=="completed")] | sort_by(.id) | reverse |
   .[] | [.id,.run_attempt,.head_sha,.conclusion] | @tsv' "$work/runs.json" >"$work/runs.tsv"
-baseline='{"cex-runner":"BOOTSTRAP","controller":"BOOTSTRAP","prediction-runner":"BOOTSTRAP"}'
+baseline='{"cex-runner":"BOOTSTRAP","controller":"BOOTSTRAP"}'
 while IFS=$'\t' read -r run attempt source conclusion; do
   [[ $run =~ ^[1-9][0-9]*$ && $attempt =~ ^[1-9][0-9]*$ && $source =~ ^[0-9a-f]{40}$ ]] || exit 1
   git merge-base --is-ancestor "$migration" "$source" || continue
@@ -102,7 +102,10 @@ while IFS=$'\t' read -r run attempt source conclusion; do
           (.name | startswith("Research products published")))] |
         if length==0 then "none" elif length!=1 then error("ambiguous publication marker") else .[0].name |
           capture("^Research products published \\[(?<products>[a-z,-]+)\\] \\((?<source>[0-9a-f]{40})\\)$") |
-          if .source == $source then .products else error("publication marker source mismatch") end end' "$work/jobs.json")
+          if .source == $source then
+            (.products | split(",") | map(select(. == "cex-runner" or . == "controller")) | sort | join(",")) |
+            if length == 0 then "none" else . end
+          else error("publication marker source mismatch") end end' "$work/jobs.json")
     fi
     if [[ $mode == images ]]; then
       delivered=$(jq -er '
@@ -111,7 +114,7 @@ while IFS=$'\t' read -r run attempt source conclusion; do
           [$jobs[] | select(.status=="completed" and .conclusion=="success") | .name |
             if .=="Publish OCI research-runner" then "cex-runner"
             elif .=="Publish OCI campaign-cycle-controller" then "controller"
-            elif .=="Publish OCI prediction-research-runner" then "prediction-runner"
+            elif .=="Publish OCI prediction-research-runner" then empty
             else error("unknown OCI product") end] | sort | join(",") end' "$work/jobs.json")
       [[ -z $delivered ]] || marker=$(bash "$(dirname "$0")/research-release-products.sh" merge "$marker" "$delivered")
     fi

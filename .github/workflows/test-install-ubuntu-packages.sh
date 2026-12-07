@@ -113,14 +113,13 @@ grep -F 'rm -rf -- ' "$test_root/install-failing-calls" >/dev/null
 ci_workflow="$repo_root/.github/workflows/ci.yml"
 ploy_workflow="$repo_root/.github/workflows/ploy-ci.yml"
 [[ "$(grep -cF 'install-ubuntu-packages.sh' "$ci_workflow")" == 6 ]]
-[[ "$(grep -cF 'install-ubuntu-packages.sh' "$ploy_workflow")" == 5 ]]
+[[ "$(grep -cF 'install-ubuntu-packages.sh' "$ploy_workflow")" == 4 ]]
 if grep -nF 'sudo apt-get update' "$ci_workflow" "$ploy_workflow"; then
   echo "host workflow still uses the ambient apt source list" >&2
   exit 1
 fi
 # The two digest-pinned Debian builders install from their container sources.
 [[ "$(grep -cE '^[[:space:]]+apt-get update$' "$ploy_workflow")" == 2 ]]
-grep -F 'install-ubuntu-packages.sh" pkg-config libssl-dev libpq-dev clang lld' "$ploy_workflow" >/dev/null
 grep -F 'install-ubuntu-packages.sh" pkg-config libssl-dev clang lld' "$ploy_workflow" >/dev/null
 grep -F 'install-ubuntu-packages.sh" clang mold protobuf-compiler' "$ci_workflow" >/dev/null
 grep -F 'install-ubuntu-packages.sh" shellcheck' "$ci_workflow" >/dev/null

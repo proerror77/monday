@@ -4,7 +4,7 @@ def require($condition; $message): if $condition then . else error($message) end
 def inventory($selection):
   . as $catalog |
   require(.schema == "monday.research-products.v2" and (.products|type)=="object" and
-    (.products|keys)==["cex-runner","controller","prediction-runner"] and
+    (.products|keys)==["cex-runner","controller"] and
     (.recipes|type)=="array"; "unrecognized research catalog") |
   [$selection|split(",")[]] as $selected |
   require(($selected|length)>0 and ($selected|sort|unique)==$selected and
@@ -116,7 +116,7 @@ def operating_allocation:
     $p.publisher_workflow==".github/workflows/acr-publish.yml" and $p.currency=="CNY" and
     $p.price_model==.pricing.model and $p.storage_hours==$storage_hours and
     ($p.products|type)=="array" and ($p.products|sort|unique)==$p.products and
-    ($p.products|length)>0 and all($p.products[]; .=="cex-runner" or .=="controller" or .=="prediction-runner") and
+    ($p.products|length)>0 and all($p.products[]; .=="cex-runner" or .=="controller") and
     all(.products[]; . as $product | $p.products|index($product)); "operating scope or price model differs") |
   require(($p.history_anchor_run_id|integer(1;9007199254740991)) and
     ($p.history_anchor_run_number|integer(1;9007199254740991)) and $p.history_retention_required==true;

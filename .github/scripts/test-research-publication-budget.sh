@@ -6,13 +6,13 @@ root=$(cd "$script_dir/../.." && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 real_source_sha=$(git -C "$root" rev-parse HEAD)
-products=cex-runner,controller,prediction-runner
+products=cex-runner,controller
 bash "$script_dir/research-publication-budget.sh" estimate "$real_source_sha" "$products" 744 "$work/real-estimate.json"
 jq -e '
  .basis=="catalog-static-upper-bound" and .source_archive.bytes>0 and
- [.allocations[].executable_count]==[8,1,5] and [.allocations[].build_count]==[5,1,3] and
- [.allocations[].native_requests]==[78,21,51] and
- .total.object_count==44 and .total.oss_requests==138 and .total.native_requests==150 and
+ [.allocations[].executable_count]==[8,1] and [.allocations[].build_count]==[5,1] and
+ [.allocations[].native_requests]==[78,21] and
+ .total.object_count==29 and .total.oss_requests==91 and .total.native_requests==99 and
  .total.request_body_bytes==(.allocations|map(.request_body_bytes)|add) and
  .total.response_body_bytes==(.allocations|map(.response_body_bytes)|add) and
  .pricing.estimated_micro_cny==(.pricing.request_micro_cny+.pricing.egress_micro_cny+.pricing.storage_micro_cny) and
@@ -58,7 +58,7 @@ run_admit() {
 run_admit "$work/policy.json"
 jq -e '.admission.single_run and .admission.publisher_run_id==456 and .admission.publisher_run_number==123' \
   "$work/admission.json" >/dev/null
-jq -e '.schema=="monday.oss-publication-budget.v1" and .limits.requests==150 and
+jq -e '.schema=="monday.oss-publication-budget.v1" and .limits.requests==99 and
  .publisher_run_id==456 and .publisher_run_attempt==1 and .expires_at_ms==1791684000000 and
  .publication_namespaces==["research/builds/","research/sources/"] and
  .limits.requests==(.allocations|map(.limits.requests)|add) and

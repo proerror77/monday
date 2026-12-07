@@ -1,23 +1,12 @@
 #!/usr/bin/env bash
-# Run market-data contracts against this job's migrated PostgreSQL service.
+# Run market-data contracts for the slim live-recorder prediction-markets workspace.
 set -euo pipefail
 SECONDS=0
 cd "$(dirname "$0")/../../rust_hft/prediction-markets"
-: "${DATABASE_URL:?ephemeral PostgreSQL URL required}"
-: "${PLOY_TEST_DATABASE_URL:?ephemeral PostgreSQL test URL required}"
-: "${SQLX_CLI_VERSION:?pinned SQLx CLI version required}"
-[[ $(sqlx --version) == "sqlx-cli $SQLX_CLI_VERSION" ]] || { echo 'pinned SQLx CLI is not prepared' >&2; exit 2; }
 
 cargo check --locked -p ploy-market-data --features live --lib
 cargo test --locked -p ploy-market-data --features live --lib
-
-sqlx migrate run
-
-# Reuse the live lib test above. Missing or renamed tests must fail this lane.
-pg_test=diagnostics::tests::postgres_diagnostics_runs_against_migrated_schema
-cargo test --locked -p ploy-market-data --features live --lib -- --ignored --list \
-  | grep -Fx "$pg_test: test"
-cargo test --locked -p ploy-market-data --features live --lib "$pg_test" -- --ignored --exact
+cargo test --locked -p ploy-market-data --features audit --lib --examples
 
 echo "### Rust market-data ops lane" >> "$GITHUB_STEP_SUMMARY"
 echo "Elapsed seconds: ${SECONDS}" >> "$GITHUB_STEP_SUMMARY"

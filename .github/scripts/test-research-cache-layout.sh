@@ -85,7 +85,7 @@ native_fixture_locks
 export MONDAY_NATIVE_CALLS="$work/native-calls"
 bash "$compat_repo/.github/scripts/research-release-products.sh" recipes all | jq -s . >"$work/native-recipes.json"
 ruby "$compat_repo/.github/scripts/research-native-dependency-inputs.rb" "$compat_repo" "$work/native-recipes.json" >"$work/native-deduplicated.json"
-[[ $(wc -l <"$MONDAY_NATIVE_CALLS") -eq 4 ]]
+[[ $(wc -l <"$MONDAY_NATIVE_CALLS") -eq 2 ]]
 # Running each recipe separately is the prior behavior and identity oracle.
 : >"$work/native-separate.jsonl"
 while IFS= read -r recipe; do
@@ -101,7 +101,7 @@ jq '[.[0], (.[0] + {features:"extra"}), (.[1] + {features:"extra"}), .[0]]' "$wo
 ruby "$compat_repo/.github/scripts/research-native-dependency-inputs.rb" "$compat_repo" "$work/native-features.json" >/dev/null
 [[ $(wc -l <"$MONDAY_NATIVE_CALLS") -eq 3 ]]
 unset MONDAY_NATIVE_CALLS
-printf 'PASS: native metadata resolves four distinct commands instead of eight recipes; identity matches separate resolution\n'
+printf 'PASS: native metadata resolves two distinct commands instead of five recipes; identity matches separate resolution\n'
 cp "$compat_repo/rust_hft/research-core/Cargo.lock" "$work/original-fixture-lock"
 fixture_inputs >"$work/full.json"
 cp "$work/full.json" "$work/full-before.json"
@@ -228,7 +228,7 @@ for update in '.recipes[0].features="changed-feature"' '.recipes[0].package="cha
 done
 # all -> subset changes exact coverage, never GitHub cache paths or compatibility.
 bash "$compat_helper" cache-paths "$work/full.json" >"$work/cache-paths"
-for product in all cex-runner controller prediction-runner; do
+for product in all cex-runner controller; do
   fixture_inputs "$product" >"$work/changed.json"
   # Controller programs are now a subset of CEX programs. An identical union
   # has identical compilation inputs; product identity is bound by its artifact.
@@ -242,7 +242,7 @@ for product in all cex-runner controller prediction-runner; do
   cmp "$work/cache-paths" "$work/changed-paths"
   cmp <(jq -Sc .recipes "$work/changed.json") <(bash "$root/.github/scripts/research-release-products.sh" recipes "$product" | jq -Scs .)
 done
-[[ $(grep -c '/rust_hft/target/' "$work/cache-paths") == 4 ]]
+[[ $(grep -c '/rust_hft/target/' "$work/cache-paths") == 3 ]]
 if grep -q '/cargo/bin\|/.cargo/bin' "$work/cache-paths"; then echo 'tool executables entered cache paths' >&2; exit 1; fi
 printf 'fn source_only_fixture() {}\n' >"$compat_repo/rust_hft/alpha-harness/app/source.rs"
 fixture_inputs >"$work/source-only.json"
@@ -275,17 +275,14 @@ for path in research-core/Cargo.toml workspaces.json; do
   check_identity_change reuse
   cp "$work/root-before" "$compat_repo/rust_hft/$path"
 done
-cp "$compat_repo/rust_hft/prediction-markets/Cargo.toml" "$work/unselected-before"
-printf '\n[profile.release.build-override]\nopt-level=1\n' >>"$compat_repo/rust_hft/prediction-markets/Cargo.toml"
-fixture_inputs >"$work/changed.json"
-check_identity_change isolate
-cp "$work/unselected-before" "$compat_repo/rust_hft/prediction-markets/Cargo.toml"
-# Profiles outside the four cached research owners remain unrelated.
-cp "$compat_repo/rust_hft/runtime/Cargo.toml" "$work/runtime-before"
-printf '\n[profile.release.build-override]\nopt-level=1\n' >>"$compat_repo/rust_hft/runtime/Cargo.toml"
-fixture_inputs >"$work/changed.json"
-check_identity_change reuse
-cp "$work/runtime-before" "$compat_repo/rust_hft/runtime/Cargo.toml"
+# Profiles outside the three cached research owners remain unrelated.
+for unrelated_manifest in prediction-markets/Cargo.toml runtime/Cargo.toml; do
+  cp "$compat_repo/rust_hft/$unrelated_manifest" "$work/unrelated-before"
+  printf '\n[profile.release.build-override]\nopt-level=1\n' >>"$compat_repo/rust_hft/$unrelated_manifest"
+  fixture_inputs >"$work/changed.json"
+  check_identity_change reuse
+  cp "$work/unrelated-before" "$compat_repo/rust_hft/$unrelated_manifest"
+done
 cp "$compat_repo/rust_hft/workspaces.json" "$work/registry-before"
 jq '(.workspaces[]|select(.manifest=="research-core/platform/Cargo.toml")|.id)="changed-control"' "$work/registry-before" >"$compat_repo/rust_hft/workspaces.json"
 fixture_inputs >"$work/changed.json"
@@ -375,7 +372,7 @@ bash "$helper" workspaces "$work/inputs" >"$work/layout"
 ruby -rpathname - "$root" "$work/layout" <<'RUBY'
 root, file = ARGV
 pairs = File.readlines(file).grep(/ -> /).map { |line| line.strip.split(' -> ') }
-abort 'expected three image recipe workspaces' unless pairs.length == 3
+abort 'expected two image recipe workspaces' unless pairs.length == 2
 paths = pairs.map { |source, target| Pathname.new("#{root}/#{source}/#{target}").cleanpath.to_s }
 abort 'shared/nested target could be cleaned twice' unless paths.uniq == paths && paths.none? { |p| paths.any? { |q| p != q && p.start_with?("#{q}/") } }
 RUBY
@@ -401,7 +398,7 @@ jq -n --arg root "$FIXTURE/repo" --argjson extra "$extra" '{packages:([
 ] else [] end)}'
 MOCK
 chmod +x "$work/bin/cargo"
-for id in data-pipelines prediction-markets research-core research-core--platform; do
+for id in data-pipelines research-core research-core--platform; do
   profile="$work/repo/rust_hft/target/$id/x86_64-unknown-linux-gnu/release"
   mkdir -p "$profile/"{build,.fingerprint,deps,incremental}
   mkdir -p "$work/repo/rust_hft/target/$id/tmp" "$work/repo/rust_hft/target/$id/x86_64-unknown-linux-gnu/tmp"
@@ -439,16 +436,15 @@ for id in data-pipelines prediction-markets research-core research-core--platfor
   printf 'external dependency bytes\n' >"$profile/deps/libdata_encoding-hash.rlib"
   printf 'external build output' >"$profile/build/data-encoding-hash/out/dependency.o"
 done
-bash "$root/.github/scripts/research-release-products.sh" recipes prediction-runner | jq -s '{recipes:.}' >"$work/subset-inputs"
+bash "$root/.github/scripts/research-release-products.sh" recipes controller | jq -s '{recipes:.}' >"$work/subset-inputs"
 FIXTURE="$work" PATH="$work/bin:$PATH" bash "$work/repo/.github/scripts/research-cache-layout.sh" cleanup "$work/subset-inputs"
 expected_metadata_calls=$(jq -s '.[0].recipes + [.[1]] | length' \
   "$root/.github/scripts/research-release-products.json" \
   "$root/.github/scripts/research-release-tools.json")
 [[ $(grep -vc -- '--no-deps' "$work/metadata-calls") == "$expected_metadata_calls" ]]
-grep -q -- '--features ploy-research/db' "$work/metadata-calls"
 grep -q -- '--features hft-research-platform/publisher' "$work/metadata-calls"
 if grep -q -- '--all-features' "$work/metadata-calls"; then echo 'cleanup used a feature union' >&2; exit 1; fi
-for id in data-pipelines prediction-markets research-core research-core--platform; do
+for id in data-pipelines research-core research-core--platform; do
   profile="$work/repo/rust_hft/target/$id/x86_64-unknown-linux-gnu/release"
   [[ ! -e $work/repo/rust_hft/target/$id/tmp && ! -e $work/repo/rust_hft/target/$id/x86_64-unknown-linux-gnu/tmp ]]
   [[ -f $profile/build/libduckdb-sys-native/out/native.o && -f $profile/deps/liblibduckdb_sys-hash.rlib ]]

@@ -42,8 +42,8 @@ jq -n '
   };
   {trust:{schema:1,repository:"fixture/repo",producer_workflow_path:".github/workflows/acr-publish.yml",keys:{fixture:("a" * 64)}},
    key_id:"fixture",builder_image:("fixture/builder@sha256:" + ("b" * 64)),
-   image_repositories:{"cex-runner":"fixture/cex","prediction-runner":"fixture/prediction",controller:"fixture/controller"},
-   oss_by_product:{"cex-runner":oss("cex"),"prediction-runner":oss("prediction"),controller:oss("controller")}}
+   image_repositories:{"cex-runner":"fixture/cex",controller:"fixture/controller"},
+   oss_by_product:{"cex-runner":oss("cex"),controller:oss("controller")}}
 ' >"$tmp_dir/public-policy.json"
 run_public_policy() {
   local policy=$1 product=$2 mode=${3:-check-public-policy}
@@ -71,7 +71,7 @@ reject_public_policy() {
   test ! -s "$tmp_dir/public-policy.out"
   assert_public_policy_is_offline
 }
-for product in cex-runner prediction-runner controller; do
+for product in cex-runner controller; do
   run_public_policy "$tmp_dir/public-policy.json" "$product"
   grep -Fq 'native signing, OIDC and TLS validation remain required' "$tmp_dir/public-policy.out"
   assert_public_policy_is_offline
@@ -398,15 +398,15 @@ abort 'controller verifier is not used by publication' unless controller.fetch('
 complete=acr.fetch('jobs').fetch('research-release-complete')
 abort 'completion marker can bypass failed publication' unless complete.fetch('needs').include?('publish') && complete.fetch('if').include?("needs.publish.result == 'success'")
 RUBY
-for publish_target in all research-runner prediction-research-runner campaign-cycle-controller research-products; do
+for publish_target in all research-runner campaign-cycle-controller research-products; do
   : >"$tmp_dir/matrix-output"
-  TARGET="$publish_target" PUBLISHED_PRODUCTS=controller,prediction-runner GITHUB_OUTPUT="$tmp_dir/matrix-output" bash "$tmp_dir/select-matrix.sh"
+  TARGET="$publish_target" PUBLISHED_PRODUCTS=controller GITHUB_OUTPUT="$tmp_dir/matrix-output" bash "$tmp_dir/select-matrix.sh"
   sed -n 's/^matrix=//p' "$tmp_dir/matrix-output" >"$tmp_dir/matrix.json"
   ruby -rjson - "$tmp_dir/matrix.json" "$tmp_dir/controller-condition.txt" "$publish_target" <<'RUBY'
 rows=JSON.parse(File.read(ARGV[0])).fetch('include')
 expected = case ARGV[2]
-when 'all' then %w[research-runner prediction-research-runner campaign-cycle-controller hft-trading binance-lob-archiver polymarket-evidence-compiler polymarket-market-recorder]
-when 'research-products' then %w[campaign-cycle-controller prediction-research-runner]
+when 'all' then %w[research-runner campaign-cycle-controller hft-trading binance-lob-archiver polymarket-evidence-compiler polymarket-market-recorder]
+when 'research-products' then %w[campaign-cycle-controller]
 else [ARGV[2]]
 end
 abort 'product publication matrix contains another domain' unless rows.map { |row| row.fetch('repository') }.sort == expected.sort
@@ -433,8 +433,8 @@ TARGET=$(sed -n 's/^publish_target=//p' "$tmp_dir/union-source") \
   PUBLISHED_PRODUCTS=$(sed -n 's/^published_products=//p' "$tmp_dir/union-source") \
   GITHUB_OUTPUT="$tmp_dir/matrix-output" bash "$tmp_dir/select-matrix.sh"
 sed -n 's/^matrix=//p' "$tmp_dir/matrix-output" | jq -e '
-  (.include | map(.repository) | sort)==["campaign-cycle-controller","prediction-research-runner","research-runner"]
-  and (.include | map(.product) | sort)==["cex-runner","controller","prediction-runner"]
+  (.include | map(.repository) | sort)==["campaign-cycle-controller","research-runner"]
+  and (.include | map(.product) | sort)==["cex-runner","controller"]
   and all(.include[]; .research_artifact==true)
 ' >/dev/null
 # Selector still owns approved source-test SHA/profile/tag; no public job may
@@ -535,8 +535,8 @@ printf 'ACR native build, fixed domain tests and release metadata contracts pass
 
 # Exercise the exact policy selector used by CI, including multiple products.
 selector="$script_dir/select-research-oss-policy.jq"
-jq -n '{trust:{schema:1},oss_by_product:{"cex-runner":{role_arn:"role/cex",publication_namespaces:["research/builds/","research/sources/"]},"prediction-runner":{role_arn:"role/prediction",publication_namespaces:["research/builds/","research/sources/"]},controller:{role_arn:"role/controller",publication_namespaces:["research/builds/","research/sources/"]}}}' >"$tmp_dir/oss-products.json"
-for product in cex-runner prediction-runner controller; do
+jq -n '{trust:{schema:1},oss_by_product:{"cex-runner":{role_arn:"role/cex",publication_namespaces:["research/builds/","research/sources/"]},controller:{role_arn:"role/controller",publication_namespaces:["research/builds/","research/sources/"]}}}' >"$tmp_dir/oss-products.json"
+for product in cex-runner controller; do
   jq -e --arg product "$product" -f "$selector" "$tmp_dir/oss-products.json" >"$tmp_dir/oss-selected.json"
   jq -e --arg product "$product" --slurpfile approved "$tmp_dir/oss-products.json" '.oss==$approved[0].oss_by_product[$product] and .oss.publication_namespaces==["research/builds/","research/sources/"] and (has("oss_by_product")|not) and .trust.schema==1' "$tmp_dir/oss-selected.json" >/dev/null
 done
