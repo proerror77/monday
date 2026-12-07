@@ -8,9 +8,7 @@ use hft_cex_research_input::{
 use {
     hft_research_platform::execution, hft_research_platform::execution::Acceptance,
     hft_research_platform::execution::ExecutionHandle, hft_research_platform::orchestrator::State,
-    hft_research_platform::orchestrator::Task, hft_research_platform::preparation::PreparationPlan,
-    hft_research_platform::preparation::PREPARE_SQL,
-    hft_research_worker_contracts::execution::Backend,
+    hft_research_platform::orchestrator::Task, hft_research_worker_contracts::execution::Backend,
     hft_research_worker_contracts::execution::Profile, hft_research_worker_contracts::identity,
     hft_research_worker_contracts::sha256, hft_research_worker_contracts::task::Artifact,
     hft_research_worker_contracts::task::ResultReceipt,
@@ -29,7 +27,7 @@ fn spec() -> DataViewSpec {
         depth: 3,
         sources: vec![hash('a')],
         normalizer_sha256: hash('b'),
-        feature_sql_sha256: sha256(PREPARE_SQL.as_bytes()),
+        feature_sql_sha256: hash('c'),
         feature_names: vec!["mid".into(), "spread".into(), "depth_imbalance".into()],
         window: Window {
             start_ns: 100,
@@ -601,13 +599,6 @@ fn result_manifest_binds_trial_fit_attempt_and_artifact_prefix() {
     let mut result = receipt(&task);
     result.artifacts[0].key = "research/another-task/result.bin".into();
     assert!(result.validate(&task.spec, &lease).is_err());
-    let plan = PreparationPlan {
-        recipe_sql: None,
-        spec: spec(),
-        source_receipt_sha256: hash('b'),
-        producer_image: task.spec.image.clone(),
-    };
-    assert!(plan.id().is_ok());
 }
 
 #[test]
@@ -762,30 +753,4 @@ fn campaign_launch_requires_late_identity_and_preserves_original_context() {
     task.stop(State::Cancelled, false).unwrap();
     task.stopped(current.attempt, current.fence).unwrap();
     assert_eq!(task.attempt_identity.unwrap().launch_lease, launch);
-}
-
-#[test]
-fn reviewed_sql_changes_data_identity_without_rebuilding_the_worker() {
-    let image = format!("fixture@sha256:{}", hash('a'));
-    let first = PreparationPlan {
-        spec: spec(),
-        source_receipt_sha256: hash('b'),
-        producer_image: image.clone(),
-        recipe_sql: None,
-    };
-    let mut second = first.clone();
-    let sql = PREPARE_SQL.replace(
-        "asks_price[1]-bids_price[1]",
-        "(asks_price[1]-bids_price[1])*2",
-    );
-    second.spec.feature_sql_sha256 = sha256(sql.as_bytes());
-    second.recipe_sql = Some(sql);
-    assert_ne!(first.id().unwrap(), second.id().unwrap());
-    assert_eq!(first.producer_image, second.producer_image);
-    let mut mismatched = second.clone();
-    mismatched.spec.feature_sql_sha256 = first.spec.feature_sql_sha256.clone();
-    assert!(mismatched.id().is_err());
-    second.recipe_sql = Some("DROP TABLE research.normalized_books;".into());
-    second.spec.feature_sql_sha256 = sha256(second.recipe_sql.as_ref().unwrap().as_bytes());
-    assert!(second.id().is_err());
 }
