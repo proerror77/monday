@@ -15,11 +15,10 @@ The only research-to-runtime activation path is a signed `DeploymentEnvelope` bo
 
 The research plane does not call `StartTrading`, `LoadModel`, order, cancel, wallet, or transaction endpoints. Runtime pause, resume, artifact load, strategy replacement, and risk increase remain runtime/governance operations and cannot be inferred from an LLM message or Redis event.
 
-Paper and simulated-execution Shadow Formula activation are implemented. Live-small activation is disabled. ONNX remains runtime compatibility only, accepts only contained bundle-relative files, and has no governed v2 promotion producer.
+Paper and simulated-execution Shadow Formula activation are implemented. Live-small activation is disabled. ONNX evaluation and runtime activation are retired (`#1451`); `hft-live` fail-closed rejects ONNX bundles, and historical ONNX bundle tags remain read-only ledger metadata.
 
 ## Source References
 
 - [Canonical architecture](../rust_hft/ARCHITECTURE.md)
 - [Alpha Harness CLI](../rust_hft/alpha-harness/README.md)
 - [Runtime event contracts](../rust_hft/docs/contracts.md)
-- [Approved production-hardening design](superpowers/specs/2026-07-11-loop-engineer-production-hardening-design.md)

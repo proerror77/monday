@@ -211,6 +211,7 @@ jobs:
         run: bash .github/scripts/test-duckdb-build-modes.sh
       - name: Verify selection, cancellation and aggregate admission
         run: |
+          bash .github/scripts/check-docs-hygiene.sh
           bash .github/scripts/test-collector-control-scheduling.sh
           bash .github/scripts/test-main-image-scope.sh
           bash .github/scripts/test-main-research-scope.sh
@@ -234,6 +235,20 @@ jobs:
           bash .github/scripts/test-preflight-workflow-gate.sh
           .github/scripts/test-research-image-release-artifact.sh
           bash .github/scripts/test-release-record.sh
+
+  docs_hygiene:
+    name: Docs hygiene
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - name: Verify docs links and stale-claim hygiene
+        run: |
+          bash -n .github/scripts/check-docs-hygiene.sh
+          bash .github/scripts/check-docs-hygiene.sh
 
   rust_shell_scripts:
     name: Rust shell scripts
@@ -720,12 +735,6 @@ jobs:
           docker exec "${{ job.services.postgres.id }}" psql -U fixture -d monday_foundation_test -v ON_ERROR_STOP=1 -c 'CREATE DATABASE monday_foundation_build_admission_test'
           MONDAY_TEST_DATABASE_URL="${MONDAY_TEST_DATABASE_URL%/monday_foundation_test}/monday_foundation_build_admission_test" \
             "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" test -p hft-research-platform --features control,gateway,publisher --test build_import independent_pg_admission_orders_revocation_and_rejects_replay_and_sql_bypass --locked -- --ignored
-      - name: Validate ontology projection, actions and gateway against isolated PG
-        working-directory: rust_hft
-        run: |
-          docker exec "${{ job.services.postgres.id }}" psql -U fixture -d monday_foundation_test -v ON_ERROR_STOP=1 -c 'CREATE DATABASE monday_foundation_ontology_test'
-          MONDAY_TEST_DATABASE_URL="${MONDAY_TEST_DATABASE_URL%/monday_foundation_test}/monday_foundation_ontology_test" \
-            "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" test -p hft-research-platform --features control,gateway,publisher --test ontology_postgres --locked -- --ignored
       - name: Validate packaged CH SQL against the fixture server
         run: bash .github/scripts/test-clickhouse-preparation.sh
       - name: Validate paused application roles against isolated PG
@@ -1048,6 +1057,7 @@ jobs:
       - control_contracts
       - monitor_contracts
       - ci_contracts
+      - docs_hygiene
       - rust_shell_scripts
       - rust
       - rust_loop_nextest_archive

@@ -1082,7 +1082,7 @@ assert_jobs "$import_driver" 'ci/ci-contracts,ploy/workflow-lint,ploy/commit-hyg
 # including control -> Alpha. Keep the smaller fixture for its existing
 # scenarios, which deliberately model a different dependency graph.
 owners_metadata="$fixtures/workspace-owners.fixture"
-jq -e '.packages | length == 77 and (map(.name) | unique | length == 77)' "$owners_metadata" >/dev/null
+jq -e '.packages | length == 76 and (map(.name) | unique | length == 76)' "$owners_metadata" >/dev/null
 workspace_inputs=(
   rust_hft/Cargo.toml
   rust_hft/workspaces.json

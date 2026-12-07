@@ -1,3 +1,5 @@
+-- Read-only record. ADR-0005 retired this schema on 2026-12-03. No code and no documented order installs it.
+-- Remove this file after a readback shows that no database has an `ontology` schema.
 -- Offline additive PostgreSQL schema for Monday V3 Ontology Phase 3 (Kinetic Layer).
 -- Requires ontology_projection.sql. Never modifies research.* tables, authority mode, or backends.
 CREATE SCHEMA IF NOT EXISTS ontology;

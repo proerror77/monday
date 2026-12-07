@@ -1,53 +1,185 @@
-//! 默认风控管理器实现
+//! Unified canonical pre-trade risk manager.
 //!
-//! 提供基础的风险控制功能：
-//! - 持仓限额检查
-//! - 下单频率限制
-//! - 冷却期管理
-//! - 数据陈旧度检查
+//! Combines baseline pre-trade controls (precision normalization, venue minimums,
+//! position/notional caps, per-symbol rate & cooldown, daily loss, drawdown) with
+//! optional policy sections (circuit breaker, inference/market-data staleness,
+//! UTC trading window, global/minute/hour rate limits, per-order notional cap).
+//!
+//! All time-dependent checks accept an explicit `now_us: Timestamp` (microseconds
+//! since UNIX epoch) or read from a zero-sized monomorphized [`RiskClock`] at trait
+//! boundaries. Duration calculations use `saturating_sub` and fail closed on
+//! backward clock jumps so NTP steps never panic or bypass guards.
 
-use hft_core::{HftError, Price, Quantity, Symbol};
+use chrono::{DateTime, Datelike, Timelike, Utc, Weekday};
+use hft_core::{HftError, Price, Quantity, Symbol, Timestamp};
 use ports::{
     AccountView, ExecutionEvent, OrderIntent, RiskConfigSnapshot, RiskConfigUpdate, RiskManager,
     RiskMetrics, VenueSpec,
 };
+use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 use std::collections::HashMap;
-use std::time::{SystemTime, UNIX_EPOCH};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
-/// 风控配置
+/// Zero-cost monomorphized clock abstraction for deterministic risk evaluation.
+///
+/// Production code uses the zero-sized [`SystemClock`]; replay and unit tests can
+/// supply a deterministic clock or call the explicit `*_at(..., now_us)` entrypoints.
+pub trait RiskClock: Send + Sync {
+    /// Current timestamp in microseconds since the UNIX epoch.
+    fn now_us(&self) -> Timestamp;
+}
+
+/// Production wall-clock adapter (zero-sized type, monomorphized at compile time).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemClock;
+
+impl RiskClock for SystemClock {
+    #[inline]
+    fn now_us(&self) -> Timestamp {
+        hft_core::now_micros()
+    }
+}
+
+/// Optional circuit-breaker policy for automatic halts and timed recovery.
+#[derive(Debug, Clone)]
+pub struct CircuitBreakerPolicy {
+    /// Daily equity loss threshold (`starting_balance - equity > threshold`).
+    pub daily_loss_threshold: Decimal,
+    /// Peak-to-current equity drawdown percentage threshold (`> threshold`).
+    pub drawdown_threshold_pct: f64,
+    /// Consecutive losing balance updates before tripping (`0` disables this trigger).
+    pub consecutive_losses: u32,
+    /// Recovery wait duration (minutes) after an automatic trip.
+    pub recovery_time_minutes: u64,
+    /// Starting equity baseline used for daily-loss and peak-balance tracking.
+    pub starting_balance: Decimal,
+}
+
+impl Default for CircuitBreakerPolicy {
+    fn default() -> Self {
+        Self {
+            daily_loss_threshold: Decimal::from(3_000),
+            drawdown_threshold_pct: 2.0,
+            consecutive_losses: 3,
+            recovery_time_minutes: 15,
+            starting_balance: Decimal::from(100_000),
+        }
+    }
+}
+
+/// Optional staleness policy (microseconds) for market data, inference, and execution reports.
+#[derive(Debug, Clone)]
+pub struct StalenessPolicy {
+    /// Maximum allowed age of market data per symbol (microseconds).
+    pub market_data_staleness_us: u64,
+    /// Maximum allowed age of model inference output (microseconds).
+    pub inference_staleness_us: u64,
+    /// Maximum allowed age of execution reports (microseconds).
+    pub execution_report_staleness_us: u64,
+}
+
+impl Default for StalenessPolicy {
+    fn default() -> Self {
+        Self {
+            market_data_staleness_us: 5_000,
+            inference_staleness_us: 10_000,
+            execution_report_staleness_us: 3_000,
+        }
+    }
+}
+
+/// Optional UTC trading window restriction.
+#[derive(Debug, Clone)]
+pub struct TradingWindow {
+    pub start_hour_utc: u8,
+    pub end_hour_utc: u8,
+    pub allowed_weekdays: Vec<Weekday>,
+    pub market_holidays: Vec<DateTime<Utc>>,
+}
+
+/// Live circuit-breaker state.
+#[derive(Debug, Clone, Default)]
+pub struct CircuitBreakerState {
+    pub is_active: bool,
+    pub trigger_time: Option<Timestamp>,
+    pub trigger_reason: Option<String>,
+    pub recovery_time: Option<Timestamp>,
+    pub trigger_count_today: u32,
+}
+
+/// Structured risk summary report.
+#[derive(Debug, Clone)]
+pub struct RiskReport {
+    pub total_orders_today: u64,
+    pub total_rejected_today: u64,
+    pub rejection_rate: f64,
+    pub rejection_reasons: HashMap<String, u64>,
+    pub daily_pnl: Decimal,
+    pub consecutive_losses: u32,
+    pub circuit_breaker_triggers_today: u32,
+    pub is_circuit_breaker_active: bool,
+}
+
+/// Unified pre-trade risk configuration.
 #[derive(Debug, Clone)]
 pub struct RiskConfig {
     /// 单品种最大持仓量
     pub max_position_per_symbol: Quantity,
     /// 全局最大名义价值
-    pub max_global_notional: rust_decimal::Decimal,
+    pub max_global_notional: Decimal,
+    /// 单笔订单最大名义价值（可选）
+    pub max_order_notional: Option<Decimal>,
     /// 每秒最大下单数
     pub max_orders_per_second: u32,
-    /// 下单后冷却期（毫秒）
+    /// 每分钟全局最大下单数（可选）
+    pub max_orders_per_minute: Option<u32>,
+    /// 每小时全局最大下单数（可选）
+    pub max_orders_per_hour: Option<u32>,
+    /// 单品种下单后冷却期（毫秒）
     pub order_cooldown_ms: u64,
+    /// 全局下单冷却期（毫秒，0 表示禁用）
+    pub global_order_cooldown_ms: u64,
+    /// 失败订单惩罚冷却期（毫秒，0 表示禁用）
+    pub failed_order_penalty_ms: u64,
     /// 数据陈旧度阈值（微秒）
     pub staleness_threshold_us: u64,
     /// 最大日内亏损限额
-    pub max_daily_loss: rust_decimal::Decimal,
-    /// 最大權益回撤百分比
+    pub max_daily_loss: Decimal,
+    /// 最大权益回撤百分比
     pub max_drawdown_pct: f64,
-    /// 是否启用激进模式（跳过某些检查）
+    /// 是否启用激进模式（跳过速率与冷却检查）
     pub aggressive_mode: bool,
+    /// 演练模式（仅记录违规，不拦截订单）
+    pub dry_run_mode: bool,
+    /// 可选熔断策略
+    pub circuit_breaker: Option<CircuitBreakerPolicy>,
+    /// 可选行情/推理陈旧度策略
+    pub staleness_policy: Option<StalenessPolicy>,
+    /// 可选 UTC 交易时间窗口
+    pub trading_window: Option<TradingWindow>,
 }
 
 impl Default for RiskConfig {
     fn default() -> Self {
         Self {
             max_position_per_symbol: Quantity::from_f64(100.0).unwrap(),
-            max_global_notional: rust_decimal::Decimal::from(1000000),
+            max_global_notional: Decimal::from(1_000_000),
+            max_order_notional: None,
             max_orders_per_second: 10,
+            max_orders_per_minute: None,
+            max_orders_per_hour: None,
             order_cooldown_ms: 100,
-            staleness_threshold_us: 5000,
-            max_daily_loss: rust_decimal::Decimal::from(10000),
+            global_order_cooldown_ms: 0,
+            failed_order_penalty_ms: 0,
+            staleness_threshold_us: 5_000,
+            max_daily_loss: Decimal::from(10_000),
             max_drawdown_pct: 5.0,
             aggressive_mode: false,
+            dry_run_mode: false,
+            circuit_breaker: None,
+            staleness_policy: None,
+            trading_window: None,
         }
     }
 }
@@ -55,83 +187,386 @@ impl Default for RiskConfig {
 /// 品种风控状态
 #[derive(Debug, Default)]
 struct SymbolRiskState {
-    /// 最后下单时间戳
-    last_order_time_ms: u64,
+    /// 最后下单时间戳（微秒）
+    last_order_time_us: Option<Timestamp>,
     /// 当前秒内下单计数
     orders_this_second: u32,
-    /// 当前秒的时间戳
-    current_second: u64,
+    /// 当前秒的时间戳（秒）
+    current_second: Option<u64>,
     /// 累计拒单数
     rejected_count: u64,
 }
 
-/// 默认风控管理器
-pub struct DefaultRiskManager {
+/// Single canonical pre-trade risk manager parameterized by a zero-sized monomorphized clock.
+pub struct DefaultRiskManager<C: RiskClock = SystemClock> {
     config: RiskConfig,
+    clock: C,
     symbol_states: HashMap<Symbol, SymbolRiskState>,
+    orders_this_second: u32,
+    orders_this_minute: u32,
+    orders_this_hour: u32,
+    current_second: Option<u64>,
+    current_minute: Option<u64>,
+    current_hour: Option<u64>,
+    last_global_order_time_us: Option<Timestamp>,
+    last_failed_order_time_us: Option<Timestamp>,
     last_account: Option<AccountView>,
-    last_account_update_us: u64,
+    last_account_update_us: Timestamp,
+    daily_realized_pnl: Decimal,
+    starting_balance: Decimal,
+    peak_balance: Decimal,
+    consecutive_losses: u32,
+    last_loss_time_us: Option<Timestamp>,
+    last_market_data_time: HashMap<Symbol, Timestamp>,
+    last_inference_time: Option<Timestamp>,
+    circuit_breaker: CircuitBreakerState,
     total_orders_today: u64,
     total_rejected_today: u64,
+    rejection_reasons: HashMap<String, u64>,
 }
 
-impl DefaultRiskManager {
+impl DefaultRiskManager<SystemClock> {
     pub fn new(config: RiskConfig) -> Self {
+        Self::with_clock(config, SystemClock)
+    }
+}
+
+impl<C: RiskClock> DefaultRiskManager<C> {
+    pub fn with_clock(config: RiskConfig, clock: C) -> Self {
+        let starting_balance = config
+            .circuit_breaker
+            .as_ref()
+            .map(|cb| cb.starting_balance)
+            .unwrap_or_else(|| Decimal::from(100_000));
         Self {
             config,
+            clock,
             symbol_states: HashMap::new(),
+            orders_this_second: 0,
+            orders_this_minute: 0,
+            orders_this_hour: 0,
+            current_second: None,
+            current_minute: None,
+            current_hour: None,
+            last_global_order_time_us: None,
+            last_failed_order_time_us: None,
             last_account: None,
             last_account_update_us: 0,
+            daily_realized_pnl: Decimal::ZERO,
+            starting_balance,
+            peak_balance: starting_balance,
+            consecutive_losses: 0,
+            last_loss_time_us: None,
+            last_market_data_time: HashMap::new(),
+            last_inference_time: None,
+            circuit_breaker: CircuitBreakerState::default(),
             total_orders_today: 0,
             total_rejected_today: 0,
+            rejection_reasons: HashMap::new(),
         }
     }
 
-    /// 获取当前时间戳（毫秒）
-    fn current_time_ms() -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64
+    pub fn clock(&self) -> &C {
+        &self.clock
     }
 
-    fn current_time_us() -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_micros() as u64
+    pub fn circuit_breaker_state(&self) -> &CircuitBreakerState {
+        &self.circuit_breaker
     }
 
-    /// 检查下单频率
-    fn check_rate_limit(&mut self, symbol: &Symbol) -> Result<(), String> {
-        let now_ms = Self::current_time_ms();
-        let now_second = now_ms / 1000;
+    fn effective_market_data_staleness_us(&self) -> u64 {
+        self.config
+            .staleness_policy
+            .as_ref()
+            .map_or(self.config.staleness_threshold_us, |policy| {
+                policy.market_data_staleness_us
+            })
+    }
+
+    fn effective_inference_staleness_us(&self) -> u64 {
+        self.config
+            .staleness_policy
+            .as_ref()
+            .map_or(self.config.staleness_threshold_us, |policy| {
+                policy.inference_staleness_us
+            })
+    }
+
+    /// Forward-only window rollover: a backward clock step must never reset rate counters.
+    fn advance_rate_buckets(&mut self, symbol: &Symbol, now_us: Timestamp) {
+        let now_second = now_us / 1_000_000;
+        let now_minute = now_second / 60;
+        let now_hour = now_minute / 60;
+
+        if self.current_second.is_none_or(|prev| now_second > prev) {
+            self.current_second = Some(now_second);
+            self.orders_this_second = 0;
+        }
+        if self.current_minute.is_none_or(|prev| now_minute > prev) {
+            self.current_minute = Some(now_minute);
+            self.orders_this_minute = 0;
+        }
+        if self.current_hour.is_none_or(|prev| now_hour > prev) {
+            self.current_hour = Some(now_hour);
+            self.orders_this_hour = 0;
+        }
 
         let state = self.symbol_states.entry(symbol.clone()).or_default();
-
-        // 重置秒计数器
-        if state.current_second != now_second {
-            state.current_second = now_second;
+        if state.current_second.is_none_or(|prev| now_second > prev) {
+            state.current_second = Some(now_second);
             state.orders_this_second = 0;
         }
+    }
 
-        // 检查每秒限制
-        if state.orders_this_second >= self.config.max_orders_per_second {
+    /// 检查熔断器状态（显式时间戳，绝不读取墙钟）。
+    pub fn check_circuit_breaker_at(
+        &mut self,
+        account: &AccountView,
+        now_us: Timestamp,
+    ) -> Result<(), String> {
+        if let Some(recovery_time) = self.circuit_breaker.recovery_time {
+            if now_us < recovery_time {
+                let remaining_mins = recovery_time.saturating_sub(now_us) / 60_000_000;
+                return Err(format!("熔断器激活中，恢复时间：{}分钟后", remaining_mins));
+            }
+            self.circuit_breaker.is_active = false;
+            self.circuit_breaker.recovery_time = None;
+            info!("熔断器已恢复正常");
+        }
+
+        if self.circuit_breaker.is_active {
+            return Err("熔断器已激活，禁止交易".to_string());
+        }
+
+        let Some(policy) = self.config.circuit_breaker.as_ref() else {
+            return Ok(());
+        };
+
+        let current_balance = account.equity();
+        let daily_loss = self.starting_balance - current_balance;
+        let drawdown_pct = if self.peak_balance > Decimal::ZERO {
+            ((self.peak_balance - current_balance) / self.peak_balance * Decimal::from(100))
+                .to_f64()
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
+
+        let trigger_reason = if daily_loss > policy.daily_loss_threshold {
+            Some(format!("日内亏损超限: {}", daily_loss))
+        } else if drawdown_pct > policy.drawdown_threshold_pct {
+            Some(format!("回撤超限: {:.2}%", drawdown_pct))
+        } else if policy.consecutive_losses > 0
+            && self.consecutive_losses >= policy.consecutive_losses
+        {
+            Some(format!("连续亏损: {}", self.consecutive_losses))
+        } else {
+            None
+        };
+
+        if let Some(reason) = trigger_reason {
+            let recovery_minutes = policy.recovery_time_minutes;
+            self.trigger_circuit_breaker(reason, recovery_minutes, now_us);
+            return Err("触发熔断器，停止交易".to_string());
+        }
+
+        Ok(())
+    }
+
+    fn trigger_circuit_breaker(
+        &mut self,
+        reason: String,
+        recovery_time_minutes: u64,
+        now_us: Timestamp,
+    ) {
+        let recovery_duration_us = recovery_time_minutes
+            .saturating_mul(60)
+            .saturating_mul(1_000_000);
+        self.circuit_breaker.is_active = true;
+        self.circuit_breaker.trigger_time = Some(now_us);
+        self.circuit_breaker.trigger_reason = Some(reason.clone());
+        self.circuit_breaker.recovery_time = Some(now_us.saturating_add(recovery_duration_us));
+        self.circuit_breaker.trigger_count_today =
+            self.circuit_breaker.trigger_count_today.saturating_add(1);
+
+        error!("🔴 风控熔断器激活: {}", reason);
+        *self
+            .rejection_reasons
+            .entry("circuit_breaker".to_string())
+            .or_insert(0) += 1;
+    }
+
+    /// 检查 UTC 交易时间窗口（完全基于显式 `now_us` 推导，绝不读取系统墙钟）。
+    pub fn check_trading_window_at(&self, now_us: Timestamp) -> Result<(), String> {
+        let Some(ref window) = self.config.trading_window else {
+            return Ok(());
+        };
+        let secs =
+            i64::try_from(now_us / 1_000_000).map_err(|_| "交易时间窗口时间戳溢出".to_string())?;
+        let nsecs = ((now_us % 1_000_000) * 1_000) as u32;
+        let now = DateTime::<Utc>::from_timestamp(secs, nsecs)
+            .ok_or_else(|| "交易时间窗口时间戳无效".to_string())?;
+
+        let current_hour = now.hour() as u8;
+        let current_weekday = now.weekday();
+
+        if !window.allowed_weekdays.contains(&current_weekday) {
+            return Err("非交易日".to_string());
+        }
+        if current_hour < window.start_hour_utc || current_hour >= window.end_hour_utc {
+            return Err("非交易时间".to_string());
+        }
+        let today = now.date_naive();
+        for holiday in &window.market_holidays {
+            if holiday.date_naive() == today {
+                return Err("市场假期".to_string());
+            }
+        }
+        Ok(())
+    }
+
+    /// 检查下单频率与冷却期（显式时间戳 + `saturating_sub` 防下溢）。
+    pub fn check_rate_limit_at(
+        &mut self,
+        symbol: &Symbol,
+        now_us: Timestamp,
+    ) -> Result<(), String> {
+        self.advance_rate_buckets(symbol, now_us);
+
+        let symbol_orders_this_second = self
+            .symbol_states
+            .get(symbol)
+            .map_or(0, |state| state.orders_this_second);
+
+        if symbol_orders_this_second >= self.config.max_orders_per_second {
             return Err(format!(
                 "超过每秒下单限制: {} >= {}",
-                state.orders_this_second, self.config.max_orders_per_second
+                symbol_orders_this_second, self.config.max_orders_per_second
             ));
         }
 
-        // 检查冷却期
-        if now_ms - state.last_order_time_ms < self.config.order_cooldown_ms {
-            return Err(format!(
-                "冷却期未结束: {}ms < {}ms",
-                now_ms - state.last_order_time_ms,
-                self.config.order_cooldown_ms
-            ));
+        if let Some(max_per_minute) = self.config.max_orders_per_minute {
+            if self.orders_this_minute >= max_per_minute {
+                return Err(format!(
+                    "超过每分钟下单限制: {} >= {}",
+                    self.orders_this_minute, max_per_minute
+                ));
+            }
         }
 
+        if let Some(max_per_hour) = self.config.max_orders_per_hour {
+            if self.orders_this_hour >= max_per_hour {
+                return Err(format!(
+                    "超过每小时下单限制: {} >= {}",
+                    self.orders_this_hour, max_per_hour
+                ));
+            }
+        }
+
+        if self.config.global_order_cooldown_ms > 0 {
+            if let Some(last_global_us) = self.last_global_order_time_us {
+                let cooldown_us = self.config.global_order_cooldown_ms.saturating_mul(1_000);
+                let elapsed_us = now_us.saturating_sub(last_global_us);
+                if elapsed_us < cooldown_us {
+                    let remaining_ms = cooldown_us.saturating_sub(elapsed_us) / 1_000;
+                    return Err(format!(
+                        "全局冷却期未结束: {}ms < {}ms (剩余{}ms)",
+                        elapsed_us / 1_000,
+                        self.config.global_order_cooldown_ms,
+                        remaining_ms
+                    ));
+                }
+            }
+        }
+
+        if self.config.failed_order_penalty_ms > 0 {
+            if let Some(last_failed_us) = self.last_failed_order_time_us {
+                let penalty_us = self.config.failed_order_penalty_ms.saturating_mul(1_000);
+                let elapsed_us = now_us.saturating_sub(last_failed_us);
+                if elapsed_us < penalty_us {
+                    let remaining_ms = penalty_us.saturating_sub(elapsed_us) / 1_000;
+                    return Err(format!(
+                        "失败订单惩罚冷却期未结束: {}ms < {}ms (剩余{}ms)",
+                        elapsed_us / 1_000,
+                        self.config.failed_order_penalty_ms,
+                        remaining_ms
+                    ));
+                }
+            }
+        }
+
+        if self.config.order_cooldown_ms > 0 {
+            if let Some(last_order_us) = self
+                .symbol_states
+                .get(symbol)
+                .and_then(|state| state.last_order_time_us)
+            {
+                let cooldown_us = self.config.order_cooldown_ms.saturating_mul(1_000);
+                let elapsed_us = now_us.saturating_sub(last_order_us);
+                if elapsed_us < cooldown_us {
+                    let remaining_ms = cooldown_us.saturating_sub(elapsed_us) / 1_000;
+                    return Err(format!(
+                        "冷却期未结束: {}ms < {}ms (剩余{}ms)",
+                        elapsed_us / 1_000,
+                        self.config.order_cooldown_ms,
+                        remaining_ms
+                    ));
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// 检查行情与推理数据陈旧度（时钟回拨或超前时间戳按 fail-closed 拒绝）。
+    pub fn check_staleness_at(&self, symbol: &Symbol, now_us: Timestamp) -> Result<(), String> {
+        if let Some(&last_market_us) = self.last_market_data_time.get(symbol) {
+            if now_us < last_market_us {
+                let skew_us = last_market_us.saturating_sub(now_us);
+                return Err(format!("行情数据时间戳超前当前时钟: {}μs", skew_us));
+            }
+            let threshold_us = self.effective_market_data_staleness_us();
+            let staleness_us = now_us.saturating_sub(last_market_us);
+            if staleness_us > threshold_us {
+                return Err(format!(
+                    "行情数据过期: {}μs > {}μs",
+                    staleness_us, threshold_us
+                ));
+            }
+        }
+
+        if let Some(last_inference_us) = self.last_inference_time {
+            if now_us < last_inference_us {
+                let skew_us = last_inference_us.saturating_sub(now_us);
+                return Err(format!("推理数据时间戳超前当前时钟: {}μs", skew_us));
+            }
+            let threshold_us = self.effective_inference_staleness_us();
+            let staleness_us = now_us.saturating_sub(last_inference_us);
+            if staleness_us > threshold_us {
+                return Err(format!(
+                    "推理数据过期: {}μs > {}μs",
+                    staleness_us, threshold_us
+                ));
+            }
+        }
+
+        Ok(())
+    }
+
+    /// 检查单笔订单名义价值限额（若已配置）。
+    fn check_order_notional(&self, intent: &OrderIntent) -> Result<(), String> {
+        let Some(max_order_notional) = self.config.max_order_notional else {
+            return Ok(());
+        };
+        if let Some(price) = intent.price {
+            let notional = price.0 * intent.quantity.0;
+            if notional > max_order_notional {
+                return Err(format!(
+                    "单笔订单金额超限: {} > {}",
+                    notional, max_order_notional
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -141,20 +576,17 @@ impl DefaultRiskManager {
         intent: &OrderIntent,
         account: &AccountView,
     ) -> Result<(), String> {
-        // 获取当前持仓
         let current_position = account
             .positions
             .get(&intent.symbol)
             .map(|p| p.quantity)
             .unwrap_or(Quantity::zero());
 
-        // 计算新持仓
         let new_position = match intent.side {
             hft_core::Side::Buy => Quantity(current_position.0 + intent.quantity.0),
             hft_core::Side::Sell => Quantity(current_position.0 - intent.quantity.0),
         };
 
-        // 检查单品种限额
         if new_position.0.abs() > self.config.max_position_per_symbol.0 {
             return Err(format!(
                 "超过单品种持仓限额: {:.4} > {:.4}",
@@ -235,24 +667,163 @@ impl DefaultRiskManager {
         Ok(())
     }
 
-    /// 更新风控状态
-    pub fn update_state(&mut self, symbol: &Symbol) {
-        let now_ms = Self::current_time_ms();
-        let state = self.symbol_states.entry(symbol.clone()).or_default();
+    /// 更新风控状态（显式时间戳）。
+    pub fn update_state_at(&mut self, symbol: &Symbol, now_us: Timestamp) {
+        self.advance_rate_buckets(symbol, now_us);
 
-        state.last_order_time_ms = now_ms;
-        state.orders_this_second += 1;
-        self.total_orders_today += 1;
+        let state = self.symbol_states.entry(symbol.clone()).or_default();
+        state.last_order_time_us = Some(
+            state
+                .last_order_time_us
+                .map_or(now_us, |prev| prev.max(now_us)),
+        );
+        state.orders_this_second = state.orders_this_second.saturating_add(1);
+
+        self.last_global_order_time_us = Some(
+            self.last_global_order_time_us
+                .map_or(now_us, |prev| prev.max(now_us)),
+        );
+        self.orders_this_second = self.orders_this_second.saturating_add(1);
+        self.orders_this_minute = self.orders_this_minute.saturating_add(1);
+        self.orders_this_hour = self.orders_this_hour.saturating_add(1);
+        self.total_orders_today = self.total_orders_today.saturating_add(1);
     }
 
-    pub fn review_with_spec(
+    /// 使用配置时钟更新风控状态。
+    pub fn update_state(&mut self, symbol: &Symbol) {
+        let now_us = self.clock.now_us();
+        self.update_state_at(symbol, now_us);
+    }
+
+    fn record_rejection(&mut self, reason: &str) {
+        self.total_rejected_today = self.total_rejected_today.saturating_add(1);
+        *self
+            .rejection_reasons
+            .entry(reason.to_string())
+            .or_insert(0) += 1;
+    }
+
+    /// 更新行情数据时间戳（外部调用）。
+    pub fn update_market_data_timestamp(&mut self, symbol: Symbol, timestamp: Timestamp) {
+        self.last_market_data_time.insert(symbol, timestamp);
+    }
+
+    /// 更新推理时间戳（外部调用）。
+    pub fn update_inference_timestamp(&mut self, timestamp: Timestamp) {
+        self.last_inference_time = Some(timestamp);
+    }
+
+    /// 更新账户余额与 PnL 统计（显式时间戳）。
+    pub fn update_account_balance_at(
+        &mut self,
+        current_balance: Decimal,
+        realized_pnl_delta: Decimal,
+        now_us: Timestamp,
+    ) {
+        if current_balance > self.peak_balance {
+            self.peak_balance = current_balance;
+        }
+        self.daily_realized_pnl += realized_pnl_delta;
+
+        if realized_pnl_delta < Decimal::ZERO {
+            self.consecutive_losses = self.consecutive_losses.saturating_add(1);
+            self.last_loss_time_us = Some(now_us);
+        } else if realized_pnl_delta > Decimal::ZERO {
+            self.consecutive_losses = 0;
+        }
+
+        if let Some(policy) = &self.config.circuit_breaker {
+            let drawdown = if self.peak_balance > Decimal::ZERO {
+                ((self.peak_balance - current_balance) / self.peak_balance * Decimal::from(100))
+                    .to_f64()
+                    .unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            if drawdown > policy.drawdown_threshold_pct {
+                warn!(
+                    "⚠️ 当前回撤 {:.2}% 接近熔断阈值 {:.2}%",
+                    drawdown, policy.drawdown_threshold_pct
+                );
+            }
+            if policy.consecutive_losses > 0 && self.consecutive_losses >= policy.consecutive_losses
+            {
+                warn!("⚠️ 连续亏损 {} 次，达到熔断阈值", self.consecutive_losses);
+            }
+        }
+    }
+
+    /// 使用配置时钟更新账户余额与 PnL 统计。
+    pub fn update_account_balance(
+        &mut self,
+        current_balance: Decimal,
+        realized_pnl_delta: Decimal,
+    ) {
+        let now_us = self.clock.now_us();
+        self.update_account_balance_at(current_balance, realized_pnl_delta, now_us);
+    }
+
+    /// 重置每日统计（日切时调用）。
+    pub fn reset_daily_stats(&mut self, starting_balance: Decimal) {
+        self.daily_realized_pnl = Decimal::ZERO;
+        self.starting_balance = starting_balance;
+        self.peak_balance = starting_balance;
+        self.consecutive_losses = 0;
+        self.total_orders_today = 0;
+        self.total_rejected_today = 0;
+        self.rejection_reasons.clear();
+        self.circuit_breaker.trigger_count_today = 0;
+
+        info!("📊 每日风控统计已重置，起始资金: {}", starting_balance);
+    }
+
+    /// 获取结构化风控统计报告。
+    pub fn get_risk_report(&self) -> RiskReport {
+        let total_attempts = self
+            .total_orders_today
+            .saturating_add(self.total_rejected_today);
+        RiskReport {
+            total_orders_today: self.total_orders_today,
+            total_rejected_today: self.total_rejected_today,
+            rejection_rate: if total_attempts > 0 {
+                self.total_rejected_today as f64 / total_attempts as f64 * 100.0
+            } else {
+                0.0
+            },
+            rejection_reasons: self.rejection_reasons.clone(),
+            daily_pnl: self.daily_realized_pnl,
+            consecutive_losses: self.consecutive_losses,
+            circuit_breaker_triggers_today: self.circuit_breaker.trigger_count_today,
+            is_circuit_breaker_active: self.circuit_breaker.is_active,
+        }
+    }
+
+    /// 手动紧急停止（显式时间戳）。
+    pub fn emergency_stop_at(&mut self, now_us: Timestamp) -> Result<(), HftError> {
+        warn!("风控紧急停止触发！");
+        self.config.max_position_per_symbol = Quantity::zero();
+        self.config.max_global_notional = Decimal::ZERO;
+        self.config.max_orders_per_second = 0;
+        if self.config.max_order_notional.is_some() {
+            self.config.max_order_notional = Some(Decimal::ZERO);
+        }
+        self.circuit_breaker.is_active = true;
+        self.circuit_breaker.trigger_time = Some(now_us);
+        self.circuit_breaker.trigger_reason = Some("manual_emergency_stop".to_string());
+        self.circuit_breaker.recovery_time = None;
+        Ok(())
+    }
+
+    /// 使用显式时间戳审核一批订单意图（完全确定性，不访问墙钟）。
+    pub fn review_with_spec_at(
         &mut self,
         intents: Vec<OrderIntent>,
         account: &AccountView,
         venue: &VenueSpec,
+        now_us: Timestamp,
     ) -> Vec<OrderIntent> {
         self.last_account = Some(account.clone());
-        self.last_account_update_us = Self::current_time_us();
+        self.last_account_update_us = now_us;
         let mut approved_intents = Vec::new();
         let mut projected_account = account.clone();
 
@@ -264,29 +835,35 @@ impl DefaultRiskManager {
             intent.quantity =
                 PrecisionNormalizer::normalize_quantity(intent.quantity, venue.lot_size);
 
-            // 第二步：交易所规则验证
+            // 第二步：熔断、时间窗、交易所规则与风控检查
+            let circuit_breaker_check = self.check_circuit_breaker_at(account, now_us);
+            let trading_window_check = self.check_trading_window_at(now_us);
             let venue_check = PrecisionNormalizer::validate_order_minimums(
                 &intent,
                 venue.min_qty,
                 venue.min_notional,
             );
-
-            // 第三步：风控检查
+            let order_notional_check = self.check_order_notional(&intent);
             let rate_check = if self.config.aggressive_mode {
                 Ok(())
             } else {
-                self.check_rate_limit(&intent.symbol)
+                self.check_rate_limit_at(&intent.symbol, now_us)
             };
-            let checks = vec![
+            let staleness_check = self.check_staleness_at(&intent.symbol, now_us);
+
+            let checks = [
+                circuit_breaker_check,
+                trading_window_check,
                 venue_check,
+                order_notional_check,
                 rate_check,
+                staleness_check,
                 self.check_position_limits(&intent, &projected_account),
                 self.check_daily_loss(account),
                 self.check_drawdown(account),
             ];
 
-            // 收集所有错误
-            let errors: Vec<String> = checks.into_iter().filter_map(|r| r.err()).collect();
+            let errors: Vec<String> = checks.into_iter().filter_map(Result::err).collect();
 
             if errors.is_empty() {
                 info!(
@@ -300,12 +877,12 @@ impl DefaultRiskManager {
                     intent.price.as_ref().map(|p| p.0)
                 );
 
-                self.update_state(&intent.symbol);
+                self.update_state_at(&intent.symbol, now_us);
                 crate::decorators::record_projected_fill_position(&mut projected_account, &intent);
                 approved_intents.push(intent);
-            } else {
+            } else if self.config.dry_run_mode {
                 warn!(
-                    "风控拒绝: {} {} {} @ {:?}, 原因: {}",
+                    "风控检查失败（演练模式仅记录）: {} {} {} @ {:?}, 原因: {}",
                     intent.symbol.as_str(),
                     match intent.side {
                         hft_core::Side::Buy => "买入",
@@ -315,34 +892,61 @@ impl DefaultRiskManager {
                     intent.price.as_ref().map(|p| p.0),
                     errors.join("; ")
                 );
+                crate::decorators::record_projected_fill_position(&mut projected_account, &intent);
+                approved_intents.push(intent);
+            } else {
+                let reason = errors.join("; ");
+                warn!(
+                    "风控拒绝: {} {} {} @ {:?}, 原因: {}",
+                    intent.symbol.as_str(),
+                    match intent.side {
+                        hft_core::Side::Buy => "买入",
+                        hft_core::Side::Sell => "卖出",
+                    },
+                    intent.quantity.0,
+                    intent.price.as_ref().map(|p| p.0),
+                    reason
+                );
 
                 let state = self.symbol_states.entry(intent.symbol).or_default();
-                state.rejected_count += 1;
-                self.total_rejected_today += 1;
+                state.rejected_count = state.rejected_count.saturating_add(1);
+                self.record_rejection(&reason);
             }
         }
 
         if self.total_orders_today.is_multiple_of(100) && self.total_orders_today > 0 {
+            let total_attempts = self
+                .total_orders_today
+                .saturating_add(self.total_rejected_today);
             info!(
                 "风控统计: 今日下单 {}, 拒单 {}, 通过率 {:.1}%",
                 self.total_orders_today,
                 self.total_rejected_today,
-                (self.total_orders_today - self.total_rejected_today) as f64
-                    / self.total_orders_today as f64
-                    * 100.0
+                self.total_orders_today as f64 / total_attempts as f64 * 100.0
             );
         }
 
         approved_intents
     }
-}
 
-impl crate::decorators::AccountRiskReviewer for DefaultRiskManager {
-    fn review_account_envelopes(
+    /// 使用配置时钟审核一批订单意图。
+    pub fn review_with_spec(
+        &mut self,
+        intents: Vec<OrderIntent>,
+        account: &AccountView,
+        venue: &VenueSpec,
+    ) -> Vec<OrderIntent> {
+        let now_us = self.clock.now_us();
+        self.review_with_spec_at(intents, account, venue, now_us)
+    }
+
+    /// 使用显式时间戳审核带生命周期的账户订单信封（完全确定性）。
+    pub fn review_account_envelopes_at(
         &mut self,
         envelopes: Vec<ports::OrderIntentEnvelope>,
         account: &AccountView,
         venue_specs: &HashMap<hft_core::VenueId, VenueSpec>,
+        now_us: Timestamp,
     ) -> Vec<ports::OrderIntentEnvelope> {
         let mut approved_envelopes = Vec::new();
         let mut projected_account = account.clone();
@@ -364,7 +968,7 @@ impl crate::decorators::AccountRiskReviewer for DefaultRiskManager {
                 warn!(symbol = %intent.symbol, "No VenueSpec found for intent");
                 continue;
             };
-            let reviewed = self.review_with_spec(vec![intent], &projected_account, spec);
+            let reviewed = self.review_with_spec_at(vec![intent], &projected_account, spec, now_us);
             self.last_account = Some(account.clone());
             for approved in reviewed {
                 crate::decorators::record_projected_fill_position(
@@ -386,7 +990,19 @@ impl crate::decorators::AccountRiskReviewer for DefaultRiskManager {
     }
 }
 
-impl RiskManager for DefaultRiskManager {
+impl<C: RiskClock> crate::decorators::AccountRiskReviewer for DefaultRiskManager<C> {
+    fn review_account_envelopes(
+        &mut self,
+        envelopes: Vec<ports::OrderIntentEnvelope>,
+        account: &AccountView,
+        venue_specs: &HashMap<hft_core::VenueId, VenueSpec>,
+    ) -> Vec<ports::OrderIntentEnvelope> {
+        let now_us = self.clock.now_us();
+        self.review_account_envelopes_at(envelopes, account, venue_specs, now_us)
+    }
+}
+
+impl<C: RiskClock> RiskManager for DefaultRiskManager<C> {
     fn review_envelopes_with_venue_specs(
         &mut self,
         _envelopes: Vec<ports::OrderIntentEnvelope>,
@@ -398,18 +1014,40 @@ impl RiskManager for DefaultRiskManager {
         Vec::new()
     }
 
-    fn on_execution_event(&mut self, _event: &ExecutionEvent) {
+    fn on_unsent_intent_rejection(&mut self, reason: &str, timestamp: Timestamp) {
+        warn!(%reason, "intent rejected before venue submission");
+        self.record_rejection("not_submitted");
+        self.last_global_order_time_us = Some(
+            self.last_global_order_time_us
+                .map_or(timestamp, |prev| prev.max(timestamp)),
+        );
+    }
+
+    fn on_execution_event(&mut self, event: &ExecutionEvent) {
         // PnL belongs to the portfolio ledger. A fill has no direction/cost basis here,
         // so fabricating account metrics from notional would be unsafe.
+        if let ExecutionEvent::OrderReject {
+            order_id,
+            reason,
+            timestamp,
+        } = event
+        {
+            warn!("交易所拒绝订单: order_id={:?}, reason={}", order_id, reason);
+            self.record_rejection("exchange_reject");
+            self.last_global_order_time_us = Some(
+                self.last_global_order_time_us
+                    .map_or(*timestamp, |prev| prev.max(*timestamp)),
+            );
+            self.last_failed_order_time_us = Some(
+                self.last_failed_order_time_us
+                    .map_or(*timestamp, |prev| prev.max(*timestamp)),
+            );
+        }
     }
 
     fn emergency_stop(&mut self) -> Result<(), HftError> {
-        warn!("风控紧急停止触发！");
-        // 将所有限额设为0，阻止新订单
-        self.config.max_position_per_symbol = Quantity::zero();
-        self.config.max_global_notional = rust_decimal::Decimal::ZERO;
-        self.config.max_orders_per_second = 0;
-        Ok(())
+        let now_us = self.clock.now_us();
+        self.emergency_stop_at(now_us)
     }
 
     fn get_risk_metrics(&self) -> HashMap<String, Decimal> {
@@ -422,6 +1060,18 @@ impl RiskManager for DefaultRiskManager {
         metrics.insert(
             "total_rejected_today".to_string(),
             Decimal::from(self.total_rejected_today),
+        );
+        metrics.insert(
+            "orders_this_second".to_string(),
+            Decimal::from(self.orders_this_second),
+        );
+        metrics.insert(
+            "orders_this_minute".to_string(),
+            Decimal::from(self.orders_this_minute),
+        );
+        metrics.insert(
+            "orders_this_hour".to_string(),
+            Decimal::from(self.orders_this_hour),
         );
         metrics.insert(
             "account_metrics_available".to_string(),
@@ -447,11 +1097,13 @@ impl RiskManager for DefaultRiskManager {
             );
         }
 
-        if self.total_orders_today > 0 {
+        let total_attempts = self
+            .total_orders_today
+            .saturating_add(self.total_rejected_today);
+        if total_attempts > 0 {
             metrics.insert(
                 "approval_rate".to_string(),
-                Decimal::from(self.total_orders_today - self.total_rejected_today)
-                    / Decimal::from(self.total_orders_today),
+                Decimal::from(self.total_orders_today) / Decimal::from(total_attempts),
             );
         }
 
@@ -459,7 +1111,9 @@ impl RiskManager for DefaultRiskManager {
     }
 
     fn should_halt_trading(&self, account: &AccountView) -> bool {
-        self.check_daily_loss(account).is_err() || self.check_drawdown(account).is_err()
+        self.circuit_breaker.is_active
+            || self.check_daily_loss(account).is_err()
+            || self.check_drawdown(account).is_err()
     }
 
     fn risk_metrics(&self) -> RiskMetrics {
@@ -480,7 +1134,7 @@ impl RiskManager for DefaultRiskManager {
             var_1d: Decimal::ZERO,
             leverage: Decimal::ZERO,
             concentration_risk: Decimal::ZERO,
-            order_rate: Decimal::ZERO,
+            order_rate: Decimal::from(self.orders_this_second),
             last_update: self.last_account_update_us,
         }
     }
@@ -502,10 +1156,12 @@ impl RiskManager for DefaultRiskManager {
             }
         }
 
-        if update.max_order_size_usd.is_some() {
-            return Err(HftError::Config(
-                "DefaultRiskManager 不支持 max_order_size_usd".to_string(),
-            ));
+        if let Some(max_order_size_usd) = update.max_order_size_usd {
+            if !max_order_size_usd.is_finite() || max_order_size_usd < 0.0 {
+                return Err(HftError::Config(
+                    "max_order_size_usd 必须是非负有限值".to_string(),
+                ));
+            }
         }
 
         if let Some(max_orders_per_second) = update.max_orders_per_second {
@@ -538,6 +1194,13 @@ impl RiskManager for DefaultRiskManager {
             );
         }
 
+        if let Some(max_order_size_usd) = update.max_order_size_usd {
+            let max_order_notional =
+                Decimal::from_f64_retain(max_order_size_usd).unwrap_or(Decimal::ZERO);
+            self.config.max_order_notional = Some(max_order_notional);
+            info!("风控配置更新: max_order_notional = {}", max_order_notional);
+        }
+
         if let Some(max_orders_per_second) = update.max_orders_per_second {
             self.config.max_orders_per_second = max_orders_per_second as u32;
             info!(
@@ -547,11 +1210,12 @@ impl RiskManager for DefaultRiskManager {
         }
 
         if let Some(latency_threshold_us) = update.latency_threshold_us {
-            self.config.staleness_threshold_us = latency_threshold_us as u64;
-            info!(
-                "风控配置更新: staleness_threshold_us = {}",
-                self.config.staleness_threshold_us
-            );
+            let threshold = latency_threshold_us as u64;
+            self.config.staleness_threshold_us = threshold;
+            if let Some(ref mut policy) = self.config.staleness_policy {
+                policy.market_data_staleness_us = threshold;
+            }
+            info!("风控配置更新: staleness_threshold_us = {}", threshold);
         }
 
         Ok(())
@@ -560,14 +1224,12 @@ impl RiskManager for DefaultRiskManager {
     fn get_config_snapshot(&self) -> RiskConfigSnapshot {
         RiskConfigSnapshot {
             max_drawdown_pct: self.config.max_drawdown_pct,
-            max_position_usd: self
+            max_position_usd: self.config.max_global_notional.to_f64().unwrap_or(0.0),
+            max_order_size_usd: self
                 .config
-                .max_global_notional
-                .to_string()
-                .parse()
-                .unwrap_or(0.0),
-            max_order_size_usd: None,
-            latency_threshold_us: self.config.staleness_threshold_us as i64,
+                .max_order_notional
+                .map(|limit| limit.to_f64().unwrap_or(0.0)),
+            latency_threshold_us: self.effective_market_data_staleness_us() as i64,
             max_orders_per_second: self.config.max_orders_per_second as i32,
         }
     }
@@ -579,7 +1241,7 @@ pub struct PrecisionNormalizer;
 impl PrecisionNormalizer {
     /// 标准化价格到交易所tick精度
     pub fn normalize_price(price: Price, tick_size: Price) -> Price {
-        if tick_size.0 == rust_decimal::Decimal::ZERO {
+        if tick_size.0 == Decimal::ZERO {
             return price;
         }
 
@@ -589,7 +1251,7 @@ impl PrecisionNormalizer {
 
     /// 标准化数量到交易所lot精度
     pub fn normalize_quantity(quantity: Quantity, lot_size: Quantity) -> Quantity {
-        if lot_size.0 == rust_decimal::Decimal::ZERO {
+        if lot_size.0 == Decimal::ZERO {
             return quantity;
         }
 
@@ -601,9 +1263,8 @@ impl PrecisionNormalizer {
     pub fn validate_order_minimums(
         intent: &OrderIntent,
         min_qty: Quantity,
-        min_notional: rust_decimal::Decimal,
+        min_notional: Decimal,
     ) -> Result<(), String> {
-        // 检查最小数量
         if intent.quantity.0 < min_qty.0 {
             return Err(format!(
                 "数量低于最小值: {} < {}",
@@ -611,7 +1272,6 @@ impl PrecisionNormalizer {
             ));
         }
 
-        // 检查最小名义价值
         if let Some(price) = &intent.price {
             let notional = price.0 * intent.quantity.0;
             if notional < min_notional {
@@ -631,6 +1291,32 @@ mod tests {
     use super::*;
     use hft_core::{OrderId, OrderType, Side, TimeInForce};
     use ports::Position;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    /// Deterministic test clock that never reads OS wall time.
+    #[derive(Clone)]
+    struct ManualClock {
+        now_us: Arc<AtomicU64>,
+    }
+
+    impl ManualClock {
+        fn new(initial_us: Timestamp) -> Self {
+            Self {
+                now_us: Arc::new(AtomicU64::new(initial_us)),
+            }
+        }
+
+        fn set(&self, now_us: Timestamp) {
+            self.now_us.store(now_us, Ordering::Relaxed);
+        }
+    }
+
+    impl RiskClock for ManualClock {
+        fn now_us(&self) -> Timestamp {
+            self.now_us.load(Ordering::Relaxed)
+        }
+    }
 
     fn create_test_intent(symbol: &str, side: Side, qty: f64, price: Option<f64>) -> OrderIntent {
         OrderIntent {
@@ -671,26 +1357,363 @@ mod tests {
     }
 
     #[test]
-    fn test_rate_limit() {
+    fn system_clock_is_zero_sized() {
+        assert_eq!(std::mem::size_of::<SystemClock>(), 0);
+    }
+
+    #[test]
+    fn test_rate_limit_deterministic() {
         let config = RiskConfig {
             max_orders_per_second: 2,
             order_cooldown_ms: 100,
             ..Default::default()
         };
 
-        let mut mgr = DefaultRiskManager::new(config);
+        let mut mgr = DefaultRiskManager::with_clock(config, ManualClock::new(10_000_000));
         let symbol = Symbol::new("BTCUSDT");
 
-        // 第一单应该通过
-        assert!(mgr.check_rate_limit(&symbol).is_ok());
-        mgr.update_state(&symbol); // 模拟订单已提交
+        // First order at t = 10.000s passes
+        assert!(mgr.check_rate_limit_at(&symbol, 10_000_000).is_ok());
+        mgr.update_state_at(&symbol, 10_000_000);
 
-        // 立即第二单应该被冷却期阻止
-        assert!(mgr.check_rate_limit(&symbol).is_err());
+        // Immediately at t = 10.000s blocked by 100ms cooldown
+        assert!(mgr.check_rate_limit_at(&symbol, 10_000_000).is_err());
 
-        // 等待后应该通过
-        std::thread::sleep(std::time::Duration::from_millis(101));
-        assert!(mgr.check_rate_limit(&symbol).is_ok());
+        // At t = 10.099s still blocked
+        assert!(mgr.check_rate_limit_at(&symbol, 10_099_000).is_err());
+
+        // At t = 10.100s passes
+        assert!(mgr.check_rate_limit_at(&symbol, 10_100_000).is_ok());
+        mgr.update_state_at(&symbol, 10_100_000);
+
+        // Third order in same second blocked by max_orders_per_second = 2
+        assert!(mgr.check_rate_limit_at(&symbol, 10_300_000).is_err());
+
+        // Next second resets per-second counter
+        assert!(mgr.check_rate_limit_at(&symbol, 11_000_000).is_ok());
+    }
+
+    #[test]
+    fn backward_clock_jump_does_not_panic_or_bypass_cooldown_or_staleness() {
+        let config = RiskConfig {
+            max_orders_per_second: 1,
+            order_cooldown_ms: 500,
+            global_order_cooldown_ms: 250,
+            failed_order_penalty_ms: 1_000,
+            staleness_policy: Some(StalenessPolicy {
+                market_data_staleness_us: 10_000,
+                inference_staleness_us: 10_000,
+                execution_report_staleness_us: 3_000,
+            }),
+            ..Default::default()
+        };
+
+        let clock = ManualClock::new(100_000_000);
+        let mut mgr = DefaultRiskManager::with_clock(config, clock.clone());
+        let btc = Symbol::new("BTCUSDT");
+        let eth = Symbol::new("ETHUSDT");
+
+        // Record order & market/inference timestamps at t = 100.0s
+        mgr.update_state_at(&btc, 100_000_000);
+        mgr.update_market_data_timestamp(btc.clone(), 100_000_000);
+        mgr.update_inference_timestamp(100_000_000);
+
+        // Simulate NTP backward step of 5 seconds: now = 95.0s < last_order_time (100.0s)
+        let backward_now = 95_000_000;
+        clock.set(backward_now);
+
+        // 1. Symbol cooldown + rate limit: must reject without panic or counter reset
+        let rate_err = mgr
+            .check_rate_limit_at(&btc, backward_now)
+            .expect_err("backward clock jump must not bypass per-symbol rate/cooldown");
+        assert!(
+            rate_err.contains("每秒下单限制") || rate_err.contains("冷却期"),
+            "unexpected error: {rate_err}"
+        );
+
+        // 2. Global cooldown on another symbol: must reject without panic or wrap
+        let global_err = mgr
+            .check_rate_limit_at(&eth, backward_now)
+            .expect_err("backward clock jump must not bypass global cooldown");
+        assert!(
+            global_err.contains("全局冷却期"),
+            "unexpected error: {global_err}"
+        );
+
+        // 3. Market data & inference staleness with now < last_inference_time: fail-closed
+        let stale_err = mgr
+            .check_staleness_at(&btc, backward_now)
+            .expect_err("backward clock jump must not silently pass staleness");
+        assert!(stale_err.contains("超前当前时钟"));
+
+        // Isolate inference-only backward jump on symbol with no market-data entry
+        let infer_err = mgr
+            .check_staleness_at(&eth, backward_now)
+            .expect_err("now < last_inference_time must reject fail-closed");
+        assert!(infer_err.contains("推理数据时间戳超前当前时钟"));
+
+        // 4. Failed-order penalty on backward clock jump
+        mgr.on_execution_event(&ExecutionEvent::OrderReject {
+            order_id: OrderId("ord-1".to_string()),
+            reason: "rejected".to_string(),
+            timestamp: 100_000_000,
+        });
+        assert!(mgr.check_rate_limit_at(&eth, backward_now).is_err());
+
+        // 5. Once clock advances past cooldown/penalty and timestamps refresh, review succeeds
+        let recovered_now = 102_000_000;
+        mgr.update_market_data_timestamp(btc.clone(), recovered_now);
+        mgr.update_inference_timestamp(recovered_now);
+        assert!(mgr.check_rate_limit_at(&btc, recovered_now).is_ok());
+        assert!(mgr.check_staleness_at(&btc, recovered_now).is_ok());
+    }
+
+    #[test]
+    fn identical_sequences_and_timestamps_are_100_percent_deterministic() {
+        let make_config = || RiskConfig {
+            max_position_per_symbol: Quantity::from_f64(2.0).unwrap(),
+            max_global_notional: Decimal::from(500_000),
+            max_order_notional: Some(Decimal::from(50_000)),
+            max_orders_per_second: 2,
+            max_orders_per_minute: Some(4),
+            max_orders_per_hour: Some(10),
+            order_cooldown_ms: 100,
+            global_order_cooldown_ms: 50,
+            staleness_policy: Some(StalenessPolicy {
+                market_data_staleness_us: 5_000,
+                inference_staleness_us: 10_000,
+                execution_report_staleness_us: 3_000,
+            }),
+            circuit_breaker: Some(CircuitBreakerPolicy {
+                daily_loss_threshold: Decimal::from(3_000),
+                drawdown_threshold_pct: 5.0,
+                consecutive_losses: 3,
+                recovery_time_minutes: 15,
+                starting_balance: Decimal::from(100_000),
+            }),
+            trading_window: Some(TradingWindow {
+                start_hour_utc: 9,
+                end_hour_utc: 17,
+                allowed_weekdays: vec![Weekday::Mon, Weekday::Tue, Weekday::Wed],
+                market_holidays: vec![],
+            }),
+            ..Default::default()
+        };
+
+        // Monday 2026-01-05 10:00:00 UTC in microseconds
+        let base_ts: Timestamp = DateTime::parse_from_rfc3339("2026-01-05T10:00:00Z")
+            .unwrap()
+            .timestamp_micros() as u64;
+
+        let run_scenario = || {
+            let mut mgr = DefaultRiskManager::with_clock(make_config(), ManualClock::new(base_ts));
+            let account = AccountView {
+                cash_balance: Decimal::from(100_000),
+                ..Default::default()
+            };
+            let venue = VenueSpec::default();
+            let steps: Vec<(Timestamp, Timestamp, OrderIntent)> = vec![
+                // Valid order inside window
+                (
+                    base_ts,
+                    base_ts,
+                    create_test_intent("BTCUSDT", Side::Buy, 0.1, Some(50_000.0)),
+                ),
+                // Blocked by symbol cooldown (+20ms)
+                (
+                    base_ts + 20_000,
+                    base_ts + 20_000,
+                    create_test_intent("BTCUSDT", Side::Buy, 0.1, Some(50_000.0)),
+                ),
+                // Backward jump (-1s): blocked fail-closed
+                (
+                    base_ts - 1_000_000,
+                    base_ts,
+                    create_test_intent("ETHUSDT", Side::Buy, 1.0, Some(3_000.0)),
+                ),
+                // Valid order after cooldown (+200ms)
+                (
+                    base_ts + 200_000,
+                    base_ts + 200_000,
+                    create_test_intent("ETHUSDT", Side::Buy, 1.0, Some(3_000.0)),
+                ),
+                // Stale inference (+50ms old vs 10ms limit)
+                (
+                    base_ts + 400_000,
+                    base_ts + 350_000,
+                    create_test_intent("SOLUSDT", Side::Buy, 1.0, Some(100.0)),
+                ),
+                // Exceeds max_order_notional ($60,000 > $50,000)
+                (
+                    base_ts + 500_000,
+                    base_ts + 500_000,
+                    create_test_intent("BTCUSDT", Side::Buy, 1.2, Some(50_000.0)),
+                ),
+                // Outside UTC trading window (18:00 UTC)
+                (
+                    base_ts + 8 * 3_600 * 1_000_000,
+                    base_ts + 8 * 3_600 * 1_000_000,
+                    create_test_intent("SOLUSDT", Side::Buy, 1.0, Some(100.0)),
+                ),
+            ];
+
+            let mut decisions = Vec::new();
+            for (now_us, infer_ts, intent) in steps {
+                mgr.update_market_data_timestamp(intent.symbol.clone(), now_us);
+                mgr.update_inference_timestamp(infer_ts);
+                let approved = mgr.review_with_spec_at(vec![intent], &account, &venue, now_us);
+                decisions.push(approved.len());
+            }
+            (decisions, mgr.get_risk_report())
+        };
+
+        let (decisions_a, report_a) = run_scenario();
+        let (decisions_b, report_b) = run_scenario();
+
+        assert_eq!(decisions_a, vec![1, 0, 0, 1, 0, 0, 0]);
+        assert_eq!(decisions_a, decisions_b);
+        assert_eq!(report_a.total_orders_today, report_b.total_orders_today);
+        assert_eq!(report_a.total_rejected_today, report_b.total_rejected_today);
+        assert_eq!(report_a.rejection_reasons, report_b.rejection_reasons);
+    }
+
+    #[test]
+    fn unified_manager_enforces_circuit_breaker_recovery_and_backward_clock_safety() {
+        let config = RiskConfig {
+            circuit_breaker: Some(CircuitBreakerPolicy {
+                daily_loss_threshold: Decimal::from(3_000),
+                drawdown_threshold_pct: 2.0,
+                consecutive_losses: 2,
+                recovery_time_minutes: 15,
+                starting_balance: Decimal::from(100_000),
+            }),
+            ..Default::default()
+        };
+        let mut mgr = DefaultRiskManager::with_clock(config, ManualClock::new(10_000_000));
+        let venue = VenueSpec::default();
+        let losing_account = AccountView {
+            cash_balance: Decimal::from(95_000),
+            ..Default::default()
+        };
+        let healthy_account = AccountView {
+            cash_balance: Decimal::from(100_000),
+            ..Default::default()
+        };
+
+        // Equity drop of $5,000 > $3,000 threshold trips circuit breaker at t = 10s
+        let approved = mgr.review_with_spec_at(
+            vec![create_test_intent(
+                "BTCUSDT",
+                Side::Buy,
+                0.1,
+                Some(50_000.0),
+            )],
+            &losing_account,
+            &venue,
+            10_000_000,
+        );
+        assert!(approved.is_empty());
+        assert!(mgr.should_halt_trading(&healthy_account));
+        assert!(mgr.get_risk_report().is_circuit_breaker_active);
+
+        // Backward clock jump during recovery must keep circuit breaker latched without panic
+        let during_backward = mgr.review_with_spec_at(
+            vec![create_test_intent(
+                "BTCUSDT",
+                Side::Buy,
+                0.1,
+                Some(50_000.0),
+            )],
+            &healthy_account,
+            &venue,
+            5_000_000,
+        );
+        assert!(during_backward.is_empty());
+        assert!(mgr.circuit_breaker_state().is_active);
+
+        // After 15 minutes have elapsed, circuit breaker recovers automatically
+        let after_recovery = 10_000_000 + 15 * 60 * 1_000_000;
+        let recovered = mgr.review_with_spec_at(
+            vec![create_test_intent(
+                "BTCUSDT",
+                Side::Buy,
+                0.1,
+                Some(50_000.0),
+            )],
+            &healthy_account,
+            &venue,
+            after_recovery,
+        );
+        assert_eq!(recovered.len(), 1);
+        assert!(!mgr.circuit_breaker_state().is_active);
+    }
+
+    #[test]
+    fn unified_manager_enforces_trading_window_holidays_and_weekdays() {
+        let holiday = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let config = RiskConfig {
+            trading_window: Some(TradingWindow {
+                start_hour_utc: 8,
+                end_hour_utc: 16,
+                allowed_weekdays: vec![Weekday::Mon, Weekday::Thu],
+                market_holidays: vec![holiday],
+            }),
+            ..Default::default()
+        };
+        let mgr = DefaultRiskManager::with_clock(config, ManualClock::new(0));
+
+        // 2026-01-01 is Thursday (allowed weekday) at 10:00 UTC, but it's a holiday
+        let holiday_ts = DateTime::parse_from_rfc3339("2026-01-01T10:00:00Z")
+            .unwrap()
+            .timestamp_micros() as u64;
+        assert!(mgr
+            .check_trading_window_at(holiday_ts)
+            .unwrap_err()
+            .contains("假期"));
+
+        // 2026-01-05 is Monday at 10:00 UTC -> allowed
+        let valid_ts = DateTime::parse_from_rfc3339("2026-01-05T10:00:00Z")
+            .unwrap()
+            .timestamp_micros() as u64;
+        assert!(mgr.check_trading_window_at(valid_ts).is_ok());
+
+        // 2026-01-05 is Monday at 17:00 UTC -> outside hours
+        let after_hours_ts = DateTime::parse_from_rfc3339("2026-01-05T17:00:00Z")
+            .unwrap()
+            .timestamp_micros() as u64;
+        assert!(mgr
+            .check_trading_window_at(after_hours_ts)
+            .unwrap_err()
+            .contains("非交易时间"));
+
+        // 2026-01-06 is Tuesday at 10:00 UTC -> disallowed weekday
+        let wrong_day_ts = DateTime::parse_from_rfc3339("2026-01-06T10:00:00Z")
+            .unwrap()
+            .timestamp_micros() as u64;
+        assert!(mgr
+            .check_trading_window_at(wrong_day_ts)
+            .unwrap_err()
+            .contains("非交易日"));
+    }
+
+    #[test]
+    fn unsent_rejection_preserves_rejection_count_and_global_cooldown() {
+        let config = RiskConfig {
+            global_order_cooldown_ms: 10_000,
+            ..Default::default()
+        };
+        let mut manager = DefaultRiskManager::with_clock(config, ManualClock::new(50_000_000));
+        manager.on_unsent_intent_rejection("worker intake closed", 50_000_000);
+        assert_eq!(manager.total_rejected_today, 1);
+        assert_eq!(manager.rejection_reasons.get("not_submitted"), Some(&1));
+        assert!(manager
+            .check_rate_limit_at(&Symbol::new("BTCUSDT"), 50_000_000)
+            .is_err());
+        assert!(manager
+            .check_rate_limit_at(&Symbol::new("BTCUSDT"), 60_000_000)
+            .is_ok());
     }
 
     #[test]
@@ -708,10 +1731,6 @@ mod tests {
         assert_eq!(normalized.0.to_string(), "1.234");
     }
 
-    // ============================================================================
-    // Additional risk manager tests
-    // ============================================================================
-
     #[test]
     fn test_position_limit_exceeded() {
         let config = RiskConfig {
@@ -721,7 +1740,6 @@ mod tests {
         let mgr = DefaultRiskManager::new(config);
         let account = create_test_account();
 
-        // Try to buy 0.6 BTC when already holding 0.5 (total 1.1 > 1.0 limit)
         let intent = create_test_intent("BTCUSDT", Side::Buy, 0.6, Some(67000.0));
 
         let result = mgr.check_position_limits(&intent, &account);
@@ -738,7 +1756,6 @@ mod tests {
         let mgr = DefaultRiskManager::new(config);
         let account = create_test_account();
 
-        // Buy 0.5 BTC when holding 0.5 (total 1.0 < 2.0 limit)
         let intent = create_test_intent("BTCUSDT", Side::Buy, 0.5, Some(67000.0));
 
         let result = mgr.check_position_limits(&intent, &account);
@@ -753,10 +1770,9 @@ mod tests {
         };
         let mgr = DefaultRiskManager::new(config);
 
-        // Account with large loss
         let mut account = create_test_account();
         account.realized_pnl = Decimal::from(-800);
-        account.unrealized_pnl = Decimal::from(-300); // Total -1100
+        account.unrealized_pnl = Decimal::from(-300);
 
         let result = mgr.check_daily_loss(&account);
         assert!(result.is_err());
@@ -771,11 +1787,8 @@ mod tests {
             ..Default::default()
         };
         let mgr = DefaultRiskManager::new(config);
-
-        // Account already has ~33500 notional (0.5 * 67000)
         let account = create_test_account();
 
-        // Try to add 70000 notional (20 * 3500), total would exceed 100000
         let intent = create_test_intent("ETHUSDT", Side::Buy, 20.0, Some(3500.0));
 
         let result = mgr.check_position_limits(&intent, &account);
@@ -791,7 +1804,7 @@ mod tests {
             aggressive_mode: true,
             ..Default::default()
         };
-        let mut mgr = DefaultRiskManager::new(config);
+        let mut mgr = DefaultRiskManager::with_clock(config, ManualClock::new(1_000_000));
         let account = AccountView::default();
         let venue = VenueSpec {
             min_notional: Decimal::ZERO,
@@ -800,7 +1813,7 @@ mod tests {
         let first = create_test_intent("BTCUSDT", Side::Buy, 0.6, Some(100.0));
         let second = create_test_intent("BTCUSDT", Side::Buy, 0.6, Some(100.0));
 
-        let approved = mgr.review_with_spec(vec![first, second], &account, &venue);
+        let approved = mgr.review_with_spec_at(vec![first, second], &account, &venue, 1_000_000);
 
         assert_eq!(approved.len(), 1);
     }
@@ -846,29 +1859,29 @@ mod tests {
             order_cooldown_ms: 1000,
             ..Default::default()
         };
-        let mut mgr = DefaultRiskManager::new(config);
+        let mut mgr = DefaultRiskManager::with_clock(config, ManualClock::new(1_000_000));
         let account = create_test_account();
         let venue = VenueSpec::default();
 
         let intent1 = create_test_intent("BTCUSDT", Side::Buy, 0.01, Some(67000.0));
         let intent2 = create_test_intent("BTCUSDT", Side::Buy, 0.01, Some(67000.0));
 
-        // Both should pass in aggressive mode
-        let approved = mgr.review_with_spec(vec![intent1, intent2], &account, &venue);
+        let approved = mgr.review_with_spec_at(vec![intent1, intent2], &account, &venue, 1_000_000);
         assert_eq!(approved.len(), 2);
     }
 
     #[test]
     fn test_emergency_stop() {
         let config = RiskConfig::default();
-        let mut mgr = DefaultRiskManager::new(config);
+        let mut mgr = DefaultRiskManager::with_clock(config, ManualClock::new(1_000_000));
 
         mgr.emergency_stop().unwrap();
 
-        // After emergency stop, all limits should be zero
         assert_eq!(mgr.config.max_position_per_symbol, Quantity::zero());
         assert_eq!(mgr.config.max_global_notional, Decimal::ZERO);
         assert_eq!(mgr.config.max_orders_per_second, 0);
+        assert!(mgr.circuit_breaker.is_active);
+        assert!(mgr.should_halt_trading(&AccountView::default()));
     }
 
     #[test]
@@ -896,7 +1909,6 @@ mod tests {
             target_venue: None,
         };
 
-        // Minimum qty is 0.01, intent has 0.001
         let result = PrecisionNormalizer::validate_order_minimums(
             &intent,
             Quantity::from_f64(0.01).unwrap(),
@@ -914,7 +1926,7 @@ mod tests {
             product_type: hft_core::ProductType::Spot,
             compliance_context: hft_core::ComplianceContext::default(),
             side: Side::Buy,
-            quantity: Quantity::from_f64(0.0001).unwrap(), // 0.0001 * 67000 = 6.7 notional
+            quantity: Quantity::from_f64(0.0001).unwrap(),
             price: Some(Price::from_f64(67000.0).unwrap()),
             order_type: OrderType::Limit,
             time_in_force: TimeInForce::GTC,
@@ -922,11 +1934,10 @@ mod tests {
             target_venue: None,
         };
 
-        // Minimum notional is 10
         let result = PrecisionNormalizer::validate_order_minimums(
             &intent,
-            Quantity::from_f64(0.0001).unwrap(), // qty check passes
-            Decimal::from(10),                   // notional check fails
+            Quantity::from_f64(0.0001).unwrap(),
+            Decimal::from(10),
         );
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("名义价值低于最小值"));
@@ -935,14 +1946,14 @@ mod tests {
     #[test]
     fn fill_event_does_not_fabricate_pnl() {
         let config = RiskConfig::default();
-        let mut mgr = DefaultRiskManager::new(config);
+        let mut mgr = DefaultRiskManager::with_clock(config, ManualClock::new(1_000_000));
 
         let fill_event = ExecutionEvent::Fill {
             order_id: OrderId("1".to_string()),
             fill_id: "fill_001".to_string(),
             price: Price::from_f64(67000.0).unwrap(),
             quantity: Quantity::from_f64(0.1).unwrap(),
-            timestamp: 1000000,
+            timestamp: 1_000_000,
         };
 
         mgr.on_execution_event(&fill_event);
@@ -954,10 +1965,11 @@ mod tests {
 
     #[test]
     fn review_captures_real_account_metrics() {
-        let mut mgr = DefaultRiskManager::new(RiskConfig::default());
+        let mut mgr =
+            DefaultRiskManager::with_clock(RiskConfig::default(), ManualClock::new(2_000_000));
         let account = create_test_account();
 
-        mgr.review_with_spec(Vec::new(), &account, &VenueSpec::default());
+        mgr.review_with_spec_at(Vec::new(), &account, &VenueSpec::default(), 2_000_000);
 
         let metrics = mgr.get_risk_metrics();
         assert_eq!(metrics["account_metrics_available"], Decimal::ONE);
@@ -965,17 +1977,17 @@ mod tests {
         assert_eq!(metrics["unrealized_pnl"], Decimal::from(100));
         assert_eq!(metrics["total_pnl"], Decimal::from(600));
         assert_eq!(metrics["equity"], account.equity());
+        assert_eq!(mgr.risk_metrics().last_update, 2_000_000);
     }
 
     #[test]
     fn test_risk_metrics_tracking() {
         let config = RiskConfig::default();
-        let mut mgr = DefaultRiskManager::new(config);
+        let mut mgr = DefaultRiskManager::with_clock(config, ManualClock::new(1_000_000));
         let symbol = Symbol::new("BTCUSDT");
 
-        // Simulate some orders
-        for _ in 0..5 {
-            mgr.update_state(&symbol);
+        for i in 0..5u64 {
+            mgr.update_state_at(&symbol, 1_000_000 + i * 200_000);
         }
 
         let metrics = mgr.get_risk_metrics();
@@ -983,6 +1995,9 @@ mod tests {
             *metrics.get("total_orders_today").unwrap(),
             Decimal::from(5)
         );
+        assert!(metrics.contains_key("orders_this_second"));
+        assert!(metrics.contains_key("orders_this_minute"));
+        assert!(metrics.contains_key("orders_this_hour"));
     }
 
     #[test]
@@ -994,7 +2009,6 @@ mod tests {
         };
         let mgr = DefaultRiskManager::new(config);
 
-        // Account with acceptable loss
         let mut account = AccountView {
             realized_pnl: Decimal::from(-500),
             unrealized_pnl: Decimal::from(-400),
@@ -1002,7 +2016,6 @@ mod tests {
         };
         assert!(!mgr.should_halt_trading(&account));
 
-        // Account with excessive loss
         account.realized_pnl = Decimal::from(-600);
         account.unrealized_pnl = Decimal::from(-500);
         assert!(mgr.should_halt_trading(&account));
@@ -1020,9 +2033,8 @@ mod tests {
             ..Default::default()
         };
         let mgr = DefaultRiskManager::new(config);
-        let account = create_test_account(); // Has 0.5 BTC
+        let account = create_test_account();
 
-        // Sell 0.3 BTC should pass (reduces position to 0.2)
         let intent = create_test_intent("BTCUSDT", Side::Sell, 0.3, Some(67000.0));
 
         let result = mgr.check_position_limits(&intent, &account);
@@ -1036,110 +2048,40 @@ mod tests {
             order_cooldown_ms: 10,
             ..Default::default()
         };
-        let mut mgr = DefaultRiskManager::new(config);
+        let mut mgr = DefaultRiskManager::with_clock(config, ManualClock::new(10_000_000));
         let account = AccountView::default();
         let venue = VenueSpec::default();
 
-        // Orders for different symbols should be independent
         let intent1 = create_test_intent("BTCUSDT", Side::Buy, 0.5, Some(67000.0));
         let intent2 = create_test_intent("ETHUSDT", Side::Buy, 0.5, Some(3500.0));
 
-        std::thread::sleep(std::time::Duration::from_millis(15));
-
-        let approved = mgr.review_with_spec(vec![intent1, intent2], &account, &venue);
+        let approved =
+            mgr.review_with_spec_at(vec![intent1, intent2], &account, &venue, 10_000_000);
         assert_eq!(approved.len(), 2);
     }
 
-    // ============================================================================
-    // Dynamic config update tests
-    // ============================================================================
-
     #[test]
-    fn test_update_config_max_orders_per_second() {
+    fn test_update_config_all_fields_and_snapshot() {
         let config = RiskConfig::default();
         let mut mgr = DefaultRiskManager::new(config);
 
-        assert_eq!(mgr.config.max_orders_per_second, 10); // default
-
-        let update = RiskConfigUpdate {
-            max_orders_per_second: Some(50),
-            ..Default::default()
-        };
-
-        let result = mgr.update_config(update);
-        assert!(result.is_ok());
-        assert_eq!(mgr.config.max_orders_per_second, 50);
-    }
-
-    #[test]
-    fn test_update_config_latency_threshold() {
-        let config = RiskConfig::default();
-        let mut mgr = DefaultRiskManager::new(config);
-
-        let update = RiskConfigUpdate {
-            latency_threshold_us: Some(10000),
-            ..Default::default()
-        };
-
-        let result = mgr.update_config(update);
-        assert!(result.is_ok());
-        assert_eq!(mgr.config.staleness_threshold_us, 10000);
-    }
-
-    #[test]
-    fn test_update_config_max_position() {
-        let config = RiskConfig::default();
-        let mut mgr = DefaultRiskManager::new(config);
-
-        let update = RiskConfigUpdate {
-            max_position_usd: Some(500000.0),
-            ..Default::default()
-        };
-
-        let result = mgr.update_config(update);
-        assert!(result.is_ok());
-        assert_eq!(mgr.config.max_global_notional, Decimal::from(500000));
-    }
-
-    #[test]
-    fn test_update_config_max_drawdown() {
-        let config = RiskConfig {
-            max_daily_loss: Decimal::from(10000),
-            max_drawdown_pct: 5.0,
-            ..Default::default()
-        };
-        let mut mgr = DefaultRiskManager::new(config);
-
-        let update = RiskConfigUpdate {
-            max_drawdown_pct: Some(10.0),
-            ..Default::default()
-        };
-
-        let result = mgr.update_config(update);
-        assert!(result.is_ok());
-        assert_eq!(mgr.config.max_drawdown_pct, 10.0);
-        assert_eq!(mgr.config.max_daily_loss, Decimal::from(10000));
-    }
-
-    #[test]
-    fn test_update_config_multiple_fields() {
-        let config = RiskConfig::default();
-        let mut mgr = DefaultRiskManager::new(config);
+        assert_eq!(mgr.get_config_snapshot().max_order_size_usd, None);
 
         let update = RiskConfigUpdate {
             max_orders_per_second: Some(100),
-            latency_threshold_us: Some(20000),
-            max_position_usd: Some(2000000.0),
-            max_order_size_usd: None, // Not updated
-            max_drawdown_pct: None,   // Not updated
+            latency_threshold_us: Some(20_000),
+            max_position_usd: Some(2_000_000.0),
+            max_order_size_usd: Some(150_000.0),
+            max_drawdown_pct: Some(7.5),
         };
 
-        let result = mgr.update_config(update);
-        assert!(result.is_ok());
-
-        assert_eq!(mgr.config.max_orders_per_second, 100);
-        assert_eq!(mgr.config.staleness_threshold_us, 20000);
-        assert_eq!(mgr.config.max_global_notional, Decimal::from(2000000));
+        assert!(mgr.update_config(update).is_ok());
+        let snapshot = mgr.get_config_snapshot();
+        assert_eq!(snapshot.max_orders_per_second, 100);
+        assert_eq!(snapshot.latency_threshold_us, 20_000);
+        assert_eq!(snapshot.max_position_usd, 2_000_000.0);
+        assert_eq!(snapshot.max_order_size_usd, Some(150_000.0));
+        assert_eq!(snapshot.max_drawdown_pct, 7.5);
     }
 
     #[test]
@@ -1149,6 +2091,7 @@ mod tests {
         let update = RiskConfigUpdate {
             max_drawdown_pct: Some(10.0),
             max_position_usd: Some(-1.0),
+            max_order_size_usd: Some(-5.0),
             ..Default::default()
         };
 
@@ -1156,61 +2099,36 @@ mod tests {
         let after = mgr.get_config_snapshot();
         assert_eq!(after.max_drawdown_pct, before.max_drawdown_pct);
         assert_eq!(after.max_position_usd, before.max_position_usd);
+        assert_eq!(after.max_order_size_usd, before.max_order_size_usd);
     }
 
     #[test]
-    fn unsupported_order_size_update_fails_explicitly() {
-        let mut mgr = DefaultRiskManager::new(RiskConfig::default());
-        let update = RiskConfigUpdate {
-            max_order_size_usd: Some(1000.0),
-            ..Default::default()
-        };
-
-        assert!(mgr.update_config(update).is_err());
-    }
-
-    #[test]
-    fn test_get_config_snapshot() {
+    fn consecutive_losses_trigger_circuit_breaker_and_reset_daily_stats_clears() {
         let config = RiskConfig {
-            max_position_per_symbol: Quantity::from_f64(50.0).unwrap(),
-            max_global_notional: Decimal::from(1000000),
-            max_orders_per_second: 25,
-            staleness_threshold_us: 8000,
-            max_daily_loss: Decimal::from(5000),
-            max_drawdown_pct: 7.5,
+            circuit_breaker: Some(CircuitBreakerPolicy {
+                daily_loss_threshold: Decimal::from(50_000),
+                drawdown_threshold_pct: 50.0,
+                consecutive_losses: 2,
+                recovery_time_minutes: 10,
+                starting_balance: Decimal::from(100_000),
+            }),
             ..Default::default()
         };
-        let mgr = DefaultRiskManager::new(config);
+        let mut mgr = DefaultRiskManager::with_clock(config, ManualClock::new(1_000_000));
+        mgr.update_account_balance_at(Decimal::from(99_500), Decimal::from(-500), 1_000_000);
+        mgr.update_account_balance_at(Decimal::from(99_000), Decimal::from(-500), 2_000_000);
 
-        let snapshot = mgr.get_config_snapshot();
-
-        assert_eq!(snapshot.max_position_usd, 1000000.0);
-        assert_eq!(snapshot.max_orders_per_second, 25);
-        assert_eq!(snapshot.latency_threshold_us, 8000);
-        assert_eq!(snapshot.max_order_size_usd, None);
-        assert_eq!(snapshot.max_drawdown_pct, 7.5);
-    }
-
-    #[test]
-    fn test_config_update_then_snapshot() {
-        let config = RiskConfig::default();
-        let mut mgr = DefaultRiskManager::new(config);
-
-        // Update config
-        let update = RiskConfigUpdate {
-            max_orders_per_second: Some(75),
-            latency_threshold_us: Some(15000),
-            max_position_usd: Some(750000.0),
+        let account = AccountView {
+            cash_balance: Decimal::from(99_000),
             ..Default::default()
         };
+        assert!(mgr.check_circuit_breaker_at(&account, 3_000_000).is_err());
+        assert_eq!(mgr.get_risk_report().circuit_breaker_triggers_today, 1);
 
-        mgr.update_config(update).unwrap();
-
-        // Get snapshot and verify
-        let snapshot = mgr.get_config_snapshot();
-
-        assert_eq!(snapshot.max_orders_per_second, 75);
-        assert_eq!(snapshot.latency_threshold_us, 15000);
-        assert_eq!(snapshot.max_position_usd, 750000.0);
+        mgr.reset_daily_stats(Decimal::from(99_000));
+        let report = mgr.get_risk_report();
+        assert_eq!(report.consecutive_losses, 0);
+        assert_eq!(report.circuit_breaker_triggers_today, 0);
+        assert_eq!(report.daily_pnl, Decimal::ZERO);
     }
 }

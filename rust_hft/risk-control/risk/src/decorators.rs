@@ -13,6 +13,7 @@ use ports::{
 use rust_decimal::Decimal;
 use tracing::{debug, info, warn};
 
+use crate::default_risk_manager::{RiskClock, SystemClock};
 use crate::exposure_projection::ExposureProjector;
 
 /// Code-owned attestation source identity for tokenized securities.
@@ -186,16 +187,28 @@ impl Default for TokenizedSecuritiesPolicy {
 }
 
 /// Fail-closed runtime attestation gate for tokenized securities.
-pub struct TokenizedSecuritiesRiskManager {
+pub struct TokenizedSecuritiesRiskManager<C: RiskClock = SystemClock> {
     base_risk_manager: Box<dyn RiskManager>,
     config: TokenizedSecuritiesPolicy,
+    clock: C,
 }
 
-impl TokenizedSecuritiesRiskManager {
+impl TokenizedSecuritiesRiskManager<SystemClock> {
     pub fn new(base_risk_manager: Box<dyn RiskManager>, config: TokenizedSecuritiesPolicy) -> Self {
+        Self::with_clock(base_risk_manager, config, SystemClock)
+    }
+}
+
+impl<C: RiskClock> TokenizedSecuritiesRiskManager<C> {
+    pub fn with_clock(
+        base_risk_manager: Box<dyn RiskManager>,
+        config: TokenizedSecuritiesPolicy,
+        clock: C,
+    ) -> Self {
         Self {
             base_risk_manager,
             config,
+            clock,
         }
     }
 
@@ -352,7 +365,7 @@ impl TokenizedSecuritiesRiskManager {
             return Err("attestation source is not approved");
         }
 
-        let now = hft_core::now_micros();
+        let now = self.clock.now_us();
         if attestation.observed_at > now
             || now.saturating_sub(attestation.observed_at) > self.config.evidence_max_age_us
         {
@@ -457,7 +470,7 @@ impl TokenizedSecuritiesRiskManager {
     }
 }
 
-impl RiskManager for TokenizedSecuritiesRiskManager {
+impl<C: RiskClock> RiskManager for TokenizedSecuritiesRiskManager<C> {
     fn review_envelopes_with_venue_specs(
         &mut self,
         envelopes: Vec<OrderIntentEnvelope>,

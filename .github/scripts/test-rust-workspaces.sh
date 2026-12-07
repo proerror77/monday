@@ -94,6 +94,13 @@ fi
 
 "$root/rust_hft/scripts/workspace-metadata.sh" >"$work/metadata.json"
 jq -e '[.packages[].name] | length == (unique | length)' "$work/metadata.json" >/dev/null
+# ADR-0005: MDN Foundry is Monday's only Ontology engine; the retired V3 schema crate must not return.
+if [[ -e "$root/rust_hft/shared/ontology-schema" ]]; then
+  echo 'retired V3 ontology schema directory must not exist (ADR-0005)' >&2; exit 1
+fi
+if jq -e '.packages[] | select(.name == "hft-ontology-schema")' "$work/metadata.json" >/dev/null; then
+  echo 'retired hft-ontology-schema package must not appear in workspace metadata (ADR-0005)' >&2; exit 1
+fi
 MONDAY_CARGO_DRY_RUN=1 "$root/rust_hft/scripts/cargo-scoped.sh" check \
   -p hft-data -p hft-cex-research-input -p hft-research-platform -p hft-live --locked >"$work/plan.jsonl"
 jq -se 'length==4 and all(.[]; index("--locked")!=null) and

@@ -27,8 +27,8 @@ JSONL IO. The worker uses the shared app, store, data protocols, worker
 verification contracts and scoped artifact IO. The separate data preparation
 program owns acquisition. Dispatch remains an operator-only dependency.
 
-`alpha-harness` is the operator. Its default graph excludes Burn, ML fitting
-and ONNX. It owns freeze, finalization, dispatch, stopping and independent
+`alpha-harness` is the operator. Its default graph excludes Burn and ML fitting
+(ONNX runtime and evaluator crates were retired in `#1451`). It owns freeze, finalization, dispatch, stopping and independent
 settlement readback. The generated Job invokes `monday-cex-worker mission
 campaign-execute` with the existing admitted arguments. The worker owns the
 scientific feature and accepts only that execution command.
@@ -119,8 +119,9 @@ Returns-only input is admitted only for one-step labels and is explicitly marked
 as `one_step_label`; CEX supervised candidates require `observed_mid_price`.
 
 Supervised candidates and decision policies are v2 and bind the accounting basis
-and flattened position vector. The evaluator versions are walk-forward/sealed v5,
-CEX baseline v2, and ONNX v4. Older results remain historical evidence; they must
+and flattened position vector. The evaluator versions are walk-forward/sealed v5 and CEX baseline v2 (the
+historical ONNX v4 tag remains read-only audit metadata; ONNX evaluation and
+runtime activation were retired in `#1451`). Older results remain historical evidence; they must
 not be reinterpreted as results from the corrected accounting. The same CEX
 position vector still requires canonical L2 replay, whose execution assumptions
 remain authoritative. A deterministic regression reconciles net cashflows,

@@ -8,7 +8,7 @@ description = "單 writer 事件循環：Scheduler/Joiner/BarBuilder/Router"
 [dependencies]
 hft-core = { package = "hft-core", path = "../core", features = ["histogram"] }
 snapshot = { package = "hft-snapshot", path = "../snapshot" }
-crossbeam-utils = { version = "0.8", default-features = false }
+rtrb = "0.4"
 serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
@@ -32,7 +32,6 @@ hft-portfolio-core = { path = "../../risk-control/portfolio-core" }
 hft-data-adapter-bitget = { path = "../../data-pipelines/adapters/adapter-bitget" }
 async-trait = "0.1"
 criterion = { version = "0.5", features = ["html_reports"] }
-loom = { version = "0.7", features = ["checkpoint"] }
 
 [lib]
 name = "engine"

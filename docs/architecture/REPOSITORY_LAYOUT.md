@@ -56,7 +56,7 @@ Source paths remain stable. Each package declares exactly one workspace owner.
 | `shared/Cargo.toml` | Shared market, governance, configuration, research contracts, and the frozen V3 Ontology schema (`hft-ontology-schema`, [ADR-0005](ADR-0005-foundry-ontology.md)) |
 | `data-pipelines/Cargo.toml` | Protocols, adapters, acquisition tools, and the independent market conversion/import pipeline |
 | `research-core/Cargo.toml` | Scientific search, training, backtest, and Alpha harness |
-| `research-core/platform/Cargo.toml` | Thin PG/CH research control, compute lifecycle, and the frozen V3 Ontology projection/actions/gateway ([ADR-0005](ADR-0005-foundry-ontology.md)) |
+| `research-core/platform/Cargo.toml` | Thin PG/CH research control and compute lifecycle |
 | `runtime/Cargo.toml` | Live composition, strategy runtime, risk, OMS, execution, and gRPC operator control |
 | `prediction-markets/Cargo.toml` | Existing event-settlement research and operator tooling |
 
@@ -239,10 +239,12 @@ package selection unifies their features and does not verify this boundary.
 
 `rust_hft/governance-contracts` owns the fixed `monday.runtime_bundle.v1`
 artifact and signed runtime attribution schema. `alpha-domain` validates complete
-scientific evidence and projects only executable Formula, CEX execution, frozen
-parameters or ONNX metadata. `hft-live` consumes that projection; its normal and
-full graphs reject research domain, evaluation, store and training. Scientific
-fixtures are explicit dev-only consumers. ONNX metadata has one shared owner.
+scientific evidence and projects executable Formula, `ProbabilityReversal`, CEX
+four-stage, and `FrozenModel` payloads (plus read-only historical
+`RuntimeArtifact::Onnx` wire tags, which `hft-live` fail-closed rejects because
+ONNX runtime activation was retired in `#1451`). `hft-live` consumes that
+projection; its normal and full graphs reject research domain, evaluation, store
+and training. Scientific fixtures are explicit dev-only consumers.
 
 The scientific promotion remains immutable audit evidence. Its hash is
 `source_bundle_hash`; the runtime projection has its own `bundle_hash`. The signed

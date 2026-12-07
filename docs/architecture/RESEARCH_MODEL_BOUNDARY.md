@@ -29,9 +29,10 @@ manifests, promotion records, or Cargo workspaces.
 - Burn `0.20.1` supplies CPU tensor operations, autodiff, optimizers, and model
   modules. Models are serialized as Burnpack with typed JSON manifests.
 - `burn-ndarray` is the deterministic CPU backend used for research jobs.
-- Tract remains a read-only ONNX compatibility loader for already governed
-  artifacts. It is not a training framework or a fallback when native training
-  fails.
+- Tract and ONNX runtime loading were retired in `#1451`. No `Cargo.toml`
+  depends on `tract` or an ONNX runtime; `hft-live` fail-closed rejects
+  `RuntimeArtifact::Onnx` bundles, while `hft-governance-contracts` retains
+  historical ONNX wire metadata as read-only audit records.
 - No model trainer may import an execution adapter, edit runtime strategy
   configuration, or mark its own artifact promotion-ready.
 
@@ -250,7 +251,7 @@ never mutate risk, OMS, credentials, deployment, or live execution.
 | PLOY market-data gap script | `ploy-market-data --example market_data_gap_audit` typed audit report |
 | Binance LOB archiver service | `hft-collector --bin binance-lob-archiver` |
 | Bitget latency summary script | `hft-data-adapter-bitget --bin latency-report` |
-| `tch`/TorchScript strategy with mock fallback | removed; native Burn research bundles and fail-closed Tract compatibility remain separate |
+| `tch`/TorchScript strategy with mock fallback | removed; native Burn research bundles replace it (Tract/ONNX runtime loading retired in `#1451`) |
 
 A missing replacement is an unavailable capability. Add a new one in Rust or
 Python as a reviewed change with one active path. A failed path fails closed; it
