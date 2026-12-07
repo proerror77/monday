@@ -142,6 +142,10 @@ pub struct AttemptIdentityIssuer {
 // Transport tests exercise resource binding separately from the real-PG issuer
 // test. This factory cannot exist in a production binary.
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "control-plane wall-clock boundary"
+)]
 pub(crate) fn launcher_fixture(
     spec: &hft_research_worker_contracts::task::TaskSpec,
     lease: &hft_research_worker_contracts::task::Lease,

@@ -3,6 +3,7 @@ workspace = "../../runtime"
 name = "hft-live"
 version = "0.1.0"
 edition = "2021"
+rust-version.workspace = true
 description = "Deterministic Rust trading runtime with signed Paper and Shadow activation"
 
 [dependencies]
@@ -91,3 +92,6 @@ path = "src/lib.rs"
 alpha-domain = { path = "../../alpha-harness/domain" }
 hft-model-runtime = { path = "../../shared/model-runtime" }
 tempfile = "3"
+
+[lints]
+workspace = true

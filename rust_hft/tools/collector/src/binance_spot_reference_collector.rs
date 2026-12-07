@@ -162,6 +162,10 @@ where
     Ok(artifact)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Binance spot reference collector ingestion wall-clock boundary"
+)]
 fn current_receive_clock_ns() -> anyhow::Result<u64> {
     Ok(u64::try_from(
         SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(),

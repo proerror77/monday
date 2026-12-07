@@ -44,6 +44,10 @@ fn specification() -> hft_model_runtime::prediction_probability::ProbabilityReve
 }
 
 #[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "probability-reversal integration test constructs wall-clock envelope validity window"
+)]
 async fn signed_paper_and_shadow_consume_exact_fixed_probability_config() {
     for (intent, class, expected) in [
         (

@@ -291,6 +291,10 @@ fn ensure_canonical_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "USD-M reference collector ingestion wall-clock boundary"
+)]
 fn now_ns() -> Result<u64> {
     Ok(u64::try_from(
         SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(),

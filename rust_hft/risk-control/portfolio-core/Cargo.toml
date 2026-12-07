@@ -3,6 +3,7 @@ workspace = "../../runtime"
 name = "hft-portfolio-core"
 version = "0.1.0"
 edition = "2021"
+rust-version.workspace = true
 description = "以 fill/fee/funding 為唯一真相源，導出 AccountView 快照"
 
 [dependencies]
@@ -26,3 +27,6 @@ name = "portfolio_core"
 [dev-dependencies]
 rust_decimal_macros = "1"
 serde_json.workspace = true
+
+[lints]
+workspace = true

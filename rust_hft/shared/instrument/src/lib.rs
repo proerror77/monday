@@ -67,8 +67,8 @@ pub struct InstrumentMeta {
     pub metadata: HashMap<String, String>,
 }
 
-/// 交易所能力描述：支援的功能、限制等。
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+/// 交易所能力描述：支援的功能、限制等（跨 shared / runtime 的單一規範定義）。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct VenueCapabilities {
     #[serde(default)]
     pub supports_incremental_book: bool,
@@ -78,6 +78,18 @@ pub struct VenueCapabilities {
     pub allows_post_only: bool,
     #[serde(default)]
     pub max_subscriptions: Option<u32>,
+    #[serde(default)]
+    pub ws_order_placement: bool,
+    #[serde(default)]
+    pub snapshot_crc: bool,
+    #[serde(default)]
+    pub all_in_one_topics: bool,
+    #[serde(default)]
+    pub private_ws_heartbeat: bool,
+    #[serde(default)]
+    pub use_incremental_books: bool,
+    #[serde(default)]
+    pub dynamic_subscriptions: bool,
 }
 
 /// 交易所的連線資訊與能力。

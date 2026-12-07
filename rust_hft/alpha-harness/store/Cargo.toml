@@ -3,6 +3,7 @@ workspace = "../../research-core"
 name = "alpha-store"
 version = "0.1.0"
 edition = "2021"
+rust-version.workspace = true
 publish = false
 
 [dependencies]
@@ -22,3 +23,6 @@ thiserror = { workspace = true }
 [dev-dependencies]
 hft-research-manifest = { path = "../../research-core/manifest" }
 hft-factor-dsl = { path = "../../research-core/factor-dsl" }
+
+[lints]
+workspace = true

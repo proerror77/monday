@@ -3,6 +3,7 @@ workspace = "../../research-core"
 name = "hft-cex-research-worker"
 version = "0.1.0"
 edition = "2021"
+rust-version.workspace = true
 publish = false
 
 [dependencies]
@@ -12,3 +13,6 @@ anyhow = "1"
 [[bin]]
 name = "monday-cex-worker"
 path = "src/main.rs"
+
+[lints]
+workspace = true

@@ -111,6 +111,10 @@ impl Oss {
         self.transport.require_reader()
     }
     /// Bind the private session to the publisher's independently recomputed plan.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "control-plane wall-clock boundary"
+    )]
     pub fn require_publisher_scope(&self, prefixes: &[String]) -> Result<()> {
         self.transport
             .session
@@ -137,6 +141,10 @@ impl Oss {
     pub fn complete_publication(&self) -> Result<()> {
         self.ledger()?.claim("publication_ready")
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "control-plane wall-clock boundary"
+    )]
     fn reserve(&self, service: Service, key: &str, request: u64, response: u64) -> Result<()> {
         self.transport
             .session
@@ -522,6 +530,10 @@ mod tests {
         }
     }
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "control-plane wall-clock boundary"
+    )]
     fn release_oss_private_session_must_match_recomputed_publication_plan() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();

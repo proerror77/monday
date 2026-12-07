@@ -344,6 +344,10 @@ pub(super) fn export(args: PlatformExportArgs) -> anyhow::Result<()> {
     }))
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy research harness wall-clock boundary"
+)]
 fn statement(
     source: &VerifiedCampaignPlatformExport,
     fixed: &fixed_campaign::FixedCampaign,

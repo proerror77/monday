@@ -1,0 +1,5 @@
+disallowed-methods = [
+  { path = "std::time::SystemTime::now", reason = "Inject Timestamp or generic C: hft_core::Clock; wall clock allowed only at genuine system boundaries with #[expect(clippy::disallowed_methods, reason = \"...\")]" },
+  { path = "chrono::Utc::now", reason = "Inject Timestamp or generic C: hft_core::Clock; never call Utc::now() in trading, risk, replay, or tests without boundary #[expect]" },
+  { path = "chrono::Local::now", reason = "Never use host-local timezone; use UTC via injected Clock" },
+]

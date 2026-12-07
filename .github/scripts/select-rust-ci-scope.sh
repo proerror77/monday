@@ -798,7 +798,7 @@ for path in "${paths[@]}"; do
     .github/scripts/test-select-rust-ci-scope.sh|.github/scripts/fixtures/rust-ci-scope/*|\
     .github/scripts/verify-ci-gate.sh|.github/scripts/test-ci-monitor-scope.sh|\
     .github/scripts/test-agent-validation-gates.sh|.github/scripts/test-workflow-queue-lint.sh|\
-    .github/scripts/check-docs-hygiene.sh)
+    .github/scripts/check-docs-hygiene.sh|.github/scripts/check-structural-ratchets.sh)
       select_job ci/ci-contracts
       select_job ploy/workflow-lint
       [[ $event == pull_request ]] && select_job ploy/commit-hygiene

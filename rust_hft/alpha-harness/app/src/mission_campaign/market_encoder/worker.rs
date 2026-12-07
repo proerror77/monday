@@ -135,6 +135,10 @@ pub(crate) struct FoldResult {
 }
 
 #[cfg(feature = "scientific")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy research harness wall-clock boundary"
+)]
 pub(crate) fn execute(args: CampaignExecuteArgs) -> anyhow::Result<()> {
     let request: MarketRequest = read_json(&args.request)?;
     request.validate()?;
@@ -371,6 +375,10 @@ pub(crate) fn empty_result(
     })
 }
 #[cfg(feature = "scientific")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy research harness wall-clock boundary"
+)]
 pub(super) fn run_fold(
     request: &MarketRequest,
     request_hash: &str,
@@ -1005,6 +1013,10 @@ pub(super) fn archive_file_limit(request: &MarketRequest) -> anyhow::Result<usiz
 
 /// Load a complete stage or execute it once. The start marker survives an interrupted fit.
 #[cfg(feature = "scientific")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy research harness wall-clock boundary"
+)]
 pub(super) fn execute_stage(
     request: &MarketRequest,
     results_dir: &Path,

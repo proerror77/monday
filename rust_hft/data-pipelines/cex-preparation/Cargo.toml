@@ -3,6 +3,7 @@ name = "hft-cex-data-preparation"
 workspace = ".."
 version = "0.1.0"
 edition = "2021"
+rust-version.workspace = true
 publish = false
 
 [dependencies]
@@ -25,3 +26,6 @@ tempfile = "3"
 [[bin]]
 name = "monday-cex-prepare"
 path = "src/main.rs"
+
+[lints]
+workspace = true

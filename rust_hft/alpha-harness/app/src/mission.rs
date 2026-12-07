@@ -238,6 +238,10 @@ mod tests {
 
     #[test]
     #[cfg(feature = "scientific")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn native_search_driver_rejects_scope_drift_without_spending_trials() -> anyhow::Result<()> {
         let fixture = crate::mission_campaign::tests::native_prepared_fixture_for_tests();
         let protocol: alpha_domain::EvaluationProtocolV1 =

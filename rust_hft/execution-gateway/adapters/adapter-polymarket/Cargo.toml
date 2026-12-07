@@ -3,6 +3,7 @@ workspace = "../../../runtime"
 name = "hft-execution-adapter-polymarket"
 version = "0.1.0"
 edition = "2021"
+rust-version.workspace = true
 description = "Monday-native Polymarket CLOB live execution adapter"
 
 [dependencies]
@@ -25,3 +26,6 @@ tokio = { workspace = true, features = ["full"] }
 
 [lib]
 name = "execution_adapter_polymarket"
+
+[lints]
+workspace = true

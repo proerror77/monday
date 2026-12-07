@@ -371,6 +371,10 @@ fn scope(
     })
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "control-plane wall-clock boundary"
+)]
 fn now_ms() -> Result<u64> {
     Ok(u64::try_from(
         SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis(),

@@ -169,6 +169,10 @@ pub fn import_feature_dataset_for_reuse(
         return Err("feature matrix exceeds the admitted byte limit".into());
     }
     let rows = parse_feature_rows(&input_bytes, SeriesFieldRequirement::Required)?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "feature dataset import boundary stamps wall-clock creation time"
+    )]
     let created_at = Utc::now();
     let facts = validate_rows(&rows, created_at)?;
 
@@ -403,6 +407,10 @@ const fn default_series_count() -> usize {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "feature matrix import tests construct recent wall-clock timestamps relative to import_feature_dataset"
+)]
 mod tests {
     use super::*;
     use chrono::Duration;

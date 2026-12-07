@@ -3,6 +3,7 @@ workspace = ".."
 name = "hft-data"
 version = "0.1.0"
 edition = "2021"
+rust-version.workspace = true
 description = "公共行情：統一 MarketStream；多交易所 adapters"
 
 [dependencies]
@@ -38,3 +39,6 @@ optional = true
 
 [lib]
 name = "data"
+
+[lints]
+workspace = true

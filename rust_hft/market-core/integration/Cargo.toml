@@ -3,6 +3,7 @@ workspace = "../../shared"
 name = "hft-integration"
 version = "0.1.0"
 edition = "2021"
+rust-version.workspace = true
 description = "低階網路：tokio-tungstenite + rustls、心跳/重連/簽名/限速"
 
 [dependencies]
@@ -31,3 +32,6 @@ optional = true
 
 [lib]
 name = "integration"
+
+[lints]
+workspace = true

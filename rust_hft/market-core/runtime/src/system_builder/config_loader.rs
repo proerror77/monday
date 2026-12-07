@@ -15,9 +15,8 @@ use shared_config::SystemConfig as SharedSystemConfig;
 use shared_instrument::{InstrumentCatalog, InstrumentCatalogConfig, VenueMeta};
 
 use super::{
-    CpuAffinityConfig, ExecutionQueueSettings, InfraConfig, PortfolioSpec, RiskConfig,
-    StrategyConfig, StrategyParams, StrategyRiskLimits, StrategyRiskOverride, StrategyType,
-    SystemConfig, SystemEngineConfig, TokenizedSecuritiesRiskConfig, VenueCapabilities,
+    CpuAffinityConfig, ExecutionQueueSettings, InfraConfig, PortfolioSpec, RuntimeStrategyConfig,
+    StrategyParams, StrategyRiskLimits, SystemConfig, SystemEngineConfig, VenueCapabilities,
     VenueConfig, VenueType,
 };
 
@@ -352,7 +351,7 @@ fn convert_shared_config(
         })
         .collect::<Result<Vec<_>, _>>()?;
 
-    let risk = convert_risk_config(shared_cfg.risk);
+    let risk = shared_cfg.risk;
 
     let portfolios = shared_cfg
         .portfolios
@@ -477,21 +476,30 @@ fn convert_venue_config(
         .unwrap_or_default();
 
     let combined_caps = VenueCapabilities {
+        supports_incremental_book: cfg_caps.supports_incremental_book
+            || capabilities.supports_incremental_book,
+        supports_private_ws: cfg_caps.supports_private_ws || capabilities.supports_private_ws,
+        allows_post_only: cfg_caps.allows_post_only || capabilities.allows_post_only,
+        max_subscriptions: cfg_caps.max_subscriptions.or(capabilities.max_subscriptions),
         ws_order_placement: venue_overlay
             .capabilities
             .ws_order_placement
             .unwrap_or(cfg_caps.supports_private_ws || capabilities.supports_private_ws),
-        snapshot_crc: venue_overlay.capabilities.snapshot_crc.unwrap_or(false),
+        snapshot_crc: venue_overlay
+            .capabilities
+            .snapshot_crc
+            .unwrap_or(cfg_caps.snapshot_crc || capabilities.snapshot_crc),
         all_in_one_topics: venue_overlay.capabilities.all_in_one_topics.unwrap_or(
             cfg_caps.supports_incremental_book || capabilities.supports_incremental_book,
         ),
         private_ws_heartbeat: venue_overlay
             .capabilities
             .private_ws_heartbeat
-            .unwrap_or(false),
+            .unwrap_or(cfg_caps.private_ws_heartbeat || capabilities.private_ws_heartbeat),
         use_incremental_books: venue_overlay.capabilities.use_incremental_books.unwrap_or(
             cfg_caps.supports_incremental_book || capabilities.supports_incremental_book,
         ),
+        dynamic_subscriptions: cfg_caps.dynamic_subscriptions || capabilities.dynamic_subscriptions,
     };
 
     VenueConfig {
@@ -529,20 +537,12 @@ fn convert_venue_config(
     }
 }
 
-fn map_strategy_type(strategy_type: shared::StrategyType) -> StrategyType {
-    match strategy_type {
-        shared::StrategyType::Formula => StrategyType::Formula,
-        shared::StrategyType::FrozenModel => StrategyType::FrozenModel,
-        shared::StrategyType::ProbabilityReversal => StrategyType::ProbabilityReversal,
-    }
-}
-
 fn convert_strategy_config(
     cfg: shared::StrategyConfig,
     catalog: Option<&InstrumentCatalog>,
     venue_symbols: Option<&std::collections::HashSet<Symbol>>,
     ctx: &mut ValidationContext,
-) -> Result<StrategyConfig, LoaderError> {
+) -> Result<RuntimeStrategyConfig, LoaderError> {
     let name = cfg.name;
     let strategy_type = cfg.strategy_type;
     let symbols = cfg.symbols;
@@ -591,9 +591,9 @@ fn convert_strategy_config(
     let params = convert_strategy_params(&strategy_type, params).map_err(|msg| {
         LoaderError::Validation(vec![format!("策略 {} 參數配置錯誤: {}", name, msg)])
     })?;
-    Ok(StrategyConfig {
+    Ok(RuntimeStrategyConfig {
         name,
-        strategy_type: map_strategy_type(strategy_type),
+        strategy_type,
         symbols,
         params,
         risk_limits,
@@ -624,41 +624,6 @@ pub(super) fn convert_strategy_params(
             "strategy_type {:?} 與提供的參數不匹配",
             strategy_type
         )),
-    }
-}
-
-fn convert_risk_config(risk: shared::RiskConfig) -> RiskConfig {
-    let enhanced = risk
-        .enhanced
-        .and_then(|value| serde_yaml::from_value(value).ok());
-
-    let overrides: HashMap<String, StrategyRiskOverride> = risk
-        .strategy_overrides
-        .into_iter()
-        .filter_map(|(name, value)| serde_yaml::from_value(value).ok().map(|v| (name, v)))
-        .collect();
-
-    RiskConfig {
-        risk_type: risk.risk_type,
-        global_position_limit: risk.global_position_limit,
-        global_notional_limit: risk.global_notional_limit,
-        max_daily_trades: risk.max_daily_trades,
-        max_orders_per_second: risk.max_orders_per_second,
-        staleness_threshold_us: risk.staleness_threshold_us,
-        max_daily_loss: risk.max_daily_loss,
-        max_drawdown_pct: risk.max_drawdown_pct,
-        enhanced,
-        strategy_overrides: overrides,
-        tokenized_securities: TokenizedSecuritiesRiskConfig {
-            allow_trading: risk.tokenized_securities.allow_trading,
-            evidence_max_age_us: risk.tokenized_securities.evidence_max_age_us,
-            max_notional_per_symbol: risk.tokenized_securities.max_notional_per_symbol,
-            max_asset_class_notional: risk.tokenized_securities.max_asset_class_notional,
-            min_top_depth_usd: risk.tokenized_securities.min_top_depth_usd,
-            max_spread_bps: risk.tokenized_securities.max_spread_bps,
-            freeze_on_corporate_action: risk.tokenized_securities.freeze_on_corporate_action,
-            restricted_jurisdictions: risk.tokenized_securities.restricted_jurisdictions,
-        },
     }
 }
 

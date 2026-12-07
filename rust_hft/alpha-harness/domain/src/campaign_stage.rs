@@ -195,6 +195,10 @@ mod tests {
     use super::*;
     use crate::market_encoder_study::{MarketTrainingStageKindV1, MarketTrainingStagePurposeV1};
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn campaign_stage_permit_binds_nonce_writer_stage_and_original_deadline() {
         let key = SigningKey::from_bytes(&[73; 32]);
         let authority = CampaignStageAuthorityV1 {

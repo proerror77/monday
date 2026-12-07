@@ -3,6 +3,7 @@ workspace = "../.."
 name = "hft-data-adapter-bitget"
 version = "0.1.0"
 edition = "2021"
+rust-version.workspace = true
 description = "Bitget 公有行情 adapter (實作 MarketStream)"
 
 [dependencies]
@@ -36,3 +37,6 @@ rtrb = "0.4"
 
 [lib]
 name = "data_adapter_bitget"
+
+[lints]
+workspace = true

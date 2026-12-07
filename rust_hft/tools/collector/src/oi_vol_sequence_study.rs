@@ -1268,9 +1268,7 @@ pub fn export_causal_sequence_shards(
     Ok(export_manifest)
 }
 
-// ============================================================================
 // Pure-Rust Deterministic Frozen Sequence Model Inference (`Ridge`, `GLU-TCN`, `Gated Transformer`)
-// ============================================================================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChannelScalerParams {

@@ -2249,6 +2249,10 @@ impl Engine {
                     order_id: order_update.order_id.clone(),
                     final_price: order_update.avg_price.unwrap_or(hft_core::Price::zero()),
                     total_filled: order_update.cum_qty,
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "engine OrderCompleted event wall-clock boundary"
+                    )]
                     timestamp: std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .unwrap_or_default()
@@ -3911,13 +3915,15 @@ mod tests {
     #[test]
     fn prediction_arrival_requires_exact_target_and_fresh_local_receipt() {
         let mut intent = ports::OrderIntent::prediction_market(
-            Symbol::new("456"),
-            Side::Buy,
-            hft_core::Quantity(Decimal::from(50)),
-            OrderType::Limit,
-            Some(Price(Decimal::new(20, 2))),
-            hft_core::TimeInForce::IOC,
-            "probability".into(),
+            ports::OrderIntentSpec {
+                symbol: Symbol::new("456"),
+                side: Side::Buy,
+                quantity: hft_core::Quantity(Decimal::from(50)),
+                order_type: OrderType::Limit,
+                price: Some(Price(Decimal::new(20, 2))),
+                time_in_force: hft_core::TimeInForce::IOC,
+                strategy_id: "probability".into(),
+            },
             VenueId::POLYMARKET,
         );
         let mut market = MarketView {
@@ -4700,13 +4706,15 @@ mod tests {
             )
             .unwrap();
         let intent = ports::OrderIntent::prediction_market(
-            Symbol::new("prediction-token"),
-            Side::Buy,
-            Quantity::from_f64(1.0).unwrap(),
-            OrderType::Limit,
-            Some(Price::from_f64(0.5).unwrap()),
-            hft_core::TimeInForce::IOC,
-            "prediction".into(),
+            ports::OrderIntentSpec {
+                symbol: Symbol::new("prediction-token"),
+                side: Side::Buy,
+                quantity: Quantity::from_f64(1.0).unwrap(),
+                order_type: OrderType::Limit,
+                price: Some(Price::from_f64(0.5).unwrap()),
+                time_in_force: hft_core::TimeInForce::IOC,
+                strategy_id: "prediction".into(),
+            },
             VenueId::POLYMARKET,
         );
         assert!(

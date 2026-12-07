@@ -17,6 +17,7 @@ use hft_collector::lob_archiver::{
     bounded_log_error, checkpoint_event, command_status_with_timeout, files_with_suffix,
     read_upload_status,
     recover_parts_from_paths, segment_partition, send_or_shutdown, sha256_file, write_health,
+    LobHealthReport,
     write_success_marker, write_upload_status, DepthDiff, OrderBookState, PendingBudget,
     QueueHealth, Segment, SegmentArtifacts, SegmentConfig, SendOutcome, SequenceGap, UploadStatus,
     MAX_RECOVERY_ROW_BYTES, RAW_SCHEMA,
@@ -2543,15 +2544,17 @@ async fn run_session(
             };
             if let Err(error) = write_health(
                 &config.spool_dir,
-                config.market,
-                &config.dataset,
-                &session_id,
-                status,
-                process_state.health_sequence_gaps(),
-                process_state.health_sequence_gap_total(),
-                manifest_count,
-                QueueHealth::from_sender(&sender),
-                &states,
+                LobHealthReport {
+                    market: config.market,
+                    dataset: &config.dataset,
+                    session_id: &session_id,
+                    status,
+                    sequence_gaps: process_state.health_sequence_gaps(),
+                    sequence_gap_total: process_state.health_sequence_gap_total(),
+                    pending_upload_segments: manifest_count,
+                    queue: QueueHealth::from_sender(&sender),
+                    states: &states,
+                },
             ) {
                 failure = Some(SessionFailure::new(error, "health_write"));
                 break;
@@ -2586,19 +2589,21 @@ async fn run_session(
     )?;
     write_health(
         &config.spool_dir,
-        config.market,
-        &config.dataset,
-        &session_id,
-        if failure.is_some() {
-            "reconnecting"
-        } else {
-            "stopped"
+        LobHealthReport {
+            market: config.market,
+            dataset: &config.dataset,
+            session_id: &session_id,
+            status: if failure.is_some() {
+                "reconnecting"
+            } else {
+                "stopped"
+            },
+            sequence_gaps: process_state.health_sequence_gaps(),
+            sequence_gap_total: process_state.health_sequence_gap_total(),
+            pending_upload_segments: files_with_suffix(&config.spool_dir, ".manifest.json")?.len(),
+            queue: final_queue_health,
+            states: &states,
         },
-        process_state.health_sequence_gaps(),
-        process_state.health_sequence_gap_total(),
-        files_with_suffix(&config.spool_dir, ".manifest.json")?.len(),
-        final_queue_health,
-        &states,
     )?;
     if let Some(error) = failure {
         Err(error.error)
@@ -5132,6 +5137,7 @@ async fn upload_pending_with_status(config: &UploadConfig) -> anyhow::Result<usi
     }
 }
 
+#[expect(clippy::disallowed_methods, reason = "collector upload status wall-clock boundary")]
 fn apply_upload_outcome(status: &mut UploadStatus, outcome: &LobUploadOutcome) {
     let now = chrono::Utc::now().to_rfc3339();
     hft_collector::archive_continuity::merge_recent_segments(
@@ -5172,6 +5178,7 @@ fn apply_upload_outcome(status: &mut UploadStatus, outcome: &LobUploadOutcome) {
     }
 }
 
+#[expect(clippy::disallowed_methods, reason = "collector upload failure wall-clock boundary")]
 fn apply_upload_failure(status: &mut UploadStatus, error: &anyhow::Error) {
     let now = chrono::Utc::now().to_rfc3339();
     status.updated_at = Some(now.clone());
@@ -5745,6 +5752,7 @@ where
         .with_context(|| format!("invalid {name}"))
 }
 
+#[expect(clippy::disallowed_methods, reason = "collector ingestion wall-clock boundary")]
 fn now_ns() -> anyhow::Result<u64> {
     Ok(u64::try_from(
         SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(),
@@ -12188,19 +12196,21 @@ mod tests {
 
         write_health(
             &root,
-            config.market,
-            &config.dataset,
-            "session-1",
-            "synced",
-            0,
-            0,
-            1,
-            QueueHealth {
-                capacity: 1,
-                remaining_capacity: 1,
-                saturated: false,
+            LobHealthReport {
+                market: config.market,
+                dataset: &config.dataset,
+                session_id: "session-1",
+                status: "synced",
+                sequence_gaps: 0,
+                sequence_gap_total: 0,
+                pending_upload_segments: 1,
+                queue: QueueHealth {
+                    capacity: 1,
+                    remaining_capacity: 1,
+                    saturated: false,
+                },
+                states: &states,
             },
-            &states,
         )
         .unwrap();
         let health: Value =

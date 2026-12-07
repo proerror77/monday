@@ -51,6 +51,10 @@ impl BoundOutput {
         )
         .map(Some)
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn from_context_at(
         loaded: &LoadedRequest,
         native: &prepared_inputs::VerifiedNativeCampaignPreparedInputs,

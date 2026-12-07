@@ -86,13 +86,15 @@ impl ExecutionClient for RecordingExecutionClient {
 
 fn tokenized_security_intent() -> OrderIntent {
     OrderIntent::crypto_spot(
-        Symbol::new("TSLABUSDT"),
-        Side::Buy,
-        Quantity::from_f64(0.1).expect("valid quantity"),
-        OrderType::Limit,
-        Some(Price::from_f64(400.25).expect("valid price")),
-        TimeInForce::GTC,
-        "bstocks-paper-e2e".to_string(),
+        ports::OrderIntentSpec {
+            symbol: Symbol::new("TSLABUSDT"),
+            side: Side::Buy,
+            quantity: Quantity::from_f64(0.1).expect("valid quantity"),
+            order_type: OrderType::Limit,
+            price: Some(Price::from_f64(400.25).expect("valid price")),
+            time_in_force: TimeInForce::GTC,
+            strategy_id: "bstocks-paper-e2e".to_string(),
+        },
         None,
     )
     .tokenized_security_spot(ComplianceContext {

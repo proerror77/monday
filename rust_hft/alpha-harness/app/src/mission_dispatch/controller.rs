@@ -94,6 +94,10 @@ fn read_authority(path: &Path) -> anyhow::Result<String> {
     String::from_utf8(bytes).context("controller authority must be UTF-8 JSON")
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy research harness wall-clock boundary"
+)]
 pub(super) fn render_value(
     args: &CampaignControllerHandoffArgs,
     validated: &ValidatedSubmission,
@@ -277,6 +281,10 @@ pub(super) fn restrict_integrity_key(ledger: &Path, expected_uid: u32) -> anyhow
     Ok(())
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy research harness wall-clock boundary"
+)]
 pub(crate) fn prepare(args: CampaignControllerPrepareArgs) -> anyhow::Result<()> {
     validate_cluster_target(&args.context, &args.namespace)?;
     let control = admission::read_control(&args.control)?;
@@ -316,6 +324,10 @@ mod deadline_tests {
     use chrono::TimeDelta;
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn controller_deadline_uses_remaining_absolute_window() {
         let now = Utc::now();
         let task = now + TimeDelta::minutes(5);
@@ -339,6 +351,10 @@ mod deadline_tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn controller_deadline_record_rejects_extension_on_resume() {
         let root = tempfile::tempdir().unwrap();
         let deadline = Utc::now() + TimeDelta::minutes(5);

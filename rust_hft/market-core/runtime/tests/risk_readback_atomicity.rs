@@ -20,13 +20,15 @@ async fn poll_once<F: Future>(mut future: Pin<&mut F>) -> Poll<F::Output> {
 fn candidate(symbol: &str) -> OrderIntentEnvelope {
     OrderIntentEnvelope::new(
         OrderIntent::crypto_spot(
-            Symbol::new(symbol),
-            Side::Buy,
-            Quantity(Decimal::ONE),
-            OrderType::Limit,
-            Some(Price(Decimal::from(60))),
-            TimeInForce::GTC,
-            "readback-atomicity".into(),
+            ports::OrderIntentSpec {
+                symbol: Symbol::new(symbol),
+                side: Side::Buy,
+                quantity: Quantity(Decimal::ONE),
+                order_type: OrderType::Limit,
+                price: Some(Price(Decimal::from(60))),
+                time_in_force: TimeInForce::GTC,
+                strategy_id: "readback-atomicity".into(),
+            },
             Some(VenueId::BINANCE),
         ),
         OrderIntentLifecycle::new(now_micros(), u64::MAX),

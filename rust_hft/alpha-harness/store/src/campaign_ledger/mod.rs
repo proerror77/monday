@@ -1540,6 +1540,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn platform_clocks_follow_all_source_guards_and_public_api_rejects_stale_time() {
         let (mut store, verified) = registered();
         let reservation = reservation(&verified, 0, 40);
@@ -3226,6 +3230,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn cumulative_budget_survives_root_change_and_reopen() {
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

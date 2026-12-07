@@ -1405,9 +1405,7 @@ fn put_basis_bar(slots: &mut [AlignedSlot5m], start_open_ms: i64, open_time_ms: 
     }
 }
 
-// ============================================================================
 // Event-Study & Expected-Value (EV) Evaluation Engine
-// ============================================================================
 
 pub const HORIZONS_BARS: &[(usize, &str)] =
     &[(3, "15m"), (6, "30m"), (12, "1h"), (24, "2h"), (48, "4h")];
@@ -2460,10 +2458,8 @@ pub fn warn_if_empty_arms(report: &StudyEvaluationReport) {
     }
 }
 
-// ============================================================================
 // Phase 2: Strict Dev (Oct) -> Out-of-Sample (Nov) Sub-Strategy Refinement &
 // Inverse-ATR Portfolio Position Sizing Verification
-// ============================================================================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MakerFastConfigResult {

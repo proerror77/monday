@@ -631,7 +631,7 @@ fn instrument_for_venue(symbol: Symbol, venue: VenueId) -> InstrumentSpec {
 #[cfg(test)]
 mod tests {
     use super::super::{
-        StrategyConfig, StrategyParams, StrategyRiskLimits, StrategyType, SystemConfig,
+        RuntimeStrategyConfig, StrategyParams, StrategyRiskLimits, StrategyType, SystemConfig,
         VenueCapabilities,
     };
     use super::*;
@@ -969,7 +969,7 @@ mod tests {
             secret_ref_secret: None,
             secret_ref_passphrase: None,
         });
-        config.strategies.push(StrategyConfig {
+        config.strategies.push(RuntimeStrategyConfig {
             name: "formula".into(),
             strategy_type: StrategyType::Formula,
             symbols: vec![Symbol::new("BTCUSDT")],
@@ -1074,7 +1074,7 @@ mod tests {
 
     fn typed_formula_demand_config() -> SystemConfig {
         let mut config = demand_config();
-        config.strategies.push(StrategyConfig {
+        config.strategies.push(RuntimeStrategyConfig {
             name: "factor".into(),
             strategy_type: StrategyType::Formula,
             symbols: vec![Symbol::new("BTCUSDT")],

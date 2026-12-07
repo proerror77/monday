@@ -17,8 +17,8 @@ pub use decorators::{
     TokenizedSecuritiesPolicy, TokenizedSecuritiesRiskManager, BINANCE_BSTOCKS_EVIDENCE_SOURCE,
 };
 pub use default_risk_manager::{
-    CircuitBreakerPolicy, CircuitBreakerState, DefaultRiskManager, PrecisionNormalizer, RiskClock,
-    RiskConfig, RiskReport, StalenessPolicy, SystemClock, TradingWindow,
+    CircuitBreakerPolicy, CircuitBreakerState, DefaultRiskManager, PreTradeRiskConfig,
+    PrecisionNormalizer, RiskClock, RiskReport, StalenessPolicy, SystemClock, TradingWindow,
 };
 pub use exposure_projection::{ExposureProjection, ExposureProjector};
 pub use sentinel::{

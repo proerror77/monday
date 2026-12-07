@@ -3,7 +3,11 @@ workspace = ".."
 name = "hft-search-kernel"
 version = "0.1.0"
 edition = "2021"
+rust-version.workspace = true
 publish = false
 
 [dependencies]
 serde = { workspace = true, features = ["derive"] }
+
+[lints]
+workspace = true

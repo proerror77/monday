@@ -5,16 +5,14 @@
 //! - 熔斷器模式 (Circuit Breaker)
 //! - 告警通知 (Alert Notification)
 
-use hft_core::{HftError, HftResult};
+use hft_core::{Clock, HftError, HftResult, SystemClock, Timestamp};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 use tracing::{error, info, warn};
 
-// ============================================================================
 // 重試配置
-// ============================================================================
 
 /// 重試策略配置
 #[derive(Debug, Clone)]
@@ -113,9 +111,7 @@ where
     }
 }
 
-// ============================================================================
 // 熔斷器 (Circuit Breaker)
-// ============================================================================
 
 /// 熔斷器狀態
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,13 +149,14 @@ impl Default for CircuitBreakerConfig {
 }
 
 /// 熔斷器
-pub struct CircuitBreaker {
+pub struct CircuitBreaker<C: Clock = SystemClock> {
     config: CircuitBreakerConfig,
     state: RwLock<CircuitState>,
     failure_count: AtomicU32,
     success_count: AtomicU32,
     last_failure_time: RwLock<Option<Instant>>,
     half_open_requests: AtomicU32,
+    clock: C,
     /// 告警回調
     alert_callback: Option<Arc<dyn Fn(CircuitBreakerAlert) + Send + Sync>>,
 }
@@ -174,8 +171,14 @@ pub struct CircuitBreakerAlert {
     pub timestamp: u64,
 }
 
-impl CircuitBreaker {
+impl CircuitBreaker<SystemClock> {
     pub fn new(config: CircuitBreakerConfig) -> Self {
+        Self::with_clock(config, SystemClock)
+    }
+}
+
+impl<C: Clock> CircuitBreaker<C> {
+    pub fn with_clock(config: CircuitBreakerConfig, clock: C) -> Self {
         Self {
             config,
             state: RwLock::new(CircuitState::Closed),
@@ -183,6 +186,7 @@ impl CircuitBreaker {
             success_count: AtomicU32::new(0),
             last_failure_time: RwLock::new(None),
             half_open_requests: AtomicU32::new(0),
+            clock,
             alert_callback: None,
         }
     }
@@ -330,25 +334,20 @@ impl CircuitBreaker {
                 state,
                 failure_count: self.failure_count.load(Ordering::SeqCst),
                 message,
-                timestamp: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_micros() as u64,
+                timestamp: self.clock.now_micros(),
             };
             callback(alert);
         }
     }
 }
 
-// ============================================================================
 // 彈性執行器 (Resilient Executor)
-// ============================================================================
 
 /// 彈性執行器 - 結合重試和熔斷器
-pub struct ResilientExecutor {
+pub struct ResilientExecutor<C: Clock = SystemClock> {
     pub name: String,
     pub retry_config: RetryConfig,
-    pub circuit_breaker: CircuitBreaker,
+    pub circuit_breaker: CircuitBreaker<C>,
     /// 執行統計
     total_calls: AtomicU64,
     successful_calls: AtomicU64,
@@ -357,12 +356,27 @@ pub struct ResilientExecutor {
     circuit_rejections: AtomicU64,
 }
 
-impl ResilientExecutor {
-    pub fn new(name: impl Into<String>, retry_config: RetryConfig, cb_config: CircuitBreakerConfig) -> Self {
+impl ResilientExecutor<SystemClock> {
+    pub fn new(
+        name: impl Into<String>,
+        retry_config: RetryConfig,
+        cb_config: CircuitBreakerConfig,
+    ) -> Self {
+        Self::with_clock(name, retry_config, cb_config, SystemClock)
+    }
+}
+
+impl<C: Clock> ResilientExecutor<C> {
+    pub fn with_clock(
+        name: impl Into<String>,
+        retry_config: RetryConfig,
+        cb_config: CircuitBreakerConfig,
+        clock: C,
+    ) -> Self {
         Self {
             name: name.into(),
             retry_config,
-            circuit_breaker: CircuitBreaker::new(cb_config),
+            circuit_breaker: CircuitBreaker::with_clock(cb_config, clock),
             total_calls: AtomicU64::new(0),
             successful_calls: AtomicU64::new(0),
             failed_calls: AtomicU64::new(0),
@@ -470,9 +484,7 @@ pub struct ExecutorStats {
     pub circuit_state: CircuitState,
 }
 
-// ============================================================================
 // 告警通知
-// ============================================================================
 
 /// 執行告警類型
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -508,6 +520,26 @@ impl ExecutionAlert {
         operation: impl Into<String>,
         message: impl Into<String>,
     ) -> Self {
+        Self::new_with_clock(alert_type, venue, operation, message, &SystemClock)
+    }
+
+    pub fn new_with_clock<C: Clock>(
+        alert_type: ExecutionAlertType,
+        venue: impl Into<String>,
+        operation: impl Into<String>,
+        message: impl Into<String>,
+        clock: &C,
+    ) -> Self {
+        Self::new_at(alert_type, venue, operation, message, clock.now_micros())
+    }
+
+    pub fn new_at(
+        alert_type: ExecutionAlertType,
+        venue: impl Into<String>,
+        operation: impl Into<String>,
+        message: impl Into<String>,
+        timestamp: Timestamp,
+    ) -> Self {
         Self {
             alert_type,
             venue: venue.into(),
@@ -515,10 +547,7 @@ impl ExecutionAlert {
             message: message.into(),
             error: None,
             failure_count: 0,
-            timestamp: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_micros() as u64,
+            timestamp,
         }
     }
 
@@ -601,11 +630,12 @@ mod tests {
 
     #[test]
     fn test_execution_alert_json() {
-        let alert = ExecutionAlert::new(
+        let alert = ExecutionAlert::new_at(
             ExecutionAlertType::CircuitOpen,
             "binance",
             "place_order",
             "Circuit breaker opened",
+            1_700_000_000_000_000,
         )
         .with_error("Connection refused")
         .with_failure_count(5);
@@ -614,5 +644,29 @@ mod tests {
         assert!(json.contains("exec_circuit_open"));
         assert!(json.contains("binance"));
         assert!(json.contains("place_order"));
+        assert!(json.contains("\"ts\":1700000000000000"));
+    }
+
+    #[tokio::test]
+    async fn test_circuit_breaker_uses_injected_clock_for_alerts() {
+        use hft_core::FixedClock;
+        use std::sync::Mutex;
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&captured);
+        let config = CircuitBreakerConfig {
+            failure_threshold: 1,
+            open_duration_secs: 1,
+            ..Default::default()
+        };
+        let cb = CircuitBreaker::with_clock(config, FixedClock::new(1_700_000_123_456_789))
+            .with_alert_callback(move |alert| sink.lock().unwrap().push(alert));
+
+        cb.record_failure("test", &HftError::Network("boom".into()))
+            .await;
+
+        let alerts = captured.lock().unwrap();
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].timestamp, 1_700_000_123_456_789);
     }
 }

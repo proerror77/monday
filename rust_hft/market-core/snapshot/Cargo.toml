@@ -3,6 +3,7 @@ workspace = "../../shared"
 name = "hft-snapshot"
 version = "0.1.0"
 edition = "2021"
+rust-version.workspace = true
 description = "Snapshot container using ArcSwap - optimized for HFT read-heavy workloads"
 
 [dependencies]
@@ -11,3 +12,6 @@ serde = { workspace = true }
 
 [lib]
 name = "snapshot"
+
+[lints]
+workspace = true

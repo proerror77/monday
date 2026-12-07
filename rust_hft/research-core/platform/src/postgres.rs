@@ -557,6 +557,10 @@ impl Ledger {
     /// Import a signed package whose actual objects were read back. This can stage a Build while
     /// authority is paused; it neither admits a Run nor enables a backend.
     #[cfg(feature = "publisher")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "control-plane wall-clock boundary"
+    )]
     pub async fn register_build(
         &self,
         published: &crate::release_publisher::VerifiedPublishedBuildRelease,
@@ -600,6 +604,10 @@ impl Ledger {
     }
     /// Independent operator only. The importer has no writes to this table.
     #[cfg(feature = "publisher")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "control-plane wall-clock boundary"
+    )]
     pub async fn set_build_import_admission(
         &self,
         admission: &crate::release_publisher::VerifiedImportAdmission,

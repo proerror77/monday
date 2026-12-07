@@ -42,6 +42,10 @@ impl HftControlService {
         }
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "gRPC server response metadata wall-clock boundary"
+    )]
     fn now_us() -> i64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)

@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod book_features;
+pub mod clock;
 pub mod displayed_liquidity;
 pub mod error;
 pub mod fixed_point;
@@ -17,6 +18,7 @@ pub mod unified_timestamp;
 pub use book_features::{
     top5_book_features, top5_quantity_features, Top5BookFeatures, Top5QuantityFeatures, TOP5_DEPTH,
 };
+pub use clock::{Clock, FixedClock, SystemClock};
 pub use displayed_liquidity::{
     BookBudget, DisplayedBookLevel, DisplayedBookSnapshot, DisplayedFill, MAX_DISPLAYED_BOOK_AGE_US,
 };

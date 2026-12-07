@@ -219,6 +219,10 @@ impl AlphaStore {
     /// Append an exact full-charge mechanical audit. This cannot release budget,
     /// settle legacy science, admit retries or transfer ownership back. Actual
     /// stop/scientific authority belongs to the controlled app observer.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     pub fn record_campaign_platform_terminal_audit(
         &mut self,
         source: &VerifiedCampaignPlatformTerminalSource,

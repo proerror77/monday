@@ -47,6 +47,10 @@ struct Publication {
     readback_url: String,
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy research harness wall-clock boundary"
+)]
 pub(super) fn export(args: PlatformRevocationsArgs) -> anyhow::Result<()> {
     crate::cli::require_cloud_data_host(std::env::consts::OS)?;
     ensure!(
@@ -188,6 +192,10 @@ pub(super) fn export(args: PlatformRevocationsArgs) -> anyhow::Result<()> {
     )
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy research harness wall-clock boundary"
+)]
 pub(super) fn statement(
     source: &VerifiedCampaignPlatformRevocation,
     issued_ms: i64,

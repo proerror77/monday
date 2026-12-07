@@ -139,6 +139,10 @@ fn representation_bound_request_is_the_exact_native_run_configuration() {
     exercise_exact_native_task(true);
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy research harness wall-clock boundary"
+)]
 fn exercise_exact_native_task(represented: bool) {
     let mut fixture = if represented {
         crate::mission_campaign::tests::native_prepared_planning_fixture_for_tests()
@@ -540,6 +544,10 @@ fn exercise_exact_native_task(represented: bool) {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy research harness wall-clock boundary"
+)]
 fn representation_https_canonical_freeze_finalize_binds_exact_request() {
     // This is a software protocol fixture. Objects are exact local acquisition bytes,
     // registered under canonical HTTPS identities. No network or cloud claim is made.

@@ -3,6 +3,7 @@ workspace = "../../research-core"
 name = "alpha-engine"
 version = "0.1.0"
 edition = "2021"
+rust-version.workspace = true
 publish = false
 
 [features]
@@ -30,3 +31,6 @@ tempfile = "3"
 hft-core = { path = "../../market-core/core" }
 hft-strategy-formula = { path = "../../strategy-framework/strategies/formula" }
 rust_decimal = { workspace = true }
+
+[lints]
+workspace = true

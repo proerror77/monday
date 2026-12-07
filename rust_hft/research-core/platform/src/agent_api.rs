@@ -228,6 +228,10 @@ pub async fn execute(
         }
     }
 }
+#[expect(
+    clippy::disallowed_methods,
+    reason = "control-plane wall-clock boundary"
+)]
 async fn handle(
     State(api): State<Arc<Api>>,
     headers: HeaderMap,

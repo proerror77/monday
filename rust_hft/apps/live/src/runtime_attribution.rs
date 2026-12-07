@@ -120,6 +120,10 @@ impl RuntimeAttributionObserver {
         }
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "runtime attribution loop stamps wall-clock observation time"
+    )]
     pub async fn run(mut self, mut shutdown: oneshot::Receiver<()>) -> anyhow::Result<()> {
         let mut state = AttributionState::new(&self.activation)?;
         let mut snapshots = tokio::time::interval(PORTFOLIO_SNAPSHOT_INTERVAL);
@@ -182,6 +186,10 @@ impl RuntimeAttributionObserver {
         }
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "runtime attribution lag drain stamps wall-clock observation time"
+    )]
     fn drain_pending(&mut self, state: &mut AttributionState) -> anyhow::Result<()> {
         loop {
             match self.receiver.try_recv() {
@@ -545,7 +553,13 @@ fn execution_attribution(
             }
             metrics.insert(
                 "evidence_available_at_us".to_string(),
-                Utc::now().timestamp_micros().max(0) as f64,
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "execution attribution records wall-clock evidence availability"
+                )]
+                {
+                    Utc::now().timestamp_micros().max(0) as f64
+                },
             );
             if metadata.venue.eq_ignore_ascii_case("binance")
                 || metadata.venue.eq_ignore_ascii_case("binance_spot")
@@ -1268,6 +1282,10 @@ fn finite_metric(name: &str, value: Option<f64>) -> anyhow::Result<f64> {
         .ok_or_else(|| anyhow::anyhow!("runtime attribution metric {name} is not finite"))
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "execution timestamp fallback boundary uses wall clock when event timestamp is out of range"
+)]
 fn execution_time(timestamp: u64) -> DateTime<Utc> {
     i64::try_from(timestamp)
         .ok()
@@ -1276,6 +1294,10 @@ fn execution_time(timestamp: u64) -> DateTime<Utc> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "runtime attribution tests stamp wall-clock fixture times"
+)]
 mod tests {
     use super::*;
     use crate::deployment_envelope::ActivationArtifact;

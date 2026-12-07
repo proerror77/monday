@@ -93,6 +93,10 @@ struct SliceReport {
     slices: Vec<SliceEvidence>,
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "slicer CLI event log stamps wall-clock emission time"
+)]
 fn log_event(event: &str, details: Value) {
     eprintln!(
         "{}",

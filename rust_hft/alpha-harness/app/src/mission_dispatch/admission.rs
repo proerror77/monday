@@ -480,6 +480,10 @@ impl Admission {
         )
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     pub(super) fn from_inspection(
         control: DispatchControl,
         binding: InspectedDispatch<'_>,
@@ -592,6 +596,10 @@ impl Admission {
         Ok(record)
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     pub(super) fn settle(&mut self, evidence: &CampaignDispatchSettlementV1) -> anyhow::Result<()> {
         if self.purpose != Purpose::Settlement {
             bail!("settlement requires historical evidence mode");
@@ -613,6 +621,10 @@ impl Admission {
         Ok(())
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     pub(super) fn completion_active(
         &self,
         completion: &alpha_store::campaign_ledger::CampaignDispatchCompletionV1,
@@ -625,6 +637,10 @@ impl Admission {
         )?)
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     pub(super) fn settle_at_completion(
         &mut self,
         evidence: &CampaignDispatchSettlementV1,
@@ -643,6 +659,10 @@ impl Admission {
         Ok(())
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     pub(super) fn prepare(&mut self) -> anyhow::Result<()> {
         if self.purpose != Purpose::Dispatch {
             bail!("historical settlement authority cannot dispatch");
@@ -671,6 +691,10 @@ impl Admission {
         Ok(())
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     pub(super) fn claim(&mut self) -> anyhow::Result<(CampaignDispatchClaimV1, bool)> {
         if self.purpose != Purpose::Dispatch {
             bail!("historical settlement authority cannot dispatch");
@@ -684,6 +708,10 @@ impl Admission {
         )?)
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     pub(super) fn bind_job(&mut self, uid: &str) -> anyhow::Result<()> {
         if self.purpose != Purpose::Dispatch {
             bail!("historical settlement authority cannot dispatch");
@@ -699,6 +727,10 @@ impl Admission {
         Ok(())
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     pub(super) fn guarded<T>(
         &mut self,
         uid: Option<&str>,
@@ -726,6 +758,10 @@ impl Admission {
         self.publish_receipts_with(|access, bytes| publish_and_readback(&client, access, bytes))
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     pub(super) fn publish_receipts_with(
         &mut self,
         mut transfer: impl FnMut(&ReceiptAccess, &[u8]) -> anyhow::Result<Vec<u8>>,
@@ -1191,6 +1227,10 @@ pub(super) fn read_control(path: &Path) -> anyhow::Result<DispatchControl> {
     Ok(control)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy research harness wall-clock boundary"
+)]
 fn verify(
     signed: &SignedCampaignRootGrantV1,
     path: &Path,

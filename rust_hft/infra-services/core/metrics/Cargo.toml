@@ -3,6 +3,7 @@ workspace = "../../../runtime"
 name = "hft-infra-metrics"
 version = "0.1.0"
 edition = "2021"
+rust-version.workspace = true
 description = "Prometheus 指標（可選，旁路）"
 
 [dependencies]
@@ -20,3 +21,6 @@ http-server = ["dep:axum", "dep:tokio", "dep:chrono", "dep:reqwest"]
 
 [lib]
 name = "infra_metrics"
+
+[lints]
+workspace = true

@@ -4,6 +4,18 @@ resolver = "2"
 members = ["fs-safety", "model-runtime", "../market-core/binance-depth", "../research-core/artifacts", "../research-core/dispatch-io", "../market-core/core", "../market-core/ports", "../market-core/snapshot", "../market-core/integration", "../research-core/factor-dsl", "../research-core/manifest", "../research-core/prepared-market-io", "config", "instrument", "../governance-contracts", "polymarket-tape", "../research-core/cex-input", "../research-core/agent-contracts", "../research-core/worker-contracts", "../research-core/worker-io"]
 default-members = ["../market-core/core", "../market-core/ports", "../market-core/snapshot"]
 
+[workspace.package]
+rust-version = "1.98.1"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unfulfilled_lint_expectations = "warn"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+disallowed_methods = "deny"
+too_many_arguments = "warn"
+
 [workspace.dependencies]
 serde = { version = "1.0", features = ["derive", "rc"] }
 thiserror = "2.0"

@@ -3380,6 +3380,10 @@ pub(crate) mod tests {
         }
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn feature_rows(
         count: usize,
         source_revision: &str,

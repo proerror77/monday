@@ -6,6 +6,7 @@
 use crate::{
     pit_series_covers, snapshot_sha256, valid_cex_symbol, valid_evidence_set, valid_sha256,
     validate_snapshot_core, CexArtifactTripletV2, CexInstrumentRulesV2, CexPitSeriesEvidenceV2,
+    SnapshotCoreValidation,
     CexReplaySegmentIdentity, ManifestError, CEX_MODALITY_AGGREGATE_TRADE, CEX_MODALITY_LOB,
     CEX_REPLAY_DATASET_KIND,
 };
@@ -52,27 +53,28 @@ pub struct CexReplaySnapshotV1 {
 
 impl CexReplaySnapshotV1 {
     pub fn validate(&self) -> Result<(), ManifestError> {
-        validate_snapshot_core(
-            &self.schema_version,
-            CEX_REPLAY_SNAPSHOT_SCHEMA_V1,
-            &self.venue,
-            &self.instrument_type,
-            &self.symbol,
-            &self.replay_clock,
-            &self.required_modalities,
-            &BTreeSet::from([
-                CEX_MODALITY_LOB.to_string(),
-                CEX_MODALITY_AGGREGATE_TRADE.to_string(),
-            ]),
-            &self.source_segments,
-            self.first_event_time,
-            self.last_event_time,
-            &self.feature_artifact_sha256,
-            &self.feature_availability_policy,
-            self.bucket_ms,
-            self.label_horizon_buckets,
-            self.top_depth,
-        )
+        let expected_modalities = BTreeSet::from([
+            CEX_MODALITY_LOB.to_string(),
+            CEX_MODALITY_AGGREGATE_TRADE.to_string(),
+        ]);
+        validate_snapshot_core(SnapshotCoreValidation {
+            schema_version: &self.schema_version,
+            expected_schema: CEX_REPLAY_SNAPSHOT_SCHEMA_V1,
+            venue: &self.venue,
+            instrument_type: &self.instrument_type,
+            symbol: &self.symbol,
+            replay_clock: &self.replay_clock,
+            required_modalities: &self.required_modalities,
+            expected_modalities: &expected_modalities,
+            source_segments: &self.source_segments,
+            first_event_time: self.first_event_time,
+            last_event_time: self.last_event_time,
+            feature_artifact_sha256: &self.feature_artifact_sha256,
+            feature_availability_policy: &self.feature_availability_policy,
+            bucket_ms: self.bucket_ms,
+            label_horizon_buckets: self.label_horizon_buckets,
+            top_depth: self.top_depth,
+        })
     }
 
     pub fn sha256(&self) -> String {
@@ -163,24 +165,24 @@ impl CexReplaySnapshotV2 {
             required.insert(CEX_MODALITY_FUNDING.to_string());
             required.insert(CEX_MODALITY_OPEN_INTEREST.to_string());
         }
-        validate_snapshot_core(
-            &self.schema_version,
-            CEX_REPLAY_SNAPSHOT_SCHEMA_V2,
-            &self.venue,
-            &self.instrument_type,
-            &self.symbol,
-            &self.replay_clock,
-            &self.required_modalities,
-            &required,
-            &self.source_segments,
-            self.first_event_time,
-            self.last_event_time,
-            &self.feature_artifact_sha256,
-            &self.feature_availability_policy,
-            self.bucket_ms,
-            self.label_horizon_buckets,
-            self.top_depth,
-        )?;
+        validate_snapshot_core(SnapshotCoreValidation {
+            schema_version: &self.schema_version,
+            expected_schema: CEX_REPLAY_SNAPSHOT_SCHEMA_V2,
+            venue: &self.venue,
+            instrument_type: &self.instrument_type,
+            symbol: &self.symbol,
+            replay_clock: &self.replay_clock,
+            required_modalities: &self.required_modalities,
+            expected_modalities: &required,
+            source_segments: &self.source_segments,
+            first_event_time: self.first_event_time,
+            last_event_time: self.last_event_time,
+            feature_artifact_sha256: &self.feature_artifact_sha256,
+            feature_availability_policy: &self.feature_availability_policy,
+            bucket_ms: self.bucket_ms,
+            label_horizon_buckets: self.label_horizon_buckets,
+            top_depth: self.top_depth,
+        })?;
         let invalid = ManifestError::InvalidCexReplaySnapshot;
         let label_available_through = u64::try_from(self.label_horizon_buckets)
             .ok()
@@ -292,24 +294,24 @@ impl CexReplaySnapshotV3 {
             required.insert(CEX_MODALITY_FUNDING.to_string());
             required.insert(CEX_MODALITY_OPEN_INTEREST.to_string());
         }
-        validate_snapshot_core(
-            &self.schema_version,
-            CEX_REPLAY_SNAPSHOT_SCHEMA_V3,
-            &self.venue,
-            &self.instrument_type,
-            &self.symbol,
-            &self.replay_clock,
-            &self.required_modalities,
-            &required,
-            &self.source_segments,
-            self.first_event_time,
-            self.last_event_time,
-            &self.feature_artifact_sha256,
-            &self.feature_availability_policy,
-            self.bucket_ms,
-            self.label_horizon_buckets,
-            self.top_depth,
-        )?;
+        validate_snapshot_core(SnapshotCoreValidation {
+            schema_version: &self.schema_version,
+            expected_schema: CEX_REPLAY_SNAPSHOT_SCHEMA_V3,
+            venue: &self.venue,
+            instrument_type: &self.instrument_type,
+            symbol: &self.symbol,
+            replay_clock: &self.replay_clock,
+            required_modalities: &self.required_modalities,
+            expected_modalities: &required,
+            source_segments: &self.source_segments,
+            first_event_time: self.first_event_time,
+            last_event_time: self.last_event_time,
+            feature_artifact_sha256: &self.feature_artifact_sha256,
+            feature_availability_policy: &self.feature_availability_policy,
+            bucket_ms: self.bucket_ms,
+            label_horizon_buckets: self.label_horizon_buckets,
+            top_depth: self.top_depth,
+        })?;
         let invalid = ManifestError::InvalidCexReplaySnapshot;
         let label_available_through = u64::try_from(self.label_horizon_buckets)
             .ok()
@@ -398,24 +400,24 @@ impl CexReplaySnapshotV4 {
             CEX_MODALITY_FUNDING.to_string(),
             CEX_MODALITY_OPEN_INTEREST.to_string(),
         ]);
-        validate_snapshot_core(
-            &self.schema_version,
-            CEX_REPLAY_SNAPSHOT_SCHEMA_V4,
-            &self.venue,
-            &self.instrument_type,
-            &self.symbol,
-            &self.replay_clock,
-            &self.required_modalities,
-            &required,
-            &self.source_segments,
-            self.first_event_time,
-            self.last_event_time,
-            &self.feature_artifact_sha256,
-            &self.feature_availability_policy,
-            self.bucket_ms,
-            self.label_horizon_buckets,
-            self.top_depth,
-        )?;
+        validate_snapshot_core(SnapshotCoreValidation {
+            schema_version: &self.schema_version,
+            expected_schema: CEX_REPLAY_SNAPSHOT_SCHEMA_V4,
+            venue: &self.venue,
+            instrument_type: &self.instrument_type,
+            symbol: &self.symbol,
+            replay_clock: &self.replay_clock,
+            required_modalities: &self.required_modalities,
+            expected_modalities: &required,
+            source_segments: &self.source_segments,
+            first_event_time: self.first_event_time,
+            last_event_time: self.last_event_time,
+            feature_artifact_sha256: &self.feature_artifact_sha256,
+            feature_availability_policy: &self.feature_availability_policy,
+            bucket_ms: self.bucket_ms,
+            label_horizon_buckets: self.label_horizon_buckets,
+            top_depth: self.top_depth,
+        })?;
         let invalid = ManifestError::InvalidCexReplaySnapshot;
         let label_available_through = u64::try_from(self.label_horizon_buckets)
             .ok()

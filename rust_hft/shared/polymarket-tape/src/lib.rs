@@ -1216,7 +1216,7 @@ mod tests {
 
     #[test]
     fn typed_quote_rejects_the_same_clock_sequence_and_status_errors() {
-        let now = Utc::now();
+        let now = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
         for (sequence, recorded_at, source_at, token, result) in [
             (2, now, now, "up", "empty"),
             (1, now - TimeDelta::seconds(1), now, "up", "empty"),
@@ -1255,7 +1255,7 @@ mod tests {
     #[test]
     #[ignore = "bounded full-depth validation throughput benchmark"]
     fn full_depth_quote_validation_throughput() {
-        let now = Utc::now();
+        let now = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
         let quote = TapeQuote {
             token_id: "up",
             source_at: now,
@@ -1315,7 +1315,7 @@ mod tests {
 
     #[test]
     fn canonical_stream_failures_use_the_existing_tape_error_contract() {
-        let now = Utc::now();
+        let now = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
         let mut builder = initialized(now);
         for (index, kind) in [
             "websocket_subscribe",

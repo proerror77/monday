@@ -1030,6 +1030,10 @@ fn write_health(
     )
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Bybit options archiver ingestion wall-clock boundary"
+)]
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

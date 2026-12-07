@@ -3,6 +3,7 @@ workspace = "../../data-pipelines"
 name = "hft-binance-md"
 version = "0.1.0"
 edition = "2021"
+rust-version.workspace = true
 description = "Binance low-latency market-data fast-lane runner"
 
 [dependencies]
@@ -26,3 +27,6 @@ tempfile = "3.10"
 [[bin]]
 name = "hft-binance-md"
 path = "src/main.rs"
+
+[lints]
+workspace = true

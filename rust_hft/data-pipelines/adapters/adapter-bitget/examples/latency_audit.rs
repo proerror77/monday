@@ -778,6 +778,8 @@ fn pin_current_thread_to_core(core: usize) -> io::Result<()> {
     };
     set.bits[core / USIZE_BITS] |= 1usize << (core % USIZE_BITS);
 
+    // SAFETY: `pid = 0` targets the calling thread, and `&set` points to an initialized
+    // `CpuSet` buffer of exact size `std::mem::size_of::<CpuSet>()`.
     let rc = unsafe { sched_setaffinity(0, std::mem::size_of::<CpuSet>(), &set) };
     if rc == 0 {
         Ok(())

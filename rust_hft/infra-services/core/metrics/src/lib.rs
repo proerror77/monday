@@ -898,6 +898,10 @@ mod runtime_readiness_tests {
 
 /// 便利宏：記錄分段延遲
 #[inline]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "metrics latency helper wall-clock boundary"
+)]
 pub fn now_micros() -> u64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()

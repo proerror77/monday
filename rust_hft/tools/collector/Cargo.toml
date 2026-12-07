@@ -3,6 +3,7 @@ workspace = "../../data-pipelines"
 name = "hft-collector"
 version = "0.2.0"
 edition = "2021"
+rust-version.workspace = true
 description = "多交易所數據收集器：WebSocket → ClickHouse"
 
 [dependencies]
@@ -118,3 +119,6 @@ path = "src/bin/binance-vision-oi-study.rs"
 [lib]
 name = "hft_collector"
 path = "src/lib.rs"
+
+[lints]
+workspace = true

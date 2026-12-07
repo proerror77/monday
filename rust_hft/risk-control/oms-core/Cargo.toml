@@ -3,6 +3,7 @@ workspace = "../../runtime"
 name = "hft-oms-core"
 version = "0.1.0"
 edition = "2021"
+rust-version.workspace = true
 description = "統一訂單狀態機、冪等、路由（純邏輯，無網路）"
 
 [dependencies]
@@ -17,3 +18,6 @@ default = []
 
 [lib]
 name = "oms_core"
+
+[lints]
+workspace = true

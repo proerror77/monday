@@ -1,5 +1,5 @@
 #[allow(unused_imports)]
-use super::{StrategyConfig, StrategyParams, StrategyType, SystemBuilder};
+use super::{RuntimeStrategyConfig, StrategyParams, StrategyType, SystemBuilder};
 use hft_core::{HftError, HftResult};
 use ports::Strategy as StrategyTrait;
 use std::collections::HashSet;
@@ -22,7 +22,7 @@ impl From<StrategyFactoryError> for HftError {
 }
 
 pub fn create_strategy_instances_from_config(
-    config: &StrategyConfig,
+    config: &RuntimeStrategyConfig,
 ) -> HftResult<Vec<Box<dyn StrategyTrait>>> {
     match config.strategy_type {
         StrategyType::Formula | StrategyType::FrozenModel => create_formula_strategies(config),
@@ -30,7 +30,7 @@ pub fn create_strategy_instances_from_config(
     }
 }
 
-fn create_probability_reversal(config: &StrategyConfig) -> HftResult<Vec<Box<dyn StrategyTrait>>> {
+fn create_probability_reversal(config: &RuntimeStrategyConfig) -> HftResult<Vec<Box<dyn StrategyTrait>>> {
     #[cfg(feature = "strategy-probability-reversal")]
     {
         let StrategyParams::ProbabilityReversal {
@@ -81,7 +81,7 @@ fn create_probability_reversal(config: &StrategyConfig) -> HftResult<Vec<Box<dyn
 impl SystemBuilder {
     pub(super) fn register_strategy_from_config(
         mut self,
-        strategy_config: &StrategyConfig,
+        strategy_config: &RuntimeStrategyConfig,
     ) -> Self {
         match create_strategy_instances_from_config(strategy_config) {
             Ok(instances) => {
@@ -127,7 +127,7 @@ impl SystemBuilder {
     }
 }
 
-fn create_formula_strategies(_config: &StrategyConfig) -> HftResult<Vec<Box<dyn StrategyTrait>>> {
+fn create_formula_strategies(_config: &RuntimeStrategyConfig) -> HftResult<Vec<Box<dyn StrategyTrait>>> {
     #[cfg(feature = "strategy-formula")]
     {
         let (

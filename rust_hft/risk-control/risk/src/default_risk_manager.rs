@@ -123,7 +123,7 @@ pub struct RiskReport {
 
 /// Unified pre-trade risk configuration.
 #[derive(Debug, Clone)]
-pub struct RiskConfig {
+pub struct PreTradeRiskConfig {
     /// 单品种最大持仓量
     pub max_position_per_symbol: Quantity,
     /// 全局最大名义价值
@@ -160,7 +160,7 @@ pub struct RiskConfig {
     pub trading_window: Option<TradingWindow>,
 }
 
-impl Default for RiskConfig {
+impl Default for PreTradeRiskConfig {
     fn default() -> Self {
         Self {
             max_position_per_symbol: Quantity::from_f64(100.0).unwrap(),
@@ -199,7 +199,7 @@ struct SymbolRiskState {
 
 /// Single canonical pre-trade risk manager parameterized by a zero-sized monomorphized clock.
 pub struct DefaultRiskManager<C: RiskClock = SystemClock> {
-    config: RiskConfig,
+    config: PreTradeRiskConfig,
     clock: C,
     symbol_states: HashMap<Symbol, SymbolRiskState>,
     orders_this_second: u32,
@@ -226,13 +226,13 @@ pub struct DefaultRiskManager<C: RiskClock = SystemClock> {
 }
 
 impl DefaultRiskManager<SystemClock> {
-    pub fn new(config: RiskConfig) -> Self {
+    pub fn new(config: PreTradeRiskConfig) -> Self {
         Self::with_clock(config, SystemClock)
     }
 }
 
 impl<C: RiskClock> DefaultRiskManager<C> {
-    pub fn with_clock(config: RiskConfig, clock: C) -> Self {
+    pub fn with_clock(config: PreTradeRiskConfig, clock: C) -> Self {
         let starting_balance = config
             .circuit_breaker
             .as_ref()
@@ -1363,7 +1363,7 @@ mod tests {
 
     #[test]
     fn test_rate_limit_deterministic() {
-        let config = RiskConfig {
+        let config = PreTradeRiskConfig {
             max_orders_per_second: 2,
             order_cooldown_ms: 100,
             ..Default::default()
@@ -1395,7 +1395,7 @@ mod tests {
 
     #[test]
     fn backward_clock_jump_does_not_panic_or_bypass_cooldown_or_staleness() {
-        let config = RiskConfig {
+        let config = PreTradeRiskConfig {
             max_orders_per_second: 1,
             order_cooldown_ms: 500,
             global_order_cooldown_ms: 250,
@@ -1470,7 +1470,7 @@ mod tests {
 
     #[test]
     fn identical_sequences_and_timestamps_are_100_percent_deterministic() {
-        let make_config = || RiskConfig {
+        let make_config = || PreTradeRiskConfig {
             max_position_per_symbol: Quantity::from_f64(2.0).unwrap(),
             max_global_notional: Decimal::from(500_000),
             max_order_notional: Some(Decimal::from(50_000)),
@@ -1579,7 +1579,7 @@ mod tests {
 
     #[test]
     fn unified_manager_enforces_circuit_breaker_recovery_and_backward_clock_safety() {
-        let config = RiskConfig {
+        let config = PreTradeRiskConfig {
             circuit_breaker: Some(CircuitBreakerPolicy {
                 daily_loss_threshold: Decimal::from(3_000),
                 drawdown_threshold_pct: 2.0,
@@ -1653,7 +1653,7 @@ mod tests {
         let holiday = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
             .unwrap()
             .with_timezone(&Utc);
-        let config = RiskConfig {
+        let config = PreTradeRiskConfig {
             trading_window: Some(TradingWindow {
                 start_hour_utc: 8,
                 end_hour_utc: 16,
@@ -1700,7 +1700,7 @@ mod tests {
 
     #[test]
     fn unsent_rejection_preserves_rejection_count_and_global_cooldown() {
-        let config = RiskConfig {
+        let config = PreTradeRiskConfig {
             global_order_cooldown_ms: 10_000,
             ..Default::default()
         };
@@ -1733,7 +1733,7 @@ mod tests {
 
     #[test]
     fn test_position_limit_exceeded() {
-        let config = RiskConfig {
+        let config = PreTradeRiskConfig {
             max_position_per_symbol: Quantity::from_f64(1.0).unwrap(),
             ..Default::default()
         };
@@ -1749,7 +1749,7 @@ mod tests {
 
     #[test]
     fn test_position_limit_passed() {
-        let config = RiskConfig {
+        let config = PreTradeRiskConfig {
             max_position_per_symbol: Quantity::from_f64(2.0).unwrap(),
             ..Default::default()
         };
@@ -1764,7 +1764,7 @@ mod tests {
 
     #[test]
     fn test_daily_loss_limit() {
-        let config = RiskConfig {
+        let config = PreTradeRiskConfig {
             max_daily_loss: Decimal::from(1000),
             ..Default::default()
         };
@@ -1781,7 +1781,7 @@ mod tests {
 
     #[test]
     fn test_global_notional_limit() {
-        let config = RiskConfig {
+        let config = PreTradeRiskConfig {
             max_global_notional: Decimal::from(100000),
             max_position_per_symbol: Quantity::from_f64(100.0).unwrap(),
             ..Default::default()
@@ -1798,7 +1798,7 @@ mod tests {
 
     #[test]
     fn batch_review_uses_projected_account_exposure() {
-        let config = RiskConfig {
+        let config = PreTradeRiskConfig {
             max_global_notional: Decimal::from(100),
             max_position_per_symbol: Quantity::from_f64(100.0).unwrap(),
             aggressive_mode: true,
@@ -1820,7 +1820,7 @@ mod tests {
 
     #[test]
     fn reduce_and_close_orders_bypass_an_already_breached_global_cap() {
-        let config = RiskConfig {
+        let config = PreTradeRiskConfig {
             max_position_per_symbol: Quantity::from_f64(100.0).unwrap(),
             max_global_notional: Decimal::from(1000),
             ..Default::default()
@@ -1853,7 +1853,7 @@ mod tests {
 
     #[test]
     fn test_aggressive_mode_bypasses_rate_limit() {
-        let config = RiskConfig {
+        let config = PreTradeRiskConfig {
             aggressive_mode: true,
             max_orders_per_second: 1,
             order_cooldown_ms: 1000,
@@ -1872,7 +1872,7 @@ mod tests {
 
     #[test]
     fn test_emergency_stop() {
-        let config = RiskConfig::default();
+        let config = PreTradeRiskConfig::default();
         let mut mgr = DefaultRiskManager::with_clock(config, ManualClock::new(1_000_000));
 
         mgr.emergency_stop().unwrap();
@@ -1945,7 +1945,7 @@ mod tests {
 
     #[test]
     fn fill_event_does_not_fabricate_pnl() {
-        let config = RiskConfig::default();
+        let config = PreTradeRiskConfig::default();
         let mut mgr = DefaultRiskManager::with_clock(config, ManualClock::new(1_000_000));
 
         let fill_event = ExecutionEvent::Fill {
@@ -1966,7 +1966,7 @@ mod tests {
     #[test]
     fn review_captures_real_account_metrics() {
         let mut mgr =
-            DefaultRiskManager::with_clock(RiskConfig::default(), ManualClock::new(2_000_000));
+            DefaultRiskManager::with_clock(PreTradeRiskConfig::default(), ManualClock::new(2_000_000));
         let account = create_test_account();
 
         mgr.review_with_spec_at(Vec::new(), &account, &VenueSpec::default(), 2_000_000);
@@ -1982,7 +1982,7 @@ mod tests {
 
     #[test]
     fn test_risk_metrics_tracking() {
-        let config = RiskConfig::default();
+        let config = PreTradeRiskConfig::default();
         let mut mgr = DefaultRiskManager::with_clock(config, ManualClock::new(1_000_000));
         let symbol = Symbol::new("BTCUSDT");
 
@@ -2002,7 +2002,7 @@ mod tests {
 
     #[test]
     fn test_should_halt_trading() {
-        let config = RiskConfig {
+        let config = PreTradeRiskConfig {
             max_daily_loss: Decimal::from(1000),
             max_drawdown_pct: 5.0,
             ..Default::default()
@@ -2028,7 +2028,7 @@ mod tests {
 
     #[test]
     fn test_sell_reduces_position() {
-        let config = RiskConfig {
+        let config = PreTradeRiskConfig {
             max_position_per_symbol: Quantity::from_f64(1.0).unwrap(),
             ..Default::default()
         };
@@ -2043,7 +2043,7 @@ mod tests {
 
     #[test]
     fn test_multiple_symbols_independent() {
-        let config = RiskConfig {
+        let config = PreTradeRiskConfig {
             max_position_per_symbol: Quantity::from_f64(1.0).unwrap(),
             order_cooldown_ms: 10,
             ..Default::default()
@@ -2062,7 +2062,7 @@ mod tests {
 
     #[test]
     fn test_update_config_all_fields_and_snapshot() {
-        let config = RiskConfig::default();
+        let config = PreTradeRiskConfig::default();
         let mut mgr = DefaultRiskManager::new(config);
 
         assert_eq!(mgr.get_config_snapshot().max_order_size_usd, None);
@@ -2086,7 +2086,7 @@ mod tests {
 
     #[test]
     fn invalid_config_update_is_atomic() {
-        let mut mgr = DefaultRiskManager::new(RiskConfig::default());
+        let mut mgr = DefaultRiskManager::new(PreTradeRiskConfig::default());
         let before = mgr.get_config_snapshot();
         let update = RiskConfigUpdate {
             max_drawdown_pct: Some(10.0),
@@ -2104,7 +2104,7 @@ mod tests {
 
     #[test]
     fn consecutive_losses_trigger_circuit_breaker_and_reset_daily_stats_clears() {
-        let config = RiskConfig {
+        let config = PreTradeRiskConfig {
             circuit_breaker: Some(CircuitBreakerPolicy {
                 daily_loss_threshold: Decimal::from(50_000),
                 drawdown_threshold_pct: 50.0,

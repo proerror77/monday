@@ -101,6 +101,10 @@ impl MarketStream for MockMarketStream {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "mock market stream boundary stamps synthetic wall-clock event time"
+)]
 fn current_ts() -> Timestamp {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

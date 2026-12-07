@@ -384,6 +384,10 @@ std::thread_local! {
     static TEST_CLOCK_MS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "control-plane wall-clock boundary"
+)]
 fn now() -> Result<u64> {
     #[cfg(test)]
     if let Some(value) = TEST_CLOCK_MS.with(|clock| clock.get()) {

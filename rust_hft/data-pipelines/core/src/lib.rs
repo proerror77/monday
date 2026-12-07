@@ -13,11 +13,3 @@ pub mod binance_usdm_reference;
 #[cfg(feature = "columnar")]
 pub mod market_columnar;
 pub mod polymarket_history;
-
-pub mod capabilities {
-    #[derive(Debug, Clone, Default)]
-    pub struct VenueCapabilities {
-        pub snapshot_crc: bool,
-        pub dynamic_subscriptions: bool,
-    }
-}

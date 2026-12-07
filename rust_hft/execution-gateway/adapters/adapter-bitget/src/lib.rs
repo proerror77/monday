@@ -1136,6 +1136,7 @@ impl BitgetExecutionClient {
     }
 
     /// 獲取當前時間戳
+    #[expect(clippy::disallowed_methods, reason = "Bitget execution adapter wall-clock boundary")]
     fn current_timestamp() -> Timestamp {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1357,6 +1358,7 @@ impl ExecutionClient for BitgetExecutionClient {
                         if let Some(ref tx) = tx {
                             let _ = tx.send(ExecutionEvent::OrderCanceled {
                                 order_id: oid,
+                                #[expect(clippy::disallowed_methods, reason = "Bitget execution adapter wall-clock boundary")]
                                 timestamp: std::time::SystemTime::now()
                                     .duration_since(std::time::UNIX_EPOCH)
                                     .unwrap_or_default()
@@ -1483,6 +1485,7 @@ impl ExecutionClient for BitgetExecutionClient {
                                 order_id: oid,
                                 new_quantity: qty,
                                 new_price: px,
+                                #[expect(clippy::disallowed_methods, reason = "Bitget execution adapter wall-clock boundary")]
                                 timestamp: std::time::SystemTime::now()
                                     .duration_since(std::time::UNIX_EPOCH)
                                     .unwrap_or_default()

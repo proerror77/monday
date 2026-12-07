@@ -358,29 +358,31 @@ pub struct OrderIntent {
     pub target_venue: Option<VenueId>,
 }
 
+/// Core order specification shared by [`OrderIntent`] constructors.
+#[derive(Debug, Clone)]
+pub struct OrderIntentSpec {
+    pub symbol: Symbol,
+    pub side: Side,
+    pub quantity: Quantity,
+    pub order_type: OrderType,
+    pub price: Option<Price>,
+    pub time_in_force: TimeInForce,
+    pub strategy_id: String,
+}
+
 impl OrderIntent {
-    #[allow(clippy::too_many_arguments)]
-    pub fn crypto_spot(
-        symbol: Symbol,
-        side: Side,
-        quantity: Quantity,
-        order_type: OrderType,
-        price: Option<Price>,
-        time_in_force: TimeInForce,
-        strategy_id: String,
-        target_venue: Option<VenueId>,
-    ) -> Self {
+    pub fn crypto_spot(spec: OrderIntentSpec, target_venue: Option<VenueId>) -> Self {
         Self {
-            symbol,
+            symbol: spec.symbol,
             asset_class: AssetClass::Crypto,
             product_type: ProductType::Spot,
             compliance_context: ComplianceContext::default(),
-            side,
-            quantity,
-            order_type,
-            price,
-            time_in_force,
-            strategy_id,
+            side: spec.side,
+            quantity: spec.quantity,
+            order_type: spec.order_type,
+            price: spec.price,
+            time_in_force: spec.time_in_force,
+            strategy_id: spec.strategy_id,
             target_venue,
         }
     }
@@ -392,28 +394,18 @@ impl OrderIntent {
         self
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn prediction_market(
-        symbol: Symbol,
-        side: Side,
-        quantity: Quantity,
-        order_type: OrderType,
-        price: Option<Price>,
-        time_in_force: TimeInForce,
-        strategy_id: String,
-        target_venue: VenueId,
-    ) -> Self {
+    pub fn prediction_market(spec: OrderIntentSpec, target_venue: VenueId) -> Self {
         Self {
-            symbol,
+            symbol: spec.symbol,
             asset_class: AssetClass::PredictionMarket,
             product_type: ProductType::PredictionMarket,
             compliance_context: ComplianceContext::default(),
-            side,
-            quantity,
-            order_type,
-            price,
-            time_in_force,
-            strategy_id,
+            side: spec.side,
+            quantity: spec.quantity,
+            order_type: spec.order_type,
+            price: spec.price,
+            time_in_force: spec.time_in_force,
+            strategy_id: spec.strategy_id,
             target_venue: Some(target_venue),
         }
     }
@@ -1115,13 +1107,15 @@ mod tests {
         let account_id = AccountId("binance-testnet".to_string());
         let envelope = OrderIntentEnvelope::new(
             OrderIntent::crypto_spot(
-                Symbol::new("BTCUSDT"),
-                Side::Buy,
-                Quantity(rust_decimal::Decimal::from(11)),
-                OrderType::Limit,
-                Some(Price(rust_decimal::Decimal::from(10))),
-                TimeInForce::IOC,
-                "bounded".to_string(),
+                OrderIntentSpec {
+                    symbol: Symbol::new("BTCUSDT"),
+                    side: Side::Buy,
+                    quantity: Quantity(rust_decimal::Decimal::from(11)),
+                    order_type: OrderType::Limit,
+                    price: Some(Price(rust_decimal::Decimal::from(10))),
+                    time_in_force: TimeInForce::IOC,
+                    strategy_id: "bounded".to_string(),
+                },
                 Some(VenueId::BINANCE_SPOT),
             ),
             lifecycle,
@@ -1145,13 +1139,15 @@ mod tests {
         lifecycle.max_order_quantity = Some(rust_decimal::Decimal::from(10));
         let envelope = OrderIntentEnvelope::new(
             OrderIntent::crypto_spot(
-                Symbol::new("BTCUSDT"),
-                Side::Buy,
-                Quantity(rust_decimal::Decimal::from(11)),
-                OrderType::Limit,
-                Some(Price(rust_decimal::Decimal::from(5))),
-                TimeInForce::IOC,
-                "quantity-bounded".to_string(),
+                OrderIntentSpec {
+                    symbol: Symbol::new("BTCUSDT"),
+                    side: Side::Buy,
+                    quantity: Quantity(rust_decimal::Decimal::from(11)),
+                    order_type: OrderType::Limit,
+                    price: Some(Price(rust_decimal::Decimal::from(5))),
+                    time_in_force: TimeInForce::IOC,
+                    strategy_id: "quantity-bounded".to_string(),
+                },
                 Some(VenueId::BINANCE_SPOT),
             ),
             lifecycle,
@@ -1172,13 +1168,15 @@ mod tests {
         lifecycle.max_order_notional = Some(rust_decimal::Decimal::from(100));
         let envelope = OrderIntentEnvelope::new(
             OrderIntent::crypto_spot(
-                Symbol::new("BTCUSDT"),
-                Side::Buy,
-                Quantity(rust_decimal::Decimal::ONE),
-                OrderType::Market,
-                None,
-                TimeInForce::IOC,
-                "bounded".to_string(),
+                OrderIntentSpec {
+                    symbol: Symbol::new("BTCUSDT"),
+                    side: Side::Buy,
+                    quantity: Quantity(rust_decimal::Decimal::ONE),
+                    order_type: OrderType::Market,
+                    price: None,
+                    time_in_force: TimeInForce::IOC,
+                    strategy_id: "bounded".to_string(),
+                },
                 Some(VenueId::BINANCE_SPOT),
             ),
             lifecycle,
@@ -1200,13 +1198,15 @@ mod tests {
         lifecycle.max_order_quantity = Some(rust_decimal::Decimal::from(10));
         let envelope = OrderIntentEnvelope::new(
             OrderIntent::crypto_spot(
-                Symbol::new("BTCUSDT"),
-                Side::Buy,
-                Quantity(rust_decimal::Decimal::ONE),
-                OrderType::Limit,
-                Some(Price(rust_decimal::Decimal::from(100))),
-                TimeInForce::IOC,
-                "slippage-bounded".to_string(),
+                OrderIntentSpec {
+                    symbol: Symbol::new("BTCUSDT"),
+                    side: Side::Buy,
+                    quantity: Quantity(rust_decimal::Decimal::ONE),
+                    order_type: OrderType::Limit,
+                    price: Some(Price(rust_decimal::Decimal::from(100))),
+                    time_in_force: TimeInForce::IOC,
+                    strategy_id: "slippage-bounded".to_string(),
+                },
                 Some(VenueId::BINANCE_SPOT),
             ),
             lifecycle,
@@ -1223,13 +1223,15 @@ mod tests {
         let mut lifecycle = lifecycle(1_000, 2_000);
         let envelope = OrderIntentEnvelope::new(
             OrderIntent::crypto_spot(
-                Symbol::new("BTCUSDT"),
-                Side::Buy,
-                Quantity(rust_decimal::Decimal::ONE),
-                OrderType::Limit,
-                Some(Price(rust_decimal::Decimal::from(100))),
-                TimeInForce::IOC,
-                "unbounded".to_string(),
+                OrderIntentSpec {
+                    symbol: Symbol::new("BTCUSDT"),
+                    side: Side::Buy,
+                    quantity: Quantity(rust_decimal::Decimal::ONE),
+                    order_type: OrderType::Limit,
+                    price: Some(Price(rust_decimal::Decimal::from(100))),
+                    time_in_force: TimeInForce::IOC,
+                    strategy_id: "unbounded".to_string(),
+                },
                 Some(VenueId::BINANCE_SPOT),
             ),
             lifecycle,
@@ -1243,13 +1245,15 @@ mod tests {
         lifecycle.max_order_quantity = Some(rust_decimal::Decimal::from(10));
         let quantity_only = OrderIntentEnvelope::new(
             OrderIntent::crypto_spot(
-                Symbol::new("BTCUSDT"),
-                Side::Buy,
-                Quantity(rust_decimal::Decimal::ONE),
-                OrderType::Limit,
-                Some(Price(rust_decimal::Decimal::from(100))),
-                TimeInForce::IOC,
-                "quantity-only".to_string(),
+                OrderIntentSpec {
+                    symbol: Symbol::new("BTCUSDT"),
+                    side: Side::Buy,
+                    quantity: Quantity(rust_decimal::Decimal::ONE),
+                    order_type: OrderType::Limit,
+                    price: Some(Price(rust_decimal::Decimal::from(100))),
+                    time_in_force: TimeInForce::IOC,
+                    strategy_id: "quantity-only".to_string(),
+                },
                 Some(VenueId::BINANCE_SPOT),
             ),
             lifecycle,
@@ -1263,13 +1267,15 @@ mod tests {
         lifecycle.max_order_quantity = None;
         let notional_only = OrderIntentEnvelope::new(
             OrderIntent::crypto_spot(
-                Symbol::new("BTCUSDT"),
-                Side::Buy,
-                Quantity(rust_decimal::Decimal::ONE),
-                OrderType::Limit,
-                Some(Price(rust_decimal::Decimal::from(100))),
-                TimeInForce::IOC,
-                "notional-only".to_string(),
+                OrderIntentSpec {
+                    symbol: Symbol::new("BTCUSDT"),
+                    side: Side::Buy,
+                    quantity: Quantity(rust_decimal::Decimal::ONE),
+                    order_type: OrderType::Limit,
+                    price: Some(Price(rust_decimal::Decimal::from(100))),
+                    time_in_force: TimeInForce::IOC,
+                    strategy_id: "notional-only".to_string(),
+                },
                 Some(VenueId::BINANCE_SPOT),
             ),
             lifecycle,
@@ -1285,13 +1291,15 @@ mod tests {
         let lifecycle = lifecycle(1_000, 2_000);
         let envelope = OrderIntentEnvelope::new(
             OrderIntent::crypto_spot(
-                Symbol::new("123"),
-                Side::Buy,
-                Quantity(rust_decimal::Decimal::ONE),
-                OrderType::Limit,
-                Some(Price(rust_decimal::Decimal::from(65))),
-                TimeInForce::IOC,
-                "prediction".to_string(),
+                OrderIntentSpec {
+                    symbol: Symbol::new("123"),
+                    side: Side::Buy,
+                    quantity: Quantity(rust_decimal::Decimal::ONE),
+                    order_type: OrderType::Limit,
+                    price: Some(Price(rust_decimal::Decimal::from(65))),
+                    time_in_force: TimeInForce::IOC,
+                    strategy_id: "prediction".to_string(),
+                },
                 Some(VenueId::POLYMARKET),
             ),
             lifecycle,
@@ -1394,13 +1402,15 @@ mod tests {
         lifecycle.max_order_quantity = Some(rust_decimal::Decimal::from(10));
         let mut envelope = OrderIntentEnvelope::new(
             OrderIntent::crypto_spot(
-                Symbol::new("BTCUSDT"),
-                side,
-                Quantity(rust_decimal::Decimal::ONE),
-                OrderType::Limit,
-                Some(Price(price)),
-                TimeInForce::IOC,
-                "bounded".to_string(),
+                OrderIntentSpec {
+                    symbol: Symbol::new("BTCUSDT"),
+                    side,
+                    quantity: Quantity(rust_decimal::Decimal::ONE),
+                    order_type: OrderType::Limit,
+                    price: Some(Price(price)),
+                    time_in_force: TimeInForce::IOC,
+                    strategy_id: "bounded".to_string(),
+                },
                 Some(VenueId::BINANCE_SPOT),
             ),
             lifecycle,

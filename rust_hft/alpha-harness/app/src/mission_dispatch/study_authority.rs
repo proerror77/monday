@@ -461,6 +461,10 @@ fn register_with_clock(
     retain(&args.output, &report)?;
     Ok(report)
 }
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy research harness wall-clock boundary"
+)]
 pub fn register(args: StudyRegisterArgs) -> anyhow::Result<()> {
     require_ack()?;
     existing_ledger(&args.ledger)?;
@@ -553,6 +557,10 @@ mod tests {
             created_at: from,
         }
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn fixture() -> Fixture {
         let root = tempfile::tempdir().unwrap();
         let now = Utc::now();

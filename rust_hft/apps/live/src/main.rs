@@ -116,6 +116,10 @@ struct Args {
 }
 
 #[tokio::main]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "live binary startup and audit lifecycle boundary reads wall clock"
+)]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
     if !args.deployment_hashes_only {
@@ -444,7 +448,13 @@ fn apply_deployment_if_present(
     let ledger = RuntimeNonceLedger::open(nonce_path)?;
     let audit = RuntimeAuditLog::open(audit_path)?;
     let mut adapter = SystemConfigActivationAdapter::new(config, bundle.clone(), bundle_path);
-    let observed_at = chrono::Utc::now();
+    let observed_at = {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "live deployment intake boundary stamps wall-clock activation time"
+        )]
+        chrono::Utc::now()
+    };
     let (request, reservation) = DeploymentIntake::new(
         &trusted_keys,
         &policy,
@@ -461,7 +471,13 @@ fn apply_deployment_if_present(
 }
 
 fn append_activation_feedback(args: &Args, request: &ActivationRequest) -> anyhow::Result<()> {
-    let observed_at = chrono::Utc::now();
+    let observed_at = {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "live deployment intake boundary stamps wall-clock activation time"
+        )]
+        chrono::Utc::now()
+    };
     open_feedback_log(args)?.append(&RuntimeAttributionEvent {
         event_id: format!("activation:{}", request.deployment_id),
         deployment_id: request.deployment_id.clone(),
@@ -596,7 +612,7 @@ mod tests {
 
         config.quotes_only = false;
         assert!(validate_startup_authority(&config, false).is_ok());
-        config.strategies.push(runtime::StrategyConfig {
+        config.strategies.push(runtime::RuntimeStrategyConfig {
             name: "unsigned".to_string(),
             strategy_type: runtime::StrategyType::Formula,
             symbols: vec![hft_core::Symbol::new("BTCUSDT")],

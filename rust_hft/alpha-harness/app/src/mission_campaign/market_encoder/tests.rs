@@ -10,6 +10,10 @@ use alpha_engine::market_encoder_study::MarketPredictionCoverageV1;
 use std::collections::BTreeMap;
 use worker::{StageReceipt, StageState};
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy research harness wall-clock boundary"
+)]
 fn authorization(
     request: &MarketRequest,
     result: &worker::FoldResult,
@@ -865,6 +869,10 @@ fn market_worker_real_stage_bundles_restore_resume_and_reject_tampering() {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy research harness wall-clock boundary"
+)]
 fn market_worker_native_missing_validation_grid_stops_before_any_fit() {
     use alpha_domain::campaign_control::*;
     use hft_cex_research_input::market_encoder::{
@@ -1207,6 +1215,10 @@ fn market_worker_first_readback_rejects_self_consistent_forged_cache() {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy research harness wall-clock boundary"
+)]
 fn market_stage_permit_rejects_old_nonce_expiry_deadline_and_job_drift() {
     let request = request();
     let mut scope = result(&request);

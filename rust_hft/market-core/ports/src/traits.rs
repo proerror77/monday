@@ -913,6 +913,7 @@ pub struct NotionalFillContract {
 pub struct OrderRecord {
     pub order_id: OrderId,
     pub client_order_id: Option<String>,
+    #[serde(default)]
     pub account_id: Option<hft_core::AccountId>,
     pub symbol: Symbol,
     pub side: Side,

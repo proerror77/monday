@@ -347,7 +347,7 @@ fn apply_strategy_bundle(
                 return Err("deployment instruments differ from fixed episode outcomes".into());
             }
             (
-                runtime::StrategyConfig {
+                runtime::RuntimeStrategyConfig {
                     name: strategy_name.clone(),
                     strategy_type: runtime::StrategyType::ProbabilityReversal,
                     symbols,
@@ -397,7 +397,7 @@ fn apply_strategy_bundle(
                 .map(|symbol| format!("{strategy_name}:{}", symbol.as_str()))
                 .collect();
             (
-                runtime::StrategyConfig {
+                runtime::RuntimeStrategyConfig {
                     name: strategy_name.clone(),
                     strategy_type: runtime::StrategyType::Formula,
                     symbols,
@@ -432,7 +432,7 @@ fn apply_strategy_bundle(
                 .map(|symbol| format!("{strategy_name}:{}", symbol.as_str()))
                 .collect();
             (
-                runtime::StrategyConfig {
+                runtime::RuntimeStrategyConfig {
                     name: strategy_name.clone(),
                     strategy_type: runtime::StrategyType::FrozenModel,
                     symbols,
@@ -993,6 +993,10 @@ mod tests {
     use governance::DeploymentEnvelope;
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "deployment envelope test fixture constructs relative validity window"
+    )]
     fn same_class_auto_live_small_is_not_runtime_authority() {
         let now = Utc::now();
         let verified = VerifiedDeploymentEnvelope(DeploymentEnvelope {

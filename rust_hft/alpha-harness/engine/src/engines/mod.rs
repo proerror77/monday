@@ -13,6 +13,10 @@ pub use factor_bank_mcts::{
 pub use gp::GeneticProgrammingEngine;
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy research harness wall-clock boundary"
+)]
 fn test_dataset() -> crate::evaluation::PreparedDataset {
     use crate::evaluation::{prepare_dataset, ResearchRow};
     use alpha_domain::{

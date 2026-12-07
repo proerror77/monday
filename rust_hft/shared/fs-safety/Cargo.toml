@@ -3,6 +3,7 @@ workspace = ".."
 name = "hft-fs-safety"
 version = "0.1.0"
 edition = "2021"
+rust-version.workspace = true
 publish = false
 description = "Foundational zero-network, zero-async filesystem safety and process telemetry primitives."
 
@@ -15,3 +16,6 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 tempfile = "3"
 thiserror = { workspace = true }
+
+[lints]
+workspace = true

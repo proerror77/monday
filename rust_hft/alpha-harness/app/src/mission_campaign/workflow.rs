@@ -114,6 +114,10 @@ fn result_reference(path: &Path) -> anyhow::Result<serde_json::Value> {
     Ok(json!({"path":path,"sha256":hex::encode(Sha256::digest(value))}))
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy research harness wall-clock boundary"
+)]
 pub fn run(args: CampaignWorkflowArgs) -> anyhow::Result<()> {
     #[cfg(not(test))]
     if std::env::consts::OS != "linux"
@@ -265,6 +269,10 @@ fn execute(
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy research harness wall-clock boundary"
+)]
 fn execute_inner(
     plan: &Plan,
     base: &Path,
@@ -433,6 +441,10 @@ mod tests {
     }
 
     impl Fixture {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "legacy research harness wall-clock boundary"
+        )]
         fn new() -> Self {
             use std::os::unix::fs::PermissionsExt;
             let root = tempfile::tempdir().unwrap();
@@ -681,6 +693,10 @@ touch "$dir/generation-0/generation-complete"
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn expired_workflow_can_only_read_back_an_already_dispatched_job() {
         let mut fixture = Fixture::new();
         std::fs::write(fixture.root.path().join("interrupt-first"), b"").unwrap();

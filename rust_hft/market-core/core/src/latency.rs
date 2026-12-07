@@ -5,11 +5,12 @@
 //! - 零分配延遲統計
 //! - 階段式延遲鏈追蹤
 
+use crate::clock::{Clock, SystemClock};
 #[cfg(feature = "histogram")]
 use hdrhistogram::Histogram;
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 /// 微秒級時間戳
 pub type MicrosTimestamp = u64;
@@ -17,10 +18,7 @@ pub type MicrosTimestamp = u64;
 /// 獲取當前時間戳（微秒）
 #[inline]
 pub fn now_micros() -> MicrosTimestamp {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_micros() as u64
+    SystemClock.now_micros()
 }
 
 static MONOTONIC_ORIGIN: OnceLock<Instant> = OnceLock::new();

@@ -3,6 +3,7 @@ workspace = "../../shared"
 name = "hft-core"
 version = "0.1.0"
 edition = "2021"
+rust-version.workspace = true
 description = "整數新型別、錯誤、常量 (零依賴核心)"
 
 # 零依賴原則 - 只允許最基礎的 crate
@@ -20,3 +21,6 @@ histogram = ["hdrhistogram"]
 
 [lib]
 name = "hft_core"
+
+[lints]
+workspace = true

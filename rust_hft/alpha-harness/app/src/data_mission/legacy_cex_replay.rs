@@ -341,6 +341,10 @@ mod tests {
     use std::collections::BTreeMap;
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn historical_cex_replay_dataset_cannot_be_promoted() {
         let mut store = AlphaStore::open_in_memory().unwrap();
         store
@@ -361,6 +365,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn historical_spot_cex_replay_v2_and_v3_are_readback_only() {
         let directory = tempfile::tempdir().unwrap();
         let input = directory.path().join("input.jsonl");

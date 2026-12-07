@@ -129,13 +129,15 @@ impl ProbabilityReversalStrategy {
         );
         debug_assert!(index < self.config.spec.episodes.len());
         vec![OrderIntent::prediction_market(
-            token,
-            side,
-            Quantity(quantity),
-            OrderType::Limit,
-            Some(Price(price)),
-            TimeInForce::IOC,
-            self.config.name.clone(),
+            ports::OrderIntentSpec {
+                symbol: token,
+                side,
+                quantity: Quantity(quantity),
+                order_type: OrderType::Limit,
+                price: Some(Price(price)),
+                time_in_force: TimeInForce::IOC,
+                strategy_id: self.config.name.clone(),
+            },
             VenueId::POLYMARKET,
         )]
     }

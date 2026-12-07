@@ -909,6 +909,10 @@ async fn wait_for_signal(shutdown: watch::Sender<bool>) -> Result<()> {
     Ok(())
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "USD-M account archiver ingestion wall-clock boundary"
+)]
 fn now_ns() -> Result<u64> {
     Ok(u64::try_from(
         SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(),

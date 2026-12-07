@@ -5627,6 +5627,10 @@ pub(crate) mod tests {
         );
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn actual_diagnosis_evaluation(fee_bps: f64, fold_count: usize) -> CandidateEvaluation {
         use alpha_domain::{
             CandidateArtifact, EvaluationCostsV1, EvaluationLabelSpecV1, EvaluationProtocolV1,
@@ -9246,6 +9250,10 @@ pub(crate) mod tests {
         );
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn assert_development_request_requires_withheld_inputs(
         fixture: &CampaignE2eFixture,
         loaded: LoadedRequest,

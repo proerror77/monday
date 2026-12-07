@@ -3,16 +3,23 @@ workspace = "../../runtime"
 name = "hft-execution"
 version = "0.1.0"
 edition = "2021"
+rust-version.workspace = true
 description = "OMS/ExecutionClient：Live(REST+私有WS)/Sim(queue)"
 
 [dependencies]
 hft-core = { package = "hft-core", path = "../../market-core/core" }
 futures = { workspace = true }
 tracing = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["sync", "time"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
 
 [features]
 default = []
 
 [lib]
 name = "execution"
+
+[lints]
+workspace = true

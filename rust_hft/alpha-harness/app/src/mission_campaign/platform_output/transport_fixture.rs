@@ -250,6 +250,10 @@ impl Drop for Gateway {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy research harness wall-clock boundary"
+)]
 fn prepared_output(
     loaded: &LoadedRequest,
     native: &prepared_inputs::VerifiedNativeCampaignPreparedInputs,

@@ -4,6 +4,10 @@ use hft_research_platform::release_publisher::{
 };
 use std::path::Path;
 #[tokio::main]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "control-plane wall-clock boundary"
+)]
 async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     match args.iter().skip(1).map(String::as_str).collect::<Vec<_>>().as_slice() {

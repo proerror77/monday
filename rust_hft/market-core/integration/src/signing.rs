@@ -34,6 +34,10 @@ impl BitgetSigner {
     }
 
     /// 生成當前時間戳（毫秒）
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "HTTP request signing requires current wall-clock timestamp"
+    )]
     pub fn current_timestamp() -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -125,6 +129,10 @@ impl BinanceSigner {
     }
 
     /// 生成当前时间戳（毫秒）
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "HTTP request signing requires current wall-clock timestamp"
+    )]
     pub fn current_timestamp() -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -221,6 +229,10 @@ impl BybitSigner {
     }
 
     /// 生成当前时间戳（毫秒）
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "HTTP request signing requires current wall-clock timestamp"
+    )]
     pub fn current_timestamp() -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)

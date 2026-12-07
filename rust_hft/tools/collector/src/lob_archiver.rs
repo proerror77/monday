@@ -643,40 +643,61 @@ impl Segment {
             fs::remove_file(self.path)?;
             return Ok(None);
         }
-        finalize_segment(
-            &self.config,
-            &self.path,
+        finalize_segment(SegmentFinalizeParams {
+            config: &self.config,
+            path: &self.path,
             input_bytes,
-            self.counts,
+            counts: self.counts,
             trade_summaries,
-            RAW_SCHEMA,
-            self.start_ns,
-            self.manifest_start_ns,
-            self.end_ns,
+            schema: RAW_SCHEMA,
+            identity_start_ns: self.start_ns,
+            start_ns: self.manifest_start_ns,
+            end_ns: self.end_ns,
             has_replay_safe_checkpoint,
-            self.raw_trade_incomplete_symbols,
+            raw_trade_incomplete_symbols: self.raw_trade_incomplete_symbols,
             readiness,
-        )
+        })
         .map(Some)
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn finalize_segment(
-    config: &SegmentConfig,
-    path: &Path,
+struct SegmentFinalizeParams<'a> {
+    config: &'a SegmentConfig,
+    path: &'a Path,
     input_bytes: u64,
     counts: BTreeMap<String, u64>,
     trade_summaries: BTreeMap<String, AggregateTradeSummary>,
-    schema: &str,
+    schema: &'a str,
     identity_start_ns: u64,
     start_ns: u64,
     end_ns: u64,
     has_replay_safe_checkpoint: bool,
     raw_trade_incomplete_symbols: BTreeSet<String>,
     readiness: ReadinessSummary,
+}
+
+struct RecoveredSegmentFile<'a> {
+    file: &'a mut File,
+    bytes: u64,
+    metadata: &'a fs::Metadata,
+}
+
+fn finalize_segment(params: SegmentFinalizeParams<'_>) -> anyhow::Result<SegmentArtifacts> {
+    finalize_segment_with_recovered_file(params, None)
+}
+
+fn finalize_recovered_segment(
+    params: SegmentFinalizeParams<'_>,
+    recovered: RecoveredSegmentFile<'_>,
 ) -> anyhow::Result<SegmentArtifacts> {
-    finalize_segment_with_recovered_file(
+    finalize_segment_with_recovered_file(params, Some(recovered))
+}
+
+fn finalize_segment_with_recovered_file(
+    params: SegmentFinalizeParams<'_>,
+    mut recovered_file: Option<RecoveredSegmentFile<'_>>,
+) -> anyhow::Result<SegmentArtifacts> {
+    let SegmentFinalizeParams {
         config,
         path,
         input_bytes,
@@ -689,60 +710,10 @@ fn finalize_segment(
         has_replay_safe_checkpoint,
         raw_trade_incomplete_symbols,
         readiness,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn finalize_recovered_segment(
-    config: &SegmentConfig,
-    path: &Path,
-    counts: BTreeMap<String, u64>,
-    trade_summaries: BTreeMap<String, AggregateTradeSummary>,
-    schema: &str,
-    identity_start_ns: u64,
-    start_ns: u64,
-    end_ns: u64,
-    has_replay_safe_checkpoint: bool,
-    raw_trade_incomplete_symbols: BTreeSet<String>,
-    readiness: ReadinessSummary,
-    recovered_file: &mut File,
-    recovered_bytes: u64,
-    recovered_metadata: &fs::Metadata,
-) -> anyhow::Result<SegmentArtifacts> {
-    finalize_segment_with_recovered_file(
-        config,
-        path,
-        recovered_bytes,
-        counts,
-        trade_summaries,
-        schema,
-        identity_start_ns,
-        start_ns,
-        end_ns,
-        has_replay_safe_checkpoint,
-        raw_trade_incomplete_symbols,
-        readiness,
-        Some((recovered_file, recovered_bytes, recovered_metadata)),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn finalize_segment_with_recovered_file(
-    config: &SegmentConfig,
-    path: &Path,
-    input_bytes: u64,
-    counts: BTreeMap<String, u64>,
-    trade_summaries: BTreeMap<String, AggregateTradeSummary>,
-    schema: &str,
-    identity_start_ns: u64,
-    start_ns: u64,
-    end_ns: u64,
-    has_replay_safe_checkpoint: bool,
-    raw_trade_incomplete_symbols: BTreeSet<String>,
-    readiness: ReadinessSummary,
-    mut recovered_file: Option<(&mut File, u64, &fs::Metadata)>,
-) -> anyhow::Result<SegmentArtifacts> {
+    } = params;
+    let mut recovered_file = recovered_file
+        .as_mut()
+        .map(|recovered| (&mut *recovered.file, recovered.bytes, recovered.metadata));
     let require_aggregate_trades = config
         .stream_types
         .iter()
@@ -1172,26 +1143,31 @@ pub fn recover_parts_from_paths(
             .expect("non-empty recovered segment has a detected schema");
         let trade_summaries = trade_summaries.finish()?;
         let artifact = finalize_recovered_segment(
-            config,
-            path,
-            counts,
-            trade_summaries,
-            &schema,
-            start_ns,
-            start_ns,
-            end_ns,
-            false,
-            raw_trade_incomplete_symbols,
-            readiness_summary(
-                config.symbols.len(),
-                config
-                    .symbols
-                    .iter()
-                    .map(|symbol| (symbol.as_str(), false, false, false)),
-            ),
-            &mut file,
-            recovered_bytes,
-            &metadata,
+            SegmentFinalizeParams {
+                config,
+                path,
+                input_bytes: recovered_bytes,
+                counts,
+                trade_summaries,
+                schema: &schema,
+                identity_start_ns: start_ns,
+                start_ns,
+                end_ns,
+                has_replay_safe_checkpoint: false,
+                raw_trade_incomplete_symbols,
+                readiness: readiness_summary(
+                    config.symbols.len(),
+                    config
+                        .symbols
+                        .iter()
+                        .map(|symbol| (symbol.as_str(), false, false, false)),
+                ),
+            },
+            RecoveredSegmentFile {
+                file: &mut file,
+                bytes: recovered_bytes,
+                metadata: &metadata,
+            },
         )?;
         unlink_recovery_part(path, &file, &metadata)?;
         artifacts.push(artifact);
@@ -1325,19 +1301,30 @@ pub fn files_with_suffix_bounded(
     Ok(files)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn write_health(
-    spool_dir: &Path,
-    market: Market,
-    dataset: &str,
-    session_id: &str,
-    status: &str,
-    sequence_gaps: u64,
-    sequence_gap_total: u64,
-    pending_upload_segments: usize,
-    queue: QueueHealth,
-    states: &HashMap<String, OrderBookState>,
-) -> anyhow::Result<()> {
+pub struct LobHealthReport<'a> {
+    pub market: Market,
+    pub dataset: &'a str,
+    pub session_id: &'a str,
+    pub status: &'a str,
+    pub sequence_gaps: u64,
+    pub sequence_gap_total: u64,
+    pub pending_upload_segments: usize,
+    pub queue: QueueHealth,
+    pub states: &'a HashMap<String, OrderBookState>,
+}
+
+pub fn write_health(spool_dir: &Path, report: LobHealthReport<'_>) -> anyhow::Result<()> {
+    let LobHealthReport {
+        market,
+        dataset,
+        session_id,
+        status,
+        sequence_gaps,
+        sequence_gap_total,
+        pending_upload_segments,
+        queue,
+        states,
+    } = report;
     let upload = read_upload_status(spool_dir)?;
     let disk_free_gb = disk_free_gb(spool_dir);
     let disk_warning_threshold_gb = std::env::var("MIN_FREE_GB")
@@ -1372,10 +1359,15 @@ pub fn write_health(
             )
         }),
     );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "LOB archiver health file stamps wall-clock update time"
+    )]
+    let updated_at = chrono::Utc::now().to_rfc3339();
     atomic_write_json(
         &spool_dir.join("health.json"),
         &json!({
-            "updated_at": chrono::Utc::now().to_rfc3339(),
+            "updated_at": updated_at,
             "updated_at_ns": now_ns()?,
             "status": status,
             "market": market.as_str(),
@@ -1702,6 +1694,10 @@ fn sync_parent(path: &Path) -> anyhow::Result<()> {
     hft_fs_safety::sync_parent_dir(path).map_err(anyhow::Error::new)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "LOB archiver ingestion wall-clock boundary"
+)]
 fn now_ns() -> anyhow::Result<u64> {
     Ok(u64::try_from(
         SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(),
@@ -2138,19 +2134,21 @@ mod tests {
         .unwrap();
         write_health(
             &root,
-            Market::Spot,
-            "spot_all",
-            "session-1",
-            "synced",
-            2,
-            5,
-            1,
-            QueueHealth {
-                capacity: 1,
-                remaining_capacity: 1,
-                saturated: false,
+            LobHealthReport {
+                market: Market::Spot,
+                dataset: "spot_all",
+                session_id: "session-1",
+                status: "synced",
+                sequence_gaps: 2,
+                sequence_gap_total: 5,
+                pending_upload_segments: 1,
+                queue: QueueHealth {
+                    capacity: 1,
+                    remaining_capacity: 1,
+                    saturated: false,
+                },
+                states: &HashMap::new(),
             },
-            &HashMap::new(),
         )
         .unwrap();
         let health: Value =
@@ -2184,19 +2182,21 @@ mod tests {
         assert_eq!(fs::read(&status).unwrap(), payload);
         let health_error = write_health(
             root,
-            Market::Spot,
-            "spot_all",
-            "session-1",
-            "synced",
-            0,
-            0,
-            0,
-            QueueHealth {
-                capacity: 1,
-                remaining_capacity: 1,
-                saturated: false,
+            LobHealthReport {
+                market: Market::Spot,
+                dataset: "spot_all",
+                session_id: "session-1",
+                status: "synced",
+                sequence_gaps: 0,
+                sequence_gap_total: 0,
+                pending_upload_segments: 0,
+                queue: QueueHealth {
+                    capacity: 1,
+                    remaining_capacity: 1,
+                    saturated: false,
+                },
+                states: &HashMap::new(),
             },
-            &HashMap::new(),
         )
         .unwrap_err();
         assert!(health_error.to_string().contains("not valid JSON"));
@@ -2853,20 +2853,25 @@ mod tests {
         fs::write(&path, b"replacement must not be published\n").unwrap();
 
         finalize_recovered_segment(
-            &config,
-            &path,
-            BTreeMap::from([("diff".to_owned(), 1)]),
-            BTreeMap::new(),
-            LEGACY_LOB_TAPE_SCHEMA,
-            start_ns,
-            start_ns,
-            start_ns,
-            false,
-            BTreeSet::new(),
-            readiness_summary(1, [("BTCUSDT", false, false, false)].into_iter()),
-            &mut file,
-            expected.len(),
-            &expected,
+            SegmentFinalizeParams {
+                config: &config,
+                path: &path,
+                input_bytes: expected.len(),
+                counts: BTreeMap::from([("diff".to_owned(), 1)]),
+                trade_summaries: BTreeMap::new(),
+                schema: LEGACY_LOB_TAPE_SCHEMA,
+                identity_start_ns: start_ns,
+                start_ns,
+                end_ns: start_ns,
+                has_replay_safe_checkpoint: false,
+                raw_trade_incomplete_symbols: BTreeSet::new(),
+                readiness: readiness_summary(1, [("BTCUSDT", false, false, false)].into_iter()),
+            },
+            RecoveredSegmentFile {
+                file: &mut file,
+                bytes: expected.len(),
+                metadata: &expected,
+            },
         )
         .unwrap_err();
         assert_eq!(

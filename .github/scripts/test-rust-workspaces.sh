@@ -242,4 +242,47 @@ cargo tree --manifest-path "$root/rust_hft/runtime/Cargo.toml" \
 if grep -E '^(alpha-(domain|engine|harness|store|onnx-evaluator) |burn(-[a-z-]+)? |ort |sqlx-|axum |reqwest |hft-(collector|research-manifest|research-platform|research-ml|execution-adapter-[a-z-]+) )' "$work/formula.tree"; then
   echo 'formula strategy imports research manifest, science, control, transport or execution' >&2; exit 1
 fi
+ruby -I "$root/.github/scripts/vendor/tomlrb/lib" -rjson -rtomlrb - "$root" <<'RUBY'
+root = ARGV.fetch(0)
+registry = JSON.parse(File.read(File.join(root, 'rust_hft/workspaces.json')))
+expected_rust_version = '1.98.1'
+expected_lints = {
+  'rust' => {
+    'unsafe_op_in_unsafe_fn' => 'deny',
+    'unfulfilled_lint_expectations' => 'warn'
+  },
+  'clippy' => {
+    'undocumented_unsafe_blocks' => 'deny',
+    'disallowed_methods' => 'deny',
+    'too_many_arguments' => 'warn'
+  }
+}
+
+checked_workspaces = 0
+checked_members = 0
+registry.fetch('workspaces').each do |entry|
+  next if entry.fetch('id') == 'prediction'
+
+  manifest_path = File.join(root, 'rust_hft', entry.fetch('manifest'))
+  data = Tomlrb.parse(File.read(manifest_path))
+  ws = data.fetch('workspace')
+  actual_rv = ws.dig('package', 'rust-version')
+  abort "#{entry['id']}: workspace.package.rust-version must be #{expected_rust_version}, got #{actual_rv.inspect}" unless actual_rv == expected_rust_version
+
+  actual_lints = ws['lints']
+  abort "#{entry['id']}: workspace.lints mismatch: expected #{expected_lints.inspect}, got #{actual_lints.inspect}" unless actual_lints == expected_lints
+
+  checked_workspaces += 1
+  ws.fetch('members').each do |member|
+    member_manifest = File.expand_path(File.join(member, 'Cargo.toml'), File.dirname(manifest_path))
+    mdata = Tomlrb.parse(File.read(member_manifest))
+    abort "#{member_manifest}: missing [lints] workspace = true" unless mdata['lints'] == { 'workspace' => true }
+    abort "#{member_manifest}: missing package.rust-version.workspace = true" unless mdata.dig('package', 'rust-version') == { 'workspace' => true }
+    checked_members += 1
+  end
+end
+
+abort "expected at least 5 non-prediction workspaces, found #{checked_workspaces}" unless checked_workspaces >= 5
+puts "unified workspace lints and rust-version passed (#{checked_workspaces} workspaces, #{checked_members} members)"
+RUBY
 printf 'workspace ownership, scoped commands, feature rejection and thin closures passed\n'

@@ -3,6 +3,7 @@ workspace = "../../runtime"
 name = "hft-engine"
 version = "0.1.0"
 edition = "2021"
+rust-version.workspace = true
 description = "單 writer 事件循環：Scheduler/Joiner/BarBuilder/Router"
 
 [dependencies]
@@ -51,3 +52,6 @@ harness = false
 [[bench]]
 name = "strategy_dispatch"
 harness = false
+
+[lints]
+workspace = true

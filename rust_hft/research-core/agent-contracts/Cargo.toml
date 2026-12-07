@@ -3,6 +3,7 @@ workspace = "../../shared"
 name = "hft-research-agent-contracts"
 version = "0.1.0"
 edition = "2021"
+rust-version.workspace = true
 publish = false
 
 [dependencies]
@@ -10,3 +11,6 @@ anyhow = "1"
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+
+[lints]
+workspace = true

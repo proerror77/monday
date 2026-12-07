@@ -212,6 +212,7 @@ jobs:
       - name: Verify selection, cancellation and aggregate admission
         run: |
           bash .github/scripts/check-docs-hygiene.sh
+          bash .github/scripts/check-structural-ratchets.sh
           bash .github/scripts/test-collector-control-scheduling.sh
           bash .github/scripts/test-main-image-scope.sh
           bash .github/scripts/test-main-research-scope.sh
@@ -767,6 +768,12 @@ jobs:
           test -f rust_hft/prediction-markets/Cargo.toml
           test -f rust_hft/data-pipelines/adapters/adapter-polymarket/Cargo.toml
           test -f rust_hft/execution-gateway/adapters/adapter-polymarket/Cargo.toml
+
+      - name: Verify structural ratchets
+        working-directory: .
+        run: |
+          bash -n .github/scripts/check-structural-ratchets.sh
+          bash .github/scripts/check-structural-ratchets.sh
 
       - name: Setup Rust toolchain (fmt)
         if: ${{ (needs.scope.outputs.loop == 'true') }}

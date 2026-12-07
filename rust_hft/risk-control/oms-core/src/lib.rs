@@ -4,119 +4,48 @@
 
 #![forbid(unsafe_code)]
 
-use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
-use hft_core::{AccountId, OrderId, Price, Quantity, Side, Symbol, Timestamp};
+use hft_core::{OrderId, Price, Quantity, Side, Symbol, Timestamp};
 use ports::ExecutionEvent;
+pub use ports::{
+    NotionalFillContract, OrderRecord, OrderStatus, OrderUpdate, ReconciliationException,
+    RegisterOrderParams,
+};
 use tracing::{debug, info, warn};
 
-/// A confirmed execution report that cannot be applied to the canonical OMS
-/// without inventing or losing state.  These records are intentionally kept
-/// separate from order transitions so callers can fail closed and reconcile
-/// the venue event later.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ReconciliationException {
-    pub order_id: Option<OrderId>,
-    pub reason: String,
-    pub event: Option<ExecutionEvent>,
-}
+/// Canonical OMS checkpoint alias backed directly by [`ports::OmsCheckpoint`].
+pub type OmsState = ports::OmsCheckpoint;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum OrderStatus {
-    /// Local state is not reconciled with the authoritative venue state.
-    Unknown,
-    New,
-    Acknowledged,
-    PartiallyFilled,
-    Filled,
-    Canceled,
-    Rejected,
-    Expired,
-    Replaced,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OrderRecord {
-    pub order_id: OrderId,
-    pub client_order_id: Option<String>,
-    #[serde(default)]
-    pub account_id: Option<AccountId>,
-    pub symbol: Symbol,
-    pub side: Side,
-    pub qty: Quantity,
-    #[serde(default)]
-    pub limit_price: Option<Price>,
-    pub cum_qty: Quantity,
-    pub avg_price: Option<Price>,
-    pub status: OrderStatus,
-    /// Optional venue where this order is routed to
-    pub venue: Option<hft_core::VenueId>,
-    /// Optional strategy id that created this order
-    pub strategy_id: Option<String>,
-    #[serde(default)]
-    pub revision: u32,
-    #[serde(default)]
-    pub venue_order_id: Option<String>,
-    #[serde(default)]
-    pub venue_order_history: Vec<String>,
-    #[serde(default)]
-    pub rejection_reason: Option<String>,
-    #[serde(default)]
-    pub last_error: Option<String>,
-    #[serde(default)]
-    pub state_changed_at: Option<Timestamp>,
-    /// Processed fill ids for de-duplication
-    #[serde(default)]
-    pub processed_fill_ids: HashSet<String>,
-}
-
-/// Parameters for registering a new order
-#[derive(Debug, Clone)]
-pub struct RegisterOrderParams {
-    pub order_id: OrderId,
-    pub client_order_id: Option<String>,
-    pub account_id: Option<AccountId>,
-    pub symbol: Symbol,
-    pub side: Side,
-    pub qty: Quantity,
-    pub venue: Option<hft_core::VenueId>,
-    pub strategy_id: Option<String>,
-}
-
-impl OrderRecord {
-    fn new(params: RegisterOrderParams) -> Self {
-        Self {
-            order_id: params.order_id,
-            client_order_id: params.client_order_id,
-            account_id: params.account_id,
-            symbol: params.symbol,
-            side: params.side,
-            qty: params.qty,
-            limit_price: None,
-            cum_qty: Quantity::zero(),
-            avg_price: None,
-            status: OrderStatus::New,
-            venue: params.venue,
-            strategy_id: params.strategy_id,
-            revision: 0,
-            venue_order_id: None,
-            venue_order_history: Vec::new(),
-            rejection_reason: None,
-            last_error: None,
-            state_changed_at: None,
-            processed_fill_ids: HashSet::new(),
-        }
+fn new_order_record(params: RegisterOrderParams) -> OrderRecord {
+    OrderRecord {
+        order_id: params.order_id,
+        client_order_id: params.client_order_id,
+        account_id: params.account_id,
+        symbol: params.symbol,
+        side: params.side,
+        qty: params.qty,
+        limit_price: None,
+        cum_qty: Quantity::zero(),
+        avg_price: None,
+        status: OrderStatus::New,
+        venue: params.venue,
+        strategy_id: params.strategy_id,
+        revision: 0,
+        venue_order_id: None,
+        venue_order_history: Vec::new(),
+        rejection_reason: None,
+        last_error: None,
+        state_changed_at: None,
+        processed_fill_ids: HashSet::new(),
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OrderUpdate {
-    pub order_id: OrderId,
-    pub status: OrderStatus,
-    pub cum_qty: Quantity,
-    pub avg_price: Option<Price>,
-    pub previous_status: OrderStatus,
+fn normalize_imported_status(status: OrderStatus) -> OrderStatus {
+    match status {
+        OrderStatus::Accepted => OrderStatus::Acknowledged,
+        other => other,
+    }
 }
 
 /// 最小 OMS 實作：維護 order_id → 訂單資訊 與 狀態機
@@ -125,33 +54,6 @@ pub struct OmsCore {
     orders: HashMap<OrderId, OrderRecord>,
     notional_contracts: HashMap<OrderId, NotionalFillContract>,
     reconciliation_exceptions: Vec<ReconciliationException>,
-}
-
-/// Canonical OMS checkpoint.  The stable `OrderManager` trait predates
-/// reconciliation evidence, so concrete persistence uses this envelope.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OmsState {
-    pub orders: HashMap<OrderId, OrderRecord>,
-    #[serde(default)]
-    pub notional_contracts: HashMap<OrderId, NotionalFillContract>,
-    #[serde(default)]
-    pub reconciliation_exceptions: Vec<ReconciliationException>,
-}
-
-/// Explicit contract for a prediction-market BUY whose requested quantity is
-/// sized by an original limit notional. It is opt-in; ordinary quantity
-/// orders, sells, and reduce-only orders remain strict quantity contracts.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct NotionalFillContract {
-    pub requested_notional: rust_decimal::Decimal,
-    pub limit_price: Price,
-    pub filled_notional: rust_decimal::Decimal,
-    pub reduce_only: bool,
-    pub approved_quantity: Quantity,
-    pub approved_limit_price: Price,
-    pub approved_filled_quantity: Quantity,
-    #[serde(default)]
-    pub approved_filled_notional: rust_decimal::Decimal,
 }
 
 impl OmsCore {
@@ -257,7 +159,7 @@ impl OmsCore {
             return false;
         }
 
-        let record = OrderRecord::new(params);
+        let record = new_order_record(params);
         if record.qty.0 <= rust_decimal::Decimal::ZERO {
             self.record_exception(
                 Some(record.order_id.clone()),
@@ -944,6 +846,10 @@ impl OmsCore {
                 return Err(reason);
             }
         }
+        let mut state = state;
+        for record in state.orders.values_mut() {
+            record.status = normalize_imported_status(record.status);
+        }
         self.orders = state.orders;
         self.notional_contracts = state.notional_contracts;
         self.reconciliation_exceptions = state.reconciliation_exceptions;
@@ -951,8 +857,11 @@ impl OmsCore {
     }
 
     /// Import OMS state from persistent storage
-    pub fn import_state(&mut self, state: HashMap<OrderId, OrderRecord>) {
+    pub fn import_state(&mut self, mut state: HashMap<OrderId, OrderRecord>) {
         info!("Importing OMS state with {} orders", state.len());
+        for record in state.values_mut() {
+            record.status = normalize_imported_status(record.status);
+        }
         self.orders = state;
 
         // Log summary of imported orders
@@ -1108,17 +1017,7 @@ impl OmsCore {
                 report.local_only.push(LocalOnlyOrder {
                     order_id: order_id.clone(),
                     symbol: record.symbol.clone(),
-                    status: match record.status {
-                        OrderStatus::Unknown => ports::OrderStatus::Unknown,
-                        OrderStatus::New => ports::OrderStatus::New,
-                        OrderStatus::Acknowledged => ports::OrderStatus::Acknowledged,
-                        OrderStatus::PartiallyFilled => ports::OrderStatus::PartiallyFilled,
-                        OrderStatus::Filled => ports::OrderStatus::Filled,
-                        OrderStatus::Canceled => ports::OrderStatus::Canceled,
-                        OrderStatus::Rejected => ports::OrderStatus::Rejected,
-                        OrderStatus::Expired => ports::OrderStatus::Expired,
-                        OrderStatus::Replaced => ports::OrderStatus::Replaced,
-                    },
+                    status: record.status,
                 });
             }
         }
@@ -1134,44 +1033,11 @@ pub type QuantityMismatch = ports::QuantityMismatch;
 // 實現 OrderManager trait
 impl ports::OrderManager for OmsCore {
     fn order_risk_view(&self, order_id: &OrderId) -> Option<ports::OrderRiskView<'_>> {
-        let order = self.orders.get(order_id)?;
-        Some(ports::OrderRiskView {
-            revision: order.revision,
-            order_id: &order.order_id,
-            strategy_id: order.strategy_id.as_deref(),
-            client_order_id: order.client_order_id.as_deref(),
-            account_id: order.account_id.as_ref(),
-            venue: order.venue,
-            symbol: &order.symbol,
-            side: order.side,
-            qty: order.qty,
-            cum_qty: order.cum_qty,
-            limit_price: order.limit_price,
-            status: match order.status {
-                OrderStatus::Unknown => ports::OrderStatus::Unknown,
-                OrderStatus::New => ports::OrderStatus::New,
-                OrderStatus::Acknowledged => ports::OrderStatus::Acknowledged,
-                OrderStatus::PartiallyFilled => ports::OrderStatus::PartiallyFilled,
-                OrderStatus::Filled => ports::OrderStatus::Filled,
-                OrderStatus::Canceled => ports::OrderStatus::Canceled,
-                OrderStatus::Rejected => ports::OrderStatus::Rejected,
-                OrderStatus::Expired => ports::OrderStatus::Expired,
-                OrderStatus::Replaced => ports::OrderStatus::Replaced,
-            },
-        })
+        self.orders.get(order_id).map(ports::OrderRiskView::from)
     }
 
     fn register_order(&mut self, params: ports::RegisterOrderParams) -> bool {
-        self.register_order(RegisterOrderParams {
-            order_id: params.order_id,
-            client_order_id: params.client_order_id,
-            account_id: params.account_id,
-            symbol: params.symbol,
-            side: params.side,
-            qty: params.qty,
-            venue: params.venue,
-            strategy_id: params.strategy_id,
-        })
+        OmsCore::register_order(self, params)
     }
 
     fn set_limit_price(&mut self, order_id: &OrderId, price: Price) -> bool {
@@ -1179,194 +1045,19 @@ impl ports::OrderManager for OmsCore {
     }
 
     fn on_execution_event(&mut self, event: &ExecutionEvent) -> Option<ports::OrderUpdate> {
-        self.on_execution_event(event)
-            .map(|update| ports::OrderUpdate {
-                order_id: update.order_id,
-                status: match update.status {
-                    OrderStatus::Unknown => ports::OrderStatus::Unknown,
-                    OrderStatus::New => ports::OrderStatus::New,
-                    OrderStatus::Acknowledged => ports::OrderStatus::Acknowledged,
-                    OrderStatus::PartiallyFilled => ports::OrderStatus::PartiallyFilled,
-                    OrderStatus::Filled => ports::OrderStatus::Filled,
-                    OrderStatus::Canceled => ports::OrderStatus::Canceled,
-                    OrderStatus::Rejected => ports::OrderStatus::Rejected,
-                    OrderStatus::Expired => ports::OrderStatus::Expired,
-                    OrderStatus::Replaced => ports::OrderStatus::Replaced,
-                },
-                cum_qty: update.cum_qty,
-                avg_price: update.avg_price,
-                previous_status: match update.previous_status {
-                    OrderStatus::Unknown => ports::OrderStatus::Unknown,
-                    OrderStatus::New => ports::OrderStatus::New,
-                    OrderStatus::Acknowledged => ports::OrderStatus::Acknowledged,
-                    OrderStatus::PartiallyFilled => ports::OrderStatus::PartiallyFilled,
-                    OrderStatus::Filled => ports::OrderStatus::Filled,
-                    OrderStatus::Canceled => ports::OrderStatus::Canceled,
-                    OrderStatus::Rejected => ports::OrderStatus::Rejected,
-                    OrderStatus::Expired => ports::OrderStatus::Expired,
-                    OrderStatus::Replaced => ports::OrderStatus::Replaced,
-                },
-            })
+        OmsCore::on_execution_event(self, event)
     }
 
     fn export_state(&self) -> std::collections::HashMap<OrderId, ports::OrderRecord> {
-        self.orders
-            .iter()
-            .map(|(id, rec)| {
-                (
-                    id.clone(),
-                    ports::OrderRecord {
-                        order_id: rec.order_id.clone(),
-                        client_order_id: rec.client_order_id.clone(),
-                        account_id: rec.account_id.clone(),
-                        symbol: rec.symbol.clone(),
-                        side: rec.side,
-                        qty: rec.qty,
-                        limit_price: rec.limit_price,
-                        cum_qty: rec.cum_qty,
-                        avg_price: rec.avg_price,
-                        status: match rec.status {
-                            OrderStatus::Unknown => ports::OrderStatus::Unknown,
-                            OrderStatus::New => ports::OrderStatus::New,
-                            OrderStatus::Acknowledged => ports::OrderStatus::Acknowledged,
-                            OrderStatus::PartiallyFilled => ports::OrderStatus::PartiallyFilled,
-                            OrderStatus::Filled => ports::OrderStatus::Filled,
-                            OrderStatus::Canceled => ports::OrderStatus::Canceled,
-                            OrderStatus::Rejected => ports::OrderStatus::Rejected,
-                            OrderStatus::Expired => ports::OrderStatus::Expired,
-                            OrderStatus::Replaced => ports::OrderStatus::Replaced,
-                        },
-                        venue: rec.venue,
-                        strategy_id: rec.strategy_id.clone(),
-                        revision: rec.revision,
-                        venue_order_id: rec.venue_order_id.clone(),
-                        venue_order_history: rec.venue_order_history.clone(),
-                        rejection_reason: rec.rejection_reason.clone(),
-                        last_error: rec.last_error.clone(),
-                        state_changed_at: rec.state_changed_at,
-                        processed_fill_ids: rec.processed_fill_ids.clone(),
-                    },
-                )
-            })
-            .collect()
+        OmsCore::export_state(self)
     }
 
     fn import_state(&mut self, state: std::collections::HashMap<OrderId, ports::OrderRecord>) {
-        let converted_state: HashMap<OrderId, OrderRecord> = state
-            .into_iter()
-            .map(|(id, rec)| {
-                (
-                    id,
-                    OrderRecord {
-                        order_id: rec.order_id,
-                        client_order_id: rec.client_order_id,
-                        account_id: rec.account_id,
-                        symbol: rec.symbol,
-                        side: rec.side,
-                        qty: rec.qty,
-                        limit_price: rec.limit_price,
-                        cum_qty: rec.cum_qty,
-                        avg_price: rec.avg_price,
-                        status: match rec.status {
-                            ports::OrderStatus::Unknown => OrderStatus::Unknown,
-                            ports::OrderStatus::New => OrderStatus::New,
-                            ports::OrderStatus::Acknowledged => OrderStatus::Acknowledged,
-                            ports::OrderStatus::Accepted => OrderStatus::Acknowledged, // 映射 Accepted 為 Acknowledged
-                            ports::OrderStatus::PartiallyFilled => OrderStatus::PartiallyFilled,
-                            ports::OrderStatus::Filled => OrderStatus::Filled,
-                            ports::OrderStatus::Canceled => OrderStatus::Canceled,
-                            ports::OrderStatus::Rejected => OrderStatus::Rejected,
-                            ports::OrderStatus::Expired => OrderStatus::Expired,
-                            ports::OrderStatus::Replaced => OrderStatus::Replaced,
-                        },
-                        venue: rec.venue,
-                        strategy_id: rec.strategy_id,
-                        revision: rec.revision,
-                        venue_order_id: rec.venue_order_id,
-                        venue_order_history: rec.venue_order_history,
-                        rejection_reason: rec.rejection_reason,
-                        last_error: rec.last_error,
-                        state_changed_at: rec.state_changed_at,
-                        processed_fill_ids: rec.processed_fill_ids,
-                    },
-                )
-            })
-            .collect();
-        self.import_state(converted_state);
+        OmsCore::import_state(self, state);
     }
 
     fn export_checkpoint(&self) -> ports::OmsCheckpoint {
-        let checkpoint = OmsCore::export_checkpoint(self);
-        ports::OmsCheckpoint {
-            orders: checkpoint
-                .orders
-                .into_iter()
-                .map(|(id, record)| {
-                    (
-                        id,
-                        ports::OrderRecord {
-                            order_id: record.order_id,
-                            client_order_id: record.client_order_id,
-                            account_id: record.account_id,
-                            symbol: record.symbol,
-                            side: record.side,
-                            qty: record.qty,
-                            limit_price: record.limit_price,
-                            cum_qty: record.cum_qty,
-                            avg_price: record.avg_price,
-                            status: match record.status {
-                                OrderStatus::Unknown => ports::OrderStatus::Unknown,
-                                OrderStatus::New => ports::OrderStatus::New,
-                                OrderStatus::Acknowledged => ports::OrderStatus::Acknowledged,
-                                OrderStatus::PartiallyFilled => ports::OrderStatus::PartiallyFilled,
-                                OrderStatus::Filled => ports::OrderStatus::Filled,
-                                OrderStatus::Canceled => ports::OrderStatus::Canceled,
-                                OrderStatus::Rejected => ports::OrderStatus::Rejected,
-                                OrderStatus::Expired => ports::OrderStatus::Expired,
-                                OrderStatus::Replaced => ports::OrderStatus::Replaced,
-                            },
-                            venue: record.venue,
-                            strategy_id: record.strategy_id,
-                            revision: record.revision,
-                            venue_order_id: record.venue_order_id,
-                            venue_order_history: record.venue_order_history,
-                            rejection_reason: record.rejection_reason,
-                            last_error: record.last_error,
-                            state_changed_at: record.state_changed_at,
-                            processed_fill_ids: record.processed_fill_ids,
-                        },
-                    )
-                })
-                .collect(),
-            notional_contracts: checkpoint
-                .notional_contracts
-                .into_iter()
-                .map(|(id, contract)| {
-                    (
-                        id,
-                        ports::NotionalFillContract {
-                            requested_notional: contract.requested_notional,
-                            limit_price: contract.limit_price,
-                            filled_notional: contract.filled_notional,
-                            reduce_only: contract.reduce_only,
-                            approved_quantity: contract.approved_quantity,
-                            approved_limit_price: contract.approved_limit_price,
-                            approved_filled_quantity: contract.approved_filled_quantity,
-                            approved_filled_notional: contract.approved_filled_notional,
-                        },
-                    )
-                })
-                .collect(),
-            reconciliation_exceptions: checkpoint
-                .reconciliation_exceptions
-                .into_iter()
-                .map(|exception| ports::ReconciliationException {
-                    order_id: exception.order_id,
-                    reason: exception.reason,
-                    event: exception.event,
-                })
-                .collect(),
-        }
+        OmsCore::export_checkpoint(self)
     }
 
     fn reconciliation_exception_count(&self) -> usize {
@@ -1374,78 +1065,7 @@ impl ports::OrderManager for OmsCore {
     }
 
     fn import_checkpoint(&mut self, checkpoint: ports::OmsCheckpoint) -> Result<(), String> {
-        let state = OmsState {
-            orders: checkpoint
-                .orders
-                .into_iter()
-                .map(|(id, record)| {
-                    (
-                        id,
-                        OrderRecord {
-                            order_id: record.order_id,
-                            client_order_id: record.client_order_id,
-                            account_id: record.account_id,
-                            symbol: record.symbol,
-                            side: record.side,
-                            qty: record.qty,
-                            limit_price: record.limit_price,
-                            cum_qty: record.cum_qty,
-                            avg_price: record.avg_price,
-                            status: match record.status {
-                                ports::OrderStatus::Unknown => OrderStatus::Unknown,
-                                ports::OrderStatus::New => OrderStatus::New,
-                                ports::OrderStatus::Acknowledged => OrderStatus::Acknowledged,
-                                ports::OrderStatus::Accepted => OrderStatus::Acknowledged,
-                                ports::OrderStatus::PartiallyFilled => OrderStatus::PartiallyFilled,
-                                ports::OrderStatus::Filled => OrderStatus::Filled,
-                                ports::OrderStatus::Canceled => OrderStatus::Canceled,
-                                ports::OrderStatus::Rejected => OrderStatus::Rejected,
-                                ports::OrderStatus::Expired => OrderStatus::Expired,
-                                ports::OrderStatus::Replaced => OrderStatus::Replaced,
-                            },
-                            venue: record.venue,
-                            strategy_id: record.strategy_id,
-                            revision: record.revision,
-                            venue_order_id: record.venue_order_id,
-                            venue_order_history: record.venue_order_history,
-                            rejection_reason: record.rejection_reason,
-                            last_error: record.last_error,
-                            state_changed_at: record.state_changed_at,
-                            processed_fill_ids: record.processed_fill_ids,
-                        },
-                    )
-                })
-                .collect(),
-            notional_contracts: checkpoint
-                .notional_contracts
-                .into_iter()
-                .map(|(id, contract)| {
-                    (
-                        id,
-                        NotionalFillContract {
-                            requested_notional: contract.requested_notional,
-                            limit_price: contract.limit_price,
-                            filled_notional: contract.filled_notional,
-                            reduce_only: contract.reduce_only,
-                            approved_quantity: contract.approved_quantity,
-                            approved_limit_price: contract.approved_limit_price,
-                            approved_filled_quantity: contract.approved_filled_quantity,
-                            approved_filled_notional: contract.approved_filled_notional,
-                        },
-                    )
-                })
-                .collect(),
-            reconciliation_exceptions: checkpoint
-                .reconciliation_exceptions
-                .into_iter()
-                .map(|exception| ReconciliationException {
-                    order_id: exception.order_id,
-                    reason: exception.reason,
-                    event: exception.event,
-                })
-                .collect(),
-        };
-        OmsCore::import_checkpoint(self, state)
+        OmsCore::import_checkpoint(self, checkpoint)
     }
 
     fn open_order_pairs_by_strategy(&self, strategy_id: &str) -> Vec<(OrderId, Symbol)> {

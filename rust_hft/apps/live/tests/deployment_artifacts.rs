@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, path::Path};
 #[cfg(all(feature = "formula-strategy", feature = "bitget"))]
 use alpha_domain::{StrategyBundle, SEALED_HOLDOUT_EVALUATOR_VERSION};
 #[cfg(all(feature = "formula-strategy", feature = "bitget"))]
-use chrono::Utc;
+use chrono::DateTime;
 #[cfg(all(feature = "formula-strategy", feature = "bitget"))]
 use hft_live::deployment_envelope::{
     ActivationArtifact, ActivationMode, ActivationRequest, RuntimeActivationAdapter,
@@ -106,7 +106,7 @@ fn formula_bundle() -> StrategyBundle {
         "sealed_evaluation_hash": "2".repeat(64),
         "artifact": {"Formula": {"ast": {"Terminal": {"Field": "book_imbalance"}}}},
         "bundle_hash": "",
-        "created_at": Utc::now(),
+        "created_at": DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
     }))
     .unwrap();
     bundle.bundle_hash = bundle.calculated_hash().unwrap();

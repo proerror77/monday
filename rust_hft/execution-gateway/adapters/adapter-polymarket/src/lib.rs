@@ -564,19 +564,31 @@ fn begin_recovery_stream(
     result.map(|()| stream_id)
 }
 
-#[allow(clippy::too_many_arguments)]
+struct PrivateRecoveryHandles<'a> {
+    private_healthy: &'a AtomicBool,
+    last_heartbeat: &'a AtomicU64,
+    private_fault_epoch: &'a AtomicU64,
+    private_ready_epoch: &'a AtomicU64,
+    engine_application_pending: &'a AtomicU64,
+    pending_private_trades: &'a PendingPrivateTrades,
+    private_transition: &'a StdMutex<()>,
+}
+
 fn mark_recovery_healthy(
     event_tx: &mpsc::Sender<ExecutionEventBatch>,
-    private_healthy: &AtomicBool,
-    last_heartbeat: &AtomicU64,
-    private_fault_epoch: &AtomicU64,
-    private_ready_epoch: &AtomicU64,
-    engine_application_pending: &AtomicU64,
-    pending_private_trades: &PendingPrivateTrades,
-    private_transition: &StdMutex<()>,
+    handles: &PrivateRecoveryHandles<'_>,
     recovery_epoch: u64,
     stream_id: Option<u64>,
 ) -> HftResult<()> {
+    let PrivateRecoveryHandles {
+        private_healthy,
+        last_heartbeat,
+        private_fault_epoch,
+        private_ready_epoch,
+        engine_application_pending,
+        pending_private_trades,
+        private_transition,
+    } = *handles;
     let _transition = lock_private_transition(private_transition);
     let pending = lock_pending_private_trades(pending_private_trades)?;
     if !pending.is_empty() || private_fault_epoch.load(Ordering::Acquire) != recovery_epoch {
@@ -2811,7 +2823,6 @@ fn note_confirmed_pending_private_trade(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn dispatch_and_commit_fills(
     event_tx: &mpsc::Sender<ExecutionEventBatch>,
     events: &[ExecutionEvent],
@@ -2846,28 +2857,31 @@ fn dispatch_and_commit_tracking(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+struct ReconciliationCommit<'a> {
+    seen_fills: &'a mut FillDeduper,
+    new_fill_ids: Vec<String>,
+    tracking: &'a mut TrackingBook,
+    prospective_tracking: TrackingBook,
+    pending_private_trades: &'a mut HashMap<String, PendingPrivateTrade>,
+    finalized_pending: &'a HashSet<String>,
+}
+
 fn dispatch_and_commit_reconciliation(
     event_tx: &mpsc::Sender<ExecutionEventBatch>,
     events: &[ExecutionEvent],
-    seen_fills: &mut FillDeduper,
-    new_fill_ids: Vec<String>,
-    tracking: &mut TrackingBook,
-    prospective_tracking: TrackingBook,
-    pending_private_trades: &mut HashMap<String, PendingPrivateTrade>,
-    finalized_pending: &HashSet<String>,
+    commit: ReconciliationCommit<'_>,
 ) -> HftResult<()> {
     // This function is deliberately synchronous. Its caller acquires every async lock first, so a
     // task cancellation cannot land between reliable event dispatch and the matching accounting
     // commit. A full queue fails before any dedupe, order, or pending-trade state is changed.
     let reservations = reserve_events(event_tx, events)?;
-    for fill_id in new_fill_ids {
-        let inserted = seen_fills.insert(fill_id);
+    for fill_id in commit.new_fill_ids {
+        let inserted = commit.seen_fills.insert(fill_id);
         debug_assert!(inserted);
     }
-    *tracking = prospective_tracking;
-    for trade_id in finalized_pending {
-        pending_private_trades.remove(trade_id);
+    *commit.tracking = commit.prospective_tracking;
+    for trade_id in commit.finalized_pending {
+        commit.pending_private_trades.remove(trade_id);
     }
     for (permit, batch) in reservations {
         permit.send(batch);
@@ -2875,17 +2889,17 @@ fn dispatch_and_commit_reconciliation(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn rest_catch_up(
     client: &AuthenticatedClient,
-    tracked: &Arc<RwLock<TrackingBook>>,
-    seen_fills: &Arc<Mutex<FillDeduper>>,
-    fee_schedule_cache: &FeeScheduleCache,
-    pending_private_trades: &PendingPrivateTrades,
-    event_tx: &mpsc::Sender<ExecutionEventBatch>,
-    catch_up_after: &Arc<AtomicU64>,
+    recovery: &AccountRecoveryContext<'_>,
     recovery_unaccounted_fill: Option<&AtomicBool>,
 ) -> HftResult<()> {
+    let tracked = recovery.tracked;
+    let seen_fills = recovery.seen_fills;
+    let fee_schedule_cache = recovery.fee_schedule_cache;
+    let pending_private_trades = recovery.pending_private_trades;
+    let event_tx = recovery.event_tx;
+    let catch_up_after = recovery.catch_up_after;
     let catch_up_started_at = now_micros();
     let tracked_snapshot = tracked.read().await.clone();
     let api_key = client.credentials().key();
@@ -3010,12 +3024,14 @@ async fn rest_catch_up(
     dispatch_and_commit_reconciliation(
         event_tx,
         &activity.events,
-        &mut seen,
-        new_fill_ids,
-        &mut tracking,
-        prospective,
-        &mut pending_trades,
-        &finalized_pending,
+        ReconciliationCommit {
+            seen_fills: &mut seen,
+            new_fill_ids,
+            tracking: &mut tracking,
+            prospective_tracking: prospective,
+            pending_private_trades: &mut pending_trades,
+            finalized_pending: &finalized_pending,
+        },
     )?;
     catch_up_after.store(catch_up_started_at, Ordering::Release);
     Ok(())
@@ -3058,17 +3074,7 @@ async fn rest_catch_up_and_confirm_recovery(
         .required
         .load(Ordering::Acquire)
         .then_some(recovery.unaccounted_fill.as_ref());
-    rest_catch_up(
-        client,
-        recovery.tracked,
-        recovery.seen_fills,
-        recovery.fee_schedule_cache,
-        recovery.pending_private_trades,
-        recovery.event_tx,
-        recovery.catch_up_after,
-        recovery_fill_latch,
-    )
-    .await?;
+    rest_catch_up(client, &recovery, recovery_fill_latch).await?;
     if recovery.required.load(Ordering::Acquire) {
         let final_open_orders = load_all_orders(client).await?;
         if final_open_orders.is_empty() {
@@ -3551,13 +3557,15 @@ impl PolymarketExecutionClient {
                 .store(true, Ordering::Release);
             mark_recovery_healthy(
                 &self.event_tx,
-                self.private_healthy.as_ref(),
-                self.last_heartbeat.as_ref(),
-                self.private_fault_epoch.as_ref(),
-                self.private_ready_epoch.as_ref(),
-                self.engine_application_pending.as_ref(),
-                &self.pending_private_trades,
-                self.private_transition.as_ref(),
+                &PrivateRecoveryHandles {
+                    private_healthy: self.private_healthy.as_ref(),
+                    last_heartbeat: self.last_heartbeat.as_ref(),
+                    private_fault_epoch: self.private_fault_epoch.as_ref(),
+                    private_ready_epoch: self.private_ready_epoch.as_ref(),
+                    engine_application_pending: self.engine_application_pending.as_ref(),
+                    pending_private_trades: &self.pending_private_trades,
+                    private_transition: self.private_transition.as_ref(),
+                },
                 recovery_epoch,
                 recovery_stream_id,
             )?;
@@ -3842,13 +3850,16 @@ impl PolymarketExecutionClient {
                                 Ok(()) => {
                                     if mark_recovery_healthy(
                                         &event_tx,
-                                        private_healthy.as_ref(),
-                                        last_heartbeat.as_ref(),
-                                        private_fault_epoch.as_ref(),
-                                        private_ready_epoch.as_ref(),
-                                        engine_application_pending.as_ref(),
-                                        &pending_private_trades,
-                                        private_transition.as_ref(),
+                                        &PrivateRecoveryHandles {
+                                            private_healthy: private_healthy.as_ref(),
+                                            last_heartbeat: last_heartbeat.as_ref(),
+                                            private_fault_epoch: private_fault_epoch.as_ref(),
+                                            private_ready_epoch: private_ready_epoch.as_ref(),
+                                            engine_application_pending: engine_application_pending
+                                                .as_ref(),
+                                            pending_private_trades: &pending_private_trades,
+                                            private_transition: private_transition.as_ref(),
+                                        },
                                         recovery_epoch,
                                         Some(recovery_stream_id),
                                     ).is_err() {
@@ -5380,13 +5391,15 @@ mod tests {
         .expect("publish recovery barrier");
         mark_recovery_healthy(
             &event_tx,
-            &healthy,
-            &heartbeat,
-            &fault_epoch,
-            &ready_epoch,
-            &engine_application_pending,
-            &pending,
-            &transition,
+            &PrivateRecoveryHandles {
+                private_healthy: &healthy,
+                last_heartbeat: &heartbeat,
+                private_fault_epoch: &fault_epoch,
+                private_ready_epoch: &ready_epoch,
+                engine_application_pending: &engine_application_pending,
+                pending_private_trades: &pending,
+                private_transition: &transition,
+            },
             3,
             Some(stream_id),
         )
@@ -5435,13 +5448,15 @@ mod tests {
 
         assert!(mark_recovery_healthy(
             &event_tx,
-            &healthy,
-            &heartbeat,
-            &fault_epoch,
-            &ready_epoch,
-            &engine_application_pending,
-            &pending,
-            &transition,
+            &PrivateRecoveryHandles {
+                private_healthy: &healthy,
+                last_heartbeat: &heartbeat,
+                private_fault_epoch: &fault_epoch,
+                private_ready_epoch: &ready_epoch,
+                engine_application_pending: &engine_application_pending,
+                pending_private_trades: &pending,
+                private_transition: &transition,
+            },
             3,
             None,
         )
@@ -5453,13 +5468,15 @@ mod tests {
         latch_private_fault(&healthy, &fault_epoch, &transition);
         assert!(mark_recovery_healthy(
             &event_tx,
-            &healthy,
-            &heartbeat,
-            &fault_epoch,
-            &ready_epoch,
-            &engine_application_pending,
-            &pending,
-            &transition,
+            &PrivateRecoveryHandles {
+                private_healthy: &healthy,
+                last_heartbeat: &heartbeat,
+                private_fault_epoch: &fault_epoch,
+                private_ready_epoch: &ready_epoch,
+                engine_application_pending: &engine_application_pending,
+                pending_private_trades: &pending,
+                private_transition: &transition,
+            },
             3,
             None,
         )
@@ -5481,13 +5498,15 @@ mod tests {
 
         assert!(mark_recovery_healthy(
             &event_tx,
-            &healthy,
-            &heartbeat,
-            &fault_epoch,
-            &ready_epoch,
-            &engine_application_pending,
-            &pending,
-            &transition,
+            &PrivateRecoveryHandles {
+                private_healthy: &healthy,
+                last_heartbeat: &heartbeat,
+                private_fault_epoch: &fault_epoch,
+                private_ready_epoch: &ready_epoch,
+                engine_application_pending: &engine_application_pending,
+                pending_private_trades: &pending,
+                private_transition: &transition,
+            },
             3,
             Some(3),
         )
@@ -6207,12 +6226,14 @@ mod tests {
         dispatch_and_commit_reconciliation(
             &event_tx,
             &events,
-            &mut seen_fills,
-            vec!["recovery-fill".to_string()],
-            &mut tracking,
-            prospective_tracking,
-            &mut pending_trades,
-            &finalized,
+            ReconciliationCommit {
+                seen_fills: &mut seen_fills,
+                new_fill_ids: vec!["recovery-fill".to_string()],
+                tracking: &mut tracking,
+                prospective_tracking,
+                pending_private_trades: &mut pending_trades,
+                finalized_pending: &finalized,
+            },
         )
         .expect("event has a reserved outbox slot before accounting commits");
 
@@ -6259,12 +6280,14 @@ mod tests {
         let error = dispatch_and_commit_reconciliation(
             &event_tx,
             &events,
-            &mut seen_fills,
-            vec!["must-not-commit".to_string()],
-            &mut tracking,
-            prospective_tracking,
-            &mut pending_trades,
-            &finalized,
+            ReconciliationCommit {
+                seen_fills: &mut seen_fills,
+                new_fill_ids: vec!["must-not-commit".to_string()],
+                tracking: &mut tracking,
+                prospective_tracking,
+                pending_private_trades: &mut pending_trades,
+                finalized_pending: &finalized,
+            },
         )
         .expect_err("a full outbox must fail closed");
 
@@ -6310,15 +6333,18 @@ mod tests {
         let prospective_tracking = tracking.clone();
         let mut pending = HashMap::new();
 
+        let empty_finalized = HashSet::new();
         dispatch_and_commit_reconciliation(
             &event_tx,
             &events,
-            &mut seen_fills,
-            vec!["committed-after-all-reservations".to_string()],
-            &mut tracking,
-            prospective_tracking,
-            &mut pending,
-            &HashSet::new(),
+            ReconciliationCommit {
+                seen_fills: &mut seen_fills,
+                new_fill_ids: vec!["committed-after-all-reservations".to_string()],
+                tracking: &mut tracking,
+                prospective_tracking,
+                pending_private_trades: &mut pending,
+                finalized_pending: &empty_finalized,
+            },
         )
         .expect("all oversized catch-up chunks reserve before accounting commits");
 
@@ -6353,15 +6379,18 @@ mod tests {
         let prospective_tracking = tracking.clone();
         let mut pending = HashMap::new();
 
+        let empty_finalized = HashSet::new();
         assert!(dispatch_and_commit_reconciliation(
             &event_tx,
             &events,
-            &mut seen_fills,
-            vec!["must-remain-uncommitted".to_string()],
-            &mut tracking,
-            prospective_tracking,
-            &mut pending,
-            &HashSet::new(),
+            ReconciliationCommit {
+                seen_fills: &mut seen_fills,
+                new_fill_ids: vec!["must-remain-uncommitted".to_string()],
+                tracking: &mut tracking,
+                prospective_tracking,
+                pending_private_trades: &mut pending,
+                finalized_pending: &empty_finalized,
+            },
         )
         .is_err());
 

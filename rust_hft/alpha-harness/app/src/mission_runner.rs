@@ -63,7 +63,8 @@ use chrono::Utc;
 #[cfg(feature = "scientific")]
 use hft_backtest::config::{
     verify_and_replay_canonical_target_positions_with_trace_and_spot_rules,
-    CanonicalReplayEvidence, CanonicalSourceSegmentEvidence,
+    CanonicalReplayEvidence, CanonicalReplaySource, CanonicalReplayWindow,
+    CanonicalSourceSegmentEvidence,
 };
 use hft_backtest::engine::{
     TargetPositionDecision, TargetPositionReplayConfig, TargetPositionReplayMetrics,
@@ -184,6 +185,10 @@ pub(crate) const CEX_SUPERVISED_MODEL_NAMES: [&str; 3] = ["ridge", "cart", "burn
 #[cfg(feature = "scientific")]
 const MCTS_CHECKPOINT_INTERVAL: u64 = 256;
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy research harness wall-clock boundary"
+)]
 fn research_event_value(
     component: &str,
     event: &str,
@@ -1099,6 +1104,10 @@ pub(crate) fn execute_prepared_report(
 }
 
 #[cfg(feature = "scientific")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy research harness wall-clock boundary"
+)]
 fn execute_report_inner(
     args: ExecuteMissionArgs,
     binding: ExecutionBinding,
@@ -2137,6 +2146,10 @@ fn ensure_promotable_cex_costs(costs: &EvaluationCostsV1) -> anyhow::Result<()> 
 
 #[allow(clippy::too_many_arguments)]
 #[cfg(feature = "scientific")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy research harness wall-clock boundary"
+)]
 fn finalize_cex_candidate(
     store: &mut AlphaStore,
     results_dir: &Path,
@@ -2408,6 +2421,10 @@ fn finalize_cex_candidate(
 }
 
 #[cfg(feature = "scientific")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy research harness wall-clock boundary"
+)]
 pub(crate) fn open_cex_holdout(
     store: &mut AlphaStore,
     results_dir: &Path,
@@ -2449,6 +2466,10 @@ pub(crate) fn open_cex_holdout(
 
 #[allow(clippy::too_many_arguments)]
 #[cfg(feature = "scientific")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy research harness wall-clock boundary"
+)]
 pub(crate) fn promote_sealed_candidate(
     store: &mut AlphaStore,
     results_dir: &Path,
@@ -2705,6 +2726,10 @@ fn registry_content_reference(
 }
 
 #[cfg(feature = "scientific")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy research harness wall-clock boundary"
+)]
 fn persist_baseline_evidence(
     store: &mut AlphaStore,
     results_dir: &Path,
@@ -2781,6 +2806,10 @@ fn persist_baseline_evidence(
 }
 
 #[cfg(feature = "scientific")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy research harness wall-clock boundary"
+)]
 fn run_cex_supervised_model_research(
     store: &mut AlphaStore,
     results_dir: &Path,
@@ -3703,12 +3732,16 @@ fn run_cex_target_position_replay(
     } else {
         let (evidence, output) =
             verify_and_replay_canonical_target_positions_with_trace_and_spot_rules(
-                replay_artifact_path,
-                replay_manifest_path,
-                replay_artifact_sha256,
-                &replay_manifest_sha256,
-                None,
-                Some(replay_end_time),
+                CanonicalReplaySource {
+                    artifact_path: replay_artifact_path,
+                    manifest_path: replay_manifest_path,
+                    expected_artifact_sha256: replay_artifact_sha256,
+                    expected_manifest_sha256: &replay_manifest_sha256,
+                },
+                CanonicalReplayWindow {
+                    start_ts: None,
+                    end_ts: Some(replay_end_time),
+                },
                 &decisions,
                 &replay_config,
                 materialization.snapshot.spot_instrument_rules.as_ref(),
@@ -6278,6 +6311,10 @@ pub(crate) mod tests {
 
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn ingest_governed_cex_feedback(
         db: &Path,
         directory: &Path,
@@ -7198,6 +7235,10 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn execute_emits_passing_ridge_and_cart_baseline_evidence() {
         let mut fixture = fixture("ridge-cart-baselines");
         fixture.mission.spec.feature_fields = vec!["book_imbalance".to_string()];
@@ -9760,6 +9801,10 @@ message binance_replay {
         column.close().unwrap();
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn fixture(name: &str) -> Fixture {
         let root = std::env::temp_dir().join(format!(
             "alpha-mission-runner-{name}-{}-{}",
@@ -10323,6 +10368,10 @@ message binance_replay {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn frozen_selection_replay_closes_inside_its_window() {
         let start = Utc::now();
         let clocks = (0..20)

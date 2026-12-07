@@ -8,8 +8,8 @@ use super::positions::{PositionLedger, PositionSnapshot};
 use super::risk::{snapshot_from_state, RiskSnapshot};
 use chrono::{DateTime, Utc};
 use hft_core::{
-    OrderId as CanonicalOrderId, Price as CanonicalPrice, Quantity as CanonicalQuantity,
-    Side as CanonicalSide, Symbol as CanonicalSymbol,
+    Clock, OrderId as CanonicalOrderId, Price as CanonicalPrice, Quantity as CanonicalQuantity,
+    Side as CanonicalSide, Symbol as CanonicalSymbol, SystemClock, Timestamp,
 };
 use hft_oms_core::{
     OmsCore, OrderStatus as CanonicalOmsStatus, RegisterOrderParams as CanonicalRegisterOrderParams,
@@ -237,8 +237,7 @@ impl TradingRuntimeSnapshot {
     }
 }
 
-#[derive(Default)]
-pub struct TradingRuntime {
+pub struct TradingRuntime<C: Clock = SystemClock> {
     intents: Vec<TradingIntent>,
     intent_by_id: BTreeMap<String, usize>,
     order_by_idempotency_key: BTreeMap<String, (String, TradingIntent)>,
@@ -251,9 +250,16 @@ pub struct TradingRuntime {
     canonical_oms: OmsCore,
     canonical_portfolio: RefCell<Portfolio>,
     reconciliation_required: bool,
+    clock: C,
 }
 
-impl std::fmt::Debug for TradingRuntime {
+impl Default for TradingRuntime<SystemClock> {
+    fn default() -> Self {
+        Self::with_clock(SystemClock)
+    }
+}
+
+impl<C: Clock> std::fmt::Debug for TradingRuntime<C> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("TradingRuntime")
@@ -265,8 +271,42 @@ impl std::fmt::Debug for TradingRuntime {
     }
 }
 
-impl TradingRuntime {
+impl TradingRuntime<SystemClock> {
     pub fn restore(snapshot: TradingRuntimeSnapshot) -> Result<Self, TradingRuntimeError> {
+        Self::restore_with_clock(snapshot, SystemClock)
+    }
+}
+
+impl<C: Clock> TradingRuntime<C> {
+    pub fn with_clock(clock: C) -> Self {
+        Self {
+            intents: Vec::new(),
+            intent_by_id: BTreeMap::new(),
+            order_by_idempotency_key: BTreeMap::new(),
+            orders: OrderLedger::default(),
+            fills: FillLedger::default(),
+            positions: PositionLedger::default(),
+            canonical_oms: OmsCore::default(),
+            canonical_portfolio: RefCell::new(Portfolio::default()),
+            reconciliation_required: false,
+            clock,
+        }
+    }
+
+    fn now_timestamp(&self) -> Timestamp {
+        self.clock.now_micros()
+    }
+
+    fn now_utc(&self) -> Option<DateTime<Utc>> {
+        i64::try_from(self.clock.now_micros())
+            .ok()
+            .and_then(DateTime::from_timestamp_micros)
+    }
+
+    pub fn restore_with_clock(
+        snapshot: TradingRuntimeSnapshot,
+        clock: C,
+    ) -> Result<Self, TradingRuntimeError> {
         let expected_digest = snapshot
             .canonical_snapshot_digest
             .as_deref()
@@ -493,6 +533,7 @@ impl TradingRuntime {
             canonical_oms,
             canonical_portfolio: RefCell::new(canonical_portfolio),
             reconciliation_required: false,
+            clock,
         };
         runtime.reconciliation_required =
             !runtime.canonical_oms.reconciliation_exceptions().is_empty()
@@ -648,7 +689,7 @@ impl TradingRuntime {
             venue_order_history: Vec::new(),
             revision: 0,
             state: OrderState::Pending,
-            state_changed_at: Some(Utc::now()),
+            state_changed_at: self.now_utc(),
             filled_qty: Decimal::ZERO,
             rejection_reason: None,
             last_error: None,
@@ -786,10 +827,11 @@ impl TradingRuntime {
         order_id: &str,
         venue_order_id: impl Into<String>,
     ) -> Option<&super::orders::OrderRecord> {
-        self.acknowledge_order_at(order_id, venue_order_id, now_timestamp())
+        let now = self.now_timestamp();
+        self.acknowledge_order_at(order_id, venue_order_id, now)
     }
 
-    fn acknowledge_order_at(
+    pub fn acknowledge_order_at(
         &mut self,
         order_id: &str,
         venue_order_id: impl Into<String>,
@@ -820,16 +862,17 @@ impl TradingRuntime {
         limit_price: Option<Decimal>,
         venue_order_id: impl Into<String>,
     ) -> Option<&super::orders::OrderRecord> {
+        let now = self.now_timestamp();
         self.replace_order_at(
             order_id,
             requested_qty,
             limit_price,
             venue_order_id,
-            now_timestamp(),
+            now,
         )
     }
 
-    fn replace_order_at(
+    pub fn replace_order_at(
         &mut self,
         order_id: &str,
         requested_qty: Decimal,
@@ -869,10 +912,11 @@ impl TradingRuntime {
         order_id: &str,
         reason: impl Into<String>,
     ) -> Option<&super::orders::OrderRecord> {
-        self.reject_order_at(order_id, reason, now_timestamp())
+        let now = self.now_timestamp();
+        self.reject_order_at(order_id, reason, now)
     }
 
-    fn reject_order_at(
+    pub fn reject_order_at(
         &mut self,
         order_id: &str,
         reason: impl Into<String>,
@@ -919,10 +963,11 @@ impl TradingRuntime {
     }
 
     pub fn cancel_order(&mut self, order_id: &str) -> Option<&super::orders::OrderRecord> {
-        self.cancel_order_at(order_id, now_timestamp())
+        let now = self.now_timestamp();
+        self.cancel_order_at(order_id, now)
     }
 
-    fn cancel_order_at(
+    pub fn cancel_order_at(
         &mut self,
         order_id: &str,
         timestamp: u64,
@@ -937,6 +982,15 @@ impl TradingRuntime {
     }
 
     pub fn cancel_active_entry_orders_for_market(&mut self, market_id: &str) -> usize {
+        let now = self.now_timestamp();
+        self.cancel_active_entry_orders_for_market_at(market_id, now)
+    }
+
+    pub fn cancel_active_entry_orders_for_market_at(
+        &mut self,
+        market_id: &str,
+        timestamp: Timestamp,
+    ) -> usize {
         let order_ids = self
             .orders
             .orders()
@@ -963,7 +1017,7 @@ impl TradingRuntime {
                 .canonical_oms
                 .on_execution_event(&ExecutionEvent::OrderCanceled {
                     order_id: CanonicalOrderId(order_id.clone()),
-                    timestamp: now_timestamp(),
+                    timestamp,
                 });
         }
         self.sync_projections();
@@ -1292,10 +1346,6 @@ impl TradingRuntime {
     }
 }
 
-fn now_timestamp() -> u64 {
-    Utc::now().timestamp_micros().max(0) as u64
-}
-
 fn canonical_side(side: TradeSide) -> CanonicalSide {
     match side {
         TradeSide::Buy => CanonicalSide::Buy,
@@ -1364,7 +1414,12 @@ mod tests {
     use ports::ExecutionEvent;
     use rust_decimal::Decimal;
     use rust_decimal_macros::dec;
+    use hft_core::FixedClock;
     use std::collections::BTreeMap;
+
+    fn fixed_test_utc() -> DateTime<Utc> {
+        DateTime::from_timestamp(1_700_000_000, 0).expect("valid fixed test timestamp")
+    }
 
     #[test]
     fn restore_rebuilds_positions_and_active_risk_from_snapshot() {
@@ -1380,7 +1435,7 @@ mod tests {
                     quantity: dec!(2),
                     limit_price: Some(dec!(0.45)),
                     purpose: IntentPurpose::Entry,
-                    created_at: Utc::now(),
+                    created_at: fixed_test_utc(),
                 },
                 "order-1",
                 None,
@@ -1395,7 +1450,7 @@ mod tests {
             quantity: dec!(1),
             price: dec!(0.45),
             fee: dec!(0.02),
-            timestamp: Utc::now(),
+            timestamp: fixed_test_utc(),
         }));
         let snapshot = source.snapshot(&BTreeMap::new());
         let runtime = TradingRuntime::restore(snapshot).unwrap();
@@ -1410,7 +1465,7 @@ mod tests {
     #[test]
     fn cancel_active_entry_orders_for_market_releases_expired_event_reserve() {
         let mut runtime = TradingRuntime::default();
-        let opened_at = Utc::now();
+        let opened_at = fixed_test_utc();
         runtime
             .submit_intent(
                 TradingIntent {
@@ -1496,7 +1551,7 @@ mod tests {
                     quantity: dec!(5),
                     limit_price: Some(dec!(0.42)),
                     purpose: IntentPurpose::Entry,
-                    created_at: Utc::now(),
+                    created_at: fixed_test_utc(),
                 },
                 "position-order",
                 None,
@@ -1511,7 +1566,7 @@ mod tests {
             quantity: dec!(5),
             price: dec!(0.42),
             fee: dec!(0.03),
-            timestamp: Utc::now(),
+            timestamp: fixed_test_utc(),
         }));
         source
             .submit_intent(
@@ -1524,7 +1579,7 @@ mod tests {
                     quantity: dec!(2),
                     limit_price: Some(dec!(0.77)),
                     purpose: IntentPurpose::Exit,
-                    created_at: Utc::now(),
+                    created_at: fixed_test_utc(),
                 },
                 "position-close-order",
                 None,
@@ -1539,7 +1594,7 @@ mod tests {
             quantity: dec!(2),
             price: dec!(0.77),
             fee: Decimal::ZERO,
-            timestamp: Utc::now(),
+            timestamp: fixed_test_utc(),
         }));
         let snapshot = source.snapshot(&BTreeMap::new());
         let runtime = TradingRuntime::restore(snapshot).unwrap();
@@ -1569,14 +1624,14 @@ mod tests {
                     quantity: dec!(1),
                     limit_price: Some(dec!(0.5)),
                     purpose: IntentPurpose::Entry,
-                    created_at: Utc::now(),
+                    created_at: fixed_test_utc(),
                 },
                 "stream-order",
                 None,
             )
             .unwrap();
         runtime.acknowledge_order("stream-order", "venue-stream");
-        let timestamp = Utc::now().timestamp_micros().max(0) as u64;
+        let timestamp = fixed_test_utc().timestamp_micros().max(0) as u64;
         assert!(runtime.apply_reconciliation_event(
             "stream-order",
             Some("venue-stream"),
@@ -1616,7 +1671,7 @@ mod tests {
             quantity: dec!(1),
             price: dec!(0.5),
             fee: dec!(0.03),
-            timestamp: Utc::now(),
+            timestamp: fixed_test_utc(),
         }));
 
         let snapshot = runtime.snapshot(&BTreeMap::new());
@@ -1653,7 +1708,7 @@ mod tests {
                     quantity: dec!(1),
                     limit_price: Some(dec!(0.5)),
                     purpose: IntentPurpose::Entry,
-                    created_at: Utc::now(),
+                    created_at: fixed_test_utc(),
                 },
                 "fee-order",
                 None,
@@ -1667,7 +1722,7 @@ mod tests {
             quantity: dec!(1),
             price: dec!(0.5),
             fee: Decimal::ZERO,
-            timestamp: Utc::now(),
+            timestamp: fixed_test_utc(),
         }));
         assert!(!runtime.record_fill(FillRecord {
             fill_id: "duplicate-fee".into(),
@@ -1677,7 +1732,7 @@ mod tests {
             quantity: dec!(1),
             price: dec!(0.5),
             fee: dec!(0.01),
-            timestamp: Utc::now(),
+            timestamp: fixed_test_utc(),
         }));
         assert!(runtime.reconciliation_required());
         let error = runtime
@@ -1691,7 +1746,7 @@ mod tests {
                     quantity: dec!(1),
                     limit_price: Some(dec!(0.5)),
                     purpose: IntentPurpose::Entry,
-                    created_at: Utc::now(),
+                    created_at: fixed_test_utc(),
                 },
                 "blocked-order",
                 None,
@@ -1715,7 +1770,7 @@ mod tests {
                         quantity: dec!(1),
                         limit_price: Some(dec!(0.5)),
                         purpose: IntentPurpose::Entry,
-                        created_at: Utc::now(),
+                        created_at: fixed_test_utc(),
                     },
                     "negative-fee-order",
                     None,
@@ -1733,7 +1788,7 @@ mod tests {
             quantity: dec!(1),
             price: dec!(0.5),
             fee: dec!(-0.01),
-            timestamp: Utc::now(),
+            timestamp: fixed_test_utc(),
         }));
         assert!(known.reconciliation_required());
         assert_eq!(
@@ -1755,7 +1810,7 @@ mod tests {
             quantity: dec!(1),
             price: dec!(0.5),
             fee: Decimal::ZERO,
-            timestamp: Utc::now(),
+            timestamp: fixed_test_utc(),
         }));
         assert!(!duplicate.record_fill(FillRecord {
             fill_id: "duplicate-negative-fee".into(),
@@ -1765,7 +1820,7 @@ mod tests {
             quantity: dec!(1),
             price: dec!(0.5),
             fee: dec!(-0.01),
-            timestamp: Utc::now(),
+            timestamp: fixed_test_utc(),
         }));
         assert!(duplicate.reconciliation_required());
     }
@@ -1784,7 +1839,7 @@ mod tests {
                     quantity: dec!(1),
                     limit_price: Some(dec!(0.5)),
                     purpose: IntentPurpose::Entry,
-                    created_at: Utc::now(),
+                    created_at: fixed_test_utc(),
                 },
                 "restore-order",
                 None,
@@ -1824,7 +1879,7 @@ mod tests {
                     quantity: dec!(1),
                     limit_price: Some(dec!(0.5)),
                     purpose: IntentPurpose::Entry,
-                    created_at: Utc::now(),
+                    created_at: fixed_test_utc(),
                 },
                 "metadata-order",
                 None,
@@ -1857,7 +1912,7 @@ mod tests {
                     quantity: dec!(2),
                     limit_price: Some(dec!(0.5)),
                     purpose: IntentPurpose::Entry,
-                    created_at: Utc::now(),
+                    created_at: fixed_test_utc(),
                 },
                 "integrity-order",
                 None,
@@ -1871,7 +1926,7 @@ mod tests {
             quantity: dec!(1),
             price: dec!(0.5),
             fee: Decimal::ZERO,
-            timestamp: Utc::now(),
+            timestamp: fixed_test_utc(),
         }));
         assert!(source.record_fill(FillRecord {
             fill_id: "integrity-fill-2".into(),
@@ -1881,7 +1936,7 @@ mod tests {
             quantity: dec!(1),
             price: dec!(0.5),
             fee: Decimal::ZERO,
-            timestamp: Utc::now(),
+            timestamp: fixed_test_utc(),
         }));
         let snapshot = source.snapshot(&BTreeMap::new());
         let encoded = serde_json::to_vec(&snapshot).expect("serialize runtime snapshot");
@@ -1916,7 +1971,7 @@ mod tests {
                     quantity: dec!(1),
                     limit_price: Some(dec!(0.5)),
                     purpose: IntentPurpose::Entry,
-                    created_at: Utc::now(),
+                    created_at: fixed_test_utc(),
                 },
                 "replace-error-order",
                 None,
@@ -1953,7 +2008,7 @@ mod tests {
                     quantity: dec!(1),
                     limit_price: Some(dec!(0.5)),
                     purpose: IntentPurpose::Entry,
-                    created_at: Utc::now(),
+                    created_at: fixed_test_utc(),
                 },
                 "timestamp-order",
                 None,
@@ -2005,7 +2060,7 @@ mod tests {
                     quantity: dec!(1),
                     limit_price: Some(dec!(0.40)),
                     purpose: IntentPurpose::Entry,
-                    created_at: Utc::now(),
+                    created_at: fixed_test_utc(),
                 },
                 "order-1",
                 None,
@@ -2022,7 +2077,7 @@ mod tests {
             quantity: dec!(1),
             price: dec!(0.40),
             fee: Decimal::ZERO,
-            timestamp: Utc::now(),
+            timestamp: fixed_test_utc(),
         });
         assert!(runtime.intent("intent-1").is_some());
 
@@ -2037,7 +2092,7 @@ mod tests {
                     quantity: dec!(1),
                     limit_price: Some(dec!(0.60)),
                     purpose: IntentPurpose::Exit,
-                    created_at: Utc::now(),
+                    created_at: fixed_test_utc(),
                 },
                 "order-exit",
                 None,
@@ -2052,7 +2107,7 @@ mod tests {
             quantity: dec!(1),
             price: dec!(0.60),
             fee: Decimal::ZERO,
-            timestamp: Utc::now(),
+            timestamp: fixed_test_utc(),
         });
         assert!(runtime.intent("intent-1").is_some());
         // Canonical checkpoints retain terminal intent metadata so restore can
@@ -2074,7 +2129,7 @@ mod tests {
                     quantity: dec!(28.30),
                     limit_price: Some(dec!(0.53)),
                     purpose: IntentPurpose::Entry,
-                    created_at: Utc::now(),
+                    created_at: fixed_test_utc(),
                 },
                 "order-buy",
                 None,
@@ -2091,7 +2146,7 @@ mod tests {
             quantity: dec!(31.464233),
             price: dec!(0.4767),
             fee: dec!(0.12),
-            timestamp: Utc::now(),
+            timestamp: fixed_test_utc(),
         });
 
         assert!(recorded);
@@ -2117,7 +2172,7 @@ mod tests {
                     quantity: dec!(28.30),
                     limit_price: Some(dec!(0.53)),
                     purpose: IntentPurpose::Entry,
-                    created_at: Utc::now(),
+                    created_at: fixed_test_utc(),
                 },
                 "order-buy",
                 None,
@@ -2133,7 +2188,7 @@ mod tests {
             quantity: dec!(40),
             price: dec!(0.53),
             fee: Decimal::ZERO,
-            timestamp: Utc::now(),
+            timestamp: fixed_test_utc(),
         });
 
         assert!(!recorded);
@@ -2156,7 +2211,7 @@ mod tests {
                     quantity: dec!(2),
                     limit_price: Some(dec!(0.40)),
                     purpose: IntentPurpose::Entry,
-                    created_at: Utc::now(),
+                    created_at: fixed_test_utc(),
                 },
                 "order-entry",
                 None,
@@ -2170,7 +2225,7 @@ mod tests {
             quantity: dec!(2),
             price: dec!(0.40),
             fee: Decimal::ZERO,
-            timestamp: Utc::now(),
+            timestamp: fixed_test_utc(),
         }));
         runtime
             .submit_intent(
@@ -2183,7 +2238,7 @@ mod tests {
                     quantity: dec!(2),
                     limit_price: Some(dec!(0.60)),
                     purpose: IntentPurpose::Exit,
-                    created_at: Utc::now(),
+                    created_at: fixed_test_utc(),
                 },
                 "order-exit",
                 None,
@@ -2199,7 +2254,7 @@ mod tests {
             quantity: dec!(3),
             price: dec!(0.40),
             fee: Decimal::ZERO,
-            timestamp: Utc::now(),
+            timestamp: fixed_test_utc(),
         }));
         let after = runtime.snapshot(&BTreeMap::new());
         assert_eq!(after.fills, before.fills);
@@ -2214,7 +2269,7 @@ mod tests {
 
     #[test]
     fn cashflow_summary_treats_quantity_as_shares_not_dollars() {
-        let now = Utc::now();
+        let now = fixed_test_utc();
         let snapshot = TradingRuntimeSnapshot {
             fills: vec![
                 FillRecord {
@@ -2270,7 +2325,7 @@ mod tests {
             quantity: dec!(1),
             limit_price: Some(dec!(0.40)),
             purpose: IntentPurpose::Entry,
-            created_at: Utc::now(),
+            created_at: fixed_test_utc(),
         };
         runtime
             .submit_intent(intent.clone(), "order-1", None)
@@ -2310,7 +2365,7 @@ mod tests {
                     quantity: dec!(1),
                     limit_price: Some(dec!(0.40)),
                     purpose: IntentPurpose::Cancel,
-                    created_at: Utc::now(),
+                    created_at: fixed_test_utc(),
                 },
                 "order-cancel",
                 None,
@@ -2334,7 +2389,7 @@ mod tests {
                     quantity: dec!(2),
                     limit_price: Some(dec!(0.40)),
                     purpose: IntentPurpose::Entry,
-                    created_at: Utc::now(),
+                    created_at: fixed_test_utc(),
                 },
                 "order-entry",
                 None,
@@ -2348,7 +2403,7 @@ mod tests {
             quantity: dec!(2),
             price: dec!(0.40),
             fee: Decimal::ZERO,
-            timestamp: Utc::now(),
+            timestamp: fixed_test_utc(),
         }));
         let before = runtime.snapshot(&BTreeMap::new());
 
@@ -2367,7 +2422,7 @@ mod tests {
                         quantity,
                         limit_price: Some(dec!(0.40)),
                         purpose: IntentPurpose::Exit,
-                        created_at: Utc::now(),
+                        created_at: fixed_test_utc(),
                     },
                     order_id,
                     None,
@@ -2391,7 +2446,7 @@ mod tests {
                     quantity: dec!(2),
                     limit_price: Some(dec!(0.40)),
                     purpose: IntentPurpose::Entry,
-                    created_at: Utc::now(),
+                    created_at: fixed_test_utc(),
                 },
                 "order-entry",
                 None,
@@ -2405,7 +2460,7 @@ mod tests {
             quantity: dec!(2),
             price: dec!(0.40),
             fee: Decimal::ZERO,
-            timestamp: Utc::now(),
+            timestamp: fixed_test_utc(),
         }));
         runtime
             .submit_intent(
@@ -2418,7 +2473,7 @@ mod tests {
                     quantity: dec!(2),
                     limit_price: Some(dec!(0.60)),
                     purpose: IntentPurpose::Exit,
-                    created_at: Utc::now(),
+                    created_at: fixed_test_utc(),
                 },
                 "order-exit-1",
                 None,
@@ -2437,7 +2492,7 @@ mod tests {
                     quantity: dec!(2),
                     limit_price: Some(dec!(0.60)),
                     purpose: IntentPurpose::Reduce,
-                    created_at: Utc::now(),
+                    created_at: fixed_test_utc(),
                 },
                 "order-exit-2",
                 None,
@@ -2460,7 +2515,7 @@ mod tests {
                     quantity: dec!(2),
                     limit_price: Some(dec!(0.40)),
                     purpose: IntentPurpose::Entry,
-                    created_at: Utc::now(),
+                    created_at: fixed_test_utc(),
                 },
                 "order-1",
                 None,
@@ -2475,7 +2530,7 @@ mod tests {
             quantity: dec!(1),
             price: dec!(0.40),
             fee: Decimal::ZERO,
-            timestamp: Utc::now(),
+            timestamp: fixed_test_utc(),
         };
         let invalid = [
             FillRecord {
@@ -2527,5 +2582,33 @@ mod tests {
             .reconciliation_exceptions
             .iter()
             .any(|exception| exception.reason.contains("negative")));
+    }
+
+    #[test]
+    fn injected_clock_drives_deterministic_order_timestamps() {
+        let clock = FixedClock::new(1_700_000_123_456_789);
+        let mut runtime = TradingRuntime::with_clock(clock);
+        runtime
+            .submit_intent(
+                TradingIntent {
+                    intent_id: "intent-clock".into(),
+                    deployment_id: "example.live".into(),
+                    market_id: "market-1".into(),
+                    token_id: "token-1".into(),
+                    side: TradeSide::Buy,
+                    quantity: dec!(1),
+                    limit_price: Some(dec!(0.50)),
+                    purpose: IntentPurpose::Entry,
+                    created_at: fixed_test_utc(),
+                },
+                "order-clock",
+                None,
+            )
+            .unwrap();
+        let acked = runtime.acknowledge_order("order-clock", "venue-clock").unwrap();
+        assert_eq!(
+            acked.state_changed_at,
+            DateTime::from_timestamp_micros(1_700_000_123_456_789)
+        );
     }
 }

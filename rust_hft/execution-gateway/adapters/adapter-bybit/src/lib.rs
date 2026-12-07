@@ -2417,13 +2417,15 @@ mod tests {
     #[tokio::test]
     async fn cex_envelope_limits_reject_bare_and_unbounded_orders_before_submission() {
         let intent = OrderIntent::crypto_spot(
-            Symbol::new("BTCUSDT"),
-            Side::Buy,
-            Quantity::from_f64(0.001).unwrap(),
-            OrderType::Limit,
-            Some(Price::from_f64(50_000.0).unwrap()),
-            TimeInForce::GTC,
-            "envelope-limits".to_string(),
+            ports::OrderIntentSpec {
+                symbol: Symbol::new("BTCUSDT"),
+                side: Side::Buy,
+                quantity: Quantity::from_f64(0.001).unwrap(),
+                order_type: OrderType::Limit,
+                price: Some(Price::from_f64(50_000.0).unwrap()),
+                time_in_force: TimeInForce::GTC,
+                strategy_id: "envelope-limits".to_string(),
+            },
             Some(hft_core::VenueId::BYBIT),
         );
         for mode in [
@@ -2477,13 +2479,15 @@ mod tests {
             hft_core::VenueId::PREDICT_FUN,
         ] {
             let intent = OrderIntent::crypto_spot(
-                Symbol::new("BTCUSDT"),
-                Side::Buy,
-                Quantity::from_f64(0.001).unwrap(),
-                OrderType::Limit,
-                Some(Price::from_f64(50_000.0).unwrap()),
-                TimeInForce::GTC,
-                "prediction-venue-spoof".to_string(),
+                ports::OrderIntentSpec {
+                    symbol: Symbol::new("BTCUSDT"),
+                    side: Side::Buy,
+                    quantity: Quantity::from_f64(0.001).unwrap(),
+                    order_type: OrderType::Limit,
+                    price: Some(Price::from_f64(50_000.0).unwrap()),
+                    time_in_force: TimeInForce::GTC,
+                    strategy_id: "prediction-venue-spoof".to_string(),
+                },
                 Some(venue),
             );
             for missing in [
@@ -2541,13 +2545,15 @@ mod tests {
     async fn order_envelope_preserves_the_venue_link_id() {
         let mut client = BybitExecutionClient::new(make_test_config(ExecutionMode::Paper)).unwrap();
         let intent = OrderIntent::crypto_spot(
-            Symbol::new("BTCUSDT"),
-            Side::Buy,
-            Quantity::from_f64(0.001).unwrap(),
-            OrderType::Limit,
-            Some(Price::from_f64(50_000.0).unwrap()),
-            TimeInForce::GTC,
-            "test_strategy".to_string(),
+            ports::OrderIntentSpec {
+                symbol: Symbol::new("BTCUSDT"),
+                side: Side::Buy,
+                quantity: Quantity::from_f64(0.001).unwrap(),
+                order_type: OrderType::Limit,
+                price: Some(Price::from_f64(50_000.0).unwrap()),
+                time_in_force: TimeInForce::GTC,
+                strategy_id: "test_strategy".to_string(),
+            },
             Some(hft_core::VenueId::BYBIT),
         );
         let now = hft_core::now_micros();
@@ -2589,13 +2595,15 @@ mod tests {
         };
         let envelope = OrderIntentEnvelope::new(
             OrderIntent::crypto_spot(
-                Symbol::new("BTCUSDT"),
-                Side::Buy,
-                Quantity::from_f64(0.001).unwrap(),
-                OrderType::Limit,
-                Some(Price::from_f64(100.0).unwrap()),
-                TimeInForce::IOC,
-                "bounded".to_string(),
+                ports::OrderIntentSpec {
+                    symbol: Symbol::new("BTCUSDT"),
+                    side: Side::Buy,
+                    quantity: Quantity::from_f64(0.001).unwrap(),
+                    order_type: OrderType::Limit,
+                    price: Some(Price::from_f64(100.0).unwrap()),
+                    time_in_force: TimeInForce::IOC,
+                    strategy_id: "bounded".to_string(),
+                },
                 Some(hft_core::VenueId::BYBIT),
             ),
             lifecycle,

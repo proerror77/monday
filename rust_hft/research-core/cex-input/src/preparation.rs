@@ -459,6 +459,10 @@ pub fn expected_selection_path(output_root: &Path, output_prefix: &str) -> PathB
         .join("selection.json")
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "data preparation fresh-window boundary reads current wall clock"
+)]
 pub fn current_time_ns() -> anyhow::Result<u64> {
     u64::try_from(
         chrono::Utc::now()

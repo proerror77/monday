@@ -15,9 +15,9 @@ pub enum OrderState {
     Rejected,
 }
 
-/// Read-only strategy projection rebuilt from the canonical OMS checkpoint.
+/// Read-only prediction strategy order projection rebuilt from the canonical OMS checkpoint.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct OrderRecord {
+pub struct PredictionOrderRecord {
     pub order_id: String,
     pub intent_id: String,
     pub deployment_id: String,
@@ -39,13 +39,17 @@ pub struct OrderRecord {
     pub idempotency_key: Option<String>,
 }
 
+/// Type alias retained while the retiring `prediction-markets` workspace still names
+/// `portfolio_core::prediction::OrderRecord`.
+pub type OrderRecord = PredictionOrderRecord;
+
 #[derive(Debug, Clone, Default)]
 pub struct OrderLedger {
-    orders: BTreeMap<String, OrderRecord>,
+    orders: BTreeMap<String, PredictionOrderRecord>,
 }
 
 impl OrderLedger {
-    pub fn restore(records: Vec<OrderRecord>) -> Self {
+    pub fn restore(records: Vec<PredictionOrderRecord>) -> Self {
         let orders = records
             .into_iter()
             .map(|record| (record.order_id.clone(), record))

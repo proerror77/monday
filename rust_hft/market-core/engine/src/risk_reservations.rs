@@ -700,13 +700,15 @@ mod tests {
     fn intent(side: Side) -> OrderIntentEnvelope {
         OrderIntentEnvelope::new(
             ports::OrderIntent::crypto_spot(
-                Symbol::new("BTCUSDT"),
-                side,
-                Quantity(Decimal::ONE),
-                OrderType::Limit,
-                Some(Price(Decimal::from(60))),
-                hft_core::TimeInForce::GTC,
-                "risk-test".into(),
+                ports::OrderIntentSpec {
+                    symbol: Symbol::new("BTCUSDT"),
+                    side,
+                    quantity: Quantity(Decimal::ONE),
+                    order_type: OrderType::Limit,
+                    price: Some(Price(Decimal::from(60))),
+                    time_in_force: hft_core::TimeInForce::GTC,
+                    strategy_id: "risk-test".into(),
+                },
                 Some(VenueId::BINANCE),
             ),
             ports::OrderIntentLifecycle::new(hft_core::now_micros(), u64::MAX),

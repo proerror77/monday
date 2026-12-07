@@ -201,6 +201,10 @@ impl AlphaStore {
         })
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     pub fn record_campaign_dispatch_cancellation(
         &mut self,
         reservation: &CampaignAttemptReservationV1,

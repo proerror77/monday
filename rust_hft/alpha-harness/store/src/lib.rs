@@ -3059,6 +3059,10 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn evaluation_record_hash_binds_dataset_and_protocol() {
         let record = EvaluationRecord {
             evaluation_id: "evaluation-1".to_string(),
@@ -3079,6 +3083,10 @@ mod tests {
         assert_ne!(encoded(&changed_protocol).unwrap().1, original_hash);
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn mission() -> ResearchMission {
         let now = Utc::now();
         ResearchMission {
@@ -3118,6 +3126,10 @@ mod tests {
         .unwrap()
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn iteration() -> ResearchIteration {
         ResearchIteration {
             iteration_id: "iteration-1".to_string(),
@@ -3216,6 +3228,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn concurrent_cex_sealed_holdout_claims_have_one_winner() {
         let mut readback = AlphaStore::open_in_memory().unwrap();
         let precommit = cex_final_precommit();
@@ -3277,6 +3293,10 @@ mod tests {
         );
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn bind_evaluation_protocol(store: &mut AlphaStore) -> String {
         let protocol = evaluation_protocol();
         store
@@ -3504,6 +3524,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn migration_002_preserves_legacy_approval_payloads() {
         let path = temp_db("legacy-approval");
         let connection = Connection::open(&path).unwrap();
@@ -3540,6 +3564,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn migration_002_preserves_legacy_deployment_readback() {
         let path = temp_db("legacy-deployment");
         let connection = Connection::open(&path).unwrap();
@@ -3594,6 +3622,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn typed_promotion_and_bundle_round_trip_atomically() {
         let mut store = AlphaStore::open_in_memory().unwrap();
         store.create_mission(&mission()).unwrap();
@@ -3607,6 +3639,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn fixed_probability_config_cannot_replace_recorded_scientific_evidence() {
         use hft_research_manifest::prediction_probability::*;
         let mut store = AlphaStore::open_in_memory().unwrap();
@@ -3690,6 +3726,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn canonical_promotion_eligibility_requires_the_mission_protocol_binding() {
         let mut store = AlphaStore::open_in_memory().unwrap();
         store.create_mission(&mission()).unwrap();
@@ -3709,6 +3749,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn legacy_promotion_and_bundle_are_readable_but_not_canonical() {
         #[derive(Serialize)]
         struct LegacySignableBundle<'a> {
@@ -3795,6 +3839,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn promotion_rejects_missing_walk_forward_evidence_without_partial_bundle() {
         let mut store = AlphaStore::open_in_memory().unwrap();
         store.create_mission(&mission()).unwrap();
@@ -3818,6 +3866,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn promotion_rejects_missing_mission_protocol_binding_without_partial_bundle() {
         let mut store = AlphaStore::open_in_memory().unwrap();
         store.create_mission(&mission()).unwrap();
@@ -3843,6 +3895,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn promotion_rejects_any_sealed_protocol_drift_without_partial_bundle() {
         let base = evaluation_protocol();
         let mut variants = Vec::new();
@@ -3909,6 +3965,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn noncanonical_sealed_revision_cannot_promote_or_advance_holdout() {
         let mut store = AlphaStore::open_in_memory().unwrap();
         store.create_mission(&mission()).unwrap();
@@ -3942,6 +4002,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn malformed_walk_forward_evidence_is_not_canonical() {
         let mut store = AlphaStore::open_in_memory().unwrap();
         let mission = mission();
@@ -3980,6 +4044,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn promotion_recomputes_sealed_config_and_metrics_hashes() {
         let mut store = AlphaStore::open_in_memory().unwrap();
         store.create_mission(&mission()).unwrap();
@@ -4014,6 +4082,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn offline_rl_provenance_cannot_reach_sealed_or_promotion_authority() {
         let mut store = AlphaStore::open_in_memory().unwrap();
         store.create_mission(&mission()).unwrap();
@@ -4037,6 +4109,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn deployment_binding_requires_the_projected_runtime_artifact() {
         let mut store = AlphaStore::open_in_memory().unwrap();
         store.create_mission(&mission()).unwrap();
@@ -4073,6 +4149,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn deployment_store_rejects_arbitrary_bundle_binding() {
         let mut store = AlphaStore::open_in_memory().unwrap();
         store.create_mission(&mission()).unwrap();
@@ -4112,6 +4192,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn promotion_rejects_candidate_hash_mismatch_without_partial_bundle() {
         let mut store = AlphaStore::open_in_memory().unwrap();
         store.create_mission(&mission()).unwrap();
@@ -4196,6 +4280,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn approvals_require_identity_window_and_honor_revocation() {
         let mut store = AlphaStore::open_in_memory().unwrap();
         let now = Utc::now();
@@ -4252,6 +4340,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn live_small_eligibility_requires_active_human_external_evidence() {
         let mut store = AlphaStore::open_in_memory().unwrap();
         store.create_mission(&mission()).unwrap();
@@ -4319,6 +4411,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn mission_evaluation_protocol_binding_is_immutable() {
         let mut store = AlphaStore::open_in_memory().unwrap();
         store.create_mission(&mission()).unwrap();
@@ -4599,6 +4695,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn runtime_attribution_is_idempotent_and_links_back_to_mission() {
         let mut store = AlphaStore::open_in_memory().unwrap();
         store.create_mission(&mission()).unwrap();
@@ -4668,6 +4768,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn runtime_attribution_batch_is_atomic_and_binds_signed_scope() {
         let mut store = AlphaStore::open_in_memory().unwrap();
         store.create_mission(&mission()).unwrap();
@@ -4761,6 +4865,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn sealed_passed_candidate_is_queryable_for_loop_progression() {
         let mut store = AlphaStore::open_in_memory().unwrap();
         store.create_mission(&mission()).unwrap();
@@ -4775,6 +4883,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn sealed_candidate_requires_the_canonical_evaluator_version() {
         let mut store = AlphaStore::open_in_memory().unwrap();
         store.create_mission(&mission()).unwrap();
@@ -4818,6 +4930,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn search_policy_adopts_only_a_strict_validator_improvement() {
         let mut store = AlphaStore::open_in_memory().unwrap();
         let base = store
@@ -4861,6 +4977,10 @@ mod tests {
         assert!(better.adopted);
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn temp_db(prefix: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)

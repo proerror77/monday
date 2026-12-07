@@ -480,6 +480,10 @@ fn verified_model_path(model: &OnnxModelCandidate, root: &Path) -> anyhow::Resul
     Ok(path)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy research harness wall-clock boundary"
+)]
 pub fn promote(args: PromoteArgs) -> anyhow::Result<()> {
     let bundle_out = args.bundle_out.clone();
     let model_root = args.model_root.clone();
@@ -940,6 +944,10 @@ fn ensure_exact_promotion_replay(
     Ok(())
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy research harness wall-clock boundary"
+)]
 pub fn sign_deployment(args: SignDeploymentArgs) -> anyhow::Result<()> {
     let envelope: DeploymentEnvelope = serde_json::from_slice(
         &std::fs::read(&args.envelope)
@@ -1070,6 +1078,10 @@ pub fn record_approval(args: JsonRecordArgs) -> anyhow::Result<()> {
     print_json(&approval)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "legacy research harness wall-clock boundary"
+)]
 pub fn revoke_approval(args: RevokeApprovalArgs) -> anyhow::Result<()> {
     let mut store = AlphaStore::open(args.db)?;
     let approval = store.revoke_approval(
@@ -1191,6 +1203,10 @@ mod tests {
         .unwrap()
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn live_small_envelope() -> DeploymentEnvelope {
         let now = Utc::now();
         DeploymentEnvelope {
@@ -1219,6 +1235,10 @@ mod tests {
         }
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn promotion_fixture() -> (PromotionRecord, StrategyBundle) {
         let now = Utc::now();
         let mut bundle: StrategyBundle = serde_json::from_value(serde_json::json!({
@@ -1261,6 +1281,10 @@ mod tests {
         (promotion, bundle)
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn research_mission() -> ResearchMission {
         let now = Utc::now();
         ResearchMission {
@@ -1361,6 +1385,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn bundle_staging_cleans_up_on_persistence_failure_without_partial_output() {
         let (promotion, bundle) = promotion_fixture();
         let directory = std::env::temp_dir().join(format!(
@@ -1381,6 +1409,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn conflicting_bundle_output_is_rejected_before_any_overwrite() {
         let (_, bundle) = promotion_fixture();
         let directory = std::env::temp_dir().join(format!(
@@ -1400,6 +1432,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn concurrent_bundle_publish_is_atomic_and_never_clobbers() {
         let (_, first) = promotion_fixture();
         let mut second = first.clone();
@@ -1444,6 +1480,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn concurrent_onnx_bundle_publish_preserves_the_winners_shared_model() {
         let model_bytes = b"shared-onnx-model";
         let (first, second) = conflicting_onnx_bundles_for_shared_model(model_bytes);
@@ -1495,6 +1535,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn bundle_conflict_keeps_a_shared_model_referenced_by_the_winner() {
         let model_bytes = b"shared-onnx-model";
         let (first, second) = conflicting_onnx_bundles_for_shared_model(model_bytes);
@@ -1561,6 +1605,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn canonical_onnx_walk_forward_candidate_reaches_governance() {
         let mission = research_mission();
         let start = Utc::now();
@@ -1710,6 +1758,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn live_small_requires_a_persisted_human_approval_for_the_same_scope() {
         let mut store = AlphaStore::open_in_memory().unwrap();
         let mut envelope = live_small_envelope();
@@ -1798,6 +1850,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn feedback_log_parser_validates_every_line_before_ingestion() {
         let key = SigningKey::from_bytes(&[9_u8; 32]);
         let trusted = BTreeMap::from([("feedback-1".to_string(), key.verifying_key())]);
@@ -1858,6 +1914,10 @@ mod tests {
         protocol
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn candidate_show_rows(correlated: bool) -> (Vec<ResearchRow>, Vec<f64>) {
         let start = Utc::now();
         let rows = (0..64)
@@ -1903,6 +1963,10 @@ mod tests {
         (serde_json::to_value(evaluation).unwrap(), protocol_hash)
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn seed_candidate_show_store(
         db: &Path,
         evaluation_payload: serde_json::Value,
@@ -2043,6 +2107,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn candidate_show_includes_the_validated_canonical_sealed_evaluation() {
         let root = tempfile::tempdir().unwrap();
         let db = root.path().join("alpha.duckdb");
@@ -2104,6 +2172,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "legacy research harness wall-clock boundary"
+    )]
     fn candidate_show_rejects_a_sealed_evaluation_bound_to_another_identity() {
         let root = tempfile::tempdir().unwrap();
         let db = root.path().join("alpha.duckdb");
@@ -2194,6 +2266,10 @@ mod tests {
             CandleInterval, DatasetManifest, DatasetTimeBounds, OhlcvTraceRow, QualityReport,
         };
 
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "legacy research harness wall-clock boundary"
+        )]
         fn temp_db_path(name: &str) -> PathBuf {
             std::env::temp_dir().join(format!(
                 "{name}-{}-{}.duckdb",
@@ -2226,6 +2302,10 @@ mod tests {
             }
         }
 
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "legacy research harness wall-clock boundary"
+        )]
         fn governed_dataset_fixture(mission_id: &str) -> (PathBuf, PathBuf, DatasetManifest) {
             let directory = std::env::temp_dir().join(format!(
                 "alpha-governance-e2e-{}-{}",
@@ -2422,6 +2502,10 @@ mod tests {
             }
         }
 
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "legacy research harness wall-clock boundary"
+        )]
         fn create_completed_mission_with_engine_and_dataset(
             db: &Path,
             mission_id: &str,
@@ -2496,6 +2580,10 @@ mod tests {
                 .unwrap();
         }
 
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "legacy research harness wall-clock boundary"
+        )]
         fn add_sealed_holdout_pass(db: &Path, mission_id: &str, candidate_id: &str) {
             let mut store = AlphaStore::open(db).unwrap();
             let dataset_manifest_id = store
@@ -2696,6 +2784,10 @@ mod tests {
         }
 
         #[test]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "legacy research harness wall-clock boundary"
+        )]
         fn legacy_sealed_record_is_not_reported_as_an_idempotent_current_evaluation() {
             let db = temp_db_path("alpha-governance-legacy-sealed");
             let mission_id = "mission-governed";
@@ -2849,6 +2941,10 @@ mod tests {
         }
 
         #[test]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "legacy research harness wall-clock boundary"
+        )]
         fn governed_evidence_reaches_live_small_eligibility_without_live_activation() {
             let candidate_id = "candidate-e2e";
             let mission_id = "mission-e2e";
@@ -3250,6 +3346,10 @@ mod tests {
         }
 
         #[test]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "legacy research harness wall-clock boundary"
+        )]
         fn runtime_health_requires_one_deployment_to_carry_all_signals() {
             let now = Utc::now();
             let events = vec![

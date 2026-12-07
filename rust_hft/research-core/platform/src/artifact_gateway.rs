@@ -57,6 +57,10 @@ fn key_valid(key: &str) -> bool {
                 .all(|p| !p.is_empty() && p.len() <= 255 && !p.starts_with('.')))
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "control-plane wall-clock boundary"
+)]
 fn now_ms() -> Result<u64> {
     Ok(u64::try_from(
         SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis(),
@@ -212,6 +216,10 @@ impl Gateway {
         );
         Ok(file)
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "control-plane wall-clock boundary"
+    )]
     fn begin_upload(&self, key: &str) -> Result<Upload> {
         let (parent, name) = self.parent(key, true)?;
         let temporary = format!(

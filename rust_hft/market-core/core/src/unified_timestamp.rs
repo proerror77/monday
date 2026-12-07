@@ -146,10 +146,8 @@ impl UnifiedTimestamp {
 
     /// 獲取當前時間戳 (微秒)
     pub fn current_timestamp() -> Timestamp {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_micros() as u64
+        use crate::clock::{Clock, SystemClock};
+        SystemClock.now_micros()
     }
 
     /// 從毫秒時間戳創建統一時間戳

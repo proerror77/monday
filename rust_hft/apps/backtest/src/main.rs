@@ -7,7 +7,7 @@ use clap::Parser;
 use sha2::Digest;
 use tracing::info;
 
-use hft_backtest::config::{BacktestConfig, BacktestInputEvidence, OutputConfig, StrategyConfig};
+use hft_backtest::config::{BacktestConfig, BacktestInputEvidence, OutputConfig, BacktestStrategyConfig};
 use hft_backtest::engine::{BacktestEngine, BacktestResult, SummaryMetrics, TradeRecord};
 
 #[derive(Parser, Debug)]
@@ -108,10 +108,10 @@ fn apply_strategy_overrides(cfg: &mut BacktestConfig, path: &str) -> anyhow::Res
     // 允許兩種格式：直接是 strategy 欄位，或含包裝
     #[derive(serde::Deserialize)]
     struct Wrapper {
-        strategy: StrategyConfig,
+        strategy: BacktestStrategyConfig,
     }
 
-    let strategy = match serde_yaml::from_str::<StrategyConfig>(&content) {
+    let strategy = match serde_yaml::from_str::<BacktestStrategyConfig>(&content) {
         Ok(strategy) => strategy,
         Err(_) => {
             let wrapper: Wrapper = serde_yaml::from_str(&content)

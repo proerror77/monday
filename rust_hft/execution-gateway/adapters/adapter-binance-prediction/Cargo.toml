@@ -3,6 +3,7 @@ workspace = "../../../runtime"
 name = "hft-execution-adapter-binance-prediction"
 version = "0.1.0"
 edition = "2021"
+rust-version.workspace = true
 description = "Binance W3W Prediction execution adapter"
 
 [dependencies]
@@ -23,3 +24,6 @@ tokio = { workspace = true, features = ["full"] }
 
 [lib]
 name = "execution_adapter_binance_prediction"
+
+[lints]
+workspace = true
