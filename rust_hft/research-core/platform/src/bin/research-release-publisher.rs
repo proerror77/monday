@@ -1,8 +1,26 @@
-use anyhow::{bail, Context, Result};
+#![forbid(unsafe_code)]
+use anyhow::{bail, ensure, Context, Result};
 use hft_research_platform::release_publisher::{
     self, PublicationRequest, PublisherPolicy, ReleaseGateway,
 };
-use std::path::Path;
+use std::{io::Read, path::Path};
+
+fn read_secret(path: &str) -> Result<String> {
+    let metadata = std::fs::metadata(path)?;
+    ensure!(
+        metadata.is_file() && metadata.len() <= 64 * 1024,
+        "unbounded secret file"
+    );
+    let mut secret = String::new();
+    std::fs::File::open(path)?
+        .take(64 * 1024 + 1)
+        .read_to_string(&mut secret)?;
+    ensure!(
+        secret.len() <= 64 * 1024 && !secret.trim().is_empty(),
+        "invalid secret file"
+    );
+    Ok(secret.trim().into())
+}
 #[tokio::main]
 #[expect(
     clippy::disallowed_methods,
@@ -36,13 +54,6 @@ async fn main() -> Result<()> {
             let signed=release_publisher::SignedImportAdmission::sign(admission,(*key_id).to_owned(),&key,&policy,chrono::Utc::now().timestamp_millis())?;
             println!("{}",serde_json::to_string(&signed)?);
         }
-        ["set-import-admission",policy,admission]=>{
-            let policy:PublisherPolicy=release_publisher::read_json(Path::new(policy))?;
-            let admission=release_publisher::read_import_admission(Path::new(admission),&policy)?;
-            let ledger=hft_research_platform::postgres::Ledger::connect(&std::env::var("MONDAY_RESEARCH_DATABASE_URL").context("independent admission owner PG URL required")?).await.map_err(|_|anyhow::anyhow!("admission owner PG unavailable"))?;
-            ledger.set_build_import_admission(&admission).await?;
-            println!("independent Build import admission projected");
-        }
         ["oss-check-config",policy,key,manifest,repository,product,image_repository,source,session]=>{
             let policy:PublisherPolicy=release_publisher::read_json(Path::new(policy))?;
             let key=release_publisher::read_signing_key(Path::new(key))?;
@@ -58,17 +69,11 @@ async fn main() -> Result<()> {
             let store=ReleaseGateway::oss(policy.oss.as_ref().context("OSS policy required")?,Path::new(session))?;
             println!("{}",serde_json::to_string(&release_publisher::publish(Path::new(root),&request,&policy,&key,&store).await?)?);
         }
-        ["oss-import",root,build,oci,proof,policy,session,admission]=>{
-            let policy:PublisherPolicy=release_publisher::read_json(Path::new(policy))?;
-            let store=ReleaseGateway::oss_reader(policy.oss.as_ref().context("OSS policy required")?,Path::new(session))?;
-            let ledger=hft_research_platform::postgres::Ledger::connect(&std::env::var("MONDAY_RESEARCH_DATABASE_URL").context("ACK importer PG URL required")?).await.map_err(|_|anyhow::anyhow!("ACK importer PG unavailable"))?;
-            println!("{}", release_publisher::import_oss_build(Path::new(root),build,oci,proof,&policy,&store,&ledger,Path::new(admission)).await?);
-        }
         ["check-config",policy,key,manifest,repository,product,image_repository,endpoint,token]=>{
             let policy:PublisherPolicy=release_publisher::read_json(Path::new(policy))?;
             let key=release_publisher::read_signing_key(Path::new(key))?;
             release_publisher::check_publication_configuration(&policy,&key,Path::new(manifest),repository,product,image_repository)?;
-            ReleaseGateway::with_tls(endpoint,hft_research_platform::service::read_secret(token)?,&policy.tls)?.check_transport().await?;
+            ReleaseGateway::with_tls(endpoint,read_secret(token)?,&policy.tls)?.check_transport().await?;
             println!("release issuer configuration verified");
         }
         ["scope-plan",root,source,software_run,software_products,product,policy]=>{
@@ -84,11 +89,11 @@ async fn main() -> Result<()> {
             let request:PublicationRequest=release_publisher::read_json(Path::new(request))?;
             let policy:PublisherPolicy=release_publisher::read_json(Path::new(policy))?;
             let key=release_publisher::read_signing_key(Path::new(key))?;
-            let token=hft_research_platform::service::read_secret(token)?;
+            let token=read_secret(token)?;
             let gateway=ReleaseGateway::with_tls(endpoint,token,&policy.tls)?;
             println!("{}",serde_json::to_string(&release_publisher::publish(Path::new(root),&request,&policy,&key,&gateway).await?)?);
         }
-        _=>bail!("usage: research-release-publisher --version | budget-plan ROOT CONTEXT SOFTWARE_PRODUCTS POLICY | budget-init POLICY CONTEXT BUDGET_PLAN ENVELOPE LEDGER | budget-summary LEDGER | sign-import-admission POLICY ADMISSION KEY_ID EXISTING_PRIVATE_KEY_FILE | set-import-admission POLICY SIGNED_ADMISSION | oss-check-config POLICY KEY SOFTWARE_MANIFEST REPOSITORY PRODUCT IMAGE_REPOSITORY SOURCE SESSION | oss-publish ROOT REQUEST POLICY KEY SESSION | oss-import ROOT BUILD OCI PROOF POLICY READER_SESSION ADMISSION | check-config POLICY PRIVATE_KEY_FILE SOFTWARE_MANIFEST REPOSITORY PRODUCT IMAGE_REPOSITORY HTTPS_GATEWAY TOKEN_FILE | scope-plan ROOT SOURCE SOFTWARE_RUN SOFTWARE_PRODUCTS PRODUCT POLICY | plan SOURCE_ROOT REQUEST POLICY | publish SOURCE_ROOT REQUEST POLICY PRIVATE_KEY_FILE HTTPS_GATEWAY TOKEN_FILE"),
+        _=>bail!("usage: research-release-publisher --version | budget-plan ROOT CONTEXT SOFTWARE_PRODUCTS POLICY | budget-init POLICY CONTEXT BUDGET_PLAN ENVELOPE LEDGER | budget-summary LEDGER | sign-import-admission POLICY ADMISSION KEY_ID EXISTING_PRIVATE_KEY_FILE | oss-check-config POLICY KEY SOFTWARE_MANIFEST REPOSITORY PRODUCT IMAGE_REPOSITORY SOURCE SESSION | oss-publish ROOT REQUEST POLICY KEY SESSION | check-config POLICY PRIVATE_KEY_FILE SOFTWARE_MANIFEST REPOSITORY PRODUCT IMAGE_REPOSITORY HTTPS_GATEWAY TOKEN_FILE | scope-plan ROOT SOURCE SOFTWARE_RUN SOFTWARE_PRODUCTS PRODUCT POLICY | plan SOURCE_ROOT REQUEST POLICY | publish SOURCE_ROOT REQUEST POLICY PRIVATE_KEY_FILE HTTPS_GATEWAY TOKEN_FILE"),
     }
     Ok(())
 }

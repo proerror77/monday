@@ -157,9 +157,7 @@ original software producer, immutable OCI programs and OSS bytes agree.
 Preflight binds operator policy and TLS to the selected publication before
 registry writes. Keys remain outside research services and the PG ledger.
 Signed proofs use `research/builds/{build}/releases/{oci}/{proof}/`; shared
-executable blobs keep their Build prefix. ACK PG projection requires separate read-only OSS credentials, completed producer
-verification, current host approval and the dedicated importer role. Ordinary CI
-never gets that PG identity. See the [OSS migration contract](../../deployment/aliyun/research/foundation/RELEASE_OSS.md).
+executable blobs keep their Build prefix. See the [release publisher contract](../../rust_hft/research-core/platform/RELEASE_PUBLISHER.md).
 
 Collector publication loads the successful Monorepo CI image. It checks the
 producer, platform, archive hash, image ID and source before promotion. The

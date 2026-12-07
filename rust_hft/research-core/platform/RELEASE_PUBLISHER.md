@@ -1,8 +1,8 @@
 # Independent Build release publisher
 
-Ordinary CI uses direct OSS publication and independent ACK import.
-See the [responsibilities, authorization limits, configuration and migration contract](../../../deployment/aliyun/research/foundation/RELEASE_OSS.md).
-The HTTPS commands below remain for the existing gateway integration; ordinary CI no longer requires that service.
+Ordinary CI uses direct OSS publication via `research-release-publisher` and `research-release-capability`.
+The paused PG/CH foundation templates and PG import commands (`oss-import`, `set-import-admission`) are retired.
+The HTTPS commands below remain for stateless transport verification; ordinary CI no longer requires a gateway or database service.
 
 `research-release-publisher` is a separate native CI publisher and importer.
 Research services only verify releases using operator public trust. They do not
@@ -112,6 +112,3 @@ Both OSS capability commands require that ledger argument; the old shapes fail.
 Each request burns a durable reservation before sending, including failures and interruptions.
 Required `expires_at_ms` is checked at every claim and reservation.
 `budget-summary` can report historical usage after expiry and exposes no private session or cloud configuration.
-See the [exact schema, caps, stages and accounting limits](../../../deployment/aliyun/research/foundation/RELEASE_OSS.md#ci-publication-request-and-payload-budget).
-Independent ACK reads keep their separate existing authority through `oss-import`.
-That explicit reader route cannot enter CI preflight or publication.

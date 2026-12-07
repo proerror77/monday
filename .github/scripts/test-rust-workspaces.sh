@@ -148,13 +148,29 @@ if grep -E '^(burn|ort |alpha-onnx-evaluator |hft-(infer-onnx|research-ml) )' "$
   echo 'Immutable CEX input readers pull a scientific implementation' >&2; exit 1
 fi
 check_cex_products
-for profile in default researcher-verification control,gateway,publisher,researcher-verification; do
+# Paused PG/CH research platform subsystems and foundation templates are retired (Wave 4B).
+for retired_platform_path in \
+  deployment/aliyun/research/foundation \
+  rust_hft/research-core/platform/sql \
+  rust_hft/research-core/platform/src/postgres.rs \
+  rust_hft/research-core/platform/src/clickhouse.rs \
+  rust_hft/research-core/platform/src/bin/research-orchestrator.rs \
+  rust_hft/research-core/platform/src/bin/researchctl.rs \
+  rust_hft/research-core/platform/src/bin/research-prepare.rs \
+  rust_hft/research-core/platform/src/bin/research-session.rs \
+  rust_hft/research-core/platform/src/bin/research-artifact-gateway.rs \
+  rust_hft/research-core/platform/src/bin/research-release-capability-broker.rs; do
+  if [[ -e "$root/$retired_platform_path" ]]; then
+    echo "retired paused research platform path must not exist: $retired_platform_path" >&2; exit 1
+  fi
+done
+for profile in default native-admission,release-verification publisher; do
   options=()
   [[ $profile == default ]] || options=(--features "$profile")
   cargo tree --manifest-path "$root/rust_hft/research-core/platform/Cargo.toml" \
     -p hft-research-platform "${options[@]}" --locked --edges normal --prefix none >"$work/control.tree"
-  if grep -E '^(alpha-(domain|engine|harness|store|onnx-evaluator) |burn|ort |hft-(collector|research-ml|research-agent-improvement|data|backtest|cex-research-worker) |parquet )' "$work/control.tree"; then
-    echo 'control pulls scientific domain, acquisition, training or Parquet' >&2; exit 1
+  if grep -E '^(alpha-(domain|engine|harness|store|onnx-evaluator) |burn|ort |hft-(collector|research-ml|research-agent-improvement|data|backtest|cex-research-worker) |parquet |sqlx-|axum |jsonwebtoken |clickhouse )' "$work/control.tree"; then
+    echo 'control pulls scientific domain, acquisition, training, Parquet, SQLx, Axum, JWT, or ClickHouse' >&2; exit 1
   fi
 done
 cargo tree --manifest-path "$root/rust_hft/shared/Cargo.toml" \
