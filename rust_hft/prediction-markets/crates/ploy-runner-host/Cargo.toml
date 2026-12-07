@@ -15,7 +15,6 @@ lean-replay = ["ploy-strategy-runtime/replay"]
 run-full = ["ploy-strategy-runtime/full"]
 
 [dependencies]
-ploy-platform-runtime.workspace = true
 ploy-strategy-bundles = { path = "../ploy-strategy-bundles", default-features = false }
 ploy-strategy-runtime = { path = "../ploy-strategy-runtime", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }

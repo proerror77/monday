@@ -728,11 +728,6 @@ jobs:
             "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" test -p hft-research-platform --features control,gateway,publisher --test ontology_postgres --locked -- --ignored
       - name: Validate packaged CH SQL against the fixture server
         run: bash .github/scripts/test-clickhouse-preparation.sh
-      - name: Validate raw protocol, standard Parquet and durable CH/PG import
-        run: bash .github/scripts/test-market-import.sh
-      - name: Validate optional data importer boundaries
-        working-directory: rust_hft
-        run: cargo clippy --manifest-path data-pipelines/Cargo.toml -p hft-market-pipeline --features import --all-targets --locked -- -D warnings
       - name: Validate paused application roles against isolated PG
         working-directory: rust_hft
         run: |
@@ -885,7 +880,6 @@ jobs:
             -v "$PWD:/work:ro" \
             ghcr.io/yannh/kubeconform:v0.7.0 \
             -strict -summary \
-            /work/rust_hft/deployment/k8s \
             /work/deployment/aliyun/research/k8s
 
   polymarket_evidence_compiler_image:

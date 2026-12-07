@@ -33,7 +33,6 @@ security_jobs=
 research_image_relevant=false
 research_product=none
 products="$(dirname "${BASH_SOURCE[0]}")/research-release-products.sh"
-architecture=false
 owning_packages=
 loop_packages=
 clippy_loop=false
@@ -98,7 +97,7 @@ select_security_scope() {
 
   case ",$jobs," in
     *",ci/rust,"*|*",ci/market-recorder-contract,"*|*",ci/polymarket-evidence-compiler-image,"*|*",ci/rust-hft-engine-fast-lane,"*|\
-    *",ploy/research-image-"*|*",ploy/research-release-tools,"*|*",ploy/rust-"*|*",ploy/audit,"*|*",ploy/integration-regressions,"*)
+    *",ploy/research-image-"*|*",ploy/research-release-tools,"*|*",ploy/rust-"*|*",ploy/audit,"*)
       rust_relevant=true
       ;;
   esac
@@ -142,7 +141,6 @@ select_all_rust_ci_jobs() {
 select_all_ploy_jobs() {
   select_prediction_tools
   research_product=$(bash "$products" merge "$research_product" "${1:-all}")
-  architecture=true
   research_image_relevant=true
   [[ $event == pull_request ]] && select_job ploy/commit-hygiene
   select_job ploy/research-image-binaries
@@ -150,13 +148,10 @@ select_all_ploy_jobs() {
   select_job ploy/rust-format
   select_job ploy/safety-scans
   select_job ploy/audit
-  select_job ploy/rust-control-plane
   select_job ploy/rust-runner-lean
   select_job ploy/rust-runner-full
   select_job ploy/rust-market-data
   select_job ploy/rust-research-heavy
-  select_job ploy/frontend
-  select_job ploy/integration-regressions
 }
 
 select_research_image_jobs() {
@@ -211,7 +206,6 @@ emit() {
   if [[ ,$jobs, == *,ploy/research-image-binaries,* && $research_product == none ]]; then research_product=$(bash "$products" normalize all); fi
   [[ ,$jobs, != *,ploy/research-image-binaries,* ]] || select_job ploy/research-release-tools
   [[ ,$owning_packages, != *",hft-research-platform,"* ]] || select_job ci/research-foundation
-  [[ $architecture == true ]] && select_job ploy/architecture-contracts
   [[ $control == true ]] && select_job ci/control-contracts
   # Collector tests retain deployment contracts even when their image is unchanged.
   if [[ $collector == true ]]; then select_job ci/deployment-artifacts; fi
@@ -478,15 +472,6 @@ for path in "${paths[@]}"; do
   case "$path" in
     .github/workflows/ploy-ci.yml|.github/workflows/acr-publish.yml) select_release_tools_jobs ;;
   esac
-  # workspace_runtime_retirement reads files directly, beyond Cargo's dependency
-  # graph. Include the whole prediction tree (also its operational docs), retired
-  # roots, canonical adapter manifests, and the external collector contracts.
-  case "$path" in
-    rust_hft/prediction-markets/*|products/ploy|products/ploy/*|\
-    rust_hft/data-pipelines/adapters/adapter-polymarket/Cargo.toml|\
-    rust_hft/execution-gateway/adapters/adapter-polymarket/Cargo.toml|\
-    deployment/aliyun/polymarket*) architecture=true ;;
-  esac
   case "$path" in
     AGENTS.md|*/AGENTS.md|CLAUDE.md|*/CLAUDE.md)
       [[ $event == pull_request ]] && select_job ploy/commit-hygiene
@@ -573,9 +558,12 @@ for path in "${paths[@]}"; do
       continue
       ;;
     rust_hft/prediction-markets/ploy-frontend/*)
+      if git -C "$repo_root" ls-files --error-unmatch -- "$path" >/dev/null 2>&1; then
+        printf 'retired frontend path remains tracked: %s\n' "$path" >&2
+        exit 2
+      fi
       [[ $event == pull_request ]] && select_job ploy/commit-hygiene
       select_job ploy/safety-scans
-      select_job ploy/frontend
       continue
       ;;
     rust_hft/prediction-markets/config/strategies/*.toml|rust_hft/prediction-markets/config/default.toml)
@@ -653,10 +641,14 @@ for path in "${paths[@]}"; do
       select_job ploy/workflow-lint
       continue
       ;;
-    .github/scripts/test-market-import.sh)
-      select_job ci/research-foundation
+    .github/scripts/test-market-import.sh|.github/scripts/run-prediction-platform-smoke.sh)
+      if git -C "$repo_root" ls-files --error-unmatch -- "$path" >/dev/null 2>&1; then
+        printf 'retired CI script remains tracked: %s\n' "$path" >&2
+        exit 2
+      fi
       select_job ci/ci-contracts
       select_job ploy/workflow-lint
+      [[ $event == pull_request ]] && select_job ploy/commit-hygiene
       continue
       ;;
     .github/scripts/research-release-tools.json|.github/scripts/build-research-release-tools.sh|.github/scripts/research-release-tools-artifact.rb|.github/scripts/download-research-release-tools.sh|.github/scripts/test-research-release-tools.sh)
@@ -684,11 +676,6 @@ for path in "${paths[@]}"; do
       ;;
     .github/scripts/run-prediction-market-data-contracts.sh)
       select_job ploy/rust-market-data
-      select_job ploy/workflow-lint
-      continue
-      ;;
-    .github/scripts/run-prediction-platform-smoke.sh)
-      select_job ploy/integration-regressions
       select_job ploy/workflow-lint
       continue
       ;;
@@ -770,7 +757,6 @@ for path in "${paths[@]}"; do
       select_job ci/ci-contracts
       select_job ploy/workflow-lint
       select_job ploy/sqlx-cli-equivalence
-      select_job ploy/rust-control-plane
       select_job ploy/rust-market-data
       select_job ploy/rust-research-heavy
       [[ $event == pull_request ]] && select_job ploy/commit-hygiene
@@ -842,7 +828,15 @@ for path in "${paths[@]}"; do
       printf 'unmapped CI path: %s; add its owning contract mapping before dispatch\n' "$path" >&2
       exit 2
       ;;
-    rust_hft/deployment/k8s/*|deployment/aliyun/research/k8s/*)
+    rust_hft/deployment/k8s/*)
+      if git -C "$repo_root" ls-files --error-unmatch -- "$path" >/dev/null 2>&1; then
+        printf 'retired k8s manifest remains tracked: %s\n' "$path" >&2
+        exit 2
+      fi
+      select_job ci/deployment-artifacts
+      continue
+      ;;
+    deployment/aliyun/research/k8s/*)
       select_job ci/deployment-artifacts
       continue
       ;;
@@ -856,7 +850,6 @@ for path in "${paths[@]}"; do
       control=true
       toolchain=true
       select_job ci/market-recorder-contract
-      select_job ploy/integration-regressions
       select_job ci/rust
       ;;
     deployment/aliyun/polymarket-reference-collector.service|\
@@ -865,7 +858,6 @@ for path in "${paths[@]}"; do
     deployment/aliyun/polymarket-reference-upload.service)
       control=true
       toolchain=true
-      select_job ploy/integration-regressions
       select_job ci/rust
       ;;
     deployment/aliyun/polymarket-raw-ops-*|\
@@ -877,7 +869,6 @@ for path in "${paths[@]}"; do
     deployment/aliyun/polymarket-market-tape-upload-watchdog.timer)
       control=true
       toolchain=true
-      select_job ploy/integration-regressions
       select_job ci/rust
       ;;
     deployment/aliyun/research/backtest/*|deployment/aliyun/research/examples/*|\
@@ -1151,16 +1142,12 @@ if [[ $prediction_package_affected == true ]]; then
   select_job ploy/rust-format
   select_job ploy/safety-scans
 fi
-select_job_if_affected ploy/rust-control-plane ploy-agent-sidecar ploy-daemon-host new-ployd \
-  ployctl ploy-control-client ploytui ploy-operator-contracts ploy-platform-runtime
 select_job_if_affected ploy/rust-runner-lean ploy-strategy-bundles ploy-market-data \
   ploy-strategy-runtime new-ploy-runner ploy-runner-host
 select_job_if_affected ploy/rust-runner-full new-ploy-runner ploy-runner-host \
   ploy-strategy-runtime ploy-strategy-bundles
 select_job_if_affected ploy/rust-market-data ploy-market-data
-select_job_if_affected ploy/rust-research-heavy ploy-feed-loaders ploy-research ploy-market-data ploy-agent-sidecar
-select_job_if_affected ploy/frontend ploy-operator-contracts
-select_job_if_affected ploy/integration-regressions ploy-platform-runtime
+select_job_if_affected ploy/rust-research-heavy ploy-feed-loaders ploy-research ploy-market-data
 
 if is_production_affected ploy-research || is_production_affected hft-prediction-research-worker || is_production_affected hft-prediction-research-operator; then
   research_product=$(bash "$products" merge "$research_product" prediction-runner)
@@ -1180,7 +1167,6 @@ fi
 if [[ $event == pull_request ]] && is_production_affected hft-backtest; then
   select_job ploy/research-image-binaries
 fi
-select_job_if_affected ci/research-foundation hft-market-pipeline
 select_job_if_affected ci/research-foundation hft-data
 select_main_research_image_jobs
 

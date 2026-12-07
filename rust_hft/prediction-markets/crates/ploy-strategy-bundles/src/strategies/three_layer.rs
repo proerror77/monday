@@ -24,8 +24,7 @@ use super::three_layer_model::{
 use super::three_layer_profile::ThreeLayerProfile;
 use crate::strategies::directional::DirectionalConfig;
 use crate::traits::{MarketUpdate, SignalRecord, StrategyDecision, StrategyLogic};
-use ploy_market_contracts::BookLevel;
-use ploy_operator_contracts::Regime;
+use ploy_market_contracts::{BookLevel, Regime};
 
 #[derive(Debug, Clone, Copy)]
 enum SettlementAutofactorEdgeMetric {

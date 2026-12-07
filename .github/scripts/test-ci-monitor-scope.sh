@@ -11,7 +11,7 @@ for path in .github/workflows/monitor-collector-host.yml deployment/aliyun/monda
   bash "$script_dir/select-rust-ci-scope.sh" --event pull_request --changed-files "$work/paths" \
     --metadata "$script_dir/fixtures/rust-ci-scope/metadata.fixture" --output "$result"
   for flag in loop collector control toolchain; do grep -Fqx "$flag=false" "$result"; done
-  if grep -Eq 'jobs=.*(ci/rust,|ploy/rust-|ploy/frontend|image)' "$result"; then
+  if grep -Eq 'jobs=.*(ci/rust,|ploy/rust-|image)' "$result"; then
     printf 'unrelated workload selected for %s\n' "$path" >&2; exit 1
   fi
 done
@@ -30,9 +30,9 @@ prediction = YAML.safe_load(File.read("#{repo}/.github/workflows/ploy-ci.yml")).
 ancestors = lambda do |id|
   Array(prediction.fetch(id)['needs']).flat_map { |parent| [parent] + ancestors.call(parent) }.uniq
 end
-%w[workflow-lint commit-hygiene rust-format safety-scans audit rust-control-plane rust-runner-lean
-   rust-runner-full rust-market-data rust-research-heavy frontend integration-regressions
-   strategy-config-contracts architecture-contracts sqlx-cli-equivalence].each do |id|
+%w[workflow-lint commit-hygiene rust-format safety-scans audit rust-runner-lean
+   rust-runner-full rust-market-data rust-research-heavy
+   strategy-config-contracts sqlx-cli-equivalence].each do |id|
   abort "#{id} waits for publication history" if ancestors.call(id).include?('research-image-scope')
 end
 %w[research-image-binaries research-image-smoke prediction-markets-gate].each do |id|

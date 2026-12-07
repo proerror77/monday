@@ -196,15 +196,6 @@ cargo tree --manifest-path "$root/rust_hft/data-pipelines/Cargo.toml" \
 if grep -E '^(burn|ort |hft-(collector|research-ml|execution-adapter-[a-z-]+) )' "$work/data.tree"; then
   echo 'data protocol library pulls acquisition, training or execution' >&2; exit 1
 fi
-for feature in default import; do
-  options=()
-  [[ $feature == default ]] || options=(--features import)
-  cargo tree --manifest-path "$root/rust_hft/data-pipelines/Cargo.toml" \
-    -p hft-market-pipeline "${options[@]}" --locked --edges normal --prefix none >"$work/pipeline.tree"
-  if grep -E '^(burn|ort |hft-(collector|research-platform|research-ml|execution-adapter-[a-z-]+) )' "$work/pipeline.tree"; then
-    echo 'conversion/import pulls acquisition, scheduling, training or execution' >&2; exit 1
-  fi
-done
 for package in hft-research-artifacts hft-research-dispatch-io hft-prediction-research-worker hft-prediction-research-operator; do
   case $package in hft-research-artifacts|hft-research-dispatch-io) owner=shared ;; *) owner=prediction-markets ;; esac
   cargo tree --manifest-path "$root/rust_hft/$owner/Cargo.toml" \

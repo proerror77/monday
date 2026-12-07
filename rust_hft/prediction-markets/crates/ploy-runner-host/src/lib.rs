@@ -15,18 +15,16 @@ fn print_usage_for(program: &str) {
     eprintln!("  --deployment-id <id>     Platform deployment identity for order attribution");
     eprintln!("  --output-json <path>     Write a machine-readable runtime evaluation");
     eprintln!("  --dry-run                Force dry-run mode (simulated execution)");
-    eprintln!("  --control-generation <generation>  Canonical daemon control generation");
 }
 
 fn print_mode_usage(program: &str) {
-    eprintln!("Usage: {program} --config <path> [--deployment-id <id>] [--dry-run] [--control-generation <generation>]");
+    eprintln!("Usage: {program} --config <path> [--deployment-id <id>] [--dry-run]");
     eprintln!();
     eprintln!("Options:");
     eprintln!("  --config <path>          Unified TOML config file (required)");
     eprintln!("  --deployment-id <id>     Platform deployment identity for order attribution");
     eprintln!("  --output-json <path>     Write a machine-readable runtime evaluation");
     eprintln!("  --dry-run                Force dry-run mode (simulated execution)");
-    eprintln!("  --control-generation <generation>  Canonical daemon control generation");
 }
 
 fn program_name(args: &[String]) -> String {
@@ -72,10 +70,7 @@ pub async fn run_with_implicit_run_args(args: Vec<String>) {
 
 fn normalize_mode_args(mut args: Vec<String>) -> Vec<String> {
     match args.get(1).map(String::as_str) {
-        None
-        | Some(
-            "--config" | "--deployment-id" | "--output-json" | "--dry-run" | "--control-generation",
-        ) => {
+        None | Some("--config" | "--deployment-id" | "--output-json" | "--dry-run") => {
             args.insert(1, "run".to_string());
         }
         _ => {}

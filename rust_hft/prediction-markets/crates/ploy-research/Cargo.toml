@@ -50,7 +50,6 @@ burn-store = { version = "0.20.1", default-features = false, features = ["burnpa
 ciborium = { version = "0.2", optional = true }
 
 [dev-dependencies]
-ploy-operator-contracts.workspace = true
 rust_decimal_macros.workspace = true
 tempfile.workspace = true
 

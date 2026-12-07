@@ -1,6 +1,6 @@
 //! Pure three-layer scoring model shared by runtime and research tools.
 
-use ploy_operator_contracts::Regime;
+use ploy_market_contracts::Regime;
 
 use super::common::fees::crypto_fee_cost;
 use super::three_layer_profile::ThreeLayerProfile;
