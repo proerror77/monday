@@ -9,21 +9,6 @@ trap 'rm -rf "$fixture"' EXIT
 
 ruby -ryaml - "$root" "$fixture" <<'RUBY'
 root, fixture = ARGV
-prediction = YAML.safe_load(File.read("#{root}/.github/workflows/ploy-ci.yml")).fetch('jobs')
-architecture = prediction.fetch('architecture-contracts')
-abort 'architecture checks must not need a database service' if architecture.key?('services')
-abort 'architecture failures must fail their lane' if architecture['continue-on-error']
-steps = architecture.fetch('steps')
-command = steps.find { |step| step['run']&.include?('--test workspace_runtime_retirement') }
-abort 'architecture suite must run as the standalone ploy-platform-runtime test' unless command &&
-  command['run'].strip == 'cargo test --locked -p ploy-platform-runtime --test workspace_runtime_retirement' &&
-  !command['continue-on-error']
-abort 'architecture lane missing from required gate' unless
-  prediction.fetch('prediction-markets-gate').fetch('needs').include?('architecture-contracts')
-integration = prediction.fetch('integration-regressions').fetch('steps')
-abort 'architecture suite still duplicated in the database lane' if
-  integration.any? { |step| step['run']&.include?('workspace_runtime_retirement') }
-
 ci = YAML.safe_load(File.read("#{root}/.github/workflows/ci.yml")).fetch('jobs')
 engine = ci.fetch('rust_hft_engine_fast_lane')
 abort 'engine failures must fail their lane' if engine['continue-on-error']

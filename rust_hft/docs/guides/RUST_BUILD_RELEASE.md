@@ -137,7 +137,6 @@ Release packaging is not deployment approval. Before a Paper/Shadow deployment, 
 ```bash
 cargo test --manifest-path rust_hft/runtime/Cargo.toml -p hft-infra-secrets --test tracked_secrets_contract --locked -- --nocapture
 cargo test --manifest-path rust_hft/runtime/Cargo.toml -p hft-live --no-default-features --test deployment_artifacts --locked
-kubectl apply --dry-run=client -f rust_hft/deployment/k8s/
 ```
 
 Then verify the built image metadata and CLI:

@@ -54,11 +54,11 @@ It is a host readiness drill, not a production trading rehearsal.
 
 ## Sample Manifest
 
-The default drill manifest is:
+The default paper deployment template is:
 
-- [`config/deployments/example.live.dry-run.json`](../../config/deployments/example.live.dry-run.json)
+- [`config/deployments/example.paper.json`](../../config/deployments/example.paper.json)
 
-It is named after the live-host drill but runs in `paper` mode on purpose.
+The former `example.live.dry-run.json` drill manifest and standalone `ployctl`/`ployd` control-plane crates have been retired.
 
 ## Remote Usage
 

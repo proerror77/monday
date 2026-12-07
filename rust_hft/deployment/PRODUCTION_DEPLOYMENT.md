@@ -5,15 +5,11 @@ This directory deploys the deterministic Rust runtime. It does not deploy an LLM
 ## Supported Artifacts
 
 - `docker/Dockerfile.trading`: release `hft-live` image with Formula strategy, Bitget, Polymarket, metrics, ClickHouse, Redis, and gRPC support.
-- `k8s/trading-engine.yaml`: signed envelope, bundle, runtime policy, trusted keys, runtime feedback signer, durable nonce/audit/feedback state, readiness, and gRPC auth wiring.
-- `k8s/configmaps.yaml`: canonical quotes-only, simulated-execution startup configuration.
-- `k8s/deployment-authority.yaml.example`: schema-only runtime policy/public-key template; populate it outside Git.
-- `scripts/deploy.sh`: applies only external secret and deployment-authority manifests supplied by the operator.
+- `docker/docker-compose.yml`: local Docker Compose wiring for signed bundle and feedback-key runtime checks.
 
-The research LoopRun is invoked separately and cannot mutate these manifests or runtime secrets.
+The research LoopRun is invoked separately and cannot mutate these artifacts or runtime secrets.
 
-The Kubernetes manifests are not the Monday live-host target. The future Tokyo
-bare-ECS image path is defined by
+The active Tokyo bare-ECS image deployment path is defined by
 [`../../deployment/aliyun/TRADING_ECS_HOST.md`](../../deployment/aliyun/TRADING_ECS_HOST.md).
 That path is digest-only, static/boot-disabled, and currently permits signed
 Paper or Shadow activation only.
@@ -35,12 +31,12 @@ The builder uses Rust 1.98.1, `--release --locked`, and the production `clickhou
 
 Do not create populated copies in the repository.
 
-- `HFT_K8S_SECRETS_FILE`: Kubernetes Secret manifest containing runtime infrastructure credentials, gRPC credentials, and a dedicated 32-byte Ed25519 feedback signing key encoded as 64 hex characters.
-- `HFT_K8S_DEPLOYMENT_ENVELOPE_FILE`: ConfigMap containing `envelope.json` and the exact `bundle.json`.
-- `HFT_K8S_DEPLOYMENT_AUTHORITY_FILE`: ConfigMap containing runtime-owned `policy.json` and `trusted-keys.json`.
-- `ECR_REGISTRY` and immutable `IMAGE_TAG`.
+- External runtime infrastructure credentials, gRPC credentials, and a dedicated 32-byte Ed25519 feedback signing key encoded as 64 hex characters.
+- Signed `envelope.json` and the exact `bundle.json`.
+- Runtime-owned `policy.json` and `trusted-keys.json`.
+- Digest-pinned `hft-trading` image from the published registry.
 
-The deployment-envelope signing private key is not a runtime input. The separate runtime feedback signing private key is mounted read-only from `hft-secrets`; its public key belongs in the research plane's `runtime-feedback-trusted-keys.json`. The runtime authority ConfigMap contains only deployment public keys plus approval evidence.
+The deployment-envelope signing private key is not a runtime input. The separate runtime feedback signing private key is mounted read-only; its public key belongs in the research plane's `runtime-feedback-trusted-keys.json`. The runtime authority directory contains only deployment public keys plus approval evidence.
 
 `policy.json` must include an `approvals` array. Every envelope approval id must resolve to an active record with the exact approval class, promotion id, and normalized deployment scope hash. Unknown, expired, revoked, or mismatched evidence is rejected even when the envelope signature is valid.
 
@@ -64,25 +60,13 @@ From the repository root:
 ```bash
 cargo test --manifest-path rust_hft/runtime/Cargo.toml -p hft-infra-secrets --test tracked_secrets_contract --locked -- --nocapture
 cargo test --manifest-path rust_hft/runtime/Cargo.toml -p hft-live --no-default-features --test deployment_artifacts --locked
-kubectl apply --dry-run=client -f rust_hft/deployment/k8s/
 ```
 
-The dry-run validates Kubernetes objects without contacting a trading venue. It does not prove that external secrets, accounts, exchange permissions, DNS, storage classes, or node labels are correct.
+These checks validate the canonical runtime configuration and Docker image contracts without contacting a trading venue. They do not prove that external secrets, accounts, exchange permissions, or host mounts are correct.
 
 ## Deployment
 
-After external inputs are provisioned and reviewed:
-
-```bash
-HFT_K8S_SECRETS_FILE=/secure/hft-secrets.yaml \
-HFT_K8S_DEPLOYMENT_ENVELOPE_FILE=/secure/alpha-deployment-envelope.yaml \
-HFT_K8S_DEPLOYMENT_AUTHORITY_FILE=/secure/runtime-deployment-authority.yaml \
-ECR_REGISTRY=<registry> \
-IMAGE_TAG=<immutable-tag> \
-deployment/scripts/deploy.sh deploy
-```
-
-The script verifies required Secret/ConfigMap keys before deploying `hft-live`. Runtime state uses a persistent volume so nonce replay and audit evidence survive restarts.
+Follow [`../../deployment/aliyun/TRADING_ECS_HOST.md`](../../deployment/aliyun/TRADING_ECS_HOST.md) for digest-pinned Aliyun ECS Docker + systemd deployment and readback. Runtime state uses persistent host storage so nonce replay and audit evidence survive restarts.
 
 ## Allowed Modes
 

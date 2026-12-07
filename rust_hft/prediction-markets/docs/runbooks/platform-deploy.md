@@ -182,9 +182,10 @@ Use a deployment manifest like
 [`config/deployments/example.paper.json`](../../config/deployments/example.paper.json)
 as the template for remote deployment resources.
 
-For remote live-host readiness checks, use the paper-mode drill manifest
-[`config/deployments/example.live.dry-run.json`](../../config/deployments/example.live.dry-run.json)
-and the drill script from [`live-dry-run-drill.md`](./live-dry-run-drill.md).
+For remote live-host readiness checks, the former `example.live.dry-run.json`
+manifest and standalone `ployctl`/`ployd` control-plane binaries have been
+retired; see [`live-dry-run-drill.md`](./live-dry-run-drill.md) for historical
+drill notes.
 
 ```bash
 /opt/ploy/bin/ployctl deployments apply /opt/ploy/config/deployments/example.paper.json

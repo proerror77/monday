@@ -4275,14 +4275,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "new-ployd"
-version = "0.1.0"
-dependencies = [
- "ploy-daemon-host",
- "tokio",
-]
-
-[[package]]
 name = "nix"
 version = "0.31.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4604,61 +4596,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
-name = "ploy-agent-sidecar"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "libc",
- "ploy-control-client",
- "ploy-operator-contracts",
- "ploy-research",
- "reqwest 0.13.4",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 1.0.69",
- "uuid",
-]
-
-[[package]]
-name = "ploy-control-client"
-version = "0.1.0"
-dependencies = [
- "ploy-operator-contracts",
- "rust_decimal",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "ploy-daemon-host"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "chrono",
- "futures",
- "hft-core",
- "hft-portfolio-core",
- "hft-ports",
- "hmac 0.12.1",
- "ploy-market-contracts",
- "ploy-operator-contracts",
- "ploy-platform-runtime",
- "ploy-strategy-bundles",
- "rand 0.8.7",
- "rust_decimal",
- "rust_decimal_macros",
- "secrecy 0.8.0",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "sqlx-core",
- "sqlx-postgres",
- "tokio",
- "uuid",
-]
-
-[[package]]
 name = "ploy-feed-loaders"
 version = "0.1.0"
 dependencies = [
@@ -4711,38 +4648,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ploy-operator-contracts"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "ploy-market-contracts",
- "rust_decimal",
- "schemars 0.8.22",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "ploy-platform-runtime"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "chrono",
- "hft-core",
- "hft-portfolio-core",
- "hft-ports",
- "ploy-operator-contracts",
- "rust_decimal",
- "rust_decimal_macros",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "syn 2.0.119",
- "tokio",
- "uuid",
-]
-
-[[package]]
 name = "ploy-research"
 version = "0.1.0"
 dependencies = [
@@ -4766,7 +4671,6 @@ dependencies = [
  "ploy-feed-loaders",
  "ploy-market-contracts",
  "ploy-market-data",
- "ploy-operator-contracts",
  "rand 0.8.7",
  "rust_decimal",
  "rust_decimal_macros",
@@ -4785,7 +4689,6 @@ dependencies = [
 name = "ploy-runner-host"
 version = "0.1.0"
 dependencies = [
- "ploy-platform-runtime",
  "ploy-strategy-bundles",
  "ploy-strategy-runtime",
  "rustls",
@@ -4807,7 +4710,6 @@ dependencies = [
  "libc",
  "ploy-feed-loaders",
  "ploy-market-contracts",
- "ploy-operator-contracts",
  "polymarket-tape-contract",
  "rust_decimal",
  "rust_decimal_macros",
@@ -4843,26 +4745,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ployctl"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "ploy-control-client",
- "ploy-operator-contracts",
- "rust_decimal",
- "serde_json",
-]
-
-[[package]]
-name = "ploytui"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "ploy-control-client",
- "ploy-operator-contracts",
-]
-
-[[package]]
 name = "polymarket-tape-contract"
 version = "0.1.0"
 dependencies = [
@@ -4895,7 +4777,7 @@ dependencies = [
  "reqwest 0.13.4",
  "rust_decimal",
  "rust_decimal_macros",
- "secrecy 0.10.3",
+ "secrecy",
  "serde",
  "serde_html_form",
  "serde_ignored",
@@ -5476,9 +5358,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "encoding_rs",
- "futures-channel",
  "futures-core",
- "futures-util",
  "h2",
  "http",
  "http-body",
@@ -5849,20 +5729,6 @@ dependencies = [
 
 [[package]]
 name = "schemars"
-version = "0.8.22"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3fbf2ae1b8bc8e02df939598064d22402220cd5bbcca1c76f7d6a310974d5615"
-dependencies = [
- "chrono",
- "dyn-clone",
- "rust_decimal",
- "schemars_derive",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "schemars"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4cd191f9397d57d581cddd31014772520aa448f65ef991055d7f61582c65165f"
@@ -5883,18 +5749,6 @@ dependencies = [
  "ref-cast",
  "serde",
  "serde_json",
-]
-
-[[package]]
-name = "schemars_derive"
-version = "0.8.22"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32e265784ad618884abaea0600a9adf15393368d840e0222d101a072f3f7534d"
-dependencies = [
- "proc-macro2",
- "quote",
- "serde_derive_internals",
- "syn 2.0.119",
 ]
 
 [[package]]
@@ -5935,16 +5789,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dcb913707158fadaf0d8702c2db0e857de66eb003ccfdda5924b5f5ac98efb38"
 dependencies = [
  "cc",
-]
-
-[[package]]
-name = "secrecy"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9bd1c54ea06cfd2f6b63219704de0b9b4f72dcc2b8fdef820be6cd799780e91e"
-dependencies = [
- "serde",
- "zeroize",
 ]
 
 [[package]]
@@ -6044,17 +5888,6 @@ name = "serde_derive"
 version = "1.0.228"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d540f220d3187173da220f885ab66608367b6574e925011a9353e4badda91d79"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "serde_derive_internals"
-version = "0.29.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "18d26a20a969b9e3fdf2fc2d9f21eda6c40e2de84c9408bb5d3b05d499aae711"
 dependencies = [
  "proc-macro2",
  "quote",

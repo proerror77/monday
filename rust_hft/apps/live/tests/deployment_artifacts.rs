@@ -10,16 +10,11 @@ use hft_live::deployment_envelope::{
     SystemConfigActivationAdapter,
 };
 use runtime::SystemBuilder;
-use serde::Deserialize;
 
-const K8S_CONFIG_MAPS: &str = include_str!("../../../deployment/k8s/configmaps.yaml");
-const K8S_TRADING_ENGINE: &str = include_str!("../../../deployment/k8s/trading-engine.yaml");
-const PRODUCTION_CONFIG: &str = include_str!("../../../config/prod/system.yaml");
 const TRADING_DOCKERFILE: &str = include_str!("../../../deployment/docker/Dockerfile.trading");
 const TRADING_PROMETHEUS: &str =
     include_str!("../../../deployment/docker/prometheus/prometheus.yml");
 const TRADING_COMPOSE: &str = include_str!("../../../deployment/docker/docker-compose.yml");
-const DEPLOY_SCRIPT: &str = include_str!("../../../deployment/scripts/deploy.sh");
 
 fn assert_text_contract(label: &str, content: &str, required: &[&str], forbidden: &[&str]) {
     for needle in required {
@@ -184,25 +179,6 @@ fn production_config_accepts_the_governed_paper_target() {
 }
 
 #[test]
-fn kubernetes_embeds_the_canonical_production_config() {
-    let document = serde_yaml::Deserializer::from_str(K8S_CONFIG_MAPS)
-        .next()
-        .expect("configmap document");
-    let manifest = serde_yaml::Value::deserialize(document).expect("valid configmap yaml");
-    let embedded = manifest
-        .get("data")
-        .and_then(|value| value.get("system.yaml"))
-        .and_then(serde_yaml::Value::as_str)
-        .expect("system.yaml entry");
-
-    let canonical: serde_yaml::Value =
-        serde_yaml::from_str(PRODUCTION_CONFIG).expect("canonical production config");
-    let embedded: serde_yaml::Value =
-        serde_yaml::from_str(embedded).expect("embedded production config");
-    assert_eq!(embedded, canonical);
-}
-
-#[test]
 fn docker_artifacts_enforce_the_live_runtime_contract() {
     let runtime_image_required = [
         "-p hft-live",
@@ -253,107 +229,6 @@ fn docker_artifacts_enforce_the_live_runtime_contract() {
         TRADING_COMPOSE,
         &compose_required,
         &[],
-    );
-}
-
-#[test]
-fn kubernetes_artifacts_enforce_the_live_runtime_contract() {
-    assert_text_contract(
-        "rust_hft/deployment/k8s/trading-engine.yaml",
-        K8S_TRADING_ENGINE,
-        &[
-            "path: /health",
-            "path: /readiness",
-            "--deployment-envelope",
-            "--strategy-bundle",
-            "--deployment-policy",
-            "--deployment-trusted-keys",
-            "--deployment-nonce-ledger",
-            "--deployment-audit-log",
-            "--deployment-feedback-log",
-            "--deployment-feedback-signing-key",
-            "--deployment-feedback-key-id",
-            "/app/deployment/envelope.json",
-            "/app/deployment/bundle.json",
-            "/app/deployment/policy.json",
-            "/app/deployment/trusted-keys.json",
-            "/app/state/nonces.jsonl",
-            "/app/state/audit.jsonl",
-            "/app/state/feedback.jsonl",
-            "/app/secrets/feedback-signing-key.hex",
-            "serviceAccountName: hft-trading",
-            "eks.amazonaws.com/role-arn: arn:aws:iam::${AWS_ACCOUNT_ID}:role/hft-trading-role",
-            "claimName: models-pvc",
-            "storageClassName: efs",
-            "claimName: runtime-state-pvc",
-            "prometheus.io/port: \"9090\"",
-            "HFT_GRPC_AUTH_TOKEN",
-            "key: grpc-auth-token",
-            "key: feedback-signing-key-hex",
-        ],
-        &["path: /ready", "containerPort: 9091", "BITGET_API_SECRET"],
-    );
-    let mut resources = Vec::new();
-    for doc in serde_yaml::Deserializer::from_str(K8S_TRADING_ENGINE) {
-        let value = serde_yaml::Value::deserialize(doc).expect("valid trading-engine yaml doc");
-        if value.is_null() {
-            continue;
-        }
-        let kind = value
-            .get("kind")
-            .and_then(serde_yaml::Value::as_str)
-            .expect("k8s resource kind");
-        let name = value
-            .get("metadata")
-            .and_then(|m| m.get("name"))
-            .and_then(serde_yaml::Value::as_str)
-            .expect("k8s resource metadata.name");
-        resources.push(format!("{kind}/{name}"));
-    }
-    for required_resource in [
-        "Deployment/trading-engine",
-        "Service/trading-engine",
-        "PodDisruptionBudget/trading-engine-pdb",
-        "PersistentVolumeClaim/models-pvc",
-        "PersistentVolumeClaim/runtime-state-pvc",
-        "ServiceAccount/hft-trading",
-        "Role/hft-trading-role",
-        "RoleBinding/hft-trading-binding",
-    ] {
-        assert!(
-            resources.iter().any(|r| r == required_resource),
-            "trading-engine.yaml must define {required_resource}; found {resources:?}"
-        );
-    }
-    assert_eq!(K8S_TRADING_ENGINE.matches("path: /health").count(), 2);
-    assert_eq!(K8S_TRADING_ENGINE.matches("path: /readiness").count(), 1);
-    assert_text_contract(
-        "rust_hft/deployment/k8s/configmaps.yaml",
-        K8S_CONFIG_MAPS,
-        &[
-            "system.yaml: |",
-            "quotes_only: true",
-            "simulate_execution: true",
-        ],
-        &[],
-    );
-}
-
-#[test]
-fn deployment_script_requires_external_authority_and_secrets() {
-    assert_text_contract(
-        "rust_hft/deployment/scripts/deploy.sh",
-        DEPLOY_SCRIPT,
-        &[
-            "kubectl apply -f \"$K8S_DIR/configmaps.yaml\"",
-            "HFT_K8S_DEPLOYMENT_ENVELOPE_FILE",
-            "HFT_K8S_DEPLOYMENT_AUTHORITY_FILE",
-            "require_configmap_key alpha-deployment-envelope envelope.json",
-            "require_configmap_key alpha-deployment-envelope bundle.json",
-            "require_secret_key hft-secrets grpc-auth-token",
-            "require_secret_key hft-secrets feedback-signing-key-hex",
-        ],
-        &["envsubst < \"$K8S_DIR/configmaps.yaml\""],
     );
 }
 

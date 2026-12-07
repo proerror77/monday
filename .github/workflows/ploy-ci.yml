@@ -460,10 +460,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
-      - name: Validate frontend route contract
-        run: node ploy-frontend/scripts/check-route-contract.mjs
-
-      - name: Reject retired routes, insecure SSH, and reset bypasses
+      - name: Reject insecure SSH and reset bypasses
         run: |
           set -euo pipefail
           run_forbidden_scan() {
@@ -494,10 +491,6 @@ jobs:
           }
 
           run_forbidden_scan \
-            "retired frontend route" \
-            "/stats/|'/(trades|positions|security/events|system/start|config|agent/|sidecar/)" \
-            ploy-frontend/src/services/api.ts
-          run_forbidden_scan \
             "insecure SSH or reset bypass" \
             'StrictHostKeyChecking[[:space:]=]+no|UserKnownHostsFile[[:space:]=]+/dev/null|allow[_-]?running' \
             ../../.github/workflows
@@ -522,88 +515,6 @@ jobs:
 
       - name: Run cargo audit
         run: cargo audit
-
-  rust-control-plane:
-    name: Rust control-plane/core
-    needs: image-smoke-scope
-    if: ${{ contains(needs.image-smoke-scope.outputs.jobs, ',ploy/rust-control-plane,') }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    services:
-      postgres:
-        image: postgres:15
-        env:
-          POSTGRES_USER: ploy
-          POSTGRES_PASSWORD: ${{ github.run_id }}
-          POSTGRES_DB: ploy_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.98.1
-          components: clippy, rustfmt
-
-      - name: Install build dependencies
-        run: bash "$GITHUB_WORKSPACE/.github/workflows/install-ubuntu-packages.sh" pkg-config libssl-dev libpq-dev clang lld
-
-      - name: Record cache dimensions
-        id: cache-info
-        shell: bash
-        run: echo "rust=$(rustc -Vv | awk '/^release:/ {print $2}')" >> "$GITHUB_OUTPUT"
-
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with:
-          workspaces: rust_hft/prediction-markets
-          shared-key: rust-control-plane-${{ steps.cache-info.outputs.rust }}-${{ hashFiles('rust_hft/prediction-markets/**/Cargo.lock') }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Install SQLx CLI
-        uses: ./.github/actions/sqlx-cli-tool
-
-      - name: Prepare database schema
-        env:
-          DATABASE_URL: postgres://ploy:${{ github.run_id }}@localhost:5432/ploy_test
-        run: sqlx migrate run
-
-      - name: Build and test control-plane/core lane
-        env:
-          DATABASE_URL: postgres://ploy:${{ github.run_id }}@localhost:5432/ploy_test
-        run: |
-          set -euo pipefail
-          SECONDS=0
-          cargo build --locked \
-            -p ploy-agent-sidecar \
-            -p ploy-daemon-host \
-            -p new-ployd \
-            -p ployctl \
-            -p ploy-control-client \
-            -p ploytui \
-            -p ploy-operator-contracts \
-            -p ploy-platform-runtime
-          cargo test --locked \
-            -p ploy-agent-sidecar \
-            -p ploy-daemon-host \
-            -p new-ployd \
-            -p ployctl \
-            -p ploy-control-client \
-            -p ploytui \
-            -p ploy-operator-contracts \
-            -p ploy-platform-runtime
-          cargo clippy --locked -p ploy-agent-sidecar --all-targets --no-deps -- -D warnings
-          echo "### Rust control-plane/core lane" >> "$GITHUB_STEP_SUMMARY"
-          echo "Elapsed seconds: ${SECONDS}" >> "$GITHUB_STEP_SUMMARY"
-
 
   rust-runner-lean:
     name: Rust runner lean replay/backtest
@@ -792,62 +703,6 @@ jobs:
         working-directory: .
         run: bash .github/scripts/run-prediction-research-contracts.sh
 
-  frontend:
-    name: Frontend
-    needs: image-smoke-scope
-    if: ${{ contains(needs.image-smoke-scope.outputs.jobs, ',ploy/frontend,') }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-
-      - name: Setup Node
-        uses: actions/setup-node@v6
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: rust_hft/prediction-markets/ploy-frontend/package-lock.json
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.98.1
-
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with:
-          workspaces: rust_hft/prediction-markets
-          shared-key: frontend-contracts-${{ hashFiles('rust_hft/prediction-markets/**/Cargo.lock') }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Validate frontend
-        run: |
-          set -euo pipefail
-          SECONDS=0
-          cargo run --locked -p ploy-operator-contracts --example export_schemas -- --check
-          node scripts/export_operator_contract_types.mjs --check
-          npm ci --prefix ploy-frontend
-          npm run contracts:check --prefix ploy-frontend
-          npm run lint --prefix ploy-frontend
-          npm run build --prefix ploy-frontend
-          if rg -n -i 'unstable_(RSC(HydratedRouter|StaticRouter|Payload)?|getRSCStream|createCallServer|routeRSCServerRequest|matchRSCServerRequest|reactRouterRSC)|@vitejs/plugin-rsc|react-server-dom' ploy-frontend; then
-            echo "frontend must not use RSC APIs" >&2
-            exit 1
-          fi
-          npm audit --omit=dev --audit-level=moderate --prefix ploy-frontend
-          oversized_chunks="$(find ploy-frontend/dist/assets -type f -name '*.js' -size +500k -print)"
-          if [ -n "${oversized_chunks}" ]; then
-            echo "frontend JavaScript chunks exceed 500 KiB:" >&2
-            echo "${oversized_chunks}" >&2
-            exit 1
-          fi
-
-      - name: Summarize frontend lane
-        run: |
-          echo "### Frontend lane" >> "$GITHUB_STEP_SUMMARY"
-          echo "TypeScript is limited to the operator UI; the agent sidecar runs in the Rust control-plane lane." >> "$GITHUB_STEP_SUMMARY"
-
   strategy-config-contracts:
     name: Prediction strategy configuration contracts
     needs: image-smoke-scope
@@ -885,66 +740,6 @@ jobs:
           --event "${GITHUB_EVENT_NAME}"
           --base "${BASE_SHA}"
           --head "${HEAD_SHA}"
-
-  architecture-contracts:
-    name: Prediction architecture contracts
-    needs: image-smoke-scope
-    if: ${{ contains(needs.image-smoke-scope.outputs.jobs, ',ploy/architecture-contracts,') }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
-        with:
-          toolchain: 1.98.1
-
-      - name: Cache architecture test dependencies
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with:
-          workspaces: rust_hft/prediction-markets
-          shared-key: prediction-architecture-1.98.1
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Check the complete architecture scan domain
-        run: cargo test --locked -p ploy-platform-runtime --test workspace_runtime_retirement
-
-  integration-regressions:
-    name: Rust integration regressions
-    needs: image-smoke-scope
-    if: ${{ contains(needs.image-smoke-scope.outputs.jobs, ',ploy/integration-regressions,') }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.98.1
-
-      - name: Install build dependencies
-        run: bash "$GITHUB_WORKSPACE/.github/workflows/install-ubuntu-packages.sh" pkg-config libssl-dev clang lld
-
-      - name: Record cache dimensions
-        id: cache-info
-        shell: bash
-        run: echo "rust=$(rustc -Vv | awk '/^release:/ {print $2}')" >> "$GITHUB_OUTPUT"
-
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with:
-          workspaces: rust_hft/prediction-markets
-          shared-key: rust-integration-${{ steps.cache-info.outputs.rust }}-${{ hashFiles('rust_hft/prediction-markets/**/Cargo.lock') }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Run integration regressions
-        working-directory: .
-        run: bash .github/scripts/run-prediction-platform-smoke.sh
-
 
   sqlx-cli-equivalence:
     name: SQLx CLI PostgreSQL and TLS equivalence
@@ -993,15 +788,11 @@ jobs:
       - rust-format
       - safety-scans
       - audit
-      - rust-control-plane
       - rust-runner-lean
       - rust-runner-full
       - rust-market-data
       - rust-research-heavy
-      - frontend
-      - integration-regressions
       - strategy-config-contracts
-      - architecture-contracts
       - sqlx-cli-equivalence
     if: ${{ always() }}
     runs-on: ubuntu-latest

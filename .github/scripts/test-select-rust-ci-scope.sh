@@ -428,7 +428,6 @@ check_prediction_tool_scope() {
       assert_flag "$scope" production_trading_image false
       assert_flag "$scope" production_collector_image false
       expected_jobs='ci/rust,ploy/rust-format,ploy/safety-scans'
-      [[ $path != rust_hft/prediction-markets/* ]] || expected_jobs+=',ploy/architecture-contracts'
       if [[ $event == pull_request ]]; then
         expected_jobs+=',ploy/commit-hygiene'
       else
@@ -522,13 +521,12 @@ check_documentation_scope() {
     mixed=$(run_case "docs-domain-input-$event" "$event" docs-domain-input.txt "$metadata")
     diff -u "$source_only" "$mixed"
 
-    # Prediction docs retain their explicit architecture contract before skipping ownership.
+    # Prediction docs do not pull in unrelated compilation jobs.
     printf '%s\n' rust_hft/alpha-harness/worker/src/main.rs rust_hft/prediction-markets/README.md \
       >"$tmp_dir/docs-prediction.txt"
     mixed=$(run_case "docs-prediction-$event" "$event" docs-prediction.txt "$metadata")
     assert_flag "$mixed" loop_packages ',hft-cex-research-worker,'
     assert_flag "$mixed" handoff false
-    grep -Eq '^jobs=.*,(ploy/architecture-contracts),' "$mixed"
   done
 
   printf '%s\n' .github/scripts/unknown-ci-input.sh rust_hft/alpha-harness/README.md \
@@ -711,23 +709,23 @@ fi
 
 job_cases=(
   'collector|pull_request|collector.txt|ci/rust,ci/polymarket-evidence-compiler-image,ci/deployment-artifacts'
-  'pinned-aliyun|pull_request|pinned-aliyun.txt|ci/market-recorder-contract,ploy/integration-regressions,ci/rust,ploy/safety-scans,ploy/architecture-contracts'
-  'pinned-aliyun-push|push|pinned-aliyun.txt|ci/market-recorder-contract,ploy/integration-regressions,ci/rust,ploy/safety-scans,ploy/architecture-contracts'
+  'pinned-aliyun|pull_request|pinned-aliyun.txt|ci/market-recorder-contract,ci/rust,ploy/safety-scans'
+  'pinned-aliyun-push|push|pinned-aliyun.txt|ci/market-recorder-contract,ci/rust,ploy/safety-scans'
   'future-aliyun-pin|pull_request|future-aliyun-pin.txt|ploy/safety-scans'
   'future-aliyun-markdown-pin|pull_request|future-aliyun-markdown-pin.txt|'
   'lob-control|pull_request|lob-control.txt|ploy/safety-scans'
-  'market-recorder-control|pull_request|market-recorder-control.txt|ci/market-recorder-contract,ploy/safety-scans,ploy/architecture-contracts'
-  'market-recorder-unit|pull_request|market-recorder-unit.txt|ci/market-recorder-contract,ploy/integration-regressions,ci/rust,ploy/safety-scans,ploy/architecture-contracts'
+  'market-recorder-control|pull_request|market-recorder-control.txt|ci/market-recorder-contract,ploy/safety-scans'
+  'market-recorder-unit|pull_request|market-recorder-unit.txt|ci/market-recorder-contract,ci/rust,ploy/safety-scans'
   'unowned-unit|pull_request|unowned-unit.txt|ploy/safety-scans'
-  'evaluator|pull_request|evaluator.txt|ploy/commit-hygiene,ploy/rust-format,ploy/safety-scans,ploy/rust-research-heavy,ploy/architecture-contracts'
-  'shared-prediction|pull_request|shared-prediction.txt|ploy/commit-hygiene,ploy/rust-format,ploy/safety-scans,ploy/rust-control-plane,ploy/rust-runner-lean,ploy/rust-runner-full,ploy/rust-market-data,ploy/rust-research-heavy,ploy/frontend,ploy/integration-regressions,ploy/architecture-contracts'
-  'prediction-lock|pull_request|prediction-lock.txt|ci/rust,ploy/commit-hygiene,ploy/research-image-binaries,ploy/research-image-smoke,ploy/rust-format,ploy/safety-scans,ploy/audit,ploy/rust-control-plane,ploy/rust-runner-lean,ploy/rust-runner-full,ploy/rust-market-data,ploy/rust-research-heavy,ploy/frontend,ploy/integration-regressions,ploy/architecture-contracts|hft-prediction-research-worker,hft-prediction-research-operator'
+  'evaluator|pull_request|evaluator.txt|ploy/commit-hygiene,ploy/rust-format,ploy/safety-scans,ploy/rust-research-heavy'
+  'shared-prediction|pull_request|shared-prediction.txt|ploy/commit-hygiene,ploy/rust-format,ploy/safety-scans,ploy/rust-runner-lean,ploy/rust-runner-full,ploy/rust-market-data,ploy/rust-research-heavy'
+  'prediction-lock|pull_request|prediction-lock.txt|ci/rust,ploy/commit-hygiene,ploy/research-image-binaries,ploy/research-image-smoke,ploy/rust-format,ploy/safety-scans,ploy/audit,ploy/rust-runner-lean,ploy/rust-runner-full,ploy/rust-market-data,ploy/rust-research-heavy|hft-prediction-research-worker,hft-prediction-research-operator'
   'research-dockerfile|pull_request|research-dockerfile.txt|ploy/commit-hygiene,ploy/research-image-binaries,ploy/research-image-smoke,ploy/safety-scans'
   'campaign-controller-dockerfile|pull_request|campaign-controller-dockerfile.txt|ploy/commit-hygiene,ploy/research-image-binaries,ploy/research-image-smoke,ploy/safety-scans'
-  'unknown-docker|pull_request|unknown-docker.txt|ci/rust-shell-scripts,ci/rust,ci/research-foundation,ci/market-recorder-contract,ci/deployment-artifacts,ci/polymarket-evidence-compiler-image,ci/rust-hft-engine-fast-lane,ci/node-install,ploy/commit-hygiene,ploy/research-image-binaries,ploy/research-image-smoke,ploy/rust-format,ploy/safety-scans,ploy/audit,ploy/rust-control-plane,ploy/rust-runner-lean,ploy/rust-runner-full,ploy/rust-market-data,ploy/rust-research-heavy,ploy/frontend,ploy/integration-regressions,ploy/architecture-contracts|hft-prediction-research-worker,hft-prediction-research-operator'
+  'unknown-docker|pull_request|unknown-docker.txt|ci/rust-shell-scripts,ci/rust,ci/research-foundation,ci/market-recorder-contract,ci/deployment-artifacts,ci/polymarket-evidence-compiler-image,ci/rust-hft-engine-fast-lane,ci/node-install,ploy/commit-hygiene,ploy/research-image-binaries,ploy/research-image-smoke,ploy/rust-format,ploy/safety-scans,ploy/audit,ploy/rust-runner-lean,ploy/rust-runner-full,ploy/rust-market-data,ploy/rust-research-heavy|hft-prediction-research-worker,hft-prediction-research-operator'
   'prediction-workflow|pull_request|prediction-workflow.txt|ci/ci-contracts,ploy/workflow-lint,ploy/commit-hygiene,ploy/research-release-tools'
-  'platform-smoke-runner|pull_request|platform-smoke-runner.txt|ploy/integration-regressions,ploy/workflow-lint'
-  'platform-smoke-runner-push|push|platform-smoke-runner.txt|ploy/integration-regressions,ploy/workflow-lint'
+  'platform-smoke-runner|pull_request|platform-smoke-runner.txt|ci/ci-contracts,ploy/workflow-lint,ploy/commit-hygiene'
+  'platform-smoke-runner-push|push|platform-smoke-runner.txt|ci/ci-contracts,ploy/workflow-lint'
   'root-node|pull_request|root-node.txt|ci/node-install'
   'security-workflow|pull_request|security-workflow.txt|ci/ci-contracts,ploy/workflow-lint,ploy/commit-hygiene'
   'security-workflow-push|push|security-workflow.txt|ci/ci-contracts,ploy/workflow-lint'
@@ -746,15 +744,15 @@ job_cases=(
   'agent-instructions|pull_request|agent-instructions.txt|ploy/commit-hygiene'
   'agent-instructions-with-code|pull_request|agent-instructions-with-code.txt|ploy/commit-hygiene,ci/rust,ci/polymarket-evidence-compiler-image,ci/deployment-artifacts'
   'preflight-only|pull_request|preflight-only.txt|ploy/commit-hygiene'
-  'unknown-root|pull_request|unknown-root.txt|ci/rust-shell-scripts,ci/rust,ci/research-foundation,ci/market-recorder-contract,ci/deployment-artifacts,ci/polymarket-evidence-compiler-image,ci/rust-hft-engine-fast-lane,ci/node-install,ploy/commit-hygiene,ploy/research-image-binaries,ploy/research-image-smoke,ploy/rust-format,ploy/safety-scans,ploy/audit,ploy/rust-control-plane,ploy/rust-runner-lean,ploy/rust-runner-full,ploy/rust-market-data,ploy/rust-research-heavy,ploy/frontend,ploy/integration-regressions,ploy/architecture-contracts|hft-prediction-research-worker,hft-prediction-research-operator'
+  'unknown-root|pull_request|unknown-root.txt|ci/rust-shell-scripts,ci/rust,ci/research-foundation,ci/market-recorder-contract,ci/deployment-artifacts,ci/polymarket-evidence-compiler-image,ci/rust-hft-engine-fast-lane,ci/node-install,ploy/commit-hygiene,ploy/research-image-binaries,ploy/research-image-smoke,ploy/rust-format,ploy/safety-scans,ploy/audit,ploy/rust-runner-lean,ploy/rust-runner-full,ploy/rust-market-data,ploy/rust-research-heavy|hft-prediction-research-worker,hft-prediction-research-operator'
   'unknown-nested|pull_request|unknown-nested.txt|'
   'rust-docs|pull_request|rust-docs.txt|'
   'package-readme|pull_request|package-readme.txt|'
   'rust-shell-script|pull_request|rust-shell-script.txt|ci/rust-shell-scripts'
-  'docs|pull_request|docs.txt|ploy/architecture-contracts'
-  'unknown-prediction|pull_request|unknown-prediction.txt|ci/rust,ploy/commit-hygiene,ploy/research-image-binaries,ploy/research-image-smoke,ploy/rust-format,ploy/safety-scans,ploy/audit,ploy/rust-control-plane,ploy/rust-runner-lean,ploy/rust-runner-full,ploy/rust-market-data,ploy/rust-research-heavy,ploy/frontend,ploy/integration-regressions,ploy/architecture-contracts|hft-prediction-research-worker,hft-prediction-research-operator'
-  'mixed-prediction|pull_request|mixed-prediction.txt|ploy/commit-hygiene,ploy/research-image-binaries,ploy/research-image-smoke,ploy/safety-scans,ploy/rust-format,ploy/rust-research-heavy,ploy/architecture-contracts'
-  'frontend|pull_request|frontend.txt|ploy/commit-hygiene,ploy/safety-scans,ploy/frontend,ploy/architecture-contracts'
+  'docs|pull_request|docs.txt|'
+  'unknown-prediction|pull_request|unknown-prediction.txt|ci/rust,ploy/commit-hygiene,ploy/research-image-binaries,ploy/research-image-smoke,ploy/rust-format,ploy/safety-scans,ploy/audit,ploy/rust-runner-lean,ploy/rust-runner-full,ploy/rust-market-data,ploy/rust-research-heavy|hft-prediction-research-worker,hft-prediction-research-operator'
+  'mixed-prediction|pull_request|mixed-prediction.txt|ploy/commit-hygiene,ploy/research-image-binaries,ploy/research-image-smoke,ploy/safety-scans,ploy/rust-format,ploy/rust-research-heavy'
+  'frontend|pull_request|frontend.txt|ploy/commit-hygiene,ploy/safety-scans'
   'backtest|pull_request|backtest.txt|ploy/research-image-binaries,ci/rust|hft-backtest'
   'live-push|push|live.txt|ci/rust,ci/deployment-artifacts'
   'trading-dockerfile-push|push|trading-dockerfile.txt|ci/deployment-artifacts'
@@ -778,7 +776,7 @@ for event in pull_request push; do
     rust_hft/prediction-markets/config/default.toml; do
     printf '%s\n' "$path" >"$tmp_dir/strategy-config.txt"
     output=$(run_case "strategy-config-$event" "$event" strategy-config.txt)
-    expected='ploy/strategy-config-contracts,ploy/architecture-contracts'
+    expected='ploy/strategy-config-contracts'
     [[ $event != pull_request ]] || expected="ploy/commit-hygiene,$expected"
     assert_jobs "$output" "$expected"
     assert_owning_packages "$output" ''
@@ -791,7 +789,7 @@ done
 # A parameter file must not acquire the root ploy owner during metadata lookup.
 printf '%s\n' rust_hft/prediction-markets/crates/ploy-strategy-bundles/src/lib.rs >"$tmp_dir/strategy-source.txt"
 source_scope=$(run_case strategy-source pull_request strategy-source.txt)
-assert_jobs "$source_scope" 'ploy/commit-hygiene,ploy/rust-format,ploy/safety-scans,ploy/rust-runner-lean,ploy/rust-runner-full,ploy/architecture-contracts'
+assert_jobs "$source_scope" 'ploy/commit-hygiene,ploy/rust-format,ploy/safety-scans,ploy/rust-runner-lean,ploy/rust-runner-full'
 source_jobs=$(sed -n 's/^jobs=,\(.*\),$/\1/p' "$source_scope")
 cat "$tmp_dir/strategy-source.txt" >"$tmp_dir/strategy-mixed.txt"
 printf '%s\n' rust_hft/prediction-markets/config/strategies/new-parameters.toml \
@@ -1049,38 +1047,6 @@ for owning_case in "${owning_package_cases[@]}"; do
   assert_flag "$output" toolchain true
 done
 
-# Architecture tests scan files outside the owning package's Cargo graph. A
-# research-only edit must run them without pulling in PostgreSQL integration.
-architecture_paths=(
-  rust_hft/prediction-markets/crates/ploy-research/src/bin/monday-prediction-evaluator.rs
-  rust_hft/prediction-markets/ploy-frontend/src/App.tsx
-  rust_hft/prediction-markets/examples/openclaw/skill-ploy-rpc/bin/ployrpc
-  rust_hft/prediction-markets/config/default.toml
-  rust_hft/prediction-markets/docs/OPENCLAW_INTEGRATION.md
-  rust_hft/prediction-markets/.env
-  rust_hft/prediction-markets/crates/ploy-platform-runtime/tests/workspace_runtime_retirement.rs
-  rust_hft/data-pipelines/adapters/adapter-polymarket/Cargo.toml
-  rust_hft/execution-gateway/adapters/adapter-polymarket/Cargo.toml
-  deployment/aliyun/polymarket-market-tape.service
-  deployment/aliyun/polymarket_reference_collector.py
-  products/ploy/src/lib.rs
-)
-for path in "${architecture_paths[@]}"; do
-  printf '%s\n' "$path" >"$tmp_dir/architecture.txt"
-  architecture_output=$(run_case architecture pull_request architecture.txt)
-  grep -q '^jobs=.*[,/]architecture-contracts,' "$architecture_output"
-done
-if grep -q '^jobs=.*ploy/integration-regressions,' "$tmp_dir/evaluator.out"; then
-  echo 'a research-only architecture check must not require PostgreSQL integration' >&2
-  exit 1
-fi
-for output in "$tmp_dir/backtest.out" "$tmp_dir/rust-docs.out"; do
-  if grep -q '^jobs=.*ploy/architecture-contracts,' "$output"; then
-    echo 'unrelated source or docs selected prediction architecture contracts' >&2
-    exit 1
-  fi
-done
-
 # The measured engine and its upstream interfaces must select the lane that
 # actually runs the release latency gate, including benchmark-only changes.
 for path in \
@@ -1108,15 +1074,9 @@ assert_owning_packages "$known_and_future" 'future-rust-tool'
 
 printf '%s\n' rust_hft/apps/live/src/lib.rs rust_hft/apps/live/src/main.rs \
   >"$tmp_dir/same-suite.txt"
-printf '%s\n' rust_hft/data-pipelines/market-pipeline/src/market_import.rs >"$tmp_dir/market-pipeline.txt"
-pipeline=$(run_case market-pipeline pull_request market-pipeline.txt)
-assert_jobs "$pipeline" 'ci/research-foundation'
-assert_flag "$pipeline" collector false
-assert_flag "$pipeline" loop false
-assert_flag "$pipeline" handoff false
 printf '%s\n' .github/scripts/test-market-import.sh >"$tmp_dir/market-import-driver.txt"
 import_driver=$(run_case market-import-driver pull_request market-import-driver.txt)
-assert_jobs "$import_driver" 'ci/research-foundation,ci/ci-contracts,ploy/workflow-lint'
+assert_jobs "$import_driver" 'ci/ci-contracts,ploy/workflow-lint,ploy/commit-hygiene'
 
 # This graph contains every member and local dependency of the six locked owners,
 # including control -> Alpha. Keep the smaller fixture for its existing
@@ -1221,7 +1181,7 @@ for flag in handoff json focused toolchain; do assert_flag "$live" "$flag" true;
 for flag in loop collector control; do assert_flag "$live" "$flag" false; done
 
 control=$(run_case control pull_request control.txt)
-assert_jobs "$control" 'ploy/integration-regressions,ci/rust,ploy/safety-scans,ploy/architecture-contracts'
+assert_jobs "$control" 'ci/rust,ploy/safety-scans'
 for flag in control toolchain; do assert_flag "$control" "$flag" true; done
 for flag in loop handoff json collector focused; do assert_flag "$control" "$flag" false; done
 
@@ -1410,11 +1370,9 @@ ploy_job_block() {
   awk -v job="^  $1:" '$0 ~ job {found=1; next} /^  [a-z0-9-]+:/ {found=0} found' "$ploy_workflow"
 }
 for ploy_rust_job in \
-  rust-control-plane \
   rust-runner-lean \
   rust-runner-full \
-  rust-market-data \
-  integration-regressions; do
+  rust-market-data; do
   ploy_block=$(ploy_job_block "$ploy_rust_job")
   [ -n "$ploy_block" ]
   grep -Fq 'uses: Swatinem/rust-cache@' <<<"$ploy_block"
@@ -1512,7 +1470,7 @@ if printf '%s' '{"selector":{"result":"success"},"rust":{"result":"skipped"}}' |
 fi
 printf '%s' '{"selector":{"result":"success"},"rust":{"result":"success"}}' | \
   bash "$gate" --expected-jobs ',ci/rust,'
-for selected in ploy/architecture-contracts ploy/strategy-config-contracts ploy/rust-market-data ploy/rust-research-heavy ci/rust-hft-engine-fast-lane ci/research-foundation; do
+for selected in ploy/strategy-config-contracts ploy/rust-market-data ploy/rust-research-heavy ci/rust-hft-engine-fast-lane ci/research-foundation; do
   job=${selected#*/}
   [[ $selected == ci/* ]] && job=${job//-/_}
   for state in missing skipped failure cancelled; do
