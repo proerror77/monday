@@ -309,15 +309,16 @@ mod tests {
 
     #[test]
     fn atomic_save_and_load_roundtrip_with_0600_permissions() {
-        let dir = std::env::temp_dir().join(format!(
-            "gbdt_wick_state_test_{}",
-            std::process::id()
-        ));
-        let path = dir.join("strategy_b_v2_state.json");
-        let _ = fs::remove_dir_all(&dir);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("strategy_b_v2_state.json");
 
-        let st = StrategyBV2PersistedState::initial("c".repeat(64), &[0.55, 0.65], 1_765_152_000_000, 1000.0)
-            .expect("initial");
+        let st = StrategyBV2PersistedState::initial(
+            "c".repeat(64),
+            &[0.55, 0.65],
+            1_765_152_000_000,
+            1000.0,
+        )
+        .expect("initial");
         st.save_atomic(&path).expect("save_atomic");
 
         #[cfg(unix)]
@@ -331,7 +332,5 @@ mod tests {
             .expect("load")
             .expect("some");
         assert_eq!(loaded, st);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }
