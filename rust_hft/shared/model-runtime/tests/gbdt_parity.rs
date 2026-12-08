@@ -57,8 +57,13 @@ fn load_frozen_model_json() -> String {
 }
 
 fn load_parity_spec() -> ParitySpec {
-    let path = fixtures_dir().join("strategy_b_v2_rust_parity_spec.json");
-    let raw = std::fs::read(&path).expect("read parity spec");
+    let path = fixtures_dir().join("strategy_b_v2_rust_parity_spec.json.gz");
+    let file = File::open(&path).expect("open strategy_b_v2_rust_parity_spec.json.gz");
+    let mut decoder = GzDecoder::new(file);
+    let mut raw = Vec::new();
+    decoder
+        .read_to_end(&mut raw)
+        .expect("decompress strategy_b_v2_rust_parity_spec.json.gz");
     assert_eq!(sha256_hex(&raw), EXPECTED_SPEC_SHA256);
     serde_json::from_slice(&raw).expect("parse parity spec")
 }
