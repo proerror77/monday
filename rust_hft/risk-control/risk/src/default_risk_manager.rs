@@ -152,6 +152,9 @@ pub struct PreTradeRiskConfig {
     pub starting_balance: Option<Decimal>,
     /// Optional portfolio-wide cap on distinct symbols with open or opening positions.
     pub max_concurrent_positions: Option<usize>,
+    /// Optional explicit notional cap for passive resting PostOnly opening orders separated from
+    /// filled-position `max_global_notional`.
+    pub max_pending_order_notional: Option<Decimal>,
     /// 是否启用激进模式（跳过速率与冷却检查）
     pub aggressive_mode: bool,
     /// 演练模式（仅记录违规，不拦截订单）
@@ -181,6 +184,7 @@ impl Default for PreTradeRiskConfig {
             max_drawdown_pct: 5.0,
             starting_balance: None,
             max_concurrent_positions: None,
+            max_pending_order_notional: None,
             aggressive_mode: false,
             dry_run_mode: false,
             circuit_breaker: None,
@@ -1026,7 +1030,15 @@ impl<C: RiskClock> DefaultRiskManager<C> {
                 );
 
                 self.update_state_at(&intent.symbol, now_us);
-                crate::decorators::record_projected_fill_position(&mut projected_account, &intent);
+                let defer_passive_projection = self.config.max_pending_order_notional.is_some()
+                    && intent.time_in_force == hft_core::TimeInForce::PostOnly
+                    && !reduce_only_requested;
+                if !defer_passive_projection {
+                    crate::decorators::record_projected_fill_position(
+                        &mut projected_account,
+                        &intent,
+                    );
+                }
                 approved_intents.push(intent);
             } else if self.config.dry_run_mode {
                 warn!(
@@ -1040,7 +1052,15 @@ impl<C: RiskClock> DefaultRiskManager<C> {
                     intent.price.as_ref().map(|p| p.0),
                     errors.join("; ")
                 );
-                crate::decorators::record_projected_fill_position(&mut projected_account, &intent);
+                let defer_passive_projection = self.config.max_pending_order_notional.is_some()
+                    && intent.time_in_force == hft_core::TimeInForce::PostOnly
+                    && !reduce_only_requested;
+                if !defer_passive_projection {
+                    crate::decorators::record_projected_fill_position(
+                        &mut projected_account,
+                        &intent,
+                    );
+                }
                 approved_intents.push(intent);
             } else {
                 let reason = errors.join("; ");
@@ -1098,6 +1118,7 @@ impl<C: RiskClock> DefaultRiskManager<C> {
     ) -> Vec<ports::OrderIntentEnvelope> {
         let mut approved_envelopes = Vec::new();
         let mut projected_account = account.clone();
+        let mut batch_passive_notional = Decimal::ZERO;
 
         for envelope in envelopes {
             let ports::OrderIntentEnvelope {
@@ -1116,6 +1137,9 @@ impl<C: RiskClock> DefaultRiskManager<C> {
                 warn!(symbol = %intent.symbol, "No VenueSpec found for intent");
                 continue;
             };
+            let is_passive_opening = self.config.max_pending_order_notional.is_some()
+                && intent.time_in_force == hft_core::TimeInForce::PostOnly
+                && !lifecycle.reduce_only;
             let reviewed = self.review_intents_with_reduce_only_at(
                 vec![(intent, lifecycle.reduce_only)],
                 &projected_account,
@@ -1124,10 +1148,36 @@ impl<C: RiskClock> DefaultRiskManager<C> {
             );
             self.last_account = Some(account.clone());
             for approved in reviewed {
-                crate::decorators::record_projected_fill_position(
-                    &mut projected_account,
-                    &approved,
-                );
+                if is_passive_opening {
+                    if let Some(pending_cap) = self.config.max_pending_order_notional {
+                        let Some(order_notional) = approved
+                            .price
+                            .map(|p| p.0)
+                            .and_then(|p| p.checked_mul(approved.quantity.0))
+                        else {
+                            continue;
+                        };
+                        let Some(next_passive) = batch_passive_notional.checked_add(order_notional)
+                        else {
+                            continue;
+                        };
+                        if pending_cap <= Decimal::ZERO || next_passive > pending_cap {
+                            warn!(
+                                symbol = %approved.symbol,
+                                next_passive = %next_passive,
+                                pending_cap = %pending_cap,
+                                "批次被动挂单总名义价值超限"
+                            );
+                            continue;
+                        }
+                        batch_passive_notional = next_passive;
+                    }
+                } else {
+                    crate::decorators::record_projected_fill_position(
+                        &mut projected_account,
+                        &approved,
+                    );
+                }
                 approved_envelopes.push(ports::OrderIntentEnvelope {
                     intent: approved,
                     lifecycle,

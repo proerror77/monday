@@ -72,6 +72,11 @@ fn create_gbdt_wick_strategy(
                 .map(|s| s.as_str().to_string())
                 .collect();
         }
+        let effective_init_timestamp_ms = if *init_timestamp_ms == 0 {
+            (hft_core::now_micros() / 1_000) as i64
+        } else {
+            *init_timestamp_ms
+        };
         let strategy = strategy_gbdt_wick::GbdtWickStrategy::new(
             strategy_gbdt_wick::GbdtWickStrategyConfig {
                 name: config.name.clone(),
@@ -81,7 +86,7 @@ fn create_gbdt_wick_strategy(
                 clock_interval_micros: clock_interval_micros
                     .unwrap_or(strategy_gbdt_wick::strategy::DEFAULT_CLOCK_INTERVAL_MICROS),
                 state_path: state_path.as_ref().map(std::path::PathBuf::from),
-                init_timestamp_ms: *init_timestamp_ms,
+                init_timestamp_ms: effective_init_timestamp_ms,
             },
         )
         .map_err(|error| StrategyFactoryError::BuildFailure(error.to_string()))?;

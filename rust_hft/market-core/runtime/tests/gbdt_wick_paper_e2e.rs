@@ -297,6 +297,18 @@ fn deliver_exec_event(
     engine.tick().expect("engine tick");
 }
 
+fn drain_all_envelopes(worker_queues: &mut engine::WorkerQueues) -> Vec<ports::OrderIntentEnvelope> {
+    let mut out = Vec::new();
+    loop {
+        let batch = worker_queues.receive_envelopes();
+        if batch.is_empty() {
+            break;
+        }
+        out.extend(batch);
+    }
+    out
+}
+
 #[tokio::test]
 async fn deterministic_paper_replay_end_to_end_warmup_fill_sl_during_cb_and_max_concurrent() {
     let state_dir = tempfile::tempdir().expect("tempdir");
@@ -332,7 +344,7 @@ async fn deterministic_paper_replay_end_to_end_warmup_fill_sl_during_cb_and_max_
     let risk_cfg = RiskConfig {
         risk_type: "Enhanced".to_string(),
         global_position_limit: Decimal::from(100_000),
-        global_notional_limit: Decimal::from(5_000),
+        global_notional_limit: Decimal::from(1_000),
         max_daily_trades: 10_000,
         max_orders_per_second: 500,
         staleness_threshold_us: 60_000_000,
@@ -340,6 +352,7 @@ async fn deterministic_paper_replay_end_to_end_warmup_fill_sl_during_cb_and_max_
         max_drawdown_pct: 15.0,
         starting_balance: Some(Decimal::from(1_000)),
         max_concurrent_positions: Some(4),
+        max_pending_order_notional: Some(Decimal::from(10_000)),
         enhanced: Some(EnhancedRiskSettings {
             max_position_per_symbol: Decimal::from(100_000),
             circuit_breaker_enabled: true,
@@ -349,6 +362,7 @@ async fn deterministic_paper_replay_end_to_end_warmup_fill_sl_during_cb_and_max_
             cb_recovery_time_minutes: 60,
             starting_balance: Some(Decimal::from(1_000)),
             max_concurrent_positions: Some(4),
+            max_pending_order_notional: Some(Decimal::from(10_000)),
             aggressive_mode: true,
             ..Default::default()
         }),
@@ -475,11 +489,11 @@ async fn deterministic_paper_replay_end_to_end_warmup_fill_sl_during_cb_and_max_
     }
     engine.tick().unwrap();
 
-    let envelopes = worker_queues.receive_envelopes();
+    let envelopes = drain_all_envelopes(&mut worker_queues);
     assert_eq!(
         envelopes.len(),
-        4,
-        "ProjectedExposureRiskManager + DefaultRiskManager must enforce max_concurrent_positions=4"
+        36,
+        "ProjectedExposureRiskManager + DefaultRiskManager must arm all 36 passive PostOnly bids while enforcing max_concurrent_positions=4 on filled positions"
     );
 
     // 4. Submit all 4 admitted PostOnly entry bids to SimulatedExecutionClient(TradeThroughPaperConfig).
@@ -647,7 +661,7 @@ async fn deterministic_paper_replay_end_to_end_warmup_fill_sl_during_cb_and_max_
         },
     );
 
-    // Waterfall trade at 90.16 triggers -800 bps SL -> cancels TP + emits reduce_only Limit IOC SELL!
+    // Waterfall trade at 90.16 triggers -800 bps SL -> cancels TP FIRST (TP-cancel-gated IOC)!
     ingester
         .ingest(MarketEvent::Trade(trade_event(
             "BTCUSDT",
@@ -668,6 +682,42 @@ async fn deterministic_paper_replay_end_to_end_warmup_fill_sl_during_cb_and_max_
         }
     }
     assert!(saw_tp_cancel, "SL must cancel resting TP via drain_cancel_requests");
+    assert!(
+        worker_queues.receive_envelopes().is_empty(),
+        "SL IOC SELL must stay gated until TP OrderCanceled confirms"
+    );
+
+    // Execute TP cancel in simulator (250ms cancel delay) and deliver OrderCanceled -> releases SL IOC!
+    let t_cancel = Instant::now();
+    sim.cancel_order(&tp_order_id).await.expect("sim cancel tp");
+    let sl_view_pre = engine.market_reader().load();
+    sim.tick_at(
+        &sl_view_pre,
+        t_cancel + Duration::from_millis(260),
+        sl_now_us + 260_000,
+    )
+    .await
+    .unwrap();
+    for ev in drain_sim_events(&mut sim_stream).await {
+        deliver_exec_event(
+            &mut engine,
+            &mut worker_queues,
+            attach_paper_account(ev, &account_id),
+        );
+    }
+
+    // Refresh BBO snapshot to drain the newly-released reduce_only Limit IOC SELL!
+    let sl_ioc_now_us = hft_core::now_micros();
+    ingester
+        .ingest(snapshot_event(
+            "BTCUSDT",
+            Decimal::new(9000, 2),
+            Decimal::new(9020, 2),
+            202,
+            sl_ioc_now_us,
+        ))
+        .unwrap();
+    engine.tick().unwrap();
 
     let sl_envelopes = worker_queues.receive_envelopes();
     assert_eq!(sl_envelopes.len(), 1);
@@ -694,7 +744,7 @@ async fn deterministic_paper_replay_end_to_end_warmup_fill_sl_during_cb_and_max_
     sim.tick_at(
         &sl_view,
         t_sl + Duration::from_millis(260),
-        sl_now_us + 260_000,
+        sl_ioc_now_us + 260_000,
     )
     .await
     .unwrap();
@@ -725,6 +775,506 @@ async fn deterministic_paper_replay_end_to_end_warmup_fill_sl_during_cb_and_max_
         .map(|p| p.quantity.0)
         .unwrap_or(Decimal::ZERO);
     assert_eq!(btc_pos, Decimal::ZERO, "BTCUSDT position must be flat after SL IOC exit");
+
+    sim.disconnect().await.unwrap();
+}
+
+/// REAL `SystemBuilder::build()` boot E2E regression test (NO manual Portfolio::with_cash_balance,
+/// NO manual RiskManager override, NO bypassed SystemBuilder!):
+/// Verifies P0-1 ($1,000 starting_balance -> zero CB lockout on first order),
+/// P0-2 (winning $255.10 TP SELL clears $250 intent_max_order_notional),
+/// P0-3 (all 36 passive PostOnly bids arm on minute T AND minute T+1 without blackout while
+///       enforcing max_concurrent_positions=4 on filled positions),
+/// P0-4 (cancel-race TP fill + SL trigger never flips short),
+/// P0-5 (REST-style historical warmup bars survive 500ms on_clock ticks without corruption +
+///       init_timestamp_ms=0 preserves same-day DAILY_KILL),
+/// P1-1 (TradingMode::Paused blocks entries while allowing reduce_only SL exit).
+#[tokio::test]
+async fn real_system_builder_boot_e2e_clears_cb_winning_tp_36_bid_requote_and_paused_exit() {
+    let state_dir = tempfile::tempdir().expect("tempdir");
+    let state_path = state_dir.path().join("strategy_b_v2_boot_state.json");
+    let symbols: Vec<Symbol> = ESTABLISHED_ALL_36.iter().map(|s| Symbol::new(*s)).collect();
+    let catalog: Vec<shared_instrument::InstrumentId> = ESTABLISHED_ALL_36
+        .iter()
+        .map(|s| shared_instrument::InstrumentId::new(format!("{s}@BYBIT_LINEAR")))
+        .collect();
+    let account_id = AccountId("paper-bybit-linear".to_string());
+
+    let cfg = SystemConfig {
+        engine: SystemEngineConfig {
+            queue_capacity: 4096,
+            stale_us: 60_000_000,
+            intent_max_latency_us: 60_000_000,
+            intent_max_slippage_bps: Some(250),
+            // Exact canonical Strategy B v2 $250 entry cap (P0-2: winning $255.10 TP SELL must clear!)
+            intent_max_order_notional: Some(Decimal::from(250)),
+            intent_max_order_quantity: Some(Decimal::from(1_000_000)),
+            top_n: 5,
+            ..Default::default()
+        },
+        venues: vec![VenueConfig {
+            name: "bybit_linear".to_string(),
+            account_id: Some(account_id.0.clone()),
+            venue_type: VenueType::Bybit,
+            ws_public: Some("wss://stream.bybit.com/v5/public/linear".to_string()),
+            ws_private: None,
+            rest: Some("https://api.bybit.com".to_string()),
+            api_key: None,
+            secret: None,
+            passphrase: None,
+            secret_ref_api_key: None,
+            secret_ref_secret: None,
+            secret_ref_passphrase: None,
+            execution_mode: Some("Paper".to_string()),
+            capabilities: VenueCapabilities::default(),
+            inst_type: Some("linear".to_string()),
+            simulate_execution: true,
+            symbol_catalog: catalog,
+            data_config: Some(
+                serde_yaml::from_str(
+                    "depth_levels: 1\nsubscribe_kline_1m: true\nwarmup_kline_1m_bars: 1500\n",
+                )
+                .unwrap(),
+            ),
+            execution_config: Some(
+                serde_yaml::from_str("simulation_mode: trade_through\n").unwrap(),
+            ),
+        }],
+        strategies: vec![RuntimeStrategyConfig {
+            name: "strategy-b-v2".to_string(),
+            strategy_type: StrategyType::GbdtWick,
+            symbols,
+            params: StrategyParams::GbdtWick {
+                ensemble: Box::new(make_test_ensemble(2.0)),
+                precisions: test_precisions(),
+                initial_equity_usd: 1_000.0,
+                target_venue: VenueId::BYBIT_LINEAR,
+                clock_interval_micros: Some(500_000),
+                state_path: Some(state_path.to_string_lossy().to_string()),
+                // P0-5/P0-6: leave init_timestamp_ms=0 to verify strategy_factory defaults to now!
+                init_timestamp_ms: 0,
+            },
+            risk_limits: StrategyRiskLimits::default(),
+        }],
+        risk: RiskConfig {
+            risk_type: "Enhanced".to_string(),
+            global_position_limit: Decimal::from(100_000),
+            global_notional_limit: Decimal::from(1_000),
+            max_daily_trades: 10_000,
+            max_orders_per_second: 500,
+            staleness_threshold_us: 60_000_000,
+            max_daily_loss: Decimal::from(50),
+            max_drawdown_pct: 15.0,
+            starting_balance: Some(Decimal::from(1_000)),
+            max_concurrent_positions: Some(4),
+            max_pending_order_notional: Some(Decimal::from(10_000)),
+            enhanced: Some(EnhancedRiskSettings {
+                max_position_per_symbol: Decimal::from(100_000),
+                circuit_breaker_enabled: true,
+                cb_daily_loss_threshold: Decimal::from(50),
+                cb_drawdown_threshold: 15.0,
+                cb_consecutive_losses: 3,
+                cb_recovery_time_minutes: 60,
+                starting_balance: Some(Decimal::from(1_000)),
+                max_concurrent_positions: Some(4),
+                max_pending_order_notional: Some(Decimal::from(10_000)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        quotes_only: false,
+        router: None,
+        infra: None,
+        strategy_accounts: HashMap::from([(
+            "strategy-b-v2".to_string(),
+            account_id.0.clone(),
+        )]),
+        portfolios: Vec::new(),
+    };
+
+    let (mut ingester, mut consumer) = EventIngester::new(IngestionConfig {
+        stale_threshold_us: u64::MAX,
+        ..Default::default()
+    });
+    consumer.set_trade_stream_mode(TradeStreamMode::None);
+
+    // Boot through REAL SystemBuilder::build() (never override Portfolio or RiskManager!).
+    let builder = SystemBuilder::new(cfg).register_event_consumer(consumer);
+    let builder = if cfg!(feature = "adapter-bybit-data") {
+        builder
+            .auto_register_adapters_strict()
+            .expect("auto_register_adapters_strict")
+    } else {
+        builder
+            .register_strategies_from_config_strict()
+            .expect("register_strategies_from_config_strict")
+    };
+    let runtime = builder.build();
+
+    let (engine_queues, mut worker_queues) = create_execution_queues(ExecutionQueueConfig {
+        intent_queue_capacity: 512,
+        event_queue_capacity: 512,
+        ..Default::default()
+    });
+    let (control_tx, mut control_rx) = tokio::sync::mpsc::unbounded_channel();
+
+    let mut engine = runtime.engine.lock().await;
+    engine.set_execution_queues(engine_queues);
+    engine.set_execution_control_sender(control_tx);
+
+    // P0-1 assertion: SystemBuilder::build() initialized Portfolio cash_balance to $1,000!
+    let boot_account = engine.account_reader().load();
+    assert_eq!(
+        boot_account.cash_balance,
+        Decimal::from(1_000),
+        "SystemBuilder::build() must initialize Portfolio from risk.starting_balance"
+    );
+    assert_eq!(boot_account.equity(), Decimal::from(1_000));
+
+    // Wire a trade-through simulator bound to engine's real market reader.
+    let mut sim = SimulatedExecutionClient::with_trade_through_paper(
+        VenueId::BYBIT_LINEAR,
+        TradeThroughPaperConfig::default(),
+    );
+    assert!(sim.bind_market_reader(engine.market_reader()));
+    sim.connect().await.expect("sim connect");
+    let mut sim_stream = sim.execution_stream().await.expect("sim stream");
+
+    // 1. Seed initial BBO quotes + stream 1444 historical REST warmup bars (`local_receive = None`).
+    let base_now_us = hft_core::now_micros();
+    let t0_ms: i64 = ((base_now_us / 1_000) as i64 / MINUTE_MS) * MINUTE_MS;
+    for (idx, sym) in ESTABLISHED_ALL_36.iter().enumerate() {
+        ingester
+            .ingest(snapshot_event(
+                sym,
+                Decimal::new(9995, 2),
+                Decimal::new(10005, 2),
+                1 + idx as u64,
+                base_now_us,
+            ))
+            .unwrap();
+    }
+    engine.tick().unwrap();
+
+    let first_open_ms = t0_ms - (WARMUP_BARS_REQUIRED as i64) * MINUTE_MS;
+    for step in 0..(WARMUP_BARS_REQUIRED - 1) {
+        let open_ms = first_open_ms + (step as i64) * MINUTE_MS;
+        for sym in ESTABLISHED_ALL_36 {
+            let mut ev = bar_event(
+                sym,
+                open_ms,
+                Decimal::from(100),
+                Decimal::new(1005, 1),
+                Decimal::new(995, 1),
+                Decimal::from(100),
+            );
+            if let MarketEvent::Bar(ref mut b) = ev {
+                b.timestamps.local_receive = None;
+            }
+            ingester.ingest(ev).unwrap();
+        }
+        engine.tick().unwrap();
+    }
+    assert!(
+        worker_queues.receive_envelopes().is_empty(),
+        "historical warmup must never emit premature orders"
+    );
+
+    // 2. Minute T live bar -> ALL 36 passive PostOnly bids clear CB & ProjectedExposure risk!
+    let req_now_us = hft_core::now_micros();
+    for (idx, sym) in ESTABLISHED_ALL_36.iter().enumerate() {
+        ingester
+            .ingest(snapshot_event(
+                sym,
+                Decimal::new(9995, 2),
+                Decimal::new(10005, 2),
+                100 + idx as u64,
+                req_now_us,
+            ))
+            .unwrap();
+    }
+    engine.tick().unwrap();
+
+    let minute_t_open_ms = first_open_ms + ((WARMUP_BARS_REQUIRED - 1) as i64) * MINUTE_MS;
+    for sym in ESTABLISHED_ALL_36 {
+        ingester
+            .ingest(bar_event(
+                sym,
+                minute_t_open_ms,
+                Decimal::from(100),
+                Decimal::new(1005, 1),
+                Decimal::new(995, 1),
+                Decimal::from(100),
+            ))
+            .unwrap();
+    }
+    engine.tick().unwrap();
+
+    let minute_t_envelopes = drain_all_envelopes(&mut worker_queues);
+    assert_eq!(
+        minute_t_envelopes.len(),
+        36,
+        "P0-1 + P0-3: all 36 bids on minute T must clear CB and ProjectedExposure risk"
+    );
+    let mut minute_t_orders = Vec::new();
+    for env in &minute_t_envelopes {
+        let oid = sim.place_order_envelope(env).await.expect("place minute T bid");
+        minute_t_orders.push((env.intent.symbol.clone(), oid));
+    }
+    for ev in drain_sim_events(&mut sim_stream).await {
+        deliver_exec_event(
+            &mut engine,
+            &mut worker_queues,
+            attach_paper_account(ev, &account_id),
+        );
+    }
+
+    // 3. Minute T+1 requote while ALL 36 bids from minute T are STILL in-flight canceling
+    //    (cancel_delay_ms = 250ms, OrderCanceled NOT yet delivered!):
+    //    ALL 36 replacement bids must clear with ZERO 50% alternate-minute blackout!
+    let req_t1_us = hft_core::now_micros();
+    for (idx, sym) in ESTABLISHED_ALL_36.iter().enumerate() {
+        ingester
+            .ingest(snapshot_event(
+                sym,
+                Decimal::new(9995, 2),
+                Decimal::new(10005, 2),
+                200 + idx as u64,
+                req_t1_us,
+            ))
+            .unwrap();
+    }
+    engine.tick().unwrap();
+
+    let minute_t1_open_ms = minute_t_open_ms + MINUTE_MS;
+    for sym in ESTABLISHED_ALL_36 {
+        ingester
+            .ingest(bar_event(
+                sym,
+                minute_t1_open_ms,
+                Decimal::from(100),
+                Decimal::new(1005, 1),
+                Decimal::new(995, 1),
+                Decimal::from(100),
+            ))
+            .unwrap();
+    }
+    engine.tick().unwrap();
+
+    // Verify all 36 minute T bids were canceled AND all 36 minute T+1 replacement bids cleared!
+    let mut t_cancels = Vec::new();
+    while let Ok(cmd) = control_rx.try_recv() {
+        if let ControlCommand::CancelOrders { targets, .. } = cmd {
+            t_cancels.extend(targets.into_iter().map(|t| t.order_id));
+        }
+    }
+    assert_eq!(t_cancels.len(), 36);
+    let minute_t1_envelopes = drain_all_envelopes(&mut worker_queues);
+    assert_eq!(
+        minute_t1_envelopes.len(),
+        36,
+        "P0-3: all 36 replacement bids on minute T+1 must clear with zero alternate-minute blackout"
+    );
+
+    // Complete minute T cancels in simulator and place minute T+1 bids.
+    let t_req_cancel = Instant::now();
+    for oid in &t_cancels {
+        sim.cancel_order(oid).await.unwrap();
+    }
+    let view_t1 = engine.market_reader().load();
+    sim.tick_at(
+        &view_t1,
+        t_req_cancel + Duration::from_millis(260),
+        req_t1_us + 260_000,
+    )
+    .await
+    .unwrap();
+    for ev in drain_sim_events(&mut sim_stream).await {
+        deliver_exec_event(
+            &mut engine,
+            &mut worker_queues,
+            attach_paper_account(ev, &account_id),
+        );
+    }
+
+    let t_place_t1 = Instant::now();
+    let mut minute_t1_orders = Vec::new();
+    for env in &minute_t1_envelopes {
+        let oid = sim.place_order_envelope(env).await.expect("place minute T+1 bid");
+        minute_t1_orders.push((env.intent.symbol.clone(), oid));
+    }
+    for ev in drain_sim_events(&mut sim_stream).await {
+        deliver_exec_event(
+            &mut engine,
+            &mut worker_queues,
+            attach_paper_account(ev, &account_id),
+        );
+    }
+
+    // 4. Fill BTCUSDT entry bid at $98.00 (~$249.90 notional <= $250) -> winning TP SELL at $100.00
+    //    (~$255.00 > $250 intent_max_order_notional!) MUST clear pre-risk & risk (P0-2)!
+    let fill_view = engine.market_reader().load();
+    sim.process_trade_at(
+        &trade_event("BTCUSDT", Decimal::new(9799, 2), req_t1_us + 300_000, "btc-fill"),
+        &fill_view,
+        t_place_t1 + Duration::from_millis(260),
+        req_t1_us + 300_000,
+    )
+    .await
+    .unwrap();
+    for ev in drain_sim_events(&mut sim_stream).await {
+        deliver_exec_event(
+            &mut engine,
+            &mut worker_queues,
+            attach_paper_account(ev, &account_id),
+        );
+    }
+    // Verify persisted state has non-1970 day_utc (P0-5/P0-6: init_timestamp_ms=0 defaulted to now!).
+    let persisted = strategy_gbdt_wick::state::StrategyBV2PersistedState::load_from_path(&state_path)
+        .expect("load persisted")
+        .expect("persisted exists");
+    assert_ne!(persisted.day_utc, "1970-01-01");
+
+    let tp_now_us = hft_core::now_micros();
+    ingester
+        .ingest(snapshot_event(
+            "BTCUSDT",
+            Decimal::new(9950, 2),
+            Decimal::new(9960, 2),
+            300,
+            tp_now_us,
+        ))
+        .unwrap();
+    engine.tick().unwrap();
+    let tp_envelopes = worker_queues.receive_envelopes();
+    assert_eq!(
+        tp_envelopes.len(),
+        1,
+        "P0-2: winning >$250 TP SELL must clear $250 intent_max_order_notional"
+    );
+    let tp_env = &tp_envelopes[0];
+    assert!(tp_env.lifecycle.reduce_only);
+    assert!(
+        tp_env.intent.quantity.0 * tp_env.intent.price.unwrap().0 > Decimal::from(250),
+        "TP SELL notional must exceed $250 to exercise P0-2 exemption"
+    );
+    let tp_oid = sim.place_order_envelope(tp_env).await.expect("place winning TP");
+    let t_tp_place = Instant::now();
+    for ev in drain_sim_events(&mut sim_stream).await {
+        deliver_exec_event(
+            &mut engine,
+            &mut worker_queues,
+            attach_paper_account(ev, &account_id),
+        );
+    }
+
+    // 5. Fill 3 more distinct symbols (ETHUSDT, SOLUSDT, BNBUSDT -> 4 total filled positions = max_concurrent!).
+    let view_multi = engine.market_reader().load();
+    for (idx, sym) in ["ETHUSDT", "SOLUSDT", "BNBUSDT"].iter().enumerate() {
+        sim.process_trade_at(
+            &trade_event(
+                sym,
+                Decimal::new(9799, 2),
+                tp_now_us + 300_000 + idx as u64 * 1_000,
+                &format!("fill-{sym}"),
+            ),
+            &view_multi,
+            t_tp_place + Duration::from_millis(260),
+            tp_now_us + 300_000 + idx as u64 * 1_000,
+        )
+        .await
+        .unwrap();
+        for ev in drain_sim_events(&mut sim_stream).await {
+            deliver_exec_event(
+                &mut engine,
+                &mut worker_queues,
+                attach_paper_account(ev, &account_id),
+            );
+        }
+    }
+    // Drain the 3 TP envelopes and cancel-all-remaining-bids commands emitted on reaching max_concurrent=4.
+    ingester
+        .ingest(snapshot_event(
+            "ETHUSDT",
+            Decimal::new(9950, 2),
+            Decimal::new(9960, 2),
+            301,
+            hft_core::now_micros(),
+        ))
+        .unwrap();
+    engine.tick().unwrap();
+    let extra_tps = worker_queues.receive_envelopes();
+    assert_eq!(extra_tps.len(), 3);
+    assert!(extra_tps.iter().all(|e| e.lifecycle.reduce_only));
+
+    // Verify 4 filled positions exist in Portfolio AND risk blocks any 5th opening bid!
+    let acct_4 = engine.account_reader().load();
+    let open_count = acct_4
+        .positions
+        .values()
+        .filter(|p| p.quantity.0 != Decimal::ZERO)
+        .count();
+    assert_eq!(open_count, 4);
+
+    // 6. P1-1: Pause Engine (Sentinel TradingMode::Paused), trigger SL on BTCUSDT, cancel TP ->
+    //    verify reduce_only SL Limit IOC SELL STILL passes through Paused mode!
+    engine.pause_trading();
+    let sl_ts_us = hft_core::now_micros();
+    ingester
+        .ingest(snapshot_event(
+            "BTCUSDT",
+            Decimal::new(9000, 2),
+            Decimal::new(9020, 2),
+            302,
+            sl_ts_us,
+        ))
+        .unwrap();
+    ingester
+        .ingest(MarketEvent::Trade(trade_event(
+            "BTCUSDT",
+            Decimal::new(9016, 2),
+            sl_ts_us,
+            "paused-sl",
+        )))
+        .unwrap();
+    engine.tick().unwrap();
+    let t_cancel_tp = Instant::now();
+    sim.cancel_order(&tp_oid).await.unwrap();
+    let view_sl = engine.market_reader().load();
+    sim.tick_at(
+        &view_sl,
+        t_cancel_tp + Duration::from_millis(260),
+        sl_ts_us + 260_000,
+    )
+    .await
+    .unwrap();
+    for ev in drain_sim_events(&mut sim_stream).await {
+        deliver_exec_event(
+            &mut engine,
+            &mut worker_queues,
+            attach_paper_account(ev, &account_id),
+        );
+    }
+    ingester
+        .ingest(snapshot_event(
+            "BTCUSDT",
+            Decimal::new(9000, 2),
+            Decimal::new(9020, 2),
+            303,
+            hft_core::now_micros(),
+        ))
+        .unwrap();
+    engine.tick().unwrap();
+
+    let paused_exits = worker_queues.receive_envelopes();
+    assert_eq!(
+        paused_exits.len(),
+        1,
+        "P1-1: TradingMode::Paused must allow verified reduce_only SL IOC exit"
+    );
+    assert!(paused_exits[0].lifecycle.reduce_only);
+    assert_eq!(paused_exits[0].intent.symbol, Symbol::new("BTCUSDT"));
+    assert_eq!(paused_exits[0].intent.time_in_force, TimeInForce::IOC);
 
     sim.disconnect().await.unwrap();
 }

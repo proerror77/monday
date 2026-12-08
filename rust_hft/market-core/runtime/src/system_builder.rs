@@ -421,8 +421,24 @@ impl SystemBuilder {
 
             // 創建 OMS 核心實例
             let oms = OmsCore::new();
-            // 創建 Portfolio 核心實例
-            let portfolio = Portfolio::new();
+            // 創建 Portfolio 核心實例（若風險配置指定正數 starting_balance，初始化對齊現金餘額，避免首單觸發 100% 回撤熔斷）
+            let starting_balance = self
+                .config
+                .risk
+                .starting_balance
+                .filter(|bal| *bal > rust_decimal::Decimal::ZERO)
+                .or_else(|| {
+                    self.config
+                        .risk
+                        .enhanced
+                        .as_ref()
+                        .and_then(|e| e.starting_balance)
+                        .filter(|bal| *bal > rust_decimal::Decimal::ZERO)
+                });
+            let portfolio = match starting_balance {
+                Some(bal) => Portfolio::with_cash_balance(bal),
+                None => Portfolio::new(),
+            };
 
             // 包裝為 trait objects 並注入到引擎
             engine.set_order_manager(Box::new(oms));
@@ -461,8 +477,12 @@ impl SystemBuilder {
         }
         for binding in self.simulated_trade_bindings {
             assert!(
-                binding.set(engine.market_trade_sender()).is_ok(),
-                "paper trade sender is bound once"
+                binding
+                    .set(std::sync::Mutex::new(Some(
+                        engine.market_trade_sender().subscribe()
+                    )))
+                    .is_ok(),
+                "paper trade receiver is bound once"
             );
         }
         for client in self.execution_clients {
@@ -1787,6 +1807,7 @@ impl Default for SystemConfig {
                 max_drawdown_pct: 5.0,
                 starting_balance: None,
                 max_concurrent_positions: None,
+                max_pending_order_notional: None,
                 enhanced: None,
                 strategy_overrides: std::collections::HashMap::new(),
                 tokenized_securities: TokenizedSecuritiesRiskConfig::default(),

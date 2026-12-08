@@ -33,6 +33,7 @@ impl RiskManagerFactory {
             max_drawdown_pct: system_risk_config.max_drawdown_pct,
             starting_balance: system_risk_config.starting_balance,
             max_concurrent_positions: system_risk_config.max_concurrent_positions,
+            max_pending_order_notional: system_risk_config.max_pending_order_notional,
             ..Default::default()
         };
 
@@ -83,6 +84,9 @@ impl RiskManagerFactory {
             if enhanced.max_concurrent_positions.is_some() {
                 risk_config.max_concurrent_positions = enhanced.max_concurrent_positions;
             }
+            if enhanced.max_pending_order_notional.is_some() {
+                risk_config.max_pending_order_notional = enhanced.max_pending_order_notional;
+            }
             if enhanced.circuit_breaker_enabled {
                 let starting_balance = risk_config
                     .starting_balance
@@ -127,13 +131,19 @@ impl RiskManagerFactory {
             .as_ref()
             .and_then(|config| config.max_concurrent_positions)
             .or(system_risk_config.max_concurrent_positions);
+        let max_pending_order_notional = system_risk_config
+            .enhanced
+            .as_ref()
+            .and_then(|config| config.max_pending_order_notional)
+            .or(system_risk_config.max_pending_order_notional);
         let base_risk_manager: Box<dyn RiskManager> = Box::new(
             ProjectedExposureRiskManager::new(
                 base_risk_manager,
                 max_position,
                 system_risk_config.global_notional_limit,
             )
-            .with_max_concurrent_positions(max_concurrent_positions),
+            .with_max_concurrent_positions(max_concurrent_positions)
+            .with_max_pending_order_notional(max_pending_order_notional),
         );
 
         let strategy_aware = if system_risk_config.strategy_overrides.is_empty() {
@@ -322,6 +332,7 @@ mod tests {
             max_drawdown_pct: 3.5,
             starting_balance: None,
             max_concurrent_positions: None,
+            max_pending_order_notional: None,
             enhanced: None,
             strategy_overrides: HashMap::new(),
             tokenized_securities: Default::default(),
@@ -352,6 +363,7 @@ mod tests {
             max_drawdown_pct: 5.0,
             starting_balance: None,
             max_concurrent_positions: None,
+            max_pending_order_notional: None,
             enhanced: Some(enhanced_settings),
             strategy_overrides: HashMap::new(),
             tokenized_securities: Default::default(),
@@ -376,6 +388,7 @@ mod tests {
             max_drawdown_pct: 5.0,
             starting_balance: None,
             max_concurrent_positions: None,
+            max_pending_order_notional: None,
             enhanced: None,
             strategy_overrides: HashMap::new(),
             tokenized_securities: Default::default(),
@@ -421,6 +434,7 @@ mod tests {
             max_drawdown_pct: 5.0,
             starting_balance: None,
             max_concurrent_positions: None,
+            max_pending_order_notional: None,
             enhanced: None,
             strategy_overrides: HashMap::new(),
             tokenized_securities: TokenizedSecuritiesRiskConfig {
@@ -539,6 +553,8 @@ mod tests {
                             asset_class: AssetClass::TokenizedSecurity,
                             product_type: ProductType::TokenizedSecuritySpot,
                             notional: Decimal::from(950),
+                            is_passive_post_only: false,
+                            cancel_requested: false,
                         }],
                     },
                     &specs,

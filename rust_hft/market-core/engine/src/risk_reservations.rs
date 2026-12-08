@@ -54,6 +54,9 @@ pub(super) struct Valuation {
     observed_unit_price: Price,
     // Submitted metadata is valid only for this exact canonical amendment history.
     observed_revision: Option<u32>,
+    // Whether this admitted order is a passive PostOnly opening order.
+    #[serde(default)]
+    is_passive_post_only: bool,
 }
 
 impl Valuation {
@@ -112,6 +115,8 @@ impl Valuation {
             execution_price_bound,
             observed_unit_price: price,
             observed_revision: None,
+            is_passive_post_only: intent.time_in_force == hft_core::TimeInForce::PostOnly
+                && !envelope.lifecycle.reduce_only,
         };
         valuation.validate()?;
         Ok(valuation)
@@ -150,14 +155,15 @@ impl Valuation {
     }
 
     pub(super) fn add_to_view(&self, view: &mut AdmissionExposure) -> HftResult<()> {
-        self.add_remaining_to_view(view, self.quantity, self.unit_price)
+        self.add_remaining_to_view_with_cancel(view, self.quantity, self.unit_price, false)
     }
 
-    fn add_remaining_to_view(
+    fn add_remaining_to_view_with_cancel(
         &self,
         view: &mut AdmissionExposure,
         quantity: Quantity,
         price: Price,
+        cancel_requested: bool,
     ) -> HftResult<()> {
         add_gross(&mut view.account, &self.symbol, quantity, price)?;
         if quantity.0 > Decimal::ZERO {
@@ -171,6 +177,8 @@ impl Valuation {
                     .0
                     .checked_mul(price.0)
                     .ok_or_else(|| risk_error("pending exposure overflow"))?,
+                is_passive_post_only: self.is_passive_post_only,
+                cancel_requested,
             });
         }
         Ok(())
@@ -225,6 +233,7 @@ pub(super) struct RiskReservations {
     checkpoint: RiskReservationCheckpoint,
     recovery_required: bool,
     checkpoint_supplied: bool,
+    cancel_requested_orders: HashSet<OrderId>,
 }
 
 fn risk_error(message: &str) -> HftError {
@@ -286,6 +295,7 @@ impl RiskReservations {
         }
         self.checkpoint = checkpoint;
         self.checkpoint_supplied = true;
+        self.cancel_requested_orders.clear();
         Ok(())
     }
 
@@ -341,6 +351,14 @@ impl RiskReservations {
 
     pub(super) fn remove_unsent(&mut self, client_id: &str) {
         self.checkpoint.queued.remove(client_id);
+    }
+
+    pub(super) fn mark_cancel_requested(&mut self, order_ids: &[OrderId]) {
+        for order_id in order_ids {
+            if self.checkpoint.orders.contains_key(order_id) {
+                self.cancel_requested_orders.insert(order_id.clone());
+            }
+        }
     }
 
     pub(super) fn validate_new(&self, event: &ExecutionEvent) -> HftResult<()> {
@@ -458,6 +476,7 @@ impl RiskReservations {
                 } else if order.is_some_and(|order| order.status == OrderStatus::Filled) {
                     self.checkpoint.orders.remove(order_id);
                     self.checkpoint.awaiting_final_readback.remove(order_id);
+                    self.cancel_requested_orders.remove(order_id);
                 } else if self.checkpoint.orders.contains_key(order_id)
                     && order.is_some_and(|order| order.status == OrderStatus::Rejected)
                 {
@@ -465,6 +484,7 @@ impl RiskReservations {
                     self.checkpoint
                         .awaiting_final_readback
                         .insert(order_id.clone());
+                    self.cancel_requested_orders.remove(order_id);
                 } else if order.is_none() {
                     self.recovery_required = true;
                 }
@@ -477,10 +497,12 @@ impl RiskReservations {
                     {
                         self.checkpoint.orders.remove(order_id);
                         self.checkpoint.awaiting_final_readback.remove(order_id);
+                        self.cancel_requested_orders.remove(order_id);
                     } else {
                         self.checkpoint
                             .awaiting_final_readback
                             .insert(order_id.clone());
+                        self.cancel_requested_orders.remove(order_id);
                     }
                 }
             }
@@ -489,6 +511,7 @@ impl RiskReservations {
             {
                 self.checkpoint.orders.remove(order_id);
                 self.checkpoint.awaiting_final_readback.remove(order_id);
+                self.cancel_requested_orders.remove(order_id);
             }
             _ => {}
         }
@@ -545,7 +568,13 @@ impl RiskReservations {
                 let valuation = valuation
                     .ok_or_else(|| risk_error("OMS order lacks approval-time risk valuation"))?;
                 let (quantity, price) = valuation.order_exposure(order)?;
-                valuation.add_remaining_to_view(&mut view, quantity, price)?;
+                let cancel_requested = self.cancel_requested_orders.contains(id);
+                valuation.add_remaining_to_view_with_cancel(
+                    &mut view,
+                    quantity,
+                    price,
+                    cancel_requested,
+                )?;
             }
         }
         if self
@@ -596,6 +625,8 @@ impl RiskReservations {
         self.checkpoint
             .orders
             .retain(|id, _| orders.get(id).is_some_and(|order| open(order.status)));
+        self.cancel_requested_orders
+            .retain(|id| self.checkpoint.orders.contains_key(id));
         self.checkpoint.awaiting_final_readback.clear();
         self.recovery_required = false;
         Ok(())
