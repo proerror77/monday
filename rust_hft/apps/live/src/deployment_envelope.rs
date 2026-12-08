@@ -80,8 +80,79 @@ pub struct ActivationRequest {
     pub max_slippage_bps: f64,
 }
 
+pub const DEFAULT_SENTINEL_DRAWDOWN_STOP_PCT: f64 = 5.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SentinelDrawdownThresholds {
+    pub warn_pct: f64,
+    pub degrade_pct: f64,
+    pub stop_pct: f64,
+    pub emergency_pct: f64,
+}
+
+/// Resolves Sentinel drawdown thresholds from the activated runtime risk policy and optional
+/// explicit CLI override.
+///
+/// When a signed deployment is active, Sentinel aligns its stop and emergency ceilings with the
+/// signed `SystemConfig.risk` `max_drawdown_pct` (for example, `15.0%` for Strategy B v2) so
+/// default `5.0%` / `7.0%` thresholds never prematurely halt or emergency-cancel resting exits.
+/// An explicit tighter CLI override is respected, while a looser CLI value is clamped to the
+/// signed limit.
+pub fn resolve_sentinel_drawdown_thresholds(
+    config: &runtime::SystemConfig,
+    has_signed_activation: bool,
+    cli_stop_override_pct: Option<f64>,
+) -> SentinelDrawdownThresholds {
+    let valid_override = cli_stop_override_pct.filter(|v| v.is_finite() && *v > 0.0);
+    if has_signed_activation {
+        let signed_max_dd = config
+            .risk
+            .enhanced
+            .as_ref()
+            .map(|enhanced| enhanced.max_drawdown_pct)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .or_else(|| {
+                let dd = config.risk.max_drawdown_pct;
+                (dd.is_finite() && dd > 0.0).then_some(dd)
+            });
+        if let Some(signed_dd) = signed_max_dd {
+            if let Some(cli_stop) = valid_override {
+                if cli_stop < signed_dd {
+                    return SentinelDrawdownThresholds {
+                        warn_pct: cli_stop * 0.4,
+                        degrade_pct: cli_stop * 0.6,
+                        stop_pct: cli_stop,
+                        emergency_pct: (cli_stop * 1.4).min(signed_dd),
+                    };
+                }
+            }
+            return SentinelDrawdownThresholds {
+                warn_pct: signed_dd * 0.4,
+                degrade_pct: signed_dd * 0.8,
+                stop_pct: signed_dd,
+                emergency_pct: signed_dd,
+            };
+        }
+    }
+    let stop_pct = valid_override.unwrap_or(DEFAULT_SENTINEL_DRAWDOWN_STOP_PCT);
+    SentinelDrawdownThresholds {
+        warn_pct: stop_pct * 0.4,
+        degrade_pct: stop_pct * 0.6,
+        stop_pct,
+        emergency_pct: stop_pct * 1.4,
+    }
+}
+
 pub trait RuntimeActivationAdapter {
     fn activate(&mut self, request: &mut ActivationRequest) -> Result<(), String>;
+
+    fn activate_at(
+        &mut self,
+        request: &mut ActivationRequest,
+        _now: DateTime<Utc>,
+    ) -> Result<(), String> {
+        self.activate(request)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -170,8 +241,12 @@ impl<'a> SystemConfigActivationAdapter<'a> {
     }
 }
 
-impl RuntimeActivationAdapter for SystemConfigActivationAdapter<'_> {
-    fn activate(&mut self, request: &mut ActivationRequest) -> Result<(), String> {
+impl SystemConfigActivationAdapter<'_> {
+    fn activate_with_timestamp(
+        &mut self,
+        request: &mut ActivationRequest,
+        init_timestamp_ms: i64,
+    ) -> Result<(), String> {
         let mut proposed = self.config.clone();
         let venue_matches = proposed
             .venues
@@ -205,7 +280,13 @@ impl RuntimeActivationAdapter for SystemConfigActivationAdapter<'_> {
                 );
             }
         }
-        apply_strategy_bundle(&mut proposed, request, &self.bundle, self.bundle_path)?;
+        apply_strategy_bundle(
+            &mut proposed,
+            request,
+            &self.bundle,
+            self.bundle_path,
+            init_timestamp_ms,
+        )?;
         request.market = match &self.bundle.artifact {
             RuntimeArtifact::CexFourStage { strategy } => {
                 Some(strategy.market.as_str().to_string())
@@ -217,6 +298,22 @@ impl RuntimeActivationAdapter for SystemConfigActivationAdapter<'_> {
         *self.config = proposed;
         self.applied_modes.push(request.mode);
         Ok(())
+    }
+}
+
+impl RuntimeActivationAdapter for SystemConfigActivationAdapter<'_> {
+    fn activate(&mut self, request: &mut ActivationRequest) -> Result<(), String> {
+        let now_ms = i64::try_from(hft_core::now_micros() / 1_000)
+            .map_err(|_| "runtime startup clock overflowed i64 milliseconds".to_string())?;
+        self.activate_with_timestamp(request, now_ms)
+    }
+
+    fn activate_at(
+        &mut self,
+        request: &mut ActivationRequest,
+        now: DateTime<Utc>,
+    ) -> Result<(), String> {
+        self.activate_with_timestamp(request, now.timestamp_millis())
     }
 }
 
@@ -273,6 +370,7 @@ fn apply_strategy_bundle(
     request: &mut ActivationRequest,
     bundle: &RuntimeBundle,
     bundle_path: &Path,
+    init_timestamp_ms: i64,
 ) -> Result<(), String> {
     bundle.validate().map_err(|error| error.to_string())?;
     if bundle.bundle_id != request.bundle_id
@@ -456,7 +554,12 @@ fn apply_strategy_bundle(
             ActivationArtifact::FrozenModel | ActivationArtifact::GbdtWick,
             RuntimeArtifact::GbdtWick { strategy },
         ) => {
-            gbdt_wick_execution_contract(config, request, strategy)?;
+            if init_timestamp_ms <= 0 {
+                return Err(
+                    "GBDT wick deployment requires a positive UTC startup timestamp".to_string(),
+                );
+            }
+            gbdt_wick_execution_contract(config, request, strategy, total_notional)?;
             request.artifact = ActivationArtifact::GbdtWick;
             let gbdt_symbols = strategy
                 .symbols
@@ -493,7 +596,7 @@ fn apply_strategy_bundle(
                         target_venue: hft_core::VenueId::BYBIT_LINEAR,
                         clock_interval_micros: None,
                         state_path: strategy.state_path.clone(),
-                        init_timestamp_ms: 0,
+                        init_timestamp_ms,
                     },
                 },
                 vec![strategy_name.clone()],
@@ -628,6 +731,7 @@ fn gbdt_wick_execution_contract(
     config: &mut runtime::SystemConfig,
     request: &ActivationRequest,
     strategy: &RuntimeGbdtWickStrategy,
+    symbol_notional: rust_decimal::Decimal,
 ) -> Result<(), String> {
     if !matches!(request.mode, ActivationMode::Paper | ActivationMode::Shadow) {
         return Err("GBDT wick strategy is limited to Bybit Linear Paper/Shadow".to_string());
@@ -748,13 +852,20 @@ fn gbdt_wick_execution_contract(
         "daily_kill_switch_usd",
         strategy.starting_balance_usd * (strategy.daily_kill_switch_pct.abs() / 100.0),
     )?;
+    // Separate passive resting PostOnly bid budget (up to 36 symbols * slot notional = $9,000)
+    // from filled-position caps (max_concurrent = 4, global_notional_limit = $1,000).
+    let passive_bid_budget = symbol_notional
+        .checked_mul(rust_decimal::Decimal::from(strategy.symbols.len()))
+        .ok_or_else(|| "GBDT wick passive pending order notional overflowed".to_string())?;
     config.risk.starting_balance = Some(starting_balance);
     config.risk.max_concurrent_positions = Some(strategy.max_concurrent);
+    config.risk.max_pending_order_notional = Some(passive_bid_budget);
     config.risk.max_daily_loss = daily_kill_loss_usd;
     config.risk.max_drawdown_pct = strategy.emergency_max_dd_halt_pct;
     let enhanced = config.risk.enhanced.get_or_insert_with(Default::default);
     enhanced.starting_balance = Some(starting_balance);
     enhanced.max_concurrent_positions = Some(strategy.max_concurrent);
+    enhanced.max_pending_order_notional = Some(passive_bid_budget);
     enhanced.cb_recovery_time_minutes = strategy.cb_cooldown_minutes;
     enhanced.max_daily_loss = daily_kill_loss_usd;
     enhanced.max_drawdown_pct = strategy.emergency_max_dd_halt_pct;
@@ -1150,7 +1261,7 @@ impl<'a, A: RuntimeActivationAdapter> DeploymentIntake<'a, A> {
             reason: None,
             recorded_at: now,
         })?;
-        if let Err(error) = self.adapter.activate(&mut request) {
+        if let Err(error) = self.adapter.activate_at(&mut request, now) {
             self.audit.append(&RuntimeAuditEvent {
                 deployment_id: request.deployment_id.clone(),
                 phase: "configuration".to_string(),

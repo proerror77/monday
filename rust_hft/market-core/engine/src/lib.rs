@@ -2334,31 +2334,30 @@ impl Engine {
         if !self.risk_reservations.is_ready() {
             self.pause_trading();
         }
-        if let Some(order_update) = order_update {
+        let completed_event = order_update.and_then(|order_update| {
             debug!("訂單狀態更新: {:?}", order_update);
-            if order_update.status == ports::OrderStatus::Filled
-                && order_update.previous_status != ports::OrderStatus::Filled
-            {
-                let completed_event = ExecutionEvent::OrderCompleted {
-                    order_id: order_update.order_id.clone(),
-                    final_price: order_update.avg_price.unwrap_or(hft_core::Price::zero()),
-                    total_filled: order_update.cum_qty,
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "engine OrderCompleted event wall-clock boundary"
-                    )]
-                    timestamp: std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_micros() as u64,
-                };
-                info!(
-                    "生成 OrderCompleted 事件: order_id={}, final_price={:?}, total_filled={}",
-                    order_update.order_id.0, order_update.avg_price, order_update.cum_qty.0
-                );
-                self.handle_execution_event(&completed_event)?;
-            }
-        }
+            (order_update.status == ports::OrderStatus::Filled
+                && order_update.previous_status != ports::OrderStatus::Filled)
+                .then(|| {
+                    info!(
+                        "生成 OrderCompleted 事件: order_id={}, final_price={:?}, total_filled={}",
+                        order_update.order_id.0, order_update.avg_price, order_update.cum_qty.0
+                    );
+                    ExecutionEvent::OrderCompleted {
+                        order_id: order_update.order_id,
+                        final_price: order_update.avg_price.unwrap_or(hft_core::Price::zero()),
+                        total_filled: order_update.cum_qty,
+                        #[expect(
+                            clippy::disallowed_methods,
+                            reason = "engine OrderCompleted event wall-clock boundary"
+                        )]
+                        timestamp: std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_micros() as u64,
+                    }
+                })
+        });
 
         match event {
             ExecutionEvent::OrderAck {
@@ -2479,6 +2478,12 @@ impl Engine {
         }
         for (strategy_idx, cancels) in strategy_cancels {
             self.dispatch_strategy_cancel_requests(strategy_idx, cancels);
+        }
+
+        // Emit synthesized OrderCompleted strictly AFTER the triggering Fill has been broadcast
+        // and observed by attribution, risk, and strategy consumers.
+        if let Some(completed_event) = completed_event {
+            self.handle_execution_event(&completed_event)?;
         }
 
         Ok(())
@@ -4597,6 +4602,62 @@ mod tests {
             .to_string()
             .contains("changed canonical account identity"));
         assert_eq!(engine.order_account_map.get(&order_id), Some(&canonical));
+        assert!(broadcasts.try_recv().is_err());
+    }
+
+    #[test]
+    fn full_fill_broadcasts_fill_before_synthesized_order_completed() {
+        let mut engine = Engine::new(EngineConfig::default());
+        engine.set_order_manager(Box::new(oms_core::OmsCore::new()));
+        engine.set_portfolio_manager(Box::new(portfolio_core::Portfolio::with_cash_balance(
+            rust_decimal::Decimal::from(1_000),
+        )));
+        let mut broadcasts = engine.subscribe_execution_events();
+        let order_id = hft_core::OrderId("full-fill-order".to_string());
+        engine
+            .handle_execution_event(&ExecutionEvent::OrderNew {
+                order_id: order_id.clone(),
+                client_order_id: Some("client-full-fill".to_string()),
+                account_id: Some(hft_core::AccountId("paper-account".to_string())),
+                symbol: Symbol::new("BTCUSDT"),
+                side: hft_core::Side::Buy,
+                quantity: Quantity::from_f64(2.5).unwrap(),
+                requested_price: Some(Price::from_f64(98.0).unwrap()),
+                arrival_price: None,
+                timestamp: 1,
+                venue: Some(VenueId::BYBIT_LINEAR),
+                strategy_id: "bundle-strategy-b-v2".to_string(),
+            })
+            .expect("order registration");
+        assert!(matches!(
+            broadcasts.try_recv().expect("OrderNew broadcast"),
+            ExecutionEvent::OrderNew { .. }
+        ));
+
+        engine
+            .handle_execution_event(&ExecutionEvent::Fill {
+                order_id: order_id.clone(),
+                price: Price::from_f64(98.0).unwrap(),
+                quantity: Quantity::from_f64(2.5).unwrap(),
+                timestamp: 2,
+                fill_id: "full-fill-1".to_string(),
+            })
+            .expect("full fill");
+
+        assert!(
+            matches!(
+                broadcasts.try_recv().expect("Fill broadcast first"),
+                ExecutionEvent::Fill { order_id: id, .. } if id == order_id
+            ),
+            "Fill must be broadcast BEFORE synthesized OrderCompleted"
+        );
+        assert!(
+            matches!(
+                broadcasts.try_recv().expect("OrderCompleted broadcast second"),
+                ExecutionEvent::OrderCompleted { order_id: id, .. } if id == order_id
+            ),
+            "synthesized OrderCompleted must follow Fill"
+        );
         assert!(broadcasts.try_recv().is_err());
     }
 
