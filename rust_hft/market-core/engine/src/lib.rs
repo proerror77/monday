@@ -2450,8 +2450,8 @@ impl Engine {
                     | ExecutionEvent::FeeCharged { .. }
                     | ExecutionEvent::BalanceUpdate { .. }
             ) {
-                let realized_pnl_delta = prev_realized_pnl
-                    .map_or(Decimal::ZERO, |prev| account.realized_pnl - prev);
+                let realized_pnl_delta =
+                    prev_realized_pnl.map_or(Decimal::ZERO, |prev| account.realized_pnl - prev);
                 let event_ts = Self::execution_event_timestamp(event);
                 risk_manager.on_account_update(&account, realized_pnl_delta, event_ts);
             }
@@ -5128,10 +5128,11 @@ mod tests {
                 realized_pnl_delta: Decimal,
                 timestamp: Timestamp,
             ) {
-                self.updates
-                    .lock()
-                    .unwrap()
-                    .push((account.equity(), realized_pnl_delta, timestamp));
+                self.updates.lock().unwrap().push((
+                    account.equity(),
+                    realized_pnl_delta,
+                    timestamp,
+                ));
             }
             fn emergency_stop(&mut self) -> Result<(), HftError> {
                 Ok(())
@@ -5221,10 +5222,7 @@ mod tests {
         let recorded = updates.lock().unwrap().clone();
         assert_eq!(recorded.len(), 2);
         assert_eq!(recorded[0], (Decimal::from(1_000), Decimal::ZERO, 2000));
-        assert_eq!(
-            recorded[1],
-            (Decimal::from(980), Decimal::from(-20), 4000)
-        );
+        assert_eq!(recorded[1], (Decimal::from(980), Decimal::from(-20), 4000));
     }
 
     #[test]
