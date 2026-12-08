@@ -393,6 +393,37 @@ pub fn plan_rest_kline_pagination_end_ms(earliest_open_ms: Option<u64>) -> Optio
     earliest_open_ms.filter(|ms| *ms > 0).map(|ms| ms - 1)
 }
 
+pub fn plan_tail_catchup_bars(
+    warmup_cutoff_minute_open_ms: u64,
+    post_subscribe_minute_open_ms: u64,
+) -> usize {
+    if post_subscribe_minute_open_ms <= warmup_cutoff_minute_open_ms {
+        return 0;
+    }
+    let crossed_minutes =
+        (post_subscribe_minute_open_ms - warmup_cutoff_minute_open_ms) / MINUTE_MS;
+    usize::try_from(crossed_minutes.saturating_add(1))
+        .unwrap_or(10)
+        .clamp(2, 60)
+}
+
+pub fn filter_dedup_kline_bar(
+    last_emitted_open_us: &mut HashMap<Symbol, u64>,
+    bar: AggregatedBar,
+) -> Option<AggregatedBar> {
+    if bar.interval_ms != MINUTE_MS {
+        return Some(bar);
+    }
+    if last_emitted_open_us
+        .get(&bar.symbol)
+        .is_some_and(|&prev| bar.open_time <= prev)
+    {
+        return None;
+    }
+    last_emitted_open_us.insert(bar.symbol.clone(), bar.open_time);
+    Some(bar)
+}
+
 async fn fetch_symbol_warmup_bars(
     http: &reqwest::Client,
     rest_base: &str,
@@ -865,7 +896,12 @@ impl MarketStream for BybitMarketStream {
         let task_generation = Arc::clone(&generation);
 
         tokio::spawn(async move {
+            let mut last_emitted_kline_open_us: HashMap<Symbol, u64> = HashMap::new();
+            let mut warmup_cutoff_minute_open_ms: Option<u64> = None;
+            let mut pending_tail_catchup = false;
             if warmup_kline_1m_bars > 0 {
+                let cutoff_ms = ((hft_core::now_micros() / 1000) / MINUTE_MS) * MINUTE_MS;
+                warmup_cutoff_minute_open_ms = Some(cutoff_ms);
                 match fetch_all_warmup_bars(
                     rest_url.clone(),
                     category,
@@ -883,6 +919,11 @@ impl MarketStream for BybitMarketStream {
                         );
                         let gen = task_generation.load(Ordering::Acquire);
                         for bar in warmup_bars {
+                            let Some(bar) =
+                                filter_dedup_kline_bar(&mut last_emitted_kline_open_us, bar)
+                            else {
+                                continue;
+                            };
                             let queued = QueuedMarketEvent {
                                 generation: gen,
                                 event: TrackedMarketEvent::from_snapshot_completion(
@@ -893,6 +934,7 @@ impl MarketStream for BybitMarketStream {
                                 return;
                             }
                         }
+                        pending_tail_catchup = true;
                     }
                     Err(error) => {
                         error!("Bybit REST kline warmup failed: {}", error);
@@ -941,6 +983,63 @@ impl MarketStream for BybitMarketStream {
                             invalidation_reason = "Bybit subscription write failed".to_string();
                             invalidation_error = Some(HftError::Network(error.to_string()));
                         } else {
+                            if pending_tail_catchup {
+                                if let Some(cutoff_ms) = warmup_cutoff_minute_open_ms {
+                                    let post_subscribe_minute_open_ms =
+                                        ((hft_core::now_micros() / 1000) / MINUTE_MS) * MINUTE_MS;
+                                    let tail_bars = plan_tail_catchup_bars(
+                                        cutoff_ms,
+                                        post_subscribe_minute_open_ms,
+                                    );
+                                    if tail_bars > 0 {
+                                        match fetch_all_warmup_bars(
+                                            rest_url.clone(),
+                                            category,
+                                            symbols.clone(),
+                                            tail_bars,
+                                        )
+                                        .await
+                                        {
+                                            Ok(catchup_bars) => {
+                                                let gen = task_generation.load(Ordering::Acquire);
+                                                let mut emitted_catchup = 0usize;
+                                                for bar in catchup_bars {
+                                                    let Some(bar) = filter_dedup_kline_bar(
+                                                        &mut last_emitted_kline_open_us,
+                                                        bar,
+                                                    ) else {
+                                                        continue;
+                                                    };
+                                                    let queued = QueuedMarketEvent {
+                                                        generation: gen,
+                                                        event: TrackedMarketEvent::from_snapshot_completion(
+                                                            MarketEvent::Bar(bar),
+                                                        ),
+                                                    };
+                                                    if tx.send(queued).await.is_err() {
+                                                        return;
+                                                    }
+                                                    emitted_catchup += 1;
+                                                }
+                                                info!(
+                                                    venue = %venue_id,
+                                                    tail_bars,
+                                                    emitted_catchup,
+                                                    "Bybit REST tail catch-up bridged UTC minute boundary across warmup/WS handoff"
+                                                );
+                                            }
+                                            Err(error) => {
+                                                warn!(
+                                                    venue = %venue_id,
+                                                    %error,
+                                                    "Bybit REST tail catch-up failed after WS subscribe"
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                pending_tail_catchup = false;
+                            }
                             connected.store(true, Ordering::Release);
                             last_heartbeat.store(hft_core::now_micros(), Ordering::Release);
                             let live_since = tokio::time::Instant::now();
@@ -992,6 +1091,18 @@ impl MarketStream for BybitMarketStream {
                                                     attempts = 0;
                                                 }
                                                 for event in events {
+                                                    let event = match event {
+                                                        MarketEvent::Bar(bar) => {
+                                                            let Some(bar) = filter_dedup_kline_bar(
+                                                                &mut last_emitted_kline_open_us,
+                                                                bar,
+                                                            ) else {
+                                                                continue;
+                                                            };
+                                                            MarketEvent::Bar(bar)
+                                                        }
+                                                        other => other,
+                                                    };
                                                     let mut tracker = LatencyTracker::from_userspace_websocket_message_delivery(
                                                         metrics.received_at_us,
                                                     );
@@ -1656,5 +1767,45 @@ mod tests {
 
         let stream = BybitMarketStream::new().with_linear().with_kline_1m(true);
         assert_eq!(stream.trade_stream_mode(), TradeStreamMode::None);
+    }
+
+    #[test]
+    fn tail_catchup_bridges_utc_minute_boundary_and_deduplicates_bars() {
+        let m0 = 1_765_152_000_000u64;
+        assert_eq!(plan_tail_catchup_bars(m0, m0), 0);
+        assert_eq!(plan_tail_catchup_bars(m0, m0 + MINUTE_MS), 2);
+        assert_eq!(plan_tail_catchup_bars(m0, m0 + 3 * MINUTE_MS), 4);
+        assert_eq!(plan_tail_catchup_bars(m0, m0 + 200 * MINUTE_MS), 60);
+
+        let make_bar = |sym: &str, open_ms: u64| AggregatedBar {
+            symbol: Symbol::new(sym),
+            interval_ms: MINUTE_MS,
+            open_time: open_ms * 1000,
+            close_time: (open_ms + MINUTE_MS) * 1000,
+            open: Price(Decimal::from(100)),
+            high: Price(Decimal::from(101)),
+            low: Price(Decimal::from(99)),
+            close: Price(Decimal::from(100)),
+            volume: Quantity(Decimal::from(10)),
+            quote_volume: Some(Decimal::from(1000)),
+            trade_count: 0,
+            source_venue: Some(VenueId::BYBIT_LINEAR),
+            timestamps: Default::default(),
+        };
+
+        let mut seen = HashMap::new();
+        // Warmup emits m0 for BTCUSDT and ETHUSDT.
+        assert!(filter_dedup_kline_bar(&mut seen, make_bar("BTCUSDT", m0)).is_some());
+        assert!(filter_dedup_kline_bar(&mut seen, make_bar("ETHUSDT", m0)).is_some());
+        // Tail catch-up overlaps m0 (deduped) and bridges m1 (forwarded!).
+        assert!(filter_dedup_kline_bar(&mut seen, make_bar("BTCUSDT", m0)).is_none());
+        assert!(filter_dedup_kline_bar(&mut seen, make_bar("BTCUSDT", m0 + MINUTE_MS)).is_some());
+        // Live WS overlaps m1 (deduped) and forwards m2.
+        assert!(filter_dedup_kline_bar(&mut seen, make_bar("BTCUSDT", m0 + MINUTE_MS)).is_none());
+        assert!(
+            filter_dedup_kline_bar(&mut seen, make_bar("BTCUSDT", m0 + 2 * MINUTE_MS)).is_some()
+        );
+        // ETHUSDT independent tracking still accepts m1.
+        assert!(filter_dedup_kline_bar(&mut seen, make_bar("ETHUSDT", m0 + MINUTE_MS)).is_some());
     }
 }

@@ -36,7 +36,8 @@ const DEFAULT_FILL_DELAY_MS: u64 = 50;
 const DEFAULT_EVENT_QUEUE_CAPACITY: usize = 4096;
 const MAX_OPEN_ORDERS: usize = 4096;
 pub(super) type MarketBinding = Arc<OnceLock<Arc<dyn snapshot::SnapshotReader<MarketView>>>>;
-pub(super) type TradeBinding = Arc<OnceLock<broadcast::Sender<ports::Trade>>>;
+pub(super) type TradeBinding =
+    Arc<OnceLock<std::sync::Mutex<Option<broadcast::Receiver<ports::Trade>>>>>;
 
 /// Opt-in Bybit-faithful trade-through paper execution configuration (D2).
 /// When unset (`None`), `SimulatedExecutionClient` preserves existing L2 `BookBudget` matching.
@@ -89,6 +90,7 @@ impl Default for TradeThroughPaperConfig {
 struct PendingOrder {
     order: OpenOrder,
     tif: TimeInForce,
+    reduce_only: bool,
     ordinal: u64,
     eligible_at: Instant,
     activated: bool,
@@ -100,6 +102,47 @@ struct PendingOrder {
 struct PaperState {
     orders: HashMap<OrderId, PendingOrder>,
     books: HashMap<Symbol, BookBudget>,
+    positions: HashMap<Symbol, Decimal>,
+}
+
+fn apply_position_fill(
+    positions: &mut HashMap<Symbol, Decimal>,
+    symbol: &Symbol,
+    side: hft_core::Side,
+    qty: Decimal,
+) {
+    if qty <= Decimal::ZERO {
+        return;
+    }
+    let delta = match side {
+        hft_core::Side::Buy => qty,
+        hft_core::Side::Sell => -qty,
+    };
+    let next = positions.get(symbol).copied().unwrap_or(Decimal::ZERO) + delta;
+    if next.is_zero() {
+        positions.remove(symbol);
+    } else {
+        positions.insert(symbol.clone(), next);
+    }
+}
+
+fn reduce_only_allowed_qty(
+    positions: &HashMap<Symbol, Decimal>,
+    symbol: &Symbol,
+    side: hft_core::Side,
+    requested: Decimal,
+) -> Decimal {
+    if requested <= Decimal::ZERO {
+        return Decimal::ZERO;
+    }
+    let current = positions.get(symbol).copied().unwrap_or(Decimal::ZERO);
+    if current > Decimal::ZERO && side == hft_core::Side::Sell {
+        requested.min(current)
+    } else if current < Decimal::ZERO && side == hft_core::Side::Buy {
+        requested.min(current.abs())
+    } else {
+        Decimal::ZERO
+    }
 }
 
 pub struct SimulatedExecutionClient {
@@ -115,6 +158,7 @@ pub struct SimulatedExecutionClient {
     matcher: Option<JoinHandle<()>>,
     fill_delay_ms: u64,
     trade_through: Option<TradeThroughPaperConfig>,
+    trade_stream_closed_count: Arc<AtomicU64>,
 }
 
 impl SimulatedExecutionClient {
@@ -137,6 +181,7 @@ impl SimulatedExecutionClient {
             matcher: None,
             fill_delay_ms: DEFAULT_FILL_DELAY_MS,
             trade_through: None,
+            trade_stream_closed_count: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -167,6 +212,32 @@ impl SimulatedExecutionClient {
 
     pub(super) fn trade_binding(&self) -> TradeBinding {
         self.trades.clone()
+    }
+
+    pub fn bind_trade_receiver(&self, rx: broadcast::Receiver<ports::Trade>) -> bool {
+        self.trades
+            .set(std::sync::Mutex::new(Some(rx)))
+            .is_ok()
+    }
+
+    pub fn trade_stream_closed_count(&self) -> u64 {
+        self.trade_stream_closed_count.load(Ordering::Acquire)
+    }
+
+    pub fn is_matcher_running(&self) -> bool {
+        self.matcher
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
+    }
+
+    pub async fn simulated_position(&self, symbol: &Symbol) -> Decimal {
+        self.state
+            .lock()
+            .await
+            .positions
+            .get(symbol)
+            .copied()
+            .unwrap_or(Decimal::ZERO)
     }
 
     pub async fn tick_at(
@@ -244,17 +315,31 @@ impl SimulatedExecutionClient {
         let counter = self.id_counter.clone();
         let venue = self.venue;
         let trade_through = self.trade_through.clone();
+        let trade_stream_closed_count = self.trade_stream_closed_count.clone();
         self.matcher = Some(tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_millis(5));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let mut trade_rx = trades.get().map(broadcast::Sender::subscribe);
+            let take_trade_rx = |binding: &TradeBinding| {
+                binding
+                    .get()
+                    .and_then(|slot| slot.lock().ok())
+                    .and_then(|mut guard| guard.take())
+            };
+            let mut trade_rx = take_trade_rx(&trades);
+            let mut trade_stream_closed = false;
             loop {
+                if sender.is_closed() {
+                    break;
+                }
                 if let Some(cfg) = &trade_through {
-                    if trade_rx.is_none() {
-                        trade_rx = trades.get().map(broadcast::Sender::subscribe);
+                    if trade_rx.is_none() && !trade_stream_closed {
+                        trade_rx = take_trade_rx(&trades);
                     }
                     tokio::select! {
                         _ = interval.tick() => {
+                            if sender.is_closed() {
+                                break;
+                            }
                             let Some(reader) = market.get() else {
                                 continue;
                             };
@@ -285,8 +370,27 @@ impl SimulatedExecutionClient {
                                 None => std::future::pending::<Option<Result<ports::Trade, broadcast::error::RecvError>>>().await,
                             }
                         } => {
-                            let Some(Ok(trade)) = recv else {
-                                continue;
+                            let trade = match recv {
+                                Some(Ok(trade)) => trade,
+                                Some(Err(broadcast::error::RecvError::Lagged(skipped))) => {
+                                    tracing::warn!(
+                                        venue = %venue,
+                                        skipped,
+                                        "trade-through paper matcher lagged on trade broadcast"
+                                    );
+                                    continue;
+                                }
+                                Some(Err(broadcast::error::RecvError::Closed)) => {
+                                    tracing::info!(
+                                        venue = %venue,
+                                        "trade-through paper matcher trade broadcast closed; detaching receiver"
+                                    );
+                                    trade_rx = None;
+                                    trade_stream_closed = true;
+                                    trade_stream_closed_count.fetch_add(1, Ordering::Release);
+                                    continue;
+                                }
+                                None => continue,
                             };
                             if trade.source_venue.is_some_and(|v| v != venue) {
                                 continue;
@@ -315,6 +419,9 @@ impl SimulatedExecutionClient {
                     }
                 } else {
                     interval.tick().await;
+                    if sender.is_closed() {
+                        break;
+                    }
                     let Some(reader) = market.get() else {
                         continue;
                     };
@@ -406,6 +513,30 @@ fn match_orders(
             continue;
         }
         let symbol = pending.order.symbol.clone();
+        let effective_remaining = if pending.reduce_only {
+            let allowed = reduce_only_allowed_qty(
+                &state.positions,
+                &symbol,
+                pending.order.side,
+                pending.order.remaining_quantity.0,
+            );
+            if allowed <= Decimal::ZERO {
+                let mut permits = reserve_events(sender, dropped, 1)?;
+                state.orders.remove(&id);
+                permits.next().unwrap().send(ExecutionEvent::OrderReject {
+                    order_id: id,
+                    reason: "reduce_only order rejected: no opposing simulated position"
+                        .to_string(),
+                    timestamp: now,
+                });
+                continue;
+            }
+            Quantity(allowed)
+        } else {
+            pending.order.remaining_quantity
+        };
+        let reduce_only_clamped =
+            pending.reduce_only && effective_remaining.0 < pending.order.remaining_quantity.0;
         let mut budget = state.books.get(&symbol).cloned().unwrap_or_default();
         let observed = view
             .get_orderbook(&VenueSymbol::new(venue, symbol.clone()))
@@ -418,7 +549,7 @@ fn match_orders(
                     pending.order.side,
                     pending.order.order_type,
                     pending.order.price,
-                    pending.order.remaining_quantity,
+                    effective_remaining,
                 )
                 .into_iter()
                 .map(|fill| (fill.price, fill.quantity))
@@ -434,7 +565,9 @@ fn match_orders(
         let total: Decimal = fills.iter().map(|(_, quantity)| quantity.0).sum();
         let completed = total == pending.order.remaining_quantity.0;
         let canceled = !completed
-            && (pending.tif != TimeInForce::GTC || pending.order.order_type == OrderType::Market);
+            && (pending.tif != TimeInForce::GTC
+                || pending.order.order_type == OrderType::Market
+                || (reduce_only_clamped && total == effective_remaining.0));
         let count = fills.len() + usize::from(completed || canceled);
         if count == 0 {
             if observed {
@@ -446,6 +579,7 @@ fn match_orders(
         let mut pending = state.orders[&id].clone();
         let mut events = Vec::with_capacity(count);
         for (price, quantity) in fills {
+            apply_position_fill(&mut state.positions, &symbol, pending.order.side, quantity.0);
             pending.order.filled_quantity.0 += quantity.0;
             pending.order.remaining_quantity.0 -= quantity.0;
             pending.filled_notional = price
@@ -606,7 +740,28 @@ fn match_trade_through_orders(
                     }
                 });
                 if let Some(exec_px) = fill_px {
-                    let qty = pending.order.remaining_quantity;
+                    let requested_qty = pending.order.remaining_quantity;
+                    let (qty, clamped) = if pending.reduce_only {
+                        let allowed = reduce_only_allowed_qty(
+                            &state.positions,
+                            &pending.order.symbol,
+                            pending.order.side,
+                            requested_qty.0,
+                        );
+                        if allowed <= Decimal::ZERO {
+                            let mut permits = reserve_events(ctx.sender, ctx.dropped, 1)?;
+                            state.orders.remove(&id);
+                            permits.next().unwrap().send(ExecutionEvent::OrderReject {
+                                order_id: id,
+                                reason: "reduce_only IOC order rejected: no opposing simulated position".to_string(),
+                                timestamp: now,
+                            });
+                            continue;
+                        }
+                        (Quantity(allowed), allowed < requested_qty.0)
+                    } else {
+                        (requested_qty, false)
+                    };
                     let notional = exec_px.0 * qty.0;
                     let fee = compute_fee_usd(notional, cfg.taker_fee_bps);
                     let fill_id = format!(
@@ -632,12 +787,25 @@ fn match_trade_through_orders(
                             fill_id,
                         });
                     }
-                    events.push(ExecutionEvent::OrderCompleted {
-                        order_id: id.clone(),
-                        final_price: exec_px,
-                        total_filled: qty,
-                        timestamp: now,
-                    });
+                    if clamped {
+                        events.push(ExecutionEvent::OrderCanceled {
+                            order_id: id.clone(),
+                            timestamp: now,
+                        });
+                    } else {
+                        events.push(ExecutionEvent::OrderCompleted {
+                            order_id: id.clone(),
+                            final_price: exec_px,
+                            total_filled: qty,
+                            timestamp: now,
+                        });
+                    }
+                    apply_position_fill(
+                        &mut state.positions,
+                        &pending.order.symbol,
+                        pending.order.side,
+                        qty.0,
+                    );
                     state.orders.remove(&id);
                     for (permit, event) in permits.zip(events) {
                         permit.send(event);
@@ -708,7 +876,29 @@ fn match_trade_print(
         if !traded_through {
             continue;
         }
-        let qty = pending.order.remaining_quantity;
+        let requested_qty = pending.order.remaining_quantity;
+        let (qty, clamped) = if pending.reduce_only {
+            let allowed = reduce_only_allowed_qty(
+                &state.positions,
+                &pending.order.symbol,
+                pending.order.side,
+                requested_qty.0,
+            );
+            if allowed <= Decimal::ZERO {
+                let mut permits = reserve_events(ctx.sender, ctx.dropped, 1)?;
+                state.orders.remove(&id);
+                permits.next().unwrap().send(ExecutionEvent::OrderReject {
+                    order_id: id,
+                    reason: "reduce_only resting order rejected: no opposing simulated position"
+                        .to_string(),
+                    timestamp: now,
+                });
+                continue;
+            }
+            (Quantity(allowed), allowed < requested_qty.0)
+        } else {
+            (requested_qty, false)
+        };
         let notional = limit_px.0 * qty.0;
         let fee = compute_fee_usd(notional, cfg.maker_fee_bps);
         let fill_id = format!(
@@ -734,12 +924,25 @@ fn match_trade_print(
                 fill_id,
             });
         }
-        events.push(ExecutionEvent::OrderCompleted {
-            order_id: id.clone(),
-            final_price: limit_px,
-            total_filled: qty,
-            timestamp: now,
-        });
+        if clamped {
+            events.push(ExecutionEvent::OrderCanceled {
+                order_id: id.clone(),
+                timestamp: now,
+            });
+        } else {
+            events.push(ExecutionEvent::OrderCompleted {
+                order_id: id.clone(),
+                final_price: limit_px,
+                total_filled: qty,
+                timestamp: now,
+            });
+        }
+        apply_position_fill(
+            &mut state.positions,
+            &pending.order.symbol,
+            pending.order.side,
+            qty.0,
+        );
         state.orders.remove(&id);
         for (permit, event) in permits.zip(events) {
             permit.send(event);
@@ -753,6 +956,7 @@ impl SimulatedExecutionClient {
         &mut self,
         intent: OrderIntent,
         client_order_id: Option<String>,
+        reduce_only: bool,
     ) -> HftResult<OrderId> {
         if !self.connected.load(Ordering::Acquire) || self.dropped_events() != 0 {
             return Err(HftError::Execution(
@@ -792,6 +996,34 @@ impl SimulatedExecutionClient {
         let trade_through_mode = self.trade_through.is_some();
         {
             let mut state = self.state.lock().await;
+            if reduce_only {
+                let current_pos = state
+                    .positions
+                    .get(&intent.symbol)
+                    .copied()
+                    .unwrap_or(Decimal::ZERO);
+                let allowed = reduce_only_allowed_qty(
+                    &state.positions,
+                    &intent.symbol,
+                    intent.side,
+                    intent.quantity.0,
+                );
+                if allowed <= Decimal::ZERO {
+                    return Err(HftError::InvalidOrder(format!(
+                        "reduce_only order rejected for {}: live simulated position is {}",
+                        intent.symbol.as_str(),
+                        current_pos
+                    )));
+                }
+                if intent.quantity.0 > current_pos.abs() {
+                    return Err(HftError::InvalidOrder(format!(
+                        "reduce_only order qty {} exceeds simulated position {} for {}",
+                        intent.quantity.0,
+                        current_pos.abs(),
+                        intent.symbol.as_str()
+                    )));
+                }
+            }
             if state.orders.len() >= MAX_OPEN_ORDERS
                 || (!state.books.contains_key(&intent.symbol)
                     && state.books.len() >= MAX_OPEN_ORDERS)
@@ -845,6 +1077,7 @@ impl SimulatedExecutionClient {
                         updated_at: now,
                     },
                     tif: intent.time_in_force,
+                    reduce_only,
                     ordinal,
                     eligible_at: Instant::now() + Duration::from_millis(self.fill_delay_ms),
                     activated: !trade_through_mode,
@@ -864,7 +1097,7 @@ impl SimulatedExecutionClient {
 #[async_trait]
 impl ExecutionClient for SimulatedExecutionClient {
     async fn place_order(&mut self, intent: OrderIntent) -> HftResult<OrderId> {
-        self.place_order_inner(intent, None).await
+        self.place_order_inner(intent, None, false).await
     }
 
     async fn place_order_envelope(
@@ -879,6 +1112,7 @@ impl ExecutionClient for SimulatedExecutionClient {
         self.place_order_inner(
             envelope.intent.clone(),
             (!envelope.client_order_id.is_empty()).then(|| envelope.client_order_id.clone()),
+            envelope.lifecycle.reduce_only,
         )
         .await
     }
@@ -1815,5 +2049,171 @@ mod tests {
             miss_evs.as_slice(),
             [ExecutionEvent::OrderCanceled { order_id, .. }] if *order_id == miss_id
         ));
+    }
+
+    #[tokio::test]
+    async fn trade_through_reduce_only_guard_prevents_cancel_race_short_flip() {
+        let mut client = SimulatedExecutionClient::with_trade_through_paper(
+            VenueId::BYBIT_LINEAR,
+            TradeThroughPaperConfig {
+                fill_delay_ms: 100,
+                cancel_delay_ms: 250,
+                ..Default::default()
+            },
+        );
+        let now = hft_core::now_micros();
+        let view = linear_book_view(99, 100, 1, now);
+        assert!(client
+            .market
+            .set(Arc::new(snapshot::ArcSwapPublisher::new(view.clone())))
+            .is_ok());
+        client.connected.store(true, Ordering::Release);
+
+        let make_envelope = |side: Side, price: Decimal, qty: Decimal, tif: TimeInForce, reduce_only: bool| {
+            let mut lifecycle = ports::OrderIntentLifecycle::new(now, u64::MAX);
+            lifecycle.reduce_only = reduce_only;
+            lifecycle.max_latency_us = Some(60_000_000);
+            lifecycle.max_slippage_bps = Some(250);
+            lifecycle.max_order_notional = Some(Decimal::from(1_000));
+            lifecycle.max_order_quantity = Some(Decimal::from(100));
+            let ref_px = match side {
+                Side::Buy => Decimal::from(100),
+                Side::Sell => Decimal::from(99),
+            };
+            let mut env =
+                ports::OrderIntentEnvelope::new(linear_intent(side, price, qty, tif), lifecycle);
+            env.price_reference = Some(ports::ExecutionPriceReference {
+                venue: VenueId::BYBIT_LINEAR,
+                symbol: Symbol::new("BTCUSDT"),
+                side,
+                price: Price(ref_px),
+                book_sequence: 1,
+                received_at: hft_core::LocalReceiveTimestamp::new(now),
+            });
+            env
+        };
+
+        // 1. Reduce-only SELL on flat simulated position must be rejected cleanly at placement.
+        let flat_ro = make_envelope(Side::Sell, Decimal::from(98), Decimal::from(2), TimeInForce::IOC, true);
+        assert!(client.place_order_envelope(&flat_ro).await.is_err());
+
+        // 2. Fill a LONG 2.0 entry bid at 98.0 via strict trade-through at 97.99.
+        let t0 = Instant::now();
+        let entry_env = make_envelope(Side::Buy, Decimal::from(98), Decimal::from(2), TimeInForce::PostOnly, false);
+        client.place_order_envelope(&entry_env).await.unwrap();
+        if let Some(task) = client.matcher.take() {
+            task.abort();
+        }
+        events(&client).await;
+        client
+            .process_trade_at(
+                &make_trade(Decimal::new(9799, 2), now + 150_000),
+                &view,
+                t0 + Duration::from_millis(150),
+                now + 150_000,
+            )
+            .await
+            .unwrap();
+        events(&client).await;
+        assert_eq!(
+            client.simulated_position(&Symbol::new("BTCUSDT")).await,
+            Decimal::from(2)
+        );
+
+        // 3. Place resting reduce-only TP SELL (qty=2 @ 100) AND simultaneously an in-flight
+        //    reduce-only IOC SELL (qty=2 @ 97) simulating a cancel race before TP fills.
+        let t1 = Instant::now();
+        let tp_env = make_envelope(Side::Sell, Decimal::from(100), Decimal::from(2), TimeInForce::PostOnly, true);
+        let tp_id = client.place_order_envelope(&tp_env).await.unwrap();
+        let ioc_env = make_envelope(Side::Sell, Decimal::from(97), Decimal::from(2), TimeInForce::IOC, true);
+        let ioc_id = client.place_order_envelope(&ioc_env).await.unwrap();
+        if let Some(task) = client.matcher.take() {
+            task.abort();
+        }
+        events(&client).await;
+
+        // Activate TP first (make IOC eligible later to test TP filling before IOC executes).
+        {
+            let mut st = client.state.lock().await;
+            st.orders.get_mut(&ioc_id).unwrap().eligible_at = t1 + Duration::from_millis(200);
+        }
+        // Cancel TP with 250ms cancel delay; before cancel takes effect, trade prints 100.05 -> TP fills!
+        client.cancel_order(&tp_id).await.unwrap();
+        client
+            .process_trade_at(
+                &make_trade(Decimal::new(10005, 2), now + 300_000),
+                &view,
+                t1 + Duration::from_millis(150),
+                now + 300_000,
+            )
+            .await
+            .unwrap();
+        let tp_evs = events(&client).await;
+        assert!(tp_evs.iter().any(|e| matches!(e, ExecutionEvent::Fill { order_id, .. } if *order_id == tp_id)));
+        assert_eq!(
+            client.simulated_position(&Symbol::new("BTCUSDT")).await,
+            Decimal::ZERO
+        );
+
+        // Now IOC SELL becomes eligible while simulated position is already 0 -> MUST emit OrderReject
+        // and NEVER flip short!
+        client
+            .tick_at(&view, t1 + Duration::from_millis(250), now + 400_000)
+            .await
+            .unwrap();
+        let ioc_evs = events(&client).await;
+        assert!(matches!(
+            ioc_evs.as_slice(),
+            [ExecutionEvent::OrderReject { order_id, .. }] if *order_id == ioc_id
+        ));
+        assert_eq!(
+            client.simulated_position(&Symbol::new("BTCUSDT")).await,
+            Decimal::ZERO,
+            "simulated position must never flip short on cancel-race TP + IOC"
+        );
+    }
+
+    #[tokio::test]
+    async fn trade_through_matcher_detaches_on_closed_trade_channel_without_busy_spin() {
+        let mut client = SimulatedExecutionClient::with_trade_through_paper(
+            VenueId::BYBIT_LINEAR,
+            TradeThroughPaperConfig::default(),
+        );
+        let now = hft_core::now_micros();
+        let view = linear_book_view(99, 100, 1, now);
+        assert!(client
+            .market
+            .set(Arc::new(snapshot::ArcSwapPublisher::new(view)))
+            .is_ok());
+        let (trade_tx, trade_rx) = broadcast::channel::<ports::Trade>(16);
+        assert!(client.bind_trade_receiver(trade_rx));
+        client.connected.store(true, Ordering::Release);
+        let stream = client.execution_stream().await.unwrap();
+
+        client.start_matcher();
+        assert!(client.is_matcher_running());
+
+        // Drop the broadcast sender -> RecvError::Closed must be handled ONCE (detached, zero busy-spin).
+        drop(trade_tx);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            client.trade_stream_closed_count(),
+            1,
+            "Closed trade broadcast must detach receiver cleanly without spinning"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            client.trade_stream_closed_count(),
+            1,
+            "detached trade receiver must never re-poll or busy-spin"
+        );
+
+        // Dropping the execution event receiver stops the matcher task cleanly.
+        drop(stream);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !client.is_matcher_running(),
+            "matcher task must exit cleanly once event stream consumer is dropped"
+        );
     }
 }

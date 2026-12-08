@@ -781,6 +781,8 @@ pub struct PendingRiskExposure {
     pub asset_class: AssetClass,
     pub product_type: ProductType,
     pub notional: rust_decimal::Decimal,
+    pub is_passive_post_only: bool,
+    pub cancel_requested: bool,
 }
 
 /// Admission-only views: account remains the real Portfolio snapshot; exposure includes

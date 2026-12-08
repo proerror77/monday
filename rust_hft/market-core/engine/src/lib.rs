@@ -611,7 +611,7 @@ impl Engine {
     }
 
     fn dispatch_strategy_cancel_requests(
-        &self,
+        &mut self,
         strategy_idx: usize,
         order_ids: Vec<hft_core::OrderId>,
     ) {
@@ -659,6 +659,8 @@ impl Engine {
                 }
             })
             .collect();
+        let cancel_ids: Vec<hft_core::OrderId> =
+            targets.iter().map(|t| t.order_id.clone()).collect();
         let (reply, _) = tokio::sync::oneshot::channel();
         if sender
             .send(execution_worker::ControlCommand::CancelOrders {
@@ -669,6 +671,8 @@ impl Engine {
             .is_err()
         {
             warn!("execution worker control queue is closed while dispatching strategy cancels");
+        } else {
+            self.risk_reservations.mark_cancel_requested(&cancel_ids);
         }
     }
 
@@ -1424,7 +1428,7 @@ impl Engine {
         now: hft_core::Timestamp,
         latest_book_seq: Option<u64>,
     ) -> Result<(), HftError> {
-        self.ensure_accepting_new_intents()?;
+        self.ensure_accepting_intent(envelope.lifecycle.reduce_only)?;
         self.apply_intent_execution_limits(&mut envelope.lifecycle);
         // Supplied reference fields are not runtime authority, including process-local callers.
         envelope.price_reference = self
@@ -1568,7 +1572,7 @@ impl Engine {
         now: Timestamp,
         latest_book_seq: Option<u64>,
     ) -> HftResult<()> {
-        self.ensure_accepting_new_intents()?;
+        self.ensure_accepting_intent(envelope.lifecycle.reduce_only)?;
         let price_protection = self.price_protection_for(&envelope.intent);
         let valuation = risk_reservations::Valuation::from_envelope(&envelope)?;
         let client_id = envelope.client_order_id.clone();
@@ -2834,18 +2838,35 @@ impl Engine {
                     intents_to_send.len()
                 );
             }
-            if matches!(
-                self.stats.trading_mode,
-                TradingMode::Paused | TradingMode::Emergency
-            ) {
-                if !intents_to_send.is_empty() {
-                    warn!(
-                        mode = ?self.stats.trading_mode,
-                        blocked = intents_to_send.len(),
-                        "交易模式禁止提交新策略意圖"
-                    );
+            match self.stats.trading_mode {
+                TradingMode::Paused => {
+                    let before = intents_to_send.len();
+                    let account = self.get_account_view();
+                    intents_to_send.retain(|envelope| {
+                        envelope.lifecycle.reduce_only
+                            && Self::is_valid_reduce_only_close(&envelope.intent, &account)
+                    });
+                    let blocked = before.saturating_sub(intents_to_send.len());
+                    if blocked > 0 {
+                        warn!(
+                            mode = ?self.stats.trading_mode,
+                            blocked,
+                            retained_reduce_only = intents_to_send.len(),
+                            "暂停交易模式禁止开仓意图，仅放行已验证 reduce_only 平仓意图"
+                        );
+                    }
                 }
-                intents_to_send.clear();
+                TradingMode::Emergency => {
+                    if !intents_to_send.is_empty() {
+                        warn!(
+                            mode = ?self.stats.trading_mode,
+                            blocked = intents_to_send.len(),
+                            "交易模式禁止提交新策略意圖"
+                        );
+                    }
+                    intents_to_send.clear();
+                }
+                TradingMode::Normal | TradingMode::Degraded => {}
             }
 
             // 發送通過風控的意圖到执行队列
@@ -3027,7 +3048,28 @@ impl Engine {
         self.stats.trading_mode
     }
 
+    fn is_valid_reduce_only_close(
+        intent: &ports::OrderIntent,
+        account: &ports::AccountView,
+    ) -> bool {
+        let current_qty = account
+            .positions
+            .get(&intent.symbol)
+            .map(|p| p.quantity.0)
+            .unwrap_or(Decimal::ZERO);
+        if current_qty == Decimal::ZERO || intent.quantity.0 <= Decimal::ZERO {
+            return false;
+        }
+        let opposite_side = (current_qty > Decimal::ZERO && intent.side == hft_core::Side::Sell)
+            || (current_qty < Decimal::ZERO && intent.side == hft_core::Side::Buy);
+        opposite_side && intent.quantity.0 <= current_qty.abs()
+    }
+
     fn ensure_accepting_new_intents(&self) -> Result<(), HftError> {
+        self.ensure_accepting_intent(false)
+    }
+
+    fn ensure_accepting_intent(&self, reduce_only: bool) -> Result<(), HftError> {
         if self.reconciliation_halt || !self.risk_reservations.is_ready() {
             return Err(HftError::Risk(
                 "canonical execution state is halted pending independent reconciliation"
@@ -3036,6 +3078,7 @@ impl Engine {
         }
         match self.stats.trading_mode {
             TradingMode::Normal | TradingMode::Degraded => Ok(()),
+            TradingMode::Paused if reduce_only => Ok(()),
             TradingMode::Paused | TradingMode::Emergency => Err(HftError::Risk(format!(
                 "trading mode {:?} rejects new order intents",
                 self.stats.trading_mode
@@ -5277,5 +5320,220 @@ mod tests {
         assert_eq!(seen[0].quote_volume, Some(Decimal::from(5050)));
         assert_eq!(seen[0].open_time, t0);
         assert_eq!(seen[0].close_time, t1);
+    }
+
+    #[test]
+    fn paused_trading_mode_blocks_opening_entries_but_allows_verified_reduce_only_exits() {
+        use hft_core::{OrderId, TimeInForce};
+        use ports::{BookLevel, MarketSnapshot};
+
+        struct DualIntentStrategy {
+            emit_open: bool,
+            emit_valid_close: bool,
+            emit_invalid_close: bool,
+        }
+
+        impl Strategy for DualIntentStrategy {
+            fn intent_is_reduce_only(&self, intent: &ports::OrderIntent) -> bool {
+                intent.side == Side::Sell
+            }
+
+            fn on_market_event(
+                &mut self,
+                _event: &MarketEvent,
+                _account: &AccountView,
+            ) -> Vec<ports::OrderIntent> {
+                let mut intents = Vec::new();
+                if self.emit_open {
+                    intents.push(ports::OrderIntent {
+                        symbol: Symbol::new("ETHUSDT"),
+                        asset_class: hft_core::AssetClass::Crypto,
+                        product_type: hft_core::ProductType::Perp,
+                        compliance_context: Default::default(),
+                        side: Side::Buy,
+                        quantity: Quantity(Decimal::ONE),
+                        order_type: OrderType::Limit,
+                        price: Some(Price(Decimal::from(100))),
+                        time_in_force: TimeInForce::PostOnly,
+                        strategy_id: "dual-strat".to_string(),
+                        target_venue: Some(VenueId::BYBIT_LINEAR),
+                    });
+                }
+                if self.emit_valid_close {
+                    intents.push(ports::OrderIntent {
+                        symbol: Symbol::new("BTCUSDT"),
+                        asset_class: hft_core::AssetClass::Crypto,
+                        product_type: hft_core::ProductType::Perp,
+                        compliance_context: Default::default(),
+                        side: Side::Sell,
+                        quantity: Quantity(Decimal::from(2)),
+                        order_type: OrderType::Limit,
+                        price: Some(Price(Decimal::from(90))),
+                        time_in_force: TimeInForce::IOC,
+                        strategy_id: "dual-strat".to_string(),
+                        target_venue: Some(VenueId::BYBIT_LINEAR),
+                    });
+                }
+                if self.emit_invalid_close {
+                    // Flat symbol reduce_only close must still be rejected in Paused mode!
+                    intents.push(ports::OrderIntent {
+                        symbol: Symbol::new("SOLUSDT"),
+                        asset_class: hft_core::AssetClass::Crypto,
+                        product_type: hft_core::ProductType::Perp,
+                        compliance_context: Default::default(),
+                        side: Side::Sell,
+                        quantity: Quantity(Decimal::ONE),
+                        order_type: OrderType::Limit,
+                        price: Some(Price(Decimal::from(90))),
+                        time_in_force: TimeInForce::IOC,
+                        strategy_id: "dual-strat".to_string(),
+                        target_venue: Some(VenueId::BYBIT_LINEAR),
+                    });
+                }
+                intents
+            }
+
+            fn on_execution_event(
+                &mut self,
+                _event: &ExecutionEvent,
+                _account: &AccountView,
+            ) -> Vec<ports::OrderIntent> {
+                Vec::new()
+            }
+
+            fn name(&self) -> &str {
+                "dual-strat"
+            }
+        }
+
+        let mut engine = Engine::new(EngineConfig {
+            intent_max_latency_us: 60_000_000,
+            aggregation_symbols: vec![
+                Symbol::new("BTCUSDT"),
+                Symbol::new("ETHUSDT"),
+                Symbol::new("SOLUSDT"),
+            ],
+            ..Default::default()
+        });
+        engine
+            .set_intent_execution_limits(
+                Some(250),
+                Some(Decimal::from(250)),
+                Some(Decimal::from(1_000)),
+            )
+            .unwrap();
+        let (engine_queues, mut worker_queues) =
+            execution_queues::create_execution_queues(execution_queues::ExecutionQueueConfig {
+                intent_queue_capacity: 64,
+                event_queue_capacity: 64,
+                ..Default::default()
+            });
+        engine.set_execution_queues(engine_queues);
+        let now_us = now_micros();
+        let mut portfolio = portfolio_core::Portfolio::with_cash_balance(Decimal::from(1_000));
+        portfolio.register_order(
+            OrderId("seed-open-1".to_string()),
+            Symbol::new("BTCUSDT"),
+            Side::Buy,
+        );
+        portfolio.on_execution_event(&ExecutionEvent::Fill {
+            order_id: OrderId("seed-open-1".to_string()),
+            price: Price(Decimal::from(100)),
+            quantity: Quantity(Decimal::from(2)),
+            timestamp: now_us + 1,
+            fill_id: "seed-fill-1".to_string(),
+        });
+        engine.set_order_manager(Box::new(oms_core::OmsCore::new()));
+        engine.set_portfolio_manager(Box::new(portfolio));
+        engine.register_strategy(DualIntentStrategy {
+            emit_open: true,
+            emit_valid_close: true,
+            emit_invalid_close: true,
+        });
+
+        let (mut ingester, consumer) = dataflow::EventIngester::new(IngestionConfig {
+            stale_threshold_us: u64::MAX,
+            ..Default::default()
+        });
+        engine.register_event_consumer(consumer);
+
+        // Enter TradingMode::Paused (Sentinel pause).
+        engine.pause_trading();
+        assert_eq!(engine.trading_mode(), TradingMode::Paused);
+
+        assert_eq!(
+            engine
+                .get_account_view()
+                .positions
+                .get(&Symbol::new("BTCUSDT"))
+                .map(|p| p.quantity.0),
+            Some(Decimal::from(2)),
+            "seeded portfolio must hold BTCUSDT=2"
+        );
+
+        // Provide fresh BBO for BTCUSDT and SOLUSDT so IOC arrival quotes are available.
+        let snap_now_us = now_micros();
+        for sym in ["BTCUSDT", "ETHUSDT", "SOLUSDT"] {
+            ingester
+                .ingest(MarketEvent::Snapshot(MarketSnapshot {
+                    symbol: Symbol::new(sym),
+                    timestamp: snap_now_us,
+                    bids: vec![BookLevel {
+                        price: Price(Decimal::from(91)),
+                        quantity: Quantity(Decimal::from(100)),
+                    }],
+                    asks: vec![BookLevel {
+                        price: Price(Decimal::from(92)),
+                        quantity: Quantity(Decimal::from(100)),
+                    }],
+                    sequence: 1,
+                    source_venue: Some(VenueId::BYBIT_LINEAR),
+                    timestamps: hft_core::MarketDataTimestamps {
+                        exchange_event: Some(hft_core::ExchangeEventTimestamp::new(snap_now_us)),
+                        exchange_trade: None,
+                        local_receive: Some(hft_core::LocalReceiveTimestamp::new(snap_now_us)),
+                    },
+                    provider_identity: None,
+                }))
+                .unwrap();
+        }
+        let tick = engine.tick().unwrap();
+        let envelopes = worker_queues.receive_envelopes();
+        assert!(
+            !envelopes.is_empty(),
+            "Paused mode must retain verified reduce_only closing intents; tick={tick:?}, stats={:?}",
+            engine.get_statistics()
+        );
+        assert!(
+            envelopes.iter().all(|e| e.lifecycle.reduce_only && e.intent.symbol == Symbol::new("BTCUSDT")),
+            "Paused mode must block opening ETHUSDT and invalid flat SOLUSDT reduce_only, allowing only verified BTCUSDT close"
+        );
+
+        // TradingMode::Emergency must still block ALL intents (including reduce_only).
+        engine.set_trading_mode(TradingMode::Emergency);
+        assert_eq!(engine.trading_mode(), TradingMode::Emergency);
+        ingester
+            .ingest(MarketEvent::Snapshot(MarketSnapshot {
+                symbol: Symbol::new("BTCUSDT"),
+                timestamp: now_us + 2_000,
+                bids: vec![BookLevel {
+                    price: Price(Decimal::from(91)),
+                    quantity: Quantity(Decimal::from(100)),
+                }],
+                asks: vec![BookLevel {
+                    price: Price(Decimal::from(92)),
+                    quantity: Quantity(Decimal::from(100)),
+                }],
+                sequence: 2,
+                source_venue: Some(VenueId::BYBIT_LINEAR),
+                timestamps: Default::default(),
+                provider_identity: None,
+            }))
+            .unwrap();
+        engine.tick().unwrap();
+        assert!(
+            worker_queues.receive_envelopes().is_empty(),
+            "Emergency mode must block all intents"
+        );
     }
 }
