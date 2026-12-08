@@ -69,7 +69,9 @@ fn ts(rfc3339: &str) -> DateTime<Utc> {
 }
 
 fn load_committed_strategy_b_model() -> LightGbmEnsembleV1 {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let manifest_dir =
+        std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR set by cargo test");
+    let path = Path::new(&manifest_dir)
         .join("../../shared/model-runtime/tests/fixtures/strategy_b_gbdt_v2.json.gz");
     let file = std::fs::File::open(path).expect("open committed strategy_b_gbdt_v2.json.gz");
     let mut decoder = GzDecoder::new(file);
@@ -925,7 +927,9 @@ mod full_stack_boot_e2e {
         }
     }
 
-    async fn drain_sim_events(stream: &mut ports::BoxStream<ExecutionEvent>) -> Vec<ExecutionEvent> {
+    async fn drain_sim_events(
+        stream: &mut ports::BoxStream<ExecutionEvent>,
+    ) -> Vec<ExecutionEvent> {
         let mut out = Vec::new();
         while let Ok(Some(Ok(ev))) = tokio::time::timeout(
             StdDuration::from_millis(5),
@@ -1627,7 +1631,10 @@ mod full_stack_boot_e2e {
         );
         let persisted_after: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&killed_state_path).unwrap()).unwrap();
-        assert_eq!(persisted_after["day_utc"].as_str(), Some(today_utc.as_str()));
+        assert_eq!(
+            persisted_after["day_utc"].as_str(),
+            Some(today_utc.as_str())
+        );
         assert_eq!(persisted_after["daily_kill_halted"].as_bool(), Some(true));
     }
 }

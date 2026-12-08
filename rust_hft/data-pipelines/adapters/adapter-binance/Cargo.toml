@@ -14,7 +14,7 @@ integration = { package = "hft-integration", path = "../../../market-core/integr
 adapters-common = { package = "hft-data-adapters-common", path = "../../adapters-common" }
 
 # Async and networking
-tokio = { workspace = true, features = ["full"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 futures = { workspace = true }
 async-stream = "0.3"
 bytes = "1.5"

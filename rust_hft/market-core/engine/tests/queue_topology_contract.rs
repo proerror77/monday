@@ -36,7 +36,9 @@ fn collect_matches(root: &Path, dir: &Path, matches: &mut Vec<PathBuf>) -> io::R
 
 #[test]
 fn every_risky_queue_usage_is_classified() {
-    let root = fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+    let manifest_dir =
+        std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR set by cargo test");
+    let root = fs::canonicalize(Path::new(&manifest_dir).join("../.."))
         .expect("workspace root must exist");
     let audit_path = root.join("docs/reports/UNBOUNDED_CHANNEL_AUDIT.md");
     let audit = fs::read_to_string(&audit_path)

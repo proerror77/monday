@@ -52,8 +52,10 @@ struct Layer1Scenario {
 }
 
 fn load_frozen_model_json() -> String {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
+    let path = PathBuf::from(
+        std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR set by cargo test"),
+    )
+    .join("..")
         .join("..")
         .join("..")
         .join("shared")
@@ -72,8 +74,10 @@ fn load_frozen_model_json() -> String {
 }
 
 fn load_layer1_fixtures() -> Layer1FixtureFile {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
+    let path = PathBuf::from(
+        std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR set by cargo test"),
+    )
+    .join("tests")
         .join("fixtures")
         .join("strategy_b_v2_layer1_golden_fixtures.json.gz");
     let gz_bytes = std::fs::read(&path).expect("read layer1 golden fixtures gz");

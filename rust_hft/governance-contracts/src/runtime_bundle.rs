@@ -641,7 +641,9 @@ mod tests {
         use flate2::read::GzDecoder;
         use std::io::Read;
 
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        let manifest_dir =
+            std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR set by cargo test");
+        let path = std::path::Path::new(&manifest_dir)
             .join("../shared/model-runtime/tests/fixtures/strategy_b_gbdt_v2.json.gz");
         let file = std::fs::File::open(path).expect("committed strategy_b_gbdt_v2.json.gz");
         let mut decoder = GzDecoder::new(file);

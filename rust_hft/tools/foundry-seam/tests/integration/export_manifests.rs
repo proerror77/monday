@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 use chrono::{DateTime, Utc};
 use ed25519_dalek::SigningKey;
 use hft_foundry_seam::exporter::{export_manifests, ExportConfig};
