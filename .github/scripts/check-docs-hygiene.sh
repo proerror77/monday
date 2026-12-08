@@ -24,7 +24,7 @@ require 'pathname'
 root = Pathname.new(ARGV.fetch(0)).realpath
 
 candidates = []
-%w[AGENTS.md README.md docs/contracts.md rust_hft/alpha-harness/README.md].each do |rel|
+%w[AGENTS.md README.md docs/contracts.md].each do |rel|
   path = root.join(rel)
   candidates << path if path.file?
 end

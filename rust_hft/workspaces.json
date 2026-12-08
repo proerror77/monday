@@ -10,10 +10,6 @@
       "manifest": "data-pipelines/Cargo.toml"
     },
     {
-      "id": "research",
-      "manifest": "research-core/Cargo.toml"
-    },
-    {
       "id": "control",
       "manifest": "research-core/platform/Cargo.toml"
     },

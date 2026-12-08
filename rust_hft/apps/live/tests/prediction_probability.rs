@@ -1,9 +1,10 @@
 #![cfg(feature = "probability-reversal-strategy")]
-use alpha_domain::{StrategyBundle, StrategyBundleArtifact};
 use chrono::{Duration, Utc};
 use governance::{
-    deployment_scope_hash, sign_envelope, AllowedIntentType, ApprovalClass, DeploymentEnvelope,
-    RuntimeApprovalEvidence, RuntimeEnvelopePolicy,
+    deployment_scope_hash,
+    runtime_bundle::{RuntimeArtifact, RuntimeBundle},
+    sign_envelope, AllowedIntentType, ApprovalClass, DeploymentEnvelope, RuntimeApprovalEvidence,
+    RuntimeEnvelopePolicy,
 };
 use hft_live::deployment_envelope::{
     ActivationMode, DeploymentIntake, RuntimeAuditLog, RuntimeNonceLedger,
@@ -64,24 +65,26 @@ async fn signed_paper_and_shadow_consume_exact_fixed_probability_config() {
         let now = Utc::now();
         let fixed = specification();
         // Synthetic admission evidence tests runtime binding, not real scientific promotion.
-        let scientific = StrategyBundle::new(
-            "probability-bundle".into(),
-            "probability-candidate".into(),
-            "1".repeat(64),
-            ManifestId::new("fixture-dataset").unwrap(),
-            "probability-fixture-not-science".into(),
-            "2".repeat(64),
-            "3".repeat(64),
-            "4".repeat(64),
-            "5".repeat(64),
-            StrategyBundleArtifact::ProbabilityReversal {
+        let bundle = RuntimeBundle {
+            schema_version: "monday.runtime_bundle.v1".into(),
+            source_bundle_hash: "a".repeat(64),
+            bundle_id: "probability-bundle".into(),
+            candidate_id: "probability-candidate".into(),
+            candidate_content_hash: "1".repeat(64),
+            dataset_manifest_id: ManifestId::new("fixture-dataset").unwrap(),
+            evaluator_version: "probability-fixture-not-science".into(),
+            evaluation_protocol_hash: "2".repeat(64),
+            evaluator_config_hash: "3".repeat(64),
+            evaluation_metrics_hash: "4".repeat(64),
+            sealed_evaluation_hash: "5".repeat(64),
+            artifact: RuntimeArtifact::ProbabilityReversal {
                 spec: Box::new(fixed.clone()),
             },
-            now,
-        )
+            bundle_hash: String::new(),
+            created_at: now,
+        }
+        .finalize()
         .unwrap();
-        let bundle = scientific.to_runtime_bundle().unwrap();
-        assert_eq!(bundle.source_bundle_hash, scientific.bundle_hash);
         let envelope = DeploymentEnvelope {
             deployment_id: "paper-probability".into(),
             asset_revision_id: bundle.candidate_id.clone(),

@@ -103,7 +103,7 @@ Baseline implementation evidence:
   already protect native execution; the agent adapter must preserve their owner
   and recorded Job identity rather than implementing another desired-state Job.
 - [Typed Campaign checkpoints](https://github.com/proerror77/monday/blob/16a8bd252b7a7d8bda15e7ec2222ee874f1dcb0b/rust_hft/alpha-harness/domain/src/campaign_checkpoint.rs)
-  and the [ACK authority/evidence boundary](../../deployment/aliyun/research/README.md#data-flow-review-and-host-lifetime)
+  and the [ACK authority/evidence boundary](https://github.com/proerror77/monday/blob/16a8bd252b7a7d8bda15e7ec2222ee874f1dcb0b/deployment/aliyun/research/README.md#data-flow-review-and-host-lifetime)
   retain their original bytes, hashes and authority. An actor snapshot does not
   replace these domain records.
 

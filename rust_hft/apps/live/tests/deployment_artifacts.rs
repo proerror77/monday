@@ -1,9 +1,9 @@
 use std::{collections::BTreeMap, path::Path};
 
 #[cfg(all(feature = "formula-strategy", feature = "bitget"))]
-use alpha_domain::{StrategyBundle, SEALED_HOLDOUT_EVALUATOR_VERSION};
-#[cfg(all(feature = "formula-strategy", feature = "bitget"))]
 use chrono::DateTime;
+#[cfg(all(feature = "formula-strategy", feature = "bitget"))]
+use governance::runtime_bundle::RuntimeBundle;
 #[cfg(all(feature = "formula-strategy", feature = "bitget"))]
 use hft_live::deployment_envelope::{
     ActivationArtifact, ActivationMode, ActivationRequest, RuntimeActivationAdapter,
@@ -93,13 +93,15 @@ fn duplicate_published_host_ports(compose: &str) -> Vec<String> {
 }
 
 #[cfg(all(feature = "formula-strategy", feature = "bitget"))]
-fn formula_bundle() -> StrategyBundle {
-    let mut bundle: StrategyBundle = serde_json::from_value(serde_json::json!({
+fn formula_bundle() -> RuntimeBundle {
+    serde_json::from_value::<RuntimeBundle>(serde_json::json!({
+        "schema_version": "monday.runtime_bundle.v1",
+        "source_bundle_hash": "6".repeat(64),
         "bundle_id": "bundle-1",
         "candidate_id": "candidate-1",
         "candidate_content_hash": "1".repeat(64),
         "dataset_manifest_id": "dataset-1",
-        "evaluator_version": SEALED_HOLDOUT_EVALUATOR_VERSION,
+        "evaluator_version": "sealed-holdout-v5",
         "evaluation_protocol_hash": "5".repeat(64),
         "evaluator_config_hash": "3".repeat(64),
         "evaluation_metrics_hash": "4".repeat(64),
@@ -108,9 +110,9 @@ fn formula_bundle() -> StrategyBundle {
         "bundle_hash": "",
         "created_at": DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
     }))
-    .unwrap();
-    bundle.bundle_hash = bundle.calculated_hash().unwrap();
-    bundle
+    .unwrap()
+    .finalize()
+    .unwrap()
 }
 
 #[test]
@@ -142,7 +144,7 @@ fn production_config_accepts_the_governed_paper_target() {
         asset_revision_id: bundle.candidate_id.clone(),
         promotion_id: "promotion-1".to_string(),
         bundle_id: bundle.bundle_id.clone(),
-        bundle_hash: bundle.to_runtime_bundle().unwrap().bundle_hash.clone(),
+        bundle_hash: bundle.bundle_hash.clone(),
         account_id: "bitget_main".to_string(),
         venue: "bitget".to_string(),
         market: None,
@@ -156,13 +158,9 @@ fn production_config_accepts_the_governed_paper_target() {
         max_slippage_bps: 10.0,
     };
 
-    SystemConfigActivationAdapter::new(
-        &mut config,
-        bundle.to_runtime_bundle().unwrap(),
-        Path::new("bundle.json"),
-    )
-    .activate(&mut request)
-    .expect("canonical deployment target must resolve");
+    SystemConfigActivationAdapter::new(&mut config, bundle, Path::new("bundle.json"))
+        .activate(&mut request)
+        .expect("canonical deployment target must resolve");
     assert!(!config.quotes_only);
     assert_eq!(config.venues[0].execution_mode.as_deref(), Some("Paper"));
     assert_eq!(

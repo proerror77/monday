@@ -4,10 +4,10 @@ This file is an index, not an independent protocol definition. Rust types and va
 
 ## Research Contracts
 
-- `rust_hft/alpha-harness/domain`: `ResearchMission`, `LoopRun`, `CandidateArtifact`, evaluation evidence, approvals, promotion records, scientific strategy bundles, and their validated runtime projection.
 - `rust_hft/governance-contracts`: deployment envelopes, fixed `RuntimeBundle` artifacts, signed runtime attribution, runtime approval evidence, policy binding, signature verification, and deployment scope hashing.
-- `rust_hft/alpha-harness/store`: immutable revisions, append-only iterations, authenticated checkpoints, approvals, policy memory, and deployment evidence.
+- `rust_hft/tools/foundry-seam`: manifest export (`monday-export-manifests`), executor seam (`monday-executor`), and bundle signing (`monday-bundle-sign`).
 - `rust_hft/tools/collector`: governed dataset manifests, source capabilities, time bounds, and quality reports.
+- Retired (`Wave 4D`): `rust_hft/alpha-harness` (`alpha-domain`, `alpha-store`, `alpha-engine`, `alpha-harness`) and bundled DuckDB (`libduckdb-sys`).
 
 ## Runtime Boundary
 
@@ -20,5 +20,4 @@ Paper and simulated-execution Shadow Formula activation are implemented. Live-sm
 ## Source References
 
 - [Canonical architecture](../rust_hft/ARCHITECTURE.md)
-- [Alpha Harness CLI](../rust_hft/alpha-harness/README.md)
 - [Runtime event contracts](../rust_hft/docs/contracts.md)

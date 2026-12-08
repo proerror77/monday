@@ -5,20 +5,10 @@ require 'fileutils'
 require 'json'
 
 TOOLS = %w[pack-tools unpack-tools].include?(ARGV[0])
-if TOOLS
-  abort 'expected pack-tools/unpack-tools ARCHIVE DIRECTORY' unless ARGV.length == 3
-  BINARIES = JSON.parse(File.read(File.join(__dir__, 'research-release-tools.json'))).fetch('binaries').freeze
-  BINARY_DIRECTORY = 'release-tools'
-  MANIFEST = 'research-release-tools.json'
-else
-  catalog = JSON.parse(File.read(File.join(__dir__, 'research-release-products.json'))).fetch('products')
-  selection = ARGV[3] || 'all'
-  products = (selection == 'all' ? catalog.keys : selection.split(',', -1)).sort
-  abort 'invalid research release products' unless products.any? && products.uniq == products && products.all? { |name| catalog.key?(name) }
-  BINARIES = products.flat_map { |name| catalog.fetch(name) }.uniq.sort.freeze
-  BINARY_DIRECTORY = 'research-bin'
-  MANIFEST = 'research-image-release.json'
-end
+abort 'expected pack-tools/unpack-tools ARCHIVE DIRECTORY' unless TOOLS && ARGV.length == 3
+BINARIES = JSON.parse(File.read(File.join(__dir__, 'research-release-tools.json'))).fetch('binaries').freeze
+BINARY_DIRECTORY = 'release-tools'
+MANIFEST = 'research-release-tools.json'
 FILES = { MANIFEST => [0o644, 1024 * 1024] }.merge(
   BINARIES.to_h { |name| ["#{BINARY_DIRECTORY}/#{name}", [0o755, 512 * 1024 * 1024]] }
 ).freeze
@@ -103,11 +93,11 @@ end
 
 begin
   mode, archive, directory = ARGV
-  check([3, 4].include?(ARGV.length), 'expected pack/unpack ARCHIVE DIRECTORY PRODUCT')
+  check(ARGV.length == 3, 'expected pack-tools/unpack-tools ARCHIVE DIRECTORY')
   case mode
-  when 'pack', 'pack-tools' then pack(archive, directory)
-  when 'unpack', 'unpack-tools' then unpack(archive, directory)
-  else raise ArgumentError, 'expected pack or unpack'
+  when 'pack-tools' then pack(archive, directory)
+  when 'unpack-tools' then unpack(archive, directory)
+  else raise ArgumentError, 'expected pack-tools or unpack-tools'
   end
 rescue StandardError => error
   abort "research release bundle rejected: #{error.message}"

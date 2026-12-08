@@ -36,5 +36,3 @@ pub mod inventory;
 pub mod market_sources;
 #[cfg(feature = "streaming")]
 pub mod materialization;
-#[cfg(feature = "preparation")]
-pub mod preparation;

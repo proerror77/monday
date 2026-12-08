@@ -3,93 +3,9 @@ set -euo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-# This mode validates the separate CEX operator, scientific worker and data preparation graphs.
-mode=all
 if (($#)); then
-  if [[ $# != 1 || $1 != --cex-products ]]; then
-    echo 'usage: test-rust-workspaces.sh [--cex-products]' >&2
-    exit 2
-  fi
-  mode=cex-products
-fi
-
-cex_graph_failure() {
-  local assertion=$1 graph=$2
-  printf 'CEX dependency assertion failed: %s\n' "$assertion" >&2
-  printf 'Actual related package features from %s:\n' "${graph##*/}" >&2
-  awk -F'|' '
-    $1 ~ /^(alpha-(harness|engine|onnx-evaluator)|hft-(cex-research-worker|research-ml|research-dispatch-io|research-platform|research-worker-(contracts|io)|infer-onnx|collector|binance-depth|data-adapter-[a-z-]+)|burn[^ ]*|clickhouse|ort) / {
-      print; found=1
-    }
-    END {if (!found) print "<no related package rows>"}
-  ' "$graph" | LC_ALL=C sort -u >&2
-  exit 1
-}
-
-check_cex_feature() {
-  local product=$1 graph=$2 package=$3 feature=$4 state=$5
-  # The final delimiter keeps Cargo's duplicate marker outside the feature list.
-  if ! awk -F'|' -v package="$package" -v feature="$feature" -v state="$state" '
-    $1 ~ ("^" package " ") {
-      found=1
-      enabled=index("," $2 ",", "," feature ",") > 0
-      if (NF != 3 || enabled != (state == "enabled")) invalid=1
-    }
-    END {exit (!found || invalid)}
-  ' "$graph"; then
-    cex_graph_failure "$product $package/$feature must be $state" "$graph"
-  fi
-}
-
-check_cex_products() {
-  # {f} includes active package features forwarded by the selected product.
-  # Separate roots preserve the actual operator and worker feature selections.
-  cargo tree --manifest-path "$root/rust_hft/research-core/Cargo.toml" \
-    -p alpha-harness --locked --edges normal --prefix none --color never \
-    --format '{p}|{f}|' >"$work/cex-operator.tree"
-  if grep -Eq '^(burn|ort |alpha-onnx-evaluator |hft-(infer-onnx|research-ml) )' "$work/cex-operator.tree"; then
-    cex_graph_failure 'operator must exclude training and ONNX implementations' "$work/cex-operator.tree"
-  fi
-  if grep -Eq '^(hft-collector |clickhouse |hft-data-adapter-|hft-binance-depth )' "$work/cex-operator.tree"; then
-    cex_graph_failure 'operator must exclude acquisition, ClickHouse and venue adapters' "$work/cex-operator.tree"
-  fi
-  cargo tree --manifest-path "$root/rust_hft/data-pipelines/Cargo.toml" \
-    -p hft-cex-data-preparation --locked --edges normal --prefix none --color never \
-    --format '{p}|{f}|' >"$work/cex-preparation.tree"
-  if grep -Eq '^(alpha-|burn(-[a-z-]+)? |ort |hft-(research-platform|research-dispatch-io|research-ml|cex-research-worker|execution-adapter-[a-z-]+) )' "$work/cex-preparation.tree"; then
-    cex_graph_failure 'data preparation must exclude research execution, scheduling and trading' "$work/cex-preparation.tree"
-  fi
-
-  cargo tree --manifest-path "$root/rust_hft/research-core/Cargo.toml" \
-    -p hft-cex-research-worker --locked --edges normal --prefix none --color never \
-    --format '{p}|{f}|' >"$work/cex-worker.tree"
-  if grep -Eq '^(hft-collector |clickhouse |hft-data-adapter-|hft-binance-depth )' "$work/cex-worker.tree"; then
-    cex_graph_failure 'worker must exclude acquisition, ClickHouse and venue adapters' "$work/cex-worker.tree"
-  fi
-  if grep -Eq '^(hft-research-dispatch-io|hft-research-platform) ' "$work/cex-worker.tree"; then
-    cex_graph_failure 'worker must exclude the control application and cluster operations' "$work/cex-worker.tree"
-  fi
-  if ! grep -q '^hft-research-ml ' "$work/cex-worker.tree"; then
-    cex_graph_failure 'worker must include hft-research-ml' "$work/cex-worker.tree"
-  fi
-  for package in burn-core burn-autodiff burn-ndarray burn-nn burn-optim; do
-    if ! grep -q "^$package " "$work/cex-worker.tree"; then
-      cex_graph_failure "worker must include $package" "$work/cex-worker.tree"
-    fi
-  done
-  if grep -Eq '^burn(-candle|-cuda|-rocm|-wgpu|-router)? ' "$work/cex-worker.tree"; then
-    cex_graph_failure 'worker must use direct CPU components without the backend facade' "$work/cex-worker.tree"
-  fi
-  check_cex_feature worker "$work/cex-worker.tree" alpha-harness scientific enabled
-  check_cex_feature worker "$work/cex-worker.tree" alpha-engine fitting enabled
-  check_cex_feature worker "$work/cex-worker.tree" alpha-harness default disabled
-  check_cex_feature worker "$work/cex-worker.tree" alpha-harness operator disabled
-  printf 'CEX operator, scientific worker and data preparation dependency contracts passed\n'
-}
-
-if [[ $mode == cex-products ]]; then
-  check_cex_products
-  exit 0
+  echo 'usage: test-rust-workspaces.sh' >&2
+  exit 2
 fi
 
 "$root/rust_hft/scripts/workspace-metadata.sh" >"$work/metadata.json"
@@ -116,6 +32,42 @@ fi
 if jq -e '.packages[] | select(.name == "new-ploy-runner" or (.name | startswith("ploy-")) or (.name | startswith("hft-prediction-research-")))' "$work/metadata.json" >/dev/null; then
   echo 'retired ploy-* or prediction-research package must not appear in workspace metadata' >&2; exit 1
 fi
+# Legacy Rust CEX offline research workspace and bundled DuckDB are retired (Wave 4D).
+for retired_cex_path in \
+  rust_hft/alpha-harness \
+  rust_hft/research-core/Cargo.toml \
+  rust_hft/research-core/Cargo.lock \
+  rust_hft/research-core/ml \
+  rust_hft/research-core/materializer \
+  rust_hft/research-core/search-kernel \
+  rust_hft/research-core/agent-improvement \
+  rust_hft/research-core/artifacts \
+  rust_hft/research-core/dispatch-io \
+  rust_hft/research-core/prepared-market-io \
+  rust_hft/research-core/agent-contracts \
+  rust_hft/data-pipelines/cex-preparation \
+  rust_hft/native/libduckdb-sys \
+  rust_hft/deployment/docker/Dockerfile.research \
+  deployment/aliyun/research; do
+  if [[ -e "$root/$retired_cex_path" ]]; then
+    echo "retired Rust CEX research or DuckDB path must not exist: $retired_cex_path" >&2; exit 1
+  fi
+done
+if jq -e '.workspaces[] | select(.id == "research" or .manifest == "research-core/Cargo.toml")' "$root/rust_hft/workspaces.json" >/dev/null; then
+  echo 'retired research workspace must not appear in rust_hft/workspaces.json' >&2; exit 1
+fi
+if jq -e '.packages[] | select((.name | startswith("alpha-")) or .name == "libduckdb-sys" or .name == "duckdb" or .name == "hft-research-ml" or .name == "hft-research-materializer" or .name == "hft-search-kernel" or .name == "hft-research-agent-improvement" or .name == "hft-cex-research-worker" or .name == "hft-cex-search-driver" or .name == "hft-cex-data-preparation" or .name == "hft-research-artifacts" or .name == "hft-research-dispatch-io" or .name == "hft-prepared-market-io" or .name == "hft-research-agent-contracts")' "$work/metadata.json" >/dev/null; then
+  echo 'retired Rust CEX research or DuckDB package must not appear in workspace metadata' >&2; exit 1
+fi
+for lockfile in \
+  rust_hft/shared/Cargo.lock \
+  rust_hft/data-pipelines/Cargo.lock \
+  rust_hft/runtime/Cargo.lock \
+  rust_hft/research-core/platform/Cargo.lock; do
+  if grep -Eq '^name = "(libduckdb-sys|duckdb|alpha-harness|alpha-store|alpha-engine|alpha-domain)"$' "$root/$lockfile"; then
+    echo "retired DuckDB or alpha-* package must not appear in $lockfile" >&2; exit 1
+  fi
+done
 MONDAY_CARGO_DRY_RUN=1 "$root/rust_hft/scripts/cargo-scoped.sh" check \
   -p hft-data -p hft-cex-research-input -p hft-research-platform -p hft-live --locked >"$work/plan.jsonl"
 jq -se 'length==4 and all(.[]; index("--locked")!=null) and
@@ -136,18 +88,11 @@ cargo tree --manifest-path "$root/rust_hft/runtime/Cargo.toml" \
 if grep -E '^(hft-research-platform |alpha-|hft-research-ml |burn|ort )' "$work/backtest.tree"; then
   echo 'backtest depends on retired research, ML, or control platform crates' >&2; exit 1
 fi
-# CEX control verifies immutable evidence without compiling a fitter or ONNX.
-cargo tree --manifest-path "$root/rust_hft/research-core/Cargo.toml" \
-  -p alpha-engine --no-default-features --locked --edges normal --prefix none >"$work/cex-control.tree"
-if grep -E '^(burn|ort |alpha-onnx-evaluator |hft-(infer-onnx|research-ml) )' "$work/cex-control.tree"; then
-  echo 'CEX evidence verification pulls a training or ONNX implementation' >&2; exit 1
-fi
 cargo tree --manifest-path "$root/rust_hft/shared/Cargo.toml" \
   -p hft-cex-research-input --features streaming --locked --edges normal --prefix none >"$work/cex-input.tree"
 if grep -E '^(burn|ort |alpha-onnx-evaluator |hft-(infer-onnx|research-ml) )' "$work/cex-input.tree"; then
   echo 'Immutable CEX input readers pull a scientific implementation' >&2; exit 1
 fi
-check_cex_products
 # Paused PG/CH research platform subsystems and foundation templates are retired (Wave 4B).
 for retired_platform_path in \
   deployment/aliyun/research/foundation \
@@ -164,7 +109,7 @@ for retired_platform_path in \
     echo "retired paused research platform path must not exist: $retired_platform_path" >&2; exit 1
   fi
 done
-for profile in default native-admission,release-verification publisher; do
+for profile in default release-verification publisher; do
   options=()
   [[ $profile == default ]] || options=(--features "$profile")
   cargo tree --manifest-path "$root/rust_hft/research-core/platform/Cargo.toml" \
@@ -182,16 +127,6 @@ cargo tree --manifest-path "$root/rust_hft/shared/Cargo.toml" \
   -p hft-research-worker-io --locked --edges normal --prefix none >"$work/worker-io.tree"
 if grep -E '^(alpha-|burn|ort |parquet |sqlx|axum |hft-(collector|data|research-platform|research-dispatch-io|research-ml|execution-adapter-[a-z-]+) )' "$work/worker-io.tree"; then
   echo 'worker IO imports control, science, acquisition or execution' >&2; exit 1
-fi
-cargo tree --manifest-path "$root/rust_hft/shared/Cargo.toml" \
-  -p hft-research-agent-contracts --locked --edges normal --prefix none >"$work/agent-contracts.tree"
-if grep -E '^(alpha-|burn|ort |parquet |tokio |reqwest |axum |sqlx|hft-(collector|research-platform|research-ml|data|execution-adapter-[a-z-]+) )' "$work/agent-contracts.tree"; then
-  echo 'researcher contracts pull science, transport, database or execution' >&2; exit 1
-fi
-cargo tree --manifest-path "$root/rust_hft/research-core/Cargo.toml" \
-  -p hft-research-agent-improvement --locked --edges normal --prefix none >"$work/agent-improvement.tree"
-if grep -E '^(alpha-|burn|ort |parquet |tokio |reqwest |axum |sqlx|hft-(collector|research-platform|research-ml|data|execution-adapter-[a-z-]+) )' "$work/agent-improvement.tree"; then
-  echo 'configuration consumer pulls scientific engines, control, transport or execution' >&2; exit 1
 fi
 cargo tree --manifest-path "$root/rust_hft/shared/Cargo.toml" \
   -p hft-fs-safety --locked --edges normal --prefix none >"$work/fs-safety.tree"
@@ -260,17 +195,6 @@ cargo tree --manifest-path "$root/rust_hft/data-pipelines/Cargo.toml" \
 if grep -E '^(burn|ort |hft-(collector|research-ml|execution-adapter-[a-z-]+) )' "$work/data.tree"; then
   echo 'data protocol library pulls acquisition, training or execution' >&2; exit 1
 fi
-for package in hft-research-artifacts hft-research-dispatch-io; do
-  cargo tree --manifest-path "$root/rust_hft/shared/Cargo.toml" \
-    -p "$package" --locked --edges normal --prefix none >"$work/worker.tree"
-  if grep -E '^(alpha-(domain|engine|harness|onnx-evaluator) |burn(-[a-z-]+)? |ort |hft-(collector|backtest|research-platform|research-ml|execution-adapter-[a-z-]+) )' "$work/worker.tree"; then
-    echo 'artifact/dispatch crate imports acquisition, CEX research, control, training or execution' >&2; exit 1
-  fi
-  if [[ $package == hft-research-artifacts ]] &&
-    grep -E '^hft-research-dispatch-io ' "$work/worker.tree"; then
-    echo 'artifact transport imports cluster operations' >&2; exit 1
-  fi
-done
 cargo tree --manifest-path "$root/rust_hft/runtime/Cargo.toml" \
   -p hft-strategy-probability-reversal --locked --edges normal --prefix none >"$work/probability.tree"
 if grep -E '^(alpha-(domain|engine|harness|store|onnx-evaluator) |burn(-[a-z-]+)? |ort |sqlx-|axum |reqwest |hft-(collector|research-manifest|research-platform|research-ml|execution-adapter-[a-z-]+) )' "$work/probability.tree"; then
@@ -319,7 +243,7 @@ registry.fetch('workspaces').each do |entry|
   end
 end
 
-abort "expected 5 workspaces, found #{checked_workspaces}" unless checked_workspaces == 5
+abort "expected 4 workspaces, found #{checked_workspaces}" unless checked_workspaces == 4
 puts "unified workspace lints and rust-version passed (#{checked_workspaces} workspaces, #{checked_members} members)"
 RUBY
 printf 'workspace ownership, scoped commands, feature rejection and thin closures passed\n'

@@ -1,12 +1,15 @@
 # Research Core
 
-Rust-first shared contracts for the bounded Loop Engineer research plane.
+Shared Rust schemas and stateless CI release tools.
 
-This tree owns durable schemas and deterministic validation for:
+This tree owns deterministic schemas and validation for:
 
-- manifests
-- factor DSL
+- manifests (`manifest`)
+- factor DSL (`factor-dsl`)
+- CEX market/feature input contracts (`cex-input`)
+- worker contracts and IO (`worker-contracts`, `worker-io`)
+- stateless CI release tools (`platform`: `research-release-publisher`, `research-release-capability`)
 
-Search proposals, evaluation state, and promotion decisions live in `alpha-harness`.
+The legacy Rust CEX offline research workspace (`alpha-harness`, `alpha-store`, `alpha-engine`, `alpha-domain`, `research-core/{ml,materializer,search-kernel,agent-improvement}`) and bundled DuckDB (`libduckdb-sys`) have been retired.
 
 It does not own hot-path execution, exchange adapters, order routing, runtime authority, or LLM orchestration.

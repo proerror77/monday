@@ -27,24 +27,12 @@ abort 'scope performs verification instead of planning' if scope.fetch('steps').
   abort "#{job} cannot be cancelled" unless ci.fetch(job).fetch('if').include?('!cancelled()')
 end
 prediction = YAML.safe_load(File.read("#{repo}/.github/workflows/ploy-ci.yml")).fetch('jobs')
-ancestors = lambda do |id|
-  Array(prediction.fetch(id)['needs']).flat_map { |parent| [parent] + ancestors.call(parent) }.uniq
-end
-%w[workflow-lint commit-hygiene retired-prediction-workspace-guard safety-scans].each do |id|
-  abort "#{id} waits for publication history" if ancestors.call(id).include?('research-image-scope')
-end
-%w[research-image-binaries research-image-smoke prediction-markets-gate].each do |id|
-  abort "#{id} bypasses publication recovery" unless ancestors.call(id).include?('research-image-scope')
-end
-abort 'direct selector consults publication history' if prediction.fetch('image-smoke-selector').to_s.include?('select-main-research-scope')
-abort 'gate ignores carried jobs' unless prediction.fetch('prediction-markets-gate').to_s.include?('needs.research-image-scope.outputs.jobs')
-diagnostic = "github.event_name == 'workflow_dispatch' && inputs.research_cache_probe"
-abort 'probe can replace the required release gate' unless prediction.fetch('prediction-markets-gate').fetch('name') ==
-  "${{ #{diagnostic} && 'Research build A/B diagnostic gate' || 'Prediction Markets CI gate' }}"
-document = YAML.safe_load(File.read("#{repo}/.github/workflows/ploy-ci.yml"))
-abort 'probe can cancel ordinary CI' unless document.fetch('concurrency').fetch('group').include?("#{diagnostic} && 'research-cache-probe-'")
 abort 'retired SQLx equivalence job remains in ploy-ci.yml' if prediction.key?('sqlx-cli-equivalence')
-File.write("#{work}/diagnostic-plan.sh", prediction.fetch('image-smoke-selector').fetch('steps').find { |step| step['id']=='scope' }.fetch('run'))
+%w[research-image-scope research-image-binaries research-image-smoke].each do |retired|
+  abort "retired research image job remains in ploy-ci.yml: #{retired}" if prediction.key?(retired)
+end
+abort 'prediction-markets-gate lost expected job binding' unless prediction.fetch('prediction-markets-gate').to_s.include?('needs.image-smoke-scope.outputs.jobs')
+abort 'prediction-markets-gate name changed' unless prediction.fetch('prediction-markets-gate').fetch('name') == 'Prediction Markets CI gate'
 {
   'ci.yml'=>'scope', 'ploy-ci.yml'=>'image-smoke-scope', 'security-enabled.yml'=>'security-scope'
 }.each do |file, job|
@@ -53,45 +41,6 @@ File.write("#{work}/diagnostic-plan.sh", prediction.fetch('image-smoke-selector'
   File.write("#{work}/#{file}.sh", run)
 end
 RUBY
-
-# Execute the real workflow plan. Probe dispatch must never invoke the broad planner.
-probe_repo="$work/probe-repo"
-mkdir -p "$probe_repo/.github/scripts"
-cp "$script_dir/research-release-products.sh" "$script_dir/research-release-products.json" "$probe_repo/.github/scripts/"
-cat >"$probe_repo/.github/scripts/select-rust-ci-scope.sh" <<'STUB'
-#!/usr/bin/env bash
-set -euo pipefail
-printf '%s\n' "$*" >"${ORDINARY_PLAN_CALLED:?}"
-printf 'jobs=,ploy/workflow-lint,\nresearch_product=none\nselection_complete=true\n' >>"$GITHUB_OUTPUT"
-STUB
-chmod +x "$probe_repo/.github/scripts/select-rust-ci-scope.sh"
-for probe in true false '' invalid; do
-  for event in workflow_dispatch push pull_request; do
-    output="$work/probe-$event-${probe:-absent}.out"
-    called="$output.ordinary"
-    code=0
-    (cd "$probe_repo" &&
-      RESEARCH_CACHE_PROBE=$probe GITHUB_EVENT_NAME=$event GITHUB_OUTPUT="$output" \
-      ORDINARY_PLAN_CALLED="$called" BASE_SHA=base HEAD_SHA=head bash "$work/diagnostic-plan.sh") \
-      >"$work/probe.stdout" 2>"$work/probe.stderr" || code=$?
-    if [[ $probe == true && $event == workflow_dispatch ]]; then
-      [[ $code == 0 && ! -e $called ]]
-      grep -Fqx 'jobs=,ploy/workflow-lint,ploy/research-image-binaries,ploy/research-image-smoke,' "$output"
-      grep -Fqx 'research_product=cex-runner,controller' "$output"
-      grep -Fqx selection_complete=true "$output"
-    elif [[ $probe == false || -z $probe ]]; then
-      [[ $code == 0 ]]
-      grep -Fqx -- "--event $event --base base --head head" "$called"
-    else
-      [[ $code != 0 && ! -e $called && ! -s $output ]]
-    fi
-  done
-done
-
-# Diagnostic success cannot satisfy the production publication check reader.
-jq -n --arg name 'Research build A/B diagnostic gate' '{check_runs:[{id:1,name:$name,status:"completed",conclusion:"success",app:{slug:"github-actions",id:15368}}]}' >"$work/probe-checks.json"
-bash "$script_dir/read-release-required-checks.sh" "$work/probe-checks.json" "$work/probe-release-state"
-grep -Fqx prediction_conclusion=missing "$work/probe-release-state"
 
 for file in ci.yml ploy-ci.yml security-enabled.yml; do
   for result in success failure; do
@@ -110,40 +59,26 @@ for file in ci.yml ploy-ci.yml security-enabled.yml; do
   done
 done
 
-# A complete diagnostic plan still requires every selected job and planner.
-probe_jobs=',ploy/workflow-lint,ploy/research-image-binaries,ploy/research-image-smoke,'
+# Incomplete plans must be rejected.
 for complete in false ''; do
   output="$work/incomplete-${complete:-missing}.out"
-  if SELECTOR_RESULT=success SELECTED_COMPLETE=$complete SELECTED_JOBS="$probe_jobs" GITHUB_OUTPUT="$output" \
+  if SELECTOR_RESULT=success SELECTED_COMPLETE=$complete SELECTED_JOBS=',ploy/workflow-lint,' GITHUB_OUTPUT="$output" \
       bash -e "$work/ploy-ci.yml.sh" >"$work/incomplete.log" 2>&1; then
-    echo 'incomplete diagnostic plan was accepted' >&2; exit 1
+    echo 'incomplete plan was accepted' >&2; exit 1
   fi
   [[ ! -s $output ]]
 done
-probe_needs='{"image-smoke-selector":{"result":"success"},"image-smoke-scope":{"result":"success"},"research-image-scope":{"result":"success"},"workflow-lint":{"result":"success"},"research-image-binaries":{"result":"success"},"research-image-smoke":{"result":"success"}}'
-printf '%s' "$probe_needs" | bash "$script_dir/verify-ci-gate.sh" --job-prefix ploy --expected-jobs "$probe_jobs"
-for job in image-smoke-selector image-smoke-scope research-image-scope workflow-lint research-image-binaries research-image-smoke; do
+ploy_needs='{"image-smoke-selector":{"result":"success"},"image-smoke-scope":{"result":"success"},"workflow-lint":{"result":"success"},"research-release-tools":{"result":"success"}}'
+printf '%s' "$ploy_needs" | bash "$script_dir/verify-ci-gate.sh" --job-prefix ploy --expected-jobs ',ploy/workflow-lint,ploy/research-release-tools,'
+for job in image-smoke-selector image-smoke-scope workflow-lint research-release-tools; do
   for result in skipped failure cancelled missing; do
     payload=$(jq -c --arg job "$job" --arg result "$result" \
-      'if $result=="missing" then del(.[$job]) else .[$job].result=$result end' <<<"$probe_needs")
-    # Planner absence is represented as a failed dependency by Actions. Test
-    # selected job absence separately through the expected plan.
+      'if $result=="missing" then del(.[$job]) else .[$job].result=$result end' <<<"$ploy_needs")
     if [[ $result == missing && $job == *scope || $result == missing && $job == *selector ]]; then continue; fi
-    if printf '%s' "$payload" | bash "$script_dir/verify-ci-gate.sh" --job-prefix ploy --expected-jobs "$probe_jobs" >"$work/probe-gate.out" 2>&1; then
-      echo "diagnostic gate accepted $job=$result" >&2; exit 1
+    if printf '%s' "$payload" | bash "$script_dir/verify-ci-gate.sh" --job-prefix ploy --expected-jobs ',ploy/workflow-lint,ploy/research-release-tools,' >"$work/ploy-gate.out" 2>&1; then
+      echo "ploy gate accepted $job=$result" >&2; exit 1
     fi
   done
-done
-
-# Recovery failure blocks the aggregate even when independent lint succeeded.
-for result in success skipped failure cancelled; do
-  payload=$(jq -cn --arg result "$result" '{"image-smoke-selector":{result:"success"},
-    "image-smoke-scope":{result:"success"},"research-image-scope":{result:$result},
-    "workflow-lint":{result:"success"}}')
-  code=0
-  printf '%s' "$payload" | bash "$script_dir/verify-ci-gate.sh" \
-    --job-prefix ploy --expected-jobs ',ploy/workflow-lint,' >"$work/recovery-gate.out" 2>&1 || code=$?
-  if [[ $result == success ]]; then [[ $code == 0 ]]; else [[ $code != 0 ]]; fi
 done
 
 # Selected tasks cannot be acknowledged by skipping, cancellation or absence.

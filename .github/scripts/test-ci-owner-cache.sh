@@ -52,8 +52,6 @@ fi
 native_before=$(PATH="$work/native-bin:$PATH" bash "$root/.github/scripts/ci-owner-cache.sh" native-input)
 native_after=$(PATH="$work/native-bin:$PATH" CXXFLAGS=-DFIXTURE_NATIVE_INPUT_CHANGED bash "$root/.github/scripts/ci-owner-cache.sh" native-input)
 [[ $native_before != "$native_after" ]]
-native_duckdb=$(PATH="$work/native-bin:$PATH" DUCKDB_LIB_DIR=/fixture/other-duckdb bash "$root/.github/scripts/ci-owner-cache.sh" native-input)
-[[ $native_before != "$native_duckdb" ]]
 # A narrow first save must not become an exact hit for wider coverage.
 plan=$(jq -cn '{handoff:"false",json:"false",collector:"false",control:"false",focused:"true",loop:"false",owning_packages:",,",focused_packages:",hft-live,",loop_packages:""}')
 coverage() { MONDAY_CI_CACHE_PLAN="$1" bash "$root/.github/scripts/ci-owner-cache.sh" coverage-input; }
@@ -100,7 +98,7 @@ if [[ $1 == metadata ]]; then
       {id:"hft-data",name:"hft-data",manifest_path:($root+"/rust_hft/data-pipelines/core/Cargo.toml"),targets:[{name:"data"}]}] +
      if $extra then [{id:"vendor",name:"hidden-local",manifest_path:($root+"/vendor/hidden/Cargo.toml"),targets:[{name:"hidden_local"}]},
        {id:"outside",name:"external-local",source:null,manifest_path:"/external/path/Cargo.toml",targets:[{name:"external_local"}]},
-       {id:"registry",name:"libduckdb-sys",source:null,manifest_path:($root+"/rust_hft/native/libduckdb-sys/Cargo.toml"),targets:[{name:"libduckdb_sys"}]},
+       {id:"registry",name:"native-ext-sys",source:"registry+https://github.com/rust-lang/crates.io-index",manifest_path:"/registry/native-ext-sys/Cargo.toml",targets:[{name:"native_ext_sys"}]},
        {id:"encoding",name:"data-encoding",source:"registry+https://github.com/rust-lang/crates.io-index",manifest_path:"/registry/data-encoding/Cargo.toml",targets:[{name:"data_encoding"}]}] else [] end)}'
 else
   [[ ${FAIL_CARGO:-0} != 1 ]] || exit 19
@@ -135,7 +133,7 @@ scoped="$FIXTURE/rust_hft/scripts/cargo-scoped.sh"
 for layout in default owning-workspace-v1; do
   : >"$CAPTURE"
   MONDAY_CARGO_TARGET_LAYOUT="$layout" CARGO_TARGET_DIR="$work/legacy" bash "$scoped" \
-    build -p package-runtime -p package-research-core -p package-data-pipelines --locked
+    build -p package-runtime -p package-shared -p package-data-pipelines --locked
   cp "$CAPTURE" "$work/$layout.calls"
 done
 jq -s 'map(.argv)' "$work/default.calls" >"$work/default.argv"
@@ -143,7 +141,7 @@ jq -s 'map(.argv)' "$work/owning-workspace-v1.calls" >"$work/owners.argv"
 cmp "$work/default.argv" "$work/owners.argv"
 jq -se --arg legacy "$work/legacy" 'all(.[];.target==$legacy)' "$work/default.calls" >/dev/null
 jq -se --arg root "$FIXTURE/rust_hft" '
-  ([.[].target]|sort)==[$root+"/research-core/target",$root+"/runtime/target",$root+"/target"]' \
+  ([.[].target]|sort)==[$root+"/runtime/target",$root+"/shared/target",$root+"/target"]' \
   "$work/owning-workspace-v1.calls" >/dev/null
 : >"$CAPTURE"
 MONDAY_CARGO_TARGET_LAYOUT=owning-workspace-v1 bash "$scoped" \
@@ -153,7 +151,7 @@ if MONDAY_CARGO_TARGET_LAYOUT=invalid bash "$scoped" build -p package-runtime --
   echo 'unknown layout accepted' >&2; exit 1
 fi
 if MONDAY_CARGO_TARGET_LAYOUT=owning-workspace-v1 bash "$scoped" \
-  test -p package-runtime -p package-research-core --features feature-a --locked; then
+  test -p package-runtime -p package-shared --features feature-a --locked; then
   echo 'cross-owner feature union accepted' >&2; exit 1
 fi
 if FAIL_CARGO=1 MONDAY_CARGO_TARGET_LAYOUT=owning-workspace-v1 bash "$scoped" build -p package-runtime --locked; then
@@ -168,15 +166,15 @@ while IFS= read -r manifest; do
   profile="$target/debug"
   mkdir -p "$profile/"{build,.fingerprint,deps,incremental,examples}
   package=package-${owner//\//-}; rust_name=${package//-/_}
-  mkdir -p "$profile/build/$package-hash/out" "$profile/build/libduckdb-sys-native/out"
+  mkdir -p "$profile/build/$package-hash/out" "$profile/build/native-ext-sys-native/out"
   printf local >"$profile/build/$package-hash/out/local.o"
   printf executable >"$profile/build/$package-hash/build-script-build"
   chmod +x "$profile/build/$package-hash/build-script-build"
-  printf native >"$profile/build/libduckdb-sys-native/out/native.o"
-  printf executable >"$profile/build/libduckdb-sys-native/out/native-codegen"
-  printf executable >"$profile/build/libduckdb-sys-native/build-script-build"
+  printf native >"$profile/build/native-ext-sys-native/out/native.o"
+  printf executable >"$profile/build/native-ext-sys-native/out/native-codegen"
+  printf executable >"$profile/build/native-ext-sys-native/build-script-build"
   printf executable >"$profile/deps/external-test-hash"
-  chmod +x "$profile/build/libduckdb-sys-native/build-script-build" "$profile/build/libduckdb-sys-native/out/native-codegen" "$profile/deps/external-test-hash"
+  chmod +x "$profile/build/native-ext-sys-native/build-script-build" "$profile/build/native-ext-sys-native/out/native-codegen" "$profile/deps/external-test-hash"
   printf local >"$profile/deps/lib$rust_name-hash.rlib"
   printf hidden >"$profile/deps/libhidden_local-hash.rlib"
   printf outside >"$profile/deps/libexternal_local-hash.rlib"
@@ -185,7 +183,7 @@ while IFS= read -r manifest; do
   printf stale-local >"$profile/build/deleted-local-hash/out/local.o"
   printf stale-local >"$profile/.fingerprint/deleted-local-hash/lib-deleted_local"
   printf local >"$profile/.fingerprint/$package-hash"
-  printf native >"$profile/deps/liblibduckdb_sys-hash.rlib"
+  printf native >"$profile/deps/libnative_ext_sys-hash.rlib"
   printf executable >"$profile/$package"
   printf incremental >"$profile/incremental/data"
   printf executable >"$profile/examples/example"
@@ -206,9 +204,9 @@ while IFS= read -r manifest; do
   owner=${manifest%/Cargo.toml}; target="$FIXTURE/rust_hft/$owner/target"
   [[ $owner != data-pipelines ]] || target="$FIXTURE/rust_hft/target"
   profile="$target/debug"; package=package-${owner//\//-}; rust_name=${package//-/_}
-  [[ -f $profile/build/libduckdb-sys-native/out/native.o && -f $profile/deps/liblibduckdb_sys-hash.rlib ]]
-  [[ -x $profile/build/libduckdb-sys-native/build-script-build && ! -e $profile/deps/external-test-hash ]]
-  [[ -x $profile/build/libduckdb-sys-native/out/native-codegen ]]
+  [[ -f $profile/build/native-ext-sys-native/out/native.o && -f $profile/deps/libnative_ext_sys-hash.rlib ]]
+  [[ -x $profile/build/native-ext-sys-native/build-script-build && ! -e $profile/deps/external-test-hash ]]
+  [[ -x $profile/build/native-ext-sys-native/out/native-codegen ]]
   [[ ! -e $profile/build/$package-hash && ! -e $profile/deps/lib$rust_name-hash.rlib && ! -e $profile/deps/libhidden_local-hash.rlib ]]
   [[ ! -e $profile/deps/libexternal_local-hash.rlib && ! -e $profile/examples ]]
   [[ ! -e $profile/deps/libdeleted_local-hash.rlib && ! -e $profile/build/deleted-local-hash && ! -e $profile/.fingerprint/deleted-local-hash ]]
@@ -222,7 +220,7 @@ while IFS= read -r manifest; do
   [[ $(cat "$profile/build/data-encoding-hash/out/dependency.o") == 'external build output' ]]
 done < <(jq -r '.workspaces[].manifest' "$FIXTURE/rust_hft/workspaces.json")
 printf 'PASS: local/unknown artifacts and product/test executables removed; external fingerprints/native bytes/codegen tools retained in every CI owner target\n'
-profile="$FIXTURE/rust_hft/research-core/target/debug"
+profile="$FIXTURE/rust_hft/runtime/target/debug"
 rm -rf "$profile/deps"
 mkdir -p "$work/outside"; printf untouched >"$work/outside/marker"
 ln -s "$work/outside" "$profile/deps"
@@ -314,12 +312,7 @@ Dir.mktmpdir('ci-cache-coverage') do |fixture|
   _, _, status = Open3.capture3('git', '-C', fixture, 'add', '.')
   abort 'fixture git add failed' unless status.success?
   baseline = cache_inputs.call(fixture)
-  native_file = "#{fixture}/rust_hft/native/libduckdb-sys/build.rs"
-  FileUtils.mkdir_p(File.dirname(native_file))
-  File.write(native_file, 'changed native source fixture')
-  abort 'native source bytes crossed compatibility boundary' if cache_inputs.call(fixture)['compat_prefix'] == baseline['compat_prefix']
-  FileUtils.rm_f(native_file)
-  wide = cache_inputs.call(fixture, plan.merge('focused_packages' => 'hft-live,hft-cex-research-worker'))
+  wide = cache_inputs.call(fixture, plan.merge('focused_packages' => 'hft-live,hft-backtest'))
   abort 'coverage changed compatible restore prefix' unless wide['compat_prefix'] == baseline['compat_prefix']
   abort 'coverage changed no exact key' if wide['key'] == baseline['key']
   abort 'exact key is not inside compatible prefix' unless baseline['key'].start_with?(baseline['compat_prefix'])
@@ -351,8 +344,8 @@ Dir.mktmpdir('ci-cache-coverage') do |fixture|
   change.call('.github/workflows/ci.yml', '--features formula-strategy,binance ',
     '--features formula-strategy,binance,cache-fixture-feature ', true)
   change.call('.github/scripts/select-rust-ci-scope.sh',
-    'focused_packages=hft-live,alpha-harness',
-    'focused_packages=hft-live,alpha-harness,hft-cex-research-worker', true)
+    'focused_packages=hft-live',
+    'focused_packages=hft-live,hft-backtest', true)
   change.call('rust_hft/scripts/workspace-metadata.sh', '.workspace_members | index($id)',
     '(.workspace_members + ["cache-fixture-member"]) | index($id)', true)
   change.call('rust_hft/shared/Cargo.toml', '[workspace.dependencies]', "# changed dependency declaration\n[workspace.dependencies]", true)

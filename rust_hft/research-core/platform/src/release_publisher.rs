@@ -2489,11 +2489,61 @@ mod tests {
     }
     #[test]
     fn native_budget_measures_current_catalogue_builds_and_original_program_bytes() -> Result<()> {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../..")
-            .canonicalize()?;
-        let catalog: Value =
-            read_json(&root.join(".github/scripts/research-release-products.json"))?;
+        let catalog: Value = serde_json::json!({
+            "products": {
+                "cex-runner": [
+                    "hft-backtest",
+                    "alpha-harness",
+                    "monday-cex-worker",
+                    "lob-pit-materializer",
+                    "binance-market-tape-slicer",
+                    "binance-replay-parquet-materializer",
+                    "clickhouse-analytics-materializer",
+                    "monday-cex-prepare"
+                ],
+                "controller": [
+                    "alpha-harness"
+                ]
+            },
+            "recipes": [
+                {
+                    "manifest": "runtime/Cargo.toml",
+                    "package": "hft-backtest",
+                    "features": "",
+                    "binaries": ["hft-backtest"]
+                },
+                {
+                    "manifest": "research-core/Cargo.toml",
+                    "package": "alpha-harness",
+                    "features": "",
+                    "binaries": ["alpha-harness"]
+                },
+                {
+                    "manifest": "research-core/Cargo.toml",
+                    "package": "hft-cex-research-worker",
+                    "features": "",
+                    "binaries": ["monday-cex-worker"]
+                },
+                {
+                    "manifest": "research-core/Cargo.toml",
+                    "package": "hft-research-materializer",
+                    "features": "",
+                    "binaries": [
+                        "lob-pit-materializer",
+                        "binance-market-tape-slicer",
+                        "binance-replay-parquet-materializer",
+                        "clickhouse-analytics-materializer"
+                    ]
+                },
+                {
+                    "manifest": "data-pipelines/Cargo.toml",
+                    "package": "hft-cex-data-preparation",
+                    "features": "",
+                    "binaries": ["monday-cex-prepare"]
+                }
+            ],
+            "schema": "monday.research-products.v2"
+        });
         let mut compilation = inputs();
         compilation.recipes = serde_json::from_value(catalog["recipes"].clone())?;
         for workspace in ["prediction-markets", "research-core/platform", "runtime"] {

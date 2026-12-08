@@ -9,10 +9,8 @@ Audit existing evidence only. Do not collect data, run evaluation, publish resul
 This Skill reports an existing research result; it is not a workflow prerequisite
 for modifying research or collector code.
 
-For CEX cloud audits, follow the
-[ACK-only evidence and recovery boundary](../../../deployment/aliyun/research/README.md#data-flow-review-and-host-lifetime).
-Use existing cloud read-only access and retained evidence. This audit does not
-launch verification Jobs or restore state; if that is needed to inspect missing
+For CEX cloud audits, use existing cloud read-only access and retained evidence.
+This audit does not launch verification Jobs or restore state; if that is needed to inspect missing
 content, report the observability gap and the required recovery work separately.
 
 A raw-to-Parquet or CH/PG import question uses the

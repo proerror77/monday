@@ -89,7 +89,6 @@ name = "hft_live"
 path = "src/lib.rs"
 
 [dev-dependencies]
-alpha-domain = { path = "../../alpha-harness/domain" }
 hft-model-runtime = { path = "../../shared/model-runtime" }
 tempfile = "3"
 
