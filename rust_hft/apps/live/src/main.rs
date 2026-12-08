@@ -618,8 +618,9 @@ mod tests {
 
     #[test]
     fn unsigned_startup_allows_empty_operator_control_but_never_a_strategy() {
-        let path =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/prod/system.yaml");
+        let manifest_dir =
+            std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR set by cargo test");
+        let path = std::path::Path::new(&manifest_dir).join("../../config/prod/system.yaml");
         let mut config = SystemBuilder::from_yaml(path.to_str().unwrap())
             .unwrap()
             .config()
@@ -652,7 +653,7 @@ mod tests {
         assert!(validate_startup_authority(&config, false).is_err());
         assert!(validate_startup_authority(&config, true).is_ok());
 
-        let pm_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        let pm_path = std::path::Path::new(&manifest_dir)
             .join("../../config/dev/polymarket_live.yaml.example");
         let pm_raw = std::fs::read_to_string(pm_path)
             .unwrap()

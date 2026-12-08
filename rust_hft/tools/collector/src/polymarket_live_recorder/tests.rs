@@ -75,7 +75,9 @@ impl Feed for VecFeed {
 
 #[test]
 fn parses_production_polymarket_market_tape_toml() {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let manifest_dir = PathBuf::from(
+        std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR set by cargo test"),
+    );
     let prod_config_path =
         manifest_dir.join("../../../deployment/aliyun/polymarket-market-tape.toml");
     let config = RecorderConfig::from_file(&prod_config_path).expect("load production TOML");

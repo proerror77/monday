@@ -238,8 +238,10 @@ fn prepare_intake<A: RuntimeActivationAdapter>(
 }
 
 fn configured_runtime() -> runtime::SystemConfig {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../config/dev/binance_quotes_only.yaml");
+    let path = std::path::PathBuf::from(
+        std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR set by cargo test"),
+    )
+    .join("../../config/dev/binance_quotes_only.yaml");
     let builder = runtime::SystemBuilder::from_yaml(path.to_str().unwrap()).unwrap();
     let mut config = builder.config().clone();
     config.venues[0].account_id = Some("account-1".to_string());

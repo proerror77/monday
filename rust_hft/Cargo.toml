@@ -27,6 +27,7 @@ members = [
   "market-core/binance-depth",
   "market-core/core",
   "market-core/engine",
+  "market-core/engine-benches",
   "market-core/integration",
   "market-core/ports",
   "market-core/runtime",

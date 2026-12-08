@@ -3,10 +3,11 @@ use std::fs;
 
 #[test]
 fn retired_venue_config_fails_startup() {
-    let source = fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../config/dev/system.yaml"
-    ))
+    let manifest_dir =
+        std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR set by cargo test");
+    let source = fs::read_to_string(
+        std::path::Path::new(&manifest_dir).join("../../config/dev/system.yaml"),
+    )
     .expect("read known-good system config");
     let retired = source.replace("venue_type: BINANCE", "venue_type: HYPERLIQUID");
     assert_ne!(retired, source, "fixture must contain the supported venue");

@@ -2642,11 +2642,9 @@ name = "hft-engine"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "criterion",
  "futures",
  "hdrhistogram",
  "hft-core",
- "hft-data-adapter-bitget",
  "hft-infra-metrics",
  "hft-oms-core",
  "hft-portfolio-core",
@@ -2660,6 +2658,17 @@ dependencies = [
  "smallvec",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "hft-engine-benches"
+version = "0.1.0"
+dependencies = [
+ "criterion",
+ "hft-core",
+ "hft-data-adapter-bitget",
+ "hft-engine",
+ "hft-ports",
 ]
 
 [[package]]
@@ -6159,7 +6168,6 @@ dependencies = [
  "signal-hook-registry",
  "socket2 0.6.3",
  "tokio-macros",
- "tracing",
  "windows-sys 0.61.2",
 ]
 

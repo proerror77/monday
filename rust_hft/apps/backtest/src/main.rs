@@ -7,7 +7,9 @@ use clap::Parser;
 use sha2::Digest;
 use tracing::info;
 
-use hft_backtest::config::{BacktestConfig, BacktestInputEvidence, OutputConfig, BacktestStrategyConfig};
+use hft_backtest::config::{
+    BacktestConfig, BacktestInputEvidence, BacktestStrategyConfig, OutputConfig,
+};
 use hft_backtest::engine::{BacktestEngine, BacktestResult, SummaryMetrics, TradeRecord};
 
 #[derive(Parser, Debug)]
@@ -346,8 +348,9 @@ mod tests {
 
     #[test]
     fn dry_run_validates_the_input_artifact() {
-        let config_path =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/backtest/default.yaml");
+        let manifest_dir =
+            std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR set by cargo test");
+        let config_path = Path::new(&manifest_dir).join("../../config/backtest/default.yaml");
         let mut config = BacktestConfig::from_file(config_path).unwrap();
         config.data.manifest_sha256 = Some("0".repeat(64));
 
@@ -356,8 +359,9 @@ mod tests {
 
     #[test]
     fn dry_run_rejects_invalid_output_names() {
-        let config_path =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/backtest/default.yaml");
+        let manifest_dir =
+            std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR set by cargo test");
+        let config_path = Path::new(&manifest_dir).join("../../config/backtest/default.yaml");
         let mut config = BacktestConfig::from_file(config_path).unwrap();
         config.output.summary_csv = config.output.trades_csv.clone();
 

@@ -1,5 +1,3 @@
-#![cfg(feature = "strategy-gbdt-wick")]
-
 use std::collections::HashMap;
 use std::time::Duration;
 

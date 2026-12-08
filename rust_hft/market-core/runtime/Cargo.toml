@@ -47,7 +47,7 @@ strategy-probability-reversal = { package = "hft-strategy-probability-reversal",
 # Serialization and async
 serde = { workspace = true }
 serde_yaml = "0.9"
-tokio = { workspace = true, features = ["full"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 tracing = { workspace = true }
 rust_decimal = { workspace = true }

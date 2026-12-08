@@ -13,7 +13,7 @@ tokio = { version = "1", default-features = false, features = ["rt-multi-thread"
 # WebSocket + HTTP 客戶端（統一使用 rustls）
 tokio-tungstenite = { workspace = true }
 reqwest = { workspace = true, features = ["json", "rustls-tls"] }
-rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 
 # JSON 處理
 serde = { workspace = true }

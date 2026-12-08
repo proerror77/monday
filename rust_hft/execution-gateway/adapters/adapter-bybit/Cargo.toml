@@ -16,7 +16,7 @@ integration = { package = "hft-integration", path = "../../../market-core/integr
 execution = { package = "hft-execution", path = "../../execution", features = ["ws-transport"] }
 
 # Async and networking
-tokio = { workspace = true, features = ["full"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 tokio-tungstenite = { workspace = true }
 tokio-stream = { version = "0.1", features = ["sync"] }
 reqwest = { workspace = true, features = ["json", "rustls-tls"] }

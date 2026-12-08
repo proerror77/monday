@@ -40,9 +40,11 @@ struct GoldenVector {
 }
 
 fn fixtures_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
+    PathBuf::from(
+        std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR set by cargo test"),
+    )
+    .join("tests")
+    .join("fixtures")
 }
 
 fn load_frozen_model_json() -> String {

@@ -117,7 +117,9 @@ fn formula_bundle() -> RuntimeBundle {
 
 #[test]
 fn production_config_is_parseable_and_fail_closed() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/prod/system.yaml");
+    let manifest_dir =
+        std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR set by cargo test");
+    let path = Path::new(&manifest_dir).join("../../config/prod/system.yaml");
     let builder = SystemBuilder::from_yaml(path.to_str().expect("utf-8 config path"))
         .expect("production config must match the current runtime schema");
     let config = builder.config();
@@ -133,7 +135,9 @@ fn production_config_is_parseable_and_fail_closed() {
 #[test]
 #[cfg(all(feature = "formula-strategy", feature = "bitget"))]
 fn production_config_accepts_the_governed_paper_target() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/prod/system.yaml");
+    let manifest_dir =
+        std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR set by cargo test");
+    let path = Path::new(&manifest_dir).join("../../config/prod/system.yaml");
     let mut config = SystemBuilder::from_yaml(path.to_str().expect("utf-8 config path"))
         .expect("production config")
         .config()

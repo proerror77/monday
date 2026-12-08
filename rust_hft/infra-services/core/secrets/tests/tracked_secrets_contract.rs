@@ -300,7 +300,10 @@ fn scan_tracked_files(tracked: &[TrackedFile]) -> ScanReport {
 }
 
 fn repository_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..")
+    PathBuf::from(
+        std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR set by cargo test"),
+    )
+    .join("../../../..")
 }
 
 fn load_repository_files(root: &Path) -> Result<Vec<TrackedFile>, String> {
