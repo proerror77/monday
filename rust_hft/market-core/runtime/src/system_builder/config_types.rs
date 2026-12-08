@@ -286,6 +286,15 @@ pub struct FormulaExecutionContract {
     pub cross_spread: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GbdtWickSymbolPrecisionConfig {
+    pub symbol: String,
+    pub tick_size: f64,
+    pub qty_step: f64,
+    pub min_order_qty: f64,
+    pub min_notional_value: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum StrategyParams {
     ProbabilityReversal {
@@ -308,5 +317,17 @@ pub enum StrategyParams {
         program: Box<hft_factor_dsl::model_program::FrozenFactorModelV1>,
         max_order_notional: Decimal,
         execution_contract: FormulaExecutionContract,
+    },
+    GbdtWick {
+        ensemble: Box<hft_model_runtime::gbdt::LightGbmEnsembleV1>,
+        precisions: Vec<GbdtWickSymbolPrecisionConfig>,
+        initial_equity_usd: f64,
+        target_venue: VenueId,
+        #[serde(default)]
+        clock_interval_micros: Option<u64>,
+        #[serde(default)]
+        state_path: Option<String>,
+        #[serde(default)]
+        init_timestamp_ms: i64,
     },
 }

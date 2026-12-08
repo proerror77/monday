@@ -1402,6 +1402,7 @@ mod tests {
             low: Price(Decimal::from(97)),
             close: Price(Decimal::from(close)),
             volume: Quantity(Decimal::from(5)),
+            quote_volume: None,
             trade_count: 10,
             source_venue: Some(VenueId::BINANCE_SPOT),
             timestamps: Default::default(),

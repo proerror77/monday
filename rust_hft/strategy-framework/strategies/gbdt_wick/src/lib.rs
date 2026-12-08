@@ -7,6 +7,9 @@ pub mod quantize;
 pub mod ring_buffer;
 pub mod rolling_quantile;
 pub mod state;
+pub mod strategy;
+
+pub use strategy::{GbdtWickStrategy, GbdtWickStrategyConfig};
 
 use thiserror::Error;
 

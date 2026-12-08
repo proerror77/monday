@@ -529,6 +529,27 @@ pub trait Strategy: Send + Sync {
         None
     }
 
+    /// Optional reduce-only classification for closing intents (e.g. SL / TTL exits).
+    fn intent_is_reduce_only(&self, _intent: &OrderIntent) -> bool {
+        false
+    }
+
+    /// Optional strategy-supplied client order ID for correlating intents with execution events.
+    fn intent_client_order_id(&self, _intent: &OrderIntent) -> Option<String> {
+        None
+    }
+
+    /// Whether the strategy wants `observe_intent_submission` delivery feedback for its intents.
+    fn wants_delivery_feedback(&self) -> bool {
+        false
+    }
+
+    /// Drain pending venue order cancellations produced during strategy dispatch.
+    /// Consumed by `Engine` immediately after strategy callbacks and routed to `ExecutionWorker`.
+    fn drain_cancel_requests(&mut self) -> Vec<OrderId> {
+        Vec::new()
+    }
+
     /// 處理市場事件，返回交易意圖
     fn on_market_event(&mut self, event: &MarketEvent, account: &AccountView) -> Vec<OrderIntent>;
 
@@ -705,6 +726,22 @@ impl VenueSpec {
         }
     }
 
+    /// Bybit linear USDT perpetuals default spec (VIP0 2.0 bps maker / 5.5 bps taker).
+    /// Zero precision/minimum values preserve strategy-quantized per-symbol tick/step sizes.
+    pub fn bybit_linear() -> Self {
+        Self {
+            name: "BYBIT_LINEAR".to_string(),
+            tick_size: Price(rust_decimal::Decimal::ZERO),
+            lot_size: Quantity(rust_decimal::Decimal::ZERO),
+            min_qty: Quantity(rust_decimal::Decimal::ZERO),
+            max_quantity: None,
+            min_notional: rust_decimal::Decimal::ZERO,
+            maker_fee_bps: Some(rust_decimal::Decimal::new(20, 1)), // 2.0 bps
+            taker_fee_bps: Some(rust_decimal::Decimal::new(55, 1)), // 5.5 bps
+            rate_limit: Some(120),
+        }
+    }
+
     /// Polymarket tick size and minimum order size are market-specific and fetched by the live
     /// adapter immediately before signing. Zero precision/minimum values deliberately preserve
     /// the risk-reviewed intent here; the venue adapter remains the authoritative precision gate.
@@ -728,6 +765,7 @@ impl VenueSpec {
         specs.insert(VenueId::BINANCE, Self::binance_spot());
         specs.insert(VenueId::BITGET, Self::bitget_spot());
         specs.insert(VenueId::BYBIT, Self::bybit_spot());
+        specs.insert(VenueId::BYBIT_LINEAR, Self::bybit_linear());
         specs.insert(hft_core::VenueId::POLYMARKET, Self::polymarket_outcome());
         specs
     }
@@ -788,6 +826,15 @@ pub trait RiskManager: Send + Sync {
 
     /// 處理執行事件
     fn on_execution_event(&mut self, event: &ExecutionEvent);
+
+    /// Receive canonical account equity and realized PnL delta updates after portfolio acceptance.
+    fn on_account_update(
+        &mut self,
+        _account: &AccountView,
+        _realized_pnl_delta: rust_decimal::Decimal,
+        _timestamp: Timestamp,
+    ) {
+    }
 
     /// Preserve rejection accounting/cooldown without inventing a venue order identity.
     fn on_unsent_intent_rejection(&mut self, _reason: &str, _timestamp: Timestamp) {}
@@ -1109,6 +1156,15 @@ pub trait PortfolioManager: Send + Sync {
 
     /// 處理執行事件
     fn on_execution_event(&mut self, event: &ExecutionEvent);
+
+    /// Receive canonical account equity and realized PnL delta updates after portfolio acceptance.
+    fn on_account_update(
+        &mut self,
+        _account: &AccountView,
+        _realized_pnl_delta: rust_decimal::Decimal,
+        _timestamp: Timestamp,
+    ) {
+    }
 
     /// 獲取帳戶視圖讀取器
     fn reader(&self) -> Arc<dyn hft_snapshot::SnapshotReader<AccountView>>;

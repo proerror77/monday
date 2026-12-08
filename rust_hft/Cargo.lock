@@ -2584,6 +2584,7 @@ dependencies = [
  "hft-data-adapters-common",
  "hft-integration",
  "hft-ports",
+ "reqwest 0.12.28",
  "rust_decimal",
  "serde",
  "serde_json",
@@ -3093,6 +3094,7 @@ dependencies = [
  "hft-shared-instrument",
  "hft-snapshot",
  "hft-strategy-formula",
+ "hft-strategy-gbdt-wick",
  "hft-strategy-probability-reversal",
  "redis",
  "regex",
@@ -3158,11 +3160,15 @@ name = "hft-strategy-gbdt-wick"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "hft-core",
  "hft-model-runtime",
+ "hft-ports",
+ "rust_decimal",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.18",
+ "tracing",
 ]
 
 [[package]]

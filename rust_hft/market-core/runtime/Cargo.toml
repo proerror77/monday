@@ -41,6 +41,7 @@ adapter-polymarket-execution = { package = "hft-execution-adapter-polymarket", p
 
 # Strategy libraries (optional)
 strategy-formula = { package = "hft-strategy-formula", path = "../../strategy-framework/strategies/formula", optional = true }
+strategy-gbdt-wick = { package = "hft-strategy-gbdt-wick", path = "../../strategy-framework/strategies/gbdt_wick", optional = true }
 strategy-probability-reversal = { package = "hft-strategy-probability-reversal", path = "../../strategy-framework/strategies/probability_reversal", optional = true }
 
 # Serialization and async
@@ -97,6 +98,7 @@ adapter-polymarket-execution = ["dep:adapter-polymarket-execution", "dep:secrecy
 
 # Strategies
 strategy-formula = ["dep:strategy-formula"]
+strategy-gbdt-wick = ["dep:strategy-gbdt-wick"]
 strategy-probability-reversal = ["dep:strategy-probability-reversal"]
 
 # Infrastructure
@@ -111,7 +113,7 @@ binance-prediction = ["adapter-binance-prediction-data", "adapter-binance-predic
 bybit = ["adapter-bybit-data", "adapter-bybit-execution"]
 polymarket = ["adapter-polymarket-data", "adapter-polymarket-execution"]
 mock = ["adapter-mock-data"]
-all-strategies = ["strategy-formula", "strategy-probability-reversal"]
+all-strategies = ["strategy-formula", "strategy-gbdt-wick", "strategy-probability-reversal"]
 full = ["bitget", "binance", "binance-prediction", "bybit", "polymarket", "all-strategies", "adapter-mock-data"]
 
 [lints]

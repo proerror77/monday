@@ -20,6 +20,7 @@ tokio = { workspace = true, features = ["full"] }
 futures = { workspace = true }
 async-stream = "0.3"
 bytes = "1.5"
+reqwest = { workspace = true, features = ["json", "rustls-tls"] }
 
 # Serialization
 serde = { workspace = true }

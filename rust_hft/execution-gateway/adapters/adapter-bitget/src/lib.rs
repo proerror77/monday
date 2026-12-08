@@ -1181,6 +1181,7 @@ impl BitgetExecutionClient {
             TimeInForce::GTC => "gtc".to_string(),
             TimeInForce::IOC => "ioc".to_string(),
             TimeInForce::FOK => "fok".to_string(),
+            TimeInForce::PostOnly => "post_only".to_string(),
         }
     }
 }

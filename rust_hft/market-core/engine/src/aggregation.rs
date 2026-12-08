@@ -320,6 +320,7 @@ pub struct BarBuilder {
     pub low: Option<Price>,
     pub close: Option<Price>,
     pub volume: Quantity,
+    pub quote_volume: Decimal,
     pub trade_count: u32,
     pub source_venue: Option<VenueId>,
 }
@@ -330,12 +331,13 @@ impl BarBuilder {
             symbol,
             interval_ms,
             open_time: start_time,
-            close_time: start_time + interval_ms,
+            close_time: start_time.saturating_add(interval_ms.saturating_mul(1_000)),
             open: None,
             high: None,
             low: None,
             close: None,
             volume: Quantity::zero(),
+            quote_volume: Decimal::ZERO,
             trade_count: 0,
             source_venue: None,
         }
@@ -368,6 +370,7 @@ impl BarBuilder {
 
         // 累計成交量
         self.volume = Quantity(self.volume.0 + trade.quantity.0);
+        self.quote_volume += trade.price.0 * trade.quantity.0;
         self.trade_count += 1;
     }
 
@@ -401,6 +404,7 @@ impl BarBuilder {
                 low,
                 close,
                 volume: self.volume,
+                quote_volume: Some(self.quote_volume),
                 trade_count: self.trade_count,
                 source_venue: self.source_venue,
                 timestamps: Default::default(),
@@ -576,6 +580,7 @@ pub struct AggregationEngine {
     /// 快照版本号，用于追踪变化
     pub snapshot_version: u64,
     trade_bar_mode: TradeBarMode,
+    enable_trade_bar_synthesis: bool,
 }
 
 impl Default for AggregationEngine {
@@ -598,6 +603,7 @@ impl AggregationEngine {
             changed_symbols: FxHashSet::with_capacity_and_hasher(64, Default::default()),
             snapshot_version: 0,
             trade_bar_mode: TradeBarMode::Raw,
+            enable_trade_bar_synthesis: true,
         }
     }
 
@@ -614,7 +620,19 @@ impl AggregationEngine {
             changed_symbols: FxHashSet::with_capacity_and_hasher(64, Default::default()),
             snapshot_version: 0,
             trade_bar_mode: TradeBarMode::Raw,
+            enable_trade_bar_synthesis: true,
         }
+    }
+
+    /// Configure whether trades synthesize OHLCV bars (disable when exchange klines are authoritative).
+    #[must_use]
+    pub fn with_trade_bar_synthesis(mut self, enabled: bool) -> Self {
+        self.enable_trade_bar_synthesis = enabled;
+        self
+    }
+
+    pub fn set_trade_bar_synthesis(&mut self, enabled: bool) {
+        self.enable_trade_bar_synthesis = enabled;
     }
 
     /// Configure which trade channel contributes to OHLCV bars.
@@ -885,33 +903,32 @@ impl AggregationEngine {
             }
 
             MarketEvent::Trade(trade) => {
-                // 更新 K線
-                for interval_ms in [60000, 300000, 900000] {
-                    // 1m, 5m, 15m
-                    let interval_start = (trade.timestamp / interval_ms) * interval_ms;
-                    let key = (trade.symbol.clone(), interval_ms);
+                // Skip synthetic trade-bar synthesis when exchange klines are authoritative
+                // (TradeBarMode::None) or synthesis is explicitly disabled.
+                if self.enable_trade_bar_synthesis && self.trade_bar_mode != TradeBarMode::None {
+                    for interval_ms in [60_000u64, 300_000, 900_000] {
+                        // 1m, 5m, 15m in microseconds (Timestamp is microseconds).
+                        let interval_us = interval_ms.saturating_mul(1_000);
+                        let interval_start = (trade.timestamp / interval_us) * interval_us;
+                        let key = (trade.symbol.clone(), interval_ms);
 
-                    let builder = self.bar_builders.entry(key).or_insert_with(|| {
-                        BarBuilder::new(trade.symbol.clone(), interval_ms, interval_start)
-                    });
+                        let builder = self.bar_builders.entry(key).or_insert_with(|| {
+                            BarBuilder::new(trade.symbol.clone(), interval_ms, interval_start)
+                        });
 
-                    // Raw `@trade` and aggregate `@aggTrade` overlap when both
-                    // channels are selected. The adapter bridge carries the
-                    // explicit subscription mode; Both uses raw as the sole
-                    // OHLCV source while Aggregate admits aggregate-only bars.
-                    builder.add_trade_for_mode(&trade, self.trade_bar_mode);
-
-                    if builder.is_complete(trade.timestamp) {
-                        if let Some(bar) = builder.build() {
-                            output_events.push(MarketEvent::Bar(bar));
+                        if builder.is_complete(trade.timestamp) {
+                            if let Some(bar) = builder.build() {
+                                output_events.push(MarketEvent::Bar(bar));
+                            }
+                            *builder =
+                                BarBuilder::new(trade.symbol.clone(), interval_ms, interval_start);
                         }
 
-                        // 創建新的 BarBuilder
-                        *builder = BarBuilder::new(
-                            trade.symbol.clone(),
-                            interval_ms,
-                            interval_start + interval_ms,
-                        );
+                        // Raw `@trade` and aggregate `@aggTrade` overlap when both
+                        // channels are selected. The adapter bridge carries the
+                        // explicit subscription mode; Both uses raw as the sole
+                        // OHLCV source while Aggregate admits aggregate-only bars.
+                        builder.add_trade_for_mode(&trade, self.trade_bar_mode);
                     }
                 }
                 output_events.push(MarketEvent::Trade(trade));
@@ -1265,6 +1282,55 @@ mod tests {
             .expect("aggregate trade initializes the bar");
         assert_eq!(builder.volume, Quantity::from_f64(1.0).unwrap());
         assert_eq!(builder.trade_count, 1);
+    }
+
+    #[test]
+    fn trade_bar_synthesis_uses_microsecond_minute_buckets_and_skips_when_disabled() {
+        let mut engine = AggregationEngine::new().with_trade_bar_mode(TradeBarMode::Raw);
+        let t0 = 1_765_152_000_000_000u64;
+        let t1 = t0 + 30_000_000;
+        let t2 = t0 + 60_000_000;
+        let mk_trade = |ts: u64, px: f64, id: &str| Trade {
+            symbol: Symbol::new("BTCUSDT"),
+            timestamp: ts,
+            price: Price::from_f64(px).unwrap(),
+            quantity: Quantity::from_f64(2.0).unwrap(),
+            side: Side::Buy,
+            trade_id: id.to_string(),
+            source_venue: Some(VenueId::BYBIT_LINEAR),
+            timestamps: MarketDataTimestamps::default(),
+            aggregate: None,
+        };
+
+        let mut out = Vec::new();
+        engine.process_market_event_into(MarketEvent::Trade(mk_trade(t0, 100.0, "1")), &mut out);
+        engine.process_market_event_into(MarketEvent::Trade(mk_trade(t1, 102.0, "2")), &mut out);
+        assert!(
+            out.iter().all(|e| !matches!(e, MarketEvent::Bar(_))),
+            "trades within the same 60s microsecond bucket must not emit a premature bar"
+        );
+
+        out.clear();
+        engine.process_market_event_into(MarketEvent::Trade(mk_trade(t2, 105.0, "3")), &mut out);
+        let bars_1m: Vec<_> = out
+            .iter()
+            .filter_map(|e| match e {
+                MarketEvent::Bar(bar) if bar.interval_ms == 60_000 => Some(bar),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(bars_1m.len(), 1);
+        assert_eq!(bars_1m[0].open_time, t0);
+        assert_eq!(bars_1m[0].close_time, t2);
+        assert_eq!(bars_1m[0].close, Price::from_f64(102.0).unwrap());
+
+        // When TradeBarMode::None (exchange klines authoritative), trades synthesize zero bars.
+        let mut no_synth = AggregationEngine::new().with_trade_bar_mode(TradeBarMode::None);
+        out.clear();
+        no_synth.process_market_event_into(MarketEvent::Trade(mk_trade(t0, 100.0, "1")), &mut out);
+        no_synth.process_market_event_into(MarketEvent::Trade(mk_trade(t2, 105.0, "2")), &mut out);
+        assert!(out.iter().all(|e| matches!(e, MarketEvent::Trade(_))));
+        assert!(no_synth.bar_builders.is_empty());
     }
 }
 

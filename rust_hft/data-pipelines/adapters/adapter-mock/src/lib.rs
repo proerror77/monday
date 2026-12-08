@@ -68,6 +68,7 @@ impl MarketStream for MockMarketStream {
                 low: Price::from_f64(low).unwrap(),
                 close: Price::from_f64(close).unwrap(),
                 volume: Quantity::from_f64((counter % 10 + 1) as f64).unwrap(), // 變化的成交量
+                quote_volume: None,
                 trade_count: (counter % 5 + 1) as u32,
                 source_venue: Some(VenueId::MOCK), // Mock adapter always uses MOCK venue
                 timestamps: Default::default(),

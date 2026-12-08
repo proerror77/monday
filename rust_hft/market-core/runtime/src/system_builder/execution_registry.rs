@@ -572,8 +572,56 @@ impl SystemBuilder {
         self
     }
 
-    #[cfg(feature = "adapter-bybit-execution")]
     pub(crate) fn register_bybit_adapters(mut self, venue: &VenueConfig) -> Self {
+        let is_linear = match super::bybit_is_linear(venue) {
+            Ok(linear) => linear,
+            Err(error) => {
+                warn!(venue = %venue.name, %error, "invalid Bybit market identity; skipping execution client");
+                return self;
+            }
+        };
+        let target_venue = if is_linear {
+            hft_core::VenueId::BYBIT_LINEAR
+        } else {
+            hft_core::VenueId::BYBIT
+        };
+        let account = venue
+            .account_id
+            .as_ref()
+            .map(|s| hft_core::AccountId(s.clone()));
+
+        if venue.simulate_execution {
+            let trade_through_cfg = parse_trade_through_paper_config(venue.execution_config.as_ref());
+            if let Some(cfg) = trade_through_cfg {
+                info!(
+                    venue = %target_venue,
+                    fill_delay_ms = cfg.fill_delay_ms,
+                    cancel_delay_ms = cfg.cancel_delay_ms,
+                    "Bybit simulate_execution enabled with TradeThroughPaperConfig"
+                );
+                return self.register_simulated_trade_through_execution_client(
+                    target_venue,
+                    cfg,
+                    account,
+                );
+            }
+            info!(
+                venue = %target_venue,
+                "Bybit simulate_execution enabled; registering SimulatedExecutionClient"
+            );
+            let client = super::simulated_execution::SimulatedExecutionClient::new(target_venue);
+            self.simulated_market_bindings.push(client.market_binding());
+            return self.register_execution_client_with_key(client, target_venue, account);
+        }
+
+        if is_linear {
+            warn!(
+                venue = %venue.name,
+                "live Bybit Linear execution is disabled in PR 2; set simulate_execution=true for Paper/Shadow"
+            );
+            return self;
+        }
+
         #[cfg(feature = "adapter-bybit-execution")]
         {
             use adapter_bybit_execution as bybit_exec;
@@ -600,10 +648,6 @@ impl SystemBuilder {
             };
             match bybit_exec::BybitExecutionClient::new(cfg) {
                 Ok(client) => {
-                    let account = venue
-                        .account_id
-                        .as_ref()
-                        .map(|s| hft_core::AccountId(s.clone()));
                     self = self.register_execution_client_with_key(
                         client,
                         hft_core::VenueId::BYBIT,
@@ -613,13 +657,30 @@ impl SystemBuilder {
                 Err(e) => warn!("無法創建 Bybit 執行客戶端: {}", e),
             }
         }
+        #[cfg(not(feature = "adapter-bybit-execution"))]
+        {
+            warn!("Bybit 適配器未啟用 (缺少 feature flag)");
+        }
         self
     }
+}
 
-    #[cfg(not(feature = "adapter-bybit-execution"))]
-    pub(crate) fn register_bybit_adapters(self, _venue: &VenueConfig) -> Self {
-        warn!("Bybit 適配器未啟用 (缺少 feature flag)");
-        self
+fn parse_trade_through_paper_config(
+    execution_config: Option<&serde_yaml::Value>,
+) -> Option<super::TradeThroughPaperConfig> {
+    let mapping = execution_config?.as_mapping()?;
+    if let Some(sub) = mapping.get(serde_yaml::Value::String("trade_through".into())) {
+        if let Ok(cfg) = serde_yaml::from_value::<super::TradeThroughPaperConfig>(sub.clone()) {
+            return Some(cfg);
+        }
+    }
+    let mode = mapping
+        .get(serde_yaml::Value::String("simulation_mode".into()))
+        .and_then(serde_yaml::Value::as_str)?;
+    if mode.eq_ignore_ascii_case("trade_through") {
+        Some(super::TradeThroughPaperConfig::default())
+    } else {
+        None
     }
 }
 

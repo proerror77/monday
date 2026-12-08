@@ -100,6 +100,7 @@ impl SystemBuilder {
                     ..
                 } => Some(contract.venue),
                 StrategyParams::ProbabilityReversal { .. } => Some(VenueId::POLYMARKET),
+                StrategyParams::GbdtWick { target_venue, .. } => Some(*target_venue),
                 _ => None,
             };
             let instances = match strategy.strategy_type {
@@ -346,6 +347,12 @@ impl SystemBuilder {
                                 VenueId::BINANCE_FUTURES => {
                                     instrument.product_type == hft_core::ProductType::Perp
                                 }
+                                VenueId::BYBIT => {
+                                    instrument.product_type == hft_core::ProductType::Spot
+                                }
+                                VenueId::BYBIT_LINEAR => {
+                                    instrument.product_type == hft_core::ProductType::Perp
+                                }
                                 _ => true,
                             }
                     })
@@ -414,6 +421,7 @@ impl SystemBuilder {
             )
         })?;
         let explicit_usdm = venue_id == VenueId::BINANCE_FUTURES;
+        let explicit_bybit_linear = venue_id == VenueId::BYBIT_LINEAR;
         // The Binance adapter selects its tokenized source only for a complete
         // tokenized catalog. Admit that existing source before shard filtering.
         let catalog_market = if venue_id == VenueId::BINANCE
@@ -454,6 +462,15 @@ impl SystemBuilder {
                             ));
                         } else if catalog_venue_id == VenueId::BINANCE_SPOT {
                             VenueId::BINANCE
+                        } else if catalog_venue_id == VenueId::BYBIT && explicit_bybit_linear {
+                            VenueId::BYBIT_LINEAR
+                        } else if catalog_venue_id == VenueId::BYBIT_LINEAR
+                            && !explicit_bybit_linear
+                        {
+                            return Err(format!(
+                                "requested market venue '{}' has a Bybit Linear catalog instrument outside its configured market",
+                                venue.name
+                            ));
                         } else {
                             catalog_venue_id
                         };
@@ -614,7 +631,7 @@ fn normalize_market_venue(venue: VenueId) -> VenueId {
 
 fn instrument_for_venue(symbol: Symbol, venue: VenueId) -> InstrumentSpec {
     match venue {
-        VenueId::BINANCE_FUTURES => {
+        VenueId::BINANCE_FUTURES | VenueId::BYBIT_LINEAR => {
             let mut instrument = InstrumentSpec::crypto_spot(symbol, venue);
             instrument.product_type = hft_core::ProductType::Perp;
             instrument
