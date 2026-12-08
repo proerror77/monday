@@ -43,6 +43,8 @@ url = "2"
 
 [dev-dependencies]
 axum = { workspace = true }
+flate2 = { workspace = true }
+hft-model-runtime = { path = "../../shared/model-runtime" }
 tempfile = "3"
 
 [lints]

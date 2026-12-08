@@ -19,8 +19,12 @@ pub struct SentinelWorkerConfig {
     pub latency_degrade_us: u64,
     /// 回撤警告閾值（百分比）
     pub drawdown_warn_pct: f64,
+    /// 回撤降頻閾值（百分比）
+    pub drawdown_degrade_pct: f64,
     /// 回撤停止閾值（百分比）
     pub drawdown_stop_pct: f64,
+    /// 回撤緊急停止閾值（百分比）
+    pub drawdown_emergency_pct: f64,
 }
 
 impl Default for SentinelWorkerConfig {
@@ -30,7 +34,9 @@ impl Default for SentinelWorkerConfig {
             latency_warn_us: 15_000,
             latency_degrade_us: 25_000,
             drawdown_warn_pct: 2.0,
+            drawdown_degrade_pct: 3.0,
             drawdown_stop_pct: 5.0,
+            drawdown_emergency_pct: 7.0,
         }
     }
 }
@@ -41,7 +47,9 @@ impl From<SentinelWorkerConfig> for SentinelConfig {
             latency_warn_us: config.latency_warn_us,
             latency_degrade_us: config.latency_degrade_us,
             drawdown_warn_pct: config.drawdown_warn_pct,
+            drawdown_degrade_pct: config.drawdown_degrade_pct,
             drawdown_stop_pct: config.drawdown_stop_pct,
+            drawdown_emergency_pct: config.drawdown_emergency_pct,
             ..Default::default()
         }
     }
@@ -53,8 +61,11 @@ pub fn spawn_sentinel_worker(
     config: SentinelWorkerConfig,
 ) -> JoinHandle<()> {
     info!(
-        "啟動 Sentinel 監控: check_interval={}ms, latency_warn={}us, drawdown_stop={}%",
-        config.check_interval_ms, config.latency_warn_us, config.drawdown_stop_pct
+        "啟動 Sentinel 監控: check_interval={}ms, latency_warn={}us, drawdown_stop={}%, drawdown_emergency={}%",
+        config.check_interval_ms,
+        config.latency_warn_us,
+        config.drawdown_stop_pct,
+        config.drawdown_emergency_pct
     );
 
     let check_interval = config.check_interval_ms;

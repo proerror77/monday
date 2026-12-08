@@ -369,6 +369,23 @@ impl PositionLedger {
     }
 }
 
+fn effective_venue_id(activation: &ActivationRequest) -> anyhow::Result<VenueId> {
+    match (
+        activation.venue.to_ascii_lowercase().as_str(),
+        activation
+            .market
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+    ) {
+        ("bybit", Some("linear")) => Ok(VenueId::BYBIT_LINEAR),
+        ("binance", Some("usdm")) => Ok(VenueId::BINANCE_FUTURES),
+        ("binance", Some("spot")) => Ok(VenueId::BINANCE_SPOT),
+        _ => VenueId::from_str(&activation.venue)
+            .ok_or_else(|| anyhow::anyhow!("unsupported activation venue {}", activation.venue)),
+    }
+}
+
 fn execution_attribution(
     activation: &ActivationRequest,
     state: &mut AttributionState,
@@ -389,11 +406,9 @@ fn execution_attribution(
                 return Ok(None);
             }
             let previous = state.orders.remove(&order_id.0);
-            let candidate_venue = venue.as_ref().map(ToString::to_string);
+            let expected_venue = effective_venue_id(activation)?;
             let expected_strategy_id = expected_strategy_id(activation, symbol.as_str());
-            if candidate_venue
-                .as_ref()
-                .is_none_or(|venue| !venue.eq_ignore_ascii_case(&activation.venue))
+            if *venue != Some(expected_venue)
                 || expected_strategy_id
                     .as_ref()
                     .is_none_or(|expected| strategy_id != expected)
@@ -403,7 +418,7 @@ fn execution_attribution(
                 }
                 return Ok(None);
             }
-            let venue = candidate_venue.unwrap();
+            let venue = expected_venue.to_string();
             if previous.as_ref().is_some_and(|order| {
                 order.strategy_id != *strategy_id
                     || !order.venue.eq_ignore_ascii_case(&venue)
@@ -563,6 +578,7 @@ fn execution_attribution(
             );
             if metadata.venue.eq_ignore_ascii_case("binance")
                 || metadata.venue.eq_ignore_ascii_case("binance_spot")
+                || metadata.venue.eq_ignore_ascii_case("binance_futures")
             {
                 let market = match activation.market.as_deref() {
                     None | Some("spot") => "spot",
@@ -652,8 +668,7 @@ fn portfolio_attribution(
     observed_at: DateTime<Utc>,
     stale_us: u64,
 ) -> anyhow::Result<Vec<RuntimeAttributionEvent>> {
-    let venue = VenueId::from_str(&activation.venue)
-        .ok_or_else(|| anyhow::anyhow!("unsupported activation venue {}", activation.venue))?;
+    let venue = effective_venue_id(activation)?;
     let invalid_reason = state.permanently_invalid.clone();
     let observed_at_us = u64::try_from(observed_at.timestamp_micros()).unwrap_or_default();
     let mut missing_marks = Vec::new();
@@ -1068,9 +1083,12 @@ fn inferred_pre_submission_reject(
     }
     let target = state.single_target()?;
     let symbol = target.symbol.clone()?;
+    let venue = effective_venue_id(activation)
+        .map(|v| v.to_string())
+        .unwrap_or_else(|_| activation.venue.clone());
     Some(OrderMetadata {
         strategy_id: target.strategy_id.clone(),
-        venue: activation.venue.clone(),
+        venue,
         symbol,
         side: Side::Buy,
         requested_price: None,
@@ -1092,7 +1110,9 @@ fn expected_strategy_id(activation: &ActivationRequest, symbol: &str) -> Option<
         ActivationArtifact::Formula | ActivationArtifact::FrozenModel => {
             format!("{}:{symbol}", activation.bundle_id)
         }
-        ActivationArtifact::ProbabilityReversal => activation.bundle_id.clone(),
+        ActivationArtifact::ProbabilityReversal | ActivationArtifact::GbdtWick => {
+            activation.bundle_id.clone()
+        }
     })
 }
 
@@ -1119,7 +1139,7 @@ fn strategy_targets(
                 );
             }
         }
-        ActivationArtifact::ProbabilityReversal => {
+        ActivationArtifact::ProbabilityReversal | ActivationArtifact::GbdtWick => {
             targets.insert(
                 activation.bundle_id.clone(),
                 StrategyTarget {
@@ -1577,7 +1597,7 @@ mod tests {
                 "BTCUSDT",
                 Side::Buy,
                 "bundle-1:BTCUSDT",
-                Some(VenueId::BINANCE),
+                Some(VenueId::BINANCE_FUTURES),
             ),
         )
         .unwrap();
@@ -2414,5 +2434,179 @@ mod tests {
         assert_eq!(snapshot.strategy_id.as_deref(), Some("bundle-1:BTCUSDT"));
         assert_eq!(snapshot.metrics["gross_total_pnl"], 5.0);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn gbdt_wick_bybit_linear_execution_and_portfolio_attribution_records_events() {
+        let mut activation = activation();
+        activation.bundle_id = "bundle-strategy-b-v2".to_string();
+        activation.account_id = "bybit_linear_paper".to_string();
+        activation.venue = "bybit".to_string();
+        activation.market = Some("linear".to_string());
+        activation.artifact = ActivationArtifact::GbdtWick;
+        activation.instruments = vec!["BTCUSDT".to_string(), "ETHUSDT".to_string()];
+        activation.max_notional = 1_000.0;
+        activation.max_symbol_exposure = 250.0;
+
+        assert_eq!(effective_venue_id(&activation).unwrap(), VenueId::BYBIT_LINEAR);
+
+        let mut state = AttributionState::new(&activation).unwrap();
+
+        // Wrong venue (spot BYBIT instead of BYBIT_LINEAR) must be ignored.
+        execution_attribution(
+            &activation,
+            &mut state,
+            &order_new_for(
+                "wrong-venue-order",
+                "BTCUSDT",
+                Side::Buy,
+                "bundle-strategy-b-v2",
+                Some(VenueId::BYBIT),
+            ),
+        )
+        .unwrap();
+        assert!(execution_attribution(
+            &activation,
+            &mut state,
+            &ExecutionEvent::Fill {
+                order_id: OrderId("wrong-venue-order".to_string()),
+                price: Price::from_f64(98.0).unwrap(),
+                quantity: Quantity::from_f64(2.55).unwrap(),
+                timestamp: NOW_US + 1,
+                fill_id: "wrong-venue-fill".to_string(),
+            },
+        )
+        .unwrap()
+        .is_none());
+
+        // Valid BYBIT_LINEAR OrderNew + Fill + OrderReject + OrderCanceled must all be attributed.
+        execution_attribution(
+            &activation,
+            &mut state,
+            &order_new_for(
+                "linear-buy-1",
+                "BTCUSDT",
+                Side::Buy,
+                "bundle-strategy-b-v2",
+                Some(VenueId::BYBIT_LINEAR),
+            ),
+        )
+        .unwrap();
+        let fill = execution_attribution(
+            &activation,
+            &mut state,
+            &ExecutionEvent::Fill {
+                order_id: OrderId("linear-buy-1".to_string()),
+                price: Price::from_f64(98.0).unwrap(),
+                quantity: Quantity::from_f64(2.5).unwrap(),
+                timestamp: NOW_US + 2,
+                fill_id: "linear-fill-1".to_string(),
+            },
+        )
+        .unwrap()
+        .expect("BYBIT_LINEAR fill must be attributed");
+        assert_eq!(fill.kind, AttributionKind::Fill);
+        assert_eq!(fill.venue.as_deref(), Some("BYBIT_LINEAR"));
+        assert_eq!(fill.strategy_id.as_deref(), Some("bundle-strategy-b-v2"));
+        assert_eq!(fill.symbol.as_deref(), Some("BTCUSDT"));
+
+        execution_attribution(
+            &activation,
+            &mut state,
+            &order_new_for(
+                "linear-reject-1",
+                "ETHUSDT",
+                Side::Buy,
+                "bundle-strategy-b-v2",
+                Some(VenueId::BYBIT_LINEAR),
+            ),
+        )
+        .unwrap();
+        let reject = execution_attribution(
+            &activation,
+            &mut state,
+            &ExecutionEvent::OrderReject {
+                order_id: OrderId("linear-reject-1".to_string()),
+                reason: "post_only cross".to_string(),
+                timestamp: NOW_US + 3,
+            },
+        )
+        .unwrap()
+        .expect("BYBIT_LINEAR reject must be attributed");
+        assert_eq!(reject.kind, AttributionKind::Reject);
+        assert_eq!(reject.venue.as_deref(), Some("BYBIT_LINEAR"));
+
+        execution_attribution(
+            &activation,
+            &mut state,
+            &order_new_for(
+                "linear-cancel-1",
+                "ETHUSDT",
+                Side::Buy,
+                "bundle-strategy-b-v2",
+                Some(VenueId::BYBIT_LINEAR),
+            ),
+        )
+        .unwrap();
+        let cancel = execution_attribution(
+            &activation,
+            &mut state,
+            &ExecutionEvent::OrderCanceled {
+                order_id: OrderId("linear-cancel-1".to_string()),
+                timestamp: NOW_US + 4,
+            },
+        )
+        .unwrap()
+        .expect("BYBIT_LINEAR cancel must be attributed");
+        assert_eq!(cancel.kind, AttributionKind::Cancel);
+        assert_eq!(cancel.venue.as_deref(), Some("BYBIT_LINEAR"));
+
+        // Portfolio attribution must look up VenueSymbol(VenueId::BYBIT_LINEAR, sym).
+        let market_for_venue = |venue: VenueId| -> MarketView {
+            let mut market = MarketView {
+                orderbooks: Default::default(),
+                arbitrage_opportunities: Vec::new(),
+                timestamp: NOW_US,
+                version: 1,
+            };
+            for (sym, mid) in [("BTCUSDT", 100.0), ("ETHUSDT", 50.0)] {
+                let snapshot = MarketSnapshot {
+                    symbol: Symbol::new(sym),
+                    timestamp: NOW_US,
+                    bids: vec![BookLevel::new(mid - 0.5, 10.0).unwrap()],
+                    asks: vec![BookLevel::new(mid + 0.5, 10.0).unwrap()],
+                    sequence: 1,
+                    source_venue: Some(venue),
+                    timestamps: hft_core::MarketDataTimestamps::local_only(
+                        hft_core::LocalReceiveTimestamp::new(NOW_US),
+                    ),
+                    provider_identity: None,
+                };
+                let mut topn = TopNSnapshot::new(Symbol::new(sym), 1);
+                topn.update_from_snapshot(&snapshot);
+                market
+                    .orderbooks
+                    .insert(VenueSymbol::new(venue, Symbol::new(sym)), Arc::new(topn));
+            }
+            market
+        };
+        let wrong_market = market_for_venue(VenueId::BYBIT);
+        assert!(
+            snapshot_events(&activation, &mut state, &wrong_market).is_empty(),
+            "BYBIT spot orderbooks must not satisfy BYBIT_LINEAR portfolio valuation"
+        );
+
+        let linear_market = market_for_venue(VenueId::BYBIT_LINEAR);
+        let snapshots = snapshot_events(&activation, &mut state, &linear_market);
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].kind, AttributionKind::PortfolioSnapshot);
+        assert_eq!(snapshots[0].outcome, AttributionOutcome::Healthy);
+        assert_eq!(
+            snapshots[0].strategy_id.as_deref(),
+            Some("bundle-strategy-b-v2")
+        );
+        // 2.5 BTC long @ 98.0 marked at 100.0 -> +5.0 unrealized PnL.
+        assert_eq!(snapshots[0].metrics["gross_unrealized_pnl"], 5.0);
+        assert_eq!(snapshots[0].metrics["session_equity"], 1_005.0);
     }
 }

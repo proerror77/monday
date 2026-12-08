@@ -18,7 +18,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --locked \
     -p hft-live \
     --bin hft-live \
-    --features "grpc,polymarket" \
+    --features "grpc,polymarket,bybit-data,gbdt-wick-strategy" \
     && cp /work/target/release/hft-live /work/hft-live
 
 FROM debian:bookworm-slim AS runtime

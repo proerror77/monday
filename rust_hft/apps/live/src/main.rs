@@ -15,9 +15,9 @@ use governance::attribution::{
 use governance::runtime_bundle::RuntimeBundle;
 use governance::SignedDeploymentEnvelope;
 use hft_live::deployment_envelope::{
-    decode_trusted_keys, ActivationRequest, DeploymentIntake, DeploymentReservation,
-    RuntimeAuditLog, RuntimeFeedbackLog, RuntimeNonceLedger, RuntimePolicyDocument,
-    SystemConfigActivationAdapter,
+    decode_trusted_keys, resolve_sentinel_drawdown_thresholds, ActivationRequest, DeploymentIntake,
+    DeploymentReservation, RuntimeAuditLog, RuntimeFeedbackLog, RuntimeNonceLedger,
+    RuntimePolicyDocument, SystemConfigActivationAdapter,
 };
 use hft_live::runtime_attribution::RuntimeAttributionObserver;
 use runtime::{ShardConfig, ShardStrategy, SystemBuilder, SystemConfig};
@@ -105,9 +105,9 @@ struct Args {
     /// Sentinel 延遲警告閾值（微秒）
     #[arg(long, default_value_t = 15000)]
     sentinel_latency_warn_us: u64,
-    /// Sentinel 回撤停止閾值（百分比）
-    #[arg(long, default_value_t = 5.0)]
-    sentinel_drawdown_stop_pct: f64,
+    /// Sentinel 回撤停止閾值（百分比；未顯式傳入時，簽名部署沿用生效 risk.max_drawdown_pct，否則默認 5.0）
+    #[arg(long)]
+    sentinel_drawdown_stop_pct: Option<f64>,
 
     /// gRPC 控制服務端口（啟用 grpc feature 時生效）
     #[cfg(feature = "grpc")]
@@ -296,13 +296,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 啟動 Sentinel 風控 worker（默認啟用）
     let _sentinel_handle = if args.sentinel_enable {
-        let sentinel_config = helpers::SentinelWorkerConfig {
-            check_interval_ms: args.sentinel_interval_ms,
-            latency_warn_us: args.sentinel_latency_warn_us,
-            latency_degrade_us: args.sentinel_latency_warn_us * 2, // 降頻閾值 = 警告閾值 * 2
-            drawdown_warn_pct: args.sentinel_drawdown_stop_pct * 0.4, // 警告 = 停止 * 0.4
-            drawdown_stop_pct: args.sentinel_drawdown_stop_pct,
-        };
+        let sentinel_config =
+            build_sentinel_worker_config(&args, &system.config, activation.is_some());
         Some(helpers::spawn_sentinel_worker(
             system.execution_control_handle(),
             sentinel_config,
@@ -382,6 +377,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+fn build_sentinel_worker_config(
+    args: &Args,
+    system_config: &SystemConfig,
+    has_signed_activation: bool,
+) -> helpers::SentinelWorkerConfig {
+    let drawdown = resolve_sentinel_drawdown_thresholds(
+        system_config,
+        has_signed_activation,
+        args.sentinel_drawdown_stop_pct,
+    );
+    helpers::SentinelWorkerConfig {
+        check_interval_ms: args.sentinel_interval_ms,
+        latency_warn_us: args.sentinel_latency_warn_us,
+        latency_degrade_us: args.sentinel_latency_warn_us * 2,
+        drawdown_warn_pct: drawdown.warn_pct,
+        drawdown_degrade_pct: drawdown.degrade_pct,
+        drawdown_stop_pct: drawdown.stop_pct,
+        drawdown_emergency_pct: drawdown.emergency_pct,
+    }
 }
 
 fn deployment_hashes(config: &SystemConfig) -> anyhow::Result<(String, String)> {
@@ -653,5 +669,67 @@ mod tests {
             validate_startup_authority(&pm_config, false).is_ok(),
             cfg!(feature = "grpc")
         );
+    }
+
+    #[test]
+    fn signed_strategy_b_v2_activation_syncs_sentinel_drawdown_without_premature_halt() {
+        let mut cfg = SystemConfig::default();
+        cfg.risk.max_drawdown_pct = 15.0;
+        let enhanced = cfg.risk.enhanced.get_or_insert_with(Default::default);
+        enhanced.max_drawdown_pct = 15.0;
+        enhanced.cb_drawdown_threshold = 15.0;
+
+        // 1. Default CLI (no explicit --sentinel-drawdown-stop-pct) syncs to signed 15.0%.
+        let default_args = Args::parse_from(["hft-live"]);
+        let worker_cfg = build_sentinel_worker_config(&default_args, &cfg, true);
+        let sentinel_cfg: risk::SentinelConfig = worker_cfg.into();
+        assert_eq!(sentinel_cfg.drawdown_stop_pct, 15.0);
+        assert_eq!(sentinel_cfg.drawdown_emergency_pct, 15.0);
+        assert_eq!(sentinel_cfg.drawdown_warn_pct, 6.0);
+        assert_eq!(sentinel_cfg.drawdown_degrade_pct, 12.0);
+
+        let mut sentinel = risk::Sentinel::new(sentinel_cfg);
+        for dd in [5.0, 7.0, 11.9] {
+            for _ in 0..4 {
+                let action = sentinel.check(&risk::SystemStats {
+                    drawdown_pct: dd,
+                    ..Default::default()
+                });
+                assert!(
+                    !matches!(
+                        action,
+                        risk::SentinelAction::Stop | risk::SentinelAction::EmergencyExit
+                    ),
+                    "signed 15% strategy must not Stop/EmergencyExit at {dd}% drawdown"
+                );
+            }
+        }
+        assert_eq!(
+            sentinel.check(&risk::SystemStats {
+                drawdown_pct: 15.0,
+                ..Default::default()
+            }),
+            risk::SentinelAction::EmergencyExit
+        );
+
+        // 2. Explicit tighter CLI flag is honored while staying <= signed max_drawdown_pct.
+        let tighter_args = Args::parse_from(["hft-live", "--sentinel-drawdown-stop-pct", "4.0"]);
+        let tighter_cfg: risk::SentinelConfig =
+            build_sentinel_worker_config(&tighter_args, &cfg, true).into();
+        assert_eq!(tighter_cfg.drawdown_stop_pct, 4.0);
+        assert!((tighter_cfg.drawdown_emergency_pct - 5.6).abs() < 1e-9);
+
+        // 3. Explicit looser CLI flag cannot weaken the signed 15.0% ceiling.
+        let looser_args = Args::parse_from(["hft-live", "--sentinel-drawdown-stop-pct", "25.0"]);
+        let looser_cfg: risk::SentinelConfig =
+            build_sentinel_worker_config(&looser_args, &cfg, true).into();
+        assert_eq!(looser_cfg.drawdown_stop_pct, 15.0);
+        assert_eq!(looser_cfg.drawdown_emergency_pct, 15.0);
+
+        // 4. Unsigned startup keeps the default 5.0% / 7.0% Sentinel thresholds.
+        let unsigned_cfg: risk::SentinelConfig =
+            build_sentinel_worker_config(&default_args, &SystemConfig::default(), false).into();
+        assert_eq!(unsigned_cfg.drawdown_stop_pct, 5.0);
+        assert_eq!(unsigned_cfg.drawdown_emergency_pct, 7.0);
     }
 }

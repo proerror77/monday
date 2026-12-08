@@ -500,12 +500,88 @@ cp "$tmp_dir/allocator-policy.json" "$activation_dir/deployment/policy.json"
 cat >"$activation_dir/deployment/policy.json" <<'JSON'
 {"account_id":"example","venue":"binance","allowed_instruments":["BTCUSDT"],"allowed_intent_types":["LoadFactor","StartShadow"],"runtime_paused":false,"approvals":[{"approval_class":"Shadow"}]}
 JSON
-jq '.envelope.allowed_intent_types = ["LoadModel","StartShadow"]' \
-  "$activation_dir/deployment/envelope.json" >"$tmp_dir/model-envelope.json"
-cp "$tmp_dir/model-envelope.json" "$activation_dir/deployment/envelope.json"
-jq '.allowed_intent_types = ["LoadModel","StartShadow"]' \
-  "$activation_dir/deployment/policy.json" >"$tmp_dir/model-policy.json"
-cp "$tmp_dir/model-policy.json" "$activation_dir/deployment/policy.json"
+jq '.envelope.allowed_intent_types = ["LoadModel","StartShadow"] |
+    .envelope.approval_class = "Shadow"' \
+  "$activation_dir/deployment/envelope.json" >"$tmp_dir/model-shadow-envelope.json"
+cp "$tmp_dir/model-shadow-envelope.json" "$activation_dir/deployment/envelope.json"
+jq '.allowed_intent_types = ["LoadModel","StartShadow"] |
+    .approvals = [{"approval_class":"Shadow"}]' \
+  "$activation_dir/deployment/policy.json" >"$tmp_dir/model-shadow-policy.json"
+cp "$tmp_dir/model-shadow-policy.json" "$activation_dir/deployment/policy.json"
+(
+  source "$RUNTIME"
+  CONTROL_ROOT=$control_root
+  validate_paper_shadow_authority "$activation_dir"
+)
+jq '.envelope.allowed_intent_types = ["LoadModel","StartPaper"] |
+    .envelope.approval_class = "Paper"' \
+  "$activation_dir/deployment/envelope.json" >"$tmp_dir/model-paper-envelope.json"
+cp "$tmp_dir/model-paper-envelope.json" "$activation_dir/deployment/envelope.json"
+jq '.allowed_intent_types = ["LoadModel","StartPaper"] |
+    .approvals = [{"approval_class":"Paper"}]' \
+  "$activation_dir/deployment/policy.json" >"$tmp_dir/model-paper-policy.json"
+cp "$tmp_dir/model-paper-policy.json" "$activation_dir/deployment/policy.json"
+(
+  source "$RUNTIME"
+  CONTROL_ROOT=$control_root
+  validate_paper_shadow_authority "$activation_dir"
+)
+jq '.envelope.allowed_intent_types = ["LoadModel","StartLiveSmall"] |
+    .envelope.approval_class = "HumanApprovedLiveSmall"' \
+  "$activation_dir/deployment/envelope.json" >"$tmp_dir/model-live-envelope.json"
+cp "$tmp_dir/model-live-envelope.json" "$activation_dir/deployment/envelope.json"
+jq '.allowed_intent_types = ["LoadModel","StartLiveSmall"] |
+    .approvals = [{"approval_class":"HumanApprovedLiveSmall"}]' \
+  "$activation_dir/deployment/policy.json" >"$tmp_dir/model-live-policy.json"
+cp "$tmp_dir/model-live-policy.json" "$activation_dir/deployment/policy.json"
+(
+  source "$RUNTIME"
+  CONTROL_ROOT=$control_root
+  ! validate_paper_shadow_authority "$activation_dir"
+)
+jq '.envelope.allowed_intent_types = ["LoadFactor","LoadModel","StartPaper"] |
+    .envelope.approval_class = "Paper"' \
+  "$activation_dir/deployment/envelope.json" >"$tmp_dir/dual-artifact-envelope.json"
+cp "$tmp_dir/dual-artifact-envelope.json" "$activation_dir/deployment/envelope.json"
+jq '.allowed_intent_types = ["LoadFactor","LoadModel","StartPaper"] |
+    .approvals = [{"approval_class":"Paper"}]' \
+  "$activation_dir/deployment/policy.json" >"$tmp_dir/dual-artifact-policy.json"
+cp "$tmp_dir/dual-artifact-policy.json" "$activation_dir/deployment/policy.json"
+(
+  source "$RUNTIME"
+  CONTROL_ROOT=$control_root
+  ! validate_paper_shadow_authority "$activation_dir"
+)
+jq '.envelope.allowed_intent_types = ["LoadAllocatorPolicy","StartPaper"] |
+    .envelope.approval_class = "Paper"' \
+  "$activation_dir/deployment/envelope.json" >"$tmp_dir/allocator-only-envelope.json"
+cp "$tmp_dir/allocator-only-envelope.json" "$activation_dir/deployment/envelope.json"
+jq '.allowed_intent_types = ["LoadAllocatorPolicy","StartPaper"] |
+    .approvals = [{"approval_class":"Paper"}]' \
+  "$activation_dir/deployment/policy.json" >"$tmp_dir/allocator-only-policy.json"
+cp "$tmp_dir/allocator-only-policy.json" "$activation_dir/deployment/policy.json"
+(
+  source "$RUNTIME"
+  CONTROL_ROOT=$control_root
+  ! validate_paper_shadow_authority "$activation_dir"
+)
+jq '.envelope.allowed_intent_types = ["LoadModel","StartPaper"] |
+    .envelope.approval_class = "Paper"' \
+  "$activation_dir/deployment/envelope.json" >"$tmp_dir/model-paper-envelope.json"
+cp "$tmp_dir/model-paper-envelope.json" "$activation_dir/deployment/envelope.json"
+jq '.allowed_intent_types = ["LoadModel","StartPaper"] |
+    .approvals = [{"approval_class":"Paper"},{"approval_class":"HumanApprovedLiveSmall"}]' \
+  "$activation_dir/deployment/policy.json" >"$tmp_dir/model-human-live-approval-policy.json"
+cp "$tmp_dir/model-human-live-approval-policy.json" "$activation_dir/deployment/policy.json"
+(
+  source "$RUNTIME"
+  CONTROL_ROOT=$control_root
+  ! validate_paper_shadow_authority "$activation_dir"
+)
+jq '.allowed_intent_types = ["LoadModel","StartPaper"] |
+    .approvals = [{"approval_class":"Paper"},{"approval_class":"SameClassAutoLiveSmall"}]' \
+  "$activation_dir/deployment/policy.json" >"$tmp_dir/model-auto-live-approval-policy.json"
+cp "$tmp_dir/model-auto-live-approval-policy.json" "$activation_dir/deployment/policy.json"
 (
   source "$RUNTIME"
   CONTROL_ROOT=$control_root
@@ -624,6 +700,56 @@ chmod 0440 "$secret_root/feedback-signing-key.hex"
   }
   ! validate_runtime_secrets
   findmnt() { printf '%s\n' tmpfs; }
+  bybit_secret_root=$tmp_dir/bybit-secrets
+  mkdir "$bybit_secret_root"
+  printf '%s\n' 'HFT_GRPC_AUTH_TOKEN=example_token_with_at_least_32_chars' \
+    >"$bybit_secret_root/runtime.env"
+  printf '%s\n' "$(printf 'b%.0s' {1..64})" >"$bybit_secret_root/feedback-signing-key.hex"
+  chmod 0750 "$bybit_secret_root"
+  chmod 0440 "$bybit_secret_root/runtime.env" "$bybit_secret_root/feedback-signing-key.hex"
+  bybit_activation=$tmp_dir/bybit-activation
+  mkdir -p "$bybit_activation/deployment"
+  cat >"$bybit_activation/deployment/envelope.json" <<'JSON'
+{"envelope":{"allowed_intent_types":["LoadModel","StartPaper"],"approval_class":"Paper"},"key_id":"example-key","signature":"example-signature"}
+JSON
+  cat >"$bybit_activation/deployment/policy.json" <<'JSON'
+{"account_id":"bybit_linear_paper","venue":"bybit","allowed_instruments":["BTCUSDT"],"allowed_intent_types":["LoadModel","StartPaper"],"runtime_paused":false,"approvals":[{"approval_class":"Paper"}]}
+JSON
+  (
+    CONTROL_ROOT=$control_root
+    SECRET_ROOT=$bybit_secret_root
+    ! validate_runtime_secrets
+    validate_runtime_secrets "$bybit_activation"
+    validate_runtime_account_binding "$bybit_activation"
+    jq '.envelope.allowed_intent_types = ["LoadModel","StartShadow"] |
+        .envelope.approval_class = "Shadow"' \
+      "$bybit_activation/deployment/envelope.json" >"$tmp_dir/bybit-shadow-env.json"
+    cp "$tmp_dir/bybit-shadow-env.json" "$bybit_activation/deployment/envelope.json"
+    jq '.venue = "BYBIT" | .allowed_intent_types = ["LoadModel","StartShadow"] |
+        .approvals = [{"approval_class":"Shadow"}]' \
+      "$bybit_activation/deployment/policy.json" >"$tmp_dir/bybit-shadow-pol.json"
+    cp "$tmp_dir/bybit-shadow-pol.json" "$bybit_activation/deployment/policy.json"
+    validate_runtime_secrets "$bybit_activation"
+    jq '.envelope.allowed_intent_types = ["LoadModel","StartLiveSmall"] |
+        .envelope.approval_class = "HumanApprovedLiveSmall"' \
+      "$bybit_activation/deployment/envelope.json" >"$tmp_dir/bybit-live-env.json"
+    cp "$tmp_dir/bybit-live-env.json" "$bybit_activation/deployment/envelope.json"
+    jq '.allowed_intent_types = ["LoadModel","StartLiveSmall"] |
+        .approvals = [{"approval_class":"HumanApprovedLiveSmall"}]' \
+      "$bybit_activation/deployment/policy.json" >"$tmp_dir/bybit-live-pol.json"
+    cp "$tmp_dir/bybit-live-pol.json" "$bybit_activation/deployment/policy.json"
+    ! validate_runtime_secrets "$bybit_activation"
+    jq '.envelope.allowed_intent_types = ["LoadModel","StartPaper"] |
+        .envelope.approval_class = "Paper"' \
+      "$bybit_activation/deployment/envelope.json" >"$tmp_dir/binance-paper-env.json"
+    cp "$tmp_dir/binance-paper-env.json" "$bybit_activation/deployment/envelope.json"
+    jq '.venue = "binance" | .allowed_intent_types = ["LoadModel","StartPaper"] |
+        .approvals = [{"approval_class":"Paper"}]' \
+      "$bybit_activation/deployment/policy.json" >"$tmp_dir/binance-paper-pol.json"
+    cp "$tmp_dir/binance-paper-pol.json" "$bybit_activation/deployment/policy.json"
+    ! validate_runtime_secrets "$bybit_activation"
+    ! validate_runtime_account_binding "$bybit_activation"
+  )
   rm "$secret_root/runtime.env"
   ! validate_runtime_secrets
 )

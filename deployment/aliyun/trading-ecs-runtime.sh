@@ -179,11 +179,12 @@ validate_paper_shadow_authority() {
 }
 
 validate_runtime_secrets() {
+  local activation_dir=${1:-}
   local secret_root=${SECRET_ROOT:-$SECRET_ROOT_DEFAULT}
   local runtime_env=$secret_root/runtime.env
   local feedback_key=$secret_root/feedback-signing-key.hex
   local fs_type runtime_env_fs feedback_key_fs api_prefixes secret_prefixes grpc_token
-  local binance_account_json
+  local binance_account_json policy_venue
   local expected_uid runtime_uid runtime_gid
   local runtime_ids
   expected_uid=${EXPECTED_ROOT_UID:-$EXPECTED_ROOT_UID_DEFAULT}
@@ -233,7 +234,16 @@ validate_runtime_secrets() {
   [[ $api_prefixes == "$secret_prefixes" ]] || return 1
   binance_account_json=$(sed -n 's/^HFT_SECRET_BINANCE_ACCOUNT_JSON=//p' \
     "$runtime_env") || return 1
-  [[ -n $api_prefixes || -n $binance_account_json ]] || return 1
+  if [[ -z $api_prefixes && -z $binance_account_json ]]; then
+    [[ -n $activation_dir ]] || return 1
+    policy_venue=$(jq -er '.venue | ascii_downcase' \
+      "$activation_dir/deployment/policy.json") || return 1
+    case $policy_venue in
+      bybit|bybit_linear) ;;
+      *) return 1 ;;
+    esac
+    validate_paper_shadow_authority "$activation_dir" || return 1
+  fi
   if [[ -n $binance_account_json ]]; then
     ! grep -Eq '^HFT_SECRET_BINANCE_(API_KEY|SECRET)=' "$runtime_env" || return 1
     jq -e '
@@ -314,7 +324,7 @@ preflight() {
   activation_sha=$(sha256sum "$HFT_ACTIVATION_DIR/activation.sha256" | awk '{print $1}')
   [[ $activation_sha == "$HFT_ACTIVATION_SHA256" ]] || die "activation identity mismatch"
   validate_paper_shadow_authority "$HFT_ACTIVATION_DIR" || die "activation is not fail-closed Paper/Shadow"
-  validate_runtime_secrets || die "RAM-role injected tmpfs secrets are absent or unsafe"
+  validate_runtime_secrets "$HFT_ACTIVATION_DIR" || die "RAM-role injected tmpfs secrets are absent or unsafe"
   validate_runtime_account_binding "$HFT_ACTIVATION_DIR" \
     || die "Binance credential account does not match activation account"
   docker image inspect "$HFT_TRADING_IMAGE" --format '{{json .RepoDigests}}' \
