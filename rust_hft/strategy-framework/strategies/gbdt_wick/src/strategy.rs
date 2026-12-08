@@ -50,34 +50,77 @@ struct SubmittedOrderMeta {
     reduce_only: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct IntentLookupKey {
-    symbol: String,
-    side_tag: u8,
-    tif_tag: u8,
-    price: Option<Decimal>,
-    quantity: Decimal,
+struct BatchIntentMeta {
+    symbol: Symbol,
+    side: Side,
+    time_in_force: TimeInForce,
+    price: Option<Price>,
+    quantity: Quantity,
+    meta: SubmittedOrderMeta,
 }
 
-impl IntentLookupKey {
-    fn from_intent(intent: &OrderIntent) -> Self {
-        let side_tag = match intent.side {
-            Side::Buy => 0,
-            Side::Sell => 1,
-        };
-        let tif_tag = match intent.time_in_force {
-            TimeInForce::GTC => 0,
-            TimeInForce::IOC => 1,
-            TimeInForce::FOK => 2,
-            TimeInForce::PostOnly => 3,
-        };
-        Self {
-            symbol: intent.symbol.as_str().to_string(),
-            side_tag,
-            tif_tag,
-            price: intent.price.map(|p| p.0),
-            quantity: intent.quantity.0,
+impl BatchIntentMeta {
+    #[inline]
+    fn matches_intent(&self, intent: &OrderIntent) -> bool {
+        self.side == intent.side
+            && self.time_in_force == intent.time_in_force
+            && self.price == intent.price
+            && self.quantity == intent.quantity
+            && self.symbol.as_str() == intent.symbol.as_str()
+    }
+}
+
+/// 1-cache-line open-addressed symbol lookup table (64 slots for 36 symbols, zero external deps).
+struct FastSymbolLookup {
+    slots: [u8; 64],
+    symbols: Vec<Symbol>,
+}
+
+impl FastSymbolLookup {
+    #[inline]
+    fn hash_str(s: &str) -> usize {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in s.as_bytes() {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
         }
+        ((h ^ (h >> 32)) as usize) & 63
+    }
+
+    fn new(symbols: &[String]) -> Self {
+        let mut slots = [0_u8; 64];
+        let handles: Vec<Symbol> = symbols.iter().map(|s| Symbol::new(s.as_str())).collect();
+        for (idx, sym) in handles.iter().enumerate() {
+            let mut pos = Self::hash_str(sym.as_str());
+            while slots[pos] != 0 {
+                pos = (pos + 1) & 63;
+            }
+            slots[pos] = (idx + 1) as u8;
+        }
+        Self {
+            slots,
+            symbols: handles,
+        }
+    }
+
+    #[inline]
+    fn get(&self, key: &str) -> Option<usize> {
+        let mut pos = Self::hash_str(key);
+        loop {
+            let entry = self.slots[pos];
+            if entry == 0 {
+                return None;
+            }
+            let idx = usize::from(entry - 1);
+            if self.symbols[idx].as_str() == key {
+                return Some(idx);
+            }
+            pos = (pos + 1) & 63;
+        }
+    }
+
+    #[inline]
+    fn symbol(&self, idx: usize) -> Symbol {
+        self.symbols[idx].clone()
     }
 }
 
@@ -91,10 +134,10 @@ pub struct GbdtWickStrategy {
     target_venue: VenueId,
     clock_interval_micros: u64,
     core: GbdtWickCore,
-    symbol_to_idx: HashMap<String, usize>,
+    symbol_lookup: FastSymbolLookup,
     state_path: Option<PathBuf>,
     buffered_intents: VecDeque<PendingEmittedIntent>,
-    current_batch_meta: HashMap<IntentLookupKey, SubmittedOrderMeta>,
+    current_batch_meta: Vec<BatchIntentMeta>,
     submitted_by_client: HashMap<String, SubmittedOrderMeta>,
     client_to_order_id: HashMap<String, OrderId>,
     order_to_meta: HashMap<OrderId, SubmittedOrderMeta>,
@@ -121,13 +164,7 @@ impl GbdtWickStrategy {
             Some(path) => StrategyBV2PersistedState::load_from_path(path)?,
             None => None,
         };
-        let symbol_to_idx: HashMap<String, usize> = config
-            .core_config
-            .symbols
-            .iter()
-            .enumerate()
-            .map(|(idx, sym)| (sym.clone(), idx))
-            .collect();
+        let symbol_lookup = FastSymbolLookup::new(&config.core_config.symbols);
         let core = GbdtWickCore::new(
             config.core_config,
             ensemble,
@@ -137,14 +174,12 @@ impl GbdtWickStrategy {
         Ok(Self {
             name: config.name,
             target_venue: config.target_venue,
-            clock_interval_micros: config
-                .clock_interval_micros
-                .max(100_000),
+            clock_interval_micros: config.clock_interval_micros.max(100_000),
             core,
-            symbol_to_idx,
+            symbol_lookup,
             state_path: config.state_path,
             buffered_intents: VecDeque::new(),
-            current_batch_meta: HashMap::new(),
+            current_batch_meta: Vec::with_capacity(36),
             submitted_by_client: HashMap::new(),
             client_to_order_id: HashMap::new(),
             order_to_meta: HashMap::new(),
@@ -217,16 +252,11 @@ impl GbdtWickStrategy {
         }
     }
 
-    fn translate_actions(
-        &mut self,
-        actions: Vec<WickAction>,
-        out: &mut Vec<PendingEmittedIntent>,
-    ) {
+    fn translate_actions(&mut self, actions: Vec<WickAction>, out: &mut Vec<PendingEmittedIntent>) {
         for action in actions {
             match action {
                 WickAction::PlacePostOnlyBid {
                     client_order_id,
-                    symbol,
                     sym_idx,
                     price,
                     qty,
@@ -247,7 +277,7 @@ impl GbdtWickStrategy {
                         .insert(client_order_id, meta.clone());
                     out.push(PendingEmittedIntent {
                         intent: OrderIntent {
-                            symbol: Symbol::new(symbol),
+                            symbol: self.symbol_lookup.symbol(sym_idx),
                             asset_class: AssetClass::Crypto,
                             product_type: ProductType::Perp,
                             compliance_context: ComplianceContext::default(),
@@ -264,10 +294,10 @@ impl GbdtWickStrategy {
                 }
                 WickAction::PlacePostOnlyTpSell {
                     client_order_id,
-                    symbol,
                     sym_idx,
                     price,
                     qty,
+                    ..
                 } => {
                     let (Some(price_dec), Some(qty_dec)) =
                         (Self::f64_to_price(price), Self::f64_to_qty(qty))
@@ -284,7 +314,7 @@ impl GbdtWickStrategy {
                         .insert(client_order_id, meta.clone());
                     out.push(PendingEmittedIntent {
                         intent: OrderIntent {
-                            symbol: Symbol::new(symbol),
+                            symbol: self.symbol_lookup.symbol(sym_idx),
                             asset_class: AssetClass::Crypto,
                             product_type: ProductType::Perp,
                             compliance_context: ComplianceContext::default(),
@@ -301,7 +331,6 @@ impl GbdtWickStrategy {
                 }
                 WickAction::PlaceLimitIocSell {
                     client_order_id,
-                    symbol,
                     sym_idx,
                     price,
                     qty,
@@ -322,7 +351,7 @@ impl GbdtWickStrategy {
                         .insert(client_order_id, meta.clone());
                     out.push(PendingEmittedIntent {
                         intent: OrderIntent {
-                            symbol: Symbol::new(symbol),
+                            symbol: self.symbol_lookup.symbol(sym_idx),
                             asset_class: AssetClass::Crypto,
                             product_type: ProductType::Perp,
                             compliance_context: ComplianceContext::default(),
@@ -378,18 +407,32 @@ impl GbdtWickStrategy {
         }
     }
 
-    fn finalize_batch(&mut self, mut batch: Vec<PendingEmittedIntent>) -> Vec<OrderIntent> {
-        self.current_batch_meta.clear();
-        let mut combined = Vec::with_capacity(self.buffered_intents.len() + batch.len());
-        while let Some(item) = self.buffered_intents.pop_front() {
-            combined.push(item);
-        }
-        combined.append(&mut batch);
+    #[inline]
+    fn find_batch_meta(&self, intent: &OrderIntent) -> Option<&SubmittedOrderMeta> {
+        self.current_batch_meta
+            .iter()
+            .rev()
+            .find(|entry| entry.matches_intent(intent))
+            .map(|entry| &entry.meta)
+    }
 
-        let mut intents = Vec::with_capacity(combined.len());
-        for item in combined {
-            let key = IntentLookupKey::from_intent(&item.intent);
-            self.current_batch_meta.insert(key, item.meta);
+    fn finalize_batch(&mut self, batch: Vec<PendingEmittedIntent>) -> Vec<OrderIntent> {
+        self.current_batch_meta.clear();
+        if self.buffered_intents.is_empty() && batch.is_empty() {
+            self.flush_state_if_dirty();
+            return Vec::new();
+        }
+        let total = self.buffered_intents.len() + batch.len();
+        let mut intents = Vec::with_capacity(total);
+        for item in self.buffered_intents.drain(..).chain(batch) {
+            self.current_batch_meta.push(BatchIntentMeta {
+                symbol: item.intent.symbol.clone(),
+                side: item.intent.side,
+                time_in_force: item.intent.time_in_force,
+                price: item.intent.price,
+                quantity: item.intent.quantity,
+                meta: item.meta,
+            });
             intents.push(item.intent);
         }
         self.flush_state_if_dirty();
@@ -399,14 +442,12 @@ impl GbdtWickStrategy {
 
 impl Strategy for GbdtWickStrategy {
     fn intent_is_reduce_only(&self, intent: &OrderIntent) -> bool {
-        self.current_batch_meta
-            .get(&IntentLookupKey::from_intent(intent))
+        self.find_batch_meta(intent)
             .is_some_and(|meta| meta.reduce_only)
     }
 
     fn intent_client_order_id(&self, intent: &OrderIntent) -> Option<String> {
-        self.current_batch_meta
-            .get(&IntentLookupKey::from_intent(intent))
+        self.find_batch_meta(intent)
             .map(|meta| meta.client_order_id.clone())
     }
 
@@ -427,7 +468,7 @@ impl Strategy for GbdtWickStrategy {
         match event {
             MarketEvent::Bar(bar) => {
                 if bar.interval_ms == 60_000 {
-                    if let Some(&sym_idx) = self.symbol_to_idx.get(bar.symbol.as_str()) {
+                    if let Some(sym_idx) = self.symbol_lookup.get(bar.symbol.as_str()) {
                         let open = bar.open.0.to_f64().unwrap_or(f64::NAN);
                         let high = bar.high.0.to_f64().unwrap_or(f64::NAN);
                         let low = bar.low.0.to_f64().unwrap_or(f64::NAN);
@@ -463,7 +504,9 @@ impl Strategy for GbdtWickStrategy {
                                 .is_some_and(|last_close| bar_close_ms <= last_close);
                             if !already_committed {
                                 self.in_warmup = true;
-                                if let Err(err) = self.core.ring_mut().push_warmup_bar(sym_idx, ohlcv) {
+                                if let Err(err) =
+                                    self.core.ring_mut().push_warmup_bar(sym_idx, ohlcv)
+                                {
                                     warn!(
                                         strategy = %self.name,
                                         symbol = %bar.symbol,
@@ -476,7 +519,9 @@ impl Strategy for GbdtWickStrategy {
                             if self.in_warmup || self.core.ring().warmup_buffered_minutes() > 0 {
                                 let prev_open_ms = bar_open_ms - MINUTE_MS;
                                 if prev_open_ms >= 0 && prev_open_ms.rem_euclid(MINUTE_MS) == 0 {
-                                    if let Err(err) = self.core.ring_mut().finalize_warmup(prev_open_ms) {
+                                    if let Err(err) =
+                                        self.core.ring_mut().finalize_warmup(prev_open_ms)
+                                    {
                                         warn!(
                                             strategy = %self.name,
                                             error = %err,
@@ -493,7 +538,9 @@ impl Strategy for GbdtWickStrategy {
                                         .max(self.last_known_now_ms);
                                     self.advance_clock_ms(now_ms);
                                     match self.core.on_minute_close(committed_close_ms, now_ms) {
-                                        Ok(actions) => self.translate_actions(actions, &mut emitted),
+                                        Ok(actions) => {
+                                            self.translate_actions(actions, &mut emitted)
+                                        }
                                         Err(err) => {
                                             error!(strategy = %self.name, error = %err, "on_minute_close failed");
                                         }
@@ -514,14 +561,14 @@ impl Strategy for GbdtWickStrategy {
                 }
             }
             MarketEvent::Quote(quote) => {
-                if let Some(&sym_idx) = self.symbol_to_idx.get(quote.symbol.as_str()) {
+                if let Some(sym_idx) = self.symbol_lookup.get(quote.symbol.as_str()) {
                     let bid1 = quote.bid.price.0.to_f64().unwrap_or(f64::NAN);
                     let ask1 = quote.ask.price.0.to_f64().unwrap_or(f64::NAN);
                     self.core.on_quote(sym_idx, bid1, ask1);
                 }
             }
             MarketEvent::Snapshot(snap) => {
-                if let Some(&sym_idx) = self.symbol_to_idx.get(snap.symbol.as_str()) {
+                if let Some(sym_idx) = self.symbol_lookup.get(snap.symbol.as_str()) {
                     let bid1 = snap
                         .bids
                         .iter()
@@ -542,7 +589,7 @@ impl Strategy for GbdtWickStrategy {
                 }
             }
             MarketEvent::Update(upd) => {
-                if let Some(&sym_idx) = self.symbol_to_idx.get(upd.symbol.as_str()) {
+                if let Some(sym_idx) = self.symbol_lookup.get(upd.symbol.as_str()) {
                     let bid1 = upd
                         .bids
                         .iter()
@@ -563,7 +610,7 @@ impl Strategy for GbdtWickStrategy {
                 }
             }
             MarketEvent::Trade(trade) => {
-                if let Some(&sym_idx) = self.symbol_to_idx.get(trade.symbol.as_str()) {
+                if let Some(sym_idx) = self.symbol_lookup.get(trade.symbol.as_str()) {
                     let px = trade.price.0.to_f64().unwrap_or(f64::NAN);
                     let now_ms = (trade.timestamp / 1000) as i64;
                     self.advance_clock_ms(now_ms);
@@ -611,12 +658,12 @@ impl Strategy for GbdtWickStrategy {
         result: IntentSubmissionResult<'_>,
     ) {
         if matches!(result, IntentSubmissionResult::NotSubmitted) {
-            if let Some(meta) = self
-                .current_batch_meta
-                .get(&IntentLookupKey::from_intent(intent))
-                .cloned()
-            {
-                if self.submitted_by_client.remove(&meta.client_order_id).is_some() {
+            if let Some(meta) = self.find_batch_meta(intent).cloned() {
+                if self
+                    .submitted_by_client
+                    .remove(&meta.client_order_id)
+                    .is_some()
+                {
                     self.pending_cancels_by_client.remove(&meta.client_order_id);
                     let actions = self.core.on_order_rejected(
                         meta.sym_idx,
@@ -741,11 +788,9 @@ impl Strategy for GbdtWickStrategy {
                     self.pending_cancels_by_client.remove(&meta.client_order_id);
                     let now_ms = (*timestamp / 1000) as i64;
                     self.advance_clock_ms(now_ms);
-                    let actions = self.core.on_order_rejected(
-                        meta.sym_idx,
-                        &meta.client_order_id,
-                        now_ms,
-                    );
+                    let actions =
+                        self.core
+                            .on_order_rejected(meta.sym_idx, &meta.client_order_id, now_ms);
                     self.translate_actions(actions, &mut deferred);
                 }
             }
@@ -760,11 +805,9 @@ impl Strategy for GbdtWickStrategy {
                     self.pending_cancels_by_client.remove(&meta.client_order_id);
                     let now_ms = (*timestamp / 1000) as i64;
                     self.advance_clock_ms(now_ms);
-                    let actions = self.core.on_order_canceled(
-                        meta.sym_idx,
-                        &meta.client_order_id,
-                        now_ms,
-                    );
+                    let actions =
+                        self.core
+                            .on_order_canceled(meta.sym_idx, &meta.client_order_id, now_ms);
                     self.translate_actions(actions, &mut deferred);
                 }
             }
@@ -911,7 +954,12 @@ mod tests {
         // Feed live quotes up front (as could happen if WS quotes arrive during warmup drain).
         for sym in ESTABLISHED_ALL_36 {
             let intents = strat.on_market_event(
-                &make_quote(sym, Decimal::new(9995, 2), Decimal::new(10005, 2), wall_now_ms),
+                &make_quote(
+                    sym,
+                    Decimal::new(9995, 2),
+                    Decimal::new(10005, 2),
+                    wall_now_ms,
+                ),
                 &account,
             );
             assert!(intents.is_empty());
@@ -957,13 +1005,16 @@ mod tests {
         let live_recv_ms = wall_now_ms + MINUTE_MS + 100;
         let mut emitted = Vec::new();
         for sym in ESTABLISHED_ALL_36 {
-            emitted.extend(strat.on_market_event(
-                &make_bar(sym, live_open_ms, Some(live_recv_ms)),
-                &account,
-            ));
+            emitted.extend(
+                strat.on_market_event(&make_bar(sym, live_open_ms, Some(live_recv_ms)), &account),
+            );
         }
         assert!(!strat.is_in_warmup());
-        assert_eq!(emitted.len(), 36, "first live minute after warmup must arm all 36 bids");
+        assert_eq!(
+            emitted.len(),
+            36,
+            "first live minute after warmup must arm all 36 bids"
+        );
     }
 
     #[test]
@@ -989,10 +1040,9 @@ mod tests {
         let live_open_ms = first_open_ms + ((WARMUP_BARS_REQUIRED - 1) as i64) * MINUTE_MS;
         let mut armed = Vec::new();
         for sym in ESTABLISHED_ALL_36 {
-            armed.extend(strat.on_market_event(
-                &make_bar(sym, live_open_ms, Some(now_ms + 100)),
-                &account,
-            ));
+            armed.extend(
+                strat.on_market_event(&make_bar(sym, live_open_ms, Some(now_ms + 100)), &account),
+            );
         }
         let btc_bid = armed
             .iter()
@@ -1038,8 +1088,14 @@ mod tests {
         // core.on_order_rejected and re-arm TP #2!
         strat.observe_intent_submission(&tp1_batch[0], IntentSubmissionResult::NotSubmitted);
         let tp2_batch = strat.on_clock(((now_ms + 2_200) as u64) * 1000, &account);
-        assert_eq!(tp2_batch.len(), 1, "rejected TP must be re-armed via on_order_rejected");
-        let tp2_cid = strat.intent_client_order_id(&tp2_batch[0]).expect("tp2 cid");
+        assert_eq!(
+            tp2_batch.len(),
+            1,
+            "rejected TP must be re-armed via on_order_rejected"
+        );
+        let tp2_cid = strat
+            .intent_client_order_id(&tp2_batch[0])
+            .expect("tp2 cid");
         let tp2_oid = OrderId("sim-tp-2".to_string());
         strat.observe_execution_state(
             &ExecutionEvent::OrderNew {

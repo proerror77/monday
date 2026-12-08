@@ -35,17 +35,13 @@ impl ExposureProjector {
             .iter()
             .map(|(symbol, position)| (symbol.clone(), position.quantity.0))
             .collect();
-        let remaining_notional: HashMap<_, _> = account
+        let gross_notional = account
             .positions
-            .iter()
-            .map(|(symbol, position)| {
-                (
-                    symbol.clone(),
-                    (position.avg_price.0 * position.quantity.0 + position.unrealized_pnl).abs(),
-                )
+            .values()
+            .map(|position| {
+                (position.avg_price.0 * position.quantity.0 + position.unrealized_pnl).abs()
             })
-            .collect();
-        let gross_notional = remaining_notional.values().copied().sum();
+            .sum();
         Self {
             remaining_quantity,
             keyed_quantity: HashMap::new(),
@@ -80,6 +76,53 @@ impl ExposureProjector {
             .insert(pending.symbol.clone(), quantity);
         self.gross_notional = notional;
         Ok(())
+    }
+
+    /// Read-only projection identical to [`Self::project`] without mutating or
+    /// cloning internal exposure maps.
+    pub fn peek_project(&self, intent: &OrderIntent) -> Result<ExposureProjection, &'static str> {
+        let price = intent
+            .price
+            .map(|price| price.0)
+            .filter(|price| *price > Decimal::ZERO)
+            .ok_or("projected exposure requires a positive executable price")?;
+        let incoming = match intent.side {
+            hft_core::Side::Buy => intent.quantity.0,
+            hft_core::Side::Sell => -intent.quantity.0,
+        };
+        if incoming.is_zero() {
+            return Err("projected exposure requires non-zero quantity");
+        }
+
+        let gross_notional = self.gross_notional + incoming.abs() * price;
+        let unattributed = self
+            .remaining_quantity
+            .get(&intent.symbol)
+            .copied()
+            .unwrap_or_default()
+            .abs();
+        let keyed = if self.keyed_quantity.is_empty() {
+            incoming.abs()
+        } else {
+            let key = ExposureKey {
+                venue: intent.target_venue,
+                product_type: intent.product_type,
+                symbol: intent.symbol.clone(),
+            };
+            let old_quantity = self.keyed_quantity.get(&key).copied().unwrap_or_default();
+            let next_quantity = old_quantity + incoming;
+            let mut sum = next_quantity.abs();
+            for (existing_key, quantity) in &self.keyed_quantity {
+                if existing_key.symbol == intent.symbol && existing_key != &key {
+                    sum += quantity.abs();
+                }
+            }
+            sum
+        };
+        Ok(ExposureProjection {
+            symbol_gross_quantity: unattributed + keyed,
+            gross_notional,
+        })
     }
 
     pub fn project(&mut self, intent: &OrderIntent) -> Result<ExposureProjection, &'static str> {

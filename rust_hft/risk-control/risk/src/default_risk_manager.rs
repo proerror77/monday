@@ -19,7 +19,7 @@ use ports::{
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 use std::collections::HashMap;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 /// Zero-cost monomorphized clock abstraction for deterministic risk evaluation.
 ///
@@ -948,6 +948,120 @@ impl<C: RiskClock> DefaultRiskManager<C> {
         )
     }
 
+    fn review_single_intent_at(
+        &mut self,
+        mut intent: OrderIntent,
+        reduce_only_requested: bool,
+        real_account: &AccountView,
+        projected_account: &mut Option<AccountView>,
+        venue: &VenueSpec,
+        now_us: Timestamp,
+    ) -> Option<OrderIntent> {
+        // 第一步：精度标准化
+        if let Some(price) = intent.price {
+            intent.price = Some(PrecisionNormalizer::normalize_price(price, venue.tick_size));
+        }
+        intent.quantity = PrecisionNormalizer::normalize_quantity(intent.quantity, venue.lot_size);
+
+        let venue_check = PrecisionNormalizer::validate_order_minimums(
+            &intent,
+            venue.min_qty,
+            venue.min_notional,
+        );
+
+        let proj_view = projected_account.as_ref().unwrap_or(real_account);
+
+        // D5: Exempt valid reduce_only closing orders (that strictly reduce and do not flip
+        // an open position) from entry-side halts (circuit_breaker, max_daily_loss,
+        // max_drawdown_pct, max_concurrent_positions) while preserving precision normalization
+        // and venue minimums (max_slippage_bps remains enforced at Engine/ExecutionWorker).
+        let errors: Vec<String> = if reduce_only_requested {
+            let mut errs = Vec::new();
+            if let Err(err) = venue_check {
+                errs.push(err);
+            }
+            if !Self::is_valid_reduce_only_close(&intent, proj_view) {
+                errs.push("reduce_only 订单必须严格缩减现有持仓且不得反向开仓".to_string());
+            }
+            errs
+        } else {
+            let circuit_breaker_check = self.check_circuit_breaker_at(real_account, now_us);
+            let trading_window_check = self.check_trading_window_at(now_us);
+            let order_notional_check = self.check_order_notional(&intent);
+            let rate_check = if self.config.aggressive_mode {
+                Ok(())
+            } else {
+                self.check_rate_limit_at(&intent.symbol, now_us)
+            };
+            let staleness_check = self.check_staleness_at(&intent.symbol, now_us);
+            let proj_view = projected_account.as_ref().unwrap_or(real_account);
+            let concurrent_check = self.check_max_concurrent_positions(&intent, proj_view);
+
+            [
+                circuit_breaker_check,
+                trading_window_check,
+                venue_check,
+                order_notional_check,
+                rate_check,
+                staleness_check,
+                concurrent_check,
+                self.check_position_limits(&intent, proj_view),
+                self.check_daily_loss(real_account),
+                self.check_drawdown(real_account),
+            ]
+            .into_iter()
+            .filter_map(Result::err)
+            .collect()
+        };
+
+        if errors.is_empty() {
+            debug!(
+                "风控通过: {} {} {} @ {:?} (标准化后)",
+                intent.symbol.as_str(),
+                match intent.side {
+                    hft_core::Side::Buy => "买入",
+                    hft_core::Side::Sell => "卖出",
+                },
+                intent.quantity.0,
+                intent.price.as_ref().map(|p| p.0)
+            );
+
+            self.update_state_at(&intent.symbol, now_us);
+            Some(intent)
+        } else if self.config.dry_run_mode {
+            warn!(
+                "风控检查失败（演练模式仅记录）: {} {} {} @ {:?}, 原因: {}",
+                intent.symbol.as_str(),
+                match intent.side {
+                    hft_core::Side::Buy => "买入",
+                    hft_core::Side::Sell => "卖出",
+                },
+                intent.quantity.0,
+                intent.price.as_ref().map(|p| p.0),
+                errors.join("; ")
+            );
+            Some(intent)
+        } else {
+            let reason = errors.join("; ");
+            warn!(
+                "风控拒绝: {} {} {} @ {:?}, 原因: {}",
+                intent.symbol.as_str(),
+                match intent.side {
+                    hft_core::Side::Buy => "买入",
+                    hft_core::Side::Sell => "卖出",
+                },
+                intent.quantity.0,
+                intent.price.as_ref().map(|p| p.0),
+                reason
+            );
+
+            let state = self.symbol_states.entry(intent.symbol).or_default();
+            state.rejected_count = state.rejected_count.saturating_add(1);
+            self.record_rejection(&reason);
+            None
+        }
+    }
+
     fn review_intents_with_reduce_only_at(
         &mut self,
         intents: Vec<(OrderIntent, bool)>,
@@ -957,128 +1071,28 @@ impl<C: RiskClock> DefaultRiskManager<C> {
     ) -> Vec<OrderIntent> {
         self.last_account = Some(account.clone());
         self.last_account_update_us = now_us;
-        let mut approved_intents = Vec::new();
-        let mut projected_account = account.clone();
+        let mut approved_intents = Vec::with_capacity(intents.len());
+        let mut projected_account: Option<AccountView> = None;
 
-        for (mut intent, reduce_only_requested) in intents {
-            // 第一步：精度标准化
-            if let Some(price) = intent.price {
-                intent.price = Some(PrecisionNormalizer::normalize_price(price, venue.tick_size));
-            }
-            intent.quantity =
-                PrecisionNormalizer::normalize_quantity(intent.quantity, venue.lot_size);
-
-            let venue_check = PrecisionNormalizer::validate_order_minimums(
-                &intent,
-                venue.min_qty,
-                venue.min_notional,
-            );
-
-            // D5: Exempt valid reduce_only closing orders (that strictly reduce and do not flip
-            // an open position) from entry-side halts (circuit_breaker, max_daily_loss,
-            // max_drawdown_pct, max_concurrent_positions) while preserving precision normalization
-            // and venue minimums (max_slippage_bps remains enforced at Engine/ExecutionWorker).
-            let errors: Vec<String> = if reduce_only_requested {
-                let mut errs = Vec::new();
-                if let Err(err) = venue_check {
-                    errs.push(err);
-                }
-                if !Self::is_valid_reduce_only_close(&intent, &projected_account) {
-                    errs.push("reduce_only 订单必须严格缩减现有持仓且不得反向开仓".to_string());
-                }
-                errs
-            } else {
-                let circuit_breaker_check = self.check_circuit_breaker_at(account, now_us);
-                let trading_window_check = self.check_trading_window_at(now_us);
-                let order_notional_check = self.check_order_notional(&intent);
-                let rate_check = if self.config.aggressive_mode {
-                    Ok(())
-                } else {
-                    self.check_rate_limit_at(&intent.symbol, now_us)
-                };
-                let staleness_check = self.check_staleness_at(&intent.symbol, now_us);
-                let concurrent_check =
-                    self.check_max_concurrent_positions(&intent, &projected_account);
-
-                [
-                    circuit_breaker_check,
-                    trading_window_check,
-                    venue_check,
-                    order_notional_check,
-                    rate_check,
-                    staleness_check,
-                    concurrent_check,
-                    self.check_position_limits(&intent, &projected_account),
-                    self.check_daily_loss(account),
-                    self.check_drawdown(account),
-                ]
-                .into_iter()
-                .filter_map(Result::err)
-                .collect()
-            };
-
-            if errors.is_empty() {
-                info!(
-                    "风控通过: {} {} {} @ {:?} (标准化后)",
-                    intent.symbol.as_str(),
-                    match intent.side {
-                        hft_core::Side::Buy => "买入",
-                        hft_core::Side::Sell => "卖出",
-                    },
-                    intent.quantity.0,
-                    intent.price.as_ref().map(|p| p.0)
-                );
-
-                self.update_state_at(&intent.symbol, now_us);
+        for (intent, reduce_only_requested) in intents {
+            if let Some(approved) = self.review_single_intent_at(
+                intent,
+                reduce_only_requested,
+                account,
+                &mut projected_account,
+                venue,
+                now_us,
+            ) {
                 let defer_passive_projection = self.config.max_pending_order_notional.is_some()
-                    && intent.time_in_force == hft_core::TimeInForce::PostOnly
+                    && approved.time_in_force == hft_core::TimeInForce::PostOnly
                     && !reduce_only_requested;
                 if !defer_passive_projection {
                     crate::decorators::record_projected_fill_position(
-                        &mut projected_account,
-                        &intent,
+                        projected_account.get_or_insert_with(|| account.clone()),
+                        &approved,
                     );
                 }
-                approved_intents.push(intent);
-            } else if self.config.dry_run_mode {
-                warn!(
-                    "风控检查失败（演练模式仅记录）: {} {} {} @ {:?}, 原因: {}",
-                    intent.symbol.as_str(),
-                    match intent.side {
-                        hft_core::Side::Buy => "买入",
-                        hft_core::Side::Sell => "卖出",
-                    },
-                    intent.quantity.0,
-                    intent.price.as_ref().map(|p| p.0),
-                    errors.join("; ")
-                );
-                let defer_passive_projection = self.config.max_pending_order_notional.is_some()
-                    && intent.time_in_force == hft_core::TimeInForce::PostOnly
-                    && !reduce_only_requested;
-                if !defer_passive_projection {
-                    crate::decorators::record_projected_fill_position(
-                        &mut projected_account,
-                        &intent,
-                    );
-                }
-                approved_intents.push(intent);
-            } else {
-                let reason = errors.join("; ");
-                warn!(
-                    "风控拒绝: {} {} {} @ {:?}, 原因: {}",
-                    intent.symbol.as_str(),
-                    match intent.side {
-                        hft_core::Side::Buy => "买入",
-                        hft_core::Side::Sell => "卖出",
-                    },
-                    intent.quantity.0,
-                    intent.price.as_ref().map(|p| p.0),
-                    reason
-                );
-
-                let state = self.symbol_states.entry(intent.symbol).or_default();
-                state.rejected_count = state.rejected_count.saturating_add(1);
-                self.record_rejection(&reason);
+                approved_intents.push(approved);
             }
         }
 
@@ -1116,9 +1130,10 @@ impl<C: RiskClock> DefaultRiskManager<C> {
         venue_specs: &HashMap<hft_core::VenueId, VenueSpec>,
         now_us: Timestamp,
     ) -> Vec<ports::OrderIntentEnvelope> {
-        let mut approved_envelopes = Vec::new();
-        let mut projected_account = account.clone();
+        let mut approved_envelopes = Vec::with_capacity(envelopes.len());
+        let mut projected_account: Option<AccountView> = None;
         let mut batch_passive_notional = Decimal::ZERO;
+        let mut reviewed_any = false;
 
         for envelope in envelopes {
             let ports::OrderIntentEnvelope {
@@ -1137,56 +1152,77 @@ impl<C: RiskClock> DefaultRiskManager<C> {
                 warn!(symbol = %intent.symbol, "No VenueSpec found for intent");
                 continue;
             };
+            if !reviewed_any {
+                self.last_account = Some(account.clone());
+                self.last_account_update_us = now_us;
+                reviewed_any = true;
+            }
             let is_passive_opening = self.config.max_pending_order_notional.is_some()
                 && intent.time_in_force == hft_core::TimeInForce::PostOnly
                 && !lifecycle.reduce_only;
-            let reviewed = self.review_intents_with_reduce_only_at(
-                vec![(intent, lifecycle.reduce_only)],
-                &projected_account,
+            let Some(approved) = self.review_single_intent_at(
+                intent,
+                lifecycle.reduce_only,
+                account,
+                &mut projected_account,
                 spec,
                 now_us,
-            );
-            self.last_account = Some(account.clone());
-            for approved in reviewed {
-                if is_passive_opening {
-                    if let Some(pending_cap) = self.config.max_pending_order_notional {
-                        let Some(order_notional) = approved
-                            .price
-                            .map(|p| p.0)
-                            .and_then(|p| p.checked_mul(approved.quantity.0))
-                        else {
-                            continue;
-                        };
-                        let Some(next_passive) = batch_passive_notional.checked_add(order_notional)
-                        else {
-                            continue;
-                        };
-                        if pending_cap <= Decimal::ZERO || next_passive > pending_cap {
-                            warn!(
-                                symbol = %approved.symbol,
-                                next_passive = %next_passive,
-                                pending_cap = %pending_cap,
-                                "批次被动挂单总名义价值超限"
-                            );
-                            continue;
-                        }
-                        batch_passive_notional = next_passive;
+            ) else {
+                continue;
+            };
+            if is_passive_opening {
+                if let Some(pending_cap) = self.config.max_pending_order_notional {
+                    let Some(order_notional) = approved
+                        .price
+                        .map(|p| p.0)
+                        .and_then(|p| p.checked_mul(approved.quantity.0))
+                    else {
+                        continue;
+                    };
+                    let Some(next_passive) = batch_passive_notional.checked_add(order_notional)
+                    else {
+                        continue;
+                    };
+                    if pending_cap <= Decimal::ZERO || next_passive > pending_cap {
+                        warn!(
+                            symbol = %approved.symbol,
+                            next_passive = %next_passive,
+                            pending_cap = %pending_cap,
+                            "批次被动挂单总名义价值超限"
+                        );
+                        continue;
                     }
-                } else {
-                    crate::decorators::record_projected_fill_position(
-                        &mut projected_account,
-                        &approved,
-                    );
+                    batch_passive_notional = next_passive;
                 }
-                approved_envelopes.push(ports::OrderIntentEnvelope {
-                    intent: approved,
-                    lifecycle,
-                    client_order_id: client_order_id.clone(),
-                    account_id: account_id.clone(),
-                    price_reference: price_reference.clone(),
-                    source_book_identity: source_book_identity.clone(),
-                });
+            } else {
+                crate::decorators::record_projected_fill_position(
+                    projected_account.get_or_insert_with(|| account.clone()),
+                    &approved,
+                );
             }
+            approved_envelopes.push(ports::OrderIntentEnvelope {
+                intent: approved,
+                lifecycle,
+                client_order_id,
+                account_id,
+                price_reference,
+                source_book_identity,
+            });
+        }
+
+        if reviewed_any
+            && self.total_orders_today.is_multiple_of(100)
+            && self.total_orders_today > 0
+        {
+            let total_attempts = self
+                .total_orders_today
+                .saturating_add(self.total_rejected_today);
+            info!(
+                "风控统计: 今日下单 {}, 拒单 {}, 通过率 {:.1}%",
+                self.total_orders_today,
+                self.total_rejected_today,
+                self.total_orders_today as f64 / total_attempts as f64 * 100.0
+            );
         }
 
         approved_envelopes
@@ -2182,8 +2218,10 @@ mod tests {
 
     #[test]
     fn review_captures_real_account_metrics() {
-        let mut mgr =
-            DefaultRiskManager::with_clock(PreTradeRiskConfig::default(), ManualClock::new(2_000_000));
+        let mut mgr = DefaultRiskManager::with_clock(
+            PreTradeRiskConfig::default(),
+            ManualClock::new(2_000_000),
+        );
         let account = create_test_account();
 
         mgr.review_with_spec_at(Vec::new(), &account, &VenueSpec::default(), 2_000_000);
@@ -2386,7 +2424,9 @@ mod tests {
         let mut lazy_mgr = DefaultRiskManager::with_clock(lazy_cfg, ManualClock::new(1_000_000));
         lazy_mgr.on_account_update(&account, Decimal::ZERO, 1_000_000);
         assert!(!lazy_mgr.should_halt_trading(&account));
-        assert!(lazy_mgr.check_circuit_breaker_at(&account, 2_000_000).is_ok());
+        assert!(lazy_mgr
+            .check_circuit_breaker_at(&account, 2_000_000)
+            .is_ok());
     }
 
     #[test]
@@ -2476,7 +2516,11 @@ mod tests {
         }
 
         let mut mgr = DefaultRiskManager::with_clock(config, ManualClock::new(now));
-        let make_envelope = |sym: &str, side: hft_core::Side, qty: i64, tif: hft_core::TimeInForce, reduce_only: bool| {
+        let make_envelope = |sym: &str,
+                             side: hft_core::Side,
+                             qty: i64,
+                             tif: hft_core::TimeInForce,
+                             reduce_only: bool| {
             let mut intent = OrderIntent::crypto_spot(
                 ports::OrderIntentSpec {
                     symbol: Symbol::new(sym),
@@ -2496,7 +2540,13 @@ mod tests {
         };
 
         // 5th distinct symbol must be blocked by max_concurrent_positions=4.
-        let fifth = make_envelope("XRPUSDT", hft_core::Side::Buy, 1, hft_core::TimeInForce::PostOnly, false);
+        let fifth = make_envelope(
+            "XRPUSDT",
+            hft_core::Side::Buy,
+            1,
+            hft_core::TimeInForce::PostOnly,
+            false,
+        );
         assert!(mgr
             .review_account_envelopes_at(vec![fifth], &account, &specs, now)
             .is_empty());
@@ -2510,19 +2560,38 @@ mod tests {
         assert!(mgr.circuit_breaker_state().is_active);
 
         // Non-reduce-only entry is blocked during halt.
-        let blocked_entry = make_envelope("BTCUSDT", hft_core::Side::Buy, 1, hft_core::TimeInForce::PostOnly, false);
+        let blocked_entry = make_envelope(
+            "BTCUSDT",
+            hft_core::Side::Buy,
+            1,
+            hft_core::TimeInForce::PostOnly,
+            false,
+        );
         assert!(mgr
             .review_account_envelopes_at(vec![blocked_entry], &account, &specs, now + 2_000)
             .is_empty());
 
         // D5: reduce_only=true Limit IOC closing SELL on open BTCUSDT position MUST PASS!
-        let sl_exit = make_envelope("BTCUSDT", hft_core::Side::Sell, 2, hft_core::TimeInForce::IOC, true);
-        let approved = mgr.review_account_envelopes_at(vec![sl_exit], &account, &specs, now + 3_000);
+        let sl_exit = make_envelope(
+            "BTCUSDT",
+            hft_core::Side::Sell,
+            2,
+            hft_core::TimeInForce::IOC,
+            true,
+        );
+        let approved =
+            mgr.review_account_envelopes_at(vec![sl_exit], &account, &specs, now + 3_000);
         assert_eq!(approved.len(), 1);
         assert!(approved[0].lifecycle.reduce_only);
 
         // Fail-closed: reduce_only=true that tries to flip (qty 3 > pos 2) MUST BE REJECTED!
-        let flip_exit = make_envelope("BTCUSDT", hft_core::Side::Sell, 3, hft_core::TimeInForce::IOC, true);
+        let flip_exit = make_envelope(
+            "BTCUSDT",
+            hft_core::Side::Sell,
+            3,
+            hft_core::TimeInForce::IOC,
+            true,
+        );
         assert!(mgr
             .review_account_envelopes_at(vec![flip_exit], &account, &specs, now + 4_000)
             .is_empty());

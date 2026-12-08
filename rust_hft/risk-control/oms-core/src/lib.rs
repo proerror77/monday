@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use hft_core::{OrderId, Price, Quantity, Side, Symbol, Timestamp};
 use ports::ExecutionEvent;
@@ -48,12 +48,25 @@ fn normalize_imported_status(status: OrderStatus) -> OrderStatus {
     }
 }
 
+fn is_terminal_status(status: OrderStatus) -> bool {
+    matches!(
+        status,
+        OrderStatus::Filled
+            | OrderStatus::Canceled
+            | OrderStatus::Rejected
+            | OrderStatus::Expired
+            | OrderStatus::Replaced
+    )
+}
+
 /// 最小 OMS 實作：維護 order_id → 訂單資訊 與 狀態機
 #[derive(Default)]
 pub struct OmsCore {
     orders: HashMap<OrderId, OrderRecord>,
     notional_contracts: HashMap<OrderId, NotionalFillContract>,
     reconciliation_exceptions: Vec<ReconciliationException>,
+    terminal_order_queue: VecDeque<OrderId>,
+    terminal_count: usize,
 }
 
 impl OmsCore {
@@ -80,6 +93,95 @@ impl OmsCore {
     /// clear the evidence.
     pub fn reconciliation_exceptions(&self) -> &[ReconciliationException] {
         &self.reconciliation_exceptions
+    }
+
+    fn track_terminal_transition(
+        &mut self,
+        order_id: &OrderId,
+        previous_status: OrderStatus,
+        new_status: OrderStatus,
+    ) {
+        if !is_terminal_status(previous_status) && is_terminal_status(new_status) {
+            self.terminal_order_queue.push_back(order_id.clone());
+            self.terminal_count = self.terminal_count.saturating_add(1);
+        }
+    }
+
+    fn rebuild_terminal_queue(&mut self) {
+        let mut terminal: Vec<(Option<Timestamp>, OrderId)> = self
+            .orders
+            .iter()
+            .filter(|(_, rec)| is_terminal_status(rec.status))
+            .map(|(oid, rec)| (rec.state_changed_at, oid.clone()))
+            .collect();
+        terminal.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1 .0.cmp(&b.1 .0)));
+        self.terminal_count = terminal.len();
+        self.terminal_order_queue = terminal.into_iter().map(|(_, oid)| oid).collect();
+    }
+
+    /// Remove a single order and any associated notional contract in O(1).
+    pub fn remove_order(&mut self, order_id: &OrderId) -> Option<OrderRecord> {
+        self.notional_contracts.remove(order_id);
+        let removed = self.orders.remove(order_id);
+        if removed
+            .as_ref()
+            .is_some_and(|r| is_terminal_status(r.status))
+        {
+            self.terminal_count = self.terminal_count.saturating_sub(1);
+        }
+        removed
+    }
+
+    /// Current number of terminal orders retained in `OmsCore`.
+    pub fn terminal_order_count(&self) -> usize {
+        self.terminal_count
+    }
+
+    /// Prune oldest terminal orders above `max_retained_terminal`, preserving
+    /// all open orders and the most recent terminal orders for duplicate/late-event idempotency.
+    pub fn prune_terminal_orders(&mut self, max_retained_terminal: usize) -> Vec<OrderId> {
+        self.prune_terminal_orders_excluding(max_retained_terminal, &|_| false)
+    }
+
+    /// Prune oldest terminal orders above `max_retained_terminal`, skipping any
+    /// order pinned by `is_pinned`.
+    pub fn prune_terminal_orders_excluding(
+        &mut self,
+        max_retained_terminal: usize,
+        is_pinned: &dyn Fn(&OrderId) -> bool,
+    ) -> Vec<OrderId> {
+        if self.terminal_count <= max_retained_terminal {
+            return Vec::new();
+        }
+        let mut pruned = Vec::new();
+        let mut pinned = Vec::new();
+        let scan_limit = self.terminal_order_queue.len();
+        for _ in 0..scan_limit {
+            if self.terminal_count <= max_retained_terminal {
+                break;
+            }
+            let Some(oid) = self.terminal_order_queue.pop_front() else {
+                break;
+            };
+            let Some(rec) = self.orders.get(&oid) else {
+                continue;
+            };
+            if !is_terminal_status(rec.status) {
+                continue;
+            }
+            if is_pinned(&oid) {
+                pinned.push(oid);
+                continue;
+            }
+            self.orders.remove(&oid);
+            self.notional_contracts.remove(&oid);
+            self.terminal_count = self.terminal_count.saturating_sub(1);
+            pruned.push(oid);
+        }
+        for oid in pinned.into_iter().rev() {
+            self.terminal_order_queue.push_front(oid);
+        }
+        pruned
     }
 
     /// Enables the only canonical quantity exception: a non-reduce BUY may be
@@ -395,13 +497,15 @@ impl OmsCore {
                         }
                     }
 
-                    return Some(OrderUpdate {
+                    let update = OrderUpdate {
                         order_id: order_id.clone(),
                         status: ord.status,
                         cum_qty: ord.cum_qty,
                         avg_price: ord.avg_price,
                         previous_status,
-                    });
+                    };
+                    self.track_terminal_transition(order_id, previous_status, update.status);
+                    return Some(update);
                 }
             }
             ExecutionEvent::OrderReject {
@@ -423,13 +527,15 @@ impl OmsCore {
                         ord.state_changed_at = Some(*timestamp);
                     }
                     ord.rejection_reason = Some(reason.clone());
-                    return Some(OrderUpdate {
+                    let update = OrderUpdate {
                         order_id: order_id.clone(),
                         status: ord.status,
                         cum_qty: ord.cum_qty,
                         avg_price: ord.avg_price,
                         previous_status,
-                    });
+                    };
+                    self.track_terminal_transition(order_id, previous_status, update.status);
+                    return Some(update);
                 }
             }
             ExecutionEvent::OrderCanceled {
@@ -449,13 +555,15 @@ impl OmsCore {
                         ord.status = OrderStatus::Canceled;
                         ord.state_changed_at = Some(*timestamp);
                     }
-                    return Some(OrderUpdate {
+                    let update = OrderUpdate {
                         order_id: order_id.clone(),
                         status: ord.status,
                         cum_qty: ord.cum_qty,
                         avg_price: ord.avg_price,
                         previous_status,
-                    });
+                    };
+                    self.track_terminal_transition(order_id, previous_status, update.status);
+                    return Some(update);
                 }
             }
             ExecutionEvent::OrderModified {
@@ -586,13 +694,15 @@ impl OmsCore {
         ) {
             order.status = derived_status;
         }
-        Some(OrderUpdate {
+        let update = OrderUpdate {
             order_id: order_id.clone(),
             status: order.status,
             cum_qty: order.cum_qty,
             avg_price: order.avg_price,
             previous_status,
-        })
+        };
+        self.track_terminal_transition(order_id, previous_status, update.status);
+        Some(update)
     }
 
     pub fn set_venue_order_id(&mut self, order_id: &OrderId, venue_order_id: String) -> bool {
@@ -853,6 +963,7 @@ impl OmsCore {
         self.orders = state.orders;
         self.notional_contracts = state.notional_contracts;
         self.reconciliation_exceptions = state.reconciliation_exceptions;
+        self.rebuild_terminal_queue();
         Ok(())
     }
 
@@ -863,6 +974,7 @@ impl OmsCore {
             record.status = normalize_imported_status(record.status);
         }
         self.orders = state;
+        self.rebuild_terminal_queue();
 
         // Log summary of imported orders
         let mut status_counts = HashMap::new();
@@ -917,13 +1029,15 @@ impl OmsCore {
             } else {
                 ord.status
             };
-            return Some(OrderUpdate {
+            let update = OrderUpdate {
                 order_id: order_id.clone(),
                 status: ord.status,
                 cum_qty: ord.cum_qty,
                 avg_price: ord.avg_price,
                 previous_status,
-            });
+            };
+            self.track_terminal_transition(order_id, previous_status, update.status);
+            return Some(update);
         }
         None
     }
@@ -937,13 +1051,15 @@ impl OmsCore {
         if let Some(ord) = self.orders.get_mut(order_id) {
             let previous_status = ord.status;
             ord.status = new_status;
-            return Some(OrderUpdate {
+            let update = OrderUpdate {
                 order_id: order_id.clone(),
                 status: ord.status,
                 cum_qty: ord.cum_qty,
                 avg_price: ord.avg_price,
                 previous_status,
-            });
+            };
+            self.track_terminal_transition(order_id, previous_status, update.status);
+            return Some(update);
         }
         None
     }
@@ -1062,6 +1178,86 @@ impl ports::OrderManager for OmsCore {
 
     fn reconciliation_exception_count(&self) -> usize {
         self.reconciliation_exceptions.len()
+    }
+
+    fn supports_targeted_rollback(&self) -> bool {
+        true
+    }
+
+    fn rollback_order_registration(
+        &mut self,
+        order_id: &OrderId,
+        previous_limit_price: Option<Price>,
+        existed_before: bool,
+    ) -> bool {
+        if existed_before {
+            if let Some(order) = self.orders.get_mut(order_id) {
+                order.limit_price = previous_limit_price;
+            }
+        } else {
+            self.remove_order(order_id);
+        }
+        true
+    }
+
+    fn snapshot_order_for_rollback(
+        &self,
+        order_id: &OrderId,
+    ) -> Option<(Option<OrderRecord>, Option<NotionalFillContract>)> {
+        Some((
+            self.orders.get(order_id).cloned(),
+            self.notional_contracts.get(order_id).cloned(),
+        ))
+    }
+
+    fn restore_order_from_rollback(
+        &mut self,
+        order_id: &OrderId,
+        record: Option<OrderRecord>,
+        contract: Option<NotionalFillContract>,
+    ) -> bool {
+        let was_terminal = self
+            .orders
+            .get(order_id)
+            .is_some_and(|r| is_terminal_status(r.status));
+        let will_be_terminal = record
+            .as_ref()
+            .is_some_and(|r| is_terminal_status(r.status));
+        match record {
+            Some(rec) => {
+                self.orders.insert(order_id.clone(), rec);
+            }
+            None => {
+                self.orders.remove(order_id);
+            }
+        }
+        match contract {
+            Some(c) => {
+                self.notional_contracts.insert(order_id.clone(), c);
+            }
+            None => {
+                self.notional_contracts.remove(order_id);
+            }
+        }
+        if was_terminal && !will_be_terminal {
+            self.terminal_count = self.terminal_count.saturating_sub(1);
+        } else if !was_terminal && will_be_terminal {
+            self.terminal_order_queue.push_back(order_id.clone());
+            self.terminal_count = self.terminal_count.saturating_add(1);
+        }
+        true
+    }
+
+    fn terminal_order_count(&self) -> usize {
+        OmsCore::terminal_order_count(self)
+    }
+
+    fn prune_terminal_orders_excluding(
+        &mut self,
+        max_retained_terminal: usize,
+        is_pinned: &dyn Fn(&OrderId) -> bool,
+    ) -> Vec<OrderId> {
+        OmsCore::prune_terminal_orders_excluding(self, max_retained_terminal, is_pinned)
     }
 
     fn import_checkpoint(&mut self, checkpoint: ports::OmsCheckpoint) -> Result<(), String> {

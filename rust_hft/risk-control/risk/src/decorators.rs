@@ -88,7 +88,10 @@ impl ProjectedExposureRiskManager {
         }
     }
 
-    pub fn with_max_concurrent_positions(mut self, max_concurrent_positions: Option<usize>) -> Self {
+    pub fn with_max_concurrent_positions(
+        mut self,
+        max_concurrent_positions: Option<usize>,
+    ) -> Self {
         self.max_concurrent_positions = max_concurrent_positions;
         self
     }
@@ -261,8 +264,8 @@ impl ProjectedExposureRiskManager {
                         );
                         continue;
                     }
-                    let mut filled_check = non_passive_projector.clone();
-                    let Ok(projected_filled) = filled_check.project(&envelope.intent) else {
+                    let Ok(projected_filled) = non_passive_projector.peek_project(&envelope.intent)
+                    else {
                         warn!(symbol = %envelope.intent.symbol, "被动挂单无法投影至持仓敞口，拒绝订单意图");
                         continue;
                     };
@@ -296,8 +299,7 @@ impl ProjectedExposureRiskManager {
                 }
             }
 
-            let mut next_projector = projector.clone();
-            let Ok(projected) = next_projector.project(&envelope.intent) else {
+            let Ok(projected) = projector.peek_project(&envelope.intent) else {
                 warn!(symbol = %envelope.intent.symbol, "全局敞口无法投影，拒绝订单意图");
                 continue;
             };
@@ -307,7 +309,7 @@ impl ProjectedExposureRiskManager {
                 warn!(symbol = %envelope.intent.symbol, "跨 venue projected exposure 超过全局限额");
                 continue;
             }
-            projector = next_projector;
+            let _ = projector.project(&envelope.intent);
             if !is_passive_post_only {
                 active_non_passive_symbols.insert(envelope.intent.symbol.clone());
                 let _ = non_passive_projector.project(&envelope.intent);
@@ -380,7 +382,6 @@ impl RiskManager for ProjectedExposureRiskManager {
         self.base_risk_manager.get_config_snapshot()
     }
 }
-
 
 /// Fail-closed policy limits for tokenized securities.
 #[derive(Debug, Clone)]
@@ -750,7 +751,6 @@ impl<C: RiskClock> RiskManager for TokenizedSecuritiesRiskManager<C> {
     }
 }
 
-
 /// Per-strategy quantity/notional clamps applied before global risk review.
 #[derive(Debug, Clone, Default)]
 pub struct StrategyOverrideLimits {
@@ -868,7 +868,6 @@ impl RiskManager for StrategyAwareRiskManager {
         self.base_risk_manager.get_config_snapshot()
     }
 }
-
 
 /// Cross-strategy portfolio budget specification.
 #[derive(Debug, Clone, Default)]
@@ -1165,7 +1164,8 @@ mod tests {
     }
 
     #[test]
-    fn projected_exposure_fails_closed_on_invalid_reduce_only_and_strategy_aware_preserves_exit_qty() {
+    fn projected_exposure_fails_closed_on_invalid_reduce_only_and_strategy_aware_preserves_exit_qty(
+    ) {
         let specs = HashMap::from([(VenueId::BYBIT_LINEAR, VenueSpec::bybit_linear())]);
         let base = Box::new(DefaultRiskManager::new(PreTradeRiskConfig {
             max_position_per_symbol: Quantity(Decimal::from(100)),
@@ -1174,11 +1174,8 @@ mod tests {
             order_cooldown_ms: 0,
             ..Default::default()
         }));
-        let projected = ProjectedExposureRiskManager::new(
-            base,
-            Decimal::from(100),
-            Decimal::from(10_000),
-        );
+        let projected =
+            ProjectedExposureRiskManager::new(base, Decimal::from(100), Decimal::from(10_000));
 
         let mut account = AccountView {
             cash_balance: Decimal::from(1_000),
@@ -1279,13 +1276,10 @@ mod tests {
             starting_balance: Some(Decimal::from(1_000)),
             ..Default::default()
         }));
-        let mut mgr = ProjectedExposureRiskManager::new(
-            base,
-            Decimal::from(100),
-            Decimal::from(1_000),
-        )
-        .with_max_concurrent_positions(Some(4))
-        .with_max_pending_order_notional(Some(Decimal::from(10_000)));
+        let mut mgr =
+            ProjectedExposureRiskManager::new(base, Decimal::from(100), Decimal::from(1_000))
+                .with_max_concurrent_positions(Some(4))
+                .with_max_pending_order_notional(Some(Decimal::from(10_000)));
 
         let account = AccountView {
             cash_balance: Decimal::from(1_000),
@@ -1359,7 +1353,11 @@ mod tests {
                 },
                 &specs,
             );
-            assert_eq!(approved.len(), 1, "minute T+1 requote symbol {sym} must not blackout");
+            assert_eq!(
+                approved.len(),
+                1,
+                "minute T+1 requote symbol {sym} must not blackout"
+            );
             pending_t1.push(PendingRiskExposure {
                 strategy_id: "strategy-b-v2".to_string(),
                 symbol: Symbol::new(&sym),
