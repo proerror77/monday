@@ -150,11 +150,16 @@ for features in formula-strategy,binance full; do
     echo 'live imports research manifest, foundry seam, control, duckdb, sqlx, evaluation or training' >&2; exit 1
   fi
 done
-# Production Dockerfile.trading profile and default hft-runtime must stay free of research manifest, foundry seam, and external DB clients.
+# Production Dockerfile.trading profile and default hft-runtime must stay free of research manifest, foundry seam, external DB clients, and Bybit private execution.
 cargo tree --manifest-path "$manifest" -p hft-live \
-  --features grpc,polymarket --locked --edges normal --prefix none >"$work/live-prod.tree"
-if grep -E '^(hft-(foundry-seam|research-manifest) |clickhouse |redis |duckdb |libduckdb-sys |sqlx-|alpha-(domain|engine|store|onnx-evaluator|harness) |burn(-[a-z-]+)? |hft-(collector|research-platform|research-ml) )' "$work/live-prod.tree"; then
-  echo 'production hft-live profile imports foundry seam, research manifest, ClickHouse, Redis, DuckDB, SQLx, or research stacks' >&2; exit 1
+  --features grpc,polymarket,bybit-data,gbdt-wick-strategy --locked --edges normal --prefix none >"$work/live-prod.tree"
+if grep -E '^(hft-(foundry-seam|research-manifest|execution-adapter-bybit) |clickhouse |redis |duckdb |libduckdb-sys |sqlx-|alpha-(domain|engine|store|onnx-evaluator|harness) |burn(-[a-z-]+)? |hft-(collector|research-platform|research-ml) )' "$work/live-prod.tree"; then
+  echo 'production hft-live profile imports foundry seam, research manifest, Bybit execution adapter, ClickHouse, Redis, DuckDB, SQLx, or research stacks' >&2; exit 1
+fi
+cargo tree --manifest-path "$manifest" -p hft-live \
+  --no-default-features --features grpc,polymarket,bybit-data,gbdt-wick-strategy --locked --edges normal --prefix none >"$work/live-prod-nodefault.tree"
+if grep -E '^(hft-(foundry-seam|research-manifest|execution-adapter-bybit) |clickhouse |redis |duckdb |libduckdb-sys |sqlx-|alpha-(domain|engine|store|onnx-evaluator|harness) |burn(-[a-z-]+)? |hft-(collector|research-platform|research-ml) )' "$work/live-prod-nodefault.tree"; then
+  echo 'no-default production hft-live profile imports foundry seam, research manifest, Bybit execution adapter, ClickHouse, Redis, DuckDB, SQLx, or research stacks' >&2; exit 1
 fi
 cargo tree --manifest-path "$manifest" -p hft-runtime \
   --locked --edges normal --prefix none >"$work/runtime-default.tree"

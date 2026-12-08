@@ -7,7 +7,9 @@ use hft_foundry_seam::bundle_sign::{
     RuntimeBundleAttestation, VerifyEnvelopeRequest,
 };
 use hft_foundry_seam::exporter::load_trusted_verifying_keys;
-use hft_governance_contracts::runtime_bundle::RuntimeBundle;
+use hft_governance_contracts::runtime_bundle::{
+    RuntimeArtifact, RuntimeBundle, RuntimeGbdtWickStrategy, RuntimeSymbolPrecision,
+};
 use hft_governance_contracts::{
     deployment_scope_hash, verify_envelope, AllowedIntentType, ApprovalClass, DeploymentEnvelope,
     RuntimeApprovalEvidence, RuntimeEnvelopePolicy, SignedDeploymentEnvelope,
@@ -111,10 +113,7 @@ fn bundle_and_envelope_signing_roundtrip_matches_hft_live_verification_byte_for_
         account_id: "acct_paper_01".to_string(),
         venue: "binance".to_string(),
         instruments: vec!["BTCUSDT".to_string()],
-        allowed_intent_types: vec![
-            AllowedIntentType::LoadFactor,
-            AllowedIntentType::StartPaper,
-        ],
+        allowed_intent_types: vec![AllowedIntentType::LoadFactor, AllowedIntentType::StartPaper],
         max_notional: 1000.0,
         max_symbol_exposure: 1000.0,
         max_order_size: 0.05,
@@ -161,10 +160,7 @@ fn bundle_and_envelope_signing_roundtrip_matches_hft_live_verification_byte_for_
         account_id: "acct_paper_01".to_string(),
         venue: "binance".to_string(),
         allowed_instruments: vec!["BTCUSDT".to_string()],
-        allowed_intent_types: vec![
-            AllowedIntentType::LoadFactor,
-            AllowedIntentType::StartPaper,
-        ],
+        allowed_intent_types: vec![AllowedIntentType::LoadFactor, AllowedIntentType::StartPaper],
         runtime_config_hash: runtime_config_hash.clone(),
         risk_policy_hash: risk_policy_hash.clone(),
         max_notional: 2000.0,
@@ -192,10 +188,7 @@ fn bundle_and_envelope_signing_roundtrip_matches_hft_live_verification_byte_for_
         account_id: "acct_paper_01".to_string(),
         venue: "binance".to_string(),
         allowed_instruments: vec!["BTCUSDT".to_string()],
-        allowed_intent_types: vec![
-            AllowedIntentType::LoadFactor,
-            AllowedIntentType::StartPaper,
-        ],
+        allowed_intent_types: vec![AllowedIntentType::LoadFactor, AllowedIntentType::StartPaper],
         runtime_config_hash: Some(runtime_config_hash),
         risk_policy_hash: Some(risk_policy_hash),
         max_notional: 2000.0,
@@ -305,4 +298,319 @@ fn cli_binaries_execute_end_to_end() {
         .status()
         .expect("run monday-executor --help");
     assert!(status.success());
+}
+
+const STRATEGY_B_36_SYMBOLS: [&str; 36] = [
+    "BTCUSDT",
+    "ETHUSDT",
+    "SOLUSDT",
+    "BNBUSDT",
+    "XRPUSDT",
+    "DOGEUSDT",
+    "ADAUSDT",
+    "AVAXUSDT",
+    "SUIUSDT",
+    "LINKUSDT",
+    "LTCUSDT",
+    "BCHUSDT",
+    "NEARUSDT",
+    "UNIUSDT",
+    "AAVEUSDT",
+    "TAOUSDT",
+    "HYPEUSDT",
+    "ENAUSDT",
+    "WLDUSDT",
+    "XMRUSDT",
+    "ZECUSDT",
+    "1000PEPEUSDT",
+    "ARBUSDT",
+    "INJUSDT",
+    "TRUMPUSDT",
+    "FARTCOINUSDT",
+    "PENGUUSDT",
+    "MEMEUSDT",
+    "STRKUSDT",
+    "ONDOUSDT",
+    "TIAUSDT",
+    "ETHFIUSDT",
+    "OPUSDT",
+    "APTUSDT",
+    "JUPUSDT",
+    "WIFUSDT",
+];
+
+fn load_committed_strategy_b_model() -> hft_model_runtime::gbdt::LightGbmEnsembleV1 {
+    use flate2::read::GzDecoder;
+    use std::io::Read;
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../shared/model-runtime/tests/fixtures/strategy_b_gbdt_v2.json.gz");
+    let file = fs::File::open(path).expect("open strategy_b_gbdt_v2.json.gz");
+    let mut decoder = GzDecoder::new(file);
+    let mut raw = String::new();
+    decoder
+        .read_to_string(&mut raw)
+        .expect("decompress strategy_b_gbdt_v2.json.gz");
+    hft_model_runtime::gbdt::LightGbmEnsembleV1::from_strategy_b_model_json(&raw)
+        .expect("valid strategy B LightGBM ensemble")
+}
+
+#[test]
+fn gbdt_wick_bundle_sign_cli_and_verify_roundtrip_paper_and_shadow() {
+    let temp = TempDir::new().expect("tempdir");
+    let root = temp.path();
+
+    let priv_key_path = root.join("deploy-signer.hex");
+    let pub_keys_path = root.join("trusted-keys.json");
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_monday-bundle-sign"))
+        .args([
+            "keygen",
+            "--key-id",
+            "gbdt-key-1",
+            "--private-key-out",
+            priv_key_path.to_str().expect("utf8"),
+            "--public-key-out",
+            pub_keys_path.to_str().expect("utf8"),
+        ])
+        .status()
+        .expect("run keygen");
+    assert!(status.success());
+
+    let symbols: Vec<String> = STRATEGY_B_36_SYMBOLS
+        .iter()
+        .map(|symbol| (*symbol).to_string())
+        .collect();
+    let symbol_precisions = symbols
+        .iter()
+        .map(|symbol| RuntimeSymbolPrecision {
+            symbol: symbol.clone(),
+            tick_size: 0.01,
+            qty_step: 0.001,
+            min_order_qty: 0.001,
+            min_notional_value: 5.0,
+        })
+        .collect();
+    let raw_bundle = RuntimeBundle {
+        schema_version: "monday.runtime_bundle.v1".to_string(),
+        source_bundle_hash: "a".repeat(64),
+        bundle_id: "bundle:strategy-b-v2".to_string(),
+        candidate_id: "sv:strategy-b-gbdt-v2".to_string(),
+        candidate_content_hash: "b".repeat(64),
+        dataset_manifest_id: hft_model_runtime::ManifestId::new("ds-bybit-linear-202612").unwrap(),
+        evaluator_version: "sealed-holdout-v5".to_string(),
+        evaluation_protocol_hash: "c".repeat(64),
+        evaluator_config_hash: "d".repeat(64),
+        evaluation_metrics_hash: "e".repeat(64),
+        sealed_evaluation_hash: "f".repeat(64),
+        artifact: RuntimeArtifact::GbdtWick {
+            strategy: Box::new(RuntimeGbdtWickStrategy {
+                mission_id: "strategy-b-v2-soak".to_string(),
+                precommit_id: "bybit-gbdt-wick-precommit:strategy-b-v2-soak".to_string(),
+                model: load_committed_strategy_b_model(),
+                venue: "bybit".to_string(),
+                market: "linear".to_string(),
+                symbols: symbols.clone(),
+                symbol_precisions,
+                depth_bps: 200.0,
+                catastrophic_sl_bps: 800.0,
+                max_concurrent: 4,
+                max_per_symbol: 1,
+                cb_mode: "cb_moderate_60m".to_string(),
+                cb_cooldown_minutes: 60,
+                ttl_minutes: 60,
+                grace_window_ms: 1500,
+                ttl_slippage_bps: 100.0,
+                sl_slippage_bps: 150.0,
+                ioc_retry_max: 3,
+                ioc_retry_interval_ms: 500,
+                ioc_retry_widen_bps: 50.0,
+                ioc_slippage_cap_bps: 250.0,
+                tp_post_only_fallback_slippage_bps: 50.0,
+                daily_kill_switch_pct: -5.0,
+                emergency_max_dd_halt_pct: 15.0,
+                under_alloc_warn_ratio: 0.60,
+                starting_balance_usd: 1_000.0,
+                maker_fee_bps: 2.0,
+                taker_fee_bps: 5.5,
+                funding_bps: 0.0,
+                fill_delay_ms: 250,
+                cancel_delay_ms: 250,
+                state_path: Some("/app/state/strategy_b_v2_state.json".to_string()),
+            }),
+        },
+        bundle_hash: String::new(),
+        created_at: ts("2026-12-08T00:00:00Z"),
+    };
+    let raw_bundle_path = root.join("raw-gbdt-bundle.json");
+    let sealed_bundle_path = root.join("gbdt-bundle.json");
+    let attestation_path = root.join("gbdt-bundle.sig.json");
+    fs::write(
+        &raw_bundle_path,
+        serde_json::to_vec(&raw_bundle).expect("serialize raw bundle"),
+    )
+    .expect("write raw bundle");
+
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_monday-bundle-sign"))
+        .args([
+            "sign-bundle",
+            "--input",
+            raw_bundle_path.to_str().expect("utf8"),
+            "--output",
+            sealed_bundle_path.to_str().expect("utf8"),
+            "--signing-key",
+            priv_key_path.to_str().expect("utf8"),
+            "--key-id",
+            "gbdt-key-1",
+            "--attestation-out",
+            attestation_path.to_str().expect("utf8"),
+        ])
+        .status()
+        .expect("run sign-bundle");
+    assert!(status.success());
+
+    let sealed_bundle: RuntimeBundle =
+        serde_json::from_slice(&fs::read(&sealed_bundle_path).expect("read sealed"))
+            .expect("parse sealed bundle");
+    sealed_bundle
+        .validate()
+        .expect("sealed gbdt bundle validates");
+    let attestation: RuntimeBundleAttestation =
+        serde_json::from_slice(&fs::read(&attestation_path).expect("read attestation"))
+            .expect("parse attestation");
+    let trusted_keys = load_trusted_verifying_keys(&pub_keys_path).expect("load keys");
+    verify_bundle_attestation(&sealed_bundle, &attestation, &trusted_keys)
+        .expect("detached attestation verifies");
+
+    let runtime_config_hash = "1".repeat(64);
+    let risk_policy_hash = "2".repeat(64);
+
+    for (label, mode_intent, approval_class) in [
+        ("paper", AllowedIntentType::StartPaper, ApprovalClass::Paper),
+        (
+            "shadow",
+            AllowedIntentType::StartShadow,
+            ApprovalClass::Shadow,
+        ),
+    ] {
+        let envelope = DeploymentEnvelope {
+            deployment_id: format!("dep-gbdt-{label}"),
+            asset_revision_id: sealed_bundle.candidate_id.clone(),
+            promotion_id: "promo-gbdt-v2".to_string(),
+            promotion_manifest_hash: "3".repeat(64),
+            bundle_id: sealed_bundle.bundle_id.clone(),
+            bundle_hash: sealed_bundle.bundle_hash.clone(),
+            runtime_config_hash: runtime_config_hash.clone(),
+            risk_policy_hash: risk_policy_hash.clone(),
+            account_id: "bybit_linear_paper".to_string(),
+            venue: "bybit".to_string(),
+            instruments: symbols.clone(),
+            allowed_intent_types: vec![AllowedIntentType::LoadModel, mode_intent.clone()],
+            max_notional: 1_000.0,
+            max_symbol_exposure: 250.0,
+            max_order_size: 100_000.0,
+            max_slippage_bps: 250.0,
+            valid_from: ts("2026-12-08T00:00:00Z"),
+            expires_at: ts("2026-12-09T00:00:00Z"),
+            nonce: format!("nonce-gbdt-{label}"),
+            approval_class: approval_class.clone(),
+            approval_signatures: vec![format!("appr-gbdt-{label}")],
+            payload_hash: String::new(),
+        };
+        let scope_hash = deployment_scope_hash(&envelope).expect("scope hash");
+        let unsigned_path = root.join(format!("env-{label}.unsigned.json"));
+        let signed_path = root.join(format!("env-{label}.json"));
+        let policy_path = root.join(format!("policy-{label}.json"));
+        fs::write(
+            &unsigned_path,
+            serde_json::to_vec_pretty(&envelope).expect("json"),
+        )
+        .expect("write unsigned");
+
+        let status = std::process::Command::new(env!("CARGO_BIN_EXE_monday-bundle-sign"))
+            .args([
+                "sign-envelope",
+                "--input",
+                unsigned_path.to_str().expect("utf8"),
+                "--signing-key",
+                priv_key_path.to_str().expect("utf8"),
+                "--key-id",
+                "gbdt-key-1",
+                "--output",
+                signed_path.to_str().expect("utf8"),
+                "--bundle",
+                sealed_bundle_path.to_str().expect("utf8"),
+            ])
+            .status()
+            .expect("run sign-envelope");
+        assert!(status.success());
+
+        let policy_doc = PolicyFileDocument {
+            account_id: "bybit_linear_paper".to_string(),
+            venue: "bybit".to_string(),
+            allowed_instruments: symbols.clone(),
+            allowed_intent_types: vec![AllowedIntentType::LoadModel, mode_intent],
+            runtime_config_hash: Some(runtime_config_hash.clone()),
+            risk_policy_hash: Some(risk_policy_hash.clone()),
+            max_notional: 2_000.0,
+            max_symbol_exposure: 500.0,
+            max_order_size: 200_000.0,
+            max_slippage_bps: 500.0,
+            approvals: vec![RuntimeApprovalEvidence {
+                approval_id: format!("appr-gbdt-{label}"),
+                approval_class,
+                subject_id: "promo-gbdt-v2".to_string(),
+                scope_hash,
+                signer_id: "risk-officer-1".to_string(),
+                valid_from: ts("2026-12-08T00:00:00Z"),
+                expires_at: ts("2026-12-09T00:00:00Z"),
+                revoked_at: None,
+            }],
+            runtime_paused: false,
+        };
+        fs::write(
+            &policy_path,
+            serde_json::to_vec_pretty(&policy_doc).expect("json"),
+        )
+        .expect("write policy");
+
+        let status = std::process::Command::new(env!("CARGO_BIN_EXE_monday-bundle-sign"))
+            .args([
+                "verify-envelope",
+                "--envelope",
+                signed_path.to_str().expect("utf8"),
+                "--trusted-keys",
+                pub_keys_path.to_str().expect("utf8"),
+                "--policy",
+                policy_path.to_str().expect("utf8"),
+                "--bundle",
+                sealed_bundle_path.to_str().expect("utf8"),
+                "--now",
+                "2026-12-08T12:00:00Z",
+            ])
+            .status()
+            .expect("run verify-envelope");
+        assert!(status.success());
+    }
+
+    // Tampered GBDT bundle MUST fail verify-envelope.
+    let mut tampered_bundle = sealed_bundle.clone();
+    if let RuntimeArtifact::GbdtWick { strategy } = &mut tampered_bundle.artifact {
+        strategy.starting_balance_usd = 5_000.0;
+    }
+    let tampered_bundle_path = root.join("gbdt-bundle.tampered.json");
+    fs::write(
+        &tampered_bundle_path,
+        serde_json::to_vec(&tampered_bundle).expect("json"),
+    )
+    .expect("write tampered bundle");
+    assert!(verify_deployment_envelope_file(&VerifyEnvelopeRequest {
+        envelope_path: root.join("env-paper.json"),
+        trusted_keys_path: pub_keys_path,
+        policy_path: Some(root.join("policy-paper.json")),
+        runtime_config_hash: None,
+        risk_policy_hash: None,
+        bundle_path: Some(tampered_bundle_path),
+        now: ts("2026-12-08T12:00:00Z"),
+    })
+    .is_err());
 }

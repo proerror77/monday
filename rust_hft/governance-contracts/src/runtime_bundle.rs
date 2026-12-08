@@ -2,13 +2,18 @@
 //! producer; the runtime consumes its sealed projection and deployment approval.
 use chrono::{DateTime, Utc};
 use hft_factor_dsl::{model_program::FrozenFactorModelV1, validate_live_formula, FactorAst};
-use hft_model_runtime::{ArtifactRef, ManifestId};
+use hft_model_runtime::{gbdt::LightGbmEnsembleV1, ArtifactRef, ManifestId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 
 pub const MAX_ONNX_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_ONNX_TENSOR_ELEMENTS: usize = 4 * 1024 * 1024;
 pub const LOB_ONNX_PREPROCESSING_VERSION: &str = "lob-relative-price-log-size-v1";
+pub const GBDT_WICK_EXPECTED_SYMBOL_COUNT: usize = 36;
+pub const GBDT_WICK_EXPECTED_FEATURE_COUNT: usize = 51;
+pub const GBDT_WICK_REQUIRED_ANCHOR_SYMBOL: &str = "BTCUSDT";
+pub const GBDT_WICK_CB_MODE: &str = "cb_moderate_60m";
 
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
 pub enum RuntimeBundleError {
@@ -239,6 +244,178 @@ impl RuntimeOnnxModel {
     }
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeSymbolPrecision {
+    pub symbol: String,
+    pub tick_size: f64,
+    pub qty_step: f64,
+    pub min_order_qty: f64,
+    pub min_notional_value: f64,
+}
+
+impl RuntimeSymbolPrecision {
+    pub fn validate(&self) -> Result<(), RuntimeBundleError> {
+        require(
+            !self.symbol.trim().is_empty()
+                && self.symbol == self.symbol.to_ascii_uppercase()
+                && !self.symbol.chars().any(char::is_whitespace)
+                && [
+                    self.tick_size,
+                    self.qty_step,
+                    self.min_order_qty,
+                    self.min_notional_value,
+                ]
+                .into_iter()
+                .all(|value| value.is_finite() && value > 0.0),
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeGbdtWickStrategy {
+    pub mission_id: String,
+    pub precommit_id: String,
+    pub model: LightGbmEnsembleV1,
+    pub venue: String,
+    pub market: String,
+    pub symbols: Vec<String>,
+    pub symbol_precisions: Vec<RuntimeSymbolPrecision>,
+    pub depth_bps: f64,
+    pub catastrophic_sl_bps: f64,
+    pub max_concurrent: usize,
+    pub max_per_symbol: usize,
+    pub cb_mode: String,
+    pub cb_cooldown_minutes: u64,
+    pub ttl_minutes: u64,
+    pub grace_window_ms: u64,
+    pub ttl_slippage_bps: f64,
+    pub sl_slippage_bps: f64,
+    pub ioc_retry_max: u32,
+    pub ioc_retry_interval_ms: u64,
+    pub ioc_retry_widen_bps: f64,
+    pub ioc_slippage_cap_bps: f64,
+    pub tp_post_only_fallback_slippage_bps: f64,
+    pub daily_kill_switch_pct: f64,
+    pub emergency_max_dd_halt_pct: f64,
+    pub under_alloc_warn_ratio: f64,
+    pub starting_balance_usd: f64,
+    pub maker_fee_bps: f64,
+    pub taker_fee_bps: f64,
+    pub funding_bps: f64,
+    pub fill_delay_ms: u64,
+    pub cancel_delay_ms: u64,
+    #[serde(default)]
+    pub state_path: Option<String>,
+}
+
+impl RuntimeGbdtWickStrategy {
+    pub fn validate(&self) -> Result<(), RuntimeBundleError> {
+        require(
+            !self.mission_id.trim().is_empty()
+                && self.precommit_id == format!("bybit-gbdt-wick-precommit:{}", self.mission_id)
+                && self.venue == "bybit"
+                && self.market == "linear"
+                && self.symbols.len() == GBDT_WICK_EXPECTED_SYMBOL_COUNT
+                && self.symbol_precisions.len() == GBDT_WICK_EXPECTED_SYMBOL_COUNT
+                && self.model.feature_names.len() == GBDT_WICK_EXPECTED_FEATURE_COUNT,
+        )?;
+        self.model
+            .prepare()
+            .map_err(|_| RuntimeBundleError::Invalid)?;
+
+        let mut symbol_set = BTreeSet::new();
+        for symbol in &self.symbols {
+            require(
+                !symbol.trim().is_empty()
+                    && *symbol == symbol.to_ascii_uppercase()
+                    && !symbol.chars().any(char::is_whitespace)
+                    && symbol_set.insert(symbol.as_str()),
+            )?;
+        }
+        require(symbol_set.contains(GBDT_WICK_REQUIRED_ANCHOR_SYMBOL))?;
+
+        let mut precision_set = BTreeSet::new();
+        for precision in &self.symbol_precisions {
+            precision.validate()?;
+            require(
+                symbol_set.contains(precision.symbol.as_str())
+                    && precision_set.insert(precision.symbol.as_str()),
+            )?;
+        }
+        require(precision_set == symbol_set)?;
+
+        require(
+            self.depth_bps.is_finite()
+                && self.depth_bps > 0.0
+                && self.depth_bps < 10_000.0
+                && self.catastrophic_sl_bps.is_finite()
+                && self.catastrophic_sl_bps > 0.0
+                && self.catastrophic_sl_bps < 10_000.0
+                && (1..=GBDT_WICK_EXPECTED_SYMBOL_COUNT).contains(&self.max_concurrent)
+                && (1..=self.max_concurrent).contains(&self.max_per_symbol)
+                && self.cb_mode == GBDT_WICK_CB_MODE
+                && self.cb_cooldown_minutes > 0
+                && self.ttl_minutes > 0
+                && self.grace_window_ms <= 60_000
+                && self.ttl_slippage_bps.is_finite()
+                && self.ttl_slippage_bps > 0.0
+                && self.ttl_slippage_bps <= 10_000.0
+                && self.sl_slippage_bps.is_finite()
+                && self.sl_slippage_bps > 0.0
+                && self.sl_slippage_bps <= 10_000.0
+                && self.ioc_retry_max <= 100
+                && self.ioc_retry_interval_ms <= 60_000
+                && self.ioc_retry_widen_bps.is_finite()
+                && self.ioc_retry_widen_bps >= 0.0
+                && self.ioc_retry_widen_bps <= 10_000.0
+                && self.ioc_slippage_cap_bps.is_finite()
+                && self.ioc_slippage_cap_bps > 0.0
+                && self.ioc_slippage_cap_bps <= 10_000.0
+                && self.ioc_slippage_cap_bps >= self.ttl_slippage_bps
+                && self.ioc_slippage_cap_bps >= self.sl_slippage_bps
+                && self.tp_post_only_fallback_slippage_bps.is_finite()
+                && self.tp_post_only_fallback_slippage_bps > 0.0
+                && self.tp_post_only_fallback_slippage_bps <= 10_000.0
+                && self.daily_kill_switch_pct.is_finite()
+                && self.daily_kill_switch_pct < 0.0
+                && self.daily_kill_switch_pct > -100.0
+                && self.emergency_max_dd_halt_pct.is_finite()
+                && self.emergency_max_dd_halt_pct > 0.0
+                && self.emergency_max_dd_halt_pct < 100.0
+                && self.under_alloc_warn_ratio.is_finite()
+                && self.under_alloc_warn_ratio > 0.0
+                && self.under_alloc_warn_ratio <= 1.0
+                && self.starting_balance_usd.is_finite()
+                && self.starting_balance_usd > 0.0
+                && self.maker_fee_bps.is_finite()
+                && self.maker_fee_bps >= 0.0
+                && self.maker_fee_bps <= 1_000.0
+                && self.taker_fee_bps.is_finite()
+                && self.taker_fee_bps >= 0.0
+                && self.taker_fee_bps <= 1_000.0
+                && self.funding_bps.is_finite()
+                && self.funding_bps == 0.0
+                && self.fill_delay_ms <= 60_000
+                && self.cancel_delay_ms <= 60_000,
+        )?;
+
+        if let Some(state_path) = self.state_path.as_deref() {
+            require(
+                !state_path.trim().is_empty()
+                    && !state_path.contains('\0')
+                    && !state_path.split(['/', '\\']).any(|segment| segment == "..")
+                    && !std::path::Path::new(state_path)
+                        .components()
+                        .any(|component| matches!(component, std::path::Component::ParentDir)),
+            )?;
+        }
+
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum RuntimeArtifact {
     ProbabilityReversal {
         spec: Box<hft_model_runtime::prediction_probability::ProbabilityReversalSpecV1>,
@@ -254,6 +431,9 @@ pub enum RuntimeArtifact {
     },
     FrozenModel {
         strategy: Box<RuntimeFrozenStrategy>,
+    },
+    GbdtWick {
+        strategy: Box<RuntimeGbdtWickStrategy>,
     },
 }
 impl RuntimeArtifact {
@@ -271,6 +451,7 @@ impl RuntimeArtifact {
             Self::Onnx { model } => model.validate(),
             Self::CexFourStage { strategy } => strategy.validate(),
             Self::FrozenModel { strategy } => strategy.validate(),
+            Self::GbdtWick { strategy } => strategy.validate(),
         }
     }
 }
@@ -415,5 +596,190 @@ mod tests {
         contract.tick_size = "0.01".into();
         contract.costs.fee_bps = f64::NAN;
         assert!(contract.validate().is_err());
+    }
+
+    const STRATEGY_B_36_SYMBOLS: [&str; 36] = [
+        "BTCUSDT",
+        "ETHUSDT",
+        "SOLUSDT",
+        "BNBUSDT",
+        "XRPUSDT",
+        "DOGEUSDT",
+        "ADAUSDT",
+        "AVAXUSDT",
+        "SUIUSDT",
+        "LINKUSDT",
+        "LTCUSDT",
+        "BCHUSDT",
+        "NEARUSDT",
+        "UNIUSDT",
+        "AAVEUSDT",
+        "TAOUSDT",
+        "HYPEUSDT",
+        "ENAUSDT",
+        "WLDUSDT",
+        "XMRUSDT",
+        "ZECUSDT",
+        "1000PEPEUSDT",
+        "ARBUSDT",
+        "INJUSDT",
+        "TRUMPUSDT",
+        "FARTCOINUSDT",
+        "PENGUUSDT",
+        "MEMEUSDT",
+        "STRKUSDT",
+        "ONDOUSDT",
+        "TIAUSDT",
+        "ETHFIUSDT",
+        "OPUSDT",
+        "APTUSDT",
+        "JUPUSDT",
+        "WIFUSDT",
+    ];
+
+    fn load_committed_strategy_b_model() -> LightGbmEnsembleV1 {
+        use flate2::read::GzDecoder;
+        use std::io::Read;
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../shared/model-runtime/tests/fixtures/strategy_b_gbdt_v2.json.gz");
+        let file = std::fs::File::open(path).expect("committed strategy_b_gbdt_v2.json.gz");
+        let mut decoder = GzDecoder::new(file);
+        let mut raw = String::new();
+        decoder
+            .read_to_string(&mut raw)
+            .expect("decompress strategy_b_gbdt_v2.json.gz");
+        LightGbmEnsembleV1::from_strategy_b_model_json(&raw).expect("valid committed model")
+    }
+
+    fn gbdt_wick_strategy_fixture() -> RuntimeGbdtWickStrategy {
+        let symbols: Vec<String> = STRATEGY_B_36_SYMBOLS
+            .iter()
+            .map(|symbol| (*symbol).to_string())
+            .collect();
+        let symbol_precisions = symbols
+            .iter()
+            .map(|symbol| RuntimeSymbolPrecision {
+                symbol: symbol.clone(),
+                tick_size: 0.01,
+                qty_step: 0.001,
+                min_order_qty: 0.001,
+                min_notional_value: 5.0,
+            })
+            .collect();
+        RuntimeGbdtWickStrategy {
+            mission_id: "strategy-b-v2-soak-202612".to_string(),
+            precommit_id: "bybit-gbdt-wick-precommit:strategy-b-v2-soak-202612".to_string(),
+            model: load_committed_strategy_b_model(),
+            venue: "bybit".to_string(),
+            market: "linear".to_string(),
+            symbols,
+            symbol_precisions,
+            depth_bps: 200.0,
+            catastrophic_sl_bps: 800.0,
+            max_concurrent: 4,
+            max_per_symbol: 1,
+            cb_mode: "cb_moderate_60m".to_string(),
+            cb_cooldown_minutes: 60,
+            ttl_minutes: 60,
+            grace_window_ms: 1500,
+            ttl_slippage_bps: 100.0,
+            sl_slippage_bps: 150.0,
+            ioc_retry_max: 3,
+            ioc_retry_interval_ms: 500,
+            ioc_retry_widen_bps: 50.0,
+            ioc_slippage_cap_bps: 250.0,
+            tp_post_only_fallback_slippage_bps: 50.0,
+            daily_kill_switch_pct: -5.0,
+            emergency_max_dd_halt_pct: 15.0,
+            under_alloc_warn_ratio: 0.60,
+            starting_balance_usd: 1_000.0,
+            maker_fee_bps: 2.0,
+            taker_fee_bps: 5.5,
+            funding_bps: 0.0,
+            fill_delay_ms: 250,
+            cancel_delay_ms: 250,
+            state_path: Some("/app/state/strategy_b_v2_state.json".to_string()),
+        }
+    }
+
+    #[test]
+    fn gbdt_wick_bundle_finalizes_validates_and_detects_tampering() {
+        let mut bundle = fixture();
+        bundle.bundle_id = "bundle-gbdt-wick-v2".to_string();
+        bundle.candidate_id = "sv:strategy-b-gbdt-v2".to_string();
+        bundle.artifact = RuntimeArtifact::GbdtWick {
+            strategy: Box::new(gbdt_wick_strategy_fixture()),
+        };
+
+        let sealed = bundle.finalize().expect("valid gbdt wick bundle finalizes");
+        sealed.validate().expect("sealed bundle validates");
+
+        let json = serde_json::to_string(&sealed).expect("serialize gbdt wick bundle");
+        let reparsed: RuntimeBundle =
+            serde_json::from_str(&json).expect("deserialize gbdt wick bundle");
+        assert_eq!(reparsed, sealed);
+        reparsed.validate().expect("reparsed bundle validates");
+
+        let mut tampered = sealed.clone();
+        if let RuntimeArtifact::GbdtWick { strategy } = &mut tampered.artifact {
+            strategy.starting_balance_usd = 2_000.0;
+        }
+        assert_eq!(tampered.validate(), Err(RuntimeBundleError::HashMismatch));
+    }
+
+    #[test]
+    fn gbdt_wick_strategy_rejects_invalid_contract_invariants() {
+        let base = gbdt_wick_strategy_fixture();
+        base.validate().expect("baseline valid");
+
+        let mut wrong_venue = base.clone();
+        wrong_venue.venue = "binance".to_string();
+        assert_eq!(wrong_venue.validate(), Err(RuntimeBundleError::Invalid));
+
+        let mut wrong_market = base.clone();
+        wrong_market.market = "spot".to_string();
+        assert_eq!(wrong_market.validate(), Err(RuntimeBundleError::Invalid));
+
+        let mut wrong_precommit = base.clone();
+        wrong_precommit.precommit_id = "cex-final-precommit:other".to_string();
+        assert_eq!(wrong_precommit.validate(), Err(RuntimeBundleError::Invalid));
+
+        let mut missing_btc = base.clone();
+        missing_btc.symbols[0] = "NOTBTCUSDT".to_string();
+        missing_btc.symbol_precisions[0].symbol = "NOTBTCUSDT".to_string();
+        assert_eq!(missing_btc.validate(), Err(RuntimeBundleError::Invalid));
+
+        let mut too_few_symbols = base.clone();
+        too_few_symbols.symbols.pop();
+        too_few_symbols.symbol_precisions.pop();
+        assert_eq!(too_few_symbols.validate(), Err(RuntimeBundleError::Invalid));
+
+        let mut nonzero_funding = base.clone();
+        nonzero_funding.funding_bps = 0.01;
+        assert_eq!(nonzero_funding.validate(), Err(RuntimeBundleError::Invalid));
+
+        let mut positive_kill = base.clone();
+        positive_kill.daily_kill_switch_pct = 5.0;
+        assert_eq!(positive_kill.validate(), Err(RuntimeBundleError::Invalid));
+
+        let mut bad_cb_mode = base.clone();
+        bad_cb_mode.cb_mode = "disabled".to_string();
+        assert_eq!(bad_cb_mode.validate(), Err(RuntimeBundleError::Invalid));
+
+        let mut bad_state_traversal = base.clone();
+        bad_state_traversal.state_path = Some("/app/state/../etc/passwd".to_string());
+        assert_eq!(
+            bad_state_traversal.validate(),
+            Err(RuntimeBundleError::Invalid)
+        );
+
+        let mut bad_state_nul = base.clone();
+        bad_state_nul.state_path = Some("/app/state/foo\0bar".to_string());
+        assert_eq!(bad_state_nul.validate(), Err(RuntimeBundleError::Invalid));
+
+        let mut corrupt_model = base.clone();
+        corrupt_model.model.lgbm_clf_std_model = "not a lightgbm model".to_string();
+        assert_eq!(corrupt_model.validate(), Err(RuntimeBundleError::Invalid));
     }
 }

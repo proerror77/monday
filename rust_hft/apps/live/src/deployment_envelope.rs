@@ -1,7 +1,10 @@
 use chrono::{DateTime, Utc};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use governance::attribution::{sign_runtime_attribution_event, RuntimeAttributionEvent};
-use governance::runtime_bundle::{RuntimeArtifact, RuntimeBundle, RuntimeCosts};
+use governance::runtime_bundle::{
+    RuntimeArtifact, RuntimeBundle, RuntimeCosts, RuntimeGbdtWickStrategy,
+    GBDT_WICK_EXPECTED_SYMBOL_COUNT, GBDT_WICK_REQUIRED_ANCHOR_SYMBOL,
+};
 use governance::{
     verify_envelope, AllowedIntentType, ApprovalClass, GovernanceError, RuntimeApprovalEvidence,
     RuntimeEnvelopePolicy, SignedDeploymentEnvelope, VerifiedDeploymentEnvelope,
@@ -52,6 +55,7 @@ pub enum ActivationArtifact {
     ProbabilityReversal,
     Formula,
     FrozenModel,
+    GbdtWick,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -207,6 +211,7 @@ impl RuntimeActivationAdapter for SystemConfigActivationAdapter<'_> {
                 Some(strategy.market.as_str().to_string())
             }
             RuntimeArtifact::FrozenModel { strategy } => Some(strategy.program.market.clone()),
+            RuntimeArtifact::GbdtWick { strategy } => Some(strategy.market.clone()),
             _ => None,
         };
         *self.config = proposed;
@@ -285,7 +290,8 @@ fn apply_strategy_bundle(
     if hard_notional <= rust_decimal::Decimal::ZERO {
         return Err("runtime hard notional limit disables strategy activation".to_string());
     }
-    let mut total_notional = hard_notional.min(requested_notional).min(requested_symbol);
+    let portfolio_notional = hard_notional.min(requested_notional);
+    let mut total_notional = portfolio_notional.min(requested_symbol);
     let cex_contract = match (&request.artifact, &bundle.artifact) {
         (ActivationArtifact::Formula, RuntimeArtifact::CexFourStage { strategy }) => Some(
             strategy
@@ -446,15 +452,67 @@ fn apply_strategy_bundle(
                 ids,
             )
         }
+        (
+            ActivationArtifact::FrozenModel | ActivationArtifact::GbdtWick,
+            RuntimeArtifact::GbdtWick { strategy },
+        ) => {
+            gbdt_wick_execution_contract(config, request, strategy)?;
+            request.artifact = ActivationArtifact::GbdtWick;
+            let gbdt_symbols = strategy
+                .symbols
+                .iter()
+                .map(hft_core::Symbol::new)
+                .collect::<Vec<_>>();
+            let precisions = strategy
+                .symbol_precisions
+                .iter()
+                .map(|precision| runtime::GbdtWickSymbolPrecisionConfig {
+                    symbol: precision.symbol.clone(),
+                    tick_size: precision.tick_size,
+                    qty_step: precision.qty_step,
+                    min_order_qty: precision.min_order_qty,
+                    min_notional_value: precision.min_notional_value,
+                })
+                .collect::<Vec<_>>();
+            let gbdt_risk_limits = runtime::StrategyRiskLimits {
+                max_notional: portfolio_notional,
+                max_position: config.risk.global_position_limit,
+                daily_loss_limit: config.risk.max_daily_loss,
+                cooldown_ms: 100,
+            };
+            (
+                runtime::RuntimeStrategyConfig {
+                    name: strategy_name.clone(),
+                    strategy_type: runtime::StrategyType::GbdtWick,
+                    symbols: gbdt_symbols,
+                    risk_limits: gbdt_risk_limits,
+                    params: runtime::StrategyParams::GbdtWick {
+                        ensemble: Box::new(strategy.model.clone()),
+                        precisions,
+                        initial_equity_usd: strategy.starting_balance_usd,
+                        target_venue: hft_core::VenueId::BYBIT_LINEAR,
+                        clock_interval_micros: None,
+                        state_path: strategy.state_path.clone(),
+                        init_timestamp_ms: 0,
+                    },
+                },
+                vec![strategy_name.clone()],
+            )
+        }
         _ => {
             return Err("deployment artifact intent does not match the strategy bundle".to_string())
         }
     };
 
+    let effective_global_notional = if matches!(request.artifact, ActivationArtifact::GbdtWick) {
+        portfolio_notional
+    } else {
+        total_notional
+    };
     config.engine.intent_max_slippage_bps = Some(max_slippage_bps);
     config.engine.intent_max_order_notional = Some(total_notional);
     config.engine.intent_max_order_quantity = Some(requested_order_quantity);
-    config.risk.global_notional_limit = total_notional;
+    config.risk.global_notional_limit = effective_global_notional;
     config.venues.retain(|venue| {
         venue.name.eq_ignore_ascii_case(&request.venue)
             && venue.account_id.as_deref().unwrap_or(&venue.name) == request.account_id
@@ -466,7 +524,7 @@ fn apply_strategy_bundle(
             strategy_id.clone(),
             runtime::StrategyRiskOverride {
                 max_position: Some(config.risk.global_position_limit),
-                max_notional: Some(total_notional),
+                max_notional: Some(effective_global_notional),
                 max_orders_per_second: Some(config.risk.max_orders_per_second),
                 order_cooldown_ms: Some(100),
                 staleness_threshold_us: Some(config.risk.staleness_threshold_us),
@@ -564,6 +622,239 @@ fn cex_execution_contract(
         },
         cross_spread: contract.costs.cross_spread,
     })
+}
+
+fn gbdt_wick_execution_contract(
+    config: &mut runtime::SystemConfig,
+    request: &ActivationRequest,
+    strategy: &RuntimeGbdtWickStrategy,
+) -> Result<(), String> {
+    if !matches!(request.mode, ActivationMode::Paper | ActivationMode::Shadow) {
+        return Err("GBDT wick strategy is limited to Bybit Linear Paper/Shadow".to_string());
+    }
+    strategy.validate().map_err(|error| error.to_string())?;
+    verify_frozen_gbdt_wick_contract(strategy)?;
+
+    if !request.venue.eq_ignore_ascii_case("bybit")
+        || strategy.venue != "bybit"
+        || strategy.market != "linear"
+    {
+        return Err("GBDT wick deployment requires venue 'bybit' and market 'linear'".to_string());
+    }
+
+    let requested_set = request
+        .instruments
+        .iter()
+        .map(String::as_str)
+        .collect::<BTreeSet<_>>();
+    let expected_set = strategy
+        .symbols
+        .iter()
+        .map(String::as_str)
+        .collect::<BTreeSet<_>>();
+    if request.instruments.len() != GBDT_WICK_EXPECTED_SYMBOL_COUNT
+        || requested_set.len() != GBDT_WICK_EXPECTED_SYMBOL_COUNT
+        || requested_set != expected_set
+        || !requested_set.contains(GBDT_WICK_REQUIRED_ANCHOR_SYMBOL)
+    {
+        return Err(
+            "GBDT wick deployment instruments must match the exact 36-symbol bundle universe including BTCUSDT"
+                .to_string(),
+        );
+    }
+
+    let venue = config
+        .venues
+        .iter_mut()
+        .find(|venue| {
+            venue.name.eq_ignore_ascii_case(&request.venue)
+                && venue.account_id.as_deref().unwrap_or(&venue.name) == request.account_id
+        })
+        .ok_or_else(|| "GBDT wick deployment has no exact runtime venue/account".to_string())?;
+
+    if !matches!(venue.venue_type, runtime::VenueType::Bybit)
+        || venue.inst_type.as_deref() != Some("linear")
+        || venue.rest.as_deref() != Some("https://api.bybit.com")
+        || venue.ws_public.as_deref() != Some("wss://stream.bybit.com/v5/public/linear")
+    {
+        return Err(
+            "GBDT wick Paper/Shadow requires Bybit Linear with canonical https://api.bybit.com and wss://stream.bybit.com/v5/public/linear endpoints"
+                .to_string(),
+        );
+    }
+
+    for symbol in &strategy.symbols {
+        let present = venue
+            .symbol_catalog
+            .iter()
+            .any(|entry| entry.symbol().is_some_and(|s| s.as_str() == symbol));
+        if !present {
+            return Err(format!(
+                "GBDT wick symbol {symbol} is absent from the venue symbol catalog"
+            ));
+        }
+    }
+
+    venue.simulate_execution = true;
+    venue.execution_mode = Some("Paper".to_string());
+
+    let mut data_map = venue
+        .data_config
+        .as_ref()
+        .and_then(serde_yaml::Value::as_mapping)
+        .cloned()
+        .unwrap_or_default();
+    data_map.insert(
+        serde_yaml::Value::String("subscribe_kline_1m".to_string()),
+        serde_yaml::Value::Bool(true),
+    );
+    data_map.insert(
+        serde_yaml::Value::String("warmup_kline_1m_bars".to_string()),
+        serde_yaml::Value::Number(1500u64.into()),
+    );
+    data_map.insert(
+        serde_yaml::Value::String("depth_levels".to_string()),
+        serde_yaml::Value::Number(1u64.into()),
+    );
+    venue.data_config = Some(serde_yaml::Value::Mapping(data_map));
+
+    let trade_through = runtime::TradeThroughPaperConfig {
+        fill_delay_ms: strategy.fill_delay_ms,
+        cancel_delay_ms: strategy.cancel_delay_ms,
+        post_only_reject_on_cross: true,
+        strict_trade_through: true,
+        maker_fee_bps: non_negative_decimal("maker_fee_bps", strategy.maker_fee_bps)?,
+        taker_fee_bps: non_negative_decimal("taker_fee_bps", strategy.taker_fee_bps)?,
+    };
+    let mut exec_map = venue
+        .execution_config
+        .as_ref()
+        .and_then(serde_yaml::Value::as_mapping)
+        .cloned()
+        .unwrap_or_default();
+    exec_map.insert(
+        serde_yaml::Value::String("simulation_mode".to_string()),
+        serde_yaml::Value::String("trade_through".to_string()),
+    );
+    exec_map.insert(
+        serde_yaml::Value::String("trade_through".to_string()),
+        serde_yaml::to_value(&trade_through)
+            .map_err(|error| format!("failed to serialize TradeThroughPaperConfig: {error}"))?,
+    );
+    venue.execution_config = Some(serde_yaml::Value::Mapping(exec_map));
+
+    let starting_balance = positive_decimal("starting_balance_usd", strategy.starting_balance_usd)?;
+    let daily_kill_loss_usd = positive_decimal(
+        "daily_kill_switch_usd",
+        strategy.starting_balance_usd * (strategy.daily_kill_switch_pct.abs() / 100.0),
+    )?;
+    config.risk.starting_balance = Some(starting_balance);
+    config.risk.max_concurrent_positions = Some(strategy.max_concurrent);
+    config.risk.max_daily_loss = daily_kill_loss_usd;
+    config.risk.max_drawdown_pct = strategy.emergency_max_dd_halt_pct;
+    let enhanced = config.risk.enhanced.get_or_insert_with(Default::default);
+    enhanced.starting_balance = Some(starting_balance);
+    enhanced.max_concurrent_positions = Some(strategy.max_concurrent);
+    enhanced.cb_recovery_time_minutes = strategy.cb_cooldown_minutes;
+    enhanced.max_daily_loss = daily_kill_loss_usd;
+    enhanced.max_drawdown_pct = strategy.emergency_max_dd_halt_pct;
+    enhanced.cb_daily_loss_threshold = daily_kill_loss_usd;
+    enhanced.cb_drawdown_threshold = strategy.emergency_max_dd_halt_pct;
+    enhanced.circuit_breaker_enabled = true;
+
+    Ok(())
+}
+
+fn verify_frozen_gbdt_wick_contract(strategy: &RuntimeGbdtWickStrategy) -> Result<(), String> {
+    let check_f64 = |name: &str, actual: f64, expected: f64| -> Result<(), String> {
+        if !actual.is_finite() || (actual - expected).abs() > 1e-12 {
+            return Err(format!(
+                "GBDT wick bundle {name}={actual} does not match frozen runtime value {expected}"
+            ));
+        }
+        Ok(())
+    };
+    check_f64("depth_bps", strategy.depth_bps, 200.0)?;
+    check_f64("catastrophic_sl_bps", strategy.catastrophic_sl_bps, 800.0)?;
+    if strategy.max_concurrent != 4 {
+        return Err(format!(
+            "GBDT wick bundle max_concurrent={} does not match frozen runtime value 4",
+            strategy.max_concurrent
+        ));
+    }
+    if strategy.max_per_symbol != 1 {
+        return Err(format!(
+            "GBDT wick bundle max_per_symbol={} does not match frozen runtime value 1",
+            strategy.max_per_symbol
+        ));
+    }
+    if strategy.cb_cooldown_minutes != 60 {
+        return Err(format!(
+            "GBDT wick bundle cb_cooldown_minutes={} does not match frozen runtime value 60",
+            strategy.cb_cooldown_minutes
+        ));
+    }
+    if strategy.ttl_minutes != 60 {
+        return Err(format!(
+            "GBDT wick bundle ttl_minutes={} does not match frozen runtime value 60",
+            strategy.ttl_minutes
+        ));
+    }
+    if strategy.grace_window_ms != 1500 {
+        return Err(format!(
+            "GBDT wick bundle grace_window_ms={} does not match frozen runtime value 1500",
+            strategy.grace_window_ms
+        ));
+    }
+    check_f64("ttl_slippage_bps", strategy.ttl_slippage_bps, 100.0)?;
+    check_f64("sl_slippage_bps", strategy.sl_slippage_bps, 150.0)?;
+    if strategy.ioc_retry_max != 3 {
+        return Err(format!(
+            "GBDT wick bundle ioc_retry_max={} does not match frozen runtime value 3",
+            strategy.ioc_retry_max
+        ));
+    }
+    if strategy.ioc_retry_interval_ms != 500 {
+        return Err(format!(
+            "GBDT wick bundle ioc_retry_interval_ms={} does not match frozen runtime value 500",
+            strategy.ioc_retry_interval_ms
+        ));
+    }
+    check_f64("ioc_retry_widen_bps", strategy.ioc_retry_widen_bps, 50.0)?;
+    check_f64("ioc_slippage_cap_bps", strategy.ioc_slippage_cap_bps, 250.0)?;
+    check_f64(
+        "tp_post_only_fallback_slippage_bps",
+        strategy.tp_post_only_fallback_slippage_bps,
+        50.0,
+    )?;
+    check_f64(
+        "daily_kill_switch_pct",
+        strategy.daily_kill_switch_pct,
+        -5.0,
+    )?;
+    check_f64(
+        "emergency_max_dd_halt_pct",
+        strategy.emergency_max_dd_halt_pct,
+        15.0,
+    )?;
+    check_f64(
+        "under_alloc_warn_ratio",
+        strategy.under_alloc_warn_ratio,
+        0.60,
+    )?;
+    check_f64("maker_fee_bps", strategy.maker_fee_bps, 2.0)?;
+    check_f64("taker_fee_bps", strategy.taker_fee_bps, 5.5)?;
+    check_f64("funding_bps", strategy.funding_bps, 0.0)?;
+    Ok(())
+}
+
+fn non_negative_decimal(name: &str, value: f64) -> Result<rust_decimal::Decimal, String> {
+    let value = rust_decimal::Decimal::from_f64_retain(value)
+        .ok_or_else(|| format!("deployment {name} cannot be represented exactly enough"))?;
+    if value < rust_decimal::Decimal::ZERO {
+        return Err(format!("deployment {name} must be non-negative"));
+    }
+    Ok(value)
 }
 
 fn positive_decimal(name: &str, value: f64) -> Result<rust_decimal::Decimal, String> {

@@ -188,10 +188,11 @@ fn docker_artifacts_enforce_the_live_runtime_contract() {
         "ENTRYPOINT [\"/usr/local/bin/hft-live\"]",
         "EXPOSE 9090 9092",
         "USER hft",
-        "--features \"grpc,polymarket\"",
+        "--features \"grpc,polymarket,bybit-data,gbdt-wick-strategy\"",
     ];
     let runtime_image_forbidden = [
         "hft-collector",
+        "bybit-execution",
         "clickhouse",
         "redis",
         "EXPOSE 9090 9091 9092",

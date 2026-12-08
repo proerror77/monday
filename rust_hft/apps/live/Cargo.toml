@@ -61,9 +61,11 @@ all-exchanges = ["bitget", "binance", "binance-prediction", "bybit", "polymarket
 
 # 策略 (轉發到 runtime)
 formula-strategy = ["runtime/strategy-formula"]
+gbdt-wick-strategy = ["runtime/strategy-gbdt-wick"]
 probability-reversal-strategy = ["runtime/strategy-probability-reversal"]
 all-strategies = [
   "formula-strategy",
+  "gbdt-wick-strategy",
   "probability-reversal-strategy"
 ]
 
@@ -89,6 +91,7 @@ name = "hft_live"
 path = "src/lib.rs"
 
 [dev-dependencies]
+flate2 = { workspace = true }
 hft-model-runtime = { path = "../../shared/model-runtime" }
 tempfile = "3"
 

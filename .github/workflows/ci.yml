@@ -328,6 +328,8 @@ jobs:
           "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" test -p hft-live --no-default-features --features formula-strategy,binance --test deployment_envelope --locked
           "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" test -p hft-live --no-default-features --features formula-strategy,bitget --test deployment_artifacts --locked
           "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" test -p hft-live --no-default-features --features probability-reversal-strategy --test prediction_probability --locked
+          "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" test -p hft-live --no-default-features --features bybit-data,gbdt-wick-strategy --test gbdt_wick_deployment --locked
+          "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" clippy -p hft-live --no-default-features --features grpc,polymarket,bybit-data,gbdt-wick-strategy --all-targets --locked --no-deps -- -D warnings
           "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" test -p hft-runtime --features strategy-probability-reversal --test prediction_probability --locked
           "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" clippy -p hft-live --no-default-features --features probability-reversal-strategy --all-targets --locked --no-deps -- -D warnings
           "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" test -p hft-runtime --no-default-features --features adapter-binance-execution,adapter-binance-prediction-execution --lib system_builder::execution_registry::tests --locked
@@ -344,7 +346,7 @@ jobs:
           "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" test -p hft-integration --no-default-features --features json-simd --locked
           "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" test -p hft-data-adapter-binance --no-default-features --locked
           "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" test -p hft-data-adapter-binance --no-default-features --features json-simd --locked
-          "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" check -p hft-live --features grpc,polymarket --locked
+          "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" check -p hft-live --features grpc,polymarket,bybit-data,gbdt-wick-strategy --locked
 
       - name: Verify governed collector
         id: collector

@@ -10,7 +10,7 @@ one_json_value as $signed
 | activation_intents($signed.envelope.allowed_intent_types) as $signed_starts
 | activation_intents($policy[0].allowed_intent_types) as $policy_starts
 | ([$signed.envelope.allowed_intent_types[]
-    | select(. == "LoadFactor")]) as $signed_artifacts
+    | select(. == "LoadFactor" or . == "LoadModel")]) as $signed_artifacts
 | ($policy | length == 1) and
   ($signed | type == "object") and
   ($signed.envelope | type == "object") and
@@ -19,11 +19,11 @@ one_json_value as $signed
   ($policy[0].allowed_intent_types | type == "array") and
   ($policy[0].approvals | type == "array") and
   ($signed.envelope.allowed_intent_types | all(
-    . == "LoadFactor" or
+    . == "LoadFactor" or . == "LoadModel" or
     . == "StartPaper" or . == "StartShadow"
   )) and
   ($policy[0].allowed_intent_types | all(
-    . == "LoadFactor" or
+    . == "LoadFactor" or . == "LoadModel" or
     . == "StartPaper" or . == "StartShadow"
   )) and
   ($signed_starts | length == 1) and
