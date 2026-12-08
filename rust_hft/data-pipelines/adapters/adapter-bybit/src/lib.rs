@@ -4,22 +4,28 @@ use async_trait::async_trait;
 use bytes::BytesMut;
 use futures::StreamExt;
 use hft_core::{
-    HftError, HftResult, LatencyStage, LatencyTracker, Price, Quantity, Symbol, VenueId,
+    ExchangeEventTimestamp, HftError, HftResult, LatencyStage, LatencyTracker,
+    MarketDataTimestamps, Price, Quantity, Symbol, VenueId,
 };
 use integration::ws::{WsClient, WsClientConfig};
 use ports::{
-    BookLevel, BookUpdate, BoxStream, ConnectionHealth, MarketEvent, MarketSnapshot, MarketStream,
-    TopOfBook, TrackedMarketEvent, Trade,
+    AggregatedBar, BookLevel, BookUpdate, BoxStream, ConnectionHealth, MarketEvent, MarketSnapshot,
+    MarketStream, TopOfBook, TrackedMarketEvent, Trade, TradeStreamMode,
 };
+use rust_decimal::Decimal;
 use serde::{de::DeserializeOwned, Deserialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use tokio::sync::{mpsc, watch};
-use tracing::{error, warn};
+use tokio::sync::{mpsc, watch, Semaphore};
+use tracing::{error, info, warn};
 
 const DEFAULT_EVENT_QUEUE_CAPACITY: usize = 4096;
+const BYBIT_MAX_SUBSCRIPTION_ARGS: usize = 10;
+const BYBIT_REST_KLINE_MAX_LIMIT: usize = 1000;
+const BYBIT_WARMUP_CONCURRENCY: usize = 6;
+const MINUTE_MS: u64 = 60_000;
 
 #[derive(Debug)]
 struct QueuedMarketEvent {
@@ -43,9 +49,11 @@ fn convert_received_message(
     message: BybitWsMsg,
     last_update_ids: &mut HashMap<String, u64>,
     fast_bbo_enabled: bool,
+    venue_id: VenueId,
     received_at_unix_us: Option<u64>,
 ) -> HftResult<Vec<MarketEvent>> {
-    let mut events = convert_message_with_fast_bbo(message, last_update_ids, fast_bbo_enabled)?;
+    let mut events =
+        convert_message_with_options(message, last_update_ids, fast_bbo_enabled, venue_id)?;
     for event in &mut events {
         stamp_local_receive(event, received_at_unix_us);
     }
@@ -80,6 +88,7 @@ fn multiplex_market_events(
     mut data_rx: mpsc::Receiver<QueuedMarketEvent>,
     mut control_rx: watch::Receiver<Option<StreamInvalidation>>,
     generation: Arc<AtomicU64>,
+    venue_id: VenueId,
 ) -> BoxStream<TrackedMarketEvent> {
     Box::pin(async_stream::stream! {
         let mut control_open = true;
@@ -100,7 +109,7 @@ fn multiplex_market_events(
                     }
                     yield Ok(TrackedMarketEvent::new(MarketEvent::Disconnect {
                         reason: invalidation.reason,
-                        source_venue: Some(VenueId::BYBIT),
+                        source_venue: Some(venue_id),
                         symbol: None,
                         connection_started_at: None,
                     }));
@@ -125,34 +134,63 @@ fn multiplex_market_events(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Category {
+pub enum BybitCategory {
     Spot,
     Linear,
 }
 
-impl Category {
-    fn from_env() -> Self {
+#[cfg(test)]
+type Category = BybitCategory;
+
+impl BybitCategory {
+    pub fn from_env() -> Self {
         match std::env::var("BYBIT_CATEGORY")
             .unwrap_or_else(|_| "spot".to_string())
             .to_lowercase()
             .as_str()
         {
-            "linear" | "usdt" | "perp" => Category::Linear,
-            _ => Category::Spot,
-        }
-    }
-    fn ws_base(&self) -> &'static str {
-        match self {
-            Category::Spot => "wss://stream.bybit.com/v5/public/spot",
-            Category::Linear => "wss://stream.bybit.com/v5/public/linear",
+            "linear" | "usdt" | "perp" => Self::Linear,
+            _ => Self::Spot,
         }
     }
 
-    fn max_subscription_args(self) -> usize {
-        match self {
-            Category::Spot => 10,
-            Category::Linear => usize::MAX,
+    pub fn from_inst_type(inst_type: &str) -> HftResult<Self> {
+        match inst_type.trim().to_ascii_lowercase().as_str() {
+            "spot" => Ok(Self::Spot),
+            "linear" | "usdt" | "perp" | "usdt-perp" | "linear_perp" => Ok(Self::Linear),
+            other => Err(HftError::Config(format!(
+                "unsupported Bybit inst_type '{other}'; expected spot or linear"
+            ))),
         }
+    }
+
+    pub fn ws_base(&self) -> &'static str {
+        match self {
+            Self::Spot => "wss://stream.bybit.com/v5/public/spot",
+            Self::Linear => "wss://stream.bybit.com/v5/public/linear",
+        }
+    }
+
+    pub fn rest_base(&self) -> &'static str {
+        "https://api.bybit.com"
+    }
+
+    pub fn rest_category(&self) -> &'static str {
+        match self {
+            Self::Spot => "spot",
+            Self::Linear => "linear",
+        }
+    }
+
+    pub fn venue_id(&self) -> VenueId {
+        match self {
+            Self::Spot => VenueId::BYBIT,
+            Self::Linear => VenueId::BYBIT_LINEAR,
+        }
+    }
+
+    pub fn max_subscription_args(self) -> usize {
+        BYBIT_MAX_SUBSCRIPTION_ARGS
     }
 }
 
@@ -192,6 +230,284 @@ struct PublicTradeData {
     i: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct KlineWsEntry {
+    start: u64,
+    #[serde(default)]
+    end: Option<u64>,
+    #[serde(default)]
+    interval: Option<String>,
+    open: String,
+    close: String,
+    high: String,
+    low: String,
+    volume: String,
+    turnover: String,
+    #[serde(default)]
+    confirm: bool,
+    #[serde(default)]
+    timestamp: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BybitRestKlineResponse {
+    #[serde(rename = "retCode")]
+    ret_code: i32,
+    #[serde(rename = "retMsg")]
+    ret_msg: String,
+    #[serde(default)]
+    result: Option<BybitRestKlineResult>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BybitRestKlineResult {
+    #[serde(default)]
+    list: Vec<Vec<String>>,
+}
+
+pub fn build_subscribe_chunks(
+    symbols: &[Symbol],
+    depth_levels: usize,
+    subscribe_kline_1m: bool,
+    max_subscription_args: usize,
+) -> Vec<Vec<String>> {
+    let fast_bbo_enabled = depth_levels != 1;
+    let args: Vec<String> = symbols
+        .iter()
+        .flat_map(|s| {
+            let mut topics = Vec::with_capacity(4);
+            if fast_bbo_enabled {
+                topics.push(format!("orderbook.1.{}", s.as_str()));
+            }
+            topics.push(format!("orderbook.{}.{}", depth_levels, s.as_str()));
+            topics.push(format!("publicTrade.{}", s.as_str()));
+            if subscribe_kline_1m {
+                topics.push(format!("kline.1.{}", s.as_str()));
+            }
+            topics
+        })
+        .collect();
+    let chunk_size = max_subscription_args.max(1);
+    args.chunks(chunk_size).map(|c| c.to_vec()).collect()
+}
+
+fn parse_decimal_field(field: &str, value: &str) -> HftResult<Decimal> {
+    Decimal::from_str(value)
+        .map_err(|error| HftError::Parse(format!("Bybit {field} {value}: {error}")))
+}
+
+fn parse_kline_interval_ms(interval: Option<&str>) -> u64 {
+    match interval {
+        Some("1") | None => MINUTE_MS,
+        Some(other) => other
+            .parse::<u64>()
+            .ok()
+            .filter(|mins| *mins > 0)
+            .map_or(MINUTE_MS, |mins| mins.saturating_mul(MINUTE_MS)),
+    }
+}
+
+pub fn parse_rest_kline_page(
+    symbol: &Symbol,
+    venue_id: VenueId,
+    body: &str,
+    current_minute_open_ms: u64,
+) -> HftResult<Vec<AggregatedBar>> {
+    let response: BybitRestKlineResponse = serde_json::from_str(body)
+        .map_err(|error| HftError::Serialization(format!("Bybit REST kline parse: {error}")))?;
+    if response.ret_code != 0 {
+        return Err(HftError::Network(format!(
+            "Bybit REST kline error {} for {}: {}",
+            response.ret_code,
+            symbol.as_str(),
+            response.ret_msg
+        )));
+    }
+    let rows = response.result.map(|r| r.list).unwrap_or_default();
+    let mut bars = Vec::with_capacity(rows.len());
+    for row in rows {
+        if row.len() < 7 {
+            return Err(HftError::Parse(format!(
+                "Bybit REST kline row for {} has {} columns, expected 7",
+                symbol.as_str(),
+                row.len()
+            )));
+        }
+        let start_ms: u64 = row[0].parse().map_err(|error| {
+            HftError::Parse(format!("Bybit REST kline start {}: {error}", row[0]))
+        })?;
+        // Skip the currently-forming unconfirmed minute bar.
+        if start_ms >= current_minute_open_ms {
+            continue;
+        }
+        let open = Price(parse_decimal_field("kline open", &row[1])?);
+        let high = Price(parse_decimal_field("kline high", &row[2])?);
+        let low = Price(parse_decimal_field("kline low", &row[3])?);
+        let close = Price(parse_decimal_field("kline close", &row[4])?);
+        let volume = Quantity(parse_decimal_field("kline volume", &row[5])?);
+        let turnover = parse_decimal_field("kline turnover", &row[6])?;
+        let close_time_us = start_ms.saturating_add(MINUTE_MS).saturating_mul(1000);
+        bars.push(AggregatedBar {
+            symbol: symbol.clone(),
+            interval_ms: MINUTE_MS,
+            open_time: start_ms.saturating_mul(1000),
+            close_time: close_time_us,
+            open,
+            high,
+            low,
+            close,
+            volume,
+            quote_volume: Some(turnover),
+            trade_count: 0,
+            source_venue: Some(venue_id),
+            timestamps: MarketDataTimestamps {
+                exchange_event: Some(ExchangeEventTimestamp::new(close_time_us)),
+                exchange_trade: None,
+                local_receive: None,
+            },
+        });
+    }
+    Ok(bars)
+}
+
+pub fn merge_and_dedup_warmup_bars(
+    bars: Vec<AggregatedBar>,
+    max_bars: usize,
+) -> Vec<AggregatedBar> {
+    if max_bars == 0 {
+        return Vec::new();
+    }
+    let mut by_open_time: BTreeMap<u64, AggregatedBar> = BTreeMap::new();
+    for bar in bars {
+        by_open_time.insert(bar.open_time, bar);
+    }
+    let mut ordered: Vec<AggregatedBar> = by_open_time.into_values().collect();
+    if ordered.len() > max_bars {
+        let drop_count = ordered.len() - max_bars;
+        ordered.drain(0..drop_count);
+    }
+    ordered
+}
+
+pub fn plan_rest_kline_pagination_end_ms(earliest_open_ms: Option<u64>) -> Option<u64> {
+    earliest_open_ms.filter(|ms| *ms > 0).map(|ms| ms - 1)
+}
+
+async fn fetch_symbol_warmup_bars(
+    http: &reqwest::Client,
+    rest_base: &str,
+    category: BybitCategory,
+    symbol: &Symbol,
+    target_bars: usize,
+    current_minute_open_ms: u64,
+) -> HftResult<Vec<AggregatedBar>> {
+    let base = rest_base.trim_end_matches('/');
+    let mut collected = Vec::with_capacity(target_bars);
+    let mut end_ms: Option<u64> = Some(current_minute_open_ms.saturating_sub(1));
+    let max_pages = (target_bars / BYBIT_REST_KLINE_MAX_LIMIT).saturating_add(3);
+
+    for _ in 0..max_pages {
+        if collected.len() >= target_bars {
+            break;
+        }
+        let remaining = target_bars.saturating_sub(collected.len());
+        let limit = remaining.min(BYBIT_REST_KLINE_MAX_LIMIT);
+        let mut url = format!(
+            "{base}/v5/market/kline?category={}&symbol={}&interval=1&limit={limit}",
+            category.rest_category(),
+            symbol.as_str()
+        );
+        if let Some(end) = end_ms {
+            url.push_str(&format!("&end={end}"));
+        }
+        let resp = http.get(&url).send().await.map_err(|error| {
+            HftError::Network(format!(
+                "Bybit REST kline request failed for {}: {error}",
+                symbol.as_str()
+            ))
+        })?;
+        let status = resp.status();
+        let body = resp.text().await.map_err(|error| {
+            HftError::Network(format!(
+                "Bybit REST kline body read failed for {}: {error}",
+                symbol.as_str()
+            ))
+        })?;
+        if !status.is_success() {
+            return Err(HftError::Network(format!(
+                "Bybit REST kline HTTP {status} for {}: {body}",
+                symbol.as_str()
+            )));
+        }
+        let page = parse_rest_kline_page(symbol, category.venue_id(), &body, current_minute_open_ms)?;
+        if page.is_empty() {
+            break;
+        }
+        let earliest_ms = page.iter().map(|b| b.open_time / 1000).min();
+        collected.extend(page);
+        let next_end = plan_rest_kline_pagination_end_ms(earliest_ms);
+        if next_end.is_none() || next_end == end_ms {
+            break;
+        }
+        end_ms = next_end;
+    }
+
+    Ok(merge_and_dedup_warmup_bars(collected, target_bars))
+}
+
+async fn fetch_all_warmup_bars(
+    rest_base: String,
+    category: BybitCategory,
+    symbols: Vec<Symbol>,
+    target_bars: usize,
+) -> HftResult<Vec<AggregatedBar>> {
+    if target_bars == 0 || symbols.is_empty() {
+        return Ok(Vec::new());
+    }
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|error| HftError::Network(format!("Bybit REST client build: {error}")))?;
+    let now_ms = hft_core::now_micros() / 1000;
+    let current_minute_open_ms = (now_ms / MINUTE_MS) * MINUTE_MS;
+    let semaphore = Arc::new(Semaphore::new(BYBIT_WARMUP_CONCURRENCY));
+    let mut handles = Vec::with_capacity(symbols.len());
+
+    for (sym_order, symbol) in symbols.into_iter().enumerate() {
+        let permit_sem = Arc::clone(&semaphore);
+        let http = http.clone();
+        let rest_base = rest_base.clone();
+        handles.push(tokio::spawn(async move {
+            let _permit = permit_sem
+                .acquire_owned()
+                .await
+                .map_err(|error| HftError::Network(format!("warmup semaphore closed: {error}")))?;
+            let bars = fetch_symbol_warmup_bars(
+                &http,
+                &rest_base,
+                category,
+                &symbol,
+                target_bars,
+                current_minute_open_ms,
+            )
+            .await?;
+            Ok::<(usize, Vec<AggregatedBar>), HftError>((sym_order, bars))
+        }));
+    }
+
+    let mut tagged = Vec::new();
+    for handle in handles {
+        let (sym_order, bars) = handle
+            .await
+            .map_err(|error| HftError::Network(format!("warmup task join error: {error}")))??;
+        for bar in bars {
+            tagged.push((bar.open_time, sym_order, bar));
+        }
+    }
+    tagged.sort_by_key(|(open_time, sym_order, _)| (*open_time, *sym_order));
+    Ok(tagged.into_iter().map(|(_, _, bar)| bar).collect())
+}
+
 /// 使用共用的 JSON 解析函數
 #[cfg(test)]
 #[inline]
@@ -227,10 +543,11 @@ fn convert_levels(levels: Vec<[String; 2]>) -> HftResult<Vec<BookLevel>> {
         .collect()
 }
 
-fn convert_message_with_fast_bbo(
+fn convert_message_with_options(
     message: BybitWsMsg,
     last_update_ids: &mut HashMap<String, u64>,
     fast_bbo_enabled: bool,
+    venue_id: VenueId,
 ) -> HftResult<Vec<MarketEvent>> {
     if message.success == Some(false) {
         return Err(HftError::Config(format!(
@@ -280,7 +597,7 @@ fn convert_message_with_fast_bbo(
                 sequence: cross_sequence,
                 bid,
                 ask,
-                source_venue: Some(VenueId::BYBIT),
+                source_venue: Some(venue_id),
                 timestamps: Default::default(),
             })]);
         }
@@ -303,7 +620,7 @@ fn convert_message_with_fast_bbo(
                 bids,
                 asks,
                 sequence: cross_sequence,
-                source_venue: Some(VenueId::BYBIT),
+                source_venue: Some(venue_id),
                 timestamps: Default::default(),
 
                 provider_identity: None,
@@ -317,7 +634,7 @@ fn convert_message_with_fast_bbo(
                 first_sequence: None,
                 sequence: cross_sequence,
                 is_snapshot: false,
-                source_venue: Some(VenueId::BYBIT),
+                source_venue: Some(venue_id),
                 timestamps: Default::default(),
             })])
         }
@@ -342,15 +659,76 @@ fn convert_message_with_fast_bbo(
                         hft_core::Side::Sell
                     },
                     trade_id: trade.i,
-                    source_venue: Some(VenueId::BYBIT),
+                    source_venue: Some(venue_id),
                     timestamps: Default::default(),
                     aggregate: None,
                 }))
             })
             .collect()
+    } else if let Some(rest) = topic.strip_prefix("kline.") {
+        let symbol_name = rest
+            .split_once('.')
+            .map(|(_, sym)| sym)
+            .filter(|sym| !sym.is_empty())
+            .ok_or_else(|| HftError::Parse(format!("invalid Bybit kline topic '{topic}'")))?;
+        let entries: Vec<KlineWsEntry> = serde_json::from_value(data)
+            .map_err(|error| HftError::Serialization(error.to_string()))?;
+        let mut events = Vec::new();
+        for entry in entries {
+            if !entry.confirm {
+                continue;
+            }
+            let interval_ms = parse_kline_interval_ms(entry.interval.as_deref());
+            let open_time = entry.start.saturating_mul(1000);
+            let close_time = entry
+                .start
+                .saturating_add(interval_ms)
+                .saturating_mul(1000);
+            let exchange_event_us = entry
+                .timestamp
+                .or(entry.end)
+                .or(message.ts)
+                .map(|ms| ms.saturating_mul(1000))
+                .unwrap_or(close_time);
+            let open = Price(parse_decimal_field("kline open", &entry.open)?);
+            let high = Price(parse_decimal_field("kline high", &entry.high)?);
+            let low = Price(parse_decimal_field("kline low", &entry.low)?);
+            let close = Price(parse_decimal_field("kline close", &entry.close)?);
+            let volume = Quantity(parse_decimal_field("kline volume", &entry.volume)?);
+            let turnover = parse_decimal_field("kline turnover", &entry.turnover)?;
+            events.push(MarketEvent::Bar(AggregatedBar {
+                symbol: Symbol::from(symbol_name),
+                interval_ms,
+                open_time,
+                close_time,
+                open,
+                high,
+                low,
+                close,
+                volume,
+                quote_volume: Some(turnover),
+                trade_count: 0,
+                source_venue: Some(venue_id),
+                timestamps: MarketDataTimestamps {
+                    exchange_event: Some(ExchangeEventTimestamp::new(exchange_event_us)),
+                    exchange_trade: None,
+                    local_receive: None,
+                },
+            }));
+        }
+        Ok(events)
     } else {
         Ok(Vec::new())
     }
+}
+
+#[cfg(test)]
+fn convert_message_with_fast_bbo(
+    message: BybitWsMsg,
+    last_update_ids: &mut HashMap<String, u64>,
+    fast_bbo_enabled: bool,
+) -> HftResult<Vec<MarketEvent>> {
+    convert_message_with_options(message, last_update_ids, fast_bbo_enabled, VenueId::BYBIT)
 }
 
 #[cfg(test)]
@@ -362,9 +740,12 @@ fn convert_message(
 }
 
 pub struct BybitMarketStream {
-    category: Category,
+    category: BybitCategory,
     ws_url: Option<String>,
+    rest_url: Option<String>,
     depth_levels: usize,
+    subscribe_kline_1m: bool,
+    warmup_kline_1m_bars: usize,
     connected: Arc<AtomicBool>,
     last_heartbeat: Arc<AtomicU64>,
 }
@@ -378,25 +759,66 @@ impl Default for BybitMarketStream {
 impl BybitMarketStream {
     pub fn new() -> Self {
         Self {
-            category: Category::from_env(),
+            category: BybitCategory::from_env(),
             ws_url: None,
+            rest_url: None,
             depth_levels: std::env::var("BYBIT_DEPTH_LEVELS")
                 .ok()
                 .and_then(|value| value.parse().ok())
                 .unwrap_or(50),
+            subscribe_kline_1m: false,
+            warmup_kline_1m_bars: 0,
             connected: Arc::new(AtomicBool::new(false)),
             last_heartbeat: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    pub fn with_category(mut self, category: BybitCategory) -> Self {
+        self.category = category;
+        self
+    }
+
+    pub fn with_linear(mut self) -> Self {
+        self.category = BybitCategory::Linear;
+        self
     }
 
     pub fn with_ws_url(mut self, ws_url: impl Into<String>) -> Self {
         self.ws_url = Some(ws_url.into());
         self
     }
+
+    pub fn with_rest_url(mut self, rest_url: impl Into<String>) -> Self {
+        self.rest_url = Some(rest_url.into());
+        self
+    }
+
+    pub fn with_depth_levels(mut self, depth_levels: usize) -> Self {
+        self.depth_levels = depth_levels;
+        self
+    }
+
+    pub fn with_kline_1m(mut self, enabled: bool) -> Self {
+        self.subscribe_kline_1m = enabled;
+        self
+    }
+
+    pub fn with_warmup_kline_1m_bars(mut self, bars: usize) -> Self {
+        self.warmup_kline_1m_bars = bars;
+        self
+    }
 }
 
 #[async_trait]
 impl MarketStream for BybitMarketStream {
+    fn trade_stream_mode(&self) -> TradeStreamMode {
+        if self.subscribe_kline_1m {
+            TradeStreamMode::None
+        } else {
+            TradeStreamMode::Raw
+        }
+    }
+
     async fn subscribe(&self, symbols: Vec<Symbol>) -> HftResult<BoxStream<MarketEvent>> {
         let stream = self.subscribe_tracked(symbols).await?;
         Ok(Box::pin(
@@ -419,12 +841,20 @@ impl MarketStream for BybitMarketStream {
         let (tx, rx) = mpsc::channel(capacity);
         let generation = Arc::new(AtomicU64::new(1));
         let (control_tx, control_rx) = watch::channel(None);
+        let category = self.category;
+        let venue_id = category.venue_id();
         let url = self
             .ws_url
             .clone()
-            .unwrap_or_else(|| self.category.ws_base().to_string());
-        let max_subscription_args = self.category.max_subscription_args();
+            .unwrap_or_else(|| category.ws_base().to_string());
+        let rest_url = self
+            .rest_url
+            .clone()
+            .unwrap_or_else(|| category.rest_base().to_string());
+        let max_subscription_args = category.max_subscription_args();
         let levels = self.depth_levels;
+        let subscribe_kline_1m = self.subscribe_kline_1m;
+        let warmup_kline_1m_bars = self.warmup_kline_1m_bars;
         if !matches!(levels, 1 | 50 | 200 | 1000) {
             return Err(HftError::Config(format!(
                 "unsupported Bybit orderbook depth {levels}; expected 1, 50, 200, or 1000"
@@ -435,6 +865,49 @@ impl MarketStream for BybitMarketStream {
         let task_generation = Arc::clone(&generation);
 
         tokio::spawn(async move {
+            if warmup_kline_1m_bars > 0 {
+                match fetch_all_warmup_bars(
+                    rest_url.clone(),
+                    category,
+                    symbols.clone(),
+                    warmup_kline_1m_bars,
+                )
+                .await
+                {
+                    Ok(warmup_bars) => {
+                        info!(
+                            venue = %venue_id,
+                            symbols = symbols.len(),
+                            bars = warmup_bars.len(),
+                            "Bybit REST 1m kline warmup completed"
+                        );
+                        let gen = task_generation.load(Ordering::Acquire);
+                        for bar in warmup_bars {
+                            let queued = QueuedMarketEvent {
+                                generation: gen,
+                                event: TrackedMarketEvent::from_snapshot_completion(
+                                    MarketEvent::Bar(bar),
+                                ),
+                            };
+                            if tx.send(queued).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        error!("Bybit REST kline warmup failed: {}", error);
+                        publish_invalidation(
+                            &task_generation,
+                            &control_tx,
+                            "Bybit REST kline warmup failed".to_string(),
+                            Some(error),
+                            true,
+                        );
+                        return;
+                    }
+                }
+            }
+
             let mut attempts = 0u32;
             loop {
                 let mut invalidation_error: Option<HftError> = None;
@@ -449,20 +922,14 @@ impl MarketStream for BybitMarketStream {
                 match ws.connect().await {
                     Ok(()) => {
                         let fast_bbo_enabled = levels != 1;
-                        let args: Vec<String> = symbols
-                            .iter()
-                            .flat_map(|s| {
-                                let mut args = Vec::with_capacity(3);
-                                if fast_bbo_enabled {
-                                    args.push(format!("orderbook.1.{}", s.as_str()));
-                                }
-                                args.push(format!("orderbook.{}.{}", levels, s.as_str()));
-                                args.push(format!("publicTrade.{}", s.as_str()));
-                                args
-                            })
-                            .collect();
+                        let chunks = build_subscribe_chunks(
+                            &symbols,
+                            levels,
+                            subscribe_kline_1m,
+                            max_subscription_args,
+                        );
                         let mut subscribe_error = None;
-                        for chunk in args.chunks(max_subscription_args) {
+                        for chunk in chunks {
                             let sub = serde_json::json!({"op":"subscribe","args":chunk});
                             if let Err(error) = ws.send_message(&sub.to_string()).await {
                                 subscribe_error = Some(error);
@@ -511,6 +978,7 @@ impl MarketStream for BybitMarketStream {
                                                     message,
                                                     &mut last_update_ids,
                                                     fast_bbo_enabled,
+                                                    venue_id,
                                                     metrics.received_at_unix_us,
                                                 )
                                             },
@@ -632,7 +1100,7 @@ impl MarketStream for BybitMarketStream {
             }
         });
 
-        Ok(multiplex_market_events(rx, control_rx, generation))
+        Ok(multiplex_market_events(rx, control_rx, generation, venue_id))
     }
 
     async fn health(&self) -> ConnectionHealth {
@@ -726,7 +1194,8 @@ mod tests {
             category.ws_base(),
             "wss://stream.bybit.com/v5/public/linear"
         );
-        assert_eq!(category.max_subscription_args(), usize::MAX);
+        assert_eq!(category.max_subscription_args(), 10);
+        assert_eq!(category.venue_id(), VenueId::BYBIT_LINEAR);
     }
 
     #[test]
@@ -925,6 +1394,7 @@ mod tests {
                 serde_json::from_str(frame).unwrap(),
                 &mut ids,
                 true,
+                VenueId::BYBIT,
                 Some(1_001_777),
             )
             .unwrap();
@@ -946,6 +1416,7 @@ mod tests {
             serde_json::from_str(frames[0]).unwrap(),
             &mut HashMap::new(),
             true,
+            VenueId::BYBIT,
             None,
         )
         .unwrap();
@@ -1040,7 +1511,7 @@ mod tests {
         drop(data_tx);
         drop(control_tx);
 
-        let mut stream = multiplex_market_events(data_rx, control_rx, generation);
+        let mut stream = multiplex_market_events(data_rx, control_rx, generation, VenueId::BYBIT);
         assert!(matches!(
             stream.next().await,
             Some(Ok(TrackedMarketEvent {
@@ -1070,5 +1541,120 @@ mod tests {
             panic!("expected trade event");
         };
         assert_eq!(trade.quantity, Quantity::from_str("0.25").unwrap());
+    }
+
+    #[test]
+    fn subscribe_chunks_36_symbols_3_topics_into_11_frames_of_max_10() {
+        let symbols: Vec<Symbol> = (0..36).map(|i| Symbol::new(format!("SYM{i}USDT"))).collect();
+        let chunks = build_subscribe_chunks(&symbols, 1, true, BybitCategory::Linear.max_subscription_args());
+        assert_eq!(chunks.len(), 11);
+        for chunk in &chunks[..10] {
+            assert_eq!(chunk.len(), 10);
+        }
+        assert_eq!(chunks[10].len(), 8);
+        let total_args: usize = chunks.iter().map(Vec::len).sum();
+        assert_eq!(total_args, 108);
+        assert!(chunks.iter().flatten().all(|arg| !arg.starts_with("orderbook.50.")));
+        assert!(chunks.iter().flatten().any(|arg| arg == "kline.1.SYM0USDT"));
+        assert!(chunks.iter().flatten().any(|arg| arg == "orderbook.1.SYM0USDT"));
+        assert!(chunks.iter().flatten().any(|arg| arg == "publicTrade.SYM0USDT"));
+    }
+
+    #[test]
+    fn kline_1m_ws_ignores_unconfirmed_and_emits_confirmed_with_turnover_and_linear_venue() {
+        let mut last_update_ids = HashMap::new();
+        let unconfirmed: BybitWsMsg = serde_json::from_str(
+            r#"{"topic":"kline.1.BTCUSDT","type":"snapshot","ts":1765152030000,"data":[{"start":1765152000000,"end":1765152059999,"interval":"1","open":"100.0","close":"100.5","high":"101.0","low":"99.5","volume":"12.5","turnover":"1256.25","confirm":false,"timestamp":1765152030000}]}"#,
+        )
+        .unwrap();
+        let ignored = convert_message_with_options(
+            unconfirmed,
+            &mut last_update_ids,
+            false,
+            VenueId::BYBIT_LINEAR,
+        )
+        .unwrap();
+        assert!(ignored.is_empty());
+
+        let confirmed: BybitWsMsg = serde_json::from_str(
+            r#"{"topic":"kline.1.BTCUSDT","type":"snapshot","ts":1765152060010,"data":[{"start":1765152000000,"end":1765152059999,"interval":"1","open":"100.0","close":"100.5","high":"101.0","low":"99.5","volume":"12.5","turnover":"1256.25","confirm":true,"timestamp":1765152060000}]}"#,
+        )
+        .unwrap();
+        let events = convert_message_with_options(
+            confirmed,
+            &mut last_update_ids,
+            false,
+            VenueId::BYBIT_LINEAR,
+        )
+        .unwrap();
+        let [MarketEvent::Bar(bar)] = events.as_slice() else {
+            panic!("expected confirmed bar event");
+        };
+        assert_eq!(bar.symbol, Symbol::new("BTCUSDT"));
+        assert_eq!(bar.interval_ms, 60_000);
+        assert_eq!(bar.open_time, 1_765_152_000_000_000);
+        assert_eq!(bar.close_time, 1_765_152_060_000_000);
+        assert_eq!(bar.open, Price::from_str("100.0").unwrap());
+        assert_eq!(bar.high, Price::from_str("101.0").unwrap());
+        assert_eq!(bar.low, Price::from_str("99.5").unwrap());
+        assert_eq!(bar.close, Price::from_str("100.5").unwrap());
+        assert_eq!(bar.volume, Quantity::from_str("12.5").unwrap());
+        assert_eq!(bar.quote_volume, Some(Decimal::from_str("1256.25").unwrap()));
+        assert_eq!(bar.source_venue, Some(VenueId::BYBIT_LINEAR));
+    }
+
+    #[test]
+    fn rest_kline_parser_skips_unconfirmed_minute_and_paginates_chronologically() {
+        let sym = Symbol::new("ETHUSDT");
+        let cur_min_ms: u64 = 1_765_152_120_000;
+        let page1 = r#"{
+            "retCode": 0,
+            "retMsg": "OK",
+            "result": {
+                "list": [
+                    ["1765152120000","202.0","203.0","201.0","202.5","10.0","2025.0"],
+                    ["1765152060000","201.0","202.0","200.0","202.0","20.0","4030.0"],
+                    ["1765152000000","200.0","201.0","199.0","201.0","30.0","6015.0"]
+                ]
+            }
+        }"#;
+        let parsed1 =
+            parse_rest_kline_page(&sym, VenueId::BYBIT_LINEAR, page1, cur_min_ms).unwrap();
+        assert_eq!(parsed1.len(), 2, "unconfirmed current minute must be skipped");
+
+        let earliest_ms = parsed1.iter().map(|b| b.open_time / 1000).min();
+        assert_eq!(
+            plan_rest_kline_pagination_end_ms(earliest_ms),
+            Some(1_765_151_999_999)
+        );
+
+        let page2 = r#"{
+            "retCode": 0,
+            "retMsg": "OK",
+            "result": {
+                "list": [
+                    ["1765152000000","200.0","201.0","199.0","201.0","30.0","6015.0"],
+                    ["1765151940000","199.0","200.0","198.0","200.0","40.0","7980.0"]
+                ]
+            }
+        }"#;
+        let parsed2 =
+            parse_rest_kline_page(&sym, VenueId::BYBIT_LINEAR, page2, cur_min_ms).unwrap();
+
+        let mut combined = parsed1;
+        combined.extend(parsed2);
+        let merged = merge_and_dedup_warmup_bars(combined, 1500);
+        assert_eq!(merged.len(), 3, "duplicate boundary bar must be deduplicated");
+        assert_eq!(merged[0].open_time, 1_765_151_940_000_000);
+        assert_eq!(merged[1].open_time, 1_765_152_000_000_000);
+        assert_eq!(merged[2].open_time, 1_765_152_060_000_000);
+        assert_eq!(
+            merged[0].quote_volume,
+            Some(Decimal::from_str("7980.0").unwrap())
+        );
+        assert_eq!(merged[0].source_venue, Some(VenueId::BYBIT_LINEAR));
+
+        let stream = BybitMarketStream::new().with_linear().with_kline_1m(true);
+        assert_eq!(stream.trade_stream_mode(), TradeStreamMode::None);
     }
 }

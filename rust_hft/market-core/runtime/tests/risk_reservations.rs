@@ -86,6 +86,7 @@ async fn strategy_market_events_cannot_reuse_the_previous_ticks_unfilled_budget(
                 low: Price(Decimal::from(60)),
                 close: Price(Decimal::from(60)),
                 volume: Quantity(Decimal::ONE),
+                quote_volume: None,
                 trade_count: 1,
                 source_venue: Some(VenueId::BINANCE),
                 timestamps: Default::default(),

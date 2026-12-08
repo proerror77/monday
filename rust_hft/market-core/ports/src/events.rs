@@ -144,6 +144,9 @@ pub struct AggregatedBar {
     pub low: Price,
     pub close: Price,
     pub volume: Quantity,
+    /// Quote-asset turnover for the bar (e.g. Bybit `turnover` in USDT), when provided by the venue.
+    #[serde(default)]
+    pub quote_volume: Option<rust_decimal::Decimal>,
     pub trade_count: u32,
     /// 來源交易所（Phase 1 重構：顯式 venue 語義）
     #[serde(default)]

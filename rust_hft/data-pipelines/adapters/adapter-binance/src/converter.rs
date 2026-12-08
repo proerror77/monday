@@ -168,6 +168,7 @@ impl MessageConverter {
             low,
             close,
             volume,
+            quote_volume: None,
             trade_count: kline.trade_count,
             source_venue: Some(source_venue),
             timestamps: MarketDataTimestamps {

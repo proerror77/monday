@@ -11,10 +11,14 @@ description = "Strategy B v2 pure deterministic GBDT wick-catching feature, risk
 name = "strategy_gbdt_wick"
 
 [dependencies]
+hft-core = { path = "../../../market-core/core" }
+ports = { package = "hft-ports", path = "../../../market-core/ports" }
 hft-model-runtime = { path = "../../../shared/model-runtime" }
+rust_decimal = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+tracing = { workspace = true }
 
 [dev-dependencies]
 flate2 = { workspace = true }

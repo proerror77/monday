@@ -31,6 +31,8 @@ impl RiskManagerFactory {
             staleness_threshold_us: system_risk_config.staleness_threshold_us,
             max_daily_loss: system_risk_config.max_daily_loss,
             max_drawdown_pct: system_risk_config.max_drawdown_pct,
+            starting_balance: system_risk_config.starting_balance,
+            max_concurrent_positions: system_risk_config.max_concurrent_positions,
             ..Default::default()
         };
 
@@ -75,13 +77,23 @@ impl RiskManagerFactory {
             if enhanced.max_drawdown_pct > 0.0 {
                 risk_config.max_drawdown_pct = enhanced.max_drawdown_pct;
             }
+            if enhanced.starting_balance.is_some() {
+                risk_config.starting_balance = enhanced.starting_balance;
+            }
+            if enhanced.max_concurrent_positions.is_some() {
+                risk_config.max_concurrent_positions = enhanced.max_concurrent_positions;
+            }
             if enhanced.circuit_breaker_enabled {
+                let starting_balance = risk_config
+                    .starting_balance
+                    .filter(|bal| *bal > rust_decimal::Decimal::ZERO)
+                    .unwrap_or(rust_decimal::Decimal::ZERO);
                 risk_config.circuit_breaker = Some(CircuitBreakerPolicy {
                     daily_loss_threshold: enhanced.cb_daily_loss_threshold,
                     drawdown_threshold_pct: enhanced.cb_drawdown_threshold,
                     consecutive_losses: enhanced.cb_consecutive_losses,
                     recovery_time_minutes: enhanced.cb_recovery_time_minutes,
-                    ..Default::default()
+                    starting_balance,
                 });
             }
             risk_config.trading_window = Self::convert_trading_window(&enhanced.trading_window);
@@ -110,11 +122,19 @@ impl RiskManagerFactory {
             .map(|config| config.max_position_per_symbol)
             .filter(|limit| *limit > rust_decimal::Decimal::ZERO)
             .unwrap_or(system_risk_config.global_position_limit);
-        let base_risk_manager: Box<dyn RiskManager> = Box::new(ProjectedExposureRiskManager::new(
-            base_risk_manager,
-            max_position,
-            system_risk_config.global_notional_limit,
-        ));
+        let max_concurrent_positions = system_risk_config
+            .enhanced
+            .as_ref()
+            .and_then(|config| config.max_concurrent_positions)
+            .or(system_risk_config.max_concurrent_positions);
+        let base_risk_manager: Box<dyn RiskManager> = Box::new(
+            ProjectedExposureRiskManager::new(
+                base_risk_manager,
+                max_position,
+                system_risk_config.global_notional_limit,
+            )
+            .with_max_concurrent_positions(max_concurrent_positions),
+        );
 
         let strategy_aware = if system_risk_config.strategy_overrides.is_empty() {
             base_risk_manager
@@ -230,6 +250,7 @@ mod tests {
                 circuit_breaker_enabled: true,
                 cb_daily_loss_threshold: Decimal::from(3_000),
                 cb_drawdown_threshold: 2.0,
+                starting_balance: Some(Decimal::from(100_000)),
                 ..Default::default()
             }),
             strategy_overrides: HashMap::from([(
@@ -299,6 +320,8 @@ mod tests {
             staleness_threshold_us: 5000,
             max_daily_loss: Decimal::from(1234),
             max_drawdown_pct: 3.5,
+            starting_balance: None,
+            max_concurrent_positions: None,
             enhanced: None,
             strategy_overrides: HashMap::new(),
             tokenized_securities: Default::default(),
@@ -327,6 +350,8 @@ mod tests {
             staleness_threshold_us: 5000,
             max_daily_loss: Decimal::from(10000),
             max_drawdown_pct: 5.0,
+            starting_balance: None,
+            max_concurrent_positions: None,
             enhanced: Some(enhanced_settings),
             strategy_overrides: HashMap::new(),
             tokenized_securities: Default::default(),
@@ -349,6 +374,8 @@ mod tests {
             staleness_threshold_us: 5000,
             max_daily_loss: Decimal::from(10000),
             max_drawdown_pct: 5.0,
+            starting_balance: None,
+            max_concurrent_positions: None,
             enhanced: None,
             strategy_overrides: HashMap::new(),
             tokenized_securities: Default::default(),
@@ -392,6 +419,8 @@ mod tests {
             staleness_threshold_us: 60_000_000,
             max_daily_loss: Decimal::from(10_000),
             max_drawdown_pct: 5.0,
+            starting_balance: None,
+            max_concurrent_positions: None,
             enhanced: None,
             strategy_overrides: HashMap::new(),
             tokenized_securities: TokenizedSecuritiesRiskConfig {

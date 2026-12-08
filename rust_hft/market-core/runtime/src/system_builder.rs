@@ -30,11 +30,12 @@ mod venue_registry; // 預留：後續搬移 Redis/ClickHouse 導出
 // 將部分配置型別從子模組對外公開
 pub use config_types::{
     ClickHouseConfig, CpuAffinityConfig, EnhancedRiskSettings, ExecutionQueueSettings,
-    FormulaExecutionContract, InfraConfig, PortfolioSpec, RedisConfig, RiskConfig, RuntimeStrategyConfig,
-    StrategyEnhancedRiskOverride, StrategyParams, StrategyRiskLimits, StrategyRiskOverride,
-    StrategyType, SystemEngineConfig, TokenizedSecuritiesRiskConfig, TradingWindowConfig,
-    VenueCapabilities, VenueConfig, VenueType,
+    FormulaExecutionContract, GbdtWickSymbolPrecisionConfig, InfraConfig, PortfolioSpec,
+    RedisConfig, RiskConfig, RuntimeStrategyConfig, StrategyEnhancedRiskOverride, StrategyParams,
+    StrategyRiskLimits, StrategyRiskOverride, StrategyType, SystemEngineConfig,
+    TokenizedSecuritiesRiskConfig, TradingWindowConfig, VenueCapabilities, VenueConfig, VenueType,
 };
+pub use simulated_execution::{SimulatedExecutionClient, TradeThroughPaperConfig};
 
 // ClickHouse 行結構已移至 system_builder::infra_exporters（feature = "clickhouse"）
 
@@ -67,6 +68,7 @@ pub struct SystemBuilder {
     event_consumers: Vec<EventConsumer>,
     execution_clients: Vec<Box<dyn ExecutionClient>>,
     simulated_market_bindings: Vec<simulated_execution::MarketBinding>,
+    simulated_trade_bindings: Vec<simulated_execution::TradeBinding>,
     strategies: Vec<Box<dyn Strategy>>,
     risk_managers: Vec<Box<dyn RiskManager>>,
     // 僅登記市場流規劃，實際橋接在 Runtime::start() 內進行
@@ -94,6 +96,7 @@ impl SystemBuilder {
             event_consumers: Vec::new(),
             execution_clients: Vec::new(),
             simulated_market_bindings: Vec::new(),
+            simulated_trade_bindings: Vec::new(),
             strategies: Vec::new(),
             risk_managers: Vec::new(),
             market_stream_plans: Vec::new(),
@@ -190,6 +193,23 @@ impl SystemBuilder {
         let client = simulated_execution::SimulatedExecutionClient::new(venue);
         self.simulated_market_bindings.push(client.market_binding());
         self = self.register_execution_client_with_venue(client, venue);
+        self
+    }
+
+    /// Register an in-process trade-through paper execution adapter (D2) bound to both
+    /// canonical L2 quotes and real-time `publicTrade` prints.
+    pub fn register_simulated_trade_through_execution_client(
+        mut self,
+        venue: VenueId,
+        config: TradeThroughPaperConfig,
+        account: Option<hft_core::AccountId>,
+    ) -> Self {
+        let client = simulated_execution::SimulatedExecutionClient::with_trade_through_paper(
+            venue, config,
+        );
+        self.simulated_market_bindings.push(client.market_binding());
+        self.simulated_trade_bindings.push(client.trade_binding());
+        self = self.register_execution_client_with_key(client, venue, account);
         self
     }
 
@@ -439,6 +459,12 @@ impl SystemBuilder {
                 "paper market reader is bound once"
             );
         }
+        for binding in self.simulated_trade_bindings {
+            assert!(
+                binding.set(engine.market_trade_sender()).is_ok(),
+                "paper trade sender is bound once"
+            );
+        }
         for client in self.execution_clients {
             engine.register_execution_client_boxed(client);
         }
@@ -675,11 +701,31 @@ fn validate_shared_portfolio_market_scope(config: &SystemConfig) -> HftResult<()
     Ok(())
 }
 
+fn bybit_is_linear(venue: &VenueConfig) -> Result<bool, String> {
+    if venue.venue_type != VenueType::Bybit {
+        return Ok(false);
+    }
+    match venue
+        .inst_type
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        None | Some("") | Some("spot") => Ok(false),
+        Some("linear" | "usdt" | "perp" | "usdt-perp" | "linear_perp") => Ok(true),
+        Some(other) => Err(format!(
+            "unsupported Bybit inst_type '{other}'; expected spot or linear"
+        )),
+    }
+}
+
 fn venue_config_to_execution_venue_id(venue: &VenueConfig) -> Result<VenueId, String> {
     if venue.venue_type == VenueType::Binance
         && binance_execution_market(venue.execution_config.as_ref())? == BinanceMarketIdentity::Usdm
     {
         Ok(VenueId::BINANCE_FUTURES)
+    } else if venue.venue_type == VenueType::Bybit && bybit_is_linear(venue)? {
+        Ok(VenueId::BYBIT_LINEAR)
     } else {
         Ok(venue_type_to_venue_id(&venue.venue_type))
     }
@@ -690,6 +736,8 @@ fn venue_config_to_market_venue_id(venue: &VenueConfig) -> Result<VenueId, Strin
         && binance_data_market(venue)? == BinanceMarketIdentity::Usdm
     {
         Ok(VenueId::BINANCE_FUTURES)
+    } else if venue.venue_type == VenueType::Bybit && bybit_is_linear(venue)? {
+        Ok(VenueId::BYBIT_LINEAR)
     } else {
         Ok(venue_type_to_venue_id(&venue.venue_type))
     }
@@ -959,14 +1007,48 @@ impl SystemRuntime {
                     #[cfg(feature = "adapter-bybit-data")]
                     {
                         let mut stream = adapter_bybit_data::BybitMarketStream::new();
+                        let use_linear = instruments.iter().all(|instrument| {
+                            instrument.venue == VenueId::BYBIT_LINEAR
+                                && instrument.product_type == ProductType::Perp
+                        }) || venue_cfg
+                            .as_ref()
+                            .is_some_and(|cfg| bybit_is_linear(cfg).unwrap_or(false));
+                        if use_linear {
+                            stream = stream.with_linear();
+                        }
                         if let Some(cfg) = &venue_cfg {
                             if let Some(ws_url) = &cfg.ws_public {
                                 stream = stream.with_ws_url(ws_url.clone());
                             }
+                            if let Some(rest_url) = &cfg.rest {
+                                stream = stream.with_rest_url(rest_url.clone());
+                            }
+                            if let Some(mapping) =
+                                cfg.data_config.as_ref().and_then(serde_yaml::Value::as_mapping)
+                            {
+                                if let Some(depth) = mapping
+                                    .get(serde_yaml::Value::String("depth_levels".into()))
+                                    .and_then(serde_yaml::Value::as_u64)
+                                {
+                                    stream = stream.with_depth_levels(depth as usize);
+                                }
+                                if let Some(kline) = mapping
+                                    .get(serde_yaml::Value::String("subscribe_kline_1m".into()))
+                                    .and_then(serde_yaml::Value::as_bool)
+                                {
+                                    stream = stream.with_kline_1m(kline);
+                                }
+                                if let Some(warmup) = mapping
+                                    .get(serde_yaml::Value::String("warmup_kline_1m_bars".into()))
+                                    .and_then(serde_yaml::Value::as_u64)
+                                {
+                                    stream = stream.with_warmup_kline_1m_bars(warmup as usize);
+                                }
+                            }
                         }
                         let consumer = bridge.bridge_stream(stream, symbols).await?;
                         self.engine.lock().await.register_event_consumer(consumer);
-                        info!("Bybit 行情已橋接至引擎");
+                        info!(use_linear, "Bybit 行情已橋接至引擎");
                     }
                 }
                 VenueType::Polymarket => {
@@ -1703,6 +1785,8 @@ impl Default for SystemConfig {
                 staleness_threshold_us: 5000,
                 max_daily_loss: rust_decimal::Decimal::from(10000),
                 max_drawdown_pct: 5.0,
+                starting_balance: None,
+                max_concurrent_positions: None,
                 enhanced: None,
                 strategy_overrides: std::collections::HashMap::new(),
                 tokenized_securities: TokenizedSecuritiesRiskConfig::default(),

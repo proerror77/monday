@@ -69,6 +69,7 @@ pub struct ProjectedExposureRiskManager {
     base_risk_manager: Box<dyn AccountRiskReviewer>,
     max_position_per_symbol: Decimal,
     max_global_notional: Decimal,
+    max_concurrent_positions: Option<usize>,
 }
 
 impl ProjectedExposureRiskManager {
@@ -81,7 +82,13 @@ impl ProjectedExposureRiskManager {
             base_risk_manager,
             max_position_per_symbol,
             max_global_notional,
+            max_concurrent_positions: None,
         }
+    }
+
+    pub fn with_max_concurrent_positions(mut self, max_concurrent_positions: Option<usize>) -> Self {
+        self.max_concurrent_positions = max_concurrent_positions;
+        self
     }
 
     pub fn filter_envelopes(
@@ -89,9 +96,54 @@ impl ProjectedExposureRiskManager {
         envelopes: Vec<OrderIntentEnvelope>,
         exposure_account: &AccountView,
     ) -> Vec<OrderIntentEnvelope> {
+        self.filter_envelopes_with_account(envelopes, exposure_account, exposure_account)
+    }
+
+    fn filter_envelopes_with_account(
+        &self,
+        envelopes: Vec<OrderIntentEnvelope>,
+        exposure_account: &AccountView,
+        real_account: &AccountView,
+    ) -> Vec<OrderIntentEnvelope> {
         let mut projector = ExposureProjector::new(exposure_account);
+        let mut active_symbols: HashSet<hft_core::Symbol> = exposure_account
+            .positions
+            .iter()
+            .filter(|(_, pos)| pos.quantity.0 != Decimal::ZERO)
+            .map(|(sym, _)| sym.clone())
+            .collect();
         let mut approved = Vec::with_capacity(envelopes.len());
         for envelope in envelopes {
+            if envelope.lifecycle.reduce_only {
+                let current_qty = real_account
+                    .positions
+                    .get(&envelope.intent.symbol)
+                    .map(|p| p.quantity.0)
+                    .unwrap_or(Decimal::ZERO);
+                let opposite_side = (current_qty > Decimal::ZERO
+                    && envelope.intent.side == Side::Sell)
+                    || (current_qty < Decimal::ZERO && envelope.intent.side == Side::Buy);
+                if current_qty != Decimal::ZERO
+                    && opposite_side
+                    && envelope.intent.quantity.0 > Decimal::ZERO
+                    && envelope.intent.quantity.0 <= current_qty.abs()
+                {
+                    approved.push(envelope);
+                    continue;
+                }
+            }
+            if let Some(cap) = self.max_concurrent_positions {
+                if !active_symbols.contains(&envelope.intent.symbol) && active_symbols.len() >= cap
+                {
+                    warn!(
+                        symbol = %envelope.intent.symbol,
+                        active = active_symbols.len(),
+                        cap,
+                        "超过最大并发持仓品种数，拒绝新开仓订单意图"
+                    );
+                    continue;
+                }
+            }
             let mut next_projector = projector.clone();
             let Ok(projected) = next_projector.project(&envelope.intent) else {
                 warn!(symbol = %envelope.intent.symbol, "全局敞口无法投影，拒绝订单意图");
@@ -104,6 +156,7 @@ impl ProjectedExposureRiskManager {
                 continue;
             }
             projector = next_projector;
+            active_symbols.insert(envelope.intent.symbol.clone());
             approved.push(envelope);
         }
         approved
@@ -117,7 +170,8 @@ impl RiskManager for ProjectedExposureRiskManager {
         context: RiskReviewContext<'_>,
         venue_specs: &HashMap<VenueId, VenueSpec>,
     ) -> Vec<OrderIntentEnvelope> {
-        let filtered = self.filter_envelopes(envelopes, context.exposure);
+        let filtered =
+            self.filter_envelopes_with_account(envelopes, context.exposure, context.account);
         // Only the exposure gate consumes the gross projection. Equity and loss controls
         // must use the real Portfolio, even while unresolved orders reserve the whole budget.
         self.base_risk_manager
@@ -126,6 +180,16 @@ impl RiskManager for ProjectedExposureRiskManager {
 
     fn on_execution_event(&mut self, event: &ports::ExecutionEvent) {
         self.base_risk_manager.on_execution_event(event)
+    }
+
+    fn on_account_update(
+        &mut self,
+        account: &AccountView,
+        realized_pnl_delta: Decimal,
+        timestamp: hft_core::Timestamp,
+    ) {
+        self.base_risk_manager
+            .on_account_update(account, realized_pnl_delta, timestamp);
     }
 
     fn on_unsent_intent_rejection(&mut self, reason: &str, timestamp: hft_core::Timestamp) {
@@ -486,6 +550,16 @@ impl<C: RiskClock> RiskManager for TokenizedSecuritiesRiskManager<C> {
         self.base_risk_manager.on_execution_event(event)
     }
 
+    fn on_account_update(
+        &mut self,
+        account: &AccountView,
+        realized_pnl_delta: Decimal,
+        timestamp: hft_core::Timestamp,
+    ) {
+        self.base_risk_manager
+            .on_account_update(account, realized_pnl_delta, timestamp);
+    }
+
     fn on_unsent_intent_rejection(&mut self, reason: &str, timestamp: hft_core::Timestamp) {
         self.base_risk_manager
             .on_unsent_intent_rejection(reason, timestamp);
@@ -590,6 +664,16 @@ impl RiskManager for StrategyAwareRiskManager {
 
     fn on_execution_event(&mut self, event: &ports::ExecutionEvent) {
         self.base_risk_manager.on_execution_event(event)
+    }
+
+    fn on_account_update(
+        &mut self,
+        account: &AccountView,
+        realized_pnl_delta: Decimal,
+        timestamp: hft_core::Timestamp,
+    ) {
+        self.base_risk_manager
+            .on_account_update(account, realized_pnl_delta, timestamp);
     }
 
     fn on_unsent_intent_rejection(&mut self, reason: &str, timestamp: hft_core::Timestamp) {
@@ -831,6 +915,16 @@ impl RiskManager for PortfolioBudgetRiskManager {
 
     fn on_execution_event(&mut self, event: &ports::ExecutionEvent) {
         self.base_risk_manager.on_execution_event(event)
+    }
+
+    fn on_account_update(
+        &mut self,
+        account: &AccountView,
+        realized_pnl_delta: Decimal,
+        timestamp: hft_core::Timestamp,
+    ) {
+        self.base_risk_manager
+            .on_account_update(account, realized_pnl_delta, timestamp);
     }
 
     fn on_unsent_intent_rejection(&mut self, reason: &str, timestamp: hft_core::Timestamp) {
