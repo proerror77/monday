@@ -30,28 +30,14 @@ metrics = ["dep:infra-metrics"]
 [dev-dependencies]
 hft-oms-core = { path = "../../risk-control/oms-core" }
 hft-portfolio-core = { path = "../../risk-control/portfolio-core" }
-hft-data-adapter-bitget = { path = "../../data-pipelines/adapters/adapter-bitget" }
 async-trait = "0.1"
-criterion = { version = "0.5", features = ["html_reports"] }
 
 [lib]
 name = "engine"
 
 [[bench]]
-name = "engine_hotpath"
-harness = false
-
-[[bench]]
 name = "hotpath_latency_p99"
 harness = true
-
-[[bench]]
-name = "bitget_md_hotpath"
-harness = false
-
-[[bench]]
-name = "strategy_dispatch"
-harness = false
 
 [lints]
 workspace = true

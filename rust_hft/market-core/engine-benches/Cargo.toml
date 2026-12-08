@@ -1,0 +1,35 @@
+[package]
+workspace = "../.."
+name = "hft-engine-benches"
+version = "0.1.0"
+edition = "2021"
+publish = false
+rust-version.workspace = true
+description = "Criterion microbenchmarks for hft-engine and market-data hot paths"
+
+[lib]
+path = "src/lib.rs"
+test = false
+doctest = false
+
+[dev-dependencies]
+criterion = { version = "0.5", features = ["html_reports"] }
+data_adapter_bitget = { package = "hft-data-adapter-bitget", path = "../../data-pipelines/adapters/adapter-bitget" }
+engine = { package = "hft-engine", path = "../engine" }
+hft-core = { package = "hft-core", path = "../core" }
+ports = { package = "hft-ports", path = "../ports" }
+
+[[bench]]
+name = "engine_hotpath"
+harness = false
+
+[[bench]]
+name = "bitget_md_hotpath"
+harness = false
+
+[[bench]]
+name = "strategy_dispatch"
+harness = false
+
+[lints]
+workspace = true

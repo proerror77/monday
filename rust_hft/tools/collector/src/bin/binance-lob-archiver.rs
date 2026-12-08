@@ -1422,7 +1422,7 @@ fn init_tracing() {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let _ = rustls::crypto::ring::default_provider().install_default();
     init_tracing();
     let args = Args::parse();
     if let Some(path) = &args.audit_archive_index {

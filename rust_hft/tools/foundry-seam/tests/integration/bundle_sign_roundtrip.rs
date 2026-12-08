@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 use chrono::{DateTime, Utc};
 use hft_foundry_seam::bundle_sign::{
     generate_keypair, seal_runtime_bundle, sign_deployment_envelope_file,
@@ -343,8 +341,10 @@ fn load_committed_strategy_b_model() -> hft_model_runtime::gbdt::LightGbmEnsembl
     use flate2::read::GzDecoder;
     use std::io::Read;
 
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../shared/model-runtime/tests/fixtures/strategy_b_gbdt_v2.json.gz");
+    let path = std::path::PathBuf::from(
+        std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR set by cargo test"),
+    )
+    .join("../../shared/model-runtime/tests/fixtures/strategy_b_gbdt_v2.json.gz");
     let file = fs::File::open(path).expect("open strategy_b_gbdt_v2.json.gz");
     let mut decoder = GzDecoder::new(file);
     let mut raw = String::new();

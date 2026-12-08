@@ -280,8 +280,10 @@ execution:
         let directory = tempfile::tempdir().unwrap();
         let config_path = directory.path().join("config.yaml");
         let grid_path = directory.path().join("grid.yaml");
+        let manifest_dir =
+            std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR set by cargo test");
         let base = std::fs::read_to_string(
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config/backtest/default.yaml"),
+            PathBuf::from(manifest_dir).join("../../config/backtest/default.yaml"),
         )
         .unwrap();
         std::fs::write(&grid_path, GRID).unwrap();

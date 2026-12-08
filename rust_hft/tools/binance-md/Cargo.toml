@@ -10,7 +10,7 @@ description = "Binance low-latency market-data fast-lane runner"
 hft-binance-depth = { path = "../../market-core/binance-depth" }
 hft-core = { package = "hft-core", path = "../../market-core/core" }
 data-adapter-binance = { package = "hft-data-adapter-binance", path = "../../data-pipelines/adapters/adapter-binance" }
-tokio = { workspace = true, features = ["full"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 tokio-tungstenite = { workspace = true }
 futures-util = { workspace = true }
 clap = { workspace = true }

@@ -1059,7 +1059,7 @@ fn self_test() -> Result<()> {
 async fn main() -> Result<()> {
     // reqwest and tokio-tungstenite enable different rustls backends in the workspace;
     // select one provider before the first HTTPS/WebSocket handshake.
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let _ = rustls::crypto::ring::default_provider().install_default();
     tracing_subscriber::fmt()
         .with_env_filter(env::var("RUST_LOG").unwrap_or_else(|_| "info".into()))
         .init();

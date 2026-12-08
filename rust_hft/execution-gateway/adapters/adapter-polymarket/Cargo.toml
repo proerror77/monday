@@ -23,7 +23,7 @@ url = "2"
 
 [dev-dependencies]
 serde_json = { workspace = true }
-tokio = { workspace = true, features = ["full"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 
 [lib]
 name = "execution_adapter_polymarket"
