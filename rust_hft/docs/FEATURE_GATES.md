@@ -40,7 +40,7 @@
 常用构建：
 
 ```bash
-cargo build --manifest-path runtime/Cargo.toml -p hft-live --features "binance,all-strategies,metrics,hft-infra-metrics/http-server"
+cargo build --manifest-path Cargo.toml -p hft-live --features "binance,all-strategies,metrics,hft-infra-metrics/http-server"
 ```
 
 ## 推荐实践
@@ -51,9 +51,9 @@ cargo build --manifest-path runtime/Cargo.toml -p hft-live --features "binance,a
 ## Metrics 使用（示例）
 
 - 仅启用指标收集（不启动 HTTP）：
-  - `cargo check --manifest-path runtime/Cargo.toml -p hft-live --no-default-features --features "binance,metrics"`
+  - `cargo check --manifest-path Cargo.toml -p hft-live --no-default-features --features "binance,metrics"`
 - 启用指标并通过 HTTP 暴露（Axum）：
-  - `cargo check --manifest-path runtime/Cargo.toml -p hft-live --no-default-features --features "binance,metrics,hft-infra-metrics/http-server"`
+  - `cargo check --manifest-path Cargo.toml -p hft-live --no-default-features --features "binance,metrics,hft-infra-metrics/http-server"`
 - Engine 端可观测项（节选）：
   - 直方图：`hft_latency_*_microseconds`（ingestion/aggregation/strategy/risk/execution/end_to_end）
   - 计数器：`hft_orders_*_total`, `hft_intents_dropped_total`, `hft_snapshot_publish_failed_total`

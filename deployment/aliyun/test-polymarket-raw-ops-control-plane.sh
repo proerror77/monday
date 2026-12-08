@@ -7,7 +7,7 @@ set -euo pipefail
 export LC_ALL=C
 SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd)
 readonly SCRIPT_DIR
-readonly RUST_MANIFEST="$SCRIPT_DIR/../../rust_hft/data-pipelines/Cargo.toml"
+readonly RUST_MANIFEST="$SCRIPT_DIR/../../rust_hft/Cargo.toml"
 readonly VERIFY="$SCRIPT_DIR/../../rust_hft/target/debug/polymarket-raw-ops"
 readonly POLICY="$SCRIPT_DIR/polymarket-shadow-gate-policy.jq"
 readonly LEGACY_HEALTH_POLICY="$SCRIPT_DIR/polymarket-legacy-health-policy.jq"

@@ -189,11 +189,11 @@ jobs:
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
-          workspaces: rust_hft/runtime
+          workspaces: rust_hft
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check tracked secrets
-        run: cargo test --manifest-path rust_hft/runtime/Cargo.toml -p hft-infra-secrets --test tracked_secrets_contract --locked -- --nocapture
+        run: cargo test --manifest-path rust_hft/Cargo.toml -p hft-infra-secrets --test tracked_secrets_contract --locked -- --nocapture
 
   # ============================================================================
   # License Compliance
@@ -289,7 +289,7 @@ jobs:
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           workspaces: |
-            rust_hft/runtime
+            rust_hft
           shared-key: strict-runtime-handoff-v1
           save-if: ${{ github.ref == 'refs/heads/main' }}
 

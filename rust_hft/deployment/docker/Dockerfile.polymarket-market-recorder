@@ -17,13 +17,13 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,target=/work/target,sharing=locked \
     printf '%s\n' "$SOURCE_REVISION" | grep -Eq '^[0-9a-f]{40}$' \
-    && if cargo tree --manifest-path data-pipelines/Cargo.toml --locked --no-default-features -p hft-collector --edges normal --prefix none \
+    && if cargo tree --manifest-path Cargo.toml --locked --no-default-features -p hft-collector --edges normal --prefix none \
       | grep -Eq '^(hft-engine |hft-execution-adapter-[a-z-]+ )'; then \
       echo "polymarket-market-recorder must not depend on execution or trading engine crates" >&2; \
       exit 1; \
     fi \
     && MONDAY_SOURCE_REVISION="$SOURCE_REVISION" CARGO_TARGET_DIR=/work/target cargo --config 'build.rustc-wrapper=""' build \
-      --manifest-path data-pipelines/Cargo.toml \
+      --manifest-path Cargo.toml \
       --release \
       --locked \
       --no-default-features \

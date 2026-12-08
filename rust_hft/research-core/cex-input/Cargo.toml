@@ -1,6 +1,6 @@
 [package]
 name = "hft-cex-research-input"
-workspace = "../../shared"
+workspace = "../.."
 version = "0.1.0"
 edition = "2021"
 rust-version.workspace = true

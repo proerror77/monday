@@ -59,36 +59,41 @@ fi
 if jq -e '.packages[] | select((.name | startswith("alpha-")) or .name == "libduckdb-sys" or .name == "duckdb" or .name == "hft-research-ml" or .name == "hft-research-materializer" or .name == "hft-search-kernel" or .name == "hft-research-agent-improvement" or .name == "hft-cex-research-worker" or .name == "hft-cex-search-driver" or .name == "hft-cex-data-preparation" or .name == "hft-research-artifacts" or .name == "hft-research-dispatch-io" or .name == "hft-prepared-market-io" or .name == "hft-research-agent-contracts")' "$work/metadata.json" >/dev/null; then
   echo 'retired Rust CEX research or DuckDB package must not appear in workspace metadata' >&2; exit 1
 fi
-for lockfile in \
+# Wave 5: redundant sub-workspace manifests and lockfiles are consolidated into rust_hft/Cargo.{toml,lock}.
+for retired_sub_ws in \
+  rust_hft/shared/Cargo.toml \
   rust_hft/shared/Cargo.lock \
+  rust_hft/data-pipelines/Cargo.toml \
   rust_hft/data-pipelines/Cargo.lock \
+  rust_hft/runtime/Cargo.toml \
   rust_hft/runtime/Cargo.lock \
   rust_hft/research-core/platform/Cargo.lock; do
-  if grep -Eq '^name = "(libduckdb-sys|duckdb|alpha-harness|alpha-store|alpha-engine|alpha-domain)"$' "$root/$lockfile"; then
-    echo "retired DuckDB or alpha-* package must not appear in $lockfile" >&2; exit 1
+  if [[ -e "$root/$retired_sub_ws" ]]; then
+    echo "retired sub-workspace manifest or lockfile must not exist (Wave 5): $retired_sub_ws" >&2; exit 1
   fi
 done
+if grep -Eq '^name = "(libduckdb-sys|duckdb|alpha-harness|alpha-store|alpha-engine|alpha-domain)"$' "$root/rust_hft/Cargo.lock"; then
+  echo 'retired DuckDB or alpha-* package must not appear in rust_hft/Cargo.lock' >&2; exit 1
+fi
 MONDAY_CARGO_DRY_RUN=1 "$root/rust_hft/scripts/cargo-scoped.sh" check \
   -p hft-data -p hft-cex-research-input -p hft-research-platform -p hft-live --locked >"$work/plan.jsonl"
-jq -se 'length==4 and all(.[]; index("--locked")!=null) and
-  ([.[] | .[3]] | unique | length)==4' "$work/plan.jsonl" >/dev/null
+jq -se 'length==1 and all(.[]; index("--locked")!=null) and
+  (.[0][3] | endswith("/rust_hft/Cargo.toml"))' "$work/plan.jsonl" >/dev/null
 if "$root/rust_hft/scripts/cargo-scoped.sh" check -p missing-package --locked >"$work/rejected" 2>&1; then
   echo 'unknown owner was admitted' >&2; exit 1
 fi
-if "$root/rust_hft/scripts/cargo-scoped.sh" check -p hft-data -p hft-live --features json-simd >"$work/rejected" 2>&1; then
-  echo 'ambiguous cross-workspace feature matrix was admitted' >&2; exit 1
-fi
-cargo tree --manifest-path "$root/rust_hft/shared/Cargo.toml" \
+manifest="$root/rust_hft/Cargo.toml"
+cargo tree --manifest-path "$manifest" \
   -p hft-cex-research-input --locked --edges normal --prefix none >"$work/input.tree"
 if grep -E '^(burn|tract-|ort |sqlx-|axum |reqwest |hft-(collector|research-platform|research-ml|execution-adapter-[a-z-]+) )' "$work/input.tree"; then
   echo 'scientific input pulls database, transport, control, training or execution' >&2; exit 1
 fi
-cargo tree --manifest-path "$root/rust_hft/runtime/Cargo.toml" \
+cargo tree --manifest-path "$manifest" \
   -p hft-backtest --locked --edges normal --prefix none >"$work/backtest.tree"
 if grep -E '^(hft-research-platform |alpha-|hft-research-ml |burn|ort )' "$work/backtest.tree"; then
   echo 'backtest depends on retired research, ML, or control platform crates' >&2; exit 1
 fi
-cargo tree --manifest-path "$root/rust_hft/shared/Cargo.toml" \
+cargo tree --manifest-path "$manifest" \
   -p hft-cex-research-input --features streaming --locked --edges normal --prefix none >"$work/cex-input.tree"
 if grep -E '^(burn|ort |alpha-onnx-evaluator |hft-(infer-onnx|research-ml) )' "$work/cex-input.tree"; then
   echo 'Immutable CEX input readers pull a scientific implementation' >&2; exit 1
@@ -112,52 +117,55 @@ done
 for profile in default release-verification publisher; do
   options=()
   [[ $profile == default ]] || options=(--features "$profile")
-  cargo tree --manifest-path "$root/rust_hft/research-core/platform/Cargo.toml" \
-    -p hft-research-platform "${options[@]}" --locked --edges normal --prefix none >"$work/control.tree"
+  cargo tree --manifest-path "$manifest" \
+    -p hft-research-platform ${options[@]+"${options[@]}"} --locked --edges normal --prefix none >"$work/control.tree"
   if grep -E '^(alpha-(domain|engine|harness|store|onnx-evaluator) |burn|ort |hft-(collector|research-ml|research-agent-improvement|data|backtest|cex-research-worker) |parquet |sqlx-|axum |jsonwebtoken |clickhouse )' "$work/control.tree"; then
     echo 'control pulls scientific domain, acquisition, training, Parquet, SQLx, Axum, JWT, or ClickHouse' >&2; exit 1
   fi
 done
-cargo tree --manifest-path "$root/rust_hft/shared/Cargo.toml" \
+cargo tree --manifest-path "$manifest" \
   -p hft-research-worker-contracts --locked --edges normal --prefix none >"$work/worker-contracts.tree"
 if grep -E '^(alpha-|burn|ort |reqwest |tokio |zip |parquet |sqlx|axum |hft-(collector|data|research-platform|research-worker-io|research-dispatch-io|research-ml|execution-adapter-[a-z-]+) )' "$work/worker-contracts.tree"; then
   echo 'worker contracts import IO, control, science or execution' >&2; exit 1
 fi
-cargo tree --manifest-path "$root/rust_hft/shared/Cargo.toml" \
+cargo tree --manifest-path "$manifest" \
   -p hft-research-worker-io --locked --edges normal --prefix none >"$work/worker-io.tree"
 if grep -E '^(alpha-|burn|ort |parquet |sqlx|axum |hft-(collector|data|research-platform|research-dispatch-io|research-ml|execution-adapter-[a-z-]+) )' "$work/worker-io.tree"; then
   echo 'worker IO imports control, science, acquisition or execution' >&2; exit 1
 fi
-cargo tree --manifest-path "$root/rust_hft/shared/Cargo.toml" \
+cargo tree --manifest-path "$manifest" \
   -p hft-fs-safety --locked --edges normal --prefix none >"$work/fs-safety.tree"
 if grep -E '^(reqwest |zip |tokio |sqlx-|axum |clickhouse |redis |burn|ort )' "$work/fs-safety.tree"; then
   echo 'hft-fs-safety must remain zero-network and zero-async' >&2; exit 1
 fi
-cargo tree --manifest-path "$root/rust_hft/shared/Cargo.toml" \
+cargo tree --manifest-path "$manifest" \
   -p hft-model-runtime --locked --edges normal --prefix none >"$work/model-runtime.tree"
 if grep -E '^(hft-research-manifest |chrono |reqwest |tokio |burn|ort |sqlx-|axum |clickhouse |redis )' "$work/model-runtime.tree"; then
   echo 'hft-model-runtime must remain a pure inference runtime without research manifest schemas' >&2; exit 1
 fi
 for features in formula-strategy,binance full; do
-  cargo tree --manifest-path "$root/rust_hft/runtime/Cargo.toml" -p hft-live \
+  cargo tree --manifest-path "$manifest" -p hft-live \
     --no-default-features --features "$features" --locked --edges normal --prefix none >"$work/live.tree"
-  if grep -E '^(alpha-(domain|engine|store|onnx-evaluator|harness) |burn(-[a-z-]+)? |hft-(collector|foundry-seam|research-manifest|research-platform|research-ml) )' "$work/live.tree"; then
-    echo 'live imports research manifest, foundry seam, control, evaluation or training' >&2; exit 1
+  if grep -E '^(alpha-(domain|engine|store|onnx-evaluator|harness) |burn(-[a-z-]+)? |duckdb |libduckdb-sys |sqlx-|hft-(collector|foundry-seam|research-manifest|research-platform|research-ml) )' "$work/live.tree"; then
+    echo 'live imports research manifest, foundry seam, control, duckdb, sqlx, evaluation or training' >&2; exit 1
   fi
 done
 # Production Dockerfile.trading profile and default hft-runtime must stay free of research manifest, foundry seam, and external DB clients.
-cargo tree --manifest-path "$root/rust_hft/runtime/Cargo.toml" -p hft-live \
+cargo tree --manifest-path "$manifest" -p hft-live \
   --features grpc,polymarket --locked --edges normal --prefix none >"$work/live-prod.tree"
-if grep -E '^(hft-(foundry-seam|research-manifest) |clickhouse |redis |alpha-(domain|engine|store|onnx-evaluator|harness) |burn(-[a-z-]+)? |hft-(collector|research-platform|research-ml) )' "$work/live-prod.tree"; then
-  echo 'production hft-live profile imports foundry seam, research manifest, ClickHouse, Redis, or research stacks' >&2; exit 1
+if grep -E '^(hft-(foundry-seam|research-manifest) |clickhouse |redis |duckdb |libduckdb-sys |sqlx-|alpha-(domain|engine|store|onnx-evaluator|harness) |burn(-[a-z-]+)? |hft-(collector|research-platform|research-ml) )' "$work/live-prod.tree"; then
+  echo 'production hft-live profile imports foundry seam, research manifest, ClickHouse, Redis, DuckDB, SQLx, or research stacks' >&2; exit 1
 fi
-cargo tree --manifest-path "$root/rust_hft/runtime/Cargo.toml" -p hft-runtime \
+cargo tree --manifest-path "$manifest" -p hft-runtime \
   --locked --edges normal --prefix none >"$work/runtime-default.tree"
-if grep -E '^(hft-(foundry-seam|research-manifest) |clickhouse |redis )' "$work/runtime-default.tree"; then
-  echo 'default hft-runtime imports foundry seam, research manifest, ClickHouse, or Redis' >&2; exit 1
+if grep -E '^(hft-(foundry-seam|research-manifest) |clickhouse |redis |duckdb |libduckdb-sys |sqlx-)' "$work/runtime-default.tree"; then
+  echo 'default hft-runtime imports foundry seam, research manifest, ClickHouse, Redis, DuckDB, or SQLx' >&2; exit 1
 fi
-# ADR-0005 & §7.3: no live hot-path crate may ever depend on hft-foundry-seam,
+# ADR-0005 & §7.3: no workspace crate may ever depend on hft-foundry-seam (strict leaf-only),
 # and hft-foundry-seam must remain strictly external (zero engine/execution adapters).
+if jq -e '.packages[] | select(.dependencies[]?.name == "hft-foundry-seam")' "$work/metadata.json" >/dev/null; then
+  echo 'hft-foundry-seam must remain strictly leaf-only with zero workspace dependents (ADR-0005)' >&2; exit 1
+fi
 for hotpath_pkg in \
   hft-engine \
   hft-runtime \
@@ -167,40 +175,39 @@ for hotpath_pkg in \
   hft-execution \
   hft-strategy-formula \
   hft-strategy-probability-reversal; do
-  cargo tree --manifest-path "$root/rust_hft/runtime/Cargo.toml" -p "$hotpath_pkg" \
+  cargo tree --manifest-path "$manifest" -p "$hotpath_pkg" \
     --locked --edges normal --prefix none >"$work/hotpath-${hotpath_pkg}.tree"
   if grep -E '^hft-foundry-seam ' "$work/hotpath-${hotpath_pkg}.tree"; then
     echo "live hot-path crate $hotpath_pkg must never depend on hft-foundry-seam (ADR-0005)" >&2; exit 1
   fi
 done
-cargo tree --manifest-path "$root/rust_hft/runtime/Cargo.toml" -p hft-foundry-seam \
+cargo tree --manifest-path "$manifest" -p hft-foundry-seam \
   --locked --edges normal --prefix none >"$work/foundry-seam.tree"
 if grep -E '^(hft-(live|engine|runtime|execution|execution-adapter-[a-z-]+) |alpha-(domain|engine|harness|store|onnx-evaluator) |burn(-[a-z-]+)? )' "$work/foundry-seam.tree"; then
   echo 'hft-foundry-seam must remain strictly external to hft-live, engine, execution adapters, and alpha-harness' >&2; exit 1
 fi
 # Depth acquisition and book sequencing must not compile the order-loop engine.
-for selection in 'data-pipelines/Cargo.toml hft-collector' 'data-pipelines/Cargo.toml hft-binance-md' 'shared/Cargo.toml hft-binance-depth'; do
-  read -r manifest package <<<"$selection"
-  cargo tree --manifest-path "$root/rust_hft/$manifest" -p "$package" \
+for package in hft-collector hft-binance-md hft-binance-depth; do
+  cargo tree --manifest-path "$manifest" -p "$package" \
     --locked --edges normal --prefix none >"$work/depth.tree"
-  if grep -E '^(hft-engine |alpha-(domain|engine|onnx-evaluator|harness) |burn(-[a-z-]+)? |ort |hft-(research-ml|research-platform|research-materializer|execution-adapter-[a-z-]+) )' "$work/depth.tree"; then
+  if grep -E '^(hft-live |hft-engine |alpha-(domain|engine|onnx-evaluator|harness) |burn(-[a-z-]+)? |ort |duckdb |libduckdb-sys |hft-(research-ml|research-platform|research-materializer|execution-adapter-[a-z-]+) )' "$work/depth.tree"; then
     echo 'depth acquisition imports runtime engine, science or execution authority' >&2; exit 1
   fi
-  if [[ $package == hft-collector ]] && grep -E '^(parquet |clickhouse |hft-(prepared-market-io|research-artifacts) )' "$work/depth.tree"; then
-    echo 'live edge hft-collector must exclude Parquet, ClickHouse, and offline research materializer crates' >&2; exit 1
+  if [[ $package == hft-collector ]] && grep -E '^(parquet |clickhouse |duckdb |libduckdb-sys |hft-(live|prepared-market-io|research-artifacts) )' "$work/depth.tree"; then
+    echo 'live edge hft-collector must exclude Parquet, ClickHouse, DuckDB, hft-live, and offline research materializer crates' >&2; exit 1
   fi
 done
-cargo tree --manifest-path "$root/rust_hft/data-pipelines/Cargo.toml" \
+cargo tree --manifest-path "$manifest" \
   -p hft-data --locked --edges normal --prefix none >"$work/data.tree"
 if grep -E '^(burn|ort |hft-(collector|research-ml|execution-adapter-[a-z-]+) )' "$work/data.tree"; then
   echo 'data protocol library pulls acquisition, training or execution' >&2; exit 1
 fi
-cargo tree --manifest-path "$root/rust_hft/runtime/Cargo.toml" \
+cargo tree --manifest-path "$manifest" \
   -p hft-strategy-probability-reversal --locked --edges normal --prefix none >"$work/probability.tree"
 if grep -E '^(alpha-(domain|engine|harness|store|onnx-evaluator) |burn(-[a-z-]+)? |ort |sqlx-|axum |reqwest |hft-(collector|research-manifest|research-platform|research-ml|execution-adapter-[a-z-]+) )' "$work/probability.tree"; then
   echo 'fixed probability strategy imports research manifest, science, control, transport or execution' >&2; exit 1
 fi
-cargo tree --manifest-path "$root/rust_hft/runtime/Cargo.toml" \
+cargo tree --manifest-path "$manifest" \
   -p hft-strategy-formula --locked --edges normal --prefix none >"$work/formula.tree"
 if grep -E '^(alpha-(domain|engine|harness|store|onnx-evaluator) |burn(-[a-z-]+)? |ort |sqlx-|axum |reqwest |hft-(collector|research-manifest|research-platform|research-ml|execution-adapter-[a-z-]+) )' "$work/formula.tree"; then
   echo 'formula strategy imports research manifest, science, control, transport or execution' >&2; exit 1
@@ -243,7 +250,7 @@ registry.fetch('workspaces').each do |entry|
   end
 end
 
-abort "expected 4 workspaces, found #{checked_workspaces}" unless checked_workspaces == 4
-puts "unified workspace lints and rust-version passed (#{checked_workspaces} workspaces, #{checked_members} members)"
+abort "expected 1 workspace, found #{checked_workspaces}" unless checked_workspaces == 1
+puts "unified workspace lints and rust-version passed (#{checked_workspaces} workspace, #{checked_members} members)"
 RUBY
 printf 'workspace ownership, scoped commands, feature rejection and thin closures passed\n'

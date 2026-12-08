@@ -3,28 +3,48 @@
 ## Rule
 
 Monday is one multi-venue trading system. Directories follow the module that owns
-an interface, not the source repository, exchange brand, deployment host, or
-temporary project name that first introduced the implementation.
+an interface, not an exchange brand, deployment host, or temporary project name.
 
 ## Canonical roots
 
 | Path | Owns | Must not own |
 | --- | --- | --- |
-| `rust_hft/market-core` | Shared market, instrument, order, fill, and runtime interfaces | Venue authentication or wire formats |
-| `rust_hft/data-pipelines` | Acquisition, normalization, live Polymarket market-tape recording, replay, and venue market-data Adapters | Orders or account mutation |
-| `rust_hft/strategy-framework` | Deterministic strategies and typed intent production | Direct venue calls |
-| `rust_hft/risk-control` | Risk, OMS, portfolio truth, and reconciliation policy | LLM or research decisions |
-| `rust_hft/execution-gateway` | Venue execution interfaces and concrete Adapters | Research evaluation |
-| `rust_hft/apps` | Runtime composition and operator entrypoints | Duplicated domain implementations |
-| `rust_hft/deployment` | Venue-neutral runtime images, manifests, and release packaging | Provider-specific host inventory or cloud credentials |
-| `deployment/aliyun` | ECS, ACK, OSS, systemd, release, and health-control assets | Trading decisions or research models |
+| `rust_hft/market-core` | Shared market, depth sequencing, engine, ports, snapshot, integration, and runtime interfaces | Venue authentication or wire formats |
+| `rust_hft/shared` | Pure config, instrument, filesystem safety (`hft-fs-safety`), deterministic model inference (`hft-model-runtime`), and Polymarket tape contracts | Network, database, or execution dependencies |
+| `rust_hft/governance-contracts` | Signed `monday.runtime_bundle.v1`, deployment envelopes, and runtime attribution contracts | Market connectivity or execution adapters |
+| `rust_hft/data-pipelines` | Market-data protocols and concrete venue data Adapters | Orders or account mutation |
+| `rust_hft/strategy-framework` | Deterministic strategies (`formula`, `probability_reversal`) and typed intent production | Direct venue calls |
+| `rust_hft/risk-control` | Risk checks, OMS, portfolio truth, and reconciliation policy | Research or LLM decisions |
+| `rust_hft/execution-gateway` | Venue execution interfaces and concrete execution Adapters | Research evaluation |
+| `rust_hft/infra-services` | Metrics, gRPC control server, and tracked-secrets contract tests | Trading strategy or research state |
+| `rust_hft/apps` | Operator entrypoints (`hft-live`, `hft-backtest`) | Duplicated domain implementations |
+| `rust_hft/tools` | Live edge acquisition (`hft-collector`, `hft-binance-md`) and the external Foundry seam (`hft-foundry-seam`) | Live order-loop engine or execution adapters |
+| `rust_hft/research-core` | Pure research manifests, factor DSL, immutable CEX input codecs, worker wire contracts, and stateless CI release tools (`hft-research-platform`) | Legacy offline search, DuckDB, or PG/CH orchestration |
+| `rust_hft/deployment` | Venue-neutral runtime Dockerfiles and release packaging | Provider-specific host inventory or cloud credentials |
+| `deployment/aliyun` | ECS, OSS, systemd, release, and health-control assets | Trading decisions or research models |
 | `docs/architecture` | Current architecture and ownership contracts | Generated reports or abandoned plans |
 | `docs/reports` | Dated evaluation and operational evidence | Canonical interfaces |
 
-`products/ploy` and the transitional `rust_hft/prediction-markets` workspace are
-retired. Live Polymarket market-tape recording runs in canonical `hft-collector`
-(`polymarket-market-recorder`), and venue connectivity uses Monday's canonical
-data and execution adapters.
+## Retired trees
+
+The following legacy trees are permanently retired and guarded by CI:
+
+- `products/ploy` and `rust_hft/prediction-markets` (Wave 2C): live Polymarket
+  market-tape recording runs in canonical `hft-collector` (`polymarket-market-recorder`),
+  and Polymarket connectivity uses Monday's canonical data and execution adapters.
+- `rust_hft/shared/ontology-schema` (`hft-ontology-schema`, ADR-0005): MDN Foundry
+  (`proerror77/monday-foundry-solution`) is Monday's sole Ontology engine.
+- Paused PG/CH research platform services (`research-orchestrator`, `researchctl`,
+  `research-prepare`, `research-session`, `research-artifact-gateway`,
+  `research-release-capability-broker`, SQL migrations, and foundation templates, Wave 4B).
+- Legacy Rust CEX offline research workspace (`rust_hft/alpha-harness`,
+  `rust_hft/research-core/Cargo.toml`, `ml`, `materializer`, `search-kernel`,
+  `agent-improvement`, `artifacts`, `dispatch-io`, `prepared-market-io`,
+  `agent-contracts`, `data-pipelines/cex-preparation`, `deployment/aliyun/research`,
+  `Dockerfile.research`) and bundled DuckDB (`rust_hft/native/libduckdb-sys`, Wave 4D).
+- Redundant sub-workspace manifests and lockfiles (`shared/Cargo.{toml,lock}`,
+  `data-pipelines/Cargo.{toml,lock}`, `runtime/Cargo.{toml,lock}`,
+  `research-core/platform/Cargo.lock`, Wave 5).
 
 ## Placement decision
 
@@ -45,213 +65,66 @@ names its interface, callers, invariants, failure modes, and owner.
 
 ## Cargo build boundaries
 
-`rust_hft/workspaces.json` registers five functional Cargo workspaces. Each owns a
-lockfile and resolves features independently with Rust 1.98.1 and resolver 2.
-Source paths remain stable. Each package declares exactly one workspace owner.
+`rust_hft/workspaces.json` registers one unified Cargo workspace (`core` ->
+`rust_hft/Cargo.toml`) owning all 46 Rust crates, one `rust_hft/Cargo.lock`,
+Rust 1.98.1 (`rust-version.workspace = true`), resolver 2, unified
+`[workspace.lints]`, and `rust_hft/clippy.toml` wall-clock bans.
 
-| Workspace manifest below `rust_hft` | Responsibility |
+Use `cargo ... --manifest-path rust_hft/Cargo.toml -p <crate> --locked` or
+`rust_hft/scripts/cargo-scoped.sh` for package-scoped checks. Every isolation
+boundary is enforced mechanically on per-package `cargo tree` graphs in
+`.github/scripts/test-rust-workspaces.sh`:
+
+| Boundary | Mechanical invariant |
 | --- | --- |
-| `shared/Cargo.toml` | Shared market, governance, configuration, research contracts, and the frozen V3 Ontology schema (`hft-ontology-schema`, [ADR-0005](ADR-0005-foundry-ontology.md)) |
-| `data-pipelines/Cargo.toml` | Protocols, adapters, acquisition tools (including `polymarket-market-recorder`), and the independent market conversion/import pipeline |
-| `research-core/Cargo.toml` | Scientific search, training, backtest, and Alpha harness |
-| `research-core/platform/Cargo.toml` | Stateless CI research release tools (`research-release-publisher`, `research-release-capability`) and shared Build/admission verification contracts |
-| `runtime/Cargo.toml` | Live composition, strategy runtime, risk, OMS, execution, and gRPC operator control |
-
-Use the owning manifest for feature matrices. `scripts/cargo-scoped.sh` routes
-explicit package lists to their owners. No default command builds all workspaces.
-Cross-domain path dependencies and their contract tests remain explicit.
-
-### Researcher version and evaluation boundaries
-
-`research-core/agent-contracts` declares the shared Cargo owner. It owns immutable
-researcher configuration, bounded ranking proposals, frozen meta-study task and
-resource identities, and signed evaluation/cost receipt wire formats. These are
-data contracts and pure validation, with no database, transport or scientific
-implementation. Receipt JSON carries no authority by itself.
-
-The control platform's `researcher-verification` feature checks independently
-configured evaluator and cost keys, actual receipt bytes, the frozen comparison,
-and a parent/revision condition before changing an in-memory incumbent. Only
-experience ranking may differ in this first implementation. It does not activate
-PG, create a second experiment ledger, authorize a meta run, or prove an executed
-evaluation. Persistent adoption, worker execution and subsequent version
-consumption require their own control/research integration and real evidence.
-The pure verifier accepts only a first Attempt for each frozen Run. Retried or
-uncertain attempts need complete cumulative cost and exposure ledger evidence
-before they can be admitted by a later storage adapter.
-
-`research-core/agent-improvement` belongs to the research owner. Its fixed library
-entry consumes canonical configuration bytes, verifies the complete frozen
-development corpus and query, and applies the selected experience ranking. It
-emits the actual selected context and a configuration-consumption receipt. That
-receipt has no adoption, grant or scientific-result authority. Control imports
-this leaf only in tests; its normal dependency graph excludes the consumer.
-
-Control can prepare those bytes from a verified decision and an actually applied
-in-memory head, then check their full hash against the next Run's configuration
-and query view. This metadata preflight neither reserves nor submits a Run.
-The existing CEX worker configuration whitelist stays closed to this format.
-Active-head storage, qualified corpus export, worker staging and real execution
-still need their own authority adapters and receipts.
-
-Research algorithms remain in the research owner. Control invokes published
-programs through existing Build/Run/Task/Attempt boundaries; it does not import
-`alpha-domain`, `alpha-engine`, fitters or evaluators to make an adoption decision.
+| `hft-live` (production `grpc,polymarket`, `formula-strategy,binance`, `full`) | Excludes `hft-foundry-seam`, `hft-research-manifest`, `hft-research-platform`, `hft-collector`, `clickhouse`, `redis`, `duckdb`, `libduckdb-sys`, `sqlx-*`, `alpha-*`, and `burn*` |
+| `hft-runtime` (default) | Excludes `hft-foundry-seam`, `hft-research-manifest`, `clickhouse`, `redis`, `duckdb`, `libduckdb-sys`, and `sqlx-*` |
+| Live hot-path crates (`hft-engine`, `hft-runtime`, `hft-risk`, `hft-oms-core`, `hft-portfolio-core`, `hft-execution`, `hft-strategy-*`) | Never depend on `hft-foundry-seam` (ADR-0005) |
+| `hft-foundry-seam` (`monday-export-manifests`, `monday-executor`, `monday-bundle-sign`) | Strict leaf crate with zero workspace dependents; excludes `hft-live`, `hft-engine`, `hft-runtime`, `hft-execution`, and all execution adapters |
+| `hft-collector` (live edge acquisition) | Excludes `parquet`, `clickhouse`, `duckdb`, `libduckdb-sys`, `hft-live`, `hft-engine`, `hft-research-platform`, and execution adapters |
+| `hft-fs-safety` | Zero network, zero async (`reqwest`, `tokio`, `sqlx-*`, `axum`, `clickhouse`, `redis` excluded) |
+| `hft-model-runtime` | Pure inference runtime without `hft-research-manifest`, `chrono`, network, or database crates |
+| `hft-research-platform` (stateless CI release tools) | Excludes acquisition, training, Parquet, SQLx, Axum, JWT, and ClickHouse |
+| Structural ratchets (`.github/scripts/check-structural-ratchets.sh`) | `0` `#[allow(clippy::too_many_arguments)]` across the entire workspace; bans comment banners and commented-out `use` lines; verifies `rust_hft/clippy.toml` wall-clock bans |
 
 ### Market data and execution selection
 
 Venue ownership does not combine quote transport with account mutation.
-`hft-live` exposes separate `*-data` and `*-execution` features for its Binance,
-Binance Prediction, Bitget, Bybit, and Polymarket adapters.
-The existing venue feature selects both. Build with `--no-default-features`
-when selecting a single function; defaults include Bitget execution.
+`hft-live` exposes separate `*-data` and `*-execution` features for Binance,
+Binance Prediction, Bitget, Bybit, and Polymarket adapters. Build with
+`--no-default-features` when selecting a single function; defaults include
+Bitget execution.
 
 | Function | Interface | Required behavior |
 | --- | --- | --- |
 | Quotes and depth | `hft-ports::MarketStream` | Data-only builds exclude concrete execution adapters; `quotes_only` prevents execution workers |
 | Venue orders and account reports | `hft-ports::ExecutionClient` | Execution-only registration does not require the same venue's data adapter; canonical fresh quote and account checks still apply |
-| Risk, OMS and reconciliation | `risk-control` and the canonical engine | Every accepted intent uses the existing shared order envelope and account authority |
+| Risk, OMS and reconciliation | `risk-control` and `hft-engine` | Every accepted intent uses the shared order envelope and account authority |
 
 An execution feature only includes an implementation. Signed admission,
-runtime-owned policy and Paper/Shadow/Live gates determine its authority.
-The explicitly configured in-process simulator remains available to replay;
-it does not create another venue execution path.
-
-The shared owner includes `hft-cex-research-input`: immutable CEX DataView contracts,
-bounded binary decoding, and verified batch reuse. Backtest and control consume
-this crate directly. SQL plans and HTTPS acquisition remain in the control
-implementation; the input crate has no database or provider dependency.
-Frozen feature-matrix and OHLCV trace contracts, their point-in-time validation,
-and content-addressed feature import also belong to this input crate. Collector
-and scientific workers use that single implementation. Network acquisition and
-inventory discovery remain in collector and the operator feature.
-Prediction event/settlement inputs remain in their prediction owner. A shared
-Cargo owner does not make CEX time-horizon labels valid for event settlement.
-
-The explicit `feature-jsonl` input feature owns the existing PIT JSONL types,
-validation and IO. Materializers and CEX consumers use this single implementation.
-It preserves historical v2 reads, v3 writes, byte identity and PIT clocks.
-The feature does not include acquisition, providers or database dependencies.
-The CEX worker retains the shared app, store, data protocols and worker
-verification/IO crates. Its normal graph excludes collector telemetry,
-acquisition adapters, the control application and cluster dispatch.
-
-`hft-prepared-market-io` is the shared owner of bounded numerical Parquet IO.
-Its feature/target shard writers and `FeatureParquetReader`/`TargetParquetReader`
-serve the data-service producer and CEX streaming consumers. The original codec
-has one implementation; `hft-research-manifest` retains pure request, receipt,
-coverage, hash and format-limit contracts. Pure manifest, governance and runtime
-consumers do not import Parquet. The `market-parquet` feature explicitly includes
-this IO dependency. Streaming-only GP consumers exclude Parquet and this IO
-dependency.
-
-The build boundary does not grant product or execution authority. Existing
-`ploy-*` names remain compatibility identifiers. New packages use functional
-Monday names. Legacy prediction risk and execution contracts remain migration
-debt; they cannot gain another concrete venue adapter.
-
-## Research product boundaries
-
-`hft-research-artifacts` is a shared crate for bounded input transport, safe
-filesystem outputs, and immutable result publication. It has no acquisition,
-model, market-specific task, database, or execution dependency.
-
-Offline Rust prediction-market research (`ploy-research`,
-`hft-prediction-research-worker`, `hft-prediction-research-operator`,
-`ploy-feed-loaders`, SQL migrations, and `Dockerfile.prediction-research`) and
-the transitional `rust_hft/prediction-markets` workspace are retired. Live
-Polymarket market-tape recording runs in canonical `hft-collector`
-(`polymarket-market-recorder`), and offline prediction research uses
-Python/PyTorch ([ADR-0006](ADR-0006-python-allowed.md)).
-
-The product catalog publishes CEX `research-runner` and CEX
-`campaign-cycle-controller` independently. Each image contains only its catalog
-programs. Operator hosts supply the existing cluster client and explicit
-context; scientific Jobs do not receive cluster credentials.
-
-`hft-research-dispatch-io` owns shared cluster operations. Pure immutable object
-URL identity belongs to `hft-research-artifacts`, so workers can validate object
-bindings without importing cluster operations. Dispatch imports no venue,
-scientific model, scheduler, database, risk or execution crate. CEX Campaign and
-holdout object bindings remain CEX-owned.
-The CEX harness contains no Prediction command or Prediction-owned dependency.
-
-`hft-research-worker-contracts` owns the shared task, lease, Run, native admission
-and result wire identities, including their strict receiver validation. It has
-no transport, database or scheduler dependency. `hft-research-worker-io` owns
-bounded archive verification, private configuration staging and the existing
-Attempt-scoped HTTPS artifact writer. It consumes those contracts directly.
-The control platform owns signature issuance, PG import, Task state transitions,
-checkpoint staging and provider clients. Both consumers use the single contract
-implementation; the platform does not export compatibility aliases.
-
-`alpha-engine` selects the persistent search kernel and LLM proposals separately.
-The `kernel` feature includes the original budgeted search implementation. The
-`llm` feature includes the original HTTP proposal and failure-critic client.
-The diagnostic CEX harness explicitly enables both; deterministic search callers
-can select `kernel` without including the LLM client in their normal dependency
-graph. Build tools retain their own transport dependencies.
-
-The harness's default `operator` feature includes that LLM client and the
-operator CLI, legacy loop controller, prepared-input verification and approval commands.
-`hft-cex-research-worker` disables defaults and selects only `scientific`.
-It retains `kernel` and `fitting`, frozen input checks, native Campaign execution,
-independent final evaluation and result readback. Governance handoff helpers
-remain available to scientific tests, without entering the worker's normal graph.
-The worker still consumes shared application and scientific store code.
-Its normal graph excludes collector, ClickHouse, venue acquisition adapters and
-the control platform application. Native signature, lease, budget and result
-bindings are verified through the shared worker contracts and IO.
-Cluster submission, controller and operator entrypoints compile only for the
-operator or its tests. The worker retains pure Job rendering and execution
-binding verification, while its normal graph excludes cluster IO.
-Representation identities still bind their input algorithms and materializer
-sources. Removing unrelated application dependencies does not remove that
-scientific provenance or prevent those inputs from invalidating a build.
-`hft-cex-data-preparation` belongs to the data workspace and builds
-`monday-cex-prepare`. It owns archive selection, frozen inventory creation,
-materializer process limits, and immutable preparation output. Its normal graph
-excludes the research engine, dispatch and control platform. The operator normal
-graph excludes collector, ClickHouse and venue acquisition adapters.
-
-Shared `cex-input` inventory and preparation modules verify the original request,
-selection, inventory, receipt and output bytes. They do not acquire data or launch
-processes. Materialization codecs and market source verification also live there.
-`research-manifest` owns the canonical Binance market and ordered source digest.
-The producer and controller use these single implementations.
-
-Controller `start` and Study handoff consume independently completed preparation.
-Missing or invalid evidence produces `needs_preparation` before child dispatch.
-The controller image excludes materializers and their entrypoint. Existing data
-Jobs temporarily use `research-runner`, which includes a separately compiled
-preparation program. An independent data OCI product and actual deployment
-migration remain held. The shared legacy image still couples product rebuilds.
-
-The published operator and worker use separate build recipes. A combined Cargo
-package selection unifies their features and does not verify this boundary.
+runtime-owned policy, and Paper/Shadow/Live gates determine its authority.
 
 ## Runtime strategy handoff
 
 `rust_hft/governance-contracts` owns the fixed `monday.runtime_bundle.v1`
-artifact and signed runtime attribution schema. `alpha-domain` validates complete
-scientific evidence and projects executable Formula, `ProbabilityReversal`, CEX
-four-stage, and `FrozenModel` payloads (plus read-only historical
-`RuntimeArtifact::Onnx` wire tags, which `hft-live` fail-closed rejects because
-ONNX runtime activation was retired in `#1451`). `hft-live` consumes that
-projection; its normal and full graphs reject research domain, evaluation, store
-and training. Scientific fixtures are explicit dev-only consumers.
+artifact and signed runtime attribution schema. `hft-foundry-seam` bridges
+Monday Ontology V2 (`proerror77/monday-foundry-solution`) and ADR-0006 Python
+research workflows to Monday via three external binaries:
 
-The scientific promotion remains immutable audit evidence. Its hash is
-`source_bundle_hash`; the runtime projection has its own `bundle_hash`. The signed
-envelope and exact operator approval must bind the runtime hash. Old scientific
-handoff files cannot activate the new intake. Historical DB records remain
-readable; there is no compatibility fallback.
+- `monday-export-manifests`: exports content-addressed data/manifest metadata.
+- `monday-executor`: executes bounded offline replay via `hft-backtest` seams.
+- `monday-bundle-sign`: signs `monday.runtime_bundle.v1` handoff envelopes.
+
+`hft-live` consumes only signed `monday.runtime_bundle.v1` payloads (Formula,
+`ProbabilityReversal`, and `FrozenModel`); it fail-closed rejects historical
+`RuntimeArtifact::Onnx` tags (retired in `#1451`) and never imports Foundry,
+ClickHouse, Redis, DuckDB, or research tools.
 
 ## Enforced invariants
 
-- `products/ploy` must not exist.
+- `products/ploy`, `rust_hft/prediction-markets`, `rust_hft/alpha-harness`,
+  `rust_hft/research-core/Cargo.toml`, `rust_hft/native/libduckdb-sys`, and
+  `deployment/aliyun/research` must not exist.
 - Monday owns both Polymarket market-data and execution Adapters.
-- Prediction research has no direct order, wallet, cancel, or reconciliation path.
+- Research and Foundry have no direct order, wallet, cancel, or reconciliation path.
 - Only `rust_hft/risk-control` and `rust_hft/execution-gateway` own live account mutation.
-- Legacy prediction-market deployment and infrastructure trees remain historical
-  until a separately reviewed migration moves an asset into active Monday operations.

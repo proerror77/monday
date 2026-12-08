@@ -7,10 +7,16 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 result=0
 while IFS=$'\t' read -r id manifest; do
-  directory=${manifest%/Cargo.toml}
+  if [[ $manifest == Cargo.toml ]]; then
+    directory=.
+    lockfile=Cargo.lock
+  else
+    directory=${manifest%/Cargo.toml}
+    lockfile="$directory/Cargo.lock"
+  fi
   case "$mode" in
     audit)
-      if ! (cd "$root" && cargo audit --file "$directory/Cargo.lock" --json) >"$work/$id.json"; then result=1; fi
+      if ! (cd "$root" && cargo audit --file "$lockfile" --json) >"$work/$id.json"; then result=1; fi
       jq -e '.vulnerabilities.list | arrays' "$work/$id.json" >/dev/null
       ;;
     license) (cd "$root/$directory" && cargo license --json) >"$work/$id.json" ;;

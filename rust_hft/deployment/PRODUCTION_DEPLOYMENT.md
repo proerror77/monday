@@ -58,8 +58,8 @@ The mounted secret key is referenced by `--deployment-feedback-signing-key`; `--
 From the repository root:
 
 ```bash
-cargo test --manifest-path rust_hft/runtime/Cargo.toml -p hft-infra-secrets --test tracked_secrets_contract --locked -- --nocapture
-cargo test --manifest-path rust_hft/runtime/Cargo.toml -p hft-live --no-default-features --test deployment_artifacts --locked
+cargo test --manifest-path rust_hft/Cargo.toml -p hft-infra-secrets --test tracked_secrets_contract --locked -- --nocapture
+cargo test --manifest-path rust_hft/Cargo.toml -p hft-live --no-default-features --test deployment_artifacts --locked
 ```
 
 These checks validate the canonical runtime configuration and Docker image contracts without contacting a trading venue. They do not prove that external secrets, accounts, exchange permissions, or host mounts are correct.

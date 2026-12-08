@@ -1,5 +1,5 @@
 [package]
-workspace = "../../runtime"
+workspace = "../.."
 name = "hft-portfolio-core"
 version = "0.1.0"
 edition = "2021"

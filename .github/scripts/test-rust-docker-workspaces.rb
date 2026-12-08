@@ -146,7 +146,7 @@ if ARGV == ['--self-test']
   source = File.read(File.join(ROOT, path))
   mutations = {
     'old copy path' => source.sub('CARGO_TARGET_DIR=/work/target', 'CARGO_TARGET_DIR=/work/runtime/target'),
-    'implicit owner' => source.sub('--manifest-path runtime/Cargo.toml', ''),
+    'implicit owner' => source.sub('--manifest-path Cargo.toml', ''),
     'missing builder jq' => source.sub("cargo --config 'build.rustc-wrapper=\"\"' build", './scripts/cargo-scoped.sh build')
   }
   mutations.each do |name, changed|

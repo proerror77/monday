@@ -38,9 +38,7 @@ begin
   coverage = ENV.fetch('MONDAY_CI_CACHE_COVERAGE')
   abort 'invalid native or coverage digest' unless [native, coverage].all? { |value| value.match?(/\A[0-9a-f]{64}\z/) }
   registry = JSON.parse(File.read("#{root}/rust_hft/workspaces.json"))
-  admitted = {'shared' => 'shared/Cargo.toml', 'data' => 'data-pipelines/Cargo.toml',
-    'control' => 'research-core/platform/Cargo.toml',
-    'runtime' => 'runtime/Cargo.toml'}
+  admitted = {'core' => 'Cargo.toml'}
   owners = registry.fetch('workspaces')
   abort 'unadmitted workspace registry' unless registry['schema'] == 'monday.cargo_workspaces.v1' &&
     owners.is_a?(Array) && owners.length == admitted.length &&
@@ -70,7 +68,7 @@ begin
     end
     # Bind custom profiles, inheritance, package overrides and build overrides.
     profiles[manifest] = parsed.fetch('profile', {})
-    targets << if manifest == 'data-pipelines/Cargo.toml'
+    targets << if manifest == 'Cargo.toml' || manifest == 'data-pipelines/Cargo.toml'
       "#{root}/rust_hft/target/debug"
     else
       "#{root}/rust_hft/#{File.dirname(manifest)}/target/debug"
@@ -199,7 +197,7 @@ fi
 [[ ${MONDAY_CARGO_TARGET_LAYOUT:?layout required} == owning-workspace-v1 ]]
 manifests=$(jq -er '.workspaces[].manifest' "$root/rust_hft/workspaces.json")
 while IFS= read -r manifest; do
-  [[ $manifest =~ ^([a-z-]+/)+Cargo\.toml$ ]]
+  [[ $manifest =~ ^([a-z-]+/)*Cargo\.toml$ ]]
   # Metadata only. Match cache discovery without compiling a feature union.
   cargo metadata --manifest-path "$root/rust_hft/$manifest" \
     --locked --all-features --format-version 1 >>"$work/metadata.jsonl"
@@ -217,8 +215,8 @@ names = JSON.parse(File.read(names_file)).flat_map { |n| [n, n.tr('-', '_'), "li
 external = JSON.parse(File.read(external_file)).flat_map { |n| [n, n.tr('-', '_'), "lib#{n.tr('-', '_')}"] }.uniq
 manifests = JSON.parse(File.read("#{root}/rust_hft/workspaces.json")).fetch('workspaces').map { |w| w.fetch('manifest') }
 targets = manifests.map do |manifest|
-  abort 'unadmitted CI cache owner' unless manifest.match?(%r{\A(?:[a-z-]+/)+Cargo\.toml\z})
-  manifest == 'data-pipelines/Cargo.toml' ? "#{root}/rust_hft/target" : "#{root}/rust_hft/#{File.dirname(manifest)}/target"
+  abort 'unadmitted CI cache owner' unless manifest.match?(%r{\A(?:[a-z-]+/)*Cargo\.toml\z})
+  manifest == 'Cargo.toml' || manifest == 'data-pipelines/Cargo.toml' ? "#{root}/rust_hft/target" : "#{root}/rust_hft/#{File.dirname(manifest)}/target"
 end
 abort 'CI cache targets overlap' unless targets.uniq == targets && targets.none? { |p| targets.any? { |q| p != q && p.start_with?("#{q}/") } }
 targets.each do |target|

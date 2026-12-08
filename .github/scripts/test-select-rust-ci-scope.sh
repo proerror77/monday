@@ -129,7 +129,7 @@ repo = File.join(tmp, 'publisher-repo')
 FileUtils.mkdir_p(repo)
 PUBLISHER_REPO = repo
 platform = 'rust_hft/research-core/platform/Cargo.toml'
-lock = 'rust_hft/research-core/platform/Cargo.lock'
+lock = 'rust_hft/Cargo.lock'
 lib = 'rust_hft/research-core/platform/src/lib.rs'
 source = 'rust_hft/research-core/platform/src/release_oss.rs'
 shared_source = 'rust_hft/research-core/platform/src/build_objects.rs'
@@ -232,8 +232,8 @@ end
   plan.call('manifest-only', full, {platform => changed_manifest}, 'publisher', event: event)
   plan.call('lock-only', full, {lock => current[lock].sub(xml_checksum, 'f' * 64)}, 'publisher', event: event)
   {
-    'profile' => current[platform].sub('lto = "thin"', 'lto = false'),
-    'resolver' => current[platform].sub('resolver = "2"', 'resolver = "3"'),
+    'profile' => current[platform] + "\n[profile.release]\nlto = false\n",
+    'resolver' => current[platform] + "\n[workspace]\nresolver = \"3\"\n",
     'shared-dependency' => current[platform].sub('anyhow = "1"', 'anyhow = "1.0.99"'),
     'shared-feature' => current[platform].sub('default = []', 'default = ["publisher"]'),
     'publisher-edge' => current[platform].sub('"dep:roxmltree", ', '"dep:roxmltree", "gateway", '),
@@ -268,7 +268,7 @@ end
   plan.call('workspace-alias-publisher', full, {source => current[source] + "// edit\n", 'rust_hft/Cargo.toml' => workspace_alias, consumer => aliased_consumer}, 'broad', event: event, selected_paths: [source])
   aliased_consumer = current[consumer].sub(/^hft-research-platform = .*$/, 'platform-client = { workspace = true }').sub("[features]\n", "[features]\npublisher-client = [\"platform-client?/publisher\"]\n")
   plan.call('workspace-alias-feature-publisher', full, {source => current[source] + "// edit\n", 'rust_hft/Cargo.toml' => workspace_alias, consumer => aliased_consumer}, 'broad', event: event, selected_paths: [source])
-  plan.call('shared-profile-with-source', full, {source => current[source] + "// edit\n", platform => current[platform].sub('lto = "thin"', 'lto = false')}, 'broad', event: event, selected_paths: [source])
+  plan.call('shared-profile-with-source', full, {source => current[source] + "// edit\n", platform => current[platform] + "\n[profile.release]\nlto = false\n"}, 'broad', event: event, selected_paths: [source])
   plan.call('recipe-feature', full, {source => current[source] + "// edit\n", tools_recipe => current[tools_recipe].sub('"features": "publisher"', '"features": "control"')}, 'broad', event: event, selected_paths: [source])
   plan.call('shared-source', full, {source => current[source] + "// edit\n", 'rust_hft/research-core/platform/src/build.rs' => "// shared build change\n"}, 'broad', event: event)
   plan.call('no-base', full, {platform => changed_manifest}, 'broad', event: event, supplied_base: false)

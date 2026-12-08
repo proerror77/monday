@@ -246,7 +246,7 @@ jobs:
       - name: Restore release tool dependencies
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
-          workspaces: rust_hft/research-core/platform -> target/release-tools
+          workspaces: rust_hft -> target/release-tools
           shared-key: research-release-tools-1.98.1-bookworm-v1
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build and verify immutable release tools
@@ -283,7 +283,7 @@ jobs:
           jq -e 'all(.workspaces[]; .id != "prediction" and .manifest != "prediction-markets/Cargo.toml" and .id != "research" and .manifest != "research-core/Cargo.toml")' \
             rust_hft/workspaces.json >/dev/null
           dockerfile=rust_hft/deployment/docker/Dockerfile.polymarket-market-recorder
-          grep -Fq -- '--manifest-path data-pipelines/Cargo.toml' "$dockerfile"
+          grep -Fq -- '--manifest-path Cargo.toml' "$dockerfile"
           grep -Fq -- '-p hft-collector' "$dockerfile"
           grep -Fq -- '--bin polymarket-market-recorder' "$dockerfile"
           if grep -Eq 'prediction-markets|ploy-' "$dockerfile"; then

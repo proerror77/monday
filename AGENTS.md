@@ -2,10 +2,10 @@
 
 ## Authority
 
-- Monday is one multi-venue system: acquisition (`rust_hft/tools/collector`), replay (`rust_hft/apps/backtest`), foundry seam (`rust_hft/tools/foundry-seam`), prediction adapters (`rust_hft/data-pipelines`, `rust_hft/execution-gateway`), and runtime/risk/execution (`rust_hft/apps/live`, `rust_hft/risk-control`, `rust_hft/execution-gateway`). The legacy Rust CEX offline research workspace (`rust_hft/alpha-harness` + `rust_hft/research-core/Cargo.toml`) and bundled DuckDB (`libduckdb-sys`) are retired.
-- Research emits typed candidates and signed envelopes only; it never imports execution adapters, broadcasts transactions, submits orders, changes risk limits, or resumes a paused runtime (enforced by [test-rust-workspaces.sh](.github/scripts/test-rust-workspaces.sh)).
+- Monday is one multi-venue system in a single unified Rust workspace (`rust_hft/Cargo.toml`, 46 crates): acquisition (`rust_hft/tools/collector`), replay (`rust_hft/apps/backtest`), foundry seam (`rust_hft/tools/foundry-seam` bridging to `proerror77/monday-foundry-solution`), prediction adapters (`rust_hft/data-pipelines`, `rust_hft/execution-gateway`), stateless release tools (`rust_hft/research-core/platform`), and runtime/risk/execution (`rust_hft/apps/live`, `rust_hft/risk-control`, `rust_hft/execution-gateway`). The legacy `rust_hft/prediction-markets` workspace, `rust_hft/alpha-harness` + `rust_hft/research-core/Cargo.toml`, bundled DuckDB (`libduckdb-sys`), and paused PG/CH control-plane platform are retired.
+- Research emits typed candidates and signed envelopes only; it never imports execution adapters, broadcasts transactions, submits orders, changes risk limits, or resumes a paused runtime. Hot-path isolation (`hft-live` excludes `hft-foundry-seam`, ClickHouse, Redis, DuckDB, SQLx, and research crates; `hft-foundry-seam` stays leaf-only) is enforced mechanically by [test-rust-workspaces.sh](.github/scripts/test-rust-workspaces.sh), [check-structural-ratchets.sh](.github/scripts/check-structural-ratchets.sh), and `rust_hft/clippy.toml`.
 - Live stays disabled until a reviewed runtime contract proves every gate; `LiveSmall` enforces envelope order-size and slippage limits on every order path.
-- Production CEX research seam: `mission campaign-freeze` -> `mission campaign-finalize` -> `mission dispatch submit` -> generated `mission campaign-execute`. Direct `mission execute`, `mission run`, and `loop run` are diagnostic only.
+- Research and Ontology V2 run outside the live hot path in `proerror77/monday-foundry-solution` (ADR-0005) and Python/Rust workflows ([ADR-0006](docs/architecture/ADR-0006-python-allowed.md)), crossing into Monday only via `hft-foundry-seam` (`monday-export-manifests`, `monday-executor`, `monday-bundle-sign`) and signed `monday.runtime_bundle.v1` envelopes.
 - Production code may use Rust or Python ([ADR-0006](docs/architecture/ADR-0006-python-allowed.md)); venues share market-data, order, and risk seams.
 - Standing authorization covers assigned tasks across turns/sessions (code, validation, PR/CI, merge, publication, bounded research, deployment/cutover, task cleanup, readback) within goal, budgets, and exclusions. Never re-ask at stage transitions; never bypass grants, revocations, holdout isolation, or trading gates.
 - Follow nearest nested `AGENTS.md` (`CLAUDE.md` delegates here). Explicit user instructions take precedence; skills grant no extra authority.
@@ -45,7 +45,7 @@
 
 ## Focused validation
 
-- Start with the fastest disproving check (<15 min) in the owning workspace (`cargo test -p <crate> --locked <filter>`, scoped Clippy; `cargo metadata --locked --no-deps` only on workspace-graph changes). Reuse caches.
+- Start with the fastest disproving check (<15 min) in the unified workspace (`cargo test --manifest-path rust_hft/Cargo.toml -p <crate> --locked <filter>`, scoped Clippy; `cargo metadata --manifest-path rust_hft/Cargo.toml --locked --no-deps` on graph changes). Reuse caches.
 - For docs, workflow, or shell edits, run `git diff --check`, [check-docs-hygiene.sh](.github/scripts/check-docs-hygiene.sh), and the closest contract test.
 - CI planning, cancellation, and gating are enforced by [select-rust-ci-scope.sh](.github/scripts/select-rust-ci-scope.sh) and [ci.yml](.github/workflows/ci.yml).
 - Track outcome, source identity, completed checks, pending op IDs, and next step across sessions. Reattach pending remote ops by ID, reuse valid checks on unchanged inputs, and stop after 3 identical failures with unchanged inputs until cause changes.

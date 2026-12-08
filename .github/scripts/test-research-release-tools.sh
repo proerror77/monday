@@ -48,7 +48,7 @@ raise 'manual fixture pack failed' unless system('ruby', bundle, 'pack-tools', F
   when 'workflow' then data['workflow_path'] = '.github/workflows/ci.yml'
   when 'profile' then data['profile'] = 'dev'
   when 'compiler' then data['build_inputs']['compiler']['rustc_sha256'] = 'not a hash'
-  when 'lock' then data['build_inputs']['inputs']['rust_hft/research-core/platform/Cargo.lock'] = 'f'*64
+  when 'lock' then data['build_inputs']['inputs']['rust_hft/Cargo.lock'] = 'f'*64
   when 'recipe' then data['build_inputs']['recipe']['features'] = 'control'
   when 'hash' then File.write(first, 'tampered executable')
   when 'missing' then File.unlink(first)

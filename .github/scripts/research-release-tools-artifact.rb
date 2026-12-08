@@ -13,8 +13,9 @@ INPUTS = %w[
   .github/scripts/research-release-tools-artifact.rb
   .github/scripts/research-release-bundle.rb
   .github/scripts/research-release-source-sha.sh
+  rust_hft/Cargo.toml
+  rust_hft/Cargo.lock
   rust_hft/research-core/platform/Cargo.toml
-  rust_hft/research-core/platform/Cargo.lock
 ].freeze
 
 def check(value, message)
@@ -43,7 +44,7 @@ end
 def build_inputs_valid(inputs, workflow)
   check(RECIPE == {
     'schema' => 'monday.research-release-tools-recipe.v1',
-    'manifest' => 'rust_hft/research-core/platform/Cargo.toml',
+    'manifest' => 'rust_hft/Cargo.toml',
     'package' => 'hft-research-platform', 'features' => 'publisher',
     'default_features' => false, 'profile' => 'release',
     'target' => 'x86_64-unknown-linux-gnu',

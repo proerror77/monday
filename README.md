@@ -6,40 +6,23 @@ Multi-venue system for governed market-data acquisition, immutable replay, quant
 
 This repository is locally production-gated for governed research plus signed **Paper** and **Shadow** activation. It is not approved for real-money autonomous trading. `LiveSmall` runtime activation remains fail-closed until real-venue reconciliation, reduce-only exit, order-size, and slippage acceptance tests are complete.
 
-## Research Entry Contract
+## Research & Ontology Boundary
 
-CEX cloud research uses `mission campaign-freeze` → `mission campaign-finalize`
-→ `mission dispatch submit` → the generated `mission campaign-execute` Job.
-The Campaign binds immutable inputs, source/image identities, admitted plans,
-and a finite trial budget. Each round produces a pre-holdout result; the
-Campaign selects one deterministic winner or records a negative outcome.
-Settlement and independent artifact readback complete that research attempt.
-The [Campaign workflow](docs/research/CAMPAIGN_WORKFLOW.md) coordinates bounded
-comparisons and recovery through this same entrypoint.
+Legacy offline Rust research workspaces (`rust_hft/prediction-markets`,
+`rust_hft/alpha-harness`, `rust_hft/research-core/Cargo.toml`), bundled DuckDB
+(`libduckdb-sys`), and the paused PG/CH control-plane platform are retired.
+Ontology V2 lives in `proerror77/monday-foundry-solution` ([ADR-0005](docs/architecture/ADR-0005-foundry-ontology.md))
+and offline research uses Python/Rust workflows ([ADR-0006](docs/architecture/ADR-0006-python-allowed.md)).
+Monday connects across that boundary strictly through the external leaf crate
+`hft-foundry-seam` (`monday-export-manifests`, `monday-executor`,
+`monday-bundle-sign`) and deterministic replay (`hft-backtest`).
 
-A supervised Campaign does not open the sealed holdout. Closed-family final evaluation
-requires its own grant, independent selection/replay and a single-use holdout
-claim. Promotion and signed runtime intake remain separate evidence and authority boundaries.
-
-The legacy Rust CEX offline research workspace (`rust_hft/alpha-harness`, `rust_hft/research-core/Cargo.toml`)
-and bundled DuckDB (`libduckdb-sys`) are retired. Governed research now connects through
-`hft-foundry-seam` (`monday-export-manifests`, `monday-executor`, `monday-bundle-sign`) and
-independent replay (`hft-backtest`).
-
-The repository provides durable research coordinators and CLIs. External event
-routing is a separate responsibility. LLMs never receive order, credential,
-wallet, risk-increase, resume, or artifact-loading authority.
-
-The new [research foundation](docs/architecture/RESEARCH_FOUNDATION.md) separates
-Build, Run, Session and compute Attempts with PG/CH contracts. It defaults to
-paused and is not a production Campaign or ledger cutover. Its implementation
-and pending worker/provider acceptance are documented separately.
-
-Cargo builds have four independent functional workspaces and lockfiles. The
-[workspace registry](rust_hft/workspaces.json) selects shared, data, control,
-and runtime owners. Use an owning manifest or
-`rust_hft/scripts/cargo-scoped.sh` with explicit packages. See the
-[repository layout](docs/architecture/REPOSITORY_LAYOUT.md) for dependencies.
+Cargo builds use one unified core workspace (`rust_hft/Cargo.toml` + `rust_hft/Cargo.lock`,
+46 crates, Rust 1.98.1), registered as `core` in the
+[workspace registry](rust_hft/workspaces.json). Crate isolation and hot-path
+boundaries are enforced mechanically on per-package dependency trees by
+[test-rust-workspaces.sh](.github/scripts/test-rust-workspaces.sh). See the
+[repository layout](docs/architecture/REPOSITORY_LAYOUT.md) for boundaries.
 
 ## Capability Truth
 
@@ -88,26 +71,27 @@ Run the affected checks from the repository root. Each example names the
 package's owning workspace; the list is not a required suite for every change.
 
 ```bash
-cargo test --manifest-path rust_hft/data-pipelines/Cargo.toml --locked -p hft-collector
-cargo test --manifest-path rust_hft/runtime/Cargo.toml --locked -p hft-backtest -p hft-foundry-seam
-cargo clippy --manifest-path rust_hft/data-pipelines/Cargo.toml --locked -p hft-collector --all-targets --features collector-binance --no-deps -- -D warnings
-cargo test --manifest-path rust_hft/runtime/Cargo.toml --locked -p hft-live --no-default-features --features formula-strategy,binance --test deployment_envelope
-cargo test --manifest-path rust_hft/runtime/Cargo.toml --locked -p hft-execution-adapter-binance-prediction
-cargo test --manifest-path rust_hft/runtime/Cargo.toml --locked -p hft-runtime --features binance-prediction
-cargo test --manifest-path rust_hft/runtime/Cargo.toml --locked -p hft-live --no-default-features --features formula-strategy,bitget --test deployment_artifacts
-cargo test --manifest-path rust_hft/runtime/Cargo.toml --locked -p hft-infra-secrets --test tracked_secrets_contract -- --nocapture
-cargo test --manifest-path rust_hft/runtime/Cargo.toml --locked -p hft-live --no-default-features --test deployment_artifacts
+cargo test --manifest-path rust_hft/Cargo.toml --locked -p hft-collector
+cargo test --manifest-path rust_hft/Cargo.toml --locked -p hft-backtest -p hft-foundry-seam
+cargo clippy --manifest-path rust_hft/Cargo.toml --locked -p hft-collector --all-targets --features collector-binance --no-deps -- -D warnings
+cargo test --manifest-path rust_hft/Cargo.toml --locked -p hft-live --no-default-features --features formula-strategy,binance --test deployment_envelope
+cargo test --manifest-path rust_hft/Cargo.toml --locked -p hft-execution-adapter-binance-prediction
+cargo test --manifest-path rust_hft/Cargo.toml --locked -p hft-runtime --features binance-prediction
+cargo test --manifest-path rust_hft/Cargo.toml --locked -p hft-live --no-default-features --features formula-strategy,bitget --test deployment_artifacts
+cargo test --manifest-path rust_hft/Cargo.toml --locked -p hft-infra-secrets --test tracked_secrets_contract -- --nocapture
+cargo test --manifest-path rust_hft/Cargo.toml --locked -p hft-live --no-default-features --test deployment_artifacts
 ```
 
-Audit the changed owner's lockfile from that workspace, for example:
+Audit the unified lockfile from `rust_hft`:
 
 ```bash
-(cd rust_hft/runtime && cargo audit --no-fetch)
+(cd rust_hft && cargo audit --no-fetch)
 ```
 
-Use `rust_hft/scripts/cargo-scoped.sh` for explicit package sets across owners.
-Feature matrices and named tests use an owning manifest. For workspace ownership
-or dependency-boundary changes, run `bash .github/scripts/test-rust-workspaces.sh`.
+Use `rust_hft/scripts/cargo-scoped.sh` for explicit package sets. For workspace
+ownership or dependency-boundary changes, run
+`bash .github/scripts/test-rust-workspaces.sh` and
+`bash .github/scripts/check-structural-ratchets.sh`.
 Release graphs, container builds, and Kubernetes validation follow the selected
 CI jobs and the applicable production gate.
 

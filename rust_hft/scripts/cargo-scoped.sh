@@ -38,17 +38,19 @@ if [[ $(jq length <<<"$plans") -gt 1 && ( $features == true || $targets == true 
 fi
 while IFS= read -r plan; do
   manifest=$(jq -r .manifest <<<"$plan")
-  [[ $manifest =~ ^([a-z-]+/)+Cargo\.toml$ ]] || exit 2
+  [[ $manifest =~ ^([a-z-]+/)*Cargo\.toml$ ]] || exit 2
   owned=()
   while IFS= read -r package; do owned+=(-p "$package"); done < <(jq -r '.packages[]' <<<"$plan")
   if [[ ${MONDAY_CARGO_DRY_RUN:-0} == 1 ]]; then
     jq -cn --args '$ARGS.positional' -- cargo "$command" --manifest-path "$root/$manifest" "${owned[@]}" "${args[@]}"
   else
     if [[ $layout == owning-workspace-v1 ]]; then
-      # The collector contract also builds directly into the root target.
-      # Other owners use disjoint directories, with one cache cleaner each.
-      target="$root/${manifest%/Cargo.toml}/target"
-      [[ $manifest != data-pipelines/Cargo.toml ]] || target="$root/target"
+      # Unified core workspace (and legacy data-pipelines) builds into the root target.
+      if [[ $manifest == Cargo.toml || $manifest == data-pipelines/Cargo.toml ]]; then
+        target="$root/target"
+      else
+        target="$root/${manifest%/Cargo.toml}/target"
+      fi
       CARGO_TARGET_DIR="$target" cargo "$command" --manifest-path "$root/$manifest" "${owned[@]}" "${args[@]}"
     else
       cargo "$command" --manifest-path "$root/$manifest" "${owned[@]}" "${args[@]}"

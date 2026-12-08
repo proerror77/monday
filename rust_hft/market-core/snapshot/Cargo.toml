@@ -1,5 +1,5 @@
 [package]
-workspace = "../../shared"
+workspace = "../.."
 name = "hft-snapshot"
 version = "0.1.0"
 edition = "2021"
