@@ -70,7 +70,8 @@ impl BuildSpec {
         ensure!(
             matches!(
                 self.workspace_manifest.as_str(),
-                "runtime/Cargo.toml"
+                "Cargo.toml"
+                    | "runtime/Cargo.toml"
                     | "shared/Cargo.toml"
                     | "data-pipelines/Cargo.toml"
                     | "research-core/Cargo.toml"

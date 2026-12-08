@@ -1,5 +1,5 @@
 [package]
-workspace = "../../data-pipelines"
+workspace = "../.."
 name = "hft-binance-md"
 version = "0.1.0"
 edition = "2021"

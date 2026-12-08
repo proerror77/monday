@@ -19,7 +19,7 @@ test -x "$ARTIFACT_HELPER"
 grep -Fq 'ARG SOURCE_REVISION' "$DOCKERFILE"
 grep -Fq "grep -Eq '^[0-9a-f]{40}$'" "$DOCKERFILE"
 grep -Fq 'MONDAY_SOURCE_REVISION="$SOURCE_REVISION"' "$DOCKERFILE"
-grep -Fq -- '--manifest-path data-pipelines/Cargo.toml' "$DOCKERFILE"
+grep -Fq -- '--manifest-path Cargo.toml' "$DOCKERFILE"
 grep -Fq -- '-p hft-collector' "$DOCKERFILE"
 if grep -Eq 'prediction-markets|ploy-' "$DOCKERFILE"; then
   printf 'market-recorder Dockerfile still references retired prediction-markets workspace\n' >&2

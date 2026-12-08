@@ -379,9 +379,7 @@ jobs:
         run: |
           mkdir -p dist
           for bin in hft-live; do
-            if [ -f runtime/target/debug/$bin ]; then
-              cp runtime/target/debug/$bin dist/
-            elif [ -f target/debug/$bin ]; then
+            if [ -f target/debug/$bin ]; then
               cp target/debug/$bin dist/
             fi
           done
@@ -467,8 +465,7 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           workspaces: |
-            rust_hft/research-core/platform -> rust_hft/target
-            rust_hft/data-pipelines -> rust_hft/target
+            rust_hft -> target
           key: research-foundation-contracts
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Validate workspace ownership and dependency closures
@@ -687,7 +684,7 @@ jobs:
         with:
           workspaces: |
             rust_hft
-          key: hft-engine-fast-lane-${{ steps.cache-info.outputs.rust }}-${{ hashFiles('rust_hft/runtime/Cargo.lock') }}
+          key: hft-engine-fast-lane-${{ steps.cache-info.outputs.rust }}-${{ hashFiles('rust_hft/Cargo.lock') }}
           cache-all-crates: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
 

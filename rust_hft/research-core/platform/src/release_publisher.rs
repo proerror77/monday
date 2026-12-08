@@ -1214,18 +1214,26 @@ pub struct ReleaseScopePlan {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inventory: Option<Inventory>,
 }
-#[allow(clippy::too_many_arguments)]
+struct ScopeRequest<'a> {
+    source_sha: &'a str,
+    software_run: u64,
+    software_products: &'a str,
+    product: &'a str,
+    completed_run: bool,
+}
+
 fn validate_scope_software(
     manifest: &SoftwareRelease,
-    source: &str,
-    software_run: u64,
-    software_products: &str,
-    product: &str,
+    scope: &ScopeRequest<'_>,
     policy: &PublisherPolicy,
     run: &Value,
     job: &Value,
-    completed_run: bool,
 ) -> Result<()> {
+    let source = scope.source_sha;
+    let software_run = scope.software_run;
+    let software_products = scope.software_products;
+    let product = scope.product;
+    let completed_run = scope.completed_run;
     let selected: BTreeSet<_> = software_products.split(',').collect();
     let produced: BTreeSet<_> = manifest.products.iter().map(String::as_str).collect();
     ensure!(
@@ -1284,16 +1292,16 @@ fn validate_scope_software(
         Ok(())
     }
 }
-#[allow(clippy::too_many_arguments)]
 fn materialize_scope_plan(
     root: &Path,
-    source_sha: &str,
-    software_run: u64,
-    software_products: &str,
-    product: &str,
+    scope: &ScopeRequest<'_>,
     policy: &PublisherPolicy,
-    completed_run: bool,
 ) -> Result<ReleaseScopePlan> {
+    let source_sha = scope.source_sha;
+    let software_run = scope.software_run;
+    let software_products = scope.software_products;
+    let product = scope.product;
+    let completed_run = scope.completed_run;
     let repository = &policy.trust.repository;
     ensure!(
         sha_is_valid(source_sha)
@@ -1357,17 +1365,14 @@ fn materialize_scope_plan(
         &format!("actions/jobs/{}", manifest.workflow_job_id),
         false,
     )?;
-    validate_scope_software(
-        &manifest,
+    let validated_scope = ScopeRequest {
         source_sha,
         software_run,
-        normalized,
+        software_products: normalized,
         product,
-        policy,
-        &run,
-        &job,
         completed_run,
-    )?;
+    };
+    validate_scope_software(&manifest, &validated_scope, policy, &run, &job)?;
     let names = command(
         root,
         "bash",
@@ -1552,12 +1557,14 @@ pub fn budget_plan(
     authenticate_budget_context(root, binding, policy)?;
     let scope = materialize_scope_plan(
         root,
-        &binding.source_sha,
-        binding.software_run_id,
-        software_products,
-        &binding.product,
+        &ScopeRequest {
+            source_sha: &binding.source_sha,
+            software_run: binding.software_run_id,
+            software_products,
+            product: &binding.product,
+            completed_run: false,
+        },
         policy,
-        false,
     )?;
     scope
         .inventory
@@ -1626,12 +1633,14 @@ pub fn scope_plan(
     check_source_authority(root, &policy.trust.repository, source)?;
     let scope = materialize_scope_plan(
         root,
-        source,
-        software_run,
-        software_products,
-        product,
+        &ScopeRequest {
+            source_sha: source,
+            software_run,
+            software_products,
+            product,
+            completed_run: true,
+        },
         policy,
-        true,
     )?;
     check_source_authority(root, &policy.trust.repository, source)?;
     Ok(scope)
@@ -1645,12 +1654,14 @@ pub fn plan(
     authenticate(root, request, policy)?;
     let scope = materialize_scope_plan(
         root,
-        &request.source_sha,
-        request.software_run_id,
-        &request.software_products,
-        &request.product,
+        &ScopeRequest {
+            source_sha: &request.source_sha,
+            software_run: request.software_run_id,
+            software_products: &request.software_products,
+            product: &request.product,
+            completed_run: false,
+        },
         policy,
-        false,
     )?;
     Ok(ReleasePlan {
         schema: 1,
@@ -2376,14 +2387,16 @@ mod tests {
         let verify = |m: Value, r: &Value, j: &Value, products: &str| {
             validate_scope_software(
                 &serde_json::from_value(m).unwrap(),
-                &sha,
-                20,
-                products,
-                "cex-runner",
+                &ScopeRequest {
+                    source_sha: &sha,
+                    software_run: 20,
+                    software_products: products,
+                    product: "cex-runner",
+                    completed_run: true,
+                },
                 &policy,
                 r,
                 j,
-                true,
             )
         };
         assert!(verify(manifest.clone(), &run, &job, "cex-runner").is_ok());
@@ -2450,26 +2463,30 @@ mod tests {
         let manifest: SoftwareRelease = serde_json::from_value(manifest).unwrap();
         assert!(validate_scope_software(
             &manifest,
-            &sha,
-            20,
-            "cex-runner",
-            "cex-runner",
+            &ScopeRequest {
+                source_sha: &sha,
+                software_run: 20,
+                software_products: "cex-runner",
+                product: "cex-runner",
+                completed_run: false,
+            },
             &policy,
             &active,
             &job,
-            false
         )
         .is_ok());
         assert!(validate_scope_software(
             &manifest,
-            &sha,
-            20,
-            "cex-runner",
-            "cex-runner",
+            &ScopeRequest {
+                source_sha: &sha,
+                software_run: 20,
+                software_products: "cex-runner",
+                product: "cex-runner",
+                completed_run: true,
+            },
             &policy,
             &active,
             &job,
-            true
         )
         .is_err());
         let names = inputs().recipes[0].binaries.iter().cloned().collect();
@@ -2661,12 +2678,14 @@ mod tests {
         let policy:PublisherPolicy=serde_json::from_value(json!({"trust":{"schema":1,"repository":"owner/repo","producer_workflow_path":".github/workflows/acr-publish.yml","keys":{}},"key_id":"ci","builder_image":inputs().builder_image,"image_repositories":{}})).unwrap();
         let error = materialize_scope_plan(
             root,
-            sha.trim(),
-            20,
-            "cex-runner",
-            "cex-runner",
+            &ScopeRequest {
+                source_sha: sha.trim(),
+                software_run: 20,
+                software_products: "cex-runner",
+                product: "cex-runner",
+                completed_run: true,
+            },
             &policy,
-            true,
         )
         .err()
         .unwrap()

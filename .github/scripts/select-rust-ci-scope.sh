@@ -293,7 +293,7 @@ begin
       check(lib.scan(/^#\[cfg\(feature = "publisher"\)\]\n(?:pub )?mod #{name};$/).length == 1)
     end
     tools = JSON.parse(content(revision, '.github/scripts/research-release-tools.json'))
-    check(tools.fetch('schema') == 'monday.research-release-tools-recipe.v1' && tools.fetch('manifest') == platform)
+    check(tools.fetch('schema') == 'monday.research-release-tools-recipe.v1' && tools.fetch('manifest') == 'rust_hft/Cargo.toml')
     check(tools.fetch('package') == 'hft-research-platform' && tools.fetch('features') == 'publisher' && tools.fetch('default_features') == false)
     check(tools.fetch('binaries') == %w[research-release-capability research-release-publisher])
     bins = value.fetch('bin').select { |bin| tools.fetch('binaries').include?(bin.fetch('name')) }
@@ -372,7 +372,7 @@ begin
   check(pa.reject { |v| ignored.include?(v) } == pb.reject { |v| ignored.include?(v) })
   if path == platform
     check(!changed_deps.empty?)
-  elsif path == 'rust_hft/research-core/platform/Cargo.lock'
+  elsif path == 'rust_hft/Cargo.lock'
     a, b = parse(before, path), parse(after, path)
     ea, eb = a.delete('package'), b.delete('package')
     check(a == b && [3, 4].include?(a['version']) && a.keys == ['version'])
@@ -541,7 +541,7 @@ for path in "${paths[@]}"; do
       continue
       ;;
     rust_hft/Cargo.lock|rust_hft/runtime/Cargo.lock|rust_hft/shared/Cargo.lock|rust_hft/data-pipelines/Cargo.lock|rust_hft/research-core/platform/Cargo.lock)
-      if [[ $path == rust_hft/research-core/platform/Cargo.lock ]] && publisher_only_change "$path"; then
+      if [[ $path == rust_hft/Cargo.lock ]] && publisher_only_change "$path"; then
         select_release_tools_jobs
         publisher_paths["$path"]=true
       elif [[ -n $lock_base ]] && narrowed=$(bash "$(dirname "${BASH_SOURCE[0]}")/local-lock-impact.sh" "$lock_base" "$lock_head" "$path"); then

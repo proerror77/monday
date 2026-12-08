@@ -38,9 +38,9 @@ jq -n --arg builder "$builder" --rawfile rustc "$work/rustc" --rawfile cargo "$w
   --arg sysroot_sha "$(hash "$work/sysroot")" --arg native "$(hash "$work/native")" --arg flags "$(hash "$work/flags")" \
   '{builder_image:$builder,compiler:{rustc_version:$rustc,cargo_version:$cargo,rustc_sha256:$rustc_sha,cargo_sha256:$cargo_sha,sysroot_sha256:$sysroot_sha},native_sha256:$native,flags_sha256:$flags}' >"$work/compiler.json"
 export MONDAY_SOURCE_REVISION=$source_sha
-export CARGO_TARGET_DIR="$root/rust_hft/research-core/platform/target/release-tools"
+export CARGO_TARGET_DIR="$root/rust_hft/target/release-tools"
 recipe=.github/scripts/research-release-tools.json
-args=(--manifest-path "$root/$(jq -er .manifest "$recipe")" --locked --no-default-features --features "$(jq -er .features "$recipe")")
+args=(--manifest-path "$root/$(jq -er .manifest "$recipe")" -p "$(jq -er .package "$recipe")" --locked --no-default-features --features "$(jq -er .features "$recipe")")
 bins=()
 while IFS= read -r binary; do bins+=(--bin "$binary"); done < <(jq -r '.binaries[]' "$recipe")
 target=$(jq -er .target "$recipe")

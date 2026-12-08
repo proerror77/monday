@@ -6,7 +6,7 @@ registry="$root/workspaces.json"
 jq -e '.schema == "monday.cargo_workspaces.v1" and
   ([.workspaces[].id] | length == (unique | length)) and
   all(.workspaces[]; (.id | test("^[a-z]+$")) and
-    (.manifest | test("^([a-z-]+/)+Cargo[.]toml$")))' "$registry" >/dev/null
+    (.manifest | test("^([a-z-]+/)*Cargo[.]toml$")))' "$registry" >/dev/null
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 while IFS=$'\t' read -r id manifest; do

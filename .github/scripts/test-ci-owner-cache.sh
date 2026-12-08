@@ -89,6 +89,7 @@ if [[ $1 == metadata ]]; then
     [[ ${args[i]} != --manifest-path ]] || manifest=${args[i+1]}
   done
   owner=${manifest#"$FIXTURE/rust_hft/"}; owner=${owner%/Cargo.toml}
+  [[ $owner != Cargo.toml ]] || owner=core
   package=package-${owner//\//-}
   extra=false
   [[ " $* " != *" --all-features "* ]] || extra=true
@@ -133,7 +134,7 @@ scoped="$FIXTURE/rust_hft/scripts/cargo-scoped.sh"
 for layout in default owning-workspace-v1; do
   : >"$CAPTURE"
   MONDAY_CARGO_TARGET_LAYOUT="$layout" CARGO_TARGET_DIR="$work/legacy" bash "$scoped" \
-    build -p package-runtime -p package-shared -p package-data-pipelines --locked
+    build -p package-core --locked
   cp "$CAPTURE" "$work/$layout.calls"
 done
 jq -s 'map(.argv)' "$work/default.calls" >"$work/default.argv"
@@ -141,28 +142,25 @@ jq -s 'map(.argv)' "$work/owning-workspace-v1.calls" >"$work/owners.argv"
 cmp "$work/default.argv" "$work/owners.argv"
 jq -se --arg legacy "$work/legacy" 'all(.[];.target==$legacy)' "$work/default.calls" >/dev/null
 jq -se --arg root "$FIXTURE/rust_hft" '
-  ([.[].target]|sort)==[$root+"/runtime/target",$root+"/shared/target",$root+"/target"]' \
+  ([.[].target]|sort)==[$root+"/target"]' \
   "$work/owning-workspace-v1.calls" >/dev/null
 : >"$CAPTURE"
 MONDAY_CARGO_TARGET_LAYOUT=owning-workspace-v1 bash "$scoped" \
-  test -p package-runtime --no-default-features --features feature-a --test contract --locked
-jq -se 'length==1 and .[0].argv==["test","--manifest-path",env.FIXTURE+"/rust_hft/runtime/Cargo.toml", "-p","package-runtime","--no-default-features","--features","feature-a","--test","contract","--locked"]' "$CAPTURE" >/dev/null
-if MONDAY_CARGO_TARGET_LAYOUT=invalid bash "$scoped" build -p package-runtime --locked; then
+  test -p package-core --no-default-features --features feature-a --test contract --locked
+jq -se 'length==1 and .[0].argv==["test","--manifest-path",env.FIXTURE+"/rust_hft/Cargo.toml", "-p","package-core","--no-default-features","--features","feature-a","--test","contract","--locked"]' "$CAPTURE" >/dev/null
+if MONDAY_CARGO_TARGET_LAYOUT=invalid bash "$scoped" build -p package-core --locked; then
   echo 'unknown layout accepted' >&2; exit 1
 fi
-if MONDAY_CARGO_TARGET_LAYOUT=owning-workspace-v1 bash "$scoped" \
-  test -p package-runtime -p package-shared --features feature-a --locked; then
-  echo 'cross-owner feature union accepted' >&2; exit 1
-fi
-if FAIL_CARGO=1 MONDAY_CARGO_TARGET_LAYOUT=owning-workspace-v1 bash "$scoped" build -p package-runtime --locked; then
+if FAIL_CARGO=1 MONDAY_CARGO_TARGET_LAYOUT=owning-workspace-v1 bash "$scoped" build -p package-core --locked; then
   echo 'Cargo failure was swallowed' >&2; exit 1
 fi
 
 # Remove local/shared/vendor bytes, retaining native external outputs.
 while IFS= read -r manifest; do
   owner=${manifest%/Cargo.toml}
+  [[ $owner != Cargo.toml ]] || owner=core
   target="$FIXTURE/rust_hft/$owner/target"
-  [[ $owner != data-pipelines ]] || target="$FIXTURE/rust_hft/target"
+  [[ $manifest != Cargo.toml && $owner != data-pipelines ]] || target="$FIXTURE/rust_hft/target"
   profile="$target/debug"
   mkdir -p "$profile/"{build,.fingerprint,deps,incremental,examples}
   package=package-${owner//\//-}; rust_name=${package//-/_}
@@ -201,8 +199,10 @@ while IFS= read -r manifest; do
 done < <(jq -r '.workspaces[].manifest' "$FIXTURE/rust_hft/workspaces.json")
 MONDAY_CARGO_TARGET_LAYOUT=owning-workspace-v1 bash "$FIXTURE/.github/scripts/ci-owner-cache.sh" cleanup
 while IFS= read -r manifest; do
-  owner=${manifest%/Cargo.toml}; target="$FIXTURE/rust_hft/$owner/target"
-  [[ $owner != data-pipelines ]] || target="$FIXTURE/rust_hft/target"
+  owner=${manifest%/Cargo.toml}
+  [[ $owner != Cargo.toml ]] || owner=core
+  target="$FIXTURE/rust_hft/$owner/target"
+  [[ $manifest != Cargo.toml && $owner != data-pipelines ]] || target="$FIXTURE/rust_hft/target"
   profile="$target/debug"; package=package-${owner//\//-}; rust_name=${package//-/_}
   [[ -f $profile/build/native-ext-sys-native/out/native.o && -f $profile/deps/libnative_ext_sys-hash.rlib ]]
   [[ -x $profile/build/native-ext-sys-native/build-script-build && ! -e $profile/deps/external-test-hash ]]
@@ -220,7 +220,7 @@ while IFS= read -r manifest; do
   [[ $(cat "$profile/build/data-encoding-hash/out/dependency.o") == 'external build output' ]]
 done < <(jq -r '.workspaces[].manifest' "$FIXTURE/rust_hft/workspaces.json")
 printf 'PASS: local/unknown artifacts and product/test executables removed; external fingerprints/native bytes/codegen tools retained in every CI owner target\n'
-profile="$FIXTURE/rust_hft/runtime/target/debug"
+profile="$FIXTURE/rust_hft/target/debug"
 rm -rf "$profile/deps"
 mkdir -p "$work/outside"; printf untouched >"$work/outside/marker"
 ln -s "$work/outside" "$profile/deps"
@@ -348,9 +348,9 @@ Dir.mktmpdir('ci-cache-coverage') do |fixture|
     'focused_packages=hft-live,hft-backtest', true)
   change.call('rust_hft/scripts/workspace-metadata.sh', '.workspace_members | index($id)',
     '(.workspace_members + ["cache-fixture-member"]) | index($id)', true)
-  change.call('rust_hft/shared/Cargo.toml', '[workspace.dependencies]', "# changed dependency declaration\n[workspace.dependencies]", true)
-  change.call('rust_hft/shared/Cargo.lock', '# This file', "# Changed dependency lock\n# This file", true)
-  change.call('rust_hft/shared/Cargo.toml', '[profile.bench]', "[profile.dev.package.cache_fixture]\nopt-level = 1\n[profile.bench]", false)
+  change.call('rust_hft/Cargo.toml', '[workspace.dependencies]', "# changed dependency declaration\n[workspace.dependencies]", true)
+  change.call('rust_hft/Cargo.lock', '# This file', "# Changed dependency lock\n# This file", true)
+  change.call('rust_hft/Cargo.toml', '[profile.bench]', "[profile.dev.package.cache_fixture]\nopt-level = 1\n[profile.bench]", false)
   change.call('rust_hft/.cargo/config.toml', '[build]', "# changed Cargo configuration\n[build]", false)
   FileUtils.mkdir_p("#{fixture}/rust_hft/src")
   File.write("#{fixture}/rust_hft/src/cache-fixture.rs", 'changed local source')
@@ -370,7 +370,7 @@ Dir.mktmpdir('ci-cache-coverage') do |fixture|
   empty_sysroot = "#{fixture}/empty-sysroot"
   FileUtils.mkdir_p("#{empty_sysroot}/lib/rustlib/x86_64-unknown-linux-gnu/lib")
   reject.call('FIXTURE_SYSROOT' => empty_sysroot)
-  manifest_path = "#{fixture}/rust_hft/shared/Cargo.toml"
+  manifest_path = "#{fixture}/rust_hft/Cargo.toml"
   original = File.read(manifest_path)
   File.write(manifest_path, original + "\n[invalid TOML\n")
   reject.call({})
@@ -385,7 +385,7 @@ Dir.mktmpdir('ci-cache-coverage') do |fixture|
   FileUtils.mv("#{fixture}/parser-backup", parser_path)
   registry_path = "#{fixture}/rust_hft/workspaces.json"
   registry = File.read(registry_path)
-  File.write(registry_path, registry.sub('"id": "shared"', '"id": "unknown"'))
+  File.write(registry_path, registry.sub('"id": "core"', '"id": "unknown"'))
   reject.call({})
 end
 # Only dependency source and debug artifact directories enter the archive.
@@ -397,7 +397,7 @@ paths = output.split("cache_paths<<MONDAY_CI_CACHE_PATHS\n", 2)[1].lines.map(&:s
 abort 'cache admits installed executable tools' if paths.any? { |path| path.include?('/bin') }
 expected = JSON.parse(File.read("#{root}/rust_hft/workspaces.json")).fetch('workspaces').map do |owner|
   manifest = owner.fetch('manifest')
-  manifest == 'data-pipelines/Cargo.toml' ? "#{root}/rust_hft/target/debug" : "#{root}/rust_hft/#{File.dirname(manifest)}/target/debug"
+  manifest == 'Cargo.toml' || manifest == 'data-pipelines/Cargo.toml' ? "#{root}/rust_hft/target/debug" : "#{root}/rust_hft/#{File.dirname(manifest)}/target/debug"
 end
 abort 'cache misses a registered owner' unless paths.drop(2).sort == expected.sort
 abort 'cache cleaners share targets' unless paths.uniq == paths

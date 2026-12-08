@@ -64,10 +64,7 @@ zero_tma_files = %w[
 ].each_with_object({}) { |rel, h| h[rel] = true }
 
 workspace_ceilings = {
-  'shared' => 0,
-  'runtime' => 0,
-  'data' => 0,
-  'control' => 2
+  'core' => 0
 }
 workspace_counts = Hash.new(0)
 

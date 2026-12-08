@@ -1,5 +1,5 @@
 [package]
-workspace = "../.."
+workspace = "../../.."
 name = "hft-data-adapter-bybit"
 version = "0.1.0"
 edition = "2021"

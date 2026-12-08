@@ -1,6 +1,6 @@
 {
   "schema": "monday.research-release-tools-recipe.v1",
-  "manifest": "rust_hft/research-core/platform/Cargo.toml",
+  "manifest": "rust_hft/Cargo.toml",
   "package": "hft-research-platform",
   "features": "publisher",
   "default_features": false,

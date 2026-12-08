@@ -1,6 +1,6 @@
 [package]
 name = "hft-research-worker-contracts"
-workspace = "../../shared"
+workspace = "../.."
 version = "0.1.0"
 edition = "2021"
 rust-version.workspace = true

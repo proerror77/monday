@@ -1,0 +1,139 @@
+# Unified core Cargo workspace for Monday (Wave 5).
+# Crate isolation and hot-path boundaries are enforced mechanically by
+# .github/scripts/test-rust-workspaces.sh on per-package cargo tree graphs.
+[workspace]
+resolver = "2"
+members = [
+  "apps/backtest",
+  "apps/live",
+  "data-pipelines/adapters-common",
+  "data-pipelines/adapters/adapter-binance",
+  "data-pipelines/adapters/adapter-binance-prediction",
+  "data-pipelines/adapters/adapter-bitget",
+  "data-pipelines/adapters/adapter-bybit",
+  "data-pipelines/adapters/adapter-mock",
+  "data-pipelines/adapters/adapter-polymarket",
+  "data-pipelines/core",
+  "execution-gateway/adapters/adapter-binance",
+  "execution-gateway/adapters/adapter-binance-prediction",
+  "execution-gateway/adapters/adapter-bitget",
+  "execution-gateway/adapters/adapter-bybit",
+  "execution-gateway/adapters/adapter-polymarket",
+  "execution-gateway/execution",
+  "governance-contracts",
+  "infra-services/core/grpc-server",
+  "infra-services/core/metrics",
+  "infra-services/core/secrets",
+  "market-core/binance-depth",
+  "market-core/core",
+  "market-core/engine",
+  "market-core/integration",
+  "market-core/ports",
+  "market-core/runtime",
+  "market-core/snapshot",
+  "research-core/cex-input",
+  "research-core/factor-dsl",
+  "research-core/manifest",
+  "research-core/platform",
+  "research-core/worker-contracts",
+  "research-core/worker-io",
+  "risk-control/oms-core",
+  "risk-control/portfolio-core",
+  "risk-control/risk",
+  "shared/config",
+  "shared/fs-safety",
+  "shared/instrument",
+  "shared/model-runtime",
+  "shared/polymarket-tape",
+  "strategy-framework/strategies/formula",
+  "strategy-framework/strategies/probability_reversal",
+  "tools/binance-md",
+  "tools/collector",
+  "tools/foundry-seam",
+]
+default-members = [
+  "market-core/core",
+  "market-core/ports",
+  "market-core/snapshot",
+  "market-core/engine",
+  "market-core/runtime",
+  "apps/live",
+]
+
+[workspace.package]
+rust-version = "1.98.1"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unfulfilled_lint_expectations = "warn"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+disallowed_methods = "deny"
+too_many_arguments = "warn"
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive", "rc"] }
+thiserror = "2.0"
+sha2 = "0.10"
+ed25519-dalek = { version = "3", features = ["alloc"] }
+hex = "0.4"
+fs4 = "1.1.0"
+tokio = { version = "1.0", default-features = false }
+tokio-stream = "0.1"
+futures = "0.3"
+futures-util = "0.3"
+arc-swap = "1.6"
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "stream", "rustls-tls-webpki-roots"] }
+reqwest = { version = "0.12", default-features = false }
+axum = "0.7"
+serde_json = "1.0"
+simd-json = "0.14"
+clickhouse = "0.14"
+redis = "1.0"
+prometheus = "0.14"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+chrono = { version = "0.4", features = ["serde"] }
+async-trait = "0.1"
+rust_decimal = { version = "1.33", features = ["serde"] }
+clap = { version = "4.0", features = ["derive"] }
+
+[profile.dev]
+# Fast compile profile for local development.
+opt-level = 0
+debug = true
+incremental = true
+lto = false
+
+[profile.release]
+# Fast runtime profile with stripped release artifacts.
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+split-debuginfo = "packed"
+
+# Admitted research builds trade cross-crate LTO for shorter edit/build loops.
+# Profile bytes are part of BuildSpec; production release behavior stays separate.
+[profile.research]
+inherits = "release"
+opt-level = 2
+lto = false
+codegen-units = 16
+
+[profile.bench]
+# Maximum optimization profile for benchmarks.
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+debug = false
+
+[patch.crates-io]
+alloy = { path = "patches/alloy" }
+alloy-primitives = { path = "patches/alloy-primitives" }
+alloy-signer = { path = "patches/alloy-signer" }
+alloy-signer-local = { path = "patches/alloy-signer-local" }
+ed25519-dalek = { path = "patches/ed25519-dalek" }
+rust_decimal = { git = "https://github.com/proerror77/monday-rust-decimal-security-694", rev = "4f7bc6f02d7920b6416988914ae86d25f6670b22" }

@@ -1,5 +1,5 @@
 [package]
-workspace = ".."
+workspace = "../.."
 name = "hft-fs-safety"
 version = "0.1.0"
 edition = "2021"

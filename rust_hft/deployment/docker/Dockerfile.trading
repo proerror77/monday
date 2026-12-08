@@ -13,7 +13,7 @@ COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/work/target,sharing=locked \
     CARGO_TARGET_DIR=/work/target cargo --config 'build.rustc-wrapper=""' build \
-    --manifest-path runtime/Cargo.toml \
+    --manifest-path Cargo.toml \
     --release \
     --locked \
     -p hft-live \
