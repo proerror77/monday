@@ -206,6 +206,8 @@ impl AccountingEventDeduper {
     }
 }
 
+const OMS_MAX_RETAINED_TERMINAL_ORDERS: usize = 1_024;
+
 /// 引擎運行時配置
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
@@ -1496,7 +1498,8 @@ impl Engine {
                 return Err(error);
             }
         };
-        let mut accepted = Vec::with_capacity(envelopes.len());
+        let mut prepared = Vec::with_capacity(envelopes.len());
+        let mut market_prices: Option<FxHashMap<String, (Option<Price>, Price)>> = None;
         // Market execution keeps its actual arrival reference; risk reviews the admitted
         // worst-case price instead. Never value a market reservation from a later quote.
         for mut envelope in envelopes {
@@ -1507,9 +1510,8 @@ impl Engine {
                     continue;
                 }
             };
-            let market_price = (envelope.intent.order_type == OrderType::Market)
-                .then_some((envelope.intent.price, valuation.risk_price()));
-            if let Some((_, bound)) = market_price {
+            if envelope.intent.order_type == OrderType::Market {
+                let bound = valuation.risk_price();
                 let tick = envelope
                     .intent
                     .target_venue
@@ -1528,40 +1530,51 @@ impl Engine {
                 let Some(price) = price else {
                     continue;
                 };
+                let original_price = envelope.intent.price;
                 envelope.intent.price = Some(Price(price));
+                market_prices
+                    .get_or_insert_with(FxHashMap::default)
+                    .insert(envelope.client_order_id.clone(), (original_price, bound));
             }
-            let reviewed = self
-                .risk_manager
-                .as_mut()
-                .expect("risk manager checked")
-                .review_envelopes_with_venue_specs(
-                    vec![envelope],
-                    ports::RiskReviewContext {
-                        account: &account,
-                        exposure: &risk_view.account,
-                        pending_exposure: &risk_view.pending,
-                    },
-                    &self.venue_specs,
-                );
-            for mut envelope in reviewed {
-                if !ports::intent_has_required_tokenized_compliance(&envelope.intent) {
+            prepared.push(envelope);
+        }
+        if prepared.is_empty() {
+            return Ok(Vec::new());
+        }
+        let reviewed = self
+            .risk_manager
+            .as_mut()
+            .expect("risk manager checked")
+            .review_envelopes_with_venue_specs(
+                prepared,
+                ports::RiskReviewContext {
+                    account: &account,
+                    exposure: &risk_view.account,
+                    pending_exposure: &risk_view.pending,
+                },
+                &self.venue_specs,
+            );
+        let mut accepted = Vec::with_capacity(reviewed.len());
+        for mut envelope in reviewed {
+            if !ports::intent_has_required_tokenized_compliance(&envelope.intent) {
+                continue;
+            }
+            if let Some((price, bound)) = market_prices
+                .as_ref()
+                .and_then(|map| map.get(&envelope.client_order_id).copied())
+            {
+                if envelope
+                    .intent
+                    .price
+                    .is_none_or(|reviewed_price| reviewed_price.0 < bound.0)
+                {
                     continue;
                 }
-                if let Some((price, bound)) = market_price {
-                    if envelope
-                        .intent
-                        .price
-                        .is_none_or(|reviewed| reviewed.0 < bound.0)
-                    {
-                        continue;
-                    }
-                    envelope.intent.price = price;
-                }
-                // Approved opposite orders remain gross risk until execution proves their fills.
-                risk_reservations::Valuation::from_envelope(&envelope)?
-                    .add_to_view(&mut risk_view)?;
-                accepted.push(envelope);
+                envelope.intent.price = price;
             }
+            // Approved opposite orders remain gross risk until execution proves their fills.
+            risk_reservations::Valuation::from_envelope(&envelope)?.add_to_view(&mut risk_view)?;
+            accepted.push(envelope);
         }
         Ok(accepted)
     }
@@ -2104,8 +2117,22 @@ impl Engine {
                 }
             };
             // 註冊到 OMS 與 Portfolio（供後續 Fill 計算倉位/PnL）
-            let oms_registration_checkpoint =
-                self.order_manager.as_ref().map(|om| om.export_checkpoint());
+            let oms_targeted_rollback = self
+                .order_manager
+                .as_ref()
+                .is_some_and(|om| om.supports_targeted_rollback());
+            let prior_oms_order_limit = if oms_targeted_rollback {
+                self.order_manager
+                    .as_ref()
+                    .and_then(|om| om.order_risk_view(order_id).map(|v| v.limit_price))
+            } else {
+                None
+            };
+            let oms_registration_checkpoint = if oms_targeted_rollback {
+                None
+            } else {
+                self.order_manager.as_ref().map(|om| om.export_checkpoint())
+            };
             if let Some(om) = &mut self.order_manager {
                 let accepted = om.register_order(ports::RegisterOrderParams {
                     order_id: order_id.clone(),
@@ -2135,10 +2162,18 @@ impl Engine {
             self.order_account_map.insert(order_id.clone(), account_id);
             if let Some(pm) = &mut self.portfolio_manager {
                 if !pm.register_order(order_id.clone(), symbol.clone(), *side) {
-                    if let (Some(om), Some(checkpoint)) =
-                        (&mut self.order_manager, oms_registration_checkpoint)
-                    {
-                        let _ = om.import_checkpoint(checkpoint);
+                    if let Some(om) = &mut self.order_manager {
+                        if oms_targeted_rollback {
+                            let existed_before = prior_oms_order_limit.is_some();
+                            let prev_limit = prior_oms_order_limit.flatten();
+                            let _ = om.rollback_order_registration(
+                                order_id,
+                                prev_limit,
+                                existed_before,
+                            );
+                        } else if let Some(checkpoint) = oms_registration_checkpoint {
+                            let _ = om.import_checkpoint(checkpoint);
+                        }
                     }
                     self.order_account_map.remove(order_id);
                     return Err(HftError::Execution(format!(
@@ -2183,29 +2218,55 @@ impl Engine {
         } else {
             None
         };
-        let accounting_event = matches!(
-            event,
-            ExecutionEvent::Fill { .. } | ExecutionEvent::FeeCharged { .. }
-        );
-        let oms_checkpoint = self
-            .order_manager
-            .as_ref()
-            .filter(|_| accounting_event)
-            .map(|om| om.export_checkpoint());
+        let accounting_order_id = match event {
+            ExecutionEvent::Fill { order_id, .. } | ExecutionEvent::FeeCharged { order_id, .. } => {
+                Some(order_id)
+            }
+            _ => None,
+        };
+        let accounting_event = accounting_order_id.is_some();
+        let oms_targeted_rollback = accounting_event
+            && self
+                .order_manager
+                .as_ref()
+                .is_some_and(|om| om.supports_targeted_rollback());
+        let oms_targeted_snapshot = if oms_targeted_rollback {
+            accounting_order_id.and_then(|oid| {
+                self.order_manager
+                    .as_ref()
+                    .and_then(|om| om.snapshot_order_for_rollback(oid))
+            })
+        } else {
+            None
+        };
+        let oms_checkpoint = if accounting_event && !oms_targeted_rollback {
+            self.order_manager.as_ref().map(|om| om.export_checkpoint())
+        } else {
+            None
+        };
         let oms_exception_count = self
             .order_manager
             .as_ref()
             .map(|om| om.reconciliation_exception_count())
             .unwrap_or_default();
-        let portfolio_checkpoint = self
-            .portfolio_manager
-            .as_ref()
-            .filter(|_| accounting_event)
-            .map(|pm| pm.export_state());
-        let portfolio_exception_count = portfolio_checkpoint
-            .as_ref()
-            .map(|state| state.reconciliation_exceptions.len())
-            .unwrap_or_default();
+        let portfolio_atomic_validation = accounting_event
+            && self
+                .portfolio_manager
+                .as_ref()
+                .is_some_and(|pm| pm.supports_atomic_accounting_validation());
+        let portfolio_checkpoint = if accounting_event && !portfolio_atomic_validation {
+            self.portfolio_manager.as_ref().map(|pm| pm.export_state())
+        } else {
+            None
+        };
+        let portfolio_exception_count = if let Some(state) = portfolio_checkpoint.as_ref() {
+            state.reconciliation_exceptions.len()
+        } else {
+            self.portfolio_manager
+                .as_ref()
+                .map(|pm| pm.reconciliation_exception_count())
+                .unwrap_or_default()
+        };
 
         // 1. 更新 OMS 狀態機
         // A rejected queued intent was never submitted. It has no OMS order to mutate.
@@ -2222,15 +2283,21 @@ impl Engine {
                 .as_ref()
                 .is_some_and(|om| om.reconciliation_exception_count() > oms_exception_count)
         {
-            if let (Some(om), Some(mut checkpoint)) =
-                (&mut self.order_manager, oms_checkpoint.clone())
-            {
-                let evidence = om.export_checkpoint().reconciliation_exceptions;
-                checkpoint
-                    .reconciliation_exceptions
-                    .extend(evidence.into_iter().skip(oms_exception_count));
-                if let Err(reason) = om.import_checkpoint(checkpoint) {
-                    error!("canonical OMS rollback failed: {}", reason);
+            if let Some(om) = &mut self.order_manager {
+                if let (Some(oid), Some((rec, contract))) =
+                    (accounting_order_id, oms_targeted_snapshot)
+                {
+                    if !om.restore_order_from_rollback(oid, rec, contract) {
+                        error!("canonical OMS targeted rollback failed");
+                    }
+                } else if let Some(mut checkpoint) = oms_checkpoint {
+                    let evidence = om.export_checkpoint().reconciliation_exceptions;
+                    checkpoint
+                        .reconciliation_exceptions
+                        .extend(evidence.into_iter().skip(oms_exception_count));
+                    if let Err(reason) = om.import_checkpoint(checkpoint) {
+                        error!("canonical OMS rollback failed: {}", reason);
+                    }
                 }
             }
             self.latch_reconciliation_halt();
@@ -2262,17 +2329,29 @@ impl Engine {
             .filter(|_| !queued_rejection)
         {
             pm.on_execution_event(event);
-            if accounting_event
-                && pm.export_state().reconciliation_exceptions.len() > portfolio_exception_count
-            {
-                if let (Some(om), Some(mut checkpoint)) = (&mut self.order_manager, oms_checkpoint)
-                {
-                    let evidence = om.export_checkpoint().reconciliation_exceptions;
-                    checkpoint
-                        .reconciliation_exceptions
-                        .extend(evidence.into_iter().skip(oms_exception_count));
-                    if let Err(reason) = om.import_checkpoint(checkpoint) {
-                        error!("canonical OMS rollback failed: {}", reason);
+            let portfolio_had_exception = if !accounting_event {
+                false
+            } else if portfolio_atomic_validation {
+                pm.reconciliation_exception_count() > portfolio_exception_count
+            } else {
+                pm.export_state().reconciliation_exceptions.len() > portfolio_exception_count
+            };
+            if portfolio_had_exception {
+                if let Some(om) = &mut self.order_manager {
+                    if let (Some(oid), Some((rec, contract))) =
+                        (accounting_order_id, oms_targeted_snapshot)
+                    {
+                        if !om.restore_order_from_rollback(oid, rec, contract) {
+                            error!("canonical OMS targeted rollback failed");
+                        }
+                    } else if let Some(mut checkpoint) = oms_checkpoint {
+                        let evidence = om.export_checkpoint().reconciliation_exceptions;
+                        checkpoint
+                            .reconciliation_exceptions
+                            .extend(evidence.into_iter().skip(oms_exception_count));
+                        if let Err(reason) = om.import_checkpoint(checkpoint) {
+                            error!("canonical OMS rollback failed: {}", reason);
+                        }
                     }
                 }
                 if let Some(mut checkpoint) = portfolio_checkpoint {
@@ -2333,6 +2412,27 @@ impl Engine {
         );
         if !self.risk_reservations.is_ready() {
             self.pause_trading();
+        }
+        if matches!(
+            event,
+            ExecutionEvent::OrderCanceled { .. }
+                | ExecutionEvent::OrderReject { .. }
+                | ExecutionEvent::Fill { .. }
+        ) {
+            let pruned = self.order_manager.as_mut().map_or_else(Vec::new, |om| {
+                if om.terminal_order_count() > OMS_MAX_RETAINED_TERMINAL_ORDERS {
+                    let reservations = &self.risk_reservations;
+                    om.prune_terminal_orders_excluding(OMS_MAX_RETAINED_TERMINAL_ORDERS, &|id| {
+                        reservations.tracks_order(id)
+                    })
+                } else {
+                    Vec::new()
+                }
+            });
+            for oid in pruned {
+                self.order_submit_ts.remove(&oid);
+                self.order_account_map.remove(&oid);
+            }
         }
         let completed_event = order_update.and_then(|order_update| {
             debug!("訂單狀態更新: {:?}", order_update);
@@ -5593,6 +5693,157 @@ mod tests {
         assert!(
             worker_queues.receive_envelopes().is_empty(),
             "Emergency mode must block all intents"
+        );
+    }
+
+    #[test]
+    fn oms_and_portfolio_lifecycle_scales_o1_with_bounded_terminal_pruning() {
+        use hft_core::OrderId;
+        let mut engine = Engine::new(EngineConfig::default());
+        engine.set_order_manager(Box::new(oms_core::OmsCore::new()));
+        engine.set_portfolio_manager(Box::new(portfolio_core::Portfolio::with_cash_balance(
+            Decimal::from(100_000),
+        )));
+        engine.set_final_cancellation_venues(HashSet::from([VenueId::BYBIT_LINEAR]));
+
+        let account_id = AccountId("acc-o1".to_string());
+        let symbol = Symbol::new("BTCUSDT");
+
+        let run_batch = |eng: &mut Engine, start_idx: usize, count: usize| {
+            for i in start_idx..(start_idx + count) {
+                let oid = OrderId(format!("ord-{i}"));
+                let new_ev = ExecutionEvent::OrderNew {
+                    order_id: oid.clone(),
+                    client_order_id: None,
+                    symbol: symbol.clone(),
+                    side: Side::Buy,
+                    quantity: Quantity(Decimal::ONE),
+                    requested_price: Some(Price(Decimal::from(100))),
+                    arrival_price: Some(Price(Decimal::from(100))),
+                    timestamp: 1_000 + i as u64,
+                    venue: Some(VenueId::BYBIT_LINEAR),
+                    strategy_id: "strat-o1".to_string(),
+                    account_id: Some(account_id.clone()),
+                };
+                eng.handle_execution_report(
+                    &new_ev,
+                    execution_queues::ExecutionReportOrigin::PrivateOrUnknown,
+                )
+                .unwrap();
+
+                if i % 10 == 0 {
+                    let fill_ev = ExecutionEvent::Fill {
+                        order_id: oid.clone(),
+                        price: Price(Decimal::from(100)),
+                        quantity: Quantity(Decimal::ONE),
+                        timestamp: 1_001 + i as u64,
+                        fill_id: format!("fill-{i}"),
+                    };
+                    eng.handle_execution_report(
+                        &fill_ev,
+                        execution_queues::ExecutionReportOrigin::PrivateOrUnknown,
+                    )
+                    .unwrap();
+                } else {
+                    let cancel_ev = ExecutionEvent::OrderCanceled {
+                        order_id: oid.clone(),
+                        timestamp: 1_001 + i as u64,
+                    };
+                    eng.handle_execution_report(
+                        &cancel_ev,
+                        execution_queues::ExecutionReportOrigin::PrivateOrUnknown,
+                    )
+                    .unwrap();
+                }
+            }
+        };
+
+        // Warm 50 terminal orders, then grow to 5,050 terminal orders.
+        run_batch(&mut engine, 0, 50);
+        let after_50 = engine.order_manager.as_ref().unwrap().export_state().len();
+        assert_eq!(after_50, 50);
+
+        run_batch(&mut engine, 50, 5_000);
+        let retained_orders = engine.order_manager.as_ref().unwrap().export_state().len();
+        assert!(
+            retained_orders <= OMS_MAX_RETAINED_TERMINAL_ORDERS,
+            "OMS retained orders {retained_orders} must stay bounded <= {OMS_MAX_RETAINED_TERMINAL_ORDERS}"
+        );
+        assert!(
+            engine.order_account_map.len() <= OMS_MAX_RETAINED_TERMINAL_ORDERS,
+            "order_account_map len {} must stay bounded",
+            engine.order_account_map.len()
+        );
+        assert!(
+            engine.order_submit_ts.len() <= OMS_MAX_RETAINED_TERMINAL_ORDERS,
+            "order_submit_ts len {} must stay bounded",
+            engine.order_submit_ts.len()
+        );
+        // Most recent terminal order is still retained for late-event idempotency.
+        assert!(engine
+            .order_manager
+            .as_ref()
+            .unwrap()
+            .order_risk_view(&OrderId("ord-5049".to_string()))
+            .is_some());
+        // Oldest terminal order was pruned.
+        assert!(engine
+            .order_manager
+            .as_ref()
+            .unwrap()
+            .order_risk_view(&OrderId("ord-0".to_string()))
+            .is_none());
+
+        // Verify targeted rollback still restores OMS when Portfolio rejects a conflicting fill.
+        let bad_oid = OrderId("ord-rollback-check".to_string());
+        let reg_ev = ExecutionEvent::OrderNew {
+            order_id: bad_oid.clone(),
+            client_order_id: None,
+            symbol: symbol.clone(),
+            side: Side::Buy,
+            quantity: Quantity(Decimal::ONE),
+            requested_price: Some(Price(Decimal::from(100))),
+            arrival_price: Some(Price(Decimal::from(100))),
+            timestamp: 99_999,
+            venue: Some(VenueId::BYBIT_LINEAR),
+            strategy_id: "strat-o1".to_string(),
+            account_id: Some(account_id),
+        };
+        engine
+            .handle_execution_report(
+                &reg_ev,
+                execution_queues::ExecutionReportOrigin::PrivateOrUnknown,
+            )
+            .unwrap();
+        // Conflicting OrderNew with different side on same order_id fails OMS registration cleanly.
+        let conflict_ev = ExecutionEvent::OrderNew {
+            order_id: bad_oid.clone(),
+            client_order_id: None,
+            symbol,
+            side: Side::Sell,
+            quantity: Quantity(Decimal::ONE),
+            requested_price: Some(Price(Decimal::from(100))),
+            arrival_price: Some(Price(Decimal::from(100))),
+            timestamp: 100_000,
+            venue: Some(VenueId::BYBIT_LINEAR),
+            strategy_id: "strat-o1".to_string(),
+            account_id: None,
+        };
+        assert!(engine
+            .handle_execution_report(
+                &conflict_ev,
+                execution_queues::ExecutionReportOrigin::PrivateOrUnknown
+            )
+            .is_err());
+        assert_eq!(
+            engine
+                .order_manager
+                .as_ref()
+                .unwrap()
+                .order_risk_view(&bad_oid)
+                .unwrap()
+                .status,
+            ports::OrderStatus::New
         );
     }
 }

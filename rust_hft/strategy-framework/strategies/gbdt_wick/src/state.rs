@@ -176,12 +176,9 @@ impl StrategyBV2PersistedState {
             })?;
         }
 
-        let file_name = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .ok_or_else(|| {
-                GbdtWickError::StateIo(format!("invalid state file name {}", path.display()))
-            })?;
+        let file_name = path.file_name().and_then(|s| s.to_str()).ok_or_else(|| {
+            GbdtWickError::StateIo(format!("invalid state file name {}", path.display()))
+        })?;
         let tmp_path = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
 
         let serialized = serde_json::to_string_pretty(self)
@@ -237,8 +234,30 @@ impl StrategyBV2PersistedState {
     }
 }
 
+#[inline]
+pub fn utc_day_index(timestamp_ms: i64) -> i64 {
+    timestamp_ms.div_euclid(MS_PER_DAY)
+}
+
+pub fn utc_day_index_from_str(day_utc: &str) -> Option<i64> {
+    if !is_valid_day_utc(day_utc) {
+        return None;
+    }
+    let y: i64 = day_utc[0..4].parse().ok()?;
+    let m: i64 = day_utc[5..7].parse().ok()?;
+    let d: i64 = day_utc[8..10].parse().ok()?;
+    // Inverse Howard Hinnant civil-from-days algorithm (exact inverse of utc_day_string).
+    let y_adj = if m <= 2 { y - 1 } else { y };
+    let era = y_adj.div_euclid(400);
+    let yoe = (y_adj - era * 400) as u64;
+    let mp = if m > 2 { m - 3 } else { m + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + (d as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + (doe as i64) - 719_468)
+}
+
 pub fn utc_day_string(timestamp_ms: i64) -> String {
-    let days = timestamp_ms.div_euclid(MS_PER_DAY);
+    let days = utc_day_index(timestamp_ms);
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = (z - era * 146_097) as u64;
@@ -275,12 +294,20 @@ mod tests {
         assert_eq!(utc_day_string(11_016 * MS_PER_DAY), "2000-02-29");
         // 2025-12-08T00:00:00Z = 1765152000000
         assert_eq!(utc_day_string(1_765_152_000_000), "2025-12-08");
-        assert_eq!(utc_day_string(1_765_152_000_000 + MS_PER_DAY - 1), "2025-12-08");
+        assert_eq!(
+            utc_day_string(1_765_152_000_000 + MS_PER_DAY - 1),
+            "2025-12-08"
+        );
         assert_eq!(utc_day_string(1_765_152_000_000 + MS_PER_DAY), "2025-12-09");
+        for days in [0_i64, 1, 365, 11_016, 11_017, 20_430, 20_431, 40_000] {
+            let s = utc_day_string(days * MS_PER_DAY);
+            assert_eq!(utc_day_index_from_str(&s), Some(days), "roundtrip {s}");
+        }
     }
 
     #[test]
-    fn reconcile_preserves_emergency_halt_resets_q50_only_on_sha_change_and_clears_daily_kill_on_rollover() {
+    fn reconcile_preserves_emergency_halt_resets_q50_only_on_sha_change_and_clears_daily_kill_on_rollover(
+    ) {
         let sha_a = "a".repeat(64);
         let sha_b = "b".repeat(64);
         let day1_ms = 1_765_152_000_000;

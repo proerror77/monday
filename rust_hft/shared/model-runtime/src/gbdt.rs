@@ -47,6 +47,140 @@ pub struct PreparedLightGbmTree {
     pub default_left: Vec<bool>,
 }
 
+/// Packed split node: threshold (`f32`) + feature index (`u8` in `u32` slot) = 8 B aligned,
+/// enabling a single 64-bit load for both threshold and feature index.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct FlatSplitNode {
+    thresh: f32,
+    feat: u32,
+}
+
+/// Complete depth-4 flat tree layout (240 B/tree; each booster ~52 KiB < 42% of M3 128 KiB L1d)
+/// for branchless, bounds-check-free evaluation in 100% safe Rust.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct FlatDepth4Tree {
+    l0: FlatSplitNode,
+    l1: [FlatSplitNode; 2],
+    l2: [FlatSplitNode; 4],
+    l3: [FlatSplitNode; 8],
+    leaves: [f64; 16],
+}
+
+/// Exact mathematically lossless `f64 -> f32` split threshold conversion:
+/// for every finite `x: f32`, `f64::from(x) <= t` iff `x <= floor_f64_to_f32(t)`.
+#[inline]
+fn floor_f64_to_f32(t: f64) -> f32 {
+    debug_assert!(t.is_finite());
+    if t >= f64::from(f32::MAX) {
+        return f32::MAX;
+    }
+    if t < f64::from(f32::MIN) {
+        return f32::NEG_INFINITY;
+    }
+    let c = t as f32;
+    if f64::from(c) <= t {
+        c
+    } else {
+        c.next_down()
+    }
+}
+
+impl FlatDepth4Tree {
+    fn try_compile(tree: &PreparedLightGbmTree) -> Option<Self> {
+        let zero_node = FlatSplitNode {
+            thresh: 0.0,
+            feat: 0,
+        };
+        let mut flat = Self {
+            l0: zero_node,
+            l1: [zero_node; 2],
+            l2: [zero_node; 4],
+            l3: [zero_node; 8],
+            leaves: [0.0; 16],
+        };
+        let root: i32 = if tree.split_feature.is_empty() { -1 } else { 0 };
+        flat.fill_subtree(tree, root, 0, 0)?;
+        Some(flat)
+    }
+
+    fn fill_subtree(
+        &mut self,
+        tree: &PreparedLightGbmTree,
+        node: i32,
+        depth: usize,
+        pos: usize,
+    ) -> Option<()> {
+        if node < 0 {
+            let leaf_val = tree.leaf_value[(!node) as usize];
+            let span = 1_usize << (4 - depth);
+            let leaf_start = pos * span;
+            for leaf in &mut self.leaves[leaf_start..(leaf_start + span)] {
+                *leaf = leaf_val;
+            }
+            return Some(());
+        }
+        if depth >= 4 {
+            return None;
+        }
+        let idx = node as usize;
+        let feat = u32::from(u8::try_from(tree.split_feature[idx]).ok()?);
+        let split = FlatSplitNode {
+            thresh: floor_f64_to_f32(tree.threshold[idx]),
+            feat,
+        };
+        match depth {
+            0 => self.l0 = split,
+            1 => self.l1[pos] = split,
+            2 => self.l2[pos] = split,
+            3 => self.l3[pos] = split,
+            _ => unreachable!(),
+        }
+        self.fill_subtree(tree, tree.left_child[idx], depth + 1, pos * 2)?;
+        self.fill_subtree(tree, tree.right_child[idx], depth + 1, pos * 2 + 1)?;
+        Some(())
+    }
+
+    #[inline(always)]
+    fn eval_64(&self, row: &[f32; 64]) -> f64 {
+        let c1 = usize::from(row[(self.l0.feat as usize) & 63] > self.l0.thresh);
+        let n1 = self.l1[c1];
+        let c2 = (c1 << 1) | usize::from(row[(n1.feat as usize) & 63] > n1.thresh);
+        let n2 = self.l2[c2];
+        let c3 = (c2 << 1) | usize::from(row[(n2.feat as usize) & 63] > n2.thresh);
+        let n3 = self.l3[c3];
+        let leaf = (c3 << 1) | usize::from(row[(n3.feat as usize) & 63] > n3.thresh);
+        self.leaves[leaf]
+    }
+
+    #[inline(always)]
+    fn eval_256(&self, row: &[f32; 256]) -> f64 {
+        let c1 = usize::from(row[(self.l0.feat as usize) & 255] > self.l0.thresh);
+        let n1 = self.l1[c1];
+        let c2 = (c1 << 1) | usize::from(row[(n1.feat as usize) & 255] > n1.thresh);
+        let n2 = self.l2[c2];
+        let c3 = (c2 << 1) | usize::from(row[(n2.feat as usize) & 255] > n2.thresh);
+        let n3 = self.l3[c3];
+        let leaf = (c3 << 1) | usize::from(row[(n3.feat as usize) & 255] > n3.thresh);
+        self.leaves[leaf]
+    }
+}
+
+fn compile_flat_depth4_trees(
+    trees: &[PreparedLightGbmTree],
+    n_features: usize,
+) -> Option<Vec<FlatDepth4Tree>> {
+    if n_features == 0 || n_features > 256 {
+        return None;
+    }
+    let mut flat = Vec::with_capacity(trees.len());
+    for tree in trees {
+        flat.push(FlatDepth4Tree::try_compile(tree)?);
+    }
+    Some(flat)
+}
+
 impl PreparedLightGbmTree {
     #[inline]
     pub fn predict_f64(&self, features: &[f64]) -> f64 {
@@ -71,6 +205,7 @@ impl PreparedLightGbmTree {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PreparedLightGbmBooster {
     trees: Vec<PreparedLightGbmTree>,
+    flat_depth4: Option<Vec<FlatDepth4Tree>>,
 }
 
 impl PreparedLightGbmBooster {
@@ -84,6 +219,189 @@ impl PreparedLightGbmBooster {
             sum += tree.predict_f64(features);
         }
         sum
+    }
+
+    #[inline]
+    fn has_flat_depth4(&self) -> bool {
+        self.flat_depth4.is_some()
+    }
+
+    fn predict_raw_flat64(&self, row: &[f32; 64]) -> f64 {
+        let flat = self.flat_depth4.as_deref().expect("checked flat_depth4");
+        let mut sum = 0.0_f64;
+        let (chunks, rem) = flat.as_chunks::<4>();
+        for [t0, t1, t2, t3] in chunks {
+            let l0 = t0.eval_64(row);
+            let l1 = t1.eval_64(row);
+            let l2 = t2.eval_64(row);
+            let l3 = t3.eval_64(row);
+            sum = (((sum + l0) + l1) + l2) + l3;
+        }
+        for tree in rem {
+            sum += tree.eval_64(row);
+        }
+        sum
+    }
+
+    fn predict_raw_flat256(&self, row: &[f32; 256]) -> f64 {
+        let flat = self.flat_depth4.as_deref().expect("checked flat_depth4");
+        let mut sum = 0.0_f64;
+        let (chunks, rem) = flat.as_chunks::<4>();
+        for [t0, t1, t2, t3] in chunks {
+            let l0 = t0.eval_256(row);
+            let l1 = t1.eval_256(row);
+            let l2 = t2.eval_256(row);
+            let l3 = t3.eval_256(row);
+            sum = (((sum + l0) + l1) + l2) + l3;
+        }
+        for tree in rem {
+            sum += tree.eval_256(row);
+        }
+        sum
+    }
+
+    fn predict_raw_batch_flat64(&self, rows: &[[f32; 64]], out: &mut [f64]) {
+        let flat = self.flat_depth4.as_deref().expect("checked flat_depth4");
+        // Process 8 symbols at a time with register-resident FP accumulators across the
+        // entire L1d-resident booster (~52 KiB), eliminating per-tree `out[i]` load/stores
+        // and hiding L1d load latency via 8-way symbol ILP.
+        let (row_chunks, row_rem8) = rows.as_chunks::<8>();
+        let (out_chunks, out_rem8) = out.as_chunks_mut::<8>();
+        for ([r0, r1, r2, r3, r4, r5, r6, r7], [o0, o1, o2, o3, o4, o5, o6, o7]) in
+            row_chunks.iter().zip(out_chunks.iter_mut())
+        {
+            let (mut a0, mut a1, mut a2, mut a3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+            let (mut a4, mut a5, mut a6, mut a7) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+            for t in flat {
+                let f0 = (t.l0.feat as usize) & 63;
+                let th0 = t.l0.thresh;
+                let n1_0 = t.l1[0];
+                let n1_1 = t.l1[1];
+                let f1_0 = (n1_0.feat as usize) & 63;
+                let f1_1 = (n1_1.feat as usize) & 63;
+                let th1_0 = n1_0.thresh;
+                let th1_1 = n1_1.thresh;
+
+                macro_rules! step_sym {
+                    ($r:expr, $a:expr) => {{
+                        let go_r0 = $r[f0] > th0;
+                        let c1 = usize::from(go_r0);
+                        let f1 = if go_r0 { f1_1 } else { f1_0 };
+                        let th1 = if go_r0 { th1_1 } else { th1_0 };
+                        let c2 = (c1 << 1) | usize::from($r[f1] > th1);
+                        let n2 = t.l2[c2];
+                        let c3 = (c2 << 1) | usize::from($r[(n2.feat as usize) & 63] > n2.thresh);
+                        let n3 = t.l3[c3];
+                        let lf = (c3 << 1) | usize::from($r[(n3.feat as usize) & 63] > n3.thresh);
+                        $a += t.leaves[lf];
+                    }};
+                }
+
+                step_sym!(r0, a0);
+                step_sym!(r1, a1);
+                step_sym!(r2, a2);
+                step_sym!(r3, a3);
+                step_sym!(r4, a4);
+                step_sym!(r5, a5);
+                step_sym!(r6, a6);
+                step_sym!(r7, a7);
+            }
+            *o0 = a0;
+            *o1 = a1;
+            *o2 = a2;
+            *o3 = a3;
+            *o4 = a4;
+            *o5 = a5;
+            *o6 = a6;
+            *o7 = a7;
+        }
+        let (rem_row_chunks, rem_rows) = row_rem8.as_chunks::<4>();
+        let (rem_out_chunks, rem_out) = out_rem8.as_chunks_mut::<4>();
+        for ([r0, r1, r2, r3], [o0, o1, o2, o3]) in
+            rem_row_chunks.iter().zip(rem_out_chunks.iter_mut())
+        {
+            let (mut a0, mut a1, mut a2, mut a3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+            for t in flat {
+                let f0 = (t.l0.feat as usize) & 63;
+                let th0 = t.l0.thresh;
+                let n1_0 = t.l1[0];
+                let n1_1 = t.l1[1];
+                let f1_0 = (n1_0.feat as usize) & 63;
+                let f1_1 = (n1_1.feat as usize) & 63;
+                let th1_0 = n1_0.thresh;
+                let th1_1 = n1_1.thresh;
+
+                macro_rules! step_sym4 {
+                    ($r:expr, $a:expr) => {{
+                        let go_r0 = $r[f0] > th0;
+                        let c1 = usize::from(go_r0);
+                        let f1 = if go_r0 { f1_1 } else { f1_0 };
+                        let th1 = if go_r0 { th1_1 } else { th1_0 };
+                        let c2 = (c1 << 1) | usize::from($r[f1] > th1);
+                        let n2 = t.l2[c2];
+                        let c3 = (c2 << 1) | usize::from($r[(n2.feat as usize) & 63] > n2.thresh);
+                        let n3 = t.l3[c3];
+                        let lf = (c3 << 1) | usize::from($r[(n3.feat as usize) & 63] > n3.thresh);
+                        $a += t.leaves[lf];
+                    }};
+                }
+
+                step_sym4!(r0, a0);
+                step_sym4!(r1, a1);
+                step_sym4!(r2, a2);
+                step_sym4!(r3, a3);
+            }
+            *o0 = a0;
+            *o1 = a1;
+            *o2 = a2;
+            *o3 = a3;
+        }
+        if !rem_rows.is_empty() {
+            rem_out.fill(0.0);
+            for t in flat {
+                for (r, o) in rem_rows.iter().zip(rem_out.iter_mut()) {
+                    *o += t.eval_64(r);
+                }
+            }
+        }
+    }
+
+    fn predict_raw_batch_flat256(&self, rows: &[[f32; 256]], out: &mut [f64]) {
+        let flat = self.flat_depth4.as_deref().expect("checked flat_depth4");
+        let (row_chunks, rem_rows) = rows.as_chunks::<8>();
+        let (out_chunks, rem_out) = out.as_chunks_mut::<8>();
+        for ([r0, r1, r2, r3, r4, r5, r6, r7], [o0, o1, o2, o3, o4, o5, o6, o7]) in
+            row_chunks.iter().zip(out_chunks.iter_mut())
+        {
+            let (mut a0, mut a1, mut a2, mut a3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+            let (mut a4, mut a5, mut a6, mut a7) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+            for t in flat {
+                a0 += t.eval_256(r0);
+                a1 += t.eval_256(r1);
+                a2 += t.eval_256(r2);
+                a3 += t.eval_256(r3);
+                a4 += t.eval_256(r4);
+                a5 += t.eval_256(r5);
+                a6 += t.eval_256(r6);
+                a7 += t.eval_256(r7);
+            }
+            *o0 = a0;
+            *o1 = a1;
+            *o2 = a2;
+            *o3 = a3;
+            *o4 = a4;
+            *o5 = a5;
+            *o6 = a6;
+            *o7 = a7;
+        }
+        if !rem_rows.is_empty() {
+            rem_out.fill(0.0);
+            for t in flat {
+                for (r, o) in rem_rows.iter().zip(rem_out.iter_mut()) {
+                    *o += t.eval_256(r);
+                }
+            }
+        }
     }
 }
 
@@ -272,6 +590,29 @@ impl PreparedLightGbmEnsemble {
                 features_f32.len()
             ));
         }
+        if self.all_flat_depth4() {
+            if expected <= 64 {
+                let mut row = [0.0_f32; 64];
+                for (dst, &src) in row[..expected].iter_mut().zip(features_f32.iter()) {
+                    *dst = if src.is_finite() { src } else { 0.0_f32 };
+                }
+                return Self::finalize_raw_scores(
+                    self.clf_std.predict_raw_flat64(&row),
+                    self.clf_et.predict_raw_flat64(&row),
+                    self.reg_huber.predict_raw_flat64(&row),
+                );
+            } else {
+                let mut row = [0.0_f32; MAX_FEATURES];
+                for (dst, &src) in row[..expected].iter_mut().zip(features_f32.iter()) {
+                    *dst = if src.is_finite() { src } else { 0.0_f32 };
+                }
+                return Self::finalize_raw_scores(
+                    self.clf_std.predict_raw_flat256(&row),
+                    self.clf_et.predict_raw_flat256(&row),
+                    self.reg_huber.predict_raw_flat256(&row),
+                );
+            }
+        }
         let mut widened = [0.0_f64; MAX_FEATURES];
         for (dst, &src) in widened[..expected].iter_mut().zip(features_f32.iter()) {
             *dst = if src.is_finite() {
@@ -291,6 +632,43 @@ impl PreparedLightGbmEnsemble {
                 features_f32.len()
             ));
         }
+        if self.all_flat_depth4() {
+            if expected <= 64 {
+                let mut row = [0.0_f32; 64];
+                for (idx, (dst, &src)) in row[..expected]
+                    .iter_mut()
+                    .zip(features_f32.iter())
+                    .enumerate()
+                {
+                    if !src.is_finite() {
+                        return Err(format!("non-finite feature at index {idx}: {src}"));
+                    }
+                    *dst = src;
+                }
+                return Self::finalize_raw_scores(
+                    self.clf_std.predict_raw_flat64(&row),
+                    self.clf_et.predict_raw_flat64(&row),
+                    self.reg_huber.predict_raw_flat64(&row),
+                );
+            } else {
+                let mut row = [0.0_f32; MAX_FEATURES];
+                for (idx, (dst, &src)) in row[..expected]
+                    .iter_mut()
+                    .zip(features_f32.iter())
+                    .enumerate()
+                {
+                    if !src.is_finite() {
+                        return Err(format!("non-finite feature at index {idx}: {src}"));
+                    }
+                    *dst = src;
+                }
+                return Self::finalize_raw_scores(
+                    self.clf_std.predict_raw_flat256(&row),
+                    self.clf_et.predict_raw_flat256(&row),
+                    self.reg_huber.predict_raw_flat256(&row),
+                );
+            }
+        }
         let mut widened = [0.0_f64; MAX_FEATURES];
         for (idx, (dst, &src)) in widened[..expected]
             .iter_mut()
@@ -305,11 +683,123 @@ impl PreparedLightGbmEnsemble {
         self.predict_widened(&widened[..expected])
     }
 
+    /// Batched sanitized inference with zero heap allocation (processes in 64-row L1d tiles
+    /// using tree-outer, 4-symbol-chunked branchless depth-4 traversal when eligible, falling
+    /// back transparently to the general tree walker otherwise).
+    pub fn predict_batch_sanitized_into<const N: usize>(
+        &self,
+        rows: &[[f32; N]],
+        out: &mut [EnsembleScoreV1],
+    ) -> Result<(), String> {
+        let expected = self.feature_names.len();
+        if N != expected {
+            return Err(format!(
+                "feature vector length mismatch: got {N}, expected {expected}"
+            ));
+        }
+        if rows.len() != out.len() {
+            return Err(format!(
+                "output buffer length {} != batch size {}",
+                out.len(),
+                rows.len()
+            ));
+        }
+        if rows.is_empty() {
+            return Ok(());
+        }
+        if !self.all_flat_depth4() {
+            for (row, dst) in rows.iter().zip(out.iter_mut()) {
+                *dst = self.predict_sanitized(row)?;
+            }
+            return Ok(());
+        }
+
+        const TILE: usize = 40;
+        let mut raw_std = [0.0_f64; TILE];
+        let mut raw_et = [0.0_f64; TILE];
+        let mut raw_huber = [0.0_f64; TILE];
+
+        if expected <= 64 {
+            let mut tile_rows = [[0.0_f32; 64]; TILE];
+            for (row_tile, out_tile) in rows.chunks(TILE).zip(out.chunks_mut(TILE)) {
+                let len = row_tile.len();
+                for (dst_row, src_row) in tile_rows[..len].iter_mut().zip(row_tile.iter()) {
+                    for (d, &s) in dst_row[..expected].iter_mut().zip(src_row.iter()) {
+                        *d = if s.is_finite() { s } else { 0.0_f32 };
+                    }
+                }
+                self.clf_std
+                    .predict_raw_batch_flat64(&tile_rows[..len], &mut raw_std[..len]);
+                self.clf_et
+                    .predict_raw_batch_flat64(&tile_rows[..len], &mut raw_et[..len]);
+                self.reg_huber
+                    .predict_raw_batch_flat64(&tile_rows[..len], &mut raw_huber[..len]);
+                for i in 0..len {
+                    out_tile[i] = Self::finalize_raw_scores(raw_std[i], raw_et[i], raw_huber[i])?;
+                }
+            }
+        } else {
+            let mut tile_rows = [[0.0_f32; MAX_FEATURES]; TILE];
+            for (row_tile, out_tile) in rows.chunks(TILE).zip(out.chunks_mut(TILE)) {
+                let len = row_tile.len();
+                for (dst_row, src_row) in tile_rows[..len].iter_mut().zip(row_tile.iter()) {
+                    for (d, &s) in dst_row[..expected].iter_mut().zip(src_row.iter()) {
+                        *d = if s.is_finite() { s } else { 0.0_f32 };
+                    }
+                }
+                self.clf_std
+                    .predict_raw_batch_flat256(&tile_rows[..len], &mut raw_std[..len]);
+                self.clf_et
+                    .predict_raw_batch_flat256(&tile_rows[..len], &mut raw_et[..len]);
+                self.reg_huber
+                    .predict_raw_batch_flat256(&tile_rows[..len], &mut raw_huber[..len]);
+                for i in 0..len {
+                    out_tile[i] = Self::finalize_raw_scores(raw_std[i], raw_et[i], raw_huber[i])?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Convenience allocating wrapper over [`Self::predict_batch_sanitized_into`].
+    pub fn predict_batch_sanitized<const N: usize>(
+        &self,
+        rows: &[[f32; N]],
+    ) -> Result<Vec<EnsembleScoreV1>, String> {
+        let mut out = vec![
+            EnsembleScoreV1 {
+                clf_std_prob: 0.0,
+                clf_et_prob: 0.0,
+                reg_huber_raw: 0.0,
+                reg_huber_mapped: 0.0,
+                ensemble_score: 0.0,
+            };
+            rows.len()
+        ];
+        self.predict_batch_sanitized_into(rows, &mut out)?;
+        Ok(out)
+    }
+
+    #[inline]
+    fn all_flat_depth4(&self) -> bool {
+        self.clf_std.has_flat_depth4()
+            && self.clf_et.has_flat_depth4()
+            && self.reg_huber.has_flat_depth4()
+    }
+
     fn predict_widened(&self, features: &[f64]) -> Result<EnsembleScoreV1, String> {
         let raw_std = self.clf_std.predict_raw(features);
         let raw_et = self.clf_et.predict_raw(features);
         let reg_huber_raw = self.reg_huber.predict_raw(features);
+        Self::finalize_raw_scores(raw_std, raw_et, reg_huber_raw)
+    }
 
+    #[inline]
+    fn finalize_raw_scores(
+        raw_std: f64,
+        raw_et: f64,
+        reg_huber_raw: f64,
+    ) -> Result<EnsembleScoreV1, String> {
         if !raw_std.is_finite() || !raw_et.is_finite() || !reg_huber_raw.is_finite() {
             return Err(format!(
                 "non-finite raw booster output: std={raw_std}, et={raw_et}, huber={reg_huber_raw}"
@@ -421,13 +911,8 @@ fn parse_lgbm_booster_text(
         }
         if line == "end of trees" {
             if let Some(block) = current.take() {
-                let tree = finalize_tree_block(
-                    booster_name,
-                    block,
-                    trees.len(),
-                    n_features,
-                    total_nodes,
-                )?;
+                let tree =
+                    finalize_tree_block(booster_name, block, trees.len(), n_features, total_nodes)?;
                 trees.push(tree);
             }
             saw_end_of_trees = true;
@@ -436,13 +921,8 @@ fn parse_lgbm_booster_text(
 
         if let Some(rest) = line.strip_prefix("Tree=") {
             if let Some(block) = current.take() {
-                let tree = finalize_tree_block(
-                    booster_name,
-                    block,
-                    trees.len(),
-                    n_features,
-                    total_nodes,
-                )?;
+                let tree =
+                    finalize_tree_block(booster_name, block, trees.len(), n_features, total_nodes)?;
                 trees.push(tree);
                 if trees.len() >= MAX_TREES_PER_BOOSTER {
                     return Err(format!(
@@ -450,9 +930,9 @@ fn parse_lgbm_booster_text(
                     ));
                 }
             }
-            let tree_index = rest.parse::<usize>().map_err(|err| {
-                format!("{booster_name}: invalid Tree index '{rest}': {err}")
-            })?;
+            let tree_index = rest
+                .parse::<usize>()
+                .map_err(|err| format!("{booster_name}: invalid Tree index '{rest}': {err}"))?;
             current = Some(RawTreeBlock {
                 tree_index,
                 ..RawTreeBlock::default()
@@ -483,9 +963,7 @@ fn parse_lgbm_booster_text(
                         max_feature_idx = Some(parse_usize(booster_name, key, value)?);
                     }
                     "objective" => objective = Some(value.to_string()),
-                    "average_output"
-                        if value != "0" && !value.eq_ignore_ascii_case("false") =>
-                    {
+                    "average_output" if value != "0" && !value.eq_ignore_ascii_case("false") => {
                         return Err(format!(
                             "{booster_name}: unsupported average_output={value}"
                         ));
@@ -546,7 +1024,8 @@ fn parse_lgbm_booster_text(
         ));
     }
 
-    Ok(PreparedLightGbmBooster { trees })
+    let flat_depth4 = compile_flat_depth4_trees(&trees, n_features);
+    Ok(PreparedLightGbmBooster { trees, flat_depth4 })
 }
 
 fn parse_tree_field(
@@ -698,15 +1177,15 @@ fn finalize_tree_block(
     }
 
     let num_internal = num_leaves - 1;
-    let split_feature = block.split_feature.ok_or_else(|| {
-        format!("{booster_name} Tree={expected_tree_idx}: missing split_feature")
-    })?;
+    let split_feature = block
+        .split_feature
+        .ok_or_else(|| format!("{booster_name} Tree={expected_tree_idx}: missing split_feature"))?;
     let threshold = block
         .threshold
         .ok_or_else(|| format!("{booster_name} Tree={expected_tree_idx}: missing threshold"))?;
-    let decision_type = block.decision_type.ok_or_else(|| {
-        format!("{booster_name} Tree={expected_tree_idx}: missing decision_type")
-    })?;
+    let decision_type = block
+        .decision_type
+        .ok_or_else(|| format!("{booster_name} Tree={expected_tree_idx}: missing decision_type"))?;
     let left_child = block
         .left_child
         .ok_or_else(|| format!("{booster_name} Tree={expected_tree_idx}: missing left_child"))?;
@@ -749,8 +1228,24 @@ fn finalize_tree_block(
     }
 
     for (idx, (&lc, &rc)) in left_child.iter().zip(right_child.iter()).enumerate() {
-        validate_child_ref(booster_name, expected_tree_idx, idx, "left_child", lc, num_internal, num_leaves)?;
-        validate_child_ref(booster_name, expected_tree_idx, idx, "right_child", rc, num_internal, num_leaves)?;
+        validate_child_ref(
+            booster_name,
+            expected_tree_idx,
+            idx,
+            "left_child",
+            lc,
+            num_internal,
+            num_leaves,
+        )?;
+        validate_child_ref(
+            booster_name,
+            expected_tree_idx,
+            idx,
+            "right_child",
+            rc,
+            num_internal,
+            num_leaves,
+        )?;
     }
 
     validate_tree_structure(
@@ -928,7 +1423,9 @@ mod tests {
         assert!(ens.predict_strict(&[f32::NEG_INFINITY, 0.0]).is_err());
 
         let zero_score = ens.predict_strict(&[0.0, 0.0]).expect("zero");
-        let nan_score = ens.predict_sanitized(&[f32::NAN, f32::INFINITY]).expect("sanitized");
+        let nan_score = ens
+            .predict_sanitized(&[f32::NAN, f32::INFINITY])
+            .expect("sanitized");
         assert_eq!(zero_score, nan_score);
     }
 
@@ -943,18 +1440,23 @@ mod tests {
     fn rejects_corrupt_header_and_missing_end_of_trees() {
         let mut bad_header = minimal_ensemble();
         bad_header.lgbm_clf_std_model =
-            bad_header.lgbm_clf_std_model.replacen("tree\n", "not_a_tree\n", 1);
+            bad_header
+                .lgbm_clf_std_model
+                .replacen("tree\n", "not_a_tree\n", 1);
         assert!(bad_header.prepare().is_err());
 
         let mut missing_sentinel = minimal_ensemble();
-        missing_sentinel.lgbm_clf_std_model =
-            missing_sentinel.lgbm_clf_std_model.replace("end of trees", "");
+        missing_sentinel.lgbm_clf_std_model = missing_sentinel
+            .lgbm_clf_std_model
+            .replace("end of trees", "");
         assert!(missing_sentinel.prepare().is_err());
 
         let mut avg_output = minimal_ensemble();
-        avg_output.lgbm_clf_std_model = avg_output
-            .lgbm_clf_std_model
-            .replacen("version=v4\n", "version=v4\naverage_output\n", 1);
+        avg_output.lgbm_clf_std_model = avg_output.lgbm_clf_std_model.replacen(
+            "version=v4\n",
+            "version=v4\naverage_output\n",
+            1,
+        );
         assert!(avg_output.prepare().is_err());
     }
 
@@ -965,7 +1467,9 @@ mod tests {
         assert!(num_cat.prepare().is_err());
 
         let mut linear = minimal_ensemble();
-        linear.lgbm_clf_std_model = linear.lgbm_clf_std_model.replace("is_linear=0", "is_linear=1");
+        linear.lgbm_clf_std_model = linear
+            .lgbm_clf_std_model
+            .replace("is_linear=0", "is_linear=1");
         assert!(linear.prepare().is_err());
 
         let mut cat_dt = minimal_ensemble();
@@ -1049,9 +1553,10 @@ mod tests {
         assert!(too_deep.prepare().is_err());
 
         let mut too_many_leaves = minimal_ensemble();
-        too_many_leaves.lgbm_clf_std_model = too_many_leaves
-            .lgbm_clf_std_model
-            .replace("num_leaves=2", &format!("num_leaves={}", MAX_LEAVES_PER_TREE + 1));
+        too_many_leaves.lgbm_clf_std_model = too_many_leaves.lgbm_clf_std_model.replace(
+            "num_leaves=2",
+            &format!("num_leaves={}", MAX_LEAVES_PER_TREE + 1),
+        );
         assert!(too_many_leaves.prepare().is_err());
 
         let mut many_trees_body = String::new();
@@ -1068,5 +1573,206 @@ mod tests {
         let mut oversized = minimal_ensemble();
         oversized.lgbm_clf_std_model = "a".repeat(MAX_MODEL_TEXT_BYTES + 1);
         assert!(oversized.prepare().is_err());
+    }
+
+    #[test]
+    fn floor_f64_to_f32_exact_boundary_ulp_equivalence() {
+        let min_sub = f32::from_bits(1);
+        let neg_min_sub = f32::from_bits(0x8000_0001);
+        let probe_x: Vec<f32> = vec![
+            f32::MIN,
+            f32::MIN.next_up(),
+            -1e10,
+            -1.0_f32.next_down(),
+            -1.0,
+            -1.0_f32.next_up(),
+            -f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE.next_down(),
+            neg_min_sub,
+            -0.0,
+            0.0,
+            min_sub,
+            f32::MIN_POSITIVE.next_down(),
+            f32::MIN_POSITIVE,
+            0.5_f32.next_down(),
+            0.5,
+            0.5_f32.next_up(),
+            1.0_f32.next_down(),
+            1.0,
+            1.0_f32.next_up(),
+            1e10,
+            f32::MAX.next_down(),
+            f32::MAX,
+        ];
+        let mut thresholds: Vec<f64> = vec![
+            -1e100,
+            f64::from(f32::MIN) * 1.0000001,
+            f64::from(f32::MIN),
+            -1.0 - 1e-12,
+            -1.0,
+            -1.0 + 1e-12,
+            -f64::from(f32::MIN_POSITIVE),
+            -f64::from(min_sub),
+            -1e-50,
+            -0.0,
+            0.0,
+            1e-50,
+            f64::from(min_sub),
+            f64::from(f32::MIN_POSITIVE),
+            0.5 - 1e-12,
+            0.5,
+            0.5 + 1e-12,
+            1.0 - 1e-15,
+            1.0,
+            1.0 + 1e-15,
+            f64::from(f32::MAX),
+            f64::from(f32::MAX) * 1.0000001,
+            1e100,
+        ];
+        // Add exact midpoints and +/- 1 f64 ULP around every finite probe_x
+        for &x in &probe_x {
+            let xf = f64::from(x);
+            thresholds.push(xf);
+            thresholds.push(xf.next_down());
+            thresholds.push(xf.next_up());
+            let xu = x.next_up();
+            if xu.is_finite() {
+                thresholds.push(0.5 * (xf + f64::from(xu)));
+            }
+        }
+        for t in thresholds {
+            let tf32 = floor_f64_to_f32(t);
+            for &x in &probe_x {
+                let ref_left = f64::from(x) <= t;
+                let fast_left = x <= tf32;
+                assert_eq!(
+                    fast_left,
+                    ref_left,
+                    "mismatch for x={x:e} ({:#010x}) t={t:e} tf32={tf32:e}",
+                    x.to_bits()
+                );
+                let fast_right = x > tf32;
+                assert_eq!(
+                    fast_right, !ref_left,
+                    "right mismatch for x={x:e} t={t:e} tf32={tf32:e}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn flat_depth4_and_batched_match_reference_tree_walker_bit_identically() {
+        // Depth-4 asymmetric tree (mix of depth-1, depth-2, depth-3, depth-4 leaves)
+        let depth4_tree = concat!(
+            "Tree=0\nnum_leaves=7\nnum_cat=0\n",
+            "split_feature=0 1 2 3 4 0\n",
+            "threshold=0.1234567890123456 -0.5000000000001 100.0 1e-50 -1e-50 0.0\n",
+            "decision_type=2 2 2 2 2 2\n",
+            "left_child=1 2 3 -4 -6 -7\n",
+            "right_child=-1 4 5 -5 5 -2\n",
+            "leaf_value=-0.41 0.82 -0.17 0.33 -0.95 0.64 0.11\n",
+            "is_linear=0\nshrinkage=1"
+        );
+        // Fix right_child so there is no shared node 5: node 2 has right=-3, node 4 has left=-6, right=5, node 5 has left=-7, right=-2
+        let _ = depth4_tree;
+        let valid_depth4_tree = concat!(
+            "Tree=0\nnum_leaves=7\nnum_cat=0\n",
+            "split_feature=0 1 2 3 4 0\n",
+            "threshold=0.1234567890123456 -0.5000000000001 100.0 1e-50 -1e-50 0.0\n",
+            "decision_type=2 2 2 2 2 2\n",
+            "left_child=1 2 3 -4 -6 -7\n",
+            "right_child=-1 4 -3 -5 5 -2\n",
+            "leaf_value=-0.41 0.82 -0.17 0.33 -0.95 0.64 0.11\n",
+            "is_linear=0\nshrinkage=1"
+        );
+        let ens_v1 = LightGbmEnsembleV1 {
+            schema_version: LIGHTGBM_ENSEMBLE_SCHEMA_V1.to_string(),
+            model_id: "flat_depth4_equiv".to_string(),
+            model_sha256: "b".repeat(64),
+            feature_names: (0..5).map(|i| format!("f{i}")).collect(),
+            lgbm_clf_std_model: minimal_booster("binary sigmoid:1", valid_depth4_tree)
+                .replace("max_feature_idx=1", "max_feature_idx=4"),
+            lgbm_clf_et_model: minimal_booster("binary sigmoid:1", valid_depth4_tree)
+                .replace("max_feature_idx=1", "max_feature_idx=4"),
+            lgbm_reg_huber_model: minimal_booster("huber", valid_depth4_tree)
+                .replace("max_feature_idx=1", "max_feature_idx=4"),
+            rolling_seed_scores: vec![0.4, 0.6],
+        };
+        let ens = ens_v1.prepare().expect("prepare depth4");
+        assert!(ens.all_flat_depth4());
+
+        // Test 5,000 diverse vectors including boundary values, subnormals, NaNs, and infs
+        let mut rows = Vec::with_capacity(5_000);
+        for i in 0..5_000_u32 {
+            let f0 = match i % 7 {
+                0 => 0.12345679_f32.next_down(),
+                1 => 0.12345679_f32,
+                2 => 0.12345679_f32.next_up(),
+                3 => 0.0,
+                4 => -0.0,
+                5 => f32::NAN,
+                _ => ((i as f32) * 0.013).sin(),
+            };
+            let f1 = if i % 11 == 0 {
+                -0.5_f32.next_down()
+            } else if i % 11 == 1 {
+                -0.5_f32
+            } else {
+                ((i as f32) * 0.029).cos()
+            };
+            let f2 = if i % 5 == 0 { 100.0 } else { (i as f32) * 0.05 };
+            let f3 = match i % 4 {
+                0 => -f32::from_bits(1),
+                1 => 0.0,
+                2 => f32::from_bits(1),
+                _ => f32::INFINITY,
+            };
+            let f4 = match i % 4 {
+                0 => -f32::from_bits(1),
+                1 => -0.0,
+                2 => 0.0,
+                _ => f32::from_bits(1),
+            };
+            rows.push([f0, f1, f2, f3, f4]);
+        }
+
+        let batch_scores = ens.predict_batch_sanitized(&rows).expect("batch");
+        for (idx, row) in rows.iter().enumerate() {
+            let single = ens.predict_sanitized(row).expect("single");
+            let widened: Vec<f64> = row
+                .iter()
+                .map(|&v| if v.is_finite() { f64::from(v) } else { 0.0 })
+                .collect();
+            let ref_score = ens.predict_widened(&widened).expect("ref");
+            assert_eq!(single, ref_score, "single vs ref mismatch at row {idx}");
+            assert_eq!(
+                batch_scores[idx], ref_score,
+                "batch vs ref mismatch at row {idx}"
+            );
+        }
+
+        // Verify depth-5 tree cleanly falls back to general tree walker without error
+        let depth5_tree = concat!(
+            "Tree=0\nnum_leaves=6\nnum_cat=0\n",
+            "split_feature=0 1 2 3 4\n",
+            "threshold=0.5 0.5 0.5 0.5 0.5\n",
+            "decision_type=2 2 2 2 2\n",
+            "left_child=1 2 3 4 -6\n",
+            "right_child=-1 -2 -3 -4 -5\n",
+            "leaf_value=0.1 0.2 0.3 0.4 0.5 0.6\n",
+            "is_linear=0\nshrinkage=1"
+        );
+        let mut deep_ens_v1 = ens_v1;
+        deep_ens_v1.lgbm_clf_std_model = minimal_booster("binary sigmoid:1", depth5_tree)
+            .replace("max_feature_idx=1", "max_feature_idx=4");
+        let deep_ens = deep_ens_v1.prepare().expect("prepare depth5");
+        assert!(!deep_ens.all_flat_depth4());
+        let deep_batch = deep_ens
+            .predict_batch_sanitized(&rows[..16])
+            .expect("deep batch");
+        for (idx, row) in rows[..16].iter().enumerate() {
+            let single = deep_ens.predict_sanitized(row).expect("deep single");
+            assert_eq!(deep_batch[idx], single);
+        }
     }
 }

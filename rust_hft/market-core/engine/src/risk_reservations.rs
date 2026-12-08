@@ -517,6 +517,11 @@ impl RiskReservations {
         }
     }
 
+    pub(super) fn tracks_order(&self, order_id: &OrderId) -> bool {
+        self.checkpoint.orders.contains_key(order_id)
+            || self.checkpoint.awaiting_final_readback.contains(order_id)
+    }
+
     pub(super) fn view(
         &self,
         account: &AccountView,

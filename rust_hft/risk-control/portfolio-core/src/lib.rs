@@ -13,8 +13,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use hft_core::{OrderId, Price, Quantity, Side, Symbol};
-use ports::{AccountView, ExecutionEvent, Position};
 pub use ports::ReconciliationException;
+use ports::{AccountView, ExecutionEvent, Position};
 use snapshot::SnapshotContainer;
 use tracing::{info, warn};
 
@@ -131,6 +131,10 @@ impl Portfolio {
 
     pub fn reconciliation_exceptions(&self) -> &[ReconciliationException] {
         &self.reconciliation_exceptions
+    }
+
+    pub fn reconciliation_exception_count(&self) -> usize {
+        self.reconciliation_exceptions.len()
     }
 
     /// 處理執行事件，僅處理 Fill/Fee/Balance 類事件
@@ -857,6 +861,10 @@ impl ports::PortfolioManager for Portfolio {
 
     fn reconciliation_exception_count(&self) -> usize {
         self.reconciliation_exceptions.len()
+    }
+
+    fn supports_atomic_accounting_validation(&self) -> bool {
+        true
     }
 }
 

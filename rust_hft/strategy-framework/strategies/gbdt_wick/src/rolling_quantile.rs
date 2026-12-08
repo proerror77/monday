@@ -14,6 +14,7 @@ pub struct RollingQuantileGate {
     quantile: f64,
     fallback_threshold: f64,
     scores: VecDeque<f64>,
+    cached_threshold: f64,
 }
 
 impl RollingQuantileGate {
@@ -29,13 +30,16 @@ impl RollingQuantileGate {
             }
             scores.push_back(val);
         }
-        Ok(Self {
+        let mut gate = Self {
             window: ROLLING_WINDOW,
             min_samples: ROLLING_MIN_SAMPLES,
             quantile: ROLLING_QUANTILE,
             fallback_threshold: ROLLING_FALLBACK_THRESHOLD,
             scores,
-        })
+            cached_threshold: ROLLING_FALLBACK_THRESHOLD,
+        };
+        gate.recompute_cached_threshold();
+        Ok(gate)
     }
 
     pub fn len(&self) -> usize {
@@ -50,13 +54,24 @@ impl RollingQuantileGate {
         self.scores.iter().copied().collect()
     }
 
+    #[inline]
     pub fn threshold(&self) -> f64 {
-        if self.scores.len() < self.min_samples {
-            return self.fallback_threshold;
+        self.cached_threshold
+    }
+
+    fn recompute_cached_threshold(&mut self) {
+        let n = self.scores.len();
+        if n < self.min_samples {
+            self.cached_threshold = self.fallback_threshold;
+            return;
         }
-        let mut sorted: Vec<f64> = self.scores.iter().copied().collect();
+        let mut buf = [0.0_f64; ROLLING_WINDOW];
+        for (dst, &src) in buf[..n].iter_mut().zip(self.scores.iter()) {
+            *dst = src;
+        }
+        let sorted = &mut buf[..n];
         sorted.sort_by(f64::total_cmp);
-        numpy_linear_quantile(&sorted, self.quantile)
+        self.cached_threshold = numpy_linear_quantile(sorted, self.quantile);
     }
 
     pub fn record_entry_fill(&mut self, score: f64) -> Result<(), GbdtWickError> {
@@ -69,6 +84,7 @@ impl RollingQuantileGate {
             self.scores.pop_front();
         }
         self.scores.push_back(score);
+        self.recompute_cached_threshold();
         Ok(())
     }
 }

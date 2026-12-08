@@ -1111,6 +1111,58 @@ pub trait OrderManager: Send + Sync {
         0
     }
 
+    /// Whether this implementation supports O(1) targeted single-order rollback
+    /// without cloning the entire order map on every `OrderNew` / `Fill` / `FeeCharged`.
+    fn supports_targeted_rollback(&self) -> bool {
+        false
+    }
+
+    /// Roll back a registration (`register_order` + optional `set_limit_price`) in O(1).
+    /// Returns `true` if handled; `false` instructs caller to fall back to checkpoint import.
+    fn rollback_order_registration(
+        &mut self,
+        _order_id: &OrderId,
+        _previous_limit_price: Option<Price>,
+        _existed_before: bool,
+    ) -> bool {
+        false
+    }
+
+    /// Capture O(1) per-order rollback state before applying an accounting event.
+    fn snapshot_order_for_rollback(
+        &self,
+        _order_id: &OrderId,
+    ) -> Option<(Option<OrderRecord>, Option<NotionalFillContract>)> {
+        None
+    }
+
+    /// Restore O(1) per-order state after a failed/rolled-back accounting event,
+    /// preserving any newly recorded reconciliation exceptions.
+    fn restore_order_from_rollback(
+        &mut self,
+        _order_id: &OrderId,
+        _record: Option<OrderRecord>,
+        _contract: Option<NotionalFillContract>,
+    ) -> bool {
+        false
+    }
+
+    /// Current count of terminal orders tracked in the OMS.
+    fn terminal_order_count(&self) -> usize {
+        0
+    }
+
+    /// Prune oldest terminal orders above `max_retained_terminal`, skipping any
+    /// order currently pinned by `is_pinned` (e.g. still tracked in risk reservations).
+    /// Returns the pruned `OrderId`s so the engine can release auxiliary maps.
+    fn prune_terminal_orders_excluding(
+        &mut self,
+        _max_retained_terminal: usize,
+        _is_pinned: &dyn Fn(&OrderId) -> bool,
+    ) -> Vec<OrderId> {
+        Vec::new()
+    }
+
     fn import_checkpoint(&mut self, checkpoint: OmsCheckpoint) -> Result<(), String> {
         self.import_state(checkpoint.orders);
         Ok(())
@@ -1200,6 +1252,13 @@ pub trait PortfolioManager: Send + Sync {
 
     fn reconciliation_exception_count(&self) -> usize {
         0
+    }
+
+    /// Whether `on_execution_event` validates all accounting preconditions before
+    /// mutating any state, so a newly recorded reconciliation exception guarantees
+    /// zero accounting state drift without requiring a full pre-event state clone.
+    fn supports_atomic_accounting_validation(&self) -> bool {
+        false
     }
 }
 

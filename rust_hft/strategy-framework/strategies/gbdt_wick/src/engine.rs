@@ -1,13 +1,14 @@
-use hft_model_runtime::gbdt::PreparedLightGbmEnsemble;
+use hft_model_runtime::gbdt::{EnsembleScoreV1, PreparedLightGbmEnsemble};
 
-use crate::config::{GbdtWickConfig, SymbolPrecision, EXPECTED_SYMBOL_COUNT};
+use crate::config::{GbdtWickConfig, SymbolPrecision, EXPECTED_SYMBOL_COUNT, FEATURE_COUNT};
 use crate::features::{compute_features_and_breaker, CircuitBreakerSnapshot};
-use crate::quantize::{
-    ceil_to_tick, quantize_entry_bid, quantize_ioc_sell_limit_px,
-};
+use crate::quantize::{ceil_to_tick, quantize_entry_bid, quantize_ioc_sell_limit_px};
 use crate::ring_buffer::MultiSymbolBarRing;
 use crate::rolling_quantile::RollingQuantileGate;
-use crate::state::{utc_day_string, StrategyBV2PersistedState, STATE_SCHEMA_VERSION_V1};
+use crate::state::{
+    utc_day_index, utc_day_index_from_str, utc_day_string, StrategyBV2PersistedState,
+    STATE_SCHEMA_VERSION_V1,
+};
 use crate::GbdtWickError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -201,6 +202,7 @@ pub struct GbdtWickCore {
     equity_usd: f64,
     peak_usd: f64,
     day_utc: String,
+    day_utc_index: i64,
     day_start_usd: f64,
     cb_blocked_until_ms: i64,
     daily_kill_halted: bool,
@@ -253,10 +255,14 @@ impl GbdtWickCore {
         let restored_equity = state.equity_usd.unwrap_or(config.initial_equity_usd);
         let n = config.symbols.len();
 
+        let day_utc_index =
+            utc_day_index_from_str(&state.day_utc).unwrap_or_else(|| utc_day_index(now_ms));
+
         Ok(Self {
             equity_usd: restored_equity,
             peak_usd: state.peak_usd.max(restored_equity),
             day_utc: state.day_utc,
+            day_utc_index,
             day_start_usd: state.day_start_usd,
             cb_blocked_until_ms: state.cb_blocked_until_ms,
             daily_kill_halted: state.daily_kill_halted,
@@ -337,16 +343,17 @@ impl GbdtWickCore {
     }
 
     pub fn open_position_snapshot(&self, sym_idx: usize) -> Option<OpenPositionSnapshot> {
-        self.open_positions.get(sym_idx)?.as_ref().map(|pos| {
-            OpenPositionSnapshot {
+        self.open_positions
+            .get(sym_idx)?
+            .as_ref()
+            .map(|pos| OpenPositionSnapshot {
                 fill_px: pos.fill_px,
                 initial_qty: pos.initial_qty,
                 remaining_qty: pos.remaining_qty,
                 tp_px: pos.tp_px,
                 sl_px: pos.sl_px,
                 entry_ms: pos.entry_ms,
-            }
-        })
+            })
     }
 
     pub fn state_dirty(&self) -> bool {
@@ -436,14 +443,36 @@ impl GbdtWickCore {
         let depth_frac = self.config.depth_bps * 1e-4;
         let slot_notional_usd = self.equity_usd / (self.config.max_concurrent as f64);
 
+        // Compact symbols without an open position into contiguous stack buffers so
+        // the ensemble runs a single L1d-resident tree-outer batch pass with zero heap allocs.
+        let mut active_rows = [[0.0_f32; FEATURE_COUNT]; EXPECTED_SYMBOL_COUNT];
+        let mut active_syms = [0_usize; EXPECTED_SYMBOL_COUNT];
+        let mut active_len = 0_usize;
         for (s, feat_row) in features.iter().enumerate().take(EXPECTED_SYMBOL_COUNT) {
             if self.open_positions[s].is_some() {
                 continue;
             }
-            let scored = self
-                .ensemble
-                .predict_sanitized(feat_row)
-                .map_err(GbdtWickError::ModelInference)?;
+            active_rows[active_len] = *feat_row;
+            active_syms[active_len] = s;
+            active_len += 1;
+        }
+        let mut active_scores = [EnsembleScoreV1 {
+            clf_std_prob: 0.0,
+            clf_et_prob: 0.0,
+            reg_huber_raw: 0.0,
+            reg_huber_mapped: 0.0,
+            ensemble_score: 0.0,
+        }; EXPECTED_SYMBOL_COUNT];
+        self.ensemble
+            .predict_batch_sanitized_into(
+                &active_rows[..active_len],
+                &mut active_scores[..active_len],
+            )
+            .map_err(GbdtWickError::ModelInference)?;
+
+        for i in 0..active_len {
+            let s = active_syms[i];
+            let scored = active_scores[i];
             if scored.ensemble_score < threshold {
                 continue;
             }
@@ -765,14 +794,14 @@ impl GbdtWickCore {
                 pos.initial_qty
             };
 
-            if self.armed_bids[sym_idx]
-                .as_ref()
-                .is_some_and(|b| b.client_order_id == client_order_id && total_filled_qty + 1e-12 >= b.qty)
-            {
+            if self.armed_bids[sym_idx].as_ref().is_some_and(|b| {
+                b.client_order_id == client_order_id && total_filled_qty + 1e-12 >= b.qty
+            }) {
                 self.armed_bids[sym_idx] = None;
             }
-            self.canceling_bids[sym_idx]
-                .retain(|b| !(b.client_order_id == client_order_id && total_filled_qty + 1e-12 >= b.qty));
+            self.canceling_bids[sym_idx].retain(|b| {
+                !(b.client_order_id == client_order_id && total_filled_qty + 1e-12 >= b.qty)
+            });
 
             if need_immediate_tp {
                 self.place_tp_order_for_open_position(sym_idx, &mut actions);
@@ -981,10 +1010,7 @@ impl GbdtWickCore {
         let mut actions = Vec::new();
         let tp_px_opt = match self.open_positions.get_mut(sym_idx) {
             Some(Some(pos)) => {
-                if pos
-                    .tp_order
-                    .as_ref()
-                    .map(|t| t.client_order_id.as_str())
+                if pos.tp_order.as_ref().map(|t| t.client_order_id.as_str())
                     != Some(client_order_id)
                 {
                     return actions;
@@ -1152,9 +1178,10 @@ impl GbdtWickCore {
     }
 
     fn check_utc_rollover_and_halts(&mut self, now_ms: i64) {
-        let cur_day = utc_day_string(now_ms);
-        if cur_day > self.day_utc {
-            self.day_utc = cur_day;
+        let cur_day_idx = utc_day_index(now_ms);
+        if cur_day_idx > self.day_utc_index {
+            self.day_utc_index = cur_day_idx;
+            self.day_utc = utc_day_string(now_ms);
             self.day_start_usd = self.equity_usd;
             if self.daily_kill_halted {
                 self.daily_kill_halted = false;
@@ -1704,7 +1731,9 @@ mod tests {
         warm_up_core(&mut core, t0);
 
         let armed = core.on_minute_close(t0, t0 + 100).expect("requote");
-        assert!(armed.iter().any(|a| matches!(a, WickAction::PlacePostOnlyBid { .. })));
+        assert!(armed
+            .iter()
+            .any(|a| matches!(a, WickAction::PlacePostOnlyBid { .. })));
         assert_eq!(core.armed_bid_count(), 36);
 
         // Push a BTC -200 bps crash minute (100 -> 98.0 -> r15m ~ -202 bps <= -150 bps)
@@ -1726,7 +1755,9 @@ mod tests {
                 .expect("ingest");
         }
         let close_ms = m_next + MINUTE_MS;
-        let cb_actions = core.on_minute_close(close_ms, close_ms + 100).expect("cb requote");
+        let cb_actions = core
+            .on_minute_close(close_ms, close_ms + 100)
+            .expect("cb requote");
         assert_eq!(core.armed_bid_count(), 0);
         assert_eq!(
             cb_actions
@@ -1770,11 +1801,15 @@ mod tests {
         assert_eq!(bids.len(), 36);
 
         for (idx, &(s, ref id, px, qty)) in bids.iter().enumerate().take(3) {
-            let a = core.on_entry_fill(s, id, px, qty, t0 + 1_000 + idx as i64).expect("fill");
+            let a = core
+                .on_entry_fill(s, id, px, qty, t0 + 1_000 + idx as i64)
+                .expect("fill");
             assert_eq!(a.len(), 1);
         }
         let (s4, ref id4, px4, qty4) = bids[3];
-        let a4 = core.on_entry_fill(s4, id4, px4, qty4, t0 + 2_000).expect("4th fill");
+        let a4 = core
+            .on_entry_fill(s4, id4, px4, qty4, t0 + 2_000)
+            .expect("4th fill");
         assert_eq!(core.open_position_count(), 4);
         assert_eq!(core.armed_bid_count(), 0);
         // 1 TP placement + 32 cancels of remaining armed bids
@@ -1811,7 +1846,9 @@ mod tests {
             .on_entry_fill(1, &bid1_id, bid1_px, bid1_qty, t0 + 1_000)
             .expect("entry 1");
         let tp1_id = match &fill1[0] {
-            WickAction::PlacePostOnlyTpSell { client_order_id, .. } => client_order_id.clone(),
+            WickAction::PlacePostOnlyTpSell {
+                client_order_id, ..
+            } => client_order_id.clone(),
             other => panic!("expected TP sell, got {other:?}"),
         };
 
@@ -1841,7 +1878,9 @@ mod tests {
             .on_entry_fill(2, &bid2_id, bid2_px, bid2_qty, entry2_ms)
             .expect("entry 2");
         let tp2_id = match &fill2[0] {
-            WickAction::PlacePostOnlyTpSell { client_order_id, .. } => client_order_id.clone(),
+            WickAction::PlacePostOnlyTpSell {
+                client_order_id, ..
+            } => client_order_id.clone(),
             other => panic!("expected TP sell, got {other:?}"),
         };
 
@@ -1913,7 +1952,9 @@ mod tests {
             .on_entry_fill(1, &bid_id, bid_px, bid_qty, t0 + 1_000)
             .expect("fill");
         let tp_id = match &fill[0] {
-            WickAction::PlacePostOnlyTpSell { client_order_id, .. } => client_order_id.clone(),
+            WickAction::PlacePostOnlyTpSell {
+                client_order_id, ..
+            } => client_order_id.clone(),
             other => panic!("expected TP sell, got {other:?}"),
         };
 
@@ -2075,7 +2116,11 @@ mod tests {
             .expect("clip 1");
         assert_eq!(core.rolling_q50().len(), prev_q50_len + 1);
         let tp1_id = match a1.as_slice() {
-            [WickAction::PlacePostOnlyTpSell { client_order_id, qty, .. }] => {
+            [WickAction::PlacePostOnlyTpSell {
+                client_order_id,
+                qty,
+                ..
+            }] => {
                 assert!((*qty - 1.0).abs() < 1e-9);
                 client_order_id.clone()
             }
@@ -2191,7 +2236,9 @@ mod tests {
             .on_entry_fill(1, &bid_id, bid_px, bid_qty, t0 + 1_000)
             .expect("fill");
         let tp_id = match &fill[0] {
-            WickAction::PlacePostOnlyTpSell { client_order_id, .. } => client_order_id.clone(),
+            WickAction::PlacePostOnlyTpSell {
+                client_order_id, ..
+            } => client_order_id.clone(),
             other => panic!("expected TP, got {other:?}"),
         };
 
@@ -2213,7 +2260,10 @@ mod tests {
                 assert!((*slippage_bps - 250.0).abs() < 1e-9);
                 assert!((*price - 97.6).abs() < 1e-9, "expected 97.6, got {price}");
                 let adverse_bps = (100.1 - *price) / 100.1 * 10_000.0;
-                assert!(adverse_bps <= 250.0, "adverse_bps={adverse_bps} exceeded 250 cap");
+                assert!(
+                    adverse_bps <= 250.0,
+                    "adverse_bps={adverse_bps} exceeded 250 cap"
+                );
             }
             other => panic!("expected retry #2 IOC sell, got {other:?}"),
         }
@@ -2283,16 +2333,23 @@ mod tests {
             .on_entry_fill(1, &bid1_id, bid1_px, bid1_qty, t0 + 1_000)
             .expect("fill 1");
         let mut cur_tp_id = match &fill1[0] {
-            WickAction::PlacePostOnlyTpSell { client_order_id, .. } => client_order_id.clone(),
+            WickAction::PlacePostOnlyTpSell {
+                client_order_id, ..
+            } => client_order_id.clone(),
             other => panic!("expected TP sell, got {other:?}"),
         };
 
         // Market below tp_px (100.0): rejecting TP re-arms up to TP_REARM_MAX_RETRIES times, then escalates!
         core.on_quote(1, 98.5, 98.6);
         for attempt in 1..=TP_REARM_MAX_RETRIES {
-            let rearm = core.on_order_rejected(1, &cur_tp_id, t0 + 1_000 + i64::from(attempt) * 100);
+            let rearm =
+                core.on_order_rejected(1, &cur_tp_id, t0 + 1_000 + i64::from(attempt) * 100);
             cur_tp_id = match rearm.as_slice() {
-                [WickAction::PlacePostOnlyTpSell { client_order_id, qty, .. }] => {
+                [WickAction::PlacePostOnlyTpSell {
+                    client_order_id,
+                    qty,
+                    ..
+                }] => {
                     assert!((*qty - bid1_qty).abs() < 1e-9);
                     client_order_id.clone()
                 }
@@ -2327,7 +2384,9 @@ mod tests {
             .on_entry_fill(2, &bid2_id, bid2_px, bid2_qty, t0 + 1_000)
             .expect("fill 2");
         let tp2_id = match &fill2[0] {
-            WickAction::PlacePostOnlyTpSell { client_order_id, .. } => client_order_id.clone(),
+            WickAction::PlacePostOnlyTpSell {
+                client_order_id, ..
+            } => client_order_id.clone(),
             other => panic!("expected TP2 sell, got {other:?}"),
         };
         core.on_quote(2, 90.0, 90.1);
