@@ -63,7 +63,7 @@ impl Default for CircuitBreakerPolicy {
             drawdown_threshold_pct: 2.0,
             consecutive_losses: 3,
             recovery_time_minutes: 15,
-            starting_balance: Decimal::from(100_000),
+            starting_balance: Decimal::ZERO,
         }
     }
 }
@@ -148,6 +148,13 @@ pub struct PreTradeRiskConfig {
     pub max_daily_loss: Decimal,
     /// 最大权益回撤百分比
     pub max_drawdown_pct: f64,
+    /// Optional explicit starting balance baseline (when None, initialized lazily from first positive equity).
+    pub starting_balance: Option<Decimal>,
+    /// Optional portfolio-wide cap on distinct symbols with open or opening positions.
+    pub max_concurrent_positions: Option<usize>,
+    /// Optional explicit notional cap for passive resting PostOnly opening orders separated from
+    /// filled-position `max_global_notional`.
+    pub max_pending_order_notional: Option<Decimal>,
     /// 是否启用激进模式（跳过速率与冷却检查）
     pub aggressive_mode: bool,
     /// 演练模式（仅记录违规，不拦截订单）
@@ -175,6 +182,9 @@ impl Default for PreTradeRiskConfig {
             staleness_threshold_us: 5_000,
             max_daily_loss: Decimal::from(10_000),
             max_drawdown_pct: 5.0,
+            starting_balance: None,
+            max_concurrent_positions: None,
+            max_pending_order_notional: None,
             aggressive_mode: false,
             dry_run_mode: false,
             circuit_breaker: None,
@@ -214,6 +224,8 @@ pub struct DefaultRiskManager<C: RiskClock = SystemClock> {
     last_account_update_us: Timestamp,
     daily_realized_pnl: Decimal,
     starting_balance: Decimal,
+    balance_initialized: bool,
+    current_utc_day: Option<u64>,
     peak_balance: Decimal,
     consecutive_losses: u32,
     last_loss_time_us: Option<Timestamp>,
@@ -233,11 +245,20 @@ impl DefaultRiskManager<SystemClock> {
 
 impl<C: RiskClock> DefaultRiskManager<C> {
     pub fn with_clock(config: PreTradeRiskConfig, clock: C) -> Self {
-        let starting_balance = config
-            .circuit_breaker
-            .as_ref()
-            .map(|cb| cb.starting_balance)
-            .unwrap_or_else(|| Decimal::from(100_000));
+        let configured_balance = config
+            .starting_balance
+            .filter(|bal| *bal > Decimal::ZERO)
+            .or_else(|| {
+                config
+                    .circuit_breaker
+                    .as_ref()
+                    .map(|cb| cb.starting_balance)
+                    .filter(|bal| *bal > Decimal::ZERO)
+            });
+        let (starting_balance, balance_initialized) = match configured_balance {
+            Some(bal) => (bal, true),
+            None => (Decimal::ZERO, false),
+        };
         Self {
             config,
             clock,
@@ -254,6 +275,8 @@ impl<C: RiskClock> DefaultRiskManager<C> {
             last_account_update_us: 0,
             daily_realized_pnl: Decimal::ZERO,
             starting_balance,
+            balance_initialized,
+            current_utc_day: None,
             peak_balance: starting_balance,
             consecutive_losses: 0,
             last_loss_time_us: None,
@@ -343,18 +366,29 @@ impl<C: RiskClock> DefaultRiskManager<C> {
         };
 
         let current_balance = account.equity();
-        let daily_loss = self.starting_balance - current_balance;
-        let drawdown_pct = if self.peak_balance > Decimal::ZERO {
-            ((self.peak_balance - current_balance) / self.peak_balance * Decimal::from(100))
-                .to_f64()
-                .unwrap_or(0.0)
+        if !self.balance_initialized && current_balance > Decimal::ZERO {
+            self.starting_balance = current_balance;
+            self.peak_balance = current_balance;
+            self.balance_initialized = true;
+        }
+        let (daily_loss, drawdown_pct) = if self.balance_initialized {
+            let daily_loss = self.starting_balance - current_balance;
+            let drawdown_pct = if self.peak_balance > Decimal::ZERO {
+                ((self.peak_balance - current_balance) / self.peak_balance * Decimal::from(100))
+                    .to_f64()
+                    .unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            (daily_loss, drawdown_pct)
         } else {
-            0.0
+            (Decimal::ZERO, 0.0)
         };
 
-        let trigger_reason = if daily_loss > policy.daily_loss_threshold {
+        let trigger_reason = if self.balance_initialized && daily_loss > policy.daily_loss_threshold
+        {
             Some(format!("日内亏损超限: {}", daily_loss))
-        } else if drawdown_pct > policy.drawdown_threshold_pct {
+        } else if self.balance_initialized && drawdown_pct > policy.drawdown_threshold_pct {
             Some(format!("回撤超限: {:.2}%", drawdown_pct))
         } else if policy.consecutive_losses > 0
             && self.consecutive_losses >= policy.consecutive_losses
@@ -633,6 +667,49 @@ impl<C: RiskClock> DefaultRiskManager<C> {
         Ok(())
     }
 
+    fn check_max_concurrent_positions(
+        &self,
+        intent: &OrderIntent,
+        account: &AccountView,
+    ) -> Result<(), String> {
+        let Some(cap) = self.config.max_concurrent_positions else {
+            return Ok(());
+        };
+        let has_existing_position = account
+            .positions
+            .get(&intent.symbol)
+            .is_some_and(|p| p.quantity.0 != Decimal::ZERO);
+        if has_existing_position {
+            return Ok(());
+        }
+        let active_symbols = account
+            .positions
+            .values()
+            .filter(|p| p.quantity.0 != Decimal::ZERO)
+            .count();
+        if active_symbols >= cap {
+            return Err(format!(
+                "超过最大并发持仓品种数: {} >= {}",
+                active_symbols, cap
+            ));
+        }
+        Ok(())
+    }
+
+    fn is_valid_reduce_only_close(intent: &OrderIntent, account: &AccountView) -> bool {
+        let current_qty = account
+            .positions
+            .get(&intent.symbol)
+            .map(|p| p.quantity.0)
+            .unwrap_or(Decimal::ZERO);
+        if current_qty == Decimal::ZERO || intent.quantity.0 <= Decimal::ZERO {
+            return false;
+        }
+        let opposite_side = (current_qty > Decimal::ZERO && intent.side == hft_core::Side::Sell)
+            || (current_qty < Decimal::ZERO && intent.side == hft_core::Side::Buy);
+        opposite_side && intent.quantity.0 <= current_qty.abs()
+    }
+
     /// 检查日内亏损
     fn check_daily_loss(&self, account: &AccountView) -> Result<(), String> {
         if self.config.max_daily_loss < Decimal::ZERO {
@@ -720,6 +797,11 @@ impl<C: RiskClock> DefaultRiskManager<C> {
         realized_pnl_delta: Decimal,
         now_us: Timestamp,
     ) {
+        if !self.balance_initialized && current_balance > Decimal::ZERO {
+            self.starting_balance = current_balance;
+            self.peak_balance = current_balance;
+            self.balance_initialized = true;
+        }
         if current_balance > self.peak_balance {
             self.peak_balance = current_balance;
         }
@@ -767,6 +849,7 @@ impl<C: RiskClock> DefaultRiskManager<C> {
     pub fn reset_daily_stats(&mut self, starting_balance: Decimal) {
         self.daily_realized_pnl = Decimal::ZERO;
         self.starting_balance = starting_balance;
+        self.balance_initialized = starting_balance > Decimal::ZERO;
         self.peak_balance = starting_balance;
         self.consecutive_losses = 0;
         self.total_orders_today = 0;
@@ -775,6 +858,41 @@ impl<C: RiskClock> DefaultRiskManager<C> {
         self.circuit_breaker.trigger_count_today = 0;
 
         info!("📊 每日风控统计已重置，起始资金: {}", starting_balance);
+    }
+
+    fn rollover_utc_day_if_needed(&mut self, equity: Decimal, now_us: Timestamp) {
+        const US_PER_DAY: u64 = 86_400_000_000;
+        let utc_day = now_us / US_PER_DAY;
+        match self.current_utc_day {
+            None => {
+                self.current_utc_day = Some(utc_day);
+            }
+            Some(prev_day) if utc_day > prev_day => {
+                self.current_utc_day = Some(utc_day);
+                let baseline = if equity > Decimal::ZERO {
+                    equity
+                } else {
+                    self.starting_balance
+                };
+                let preserved_peak = self.peak_balance.max(baseline);
+                self.daily_realized_pnl = Decimal::ZERO;
+                self.starting_balance = baseline;
+                self.balance_initialized = baseline > Decimal::ZERO;
+                self.peak_balance = preserved_peak;
+                self.consecutive_losses = 0;
+                self.total_orders_today = 0;
+                self.total_rejected_today = 0;
+                self.rejection_reasons.clear();
+                self.circuit_breaker.trigger_count_today = 0;
+                info!(
+                    utc_day,
+                    starting_balance = %baseline,
+                    peak_balance = %preserved_peak,
+                    "UTC 日切重置日内风控统计"
+                );
+            }
+            Some(_) => {}
+        }
     }
 
     /// 获取结构化风控统计报告。
@@ -822,12 +940,27 @@ impl<C: RiskClock> DefaultRiskManager<C> {
         venue: &VenueSpec,
         now_us: Timestamp,
     ) -> Vec<OrderIntent> {
+        self.review_intents_with_reduce_only_at(
+            intents.into_iter().map(|intent| (intent, false)).collect(),
+            account,
+            venue,
+            now_us,
+        )
+    }
+
+    fn review_intents_with_reduce_only_at(
+        &mut self,
+        intents: Vec<(OrderIntent, bool)>,
+        account: &AccountView,
+        venue: &VenueSpec,
+        now_us: Timestamp,
+    ) -> Vec<OrderIntent> {
         self.last_account = Some(account.clone());
         self.last_account_update_us = now_us;
         let mut approved_intents = Vec::new();
         let mut projected_account = account.clone();
 
-        for mut intent in intents {
+        for (mut intent, reduce_only_requested) in intents {
             // 第一步：精度标准化
             if let Some(price) = intent.price {
                 intent.price = Some(PrecisionNormalizer::normalize_price(price, venue.tick_size));
@@ -835,35 +968,54 @@ impl<C: RiskClock> DefaultRiskManager<C> {
             intent.quantity =
                 PrecisionNormalizer::normalize_quantity(intent.quantity, venue.lot_size);
 
-            // 第二步：熔断、时间窗、交易所规则与风控检查
-            let circuit_breaker_check = self.check_circuit_breaker_at(account, now_us);
-            let trading_window_check = self.check_trading_window_at(now_us);
             let venue_check = PrecisionNormalizer::validate_order_minimums(
                 &intent,
                 venue.min_qty,
                 venue.min_notional,
             );
-            let order_notional_check = self.check_order_notional(&intent);
-            let rate_check = if self.config.aggressive_mode {
-                Ok(())
+
+            // D5: Exempt valid reduce_only closing orders (that strictly reduce and do not flip
+            // an open position) from entry-side halts (circuit_breaker, max_daily_loss,
+            // max_drawdown_pct, max_concurrent_positions) while preserving precision normalization
+            // and venue minimums (max_slippage_bps remains enforced at Engine/ExecutionWorker).
+            let errors: Vec<String> = if reduce_only_requested {
+                let mut errs = Vec::new();
+                if let Err(err) = venue_check {
+                    errs.push(err);
+                }
+                if !Self::is_valid_reduce_only_close(&intent, &projected_account) {
+                    errs.push("reduce_only 订单必须严格缩减现有持仓且不得反向开仓".to_string());
+                }
+                errs
             } else {
-                self.check_rate_limit_at(&intent.symbol, now_us)
+                let circuit_breaker_check = self.check_circuit_breaker_at(account, now_us);
+                let trading_window_check = self.check_trading_window_at(now_us);
+                let order_notional_check = self.check_order_notional(&intent);
+                let rate_check = if self.config.aggressive_mode {
+                    Ok(())
+                } else {
+                    self.check_rate_limit_at(&intent.symbol, now_us)
+                };
+                let staleness_check = self.check_staleness_at(&intent.symbol, now_us);
+                let concurrent_check =
+                    self.check_max_concurrent_positions(&intent, &projected_account);
+
+                [
+                    circuit_breaker_check,
+                    trading_window_check,
+                    venue_check,
+                    order_notional_check,
+                    rate_check,
+                    staleness_check,
+                    concurrent_check,
+                    self.check_position_limits(&intent, &projected_account),
+                    self.check_daily_loss(account),
+                    self.check_drawdown(account),
+                ]
+                .into_iter()
+                .filter_map(Result::err)
+                .collect()
             };
-            let staleness_check = self.check_staleness_at(&intent.symbol, now_us);
-
-            let checks = [
-                circuit_breaker_check,
-                trading_window_check,
-                venue_check,
-                order_notional_check,
-                rate_check,
-                staleness_check,
-                self.check_position_limits(&intent, &projected_account),
-                self.check_daily_loss(account),
-                self.check_drawdown(account),
-            ];
-
-            let errors: Vec<String> = checks.into_iter().filter_map(Result::err).collect();
 
             if errors.is_empty() {
                 info!(
@@ -878,7 +1030,15 @@ impl<C: RiskClock> DefaultRiskManager<C> {
                 );
 
                 self.update_state_at(&intent.symbol, now_us);
-                crate::decorators::record_projected_fill_position(&mut projected_account, &intent);
+                let defer_passive_projection = self.config.max_pending_order_notional.is_some()
+                    && intent.time_in_force == hft_core::TimeInForce::PostOnly
+                    && !reduce_only_requested;
+                if !defer_passive_projection {
+                    crate::decorators::record_projected_fill_position(
+                        &mut projected_account,
+                        &intent,
+                    );
+                }
                 approved_intents.push(intent);
             } else if self.config.dry_run_mode {
                 warn!(
@@ -892,7 +1052,15 @@ impl<C: RiskClock> DefaultRiskManager<C> {
                     intent.price.as_ref().map(|p| p.0),
                     errors.join("; ")
                 );
-                crate::decorators::record_projected_fill_position(&mut projected_account, &intent);
+                let defer_passive_projection = self.config.max_pending_order_notional.is_some()
+                    && intent.time_in_force == hft_core::TimeInForce::PostOnly
+                    && !reduce_only_requested;
+                if !defer_passive_projection {
+                    crate::decorators::record_projected_fill_position(
+                        &mut projected_account,
+                        &intent,
+                    );
+                }
                 approved_intents.push(intent);
             } else {
                 let reason = errors.join("; ");
@@ -950,6 +1118,7 @@ impl<C: RiskClock> DefaultRiskManager<C> {
     ) -> Vec<ports::OrderIntentEnvelope> {
         let mut approved_envelopes = Vec::new();
         let mut projected_account = account.clone();
+        let mut batch_passive_notional = Decimal::ZERO;
 
         for envelope in envelopes {
             let ports::OrderIntentEnvelope {
@@ -968,13 +1137,47 @@ impl<C: RiskClock> DefaultRiskManager<C> {
                 warn!(symbol = %intent.symbol, "No VenueSpec found for intent");
                 continue;
             };
-            let reviewed = self.review_with_spec_at(vec![intent], &projected_account, spec, now_us);
+            let is_passive_opening = self.config.max_pending_order_notional.is_some()
+                && intent.time_in_force == hft_core::TimeInForce::PostOnly
+                && !lifecycle.reduce_only;
+            let reviewed = self.review_intents_with_reduce_only_at(
+                vec![(intent, lifecycle.reduce_only)],
+                &projected_account,
+                spec,
+                now_us,
+            );
             self.last_account = Some(account.clone());
             for approved in reviewed {
-                crate::decorators::record_projected_fill_position(
-                    &mut projected_account,
-                    &approved,
-                );
+                if is_passive_opening {
+                    if let Some(pending_cap) = self.config.max_pending_order_notional {
+                        let Some(order_notional) = approved
+                            .price
+                            .map(|p| p.0)
+                            .and_then(|p| p.checked_mul(approved.quantity.0))
+                        else {
+                            continue;
+                        };
+                        let Some(next_passive) = batch_passive_notional.checked_add(order_notional)
+                        else {
+                            continue;
+                        };
+                        if pending_cap <= Decimal::ZERO || next_passive > pending_cap {
+                            warn!(
+                                symbol = %approved.symbol,
+                                next_passive = %next_passive,
+                                pending_cap = %pending_cap,
+                                "批次被动挂单总名义价值超限"
+                            );
+                            continue;
+                        }
+                        batch_passive_notional = next_passive;
+                    }
+                } else {
+                    crate::decorators::record_projected_fill_position(
+                        &mut projected_account,
+                        &approved,
+                    );
+                }
                 approved_envelopes.push(ports::OrderIntentEnvelope {
                     intent: approved,
                     lifecycle,
@@ -1043,6 +1246,20 @@ impl<C: RiskClock> RiskManager for DefaultRiskManager<C> {
                     .map_or(*timestamp, |prev| prev.max(*timestamp)),
             );
         }
+    }
+
+    fn on_account_update(
+        &mut self,
+        account: &AccountView,
+        realized_pnl_delta: Decimal,
+        timestamp: Timestamp,
+    ) {
+        let equity = account.equity();
+        self.rollover_utc_day_if_needed(equity, timestamp);
+        self.last_account = Some(account.clone());
+        self.last_account_update_us = timestamp;
+        self.update_account_balance_at(equity, realized_pnl_delta, timestamp);
+        let _ = self.check_circuit_breaker_at(account, timestamp);
     }
 
     fn emergency_stop(&mut self) -> Result<(), HftError> {
@@ -1289,7 +1506,7 @@ impl PrecisionNormalizer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hft_core::{OrderId, OrderType, Side, TimeInForce};
+    use hft_core::{OrderId, OrderType, Side, TimeInForce, VenueId};
     use ports::Position;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
@@ -2130,5 +2347,184 @@ mod tests {
         assert_eq!(report.consecutive_losses, 0);
         assert_eq!(report.circuit_breaker_triggers_today, 0);
         assert_eq!(report.daily_pnl, Decimal::ZERO);
+    }
+
+    #[test]
+    fn paper_1000_starting_balance_never_false_trips_and_lazy_init_works() {
+        let config = PreTradeRiskConfig {
+            starting_balance: Some(Decimal::from(1_000)),
+            max_daily_loss: Decimal::from(50),
+            max_drawdown_pct: 15.0,
+            circuit_breaker: Some(CircuitBreakerPolicy {
+                daily_loss_threshold: Decimal::from(50),
+                drawdown_threshold_pct: 15.0,
+                consecutive_losses: 3,
+                recovery_time_minutes: 60,
+                starting_balance: Decimal::ZERO,
+            }),
+            ..Default::default()
+        };
+        let mut mgr = DefaultRiskManager::with_clock(config, ManualClock::new(1_000_000));
+        let account = AccountView {
+            cash_balance: Decimal::from(1_000),
+            ..Default::default()
+        };
+        assert!(mgr.check_circuit_breaker_at(&account, 1_000_000).is_ok());
+
+        // Also verify starting_balance: None initializes lazily from $1,000 equity without tripping.
+        let lazy_cfg = PreTradeRiskConfig {
+            starting_balance: None,
+            circuit_breaker: Some(CircuitBreakerPolicy {
+                daily_loss_threshold: Decimal::from(50),
+                drawdown_threshold_pct: 15.0,
+                consecutive_losses: 3,
+                recovery_time_minutes: 60,
+                starting_balance: Decimal::ZERO,
+            }),
+            ..Default::default()
+        };
+        let mut lazy_mgr = DefaultRiskManager::with_clock(lazy_cfg, ManualClock::new(1_000_000));
+        lazy_mgr.on_account_update(&account, Decimal::ZERO, 1_000_000);
+        assert!(!lazy_mgr.should_halt_trading(&account));
+        assert!(lazy_mgr.check_circuit_breaker_at(&account, 2_000_000).is_ok());
+    }
+
+    #[test]
+    fn on_account_update_trips_on_consecutive_losses_drawdown_and_resets_on_utc_rollover() {
+        let config = PreTradeRiskConfig {
+            starting_balance: Some(Decimal::from(1_000)),
+            max_daily_loss: Decimal::from(50),
+            max_drawdown_pct: 15.0,
+            circuit_breaker: Some(CircuitBreakerPolicy {
+                daily_loss_threshold: Decimal::from(50),
+                drawdown_threshold_pct: 15.0,
+                consecutive_losses: 2,
+                recovery_time_minutes: 60,
+                starting_balance: Decimal::from(1_000),
+            }),
+            ..Default::default()
+        };
+        let day1 = 1_765_152_000_000_000u64;
+        let day2 = day1 + 86_400_000_000u64;
+        let mut mgr = DefaultRiskManager::with_clock(config, ManualClock::new(day1));
+
+        let acc1 = AccountView {
+            cash_balance: Decimal::from(990),
+            realized_pnl: Decimal::from(-10),
+            ..Default::default()
+        };
+        mgr.on_account_update(&acc1, Decimal::from(-10), day1 + 1_000);
+        assert!(!mgr.circuit_breaker_state().is_active);
+        assert_eq!(mgr.get_risk_report().consecutive_losses, 1);
+
+        let acc2 = AccountView {
+            cash_balance: Decimal::from(980),
+            realized_pnl: Decimal::from(-20),
+            ..Default::default()
+        };
+        mgr.on_account_update(&acc2, Decimal::from(-10), day1 + 2_000);
+        assert!(
+            mgr.circuit_breaker_state().is_active,
+            "2 consecutive losses must trip CB"
+        );
+
+        // Next UTC day rollover resets daily_pnl and consecutive_losses.
+        mgr.on_account_update(&acc2, Decimal::ZERO, day2 + 1_000);
+        let report = mgr.get_risk_report();
+        assert_eq!(report.daily_pnl, Decimal::ZERO);
+        assert_eq!(report.consecutive_losses, 0);
+    }
+
+    #[test]
+    fn max_concurrent_positions_blocks_fifth_symbol_and_reduce_only_bypasses_all_entry_halts() {
+        let config = PreTradeRiskConfig {
+            max_position_per_symbol: Quantity(Decimal::from(100)),
+            max_global_notional: Decimal::from(100_000),
+            max_orders_per_second: 100,
+            order_cooldown_ms: 0,
+            max_daily_loss: Decimal::from(50),
+            max_drawdown_pct: 15.0,
+            starting_balance: Some(Decimal::from(1_000)),
+            max_concurrent_positions: Some(4),
+            circuit_breaker: Some(CircuitBreakerPolicy {
+                daily_loss_threshold: Decimal::from(50),
+                drawdown_threshold_pct: 15.0,
+                consecutive_losses: 1,
+                recovery_time_minutes: 60,
+                starting_balance: Decimal::from(1_000),
+            }),
+            ..Default::default()
+        };
+        let specs = HashMap::from([(VenueId::BYBIT_LINEAR, VenueSpec::bybit_linear())]);
+        let now = 1_765_152_000_000_000u64;
+
+        let mut account = AccountView {
+            cash_balance: Decimal::from(1_000),
+            ..Default::default()
+        };
+        for sym in ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT"] {
+            account.positions.insert(
+                Symbol::new(sym),
+                ports::Position {
+                    symbol: Symbol::new(sym),
+                    quantity: Quantity(Decimal::from(2)),
+                    avg_price: Price(Decimal::from(100)),
+                    unrealized_pnl: Decimal::ZERO,
+                    realized_pnl: Decimal::ZERO,
+                },
+            );
+        }
+
+        let mut mgr = DefaultRiskManager::with_clock(config, ManualClock::new(now));
+        let make_envelope = |sym: &str, side: hft_core::Side, qty: i64, tif: hft_core::TimeInForce, reduce_only: bool| {
+            let mut intent = OrderIntent::crypto_spot(
+                ports::OrderIntentSpec {
+                    symbol: Symbol::new(sym),
+                    side,
+                    quantity: Quantity(Decimal::from(qty)),
+                    order_type: hft_core::OrderType::Limit,
+                    price: Some(Price(Decimal::from(92))),
+                    time_in_force: tif,
+                    strategy_id: "gbdt-wick".to_string(),
+                },
+                Some(VenueId::BYBIT_LINEAR),
+            );
+            intent.product_type = hft_core::ProductType::Perp;
+            let mut lifecycle = ports::OrderIntentLifecycle::new(now, now + 60_000_000);
+            lifecycle.reduce_only = reduce_only;
+            ports::OrderIntentEnvelope::new(intent, lifecycle)
+        };
+
+        // 5th distinct symbol must be blocked by max_concurrent_positions=4.
+        let fifth = make_envelope("XRPUSDT", hft_core::Side::Buy, 1, hft_core::TimeInForce::PostOnly, false);
+        assert!(mgr
+            .review_account_envelopes_at(vec![fifth], &account, &specs, now)
+            .is_empty());
+
+        // Trip ALL entry halts: CB active, daily loss exceeded, drawdown exceeded!
+        account.cash_balance = Decimal::from(800);
+        account.realized_pnl = Decimal::from(-200);
+        account.drawdown_pct = 20.0;
+        mgr.on_account_update(&account, Decimal::from(-200), now + 1_000);
+        assert!(mgr.should_halt_trading(&account));
+        assert!(mgr.circuit_breaker_state().is_active);
+
+        // Non-reduce-only entry is blocked during halt.
+        let blocked_entry = make_envelope("BTCUSDT", hft_core::Side::Buy, 1, hft_core::TimeInForce::PostOnly, false);
+        assert!(mgr
+            .review_account_envelopes_at(vec![blocked_entry], &account, &specs, now + 2_000)
+            .is_empty());
+
+        // D5: reduce_only=true Limit IOC closing SELL on open BTCUSDT position MUST PASS!
+        let sl_exit = make_envelope("BTCUSDT", hft_core::Side::Sell, 2, hft_core::TimeInForce::IOC, true);
+        let approved = mgr.review_account_envelopes_at(vec![sl_exit], &account, &specs, now + 3_000);
+        assert_eq!(approved.len(), 1);
+        assert!(approved[0].lifecycle.reduce_only);
+
+        // Fail-closed: reduce_only=true that tries to flip (qty 3 > pos 2) MUST BE REJECTED!
+        let flip_exit = make_envelope("BTCUSDT", hft_core::Side::Sell, 3, hft_core::TimeInForce::IOC, true);
+        assert!(mgr
+            .review_account_envelopes_at(vec![flip_exit], &account, &specs, now + 4_000)
+            .is_empty());
     }
 }

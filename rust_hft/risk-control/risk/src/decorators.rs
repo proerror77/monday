@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use hft_core::{AssetClass, Price, ProductType, Quantity, Side, VenueId};
+use hft_core::{AssetClass, Price, ProductType, Quantity, Side, TimeInForce, VenueId};
 use ports::{
     intent_has_required_tokenized_compliance, AccountView, OrderIntent, OrderIntentEnvelope,
     Position, RiskManager, RiskReviewContext, VenueSpec,
@@ -69,6 +69,8 @@ pub struct ProjectedExposureRiskManager {
     base_risk_manager: Box<dyn AccountRiskReviewer>,
     max_position_per_symbol: Decimal,
     max_global_notional: Decimal,
+    max_concurrent_positions: Option<usize>,
+    max_pending_order_notional: Option<Decimal>,
 }
 
 impl ProjectedExposureRiskManager {
@@ -81,7 +83,22 @@ impl ProjectedExposureRiskManager {
             base_risk_manager,
             max_position_per_symbol,
             max_global_notional,
+            max_concurrent_positions: None,
+            max_pending_order_notional: None,
         }
+    }
+
+    pub fn with_max_concurrent_positions(mut self, max_concurrent_positions: Option<usize>) -> Self {
+        self.max_concurrent_positions = max_concurrent_positions;
+        self
+    }
+
+    pub fn with_max_pending_order_notional(
+        mut self,
+        max_pending_order_notional: Option<Decimal>,
+    ) -> Self {
+        self.max_pending_order_notional = max_pending_order_notional;
+        self
     }
 
     pub fn filter_envelopes(
@@ -89,9 +106,196 @@ impl ProjectedExposureRiskManager {
         envelopes: Vec<OrderIntentEnvelope>,
         exposure_account: &AccountView,
     ) -> Vec<OrderIntentEnvelope> {
+        self.filter_envelopes_with_context(envelopes, exposure_account, exposure_account, &[])
+    }
+
+    fn filter_envelopes_with_context(
+        &self,
+        envelopes: Vec<OrderIntentEnvelope>,
+        exposure_account: &AccountView,
+        real_account: &AccountView,
+        pending_exposure: &[ports::PendingRiskExposure],
+    ) -> Vec<OrderIntentEnvelope> {
         let mut projector = ExposureProjector::new(exposure_account);
+        let filled_symbols: HashSet<hft_core::Symbol> = real_account
+            .positions
+            .iter()
+            .filter(|(_, pos)| pos.quantity.0 != Decimal::ZERO)
+            .map(|(sym, _)| sym.clone())
+            .collect();
+        let mut active_non_passive_symbols: HashSet<hft_core::Symbol> = filled_symbols.clone();
+        let mut non_passive_projector = ExposureProjector::new(real_account);
+        let mut active_passive_pending_notional = Decimal::ZERO;
+        let mut active_passive_symbol_qty: HashMap<hft_core::Symbol, Decimal> = HashMap::new();
+        let mut passive_accounting_valid = true;
+
+        if pending_exposure.is_empty() {
+            if self.max_pending_order_notional.is_none() {
+                for (sym, pos) in &exposure_account.positions {
+                    if pos.quantity.0 != Decimal::ZERO {
+                        active_non_passive_symbols.insert(sym.clone());
+                    }
+                }
+            }
+        } else {
+            for pending in pending_exposure {
+                if pending.is_passive_post_only {
+                    if !pending.cancel_requested {
+                        if pending.notional <= Decimal::ZERO || pending.quantity.0 <= Decimal::ZERO
+                        {
+                            passive_accounting_valid = false;
+                            break;
+                        }
+                        let Some(next_notional) =
+                            active_passive_pending_notional.checked_add(pending.notional)
+                        else {
+                            passive_accounting_valid = false;
+                            break;
+                        };
+                        active_passive_pending_notional = next_notional;
+                        let entry = active_passive_symbol_qty
+                            .entry(pending.symbol.clone())
+                            .or_insert(Decimal::ZERO);
+                        let Some(next_qty) = entry.checked_add(pending.quantity.0) else {
+                            passive_accounting_valid = false;
+                            break;
+                        };
+                        *entry = next_qty;
+                    }
+                } else {
+                    if pending.quantity.0 != Decimal::ZERO {
+                        active_non_passive_symbols.insert(pending.symbol.clone());
+                    }
+                    if non_passive_projector.reserve_pending(pending).is_err() {
+                        passive_accounting_valid = false;
+                        break;
+                    }
+                }
+            }
+        }
+
         let mut approved = Vec::with_capacity(envelopes.len());
         for envelope in envelopes {
+            if envelope.lifecycle.reduce_only {
+                let current_qty = real_account
+                    .positions
+                    .get(&envelope.intent.symbol)
+                    .map(|p| p.quantity.0)
+                    .unwrap_or(Decimal::ZERO);
+                let opposite_side = (current_qty > Decimal::ZERO
+                    && envelope.intent.side == Side::Sell)
+                    || (current_qty < Decimal::ZERO && envelope.intent.side == Side::Buy);
+                if current_qty != Decimal::ZERO
+                    && opposite_side
+                    && envelope.intent.quantity.0 > Decimal::ZERO
+                    && envelope.intent.quantity.0 <= current_qty.abs()
+                {
+                    approved.push(envelope);
+                } else {
+                    warn!(
+                        symbol = %envelope.intent.symbol,
+                        current_qty = %current_qty,
+                        side = ?envelope.intent.side,
+                        qty = %envelope.intent.quantity.0,
+                        "reduce_only 订单不满足严格平仓条件，拒绝"
+                    );
+                }
+                continue;
+            }
+
+            let is_passive_post_only = envelope.intent.time_in_force == TimeInForce::PostOnly;
+            if let Some(cap) = self.max_concurrent_positions {
+                let symbol_set = if is_passive_post_only {
+                    &filled_symbols
+                } else {
+                    &active_non_passive_symbols
+                };
+                if !symbol_set.contains(&envelope.intent.symbol) && symbol_set.len() >= cap {
+                    warn!(
+                        symbol = %envelope.intent.symbol,
+                        active = symbol_set.len(),
+                        cap,
+                        passive_post_only = is_passive_post_only,
+                        "超过最大并发持仓品种数，拒绝新开仓订单意图"
+                    );
+                    continue;
+                }
+            }
+
+            if is_passive_post_only {
+                if let Some(pending_cap) = self.max_pending_order_notional {
+                    if !passive_accounting_valid || pending_cap <= Decimal::ZERO {
+                        warn!(
+                            symbol = %envelope.intent.symbol,
+                            "被动挂单敞口状态或限额无效，fail-closed 拒绝订单意图"
+                        );
+                        continue;
+                    }
+                    let Some(order_price) = envelope
+                        .intent
+                        .price
+                        .map(|p| p.0)
+                        .filter(|p| *p > Decimal::ZERO)
+                    else {
+                        warn!(symbol = %envelope.intent.symbol, "被动挂单缺少有效价格，拒绝订单意图");
+                        continue;
+                    };
+                    let order_qty = envelope.intent.quantity.0;
+                    if order_qty <= Decimal::ZERO {
+                        continue;
+                    }
+                    let Some(order_notional) = order_price.checked_mul(order_qty) else {
+                        continue;
+                    };
+                    let Some(next_passive_notional) =
+                        active_passive_pending_notional.checked_add(order_notional)
+                    else {
+                        continue;
+                    };
+                    if next_passive_notional > pending_cap {
+                        warn!(
+                            symbol = %envelope.intent.symbol,
+                            next_passive_notional = %next_passive_notional,
+                            pending_cap = %pending_cap,
+                            "被动挂单总名义价值超过 max_pending_order_notional 限额"
+                        );
+                        continue;
+                    }
+                    let mut filled_check = non_passive_projector.clone();
+                    let Ok(projected_filled) = filled_check.project(&envelope.intent) else {
+                        warn!(symbol = %envelope.intent.symbol, "被动挂单无法投影至持仓敞口，拒绝订单意图");
+                        continue;
+                    };
+                    let existing_passive_qty = active_passive_symbol_qty
+                        .get(&envelope.intent.symbol)
+                        .copied()
+                        .unwrap_or(Decimal::ZERO);
+                    let Some(total_symbol_qty) = projected_filled
+                        .symbol_gross_quantity
+                        .checked_add(existing_passive_qty)
+                    else {
+                        continue;
+                    };
+                    if total_symbol_qty > self.max_position_per_symbol
+                        || projected_filled.gross_notional > self.max_global_notional
+                    {
+                        warn!(
+                            symbol = %envelope.intent.symbol,
+                            projected_filled_notional = %projected_filled.gross_notional,
+                            max_global_notional = %self.max_global_notional,
+                            "被动挂单叠加已成交持仓超过全局或单品种限额"
+                        );
+                        continue;
+                    }
+                    active_passive_pending_notional = next_passive_notional;
+                    *active_passive_symbol_qty
+                        .entry(envelope.intent.symbol.clone())
+                        .or_insert(Decimal::ZERO) += order_qty;
+                    approved.push(envelope);
+                    continue;
+                }
+            }
+
             let mut next_projector = projector.clone();
             let Ok(projected) = next_projector.project(&envelope.intent) else {
                 warn!(symbol = %envelope.intent.symbol, "全局敞口无法投影，拒绝订单意图");
@@ -104,6 +308,10 @@ impl ProjectedExposureRiskManager {
                 continue;
             }
             projector = next_projector;
+            if !is_passive_post_only {
+                active_non_passive_symbols.insert(envelope.intent.symbol.clone());
+                let _ = non_passive_projector.project(&envelope.intent);
+            }
             approved.push(envelope);
         }
         approved
@@ -117,7 +325,12 @@ impl RiskManager for ProjectedExposureRiskManager {
         context: RiskReviewContext<'_>,
         venue_specs: &HashMap<VenueId, VenueSpec>,
     ) -> Vec<OrderIntentEnvelope> {
-        let filtered = self.filter_envelopes(envelopes, context.exposure);
+        let filtered = self.filter_envelopes_with_context(
+            envelopes,
+            context.exposure,
+            context.account,
+            context.pending_exposure,
+        );
         // Only the exposure gate consumes the gross projection. Equity and loss controls
         // must use the real Portfolio, even while unresolved orders reserve the whole budget.
         self.base_risk_manager
@@ -126,6 +339,16 @@ impl RiskManager for ProjectedExposureRiskManager {
 
     fn on_execution_event(&mut self, event: &ports::ExecutionEvent) {
         self.base_risk_manager.on_execution_event(event)
+    }
+
+    fn on_account_update(
+        &mut self,
+        account: &AccountView,
+        realized_pnl_delta: Decimal,
+        timestamp: hft_core::Timestamp,
+    ) {
+        self.base_risk_manager
+            .on_account_update(account, realized_pnl_delta, timestamp);
     }
 
     fn on_unsent_intent_rejection(&mut self, reason: &str, timestamp: hft_core::Timestamp) {
@@ -157,6 +380,7 @@ impl RiskManager for ProjectedExposureRiskManager {
         self.base_risk_manager.get_config_snapshot()
     }
 }
+
 
 /// Fail-closed policy limits for tokenized securities.
 #[derive(Debug, Clone)]
@@ -486,6 +710,16 @@ impl<C: RiskClock> RiskManager for TokenizedSecuritiesRiskManager<C> {
         self.base_risk_manager.on_execution_event(event)
     }
 
+    fn on_account_update(
+        &mut self,
+        account: &AccountView,
+        realized_pnl_delta: Decimal,
+        timestamp: hft_core::Timestamp,
+    ) {
+        self.base_risk_manager
+            .on_account_update(account, realized_pnl_delta, timestamp);
+    }
+
     fn on_unsent_intent_rejection(&mut self, reason: &str, timestamp: hft_core::Timestamp) {
         self.base_risk_manager
             .on_unsent_intent_rejection(reason, timestamp);
@@ -515,6 +749,7 @@ impl<C: RiskClock> RiskManager for TokenizedSecuritiesRiskManager<C> {
         self.base_risk_manager.get_config_snapshot()
     }
 }
+
 
 /// Per-strategy quantity/notional clamps applied before global risk review.
 #[derive(Debug, Clone, Default)]
@@ -582,7 +817,9 @@ impl RiskManager for StrategyAwareRiskManager {
         venue_specs: &HashMap<VenueId, VenueSpec>,
     ) -> Vec<OrderIntentEnvelope> {
         for envelope in &mut envelopes {
-            self.apply_override(&mut envelope.intent);
+            if !envelope.lifecycle.reduce_only {
+                self.apply_override(&mut envelope.intent);
+            }
         }
         self.base_risk_manager
             .review_envelopes_with_venue_specs(envelopes, context, venue_specs)
@@ -590,6 +827,16 @@ impl RiskManager for StrategyAwareRiskManager {
 
     fn on_execution_event(&mut self, event: &ports::ExecutionEvent) {
         self.base_risk_manager.on_execution_event(event)
+    }
+
+    fn on_account_update(
+        &mut self,
+        account: &AccountView,
+        realized_pnl_delta: Decimal,
+        timestamp: hft_core::Timestamp,
+    ) {
+        self.base_risk_manager
+            .on_account_update(account, realized_pnl_delta, timestamp);
     }
 
     fn on_unsent_intent_rejection(&mut self, reason: &str, timestamp: hft_core::Timestamp) {
@@ -621,6 +868,7 @@ impl RiskManager for StrategyAwareRiskManager {
         self.base_risk_manager.get_config_snapshot()
     }
 }
+
 
 /// Cross-strategy portfolio budget specification.
 #[derive(Debug, Clone, Default)]
@@ -833,6 +1081,16 @@ impl RiskManager for PortfolioBudgetRiskManager {
         self.base_risk_manager.on_execution_event(event)
     }
 
+    fn on_account_update(
+        &mut self,
+        account: &AccountView,
+        realized_pnl_delta: Decimal,
+        timestamp: hft_core::Timestamp,
+    ) {
+        self.base_risk_manager
+            .on_account_update(account, realized_pnl_delta, timestamp);
+    }
+
     fn on_unsent_intent_rejection(&mut self, reason: &str, timestamp: hft_core::Timestamp) {
         self.base_risk_manager
             .on_unsent_intent_rejection(reason, timestamp);
@@ -860,5 +1118,309 @@ impl RiskManager for PortfolioBudgetRiskManager {
 
     fn get_config_snapshot(&self) -> ports::RiskConfigSnapshot {
         self.base_risk_manager.get_config_snapshot()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::default_risk_manager::{DefaultRiskManager, PreTradeRiskConfig};
+    use hft_core::{OrderType, Symbol};
+    use ports::{OrderIntentLifecycle, OrderIntentSpec, PendingRiskExposure};
+
+    fn make_envelope(
+        symbol: &str,
+        side: Side,
+        price: Decimal,
+        qty: Decimal,
+        tif: TimeInForce,
+        reduce_only: bool,
+    ) -> OrderIntentEnvelope {
+        let mut intent = OrderIntent::crypto_spot(
+            OrderIntentSpec {
+                symbol: Symbol::new(symbol),
+                side,
+                quantity: Quantity(qty),
+                order_type: OrderType::Limit,
+                price: Some(Price(price)),
+                time_in_force: tif,
+                strategy_id: "strategy-b-v2".to_string(),
+            },
+            Some(VenueId::BYBIT_LINEAR),
+        );
+        intent.product_type = ProductType::Perp;
+        let mut lifecycle = OrderIntentLifecycle::new(1_000, u64::MAX);
+        lifecycle.reduce_only = reduce_only;
+        OrderIntentEnvelope::new(intent, lifecycle)
+    }
+
+    fn make_position(symbol: &str, qty: Decimal, avg_price: Decimal) -> Position {
+        Position {
+            symbol: Symbol::new(symbol),
+            quantity: Quantity(qty),
+            avg_price: Price(avg_price),
+            unrealized_pnl: Decimal::ZERO,
+            realized_pnl: Decimal::ZERO,
+        }
+    }
+
+    #[test]
+    fn projected_exposure_fails_closed_on_invalid_reduce_only_and_strategy_aware_preserves_exit_qty() {
+        let specs = HashMap::from([(VenueId::BYBIT_LINEAR, VenueSpec::bybit_linear())]);
+        let base = Box::new(DefaultRiskManager::new(PreTradeRiskConfig {
+            max_position_per_symbol: Quantity(Decimal::from(100)),
+            max_global_notional: Decimal::from(10_000),
+            max_orders_per_second: 100,
+            order_cooldown_ms: 0,
+            ..Default::default()
+        }));
+        let projected = ProjectedExposureRiskManager::new(
+            base,
+            Decimal::from(100),
+            Decimal::from(10_000),
+        );
+
+        let mut account = AccountView {
+            cash_balance: Decimal::from(1_000),
+            ..Default::default()
+        };
+        account.positions.insert(
+            Symbol::new("BTCUSDT"),
+            make_position("BTCUSDT", Decimal::from(2), Decimal::from(100)),
+        );
+
+        // Invalid reduce_only cases MUST be rejected immediately inside ProjectedExposureRiskManager
+        // (never falling through to normal opening logic):
+        // 1) flat symbol, 2) same-side BUY on long, 3) qty > abs(pos)
+        let flat_close = make_envelope(
+            "ETHUSDT",
+            Side::Sell,
+            Decimal::from(100),
+            Decimal::ONE,
+            TimeInForce::IOC,
+            true,
+        );
+        let same_side_close = make_envelope(
+            "BTCUSDT",
+            Side::Buy,
+            Decimal::from(100),
+            Decimal::ONE,
+            TimeInForce::IOC,
+            true,
+        );
+        let over_close = make_envelope(
+            "BTCUSDT",
+            Side::Sell,
+            Decimal::from(100),
+            Decimal::from(3),
+            TimeInForce::IOC,
+            true,
+        );
+        assert!(projected
+            .filter_envelopes(vec![flat_close, same_side_close, over_close], &account)
+            .is_empty());
+
+        // StrategyAwareRiskManager must NOT shrink reduce_only closing exit qty, even when exit
+        // notional ($255.10) exceeds strategy override max_notional ($250) and qty > max_position.
+        let overrides = HashMap::from([(
+            "strategy-b-v2".to_string(),
+            StrategyOverrideLimits {
+                max_position: Some(Decimal::from(1)),
+                max_notional: Some(Decimal::from(250)),
+            },
+        )]);
+        let mut strategy_aware = StrategyAwareRiskManager::new(Box::new(projected), overrides);
+
+        // Opening order IS clamped by StrategyAwareRiskManager.
+        let open_bid = make_envelope(
+            "ETHUSDT",
+            Side::Buy,
+            Decimal::from(100),
+            Decimal::from(3),
+            TimeInForce::PostOnly,
+            false,
+        );
+        let approved_open = strategy_aware.review_envelopes_with_venue_specs(
+            vec![open_bid],
+            RiskReviewContext::from_account(&account),
+            &specs,
+        );
+        assert_eq!(approved_open.len(), 1);
+        assert_eq!(approved_open[0].intent.quantity.0, Decimal::ONE);
+
+        // reduce_only closing order preserves its exact full position quantity (2.0)!
+        let close_tp = make_envelope(
+            "BTCUSDT",
+            Side::Sell,
+            Decimal::from(150), // 2 * 150 = $300 > $250 override
+            Decimal::from(2),   // 2 > 1 max_position override
+            TimeInForce::PostOnly,
+            true,
+        );
+        let approved_close = strategy_aware.review_envelopes_with_venue_specs(
+            vec![close_tp],
+            RiskReviewContext::from_account(&account),
+            &specs,
+        );
+        assert_eq!(approved_close.len(), 1);
+        assert_eq!(approved_close[0].intent.quantity.0, Decimal::from(2));
+    }
+
+    #[test]
+    fn projected_exposure_arms_36_passive_bids_across_requote_and_caps_4_filled_positions() {
+        let specs = HashMap::from([(VenueId::BYBIT_LINEAR, VenueSpec::bybit_linear())]);
+        let base = Box::new(DefaultRiskManager::new(PreTradeRiskConfig {
+            max_position_per_symbol: Quantity(Decimal::from(100)),
+            max_global_notional: Decimal::from(1_000),
+            max_orders_per_second: 500,
+            order_cooldown_ms: 0,
+            max_concurrent_positions: Some(4),
+            max_pending_order_notional: Some(Decimal::from(10_000)),
+            starting_balance: Some(Decimal::from(1_000)),
+            ..Default::default()
+        }));
+        let mut mgr = ProjectedExposureRiskManager::new(
+            base,
+            Decimal::from(100),
+            Decimal::from(1_000),
+        )
+        .with_max_concurrent_positions(Some(4))
+        .with_max_pending_order_notional(Some(Decimal::from(10_000)));
+
+        let account = AccountView {
+            cash_balance: Decimal::from(1_000),
+            ..Default::default()
+        };
+
+        // Minute T: all 36 passive PostOnly bids ($250 each = $9,000 <= $10,000) MUST pass!
+        let mut pending_t = Vec::new();
+        let mut exposure_t = account.clone();
+        for i in 0..36usize {
+            let sym = format!("SYM{i:02}USDT");
+            let env = make_envelope(
+                &sym,
+                Side::Buy,
+                Decimal::from(100),
+                Decimal::new(25, 1), // $250
+                TimeInForce::PostOnly,
+                false,
+            );
+            let approved = mgr.review_envelopes_with_venue_specs(
+                vec![env],
+                RiskReviewContext {
+                    account: &account,
+                    exposure: &exposure_t,
+                    pending_exposure: &pending_t,
+                },
+                &specs,
+            );
+            assert_eq!(approved.len(), 1, "minute T symbol {sym} must arm");
+            pending_t.push(PendingRiskExposure {
+                strategy_id: "strategy-b-v2".to_string(),
+                symbol: Symbol::new(&sym),
+                quantity: Quantity(Decimal::new(25, 1)),
+                asset_class: AssetClass::Crypto,
+                product_type: ProductType::Perp,
+                notional: Decimal::from(250),
+                is_passive_post_only: true,
+                cancel_requested: false,
+            });
+            exposure_t.positions.insert(
+                Symbol::new(&sym),
+                make_position(&sym, Decimal::new(25, 1), Decimal::from(100)),
+            );
+        }
+
+        // Minute T+1 requote: all 36 bids from minute T are still in-flight canceling
+        // (`cancel_requested = true`). All 36 new replacement bids MUST pass with zero blackout!
+        let mut pending_t1: Vec<PendingRiskExposure> = pending_t
+            .into_iter()
+            .map(|mut p| {
+                p.cancel_requested = true;
+                p
+            })
+            .collect();
+        for i in 0..36usize {
+            let sym = format!("SYM{i:02}USDT");
+            let env = make_envelope(
+                &sym,
+                Side::Buy,
+                Decimal::from(100),
+                Decimal::new(25, 1),
+                TimeInForce::PostOnly,
+                false,
+            );
+            let approved = mgr.review_envelopes_with_venue_specs(
+                vec![env],
+                RiskReviewContext {
+                    account: &account,
+                    exposure: &exposure_t,
+                    pending_exposure: &pending_t1,
+                },
+                &specs,
+            );
+            assert_eq!(approved.len(), 1, "minute T+1 requote symbol {sym} must not blackout");
+            pending_t1.push(PendingRiskExposure {
+                strategy_id: "strategy-b-v2".to_string(),
+                symbol: Symbol::new(&sym),
+                quantity: Quantity(Decimal::new(25, 1)),
+                asset_class: AssetClass::Crypto,
+                product_type: ProductType::Perp,
+                notional: Decimal::from(250),
+                is_passive_post_only: true,
+                cancel_requested: false,
+            });
+        }
+
+        // Once 4 distinct symbols have FILLED positions ($1,000), a 5th symbol bid MUST be blocked!
+        let mut full_account = account.clone();
+        for i in 0..4usize {
+            let sym = format!("SYM{i:02}USDT");
+            full_account.positions.insert(
+                Symbol::new(&sym),
+                make_position(&sym, Decimal::new(25, 1), Decimal::from(100)),
+            );
+        }
+        let fifth_bid = make_envelope(
+            "SYM04USDT",
+            Side::Buy,
+            Decimal::from(100),
+            Decimal::new(25, 1),
+            TimeInForce::PostOnly,
+            false,
+        );
+        assert!(mgr
+            .review_envelopes_with_venue_specs(
+                vec![fifth_bid],
+                RiskReviewContext::from_account(&full_account),
+                &specs,
+            )
+            .is_empty());
+
+        // Non-Strategy-B strict config (`max_pending_order_notional: None`) keeps strict gross cap.
+        let strict_base = Box::new(DefaultRiskManager::new(PreTradeRiskConfig {
+            max_position_per_symbol: Quantity(Decimal::from(100)),
+            max_global_notional: Decimal::from(1_000),
+            max_orders_per_second: 500,
+            order_cooldown_ms: 0,
+            ..Default::default()
+        }));
+        let strict_mgr = ProjectedExposureRiskManager::new(
+            strict_base,
+            Decimal::from(100),
+            Decimal::from(1_000),
+        );
+        let strict_over = make_envelope(
+            "SYM05USDT",
+            Side::Buy,
+            Decimal::from(100),
+            Decimal::new(25, 1),
+            TimeInForce::PostOnly,
+            false,
+        );
+        // exposure_t already holds $9,000 gross -> strict manager must reject.
+        assert!(strict_mgr
+            .filter_envelopes_with_context(vec![strict_over], &exposure_t, &account, &[])
+            .is_empty());
     }
 }

@@ -610,6 +610,88 @@ impl Engine {
         }
     }
 
+    fn dispatch_strategy_cancel_requests(
+        &mut self,
+        strategy_idx: usize,
+        order_ids: Vec<hft_core::OrderId>,
+    ) {
+        if order_ids.is_empty() {
+            return;
+        }
+        let Some(sender) = &self.execution_control_sender else {
+            debug!(
+                count = order_ids.len(),
+                "strategy requested order cancellations without an execution control sender"
+            );
+            return;
+        };
+        let strategy_id = self
+            .strategy_instance_ids
+            .get(strategy_idx)
+            .map(String::as_str)
+            .unwrap_or("unknown");
+        let default_venue = self.strategy_venue_mapping.get(strategy_id).copied();
+        let default_account = self.strategy_account_mapping.get(strategy_id).cloned();
+        let targets: Vec<execution_worker::CancelTarget> = order_ids
+            .into_iter()
+            .map(|order_id| {
+                let oms_order = self
+                    .order_manager
+                    .as_ref()
+                    .and_then(|om| om.order_risk_view(&order_id));
+                let symbol = oms_order
+                    .as_ref()
+                    .map(|order| order.symbol.clone())
+                    .unwrap_or_else(|| Symbol::new(""));
+                let venue = oms_order
+                    .as_ref()
+                    .and_then(|order| order.venue)
+                    .or(default_venue);
+                let account_id = oms_order
+                    .as_ref()
+                    .and_then(|order| order.account_id.cloned())
+                    .or_else(|| default_account.clone());
+                execution_worker::CancelTarget {
+                    order_id,
+                    symbol,
+                    venue,
+                    account_id,
+                }
+            })
+            .collect();
+        let cancel_ids: Vec<hft_core::OrderId> =
+            targets.iter().map(|t| t.order_id.clone()).collect();
+        let (reply, _) = tokio::sync::oneshot::channel();
+        if sender
+            .send(execution_worker::ControlCommand::CancelOrders {
+                targets,
+                scope: execution_worker::CancelScope::Explicit,
+                reply,
+            })
+            .is_err()
+        {
+            warn!("execution worker control queue is closed while dispatching strategy cancels");
+        } else {
+            self.risk_reservations.mark_cancel_requested(&cancel_ids);
+        }
+    }
+
+    fn execution_event_timestamp(event: &ExecutionEvent) -> Timestamp {
+        match event {
+            ExecutionEvent::OrderNew { timestamp, .. }
+            | ExecutionEvent::OrderAck { timestamp, .. }
+            | ExecutionEvent::Fill { timestamp, .. }
+            | ExecutionEvent::FeeCharged { timestamp, .. }
+            | ExecutionEvent::OrderReject { timestamp, .. }
+            | ExecutionEvent::OrderCompleted { timestamp, .. }
+            | ExecutionEvent::OrderCanceled { timestamp, .. }
+            | ExecutionEvent::OrderModified { timestamp, .. }
+            | ExecutionEvent::BalanceUpdate { timestamp, .. } => *timestamp,
+            ExecutionEvent::OrderLifecycleTiming { observed_at, .. } => *observed_at,
+            _ => now_micros(),
+        }
+    }
+
     fn latch_reconciliation_halt(&mut self) {
         self.reconciliation_halt = true;
         self.risk_reservations.require_recovery();
@@ -1017,6 +1099,11 @@ impl Engine {
     pub fn subscribe_market_trades(&self) -> broadcast::Receiver<MarketTrade> {
         self.broadcasters.market_trade_tx.subscribe()
     }
+
+    /// Expose the market-trade broadcast sender for in-process paper trade-through simulation.
+    pub fn market_trade_sender(&self) -> broadcast::Sender<MarketTrade> {
+        self.broadcasters.market_trade_tx.clone()
+    }
     /// 訂閱市場事件（供外部導出/監控）
     pub fn subscribe_market_events(&self) -> broadcast::Receiver<ports::MarketEvent> {
         self.broadcasters.market_event_tx.subscribe()
@@ -1341,7 +1428,7 @@ impl Engine {
         now: hft_core::Timestamp,
         latest_book_seq: Option<u64>,
     ) -> Result<(), HftError> {
-        self.ensure_accepting_new_intents()?;
+        self.ensure_accepting_intent(envelope.lifecycle.reduce_only)?;
         self.apply_intent_execution_limits(&mut envelope.lifecycle);
         // Supplied reference fields are not runtime authority, including process-local callers.
         envelope.price_reference = self
@@ -1485,7 +1572,7 @@ impl Engine {
         now: Timestamp,
         latest_book_seq: Option<u64>,
     ) -> HftResult<()> {
-        self.ensure_accepting_new_intents()?;
+        self.ensure_accepting_intent(envelope.lifecycle.reduce_only)?;
         let price_protection = self.price_protection_for(&envelope.intent);
         let valuation = risk_reservations::Valuation::from_envelope(&envelope)?;
         let client_id = envelope.client_order_id.clone();
@@ -2164,6 +2251,11 @@ impl Engine {
             return Ok(());
         }
         // An unsent rejection has no submitted order to mutate in either canonical owner.
+        let prev_realized_pnl = self
+            .portfolio_manager
+            .as_ref()
+            .filter(|_| !queued_rejection)
+            .map(|pm| pm.reader().load().realized_pnl);
         if let Some(pm) = self
             .portfolio_manager
             .as_mut()
@@ -2346,8 +2438,23 @@ impl Engine {
         }
 
         // 4. 通知風控管理器
+        let account = self.portfolio_manager.as_ref().map_or_else(
+            || self.get_account_view(),
+            |portfolio| portfolio.reader().load(),
+        );
         if let Some(risk_manager) = &mut self.risk_manager {
             risk_manager.on_execution_event(event);
+            if matches!(
+                event,
+                ExecutionEvent::Fill { .. }
+                    | ExecutionEvent::FeeCharged { .. }
+                    | ExecutionEvent::BalanceUpdate { .. }
+            ) {
+                let realized_pnl_delta =
+                    prev_realized_pnl.map_or(Decimal::ZERO, |prev| account.realized_pnl - prev);
+                let event_ts = Self::execution_event_timestamp(event);
+                risk_manager.on_account_update(&account, realized_pnl_delta, event_ts);
+            }
         }
 
         // 5. 讀取並打印最新 AccountView（驗證閉環）
@@ -2362,12 +2469,16 @@ impl Engine {
             );
         }
 
-        let account = self.portfolio_manager.as_ref().map_or_else(
-            || self.get_account_view(),
-            |portfolio| portfolio.reader().load(),
-        );
-        for strategy in &mut self.strategies {
+        let mut strategy_cancels: Vec<(usize, Vec<hft_core::OrderId>)> = Vec::new();
+        for (strategy_idx, strategy) in self.strategies.iter_mut().enumerate() {
             strategy.observe_execution_state(event, &account);
+            let cancels = strategy.drain_cancel_requests();
+            if !cancels.is_empty() {
+                strategy_cancels.push((strategy_idx, cancels));
+            }
+        }
+        for (strategy_idx, cancels) in strategy_cancels {
+            self.dispatch_strategy_cancel_requests(strategy_idx, cancels);
         }
 
         Ok(())
@@ -2454,6 +2565,7 @@ impl Engine {
             // strategy_instance_ids 與 strategies Vec 順序對應
             let strategy_account_mapping = &self.strategy_account_mapping;
             let mut delivery_feedback = Vec::new();
+            let mut strategy_cancels: Vec<(usize, Vec<hft_core::OrderId>)> = Vec::new();
 
             for (strategy_idx, strategy) in self.strategies.iter_mut().enumerate() {
                 // 跳過已禁用的策略
@@ -2554,11 +2666,13 @@ impl Engine {
                 }
 
                 let emitted_at = monotonic_micros();
+                let wants_feedback = strategy.wants_delivery_feedback();
                 intents_work_buf.extend(intents.into_iter().map(|intent| {
                     let mut lifecycle = ports::OrderIntentLifecycle::default();
                     if let Some(deadline) = strategy.intent_semantic_deadline(&intent) {
                         lifecycle.valid_until = lifecycle.valid_until.min(deadline);
                     }
+                    lifecycle.reduce_only = strategy.intent_is_reduce_only(&intent);
                     lifecycle.timing.intent_emitted_mono_us = Some(emitted_at);
                     let account_id = strategy_account_mapping
                         .get(&intent.strategy_id)
@@ -2569,12 +2683,18 @@ impl Engine {
                                 .split_once(':')
                                 .and_then(|(base, _)| strategy_account_mapping.get(base).cloned())
                         });
+                    let custom_client_order_id = strategy.intent_client_order_id(&intent);
                     let mut envelope = ports::OrderIntentEnvelope::new(intent, lifecycle);
+                    if let Some(client_order_id) = custom_client_order_id {
+                        envelope = envelope.with_client_order_id(client_order_id);
+                    }
                     if let Some(account_id) = account_id {
                         envelope = envelope.with_account_id(account_id);
                     }
-                    if envelope.intent.asset_class == hft_core::AssetClass::PredictionMarket
-                        && envelope.intent.product_type == hft_core::ProductType::PredictionMarket
+                    if wants_feedback
+                        || (envelope.intent.asset_class == hft_core::AssetClass::PredictionMarket
+                            && envelope.intent.product_type
+                                == hft_core::ProductType::PredictionMarket)
                     {
                         delivery_feedback.push((
                             strategy_idx,
@@ -2584,6 +2704,14 @@ impl Engine {
                     }
                     envelope
                 }));
+
+                let cancels = strategy.drain_cancel_requests();
+                if !cancels.is_empty() {
+                    strategy_cancels.push((strategy_idx, cancels));
+                }
+            }
+            for (strategy_idx, cancels) in strategy_cancels {
+                self.dispatch_strategy_cancel_requests(strategy_idx, cancels);
             }
 
             // 記錄策略階段完成和延遲
@@ -2633,7 +2761,21 @@ impl Engine {
                             self.config.intent_max_latency_us,
                         )
                     } else {
-                        Self::capture_arrival_price(&mut envelope.intent, l2_book)
+                        Self::capture_arrival_price(&mut envelope.intent, l2_book).or_else(|| {
+                            (envelope.intent.order_type == OrderType::Limit
+                                && envelope.intent.time_in_force == hft_core::TimeInForce::IOC
+                                && envelope.intent.target_venue.is_some())
+                            .then(|| {
+                                Self::capture_market_view_arrival_price(
+                                    &envelope.intent,
+                                    &current_market,
+                                    now_micros(),
+                                    self.config.intent_max_latency_us,
+                                    envelope.lifecycle.max_slippage_bps.is_some(),
+                                )
+                            })
+                            .flatten()
+                        })
                     };
                     envelope.lifecycle.arrival_price = arrival_price;
                     if matches!(envelope.intent.order_type, OrderType::Market) {
@@ -2696,18 +2838,35 @@ impl Engine {
                     intents_to_send.len()
                 );
             }
-            if matches!(
-                self.stats.trading_mode,
-                TradingMode::Paused | TradingMode::Emergency
-            ) {
-                if !intents_to_send.is_empty() {
-                    warn!(
-                        mode = ?self.stats.trading_mode,
-                        blocked = intents_to_send.len(),
-                        "交易模式禁止提交新策略意圖"
-                    );
+            match self.stats.trading_mode {
+                TradingMode::Paused => {
+                    let before = intents_to_send.len();
+                    let account = self.get_account_view();
+                    intents_to_send.retain(|envelope| {
+                        envelope.lifecycle.reduce_only
+                            && Self::is_valid_reduce_only_close(&envelope.intent, &account)
+                    });
+                    let blocked = before.saturating_sub(intents_to_send.len());
+                    if blocked > 0 {
+                        warn!(
+                            mode = ?self.stats.trading_mode,
+                            blocked,
+                            retained_reduce_only = intents_to_send.len(),
+                            "暂停交易模式禁止开仓意图，仅放行已验证 reduce_only 平仓意图"
+                        );
+                    }
                 }
-                intents_to_send.clear();
+                TradingMode::Emergency => {
+                    if !intents_to_send.is_empty() {
+                        warn!(
+                            mode = ?self.stats.trading_mode,
+                            blocked = intents_to_send.len(),
+                            "交易模式禁止提交新策略意圖"
+                        );
+                    }
+                    intents_to_send.clear();
+                }
+                TradingMode::Normal | TradingMode::Degraded => {}
             }
 
             // 發送通過風控的意圖到执行队列
@@ -2889,7 +3048,28 @@ impl Engine {
         self.stats.trading_mode
     }
 
+    fn is_valid_reduce_only_close(
+        intent: &ports::OrderIntent,
+        account: &ports::AccountView,
+    ) -> bool {
+        let current_qty = account
+            .positions
+            .get(&intent.symbol)
+            .map(|p| p.quantity.0)
+            .unwrap_or(Decimal::ZERO);
+        if current_qty == Decimal::ZERO || intent.quantity.0 <= Decimal::ZERO {
+            return false;
+        }
+        let opposite_side = (current_qty > Decimal::ZERO && intent.side == hft_core::Side::Sell)
+            || (current_qty < Decimal::ZERO && intent.side == hft_core::Side::Buy);
+        opposite_side && intent.quantity.0 <= current_qty.abs()
+    }
+
     fn ensure_accepting_new_intents(&self) -> Result<(), HftError> {
+        self.ensure_accepting_intent(false)
+    }
+
+    fn ensure_accepting_intent(&self, reduce_only: bool) -> Result<(), HftError> {
         if self.reconciliation_halt || !self.risk_reservations.is_ready() {
             return Err(HftError::Risk(
                 "canonical execution state is halted pending independent reconciliation"
@@ -2898,6 +3078,7 @@ impl Engine {
         }
         match self.stats.trading_mode {
             TradingMode::Normal | TradingMode::Degraded => Ok(()),
+            TradingMode::Paused if reduce_only => Ok(()),
             TradingMode::Paused | TradingMode::Emergency => Err(HftError::Risk(format!(
                 "trading mode {:?} rejects new order intents",
                 self.stats.trading_mode
@@ -3128,6 +3309,34 @@ impl Engine {
         let reference = market.execution_price_reference(intent)?;
         let age = now.checked_sub(reference.received_at.as_micros())?;
         (age <= max_age_us).then_some(reference.price)
+    }
+
+    fn capture_market_view_arrival_price(
+        intent: &ports::OrderIntent,
+        market: &MarketView,
+        now: Timestamp,
+        max_age_us: u64,
+        require_fresh_local_receive: bool,
+    ) -> Option<hft_core::Price> {
+        if let Some(reference) = market.execution_price_reference(intent) {
+            if max_age_us == 0
+                || now
+                    .checked_sub(reference.received_at.as_micros())
+                    .is_some_and(|age| age <= max_age_us)
+            {
+                return Some(reference.price);
+            }
+            return None;
+        }
+        if require_fresh_local_receive {
+            return None;
+        }
+        let venue = intent.target_venue?;
+        let key = VenueSymbol::new(venue, intent.symbol.clone());
+        match intent.side {
+            Side::Buy => market.get_best_ask_for_venue(&key).map(|(p, _)| p),
+            Side::Sell => market.get_best_bid_for_venue(&key).map(|(p, _)| p),
+        }
     }
 
     /// 從市場事件中提取時間戳
@@ -3596,6 +3805,7 @@ mod tests {
                     low: Price::from_f64(100.0).unwrap(),
                     close: Price::from_f64(100.0).unwrap(),
                     volume: Quantity::from_f64(1.0).unwrap(),
+                    quote_volume: None,
                     trade_count: sequence,
                     source_venue: Some(VenueId::BINANCE),
                     timestamps: Default::default(),
@@ -4063,6 +4273,7 @@ mod tests {
                 low: Price::from_f64(100.0).unwrap(),
                 close: Price::from_f64(100.0).unwrap(),
                 volume: Quantity::from_f64(1.0).unwrap(),
+                quote_volume: None,
                 trade_count: 1,
                 source_venue: Some(VenueId::MOCK),
                 timestamps: Default::default(),
@@ -4127,6 +4338,7 @@ mod tests {
                 low: Price::from_f64(100.0).unwrap(),
                 close: Price::from_f64(100.0).unwrap(),
                 volume: Quantity::from_f64(1.0).unwrap(),
+                quote_volume: None,
                 trade_count: 1,
                 source_venue: Some(VenueId::MOCK),
                 timestamps: Default::default(),
@@ -4247,6 +4459,7 @@ mod tests {
                 low: Price::from_f64(100.0).unwrap(),
                 close: Price::from_f64(100.0).unwrap(),
                 volume: Quantity::from_f64(1.0).unwrap(),
+                quote_volume: None,
                 trade_count: 1,
                 source_venue: Some(VenueId::MOCK),
                 timestamps: Default::default(),
@@ -4566,6 +4779,7 @@ mod tests {
             low: Price::from_f64(49000.0).unwrap(),
             close: Price::from_f64(50500.0).unwrap(),
             volume: Quantity::from_f64(10.0).unwrap(),
+            quote_volume: None,
             trade_count: 100,
             source_venue: Some(VenueId::BINANCE),
             timestamps: Default::default(),
@@ -4791,5 +5005,533 @@ mod tests {
         engine.enter_degrade_mode();
 
         assert_eq!(engine.trading_mode(), TradingMode::Paused);
+    }
+
+    #[test]
+    fn strategy_cancel_requests_route_to_execution_control_worker() {
+        use hft_core::OrderId;
+
+        struct CancelEmittingStrategy {
+            cancels: Vec<OrderId>,
+        }
+        impl Strategy for CancelEmittingStrategy {
+            fn on_market_event(
+                &mut self,
+                _event: &MarketEvent,
+                _account: &AccountView,
+            ) -> Vec<ports::OrderIntent> {
+                self.cancels.push(OrderId("ord-from-market".to_string()));
+                Vec::new()
+            }
+            fn on_execution_event(
+                &mut self,
+                _event: &ExecutionEvent,
+                _account: &AccountView,
+            ) -> Vec<ports::OrderIntent> {
+                Vec::new()
+            }
+            fn observe_execution_state(&mut self, _event: &ExecutionEvent, _account: &AccountView) {
+                self.cancels.push(OrderId("ord-from-exec".to_string()));
+            }
+            fn drain_cancel_requests(&mut self) -> Vec<OrderId> {
+                std::mem::take(&mut self.cancels)
+            }
+            fn name(&self) -> &str {
+                "cancel-emitter"
+            }
+        }
+
+        let mut engine = Engine::new(EngineConfig::default());
+        let (control_tx, mut control_rx) = tokio::sync::mpsc::unbounded_channel();
+        engine.set_execution_control_sender(control_tx);
+        engine.register_strategy(CancelEmittingStrategy { cancels: vec![] });
+        engine.set_strategy_venue_mapping(HashMap::from([(
+            "cancel-emitter".to_string(),
+            VenueId::BYBIT_LINEAR,
+        )]));
+
+        let now = now_micros();
+        engine.pending_market_events.push(PendingMarketEvent {
+            input: PendingStrategyInput::Market(MarketEvent::Bar(AggregatedBar {
+                symbol: Symbol::new("BTCUSDT"),
+                interval_ms: 60_000,
+                open_time: now,
+                close_time: now,
+                open: Price::from_f64(100.0).unwrap(),
+                high: Price::from_f64(100.0).unwrap(),
+                low: Price::from_f64(100.0).unwrap(),
+                close: Price::from_f64(100.0).unwrap(),
+                volume: Quantity::from_f64(1.0).unwrap(),
+                quote_volume: Some(Decimal::from(100)),
+                trade_count: 1,
+                source_venue: Some(VenueId::BYBIT_LINEAR),
+                timestamps: Default::default(),
+            })),
+            received_at: now,
+            capture_boundary: LatencyCaptureBoundary::AdapterPublish,
+            book: None,
+            canonical_book: None,
+        });
+        engine
+            .run_strategies_sync(&mut EngineTickResult::default())
+            .unwrap();
+
+        let cmd1 = control_rx.try_recv().expect("cancel command from market");
+        match cmd1 {
+            execution_worker::ControlCommand::CancelOrders { targets, scope, .. } => {
+                assert!(matches!(scope, execution_worker::CancelScope::Explicit));
+                assert_eq!(targets.len(), 1);
+                assert_eq!(targets[0].order_id, OrderId("ord-from-market".to_string()));
+                assert_eq!(targets[0].venue, Some(VenueId::BYBIT_LINEAR));
+            }
+            other => panic!("expected CancelOrders, got {other:?}"),
+        }
+
+        // Also verify drain_cancel_requests after observe_execution_state
+        engine
+            .handle_execution_event(&ExecutionEvent::OrderAck {
+                order_id: OrderId("ord-from-market".to_string()),
+                timestamp: now,
+            })
+            .unwrap();
+        let cmd2 = control_rx.try_recv().expect("cancel command from exec");
+        match cmd2 {
+            execution_worker::ControlCommand::CancelOrders { targets, scope, .. } => {
+                assert!(matches!(scope, execution_worker::CancelScope::Explicit));
+                assert_eq!(targets.len(), 1);
+                assert_eq!(targets[0].order_id, OrderId("ord-from-exec".to_string()));
+            }
+            other => panic!("expected CancelOrders, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fill_realized_pnl_delta_updates_risk_manager_on_account_update() {
+        use hft_core::OrderId;
+
+        struct AccountUpdateRecorder {
+            updates: std::sync::Arc<std::sync::Mutex<Vec<(Decimal, Decimal, Timestamp)>>>,
+        }
+        impl ports::RiskManager for AccountUpdateRecorder {
+            fn review_envelopes_with_venue_specs(
+                &mut self,
+                envelopes: Vec<OrderIntentEnvelope>,
+                _context: ports::RiskReviewContext<'_>,
+                _venue_specs: &HashMap<VenueId, ports::VenueSpec>,
+            ) -> Vec<OrderIntentEnvelope> {
+                envelopes
+            }
+            fn on_execution_event(&mut self, _event: &ExecutionEvent) {}
+            fn on_account_update(
+                &mut self,
+                account: &AccountView,
+                realized_pnl_delta: Decimal,
+                timestamp: Timestamp,
+            ) {
+                self.updates.lock().unwrap().push((
+                    account.equity(),
+                    realized_pnl_delta,
+                    timestamp,
+                ));
+            }
+            fn emergency_stop(&mut self) -> Result<(), HftError> {
+                Ok(())
+            }
+            fn get_risk_metrics(&self) -> HashMap<String, Decimal> {
+                HashMap::new()
+            }
+            fn should_halt_trading(&self, _account: &AccountView) -> bool {
+                false
+            }
+            fn risk_metrics(&self) -> ports::RiskMetrics {
+                ports::RiskMetrics {
+                    max_drawdown: Decimal::ZERO,
+                    current_drawdown: Decimal::ZERO,
+                    var_1d: Decimal::ZERO,
+                    leverage: Decimal::ZERO,
+                    concentration_risk: Decimal::ZERO,
+                    order_rate: Decimal::ZERO,
+                    last_update: 0,
+                }
+            }
+        }
+
+        let updates = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut engine = Engine::new(EngineConfig::default());
+        engine.set_portfolio_manager(Box::new(portfolio_core::Portfolio::with_cash_balance(
+            Decimal::from(1_000),
+        )));
+        engine.set_order_manager(Box::new(oms_core::OmsCore::new()));
+        engine.register_risk_manager(AccountUpdateRecorder {
+            updates: std::sync::Arc::clone(&updates),
+        });
+
+        let sym = Symbol::new("BTCUSDT");
+        let buy_id = OrderId("buy-1".to_string());
+        let sell_id = OrderId("sell-1".to_string());
+        let account_id = Some(hft_core::AccountId("paper-acct".to_string()));
+        engine
+            .handle_execution_event(&ExecutionEvent::OrderNew {
+                order_id: buy_id.clone(),
+                client_order_id: Some("cid-buy-1".to_string()),
+                account_id: account_id.clone(),
+                symbol: sym.clone(),
+                side: Side::Buy,
+                quantity: Quantity(Decimal::from(2)),
+                requested_price: Some(Price(Decimal::from(100))),
+                arrival_price: None,
+                timestamp: 1000,
+                venue: Some(VenueId::BYBIT_LINEAR),
+                strategy_id: "s1".to_string(),
+            })
+            .unwrap();
+        engine
+            .handle_execution_event(&ExecutionEvent::Fill {
+                order_id: buy_id,
+                price: Price(Decimal::from(100)),
+                quantity: Quantity(Decimal::from(2)),
+                timestamp: 2000,
+                fill_id: "f-buy".to_string(),
+            })
+            .unwrap();
+        engine
+            .handle_execution_event(&ExecutionEvent::OrderNew {
+                order_id: sell_id.clone(),
+                client_order_id: Some("cid-sell-1".to_string()),
+                account_id,
+                symbol: sym,
+                side: Side::Sell,
+                quantity: Quantity(Decimal::from(2)),
+                requested_price: Some(Price(Decimal::from(90))),
+                arrival_price: None,
+                timestamp: 3000,
+                venue: Some(VenueId::BYBIT_LINEAR),
+                strategy_id: "s1".to_string(),
+            })
+            .unwrap();
+        engine
+            .handle_execution_event(&ExecutionEvent::Fill {
+                order_id: sell_id,
+                price: Price(Decimal::from(90)),
+                quantity: Quantity(Decimal::from(2)),
+                timestamp: 4000,
+                fill_id: "f-sell".to_string(),
+            })
+            .unwrap();
+
+        let recorded = updates.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0], (Decimal::from(1_000), Decimal::ZERO, 2000));
+        assert_eq!(recorded[1], (Decimal::from(980), Decimal::from(-20), 4000));
+    }
+
+    #[test]
+    fn confirmed_exchange_bars_pass_through_without_synthetic_trade_bar_collision() {
+        struct BarRecorder {
+            bars: std::sync::Arc<std::sync::Mutex<Vec<AggregatedBar>>>,
+        }
+        impl Strategy for BarRecorder {
+            fn on_market_event(
+                &mut self,
+                event: &MarketEvent,
+                _account: &AccountView,
+            ) -> Vec<ports::OrderIntent> {
+                if let MarketEvent::Bar(bar) = event {
+                    self.bars.lock().unwrap().push(bar.clone());
+                }
+                Vec::new()
+            }
+            fn on_execution_event(
+                &mut self,
+                _event: &ExecutionEvent,
+                _account: &AccountView,
+            ) -> Vec<ports::OrderIntent> {
+                Vec::new()
+            }
+            fn name(&self) -> &str {
+                "bar-recorder"
+            }
+        }
+
+        let bars = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut engine = Engine::new(EngineConfig::default());
+        engine.register_strategy(BarRecorder {
+            bars: std::sync::Arc::clone(&bars),
+        });
+        let ingestion_config = IngestionConfig {
+            stale_threshold_us: u64::MAX,
+            ..Default::default()
+        };
+        let (mut ingester, mut consumer) = dataflow::EventIngester::new(ingestion_config);
+        consumer.set_trade_stream_mode(TradeStreamMode::None);
+        engine.register_event_consumer(consumer);
+
+        let t0 = 1_765_152_000_000_000u64;
+        let t1 = t0 + 60_000_000;
+        ingester
+            .ingest(MarketEvent::Trade(Trade {
+                symbol: Symbol::new("BTCUSDT"),
+                timestamp: t0 + 10_000_000,
+                price: Price::from_f64(100.0).unwrap(),
+                quantity: Quantity::from_f64(1.0).unwrap(),
+                side: Side::Buy,
+                trade_id: "t1".to_string(),
+                source_venue: Some(VenueId::BYBIT_LINEAR),
+                timestamps: Default::default(),
+                aggregate: None,
+            }))
+            .unwrap();
+        ingester
+            .ingest(MarketEvent::Trade(Trade {
+                symbol: Symbol::new("BTCUSDT"),
+                timestamp: t1 + 5_000_000,
+                price: Price::from_f64(101.0).unwrap(),
+                quantity: Quantity::from_f64(1.0).unwrap(),
+                side: Side::Buy,
+                trade_id: "t2".to_string(),
+                source_venue: Some(VenueId::BYBIT_LINEAR),
+                timestamps: Default::default(),
+                aggregate: None,
+            }))
+            .unwrap();
+        ingester
+            .ingest(MarketEvent::Bar(AggregatedBar {
+                symbol: Symbol::new("BTCUSDT"),
+                interval_ms: 60_000,
+                open_time: t0,
+                close_time: t1,
+                open: Price::from_f64(100.0).unwrap(),
+                high: Price::from_f64(102.0).unwrap(),
+                low: Price::from_f64(99.0).unwrap(),
+                close: Price::from_f64(101.0).unwrap(),
+                volume: Quantity::from_f64(50.0).unwrap(),
+                quote_volume: Some(Decimal::from(5050)),
+                trade_count: 0,
+                source_venue: Some(VenueId::BYBIT_LINEAR),
+                timestamps: Default::default(),
+            }))
+            .unwrap();
+
+        engine.tick().unwrap();
+        let seen = bars.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "only the confirmed exchange bar must arrive");
+        assert_eq!(seen[0].quote_volume, Some(Decimal::from(5050)));
+        assert_eq!(seen[0].open_time, t0);
+        assert_eq!(seen[0].close_time, t1);
+    }
+
+    #[test]
+    fn paused_trading_mode_blocks_opening_entries_but_allows_verified_reduce_only_exits() {
+        use hft_core::{OrderId, TimeInForce};
+        use ports::{BookLevel, MarketSnapshot};
+
+        struct DualIntentStrategy {
+            emit_open: bool,
+            emit_valid_close: bool,
+            emit_invalid_close: bool,
+        }
+
+        impl Strategy for DualIntentStrategy {
+            fn intent_is_reduce_only(&self, intent: &ports::OrderIntent) -> bool {
+                intent.side == Side::Sell
+            }
+
+            fn on_market_event(
+                &mut self,
+                _event: &MarketEvent,
+                _account: &AccountView,
+            ) -> Vec<ports::OrderIntent> {
+                let mut intents = Vec::new();
+                if self.emit_open {
+                    intents.push(ports::OrderIntent {
+                        symbol: Symbol::new("ETHUSDT"),
+                        asset_class: hft_core::AssetClass::Crypto,
+                        product_type: hft_core::ProductType::Perp,
+                        compliance_context: Default::default(),
+                        side: Side::Buy,
+                        quantity: Quantity(Decimal::ONE),
+                        order_type: OrderType::Limit,
+                        price: Some(Price(Decimal::from(100))),
+                        time_in_force: TimeInForce::PostOnly,
+                        strategy_id: "dual-strat".to_string(),
+                        target_venue: Some(VenueId::BYBIT_LINEAR),
+                    });
+                }
+                if self.emit_valid_close {
+                    intents.push(ports::OrderIntent {
+                        symbol: Symbol::new("BTCUSDT"),
+                        asset_class: hft_core::AssetClass::Crypto,
+                        product_type: hft_core::ProductType::Perp,
+                        compliance_context: Default::default(),
+                        side: Side::Sell,
+                        quantity: Quantity(Decimal::from(2)),
+                        order_type: OrderType::Limit,
+                        price: Some(Price(Decimal::from(90))),
+                        time_in_force: TimeInForce::IOC,
+                        strategy_id: "dual-strat".to_string(),
+                        target_venue: Some(VenueId::BYBIT_LINEAR),
+                    });
+                }
+                if self.emit_invalid_close {
+                    // Flat symbol reduce_only close must still be rejected in Paused mode!
+                    intents.push(ports::OrderIntent {
+                        symbol: Symbol::new("SOLUSDT"),
+                        asset_class: hft_core::AssetClass::Crypto,
+                        product_type: hft_core::ProductType::Perp,
+                        compliance_context: Default::default(),
+                        side: Side::Sell,
+                        quantity: Quantity(Decimal::ONE),
+                        order_type: OrderType::Limit,
+                        price: Some(Price(Decimal::from(90))),
+                        time_in_force: TimeInForce::IOC,
+                        strategy_id: "dual-strat".to_string(),
+                        target_venue: Some(VenueId::BYBIT_LINEAR),
+                    });
+                }
+                intents
+            }
+
+            fn on_execution_event(
+                &mut self,
+                _event: &ExecutionEvent,
+                _account: &AccountView,
+            ) -> Vec<ports::OrderIntent> {
+                Vec::new()
+            }
+
+            fn name(&self) -> &str {
+                "dual-strat"
+            }
+        }
+
+        let mut engine = Engine::new(EngineConfig {
+            intent_max_latency_us: 60_000_000,
+            aggregation_symbols: vec![
+                Symbol::new("BTCUSDT"),
+                Symbol::new("ETHUSDT"),
+                Symbol::new("SOLUSDT"),
+            ],
+            ..Default::default()
+        });
+        engine
+            .set_intent_execution_limits(
+                Some(250),
+                Some(Decimal::from(250)),
+                Some(Decimal::from(1_000)),
+            )
+            .unwrap();
+        let (engine_queues, mut worker_queues) =
+            execution_queues::create_execution_queues(execution_queues::ExecutionQueueConfig {
+                intent_queue_capacity: 64,
+                event_queue_capacity: 64,
+                ..Default::default()
+            });
+        engine.set_execution_queues(engine_queues);
+        let now_us = now_micros();
+        let mut portfolio = portfolio_core::Portfolio::with_cash_balance(Decimal::from(1_000));
+        portfolio.register_order(
+            OrderId("seed-open-1".to_string()),
+            Symbol::new("BTCUSDT"),
+            Side::Buy,
+        );
+        portfolio.on_execution_event(&ExecutionEvent::Fill {
+            order_id: OrderId("seed-open-1".to_string()),
+            price: Price(Decimal::from(100)),
+            quantity: Quantity(Decimal::from(2)),
+            timestamp: now_us + 1,
+            fill_id: "seed-fill-1".to_string(),
+        });
+        engine.set_order_manager(Box::new(oms_core::OmsCore::new()));
+        engine.set_portfolio_manager(Box::new(portfolio));
+        engine.register_strategy(DualIntentStrategy {
+            emit_open: true,
+            emit_valid_close: true,
+            emit_invalid_close: true,
+        });
+
+        let (mut ingester, consumer) = dataflow::EventIngester::new(IngestionConfig {
+            stale_threshold_us: u64::MAX,
+            ..Default::default()
+        });
+        engine.register_event_consumer(consumer);
+
+        // Enter TradingMode::Paused (Sentinel pause).
+        engine.pause_trading();
+        assert_eq!(engine.trading_mode(), TradingMode::Paused);
+
+        assert_eq!(
+            engine
+                .get_account_view()
+                .positions
+                .get(&Symbol::new("BTCUSDT"))
+                .map(|p| p.quantity.0),
+            Some(Decimal::from(2)),
+            "seeded portfolio must hold BTCUSDT=2"
+        );
+
+        // Provide fresh BBO for BTCUSDT and SOLUSDT so IOC arrival quotes are available.
+        let snap_now_us = now_micros();
+        for sym in ["BTCUSDT", "ETHUSDT", "SOLUSDT"] {
+            ingester
+                .ingest(MarketEvent::Snapshot(MarketSnapshot {
+                    symbol: Symbol::new(sym),
+                    timestamp: snap_now_us,
+                    bids: vec![BookLevel {
+                        price: Price(Decimal::from(91)),
+                        quantity: Quantity(Decimal::from(100)),
+                    }],
+                    asks: vec![BookLevel {
+                        price: Price(Decimal::from(92)),
+                        quantity: Quantity(Decimal::from(100)),
+                    }],
+                    sequence: 1,
+                    source_venue: Some(VenueId::BYBIT_LINEAR),
+                    timestamps: hft_core::MarketDataTimestamps {
+                        exchange_event: Some(hft_core::ExchangeEventTimestamp::new(snap_now_us)),
+                        exchange_trade: None,
+                        local_receive: Some(hft_core::LocalReceiveTimestamp::new(snap_now_us)),
+                    },
+                    provider_identity: None,
+                }))
+                .unwrap();
+        }
+        let tick = engine.tick().unwrap();
+        let envelopes = worker_queues.receive_envelopes();
+        assert!(
+            !envelopes.is_empty(),
+            "Paused mode must retain verified reduce_only closing intents; tick={tick:?}, stats={:?}",
+            engine.get_statistics()
+        );
+        assert!(
+            envelopes.iter().all(|e| e.lifecycle.reduce_only && e.intent.symbol == Symbol::new("BTCUSDT")),
+            "Paused mode must block opening ETHUSDT and invalid flat SOLUSDT reduce_only, allowing only verified BTCUSDT close"
+        );
+
+        // TradingMode::Emergency must still block ALL intents (including reduce_only).
+        engine.set_trading_mode(TradingMode::Emergency);
+        assert_eq!(engine.trading_mode(), TradingMode::Emergency);
+        ingester
+            .ingest(MarketEvent::Snapshot(MarketSnapshot {
+                symbol: Symbol::new("BTCUSDT"),
+                timestamp: now_us + 2_000,
+                bids: vec![BookLevel {
+                    price: Price(Decimal::from(91)),
+                    quantity: Quantity(Decimal::from(100)),
+                }],
+                asks: vec![BookLevel {
+                    price: Price(Decimal::from(92)),
+                    quantity: Quantity(Decimal::from(100)),
+                }],
+                sequence: 2,
+                source_venue: Some(VenueId::BYBIT_LINEAR),
+                timestamps: Default::default(),
+                provider_identity: None,
+            }))
+            .unwrap();
+        engine.tick().unwrap();
+        assert!(
+            worker_queues.receive_envelopes().is_empty(),
+            "Emergency mode must block all intents"
+        );
     }
 }

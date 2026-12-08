@@ -144,6 +144,9 @@ pub struct AggregatedBar {
     pub low: Price,
     pub close: Price,
     pub volume: Quantity,
+    /// Quote-asset turnover for the bar (e.g. Bybit `turnover` in USDT), when provided by the venue.
+    #[serde(default)]
+    pub quote_volume: Option<rust_decimal::Decimal>,
     pub trade_count: u32,
     /// 來源交易所（Phase 1 重構：顯式 venue 語義）
     #[serde(default)]
@@ -795,7 +798,7 @@ impl OrderIntentEnvelope {
         let Some(order_notional) = self.intent.quantity.0.checked_mul(price.0) else {
             return Err(OrderIntentRejectReason::OrderNotionalUnpriceable { max_order_notional });
         };
-        if order_notional > max_order_notional {
+        if !self.lifecycle.reduce_only && order_notional > max_order_notional {
             return Err(OrderIntentRejectReason::MaxOrderNotionalExceeded {
                 order_notional,
                 max_order_notional,
@@ -1500,5 +1503,39 @@ mod tests {
         );
         envelope.lifecycle.max_latency_us = Some(200);
         assert_eq!(envelope.validate_cex_pre_execution(1_100, None), Ok(()));
+    }
+
+    #[test]
+    fn reduce_only_close_exempt_from_max_order_notional_while_keeping_slippage_and_opening_cap() {
+        let mut opening = slippage_envelope(Side::Buy, rust_decimal::Decimal::from(100));
+        opening.intent.quantity = Quantity(rust_decimal::Decimal::new(2551, 3)); // 2.551 * 100 = $255.10
+        opening.lifecycle.max_order_notional = Some(rust_decimal::Decimal::from(250));
+        opening.lifecycle.reduce_only = false;
+        assert!(matches!(
+            opening.validate_cex_pre_execution(1_100, None),
+            Err(OrderIntentRejectReason::MaxOrderNotionalExceeded { .. })
+        ));
+
+        // Winning $255.10 TP SELL (`reduce_only = true`) must NOT be blocked by $250 entry notional cap!
+        let mut winning_tp = slippage_envelope(Side::Sell, rust_decimal::Decimal::from(100));
+        winning_tp.intent.quantity = Quantity(rust_decimal::Decimal::new(2551, 3));
+        winning_tp.lifecycle.max_order_notional = Some(rust_decimal::Decimal::from(250));
+        winning_tp.lifecycle.reduce_only = true;
+        assert_eq!(winning_tp.validate_cex_pre_execution(1_100, None), Ok(()));
+
+        // Slippage protection and invalid/unpriceable checks remain enforced on reduce_only closes!
+        let mut bad_slippage_close = winning_tp.clone();
+        bad_slippage_close.intent.price = Some(Price(rust_decimal::Decimal::from(90)));
+        assert!(matches!(
+            bad_slippage_close.validate_cex_pre_execution(1_100, None),
+            Err(OrderIntentRejectReason::MaxSlippageExceeded { .. })
+        ));
+
+        let mut invalid_cap_close = winning_tp.clone();
+        invalid_cap_close.lifecycle.max_order_notional = Some(rust_decimal::Decimal::ZERO);
+        assert!(matches!(
+            invalid_cap_close.validate_cex_pre_execution(1_100, None),
+            Err(OrderIntentRejectReason::InvalidMaxOrderNotional { .. })
+        ));
     }
 }

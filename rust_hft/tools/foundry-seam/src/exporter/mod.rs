@@ -370,6 +370,7 @@ fn emit_strategy_record(
         StrategyType::Formula => "formula",
         StrategyType::FrozenModel => "frozen_model",
         StrategyType::ProbabilityReversal => "probability_reversal",
+        StrategyType::GbdtWick => "gbdt_wick",
     };
     let markets = strategy
         .symbols

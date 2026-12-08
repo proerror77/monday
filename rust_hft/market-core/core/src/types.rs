@@ -29,7 +29,16 @@ impl VenueId {
     pub const BINANCE_BROKERAGE_EQUITIES: VenueId = VenueId(104);
     pub const BINANCE_PREDICTION: VenueId = VenueId(105);
     pub const PREDICT_FUN: VenueId = VenueId(106);
+    pub const BYBIT_LINEAR: VenueId = VenueId(107);
     pub const MOCK: VenueId = VenueId(99);
+
+    pub fn is_futures(self) -> bool {
+        matches!(self, Self::BINANCE_FUTURES | Self::BYBIT_LINEAR)
+    }
+
+    pub fn is_perp(self) -> bool {
+        self.is_futures()
+    }
 
     pub fn as_str(&self) -> &'static str {
         match *self {
@@ -46,6 +55,7 @@ impl VenueId {
             Self::BINANCE_BROKERAGE_EQUITIES => "BINANCE_BROKERAGE_EQUITIES",
             Self::BINANCE_PREDICTION => "BINANCE_PREDICTION",
             Self::PREDICT_FUN => "PREDICT_FUN",
+            Self::BYBIT_LINEAR => "BYBIT_LINEAR",
             Self::MOCK => "MOCK",
             _ => "UNKNOWN",
         }
@@ -72,6 +82,9 @@ impl VenueId {
                 Some(Self::BINANCE_PREDICTION)
             }
             "PREDICT_FUN" | "PREDICT-FUN" => Some(Self::PREDICT_FUN),
+            "BYBIT_LINEAR" | "BYBIT-LINEAR" | "BYBIT_FUTURES" | "BYBIT-FUTURES" => {
+                Some(Self::BYBIT_LINEAR)
+            }
             "MOCK" => Some(Self::MOCK),
             _ => None,
         }
@@ -651,6 +664,19 @@ pub enum TimeInForce {
     GTC,
     IOC,
     FOK,
+    PostOnly,
+}
+
+impl fmt::Display for TimeInForce {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = match self {
+            Self::GTC => "GTC",
+            Self::IOC => "IOC",
+            Self::FOK => "FOK",
+            Self::PostOnly => "PostOnly",
+        };
+        write!(f, "{s}")
+    }
 }
 
 // （重複定義移除）

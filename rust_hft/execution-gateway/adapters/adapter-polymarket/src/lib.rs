@@ -1642,6 +1642,11 @@ fn execution_price_policy(
                 TimeInForce::GTC => (PolymarketOrderType::GTC, false),
                 TimeInForce::IOC => (PolymarketOrderType::FAK, true),
                 TimeInForce::FOK => (PolymarketOrderType::FOK, true),
+                TimeInForce::PostOnly => {
+                    return Err(HftError::InvalidOrder(
+                        "Polymarket LIMIT does not support TimeInForce::PostOnly".to_string(),
+                    ))
+                }
             };
             Ok((price.0, order_type, immediate))
         }
@@ -1649,7 +1654,7 @@ fn execution_price_policy(
             let order_type = match time_in_force {
                 TimeInForce::IOC => PolymarketOrderType::FAK,
                 TimeInForce::FOK => PolymarketOrderType::FOK,
-                TimeInForce::GTC => {
+                TimeInForce::GTC | TimeInForce::PostOnly => {
                     return Err(HftError::InvalidOrder(
                         "Polymarket MARKET requires IOC or FOK".to_string(),
                     ))

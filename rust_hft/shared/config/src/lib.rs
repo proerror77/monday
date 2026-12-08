@@ -104,6 +104,7 @@ pub enum StrategyType {
     Formula,
     FrozenModel,
     ProbabilityReversal,
+    GbdtWick,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -149,6 +150,12 @@ pub struct RiskConfig {
     #[serde(default = "default_max_drawdown_pct")]
     pub max_drawdown_pct: f64,
     #[serde(default)]
+    pub starting_balance: Option<Decimal>,
+    #[serde(default)]
+    pub max_concurrent_positions: Option<usize>,
+    #[serde(default)]
+    pub max_pending_order_notional: Option<Decimal>,
+    #[serde(default)]
     pub enhanced: Option<EnhancedRiskSettings>,
     #[serde(default)]
     pub strategy_overrides: HashMap<String, StrategyRiskOverride>,
@@ -167,6 +174,9 @@ impl Default for RiskConfig {
             staleness_threshold_us: 0,
             max_daily_loss: default_max_daily_loss(),
             max_drawdown_pct: default_max_drawdown_pct(),
+            starting_balance: None,
+            max_concurrent_positions: None,
+            max_pending_order_notional: None,
             enhanced: None,
             strategy_overrides: HashMap::new(),
             tokenized_securities: TokenizedSecuritiesRiskConfig::default(),
@@ -226,6 +236,12 @@ pub struct EnhancedRiskSettings {
     pub cb_consecutive_losses: u32,
     #[serde(default)]
     pub cb_recovery_time_minutes: u64,
+    #[serde(default)]
+    pub starting_balance: Option<Decimal>,
+    #[serde(default)]
+    pub max_concurrent_positions: Option<usize>,
+    #[serde(default)]
+    pub max_pending_order_notional: Option<Decimal>,
     #[serde(default)]
     pub trading_window: Option<TradingWindowConfig>,
     #[serde(default)]

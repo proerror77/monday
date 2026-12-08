@@ -27,6 +27,75 @@ pub fn create_strategy_instances_from_config(
     match config.strategy_type {
         StrategyType::Formula | StrategyType::FrozenModel => create_formula_strategies(config),
         StrategyType::ProbabilityReversal => create_probability_reversal(config),
+        StrategyType::GbdtWick => create_gbdt_wick_strategy(config),
+    }
+}
+
+fn create_gbdt_wick_strategy(
+    config: &RuntimeStrategyConfig,
+) -> HftResult<Vec<Box<dyn StrategyTrait>>> {
+    #[cfg(feature = "strategy-gbdt-wick")]
+    {
+        let StrategyParams::GbdtWick {
+            ensemble,
+            precisions,
+            initial_equity_usd,
+            target_venue,
+            clock_interval_micros,
+            state_path,
+            init_timestamp_ms,
+        } = &config.params
+        else {
+            return Err(StrategyFactoryError::InvalidParams(
+                "GbdtWick parameters required".into(),
+            )
+            .into());
+        };
+        let mapped_precisions: Vec<strategy_gbdt_wick::config::SymbolPrecision> = precisions
+            .iter()
+            .map(|p| strategy_gbdt_wick::config::SymbolPrecision {
+                symbol: p.symbol.clone(),
+                tick_size: p.tick_size,
+                qty_step: p.qty_step,
+                min_order_qty: p.min_order_qty,
+                min_notional_value: p.min_notional_value,
+            })
+            .collect();
+        let mut core_config = strategy_gbdt_wick::config::GbdtWickConfig::strategy_b_v2_default(
+            mapped_precisions,
+            *initial_equity_usd,
+        );
+        if !config.symbols.is_empty() {
+            core_config.symbols = config
+                .symbols
+                .iter()
+                .map(|s| s.as_str().to_string())
+                .collect();
+        }
+        let effective_init_timestamp_ms = if *init_timestamp_ms == 0 {
+            (hft_core::now_micros() / 1_000) as i64
+        } else {
+            *init_timestamp_ms
+        };
+        let strategy = strategy_gbdt_wick::GbdtWickStrategy::new(
+            strategy_gbdt_wick::GbdtWickStrategyConfig {
+                name: config.name.clone(),
+                core_config,
+                ensemble: (**ensemble).clone(),
+                target_venue: *target_venue,
+                clock_interval_micros: clock_interval_micros
+                    .unwrap_or(strategy_gbdt_wick::strategy::DEFAULT_CLOCK_INTERVAL_MICROS),
+                state_path: state_path.as_ref().map(std::path::PathBuf::from),
+                init_timestamp_ms: effective_init_timestamp_ms,
+            },
+        )
+        .map_err(|error| StrategyFactoryError::BuildFailure(error.to_string()))?;
+        Ok(vec![Box::new(strategy)])
+    }
+    #[cfg(not(feature = "strategy-gbdt-wick"))]
+    {
+        let _ = config;
+        Err(StrategyFactoryError::FeatureDisabled("strategy-gbdt-wick").into())
     }
 }
 
