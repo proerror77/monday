@@ -1,0 +1,24 @@
+[package]
+workspace = "../../.."
+name = "hft-strategy-gbdt-wick"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+publish = false
+description = "Strategy B v2 pure deterministic GBDT wick-catching feature, risk, and execution core."
+
+[lib]
+name = "strategy_gbdt_wick"
+
+[dependencies]
+hft-model-runtime = { path = "../../../shared/model-runtime" }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+flate2 = { workspace = true }
+tempfile = "3"
+
+[lints]
+workspace = true

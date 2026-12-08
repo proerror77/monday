@@ -174,6 +174,7 @@ for hotpath_pkg in \
   hft-portfolio-core \
   hft-execution \
   hft-strategy-formula \
+  hft-strategy-gbdt-wick \
   hft-strategy-probability-reversal; do
   cargo tree --manifest-path "$manifest" -p "$hotpath_pkg" \
     --locked --edges normal --prefix none >"$work/hotpath-${hotpath_pkg}.tree"
@@ -211,6 +212,11 @@ cargo tree --manifest-path "$manifest" \
   -p hft-strategy-formula --locked --edges normal --prefix none >"$work/formula.tree"
 if grep -E '^(alpha-(domain|engine|harness|store|onnx-evaluator) |burn(-[a-z-]+)? |ort |sqlx-|axum |reqwest |hft-(collector|research-manifest|research-platform|research-ml|execution-adapter-[a-z-]+) )' "$work/formula.tree"; then
   echo 'formula strategy imports research manifest, science, control, transport or execution' >&2; exit 1
+fi
+cargo tree --manifest-path "$manifest" \
+  -p hft-strategy-gbdt-wick --locked --edges normal --prefix none >"$work/gbdt-wick.tree"
+if grep -E '^(alpha-(domain|engine|harness|store|onnx-evaluator) |burn(-[a-z-]+)? |ort |sqlx-|axum |reqwest |tokio |chrono |clickhouse |redis |duckdb |libduckdb-sys |hft-(collector|foundry-seam|research-manifest|research-platform|research-ml|execution-adapter-[a-z-]+) )' "$work/gbdt-wick.tree"; then
+  echo 'gbdt_wick strategy imports forbidden research, transport, async, database, or execution crates' >&2; exit 1
 fi
 ruby -I "$root/.github/scripts/vendor/tomlrb/lib" -rjson -rtomlrb - "$root" <<'RUBY'
 root = ARGV.fetch(0)

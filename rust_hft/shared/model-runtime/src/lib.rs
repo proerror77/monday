@@ -3,8 +3,10 @@
 //! Separated from `hft-research-manifest` so live trading runtimes and strategies never compile
 //! research-campaign or historical-replay schemas.
 
+#![cfg_attr(not(test), forbid(unsafe_code))]
 #![deny(unsafe_code)]
 
+pub mod gbdt;
 pub mod mlp_training;
 pub mod model;
 pub mod prediction_probability;
