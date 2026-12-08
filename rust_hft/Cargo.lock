@@ -2934,6 +2934,7 @@ dependencies = [
 name = "hft-model-runtime"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "rust_decimal",
  "serde",
  "serde_json",
@@ -3149,6 +3150,17 @@ dependencies = [
  "hft-model-runtime",
  "hft-ports",
  "rust_decimal",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "hft-strategy-gbdt-wick"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "hft-model-runtime",
+ "serde",
+ "serde_json",
  "thiserror 2.0.18",
 ]
 

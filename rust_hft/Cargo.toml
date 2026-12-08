@@ -46,6 +46,7 @@ members = [
   "shared/model-runtime",
   "shared/polymarket-tape",
   "strategy-framework/strategies/formula",
+  "strategy-framework/strategies/gbdt_wick",
   "strategy-framework/strategies/probability_reversal",
   "tools/binance-md",
   "tools/collector",
@@ -98,6 +99,7 @@ chrono = { version = "0.4", features = ["serde"] }
 async-trait = "0.1"
 rust_decimal = { version = "1.33", features = ["serde"] }
 clap = { version = "4.0", features = ["derive"] }
+flate2 = "1.1"
 
 [profile.dev]
 # Fast compile profile for local development.
