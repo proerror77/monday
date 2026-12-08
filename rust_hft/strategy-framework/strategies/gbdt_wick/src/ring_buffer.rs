@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
@@ -26,6 +26,7 @@ pub struct MultiSymbolBarRing {
     grace_window_ms: i64,
     rings: Vec<VecDeque<OhlcvBar>>,
     last_committed_open_ms: Option<i64>,
+    warmup_buffer: BTreeMap<i64, Vec<Option<OhlcvBar>>>,
     pending_open_ms: Option<i64>,
     pending_bars: Vec<Option<OhlcvBar>>,
 }
@@ -61,6 +62,7 @@ impl MultiSymbolBarRing {
             grace_window_ms,
             rings,
             last_committed_open_ms: None,
+            warmup_buffer: BTreeMap::new(),
             pending_open_ms: None,
             pending_bars: vec![None; n],
         })
@@ -158,7 +160,13 @@ impl MultiSymbolBarRing {
         self.rings.get(sym_idx)
     }
 
-    pub fn push_warmup_bar(
+    pub fn warmup_buffered_minutes(&self) -> usize {
+        self.warmup_buffer.len()
+    }
+
+    /// Buffers a historical warmup bar by its exact `bar_open_ms` without touching the live
+    /// pending minute or triggering grace-window flushes.
+    pub fn buffer_warmup_bar(
         &mut self,
         sym_idx: usize,
         bar: OhlcvBar,
@@ -174,12 +182,58 @@ impl MultiSymbolBarRing {
                 bar.bar_open_ms
             )));
         }
-        if let Some(last) = self.rings[sym_idx].back() {
-            if bar.bar_open_ms <= last.bar_open_ms {
-                return Ok(());
-            }
+        if self
+            .last_committed_open_ms
+            .is_some_and(|last| bar.bar_open_ms <= last)
+        {
+            return Ok(());
         }
-        self.push_bar_unchecked(sym_idx, bar);
+        let n = self.rings.len();
+        let slots = self
+            .warmup_buffer
+            .entry(bar.bar_open_ms)
+            .or_insert_with(|| vec![None; n]);
+        slots[sym_idx] = Some(bar);
+        Ok(())
+    }
+
+    /// Commits all leading complete 36-symbol minutes from the warmup buffer in strict
+    /// chronological order and returns their bar close timestamps (`open_ms + MINUTE_MS`).
+    pub fn commit_ready_warmup_minutes(&mut self) -> Vec<i64> {
+        let mut committed = Vec::new();
+        while let Some((&open_ms, slots)) = self.warmup_buffer.first_key_value() {
+            if !slots.iter().all(Option::is_some) {
+                break;
+            }
+            let Some(slots) = self.warmup_buffer.remove(&open_ms) else {
+                break;
+            };
+            if self
+                .last_committed_open_ms
+                .is_some_and(|last| open_ms <= last)
+            {
+                continue;
+            }
+            for (sym_idx, slot) in slots.into_iter().enumerate() {
+                if let Some(bar) = slot {
+                    self.push_bar_unchecked(sym_idx, bar);
+                }
+            }
+            self.last_committed_open_ms = Some(open_ms);
+            committed.push(open_ms + MINUTE_MS);
+        }
+        committed
+    }
+
+    /// Buffers a historical warmup bar by exact `bar_open_ms` and commits any leading complete
+    /// 36-symbol minutes in chronological order without touching the live grace-flush path.
+    pub fn push_warmup_bar(
+        &mut self,
+        sym_idx: usize,
+        bar: OhlcvBar,
+    ) -> Result<(), GbdtWickError> {
+        self.buffer_warmup_bar(sym_idx, bar)?;
+        let _ = self.commit_ready_warmup_minutes();
         Ok(())
     }
 
@@ -189,10 +243,60 @@ impl MultiSymbolBarRing {
                 "aligned_last_open_ms={aligned_last_open_ms} not aligned to 60000ms"
             )));
         }
-        self.last_committed_open_ms = Some(aligned_last_open_ms);
+        let _ = self.commit_ready_warmup_minutes();
+
+        // Commit any remaining buffered historical minutes <= aligned_last_open_ms in order,
+        // forward-filling missing symbols from their previous close when available.
+        let remaining_keys: Vec<i64> = self
+            .warmup_buffer
+            .range(..=aligned_last_open_ms)
+            .map(|(&k, _)| k)
+            .collect();
+        for open_ms in remaining_keys {
+            let Some(slots) = self.warmup_buffer.remove(&open_ms) else {
+                continue;
+            };
+            if self
+                .last_committed_open_ms
+                .is_some_and(|last| open_ms <= last)
+            {
+                continue;
+            }
+            for (sym_idx, slot) in slots.into_iter().enumerate() {
+                if let Some(bar) = slot {
+                    self.push_bar_unchecked(sym_idx, bar);
+                } else if let Some(prev) = self.rings[sym_idx].back().copied() {
+                    self.push_bar_unchecked(
+                        sym_idx,
+                        OhlcvBar {
+                            bar_open_ms: open_ms,
+                            open: prev.close,
+                            high: prev.close,
+                            low: prev.close,
+                            close: prev.close,
+                            turnover: 0.0,
+                        },
+                    );
+                }
+            }
+            self.last_committed_open_ms = Some(open_ms);
+        }
+
+        self.last_committed_open_ms = Some(
+            self.last_committed_open_ms
+                .map_or(aligned_last_open_ms, |last| last.max(aligned_last_open_ms)),
+        );
         self.pending_open_ms = None;
         self.pending_bars.fill(None);
         Ok(())
+    }
+
+    pub fn push_live_bar(
+        &mut self,
+        sym_idx: usize,
+        bar: OhlcvBar,
+    ) -> Result<Option<i64>, GbdtWickError> {
+        self.ingest_closed_bar(sym_idx, bar)
     }
 
     pub fn ingest_closed_bar(
@@ -400,5 +504,110 @@ mod tests {
             }
         }
         assert_eq!(ring.min_len(), RING_CAPACITY);
+    }
+
+    #[test]
+    fn warmup_buffers_interleaved_historical_bars_without_grace_flush_corruption() {
+        let mut ring = make_ring();
+        let base = 1_765_000_020_000;
+        let wall_clock_now_ms = base + 25 * 3_600_000; // 25 hours after earliest warmup bar
+
+        // Stream symbol-by-symbol across 5 historical minutes (simulating REST warmup drain).
+        for s in 0..35 {
+            for step in 0..5 {
+                let open_ms = base + step * MINUTE_MS;
+                ring.push_warmup_bar(
+                    s,
+                    OhlcvBar {
+                        bar_open_ms: open_ms,
+                        open: 100.0 + step as f64,
+                        high: 101.0 + step as f64,
+                        low: 99.0 + step as f64,
+                        close: 100.5 + step as f64,
+                        turnover: 1_000.0 + s as f64,
+                    },
+                )
+                .expect("warmup bar");
+            }
+            // Wall-clock 500ms tick firing mid-warmup MUST NEVER grace-flush incomplete warmup bars!
+            assert_eq!(ring.flush_if_grace_elapsed(wall_clock_now_ms), None);
+            assert_eq!(ring.min_len(), 0);
+            assert_eq!(ring.warmup_buffered_minutes(), 5);
+        }
+
+        // Now deliver symbol 35 in reverse order (minutes 4..0) using buffer_warmup_bar + commit_ready_warmup_minutes.
+        for step in (1..5).rev() {
+            let open_ms = base + step * MINUTE_MS;
+            ring.buffer_warmup_bar(
+                35,
+                OhlcvBar {
+                    bar_open_ms: open_ms,
+                    open: 100.0 + step as f64,
+                    high: 101.0 + step as f64,
+                    low: 99.0 + step as f64,
+                    close: 100.5 + step as f64,
+                    turnover: 1_035.0,
+                },
+            )
+            .expect("buffer sym 35");
+            // Minute 0 still missing sym 35 -> nothing commits out of order!
+            assert!(ring.commit_ready_warmup_minutes().is_empty());
+            assert_eq!(ring.min_len(), 0);
+        }
+
+        // Delivering minute 0 for sym 35 releases all 5 minutes in strict chronological order!
+        ring.buffer_warmup_bar(
+            35,
+            OhlcvBar {
+                bar_open_ms: base,
+                open: 100.0,
+                high: 101.0,
+                low: 99.0,
+                close: 100.5,
+                turnover: 1_035.0,
+            },
+        )
+        .expect("buffer sym 35 m0");
+        let committed = ring.commit_ready_warmup_minutes();
+        assert_eq!(
+            committed,
+            (0..5).map(|step| base + (step + 1) * MINUTE_MS).collect::<Vec<_>>()
+        );
+        assert_eq!(ring.warmup_buffered_minutes(), 0);
+        assert_eq!(ring.min_len(), 5);
+        for s in 0..36 {
+            let slice = ring.ring_slice(s).expect("slice");
+            assert_eq!(slice.len(), 5);
+            for (step, bar) in slice.iter().enumerate() {
+                assert_eq!(bar.bar_open_ms, base + (step as i64) * MINUTE_MS);
+                assert!((bar.turnover - (1_000.0 + s as f64)).abs() < 1e-12);
+            }
+        }
+
+        // Live bars continue cleanly after warmup with push_live_bar + grace window intact.
+        let live_open = base + 5 * MINUTE_MS;
+        for s in 0..35 {
+            assert_eq!(
+                ring.push_live_bar(
+                    s,
+                    OhlcvBar {
+                        bar_open_ms: live_open,
+                        open: 105.0,
+                        high: 106.0,
+                        low: 104.0,
+                        close: 105.5,
+                        turnover: 500.0,
+                    },
+                )
+                .expect("live"),
+                None
+            );
+        }
+        assert_eq!(ring.flush_if_grace_elapsed(live_open + MINUTE_MS + 1_499), None);
+        assert_eq!(
+            ring.flush_if_grace_elapsed(live_open + MINUTE_MS + 1_500),
+            Some(live_open + MINUTE_MS)
+        );
+        assert_eq!(ring.min_len(), 6);
     }
 }

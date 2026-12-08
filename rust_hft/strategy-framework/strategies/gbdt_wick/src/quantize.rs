@@ -57,6 +57,49 @@ pub fn floor_to_step(raw_qty: f64, qty_step: f64) -> f64 {
     }
 }
 
+#[inline]
+pub fn quantize_ioc_sell_limit_px(
+    ref_px: f64,
+    slippage_bps: f64,
+    ioc_slippage_cap_bps: f64,
+    tick_size: f64,
+) -> f64 {
+    if !ref_px.is_finite()
+        || ref_px <= 0.0
+        || !tick_size.is_finite()
+        || tick_size <= 0.0
+        || !slippage_bps.is_finite()
+        || !ioc_slippage_cap_bps.is_finite()
+        || ioc_slippage_cap_bps < 0.0
+    {
+        return 0.0;
+    }
+
+    let eff_slippage_bps = slippage_bps.clamp(0.0, ioc_slippage_cap_bps);
+    let target_px = ref_px * (1.0 - eff_slippage_bps * 1e-4);
+    let floored = floor_to_tick(target_px, tick_size);
+    let allowed_adverse = ref_px * ioc_slippage_cap_bps;
+    if floored > 0.0 && (ref_px - floored) * 10_000.0 <= allowed_adverse {
+        return floored;
+    }
+
+    let cap_px = ref_px * (1.0 - ioc_slippage_cap_bps * 1e-4);
+    let mut ceiled = ceil_to_tick(cap_px, tick_size);
+    if ceiled > 0.0
+        && (ref_px - ceiled) * 10_000.0 > allowed_adverse
+        && ceiled + tick_size <= ref_px
+    {
+        ceiled += tick_size;
+    }
+    if ceiled > ref_px {
+        let ref_floor = floor_to_tick(ref_px, tick_size);
+        if ref_floor > 0.0 {
+            ceiled = ref_floor;
+        }
+    }
+    ceiled
+}
+
 pub fn quantize_entry_bid(
     raw_bid_px: f64,
     slot_notional_usd: f64,
@@ -150,5 +193,25 @@ mod tests {
             quantize_entry_bid(4.0, 9.0, &tight_notional, 0.60),
             Err(EntrySkipReason::BelowMinNotional)
         );
+    }
+
+    #[test]
+    fn ioc_sell_limit_clamps_to_ceil_tick_when_floor_exceeds_slippage_cap() {
+        // bid1 = 100.1, tick = 0.1, cap = 250 bps:
+        // raw = 100.1 * 0.975 = 97.5975 -> floor_to_tick = 97.5 (259.74 bps > 250 bps!)
+        // Must clamp up via ceil_to_tick to 97.6 (249.75 bps <= 250 bps, <= bid1).
+        let px = quantize_ioc_sell_limit_px(100.1, 250.0, 250.0, 0.1);
+        assert!((px - 97.6).abs() < 1e-12, "got {px}");
+        let adverse_bps = (100.1 - px) / 100.1 * 10_000.0;
+        assert!(adverse_bps <= 250.0, "adverse_bps={adverse_bps}");
+        assert!(px <= 100.1);
+
+        // Exact tick boundary at cap: 100.0 * 0.975 = 97.5 -> stays 97.5 (250.0 bps <= 250.0).
+        let exact = quantize_ioc_sell_limit_px(100.0, 250.0, 250.0, 0.1);
+        assert!((exact - 97.5).abs() < 1e-12, "got {exact}");
+
+        // Below cap: floor_to_tick stays below cap -> 100.5 * 0.995 = 99.9975 -> 99.99 (50.75 bps <= 250).
+        let below_cap = quantize_ioc_sell_limit_px(100.5, 50.0, 250.0, 0.01);
+        assert!((below_cap - 99.99).abs() < 1e-12, "got {below_cap}");
     }
 }
