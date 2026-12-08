@@ -24,6 +24,19 @@ boundaries are enforced mechanically on per-package dependency trees by
 [test-rust-workspaces.sh](.github/scripts/test-rust-workspaces.sh). See the
 [repository layout](docs/architecture/REPOSITORY_LAYOUT.md) for boundaries.
 
+## Two-Repo §7.3 Architecture Boundary
+
+Monday splits latency-sensitive execution from latency-insensitive governance across two repositories ([ADR-0005](docs/architecture/ADR-0005-foundry-ontology.md), [two-repo architecture](https://github.com/proerror77/monday-foundry-solution/blob/main/ARCHITECTURE.md)). Foundry never enters the trading hot path, signs bundles or orders, mutates live risk limits, or reads raw holdout rows.
+
+| Layer | `proerror77/monday` (Hot Path & Host Seam) | `proerror77/monday-foundry-solution` (Cold Control Plane) |
+| --- | --- | --- |
+| **Latency & runtime** | Sub-millisecond to seconds; pure Rust `hft-live` with zero Foundry runtime dependency | Minutes to weeks; `MondayV2` Ontology on unified MDN Foundry (`4780`) |
+| **Market data & inference** | Multi-venue market data adapters, replay (`hft-backtest`), frozen model inference (`hft-model-runtime`, `hft-strategy-gbdt-wick`) | Offline RSI `research-pipeline/`, `Study -> ResearchPlanVersion -> ComputeLease`, `LearningDirective`, holdout markings |
+| **Risk authority** | Millisecond in-process hard risk (`risk-control`, `oms-core`, `portfolio-core`): pre-trade, sentinel, circuit breakers (`cb_moderate`), stops, slippage bounds | Cold governance mirrors only (`RiskPolicy`, `RiskAssessment`, four-eyes `RiskApproval`, `PromotionDecision`); never mutates live limits |
+| **Deployment & seam** | Offline Ed25519 signing (`monday-bundle-sign`), pull-mode host executor (`monday-executor`), manifest export (`monday-export-manifests`) in [tools/foundry-seam](rust_hft/tools/foundry-seam) | Desired-state intent (`StrategyDeployment`), single-source-of-truth [cold contract schemas](https://github.com/proerror77/monday-foundry-solution/tree/main/contracts), and verified `ExecutionReceipt` intake |
+
+The three cold contracts (`monday-foundry-seam/v1`, `monday.runtime_bundle.v1`, `monday-execution-receipt/v1`) and `strategy_b_v2_rust_parity_spec.json` live in [`monday-foundry-solution/contracts`](https://github.com/proerror77/monday-foundry-solution/tree/main/contracts). [rust_hft/tools/foundry-seam/](rust_hft/tools/foundry-seam) and [rust_hft/governance-contracts/](rust_hft/governance-contracts) implement the Rust side of these three cold contracts while keeping `hft-live` strictly isolated ([ADR-0005](docs/architecture/ADR-0005-foundry-ontology.md)).
+
 ## Capability Truth
 
 | Capability | State | Boundary |
