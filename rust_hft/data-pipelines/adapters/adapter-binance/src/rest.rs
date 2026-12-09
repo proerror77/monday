@@ -2,9 +2,13 @@
 
 use crate::converter::MessageConverter;
 use crate::message_types::*;
+pub use adapters_common::kline_warmup::{
+    filter_dedup_kline_bar, merge_and_dedup_warmup_bars, plan_rest_kline_pagination_end_ms,
+    plan_tail_catchup_bars, MINUTE_MS,
+};
 use hft_core::{
-    now_micros, ExchangeEventTimestamp, HftError, HftResult, MarketDataTimestamps, Price, Quantity,
-    Symbol, VenueId,
+    now_micros, ExchangeEventTimestamp, HftError, HftResult, InstrumentPrecision, LotQty, LotSize,
+    MarketDataTimestamps, PrecisionError, Price, Quantity, RoundingMode, Symbol, TickSize, VenueId,
 };
 use ports::AggregatedBar;
 use rust_decimal::Decimal;
@@ -17,7 +21,6 @@ use tracing::{debug, info};
 
 pub const REST_BASE_URL: &str = "https://api.binance.com";
 pub const REST_USDM_BASE_URL: &str = "https://fapi.binance.com";
-pub const MINUTE_MS: u64 = 60_000;
 pub const BINANCE_USDM_REST_KLINE_MAX_LIMIT: usize = 1500;
 pub const BINANCE_SPOT_REST_KLINE_MAX_LIMIT: usize = 1000;
 const BINANCE_WARMUP_CONCURRENCY: usize = 6;
@@ -42,6 +45,28 @@ pub struct BinanceSymbolPrecision {
     pub qty_step: Decimal,
     pub min_order_qty: Decimal,
     pub min_notional_value: Decimal,
+}
+
+impl BinanceSymbolPrecision {
+    /// Converts parsed Binance `/fapi/v1/exchangeInfo` decimal precision filters into
+    /// canonical `hft_core::InstrumentPrecision` without any floating-point conversion.
+    pub fn to_instrument_precision(&self) -> Result<InstrumentPrecision, PrecisionError> {
+        let tick_size = TickSize::from_decimal(self.tick_size)?;
+        let lot_size = LotSize::from_decimal(self.qty_step)?;
+        if self.min_order_qty <= Decimal::ZERO {
+            return Err(PrecisionError::InvalidMinOrderQty(self.min_order_qty));
+        }
+        let min_order_lots =
+            LotQty::from_lots(lot_size.quantize_steps(self.min_order_qty, RoundingMode::Ceil)?);
+        InstrumentPrecision::new(
+            tick_size,
+            lot_size,
+            min_order_lots,
+            None,
+            self.min_notional_value,
+            None,
+        )
+    }
 }
 
 fn parse_u64_json_cell(cell: &serde_json::Value, field: &str) -> HftResult<u64> {
@@ -149,64 +174,6 @@ pub fn parse_rest_kline_page(
     }
 
     Ok(bars)
-}
-
-/// Deduplicate bars by `open_time`, sort chronologically ascending, and retain the latest `max_bars`.
-pub fn merge_and_dedup_warmup_bars(
-    bars: Vec<AggregatedBar>,
-    max_bars: usize,
-) -> Vec<AggregatedBar> {
-    if max_bars == 0 {
-        return Vec::new();
-    }
-    let mut by_open_time: BTreeMap<u64, AggregatedBar> = BTreeMap::new();
-    for bar in bars {
-        by_open_time.insert(bar.open_time, bar);
-    }
-    let mut ordered: Vec<AggregatedBar> = by_open_time.into_values().collect();
-    if ordered.len() > max_bars {
-        let drop_count = ordered.len() - max_bars;
-        ordered.drain(0..drop_count);
-    }
-    ordered
-}
-
-/// Compute the exclusive `endTime` cursor (`earliest_open_ms - 1`) for backward kline pagination.
-pub fn plan_rest_kline_pagination_end_ms(earliest_open_ms: Option<u64>) -> Option<u64> {
-    earliest_open_ms.filter(|ms| *ms > 0).map(|ms| ms - 1)
-}
-
-/// Compute how many trailing 1m bars to fetch when WS subscribe completes after a UTC minute boundary.
-pub fn plan_tail_catchup_bars(
-    warmup_cutoff_minute_open_ms: u64,
-    post_subscribe_minute_open_ms: u64,
-) -> usize {
-    if post_subscribe_minute_open_ms <= warmup_cutoff_minute_open_ms {
-        return 0;
-    }
-    let crossed_minutes =
-        (post_subscribe_minute_open_ms - warmup_cutoff_minute_open_ms) / MINUTE_MS;
-    usize::try_from(crossed_minutes.saturating_add(1))
-        .unwrap_or(10)
-        .clamp(2, 60)
-}
-
-/// Deduplicate 1m bars per symbol across REST warmup, tail catch-up, and live WS handoff.
-pub fn filter_dedup_kline_bar(
-    last_emitted_open_us: &mut HashMap<Symbol, u64>,
-    bar: AggregatedBar,
-) -> Option<AggregatedBar> {
-    if bar.interval_ms != MINUTE_MS {
-        return Some(bar);
-    }
-    if last_emitted_open_us
-        .get(&bar.symbol)
-        .is_some_and(|&prev| bar.open_time <= prev)
-    {
-        return None;
-    }
-    last_emitted_open_us.insert(bar.symbol.clone(), bar.open_time);
-    Some(bar)
 }
 
 fn parse_positive_filter_decimal(
@@ -866,6 +833,127 @@ mod tests {
 
         assert!(parse_usdm_exchange_info_precisions(body, &[Symbol::new("MISSINGUSDT")]).is_err());
         assert!(parse_usdm_exchange_info_precisions(body, &[Symbol::new("PAUSEDUSDT")]).is_err());
+    }
+
+    #[test]
+    fn binance_symbol_precision_bridges_to_instrument_precision_and_rejects_invalid_steps() {
+        let body = r#"{
+            "symbols": [
+                {
+                    "symbol": "BTCUSDT",
+                    "contractType": "PERPETUAL",
+                    "status": "TRADING",
+                    "filters": [
+                        {"filterType": "PRICE_FILTER", "tickSize": "0.10"},
+                        {"filterType": "LOT_SIZE", "minQty": "0.001", "stepSize": "0.001"},
+                        {"filterType": "MIN_NOTIONAL", "notional": "100"}
+                    ]
+                },
+                {
+                    "symbol": "DOGEUSDT",
+                    "contractType": "PERPETUAL",
+                    "status": "TRADING",
+                    "filters": [
+                        {"filterType": "PRICE_FILTER", "tickSize": "0.00001"},
+                        {"filterType": "LOT_SIZE", "minQty": "1", "stepSize": "1"},
+                        {"filterType": "MIN_NOTIONAL", "notional": "5"}
+                    ]
+                },
+                {
+                    "symbol": "ETHUSDT",
+                    "contractType": "PERPETUAL",
+                    "status": "TRADING",
+                    "filters": [
+                        {"filterType": "PRICE_FILTER", "tickSize": "0.01"},
+                        {"filterType": "LOT_SIZE", "minQty": "0.001", "stepSize": "0.001"},
+                        {"filterType": "MIN_NOTIONAL", "notional": "20"}
+                    ]
+                }
+            ]
+        }"#;
+        let parsed = parse_usdm_exchange_info_precisions(
+            body,
+            &[
+                Symbol::new("BTCUSDT"),
+                Symbol::new("DOGEUSDT"),
+                Symbol::new("ETHUSDT"),
+            ],
+        )
+        .expect("valid Binance USD-M exchangeInfo");
+
+        let btc = parsed[0].to_instrument_precision().expect("BTC precision");
+        assert_eq!(btc.tick_size.exact(), Decimal::new(1, 1));
+        assert_eq!(btc.lot_size.exact(), Decimal::new(1, 3));
+        assert_eq!(btc.min_order_lots, LotQty::from_lots(1));
+        assert_eq!(btc.min_notional_quote, Decimal::from(100));
+        assert_eq!(btc.price_bounds, None);
+        let btc_ticks = btc.parse_price_str("95123.4", RoundingMode::Exact).unwrap();
+        assert_eq!(
+            btc.price_to_decimal(btc_ticks).unwrap(),
+            Decimal::from_str("95123.4").unwrap()
+        );
+        assert!(matches!(
+            btc.parse_price_str("95123.45", RoundingMode::Exact),
+            Err(PrecisionError::NotOnStep { .. })
+        ));
+
+        let doge = parsed[1].to_instrument_precision().expect("DOGE precision");
+        assert_eq!(doge.tick_size.scale(), 5);
+        assert_eq!(doge.tick_size.exact(), Decimal::new(1, 5));
+        assert_eq!(doge.lot_size.exact(), Decimal::ONE);
+        assert_eq!(doge.min_order_lots, LotQty::from_lots(1));
+        assert_eq!(doge.min_notional_quote, Decimal::from(5));
+
+        let eth = parsed[2].to_instrument_precision().expect("ETH precision");
+        assert_eq!(eth.tick_size.exact(), Decimal::new(1, 2));
+        assert_eq!(eth.lot_size.exact(), Decimal::new(1, 3));
+        assert_eq!(eth.min_notional_quote, Decimal::from(20));
+
+        // Negative invalid-step and invalid-floor cases
+        let bad_tick = BinanceSymbolPrecision {
+            tick_size: Decimal::ZERO,
+            ..parsed[0].clone()
+        };
+        assert!(matches!(
+            bad_tick.to_instrument_precision(),
+            Err(PrecisionError::NonPositiveStep(_))
+        ));
+
+        let bad_qty_step = BinanceSymbolPrecision {
+            qty_step: Decimal::new(-1, 3),
+            ..parsed[0].clone()
+        };
+        assert!(matches!(
+            bad_qty_step.to_instrument_precision(),
+            Err(PrecisionError::NonPositiveStep(_))
+        ));
+
+        let bad_min_qty = BinanceSymbolPrecision {
+            min_order_qty: Decimal::ZERO,
+            ..parsed[0].clone()
+        };
+        assert!(matches!(
+            bad_min_qty.to_instrument_precision(),
+            Err(PrecisionError::InvalidMinOrderQty(_))
+        ));
+
+        let bad_min_notional = BinanceSymbolPrecision {
+            min_notional_value: Decimal::from(-5),
+            ..parsed[0].clone()
+        };
+        assert!(matches!(
+            bad_min_notional.to_instrument_precision(),
+            Err(PrecisionError::NegativeMinNotional(_))
+        ));
+
+        let excessive_scale = BinanceSymbolPrecision {
+            tick_size: Decimal::new(1, 19),
+            ..parsed[0].clone()
+        };
+        assert!(matches!(
+            excessive_scale.to_instrument_precision(),
+            Err(PrecisionError::StepScaleTooLarge { .. })
+        ));
     }
 
     #[test]

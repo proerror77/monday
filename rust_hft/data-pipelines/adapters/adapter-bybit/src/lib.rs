@@ -1,5 +1,13 @@
 //! Bybit v5 市場數據適配器（WS 公共流）
 
+#![forbid(unsafe_code)]
+
+mod precision;
+
+pub use adapters_common::kline_warmup::{
+    filter_dedup_kline_bar, merge_and_dedup_warmup_bars, plan_rest_kline_pagination_end_ms,
+    plan_tail_catchup_bars, MINUTE_MS,
+};
 use async_trait::async_trait;
 use bytes::BytesMut;
 use futures::StreamExt;
@@ -12,9 +20,10 @@ use ports::{
     AggregatedBar, BookLevel, BookUpdate, BoxStream, ConnectionHealth, MarketEvent, MarketSnapshot,
     MarketStream, TopOfBook, TrackedMarketEvent, Trade, TradeStreamMode,
 };
+pub use precision::parse_linear_instruments_info_precisions;
 use rust_decimal::Decimal;
 use serde::{de::DeserializeOwned, Deserialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -25,7 +34,6 @@ const DEFAULT_EVENT_QUEUE_CAPACITY: usize = 4096;
 const BYBIT_MAX_SUBSCRIPTION_ARGS: usize = 10;
 const BYBIT_REST_KLINE_MAX_LIMIT: usize = 1000;
 const BYBIT_WARMUP_CONCURRENCY: usize = 6;
-const MINUTE_MS: u64 = 60_000;
 
 #[derive(Debug)]
 struct QueuedMarketEvent {
@@ -58,6 +66,95 @@ fn convert_received_message(
         stamp_local_receive(event, received_at_unix_us);
     }
     Ok(events)
+}
+
+/// Parses a raw Bybit WebSocket JSON frame and stamps `local_receive` onto emitted events.
+pub fn parse_received_ws_frame(
+    bytes: &mut [u8],
+    last_update_ids: &mut HashMap<String, u64>,
+    fast_bbo_enabled: bool,
+    venue_id: VenueId,
+    received_at_unix_us: Option<u64>,
+) -> HftResult<Vec<MarketEvent>> {
+    let message = parse_bytes::<BybitWsMsg>(bytes)?;
+    convert_received_message(
+        message,
+        last_update_ids,
+        fast_bbo_enabled,
+        venue_id,
+        received_at_unix_us,
+    )
+}
+
+/// Bounded queue delivery error returned by [`BybitGenerationStream`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamQueueError {
+    Full,
+    Closed,
+}
+
+/// Generation-gated market event multiplexer that emits `MarketEvent::Disconnect` on
+/// invalidation and discards queued events belonging to superseded generations.
+pub struct BybitGenerationStream {
+    data_tx: mpsc::Sender<QueuedMarketEvent>,
+    control_tx: watch::Sender<Option<StreamInvalidation>>,
+    generation: Arc<AtomicU64>,
+}
+
+impl BybitGenerationStream {
+    /// Creates a bounded generation-gated channel and its multiplexed output stream.
+    pub fn channel(capacity: usize, venue_id: VenueId) -> (Self, BoxStream<TrackedMarketEvent>) {
+        let (data_tx, data_rx) = mpsc::channel(capacity.max(1));
+        let (control_tx, control_rx) = watch::channel(None);
+        let generation = Arc::new(AtomicU64::new(1));
+        let stream =
+            multiplex_market_events(data_rx, control_rx, Arc::clone(&generation), venue_id);
+        (
+            Self {
+                data_tx,
+                control_tx,
+                generation,
+            },
+            stream,
+        )
+    }
+
+    pub fn current_generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.control_tx.is_closed()
+    }
+
+    pub async fn send(
+        &self,
+        generation: u64,
+        event: TrackedMarketEvent,
+    ) -> Result<(), StreamQueueError> {
+        self.data_tx
+            .send(QueuedMarketEvent { generation, event })
+            .await
+            .map_err(|_| StreamQueueError::Closed)
+    }
+
+    pub fn try_send(
+        &self,
+        generation: u64,
+        event: TrackedMarketEvent,
+    ) -> Result<(), StreamQueueError> {
+        self.data_tx
+            .try_send(QueuedMarketEvent { generation, event })
+            .map_err(|err| match err {
+                mpsc::error::TrySendError::Full(_) => StreamQueueError::Full,
+                mpsc::error::TrySendError::Closed(_) => StreamQueueError::Closed,
+            })
+    }
+
+    pub fn invalidate(&self, reason: String, error: Option<HftError>, terminal: bool) -> u64 {
+        publish_invalidation(&self.generation, &self.control_tx, reason, error, terminal);
+        self.current_generation()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -370,58 +467,31 @@ pub fn parse_rest_kline_page(
     Ok(bars)
 }
 
-pub fn merge_and_dedup_warmup_bars(
-    bars: Vec<AggregatedBar>,
-    max_bars: usize,
-) -> Vec<AggregatedBar> {
-    if max_bars == 0 {
-        return Vec::new();
+/// Fetches up to `target_bars` closed 1m warmup bars for one symbol from `rest_base`,
+/// paginating backward in chunks of up to `BYBIT_REST_KLINE_MAX_LIMIT` (1000).
+pub async fn fetch_rest_kline_warmup_bars(
+    rest_base: &str,
+    category: BybitCategory,
+    symbol: &Symbol,
+    target_bars: usize,
+    current_minute_open_ms: u64,
+) -> HftResult<Vec<AggregatedBar>> {
+    if target_bars == 0 {
+        return Ok(Vec::new());
     }
-    let mut by_open_time: BTreeMap<u64, AggregatedBar> = BTreeMap::new();
-    for bar in bars {
-        by_open_time.insert(bar.open_time, bar);
-    }
-    let mut ordered: Vec<AggregatedBar> = by_open_time.into_values().collect();
-    if ordered.len() > max_bars {
-        let drop_count = ordered.len() - max_bars;
-        ordered.drain(0..drop_count);
-    }
-    ordered
-}
-
-pub fn plan_rest_kline_pagination_end_ms(earliest_open_ms: Option<u64>) -> Option<u64> {
-    earliest_open_ms.filter(|ms| *ms > 0).map(|ms| ms - 1)
-}
-
-pub fn plan_tail_catchup_bars(
-    warmup_cutoff_minute_open_ms: u64,
-    post_subscribe_minute_open_ms: u64,
-) -> usize {
-    if post_subscribe_minute_open_ms <= warmup_cutoff_minute_open_ms {
-        return 0;
-    }
-    let crossed_minutes =
-        (post_subscribe_minute_open_ms - warmup_cutoff_minute_open_ms) / MINUTE_MS;
-    usize::try_from(crossed_minutes.saturating_add(1))
-        .unwrap_or(10)
-        .clamp(2, 60)
-}
-
-pub fn filter_dedup_kline_bar(
-    last_emitted_open_us: &mut HashMap<Symbol, u64>,
-    bar: AggregatedBar,
-) -> Option<AggregatedBar> {
-    if bar.interval_ms != MINUTE_MS {
-        return Some(bar);
-    }
-    if last_emitted_open_us
-        .get(&bar.symbol)
-        .is_some_and(|&prev| bar.open_time <= prev)
-    {
-        return None;
-    }
-    last_emitted_open_us.insert(bar.symbol.clone(), bar.open_time);
-    Some(bar)
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|error| HftError::Network(format!("Bybit REST client build: {error}")))?;
+    fetch_symbol_warmup_bars(
+        &http,
+        rest_base,
+        category,
+        symbol,
+        target_bars,
+        current_minute_open_ms,
+    )
+    .await
 }
 
 async fn fetch_symbol_warmup_bars(
@@ -470,7 +540,8 @@ async fn fetch_symbol_warmup_bars(
                 symbol.as_str()
             )));
         }
-        let page = parse_rest_kline_page(symbol, category.venue_id(), &body, current_minute_open_ms)?;
+        let page =
+            parse_rest_kline_page(symbol, category.venue_id(), &body, current_minute_open_ms)?;
         if page.is_empty() {
             break;
         }
@@ -711,10 +782,7 @@ fn convert_message_with_options(
             }
             let interval_ms = parse_kline_interval_ms(entry.interval.as_deref());
             let open_time = entry.start.saturating_mul(1000);
-            let close_time = entry
-                .start
-                .saturating_add(interval_ms)
-                .saturating_mul(1000);
+            let close_time = entry.start.saturating_add(interval_ms).saturating_mul(1000);
             let exchange_event_us = entry
                 .timestamp
                 .or(entry.end)
@@ -869,11 +937,9 @@ impl MarketStream for BybitMarketStream {
             .and_then(|value| value.parse().ok())
             .filter(|capacity| *capacity > 1)
             .unwrap_or(DEFAULT_EVENT_QUEUE_CAPACITY);
-        let (tx, rx) = mpsc::channel(capacity);
-        let generation = Arc::new(AtomicU64::new(1));
-        let (control_tx, control_rx) = watch::channel(None);
         let category = self.category;
         let venue_id = category.venue_id();
+        let (mux, output_stream) = BybitGenerationStream::channel(capacity, venue_id);
         let url = self
             .ws_url
             .clone()
@@ -893,7 +959,6 @@ impl MarketStream for BybitMarketStream {
         }
         let connected = Arc::clone(&self.connected);
         let last_heartbeat = Arc::clone(&self.last_heartbeat);
-        let task_generation = Arc::clone(&generation);
 
         tokio::spawn(async move {
             let mut last_emitted_kline_open_us: HashMap<Symbol, u64> = HashMap::new();
@@ -917,20 +982,23 @@ impl MarketStream for BybitMarketStream {
                             bars = warmup_bars.len(),
                             "Bybit REST 1m kline warmup completed"
                         );
-                        let gen = task_generation.load(Ordering::Acquire);
+                        let gen = mux.current_generation();
                         for bar in warmup_bars {
                             let Some(bar) =
                                 filter_dedup_kline_bar(&mut last_emitted_kline_open_us, bar)
                             else {
                                 continue;
                             };
-                            let queued = QueuedMarketEvent {
-                                generation: gen,
-                                event: TrackedMarketEvent::from_snapshot_completion(
-                                    MarketEvent::Bar(bar),
-                                ),
-                            };
-                            if tx.send(queued).await.is_err() {
+                            if mux
+                                .send(
+                                    gen,
+                                    TrackedMarketEvent::from_snapshot_completion(MarketEvent::Bar(
+                                        bar,
+                                    )),
+                                )
+                                .await
+                                .is_err()
+                            {
                                 return;
                             }
                         }
@@ -938,9 +1006,7 @@ impl MarketStream for BybitMarketStream {
                     }
                     Err(error) => {
                         error!("Bybit REST kline warmup failed: {}", error);
-                        publish_invalidation(
-                            &task_generation,
-                            &control_tx,
+                        mux.invalidate(
                             "Bybit REST kline warmup failed".to_string(),
                             Some(error),
                             true,
@@ -1001,7 +1067,7 @@ impl MarketStream for BybitMarketStream {
                                         .await
                                         {
                                             Ok(catchup_bars) => {
-                                                let gen = task_generation.load(Ordering::Acquire);
+                                                let gen = mux.current_generation();
                                                 let mut emitted_catchup = 0usize;
                                                 for bar in catchup_bars {
                                                     let Some(bar) = filter_dedup_kline_bar(
@@ -1010,13 +1076,16 @@ impl MarketStream for BybitMarketStream {
                                                     ) else {
                                                         continue;
                                                     };
-                                                    let queued = QueuedMarketEvent {
-                                                        generation: gen,
-                                                        event: TrackedMarketEvent::from_snapshot_completion(
-                                                            MarketEvent::Bar(bar),
-                                                        ),
-                                                    };
-                                                    if tx.send(queued).await.is_err() {
+                                                    if mux
+                                                        .send(
+                                                            gen,
+                                                            TrackedMarketEvent::from_snapshot_completion(
+                                                                MarketEvent::Bar(bar),
+                                                            ),
+                                                        )
+                                                        .await
+                                                        .is_err()
+                                                    {
                                                         return;
                                                     }
                                                     emitted_catchup += 1;
@@ -1071,16 +1140,12 @@ impl MarketStream for BybitMarketStream {
                                             Ok(bytes) => bytes,
                                             Err(bytes) => BytesMut::from(bytes.as_ref()),
                                         };
-                                        match parse_bytes::<BybitWsMsg>(&mut bytes).and_then(
-                                            |message| {
-                                                convert_received_message(
-                                                    message,
-                                                    &mut last_update_ids,
-                                                    fast_bbo_enabled,
-                                                    venue_id,
-                                                    metrics.received_at_unix_us,
-                                                )
-                                            },
+                                        match parse_received_ws_frame(
+                                            &mut bytes,
+                                            &mut last_update_ids,
+                                            fast_bbo_enabled,
+                                            venue_id,
+                                            metrics.received_at_unix_us,
                                         ) {
                                             Ok(events) => {
                                                 metrics.mark_parsed();
@@ -1116,23 +1181,19 @@ impl MarketStream for BybitMarketStream {
                                                             .parsed_at_us
                                                             .saturating_sub(metrics.received_at_us),
                                                     );
-                                                    let queued = QueuedMarketEvent {
-                                                        generation: task_generation
-                                                            .load(Ordering::Acquire),
-                                                        event: TrackedMarketEvent {
+                                                    match mux.try_send(
+                                                        mux.current_generation(),
+                                                        TrackedMarketEvent {
                                                             event,
                                                             tracker,
                                                             previous_sequence: None,
                                                         },
-                                                    };
-                                                    match tx.try_send(queued) {
+                                                    ) {
                                                         Ok(()) => {}
-                                                        Err(mpsc::error::TrySendError::Closed(
-                                                            _,
-                                                        )) => {
+                                                        Err(StreamQueueError::Closed) => {
                                                             return;
                                                         }
-                                                        Err(mpsc::error::TrySendError::Full(_)) => {
+                                                        Err(StreamQueueError::Full) => {
                                                             invalidation_reason = format!(
                                                                 "Bybit event queue exceeded {capacity} events; rebuilding from snapshot"
                                                             );
@@ -1155,13 +1216,7 @@ impl MarketStream for BybitMarketStream {
                                                 }
                                                 .to_string();
                                                 if terminal {
-                                                    publish_invalidation(
-                                                        &task_generation,
-                                                        &control_tx,
-                                                        reason,
-                                                        Some(error),
-                                                        true,
-                                                    );
+                                                    mux.invalidate(reason, Some(error), true);
                                                     return;
                                                 }
                                                 invalidation_reason = reason;
@@ -1192,14 +1247,8 @@ impl MarketStream for BybitMarketStream {
                     }
                 }
                 connected.store(false, Ordering::Release);
-                publish_invalidation(
-                    &task_generation,
-                    &control_tx,
-                    invalidation_reason,
-                    invalidation_error,
-                    false,
-                );
-                if control_tx.is_closed() {
+                mux.invalidate(invalidation_reason, invalidation_error, false);
+                if mux.is_closed() {
                     return;
                 }
                 attempts = attempts.saturating_add(1);
@@ -1211,7 +1260,7 @@ impl MarketStream for BybitMarketStream {
             }
         });
 
-        Ok(multiplex_market_events(rx, control_rx, generation, venue_id))
+        Ok(output_stream)
     }
 
     async fn health(&self) -> ConnectionHealth {
@@ -1656,8 +1705,15 @@ mod tests {
 
     #[test]
     fn subscribe_chunks_36_symbols_3_topics_into_11_frames_of_max_10() {
-        let symbols: Vec<Symbol> = (0..36).map(|i| Symbol::new(format!("SYM{i}USDT"))).collect();
-        let chunks = build_subscribe_chunks(&symbols, 1, true, BybitCategory::Linear.max_subscription_args());
+        let symbols: Vec<Symbol> = (0..36)
+            .map(|i| Symbol::new(format!("SYM{i}USDT")))
+            .collect();
+        let chunks = build_subscribe_chunks(
+            &symbols,
+            1,
+            true,
+            BybitCategory::Linear.max_subscription_args(),
+        );
         assert_eq!(chunks.len(), 11);
         for chunk in &chunks[..10] {
             assert_eq!(chunk.len(), 10);
@@ -1665,10 +1721,19 @@ mod tests {
         assert_eq!(chunks[10].len(), 8);
         let total_args: usize = chunks.iter().map(Vec::len).sum();
         assert_eq!(total_args, 108);
-        assert!(chunks.iter().flatten().all(|arg| !arg.starts_with("orderbook.50.")));
+        assert!(chunks
+            .iter()
+            .flatten()
+            .all(|arg| !arg.starts_with("orderbook.50.")));
         assert!(chunks.iter().flatten().any(|arg| arg == "kline.1.SYM0USDT"));
-        assert!(chunks.iter().flatten().any(|arg| arg == "orderbook.1.SYM0USDT"));
-        assert!(chunks.iter().flatten().any(|arg| arg == "publicTrade.SYM0USDT"));
+        assert!(chunks
+            .iter()
+            .flatten()
+            .any(|arg| arg == "orderbook.1.SYM0USDT"));
+        assert!(chunks
+            .iter()
+            .flatten()
+            .any(|arg| arg == "publicTrade.SYM0USDT"));
     }
 
     #[test]
@@ -1710,7 +1775,10 @@ mod tests {
         assert_eq!(bar.low, Price::from_str("99.5").unwrap());
         assert_eq!(bar.close, Price::from_str("100.5").unwrap());
         assert_eq!(bar.volume, Quantity::from_str("12.5").unwrap());
-        assert_eq!(bar.quote_volume, Some(Decimal::from_str("1256.25").unwrap()));
+        assert_eq!(
+            bar.quote_volume,
+            Some(Decimal::from_str("1256.25").unwrap())
+        );
         assert_eq!(bar.source_venue, Some(VenueId::BYBIT_LINEAR));
     }
 
@@ -1731,7 +1799,11 @@ mod tests {
         }"#;
         let parsed1 =
             parse_rest_kline_page(&sym, VenueId::BYBIT_LINEAR, page1, cur_min_ms).unwrap();
-        assert_eq!(parsed1.len(), 2, "unconfirmed current minute must be skipped");
+        assert_eq!(
+            parsed1.len(),
+            2,
+            "unconfirmed current minute must be skipped"
+        );
 
         let earliest_ms = parsed1.iter().map(|b| b.open_time / 1000).min();
         assert_eq!(
@@ -1755,7 +1827,11 @@ mod tests {
         let mut combined = parsed1;
         combined.extend(parsed2);
         let merged = merge_and_dedup_warmup_bars(combined, 1500);
-        assert_eq!(merged.len(), 3, "duplicate boundary bar must be deduplicated");
+        assert_eq!(
+            merged.len(),
+            3,
+            "duplicate boundary bar must be deduplicated"
+        );
         assert_eq!(merged[0].open_time, 1_765_151_940_000_000);
         assert_eq!(merged[1].open_time, 1_765_152_000_000_000);
         assert_eq!(merged[2].open_time, 1_765_152_060_000_000);
