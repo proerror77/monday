@@ -23,6 +23,7 @@ StateDirectory=monday-data-completeness
 # The check only lists OSS prefixes over the internal endpoint.
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 UMask=0027
+CPUWeight=20
 Nice=10
 MemoryHigh=128M
 MemoryMax=256M

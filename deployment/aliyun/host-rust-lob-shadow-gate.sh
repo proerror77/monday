@@ -875,7 +875,7 @@ is_usdm_top100() {
 candidate_release="$CONTROLLER_ROOT/$CANDIDATE_CONTROLLER"; candidate_deployment="$candidate_release/deployment"
 candidate_manifest="$candidate_release/release.json"
 monday_verify_controller_release "$ROOT" "$CANDIDATE_CONTROLLER" || die 'candidate controller release is not an exact immutable V2 release'
-[[ $(monday_recovery_scheduler_contract_version "$candidate_deployment") == 2 ]] \
+monday_recovery_scheduler_contract_is_current "$candidate_deployment" \
   || die 'candidate recovery scheduler contract is not current'
 [[ $TEST_ONLY == true || $(readlink -f -- "${BASH_SOURCE[0]}") == "$candidate_deployment/host-rust-lob-shadow-gate.sh" ]] || die 'Gate must execute from candidate controller bytes'
 candidate_payload=$(monday_manifest_field "$candidate_manifest" artifact_sha256)
@@ -1952,9 +1952,9 @@ Slice=$GATE_WORKER_SLICE" \
       "$source_unit" >"$rendered_unit"
   # shellcheck disable=SC2086
   sed -e '/^\[Service\]$/a\
-Slice='$GATE_WORKER_SLICE'\
 Restart=no\
 RuntimeMaxSec='"$UPLOAD_DRAIN_TIMEOUT_SECONDS" \
+      -e "s|^Slice=system\\.slice$|Slice=$GATE_WORKER_SLICE|" \
       -e "s|^EnvironmentFile=.*$|EnvironmentFile=$rendered_env|" \
       -e "s|^ExecStart=.*$|ExecStart=$candidate_binary --upload-only|" \
       -e "s|^TimeoutStartSec=.*$|TimeoutStartSec=$UPLOAD_DRAIN_TIMEOUT_SECONDS|" \
@@ -1975,12 +1975,13 @@ RuntimeMaxSec='"$UPLOAD_DRAIN_TIMEOUT_SECONDS" \
   [[ $(grep -Fxc "ExecStart=$candidate_binary --upload-only" "$rendered_upload" || true) -eq 1 ]] || die "$market Gate upload identity is not exact"
   [[ $(grep -Fxc "ReadWritePaths=$spool" "$rendered_upload" || true) -eq 1 ]] || die "$market Gate upload spool is not exact"
   [[ $(grep -Fxc "Slice=$GATE_WORKER_SLICE" "$rendered_unit" || true) -eq 1 ]] || die "$market Gate worker slice is not exact"
-  [[ $(grep -Fxc "Slice=$GATE_WORKER_SLICE" "$rendered_upload" || true) -eq 1 ]] || die "$market Gate upload worker slice is not exact"
+  [[ $(grep -Fxc "Slice=$GATE_WORKER_SLICE" "$rendered_upload" || true) -eq 1 \
+    && $(grep -c '^Slice=' "$rendered_upload" || true) -eq 1 ]] || die "$market Gate upload worker slice is not exact"
   [[ $(grep -Fxc 'Restart=no' "$rendered_upload" || true) -eq 1 ]] || die "$market Gate upload restart policy is not bounded"
   [[ $(grep -Fxc "RuntimeMaxSec=$UPLOAD_DRAIN_TIMEOUT_SECONDS" "$rendered_upload" || true) -eq 1 ]] || die "$market Gate upload runtime is not bounded"
   [[ $(grep -Fxc "TimeoutStartSec=$UPLOAD_DRAIN_TIMEOUT_SECONDS" "$rendered_upload" || true) -eq 1 ]] || die "$market Gate upload start is not bounded"
   canonical_upload="$tmp_dir/$market-shadow-upload-source.service"
-  sed -e "/^Slice=$GATE_WORKER_SLICE$/d" \
+  sed -e "s|^Slice=$GATE_WORKER_SLICE$|Slice=system.slice|" \
       -e "s|^EnvironmentFile=$rendered_env$|EnvironmentFile=/etc/monday/binance-lob-archiver-rust-%i.env|" \
       -e "s|^ExecStart=$candidate_binary --upload-only$|ExecStart=/opt/monday/bin/binance-lob-archiver-shadow --upload-only|" \
       -e "s|^ReadWritePaths=$spool$|ReadWritePaths=/data/monday/spool/binance-lob-rust-shadow|" \

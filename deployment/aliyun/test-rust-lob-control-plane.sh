@@ -715,6 +715,7 @@ done
 for asset in binance-lob-archiver-recovery@.service binance-lob-archiver-recovery@.timer; do
   sed -e 's/^OnActiveSec=10min$/OnBootSec=10min/' \
     -e 's/^TimeoutStartSec=7200$/TimeoutStartSec=0/' -e '/^TimeoutStopSec=120$/d' \
+    -e '/^Slice=system\.slice$/d' -e '/^CPUWeight=20$/d' \
     "$source_dir/$asset" >"$legacy_work/deployment/$asset"
   chmod 0640 "$legacy_work/deployment/$asset"
   cp -p -- "$legacy_work/deployment/$asset" "$ROOT/etc/systemd/system/$asset"
@@ -1928,12 +1929,13 @@ jq -e '.schema == "monday.rust_lob_production_runtime.v3"
   and .memory_high == "2048M" and .memory_max == "2560M"' <<<"$production_runtime" >/dev/null
 # Upload limits remain exact, required values in both the unit and Gate receipt.
 production_upload="$production_verify_dir/binance-lob-archiver-upload@.service"
-for upload_mutation in quota priority missing_priority; do
+for upload_mutation in quota priority missing_priority missing_slice; do
   chmod u+w "$production_upload"
   case $upload_mutation in
     quota) sed -i.bak 's/^CPUQuota=50%$/CPUQuota=80%/' "$production_upload" ;;
     priority) sed -i.bak 's/^Nice=10$/Nice=0/' "$production_upload" ;;
     missing_priority) sed -i.bak '/^Nice=10$/d' "$production_upload" ;;
+    missing_slice) sed -i.bak '/^Slice=system\.slice$/d' "$production_upload" ;;
   esac
   rm -f -- "$production_upload.bak"
   if monday_verify_production_runtime_assets "$ROOT" "$production_verify_dir" "$p0_sha" >/dev/null; then
@@ -3836,5 +3838,116 @@ for market in spot usdm; do
 done
 
 done
+
+# Pre-Ops-1 historical V1 recovery units (without Slice=system.slice or
+# CPUWeight=20) remain valid for V1 rollback, while immutable pre-Ops-1 V2
+# controllers (OnActiveSec=10min + TimeoutStartSec=7200/TimeoutStopSec=120
+# without Slice=system.slice or CPUWeight=20) remain valid as before_controller
+# during live upgrades and rollbacks, yet are rejected as new candidates.
+monday_validate_unit_allowlist \
+  "$legacy_work/deployment/binance-lob-archiver-recovery@.service" \
+  recovery_service_v1
+if monday_validate_unit_allowlist \
+  "$legacy_work/deployment/binance-lob-archiver-recovery@.service" \
+  recovery_service; then
+  printf 'current recovery_service unexpectedly accepted historical v1 unit\n' >&2
+  exit 1
+fi
+
+pre_ops1_v2_stage="$ROOT/pre-ops1-v2-controller"
+mkdir -p "$pre_ops1_v2_stage/deployment"
+cp -p "$source_dir/"* "$pre_ops1_v2_stage/deployment/"
+sed -i.bak -e '/^Slice=system\.slice$/d' -e '/^CPUWeight=20$/d' \
+  "$pre_ops1_v2_stage/deployment/binance-lob-archiver-recovery@.service"
+sed -i.bak -e '/^Slice=system\.slice$/d' -e '/^CPUWeight=20$/d' \
+  -e '/^IOSchedulingClass=idle$/d' \
+  "$pre_ops1_v2_stage/deployment/binance-lob-archiver-upload@.service" \
+  "$pre_ops1_v2_stage/deployment/binance-lob-archiver-rust-upload@.service"
+sed -i.bak -e '/^CPUWeight=1000$/d' \
+  "$pre_ops1_v2_stage/deployment/binance-lob-archiver-production@.service" \
+  "$pre_ops1_v2_stage/deployment/$production_slice_asset"
+rm -f -- "$pre_ops1_v2_stage/deployment/"*.bak
+pre_ops1_v2_runtime_sha=$(monday_rust_lob_runtime_contract_sha256 "$pre_ops1_v2_stage/deployment")
+COPYFILE_DISABLE=1 tar -C "$pre_ops1_v2_stage/deployment" -cf "$ROOT/pre-ops1-v2.tar" "${assets[@]}"
+jq -cS --arg bundle_sha "$(monday_sha256_file "$ROOT/pre-ops1-v2.tar")" \
+  --arg runtime_sha "$pre_ops1_v2_runtime_sha" \
+  '.deployment_bundle_sha256 = $bundle_sha | .runtime_contract_sha256 = $runtime_sha' \
+  "$m2" >"$pre_ops1_v2_stage/release.json"
+pre_ops1_v2_c=$(monday_sha256_file "$pre_ops1_v2_stage/release.json")
+pre_ops1_v2_release="$legacy_root/$pre_ops1_v2_c"
+mv "$pre_ops1_v2_stage" "$pre_ops1_v2_release"
+ln -s "$ROOT/opt/monday/releases/binance-lob-archiver/$p2_sha/binance-lob-archiver" \
+  "$pre_ops1_v2_release/binance-lob-archiver"
+(cd "$pre_ops1_v2_release" && sha256sum release.json >release.json.sha256 \
+  && for asset in deployment/*; do monday_sha256_checksum_line "$asset"; done | sort -k2 >deployment.sha256)
+chmod -R a-w "$pre_ops1_v2_release"
+
+monday_verify_controller_release "$ROOT" "$pre_ops1_v2_c"
+[[ $(monday_recovery_scheduler_contract_for_release "$ROOT" "$pre_ops1_v2_c") == 2 ]]
+[[ $(monday_controller_projection_assets_for_release "$ROOT" "$pre_ops1_v2_c" | wc -l | tr -d ' ') == 4 ]]
+if monday_recovery_scheduler_contract_is_current "$pre_ops1_v2_release/deployment"; then
+  printf 'current recovery contract check unexpectedly accepted pre-Ops-1 V2 unit\n' >&2
+  exit 1
+fi
+saved_ops1_source=$source_dir
+source_dir="$ROOT/pre-ops1-v2-rejected-candidate"
+mkdir -p "$source_dir"
+cp -p "$pre_ops1_v2_release/deployment/"* "$source_dir/"
+if (publish_fixture "$ROOT/pre-ops1-v2-rejected" "$ROOT/pre-ops1-v2-rejected.json") >/dev/null 2>&1; then
+  printf 'publisher unexpectedly accepted pre-Ops-1 V2 recovery unit as new candidate\n' >&2
+  exit 1
+fi
+source_dir=$saved_ops1_source
+
+# Install immutable pre-Ops-1 V2 controller as active with stable projections,
+# prove Gate + Cutover upgrade cleanly to an Ops-1 candidate, and prove failed
+# Cutover rolls back cleanly to pre-Ops-1 V2 with recovery scheduler readback.
+activate_pre_ops1_v2_topology() {
+  monday_atomic_symlink "$pre_ops1_v2_release" "$legacy_root/active"
+  while IFS= read -r asset; do
+    target=$(monday_controller_projection_target "$ROOT" "$asset")
+    monday_atomic_symlink "$legacy_root/active/deployment/$asset" "$target"
+  done < <(monday_controller_projection_assets)
+  while IFS= read -r asset; do
+    target=$(monday_runtime_asset_target "$ROOT" "$asset")
+    monday_atomic_symlink "$legacy_root/active/deployment/$asset" "$target"
+  done < <(monday_runtime_assets)
+  rm -f "$ROOT/run/cutover-fixture.calls" "$ROOT/run/restore-fixture.calls"
+}
+
+activate_pre_ops1_v2_topology
+ops1_rollback_manifest="$ROOT/ops1-upgrade-rollback.json"
+publish_fixture "$ROOT/ops1-upgrade-rollback" "$ops1_rollback_manifest" >/dev/null
+ops1_rollback_c=$(monday_sha256_file "$ops1_rollback_manifest")
+ops1_rollback_gate_out=$(MONDAY_CONTROL_PLANE_TEST=1 MONDAY_ROOT="$ROOT" \
+  "$SCRIPT_DIR/host-rust-lob-shadow-gate.sh" --from-controller "$pre_ops1_v2_c" \
+  --candidate-controller "$ops1_rollback_c" --root "$ROOT")
+ops1_rollback_gate=$(sed -n 's/^V2 Gate receipt: //p' <<<"$ops1_rollback_gate_out")
+ops1_rollback_gate_sha=$(sed -n 's/^SHA-256: //p' <<<"$ops1_rollback_gate_out")
+if env MONDAY_CONTROL_PLANE_TEST=1 MONDAY_CUTOVER_FIXTURE_SYSTEMD=1 \
+  MONDAY_CUTOVER_FIXTURE_PRODUCTION_ACTIVE=1 \
+  MONDAY_CUTOVER_FAIL_AFTER_RECOVERY_SCHEDULERS=1 MONDAY_ROOT="$ROOT" \
+  "$SCRIPT_DIR/host-rust-lob-cutover.sh" --from "$pre_ops1_v2_c" --to "$ops1_rollback_c" \
+  --gate-receipt "$ops1_rollback_gate" --gate-sha256 "$ops1_rollback_gate_sha" \
+  --root "$ROOT" >/dev/null 2>&1; then
+  printf 'pre-Ops-1 V2 rollback fault unexpectedly succeeded\n' >&2
+  exit 1
+fi
+[[ $(monday_active_controller_sha "$ROOT") == "$pre_ops1_v2_c" ]]
+
+activate_pre_ops1_v2_topology
+ops1_upgrade_manifest="$ROOT/ops1-upgrade-success.json"
+publish_fixture "$ROOT/ops1-upgrade-success" "$ops1_upgrade_manifest" >/dev/null
+ops1_upgrade_c=$(monday_sha256_file "$ops1_upgrade_manifest")
+ops1_upgrade_gate_out=$(MONDAY_CONTROL_PLANE_TEST=1 MONDAY_ROOT="$ROOT" \
+  "$SCRIPT_DIR/host-rust-lob-shadow-gate.sh" --from-controller "$pre_ops1_v2_c" \
+  --candidate-controller "$ops1_upgrade_c" --root "$ROOT")
+ops1_upgrade_gate=$(sed -n 's/^V2 Gate receipt: //p' <<<"$ops1_upgrade_gate_out")
+ops1_upgrade_gate_sha=$(sed -n 's/^SHA-256: //p' <<<"$ops1_upgrade_gate_out")
+MONDAY_CONTROL_PLANE_TEST=1 MONDAY_ROOT="$ROOT" \
+  "$SCRIPT_DIR/host-rust-lob-cutover.sh" --from "$pre_ops1_v2_c" --to "$ops1_upgrade_c" \
+  --gate-receipt "$ops1_upgrade_gate" --gate-sha256 "$ops1_upgrade_gate_sha" \
+  --root "$ROOT" >/dev/null
+[[ $(monday_active_controller_sha "$ROOT") == "$ops1_upgrade_c" ]]
 
 printf 'V2 Gate contract passed\n'

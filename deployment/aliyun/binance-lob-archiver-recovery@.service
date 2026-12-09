@@ -7,6 +7,7 @@ AssertPathIsMountPoint=/data
 
 [Service]
 Type=oneshot
+Slice=system.slice
 ExecStart=/opt/monday/bin/monday-rust-lob-recovery-queue drain %i
 TimeoutStartSec=7200
 TimeoutStopSec=120
@@ -24,5 +25,6 @@ LockPersonality=true
 RestrictSUIDSGID=true
 ReadWritePaths=-/data/monday/spool/binance-lob-recovery -/data/monday/evidence/recoveries
 CPUQuota=25%
+CPUWeight=20
 MemoryHigh=512M
 MemoryMax=768M

@@ -311,12 +311,23 @@ monday_controller_projection_assets_for_release() {
   fi
 }
 
+monday_recovery_scheduler_contract_is_current() {
+  [[ $# -eq 1 ]] || return 2
+  local directory=${1%/}
+  monday_validate_unit_allowlist "$directory/binance-lob-archiver-recovery@.timer" recovery_timer \
+    && monday_validate_unit_allowlist "$directory/binance-lob-archiver-recovery@.service" recovery_service
+}
+
 monday_recovery_scheduler_contract_version() {
   [[ $# -eq 1 ]] || return 2
   local directory=${1%/}
   if monday_validate_unit_allowlist "$directory/binance-lob-archiver-recovery@.timer" recovery_timer; then
-    monday_validate_unit_allowlist "$directory/binance-lob-archiver-recovery@.service" recovery_service || return 1
-    printf '2\n'
+    if monday_validate_unit_allowlist "$directory/binance-lob-archiver-recovery@.service" recovery_service \
+      || monday_validate_unit_allowlist "$directory/binance-lob-archiver-recovery@.service" recovery_service_v2_legacy; then
+      printf '2\n'
+    else
+      return 1
+    fi
   elif monday_validate_unit_allowlist "$directory/binance-lob-archiver-recovery@.timer" recovery_timer_v1; then
     printf '1\n'
   else
@@ -558,7 +569,8 @@ monday_rust_lob_verify_recovery_scheduler_units() {
       [[ -z $dropins ]] || return 1
       if [[ $version == 2 ]]; then [[ $resolved == "$deployment/$asset" ]] || return 1; fi
       if [[ $asset == *.service ]]; then
-        if monday_validate_unit_allowlist "$resolved" recovery_service; then
+        if monday_validate_unit_allowlist "$resolved" recovery_service \
+          || monday_validate_unit_allowlist "$resolved" recovery_service_v2_legacy; then
           start_timeout=2h; stop_timeout=2min
         elif [[ $version == 1 ]] && monday_validate_unit_allowlist "$resolved" recovery_service_v1; then
           start_timeout=infinity; stop_timeout='1min 30s'
@@ -1034,7 +1046,7 @@ monday_unit_normalized() {
   local -A seen=() sections=()
   local -a expected=() required_sections=()
   case "$kind" in
-    recovery_service|recovery_service_v1)
+    recovery_service|recovery_service_v2_legacy|recovery_service_v1)
       required_sections=(Unit Service)
       expected=(
         'Unit|Description|Rust Binance LOB detached spool recovery (%i)'
@@ -1061,9 +1073,22 @@ monday_unit_normalized() {
         'Service|MemoryHigh|512M'
         'Service|MemoryMax|768M'
       )
-      if [[ $kind == recovery_service ]]; then
-        expected+=('Service|TimeoutStartSec|7200' 'Service|TimeoutStopSec|120')
-      else expected+=('Service|TimeoutStartSec|0'); fi ;;
+      case "$kind" in
+        recovery_service)
+          expected+=(
+            'Service|Slice|system.slice'
+            'Service|CPUWeight|20'
+            'Service|TimeoutStartSec|7200'
+            'Service|TimeoutStopSec|120'
+          ) ;;
+        recovery_service_v2_legacy)
+          expected+=(
+            'Service|TimeoutStartSec|7200'
+            'Service|TimeoutStopSec|120'
+          ) ;;
+        recovery_service_v1)
+          expected+=('Service|TimeoutStartSec|0') ;;
+      esac ;;
     recovery_timer|recovery_timer_v1)
       required_sections=(Unit Timer Install)
       expected=(
@@ -1112,6 +1137,7 @@ monday_unit_normalized() {
         'Service|RestrictSUIDSGID|true'
         'Service|StateDirectory|hft-collector'
         'Service|ReadWritePaths|/data/monday/spool/binance-lob -/data/monday/spool/binance-lob-recovery'
+        'Service|CPUWeight|1000'
         'Service|CPUQuota|80%'
         'Service|MemoryHigh|2048M'
         'Service|MemoryMax|2560M'
@@ -1126,6 +1152,7 @@ monday_unit_normalized() {
         'Unit|RequiresMountsFor|/data'
         'Unit|AssertPathIsMountPoint|/data'
         'Service|Type|oneshot'
+        'Service|Slice|system.slice'
         'Service|User|hftcollector'
         'Service|Group|hftcollector'
         'Service|Environment|RUST_LOG=info'
@@ -1145,7 +1172,9 @@ monday_unit_normalized() {
         'Service|StateDirectory|hft-collector'
         'Service|ReadWritePaths|/data/monday/spool/binance-lob'
         'Service|CPUQuota|50%'
+        'Service|CPUWeight|20'
         'Service|Nice|10'
+        'Service|IOSchedulingClass|idle'
         'Service|MemoryHigh|384M'
         'Service|MemoryMax|512M'
       ) ;;
@@ -1197,6 +1226,7 @@ monday_unit_normalized() {
         'Unit|RequiresMountsFor|/data'
         'Unit|AssertPathIsMountPoint|/data'
         'Service|Type|oneshot'
+        'Service|Slice|system.slice'
         'Service|User|hftcollector'
         'Service|Group|hftcollector'
         'Service|Environment|RUST_LOG=info'
@@ -1215,7 +1245,9 @@ monday_unit_normalized() {
         'Service|StateDirectory|hft-collector'
         'Service|ReadWritePaths|/data/monday/spool/binance-lob-rust-shadow'
         'Service|CPUQuota|50%'
+        'Service|CPUWeight|20'
         'Service|Nice|10'
+        'Service|IOSchedulingClass|idle'
         'Service|MemoryHigh|384M'
         'Service|MemoryMax|512M'
       )
@@ -1305,17 +1337,19 @@ monday_slice_normalized() {
       section=Slice
       continue
     fi
-    [[ $section == Slice && $line =~ ^(MemoryHigh|MemoryMax)=(.*)$ ]] || return 1
+    [[ $section == Slice && $line =~ ^(CPUWeight|MemoryHigh|MemoryMax)=(.*)$ ]] || return 1
     key=${BASH_REMATCH[1]}; value=${BASH_REMATCH[2]}
     [[ -n $value && -z ${seen[$key]+x} ]] || return 1
     case "$key" in
+      CPUWeight) [[ $value == 1000 ]] || return 1 ;;
       MemoryHigh) [[ $value == 3072M ]] || return 1 ;;
       MemoryMax) [[ $value == 3584M ]] || return 1 ;;
     esac
     seen[$key]=1
     normalized+="Slice|$key|$value"$'\n'
   done <"$file"
-  [[ $section == Slice && ${seen[MemoryHigh]:-0} == 1 && ${seen[MemoryMax]:-0} == 1 ]] || return 1
+  [[ $section == Slice && ${seen[CPUWeight]:-0} == 1 \
+    && ${seen[MemoryHigh]:-0} == 1 && ${seen[MemoryMax]:-0} == 1 ]] || return 1
   printf '%s' "$normalized"
 }
 
@@ -1451,6 +1485,7 @@ monday_verify_production_runtime_assets() {
   monday_unit_exact_line "$service" RestrictSUIDSGID true || return 1
   monday_unit_exact_line "$service" StateDirectory hft-collector || return 1
   monday_unit_exact_line "$service" ReadWritePaths '/data/monday/spool/binance-lob -/data/monday/spool/binance-lob-recovery' || return 1
+  monday_unit_exact_line "$service" CPUWeight 1000 || return 1
   monday_unit_exact_line "$service" CPUQuota '80%' || return 1
   monday_unit_exact_line "$service" MemoryHigh '2048M' || return 1
   monday_unit_exact_line "$service" MemoryMax '2560M' || return 1
@@ -1464,6 +1499,7 @@ monday_verify_production_runtime_assets() {
   [[ $(grep -c '^ExecStart=' "$service" || true) -eq 1 ]] || return 1
 
   monday_unit_exact_line "$upload" Type oneshot || return 1
+  monday_unit_exact_line "$upload" Slice system.slice || return 1
   monday_unit_exact_line "$upload" User hftcollector || return 1
   monday_unit_exact_line "$upload" Group hftcollector || return 1
   monday_unit_exact_line "$upload" EnvironmentFile /etc/monday/binance-lob-archiver-production-%i.env || return 1
@@ -1481,7 +1517,9 @@ monday_verify_production_runtime_assets() {
   monday_unit_exact_line "$upload" StateDirectory hft-collector || return 1
   monday_unit_exact_line "$upload" ReadWritePaths /data/monday/spool/binance-lob || return 1
   monday_unit_exact_line "$upload" CPUQuota '50%' || return 1
+  monday_unit_exact_line "$upload" CPUWeight 20 || return 1
   monday_unit_exact_line "$upload" Nice 10 || return 1
+  monday_unit_exact_line "$upload" IOSchedulingClass idle || return 1
   monday_unit_exact_line "$upload" MemoryHigh '384M' || return 1
   monday_unit_exact_line "$upload" MemoryMax '512M' || return 1
   monday_unit_exact_line "$upload" AssertPathIsMountPoint /data || return 1

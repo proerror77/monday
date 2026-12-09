@@ -36,6 +36,7 @@ LockPersonality=true
 RestrictSUIDSGID=true
 StateDirectory=hft-collector
 ReadWritePaths=/data/monday/spool/binance-lob -/data/monday/spool/binance-lob-recovery
+CPUWeight=1000
 CPUQuota=80%
 MemoryHigh=2048M
 MemoryMax=2560M

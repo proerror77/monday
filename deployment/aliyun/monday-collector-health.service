@@ -22,6 +22,7 @@ RestrictSUIDSGID=true
 RestrictAddressFamilies=AF_UNIX
 StateDirectory=monday-collector-health
 UMask=0027
+CPUWeight=20
 Nice=10
 MemoryHigh=128M
 MemoryMax=256M

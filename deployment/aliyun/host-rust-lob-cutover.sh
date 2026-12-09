@@ -496,7 +496,7 @@ declare -A controller_projection_target controller_projection_state controller_p
 declare -A controller_projection_before_sha controller_projection_uid controller_projection_gid
 before_scheduler_version=$(monday_recovery_scheduler_contract_for_release "$ROOT" "$before_controller") \
   || die 'before recovery scheduler contract is unknown'
-[[ $(monday_recovery_scheduler_contract_version "$target_release/deployment") == 2 ]] \
+monday_recovery_scheduler_contract_is_current "$target_release/deployment" \
   || die 'target recovery scheduler contract is not current'
 for asset in "${PAIR_ASSETS[@]}"; do
   asset_target[$asset]=$(monday_runtime_asset_target "$ROOT" "$asset") || die "unknown runtime asset: $asset"

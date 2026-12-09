@@ -19,6 +19,7 @@ readonly CURRENT_FILE_DEFAULT=/etc/monday/hft-trading-current.env
 readonly RUNTIME_PROGRAM_DEFAULT=/usr/local/libexec/monday-hft-trading-runtime
 readonly HOSTCTL_PROGRAM_DEFAULT=/usr/local/sbin/monday-hft-trading-hostctl
 readonly UNIT_PATH_DEFAULT=/etc/systemd/system/monday-hft-trading.service
+readonly USER_SLICE_DROPIN_DEFAULT=/etc/systemd/system/user.slice.d/cpu-weight.conf
 readonly SERVICE=monday-hft-trading.service
 readonly HOST_LOCK_DEFAULT=/run/monday/hft-trading-host.lock
 readonly HFT_RUNTIME_USER_DEFAULT=mondayhft
@@ -225,6 +226,35 @@ verify_local_image() {
     | jq -e --arg image "$image" 'index($image) != null' >/dev/null
 }
 
+install_user_slice_cpu_weight() {
+  local dropin_path=${1:-${USER_SLICE_DROPIN_PATH:-$USER_SLICE_DROPIN_DEFAULT}}
+  local dropin_dir=${dropin_path%/*}
+  local parent_dir=${dropin_dir%/*}
+  local staging_src temporary
+  [[ -n $parent_dir ]] || parent_dir=/
+  [[ $dropin_path == /* && $dropin_path == */user.slice.d/cpu-weight.conf \
+    && $dropin_path != *//* && $dropin_path != *'/../'* && $dropin_path != *'/./'* ]] \
+    || return 1
+  [[ ! -L $parent_dir && -d $parent_dir ]] || return 1
+  [[ $(canonical_directory "$parent_dir") == "$parent_dir" ]] || return 1
+  [[ ! -L $dropin_dir && ! -L $dropin_path ]] || return 1
+  [[ ! -e $dropin_dir || -d $dropin_dir ]] || return 1
+  [[ ! -e $dropin_path || -f $dropin_path ]] || return 1
+  install -d -o root -g root -m 0755 "$dropin_dir" || return 1
+  [[ $(canonical_directory "$dropin_dir") == "$dropin_dir" ]] || return 1
+  staging_src=$(mktemp) || return 1
+  temporary=$dropin_path.tmp.$$
+  if ! printf '[Slice]\nCPUWeight=20\n' >"$staging_src" \
+    || ! install -o root -g root -m 0444 "$staging_src" "$temporary" \
+    || ! sync -f "$temporary" \
+    || ! mv -Tf "$temporary" "$dropin_path"; then
+    rm -f -- "$staging_src" "$temporary" 2>/dev/null || true
+    return 1
+  fi
+  rm -f -- "$staging_src" 2>/dev/null || true
+  sync -f "$dropin_dir" || return 1
+}
+
 stage_release() {
   local artifact_dir=$1 acr_username=$2 password_file=$3
   local release_root=${RELEASE_ROOT:-$RELEASE_ROOT_DEFAULT}
@@ -306,6 +336,8 @@ stage_release() {
     "$extract_dir/trading-ecs-common-lib.sh" \
     "$extract_dir/trading-ecs-paper-shadow-policy.jq" "$control_root/"
   install -o root -g root -m 0444 "$extract_dir/hft-trading-ecs.service" "$unit_path"
+  install_user_slice_cpu_weight "${unit_path%/*}/user.slice.d/cpu-weight.conf" \
+    || die 'failed to install user.slice CPUWeight drop-in'
   systemctl daemon-reload
   systemctl is-active --quiet "$SERVICE" && die 'staged service unexpectedly became active'
   assert_effective_service_contract "$unit_path" "$runtime_program" \

@@ -226,6 +226,54 @@ authorization. Legacy, tampered, or stale evidence cannot stop a newer runtime.
 An interruption leaves the rollback-pending revocation visible. Rollback cannot
 enable the service or resume trading.
 
+## Host CPU and I/O priority tiers
+
+Shared 2–4 vCPU Aliyun ECS hosts use a two-tier cgroup v2 priority split instead
+of kernel CPU isolation (`isolcpus`, `nohz_full`, and `BUSY_POLL` are forbidden):
+
+- **Tier-1 (`CPUWeight=1000`)**: `hft-trading-ecs.service` and live production
+  collectors (`binance-lob-archiver-production@.service` and its aggregate
+  slice, `binance-usdm-account-archiver.service`,
+  `binance-usdm-reference-collector.service`, `bybit-options-archiver.service`,
+  `polymarket-market-tape.service`, and `polymarket-reference-collector.service`).
+  `trading-ecs-runtime.sh` passes `--cpu-shares 26214` to `docker run` without
+  widening the five-file control archive. On cgroup v2, `--cpu-shares 26214`
+  maps to `cpu.weight=1000` under linear `runc` conversion
+  (`1 + ((shares - 2) * 9999) / 262142`) and `cpu.weight=1394` under quadratic
+  `runc >= 1.3.2` conversion. Cross-service Tier-1 priority against
+  `system.slice` uploaders requires Docker's default `systemd` cgroup driver,
+  where containers run in `/sys/fs/cgroup/system.slice/docker-<id>.scope` as
+  direct siblings of host units. Under `cgroupfs`, containers sit under
+  `/sys/fs/cgroup/docker/<id>` whose parent `/sys/fs/cgroup/docker` keeps the
+  root default weight `100` (competing 1:1 with `system.slice`). Verify
+  `docker info --format '{{.CgroupDriver}}'` prints `systemd` during host setup.
+- **Tier-2 (`CPUWeight=20`)**: all background uploaders, watchdogs, recovery
+  workers, health patrols, and interactive SSH/user sessions. Instantiated
+  Tier-2 template units (`binance-lob-archiver-upload@.service`,
+  `binance-lob-archiver-rust-upload@.service`, and
+  `binance-lob-archiver-recovery@.service`) set `Slice=system.slice` so systemd
+  places them directly in `system.slice` instead of implicit `CPUWeight=100`
+  per-template slices. Every background uploader also sets
+  `IOSchedulingClass=idle` (preserving existing `CPUQuota=` and `Nice=10`
+  limits) so `zstd` archive compression and upload traffic never starve live
+  WAL, audit, or feedback `sync_data`.
+- **Interactive SSH drop-in**: `deployment/aliyun/user.slice.d/cpu-weight.conf`
+  sets `[Slice] CPUWeight=20` so SSH sessions and ad-hoc tools yield CPU to
+  Tier-1 services under contention without locking out operators.
+  `trading-ecs-hostctl.sh stage` installs
+  `/etc/systemd/system/user.slice.d/cpu-weight.conf` automatically before
+  `systemctl daemon-reload`. On standalone or collector hosts, apply it with:
+
+```bash
+sudo install -d -m 0755 /etc/systemd/system/user.slice.d
+sudo install -m 0444 deployment/aliyun/user.slice.d/cpu-weight.conf \
+  /etc/systemd/system/user.slice.d/cpu-weight.conf
+sudo systemctl daemon-reload
+```
+
+These host unit and script updates have zero effect on the running Tokyo Paper
+soak host until post-12/15 staged rollout and cutover.
+
 ## Offline verification
 
 ```bash

@@ -18,6 +18,7 @@ LockPersonality=true
 RestrictSUIDSGID=true
 RestrictAddressFamilies=AF_UNIX
 UMask=0027
+CPUWeight=20
 Nice=10
 MemoryHigh=64M
 MemoryMax=128M

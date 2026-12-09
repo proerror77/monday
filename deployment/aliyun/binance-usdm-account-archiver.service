@@ -28,6 +28,7 @@ StateDirectory=hft-collector
 ReadWritePaths=/data/monday/spool/binance-usdm-account
 RestrictAddressFamilies=AF_INET AF_INET6
 UMask=0077
+CPUWeight=1000
 CPUQuota=20%
 MemoryHigh=256M
 MemoryMax=384M

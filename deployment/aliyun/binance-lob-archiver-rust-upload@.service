@@ -7,6 +7,7 @@ AssertPathIsMountPoint=/data
 
 [Service]
 Type=oneshot
+Slice=system.slice
 User=hftcollector
 Group=hftcollector
 Environment=RUST_LOG=info
@@ -26,6 +27,8 @@ RestrictSUIDSGID=true
 StateDirectory=hft-collector
 ReadWritePaths=/data/monday/spool/binance-lob-rust-shadow
 CPUQuota=50%
+CPUWeight=20
 Nice=10
+IOSchedulingClass=idle
 MemoryHigh=384M
 MemoryMax=512M

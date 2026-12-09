@@ -11,6 +11,7 @@ readonly RUNTIME=$SCRIPT_DIR/trading-ecs-runtime.sh
 readonly COMMON_LIB=$SCRIPT_DIR/trading-ecs-common-lib.sh
 readonly POLICY=$SCRIPT_DIR/trading-ecs-paper-shadow-policy.jq
 readonly UNIT=$SCRIPT_DIR/hft-trading-ecs.service
+readonly USER_SLICE_DROPIN=$SCRIPT_DIR/user.slice.d/cpu-weight.conf
 readonly WORKFLOW=$SCRIPT_DIR/../../.github/workflows/acr-publish.yml
 
 for command in awk chmod cp find grep jq ln mkfifo mktemp rm ruby sed sha256sum shellcheck sort; do
@@ -1554,6 +1555,8 @@ grep -Fq -- '--publish 127.0.0.1::9090/tcp' "$RUNTIME"
 grep -Fq -- '--publish 127.0.0.1::9092/tcp' "$RUNTIME"
 grep -Fq -- '--stop-signal SIGINT' "$RUNTIME"
 grep -Fq -- '--stop-timeout 60' "$RUNTIME"
+grep -Fq -- '--pids-limit 512' "$RUNTIME"
+grep -Fq -- '--cpu-shares 26214' "$RUNTIME"
 grep -Fq -- '--ulimit core=0:0' "$RUNTIME"
 grep -Fq -- '--entrypoint /bin/sh' "$RUNTIME"
 grep -Fq 'policy_account_id=$(jq -er .account_id /activation/deployment/policy.json)' "$RUNTIME"
@@ -1609,6 +1612,72 @@ grep -Fq 'ExecStopPost=/usr/local/libexec/monday-hft-trading-runtime ensure-stop
 grep -Fq 'assert-stopped' "$HOSTCTL"
 grep -Fq 'Restart=no' "$UNIT"
 grep -Fq 'LimitCORE=0' "$UNIT"
+grep -Fxq 'CPUWeight=1000' "$UNIT"
+[[ $(awk -F= '/^\[/ { in_s = ($0 == "[Service]") } in_s && $1 == "CPUWeight" { c++; if ($2 != "1000") bad=1 } END { print (c == 1 && !bad) ? "ok" : "fail" }' "$UNIT") == ok ]]
+[[ -f $USER_SLICE_DROPIN && ! -L $USER_SLICE_DROPIN ]]
+[[ $(awk -F= '/^\[/ { in_s = ($0 == "[Slice]") } in_s && $1 == "CPUWeight" { c++; if ($2 != "20") bad=1 } END { print (c == 1 && !bad) ? "ok" : "fail" }' "$USER_SLICE_DROPIN") == ok ]]
+grep -Fq 'install_user_slice_cpu_weight' "$HOSTCTL"
+
+# Verify trading-ecs-hostctl.sh installs the exact user.slice CPUWeight drop-in
+# atomically and fails closed on symlinks or non-canonical target paths.
+(
+  source "$HOSTCTL"
+  install() {
+    local -a arguments=()
+    while (( $# > 0 )); do
+      case $1 in
+        -o|-g) shift 2 ;;
+        *) arguments+=("$1"); shift ;;
+      esac
+    done
+    command install "${arguments[@]}"
+  }
+  mv() {
+    case ${1:-} in -T|-Tf|-fT) shift ;; esac
+    command mv "$@"
+  }
+  sync() { return 0; }
+  mkdir -p "$tmp_dir/etc-systemd"
+  target_dropin=$tmp_dir/etc-systemd/user.slice.d/cpu-weight.conf
+  install_user_slice_cpu_weight "$target_dropin"
+  cmp "$USER_SLICE_DROPIN" "$target_dropin"
+  [[ $(stat_mode "$target_dropin") == 444 ]]
+  ! install_user_slice_cpu_weight "relative/user.slice.d/cpu-weight.conf"
+  ! install_user_slice_cpu_weight "$tmp_dir/etc-systemd/../etc-systemd/user.slice.d/cpu-weight.conf"
+  ! install_user_slice_cpu_weight "$tmp_dir/missing-parent/user.slice.d/cpu-weight.conf"
+  [[ ! -e $tmp_dir/missing-parent ]]
+  double_slash_root=$tmp_dir/double-slash-parent
+  mkdir -p "$double_slash_root"
+  ! install_user_slice_cpu_weight "$double_slash_root//user.slice.d/cpu-weight.conf"
+  [[ ! -e $double_slash_root/user.slice.d ]]
+  ! install_user_slice_cpu_weight "$tmp_dir/etc-systemd/user.slice.d/other.conf"
+  symlink_parent_root=$tmp_dir/symlink-slice-parent
+  mkdir -p "$symlink_parent_root/real"
+  ln -s "$symlink_parent_root/real" "$symlink_parent_root/link"
+  ! install_user_slice_cpu_weight "$symlink_parent_root/link/user.slice.d/cpu-weight.conf"
+  [[ ! -e $symlink_parent_root/real/user.slice.d ]]
+  file_at_dir_root=$tmp_dir/file-at-slice-dir
+  mkdir -p "$file_at_dir_root"
+  : >"$file_at_dir_root/user.slice.d"
+  ! install_user_slice_cpu_weight "$file_at_dir_root/user.slice.d/cpu-weight.conf"
+  dir_at_file_root=$tmp_dir/dir-at-slice-file
+  mkdir -p "$dir_at_file_root/user.slice.d/cpu-weight.conf"
+  ! install_user_slice_cpu_weight "$dir_at_file_root/user.slice.d/cpu-weight.conf"
+  symlink_dir_root=$tmp_dir/symlink-slice-dir
+  mkdir -p "$symlink_dir_root/real"
+  ln -s "$symlink_dir_root/real" "$symlink_dir_root/user.slice.d"
+  ! install_user_slice_cpu_weight "$symlink_dir_root/user.slice.d/cpu-weight.conf"
+  symlink_file_root=$tmp_dir/symlink-slice-file/user.slice.d
+  mkdir -p "$symlink_file_root"
+  ln -s /dev/null "$symlink_file_root/cpu-weight.conf"
+  ! install_user_slice_cpu_weight "$symlink_file_root/cpu-weight.conf"
+)
+
+if grep -Enq '(^|[^A-Za-z0-9_])(isolcpus|nohz_full|BUSY_POLL)([^A-Za-z0-9_]|$)' \
+  "$UNIT" "$RUNTIME" "$HOSTCTL" "$COMMON_LIB" "$USER_SLICE_DROPIN"; then
+  printf 'shared-VM kernel isolation or busy-poll directive is forbidden on ECS\n' >&2
+  exit 1
+fi
 if grep -Eq '^\[Install\]$' "$UNIT"; then
   printf 'trading service must remain static and boot-disabled\n' >&2
   exit 1

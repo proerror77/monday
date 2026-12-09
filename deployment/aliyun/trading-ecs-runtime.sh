@@ -356,6 +356,7 @@ run_container() {
     --cap-drop ALL \
     --security-opt no-new-privileges:true \
     --pids-limit 512 \
+    --cpu-shares 26214 \
     --ulimit nofile=65536:65536 \
     --ulimit core=0:0 \
     --stop-signal SIGINT \
