@@ -9,7 +9,7 @@ use crate::types::{
     LedgerReconciliation,
 };
 use crate::view::LedgerView;
-use hft_core::{AccountId, OrderId, Price, Side, Symbol, Timestamp, VenueId};
+use hft_core::{AccountId, OrderId, OrderType, Price, Side, Symbol, Timestamp, VenueId};
 use ports::{NotionalFillContract, ReconciliationException};
 use rust_decimal::Decimal;
 use snapshot::{SnapshotContainer, SnapshotReader};
@@ -179,9 +179,23 @@ impl AccountLedger {
                 "cannot register notional fill contract on a partially filled order",
             ));
         }
+        if order.order_type != OrderType::Limit {
+            return Err(LedgerError::InvalidOrderIntent(
+                "notional fill contract is only valid for Limit orders",
+            ));
+        }
         if order.side != Side::Buy || order.reduce_only {
             return Err(LedgerError::InvalidOrderIntent(
                 "notional fill contract is only valid for non-reduce BUY orders",
+            ));
+        }
+        if !order
+            .reservation
+            .permits_execution_price(order.side, limit_price)
+            || limit_price.0 > order.reservation.unit_price.0
+        {
+            return Err(LedgerError::InvalidOrderIntent(
+                "notional fill contract price violates admitted execution_price_bound",
             ));
         }
         if let Some(existing) = order.limit_price {
@@ -196,6 +210,15 @@ impl AccountLedger {
             .0
             .checked_mul(limit_price.0)
             .ok_or(LedgerError::ArithmeticOverflow("notional contract"))?;
+        let conservative_price = limit_price.0.max(order.reservation.observed_unit_price.0);
+        order
+            .remaining_qty
+            .0
+            .checked_mul(conservative_price)
+            .ok_or(LedgerError::ArithmeticOverflow(
+                "notional contract risk exposure",
+            ))?;
+        let limit_changed = order.limit_price != Some(limit_price);
         order.limit_price = Some(limit_price);
         order.reservation.notional_contract = Some(NotionalFillContract {
             requested_notional,
@@ -207,6 +230,10 @@ impl AccountLedger {
             approved_filled_quantity: order.filled_qty,
             approved_filled_notional: Decimal::ZERO,
         });
+        if limit_changed {
+            self.rebuild_cached_view();
+            self.dirty = true;
+        }
         Ok(())
     }
 

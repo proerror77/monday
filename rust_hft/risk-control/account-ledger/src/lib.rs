@@ -16,6 +16,7 @@ mod settlement;
 mod transitions;
 pub mod types;
 pub mod view;
+mod view_builder;
 
 pub use action::{LedgerAction, LedgerTransition, LedgerTransitionKind, RejectionOrigin};
 pub use ledger::AccountLedger;

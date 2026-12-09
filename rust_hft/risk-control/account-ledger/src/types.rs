@@ -233,6 +233,11 @@ impl LedgerReservation {
                     (price, price)
                 }
                 OrderType::Market => {
+                    if intent.price.is_some() {
+                        return Err(LedgerError::InvalidOrderIntent(
+                            "market order must not specify a limit price",
+                        ));
+                    }
                     let reference = envelope.price_reference.as_ref().ok_or(
                         LedgerError::InvalidOrderIntent(
                             "market order reservation requires an admitted price_reference",
@@ -276,6 +281,14 @@ impl LedgerReservation {
                     (gross_price, bound)
                 }
             };
+
+        intent
+            .quantity
+            .0
+            .checked_mul(unit_price.0)
+            .ok_or(LedgerError::ArithmeticOverflow(
+                "order reservation notional",
+            ))?;
 
         let reservation = Self {
             unit_price,

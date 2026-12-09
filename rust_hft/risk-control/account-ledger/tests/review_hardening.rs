@@ -617,3 +617,545 @@ fn state_digest_distinguishes_order_side_limit_price_tif_and_pending_exposures()
         "Pending risk exposures must affect state_digest() even when open_orders is empty"
     );
 }
+
+fn make_reduce_only_envelope(
+    cid: &str,
+    symbol: &str,
+    side: Side,
+    qty: &str,
+    price: &str,
+) -> OrderIntentEnvelope {
+    let mut lifecycle = OrderIntentLifecycle::new(1_000, 10_000_000);
+    lifecycle.reduce_only = true;
+    OrderIntentEnvelope::new(
+        OrderIntent::crypto_spot(
+            OrderIntentSpec {
+                symbol: Symbol::new(symbol),
+                side,
+                quantity: Quantity(dec(qty)),
+                order_type: OrderType::Limit,
+                price: Some(Price(dec(price))),
+                time_in_force: TimeInForce::GTC,
+                strategy_id: "strat-hardening".to_string(),
+            },
+            None,
+        ),
+        lifecycle,
+    )
+    .with_client_order_id(cid)
+}
+
+fn make_market_envelope_with_price(
+    cid: &str,
+    symbol: &str,
+    side: Side,
+    qty: &str,
+    ref_price: &str,
+    intent_price: Option<Price>,
+) -> OrderIntentEnvelope {
+    let mut lifecycle = OrderIntentLifecycle::new(1_000, 10_000_000);
+    lifecycle.max_slippage_bps = Some(100);
+    let mut env = OrderIntentEnvelope::new(
+        OrderIntent::crypto_spot(
+            OrderIntentSpec {
+                symbol: Symbol::new(symbol),
+                side,
+                quantity: Quantity(dec(qty)),
+                order_type: OrderType::Market,
+                price: intent_price,
+                time_in_force: TimeInForce::IOC,
+                strategy_id: "strat-hardening".to_string(),
+            },
+            Some(VenueId::BYBIT_LINEAR),
+        ),
+        lifecycle,
+    )
+    .with_client_order_id(cid);
+    env.price_reference = Some(ports::ExecutionPriceReference {
+        venue: VenueId::BYBIT_LINEAR,
+        symbol: Symbol::new(symbol),
+        side,
+        price: Price(dec(ref_price)),
+        book_sequence: 1,
+        received_at: hft_core::LocalReceiveTimestamp::new(1_000),
+    });
+    env
+}
+
+fn open_long_position(
+    ledger: &mut AccountLedger,
+    cid: &str,
+    oid: &str,
+    sym: &str,
+    qty: &str,
+    px: &str,
+) {
+    ledger
+        .apply(LedgerAction::SubmitOrder {
+            envelope: make_limit_envelope(
+                cid,
+                sym,
+                Side::Buy,
+                qty,
+                px,
+                TimeInForce::GTC,
+                (None, None),
+            ),
+            timestamp_us: 100,
+        })
+        .unwrap();
+    ledger
+        .apply(LedgerAction::AckOrder {
+            order_id: OrderId(oid.into()),
+            client_order_id: Some(cid.into()),
+            account_id: None,
+            venue: None,
+            symbol: Symbol::new(sym),
+            side: Side::Buy,
+            quantity: Quantity(dec(qty)),
+            requested_price: Some(Price(dec(px))),
+            strategy_id: "strat-hardening".into(),
+            is_venue_ack: true,
+            timestamp_us: 110,
+        })
+        .unwrap();
+    ledger
+        .apply(LedgerAction::ApplyFill {
+            order_id: OrderId(oid.into()),
+            fill_id: format!("fill-{oid}"),
+            price: Price(dec(px)),
+            quantity: Quantity(dec(qty)),
+            timestamp_us: 120,
+        })
+        .unwrap();
+}
+
+#[test]
+fn reduce_only_rejects_overlapping_reservations_partial_fill_race_and_fill_time_flip() {
+    let mut ledger = AccountLedger::with_cash_balance(dec("50000"));
+
+    // Repro 1a: +2.0 ETHUSDT long -> simultaneous reduce_only Sell 1.5 + Sell 1.5 rejected on #2
+    open_long_position(
+        &mut ledger,
+        "open-eth",
+        "ord-open-eth",
+        "ETHUSDT",
+        "2",
+        "3000",
+    );
+    ledger
+        .apply(LedgerAction::SubmitOrder {
+            envelope: make_reduce_only_envelope("ro-1", "ETHUSDT", Side::Sell, "1.5", "3050"),
+            timestamp_us: 200,
+        })
+        .unwrap();
+    let seq_after_ro1 = ledger.sequence();
+    let err = ledger
+        .apply(LedgerAction::SubmitOrder {
+            envelope: make_reduce_only_envelope("ro-2", "ETHUSDT", Side::Sell, "1.5", "3050"),
+            timestamp_us: 210,
+        })
+        .unwrap_err();
+    assert!(matches!(err, LedgerError::ReduceOnlyRejected { .. }));
+    assert_eq!(ledger.sequence(), seq_after_ro1);
+
+    // Remaining headroom is 0.5 -> Sell 0.5 succeeds (1.5 + 0.5 == 2.0)
+    ledger
+        .apply(LedgerAction::SubmitOrder {
+            envelope: make_reduce_only_envelope("ro-2b", "ETHUSDT", Side::Sell, "0.5", "3050"),
+            timestamp_us: 220,
+        })
+        .unwrap();
+    ledger
+        .apply(LedgerAction::AckOrder {
+            order_id: OrderId("ord-ro-2b".into()),
+            client_order_id: Some("ro-2b".into()),
+            account_id: None,
+            venue: None,
+            symbol: Symbol::new("ETHUSDT"),
+            side: Side::Sell,
+            quantity: Quantity(dec("0.5")),
+            requested_price: Some(Price(dec("3050"))),
+            strategy_id: "strat-hardening".into(),
+            is_venue_ack: true,
+            timestamp_us: 225,
+        })
+        .unwrap();
+
+    // Unproven cancel keeps awaiting_final_readback=true -> STILL counts toward reduce_only cap!
+    ledger
+        .apply(LedgerAction::CancelOrder {
+            order_id: OrderId("ord-ro-2b".into()),
+            final_venue_proof: false,
+            timestamp_us: 230,
+        })
+        .unwrap();
+    assert!(matches!(
+        ledger.apply(LedgerAction::SubmitOrder {
+            envelope: make_reduce_only_envelope("ro-3", "ETHUSDT", Side::Sell, "0.5", "3050"),
+            timestamp_us: 240,
+        }),
+        Err(LedgerError::ReduceOnlyRejected { .. })
+    ));
+
+    // Repro 1b: +2.0 BTCUSDT long -> ro-p1 Sell 2.0 partial fill 0.5 (pos=+1.5, rem=1.5) -> ro-p2 Sell 1.5 rejected
+    open_long_position(
+        &mut ledger,
+        "open-btc",
+        "ord-open-btc",
+        "BTCUSDT",
+        "2",
+        "50000",
+    );
+    ledger
+        .apply(LedgerAction::SubmitOrder {
+            envelope: make_reduce_only_envelope("ro-p1", "BTCUSDT", Side::Sell, "2", "50100"),
+            timestamp_us: 300,
+        })
+        .unwrap();
+    ledger
+        .apply(LedgerAction::AckOrder {
+            order_id: OrderId("ord-ro-p1".into()),
+            client_order_id: Some("ro-p1".into()),
+            account_id: None,
+            venue: None,
+            symbol: Symbol::new("BTCUSDT"),
+            side: Side::Sell,
+            quantity: Quantity(dec("2")),
+            requested_price: Some(Price(dec("50100"))),
+            strategy_id: "strat-hardening".into(),
+            is_venue_ack: true,
+            timestamp_us: 310,
+        })
+        .unwrap();
+    ledger
+        .apply(LedgerAction::ApplyFill {
+            order_id: OrderId("ord-ro-p1".into()),
+            fill_id: "f-p1".into(),
+            price: Price(dec("50100")),
+            quantity: Quantity(dec("0.5")),
+            timestamp_us: 320,
+        })
+        .unwrap();
+    assert!(matches!(
+        ledger.apply(LedgerAction::SubmitOrder {
+            envelope: make_reduce_only_envelope("ro-p2", "BTCUSDT", Side::Sell, "1.5", "50100"),
+            timestamp_us: 330,
+        }),
+        Err(LedgerError::ReduceOnlyRejected { .. })
+    ));
+
+    // ModifyOrder on ro-p1 shrinking total qty 2.0 -> 1.5 (remaining 1.0) excludes itself and succeeds
+    ledger
+        .apply(LedgerAction::ModifyOrder {
+            order_id: OrderId("ord-ro-p1".into()),
+            new_quantity: Some(Quantity(dec("1.5"))),
+            new_price: None,
+            timestamp_us: 340,
+        })
+        .unwrap();
+    // Now 0.5 headroom exists on BTCUSDT (pos=1.5, ro-p1 rem=1.0)
+    ledger
+        .apply(LedgerAction::SubmitOrder {
+            envelope: make_reduce_only_envelope("ro-p3", "BTCUSDT", Side::Sell, "0.5", "50100"),
+            timestamp_us: 350,
+        })
+        .unwrap();
+
+    // Fill-time reduce_only flip guard: regular order reduces SOLUSDT +2.0 -> +0.5 while ro-sol Sell 2.0 rests
+    open_long_position(
+        &mut ledger,
+        "open-sol",
+        "ord-open-sol",
+        "SOLUSDT",
+        "2",
+        "100",
+    );
+    ledger
+        .apply(LedgerAction::SubmitOrder {
+            envelope: make_reduce_only_envelope("ro-sol", "SOLUSDT", Side::Sell, "2", "105"),
+            timestamp_us: 400,
+        })
+        .unwrap();
+    ledger
+        .apply(LedgerAction::AckOrder {
+            order_id: OrderId("ord-ro-sol".into()),
+            client_order_id: Some("ro-sol".into()),
+            account_id: None,
+            venue: None,
+            symbol: Symbol::new("SOLUSDT"),
+            side: Side::Sell,
+            quantity: Quantity(dec("2")),
+            requested_price: Some(Price(dec("105"))),
+            strategy_id: "strat-hardening".into(),
+            is_venue_ack: true,
+            timestamp_us: 410,
+        })
+        .unwrap();
+
+    // Regular Sell 1.5 shrinks SOLUSDT long from +2.0 to +0.5
+    ledger
+        .apply(LedgerAction::SubmitOrder {
+            envelope: make_limit_envelope(
+                "reg-sell",
+                "SOLUSDT",
+                Side::Sell,
+                "1.5",
+                "105",
+                TimeInForce::GTC,
+                (None, None),
+            ),
+            timestamp_us: 420,
+        })
+        .unwrap();
+    ledger
+        .apply(LedgerAction::AckOrder {
+            order_id: OrderId("ord-reg-sell".into()),
+            client_order_id: Some("reg-sell".into()),
+            account_id: None,
+            venue: None,
+            symbol: Symbol::new("SOLUSDT"),
+            side: Side::Sell,
+            quantity: Quantity(dec("1.5")),
+            requested_price: Some(Price(dec("105"))),
+            strategy_id: "strat-hardening".into(),
+            is_venue_ack: true,
+            timestamp_us: 430,
+        })
+        .unwrap();
+    ledger
+        .apply(LedgerAction::ApplyFill {
+            order_id: OrderId("ord-reg-sell".into()),
+            fill_id: "f-reg".into(),
+            price: Price(dec("105")),
+            quantity: Quantity(dec("1.5")),
+            timestamp_us: 440,
+        })
+        .unwrap();
+
+    // Now a fill of 2.0 on ro-sol would flip +0.5 -> -1.5 -> MUST fail closed with ReconciliationRequired!
+    let seq_before_flip = ledger.sequence();
+    let cash_before_flip = ledger.view().account().cash_balance;
+    let err = ledger
+        .apply(LedgerAction::ApplyFill {
+            order_id: OrderId("ord-ro-sol".into()),
+            fill_id: "f-flip".into(),
+            price: Price(dec("105")),
+            quantity: Quantity(dec("2")),
+            timestamp_us: 450,
+        })
+        .unwrap_err();
+    assert!(matches!(err, LedgerError::ReconciliationRequired { .. }));
+    assert!(ledger.view().reconciliation().recovery_required);
+    assert_eq!(ledger.sequence(), seq_before_flip);
+    assert_eq!(ledger.view().account().cash_balance, cash_before_flip);
+    assert_eq!(
+        ledger
+            .view()
+            .position(&Symbol::new("SOLUSDT"))
+            .unwrap()
+            .quantity,
+        dec("0.5")
+    );
+}
+
+#[test]
+fn market_order_rejects_any_limit_price_including_decimal_max_and_negative() {
+    let mut ledger = AccountLedger::with_cash_balance(dec("10000"));
+    let initial_digest = ledger.view().state_digest();
+
+    for (cid, bad_price) in [
+        ("mkt-max", Price(Decimal::MAX)),
+        ("mkt-neg", Price(dec("-10"))),
+        ("mkt-pos", Price(dec("100"))),
+    ] {
+        let err = ledger
+            .apply(LedgerAction::SubmitOrder {
+                envelope: make_market_envelope_with_price(
+                    cid,
+                    "BTCUSDT",
+                    Side::Buy,
+                    "2",
+                    "100",
+                    Some(bad_price),
+                ),
+                timestamp_us: 1_000,
+            })
+            .unwrap_err();
+        assert!(matches!(err, LedgerError::InvalidOrderIntent(_)));
+        assert_eq!(ledger.sequence(), 0);
+        assert_eq!(ledger.view().ledger_sequence(), 0);
+        assert!(ledger.view().open_orders().is_empty());
+        assert!(ledger.order_by_client(cid).is_none());
+        assert_eq!(ledger.view().state_digest(), initial_digest);
+    }
+
+    // Limit order whose initial quantity * limit_price overflows Decimal also fails closed before mutation
+    let mut overflow_limit = make_limit_envelope(
+        "lim-overflow",
+        "BTCUSDT",
+        Side::Buy,
+        "2",
+        "100",
+        TimeInForce::GTC,
+        (None, None),
+    );
+    overflow_limit.intent.price = Some(Price(Decimal::MAX));
+    let err = ledger
+        .apply(LedgerAction::SubmitOrder {
+            envelope: overflow_limit,
+            timestamp_us: 1_100,
+        })
+        .unwrap_err();
+    assert!(matches!(err, LedgerError::ArithmeticOverflow(_)));
+    assert_eq!(ledger.sequence(), 0);
+    assert!(ledger.view().open_orders().is_empty());
+    assert!(ledger.order_by_client("lim-overflow").is_none());
+    assert_eq!(ledger.view().state_digest(), initial_digest);
+}
+
+#[test]
+fn register_notional_fill_contract_rejects_market_order_and_out_of_bound_price_keeping_view_synced()
+{
+    let mut ledger = AccountLedger::with_cash_balance(dec("10000"));
+
+    // 1. Bound Market BUY order (ref=100, slippage=100bps -> bound=101)
+    ledger
+        .apply(LedgerAction::SubmitOrder {
+            envelope: make_market_envelope_with_price(
+                "mkt-nc",
+                "BTCUSDT",
+                Side::Buy,
+                "1",
+                "100",
+                None,
+            ),
+            timestamp_us: 100,
+        })
+        .unwrap();
+    ledger
+        .apply(LedgerAction::AckOrder {
+            order_id: OrderId("ord-mkt-nc".into()),
+            client_order_id: Some("mkt-nc".into()),
+            account_id: None,
+            venue: Some(VenueId::BYBIT_LINEAR),
+            symbol: Symbol::new("BTCUSDT"),
+            side: Side::Buy,
+            quantity: Quantity(dec("1")),
+            requested_price: None,
+            strategy_id: "strat-hardening".into(),
+            is_venue_ack: true,
+            timestamp_us: 110,
+        })
+        .unwrap();
+    assert!(ledger.publish_snapshot_if_dirty());
+    assert!(!ledger.publish_snapshot_if_dirty());
+
+    for bad_price in [Price(dec("999999")), Price(dec("100"))] {
+        assert!(matches!(
+            ledger.register_notional_fill_contract(&OrderId("ord-mkt-nc".into()), bad_price),
+            Err(LedgerError::InvalidOrderIntent(_))
+        ));
+        let rec = ledger.order_by_id(&OrderId("ord-mkt-nc".into())).unwrap();
+        let view_ord = ledger
+            .view()
+            .open_order(&OrderId("ord-mkt-nc".into()))
+            .unwrap();
+        assert_eq!(rec.limit_price, None);
+        assert_eq!(view_ord.limit_price, None);
+        assert_eq!(
+            ledger.view().pending_risk_exposures()[0].notional,
+            dec("101")
+        );
+        assert!(!ledger.publish_snapshot_if_dirty());
+    }
+
+    // 2. Limit BUY order @ 100 rejects out-of-bound price 101 and keeps view synchronized
+    ledger
+        .apply(LedgerAction::SubmitOrder {
+            envelope: make_limit_envelope(
+                "lim-nc",
+                "ETHUSDT",
+                Side::Buy,
+                "1",
+                "100",
+                TimeInForce::GTC,
+                (None, Some(VenueId::BYBIT_LINEAR)),
+            ),
+            timestamp_us: 200,
+        })
+        .unwrap();
+    ledger
+        .apply(LedgerAction::AckOrder {
+            order_id: OrderId("ord-lim-nc".into()),
+            client_order_id: Some("lim-nc".into()),
+            account_id: None,
+            venue: Some(VenueId::BYBIT_LINEAR),
+            symbol: Symbol::new("ETHUSDT"),
+            side: Side::Buy,
+            quantity: Quantity(dec("1")),
+            requested_price: Some(Price(dec("100"))),
+            strategy_id: "strat-hardening".into(),
+            is_venue_ack: true,
+            timestamp_us: 210,
+        })
+        .unwrap();
+    assert!(matches!(
+        ledger.register_notional_fill_contract(&OrderId("ord-lim-nc".into()), Price(dec("101"))),
+        Err(LedgerError::InvalidOrderIntent(_))
+    ));
+    ledger
+        .register_notional_fill_contract(&OrderId("ord-lim-nc".into()), Price(dec("100")))
+        .unwrap();
+    assert_eq!(
+        ledger
+            .view()
+            .open_order(&OrderId("ord-lim-nc".into()))
+            .unwrap()
+            .limit_price,
+        Some(Price(dec("100")))
+    );
+}
+
+#[test]
+fn reconcile_readback_rejects_non_finite_and_negative_drawdown_metrics() {
+    let mut ledger = AccountLedger::with_account(
+        AccountId::from("acct:A"),
+        VenueId::BYBIT_LINEAR,
+        dec("1000"),
+        100,
+    );
+
+    let bad_cases = [
+        (f64::INFINITY, 0.0),
+        (f64::NEG_INFINITY, 0.0),
+        (f64::NAN, 0.0),
+        (-1.0, 0.0),
+        (0.0, f64::INFINITY),
+        (0.0, f64::NAN),
+        (0.0, -0.5),
+    ];
+
+    for (idx, (max_dd, cur_dd)) in bad_cases.into_iter().enumerate() {
+        let bad_readback = ports::AccountView {
+            account_id: Some(AccountId::from("acct:A")),
+            cash_balance: dec("1000"),
+            max_drawdown_pct: max_dd,
+            drawdown_pct: cur_dd,
+            ..ports::AccountView::default()
+        };
+        let err = ledger
+            .apply(LedgerAction::ReconcileSnapshot {
+                exchange_orders: vec![],
+                exchange_positions: None,
+                exchange_cash_balance: None,
+                exchange_account_readback: Some(bad_readback),
+                reconciled_at_us: 200 + idx as u64,
+            })
+            .unwrap_err();
+        assert!(matches!(err, LedgerError::InvalidReconciliationSnapshot(_)));
+        assert_eq!(ledger.sequence(), 0);
+        assert_eq!(ledger.view().account().max_drawdown_pct, 0.0);
+        assert_eq!(ledger.view().account().drawdown_pct, 0.0);
+    }
+}

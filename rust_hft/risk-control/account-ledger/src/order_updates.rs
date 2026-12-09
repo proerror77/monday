@@ -245,7 +245,14 @@ impl AccountLedger {
             .ok_or(LedgerError::ArithmeticOverflow("existing order notional"))?;
         let next_remaining = next_qty.0 - order.filled_qty.0;
         if order.reduce_only && next_remaining > Decimal::ZERO {
-            validate_reduce_only(&order.symbol, order.side, next_remaining, &self.positions)?;
+            validate_reduce_only(
+                &order.symbol,
+                order.side,
+                next_remaining,
+                &self.positions,
+                &self.orders,
+                Some(order.client_order_id.as_str()),
+            )?;
         }
         let next_conservative_price = new_price.map_or(old_price, |p| p.0.max(old_price));
         let next_notional = next_remaining

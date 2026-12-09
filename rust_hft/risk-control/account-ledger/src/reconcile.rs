@@ -332,6 +332,16 @@ impl AccountLedger {
                 ));
             }
         }
+        if !readback.max_drawdown_pct.is_finite() || readback.max_drawdown_pct < 0.0 {
+            return Err(LedgerError::InvalidReconciliationSnapshot(
+                "account readback max_drawdown_pct must be finite and non-negative".to_string(),
+            ));
+        }
+        if !readback.drawdown_pct.is_finite() || readback.drawdown_pct < 0.0 {
+            return Err(LedgerError::InvalidReconciliationSnapshot(
+                "account readback drawdown_pct must be finite and non-negative".to_string(),
+            ));
+        }
         for (key, attestation) in &readback.tokenized_securities_attestations {
             let Some(ref account_id) = readback.account_id else {
                 return Err(LedgerError::InvalidReconciliationSnapshot(

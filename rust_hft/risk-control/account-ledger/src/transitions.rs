@@ -47,6 +47,8 @@ impl AccountLedger {
                 envelope.intent.side,
                 envelope.intent.quantity.0,
                 &self.positions,
+                &self.orders,
+                None,
             )?;
         }
 
@@ -312,6 +314,14 @@ fn validate_ack_payload(
                 reason: "requested_price violates admitted execution_price_bound",
             });
         }
+        let max_price = price.0.max(order.reservation.observed_unit_price.0);
+        order
+            .remaining_qty
+            .0
+            .checked_mul(max_price)
+            .ok_or(LedgerError::ArithmeticOverflow(
+                "ack requested_price notional",
+            ))?;
     }
     Ok(())
 }
