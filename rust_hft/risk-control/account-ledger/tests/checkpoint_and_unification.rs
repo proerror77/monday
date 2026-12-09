@@ -6,7 +6,8 @@ use account_ledger::{
     LedgerTransitionKind,
 };
 use hft_core::{
-    AccountId, OrderId, OrderType, Price, Quantity, Side, Symbol, TimeInForce, VenueId,
+    AccountId, AssetClass, ComplianceContext, OrderId, OrderType, Price, ProductType, Quantity,
+    Side, Symbol, TimeInForce, VenueId,
 };
 use ports::{AccountView, OrderIntent, OrderIntentEnvelope, OrderIntentLifecycle, OrderIntentSpec};
 use rust_decimal::Decimal;
@@ -690,4 +691,110 @@ fn confirm_exchange_readback_increments_sequence_and_validate_checkpoint_enforce
         .unwrap();
     assert_eq!(released_again, 0);
     assert_eq!(ledger.sequence(), seq_before + 1);
+}
+
+#[test]
+fn ledger_read_view_exposes_open_and_retained_terminal_orders_without_clone() {
+    use ports::LedgerReadView;
+
+    let mut ledger = AccountLedger::with_cash_balance(dec("1000"));
+    let sym = Symbol::new("BTCUSDT");
+    let oid = OrderId("ord-lrv-1".into());
+    let mut env = OrderIntentEnvelope::new(
+        OrderIntent {
+            symbol: sym.clone(),
+            asset_class: AssetClass::Crypto,
+            product_type: ProductType::Perp,
+            compliance_context: ComplianceContext::default(),
+            side: Side::Buy,
+            quantity: Quantity(dec("1")),
+            order_type: OrderType::Limit,
+            price: Some(Price(dec("100"))),
+            time_in_force: TimeInForce::PostOnly,
+            strategy_id: "strategy-b-v2".into(),
+            target_venue: Some(VenueId::BYBIT_LINEAR),
+        },
+        OrderIntentLifecycle::new(1, u64::MAX),
+    );
+    env.client_order_id = "cid-lrv-1".into();
+    ledger
+        .apply(LedgerAction::SubmitOrder {
+            envelope: env,
+            timestamp_us: 1,
+        })
+        .unwrap();
+
+    // PendingNew: open in both AccountLedger and LedgerView, order_id unbound.
+    assert!(LedgerReadView::has_open_order_for_symbol(&ledger, &sym));
+    assert!(LedgerReadView::has_open_order_for_strategy_symbol(
+        &ledger,
+        "strategy-b-v2",
+        &sym
+    ));
+    assert!(!LedgerReadView::has_open_order_for_strategy_symbol(
+        &ledger,
+        "other-strategy",
+        &sym
+    ));
+    assert!(LedgerReadView::order_id_for_client(&ledger, "cid-lrv-1").is_none());
+    assert_eq!(LedgerReadView::equity(&ledger), dec("1000"));
+
+    // Ack binds client_order_id -> order_id.
+    ledger
+        .apply(LedgerAction::AckOrder {
+            order_id: oid.clone(),
+            client_order_id: Some("cid-lrv-1".into()),
+            account_id: None,
+            venue: Some(VenueId::BYBIT_LINEAR),
+            symbol: sym.clone(),
+            side: Side::Buy,
+            quantity: Quantity(dec("1")),
+            requested_price: Some(Price(dec("100"))),
+            strategy_id: "strategy-b-v2".into(),
+            is_venue_ack: true,
+            timestamp_us: 2,
+        })
+        .unwrap();
+    assert_eq!(
+        LedgerReadView::order_id_for_client(&ledger, "cid-lrv-1"),
+        Some(&oid)
+    );
+    let open_summary = LedgerReadView::order_info_by_id(&ledger, &oid).expect("open summary");
+    assert_eq!(open_summary.client_order_id, Some("cid-lrv-1"));
+    assert_eq!(open_summary.strategy_id, "strategy-b-v2");
+    assert_eq!(open_summary.side, Side::Buy);
+    assert_eq!(open_summary.tif, TimeInForce::PostOnly);
+    assert!(!open_summary.reduce_only);
+    assert!(open_summary.is_open);
+
+    // LedgerView snapshot also implements LedgerReadView consistently for open state.
+    let view = ledger.view();
+    assert_eq!(
+        LedgerReadView::order_id_for_client(view, "cid-lrv-1"),
+        Some(&oid)
+    );
+    assert!(LedgerReadView::has_open_order_for_strategy_symbol(
+        view,
+        "strategy-b-v2",
+        &sym
+    ));
+
+    // Full fill transitions order to terminal Filled; AccountLedger retains order_info_by_id
+    // for OrderCompleted/Fill correlation while has_open_order_for_symbol becomes false.
+    ledger
+        .apply(LedgerAction::ApplyFill {
+            order_id: oid.clone(),
+            fill_id: "fill-lrv-1".into(),
+            price: Price(dec("100")),
+            quantity: Quantity(dec("1")),
+            timestamp_us: 3,
+        })
+        .unwrap();
+    assert_eq!(LedgerReadView::position_qty(&ledger, &sym), dec("1"));
+    assert!(!LedgerReadView::has_open_order_for_symbol(&ledger, &sym));
+    let terminal_summary =
+        LedgerReadView::order_info_by_id(&ledger, &oid).expect("retained terminal summary");
+    assert_eq!(terminal_summary.client_order_id, Some("cid-lrv-1"));
+    assert!(!terminal_summary.is_open);
+    assert_eq!(LedgerReadView::equity(&ledger), dec("1000"));
 }

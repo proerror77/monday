@@ -123,8 +123,9 @@ impl Engine {
                 if let Some(risk_manager) = &mut self.risk_manager {
                     risk_manager.on_unsent_intent_rejection(reason, *timestamp);
                 }
+                let ledger: &dyn ports::LedgerReadView = &self.account_ledger;
                 for strategy in &mut self.strategies {
-                    strategy.observe_unsent_intent_rejection(&order_id.0);
+                    strategy.observe_unsent_intent_rejection_with_ledger(&order_id.0, ledger);
                 }
                 return Ok(());
             }
@@ -455,9 +456,9 @@ impl Engine {
                 }
             }
             if !self.strategies.is_empty() {
-                let account = self.account_ledger.account_view();
+                let ledger: &dyn ports::LedgerReadView = &self.account_ledger;
                 for (strategy_idx, strategy) in self.strategies.iter_mut().enumerate() {
-                    strategy.observe_execution_state(event, account);
+                    strategy.observe_execution_state_with_ledger(event, ledger);
                     let cancels = strategy.drain_cancel_requests();
                     if !cancels.is_empty() {
                         strategy_cancels.push((strategy_idx, cancels));

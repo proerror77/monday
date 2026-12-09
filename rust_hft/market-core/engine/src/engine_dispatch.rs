@@ -53,8 +53,6 @@ impl Engine {
         &mut self,
         result: &mut EngineTickResult,
     ) -> Result<(), HftError> {
-        let account_view = self.get_account_view();
-
         // 處理所有待處理的市場事件（包括真實的 Bar 事件）
         let mut events_to_process = std::mem::take(&mut self.pending_market_events);
 
@@ -127,6 +125,8 @@ impl Engine {
             // 使用策略實例 ID（而不是類型名稱）進行事件過濾
             // strategy_instance_ids 與 strategies Vec 順序對應
             let strategy_account_mapping = &self.strategy_account_mapping;
+            let ledger: &dyn ports::LedgerReadView = &self.account_ledger;
+            let account_view = ledger.account();
             let mut delivery_feedback = Vec::new();
             let mut strategy_cancels: Vec<(usize, Vec<hft_core::OrderId>)> = Vec::new();
 
@@ -192,7 +192,7 @@ impl Engine {
                 let mut intents = match (event, clock_timestamp) {
                     (Some(event), _) => {
                         let strategy_context = ports::StrategyContext {
-                            account: &account_view,
+                            account: account_view,
                             book: if strategy
                                 .clock_interval_micros()
                                 .is_some_and(|interval| interval > 0)
@@ -201,6 +201,7 @@ impl Engine {
                             } else {
                                 l2_book
                             },
+                            ledger: Some(ledger),
                         };
                         strategy.on_market_event_with_context(event, &strategy_context)
                     }
@@ -210,7 +211,7 @@ impl Engine {
                             .filter(|interval| *interval > 0)
                             .is_some_and(|interval| timestamp.is_multiple_of(interval)) =>
                     {
-                        strategy.on_clock(timestamp, &account_view)
+                        strategy.on_clock_with_ledger(timestamp, ledger)
                     }
                     (None, None) => Vec::new(),
                     (None, Some(_)) => Vec::new(),
@@ -398,10 +399,10 @@ impl Engine {
             match self.stats.trading_mode {
                 TradingMode::Paused => {
                     let before = intents_to_send.len();
-                    let account = self.get_account_view();
+                    let account = self.account_ledger.account_view();
                     intents_to_send.retain(|envelope| {
                         envelope.lifecycle.reduce_only
-                            && Self::is_valid_reduce_only_close(&envelope.intent, &account)
+                            && Self::is_valid_reduce_only_close(&envelope.intent, account)
                     });
                     let blocked = before.saturating_sub(intents_to_send.len());
                     if blocked > 0 {
@@ -497,6 +498,7 @@ impl Engine {
             // lifecycle, shared Risk, trading mode and queue admission. Only a
             // successful queue send is submission; all other paths are known
             // not submitted. No retry runs inside this notification.
+            let ledger: &dyn ports::LedgerReadView = &self.account_ledger;
             for (strategy_index, intent, client_order_id) in delivery_feedback {
                 let outcome = if enqueued_ids.contains(&client_order_id) {
                     ports::IntentSubmissionResult::Enqueued {
@@ -505,7 +507,8 @@ impl Engine {
                 } else {
                     ports::IntentSubmissionResult::NotSubmitted
                 };
-                self.strategies[strategy_index].observe_intent_submission(&intent, outcome);
+                self.strategies[strategy_index]
+                    .observe_intent_submission_with_ledger(&intent, outcome, ledger);
             }
 
             // 將複用緩衝歸還給引擎，保留已擴容容量
