@@ -11,6 +11,7 @@ use crate::seam_schema::{
     sanitize_key_fragment, DomainIndexEntry, DomainManifest, DomainName, ManifestIndex,
     MANIFEST_INDEX_SCHEMA_VERSION,
 };
+use crate::telemetry::monday_v2_rollup::ingest_execution_rollups_dir;
 use crate::SeamError;
 use chrono::{DateTime, Utc};
 use ed25519_dalek::VerifyingKey;
@@ -35,6 +36,7 @@ pub struct ExportConfig {
     pub collector_receipts_dir: Option<PathBuf>,
     pub host_health_dir: Option<PathBuf>,
     pub research_dir: Option<PathBuf>,
+    pub execution_rollups_dir: Option<PathBuf>,
     pub monday_commit: Option<String>,
     pub scope: String,
     pub generated_at: DateTime<Utc>,
@@ -77,6 +79,10 @@ pub fn export_manifests(cfg: &ExportConfig) -> Result<ExportSummary, SeamError> 
 
     if let Some(dir) = cfg.research_dir.as_deref() {
         ingest_research_dir(dir, &mut domains);
+    }
+
+    if let Some(dir) = cfg.execution_rollups_dir.as_deref() {
+        ingest_execution_rollups_dir(dir, &mut domains);
     }
 
     ensure_real_directory(&cfg.out_dir)?;
