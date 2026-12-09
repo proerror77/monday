@@ -594,3 +594,253 @@ fn engine_updates_lockfree_telemetry_and_streams_spsc_records() {
         TelemetryEventRecord::OrderCancel { order_id: id, .. } if id == "ord-telemetry-1"
     ));
 }
+
+struct AllExecEventRiskCounter(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl ports::RiskManager for AllExecEventRiskCounter {
+    fn review_envelopes_with_venue_specs(
+        &mut self,
+        envelopes: Vec<OrderIntentEnvelope>,
+        _context: ports::RiskReviewContext<'_>,
+        _venue_specs: &HashMap<VenueId, VenueSpec>,
+    ) -> Vec<OrderIntentEnvelope> {
+        envelopes
+    }
+    fn on_execution_event(&mut self, _event: &ExecutionEvent) {
+        self.0.fetch_add(1, Ordering::AcqRel);
+    }
+    fn emergency_stop(&mut self) -> Result<(), HftError> {
+        Ok(())
+    }
+    fn get_risk_metrics(&self) -> HashMap<String, Decimal> {
+        HashMap::new()
+    }
+    fn should_halt_trading(&self, _account: &AccountView) -> bool {
+        false
+    }
+    fn risk_metrics(&self) -> ports::RiskMetrics {
+        ports::RiskManager::risk_metrics(&AccountingEventCounter(Default::default()))
+    }
+}
+
+struct ObserveExecEventStrategy(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl ports::Strategy for ObserveExecEventStrategy {
+    fn on_market_event(
+        &mut self,
+        _event: &MarketEvent,
+        _account: &AccountView,
+    ) -> Vec<OrderIntent> {
+        Vec::new()
+    }
+    fn on_execution_event(
+        &mut self,
+        _event: &ExecutionEvent,
+        _account: &AccountView,
+    ) -> Vec<OrderIntent> {
+        Vec::new()
+    }
+    fn observe_execution_state(&mut self, _event: &ExecutionEvent, _account: &AccountView) {
+        self.0.fetch_add(1, Ordering::AcqRel);
+    }
+    fn name(&self) -> &str {
+        "observe-exec-counter"
+    }
+}
+
+#[test]
+fn quarantined_order_modified_on_terminal_order_does_not_leak_to_consumers() {
+    let mut engine = Engine::new(EngineConfig::default());
+    engine.set_account_ledger(AccountLedger::with_cash_balance(Decimal::from(10_000)));
+    let risk_seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let strat_seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    engine.register_risk_manager(AllExecEventRiskCounter(Arc::clone(&risk_seen)));
+    engine.register_strategy(ObserveExecEventStrategy(Arc::clone(&strat_seen)));
+
+    let order_id = hft_core::OrderId("term-mod-1".into());
+    let now = now_micros();
+    let envelope = OrderIntentEnvelope::new(
+        OrderIntent::crypto_spot(
+            ports::OrderIntentSpec {
+                symbol: Symbol::new("BTCUSDT"),
+                side: Side::Buy,
+                quantity: Quantity(Decimal::from(2)),
+                order_type: OrderType::Limit,
+                price: Some(Price(Decimal::from(100))),
+                time_in_force: hft_core::TimeInForce::GTC,
+                strategy_id: "observe-exec-counter".into(),
+            },
+            Some(VenueId::BINANCE),
+        ),
+        OrderIntentLifecycle::new(now, u64::MAX),
+    )
+    .with_client_order_id("cid-term-mod-1")
+    .with_account_id(AccountId("acct-1".into()));
+    engine
+        .account_ledger
+        .apply(LedgerAction::SubmitOrder {
+            envelope,
+            timestamp_us: now,
+        })
+        .unwrap();
+    engine
+        .handle_execution_event(&ExecutionEvent::OrderNew {
+            order_id: order_id.clone(),
+            client_order_id: Some("cid-term-mod-1".into()),
+            account_id: Some(AccountId("acct-1".into())),
+            symbol: Symbol::new("BTCUSDT"),
+            side: Side::Buy,
+            quantity: Quantity(Decimal::from(2)),
+            requested_price: Some(Price(Decimal::from(100))),
+            arrival_price: Some(Price(Decimal::from(100))),
+            timestamp: now + 1,
+            venue: Some(VenueId::BINANCE),
+            strategy_id: "observe-exec-counter".into(),
+        })
+        .unwrap();
+    engine
+        .handle_execution_event(&ExecutionEvent::OrderCanceled {
+            order_id: order_id.clone(),
+            timestamp: now + 2,
+        })
+        .unwrap();
+
+    let mut broadcasts = engine.subscribe_execution_events();
+    let risk_before = risk_seen.load(Ordering::Acquire);
+    let strat_before = strat_seen.load(Ordering::Acquire);
+
+    // Case 1A: OrderModified targeting a terminal (Canceled) order must be quarantined with zero leak.
+    engine
+        .handle_execution_event(&ExecutionEvent::OrderModified {
+            order_id: order_id.clone(),
+            new_quantity: Some(Quantity(Decimal::from(1))),
+            new_price: Some(Price(Decimal::from(90))),
+            timestamp: now + 3,
+        })
+        .unwrap();
+
+    assert!(engine.reconciliation_halted());
+    assert_eq!(engine.trading_mode(), TradingMode::Paused);
+    assert_eq!(engine.account_ledger().reconciliation_exceptions().len(), 1);
+    let stored = engine.account_ledger().order_by_id(&order_id).unwrap();
+    assert_eq!(stored.original_qty, Quantity(Decimal::from(2)));
+    assert_eq!(stored.limit_price, Some(Price(Decimal::from(100))));
+    assert_eq!(stored.state, LedgerOrderState::Canceled);
+    assert!(
+        broadcasts.try_recv().is_err(),
+        "quarantined OrderModified on terminal order must not broadcast to exec_event_tx"
+    );
+    assert_eq!(
+        risk_seen.load(Ordering::Acquire),
+        risk_before,
+        "quarantined OrderModified on terminal order must not leak to RiskManager"
+    );
+    assert_eq!(
+        strat_seen.load(Ordering::Acquire),
+        strat_before,
+        "quarantined OrderModified on terminal order must not leak to Strategy"
+    );
+}
+
+#[test]
+fn quarantined_order_modified_with_invalid_qty_or_price_does_not_leak_to_consumers() {
+    for (new_quantity, new_price) in [
+        (Some(Quantity(Decimal::from(2))), None), // below filled_qty=5
+        (Some(Quantity(Decimal::ZERO)), None),    // non-positive qty
+        (None, Some(Price(Decimal::ZERO))),       // non-positive price
+    ] {
+        let mut engine = Engine::new(EngineConfig::default());
+        engine.set_account_ledger(AccountLedger::with_cash_balance(Decimal::from(10_000)));
+        let risk_seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let strat_seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        engine.register_risk_manager(AllExecEventRiskCounter(Arc::clone(&risk_seen)));
+        engine.register_strategy(ObserveExecEventStrategy(Arc::clone(&strat_seen)));
+
+        let order_id = hft_core::OrderId("part-mod-1".into());
+        let now = now_micros();
+        let envelope = OrderIntentEnvelope::new(
+            OrderIntent::crypto_spot(
+                ports::OrderIntentSpec {
+                    symbol: Symbol::new("BTCUSDT"),
+                    side: Side::Buy,
+                    quantity: Quantity(Decimal::from(10)),
+                    order_type: OrderType::Limit,
+                    price: Some(Price(Decimal::from(100))),
+                    time_in_force: hft_core::TimeInForce::GTC,
+                    strategy_id: "observe-exec-counter".into(),
+                },
+                Some(VenueId::BINANCE),
+            ),
+            OrderIntentLifecycle::new(now, u64::MAX),
+        )
+        .with_client_order_id("cid-part-mod-1")
+        .with_account_id(AccountId("acct-1".into()));
+        engine
+            .account_ledger
+            .apply(LedgerAction::SubmitOrder {
+                envelope,
+                timestamp_us: now,
+            })
+            .unwrap();
+        engine
+            .handle_execution_event(&ExecutionEvent::OrderNew {
+                order_id: order_id.clone(),
+                client_order_id: Some("cid-part-mod-1".into()),
+                account_id: Some(AccountId("acct-1".into())),
+                symbol: Symbol::new("BTCUSDT"),
+                side: Side::Buy,
+                quantity: Quantity(Decimal::from(10)),
+                requested_price: Some(Price(Decimal::from(100))),
+                arrival_price: Some(Price(Decimal::from(100))),
+                timestamp: now + 1,
+                venue: Some(VenueId::BINANCE),
+                strategy_id: "observe-exec-counter".into(),
+            })
+            .unwrap();
+        engine
+            .handle_execution_event(&ExecutionEvent::Fill {
+                order_id: order_id.clone(),
+                price: Price(Decimal::from(100)),
+                quantity: Quantity(Decimal::from(5)),
+                timestamp: now + 2,
+                fill_id: "part-fill-1".into(),
+            })
+            .unwrap();
+
+        let mut broadcasts = engine.subscribe_execution_events();
+        let risk_before = risk_seen.load(Ordering::Acquire);
+        let strat_before = strat_seen.load(Ordering::Acquire);
+
+        // Case 1B: invalid OrderModified must quarantine without mutating ledger or leaking.
+        engine
+            .handle_execution_event(&ExecutionEvent::OrderModified {
+                order_id: order_id.clone(),
+                new_quantity,
+                new_price,
+                timestamp: now + 3,
+            })
+            .unwrap();
+
+        assert!(engine.reconciliation_halted());
+        assert_eq!(engine.trading_mode(), TradingMode::Paused);
+        assert_eq!(engine.account_ledger().reconciliation_exceptions().len(), 1);
+        let stored = engine.account_ledger().order_by_id(&order_id).unwrap();
+        assert_eq!(stored.original_qty, Quantity(Decimal::from(10)));
+        assert_eq!(stored.filled_qty, Quantity(Decimal::from(5)));
+        assert_eq!(stored.limit_price, Some(Price(Decimal::from(100))));
+        assert!(
+            broadcasts.try_recv().is_err(),
+            "quarantined invalid OrderModified must not broadcast to exec_event_tx"
+        );
+        assert_eq!(
+            risk_seen.load(Ordering::Acquire),
+            risk_before,
+            "quarantined invalid OrderModified must not leak to RiskManager"
+        );
+        assert_eq!(
+            strat_seen.load(Ordering::Acquire),
+            strat_before,
+            "quarantined invalid OrderModified must not leak to Strategy"
+        );
+    }
+}

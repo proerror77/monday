@@ -57,6 +57,17 @@ impl AccountLedger {
         let mut release_clients: Vec<String> = Vec::new();
 
         for (client_id, order) in &self.orders {
+            if order.state == LedgerOrderState::PendingNew && order.order_id.is_none() {
+                mismatch_count = mismatch_count.saturating_add(1);
+                new_exceptions.push(ReconciliationException {
+                    order_id: None,
+                    reason: format!(
+                        "reconcile: queued PendingNew intent '{client_id}' lacks exchange binding"
+                    ),
+                    event: None,
+                });
+                continue;
+            }
             let matched = order
                 .order_id
                 .as_ref()
@@ -65,27 +76,17 @@ impl AccountLedger {
                     order
                         .client_order_id_opt()
                         .and_then(|cid| exchange_by_client_id.get(cid).copied())
+                        .filter(|ex_order| {
+                            order.state.is_terminal()
+                                || order.order_id.as_ref() == Some(&ex_order.order_id)
+                                || order.venue_order_history.contains(&ex_order.order_id.0)
+                        })
                 });
             if let Some(ex_order) = matched {
                 matched_exchange_ids.insert(&ex_order.order_id);
             }
 
             if order.state.is_open() {
-                if order.state == LedgerOrderState::PendingNew
-                    && order.order_id.is_none()
-                    && matched.is_none()
-                {
-                    mismatch_count = mismatch_count.saturating_add(1);
-                    new_exceptions.push(ReconciliationException {
-                        order_id: None,
-                        reason: format!(
-                            "reconcile: queued PendingNew intent '{client_id}' lacks exchange binding"
-                        ),
-                        event: None,
-                    });
-                    continue;
-                }
-
                 match matched {
                     Some(ex_order) => {
                         if ex_order.symbol != order.symbol
@@ -157,27 +158,15 @@ impl AccountLedger {
             if matched_exchange_ids.contains(&ex_order.order_id) {
                 continue;
             }
-            let local_open = self
-                .order_id_to_client
-                .get(&ex_order.order_id)
-                .and_then(|cid| self.orders.get(cid))
-                .is_some_and(|ord| ord.state.is_open())
-                || ex_order
-                    .client_order_id
-                    .as_deref()
-                    .and_then(|cid| self.orders.get(cid))
-                    .is_some_and(|ord| !ord.external_client_id_absent && ord.state.is_open());
-            if !local_open {
-                mismatch_count = mismatch_count.saturating_add(1);
-                new_exceptions.push(ReconciliationException {
-                    order_id: Some(ex_order.order_id.clone()),
-                    reason: format!(
-                        "reconcile: exchange open order '{}' missing from local open orders",
-                        ex_order.order_id.0
-                    ),
-                    event: None,
-                });
-            }
+            mismatch_count = mismatch_count.saturating_add(1);
+            new_exceptions.push(ReconciliationException {
+                order_id: Some(ex_order.order_id.clone()),
+                reason: format!(
+                    "reconcile: exchange open order '{}' missing from local open orders",
+                    ex_order.order_id.0
+                ),
+                event: None,
+            });
         }
 
         if let Some(ref ex_positions) = input.exchange_positions {

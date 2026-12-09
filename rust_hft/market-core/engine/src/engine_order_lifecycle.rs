@@ -214,6 +214,13 @@ impl Engine {
         Ok(true)
     }
 
+    /// Records an unapproved venue modification against `AccountLedger`.
+    ///
+    /// Returns `Ok(true)` when the modification mutated live open order exposure in
+    /// `AccountLedger` (caller may forward to risk/strategy consumers), or `Ok(false)` when
+    /// the event was structurally invalid (e.g., terminal order, `new_qty < filled_qty`, or
+    /// non-positive price/qty) and quarantined without mutation (caller must return early
+    /// without broadcasting).
     pub(crate) fn apply_unapproved_modification(
         &mut self,
         event: &ExecutionEvent,
@@ -222,7 +229,7 @@ impl Engine {
         new_price: Option<hft_core::Price>,
         timestamp: Timestamp,
         reason: String,
-    ) -> Result<(), HftError> {
+    ) -> Result<bool, HftError> {
         if self
             .account_ledger
             .record_unapproved_venue_modification(
@@ -236,10 +243,10 @@ impl Engine {
             .is_err()
         {
             self.quarantine_execution_event(event, order_id, reason)?;
-        } else {
-            self.latch_reconciliation_halt();
+            return Ok(false);
         }
-        Ok(())
+        self.latch_reconciliation_halt();
+        Ok(true)
     }
 
     pub(crate) fn prune_ledger_terminal_orders(&mut self) {

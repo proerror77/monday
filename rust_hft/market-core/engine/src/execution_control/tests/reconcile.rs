@@ -1131,3 +1131,163 @@ async fn account_inspection_requests_balances_positions_and_recent_fills() {
     control.inspect_account().await.expect("inspect account");
     worker.await.expect("worker task");
 }
+
+#[tokio::test]
+async fn reconcile_false_flags_unbound_queued_pending_new_as_exchange_only() {
+    let mut engine = Engine::new(EngineConfig::default());
+    engine.set_account_ledger(AccountLedger::with_cash_balance(Decimal::from(10_000)));
+    let now = hft_core::now_micros();
+    let envelope = ports::OrderIntentEnvelope::new(
+        ports::OrderIntent::crypto_spot(
+            ports::OrderIntentSpec {
+                symbol: Symbol::new("BTCUSDT"),
+                side: Side::Buy,
+                quantity: Quantity(Decimal::ONE),
+                order_type: hft_core::OrderType::Limit,
+                price: Some(Price(Decimal::from(100))),
+                time_in_force: hft_core::TimeInForce::GTC,
+                strategy_id: "test".into(),
+            },
+            Some(VenueId::BINANCE),
+        ),
+        ports::OrderIntentLifecycle::new(now, u64::MAX),
+    )
+    .with_client_order_id("cid-unbound-queued")
+    .with_account_id(AccountId("binance-main".into()));
+    engine
+        .account_ledger
+        .apply(LedgerAction::SubmitOrder {
+            envelope,
+            timestamp_us: now,
+        })
+        .unwrap();
+    assert!(engine
+        .account_ledger()
+        .order_by_client("cid-unbound-queued")
+        .unwrap()
+        .order_id
+        .is_none());
+
+    let engine = Arc::new(Mutex::new(engine));
+    let (worker_tx, mut worker_rx) = mpsc::unbounded_channel();
+    let control = ExecutionControlHandle::new(engine, Some(worker_tx), true);
+    let worker = tokio::spawn(async move {
+        match worker_rx.recv().await.expect("reconcile command") {
+            ControlCommand::Reconcile { reply, .. } => reply
+                .send(WorkerReconcileSnapshot {
+                    clients: vec![crate::execution_worker::ClientReconcileSnapshot {
+                        client_index: 0,
+                        venue: Some(VenueId::BINANCE),
+                        account_id: Some(AccountId("binance-main".into())),
+                        open_orders: Ok(vec![ports::OpenOrder {
+                            order_id: OrderId("ex-unbound-1".into()),
+                            client_order_id: Some("cid-unbound-queued".into()),
+                            symbol: Symbol::new("BTCUSDT"),
+                            side: Side::Buy,
+                            order_type: hft_core::OrderType::Limit,
+                            original_quantity: Quantity(Decimal::ONE),
+                            remaining_quantity: Quantity(Decimal::ONE),
+                            filled_quantity: Quantity::zero(),
+                            price: Some(Price(Decimal::from(100))),
+                            status: OrderStatus::Accepted,
+                            created_at: 1,
+                            updated_at: 1,
+                        }]),
+                        balances: None,
+                        positions: None,
+                        recent_fills: None,
+                        ..Default::default()
+                    }],
+                })
+                .expect("send reconciliation"),
+            _ => panic!("unexpected control command"),
+        }
+    });
+
+    let report = control.reconcile(false).await.expect("reconcile");
+    assert!(report.complete);
+    assert!(
+        !report.healthy,
+        "unbound queued PendingNew must not reconcile cleanly against a live exchange order"
+    );
+    assert_eq!(
+        report.order_report.exchange_only,
+        vec![OrderId("ex-unbound-1".into())]
+    );
+    worker.await.expect("worker task");
+}
+
+#[tokio::test]
+async fn reconcile_true_flags_duplicate_or_ghost_exchange_order_sharing_client_id() {
+    let mut engine = Engine::new(EngineConfig::default());
+    engine.set_account_ledger(AccountLedger::with_cash_balance(Decimal::from(1_000)));
+    seed_admitted_open_order(
+        &mut engine,
+        SeedOrderSpec {
+            order_id: OrderId("ex-real".into()),
+            client_order_id: "cid-shared",
+            account_id: Some(AccountId("binance-main".into())),
+            venue: Some(VenueId::BINANCE),
+            symbol: Symbol::new("BTCUSDT"),
+            side: Side::Buy,
+            qty: Quantity(Decimal::ONE),
+            limit_price: Price(Decimal::from(100)),
+            strategy_id: "test",
+        },
+    );
+    let engine = Arc::new(Mutex::new(engine));
+    let (worker_tx, mut worker_rx) = mpsc::unbounded_channel();
+    let control = ExecutionControlHandle::new(engine, Some(worker_tx), true);
+    let worker = tokio::spawn(async move {
+        let make_order = |oid: &str| ports::OpenOrder {
+            order_id: OrderId(oid.into()),
+            client_order_id: Some("cid-shared".into()),
+            symbol: Symbol::new("BTCUSDT"),
+            side: Side::Buy,
+            order_type: hft_core::OrderType::Limit,
+            original_quantity: Quantity(Decimal::ONE),
+            remaining_quantity: Quantity(Decimal::ONE),
+            filled_quantity: Quantity::zero(),
+            price: Some(Price(Decimal::from(100))),
+            status: OrderStatus::Accepted,
+            created_at: 1,
+            updated_at: 1,
+        };
+        match worker_rx.recv().await.expect("reconcile command") {
+            ControlCommand::Reconcile { reply, .. } => reply
+                .send(WorkerReconcileSnapshot {
+                    clients: vec![crate::execution_worker::ClientReconcileSnapshot {
+                        client_index: 0,
+                        venue: Some(VenueId::BINANCE),
+                        account_id: Some(AccountId("binance-main".into())),
+                        open_orders: Ok(vec![make_order("ex-real"), make_order("ex-ghost")]),
+                        balances: Some(Ok(vec![balance(
+                            "USD",
+                            Decimal::from(1_000),
+                            Some(Decimal::from(1_000)),
+                        )])),
+                        positions: Some(Ok(Vec::new())),
+                        recent_fills: Some(Ok(Vec::new())),
+                        asset_inventory_capability: Some(
+                            ports::AssetInventoryCapability::PositionSnapshotRequired,
+                        ),
+                        ..Default::default()
+                    }],
+                })
+                .expect("send reconciliation"),
+            _ => panic!("unexpected control command"),
+        }
+    });
+
+    let report = control.reconcile(true).await.expect("reconcile");
+    assert!(report.complete);
+    assert!(
+        !report.healthy,
+        "duplicate/ghost exchange order sharing client_order_id must fail full reconcile(true)"
+    );
+    assert_eq!(
+        report.order_report.exchange_only,
+        vec![OrderId("ex-ghost".into())]
+    );
+    worker.await.expect("worker task");
+}

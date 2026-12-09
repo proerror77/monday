@@ -469,3 +469,225 @@ fn lazy_view_pointer_stability_and_cash_readback_actions() {
         .unwrap();
     assert_eq!(ledger.view().account().cash_balance, dec("750"));
 }
+
+#[test]
+fn reconcile_rejects_unbound_pending_new_and_duplicate_client_id_orders() {
+    use ports::{OpenOrder, OrderStatus};
+
+    // Case 2A: unbound PendingNew must fail both reconcile_open_orders_report and ReconcileSnapshot.
+    let mut ledger = AccountLedger::with_cash_balance(dec("1000"));
+    ledger
+        .apply(LedgerAction::SubmitOrder {
+            envelope: limit_envelope(
+                "cid-queued",
+                "BTCUSDT",
+                Side::Buy,
+                "1",
+                "100",
+                TimeInForce::GTC,
+                false,
+            ),
+            timestamp_us: 1,
+        })
+        .unwrap();
+    let ex_unbound = OpenOrder {
+        order_id: OrderId("ex-unbound".into()),
+        client_order_id: Some("cid-queued".into()),
+        symbol: Symbol::new("BTCUSDT"),
+        side: Side::Buy,
+        order_type: OrderType::Limit,
+        original_quantity: Quantity(dec("1")),
+        remaining_quantity: Quantity(dec("1")),
+        filled_quantity: Quantity::zero(),
+        price: Some(Price(dec("100"))),
+        status: OrderStatus::Accepted,
+        created_at: 1,
+        updated_at: 2,
+    };
+    let report = ledger.reconcile_open_orders_report(std::slice::from_ref(&ex_unbound));
+    assert_eq!(report.exchange_only, vec![OrderId("ex-unbound".into())]);
+    assert!(report.local_only.is_empty());
+
+    ledger.require_recovery();
+    let transition = ledger
+        .apply(LedgerAction::ReconcileSnapshot {
+            exchange_orders: vec![ex_unbound],
+            exchange_positions: None,
+            exchange_cash_balance: None,
+            exchange_account_readback: None,
+            reconciled_at_us: 10,
+        })
+        .unwrap();
+    assert!(matches!(
+        transition,
+        account_ledger::LedgerTransition::Committed {
+            kind: account_ledger::LedgerTransitionKind::Reconciled {
+                exchange_reconciled: false,
+                mismatch_count: 2,
+                ..
+            },
+            ..
+        }
+    ));
+    assert!(ledger.view().reconciliation().recovery_required);
+    assert!(!ledger.is_risk_ready());
+
+    // Case 2B: bound order + ghost exchange order sharing client_order_id (and venue_order_history 1-to-1 guard).
+    let mut bound_ledger = AccountLedger::with_cash_balance(dec("1000"));
+    bound_ledger
+        .apply(LedgerAction::SubmitOrder {
+            envelope: limit_envelope(
+                "cid-1",
+                "BTCUSDT",
+                Side::Buy,
+                "1",
+                "100",
+                TimeInForce::GTC,
+                false,
+            ),
+            timestamp_us: 1,
+        })
+        .unwrap();
+    bound_ledger
+        .apply(LedgerAction::AckOrder {
+            order_id: OrderId("ex-real".into()),
+            client_order_id: Some("cid-1".into()),
+            account_id: Some(AccountId("acct-1".into())),
+            venue: Some(VenueId::BYBIT_LINEAR),
+            symbol: Symbol::new("BTCUSDT"),
+            side: Side::Buy,
+            quantity: Quantity(dec("1")),
+            requested_price: Some(Price(dec("100"))),
+            strategy_id: "strat-a".into(),
+            is_venue_ack: true,
+            timestamp_us: 2,
+        })
+        .unwrap();
+    bound_ledger
+        .replace_venue_order_id(&OrderId("ex-real".into()), "ex-old-alias".into())
+        .unwrap();
+    bound_ledger
+        .replace_venue_order_id(&OrderId("ex-real".into()), "ex-current-alias".into())
+        .unwrap();
+    let make_ex = |oid: &str| OpenOrder {
+        order_id: OrderId(oid.into()),
+        client_order_id: Some("cid-1".into()),
+        symbol: Symbol::new("BTCUSDT"),
+        side: Side::Buy,
+        order_type: OrderType::Limit,
+        original_quantity: Quantity(dec("1")),
+        remaining_quantity: Quantity(dec("1")),
+        filled_quantity: Quantity::zero(),
+        price: Some(Price(dec("100"))),
+        status: OrderStatus::Accepted,
+        created_at: 1,
+        updated_at: 3,
+    };
+    // Ghost ID not in order_id or venue_order_history -> exchange_only.
+    let rep_ghost =
+        bound_ledger.reconcile_open_orders_report(&[make_ex("ex-real"), make_ex("ex-ghost")]);
+    assert_eq!(rep_ghost.exchange_only, vec![OrderId("ex-ghost".into())]);
+    // Historical alias alone matches 1-to-1 via venue_order_history.
+    let rep_hist_single = bound_ledger.reconcile_open_orders_report(&[make_ex("ex-old-alias")]);
+    assert!(rep_hist_single.exchange_only.is_empty());
+    assert!(rep_hist_single.local_only.is_empty());
+    // Simultaneous primary + historical alias violates 1-to-1 -> second pushed to exchange_only.
+    let rep_dup =
+        bound_ledger.reconcile_open_orders_report(&[make_ex("ex-real"), make_ex("ex-old-alias")]);
+    assert_eq!(rep_dup.exchange_only, vec![OrderId("ex-old-alias".into())]);
+}
+
+#[test]
+fn confirm_exchange_readback_increments_sequence_and_validate_checkpoint_enforces_qty_invariants() {
+    let mut ledger = AccountLedger::with_cash_balance(dec("1000"));
+    ledger
+        .apply(LedgerAction::SubmitOrder {
+            envelope: limit_envelope(
+                "cid-seq",
+                "BTCUSDT",
+                Side::Buy,
+                "1",
+                "100",
+                TimeInForce::GTC,
+                false,
+            ),
+            timestamp_us: 1,
+        })
+        .unwrap();
+    ledger
+        .apply(LedgerAction::AckOrder {
+            order_id: OrderId("ord-seq".into()),
+            client_order_id: Some("cid-seq".into()),
+            account_id: Some(AccountId("acct-1".into())),
+            venue: Some(VenueId::BYBIT_LINEAR),
+            symbol: Symbol::new("BTCUSDT"),
+            side: Side::Buy,
+            quantity: Quantity(dec("1")),
+            requested_price: Some(Price(dec("100"))),
+            strategy_id: "strat-a".into(),
+            is_venue_ack: true,
+            timestamp_us: 2,
+        })
+        .unwrap();
+    let valid_ckpt = ledger.export_checkpoint();
+
+    // P2-3a: remaining_qty mismatch must be rejected even when re-sealed.
+    let mut bad_rem = valid_ckpt.clone();
+    bad_rem.orders.get_mut("cid-seq").unwrap().remaining_qty = Quantity(dec("0.5"));
+    bad_rem = bad_rem.seal();
+    assert!(matches!(
+        AccountLedger::new().import_checkpoint(bad_rem),
+        Err(LedgerError::InvalidReconciliationSnapshot(_))
+    ));
+
+    // P2-3b: filled_qty > original_qty without notional_contract must be rejected even when re-sealed.
+    let mut bad_overfill = valid_ckpt.clone();
+    {
+        let ord = bad_overfill.orders.get_mut("cid-seq").unwrap();
+        ord.filled_qty = Quantity(dec("2"));
+        ord.remaining_qty = Quantity::zero();
+    }
+    bad_overfill = bad_overfill.seal();
+    assert!(matches!(
+        AccountLedger::new().import_checkpoint(bad_overfill),
+        Err(LedgerError::InvalidReconciliationSnapshot(_))
+    ));
+
+    // P2-3c: external_client_id_absent without bound order_id must be rejected even when re-sealed.
+    let mut bad_ext = valid_ckpt;
+    {
+        let ord = bad_ext.orders.get_mut("cid-seq").unwrap();
+        ord.order_id = None;
+        ord.state = account_ledger::LedgerOrderState::PendingNew;
+        ord.external_client_id_absent = true;
+    }
+    bad_ext = bad_ext.seal();
+    assert!(matches!(
+        AccountLedger::new().import_checkpoint(bad_ext),
+        Err(LedgerError::InvalidReconciliationSnapshot(_))
+    ));
+
+    // P2-1: confirm_exchange_readback increments ledger_sequence monotonically on state change.
+    ledger
+        .apply(LedgerAction::CancelOrder {
+            order_id: OrderId("ord-seq".into()),
+            final_venue_proof: false,
+            timestamp_us: 3,
+        })
+        .unwrap();
+    let seq_before = ledger.sequence();
+    let empty_oids = HashSet::new();
+    let empty_cids = HashSet::new();
+    let released = ledger
+        .confirm_exchange_readback(&empty_oids, &empty_cids, 100)
+        .unwrap();
+    assert_eq!(released, 1);
+    assert_eq!(ledger.sequence(), seq_before + 1);
+    assert_eq!(ledger.view().ledger_sequence(), seq_before + 1);
+    // Repeated no-op confirmation at identical timestamp does not advance sequence.
+    let released_again = ledger
+        .confirm_exchange_readback(&empty_oids, &empty_cids, 100)
+        .unwrap();
+    assert_eq!(released_again, 0);
+    assert_eq!(ledger.sequence(), seq_before + 1);
+}

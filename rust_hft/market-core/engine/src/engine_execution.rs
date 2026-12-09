@@ -382,14 +382,16 @@ impl Engine {
                             Ok(_) => {}
                             Err(err) => {
                                 warn!(%err, "venue order modification rejected; latching recovery");
-                                self.apply_unapproved_modification(
+                                if !self.apply_unapproved_modification(
                                     event,
                                     order_id,
                                     *new_quantity,
                                     *new_price,
                                     *timestamp,
                                     err.to_string(),
-                                )?;
+                                )? {
+                                    return Ok(());
+                                }
                             }
                         }
                     }
@@ -398,14 +400,16 @@ impl Engine {
                             %risk_err,
                             "venue order modification exceeded its admitted risk; reconciliation required"
                         );
-                        self.apply_unapproved_modification(
+                        if !self.apply_unapproved_modification(
                             event,
                             order_id,
                             *new_quantity,
                             *new_price,
                             *timestamp,
                             risk_err.to_string(),
-                        )?;
+                        )? {
+                            return Ok(());
+                        }
                     }
                 }
             }

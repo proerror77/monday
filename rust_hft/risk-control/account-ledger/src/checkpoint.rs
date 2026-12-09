@@ -199,7 +199,6 @@ impl AccountLedger {
             }
         }
 
-        let mut released = 0usize;
         let release_clients: Vec<String> = self
             .active_order_clients
             .iter()
@@ -210,6 +209,22 @@ impl AccountLedger {
             })
             .cloned()
             .collect();
+        let state_changed = !release_clients.is_empty()
+            || self.reconciliation.recovery_required
+            || !self.reconciliation.exchange_reconciled
+            || self.reconciliation.mismatch_count != 0
+            || self.reconciliation.last_reconciled_at_us != reconciled_at_us;
+        let next_seq = if state_changed {
+            Some(
+                self.ledger_sequence
+                    .checked_add(1)
+                    .ok_or(LedgerError::SequenceOverflow)?,
+            )
+        } else {
+            None
+        };
+
+        let mut released = 0usize;
         for cid in release_clients {
             if let Some(order) = self.orders.get_mut(&cid) {
                 order.reservation.awaiting_final_readback = false;
@@ -222,7 +237,10 @@ impl AccountLedger {
         self.reconciliation.exchange_reconciled = true;
         self.reconciliation.mismatch_count = 0;
         self.reconciliation.last_reconciled_at_us = reconciled_at_us;
-        self.invalidate_view(false);
+        if let Some(seq) = next_seq {
+            self.ledger_sequence = seq;
+            self.invalidate_view(false);
+        }
         Ok(released)
     }
 
@@ -244,16 +262,20 @@ impl AccountLedger {
                     ex_order.client_order_id.as_deref().and_then(|cid| {
                         self.orders
                             .get(cid)
-                            .filter(|ord| !ord.external_client_id_absent)
+                            .filter(|ord| {
+                                !ord.external_client_id_absent
+                                    && ord.order_id.is_some()
+                                    && (ord.order_id.as_ref() == Some(&ex_order.order_id)
+                                        || ord.venue_order_history.contains(&ex_order.order_id.0))
+                            })
                             .map(|ord| (cid, ord))
                     })
                 });
             if let Some((local_cid, local_order)) = local {
-                if !local_order.state.is_open() {
+                if !local_order.state.is_open() || !matched_local_clients.insert(local_cid) {
                     report.exchange_only.push(ex_order.order_id.clone());
                     continue;
                 }
-                matched_local_clients.insert(local_cid);
                 if ex_order.filled_quantity != local_order.filled_qty {
                     report.qty_mismatch.push(QuantityMismatch {
                         order_id: ex_order.order_id.clone(),
@@ -405,6 +427,26 @@ fn validate_checkpoint(checkpoint: &LedgerCheckpoint) -> Result<String, LedgerEr
         {
             return Err(LedgerError::InvalidReconciliationSnapshot(format!(
                 "checkpoint order '{key}' has invalid quantities"
+            )));
+        }
+        let expected_remaining = (order.original_qty.0 - order.filled_qty.0).max(Decimal::ZERO);
+        if order.remaining_qty.0 != expected_remaining {
+            return Err(LedgerError::InvalidReconciliationSnapshot(format!(
+                "checkpoint order '{key}' remaining_qty {} disagrees with original-filled {}",
+                order.remaining_qty.0, expected_remaining
+            )));
+        }
+        if order.reservation.notional_contract.is_none()
+            && order.filled_qty.0 > order.original_qty.0
+        {
+            return Err(LedgerError::InvalidReconciliationSnapshot(format!(
+                "checkpoint order '{key}' filled_qty {} exceeds original_qty {}",
+                order.filled_qty.0, order.original_qty.0
+            )));
+        }
+        if order.external_client_id_absent && order.order_id.is_none() {
+            return Err(LedgerError::InvalidReconciliationSnapshot(format!(
+                "checkpoint external order '{key}' must carry a bound order_id"
             )));
         }
         if let Some(ref oid) = order.order_id {

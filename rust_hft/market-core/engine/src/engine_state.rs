@@ -107,6 +107,7 @@ impl Engine {
                             .client_order_id
                             .as_deref()
                             .and_then(|cid| self.account_ledger.order_by_client(cid))
+                            .filter(|ord| !ord.external_client_id_absent && ord.order_id.is_some())
                     });
                 let identity_matches = local_order.is_none_or(|order| {
                     order.symbol == exchange_order.symbol
