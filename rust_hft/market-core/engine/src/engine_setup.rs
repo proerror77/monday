@@ -1,11 +1,12 @@
 use crate::dataflow::{self, EventConsumer};
 use crate::execution_queues::EngineQueues;
 use crate::execution_worker;
+use crate::feed_validity::{FeedTransitionOutcome, FeedValidityGate};
 use crate::latency_monitor::LatencyMonitor;
 use crate::rate_budget;
 use crate::telemetry::TelemetryEventProducer;
 use crate::{gcd, AccountLedger, Engine, PendingMarketEvent, PendingStrategyInput, TradingMode};
-use hft_core::{AccountId, HftError, HftResult, Timestamp, VenueId};
+use hft_core::{AccountId, HftError, HftResult, Symbol, Timestamp, VenueId, VenueSymbol};
 use ports::{ExecutionClient, Strategy, VenueSpec};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
@@ -17,6 +18,51 @@ impl Engine {
     /// Attach an optional wait-free SPSC producer for structured cold execution telemetry records.
     pub fn set_telemetry_event_producer(&mut self, producer: TelemetryEventProducer) {
         self.telemetry_event_tx = Some(producer);
+    }
+
+    /// Borrow the unified per-`(VenueId, Symbol)` market-feed validity gate.
+    #[inline]
+    pub fn feed_validity(&self) -> &FeedValidityGate {
+        &self.feed_validity
+    }
+
+    /// Mutably borrow the unified per-`(VenueId, Symbol)` market-feed validity gate.
+    #[inline]
+    pub fn feed_validity_mut(&mut self) -> &mut FeedValidityGate {
+        &mut self.feed_validity
+    }
+
+    /// Pre-register a cold-start `(VenueId, Symbol)` as `FeedValidity::NotSeeded`.
+    pub fn register_feed_symbol(&mut self, venue: VenueId, symbol: Symbol) {
+        self.feed_validity
+            .register_symbol(VenueSymbol::new(venue, symbol));
+    }
+
+    /// Evaluate feed silence timeouts at an explicit timestamp, canceling open orders for
+    /// newly silent symbols and evicting stale aggregation state.
+    pub fn evaluate_feed_silence(&mut self, now_us: Timestamp) -> usize {
+        let mut stale_keys = std::mem::take(&mut self.feed_silence_buf);
+        self.feed_validity.evaluate_silence(now_us, &mut stale_keys);
+        let newly_stale = stale_keys.len();
+        for key in &stale_keys {
+            self.record_feed_transition_outcome(
+                FeedTransitionOutcome {
+                    entered_stale: true,
+                    should_cancel_open_orders: true,
+                    ..Default::default()
+                },
+                Some(key.venue),
+                Some(&key.symbol),
+                "feed silence timeout",
+            );
+        }
+        stale_keys.clear();
+        self.feed_silence_buf = stale_keys;
+        if newly_stale > 0 {
+            self.aggregation_engine.cleanup_stale_data(now_us);
+            self.last_stale_cleanup_us = now_us;
+        }
+        newly_stale
     }
 
     /// Attach verified deployment ceilings to every strategy intent at the engine boundary.

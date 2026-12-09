@@ -15,6 +15,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 mod dispatch;
+mod feed_validity;
 mod lifecycle;
 mod recovery;
 mod risk_admission;

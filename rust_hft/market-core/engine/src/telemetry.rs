@@ -61,6 +61,10 @@ pub struct HotAtomicCounters {
     pub reconcile_runs: AtomicU64,
     pub reconcile_errors: AtomicU64,
     pub telemetry_events_dropped: AtomicU64,
+    pub feed_stale_transitions: AtomicU64,
+    pub feed_crossed_transitions: AtomicU64,
+    pub feed_gapped_transitions: AtomicU64,
+    pub feed_cancel_all_triggers: AtomicU64,
 }
 
 /// Point-in-time snapshot of [`HotAtomicCounters`].
@@ -84,6 +88,10 @@ pub struct HotCountersSnapshot {
     pub reconcile_runs: u64,
     pub reconcile_errors: u64,
     pub telemetry_events_dropped: u64,
+    pub feed_stale_transitions: u64,
+    pub feed_crossed_transitions: u64,
+    pub feed_gapped_transitions: u64,
+    pub feed_cancel_all_triggers: u64,
 }
 
 impl HotAtomicCounters {
@@ -108,6 +116,10 @@ impl HotAtomicCounters {
             reconcile_runs: self.reconcile_runs.load(Ordering::Relaxed),
             reconcile_errors: self.reconcile_errors.load(Ordering::Relaxed),
             telemetry_events_dropped: self.telemetry_events_dropped.load(Ordering::Relaxed),
+            feed_stale_transitions: self.feed_stale_transitions.load(Ordering::Relaxed),
+            feed_crossed_transitions: self.feed_crossed_transitions.load(Ordering::Relaxed),
+            feed_gapped_transitions: self.feed_gapped_transitions.load(Ordering::Relaxed),
+            feed_cancel_all_triggers: self.feed_cancel_all_triggers.load(Ordering::Relaxed),
         }
     }
 }

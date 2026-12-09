@@ -212,6 +212,7 @@ impl SystemBuilder {
             aggregation_symbols: vec![],
             top_n: self.config.engine.top_n,
             latency_monitor: engine::latency_monitor::LatencyMonitorConfig::default(),
+            feed_validity: engine::FeedValidityConfig::default(),
         };
 
         // 創建引擎（共享統一 selectivity 原子計數器）

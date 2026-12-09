@@ -145,9 +145,17 @@ impl Engine {
         let mut realized_pnl_delta = Decimal::ZERO;
 
         match event {
-            ExecutionEvent::OrderNew { .. } => {
+            ExecutionEvent::OrderNew {
+                order_id,
+                symbol,
+                venue,
+                ..
+            } => {
                 if !self.apply_order_new_event(event)? {
                     return Ok(());
+                }
+                if self.feed_validity.is_faulted_for_order(*venue, symbol) {
+                    self.cancel_racing_ack_order(order_id, symbol, *venue);
                 }
             }
             ExecutionEvent::OrderAck {

@@ -116,6 +116,9 @@ async fn run_sentinel_loop(
                     .market_events_dropped
                     .saturating_add(engine_stats.snapshot_publish_failed)
                     .saturating_add(engine_stats.data_integrity_gaps),
+                active_feed_fault_count: sentinel_stats.active_feed_fault_count,
+                max_feed_fault_duration_us: sentinel_stats.max_feed_fault_duration_us,
+                feed_gap_transitions: sentinel_stats.feed_gap_transitions,
             };
             last_orders_submitted = engine_stats.orders_submitted;
 
@@ -159,14 +162,7 @@ async fn run_sentinel_loop(
                 apply_degrade_mode(&mut engine);
             }
             SentinelAction::Stop => {
-                // 停止交易
-                error!(
-                    "停止交易: latency_p99={}us, drawdown={:.2}%",
-                    stats.latency_p99_us, stats.drawdown_pct
-                );
-                if let Err(error) = control.pause_trading().await {
-                    error!(%error, "Sentinel failed to disable execution intake");
-                }
+                apply_stop_action(&control, &stats).await;
             }
             SentinelAction::EmergencyExit => {
                 error!("緊急平倉觸發: drawdown={:.2}%", stats.drawdown_pct);
@@ -192,6 +188,41 @@ async fn run_sentinel_loop(
     }
 }
 
+async fn apply_stop_action(control: &ExecutionControlHandle, stats: &SystemStats) {
+    error!(
+        latency_p99_us = stats.latency_p99_us,
+        drawdown_pct = stats.drawdown_pct,
+        active_feed_fault_count = stats.active_feed_fault_count,
+        max_feed_fault_duration_us = stats.max_feed_fault_duration_us,
+        "Sentinel Stop triggered: pausing trading and canceling all open orders"
+    );
+    if let Err(error) = control.pause_trading().await {
+        error!(%error, "Sentinel failed to disable execution intake");
+    }
+    match control.cancel_all_orders().await {
+        Ok(report) if report.is_complete() => {
+            if report.requested > 0 || !report.submitted.is_empty() {
+                warn!(
+                    requested = report.requested,
+                    submitted = report.submitted.len(),
+                    "Sentinel Stop submitted cancel-all for resting orders"
+                );
+            }
+        }
+        Ok(report) => {
+            error!(
+                requested = report.requested,
+                submitted = report.submitted.len(),
+                failures = report.failures.len(),
+                "Sentinel Stop cancel-all completed with failures"
+            );
+        }
+        Err(error) => {
+            error!(%error, "Sentinel Stop failed to dispatch cancel-all");
+        }
+    }
+}
+
 fn apply_degrade_mode(engine: &mut engine::Engine) {
     if engine.trading_mode() == engine::TradingMode::Emergency {
         warn!("緊急模式已鎖定，忽略降頻請求");
@@ -202,8 +233,18 @@ fn apply_degrade_mode(engine: &mut engine::Engine) {
 
 #[cfg(test)]
 mod tests {
-    use super::apply_degrade_mode;
-    use engine::{Engine, EngineConfig, TradingMode};
+    use super::{apply_degrade_mode, apply_stop_action};
+    use engine::execution_worker::{CancelDispatchReport, CancelScope, ControlCommand};
+    use engine::{
+        create_execution_queues, Engine, EngineConfig, ExecutionControlHandle,
+        ExecutionQueueConfig, TradingMode,
+    };
+    use hft_core::{AccountId, OrderId, Price, Quantity, Side, Symbol, VenueId};
+    use ports::ExecutionEvent;
+    use risk::SystemStats;
+    use rust_decimal::Decimal;
+    use std::sync::Arc;
+    use tokio::sync::{mpsc, Mutex};
 
     #[test]
     fn sentinel_degrade_cannot_leave_emergency() {
@@ -222,5 +263,77 @@ mod tests {
         apply_degrade_mode(&mut engine);
 
         assert_eq!(engine.trading_mode(), TradingMode::Degraded);
+    }
+
+    #[tokio::test]
+    async fn sentinel_stop_pauses_trading_and_cancels_all_open_orders() {
+        let mut engine = Engine::new(EngineConfig::default());
+        let (engine_queues, mut worker_queues) =
+            create_execution_queues(ExecutionQueueConfig::default());
+        engine.set_execution_queues(engine_queues);
+        worker_queues
+            .send_event(ExecutionEvent::OrderNew {
+                order_id: OrderId("ord-stop-1".to_string()),
+                client_order_id: Some("cid-stop-1".to_string()),
+                account_id: Some(AccountId("acct-stop".to_string())),
+                symbol: Symbol::new("BTCUSDT"),
+                side: Side::Buy,
+                quantity: Quantity(Decimal::ONE),
+                requested_price: Some(Price(Decimal::from(50_000))),
+                arrival_price: Some(Price(Decimal::from(50_000))),
+                timestamp: 1_000_000,
+                venue: Some(VenueId::BYBIT_LINEAR),
+                strategy_id: "strat-stop".to_string(),
+            })
+            .expect("push OrderNew");
+        engine.tick().expect("ingest OrderNew");
+        assert_eq!(engine.account_ledger().open_bound_orders().len(), 1);
+
+        let engine_arc = Arc::new(Mutex::new(engine));
+        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
+        let control = ExecutionControlHandle::new(Arc::clone(&engine_arc), Some(ctrl_tx), true);
+
+        let worker_task = tokio::spawn(async move {
+            let mut saw_intake_disabled = false;
+            let mut canceled_ids = Vec::new();
+            let mut saw_cancel_all_scope = false;
+            while let Some(cmd) = ctrl_rx.recv().await {
+                match cmd {
+                    ControlCommand::SetIntake { enabled, reply } => {
+                        if !enabled {
+                            saw_intake_disabled = true;
+                        }
+                        let _ = reply.send(Ok(()));
+                    }
+                    ControlCommand::CancelOrders {
+                        targets,
+                        scope,
+                        reply,
+                    } => {
+                        saw_cancel_all_scope = matches!(scope, CancelScope::All);
+                        let submitted: Vec<OrderId> =
+                            targets.iter().map(|t| t.order_id.clone()).collect();
+                        canceled_ids.extend(submitted.clone());
+                        let _ = reply.send(CancelDispatchReport {
+                            requested: targets.len(),
+                            submitted,
+                            failures: Vec::new(),
+                        });
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            (saw_intake_disabled, saw_cancel_all_scope, canceled_ids)
+        });
+
+        apply_stop_action(&control, &SystemStats::default()).await;
+
+        let (saw_intake_disabled, saw_cancel_all_scope, canceled_ids) =
+            worker_task.await.expect("worker task");
+        assert_eq!(engine_arc.lock().await.trading_mode(), TradingMode::Paused);
+        assert!(saw_intake_disabled, "Stop must disable worker intake");
+        assert!(saw_cancel_all_scope, "Stop must dispatch CancelScope::All");
+        assert_eq!(canceled_ids, vec![OrderId("ord-stop-1".to_string())]);
     }
 }

@@ -104,6 +104,17 @@ pub struct SelectivityCounters {
     pub missed_touch_queue_count: u64,
 }
 
+/// Non-negative FeedValidityGate state-transition and cancel-all counters
+/// aligned with `#/$defs/feedValidityTransitions`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FeedValidityTransitions {
+    pub stale_count: u64,
+    pub crossed_count: u64,
+    pub gapped_count: u64,
+    pub cancel_all_triggers: u64,
+}
+
 /// Deserializes an optional field that must NOT accept explicit JSON `null`.
 ///
 /// When the key is absent, `#[serde(default)]` yields `None` without invoking this function.
@@ -231,6 +242,13 @@ pub struct ExecutionQualityRollup {
         deserialize_with = "deserialize_non_null_option"
     )]
     pub notes: Option<String>,
+    /// Non-nullable optional field (`#/$defs/feedValidityTransitions`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_non_null_option"
+    )]
+    pub feed_validity_transitions: Option<FeedValidityTransitions>,
 }
 
 /// Deterministic pre-digest projection containing every field except `payload_digest`.
@@ -271,6 +289,8 @@ struct ExecutionQualityRollupDigestInput<'a> {
     execution_receipt_ids: Option<&'a [String]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     notes: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    feed_validity_transitions: Option<FeedValidityTransitions>,
 }
 
 impl ExecutionQualityRollup {
@@ -356,6 +376,7 @@ impl ExecutionQualityRollup {
             portfolio_snapshot_id: self.portfolio_snapshot_id.as_deref(),
             execution_receipt_ids: self.execution_receipt_ids.as_deref(),
             notes: self.notes.as_deref(),
+            feed_validity_transitions: self.feed_validity_transitions,
         };
         Ok(canonical_hash(&input)?)
     }
@@ -432,6 +453,7 @@ mod tests {
             portfolio_snapshot_id: None,
             execution_receipt_ids: None,
             notes: None,
+            feed_validity_transitions: None,
         }
     }
 
@@ -458,6 +480,7 @@ mod tests {
             "portfolio_snapshot_id",
             "execution_receipt_ids",
             "notes",
+            "feed_validity_transitions",
         ] {
             assert!(
                 !obj.contains_key(omitted),
@@ -495,6 +518,12 @@ mod tests {
                 Some(vec!["rcpt:exec:dep-001:rev-3:activate".to_string()]);
             rollup.notes =
                 Some("24h cold rollup synced to QuestDB and MondayV2 Ontology SQL.".to_string());
+            rollup.feed_validity_transitions = Some(FeedValidityTransitions {
+                stale_count: 2,
+                crossed_count: 1,
+                gapped_count: 3,
+                cancel_all_triggers: 4,
+            });
 
             let finalized = rollup.finalize().expect("finalize full");
             finalized.validate().expect("validate full");
@@ -531,7 +560,7 @@ mod tests {
         assert_eq!(parsed.top_symbol_share_pct, None);
         parsed.validate().expect("zero-trade rollup validates");
 
-        // All 6 non-nullable optional fields MUST reject explicit null on deserialization.
+        // All 7 non-nullable optional fields MUST reject explicit null on deserialization.
         for non_nullable in [
             "evaluated_armed_signals",
             "missed_deep_wicks_count",
@@ -539,6 +568,7 @@ mod tests {
             "portfolio_snapshot_id",
             "execution_receipt_ids",
             "notes",
+            "feed_validity_transitions",
         ] {
             let mut bad = serde_json::to_value(&finalized).expect("to_value");
             bad.as_object_mut()
@@ -756,8 +786,34 @@ mod tests {
         assert!(serde_json::from_value::<ExecutionQualityRollup>(bad_env).is_err());
 
         // Non-RFC3339 timestamp
-        let mut bad_ts = base;
+        let mut bad_ts = base.clone();
         bad_ts["window_from"] = json!("2026-12-08");
         assert!(serde_json::from_value::<ExecutionQualityRollup>(bad_ts).is_err());
+
+        // Unknown subfield or negative count inside feed_validity_transitions fails closed.
+        let mut extra_fvt = base.clone();
+        extra_fvt.as_object_mut().expect("object").insert(
+            "feed_validity_transitions".to_string(),
+            json!({
+                "stale_count": 1,
+                "crossed_count": 0,
+                "gapped_count": 2,
+                "cancel_all_triggers": 3,
+                "extra": 0
+            }),
+        );
+        assert!(serde_json::from_value::<ExecutionQualityRollup>(extra_fvt).is_err());
+
+        let mut neg_fvt = base;
+        neg_fvt.as_object_mut().expect("object").insert(
+            "feed_validity_transitions".to_string(),
+            json!({
+                "stale_count": -1,
+                "crossed_count": 0,
+                "gapped_count": 0,
+                "cancel_all_triggers": 0
+            }),
+        );
+        assert!(serde_json::from_value::<ExecutionQualityRollup>(neg_fvt).is_err());
     }
 }

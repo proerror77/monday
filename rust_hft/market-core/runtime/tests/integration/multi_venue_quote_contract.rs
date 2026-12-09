@@ -202,7 +202,7 @@ mod bybit_driver {
     use adapter_bybit_data::{
         fetch_rest_kline_warmup_bars, filter_dedup_kline_bar,
         parse_linear_instruments_info_precisions, parse_received_ws_frame, plan_tail_catchup_bars,
-        BybitCategory, BybitGenerationStream, MINUTE_MS,
+        BybitCategory, BybitGenerationStream, BybitL2TopicSequence, MINUTE_MS,
     };
     use futures::StreamExt;
     use hft_core::{HftError, Symbol};
@@ -247,7 +247,7 @@ mod bybit_driver {
     }"#;
 
     pub(super) struct BybitLinearQuoteDriver {
-        last_update_ids: HashMap<String, u64>,
+        last_update_ids: HashMap<String, BybitL2TopicSequence>,
     }
 
     impl BybitLinearQuoteDriver {
