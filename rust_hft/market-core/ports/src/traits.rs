@@ -502,10 +502,10 @@ pub struct L2BookView<'a> {
     pub venue: VenueId,
     pub timestamp: Timestamp,
     pub sequence: u64,
-    pub bid_prices: &'a [FixedPrice],
-    pub bid_quantities: &'a [FixedQuantity],
-    pub ask_prices: &'a [FixedPrice],
-    pub ask_quantities: &'a [FixedQuantity],
+    pub bid_prices: &'a [Price],
+    pub bid_quantities: &'a [Quantity],
+    pub ask_prices: &'a [Price],
+    pub ask_quantities: &'a [Quantity],
 }
 
 /// Zero-copy read-only summary of a canonical ledger order (open or retained terminal).
@@ -850,6 +850,22 @@ impl VenueSpec {
         }
     }
 
+    /// Binance USD-M USDT perpetuals default spec (VIP0 2.0 bps maker / 5.0 bps taker).
+    /// Zero precision/minimum values preserve strategy-quantized per-symbol tick/step sizes.
+    pub fn binance_futures() -> Self {
+        Self {
+            name: "BINANCE_FUTURES".to_string(),
+            tick_size: Price(rust_decimal::Decimal::ZERO),
+            lot_size: Quantity(rust_decimal::Decimal::ZERO),
+            min_qty: Quantity(rust_decimal::Decimal::ZERO),
+            max_quantity: None,
+            min_notional: rust_decimal::Decimal::ZERO,
+            maker_fee_bps: Some(rust_decimal::Decimal::new(20, 1)), // 2.0 bps
+            taker_fee_bps: Some(rust_decimal::Decimal::new(50, 1)), // 5.0 bps
+            rate_limit: Some(1200),
+        }
+    }
+
     /// Polymarket tick size and minimum order size are market-specific and fetched by the live
     /// adapter immediately before signing. Zero precision/minimum values deliberately preserve
     /// the risk-reviewed intent here; the venue adapter remains the authoritative precision gate.
@@ -871,6 +887,7 @@ impl VenueSpec {
     pub fn build_default_venue_specs() -> std::collections::HashMap<VenueId, VenueSpec> {
         let mut specs = std::collections::HashMap::new();
         specs.insert(VenueId::BINANCE, Self::binance_spot());
+        specs.insert(VenueId::BINANCE_FUTURES, Self::binance_futures());
         specs.insert(VenueId::BITGET, Self::bitget_spot());
         specs.insert(VenueId::BYBIT, Self::bybit_spot());
         specs.insert(VenueId::BYBIT_LINEAR, Self::bybit_linear());
@@ -1417,5 +1434,33 @@ mod venue_spec_tests {
         assert_eq!(bybit.lot_size.0.to_string(), "0.000001");
         assert_eq!(bybit.min_qty.0.to_string(), "0.000001");
         assert_eq!(bybit.max_quantity.unwrap().0.to_string(), "500000");
+
+        let binance_futures = VenueSpec::binance_futures();
+        assert_eq!(binance_futures.name, "BINANCE_FUTURES");
+        assert_eq!(binance_futures.tick_size.0, rust_decimal::Decimal::ZERO);
+        assert_eq!(binance_futures.lot_size.0, rust_decimal::Decimal::ZERO);
+        assert_eq!(binance_futures.min_qty.0, rust_decimal::Decimal::ZERO);
+        assert_eq!(binance_futures.max_quantity, None);
+        assert_eq!(binance_futures.min_notional, rust_decimal::Decimal::ZERO);
+        assert_eq!(
+            binance_futures.maker_fee_bps,
+            Some(rust_decimal::Decimal::new(20, 1))
+        );
+        assert_eq!(
+            binance_futures.taker_fee_bps,
+            Some(rust_decimal::Decimal::new(50, 1))
+        );
+        assert_eq!(binance_futures.rate_limit, Some(1200));
+    }
+
+    #[test]
+    fn default_venue_specs_include_binance_futures_alongside_binance_and_bybit_linear() {
+        let specs = VenueSpec::build_default_venue_specs();
+        assert!(specs.contains_key(&VenueId::BINANCE));
+        assert!(specs.contains_key(&VenueId::BYBIT_LINEAR));
+        let futures = specs
+            .get(&VenueId::BINANCE_FUTURES)
+            .expect("BINANCE_FUTURES must be present in default venue specs");
+        assert_eq!(futures, &VenueSpec::binance_futures());
     }
 }

@@ -111,7 +111,7 @@ impl Engine {
                 // 處理事件 -> 聚合引擎
                 let aggregation_start = now_micros();
                 let crossed_quote_key = match &tracked_event.event {
-                    ports::MarketEvent::Quote(quote) if quote.bid.price > quote.ask.price => quote
+                    ports::MarketEvent::Quote(quote) if quote.bid.price >= quote.ask.price => quote
                         .source_venue
                         .map(|venue| hft_core::VenueSymbol::new(venue, quote.symbol.clone())),
                     _ => None,

@@ -109,6 +109,11 @@ impl MessageConverter {
         let symbol = Symbol::from(trade.symbol);
         let price = Self::parse_price(&trade.price)?;
         let quantity = Self::parse_quantity(&trade.quantity)?;
+        if price <= Price::zero() || quantity <= Quantity::zero() {
+            return Err(HftError::Parse(
+                "Binance trade price and quantity must be positive".to_string(),
+            ));
+        }
         let exchange_event_time_us = Self::millis_to_micros(trade.event_time, "E")?;
         let exchange_trade_time_us = Self::millis_to_micros(trade.trade_time, "T")?;
 
@@ -262,6 +267,12 @@ impl MessageConverter {
 
             let price = Self::parse_price(&level[0])?;
             let quantity = Self::parse_quantity(&level[1])?;
+            if price <= Price::zero() || quantity < Quantity::zero() {
+                return Err(HftError::Parse(format!(
+                    "Binance book level is invalid price={} quantity={}",
+                    price, quantity
+                )));
+            }
 
             // 如果數量為0，這表示該檔位被移除，我們仍然包含它以便處理
             result.push(BookLevel { price, quantity });
@@ -380,6 +391,12 @@ impl MessageConverter {
         })
     }
 
+    fn is_dirty_trade_print(price_str: &str, qty_str: &str) -> HftResult<bool> {
+        let price = Self::parse_price(price_str)?;
+        let quantity = Self::parse_quantity(qty_str)?;
+        Ok(price <= Price::zero() || quantity <= Quantity::zero())
+    }
+
     /// 處理流數據
     ///
     /// 使用統一的 Value 類型（根據 json-simd feature 自動切換）
@@ -416,11 +433,29 @@ impl MessageConverter {
             }
         } else if stream.contains("@aggTrade") {
             if let Ok(trade) = Self::parse_value::<AggregateTradeEvent>(data.clone()) {
+                if Self::is_dirty_trade_print(&trade.price, &trade.quantity)? {
+                    warn!(
+                        symbol = %trade.symbol,
+                        price = %trade.price,
+                        quantity = %trade.quantity,
+                        "dropping dirty Binance aggregate trade print"
+                    );
+                    return Ok(None);
+                }
                 let trade_event = Self::convert_aggregate_trade_event(trade, source_venue)?;
                 return Ok(Some(MarketEvent::Trade(trade_event)));
             }
         } else if stream.contains("@trade") {
             if let Ok(trade) = Self::parse_value::<TradeEvent>(data.clone()) {
+                if Self::is_dirty_trade_print(&trade.price, &trade.quantity)? {
+                    warn!(
+                        symbol = %trade.symbol,
+                        price = %trade.price,
+                        quantity = %trade.quantity,
+                        "dropping dirty Binance trade print"
+                    );
+                    return Ok(None);
+                }
                 let trade_event = Self::convert_trade_event(trade, source_venue)?;
                 return Ok(Some(MarketEvent::Trade(trade_event)));
             }
@@ -447,12 +482,30 @@ impl MessageConverter {
         }
 
         if let Ok(trade) = Self::parse_json::<AggregateTradeEvent>(text) {
+            if Self::is_dirty_trade_print(&trade.price, &trade.quantity)? {
+                warn!(
+                    symbol = %trade.symbol,
+                    price = %trade.price,
+                    quantity = %trade.quantity,
+                    "dropping dirty Binance direct aggregate trade print"
+                );
+                return Ok(None);
+            }
             let trade_event = Self::convert_aggregate_trade_event(trade, source_venue)?;
             return Ok(Some(MarketEvent::Trade(trade_event)));
         }
 
         // 嘗試解析為交易事件
         if let Ok(trade) = Self::parse_json::<TradeEvent>(text) {
+            if Self::is_dirty_trade_print(&trade.price, &trade.quantity)? {
+                warn!(
+                    symbol = %trade.symbol,
+                    price = %trade.price,
+                    quantity = %trade.quantity,
+                    "dropping dirty Binance direct trade print"
+                );
+                return Ok(None);
+            }
             let trade_event = Self::convert_trade_event(trade, source_venue)?;
             return Ok(Some(MarketEvent::Trade(trade_event)));
         }
@@ -917,5 +970,80 @@ mod tests {
                 "invalid quote_volume '{bad_q}' must fail closed"
             );
         }
+    }
+
+    #[test]
+    fn dirty_trade_prints_are_filtered_in_stream_and_rejected_by_direct_converter() {
+        for (p, q) in [
+            ("0", "1.0"),
+            ("-100.0", "1.0"),
+            ("100.0", "0"),
+            ("100.0", "-0.5"),
+        ] {
+            let raw_msg = format!(
+                r#"{{"stream":"btcusdt@trade","data":{{"e":"trade","E":123456789,"s":"BTCUSDT","t":12345,"p":"{p}","q":"{q}","T":123456789,"m":false}}}}"#
+            );
+            assert!(
+                MessageConverter::parse_stream_message(&raw_msg, SPOT_VENUE)
+                    .expect("dirty raw trade drops cleanly")
+                    .is_none(),
+                "dirty raw trade p={p} q={q} must be dropped"
+            );
+            let mut raw_bytes = raw_msg.as_bytes().to_vec();
+            assert!(
+                MessageConverter::parse_stream_message_bytes(&mut raw_bytes, SPOT_VENUE)
+                    .expect("dirty raw trade bytes drop cleanly")
+                    .is_none()
+            );
+
+            let agg_msg = format!(
+                r#"{{"stream":"btcusdt@aggTrade","data":{{"e":"aggTrade","E":123456790,"s":"BTCUSDT","a":987,"p":"{p}","q":"{q}","f":12340,"l":12345,"T":123456789,"m":true}}}}"#
+            );
+            assert!(
+                MessageConverter::parse_stream_message(&agg_msg, VenueId::BINANCE_FUTURES)
+                    .expect("dirty aggTrade drops cleanly")
+                    .is_none(),
+                "dirty aggTrade p={p} q={q} must be dropped"
+            );
+
+            let raw_struct = TradeEvent {
+                _event_type: "trade".to_string(),
+                event_time: 123456789,
+                symbol: "BTCUSDT".to_string(),
+                trade_id: 1,
+                price: p.to_string(),
+                quantity: q.to_string(),
+                trade_time: 123456789,
+                is_buyer_maker: false,
+            };
+            assert!(MessageConverter::convert_trade_event(raw_struct, SPOT_VENUE).is_err());
+        }
+    }
+
+    #[test]
+    fn dirty_book_levels_fail_closed_in_converter() {
+        let zero_price = DepthUpdate {
+            _event_type: "depthUpdate".to_string(),
+            event_time: 123456789,
+            symbol: "BTCUSDT".to_string(),
+            first_update_id: 100,
+            final_update_id: 101,
+            previous_final_update_id: None,
+            bids: vec![["0".to_string(), "1.0".to_string()]],
+            asks: vec![],
+        };
+        assert!(MessageConverter::convert_depth_update(zero_price, SPOT_VENUE).is_err());
+
+        let neg_qty = DepthUpdate {
+            _event_type: "depthUpdate".to_string(),
+            event_time: 123456789,
+            symbol: "BTCUSDT".to_string(),
+            first_update_id: 100,
+            final_update_id: 101,
+            previous_final_update_id: None,
+            bids: vec![],
+            asks: vec![["100.0".to_string(), "-0.5".to_string()]],
+        };
+        assert!(MessageConverter::convert_depth_update(neg_qty, SPOT_VENUE).is_err());
     }
 }

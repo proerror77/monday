@@ -894,17 +894,18 @@ fn probe_1a_bybit_cross_seq_overlay_eviction_and_canonical_crossed_detection() {
         .get(&key)
         .expect("published book");
     assert_eq!(
-        published.bid_prices.first().copied().map(Price::from),
+        published.bid_prices.first().copied(),
         Some(Price(Decimal::from(105)))
     );
     assert_eq!(
-        published.ask_prices.first().copied().map(Price::from),
+        published.ask_prices.first().copied(),
         Some(Price(Decimal::from(106)))
     );
 
-    // Even if a newer uncrossed L1 Quote (seq=500_012, 105/106) overlays the book, a crossed
-    // canonical L2 delta (seq=500_010, bid=108 > ask=106) must STILL trip FeedValidity::Crossed
-    // and synchronously cancel open orders.
+    // Even if a newer uncrossed L1 Quote (seq=500_012, 105/106) overlays the book, a
+    // self-crossing canonical L2 delta (seq=500_010, bid=108 > ask=106 in the same batch)
+    // refuses stale-level eviction and must STILL trip FeedValidity::Crossed and synchronously
+    // cancel open orders.
     ingester
         .ingest(quote_with_ts(
             VenueId::BYBIT_LINEAR,
@@ -921,7 +922,7 @@ fn probe_1a_bybit_cross_seq_overlay_eviction_and_canonical_crossed_detection() {
             symbol: Symbol::new("BTCUSDT"),
             timestamp: now + 300,
             bids: vec![BookLevel::new_unchecked(108.0, 5.0)],
-            asks: vec![],
+            asks: vec![BookLevel::new_unchecked(106.0, 5.0)],
             first_sequence: Some(500_006),
             sequence: 500_010,
             is_snapshot: false,

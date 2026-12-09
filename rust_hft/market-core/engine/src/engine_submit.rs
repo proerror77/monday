@@ -272,8 +272,8 @@ impl Engine {
                 return None;
             }
             let price = match intent.side {
-                Side::Buy => book.ask_prices.first().copied().map(hft_core::Price::from),
-                Side::Sell => book.bid_prices.first().copied().map(hft_core::Price::from),
+                Side::Buy => book.ask_prices.first().copied(),
+                Side::Sell => book.bid_prices.first().copied(),
             }?;
             match intent.target_venue {
                 Some(venue) if venue != book.venue => None,

@@ -11,7 +11,6 @@ pub mod error;
 pub mod fixed_point;
 pub mod latency;
 pub mod tick_lot;
-pub mod topn_orderbook;
 pub mod types;
 pub mod unified_timestamp;
 
@@ -33,7 +32,6 @@ pub use tick_lot::{
     tick_lot_product_i128, DecimalStep, InstrumentPrecision, LotQty, LotSize, PrecisionError,
     RoundingMode, TickPrice, TickSize, MAX_STEP_SCALE,
 };
-pub use topn_orderbook::{DualTopNJoiner, TopNOrderBook, DEFAULT_TOP_N, MAX_TOP_N};
 pub use types::*;
 pub use unified_timestamp::{
     ExchangeEventTimestamp, ExchangeTradeTimestamp, LocalReceiveTimestamp, MarketDataTimestamps,

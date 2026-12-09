@@ -1,6 +1,6 @@
 use hft_core::{
-    AssetClass, FixedPrice, FixedQuantity, LocalReceiveTimestamp, MarketDataTimestamps, OrderId,
-    Price, ProductType, Quantity, Side, Symbol, TimeInForce, VenueId,
+    AssetClass, LocalReceiveTimestamp, MarketDataTimestamps, OrderId, Price, ProductType, Quantity,
+    Side, Symbol, TimeInForce, VenueId,
 };
 use hft_model_runtime::prediction_probability::{
     BinaryEpisodeV1, ProbabilityReversalSpecV1, PROBABILITY_REVERSAL_SCHEMA,
@@ -429,10 +429,10 @@ fn authoritative_partial_position_remains_until_full_close_and_exit_is_bounded()
     ledger.submit("exit-client", Some("exit-client"), &symbol, Side::Sell);
     ledger.bind("exit-client", order_id.clone());
     // While exit order is open, a follow-up L2BookView update does not stack a second exit.
-    let bid_prices = [FixedPrice::from_f64(0.88)];
-    let ask_prices = [FixedPrice::from_f64(0.90)];
-    let bid_quantities = [FixedQuantity::from_f64(100.0)];
-    let ask_quantities = [FixedQuantity::from_f64(100.0)];
+    let bid_prices = [Price::from_f64(0.88).unwrap()];
+    let ask_prices = [Price::from_f64(0.90).unwrap()];
+    let bid_quantities = [Quantity::from_f64(100.0).unwrap()];
+    let ask_quantities = [Quantity::from_f64(100.0).unwrap()];
     let update = MarketEvent::Update(ports::BookUpdate {
         symbol: symbol.clone(),
         timestamp: 297_050_000,

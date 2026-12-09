@@ -8,6 +8,7 @@
 
 pub mod adapter_bridge;
 pub mod aggregation;
+mod canonical_book;
 pub mod dataflow;
 mod engine_dispatch;
 mod engine_execution;
@@ -25,6 +26,7 @@ mod feed_validity_types;
 pub mod latency_monitor;
 pub mod rate_budget;
 pub mod telemetry;
+mod top_n_snapshot;
 
 #[cfg(test)]
 pub(crate) mod tests;

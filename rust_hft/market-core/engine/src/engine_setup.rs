@@ -38,6 +38,16 @@ impl Engine {
             .register_symbol(VenueSymbol::new(venue, symbol));
     }
 
+    /// Register per-instrument fixed-point precision for canonical depth book reconstruction.
+    pub fn register_instrument_precision(
+        &mut self,
+        key: VenueSymbol,
+        precision: hft_core::InstrumentPrecision,
+    ) {
+        self.aggregation_engine
+            .register_instrument_precision(key, precision);
+    }
+
     /// Evaluate feed silence timeouts at an explicit timestamp, canceling open orders for
     /// newly silent symbols and evicting stale aggregation state.
     pub fn evaluate_feed_silence(&mut self, now_us: Timestamp) -> usize {

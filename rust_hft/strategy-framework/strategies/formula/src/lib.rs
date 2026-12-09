@@ -982,8 +982,8 @@ impl Strategy for FormulaStrategy {
             }
             return Vec::new();
         };
-        let best_bid = Price::from(*best_bid).0;
-        let best_ask = Price::from(*best_ask).0;
+        let best_bid = best_bid.0;
+        let best_ask = best_ask.0;
         if self.config.target_position {
             let Some(fields) = sample_fields(&self.field_names, |field| book_value(book, field))
             else {
@@ -1245,10 +1245,10 @@ fn snapshot_top5(snapshot: &MarketSnapshot) -> Option<Top5BookFeatures> {
 }
 
 fn book_value(book: L2BookView<'_>, field: &str) -> Option<f64> {
-    let best_bid = book.bid_prices.first()?.to_f64();
-    let best_ask = book.ask_prices.first()?.to_f64();
-    let bid_size = book.bid_quantities.first()?.to_f64();
-    let ask_size = book.ask_quantities.first()?.to_f64();
+    let best_bid = book.bid_prices.first()?.to_f64()?;
+    let best_ask = book.ask_prices.first()?.to_f64()?;
+    let bid_size = book.bid_quantities.first()?.to_f64()?;
+    let ask_size = book.ask_quantities.first()?.to_f64()?;
     if best_bid <= 0.0
         || best_ask <= best_bid
         || bid_size <= 0.0
@@ -1291,12 +1291,22 @@ fn book_top5(book: L2BookView<'_>) -> Option<Top5BookFeatures> {
             .iter()
             .copied()
             .zip(book.bid_quantities.iter().copied())
-            .map(|(price, quantity)| (price.to_f64(), quantity.to_f64())),
+            .map(|(price, quantity)| {
+                (
+                    price.to_f64().unwrap_or(f64::NAN),
+                    quantity.to_f64().unwrap_or(f64::NAN),
+                )
+            }),
         book.ask_prices
             .iter()
             .copied()
             .zip(book.ask_quantities.iter().copied())
-            .map(|(price, quantity)| (price.to_f64(), quantity.to_f64())),
+            .map(|(price, quantity)| {
+                (
+                    price.to_f64().unwrap_or(f64::NAN),
+                    quantity.to_f64().unwrap_or(f64::NAN),
+                )
+            }),
     )
 }
 
@@ -1364,8 +1374,7 @@ fn quantity_within_notional(notional: Decimal, price: Decimal) -> Option<Decimal
 mod tests {
     use super::*;
     use hft_core::{
-        AssetClass, FixedPrice, FixedQuantity, OrderType, Price, ProductType, Quantity, Side,
-        TimeInForce, VenueId,
+        AssetClass, OrderType, Price, ProductType, Quantity, Side, TimeInForce, VenueId,
     };
     use ports::{AggregatedBar, BookLevel, L2BookView, MarketSnapshot, StrategyContext, TopOfBook};
 
@@ -1998,21 +2007,19 @@ mod tests {
 
             provider_identity: None,
         };
-        let fixed_bid_prices = bid_prices.map(|value| FixedPrice::from_f64(value as f64));
-        let fixed_ask_prices = ask_prices.map(|value| FixedPrice::from_f64(value as f64));
-        let fixed_bid_quantities =
-            bid_quantities.map(|value| FixedQuantity::from_f64(value as f64));
-        let fixed_ask_quantities =
-            ask_quantities.map(|value| FixedQuantity::from_f64(value as f64));
+        let exact_bid_prices = bid_prices.map(|value| Price(Decimal::from(value)));
+        let exact_ask_prices = ask_prices.map(|value| Price(Decimal::from(value)));
+        let exact_bid_quantities = bid_quantities.map(|value| Quantity(Decimal::from(value)));
+        let exact_ask_quantities = ask_quantities.map(|value| Quantity(Decimal::from(value)));
         let book = L2BookView {
             symbol: &symbol,
             venue: VenueId::BITGET,
             timestamp: 1,
             sequence: 1,
-            bid_prices: &fixed_bid_prices,
-            bid_quantities: &fixed_bid_quantities,
-            ask_prices: &fixed_ask_prices,
-            ask_quantities: &fixed_ask_quantities,
+            bid_prices: &exact_bid_prices,
+            bid_quantities: &exact_bid_quantities,
+            ask_prices: &exact_ask_prices,
+            ask_quantities: &exact_ask_quantities,
         };
 
         for (field, expected) in [
@@ -2040,10 +2047,10 @@ mod tests {
         shallow_snapshot.bids.truncate(4);
         assert!(snapshot_value(&shallow_snapshot, "book_imbalance_top5").is_none());
         let shallow_book = L2BookView {
-            bid_prices: &fixed_bid_prices[..4],
-            bid_quantities: &fixed_bid_quantities[..4],
-            ask_prices: &fixed_ask_prices[..4],
-            ask_quantities: &fixed_ask_quantities[..4],
+            bid_prices: &exact_bid_prices[..4],
+            bid_quantities: &exact_bid_quantities[..4],
+            ask_prices: &exact_ask_prices[..4],
+            ask_quantities: &exact_ask_quantities[..4],
             ..book
         };
         assert!(book_value(shallow_book, "book_imbalance_top5").is_none());
@@ -2425,10 +2432,10 @@ mod tests {
         let mut strategy = FormulaStrategy::new(target).unwrap();
         let account = AccountView::default();
         let symbol = Symbol::from("BTCUSDT");
-        let bid_prices = [100, 99, 98, 97, 96].map(|value| FixedPrice::from_f64(value as f64));
-        let ask_prices = [101, 102, 103, 104, 105].map(|value| FixedPrice::from_f64(value as f64));
-        let bid_quantities = [10, 8, 6, 4, 2].map(|value| FixedQuantity::from_f64(value as f64));
-        let ask_quantities = [2, 4, 6, 8, 10].map(|value| FixedQuantity::from_f64(value as f64));
+        let bid_prices = [100, 99, 98, 97, 96].map(|value| Price(Decimal::from(value)));
+        let ask_prices = [101, 102, 103, 104, 105].map(|value| Price(Decimal::from(value)));
+        let bid_quantities = [10, 8, 6, 4, 2].map(|value| Quantity(Decimal::from(value)));
+        let ask_quantities = [2, 4, 6, 8, 10].map(|value| Quantity(Decimal::from(value)));
         let book = |timestamp, depth| L2BookView {
             symbol: &symbol,
             venue: VenueId::BITGET,
@@ -2581,10 +2588,10 @@ mod tests {
         let mut strategy = FormulaStrategy::new(sealed_target_config(field("book_imbalance")))
             .expect("valid sealed target strategy");
         let symbol = Symbol::from("BTCUSDT");
-        let bid_prices = [FixedPrice::from_f64(99.0)];
-        let bid_quantities = [FixedQuantity::from_f64(3.0)];
-        let ask_prices = [FixedPrice::from_f64(101.0)];
-        let ask_quantities = [FixedQuantity::from_f64(1.0)];
+        let bid_prices = [Price(Decimal::from(99))];
+        let bid_quantities = [Quantity(Decimal::from(3))];
+        let ask_prices = [Price(Decimal::from(101))];
+        let ask_quantities = [Quantity(Decimal::ONE)];
         let account = AccountView::default();
         let context = StrategyContext {
             account: &account,
@@ -2701,10 +2708,10 @@ mod tests {
         let mut strategy =
             FormulaStrategy::new(config(field("book_imbalance"))).expect("valid strategy");
         let symbol = Symbol::from("BTCUSDT");
-        let bid_prices = [FixedPrice::from_f64(99.0)];
-        let bid_quantities = [FixedQuantity::from_f64(3.0)];
-        let ask_prices = [FixedPrice::from_f64(101.0)];
-        let ask_quantities = [FixedQuantity::from_f64(1.0)];
+        let bid_prices = [Price(Decimal::from(99))];
+        let bid_quantities = [Quantity(Decimal::from(3))];
+        let ask_prices = [Price(Decimal::from(101))];
+        let ask_quantities = [Quantity(Decimal::ONE)];
         let account = AccountView::default();
         let context = StrategyContext {
             account: &account,

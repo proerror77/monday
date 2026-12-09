@@ -14,6 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+mod canonical_book;
 mod dispatch;
 mod feed_validity;
 mod lifecycle;

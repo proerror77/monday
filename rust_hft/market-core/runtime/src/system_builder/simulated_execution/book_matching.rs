@@ -4,7 +4,7 @@
 //! only converts the engine-owned Top-N snapshot into the core representation.
 
 use engine::aggregation::TopNSnapshot;
-use hft_core::{BookBudget, DisplayedBookLevel, DisplayedBookSnapshot, Price, Quantity};
+use hft_core::{BookBudget, DisplayedBookLevel, DisplayedBookSnapshot};
 
 pub(super) fn displayed_snapshot(book: &TopNSnapshot) -> Option<DisplayedBookSnapshot> {
     if book.bid_prices.len() != book.bid_quantities.len()
@@ -21,16 +21,12 @@ pub(super) fn displayed_snapshot(book: &TopNSnapshot) -> Option<DisplayedBookSna
         book.bid_prices
             .iter()
             .zip(&book.bid_quantities)
-            .map(|(price, quantity)| {
-                DisplayedBookLevel::new(Price::from(*price), Quantity::from(*quantity))
-            })
+            .map(|(price, quantity)| DisplayedBookLevel::new(*price, *quantity))
             .collect(),
         book.ask_prices
             .iter()
             .zip(&book.ask_quantities)
-            .map(|(price, quantity)| {
-                DisplayedBookLevel::new(Price::from(*price), Quantity::from(*quantity))
-            })
+            .map(|(price, quantity)| DisplayedBookLevel::new(*price, *quantity))
             .collect(),
     ))
 }
