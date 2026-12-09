@@ -187,8 +187,7 @@ All paths below are relative to the repository's `rust_hft/` directory.
   `ExecutionWorker::process_order_intents`.
 - Intent lifecycle origin: `market-core/engine/src/lib.rs`, the strategy-to-execution queueing flow
   that calls `OrderIntentLifecycle::new` with `created_ts`.
-- Prometheus export and buckets: `infra-services/core/metrics/src/lib.rs`,
-  `MetricsRegistry::create_with_prometheus` and `MetricsRegistry::update_from_latency_monitor`.
+- Lock-free telemetry and loopback HTTP export (Wave 2 resolution of `#397` / `#398` retiring `MetricsRegistry` and `hft-infra-metrics`): `market-core/engine/src/telemetry.rs`, `market-core/engine/src/latency_monitor.rs` (`AtomicLatencyWindow`), and `apps/live/src/telemetry_http.rs` (`/metrics.json`). Raw per-stage latency samples are stored once in `Engine::latency_monitor` and quantiles are computed only on cold reads.
 
 ## Review checklist
 

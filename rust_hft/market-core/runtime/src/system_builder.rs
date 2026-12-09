@@ -72,6 +72,8 @@ pub struct SystemBuilder {
     execution_clients: Vec<Box<dyn ExecutionClient>>,
     simulated_market_bindings: Vec<simulated_execution::MarketBinding>,
     simulated_trade_bindings: Vec<simulated_execution::TradeBinding>,
+    selectivity_telemetry: Arc<SimulatedExecutionTelemetry>,
+    simulated_execution_telemetries: Vec<Arc<SimulatedExecutionTelemetry>>,
     strategies: Vec<Box<dyn Strategy>>,
     risk_managers: Vec<Box<dyn RiskManager>>,
     // 僅登記市場流規劃，實際橋接在 Runtime::start() 內進行
@@ -100,6 +102,8 @@ impl SystemBuilder {
             execution_clients: Vec::new(),
             simulated_market_bindings: Vec::new(),
             simulated_trade_bindings: Vec::new(),
+            selectivity_telemetry: Arc::new(SimulatedExecutionTelemetry::default()),
+            simulated_execution_telemetries: Vec::new(),
             strategies: Vec::new(),
             risk_managers: Vec::new(),
             market_stream_plans: Vec::new(),
@@ -193,8 +197,11 @@ impl SystemBuilder {
 
     /// Register the in-process paper execution adapter used by bounded Paper/Shadow runs.
     pub fn register_simulated_execution_client(mut self, venue: VenueId) -> Self {
-        let client = simulated_execution::SimulatedExecutionClient::new(venue);
+        let client = simulated_execution::SimulatedExecutionClient::new(venue)
+            .with_telemetry(Arc::clone(&self.selectivity_telemetry));
         self.simulated_market_bindings.push(client.market_binding());
+        self.simulated_execution_telemetries
+            .push(client.telemetry());
         self = self.register_execution_client_with_venue(client, venue);
         self
     }
@@ -208,9 +215,12 @@ impl SystemBuilder {
         account: Option<hft_core::AccountId>,
     ) -> Self {
         let client =
-            simulated_execution::SimulatedExecutionClient::with_trade_through_paper(venue, config);
+            simulated_execution::SimulatedExecutionClient::with_trade_through_paper(venue, config)
+                .with_telemetry(Arc::clone(&self.selectivity_telemetry));
         self.simulated_market_bindings.push(client.market_binding());
         self.simulated_trade_bindings.push(client.trade_binding());
+        self.simulated_execution_telemetries
+            .push(client.telemetry());
         self = self.register_execution_client_with_key(client, venue, account);
         self
     }
@@ -385,8 +395,9 @@ impl SystemBuilder {
             latency_monitor: engine::latency_monitor::LatencyMonitorConfig::default(),
         };
 
-        // 創建引擎
-        let mut engine = Engine::new(engine_config);
+        // 創建引擎（共享統一 selectivity 原子計數器）
+        let mut engine =
+            Engine::new_with_selectivity(engine_config, Arc::clone(&self.selectivity_telemetry));
         engine.set_execution_rate_budget(self.execution_rate_budget, self.execution_account_egress);
         if self.config.engine.auto_cancel_exchange_only {
             error!("unsupported auto_cancel_exchange_only requested; engine remains paused");
@@ -560,8 +571,18 @@ impl SystemBuilder {
             Some(manager)
         };
 
+        let telemetry = engine.telemetry();
+        let latency_monitor = engine.latency_monitor_arc();
+        let account_reader = engine.account_reader();
+        let runtime_truth_reader = engine.runtime_truth_reader();
+
         SystemRuntime {
             engine: Arc::new(Mutex::new(engine)),
+            telemetry,
+            latency_monitor,
+            account_reader,
+            runtime_truth_reader,
+            simulated_execution_telemetries: self.simulated_execution_telemetries,
             execution_control_gate: Arc::new(Mutex::new(())),
             config: self.config,
             tasks: Vec::new(),
@@ -825,6 +846,11 @@ fn bind_execution_account_environments(
 /// 系統運行時
 pub struct SystemRuntime {
     pub engine: Arc<Mutex<Engine>>,
+    telemetry: Arc<engine::EngineTelemetry>,
+    latency_monitor: Arc<engine::latency_monitor::LatencyMonitor>,
+    account_reader: Arc<dyn snapshot::SnapshotReader<AccountView>>,
+    runtime_truth_reader: Arc<dyn snapshot::SnapshotReader<engine::RuntimeTruthStatus>>,
+    simulated_execution_telemetries: Vec<Arc<SimulatedExecutionTelemetry>>,
     execution_control_gate: Arc<Mutex<()>>,
     pub config: SystemConfig,
     // 後台任務控制
@@ -905,6 +931,28 @@ fn validate_market_data_plans(plans: &[(VenueType, String, Vec<InstrumentSpec>)]
 }
 
 impl SystemRuntime {
+    /// Lock-free engine telemetry counters and readiness surface.
+    pub fn telemetry(&self) -> Arc<engine::EngineTelemetry> {
+        Arc::clone(&self.telemetry)
+    }
+
+    /// Lock-free latency monitor for cold quantile reads.
+    pub fn latency_monitor(&self) -> Arc<engine::latency_monitor::LatencyMonitor> {
+        Arc::clone(&self.latency_monitor)
+    }
+
+    /// Lock-free runtime reconciliation truth reader.
+    pub fn runtime_truth_reader(
+        &self,
+    ) -> Arc<dyn snapshot::SnapshotReader<engine::RuntimeTruthStatus>> {
+        Arc::clone(&self.runtime_truth_reader)
+    }
+
+    /// Attached simulated execution selectivity telemetry handles.
+    pub fn selectivity_telemetry(&self) -> &[Arc<SimulatedExecutionTelemetry>] {
+        &self.simulated_execution_telemetries
+    }
+
     /// 啟動系統
     pub async fn start(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         info!("啟動系統運行時...");
@@ -936,6 +984,7 @@ impl SystemRuntime {
             eng.get_wakeup_notify()
         };
         bridge.set_engine_notify(engine_notify);
+        bridge.set_telemetry(Arc::clone(&self.telemetry));
         // 橋接每個登記的市場數據流
         #[allow(unused_variables)]
         for (venue_type, venue_name, instruments) in self.market_plans.clone() {
@@ -1328,7 +1377,9 @@ impl SystemRuntime {
             .with_account_admissions(account_admissions)
             .with_account_environments(account_environments)
             .with_binance_usdm_client_indices(binance_usdm_client_indices)
-            .with_rate_budget(rate_budget, account_egress);
+            .with_rate_budget(rate_budget, account_egress)
+            .with_telemetry(Arc::clone(&self.telemetry))
+            .with_latency_monitor(Arc::clone(&self.latency_monitor));
 
             if let Some(router_config) = &self.config.router {
                 let router = router_config.clone().build();
@@ -1473,6 +1524,7 @@ impl SystemRuntime {
             } else {
                 self.execution_control_handle()
             };
+            let reconcile_telemetry = Arc::clone(&self.telemetry);
             self.tasks.push(tokio::spawn(async move {
                 let mut interval =
                     tokio::time::interval(std::time::Duration::from_millis(interval_ms));
@@ -1480,8 +1532,7 @@ impl SystemRuntime {
                 interval.tick().await;
                 loop {
                     interval.tick().await;
-                    let engine = control.engine();
-                    if !engine.lock().await.get_statistics().is_running {
+                    if !reconcile_telemetry.is_running() {
                         break;
                     }
                     match control.reconcile_guarded(include_balances).await {
@@ -1529,50 +1580,44 @@ impl SystemRuntime {
             }));
         }
 
-        // 4) 狀態欄：每秒輸出一次系統狀態摘要（現金/持倉/PNL/事件統計）
+        // 4) 狀態欄：每秒無鎖讀取帳戶快照與原子遙測摘要（絕不搶佔 Mutex<Engine>）
         {
-            let engine_arc = self.engine.clone();
+            let account_reader = Arc::clone(&self.account_reader);
+            let telemetry = Arc::clone(&self.telemetry);
             let status_handle = tokio::spawn(async move {
                 let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
                 loop {
                     interval.tick().await;
-                    let (cash, pos, unr, rlz, stats) = {
-                        let eng = engine_arc.lock().await;
-                        #[cfg(feature = "metrics")]
-                        eng.sync_metrics_to_prometheus();
-                        let av = eng.get_account_view();
-                        let st = eng.get_statistics();
-                        (
-                            av.cash_balance,
-                            av.positions.len(),
-                            av.unrealized_pnl,
-                            av.realized_pnl,
-                            st,
-                        )
-                    };
+                    let av = account_reader.load();
+                    let snap = telemetry.snapshot();
                     // 當引擎停止時，狀態任務退出，避免 Ctrl-C 卡住
-                    if !stats.is_running {
+                    if !snap.is_running {
                         break;
                     }
+                    let cash = av.cash_balance;
+                    let pos = av.positions.len();
+                    let unr = av.unrealized_pnl;
+                    let rlz = av.realized_pnl;
+                    let counters = snap.counters;
                     tracing::info!(
                         cash = %cash,
                         pos = pos,
                         unrealized = %unr,
                         realized = %rlz,
-                        cycles = stats.cycle_count,
-                        exec_events = stats.execution_events_processed,
-                        ord_new = stats.orders_submitted,
-                        ord_ack = stats.orders_ack,
-                        ord_fill = stats.orders_filled,
-                        ord_rej = stats.orders_rejected,
-                        ord_can = stats.orders_canceled,
-                        strategies = stats.strategies_count,
-                        consumers = stats.consumers_count,
+                        cycles = counters.cycle_count,
+                        exec_events = counters.execution_events_processed,
+                        ord_new = counters.orders_submitted,
+                        ord_ack = counters.orders_ack,
+                        ord_fill = counters.orders_filled,
+                        ord_rej = counters.orders_rejected,
+                        ord_can = counters.orders_canceled,
+                        strategies = snap.strategies_count,
+                        consumers = snap.consumers_count,
                         "STATUS | cash=${:.2} pos={} U={:.2} R={:.2} | cycles={} exec_evts={} | new={} ack={} fill={} rej={} can={} | strats={} cons={}",
                         cash, pos, unr, rlz,
-                        stats.cycle_count, stats.execution_events_processed,
-                        stats.orders_submitted, stats.orders_ack, stats.orders_filled, stats.orders_rejected, stats.orders_canceled,
-                        stats.strategies_count, stats.consumers_count
+                        counters.cycle_count, counters.execution_events_processed,
+                        counters.orders_submitted, counters.orders_ack, counters.orders_filled, counters.orders_rejected, counters.orders_canceled,
+                        snap.strategies_count, snap.consumers_count
                     );
                 }
             });
@@ -1774,14 +1819,13 @@ async fn engine_event_loop(engine_arc: Arc<Mutex<Engine>>, notify: Arc<Notify>) 
         };
 
         let tick_result = guard.tick();
-        let new_stats = guard.get_statistics();
         let had_activity = tick_result.as_ref().is_ok_and(|result| {
             result.events_total > 0
                 || result.execution_events_processed > 0
                 || result.orders_generated > 0
                 || result.snapshot_published
         });
-        let running = new_stats.is_running;
+        let running = guard.is_running();
         drop(guard);
 
         if let Err(e) = tick_result {
@@ -3494,5 +3538,32 @@ mod tests {
                 .register_market_streams_from_config();
             assert!(builder.market_data_planning_error.is_some());
         }
+    }
+
+    #[test]
+    fn simulated_execution_selectivity_telemetry_is_shared_with_engine_telemetry() {
+        let runtime = SystemBuilder::new(SystemConfig::default())
+            .register_simulated_trade_through_execution_client(
+                VenueId::BYBIT_LINEAR,
+                TradeThroughPaperConfig::default(),
+                Some(AccountId("bybit_linear_paper".to_string())),
+            )
+            .build();
+
+        assert_eq!(runtime.selectivity_telemetry().len(), 1);
+        let sim_telemetry = &runtime.selectivity_telemetry()[0];
+        let engine_telemetry = runtime.telemetry();
+        assert!(Arc::ptr_eq(sim_telemetry, &engine_telemetry.selectivity));
+
+        sim_telemetry
+            .post_only_reject_count
+            .fetch_add(4, std::sync::atomic::Ordering::Relaxed);
+        sim_telemetry
+            .missed_touch_queue_count
+            .fetch_add(2, std::sync::atomic::Ordering::Relaxed);
+
+        let snap = engine_telemetry.snapshot();
+        assert_eq!(snap.selectivity.post_only_reject_count, 4);
+        assert_eq!(snap.selectivity.missed_touch_queue_count, 2);
     }
 }

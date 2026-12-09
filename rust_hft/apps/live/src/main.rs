@@ -1,7 +1,7 @@
 //! HFT 真盤交易應用
 //!
 //! 特性開關示例：
-//! - cargo run --features="bybit-data,binance-data,gbdt-wick-strategy,metrics"
+//! - cargo run --features="bybit-data,binance-data,gbdt-wick-strategy"
 //! - cargo run --features="full"  # 開啟所有特性
 
 #![forbid(unsafe_code)]
@@ -20,6 +20,8 @@ use hft_live::deployment_envelope::{
     RuntimePolicyDocument, SystemConfigActivationAdapter,
 };
 use hft_live::runtime_attribution::RuntimeAttributionObserver;
+use hft_live::structured_log::{AsyncFeedbackLog, StructuredEventLogWriter};
+use hft_live::telemetry_http::TelemetryHttpState;
 use runtime::{ShardConfig, ShardStrategy, SystemBuilder, SystemConfig};
 use tracing::info;
 
@@ -79,10 +81,17 @@ struct Args {
     #[arg(long, requires = "deployment_envelope")]
     deployment_feedback_key_id: Option<String>,
 
-    /// Metrics HTTP 服務器端口（啟用 metrics feature 時生效）
-    #[cfg(feature = "metrics")]
+    /// Lock-free telemetry HTTP/1.1 server port (/health, /healthz, /readiness, /metrics.json)
     #[arg(long, default_value = "9090")]
     metrics_port: u16,
+
+    /// Telemetry HTTP/1.1 server bind address (defaults to HFT_METRICS_BIND or 127.0.0.1)
+    #[arg(long)]
+    metrics_bind: Option<String>,
+
+    /// Optional append-only NDJSON path for wait-free SPSC cold execution telemetry records
+    #[arg(long)]
+    telemetry_event_log: Option<std::path::PathBuf>,
 
     /// 靜態分片：當前分片索引 (0-based)
     #[arg(long)]
@@ -200,8 +209,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .commit_configuration(chrono::Utc::now())?;
     }
     let mut system = builder.build();
+    let structured_telemetry_writer = if let Some(path) = args.telemetry_event_log.as_ref() {
+        let (producer, writer) = StructuredEventLogWriter::spawn(path, system.telemetry())?;
+        system
+            .engine
+            .lock()
+            .await
+            .set_telemetry_event_producer(producer);
+        info!(
+            path = %path.display(),
+            "structured SPSC cold telemetry event log enabled"
+        );
+        Some(writer)
+    } else {
+        None
+    };
     let attribution_observer = if let Some(deployment) = activation.as_ref() {
-        let feedback_log = open_feedback_log(&args)?;
+        let feedback_log = AsyncFeedbackLog::spawn(open_feedback_log(&args)?)?;
         let (receiver, market_reader, account_reader, runtime_truth_reader) = {
             let engine = system.engine.lock().await;
             (
@@ -306,9 +330,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
-    // 啟動 metrics HTTP 服務器（如果啟用 metrics feature）
-    #[cfg(feature = "metrics")]
-    let _metrics_handle = helpers::spawn_metrics_server(system.engine.clone(), args.metrics_port);
+    // 啟動無鎖遙測 HTTP/1.1 服務器（無條件啟用，預設綁定 127.0.0.1:9090）
+    let telemetry_http_state = TelemetryHttpState::new(
+        system.telemetry(),
+        system.latency_monitor(),
+        system.runtime_truth_reader(),
+    )
+    .with_extra_selectivity(system.selectivity_telemetry().to_vec());
+    let metrics_bind = helpers::resolve_metrics_bind_address(args.metrics_bind.as_deref());
+    let _metrics_handle =
+        helpers::spawn_metrics_server(telemetry_http_state, metrics_bind, args.metrics_port);
 
     // 保持運行直到收到停止信號、到達自動退出時間或歸因 observer 退出。
     let shutdown_signal = async {
@@ -356,6 +387,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     stop_result?;
+
+    if let Some(writer) = structured_telemetry_writer {
+        writer.flush_and_shutdown().await?;
+    }
 
     if let Some((expected_shutdown, result)) = attribution_result {
         match (expected_shutdown, result) {
@@ -600,8 +635,7 @@ fn show_available_adapters() {
         }
     }
 
-    #[cfg(feature = "metrics")]
-    info!("  ✓ 指標監控");
+    info!("  ✓ 無鎖遙測 HTTP (/health, /healthz, /readiness, /metrics.json)");
 
     #[cfg(feature = "clickhouse")]
     info!("  ✓ ClickHouse 存儲");

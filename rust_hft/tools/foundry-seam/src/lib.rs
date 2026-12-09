@@ -10,6 +10,7 @@ pub mod executor;
 pub mod exporter;
 pub mod redact;
 pub mod seam_schema;
+pub mod telemetry;
 
 use thiserror::Error;
 
@@ -26,6 +27,8 @@ pub enum SeamError {
     RuntimeBundle(#[from] hft_governance_contracts::runtime_bundle::RuntimeBundleError),
     #[error("attribution verification error: {0}")]
     Attribution(#[from] hft_governance_contracts::attribution::AttributionError),
+    #[error("cold telemetry contract error: {0}")]
+    ColdTelemetry(#[from] hft_governance_contracts::cold_telemetry::ColdTelemetryError),
     #[error("redaction violation: {0}")]
     RedactionViolation(String),
     #[error("single-writer hygiene violation: {0}")]

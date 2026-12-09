@@ -1,60 +1,41 @@
-use std::sync::Arc;
-
-use engine::Engine;
-use tokio::sync::Mutex;
+use hft_live::telemetry_http::{
+    spawn_telemetry_http_server, TelemetryHttpConfig, TelemetryHttpState,
+    DEFAULT_TELEMETRY_BIND_ADDRESS,
+};
 use tokio::task::JoinHandle;
 use tracing::info;
 
-const DEFAULT_METRICS_BIND_ADDRESS: &str = "127.0.0.1";
+pub const DEFAULT_METRICS_BIND_ADDRESS: &str = DEFAULT_TELEMETRY_BIND_ADDRESS;
 
-fn default_metrics_server_config(port: u16) -> infra_metrics::http_server::MetricsServerConfig {
-    infra_metrics::http_server::MetricsServerConfig {
-        bind_address: DEFAULT_METRICS_BIND_ADDRESS.to_string(),
-        port,
-        verbose_logging: false,
-        readiness_max_idle_secs: 5,
-        readiness_max_utilization: 0.9,
-    }
+pub fn default_metrics_server_config(port: u16) -> TelemetryHttpConfig {
+    TelemetryHttpConfig::loopback(port)
+}
+
+pub fn resolve_metrics_bind_address(cli_bind: Option<&str>) -> String {
+    cli_bind
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            std::env::var("HFT_METRICS_BIND")
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        })
+        .unwrap_or_else(|| DEFAULT_METRICS_BIND_ADDRESS.to_string())
 }
 
 pub fn spawn_metrics_server(
-    engine_arc: Arc<Mutex<Engine>>,
+    state: TelemetryHttpState,
+    bind_address: String,
     port: u16,
-) -> JoinHandle<Result<(), Box<dyn std::error::Error + Send + Sync>>> {
-    info!("啟動 Axum Metrics HTTP 服務器於端口 {}", port);
-    tokio::spawn(run_axum_metrics_server(engine_arc, port))
-}
-
-async fn run_axum_metrics_server(
-    engine_arc: Arc<Mutex<Engine>>,
-    port: u16,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    use infra_metrics::http_server::MetricsServer;
-
-    let config = default_metrics_server_config(port);
-    let bind_address = config.bind_address.clone();
-    let server = MetricsServer::new(config);
-
+) -> JoinHandle<std::io::Result<()>> {
+    let config = default_metrics_server_config(port).with_bind_address(bind_address);
     info!(
-        "Metrics 服務器監聽於 http://{}:{}/metrics",
-        bind_address, port
+        addr = %config.bind_socket_string(),
+        "啟動無鎖遙測 HTTP/1.1 服務器 (/health, /healthz, /readiness, /metrics.json)"
     );
-
-    let sync_engine_arc = engine_arc.clone();
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
-        loop {
-            interval.tick().await;
-
-            if let Ok(engine) = sync_engine_arc.try_lock() {
-                if engine.get_statistics().is_running {
-                    engine.sync_metrics_to_prometheus();
-                }
-            }
-        }
-    });
-
-    server.start().await
+    spawn_telemetry_http_server(config, state)
 }
 
 #[cfg(test)]

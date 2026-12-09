@@ -25,7 +25,6 @@ crc32fast = "1"
 [features]
 default = []
 json-simd = ["dep:simd-json"]
-metrics = []
 
 [dev-dependencies]
 tokio-tungstenite = { workspace = true }

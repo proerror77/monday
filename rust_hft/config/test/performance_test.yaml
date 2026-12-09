@@ -84,8 +84,8 @@ performance_test:
 
 # 監控配置
 monitoring:
-  # Prometheus 指標
-  prometheus:
+  # 本地無鎖遙測 HTTP (/health, /healthz, /readiness, /metrics.json)
+  telemetry:
     enabled: true
     port: 9090
     

@@ -1204,12 +1204,24 @@ impl RuntimeFeedbackLog {
         })
     }
 
-    pub fn append(&mut self, event: &RuntimeAttributionEvent) -> Result<(), IntakeError> {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn sign_ndjson_line(
+        &self,
+        event: &RuntimeAttributionEvent,
+    ) -> Result<Vec<u8>, IntakeError> {
         let signed =
             sign_runtime_attribution_event(event.clone(), self.key_id.clone(), &self.signing_key)?;
         let mut bytes = serde_json::to_vec(&signed)
             .map_err(|error| IntakeError::DurableState(error.to_string()))?;
         bytes.push(b'\n');
+        Ok(bytes)
+    }
+
+    pub fn append(&mut self, event: &RuntimeAttributionEvent) -> Result<(), IntakeError> {
+        let bytes = self.sign_ndjson_line(event)?;
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)

@@ -200,36 +200,12 @@ impl Default for TradeThroughPaperConfig {
     }
 }
 
-/// Zero-allocation atomic execution-selectivity telemetry counters for `SimulatedExecutionClient`.
-#[derive(Debug, Default)]
-pub struct SimulatedExecutionTelemetry {
-    pub post_only_reject_count: AtomicU64,
-    pub cancel_race_fill_count: AtomicU64,
-    pub partial_fill_count: AtomicU64,
-    pub burst_latency_applied_count: AtomicU64,
-    pub missed_touch_queue_count: AtomicU64,
-}
+/// Zero-allocation atomic execution-selectivity telemetry counters for `SimulatedExecutionClient`,
+/// unified with `engine::telemetry::SelectivityCountersAtomic`.
+pub type SimulatedExecutionTelemetry = engine::telemetry::SelectivityCountersAtomic;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct SimulatedExecutionTelemetrySnapshot {
-    pub post_only_reject_count: u64,
-    pub cancel_race_fill_count: u64,
-    pub partial_fill_count: u64,
-    pub burst_latency_applied_count: u64,
-    pub missed_touch_queue_count: u64,
-}
-
-impl SimulatedExecutionTelemetry {
-    pub fn snapshot(&self) -> SimulatedExecutionTelemetrySnapshot {
-        SimulatedExecutionTelemetrySnapshot {
-            post_only_reject_count: self.post_only_reject_count.load(Ordering::Relaxed),
-            cancel_race_fill_count: self.cancel_race_fill_count.load(Ordering::Relaxed),
-            partial_fill_count: self.partial_fill_count.load(Ordering::Relaxed),
-            burst_latency_applied_count: self.burst_latency_applied_count.load(Ordering::Relaxed),
-            missed_touch_queue_count: self.missed_touch_queue_count.load(Ordering::Relaxed),
-        }
-    }
-}
+/// Point-in-time snapshot of [`SimulatedExecutionTelemetry`].
+pub type SimulatedExecutionTelemetrySnapshot = engine::telemetry::SelectivityCountersSnapshot;
 
 #[derive(Clone)]
 struct PendingOrder {
@@ -460,6 +436,12 @@ impl SimulatedExecutionClient {
     pub fn with_trade_through_config(mut self, config: TradeThroughPaperConfig) -> Self {
         self.fill_delay_ms = config.fill_delay_ms;
         self.trade_through = Some(config);
+        self
+    }
+
+    /// Share an external `SelectivityCountersAtomic` with `EngineTelemetry` / `SystemRuntime`.
+    pub fn with_telemetry(mut self, telemetry: Arc<SimulatedExecutionTelemetry>) -> Self {
+        self.telemetry = telemetry;
         self
     }
 

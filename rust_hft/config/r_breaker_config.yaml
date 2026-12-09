@@ -79,7 +79,6 @@ monitoring:
   metrics:
     enabled: true
     update_interval_seconds: 30
-    export_prometheus: false
     
   # 報告配置
   reporting:

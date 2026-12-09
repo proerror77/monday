@@ -160,12 +160,14 @@ unit and exact-name Docker container are absent. It reruns the complete
 preflight, starts the exact locally staged digest with `--pull never`, freezes
 the systemd `InvocationID`, main PID, restart count, Docker container ID, running
 state, image digest, and candidate-owned loopback ports. Docker publishes the
-candidate's metrics port `9090` and authenticated gRPC port `9092` onto separate
-random `127.0.0.1` host ports; neither service is publicly exposed, and health
-never trusts an unrelated process already listening on a conventional host
-port. Container identity acquisition is bounded to tolerate normal Docker port
-publication latency. The gate rechecks that complete identity around two clean
-`/health` and `/readiness` samples. Docker stop uses `SIGINT`, matching
+candidate's loopback telemetry HTTP/1.1 port `9090` (`/health`, `/healthz`,
+`/readiness`, and `/metrics.json`; zero Prometheus scrape) and authenticated
+gRPC port `9092` onto separate random `127.0.0.1` host ports; neither service is
+publicly exposed, and health never trusts an unrelated process already listening
+on a conventional host port. Container identity acquisition is bounded to
+tolerate normal Docker port publication latency. The gate rechecks that complete
+identity around two clean `/health` and `/readiness` samples. Docker stop uses
+`SIGINT`, matching
 `hft-live`'s graceful shutdown path so cancellation and reconciliation run
 before the container is removed. It
 rechecks once more immediately before atomically

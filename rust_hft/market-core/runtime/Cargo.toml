@@ -107,7 +107,6 @@ strategy-probability-reversal = ["dep:strategy-probability-reversal", "predictio
 # Infrastructure
 clickhouse = ["dep:clickhouse"]
 redis = ["dep:redis", "dep:serde_json"]
-metrics = ["engine/metrics"]
 
 # Convenience features
 bitget = ["adapter-bitget-data", "adapter-bitget-execution"]

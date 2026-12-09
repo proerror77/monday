@@ -1290,13 +1290,6 @@
           "optional": false
         },
         {
-          "name": "hft-infra-metrics",
-          "path": "rust_hft/infra-services/core/metrics",
-          "kind": null,
-          "target": null,
-          "optional": true
-        },
-        {
           "name": "hft-ports",
           "path": "rust_hft/market-core/ports",
           "kind": null,
@@ -1332,11 +1325,6 @@
           "optional": false
         }
       ]
-    },
-    {
-      "name": "hft-infra-metrics",
-      "manifest_path": "rust_hft/infra-services/core/metrics/Cargo.toml",
-      "dependencies": []
     },
     {
       "name": "hft-oms-core",
@@ -1879,13 +1867,6 @@
           "kind": null,
           "target": null,
           "optional": false
-        },
-        {
-          "name": "hft-infra-metrics",
-          "path": "rust_hft/infra-services/core/metrics",
-          "kind": null,
-          "target": null,
-          "optional": true
         },
         {
           "name": "hft-ports",
