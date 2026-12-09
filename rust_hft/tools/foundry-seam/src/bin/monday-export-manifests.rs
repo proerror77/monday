@@ -35,6 +35,9 @@ struct Cli {
     /// Optional read-only directory of research metadata summaries (no raw holdout rows).
     #[arg(long)]
     research_dir: Option<PathBuf>,
+    /// Optional read-only directory of validated `monday.execution_quality_rollup.v1` JSON files.
+    #[arg(long)]
+    execution_rollups_dir: Option<PathBuf>,
     /// Optional Monday repository commit SHA recorded in `manifest-index.json`.
     #[arg(long)]
     monday_commit: Option<String>,
@@ -64,6 +67,7 @@ fn main() -> ExitCode {
         collector_receipts_dir: cli.collector_receipts_dir,
         host_health_dir: cli.host_health_dir,
         research_dir: cli.research_dir,
+        execution_rollups_dir: cli.execution_rollups_dir,
         monday_commit: cli.monday_commit,
         scope: cli.scope,
         generated_at: resolve_timestamp(cli.generated_at),
