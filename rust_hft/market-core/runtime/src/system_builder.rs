@@ -412,6 +412,25 @@ impl SystemBuilder {
                 } => {
                     engine.add_venue_spec(contract.venue, contract.venue_spec.clone());
                 }
+                StrategyParams::GbdtWick {
+                    target_venue: VenueId::BINANCE_FUTURES,
+                    ..
+                } => {
+                    engine.add_venue_spec(
+                        VenueId::BINANCE_FUTURES,
+                        ports::VenueSpec {
+                            name: "BINANCE_FUTURES".to_string(),
+                            tick_size: Price(rust_decimal::Decimal::ZERO),
+                            lot_size: Quantity(rust_decimal::Decimal::ZERO),
+                            min_qty: Quantity(rust_decimal::Decimal::ZERO),
+                            max_quantity: None,
+                            min_notional: rust_decimal::Decimal::ZERO,
+                            maker_fee_bps: Some(rust_decimal::Decimal::new(20, 1)),
+                            taker_fee_bps: Some(rust_decimal::Decimal::new(50, 1)),
+                            rate_limit: Some(1200),
+                        },
+                    );
+                }
                 _ => {}
             }
         }
@@ -997,6 +1016,30 @@ impl SystemRuntime {
                             }
                             if let Some(rest_url) = &cfg.rest {
                                 stream = stream.with_rest_base_url(rest_url.clone());
+                            }
+                            if let Some(mapping) = cfg
+                                .data_config
+                                .as_ref()
+                                .and_then(serde_yaml::Value::as_mapping)
+                            {
+                                if let Some(depth) = mapping
+                                    .get(serde_yaml::Value::String("depth_levels".into()))
+                                    .and_then(serde_yaml::Value::as_u64)
+                                {
+                                    stream = stream.with_depth_levels(depth as usize)?;
+                                }
+                                if let Some(kline) = mapping
+                                    .get(serde_yaml::Value::String("subscribe_kline_1m".into()))
+                                    .and_then(serde_yaml::Value::as_bool)
+                                {
+                                    stream = stream.with_kline_1m(kline);
+                                }
+                                if let Some(warmup) = mapping
+                                    .get(serde_yaml::Value::String("warmup_kline_1m_bars".into()))
+                                    .and_then(serde_yaml::Value::as_u64)
+                                {
+                                    stream = stream.with_warmup_kline_1m_bars(warmup as usize);
+                                }
                             }
                         }
                         if use_usdm {

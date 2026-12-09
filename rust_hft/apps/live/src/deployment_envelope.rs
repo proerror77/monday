@@ -559,7 +559,8 @@ fn apply_strategy_bundle(
                     "GBDT wick deployment requires a positive UTC startup timestamp".to_string(),
                 );
             }
-            gbdt_wick_execution_contract(config, request, strategy, total_notional)?;
+            let target_venue =
+                gbdt_wick_execution_contract(config, request, strategy, total_notional)?;
             request.artifact = ActivationArtifact::GbdtWick;
             let gbdt_symbols = strategy
                 .symbols
@@ -593,7 +594,7 @@ fn apply_strategy_bundle(
                         ensemble: Box::new(strategy.model.clone()),
                         precisions,
                         initial_equity_usd: strategy.starting_balance_usd,
-                        target_venue: hft_core::VenueId::BYBIT_LINEAR,
+                        target_venue,
                         clock_interval_micros: None,
                         state_path: strategy.state_path.clone(),
                         init_timestamp_ms,
@@ -732,19 +733,40 @@ fn gbdt_wick_execution_contract(
     request: &ActivationRequest,
     strategy: &RuntimeGbdtWickStrategy,
     symbol_notional: rust_decimal::Decimal,
-) -> Result<(), String> {
+) -> Result<hft_core::VenueId, String> {
     if !matches!(request.mode, ActivationMode::Paper | ActivationMode::Shadow) {
-        return Err("GBDT wick strategy is limited to Bybit Linear Paper/Shadow".to_string());
+        return Err(
+            "GBDT wick strategy is limited to Bybit Linear or Binance USD-M Paper/Shadow"
+                .to_string(),
+        );
     }
     strategy.validate().map_err(|error| error.to_string())?;
-    verify_frozen_gbdt_wick_contract(strategy)?;
 
-    if !request.venue.eq_ignore_ascii_case("bybit")
-        || strategy.venue != "bybit"
-        || strategy.market != "linear"
-    {
-        return Err("GBDT wick deployment requires venue 'bybit' and market 'linear'".to_string());
-    }
+    let target_venue = match (strategy.venue.as_str(), strategy.market.as_str()) {
+        ("bybit", "linear") => {
+            if !request.venue.eq_ignore_ascii_case("bybit") {
+                return Err(
+                    "GBDT wick deployment requires venue 'bybit' and market 'linear'".to_string(),
+                );
+            }
+            hft_core::VenueId::BYBIT_LINEAR
+        }
+        ("binance", "usdm") => {
+            if !request.venue.eq_ignore_ascii_case("binance") {
+                return Err(
+                    "GBDT wick deployment requires venue 'binance' and market 'usdm'".to_string(),
+                );
+            }
+            hft_core::VenueId::BINANCE_FUTURES
+        }
+        _ => {
+            return Err(
+                "GBDT wick deployment requires venue/market ('bybit', 'linear') or ('binance', 'usdm')"
+                    .to_string(),
+            );
+        }
+    };
+    verify_frozen_gbdt_wick_contract(strategy, target_venue)?;
 
     let requested_set = request
         .instruments
@@ -776,15 +798,34 @@ fn gbdt_wick_execution_contract(
         })
         .ok_or_else(|| "GBDT wick deployment has no exact runtime venue/account".to_string())?;
 
-    if !matches!(venue.venue_type, runtime::VenueType::Bybit)
-        || venue.inst_type.as_deref() != Some("linear")
-        || venue.rest.as_deref() != Some("https://api.bybit.com")
-        || venue.ws_public.as_deref() != Some("wss://stream.bybit.com/v5/public/linear")
-    {
-        return Err(
-            "GBDT wick Paper/Shadow requires Bybit Linear with canonical https://api.bybit.com and wss://stream.bybit.com/v5/public/linear endpoints"
-                .to_string(),
-        );
+    match target_venue {
+        hft_core::VenueId::BYBIT_LINEAR => {
+            if !matches!(venue.venue_type, runtime::VenueType::Bybit)
+                || venue.inst_type.as_deref() != Some("linear")
+                || venue.rest.as_deref() != Some("https://api.bybit.com")
+                || venue.ws_public.as_deref() != Some("wss://stream.bybit.com/v5/public/linear")
+            {
+                return Err(
+                    "GBDT wick Paper/Shadow requires Bybit Linear with canonical https://api.bybit.com and wss://stream.bybit.com/v5/public/linear endpoints"
+                        .to_string(),
+                );
+            }
+        }
+        hft_core::VenueId::BINANCE_FUTURES => {
+            if !matches!(venue.venue_type, runtime::VenueType::Binance)
+                || venue.inst_type.as_deref() != Some("usdm")
+                || venue.rest.as_deref() != Some("https://fapi.binance.com")
+                || venue.ws_public.as_deref() != Some("wss://fstream.binance.com/ws")
+            {
+                return Err(
+                    "GBDT wick Paper/Shadow requires Binance USD-M with canonical https://fapi.binance.com and wss://fstream.binance.com/ws endpoints"
+                        .to_string(),
+                );
+            }
+        }
+        _ => {
+            return Err("unsupported GBDT wick target venue".to_string());
+        }
     }
 
     for symbol in &strategy.symbols {
@@ -828,6 +869,27 @@ fn gbdt_wick_execution_contract(
         .and_then(serde_yaml::Value::as_mapping)
         .cloned()
         .unwrap_or_default();
+    if target_venue == hft_core::VenueId::BINANCE_FUTURES {
+        for field in ["market", "market_type"] {
+            if let Some(existing) = exec_map.get(serde_yaml::Value::String(field.to_string())) {
+                let valid = existing.as_str().is_some_and(|value| {
+                    matches!(
+                        value.trim().to_ascii_lowercase().as_str(),
+                        "usdm" | "usd-m" | "usd_m" | "binance_usdm" | "binance-usdm"
+                    )
+                });
+                if !valid {
+                    return Err(format!(
+                        "GBDT wick Binance USD-M venue execution_config.{field} must select usdm"
+                    ));
+                }
+            }
+        }
+        exec_map.insert(
+            serde_yaml::Value::String("market".to_string()),
+            serde_yaml::Value::String("usdm".to_string()),
+        );
+    }
     let mut trade_through = match exec_map
         .get(serde_yaml::Value::String("trade_through".to_string()))
     {
@@ -898,10 +960,13 @@ fn gbdt_wick_execution_contract(
     enhanced.cb_drawdown_threshold = strategy.emergency_max_dd_halt_pct;
     enhanced.circuit_breaker_enabled = true;
 
-    Ok(())
+    Ok(target_venue)
 }
 
-fn verify_frozen_gbdt_wick_contract(strategy: &RuntimeGbdtWickStrategy) -> Result<(), String> {
+fn verify_frozen_gbdt_wick_contract(
+    strategy: &RuntimeGbdtWickStrategy,
+    target_venue: hft_core::VenueId,
+) -> Result<(), String> {
     let check_f64 = |name: &str, actual: f64, expected: f64| -> Result<(), String> {
         if !actual.is_finite() || (actual - expected).abs() > 1e-12 {
             return Err(format!(
@@ -978,8 +1043,17 @@ fn verify_frozen_gbdt_wick_contract(strategy: &RuntimeGbdtWickStrategy) -> Resul
         strategy.under_alloc_warn_ratio,
         0.60,
     )?;
+    let expected_taker_fee_bps = match target_venue {
+        hft_core::VenueId::BYBIT_LINEAR => 5.5,
+        hft_core::VenueId::BINANCE_FUTURES => 5.0,
+        _ => return Err(format!("unsupported GBDT wick target venue {target_venue}")),
+    };
     check_f64("maker_fee_bps", strategy.maker_fee_bps, 2.0)?;
-    check_f64("taker_fee_bps", strategy.taker_fee_bps, 5.5)?;
+    check_f64(
+        "taker_fee_bps",
+        strategy.taker_fee_bps,
+        expected_taker_fee_bps,
+    )?;
     check_f64("funding_bps", strategy.funding_bps, 0.0)?;
     Ok(())
 }

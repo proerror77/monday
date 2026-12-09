@@ -64,10 +64,11 @@ pub struct BinanceWebSocket {
     symbols: Vec<Symbol>,
     ws_base_url: String,
     usdm: bool,
-    trade_streams: BinanceTradeStreams,
+    trade_streams: Option<BinanceTradeStreams>,
     depth_levels: Option<usize>,
     depth_enabled: bool,
     book_ticker_enabled: bool,
+    subscribe_kline_1m: Option<bool>,
 }
 
 impl Default for BinanceWebSocket {
@@ -94,10 +95,11 @@ impl BinanceWebSocket {
             symbols: Vec::new(),
             ws_base_url: url_string,
             usdm: false,
-            trade_streams: BinanceTradeStreams::default(),
+            trade_streams: None,
             depth_levels: None,
             depth_enabled: true,
             book_ticker_enabled: true,
+            subscribe_kline_1m: None,
         }
     }
 
@@ -108,6 +110,14 @@ impl BinanceWebSocket {
     }
 
     pub fn with_trade_streams(mut self, trade_streams: BinanceTradeStreams) -> Self {
+        self.trade_streams = Some(trade_streams);
+        self
+    }
+
+    pub(crate) fn with_optional_trade_streams(
+        mut self,
+        trade_streams: Option<BinanceTradeStreams>,
+    ) -> Self {
         self.trade_streams = trade_streams;
         self
     }
@@ -115,6 +125,26 @@ impl BinanceWebSocket {
     pub fn with_depth_levels(mut self, depth_levels: Option<usize>) -> Self {
         self.depth_levels = depth_levels;
         self
+    }
+
+    /// Enable or disable 1m kline subscriptions explicitly from config instead of env vars.
+    #[must_use]
+    pub const fn with_kline_1m(mut self, enabled: bool) -> Self {
+        self.subscribe_kline_1m = Some(enabled);
+        self
+    }
+
+    pub(crate) const fn with_optional_kline_1m(mut self, enabled: Option<bool>) -> Self {
+        self.subscribe_kline_1m = enabled;
+        self
+    }
+
+    pub(crate) fn effective_trade_streams(&self) -> BinanceTradeStreams {
+        self.trade_streams.unwrap_or(if self.usdm {
+            BinanceTradeStreams::Aggregate
+        } else {
+            BinanceTradeStreams::Raw
+        })
     }
 
     /// Enable or disable depth subscriptions for specialized collectors.
@@ -200,11 +230,10 @@ impl BinanceWebSocket {
     }
 
     /// 構建訂閱流名稱
-    fn build_stream_names(&self, symbols: &[Symbol]) -> HftResult<Vec<String>> {
+    pub fn build_stream_names(&self, symbols: &[Symbol]) -> HftResult<Vec<String>> {
         // 允許通過環境變數控制深度模式
         // BINANCE_USE_LIMITED=true -> 使用 depth{levels}@{freq}
         // 否則使用 diff depth（symbol@depth）
-        let use_limited = self.depth_enabled && uses_partial_depth_stream();
         let levels: usize = self.depth_levels.unwrap_or_else(|| {
             std::env::var("COLLECTOR_DEPTH_LEVELS")
                 .ok()
@@ -214,14 +243,18 @@ impl BinanceWebSocket {
                         .ok()
                         .and_then(|s| s.parse::<usize>().ok())
                 })
-                .filter(|levels| matches!(*levels, 5 | 10 | 20))
+                .filter(|levels| matches!(*levels, 1 | 5 | 10 | 20))
                 .unwrap_or(20)
         });
-        if self.depth_enabled && !matches!(levels, 5 | 10 | 20) {
+        if self.depth_enabled && !matches!(levels, 1 | 5 | 10 | 20) {
             return Err(HftError::Config(format!(
-                "unsupported Binance partial depth {levels}; use 5, 10, or 20"
+                "unsupported Binance depth {levels}; use 1, 5, 10, or 20"
             )));
         }
+        // `depth_levels == 1` uses per-symbol `@bookTicker` as the real-time L1 book feed
+        // (Binance exposes no `@depth1` channel).
+        let l1_book_ticker_only = self.depth_enabled && levels == 1;
+        let use_limited = self.depth_enabled && !l1_book_ticker_only && uses_partial_depth_stream();
         let freq = if use_limited {
             let configured_freq = std::env::var("COLLECTOR_DEPTH_FREQ")
                 .or_else(|_| std::env::var("BINANCE_DEPTH_FREQ"))
@@ -232,33 +265,41 @@ impl BinanceWebSocket {
         };
         let mut streams = Vec::new();
 
-        let sub_book_ticker = std::env::var("COLLECTOR_SUB_BOOK_TICKER")
-            .or_else(|_| std::env::var("BINANCE_SUB_BOOK_TICKER"))
-            .map(|value| !matches!(value.to_ascii_lowercase().as_str(), "0" | "false" | "no"))
-            .unwrap_or(true);
-        let sub_kline = std::env::var("COLLECTOR_SUB_KLINE")
-            .or_else(|_| std::env::var("BINANCE_SUB_KLINE"))
-            .map(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-            .unwrap_or(false);
-        let all_book_ticker = matches!(
-            std::env::var("COLLECTOR_ALL_BOOK_TICKER")
-                .unwrap_or_default()
-                .to_lowercase()
-                .as_str(),
-            "1" | "true" | "yes"
-        ) || matches!(
-            std::env::var("BINANCE_ALL_BOOK_TICKER")
-                .unwrap_or_default()
-                .to_lowercase()
-                .as_str(),
-            "1" | "true" | "yes"
-        );
+        let sub_book_ticker = if l1_book_ticker_only {
+            true
+        } else {
+            std::env::var("COLLECTOR_SUB_BOOK_TICKER")
+                .or_else(|_| std::env::var("BINANCE_SUB_BOOK_TICKER"))
+                .map(|value| !matches!(value.to_ascii_lowercase().as_str(), "0" | "false" | "no"))
+                .unwrap_or(true)
+        };
+        let sub_kline = self.subscribe_kline_1m.unwrap_or_else(|| {
+            std::env::var("COLLECTOR_SUB_KLINE")
+                .or_else(|_| std::env::var("BINANCE_SUB_KLINE"))
+                .map(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+                .unwrap_or(false)
+        });
+        let all_book_ticker = !l1_book_ticker_only
+            && (matches!(
+                std::env::var("COLLECTOR_ALL_BOOK_TICKER")
+                    .unwrap_or_default()
+                    .to_lowercase()
+                    .as_str(),
+                "1" | "true" | "yes"
+            ) || matches!(
+                std::env::var("BINANCE_ALL_BOOK_TICKER")
+                    .unwrap_or_default()
+                    .to_lowercase()
+                    .as_str(),
+                "1" | "true" | "yes"
+            ));
+        let trade_streams = self.effective_trade_streams();
 
         for symbol in symbols {
             let symbol_lower = symbol.to_string().to_lowercase();
 
-            // 訂單簿增量更新 (100ms 推送)
-            if self.depth_enabled {
+            // 訂單簿增量更新 (100ms 推送)；L1 模式改由 bookTicker 提供實時最優買賣
+            if self.depth_enabled && !l1_book_ticker_only {
                 if use_limited {
                     streams.push(format!("{}@depth{}@{}", symbol_lower, levels, freq));
                 } else {
@@ -266,7 +307,7 @@ impl BinanceWebSocket {
                 }
             }
 
-            match self.trade_streams {
+            match trade_streams {
                 BinanceTradeStreams::None => {}
                 BinanceTradeStreams::Raw => {
                     streams.push(format!("{}@trade", symbol_lower));
@@ -280,12 +321,12 @@ impl BinanceWebSocket {
                 }
             }
 
-            // Kline is derived from real-time trades in the engine; keep the duplicate feed opt-in.
+            // Config-driven 1m kline feed (or legacy env fallback when unset).
             if sub_kline {
                 streams.push(format!("{}@kline_1m", symbol_lower));
             }
 
-            // per-symbol bookTicker（可選）
+            // per-symbol bookTicker（可選；L1 模式下必開）
             if self.book_ticker_enabled && sub_book_ticker && !all_book_ticker {
                 streams.push(format!("{}@bookTicker", symbol_lower));
             }
@@ -449,6 +490,45 @@ mod tests {
         assert_eq!(
             url,
             "wss://fstream.binance.com/stream?streams=btcusdt@depth20@100ms"
+        );
+    }
+
+    #[test]
+    fn config_driven_kline_1m_and_depth_levels_1_subscribes_usdm_strategy_b_streams() {
+        let ws = BinanceWebSocket::new()
+            .with_usdm()
+            .with_depth_levels(Some(1))
+            .with_kline_1m(true);
+        let symbols = vec![Symbol::new("BTCUSDT"), Symbol::new("ETHUSDT")];
+        let streams = ws.build_stream_names(&symbols).unwrap();
+
+        assert_eq!(streams.len(), 6);
+        assert!(streams.contains(&"btcusdt@bookTicker".to_string()));
+        assert!(streams.contains(&"btcusdt@aggTrade".to_string()));
+        assert!(streams.contains(&"btcusdt@kline_1m".to_string()));
+        assert!(streams.contains(&"ethusdt@bookTicker".to_string()));
+        assert!(streams.contains(&"ethusdt@aggTrade".to_string()));
+        assert!(streams.contains(&"ethusdt@kline_1m".to_string()));
+        assert!(!streams.iter().any(|stream| stream.contains("@depth")));
+        assert!(!streams.iter().any(|stream| stream.contains("@trade")));
+
+        let url = ws.build_connection_url(&streams);
+        assert!(url.starts_with("wss://fstream.binance.com/stream?streams="));
+    }
+
+    #[test]
+    fn explicit_kline_false_overrides_legacy_env_fallback() {
+        let ws = BinanceWebSocket::new()
+            .with_usdm()
+            .with_depth_levels(Some(1))
+            .with_kline_1m(false);
+        let streams = ws.build_stream_names(&[Symbol::new("BTCUSDT")]).unwrap();
+        assert_eq!(
+            streams,
+            vec![
+                "btcusdt@aggTrade".to_string(),
+                "btcusdt@bookTicker".to_string()
+            ]
         );
     }
 }

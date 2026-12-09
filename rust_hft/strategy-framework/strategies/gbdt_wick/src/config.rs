@@ -27,6 +27,7 @@ pub const FROZEN_EMERGENCY_MAX_DD_HALT_PCT: f64 = 15.0;
 pub const FROZEN_UNDER_ALLOC_WARN_RATIO: f64 = 0.60;
 pub const FROZEN_MAKER_FEE_BPS: f64 = 2.0;
 pub const FROZEN_TAKER_FEE_BPS: f64 = 5.5;
+pub const BINANCE_USDM_TAKER_FEE_BPS: f64 = 5.0;
 
 pub const ESTABLISHED_ALL_36: [&str; EXPECTED_SYMBOL_COUNT] = [
     "BTCUSDT",
@@ -134,7 +135,10 @@ impl GbdtWickConfig {
         initial_equity_usd: f64,
     ) -> Self {
         Self {
-            symbols: ESTABLISHED_ALL_36.iter().map(|s| (*s).to_string()).collect(),
+            symbols: ESTABLISHED_ALL_36
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
             precisions,
             initial_equity_usd,
             depth_bps: FROZEN_DEPTH_BPS,
@@ -157,6 +161,16 @@ impl GbdtWickConfig {
             maker_fee_bps: FROZEN_MAKER_FEE_BPS,
             taker_fee_bps: FROZEN_TAKER_FEE_BPS,
         }
+    }
+
+    /// Binance USDT-M VIP0 variant of Strategy B v2 (`maker = 2.0 bps`, `taker = 5.0 bps`).
+    pub fn strategy_b_v2_binance_usdm(
+        precisions: Vec<SymbolPrecision>,
+        initial_equity_usd: f64,
+    ) -> Self {
+        let mut cfg = Self::strategy_b_v2_default(precisions, initial_equity_usd);
+        cfg.taker_fee_bps = BINANCE_USDM_TAKER_FEE_BPS;
+        cfg
     }
 
     pub fn validate(&self) -> Result<(), GbdtWickError> {
@@ -283,7 +297,15 @@ impl GbdtWickConfig {
             FROZEN_UNDER_ALLOC_WARN_RATIO,
         )?;
         check_exact_f64("maker_fee_bps", self.maker_fee_bps, FROZEN_MAKER_FEE_BPS)?;
-        check_exact_f64("taker_fee_bps", self.taker_fee_bps, FROZEN_TAKER_FEE_BPS)?;
+        let valid_taker_fee = self.taker_fee_bps.is_finite()
+            && ((self.taker_fee_bps - FROZEN_TAKER_FEE_BPS).abs() <= 1e-12
+                || (self.taker_fee_bps - BINANCE_USDM_TAKER_FEE_BPS).abs() <= 1e-12);
+        if !valid_taker_fee {
+            return Err(GbdtWickError::InvalidConfig(format!(
+                "taker_fee_bps must equal {FROZEN_TAKER_FEE_BPS} or {BINANCE_USDM_TAKER_FEE_BPS}, got {}",
+                self.taker_fee_bps
+            )));
+        }
 
         Ok(())
     }
@@ -365,5 +387,17 @@ mod tests {
         cfg2.symbols[0] = "NOTBTCUSDT".to_string();
         cfg2.precisions[0].symbol = "NOTBTCUSDT".to_string();
         assert!(cfg2.validate().is_err());
+    }
+
+    #[test]
+    fn binance_usdm_config_uses_5_0_taker_fee_and_rejects_arbitrary_fees() {
+        let cfg = GbdtWickConfig::strategy_b_v2_binance_usdm(test_precisions(), 1000.0);
+        assert!((cfg.maker_fee_bps - 2.0).abs() <= 1e-12);
+        assert!((cfg.taker_fee_bps - 5.0).abs() <= 1e-12);
+        assert!(cfg.validate().is_ok());
+
+        let mut bad = cfg;
+        bad.taker_fee_bps = 4.0;
+        assert!(bad.validate().is_err());
     }
 }
