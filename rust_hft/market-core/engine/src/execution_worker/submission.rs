@@ -422,7 +422,7 @@ impl ExecutionWorker {
                     // Once the adapter has been called, a broad error category is not proof of
                     // non-submission. Bind risk before forwarding even a definite rejection.
                     self.queues
-                        .send_failed_submission_binding(ExecutionEvent::OrderNew {
+                        .send_event_reliable(ExecutionEvent::OrderNew {
                             order_id,
                             client_order_id: Some(envelope.client_order_id.clone()),
                             account_id,

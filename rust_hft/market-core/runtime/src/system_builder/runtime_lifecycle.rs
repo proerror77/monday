@@ -412,13 +412,22 @@ pub(super) async fn engine_event_loop(engine_arc: Arc<Mutex<Engine>>, notify: Ar
             }
         };
 
-        let mut guard = match engine_arc.try_lock() {
-            Ok(eng) => eng,
-            Err(_) => {
-                // Re-arm wakeup permit so a consumed notification is never dropped into a 1ms sleep.
-                notify.notify_one();
-                tokio::task::yield_now().await;
-                continue;
+        let mut guard = {
+            let mut acquired = None;
+            for _ in 0..2 {
+                match engine_arc.try_lock() {
+                    Ok(eng) => {
+                        acquired = Some(eng);
+                        break;
+                    }
+                    Err(_) => {
+                        tokio::task::yield_now().await;
+                    }
+                }
+            }
+            match acquired {
+                Some(eng) => eng,
+                None => engine_arc.lock().await,
             }
         };
 

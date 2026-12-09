@@ -177,16 +177,11 @@ impl Engine {
             ExecutionEvent::OrderNew {
                 order_id,
                 symbol,
-                side,
                 venue,
-                timestamp,
                 ..
             } => {
                 if !self.apply_order_new_event(event)? {
                     return Ok(());
-                }
-                if origin != execution_queues::ExecutionReportOrigin::FailedSubmissionBinding {
-                    accepted_or_filled_key = Some((*venue, symbol.clone(), *side, *timestamp));
                 }
                 if self.feed_validity.is_faulted_for_order(*venue, symbol) {
                     self.cancel_racing_ack_order(order_id, symbol, *venue);

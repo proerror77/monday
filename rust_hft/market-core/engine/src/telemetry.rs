@@ -321,16 +321,16 @@ impl EngineTelemetry {
 
     #[inline]
     pub fn set_feed_fault_summary(&self, active_count: usize, oldest_fault_since_us: Option<u64>) {
-        self.active_feed_fault_count
-            .store(active_count as u64, Ordering::Relaxed);
         self.oldest_feed_fault_since_us
             .store(oldest_fault_since_us.unwrap_or(0), Ordering::Relaxed);
+        self.active_feed_fault_count
+            .store(active_count as u64, Ordering::Release);
     }
 
     /// Returns `(active_feed_fault_count, max_feed_fault_duration_us)` without locking `Engine`.
     #[inline]
     pub fn feed_fault_snapshot(&self, now_us: u64) -> (usize, u64) {
-        let active = self.active_feed_fault_count.load(Ordering::Relaxed) as usize;
+        let active = self.active_feed_fault_count.load(Ordering::Acquire) as usize;
         if active == 0 {
             return (0, 0);
         }

@@ -10,7 +10,7 @@
 //!   protective cancel-all + `TradingMode::Paused`.
 //! - `Transient` (network/timeout/venue busy/429 non-ban): counted separately without immediate
 //!   fatal halt.
-//! - Successful `OrderNew` / `OrderAck` / `Fill` resets the relevant consecutive reject counters.
+//! - Confirmed venue `OrderAck` / `Fill` resets the relevant consecutive reject counters.
 
 #![forbid(unsafe_code)]
 
@@ -56,6 +56,25 @@ impl Default for SubmitRejectPolicyConfig {
     }
 }
 
+/// Returns `true` when `token` appears in `haystack` bounded on both sides by start/end
+/// or a non-ASCII-alphanumeric byte (preventing `"stp"` from matching `"lastPrice"` or `"bestPrice"`).
+fn contains_ascii_token(haystack: &str, token: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let tlen = token.len();
+    let mut offset = 0;
+    while let Some(pos) = haystack[offset..].find(token) {
+        let start = offset + pos;
+        let end = start + tlen;
+        let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}
+
 /// Classifies an order submission rejection reason string into `Expected`, `Fatal`, or `Transient`.
 pub fn classify_submit_reject(reason: &str) -> SubmitRejectClass {
     let lower = reason.to_ascii_lowercase();
@@ -78,7 +97,9 @@ pub fn classify_submit_reject(reason: &str) -> SubmitRejectClass {
         || lower.contains("self-trade")
         || lower.contains("self_trade")
         || lower.contains("prevented by stp")
-        || lower.contains("stp")
+        || lower.contains("cancelbysmp")
+        || contains_ascii_token(&lower, "stp")
+        || contains_ascii_token(&lower, "smp")
         || lower.contains("reduce_only")
         || lower.contains("reduce-only")
         || lower.contains("reduce only")
@@ -141,6 +162,7 @@ pub fn classify_submit_reject(reason: &str) -> SubmitRejectClass {
         || lower.contains("not enough balance")
         || lower.contains("not enough margin")
         || lower.contains("margin is insufficient")
+        || lower.contains("margin_not_sufficient")
         || lower.contains("available balance")
         || lower.contains("-2019")
         || lower.contains("110007")
@@ -151,6 +173,7 @@ pub fn classify_submit_reject(reason: &str) -> SubmitRejectClass {
         || lower.contains("lot_size")
         || lower.contains("lot size")
         || lower.contains("price_filter")
+        || lower.contains("filter failure")
         || lower.contains("tick size")
         || lower.contains("tick_size")
         || lower.contains("step_size")
@@ -310,7 +333,7 @@ impl SubmitRejectPolicy {
     }
 
     /// Resets consecutive fatal and matching `(venue, symbol, side)` expected reject counters
-    /// immediately on a successful `OrderNew`, `OrderAck`, or `Fill`.
+    /// immediately on a confirmed venue `OrderAck` or `Fill`.
     #[inline]
     pub fn on_accepted_or_filled(&mut self, venue: Option<VenueId>, symbol: &Symbol, side: Side) {
         self.fatal_consecutive = 0;
@@ -482,7 +505,7 @@ mod tests {
         assert!(!o1.trigger_fatal_halt && !o2.trigger_fatal_halt);
         assert_eq!(policy.fatal_consecutive(), 2);
 
-        // A successful OrderNew/Fill immediately resets consecutive fatal counter.
+        // Confirmed venue OrderAck/Fill immediately resets consecutive fatal counter.
         policy.on_accepted_or_filled(Some(VenueId::BYBIT_LINEAR), &sym, Side::Buy);
         assert_eq!(policy.fatal_consecutive(), 0);
 
@@ -515,5 +538,36 @@ mod tests {
             assert!(!out.trigger_fatal_halt);
         }
         assert_eq!(policy.transient_reject_count(), 20);
+    }
+
+    #[test]
+    fn stp_matching_is_token_bounded_and_does_not_mask_last_price_or_best_price_fatal_errors() {
+        // Must NOT match "stp" inside "lastPrice" (la+stp+rice) or "bestPrice" (be+stp+rice).
+        assert_eq!(
+            classify_submit_reject(
+                "Bybit retCode=110003: Order price cannot be lower than lastPrice"
+            ),
+            SubmitRejectClass::Fatal
+        );
+        assert_eq!(
+            classify_submit_reject("Filter failure: order price exceeds bestPrice"),
+            SubmitRejectClass::Fatal
+        );
+
+        // Token-bounded STP / SMP reasons still classify as Expected.
+        for expected_reason in [
+            "Order cancelled by STP",
+            "(STP)",
+            "stp_prevented",
+            "CancelBySmp",
+            "Order cancelled by SMP",
+            "Order prevented by self-trade prevention",
+        ] {
+            assert_eq!(
+                classify_submit_reject(expected_reason),
+                SubmitRejectClass::Expected,
+                "expected {expected_reason:?} to classify as Expected"
+            );
+        }
     }
 }

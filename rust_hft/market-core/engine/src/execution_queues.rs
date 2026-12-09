@@ -20,9 +20,6 @@ use tracing::{debug, warn};
 pub(crate) enum ExecutionReportOrigin {
     PrivateOrUnknown,
     UnsubmittedIntent,
-    /// Synthetic `OrderNew` emitted solely to bind risk on a failed venue submission before
-    /// its immediate `OrderReject`; must NOT reset semantic submit-reject escalation counters.
-    FailedSubmissionBinding,
 }
 
 #[derive(Debug)]
@@ -511,16 +508,6 @@ impl WorkerQueues {
         self.send_report_reliable(ExecutionReport {
             event,
             origin: ExecutionReportOrigin::PrivateOrUnknown,
-        })
-        .await;
-    }
-
-    /// Emits a synthetic risk-binding `OrderNew` for a failed submission without resetting
-    /// consecutive submit-rejection escalation counters on the engine side.
-    pub(crate) async fn send_failed_submission_binding(&mut self, event: ExecutionEvent) {
-        self.send_report_reliable(ExecutionReport {
-            event,
-            origin: ExecutionReportOrigin::FailedSubmissionBinding,
         })
         .await;
     }
