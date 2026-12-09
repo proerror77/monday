@@ -36,16 +36,16 @@ flowchart TB
 | --- | --- | --- |
 | External Research & Foundry Seam | Ontology V2 lineage, Python/PyTorch training, manifest export, offline replay (`hft-backtest`), and bundle signing (`hft-foundry-seam`) | Live engine, credentials, orders, runtime resume, hard risk increases |
 | Governance | Signed `monday.runtime_bundle.v1`, deployment envelopes, approval binding, and attribution schemas (`governance-contracts`) | Market connectivity or direct execution |
-| Live Acquisition | Venue market-data streaming, LOB/account/reference archival, and Polymarket tape recording (`tools/collector`, `tools/binance-md`) | Order-loop engine, execution adapters, Parquet, ClickHouse, or DuckDB |
+| Live Acquisition | Venue market-data streaming, account/reference archival, and Polymarket tape recording (`tools/collector`) | Order-loop engine, execution adapters, Parquet, ClickHouse, or DuckDB |
 | Runtime | Trusted keys, policy caps, nonce/audit state, account truth, risk, OMS, cancel, reconciliation, execution (`apps/live`, `market-core`, `risk-control`, `execution-gateway`) | Foundry seam, research crates, ClickHouse, Redis, DuckDB, or unverified artifacts |
 
 ## Workspace & Packages
 
-All 45 surviving Rust crates live in one unified Cargo workspace (`rust_hft/Cargo.toml`,
+All 43 surviving Rust crates live in one unified Cargo workspace (`rust_hft/Cargo.toml`,
 registered as `core` in `rust_hft/workspaces.json`), sharing one `rust_hft/Cargo.lock`,
 Rust 1.98.1, resolver 2, unified `[workspace.lints]`, and `rust_hft/clippy.toml`.
 
-- `market-core/*` (`core`, `ports`, `snapshot`, `integration`, `binance-depth`, `engine`, `runtime`): domain types, book sequencing, actor engine, and system assembly. The live quote/depth/recovery contract is in [`docs/architecture/MARKET_DATA_HOT_PATH.md`](docs/architecture/MARKET_DATA_HOT_PATH.md).
+- `market-core/*` (`core`, `ports`, `snapshot`, `integration`, `engine`, `runtime`): domain types, actor engine, and system assembly. The live quote/depth/recovery contract is in [`docs/architecture/MARKET_DATA_HOT_PATH.md`](docs/architecture/MARKET_DATA_HOT_PATH.md).
 - `shared/*` (`config`, `instrument`, `fs-safety`, `model-runtime`, `polymarket-tape`): configuration, instrument metadata, zero-network atomic filesystem helpers, pure deterministic model inference, and Polymarket tape contracts.
 - `governance-contracts`: signed deployment envelopes, `monday.runtime_bundle.v1`, and signed runtime attribution contracts.
 - `data-pipelines/*` (`core`, `adapters-common`, `adapters/*`): venue market-data protocols and concrete adapters for Binance, Binance Prediction, Bitget, Bybit, Polymarket, and Mock.
@@ -54,13 +54,14 @@ Rust 1.98.1, resolver 2, unified `[workspace.lints]`, and `rust_hft/clippy.toml`
 - `execution-gateway/*` (`execution`, `adapters/*`): venue execution interfaces and concrete adapters for Binance, Binance Prediction, Bitget, Bybit, and Polymarket.
 - `infra-services/core/*` (`metrics`, `grpc-server`, `secrets`): Prometheus metrics, operator gRPC server, and tracked-secrets contract tests.
 - `apps/*` (`live`, `backtest`): signed runtime entrypoint (`hft-live`) and deterministic replay engine (`hft-backtest`).
-- `tools/*` (`collector`, `binance-md`, `foundry-seam`): live acquisition daemons (`binance-lob-archiver`, `polymarket-market-recorder`, `polymarket-raw-ops`, etc.), market-data CLI, and the strict leaf Foundry seam (`monday-export-manifests`, `monday-executor`, `monday-bundle-sign`).
+- `tools/*` (`collector`, `foundry-seam`): live acquisition daemons (`polymarket-market-recorder`, `polymarket-raw-ops`, and retained reference/fee/account/options archivers) and the strict leaf Foundry seam (`monday-export-manifests`, `monday-executor`, `monday-bundle-sign`).
 - `research-core/*` (`factor-dsl`, `manifest`, `cex-input`): factor ASTs and immutable input/manifest schemas.
 
 Legacy workspaces and subsystems (`prediction-markets`, `alpha-harness`,
 `research-core/Cargo.toml`, `research-core/{platform,worker-contracts,worker-io}`,
-`native/libduckdb-sys`, `hft-ontology-schema`, and the paused PG/CH research control
-plane) are retired.
+`native/libduckdb-sys`, `hft-ontology-schema`, the paused PG/CH research control
+plane, `market-core/binance-depth`, `tools/binance-md`, and
+`binance-lob-archiver`) are retired.
 
 ## Frozen Supervised Inference
 
@@ -120,4 +121,4 @@ workspace-graph change. They mechanically enforce:
 - `hft-foundry-seam` has zero workspace reverse dependencies and excludes the live engine and execution adapters.
 - `hft-collector` excludes Parquet, ClickHouse, DuckDB, `hft-live`, and execution adapters.
 - Wall-clock methods (`SystemTime::now`, `Utc::now`, `Local::now`) are denied by `rust_hft/clippy.toml` outside explicit boundary `#[expect]` sites.
-- Zero `#[allow(clippy::too_many_arguments)]` across all 46 crates.
+- Zero `#[allow(clippy::too_many_arguments)]` across all 43 crates.

@@ -31,7 +31,6 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --locked \
     --no-default-features \
     -p hft-collector \
-    --bin binance-lob-archiver \
     --bin binance-usdm-account-archiver \
     --bin binance-usdm-reference-collector \
     --bin binance-usdm-reference-artifact-verifier \
@@ -40,8 +39,6 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --bin binance-fee-snapshot-upload \
     --bin polymarket-raw-ops \
     --bin bybit-options-archiver \
-    && install -D -m 0755 /work/target/release/binance-lob-archiver \
-       /out/bin/binance-lob-archiver \
     && install -D -m 0755 /work/target/release/binance-usdm-account-archiver \
        /out/bin/binance-usdm-account-archiver \
     && install -D -m 0755 /work/target/release/polymarket-raw-ops \
@@ -87,10 +84,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     zstd \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 1000 hftcollector \
-    && mkdir -p /data/monday/spool/binance-lob-rust-shadow \
+    && mkdir -p /data/monday/spool \
     && chown -R hftcollector:hftcollector /data/monday
 
-COPY --from=builder /out/bin/binance-lob-archiver /usr/local/bin/binance-lob-archiver
 COPY --from=builder /out/bin/binance-usdm-account-archiver /usr/local/bin/binance-usdm-account-archiver
 COPY --from=builder /out/bin/polymarket-raw-ops /usr/local/bin/polymarket-raw-ops
 COPY --from=builder /out/bin/bybit-options-archiver /usr/local/bin/bybit-options-archiver
@@ -103,4 +99,4 @@ COPY --from=aliyun-cli /usr/local/bin/aliyun /usr/local/bin/aliyun
 
 USER hftcollector
 ENV RUST_LOG=info
-ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/binance-lob-archiver"]
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/polymarket-raw-ops"]

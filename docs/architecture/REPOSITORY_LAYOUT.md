@@ -18,7 +18,7 @@ an interface, not an exchange brand, deployment host, or temporary project name.
 | `rust_hft/execution-gateway` | Venue execution interfaces and concrete execution Adapters | Research evaluation |
 | `rust_hft/infra-services` | Metrics, gRPC control server, and tracked-secrets contract tests | Trading strategy or research state |
 | `rust_hft/apps` | Operator entrypoints (`hft-live`, `hft-backtest`) | Duplicated domain implementations |
-| `rust_hft/tools` | Live edge acquisition (`hft-collector`, `hft-binance-md`) and the external Foundry seam (`hft-foundry-seam`) | Live order-loop engine or execution adapters |
+| `rust_hft/tools` | Live edge acquisition (`hft-collector`) and the external Foundry seam (`hft-foundry-seam`) | Live order-loop engine or execution adapters |
 | `rust_hft/research-core` | Pure research manifests (`manifest`), factor DSL (`factor-dsl`), and immutable CEX input codecs (`cex-input`) | Legacy offline search, DuckDB, worker wire crates, or PG/CH/release-tool orchestration |
 | `rust_hft/deployment` | Venue-neutral runtime Dockerfiles and release packaging | Provider-specific host inventory or cloud credentials |
 | `deployment/aliyun` | ECS, OSS, systemd, release, and health-control assets | Trading decisions or research models |
@@ -48,6 +48,10 @@ The following legacy trees are permanently retired and guarded by CI:
 - Stateless research release tools and worker wire crates (`rust_hft/research-core/platform`,
   `rust_hft/research-core/worker-contracts`, `rust_hft/research-core/worker-io`) and unused
   columnar parquet scaffold (`rust_hft/data-pipelines/core/src/market_columnar.rs`, W1-PR1).
+- Legacy Binance depth book-sync crate (`rust_hft/market-core/binance-depth`),
+  `rust_hft/tools/binance-md`, `binance-lob-archiver`, and dead CEX collector
+  library modules (`archive_continuity`, `lob_archiver`, `research_inventory`,
+  `binance_spot_reference_collector`, `source_catalog`) (W1-PR2).
 
 ## Placement decision
 
@@ -69,7 +73,7 @@ names its interface, callers, invariants, failure modes, and owner.
 ## Cargo build boundaries
 
 `rust_hft/workspaces.json` registers one unified Cargo workspace (`core` ->
-`rust_hft/Cargo.toml`) owning all 45 Rust crates, one `rust_hft/Cargo.lock`,
+`rust_hft/Cargo.toml`) owning all 43 Rust crates, one `rust_hft/Cargo.lock`,
 Rust 1.98.1 (`rust-version.workspace = true`), resolver 2, unified
 `[workspace.lints]`, and `rust_hft/clippy.toml` wall-clock bans.
 

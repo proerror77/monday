@@ -58,9 +58,8 @@ zero_tma_files = %w[
   rust_hft/market-core/runtime/src/system_builder/simulated_execution.rs
   rust_hft/execution-gateway/adapters/adapter-polymarket/src/lib.rs
   rust_hft/apps/backtest/src/config.rs
-  rust_hft/tools/collector/src/lob_archiver.rs
+  rust_hft/tools/collector/src/archive_io.rs
   rust_hft/tools/collector/src/polymarket_raw.rs
-  rust_hft/tools/collector/src/bin/binance-lob-archiver.rs
 ].each_with_object({}) { |rel, h| h[rel] = true }
 
 workspace_ceilings = {

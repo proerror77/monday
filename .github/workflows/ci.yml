@@ -507,6 +507,9 @@ jobs:
           test ! -e rust_hft/prediction-markets
           test ! -e rust_hft/alpha-harness
           test ! -e rust_hft/native/libduckdb-sys
+          test ! -e rust_hft/market-core/binance-depth
+          test ! -e rust_hft/tools/binance-md
+          test ! -e rust_hft/tools/collector/src/bin/binance-lob-archiver.rs
           test -f rust_hft/data-pipelines/adapters/adapter-polymarket/Cargo.toml
           test -f rust_hft/execution-gateway/adapters/adapter-polymarket/Cargo.toml
 
@@ -591,11 +594,19 @@ jobs:
           image="monday-collector-check:$SOURCE_REVISION"
           docker run --rm --network none --read-only --cap-drop ALL \
             --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777 \
-            --entrypoint /usr/local/bin/binance-lob-archiver "$image" --version \
-            | grep -Fqx "binance-lob-archiver $SOURCE_REVISION"
+            --entrypoint /usr/local/bin/polymarket-raw-ops "$image" --version \
+            | grep -Fqx "polymarket-raw-ops $SOURCE_REVISION"
           docker run --rm --network none --read-only --cap-drop ALL \
             --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777 \
-            --entrypoint /usr/local/bin/binance-lob-archiver "$image" --self-test
+            --entrypoint /usr/local/bin/polymarket-raw-ops "$image" --help >/dev/null
+          docker run --rm --network none --read-only --cap-drop ALL \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777 \
+            --entrypoint /usr/local/bin/binance-usdm-account-archiver "$image" --version \
+            | grep -Fqx "binance-usdm-account-archiver $SOURCE_REVISION"
+          docker run --rm --network none --read-only --cap-drop ALL \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777 \
+            --entrypoint /usr/local/bin/bybit-options-archiver "$image" --version \
+            | grep -Fqx "bybit-options-archiver $SOURCE_REVISION"
 
       - name: Preserve the tested collector image
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.scope.outputs.production_collector_image == 'true'
@@ -694,10 +705,6 @@ jobs:
       - name: Check hft-engine
         run: |
           "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" check -p hft-engine --locked
-
-      - name: Test Binance MD fast lane
-        run: |
-          "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" test -p hft-binance-depth --locked --lib
 
       - name: Enforce quote-to-worker latency budgets
         run: |

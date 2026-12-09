@@ -80,6 +80,26 @@ done
 if grep -Eq '^name = "(libduckdb-sys|duckdb|alpha-harness|alpha-store|alpha-engine|alpha-domain|hft-research-platform|hft-research-worker-contracts|hft-research-worker-io)"$' "$root/rust_hft/Cargo.lock"; then
   echo 'retired DuckDB, alpha-*, or research platform/worker package must not appear in rust_hft/Cargo.lock' >&2; exit 1
 fi
+# Legacy Binance depth book-sync crate, binance-md CLI, and binance-lob-archiver are retired (W1-PR2).
+for retired_cex_collector_path in \
+  rust_hft/market-core/binance-depth \
+  rust_hft/tools/binance-md \
+  rust_hft/tools/collector/src/bin/binance-lob-archiver.rs \
+  rust_hft/tools/collector/src/archive_continuity.rs \
+  rust_hft/tools/collector/src/lob_archiver.rs \
+  rust_hft/tools/collector/src/research_inventory.rs \
+  rust_hft/tools/collector/src/binance_spot_reference_collector.rs \
+  rust_hft/tools/collector/src/source_catalog.rs; do
+  if [[ -e "$root/$retired_cex_collector_path" ]]; then
+    echo "retired Binance depth/md or CEX archiver path must not exist (W1-PR2): $retired_cex_collector_path" >&2; exit 1
+  fi
+done
+if jq -e '.packages[] | select(.name == "hft-binance-depth" or .name == "hft-binance-md")' "$work/metadata.json" >/dev/null; then
+  echo 'retired hft-binance-depth or hft-binance-md package must not appear in workspace metadata (W1-PR2)' >&2; exit 1
+fi
+if grep -Eq '^name = "(hft-binance-depth|hft-binance-md)"$' "$root/rust_hft/Cargo.lock"; then
+  echo 'retired hft-binance-depth or hft-binance-md package must not appear in rust_hft/Cargo.lock (W1-PR2)' >&2; exit 1
+fi
 MONDAY_CARGO_DRY_RUN=1 "$root/rust_hft/scripts/cargo-scoped.sh" check \
   -p hft-data -p hft-cex-research-input -p hft-live --locked >"$work/plan.jsonl"
 jq -se 'length==1 and all(.[]; index("--locked")!=null) and
@@ -172,17 +192,18 @@ cargo tree --manifest-path "$manifest" -p hft-foundry-seam \
 if grep -E '^(hft-(live|engine|runtime|execution|execution-adapter-[a-z-]+) |alpha-(domain|engine|harness|store|onnx-evaluator) |burn(-[a-z-]+)? )' "$work/foundry-seam.tree"; then
   echo 'hft-foundry-seam must remain strictly external to hft-live, engine, execution adapters, and alpha-harness' >&2; exit 1
 fi
-# Depth acquisition and book sequencing must not compile the order-loop engine.
-for package in hft-collector hft-binance-md hft-binance-depth; do
-  cargo tree --manifest-path "$manifest" -p "$package" \
-    --locked --edges normal --prefix none >"$work/depth.tree"
-  if grep -E '^(hft-live |hft-engine |alpha-(domain|engine|onnx-evaluator|harness) |burn(-[a-z-]+)? |ort |duckdb |libduckdb-sys |hft-(research-ml|research-platform|research-materializer|execution-adapter-[a-z-]+) )' "$work/depth.tree"; then
-    echo 'depth acquisition imports runtime engine, science or execution authority' >&2; exit 1
-  fi
-  if [[ $package == hft-collector ]] && grep -E '^(parquet |clickhouse |duckdb |libduckdb-sys |hft-(live|prepared-market-io|research-artifacts) )' "$work/depth.tree"; then
-    echo 'live edge hft-collector must exclude Parquet, ClickHouse, DuckDB, hft-live, and offline research materializer crates' >&2; exit 1
-  fi
-done
+# Live edge acquisition must not compile the order-loop engine, execution adapters, or retired depth/research crates.
+if jq -e '.packages[] | select(.name == "hft-collector") | .dependencies[]? | select(.name == "hft-binance-depth" or .name == "hft-research-manifest" or .name == "hft-cex-research-input")' "$work/metadata.json" >/dev/null; then
+  echo 'hft-collector must not declare direct dependencies on hft-binance-depth, hft-research-manifest, or hft-cex-research-input' >&2; exit 1
+fi
+cargo tree --manifest-path "$manifest" -p hft-collector \
+  --locked --edges normal --prefix none >"$work/depth.tree"
+if grep -E '^(hft-live |hft-engine |alpha-(domain|engine|onnx-evaluator|harness) |burn(-[a-z-]+)? |ort |duckdb |libduckdb-sys |hft-(binance-depth|cex-research-input|research-ml|research-platform|research-materializer|execution-adapter-[a-z-]+) )' "$work/depth.tree"; then
+  echo 'live edge hft-collector imports runtime engine, retired depth/CEX-input crates, science, or execution authority' >&2; exit 1
+fi
+if grep -E '^(parquet |clickhouse |duckdb |libduckdb-sys |hft-(live|prepared-market-io|research-artifacts) )' "$work/depth.tree"; then
+  echo 'live edge hft-collector must exclude Parquet, ClickHouse, DuckDB, hft-live, and offline research materializer crates' >&2; exit 1
+fi
 cargo tree --manifest-path "$manifest" \
   -p hft-data --locked --edges normal --prefix none >"$work/data.tree"
 if grep -E '^(burn|ort |hft-(collector|research-ml|execution-adapter-[a-z-]+) )' "$work/data.tree"; then

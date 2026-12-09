@@ -2,7 +2,7 @@ use crate::binance_fee_artifact::{verify_fee_artifact, PublishedFeeArtifact};
 use crate::binance_usdm_reference_upload::{
     upload_verified_triplet, OssTripletBatch, ReferenceUploadConfig,
 };
-use crate::lob_archiver::sha256_file;
+use crate::archive_io::sha256_file;
 use crate::polymarket_upload::{atomic_json, ensure_canonical_directory, read_status, utc_now};
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{Datelike, Timelike};
