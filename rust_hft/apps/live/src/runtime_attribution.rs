@@ -2448,7 +2448,10 @@ mod tests {
         activation.max_notional = 1_000.0;
         activation.max_symbol_exposure = 250.0;
 
-        assert_eq!(effective_venue_id(&activation).unwrap(), VenueId::BYBIT_LINEAR);
+        assert_eq!(
+            effective_venue_id(&activation).unwrap(),
+            VenueId::BYBIT_LINEAR
+        );
 
         let mut state = AttributionState::new(&activation).unwrap();
 
@@ -2606,6 +2609,134 @@ mod tests {
             Some("bundle-strategy-b-v2")
         );
         // 2.5 BTC long @ 98.0 marked at 100.0 -> +5.0 unrealized PnL.
+        assert_eq!(snapshots[0].metrics["gross_unrealized_pnl"], 5.0);
+        assert_eq!(snapshots[0].metrics["session_equity"], 1_005.0);
+    }
+
+    #[test]
+    fn gbdt_wick_binance_futures_execution_and_portfolio_attribution_records_events() {
+        let mut activation = activation();
+        activation.bundle_id = "bundle-strategy-b-v2-binance".to_string();
+        activation.account_id = "binance_usdm_paper".to_string();
+        activation.venue = "binance".to_string();
+        activation.market = Some("usdm".to_string());
+        activation.artifact = ActivationArtifact::GbdtWick;
+        activation.instruments = vec!["BTCUSDT".to_string(), "ETHUSDT".to_string()];
+        activation.max_notional = 1_000.0;
+        activation.max_symbol_exposure = 250.0;
+
+        assert_eq!(
+            effective_venue_id(&activation).unwrap(),
+            VenueId::BINANCE_FUTURES
+        );
+
+        let mut state = AttributionState::new(&activation).unwrap();
+
+        // Wrong venue (spot BINANCE instead of BINANCE_FUTURES) must be ignored.
+        execution_attribution(
+            &activation,
+            &mut state,
+            &order_new_for(
+                "wrong-spot-order",
+                "BTCUSDT",
+                Side::Buy,
+                "bundle-strategy-b-v2-binance",
+                Some(VenueId::BINANCE),
+            ),
+        )
+        .unwrap();
+        assert!(execution_attribution(
+            &activation,
+            &mut state,
+            &ExecutionEvent::Fill {
+                order_id: OrderId("wrong-spot-order".to_string()),
+                price: Price::from_f64(98.0).unwrap(),
+                quantity: Quantity::from_f64(2.5).unwrap(),
+                timestamp: NOW_US + 1,
+                fill_id: "wrong-spot-fill".to_string(),
+            },
+        )
+        .unwrap()
+        .is_none());
+
+        // Valid BINANCE_FUTURES OrderNew + Fill must be attributed with instrument_market_usdm.
+        execution_attribution(
+            &activation,
+            &mut state,
+            &order_new_for(
+                "usdm-buy-1",
+                "BTCUSDT",
+                Side::Buy,
+                "bundle-strategy-b-v2-binance",
+                Some(VenueId::BINANCE_FUTURES),
+            ),
+        )
+        .unwrap();
+        let fill = execution_attribution(
+            &activation,
+            &mut state,
+            &ExecutionEvent::Fill {
+                order_id: OrderId("usdm-buy-1".to_string()),
+                price: Price::from_f64(98.0).unwrap(),
+                quantity: Quantity::from_f64(2.5).unwrap(),
+                timestamp: NOW_US + 2,
+                fill_id: "usdm-fill-1".to_string(),
+            },
+        )
+        .unwrap()
+        .expect("BINANCE_FUTURES fill must be attributed");
+        assert_eq!(fill.kind, AttributionKind::Fill);
+        assert_eq!(fill.venue.as_deref(), Some("BINANCE_FUTURES"));
+        assert_eq!(
+            fill.strategy_id.as_deref(),
+            Some("bundle-strategy-b-v2-binance")
+        );
+        assert_eq!(fill.symbol.as_deref(), Some("BTCUSDT"));
+        assert_eq!(fill.metrics.get("instrument_market_usdm"), Some(&1.0));
+
+        let market_for_venue = |venue: VenueId| -> MarketView {
+            let mut market = MarketView {
+                orderbooks: Default::default(),
+                arbitrage_opportunities: Vec::new(),
+                timestamp: NOW_US,
+                version: 1,
+            };
+            for (sym, mid) in [("BTCUSDT", 100.0), ("ETHUSDT", 50.0)] {
+                let snapshot = MarketSnapshot {
+                    symbol: Symbol::new(sym),
+                    timestamp: NOW_US,
+                    bids: vec![BookLevel::new(mid - 0.5, 10.0).unwrap()],
+                    asks: vec![BookLevel::new(mid + 0.5, 10.0).unwrap()],
+                    sequence: 1,
+                    source_venue: Some(venue),
+                    timestamps: hft_core::MarketDataTimestamps::local_only(
+                        hft_core::LocalReceiveTimestamp::new(NOW_US),
+                    ),
+                    provider_identity: None,
+                };
+                let mut topn = TopNSnapshot::new(Symbol::new(sym), 1);
+                topn.update_from_snapshot(&snapshot);
+                market
+                    .orderbooks
+                    .insert(VenueSymbol::new(venue, Symbol::new(sym)), Arc::new(topn));
+            }
+            market
+        };
+        let wrong_market = market_for_venue(VenueId::BINANCE);
+        assert!(
+            snapshot_events(&activation, &mut state, &wrong_market).is_empty(),
+            "BINANCE spot orderbooks must not satisfy BINANCE_FUTURES portfolio valuation"
+        );
+
+        let usdm_market = market_for_venue(VenueId::BINANCE_FUTURES);
+        let snapshots = snapshot_events(&activation, &mut state, &usdm_market);
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].kind, AttributionKind::PortfolioSnapshot);
+        assert_eq!(snapshots[0].outcome, AttributionOutcome::Healthy);
+        assert_eq!(
+            snapshots[0].strategy_id.as_deref(),
+            Some("bundle-strategy-b-v2-binance")
+        );
         assert_eq!(snapshots[0].metrics["gross_unrealized_pnl"], 5.0);
         assert_eq!(snapshots[0].metrics["session_equity"], 1_005.0);
     }

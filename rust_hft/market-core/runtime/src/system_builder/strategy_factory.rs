@@ -46,10 +46,9 @@ fn create_gbdt_wick_strategy(
             init_timestamp_ms,
         } = &config.params
         else {
-            return Err(StrategyFactoryError::InvalidParams(
-                "GbdtWick parameters required".into(),
-            )
-            .into());
+            return Err(
+                StrategyFactoryError::InvalidParams("GbdtWick parameters required".into()).into(),
+            );
         };
         let mapped_precisions: Vec<strategy_gbdt_wick::config::SymbolPrecision> = precisions
             .iter()
@@ -61,10 +60,17 @@ fn create_gbdt_wick_strategy(
                 min_notional_value: p.min_notional_value,
             })
             .collect();
-        let mut core_config = strategy_gbdt_wick::config::GbdtWickConfig::strategy_b_v2_default(
-            mapped_precisions,
-            *initial_equity_usd,
-        );
+        let mut core_config = if *target_venue == hft_core::VenueId::BINANCE_FUTURES {
+            strategy_gbdt_wick::config::GbdtWickConfig::strategy_b_v2_binance_usdm(
+                mapped_precisions,
+                *initial_equity_usd,
+            )
+        } else {
+            strategy_gbdt_wick::config::GbdtWickConfig::strategy_b_v2_default(
+                mapped_precisions,
+                *initial_equity_usd,
+            )
+        };
         if !config.symbols.is_empty() {
             core_config.symbols = config
                 .symbols
@@ -77,8 +83,8 @@ fn create_gbdt_wick_strategy(
         } else {
             *init_timestamp_ms
         };
-        let strategy = strategy_gbdt_wick::GbdtWickStrategy::new(
-            strategy_gbdt_wick::GbdtWickStrategyConfig {
+        let strategy =
+            strategy_gbdt_wick::GbdtWickStrategy::new(strategy_gbdt_wick::GbdtWickStrategyConfig {
                 name: config.name.clone(),
                 core_config,
                 ensemble: (**ensemble).clone(),
@@ -87,9 +93,8 @@ fn create_gbdt_wick_strategy(
                     .unwrap_or(strategy_gbdt_wick::strategy::DEFAULT_CLOCK_INTERVAL_MICROS),
                 state_path: state_path.as_ref().map(std::path::PathBuf::from),
                 init_timestamp_ms: effective_init_timestamp_ms,
-            },
-        )
-        .map_err(|error| StrategyFactoryError::BuildFailure(error.to_string()))?;
+            })
+            .map_err(|error| StrategyFactoryError::BuildFailure(error.to_string()))?;
         Ok(vec![Box::new(strategy)])
     }
     #[cfg(not(feature = "strategy-gbdt-wick"))]
@@ -99,7 +104,9 @@ fn create_gbdt_wick_strategy(
     }
 }
 
-fn create_probability_reversal(config: &RuntimeStrategyConfig) -> HftResult<Vec<Box<dyn StrategyTrait>>> {
+fn create_probability_reversal(
+    config: &RuntimeStrategyConfig,
+) -> HftResult<Vec<Box<dyn StrategyTrait>>> {
     #[cfg(feature = "strategy-probability-reversal")]
     {
         let StrategyParams::ProbabilityReversal {
@@ -196,7 +203,9 @@ impl SystemBuilder {
     }
 }
 
-fn create_formula_strategies(_config: &RuntimeStrategyConfig) -> HftResult<Vec<Box<dyn StrategyTrait>>> {
+fn create_formula_strategies(
+    _config: &RuntimeStrategyConfig,
+) -> HftResult<Vec<Box<dyn StrategyTrait>>> {
     #[cfg(feature = "strategy-formula")]
     {
         let (

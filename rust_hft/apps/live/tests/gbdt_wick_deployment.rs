@@ -2316,3 +2316,982 @@ trade_through:
         }
     }
 }
+
+fn binance_usdm_gbdt_wick_strategy() -> RuntimeGbdtWickStrategy {
+    let mut strategy = gbdt_wick_strategy();
+    strategy.mission_id = "strategy-b-v2-binance-usdm-paper".to_string();
+    strategy.precommit_id =
+        "binance-gbdt-wick-precommit:strategy-b-v2-binance-usdm-paper".to_string();
+    strategy.venue = "binance".to_string();
+    strategy.market = "usdm".to_string();
+    strategy.maker_fee_bps = 2.0;
+    strategy.taker_fee_bps = 5.0;
+    strategy
+}
+
+fn binance_usdm_gbdt_wick_bundle(now: DateTime<Utc>) -> RuntimeBundle {
+    RuntimeBundle {
+        schema_version: "monday.runtime_bundle.v1".to_string(),
+        source_bundle_hash: "a".repeat(64),
+        bundle_id: "bundle-strategy-b-v2-binance-usdm".to_string(),
+        candidate_id: "sv:strategy-b-gbdt-v2".to_string(),
+        candidate_content_hash: "b".repeat(64),
+        dataset_manifest_id: hft_model_runtime::ManifestId::new("ds-binance-usdm-202612").unwrap(),
+        evaluator_version: "sealed-holdout-v5".to_string(),
+        evaluation_protocol_hash: "c".repeat(64),
+        evaluator_config_hash: "d".repeat(64),
+        evaluation_metrics_hash: "e".repeat(64),
+        sealed_evaluation_hash: "f".repeat(64),
+        artifact: RuntimeArtifact::GbdtWick {
+            strategy: Box::new(binance_usdm_gbdt_wick_strategy()),
+        },
+        bundle_hash: String::new(),
+        created_at: now,
+    }
+    .finalize()
+    .expect("valid binance usdm gbdt wick bundle finalizes")
+}
+
+fn binance_usdm_runtime_config() -> runtime::SystemConfig {
+    let catalog = STRATEGY_B_36_SYMBOLS
+        .iter()
+        .map(|symbol| format!("{symbol}@BINANCE_FUTURES"))
+        .collect::<Vec<_>>();
+    let mut config: runtime::SystemConfig = serde_json::from_value(serde_json::json!({
+        "engine": {},
+        "venues": [{
+            "name": "binance",
+            "account_id": "binance_usdm_paper",
+            "venue_type": "Binance",
+            "ws_public": "wss://fstream.binance.com/ws",
+            "ws_private": null,
+            "rest": "https://fapi.binance.com",
+            "api_key": null,
+            "secret": null,
+            "passphrase": null,
+            "execution_mode": "Paper",
+            "capabilities": {
+                "ws_order_placement": false,
+                "snapshot_crc": false,
+                "all_in_one_topics": false,
+                "private_ws_heartbeat": false
+            },
+            "inst_type": "usdm",
+            "simulate_execution": false,
+            "symbol_catalog": catalog
+        }],
+        "strategies": [],
+        "risk": {
+            "risk_type": "Enhanced",
+            "global_position_limit": "100000",
+            "global_notional_limit": "2000",
+            "max_orders_per_second": 20,
+            "staleness_threshold_us": 10000000,
+            "max_daily_loss": "500"
+        },
+        "quotes_only": true,
+        "router": null,
+        "infra": null
+    }))
+    .expect("valid binance usdm SystemConfig");
+    config.engine.intent_max_latency_us = 1_000_000;
+    config
+}
+
+fn binance_envelope_for(
+    now: DateTime<Utc>,
+    bundle: &RuntimeBundle,
+    deployment_id: &str,
+    nonce: &str,
+    mode: AllowedIntentType,
+    approval_class: ApprovalClass,
+    instruments: Vec<String>,
+) -> DeploymentEnvelope {
+    let mut env = envelope_for(
+        now,
+        bundle,
+        deployment_id,
+        nonce,
+        mode,
+        approval_class,
+        instruments,
+    );
+    env.account_id = "binance_usdm_paper".to_string();
+    env.venue = "binance".to_string();
+    env
+}
+
+#[test]
+fn binance_usdm_gbdt_wick_paper_and_shadow_signed_intake_wires_full_runtime_contract_zero_secrets()
+{
+    let now = ts("2026-12-09T12:00:00Z");
+    let key = SigningKey::from_bytes(&[51_u8; 32]);
+    let keys = trusted_keys(&key);
+    let bundle = binance_usdm_gbdt_wick_bundle(now);
+
+    for (mode_intent, approval_class, expected_mode, nonce) in [
+        (
+            AllowedIntentType::StartPaper,
+            ApprovalClass::Paper,
+            ActivationMode::Paper,
+            "nonce-binance-gbdt-paper-1",
+        ),
+        (
+            AllowedIntentType::StartShadow,
+            ApprovalClass::Shadow,
+            ActivationMode::Shadow,
+            "nonce-binance-gbdt-shadow-1",
+        ),
+    ] {
+        let dir = tempdir().expect("tempdir");
+        let mut config = binance_usdm_runtime_config();
+        let mut reversed_instruments = symbols_36();
+        reversed_instruments.reverse();
+        let env = binance_envelope_for(
+            now,
+            &bundle,
+            "dep-binance-gbdt-wick",
+            nonce,
+            mode_intent,
+            approval_class,
+            reversed_instruments,
+        );
+        let policy = policy_for(&env);
+        let signed = sign_envelope(env, "deploy-key-1", &key).expect("sign envelope");
+
+        let request = run_intake(
+            &signed,
+            &keys,
+            &policy,
+            now,
+            dir.path(),
+            &mut config,
+            bundle.clone(),
+        )
+        .expect("binance usdm gbdt wick Paper/Shadow intake succeeds with zero secrets");
+
+        assert_eq!(request.mode, expected_mode);
+        assert_eq!(request.artifact, ActivationArtifact::GbdtWick);
+        assert_eq!(request.venue, "binance");
+        assert_eq!(request.market.as_deref(), Some("usdm"));
+        assert!(!config.quotes_only);
+        assert_eq!(config.venues.len(), 1);
+        let venue = &config.venues[0];
+        assert!(venue.simulate_execution);
+        assert_eq!(venue.execution_mode.as_deref(), Some("Paper"));
+        assert_eq!(venue.inst_type.as_deref(), Some("usdm"));
+        assert!(venue.api_key.is_none());
+        assert!(venue.secret.is_none());
+        assert!(venue.passphrase.is_none());
+        assert!(venue.secret_ref_api_key.is_none());
+        assert!(venue.secret_ref_secret.is_none());
+        assert!(venue.secret_ref_passphrase.is_none());
+
+        let data_map = venue
+            .data_config
+            .as_ref()
+            .and_then(serde_yaml::Value::as_mapping)
+            .expect("binance data_config mapping");
+        assert_eq!(
+            data_map
+                .get(serde_yaml::Value::String("subscribe_kline_1m".into()))
+                .and_then(serde_yaml::Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            data_map
+                .get(serde_yaml::Value::String("warmup_kline_1m_bars".into()))
+                .and_then(serde_yaml::Value::as_u64),
+            Some(1500)
+        );
+        assert_eq!(
+            data_map
+                .get(serde_yaml::Value::String("depth_levels".into()))
+                .and_then(serde_yaml::Value::as_u64),
+            Some(1)
+        );
+
+        let exec_map = venue
+            .execution_config
+            .as_ref()
+            .and_then(serde_yaml::Value::as_mapping)
+            .expect("binance execution_config mapping");
+        assert_eq!(
+            exec_map
+                .get(serde_yaml::Value::String("market".into()))
+                .and_then(serde_yaml::Value::as_str),
+            Some("usdm")
+        );
+        assert_eq!(
+            exec_map
+                .get(serde_yaml::Value::String("simulation_mode".into()))
+                .and_then(serde_yaml::Value::as_str),
+            Some("trade_through")
+        );
+        let tt: runtime::TradeThroughPaperConfig = serde_yaml::from_value(
+            exec_map
+                .get(serde_yaml::Value::String("trade_through".into()))
+                .expect("trade_through config")
+                .clone(),
+        )
+        .expect("deserialize TradeThroughPaperConfig");
+        assert_eq!(tt.fill_delay_ms, 250);
+        assert_eq!(tt.cancel_delay_ms, 250);
+        assert!(tt.post_only_reject_on_cross);
+        assert!(tt.strict_trade_through);
+        assert_eq!(tt.maker_fee_bps, Decimal::new(20, 1));
+        assert_eq!(tt.taker_fee_bps, Decimal::new(50, 1));
+        assert_eq!(tt.symbol_qty_steps.len(), 36);
+
+        assert_eq!(config.risk.starting_balance, Some(Decimal::from(1_000)));
+        assert_eq!(config.risk.max_concurrent_positions, Some(4));
+        assert_eq!(
+            config.risk.max_pending_order_notional,
+            Some(Decimal::from(9_000))
+        );
+        assert_eq!(config.risk.global_notional_limit, Decimal::from(1_000));
+        let sentinel_dd = resolve_sentinel_drawdown_thresholds(&config, true, None);
+        assert_eq!(sentinel_dd.stop_pct, 15.0);
+        assert_eq!(sentinel_dd.emergency_pct, 15.0);
+
+        assert_eq!(config.strategies.len(), 1);
+        assert_eq!(
+            config.strategies[0].name,
+            "bundle-strategy-b-v2-binance-usdm"
+        );
+        match &config.strategies[0].params {
+            runtime::StrategyParams::GbdtWick {
+                target_venue,
+                init_timestamp_ms,
+                ..
+            } => {
+                assert_eq!(*target_venue, hft_core::VenueId::BINANCE_FUTURES);
+                assert_eq!(*init_timestamp_ms, now.timestamp_millis());
+            }
+            other => panic!("expected StrategyParams::GbdtWick, got {other:?}"),
+        }
+        assert_eq!(
+            config
+                .strategy_accounts
+                .get("bundle-strategy-b-v2-binance-usdm")
+                .map(String::as_str),
+            Some("binance_usdm_paper")
+        );
+
+        #[cfg(all(feature = "binance-data", feature = "gbdt-wick-strategy"))]
+        {
+            runtime::SystemBuilder::new(config)
+                .auto_register_adapters_strict()
+                .expect("strict runtime registration succeeds with binance-data + gbdt-wick-strategy (zero binance-execution)");
+        }
+    }
+}
+
+#[test]
+fn binance_usdm_preserves_opt_in_stress_config_and_hard_locks_live_small_and_mismatches() {
+    let now = ts("2026-12-09T12:00:00Z");
+    let key = SigningKey::from_bytes(&[61_u8; 32]);
+    let keys = trusted_keys(&key);
+    let bundle = binance_usdm_gbdt_wick_bundle(now);
+
+    // 1. Opt-in PR #1493 stress config fields survive intake while Binance VIP0 fees (2.0/5.0)
+    //    and baseline parameters remain immutable.
+    {
+        let dir = tempdir().expect("tempdir");
+        let mut config = binance_usdm_runtime_config();
+        config.venues[0].execution_config = Some(
+            serde_yaml::from_str(
+                r#"
+market: usdm
+simulation_mode: trade_through
+trade_through:
+  fill_delay_ms: 1
+  cancel_delay_ms: 1
+  post_only_reject_on_cross: false
+  strict_trade_through: false
+  maker_fee_bps: "0"
+  taker_fee_bps: "0"
+  fill_model:
+    kind: power_prob_partial
+    queue_ahead_usd: "5000"
+    power: 2
+  tp_queue_ahead_usd: "8000"
+  min_partial_fill_notional_usd: "5"
+  burst_extra_delay_ms: 500
+  burst_trade_rate_per_sec: 20
+  burst_feed_lag_threshold_ms: 120
+  feed_lag_delay_multiplier: 1.5
+  max_burst_extra_delay_ms: 1500
+"#,
+            )
+            .expect("stress yaml"),
+        );
+
+        let env = binance_envelope_for(
+            now,
+            &bundle,
+            "dep-binance-stress",
+            "nonce-binance-stress",
+            AllowedIntentType::StartPaper,
+            ApprovalClass::Paper,
+            symbols_36(),
+        );
+        let policy = policy_for(&env);
+        let signed = sign_envelope(env, "deploy-key-1", &key).expect("sign");
+        run_intake(
+            &signed,
+            &keys,
+            &policy,
+            now,
+            dir.path(),
+            &mut config,
+            bundle.clone(),
+        )
+        .expect("opt-in stress intake succeeds");
+
+        let exec_map = config.venues[0]
+            .execution_config
+            .as_ref()
+            .and_then(serde_yaml::Value::as_mapping)
+            .expect("execution_config");
+        let tt: runtime::TradeThroughPaperConfig = serde_yaml::from_value(
+            exec_map
+                .get(serde_yaml::Value::String("trade_through".into()))
+                .expect("trade_through")
+                .clone(),
+        )
+        .expect("deserialize TradeThroughPaperConfig");
+        assert_eq!(tt.fill_delay_ms, 250);
+        assert_eq!(tt.cancel_delay_ms, 250);
+        assert!(tt.post_only_reject_on_cross);
+        assert!(tt.strict_trade_through);
+        assert_eq!(tt.maker_fee_bps, Decimal::new(20, 1));
+        assert_eq!(tt.taker_fee_bps, Decimal::new(50, 1));
+        assert_eq!(
+            tt.fill_model,
+            runtime::TradeThroughFillModel::PowerProbPartial {
+                queue_ahead_usd: Decimal::from(5_000),
+                power: 2,
+            }
+        );
+        assert_eq!(tt.tp_queue_ahead_usd, Some(Decimal::from(8_000)));
+        assert_eq!(tt.min_partial_fill_notional_usd, Decimal::from(5));
+        assert_eq!(tt.burst_extra_delay_ms, 500);
+        assert_eq!(tt.burst_trade_rate_per_sec, 20);
+        assert_eq!(tt.burst_feed_lag_threshold_ms, 120);
+        assert!((tt.feed_lag_delay_multiplier - 1.5).abs() < 1e-12);
+        assert_eq!(tt.max_burst_extra_delay_ms, 1_500);
+        assert_eq!(tt.symbol_qty_steps.len(), 36);
+    }
+
+    // 2. StartLiveSmall + HumanApprovedLiveSmall MUST remain hard-rejected on BINANCE_FUTURES.
+    {
+        let dir = tempdir().expect("tempdir");
+        let mut config = binance_usdm_runtime_config();
+        let env = binance_envelope_for(
+            now,
+            &bundle,
+            "dep-binance-live-small",
+            "nonce-binance-live-small",
+            AllowedIntentType::StartLiveSmall,
+            ApprovalClass::HumanApprovedLiveSmall,
+            symbols_36(),
+        );
+        let policy = policy_for(&env);
+        let signed = sign_envelope(env, "deploy-key-1", &key).expect("sign");
+        let err = run_intake(
+            &signed,
+            &keys,
+            &policy,
+            now,
+            dir.path(),
+            &mut config,
+            bundle.clone(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, IntakeError::Activation(_)));
+        assert!(err
+            .to_string()
+            .contains("live-small activation is disabled"));
+    }
+
+    // 3. SameClassAutoLiveSmall MUST remain hard-rejected on BINANCE_FUTURES.
+    {
+        let dir = tempdir().expect("tempdir");
+        let mut config = binance_usdm_runtime_config();
+        let env = binance_envelope_for(
+            now,
+            &bundle,
+            "dep-binance-auto-live-small",
+            "nonce-binance-auto-live-small",
+            AllowedIntentType::StartLiveSmall,
+            ApprovalClass::SameClassAutoLiveSmall,
+            symbols_36(),
+        );
+        let policy = policy_for(&env);
+        let signed = sign_envelope(env, "deploy-key-1", &key).expect("sign");
+        let err = run_intake(
+            &signed,
+            &keys,
+            &policy,
+            now,
+            dir.path(),
+            &mut config,
+            bundle.clone(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            IntakeError::Domain(GovernanceError::ApprovalEvidenceMismatch)
+        ));
+    }
+
+    // 4. Wrong Binance taker fee (5.5 instead of 5.0) MUST fail closed.
+    {
+        let dir = tempdir().expect("tempdir");
+        let mut config = binance_usdm_runtime_config();
+        let mut bad_strategy = binance_usdm_gbdt_wick_strategy();
+        bad_strategy.taker_fee_bps = 5.5;
+        let bad_bundle = RuntimeBundle {
+            artifact: RuntimeArtifact::GbdtWick {
+                strategy: Box::new(bad_strategy),
+            },
+            bundle_hash: String::new(),
+            ..bundle.clone()
+        }
+        .finalize()
+        .expect("bundle hash finalizes");
+        let env = binance_envelope_for(
+            now,
+            &bad_bundle,
+            "dep-binance-bad-fee",
+            "nonce-binance-bad-fee",
+            AllowedIntentType::StartPaper,
+            ApprovalClass::Paper,
+            symbols_36(),
+        );
+        let policy = policy_for(&env);
+        let signed = sign_envelope(env, "deploy-key-1", &key).expect("sign");
+        let err = run_intake(
+            &signed,
+            &keys,
+            &policy,
+            now,
+            dir.path(),
+            &mut config,
+            bad_bundle,
+        )
+        .unwrap_err();
+        assert!(matches!(err, IntakeError::Activation(_)));
+        assert!(err.to_string().contains("taker_fee_bps"));
+    }
+
+    // 5. Non-canonical Spot endpoints or conflicting execution_config.market MUST fail closed.
+    {
+        let dir = tempdir().expect("tempdir");
+        let mut config = binance_usdm_runtime_config();
+        config.venues[0].rest = Some("https://api.binance.com".to_string());
+        let env = binance_envelope_for(
+            now,
+            &bundle,
+            "dep-binance-spot-endpoint",
+            "nonce-binance-spot-endpoint",
+            AllowedIntentType::StartPaper,
+            ApprovalClass::Paper,
+            symbols_36(),
+        );
+        let policy = policy_for(&env);
+        let signed = sign_envelope(env, "deploy-key-1", &key).expect("sign");
+        let err = run_intake(
+            &signed,
+            &keys,
+            &policy,
+            now,
+            dir.path(),
+            &mut config,
+            bundle.clone(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, IntakeError::Activation(_)));
+    }
+    {
+        let dir = tempdir().expect("tempdir");
+        let mut config = binance_usdm_runtime_config();
+        config.venues[0].execution_config = Some(serde_yaml::from_str("market: spot").unwrap());
+        let env = binance_envelope_for(
+            now,
+            &bundle,
+            "dep-binance-spot-exec-market",
+            "nonce-binance-spot-exec-market",
+            AllowedIntentType::StartPaper,
+            ApprovalClass::Paper,
+            symbols_36(),
+        );
+        let policy = policy_for(&env);
+        let signed = sign_envelope(env, "deploy-key-1", &key).expect("sign");
+        let err = run_intake(
+            &signed,
+            &keys,
+            &policy,
+            now,
+            dir.path(),
+            &mut config,
+            bundle.clone(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, IntakeError::Activation(_)));
+    }
+
+    // 6. Cross-venue spoofing (Bybit bundle onto Binance runtime) MUST fail closed.
+    {
+        let dir = tempdir().expect("tempdir");
+        let mut config = binance_usdm_runtime_config();
+        let bybit_bundle = gbdt_wick_bundle(now);
+        let env = binance_envelope_for(
+            now,
+            &bybit_bundle,
+            "dep-binance-spoof-bybit",
+            "nonce-binance-spoof-bybit",
+            AllowedIntentType::StartPaper,
+            ApprovalClass::Paper,
+            symbols_36(),
+        );
+        let policy = policy_for(&env);
+        let signed = sign_envelope(env, "deploy-key-1", &key).expect("sign");
+        let err = run_intake(
+            &signed,
+            &keys,
+            &policy,
+            now,
+            dir.path(),
+            &mut config,
+            bybit_bundle,
+        )
+        .unwrap_err();
+        assert!(matches!(err, IntakeError::Activation(_)));
+    }
+}
+
+#[cfg(all(feature = "binance-data", feature = "gbdt-wick-strategy"))]
+mod binance_usdm_full_stack_boot_e2e {
+    use super::*;
+    use engine::{
+        create_execution_queues,
+        dataflow::{EventIngester, IngestionConfig},
+        ExecutionQueueConfig,
+    };
+    use governance::attribution::{
+        verify_runtime_attribution_event, AttributionKind, AttributionOutcome,
+        SignedRuntimeAttributionEvent,
+    };
+    use hft_core::{AccountId, Price, Quantity, Side, Symbol, TimeInForce, VenueId};
+    use hft_live::deployment_envelope::RuntimeFeedbackLog;
+    use hft_live::runtime_attribution::RuntimeAttributionObserver;
+    use hft_model_runtime::gbdt::LIGHTGBM_ENSEMBLE_SCHEMA_V1;
+    use ports::{
+        AggregatedBar, BookLevel, ExecutionClient, ExecutionEvent, MarketEvent, MarketSnapshot,
+        Trade, TradeStreamMode,
+    };
+    use runtime::{SimulatedExecutionClient, SystemBuilder, TradeThroughPaperConfig};
+    use std::pin::Pin;
+    use std::time::Duration as StdDuration;
+    use tokio::sync::oneshot;
+    use tokio::time::Instant;
+
+    const MINUTE_MS: i64 = 60_000;
+    const WARMUP_BARS_REQUIRED: usize = 1_445;
+
+    fn make_high_score_ensemble(leaf_logit: f64) -> LightGbmEnsembleV1 {
+        let feature_names: Vec<String> = (0..51).map(|i| format!("f{i}")).collect();
+        let make_booster = |objective: &str, leaf: f64| {
+            format!(
+                "tree\nversion=v4\nnum_class=1\nnum_tree_per_iteration=1\nmax_feature_idx=50\nobjective={objective}\n\nTree=0\nnum_leaves=1\nnum_cat=0\nleaf_value={leaf}\nis_linear=0\nshrinkage=1\nend of trees\n"
+            )
+        };
+        LightGbmEnsembleV1 {
+            schema_version: LIGHTGBM_ENSEMBLE_SCHEMA_V1.to_string(),
+            model_id: "e2e_binance_gbdt_wick_model".to_string(),
+            model_sha256: "f".repeat(64),
+            feature_names,
+            lgbm_clf_std_model: make_booster("binary sigmoid:1", leaf_logit),
+            lgbm_clf_et_model: make_booster("binary sigmoid:1", leaf_logit),
+            lgbm_reg_huber_model: make_booster("huber", leaf_logit * 100.0),
+            rolling_seed_scores: vec![0.50; 25],
+        }
+    }
+
+    fn usdm_snapshot_event(
+        sym: &str,
+        bid: Decimal,
+        ask: Decimal,
+        seq: u64,
+        ts_us: u64,
+    ) -> MarketEvent {
+        MarketEvent::Snapshot(MarketSnapshot {
+            symbol: Symbol::new(sym),
+            timestamp: ts_us,
+            bids: vec![BookLevel {
+                price: Price(bid),
+                quantity: Quantity(Decimal::from(100)),
+            }],
+            asks: vec![BookLevel {
+                price: Price(ask),
+                quantity: Quantity(Decimal::from(100)),
+            }],
+            sequence: seq,
+            source_venue: Some(VenueId::BINANCE_FUTURES),
+            timestamps: hft_core::MarketDataTimestamps {
+                exchange_event: Some(hft_core::ExchangeEventTimestamp::new(ts_us)),
+                exchange_trade: None,
+                local_receive: Some(hft_core::LocalReceiveTimestamp::new(ts_us)),
+            },
+            provider_identity: None,
+        })
+    }
+
+    fn usdm_bar_event(sym: &str, open_ms: i64, local_recv_us: Option<u64>) -> MarketEvent {
+        let open_us = (open_ms as u64) * 1_000;
+        let close_us = ((open_ms + MINUTE_MS) as u64) * 1_000;
+        MarketEvent::Bar(AggregatedBar {
+            symbol: Symbol::new(sym),
+            interval_ms: 60_000,
+            open_time: open_us,
+            close_time: close_us,
+            open: Price(Decimal::from(100)),
+            high: Price(Decimal::new(1005, 1)),
+            low: Price(Decimal::new(995, 1)),
+            close: Price(Decimal::from(100)),
+            volume: Quantity(Decimal::from(100)),
+            quote_volume: Some(Decimal::from(10_000)),
+            trade_count: 100,
+            source_venue: Some(VenueId::BINANCE_FUTURES),
+            timestamps: hft_core::MarketDataTimestamps {
+                exchange_event: Some(hft_core::ExchangeEventTimestamp::new(close_us)),
+                exchange_trade: None,
+                local_receive: local_recv_us.map(hft_core::LocalReceiveTimestamp::new),
+            },
+        })
+    }
+
+    #[tokio::test]
+    async fn binance_usdm_deployment_intake_to_system_builder_and_attribution_e2e() {
+        let now_ms = (hft_core::now_micros() / 1_000) as i64;
+        let now = DateTime::<Utc>::from_timestamp_millis(now_ms).expect("valid utc now");
+        let dir = tempdir().expect("tempdir");
+        let state_path = dir.path().join("binance_strategy_b_v2_state.json");
+        let feedback_path = dir.path().join("binance_feedback.jsonl");
+
+        let deploy_key = SigningKey::from_bytes(&[71_u8; 32]);
+        let keys = trusted_keys(&deploy_key);
+        let mut strategy = binance_usdm_gbdt_wick_strategy();
+        strategy.model = make_high_score_ensemble(2.0);
+        strategy.state_path = Some(state_path.to_string_lossy().to_string());
+        for precision in &mut strategy.symbol_precisions {
+            precision.qty_step = 0.01;
+            precision.min_order_qty = 0.01;
+        }
+        let bundle = RuntimeBundle {
+            artifact: RuntimeArtifact::GbdtWick {
+                strategy: Box::new(strategy),
+            },
+            bundle_hash: String::new(),
+            ..binance_usdm_gbdt_wick_bundle(now)
+        }
+        .finalize()
+        .expect("finalize binance test bundle");
+
+        let mut config = binance_usdm_runtime_config();
+        config.engine.stale_us = 60_000_000;
+        config.engine.intent_max_latency_us = 60_000_000;
+        config.risk.staleness_threshold_us = 60_000_000;
+
+        let env = binance_envelope_for(
+            now,
+            &bundle,
+            "dep-binance-e2e-1",
+            "nonce-binance-e2e-1",
+            AllowedIntentType::StartPaper,
+            ApprovalClass::Paper,
+            symbols_36(),
+        );
+        let policy = policy_for(&env);
+        let signed = sign_envelope(env, "deploy-key-1", &deploy_key).expect("sign");
+        let request = run_intake(
+            &signed,
+            &keys,
+            &policy,
+            now,
+            dir.path(),
+            &mut config,
+            bundle,
+        )
+        .expect("binance usdm DeploymentIntake::prepare succeeds");
+
+        let merged_tt: TradeThroughPaperConfig = serde_yaml::from_value(
+            config.venues[0]
+                .execution_config
+                .as_ref()
+                .and_then(serde_yaml::Value::as_mapping)
+                .and_then(|m| m.get(serde_yaml::Value::String("trade_through".into())))
+                .expect("merged trade_through")
+                .clone(),
+        )
+        .expect("deserialize merged trade_through");
+        assert_eq!(merged_tt.maker_fee_bps, Decimal::new(20, 1));
+        assert_eq!(merged_tt.taker_fee_bps, Decimal::new(50, 1));
+
+        let (mut ingester, mut consumer) = EventIngester::new(IngestionConfig {
+            stale_threshold_us: u64::MAX,
+            ..Default::default()
+        });
+        consumer.set_trade_stream_mode(TradeStreamMode::None);
+        let runtime = SystemBuilder::new(config)
+            .register_event_consumer(consumer)
+            .auto_register_adapters_strict()
+            .expect("strict binance-data + gbdt-wick-strategy registration")
+            .build();
+        let (engine_queues, mut worker_queues) = create_execution_queues(ExecutionQueueConfig {
+            intent_queue_capacity: 512,
+            event_queue_capacity: 512,
+            ..Default::default()
+        });
+        let (control_tx, _control_rx) = tokio::sync::mpsc::unbounded_channel();
+        let feedback_key = SigningKey::from_bytes(&[73_u8; 32]);
+        let feedback_log =
+            RuntimeFeedbackLog::open(&feedback_path, "binance-feedback-1", feedback_key.clone())
+                .expect("open feedback log");
+        let (execution_rx, market_reader, account_reader) = {
+            let mut engine = runtime.engine.lock().await;
+            engine.set_execution_queues(engine_queues);
+            engine.set_execution_control_sender(control_tx);
+            (
+                engine.subscribe_execution_events(),
+                engine.market_reader(),
+                engine.account_reader(),
+            )
+        };
+
+        let runtime_truth_reader = snapshot::SnapshotContainer::new(engine::RuntimeTruthStatus {
+            reconciliation_complete: true,
+            reconciliation_healthy: true,
+            observed_at_us: hft_core::now_micros(),
+            account_id: Some(AccountId(request.account_id.clone())),
+        })
+        .reader();
+        let observer = RuntimeAttributionObserver::new(
+            execution_rx,
+            market_reader,
+            account_reader,
+            runtime_truth_reader,
+            request.clone(),
+            feedback_log,
+            u64::MAX,
+        );
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let observer_handle = tokio::spawn(observer.run(shutdown_rx));
+
+        let account_id = AccountId(request.account_id.clone());
+        let mut engine = runtime.engine.lock().await;
+        let mut sim =
+            SimulatedExecutionClient::with_trade_through_paper(VenueId::BINANCE_FUTURES, merged_tt);
+        assert!(sim.bind_market_reader(engine.market_reader()));
+        sim.connect().await.expect("sim connect");
+        let mut sim_stream = sim.execution_stream().await.expect("sim stream");
+
+        let base_now_us = hft_core::now_micros();
+        let t0_ms: i64 = ((base_now_us / 1_000) as i64 / MINUTE_MS) * MINUTE_MS;
+        for (idx, sym) in STRATEGY_B_36_SYMBOLS.iter().enumerate() {
+            ingester
+                .ingest(usdm_snapshot_event(
+                    sym,
+                    Decimal::new(9995, 2),
+                    Decimal::new(10005, 2),
+                    1 + idx as u64,
+                    base_now_us,
+                ))
+                .unwrap();
+        }
+        engine.tick().unwrap();
+
+        let first_open_ms = t0_ms - (WARMUP_BARS_REQUIRED as i64) * MINUTE_MS;
+        let historical_steps = WARMUP_BARS_REQUIRED - 1;
+        for step in 0..historical_steps {
+            let open_ms = first_open_ms + (step as i64) * MINUTE_MS;
+            for sym in STRATEGY_B_36_SYMBOLS {
+                ingester.ingest(usdm_bar_event(sym, open_ms, None)).unwrap();
+            }
+            engine.tick().unwrap();
+        }
+
+        // Refresh L1 book snapshots after historical warmup before emitting the live minute-T bars.
+        let req_t_us = hft_core::now_micros();
+        for (idx, sym) in STRATEGY_B_36_SYMBOLS.iter().enumerate() {
+            ingester
+                .ingest(usdm_snapshot_event(
+                    sym,
+                    Decimal::new(9995, 2),
+                    Decimal::new(10005, 2),
+                    100 + idx as u64,
+                    req_t_us,
+                ))
+                .unwrap();
+        }
+        engine.tick().unwrap();
+
+        let live_open_ms = first_open_ms + (historical_steps as i64) * MINUTE_MS;
+        for sym in STRATEGY_B_36_SYMBOLS {
+            ingester
+                .ingest(usdm_bar_event(sym, live_open_ms, Some(req_t_us)))
+                .unwrap();
+        }
+        engine.tick().unwrap();
+
+        let mut envelopes = Vec::new();
+        loop {
+            let batch = worker_queues.receive_envelopes();
+            if batch.is_empty() {
+                break;
+            }
+            envelopes.extend(batch);
+        }
+        assert_eq!(envelopes.len(), 36);
+        assert!(envelopes
+            .iter()
+            .all(|env| env.intent.target_venue == Some(VenueId::BINANCE_FUTURES)));
+        assert!(envelopes
+            .iter()
+            .all(|env| env.intent.time_in_force == TimeInForce::PostOnly));
+
+        let btc_env = envelopes
+            .iter()
+            .find(|e| e.intent.symbol == Symbol::new("BTCUSDT"))
+            .expect("BTC bid");
+        let t_place = Instant::now();
+        sim.place_order_envelope(btc_env)
+            .await
+            .expect("place binance usdm bid");
+
+        let drain = async |sim_stream: &mut ports::BoxStream<ExecutionEvent>| {
+            let mut out = Vec::new();
+            while let Ok(Some(Ok(ev))) = tokio::time::timeout(
+                StdDuration::from_millis(5),
+                std::future::poll_fn(|cx| Pin::as_mut(sim_stream).poll_next(cx)),
+            )
+            .await
+            {
+                out.push(ev);
+            }
+            out
+        };
+        for ev in drain(&mut sim_stream).await {
+            let ev = match ev {
+                ExecutionEvent::OrderNew {
+                    order_id,
+                    client_order_id,
+                    account_id: None,
+                    symbol,
+                    side,
+                    quantity,
+                    requested_price,
+                    arrival_price,
+                    timestamp,
+                    venue,
+                    strategy_id,
+                } => ExecutionEvent::OrderNew {
+                    order_id,
+                    client_order_id,
+                    account_id: Some(account_id.clone()),
+                    symbol,
+                    side,
+                    quantity,
+                    requested_price,
+                    arrival_price,
+                    timestamp,
+                    venue,
+                    strategy_id,
+                },
+                other => other,
+            };
+            worker_queues.send_event(ev).unwrap();
+            engine.tick().unwrap();
+        }
+
+        let view = engine.market_reader().load();
+        sim.process_trade_at(
+            &Trade {
+                symbol: Symbol::new("BTCUSDT"),
+                timestamp: base_now_us + 260_000,
+                price: Price(Decimal::new(9799, 2)),
+                quantity: Quantity(Decimal::from(10)),
+                side: Side::Sell,
+                trade_id: "binance-agg-1".to_string(),
+                source_venue: Some(VenueId::BINANCE_FUTURES),
+                timestamps: hft_core::MarketDataTimestamps {
+                    exchange_event: Some(hft_core::ExchangeEventTimestamp::new(
+                        base_now_us + 260_000,
+                    )),
+                    exchange_trade: Some(hft_core::ExchangeTradeTimestamp::new(
+                        base_now_us + 260_000,
+                    )),
+                    local_receive: Some(hft_core::LocalReceiveTimestamp::new(
+                        base_now_us + 260_000,
+                    )),
+                },
+                aggregate: None,
+            },
+            &view,
+            t_place + StdDuration::from_millis(260),
+            base_now_us + 260_000,
+        )
+        .await
+        .unwrap();
+        for ev in drain(&mut sim_stream).await {
+            worker_queues.send_event(ev).unwrap();
+            engine.tick().unwrap();
+        }
+        sim.disconnect().await.unwrap();
+        drop(engine);
+
+        shutdown_tx.send(()).unwrap();
+        observer_handle
+            .await
+            .expect("observer join")
+            .expect("observer clean exit");
+
+        let trusted_feedback = BTreeMap::from([(
+            "binance-feedback-1".to_string(),
+            feedback_key.verifying_key(),
+        )]);
+        let feedback_events: Vec<governance::attribution::RuntimeAttributionEvent> =
+            std::fs::read_to_string(&feedback_path)
+                .expect("read binance feedback.jsonl")
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(|line| {
+                    let signed: SignedRuntimeAttributionEvent =
+                        serde_json::from_str(line).expect("parse feedback line");
+                    verify_runtime_attribution_event(&signed, &trusted_feedback)
+                        .expect("verify signature")
+                        .into_event()
+                })
+                .collect();
+        let usdm_fills: Vec<_> = feedback_events
+            .iter()
+            .filter(|ev| {
+                ev.kind == AttributionKind::Fill
+                    && ev.venue.as_deref() == Some("BINANCE_FUTURES")
+                    && ev.strategy_id.as_deref() == Some("bundle-strategy-b-v2-binance-usdm")
+                    && ev.metrics.get("instrument_market_usdm") == Some(&1.0)
+            })
+            .collect();
+        assert_eq!(usdm_fills.len(), 1, "expected 1 BINANCE_FUTURES fill event");
+        assert!(
+            feedback_events.iter().any(|ev| {
+                ev.kind == AttributionKind::PortfolioSnapshot
+                    && ev.outcome == AttributionOutcome::Healthy
+                    && ev.strategy_id.as_deref() == Some("bundle-strategy-b-v2-binance-usdm")
+            }),
+            "expected >= 1 healthy BINANCE_FUTURES PortfolioSnapshot event"
+        );
+    }
+}

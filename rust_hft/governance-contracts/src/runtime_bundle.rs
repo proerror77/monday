@@ -311,11 +311,18 @@ pub struct RuntimeGbdtWickStrategy {
 
 impl RuntimeGbdtWickStrategy {
     pub fn validate(&self) -> Result<(), RuntimeBundleError> {
+        let valid_venue_market_precommit = match (self.venue.as_str(), self.market.as_str()) {
+            ("bybit", "linear") => {
+                self.precommit_id == format!("bybit-gbdt-wick-precommit:{}", self.mission_id)
+            }
+            ("binance", "usdm") => {
+                self.precommit_id == format!("binance-gbdt-wick-precommit:{}", self.mission_id)
+            }
+            _ => false,
+        };
         require(
             !self.mission_id.trim().is_empty()
-                && self.precommit_id == format!("bybit-gbdt-wick-precommit:{}", self.mission_id)
-                && self.venue == "bybit"
-                && self.market == "linear"
+                && valid_venue_market_precommit
                 && self.symbols.len() == GBDT_WICK_EXPECTED_SYMBOL_COUNT
                 && self.symbol_precisions.len() == GBDT_WICK_EXPECTED_SYMBOL_COUNT
                 && self.model.feature_names.len() == GBDT_WICK_EXPECTED_FEATURE_COUNT,
@@ -736,8 +743,34 @@ mod tests {
         base.validate().expect("baseline valid");
 
         let mut wrong_venue = base.clone();
-        wrong_venue.venue = "binance".to_string();
+        wrong_venue.venue = "okx".to_string();
         assert_eq!(wrong_venue.validate(), Err(RuntimeBundleError::Invalid));
+
+        let mut mismatched_binance_linear = base.clone();
+        mismatched_binance_linear.venue = "binance".to_string();
+        assert_eq!(
+            mismatched_binance_linear.validate(),
+            Err(RuntimeBundleError::Invalid)
+        );
+
+        let mut mismatched_bybit_usdm = base.clone();
+        mismatched_bybit_usdm.market = "usdm".to_string();
+        assert_eq!(
+            mismatched_bybit_usdm.validate(),
+            Err(RuntimeBundleError::Invalid)
+        );
+
+        let mut binance_usdm = base.clone();
+        binance_usdm.venue = "binance".to_string();
+        binance_usdm.market = "usdm".to_string();
+        binance_usdm.taker_fee_bps = 5.0;
+        // Wrong precommit prefix must still fail closed.
+        assert_eq!(binance_usdm.validate(), Err(RuntimeBundleError::Invalid));
+        binance_usdm.precommit_id =
+            format!("binance-gbdt-wick-precommit:{}", binance_usdm.mission_id);
+        binance_usdm
+            .validate()
+            .expect("valid binance usdm gbdt wick strategy validates");
 
         let mut wrong_market = base.clone();
         wrong_market.market = "spot".to_string();
