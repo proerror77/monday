@@ -5,6 +5,7 @@ use std::time::Duration;
 use crate::deployment_envelope::{
     ActivationArtifact, ActivationMode, ActivationRequest, RuntimeFeedbackLog,
 };
+use crate::structured_log::AsyncFeedbackLog;
 use chrono::{DateTime, Utc};
 use engine::{aggregation::MarketView, RuntimeTruthStatus};
 use governance::attribution::{
@@ -22,13 +23,33 @@ const PORTFOLIO_SNAPSHOT_INTERVAL: Duration = Duration::from_secs(1);
 const COVERAGE_COMPLETE: f64 = 1.0;
 const COVERAGE_MISSING: f64 = 0.0;
 
+/// Feedback log target accepted by [`RuntimeAttributionObserver`].
+/// Synchronous [`RuntimeFeedbackLog`] handles are automatically upgraded to a
+/// non-blocking [`AsyncFeedbackLog`] writer thread when the observer starts.
+pub enum FeedbackLogSink {
+    Sync(Box<RuntimeFeedbackLog>),
+    Async(AsyncFeedbackLog),
+}
+
+impl From<RuntimeFeedbackLog> for FeedbackLogSink {
+    fn from(log: RuntimeFeedbackLog) -> Self {
+        Self::Sync(Box::new(log))
+    }
+}
+
+impl From<AsyncFeedbackLog> for FeedbackLogSink {
+    fn from(log: AsyncFeedbackLog) -> Self {
+        Self::Async(log)
+    }
+}
+
 pub struct RuntimeAttributionObserver {
     receiver: broadcast::Receiver<ExecutionEvent>,
     market_reader: Arc<dyn SnapshotReader<MarketView>>,
     account_reader: Arc<dyn SnapshotReader<AccountView>>,
     runtime_truth_reader: Arc<dyn SnapshotReader<RuntimeTruthStatus>>,
     activation: ActivationRequest,
-    feedback_log: RuntimeFeedbackLog,
+    feedback_log: FeedbackLogSink,
     stale_us: u64,
 }
 
@@ -106,7 +127,7 @@ impl RuntimeAttributionObserver {
         account_reader: Arc<dyn SnapshotReader<AccountView>>,
         runtime_truth_reader: Arc<dyn SnapshotReader<RuntimeTruthStatus>>,
         activation: ActivationRequest,
-        feedback_log: RuntimeFeedbackLog,
+        feedback_log: impl Into<FeedbackLogSink>,
         stale_us: u64,
     ) -> Self {
         Self {
@@ -115,7 +136,7 @@ impl RuntimeAttributionObserver {
             account_reader,
             runtime_truth_reader,
             activation,
-            feedback_log,
+            feedback_log: feedback_log.into(),
             stale_us,
         }
     }
@@ -125,6 +146,10 @@ impl RuntimeAttributionObserver {
         reason = "runtime attribution loop stamps wall-clock observation time"
     )]
     pub async fn run(mut self, mut shutdown: oneshot::Receiver<()>) -> anyhow::Result<()> {
+        let feedback_log = match self.feedback_log {
+            FeedbackLogSink::Async(async_log) => async_log,
+            FeedbackLogSink::Sync(sync_log) => AsyncFeedbackLog::spawn(*sync_log)?,
+        };
         let mut state = AttributionState::new(&self.activation)?;
         let mut snapshots = tokio::time::interval(PORTFOLIO_SNAPSHOT_INTERVAL);
         snapshots.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -134,7 +159,7 @@ impl RuntimeAttributionObserver {
                 received = self.receiver.recv() => match received {
                     Ok(event) => {
                         if let Some(event) = execution_attribution(&self.activation, &mut state, &event)? {
-                            self.feedback_log.append(&event)?;
+                            feedback_log.try_enqueue(event)?;
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
@@ -144,9 +169,12 @@ impl RuntimeAttributionObserver {
                             skipped,
                             Utc::now(),
                         );
-                        self.feedback_log.append(&event)?;
+                        feedback_log.try_enqueue(event)?;
                     }
-                    Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                    Err(broadcast::error::RecvError::Closed) => {
+                        feedback_log.flush_and_shutdown().await?;
+                        return Ok(());
+                    }
                 },
                 _ = snapshots.tick() => {
                     let market = self.market_reader.load();
@@ -161,11 +189,16 @@ impl RuntimeAttributionObserver {
                         Utc::now(),
                         self.stale_us,
                     )? {
-                        self.feedback_log.append(&event)?;
+                        feedback_log.try_enqueue(event)?;
                     }
                 }
                 _ = &mut shutdown => {
-                    self.drain_pending(&mut state)?;
+                    drain_pending_into(
+                        &mut self.receiver,
+                        &self.activation,
+                        &mut state,
+                        &feedback_log,
+                    )?;
                     let market = self.market_reader.load();
                     let account = self.account_reader.load();
                     let runtime_truth = self.runtime_truth_reader.load();
@@ -178,34 +211,39 @@ impl RuntimeAttributionObserver {
                         Utc::now(),
                         self.stale_us,
                     )? {
-                        self.feedback_log.append(&event)?;
+                        feedback_log.try_enqueue(event)?;
                     }
+                    feedback_log.flush_and_shutdown().await?;
                     return Ok(());
                 }
             }
         }
     }
+}
 
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "runtime attribution lag drain stamps wall-clock observation time"
-    )]
-    fn drain_pending(&mut self, state: &mut AttributionState) -> anyhow::Result<()> {
-        loop {
-            match self.receiver.try_recv() {
-                Ok(event) => {
-                    if let Some(event) = execution_attribution(&self.activation, state, &event)? {
-                        self.feedback_log.append(&event)?;
-                    }
+#[expect(
+    clippy::disallowed_methods,
+    reason = "runtime attribution lag drain stamps wall-clock observation time"
+)]
+fn drain_pending_into(
+    receiver: &mut broadcast::Receiver<ExecutionEvent>,
+    activation: &ActivationRequest,
+    state: &mut AttributionState,
+    feedback_log: &AsyncFeedbackLog,
+) -> anyhow::Result<()> {
+    loop {
+        match receiver.try_recv() {
+            Ok(event) => {
+                if let Some(event) = execution_attribution(activation, state, &event)? {
+                    feedback_log.try_enqueue(event)?;
                 }
-                Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
-                    let event =
-                        stream_gap_attribution(&self.activation, state, skipped, Utc::now());
-                    self.feedback_log.append(&event)?;
-                }
-                Err(
-                    broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed,
-                ) => return Ok(()),
+            }
+            Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                let event = stream_gap_attribution(activation, state, skipped, Utc::now());
+                feedback_log.try_enqueue(event)?;
+            }
+            Err(broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed) => {
+                return Ok(());
             }
         }
     }

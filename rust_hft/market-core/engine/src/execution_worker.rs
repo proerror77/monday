@@ -9,6 +9,7 @@
 use crate::execution_queues::WorkerQueues;
 use crate::latency_monitor::{LatencyMonitor, LatencyMonitorConfig};
 use crate::rate_budget::{RateBudget, RateBudgetOperation};
+use crate::telemetry::EngineTelemetry;
 use futures::stream::SelectAll;
 use futures::{FutureExt, StreamExt};
 use hft_core::{
@@ -233,6 +234,8 @@ pub struct ExecutionWorker {
     round_robin_counter: AtomicUsize,
     /// 延遲監控器 - 追蹤 Worker 執行延遲
     latency_monitor: Arc<LatencyMonitor>,
+    /// Lock-free engine telemetry counters (optional).
+    telemetry: Option<Arc<EngineTelemetry>>,
     /// 控制通道（取消等指令）
     control_rx: mpsc::UnboundedReceiver<ControlCommand>,
     /// Phase 1 重構：可插拔執行路由器
@@ -551,6 +554,7 @@ impl ExecutionWorker {
             reconciled_open_order_ids: FxHashMap::default(),
             round_robin_counter: AtomicUsize::new(0),
             latency_monitor,
+            telemetry: None,
             control_rx,
             router: None, // 使用舊的硬編碼邏輯
             venue_to_client: HashMap::new(),
@@ -603,6 +607,7 @@ impl ExecutionWorker {
             reconciled_open_order_ids: FxHashMap::default(),
             round_robin_counter: AtomicUsize::new(0),
             latency_monitor,
+            telemetry: None,
             control_rx,
             router: Some(router),
             venue_to_client,
@@ -1111,6 +1116,10 @@ impl ExecutionWorker {
             timeline.apply_submission(&attempt);
             let spans = timeline.spans();
             self.stats.recent_execution_latency_micros = spans.write_to_response_us;
+            if let Some(sub_us) = spans.write_to_response_us {
+                self.latency_monitor
+                    .record_latency(LatencyStage::Submission, sub_us);
+            }
             if let Some(end_to_end) = envelope
                 .lifecycle
                 .timing
@@ -2573,6 +2582,8 @@ pub struct ExecutionWorkerBuilder {
     binance_usdm_client_indices: HashSet<usize>,
     rate_budget: RateBudget,
     account_egress: HashMap<AccountId, String>,
+    telemetry: Option<Arc<EngineTelemetry>>,
+    latency_monitor: Option<Arc<LatencyMonitor>>,
 }
 
 impl ExecutionWorkerBuilder {
@@ -2594,6 +2605,8 @@ impl ExecutionWorkerBuilder {
             binance_usdm_client_indices: HashSet::new(),
             rate_budget: RateBudget::default(),
             account_egress: HashMap::new(),
+            telemetry: None,
+            latency_monitor: None,
         }
     }
 
@@ -2654,6 +2667,16 @@ impl ExecutionWorkerBuilder {
         self
     }
 
+    pub fn with_telemetry(mut self, telemetry: Arc<EngineTelemetry>) -> Self {
+        self.telemetry = Some(telemetry);
+        self
+    }
+
+    pub fn with_latency_monitor(mut self, latency_monitor: Arc<LatencyMonitor>) -> Self {
+        self.latency_monitor = Some(latency_monitor);
+        self
+    }
+
     pub fn spawn(
         self,
     ) -> (
@@ -2680,6 +2703,12 @@ impl ExecutionWorkerBuilder {
             }
         }
         .with_rate_budget(self.rate_budget, self.account_egress);
+        if let Some(telemetry) = self.telemetry {
+            worker.telemetry = Some(telemetry);
+        }
+        if let Some(latency_monitor) = self.latency_monitor {
+            worker.latency_monitor = latency_monitor;
+        }
         worker.binance_usdm_client_indices = self.binance_usdm_client_indices;
         if let Some(map) = self.strategy_to_client {
             worker.strategy_to_client = Some(map.into_iter().collect());
@@ -2869,6 +2898,18 @@ impl ExecutionWorker {
             let client = &mut self.execution_clients[idx];
             let open_orders = client.list_open_orders().await;
             let cancellable_orders = client.list_cancellable_orders().await;
+            if let Some(telemetry) = &self.telemetry {
+                telemetry
+                    .counters
+                    .reconcile_runs
+                    .fetch_add(1, Ordering::Relaxed);
+                if open_orders.is_err() {
+                    telemetry
+                        .counters
+                        .reconcile_errors
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
             #[cfg(feature = "metrics")]
             {
                 infra_metrics::MetricsRegistry::global().inc_reconcile_runs();
