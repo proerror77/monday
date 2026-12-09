@@ -2,10 +2,14 @@ use crate::aggregation::MarketView;
 use crate::dataflow::BackpressureStatus;
 use crate::latency_monitor::LatencyMonitor;
 use crate::telemetry::{EngineTelemetry, TelemetryEventRecord};
-use crate::{Engine, EngineLatencyStats, EngineStatistics, RuntimeTruthStatus, SentinelStats};
+use crate::{
+    AccountLedger, Engine, EngineLatencyStats, EngineStatistics, LedgerView, RuntimeTruthStatus,
+    SentinelStats,
+};
 use hft_core::{now_micros, HftError};
 use ports::Trade as MarketTrade;
 use ports::{AccountView, ExecutionEvent};
+use rust_decimal::prelude::ToPrimitive;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tokio::sync::broadcast;
@@ -96,6 +100,40 @@ impl Engine {
         self.account_snapshots.reader()
     }
 
+    /// Returns a lock-free cross-thread reader backed by the canonical [`AccountLedger`].
+    pub fn ledger_reader(&self) -> Arc<dyn snapshot::SnapshotReader<LedgerView>> {
+        self.account_ledger.sync_snapshot_for_reader();
+        self.account_ledger.snapshot_reader()
+    }
+
+    /// Zero-copy borrow of the canonical [`LedgerView`].
+    #[inline]
+    pub fn ledger_view(&self) -> &LedgerView {
+        self.account_ledger.view()
+    }
+
+    /// Direct immutable access to the canonical single-writer [`AccountLedger`].
+    #[inline]
+    pub fn account_ledger(&self) -> &AccountLedger {
+        &self.account_ledger
+    }
+
+    pub(crate) fn sync_account_snapshot_now(&mut self) {
+        self.account_snapshots
+            .store(Arc::new(self.account_ledger.account_view().clone()));
+        self.account_ledger.clear_account_dirty();
+        self.account_ledger.publish_snapshot_if_dirty_and_observed();
+    }
+
+    pub(crate) fn sync_account_snapshot_if_dirty(&mut self) {
+        if self.account_ledger.is_account_dirty() {
+            self.account_snapshots
+                .store(Arc::new(self.account_ledger.account_view().clone()));
+            self.account_ledger.clear_account_dirty();
+        }
+        self.account_ledger.publish_snapshot_if_dirty_and_observed();
+    }
+
     pub fn runtime_truth_reader(&self) -> Arc<dyn snapshot::SnapshotReader<RuntimeTruthStatus>> {
         self.runtime_truth_snapshots.reader()
     }
@@ -114,37 +152,22 @@ impl Engine {
             .map(|s| (s.p99_micros, s.p50_micros))
             .unwrap_or((0, 0));
 
-        // 從 Portfolio 獲取 PnL 和回撤（如果有）
-        let (
-            pnl,
-            unrealized_pnl,
-            drawdown_pct,
-            max_drawdown_pct,
-            high_water_mark,
-            position_count,
-            notional_value,
-        ) = if let Some(pm) = &self.portfolio_manager {
-            let av = pm.reader().load();
-            let total_pnl = av.total_pnl();
-            let notional = av
-                .positions
-                .values()
-                .map(|position| {
-                    (position.avg_price.0 * position.quantity.0 + position.unrealized_pnl).abs()
-                })
-                .sum::<rust_decimal::Decimal>();
-            (
-                total_pnl.to_string().parse::<f64>().unwrap_or(0.0),
-                av.unrealized_pnl.to_string().parse::<f64>().unwrap_or(0.0),
-                av.drawdown_pct,
-                av.max_drawdown_pct,
-                av.high_water_mark.to_string().parse::<f64>().unwrap_or(0.0),
-                av.positions.len() as i64,
-                notional.to_string().parse::<f64>().unwrap_or(0.0),
-            )
-        } else {
-            (0.0, 0.0, 0.0, 0.0, 0.0, 0, 0.0)
-        };
+        // Read PnL, drawdown, and gross notional directly from canonical AccountLedger.
+        let acct = self.account_ledger.account();
+        let total_pnl = acct.realized_pnl + acct.unrealized_pnl;
+        let notional = self
+            .account_ledger
+            .positions()
+            .values()
+            .map(|pos| (pos.vwap_price * pos.quantity + pos.unrealized_pnl).abs())
+            .sum::<rust_decimal::Decimal>();
+        let pnl = total_pnl.to_f64().unwrap_or(0.0);
+        let unrealized_pnl = acct.unrealized_pnl.to_f64().unwrap_or(0.0);
+        let drawdown_pct = acct.drawdown_pct;
+        let max_drawdown_pct = acct.max_drawdown_pct;
+        let high_water_mark = acct.high_water_mark.to_f64().unwrap_or(0.0);
+        let position_count = self.account_ledger.positions().len() as i64;
+        let notional_value = notional.to_f64().unwrap_or(0.0);
 
         SentinelStats {
             latency_p99_us,
@@ -242,7 +265,9 @@ impl Engine {
         &self,
         order_id: &hft_core::OrderId,
     ) -> Option<hft_core::AccountId> {
-        self.order_account_map.get(order_id).cloned()
+        self.account_ledger
+            .order_by_id(order_id)
+            .and_then(|order| order.account_id.clone())
     }
 
     /// 獲取系統背壓狀態（用於運行時監控）

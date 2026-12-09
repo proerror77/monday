@@ -1,6 +1,8 @@
 use crate::aggregation::MarketView;
 use crate::dataflow::EventConsumer;
-use crate::{Engine, EngineTickResult, PendingMarketEvent, PendingStrategyInput, TradingMode};
+use crate::{
+    Engine, EngineTickResult, LedgerAction, PendingMarketEvent, PendingStrategyInput, TradingMode,
+};
 use hft_core::{now_micros, HftError, HftResult, LatencyStage, Price, Symbol, VenueId};
 use ports::ExecutionEvent;
 use std::collections::HashMap;
@@ -313,9 +315,7 @@ impl Engine {
         // tick() returns early on an error. Publish successfully applied accounting now
         // so independent reconciliation cannot read a snapshot from before this batch.
         if processed > 0 {
-            if let Some(manager) = &self.portfolio_manager {
-                self.account_snapshots.store(manager.reader().load());
-            }
+            self.sync_account_snapshot_if_dirty();
         }
         match first_error {
             Some(error) => Err(error),
@@ -337,10 +337,11 @@ impl Engine {
 
         let market_view = self.aggregation_engine.build_market_view();
 
-        // The portfolio ledger is symbol-only. Refuse to choose one venue's price when the
-        // same symbol is simultaneously present on multiple venues; updating the ledger in
-        // that state would silently mix Spot and USD-M mark-to-market values.
-        let market_prices = if self.portfolio_manager.is_some() {
+        // The ledger is symbol-keyed for mark-to-market. Refuse to choose one venue's price
+        // when the same symbol is simultaneously present on multiple venues; updating the ledger
+        // in that state would silently mix Spot and USD-M mark-to-market values.
+        let market_prices = if self.ledger_configured || !self.account_ledger.positions().is_empty()
+        {
             match Self::portfolio_market_prices(&market_view) {
                 Ok(prices) => prices,
                 Err(error) => {
@@ -358,8 +359,11 @@ impl Engine {
             HashMap::new()
         };
         if !market_prices.is_empty() {
-            if let Some(pm) = &mut self.portfolio_manager {
-                pm.update_market_prices(&market_prices);
+            if let Err(error) = self.account_ledger.apply(LedgerAction::MarkPrices {
+                prices: market_prices,
+                timestamp_us: market_view.timestamp,
+            }) {
+                warn!(%error, "account ledger rejected mark-to-market price update");
             }
         }
 
@@ -389,7 +393,20 @@ impl Engine {
     pub(crate) fn portfolio_market_prices(
         market_view: &MarketView,
     ) -> HftResult<HashMap<Symbol, Price>> {
-        let mut venues_by_symbol = HashMap::<Symbol, VenueId>::new();
+        if market_view.orderbooks.is_empty() {
+            return Ok(HashMap::new());
+        }
+        if market_view.orderbooks.len() == 1 {
+            let mut market_prices = HashMap::with_capacity(1);
+            if let Some(venue_symbol) = market_view.orderbooks.keys().next() {
+                if let Some(mid_price) = market_view.get_mid_price_for_venue(venue_symbol) {
+                    market_prices.insert(venue_symbol.symbol.clone(), mid_price);
+                }
+            }
+            return Ok(market_prices);
+        }
+        let mut venues_by_symbol =
+            HashMap::<Symbol, VenueId>::with_capacity(market_view.orderbooks.len());
         let mut market_prices = HashMap::with_capacity(market_view.orderbooks.len());
         for venue_symbol in market_view.orderbooks.keys() {
             if let Some(previous_venue) =
@@ -409,17 +426,12 @@ impl Engine {
         Ok(market_prices)
     }
 
-    /// 發佈帳戶快照
+    /// 發佈帳戶與帳本快照（僅在 dirty 時更新）
     pub(crate) fn publish_account_snapshot(
         &mut self,
         result: &mut EngineTickResult,
     ) -> Result<(), HftError> {
-        // Portfolio 內部已經自動更新快照，我們只需要獲取最新的
-        if let Some(pm) = &self.portfolio_manager {
-            let account_view = pm.reader().load();
-            self.account_snapshots.store(account_view);
-        }
-
+        self.sync_account_snapshot_if_dirty();
         debug!("發佈帳戶快照 #{}", result.snapshot_sequence);
         Ok(())
     }

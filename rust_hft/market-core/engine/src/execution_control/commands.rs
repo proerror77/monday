@@ -1,4 +1,4 @@
-use super::reconcile_holdings::{cancel_target, collect_open_targets, is_open};
+use super::reconcile_holdings::{cancel_target, collect_open_targets};
 use super::ExecutionControlHandle;
 use crate::execution_worker::{CancelDispatchReport, CancelScope, CancelTarget, ControlCommand};
 use hft_core::{AccountId, HftError, HftResult, OrderId, Symbol, VenueId};
@@ -128,11 +128,14 @@ impl ExecutionControlHandle {
         let targets = {
             let engine = self.engine.lock().await;
             if venue.is_some()
-                && engine.export_oms_state().values().any(|record| {
-                    is_open(record.status)
-                        && symbol.as_ref().is_none_or(|value| &record.symbol == value)
-                        && record.venue.is_none()
-                })
+                && engine
+                    .account_ledger()
+                    .open_bound_orders()
+                    .into_iter()
+                    .any(|order| {
+                        symbol.as_ref().is_none_or(|value| &order.symbol == value)
+                            && order.venue.is_none()
+                    })
             {
                 return Err(HftError::Execution(
                     "cannot safely apply venue filter to OMS orders without venue metadata"
@@ -168,15 +171,14 @@ impl ExecutionControlHandle {
     ) -> HftResult<CancelDispatchReport> {
         let target = {
             let engine = self.engine.lock().await;
-            let state = engine.export_oms_state();
-            state.get(&order_id).map_or(
+            engine.account_ledger().order_by_id(&order_id).map_or(
                 CancelTarget {
                     order_id: order_id.clone(),
                     symbol,
                     venue: None,
                     account_id: engine.get_account_for_order(&order_id),
                 },
-                |record| cancel_target(&engine, record),
+                cancel_target,
             )
         };
         self.dispatch_cancellations(vec![target], false, CancelScope::Explicit)
@@ -234,13 +236,15 @@ impl ExecutionControlHandle {
                         .to_string(),
                 ));
             }
-            let state = engine.export_oms_state();
-            let order = state.get(&order_id).ok_or_else(|| {
-                HftError::OrderNotFound(format!(
-                    "replacement requires an OMS-tracked order: {}",
-                    order_id.0
-                ))
-            })?;
+            let order = engine
+                .account_ledger()
+                .order_by_id(&order_id)
+                .ok_or_else(|| {
+                    HftError::OrderNotFound(format!(
+                        "replacement requires an OMS-tracked order: {}",
+                        order_id.0
+                    ))
+                })?;
             if order.symbol != symbol {
                 return Err(HftError::InvalidOrder(format!(
                     "replacement symbol mismatch for {}: expected {}, got {}",
@@ -249,13 +253,13 @@ impl ExecutionControlHandle {
                     symbol.as_str()
                 )));
             }
-            if !is_open(order.status) {
+            if !order.state.is_open() {
                 return Err(HftError::InvalidOrder(format!(
                     "order {} is not open and cannot be replaced",
                     order_id.0
                 )));
             }
-            if order.cum_qty.0 > Decimal::ZERO {
+            if order.filled_qty.0 > Decimal::ZERO {
                 return Err(HftError::InvalidOrder(format!(
                     "order {} is partially filled; cancel and submit a new reviewed intent",
                     order_id.0
@@ -267,10 +271,10 @@ impl ExecutionControlHandle {
                         "replacement quantity must be positive".to_string(),
                     ));
                 }
-                if quantity.0 > order.qty.0 {
+                if quantity.0 > order.original_qty.0 {
                     return Err(HftError::Risk(format!(
                         "replacement quantity cannot increase from {} to {} without a new risk-reviewed intent",
-                        order.qty.0, quantity.0
+                        order.original_qty.0, quantity.0
                     )));
                 }
             }
@@ -279,7 +283,7 @@ impl ExecutionControlHandle {
                     "replacement price must be positive".to_string(),
                 ));
             }
-            engine.validate_replacement_risk(order, new_quantity, new_price)?;
+            engine.validate_replacement_risk(&order_id, new_quantity, new_price)?;
         }
         let worker_tx = self.worker_sender()?;
         let (reply_tx, reply_rx) = oneshot::channel();

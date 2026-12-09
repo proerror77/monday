@@ -4,9 +4,9 @@ use crate::execution_worker;
 use crate::latency_monitor::LatencyMonitor;
 use crate::rate_budget;
 use crate::telemetry::TelemetryEventProducer;
-use crate::{gcd, Engine, PendingMarketEvent, PendingStrategyInput, TradingMode};
+use crate::{gcd, AccountLedger, Engine, PendingMarketEvent, PendingStrategyInput, TradingMode};
 use hft_core::{AccountId, HftError, HftResult, Timestamp, VenueId};
-use ports::{ExecutionClient, OrderManager, PortfolioManager, Strategy, VenueSpec};
+use ports::{ExecutionClient, Strategy, VenueSpec};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -142,24 +142,24 @@ impl Engine {
         }
     }
 
-    /// 設置訂單管理器（依賴注入）
-    pub fn set_order_manager(&mut self, manager: Box<dyn OrderManager>) {
-        if self.order_manager.is_some() || !manager.export_state().is_empty() {
-            self.risk_reservations.owners_restored();
+    /// Installs or replaces the canonical in-process [`AccountLedger`].
+    ///
+    /// Replacing an already-configured ledger or installing a ledger with existing
+    /// positions, active orders, or reconciliation exceptions pauses trading and
+    /// requires independent reconciliation readback before resume.
+    pub fn set_account_ledger(&mut self, ledger: AccountLedger) {
+        let had_existing_state = self.ledger_configured || !self.account_ledger.is_pristine();
+        let incoming_requires_recovery = ledger.has_active_orders()
+            || !ledger.positions().is_empty()
+            || !ledger.reconciliation_exceptions().is_empty()
+            || !ledger.is_risk_ready();
+        self.account_ledger = ledger;
+        if had_existing_state || incoming_requires_recovery {
+            self.account_ledger.mark_owners_replaced();
             self.pause_trading();
         }
-        self.order_manager = Some(manager);
-    }
-
-    /// 設置 Portfolio 管理器（依賴注入）
-    pub fn set_portfolio_manager(&mut self, manager: Box<dyn PortfolioManager>) {
-        if self.portfolio_manager.is_some() {
-            self.risk_reservations.owners_restored();
-            self.pause_trading();
-        }
-        // Direct admission can run before the first market tick; bind the actual account now.
-        self.account_snapshots.store(manager.reader().load());
-        self.portfolio_manager = Some(manager);
+        self.ledger_configured = true;
+        self.sync_account_snapshot_now();
     }
 
     /// 設置策略到場所的映射（用於單場策略事件過濾）

@@ -4,17 +4,15 @@ use super::super::reconcile_holdings::*;
 use super::super::*;
 use super::*;
 use crate::execution_worker::{CancelDispatchReport, CancelScope, CancelTarget, ControlCommand};
-use crate::{EngineConfig, TradingMode};
+use crate::{EngineConfig, LedgerCheckpoint, TradingMode};
 use hft_core::{
     AccountCapability, AccountId, HftError, HftResult, OrderId, Price, ProductType, Quantity, Side,
     Symbol, VenueId,
 };
-use oms_core::OmsCore;
 use ports::{
     AccountBalance, AccountExecutionAdmission, AccountExecutionEnvironment,
     AccountExternalReadback, AccountReadbackState, AssetInventoryCapability, AssetInventoryRecord,
-    ExecutionEvent, OrderManager, OrderRecord, OrderStatus, OrderUpdate, PortfolioManager,
-    RegisterOrderParams,
+    ExecutionEvent, OrderStatus,
 };
 use rust_decimal::Decimal;
 use std::collections::HashMap;
@@ -23,8 +21,7 @@ use tokio::sync::{mpsc, Mutex};
 
 #[tokio::test]
 async fn pristine_polymarket_account_bootstrap_imports_pusd_cash_and_positions() {
-    let mut engine = Engine::new(EngineConfig::default());
-    engine.set_portfolio_manager(Box::new(TestPortfolio::default()));
+    let engine = Engine::new(EngineConfig::default());
     let engine = Arc::new(Mutex::new(engine));
     let control = ExecutionControlHandle::new(engine.clone(), None, false);
 
@@ -40,11 +37,11 @@ async fn pristine_polymarket_account_bootstrap_imports_pusd_cash_and_positions()
     assert_eq!(account.high_water_mark, account.equity());
     assert!(account.session_start_us > 0);
     drop(account);
-    let state = engine.lock().await.export_portfolio_state();
-    assert!(state
-        .processed_fill_ids
-        .get(&OrderId("historical-order-1".to_string()))
-        .is_some_and(|ids| ids.contains("historical-fill-1")));
+    assert!(engine.lock().await.account_ledger().has_accounting_event(
+        &OrderId("historical-order-1".to_string()),
+        "historical-fill-1",
+        false
+    ));
 
     assert!(!control
         .bootstrap_pristine_account(&polymarket_account_snapshot(Vec::new()))
@@ -55,8 +52,6 @@ async fn pristine_polymarket_account_bootstrap_imports_pusd_cash_and_positions()
 #[tokio::test]
 async fn pristine_bootstrap_with_stream_markers_reconciles_before_resume() {
     let mut engine = Engine::new(EngineConfig::default());
-    engine.set_order_manager(Box::new(oms_core::OmsCore::new()));
-    engine.set_portfolio_manager(Box::new(portfolio_core::Portfolio::new()));
     let (queues, mut worker) = crate::create_execution_queues(crate::ExecutionQueueConfig {
         batch_size: 1,
         ..Default::default()
@@ -108,13 +103,13 @@ async fn pristine_bootstrap_with_stream_markers_reconciles_before_resume() {
 async fn bootstrap_cannot_erase_queued_or_prior_recovery_risk() {
     for recovering in [false, true] {
         let mut engine = Engine::new(EngineConfig::default());
-        engine.set_order_manager(Box::new(oms_core::OmsCore::new()));
-        engine.set_portfolio_manager(Box::new(portfolio_core::Portfolio::new()));
         let (queues, _worker) =
             crate::create_execution_queues(crate::ExecutionQueueConfig::default());
         engine.set_execution_queues(queues);
         if recovering {
-            engine.import_oms_state(HashMap::new());
+            engine
+                .import_ledger_checkpoint(LedgerCheckpoint::default())
+                .unwrap();
         } else {
             let envelope = ports::OrderIntentEnvelope::new(
                 ports::OrderIntent::crypto_spot(
@@ -135,8 +130,7 @@ async fn bootstrap_cannot_erase_queued_or_prior_recovery_risk() {
                 .submit_order_intent_envelope(envelope, hft_core::now_micros(), None)
                 .unwrap();
         }
-        let before_portfolio = engine.export_portfolio_state();
-        let before_risk = engine.export_risk_reservations();
+        let before_digest = engine.export_ledger_checkpoint().canonical_state_digest;
         let engine = Arc::new(Mutex::new(engine));
         let control = ExecutionControlHandle::new(engine.clone(), None, false);
         assert!(!control
@@ -144,10 +138,9 @@ async fn bootstrap_cannot_erase_queued_or_prior_recovery_risk() {
             .await
             .unwrap());
         let engine = engine.lock().await;
-        assert_eq!(engine.export_risk_reservations(), before_risk);
         assert_eq!(
-            serde_json::to_value(engine.export_portfolio_state()).unwrap(),
-            serde_json::to_value(before_portfolio).unwrap()
+            engine.export_ledger_checkpoint().canonical_state_digest,
+            before_digest
         );
     }
 }
@@ -155,8 +148,6 @@ async fn bootstrap_cannot_erase_queued_or_prior_recovery_risk() {
 #[tokio::test]
 async fn bootstrap_applies_order_reports_before_deciding_the_account_is_pristine() {
     let mut engine = Engine::new(EngineConfig::default());
-    engine.set_order_manager(Box::new(oms_core::OmsCore::new()));
-    engine.set_portfolio_manager(Box::new(portfolio_core::Portfolio::new()));
     let (queues, mut worker) = crate::create_execution_queues(crate::ExecutionQueueConfig {
         batch_size: 1,
         ..Default::default()
@@ -192,19 +183,16 @@ async fn bootstrap_applies_order_reports_before_deciding_the_account_is_pristine
         .unwrap());
     let engine = engine.lock().await;
     assert!(engine
-        .export_oms_state()
-        .contains_key(&OrderId("unbound".into())));
-    assert_eq!(
-        engine.export_portfolio_state().account_view.cash_balance,
-        Decimal::ZERO
-    );
-    assert!(!engine.risk_reservations.is_ready());
+        .account_ledger()
+        .order_by_id(&OrderId("unbound".into()))
+        .is_some());
+    assert_eq!(engine.ledger_view().account().cash_balance, Decimal::ZERO);
+    assert!(!engine.account_ledger().is_risk_ready());
 }
 
 #[tokio::test]
 async fn account_bootstrap_is_polymarket_only_and_refuses_exchange_open_orders() {
-    let mut engine = Engine::new(EngineConfig::default());
-    engine.set_portfolio_manager(Box::new(TestPortfolio::default()));
+    let engine = Engine::new(EngineConfig::default());
     let control = ExecutionControlHandle::new(Arc::new(Mutex::new(engine)), None, false);
 
     let mut other_venue = polymarket_account_snapshot(Vec::new());

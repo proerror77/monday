@@ -20,9 +20,10 @@ shared_config = { package = "hft-shared-config", path = "../../shared/config" }
 shared_instrument = { package = "hft-shared-instrument", path = "../../shared/instrument" }
 hft-factor-dsl = { path = "../../research-core/factor-dsl" }
 hft-model-runtime = { path = "../../shared/model-runtime" }
-# 🔥 P0: 依賴注入所需 - Runtime 需要創建 OMS 與 Portfolio 實例
-oms_core = { package = "hft-oms-core", path = "../../risk-control/oms-core" }
-portfolio_core = { package = "hft-portfolio-core", path = "../../risk-control/portfolio-core" }
+# Single-writer canonical account ledger (replaces split OMS/Portfolio on the hot path);
+# portfolio_core remains opt-in solely for prediction-market settlement projections.
+account_ledger = { package = "hft-account-ledger", path = "../../risk-control/account-ledger" }
+portfolio_core = { package = "hft-portfolio-core", path = "../../risk-control/portfolio-core", optional = true }
 
 # Data adapters (optional)
 adapter-bitget-data = { package = "hft-data-adapter-bitget", path = "../../data-pipelines/adapters/adapter-bitget", optional = true }
@@ -82,7 +83,7 @@ json-simd = [
 ]
 
 # Prediction-market accounting projection (opt-in; automatically enabled by prediction/Polymarket features)
-prediction = ["portfolio_core/prediction"]
+prediction = ["dep:portfolio_core", "portfolio_core/prediction"]
 
 # Data adapters
 adapter-bitget-data = ["dep:adapter-bitget-data"]

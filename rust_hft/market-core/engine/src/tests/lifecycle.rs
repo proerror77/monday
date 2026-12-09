@@ -1,7 +1,6 @@
 #![allow(unused_imports)]
 use super::*;
 use crate::aggregation::MarketView;
-use crate::engine_dedup::AccountingEventDeduper;
 use crate::*;
 use hft_core::{
     now_micros, HftError, LatencyCaptureBoundary, LatencyStage, MarketDataTimestamps, OrderType,
@@ -50,23 +49,39 @@ fn execution_stream_ack_is_emitted_only_after_engine_applies_the_marker() {
 #[test]
 fn replayed_fill_fee_batch_is_idempotent_before_risk_metrics_and_broadcasts() {
     let mut engine = Engine::new(EngineConfig::default());
+    engine.set_account_ledger(AccountLedger::with_cash_balance(Decimal::from(1_000)));
     let accounting_events = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     engine.register_risk_manager(AccountingEventCounter(std::sync::Arc::clone(
         &accounting_events,
     )));
-    let mut broadcasts = engine.subscribe_execution_events();
     let order_id = hft_core::OrderId("logical-1".to_string());
+    engine
+        .handle_execution_event(&ExecutionEvent::OrderNew {
+            order_id: order_id.clone(),
+            client_order_id: Some("cid-logical-1".to_string()),
+            account_id: Some(hft_core::AccountId("acct-1".to_string())),
+            symbol: Symbol::new("BTCUSDT"),
+            side: hft_core::Side::Buy,
+            quantity: Quantity(rust_decimal::Decimal::ONE),
+            requested_price: Some(Price(rust_decimal::Decimal::new(5, 1))),
+            arrival_price: None,
+            timestamp: 1,
+            venue: Some(VenueId::BYBIT_LINEAR),
+            strategy_id: "strat-1".to_string(),
+        })
+        .expect("register order");
+    let mut broadcasts = engine.subscribe_execution_events();
     let fill = ExecutionEvent::Fill {
         order_id: order_id.clone(),
         price: Price(rust_decimal::Decimal::new(5, 1)),
         quantity: Quantity(rust_decimal::Decimal::ONE),
-        timestamp: 1,
+        timestamp: 2,
         fill_id: "fill-1".to_string(),
     };
     let fee = ExecutionEvent::FeeCharged {
         order_id,
         amount: rust_decimal::Decimal::new(1, 2),
-        timestamp: 1,
+        timestamp: 2,
         fill_id: "fill-1".to_string(),
     };
 
@@ -81,20 +96,42 @@ fn replayed_fill_fee_batch_is_idempotent_before_risk_metrics_and_broadcasts() {
         2,
         "risk sees one Fill and one FeeCharged"
     );
-    assert!(broadcasts.try_recv().is_ok());
-    assert!(broadcasts.try_recv().is_ok());
+    assert!(matches!(
+        broadcasts.try_recv().unwrap(),
+        ExecutionEvent::Fill { .. }
+    ));
+    assert!(matches!(
+        broadcasts.try_recv().unwrap(),
+        ExecutionEvent::OrderCompleted { .. }
+    ));
+    assert!(matches!(
+        broadcasts.try_recv().unwrap(),
+        ExecutionEvent::FeeCharged { .. }
+    ));
     assert!(broadcasts.try_recv().is_err());
 }
 
 #[test]
 fn order_new_cannot_rebind_canonical_account_identity() {
     let mut engine = Engine::new(EngineConfig::default());
-    let mut broadcasts = engine.subscribe_execution_events();
     let order_id = hft_core::OrderId("account-bound-order".to_string());
     let canonical = hft_core::AccountId("canonical-account".to_string());
     engine
-        .order_account_map
-        .insert(order_id.clone(), canonical.clone());
+        .handle_execution_event(&ExecutionEvent::OrderNew {
+            order_id: order_id.clone(),
+            client_order_id: Some("client-1".to_string()),
+            account_id: Some(canonical.clone()),
+            symbol: Symbol::new("BTCUSDT"),
+            side: hft_core::Side::Buy,
+            quantity: Quantity::from_f64(1.0).expect("valid quantity"),
+            requested_price: Some(Price::from_f64(100.0).expect("valid price")),
+            arrival_price: None,
+            timestamp: 1,
+            venue: Some(VenueId::BYBIT),
+            strategy_id: "strategy-1".to_string(),
+        })
+        .expect("initial registration");
+    let mut broadcasts = engine.subscribe_execution_events();
 
     let error = engine
         .handle_execution_event(&ExecutionEvent::OrderNew {
@@ -106,7 +143,7 @@ fn order_new_cannot_rebind_canonical_account_identity() {
             quantity: Quantity::from_f64(1.0).expect("valid quantity"),
             requested_price: Some(Price::from_f64(100.0).expect("valid price")),
             arrival_price: None,
-            timestamp: 1,
+            timestamp: 2,
             venue: Some(VenueId::BYBIT),
             strategy_id: "strategy-1".to_string(),
         })
@@ -115,17 +152,16 @@ fn order_new_cannot_rebind_canonical_account_identity() {
     assert!(error
         .to_string()
         .contains("changed canonical account identity"));
-    assert_eq!(engine.order_account_map.get(&order_id), Some(&canonical));
+    assert_eq!(engine.get_account_for_order(&order_id), Some(canonical));
     assert!(broadcasts.try_recv().is_err());
 }
 
 #[test]
 fn full_fill_broadcasts_fill_before_synthesized_order_completed() {
     let mut engine = Engine::new(EngineConfig::default());
-    engine.set_order_manager(Box::new(oms_core::OmsCore::new()));
-    engine.set_portfolio_manager(Box::new(portfolio_core::Portfolio::with_cash_balance(
+    engine.set_account_ledger(AccountLedger::with_cash_balance(
         rust_decimal::Decimal::from(1_000),
-    )));
+    ));
     let mut broadcasts = engine.subscribe_execution_events();
     let order_id = hft_core::OrderId("full-fill-order".to_string());
     engine
@@ -178,8 +214,6 @@ fn full_fill_broadcasts_fill_before_synthesized_order_completed() {
 #[test]
 fn confirmed_overfill_is_atomic_across_canonical_oms_and_portfolio() {
     let mut engine = Engine::new(EngineConfig::default());
-    engine.set_order_manager(Box::new(oms_core::OmsCore::new()));
-    engine.set_portfolio_manager(Box::new(portfolio_core::Portfolio::new()));
     let order_id = hft_core::OrderId("atomic-overfill".to_string());
     let account_id = hft_core::AccountId("canonical-account".to_string());
     engine
@@ -208,18 +242,18 @@ fn confirmed_overfill_is_atomic_across_canonical_oms_and_portfolio() {
         })
         .expect_err("overfill must halt for reconciliation");
     assert!(error.to_string().contains("reconciliation"));
-    let oms = engine.export_oms_state();
-    assert_eq!(oms[&order_id].cum_qty, Quantity::zero());
+    assert_eq!(
+        engine
+            .account_ledger()
+            .order_by_id(&order_id)
+            .unwrap()
+            .filled_qty,
+        Quantity::zero()
+    );
     let account = engine.account_reader().load();
     assert!(account.positions.is_empty());
     assert!(engine.reconciliation_halted());
-    assert_eq!(
-        engine
-            .export_oms_checkpoint()
-            .reconciliation_exceptions
-            .len(),
-        1
-    );
+    assert_eq!(engine.account_ledger().reconciliation_exceptions().len(), 1);
     let blocked = engine
         .handle_execution_event(&ExecutionEvent::OrderNew {
             order_id,
@@ -290,10 +324,7 @@ fn fill_realized_pnl_delta_updates_risk_manager_on_account_update() {
 
     let updates = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut engine = Engine::new(EngineConfig::default());
-    engine.set_portfolio_manager(Box::new(portfolio_core::Portfolio::with_cash_balance(
-        Decimal::from(1_000),
-    )));
-    engine.set_order_manager(Box::new(oms_core::OmsCore::new()));
+    engine.set_account_ledger(AccountLedger::with_cash_balance(Decimal::from(1_000)));
     engine.register_risk_manager(AccountUpdateRecorder {
         updates: std::sync::Arc::clone(&updates),
     });
@@ -361,10 +392,7 @@ fn fill_realized_pnl_delta_updates_risk_manager_on_account_update() {
 fn oms_and_portfolio_lifecycle_scales_o1_with_bounded_terminal_pruning() {
     use hft_core::OrderId;
     let mut engine = Engine::new(EngineConfig::default());
-    engine.set_order_manager(Box::new(oms_core::OmsCore::new()));
-    engine.set_portfolio_manager(Box::new(portfolio_core::Portfolio::with_cash_balance(
-        Decimal::from(100_000),
-    )));
+    engine.set_account_ledger(AccountLedger::with_cash_balance(Decimal::from(100_000)));
     engine.set_final_cancellation_venues(HashSet::from([VenueId::BYBIT_LINEAR]));
 
     let account_id = AccountId("acc-o1".to_string());
@@ -421,19 +449,14 @@ fn oms_and_portfolio_lifecycle_scales_o1_with_bounded_terminal_pruning() {
 
     // Warm 50 terminal orders, then grow to 5,050 terminal orders.
     run_batch(&mut engine, 0, 50);
-    let after_50 = engine.order_manager.as_ref().unwrap().export_state().len();
+    let after_50 = engine.account_ledger().terminal_order_count();
     assert_eq!(after_50, 50);
 
     run_batch(&mut engine, 50, 5_000);
-    let retained_orders = engine.order_manager.as_ref().unwrap().export_state().len();
+    let retained_orders = engine.account_ledger().terminal_order_count();
     assert!(
         retained_orders <= OMS_MAX_RETAINED_TERMINAL_ORDERS,
-        "OMS retained orders {retained_orders} must stay bounded <= {OMS_MAX_RETAINED_TERMINAL_ORDERS}"
-    );
-    assert!(
-        engine.order_account_map.len() <= OMS_MAX_RETAINED_TERMINAL_ORDERS,
-        "order_account_map len {} must stay bounded",
-        engine.order_account_map.len()
+        "ledger retained terminal orders {retained_orders} must stay bounded <= {OMS_MAX_RETAINED_TERMINAL_ORDERS}"
     );
     assert!(
         engine.order_submit_ts.len() <= OMS_MAX_RETAINED_TERMINAL_ORDERS,
@@ -442,20 +465,16 @@ fn oms_and_portfolio_lifecycle_scales_o1_with_bounded_terminal_pruning() {
     );
     // Most recent terminal order is still retained for late-event idempotency.
     assert!(engine
-        .order_manager
-        .as_ref()
-        .unwrap()
-        .order_risk_view(&OrderId("ord-5049".to_string()))
+        .account_ledger()
+        .order_by_id(&OrderId("ord-5049".to_string()))
         .is_some());
     // Oldest terminal order was pruned.
     assert!(engine
-        .order_manager
-        .as_ref()
-        .unwrap()
-        .order_risk_view(&OrderId("ord-0".to_string()))
+        .account_ledger()
+        .order_by_id(&OrderId("ord-0".to_string()))
         .is_none());
 
-    // Verify targeted rollback still restores OMS when Portfolio rejects a conflicting fill.
+    // Verify conflicting OrderNew fails cleanly without mutating the existing order.
     let bad_oid = OrderId("ord-rollback-check".to_string());
     let reg_ev = ExecutionEvent::OrderNew {
         order_id: bad_oid.clone(),
@@ -476,7 +495,6 @@ fn oms_and_portfolio_lifecycle_scales_o1_with_bounded_terminal_pruning() {
             execution_queues::ExecutionReportOrigin::PrivateOrUnknown,
         )
         .unwrap();
-    // Conflicting OrderNew with different side on same order_id fails OMS registration cleanly.
     let conflict_ev = ExecutionEvent::OrderNew {
         order_id: bad_oid.clone(),
         client_order_id: None,
@@ -497,14 +515,8 @@ fn oms_and_portfolio_lifecycle_scales_o1_with_bounded_terminal_pruning() {
         )
         .is_err());
     assert_eq!(
-        engine
-            .order_manager
-            .as_ref()
-            .unwrap()
-            .order_risk_view(&bad_oid)
-            .unwrap()
-            .status,
-        ports::OrderStatus::New
+        engine.account_ledger().order_by_id(&bad_oid).unwrap().state,
+        LedgerOrderState::PendingNew
     );
 }
 

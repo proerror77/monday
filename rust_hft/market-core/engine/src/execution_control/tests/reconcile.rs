@@ -9,12 +9,10 @@ use hft_core::{
     AccountCapability, AccountId, HftError, HftResult, OrderId, Price, ProductType, Quantity, Side,
     Symbol, VenueId,
 };
-use oms_core::OmsCore;
 use ports::{
     AccountBalance, AccountExecutionAdmission, AccountExecutionEnvironment,
     AccountExternalReadback, AccountReadbackState, AssetInventoryCapability, AssetInventoryRecord,
-    ExecutionEvent, OrderManager, OrderRecord, OrderStatus, OrderUpdate, PortfolioManager,
-    RegisterOrderParams,
+    ExecutionEvent, OrderStatus,
 };
 use rust_decimal::Decimal;
 use std::collections::HashMap;
@@ -24,29 +22,20 @@ use tokio::sync::{mpsc, Mutex};
 #[tokio::test]
 async fn reconciliation_is_unhealthy_when_oms_has_a_local_only_order() {
     let mut engine = Engine::new(EngineConfig::default());
-    engine.set_order_manager(Box::new(ReconcileOrderManager {
-        order: OrderRecord {
+    seed_admitted_open_order(
+        &mut engine,
+        SeedOrderSpec {
             order_id: OrderId("local-only".to_string()),
-            client_order_id: None,
+            client_order_id: "cid-local-only",
             account_id: None,
+            venue: Some(VenueId::MOCK),
             symbol: Symbol::new("BTCUSDT"),
             side: Side::Buy,
             qty: Quantity::from_f64(1.0).unwrap(),
-            cum_qty: Quantity::zero(),
-            avg_price: Some(Price::from_f64(100.0).unwrap()),
-            status: OrderStatus::Acknowledged,
-            venue: Some(VenueId::MOCK),
-            strategy_id: Some("test".to_string()),
-            limit_price: None,
-            revision: 0,
-            venue_order_id: None,
-            venue_order_history: Vec::new(),
-            rejection_reason: None,
-            last_error: None,
-            state_changed_at: None,
-            processed_fill_ids: std::collections::HashSet::new(),
+            limit_price: Price::from_f64(100.0).unwrap(),
+            strategy_id: "test",
         },
-    }));
+    );
     let engine = Arc::new(Mutex::new(engine));
     let (worker_tx, mut worker_rx) = mpsc::unbounded_channel();
     let control = ExecutionControlHandle::new(engine, Some(worker_tx), true);
@@ -82,32 +71,20 @@ async fn reconciliation_does_not_match_same_order_id_across_client_identity() {
     let order_id = OrderId("42".to_string());
     let binance_account = AccountId("binance-main".to_string());
     let mut engine = Engine::new(EngineConfig::default());
-    engine.set_order_manager(Box::new(ReconcileOrderManager {
-        order: OrderRecord {
+    seed_admitted_open_order(
+        &mut engine,
+        SeedOrderSpec {
             order_id: order_id.clone(),
-            client_order_id: Some("client-42".to_string()),
+            client_order_id: "client-42",
             account_id: Some(binance_account.clone()),
+            venue: Some(VenueId::BINANCE),
             symbol: Symbol::new("BTCUSDT"),
             side: Side::Buy,
             qty: Quantity(Decimal::ONE),
-            cum_qty: Quantity::zero(),
-            avg_price: Some(Price(Decimal::from(100))),
-            status: OrderStatus::Acknowledged,
-            venue: Some(VenueId::BINANCE),
-            strategy_id: Some("test".to_string()),
-            limit_price: None,
-            revision: 0,
-            venue_order_id: None,
-            venue_order_history: Vec::new(),
-            rejection_reason: None,
-            last_error: None,
-            state_changed_at: None,
-            processed_fill_ids: std::collections::HashSet::new(),
+            limit_price: Price(Decimal::from(100)),
+            strategy_id: "test",
         },
-    }));
-    engine
-        .order_account_map
-        .insert(order_id.clone(), binance_account.clone());
+    );
     let engine = Arc::new(Mutex::new(engine));
     let (worker_tx, mut worker_rx) = mpsc::unbounded_channel();
     let control = ExecutionControlHandle::new(engine, Some(worker_tx), true);
@@ -177,36 +154,29 @@ async fn reconciliation_does_not_match_same_order_id_across_client_identity() {
 async fn imported_oms_state_restores_account_identity_for_reconciliation() {
     let order_id = OrderId("restored-42".to_string());
     let account_id = AccountId("binance-main".to_string());
+    let mut source = Engine::new(EngineConfig::default());
+    seed_admitted_open_order(
+        &mut source,
+        SeedOrderSpec {
+            order_id: order_id.clone(),
+            client_order_id: "client-restored-42",
+            account_id: Some(account_id.clone()),
+            venue: Some(VenueId::BINANCE),
+            symbol: Symbol::new("BTCUSDT"),
+            side: Side::Buy,
+            qty: Quantity(Decimal::ONE),
+            limit_price: Price(Decimal::from(100)),
+            strategy_id: "alpha",
+        },
+    );
+    let ckpt = source.export_ledger_checkpoint();
+
     let mut engine = Engine::new(EngineConfig::default());
-    engine.set_order_manager(Box::new(OmsCore::new()));
     engine.set_strategy_account_mapping(HashMap::from([(
         "alpha".to_string(),
         AccountId("wrong-strategy-account".to_string()),
     )]));
-    engine.import_oms_state(HashMap::from([(
-        order_id.clone(),
-        OrderRecord {
-            order_id: order_id.clone(),
-            client_order_id: Some("client-restored-42".to_string()),
-            account_id: Some(account_id.clone()),
-            symbol: Symbol::new("BTCUSDT"),
-            side: Side::Buy,
-            qty: Quantity(Decimal::ONE),
-            cum_qty: Quantity::zero(),
-            avg_price: Some(Price(Decimal::from(100))),
-            status: OrderStatus::Acknowledged,
-            venue: Some(VenueId::BINANCE),
-            strategy_id: Some("alpha".to_string()),
-            limit_price: None,
-            revision: 0,
-            venue_order_id: None,
-            venue_order_history: Vec::new(),
-            rejection_reason: None,
-            last_error: None,
-            state_changed_at: None,
-            processed_fill_ids: std::collections::HashSet::new(),
-        },
-    )]));
+    engine.import_ledger_checkpoint(ckpt).unwrap();
     assert_eq!(
         engine.get_account_for_order(&order_id),
         Some(account_id.clone())
@@ -551,8 +521,7 @@ async fn reconcile_publishes_admission_bound_spot_inventory_without_positions() 
         ready: true,
     };
     let inventory = vec![asset("USDT", 90, 10)];
-    let mut engine_value = Engine::new(EngineConfig::default());
-    engine_value.set_portfolio_manager(Box::new(portfolio_core::Portfolio::new()));
+    let engine_value = Engine::new(EngineConfig::default());
     let engine = Arc::new(Mutex::new(engine_value));
     let engine_readback = Arc::clone(&engine);
     let (worker_tx, mut worker_rx) = mpsc::unbounded_channel();
@@ -641,8 +610,7 @@ async fn reconcile_does_not_publish_admission_inventory_when_adapter_mismatches(
     existing_account
         .asset_inventory
         .insert("USDC".to_string(), asset("USDC", 4, 0));
-    let mut engine_value = Engine::new(EngineConfig::default());
-    engine_value.set_portfolio_manager(Box::new(portfolio_core::Portfolio::new()));
+    let engine_value = Engine::new(EngineConfig::default());
     let engine = Arc::new(Mutex::new(engine_value));
     engine
         .lock()

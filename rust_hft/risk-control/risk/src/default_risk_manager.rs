@@ -207,6 +207,32 @@ struct SymbolRiskState {
     rejected_count: u64,
 }
 
+/// Copy-only summary of the last observed `AccountView` metrics, avoiding
+/// per-review `AccountView` heap clones on the risk hot path.
+#[derive(Debug, Clone, Copy)]
+struct AccountMetricsSummary {
+    realized_pnl: Decimal,
+    unrealized_pnl: Decimal,
+    total_pnl: Decimal,
+    equity: Decimal,
+    drawdown_pct: f64,
+    max_drawdown_pct: f64,
+}
+
+impl AccountMetricsSummary {
+    #[inline]
+    fn from_account(account: &AccountView) -> Self {
+        Self {
+            realized_pnl: account.realized_pnl,
+            unrealized_pnl: account.unrealized_pnl,
+            total_pnl: account.total_pnl(),
+            equity: account.equity(),
+            drawdown_pct: account.drawdown_pct,
+            max_drawdown_pct: account.max_drawdown_pct,
+        }
+    }
+}
+
 /// Single canonical pre-trade risk manager parameterized by a zero-sized monomorphized clock.
 pub struct DefaultRiskManager<C: RiskClock = SystemClock> {
     config: PreTradeRiskConfig,
@@ -220,7 +246,7 @@ pub struct DefaultRiskManager<C: RiskClock = SystemClock> {
     current_hour: Option<u64>,
     last_global_order_time_us: Option<Timestamp>,
     last_failed_order_time_us: Option<Timestamp>,
-    last_account: Option<AccountView>,
+    last_account_metrics: Option<AccountMetricsSummary>,
     last_account_update_us: Timestamp,
     daily_realized_pnl: Decimal,
     starting_balance: Decimal,
@@ -271,7 +297,7 @@ impl<C: RiskClock> DefaultRiskManager<C> {
             current_hour: None,
             last_global_order_time_us: None,
             last_failed_order_time_us: None,
-            last_account: None,
+            last_account_metrics: None,
             last_account_update_us: 0,
             daily_realized_pnl: Decimal::ZERO,
             starting_balance,
@@ -1069,12 +1095,13 @@ impl<C: RiskClock> DefaultRiskManager<C> {
         venue: &VenueSpec,
         now_us: Timestamp,
     ) -> Vec<OrderIntent> {
-        self.last_account = Some(account.clone());
+        self.last_account_metrics = Some(AccountMetricsSummary::from_account(account));
         self.last_account_update_us = now_us;
-        let mut approved_intents = Vec::with_capacity(intents.len());
+        let total = intents.len();
+        let mut approved_intents = Vec::with_capacity(total);
         let mut projected_account: Option<AccountView> = None;
 
-        for (intent, reduce_only_requested) in intents {
+        for (idx, (intent, reduce_only_requested)) in intents.into_iter().enumerate() {
             if let Some(approved) = self.review_single_intent_at(
                 intent,
                 reduce_only_requested,
@@ -1086,7 +1113,7 @@ impl<C: RiskClock> DefaultRiskManager<C> {
                 let defer_passive_projection = self.config.max_pending_order_notional.is_some()
                     && approved.time_in_force == hft_core::TimeInForce::PostOnly
                     && !reduce_only_requested;
-                if !defer_passive_projection {
+                if !defer_passive_projection && idx + 1 < total {
                     crate::decorators::record_projected_fill_position(
                         projected_account.get_or_insert_with(|| account.clone()),
                         &approved,
@@ -1130,12 +1157,13 @@ impl<C: RiskClock> DefaultRiskManager<C> {
         venue_specs: &HashMap<hft_core::VenueId, VenueSpec>,
         now_us: Timestamp,
     ) -> Vec<ports::OrderIntentEnvelope> {
-        let mut approved_envelopes = Vec::with_capacity(envelopes.len());
+        let total = envelopes.len();
+        let mut approved_envelopes = Vec::with_capacity(total);
         let mut projected_account: Option<AccountView> = None;
         let mut batch_passive_notional = Decimal::ZERO;
         let mut reviewed_any = false;
 
-        for envelope in envelopes {
+        for (idx, envelope) in envelopes.into_iter().enumerate() {
             let ports::OrderIntentEnvelope {
                 intent,
                 lifecycle,
@@ -1153,7 +1181,7 @@ impl<C: RiskClock> DefaultRiskManager<C> {
                 continue;
             };
             if !reviewed_any {
-                self.last_account = Some(account.clone());
+                self.last_account_metrics = Some(AccountMetricsSummary::from_account(account));
                 self.last_account_update_us = now_us;
                 reviewed_any = true;
             }
@@ -1194,7 +1222,7 @@ impl<C: RiskClock> DefaultRiskManager<C> {
                     }
                     batch_passive_notional = next_passive;
                 }
-            } else {
+            } else if idx + 1 < total {
                 crate::decorators::record_projected_fill_position(
                     projected_account.get_or_insert_with(|| account.clone()),
                     &approved,
@@ -1292,7 +1320,7 @@ impl<C: RiskClock> RiskManager for DefaultRiskManager<C> {
     ) {
         let equity = account.equity();
         self.rollover_utc_day_if_needed(equity, timestamp);
-        self.last_account = Some(account.clone());
+        self.last_account_metrics = Some(AccountMetricsSummary::from_account(account));
         self.last_account_update_us = timestamp;
         self.update_account_balance_at(equity, realized_pnl_delta, timestamp);
         let _ = self.check_circuit_breaker_at(account, timestamp);
@@ -1328,25 +1356,25 @@ impl<C: RiskClock> RiskManager for DefaultRiskManager<C> {
         );
         metrics.insert(
             "account_metrics_available".to_string(),
-            if self.last_account.is_some() {
+            if self.last_account_metrics.is_some() {
                 Decimal::ONE
             } else {
                 Decimal::ZERO
             },
         );
 
-        if let Some(account) = &self.last_account {
-            metrics.insert("realized_pnl".to_string(), account.realized_pnl);
-            metrics.insert("unrealized_pnl".to_string(), account.unrealized_pnl);
-            metrics.insert("total_pnl".to_string(), account.total_pnl());
-            metrics.insert("equity".to_string(), account.equity());
+        if let Some(summary) = self.last_account_metrics {
+            metrics.insert("realized_pnl".to_string(), summary.realized_pnl);
+            metrics.insert("unrealized_pnl".to_string(), summary.unrealized_pnl);
+            metrics.insert("total_pnl".to_string(), summary.total_pnl);
+            metrics.insert("equity".to_string(), summary.equity);
             metrics.insert(
                 "drawdown_pct".to_string(),
-                Decimal::from_f64_retain(account.drawdown_pct).unwrap_or(Decimal::ZERO),
+                Decimal::from_f64_retain(summary.drawdown_pct).unwrap_or(Decimal::ZERO),
             );
             metrics.insert(
                 "max_drawdown_pct".to_string(),
-                Decimal::from_f64_retain(account.max_drawdown_pct).unwrap_or(Decimal::ZERO),
+                Decimal::from_f64_retain(summary.max_drawdown_pct).unwrap_or(Decimal::ZERO),
             );
         }
 
@@ -1371,12 +1399,11 @@ impl<C: RiskClock> RiskManager for DefaultRiskManager<C> {
 
     fn risk_metrics(&self) -> RiskMetrics {
         let (max_drawdown, current_drawdown) = self
-            .last_account
-            .as_ref()
-            .map(|account| {
+            .last_account_metrics
+            .map(|summary| {
                 (
-                    Decimal::from_f64_retain(account.max_drawdown_pct).unwrap_or(Decimal::ZERO),
-                    Decimal::from_f64_retain(account.drawdown_pct).unwrap_or(Decimal::ZERO),
+                    Decimal::from_f64_retain(summary.max_drawdown_pct).unwrap_or(Decimal::ZERO),
+                    Decimal::from_f64_retain(summary.drawdown_pct).unwrap_or(Decimal::ZERO),
                 )
             })
             .unwrap_or((Decimal::ZERO, Decimal::ZERO));

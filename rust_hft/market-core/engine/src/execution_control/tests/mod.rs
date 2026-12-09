@@ -3,17 +3,15 @@ use super::reconcile_balances::*;
 use super::reconcile_holdings::*;
 use super::*;
 use crate::execution_worker::{CancelDispatchReport, CancelScope, CancelTarget, ControlCommand};
-use crate::{EngineConfig, TradingMode};
+use crate::{AccountLedger, EngineConfig, LedgerAction, TradingMode};
 use hft_core::{
     AccountCapability, AccountId, HftError, HftResult, OrderId, Price, ProductType, Quantity, Side,
     Symbol, VenueId,
 };
-use oms_core::OmsCore;
 use ports::{
     AccountBalance, AccountExecutionAdmission, AccountExecutionEnvironment,
     AccountExternalReadback, AccountReadbackState, AssetInventoryCapability, AssetInventoryRecord,
-    ExecutionEvent, OrderManager, OrderRecord, OrderStatus, OrderUpdate, PortfolioManager,
-    RegisterOrderParams,
+    ExecutionEvent, OrderStatus,
 };
 use rust_decimal::Decimal;
 use std::collections::HashMap;
@@ -24,123 +22,79 @@ mod bootstrap;
 mod commands;
 mod reconcile;
 
-pub(super) struct ReconcileOrderManager {
-    pub(super) order: OrderRecord,
-}
-
-pub(super) struct TestPortfolio {
-    pub(super) state: ports::PortfolioState,
-    pub(super) snapshot: snapshot::SnapshotContainer<ports::AccountView>,
-}
-
-impl Default for TestPortfolio {
-    fn default() -> Self {
-        let account_view = ports::AccountView::default();
-        Self {
-            state: ports::PortfolioState {
-                account_view: account_view.clone(),
-                total_fees: Decimal::ZERO,
-                order_meta: HashMap::new(),
-                market_prices: HashMap::new(),
-                processed_fill_ids: HashMap::new(),
-                processed_fee_ids: HashMap::new(),
-                recent_accounting_event_ids: Vec::new(),
-                reconciliation_exceptions: Vec::new(),
-                canonical_state_digest: None,
-            },
-            snapshot: snapshot::SnapshotContainer::new(account_view),
-        }
-    }
-}
-
-impl PortfolioManager for TestPortfolio {
-    fn register_order(&mut self, order_id: OrderId, symbol: Symbol, side: Side) -> bool {
-        self.state.order_meta.insert(order_id, (symbol, side));
-        true
-    }
-
-    fn on_execution_event(&mut self, _event: &ExecutionEvent) {}
-
-    fn reader(&self) -> Arc<dyn snapshot::SnapshotReader<ports::AccountView>> {
-        self.snapshot.reader()
-    }
-
-    fn update_market_prices(&mut self, prices: &HashMap<Symbol, Price>) {
-        self.state.market_prices.extend(prices.clone());
-    }
-
-    fn update_cash_balance(&mut self, cash_balance: Decimal) -> Result<(), String> {
-        self.state.account_view.cash_balance = cash_balance;
-        self.snapshot
-            .store(Arc::new(self.state.account_view.clone()));
-        Ok(())
-    }
-
-    fn publish_account_readback(&mut self, account_view: ports::AccountView) -> Result<(), String> {
-        self.state.account_view = account_view.clone();
-        self.snapshot.store(Arc::new(account_view));
-        Ok(())
-    }
-
-    fn export_state(&self) -> ports::PortfolioState {
-        self.state.clone()
-    }
-
-    fn import_state(&mut self, state: ports::PortfolioState) {
-        self.snapshot.store(Arc::new(state.account_view.clone()));
-        self.state = state;
-    }
-}
-
-impl OrderManager for ReconcileOrderManager {
-    fn order_risk_view(&self, order_id: &OrderId) -> Option<ports::OrderRiskView<'_>> {
-        (self.order.order_id == *order_id).then(|| (&self.order).into())
-    }
-    fn register_order(&mut self, _params: RegisterOrderParams) -> bool {
-        true
-    }
-
-    fn on_execution_event(&mut self, _event: &ExecutionEvent) -> Option<OrderUpdate> {
-        None
-    }
-
-    fn export_state(&self) -> HashMap<OrderId, OrderRecord> {
-        HashMap::from([(self.order.order_id.clone(), self.order.clone())])
-    }
-
-    fn import_state(&mut self, _state: HashMap<OrderId, OrderRecord>) {}
-
-    fn open_order_pairs_by_strategy(&self, _strategy_id: &str) -> Vec<(OrderId, Symbol)> {
-        Vec::new()
-    }
-
-    fn reconcile_with_exchange(
-        &self,
-        exchange_orders: &[ports::OpenOrder],
-    ) -> OrderReconciliationReport {
-        if exchange_orders.is_empty() {
-            OrderReconciliationReport {
-                local_only: vec![ports::LocalOnlyOrder {
-                    order_id: self.order.order_id.clone(),
-                    symbol: self.order.symbol.clone(),
-                    status: self.order.status,
-                }],
-                ..Default::default()
-            }
-        } else {
-            OrderReconciliationReport::default()
-        }
-    }
-}
-
 pub(super) fn engine_with_equity(equity: Decimal) -> Arc<Mutex<Engine>> {
-    let engine = Engine::new(EngineConfig::default());
-    let account = ports::AccountView {
-        cash_balance: equity,
-        ..Default::default()
-    };
-    engine.account_snapshots.store(Arc::new(account));
+    let mut engine = Engine::new(EngineConfig::default());
+    engine.set_account_ledger(AccountLedger::with_cash_balance(equity));
     Arc::new(Mutex::new(engine))
+}
+
+pub(super) struct SeedOrderSpec<'a> {
+    pub(super) order_id: OrderId,
+    pub(super) client_order_id: &'a str,
+    pub(super) account_id: Option<AccountId>,
+    pub(super) venue: Option<VenueId>,
+    pub(super) symbol: Symbol,
+    pub(super) side: Side,
+    pub(super) qty: Quantity,
+    pub(super) limit_price: Price,
+    pub(super) strategy_id: &'a str,
+}
+
+pub(super) fn seed_admitted_open_order(engine: &mut Engine, spec: SeedOrderSpec<'_>) {
+    let SeedOrderSpec {
+        order_id,
+        client_order_id,
+        account_id,
+        venue,
+        symbol,
+        side,
+        qty,
+        limit_price,
+        strategy_id,
+    } = spec;
+    let now = hft_core::now_micros();
+    let mut envelope = ports::OrderIntentEnvelope::new(
+        ports::OrderIntent::crypto_spot(
+            ports::OrderIntentSpec {
+                symbol: symbol.clone(),
+                side,
+                quantity: qty,
+                order_type: hft_core::OrderType::Limit,
+                price: Some(limit_price),
+                time_in_force: hft_core::TimeInForce::GTC,
+                strategy_id: strategy_id.to_string(),
+            },
+            venue,
+        ),
+        ports::OrderIntentLifecycle::new(now, u64::MAX),
+    )
+    .with_client_order_id(client_order_id);
+    if let Some(acct) = account_id.clone() {
+        envelope = envelope.with_account_id(acct);
+    }
+    engine
+        .account_ledger
+        .apply(LedgerAction::SubmitOrder {
+            envelope,
+            timestamp_us: now,
+        })
+        .unwrap();
+    engine
+        .account_ledger
+        .apply(LedgerAction::AckOrder {
+            order_id,
+            client_order_id: Some(client_order_id.to_string()),
+            account_id,
+            venue,
+            symbol,
+            side,
+            quantity: qty,
+            requested_price: Some(limit_price),
+            strategy_id: strategy_id.to_string(),
+            is_venue_ack: true,
+            timestamp_us: now,
+        })
+        .unwrap();
 }
 
 pub(super) fn balance(asset: &str, total: Decimal, usd_value: Option<Decimal>) -> AccountBalance {
@@ -272,68 +226,4 @@ pub(super) fn polymarket_account_snapshot(
             ..Default::default()
         }],
     }
-}
-
-// These tests inspect replacement shape guards after the independent restore barrier.
-pub(super) fn admit_replacement_fixture(engine: &mut Engine) {
-    let mut orders = engine.export_oms_state();
-    assert_eq!(orders.len(), 1);
-    let mut order = orders.drain().next().unwrap().1;
-    order.client_order_id = Some(format!("admitted-{}", order.order_id.0));
-    order.strategy_id = Some("replacement-fixture".into());
-    order.limit_price = order
-        .limit_price
-        .or(order.avg_price)
-        .or(Some(Price(Decimal::ONE)));
-    let mut envelope = ports::OrderIntentEnvelope::new(
-        ports::OrderIntent::crypto_spot(
-            ports::OrderIntentSpec {
-                symbol: order.symbol.clone(),
-                side: order.side,
-                quantity: order.qty,
-                order_type: hft_core::OrderType::Limit,
-                price: order.limit_price,
-                time_in_force: hft_core::TimeInForce::GTC,
-                strategy_id: "replacement-fixture".into(),
-            },
-            order.venue,
-        ),
-        ports::OrderIntentLifecycle::new(hft_core::now_micros(), u64::MAX),
-    );
-    envelope.client_order_id = order.client_order_id.clone().unwrap();
-    engine
-        .risk_reservations
-        .reserve(crate::risk_reservations::Valuation::from_envelope(&envelope).unwrap())
-        .unwrap();
-    engine.set_order_manager(Box::new(ReconcileOrderManager {
-        order: order.clone(),
-    }));
-    engine.risk_reservations.observe(
-        &ExecutionEvent::OrderNew {
-            order_id: order.order_id.clone(),
-            client_order_id: order.client_order_id.clone(),
-            account_id: order.account_id.clone(),
-            symbol: order.symbol.clone(),
-            side: order.side,
-            quantity: order.qty,
-            requested_price: order.limit_price,
-            arrival_price: None,
-            timestamp: hft_core::now_micros(),
-            venue: order.venue,
-            strategy_id: "replacement-fixture".into(),
-        },
-        Some((&order).into()),
-        &std::collections::HashSet::new(),
-        false,
-    );
-    engine
-        .import_risk_reservations(engine.export_risk_reservations())
-        .unwrap();
-    engine
-        .confirm_risk_readback(&WorkerReconcileSnapshot {
-            clients: Vec::new(),
-        })
-        .unwrap();
-    engine.resume_trading();
-    assert_eq!(engine.trading_mode(), TradingMode::Normal);
 }

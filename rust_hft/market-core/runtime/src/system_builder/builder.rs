@@ -265,14 +265,9 @@ impl SystemBuilder {
             }
         }
 
-        // 🔥 P0: 依賴注入 - 創建並注入 OMS 與 Portfolio
+        // Seed canonical single-writer AccountLedger (aligned with positive starting_balance
+        // when configured so the first order does not trigger a 100% drawdown circuit breaker).
         {
-            use oms_core::OmsCore;
-            use portfolio_core::Portfolio;
-
-            // 創建 OMS 核心實例
-            let oms = OmsCore::new();
-            // 創建 Portfolio 核心實例（若風險配置指定正數 starting_balance，初始化對齊現金餘額，避免首單觸發 100% 回撤熔斷）
             let starting_balance = self
                 .config
                 .risk
@@ -286,16 +281,12 @@ impl SystemBuilder {
                         .and_then(|e| e.starting_balance)
                         .filter(|bal| *bal > rust_decimal::Decimal::ZERO)
                 });
-            let portfolio = match starting_balance {
-                Some(bal) => Portfolio::with_cash_balance(bal),
-                None => Portfolio::new(),
+            let ledger = match starting_balance {
+                Some(bal) => account_ledger::AccountLedger::with_cash_balance(bal),
+                None => account_ledger::AccountLedger::new(),
             };
-
-            // 包裝為 trait objects 並注入到引擎
-            engine.set_order_manager(Box::new(oms));
-            engine.set_portfolio_manager(Box::new(portfolio));
-
-            info!("✅ OMS 與 Portfolio 已通過依賴注入設置到引擎");
+            engine.set_account_ledger(ledger);
+            info!("✅ AccountLedger 已初始化並注入到引擎");
         }
 
         // 提取策略到場所的映射（從 router 配置中）

@@ -9,6 +9,8 @@
 
 mod accounting;
 pub mod action;
+pub mod checkpoint;
+mod checkpoint_digest;
 pub mod ledger;
 mod order_updates;
 mod reconcile;
@@ -19,6 +21,7 @@ pub mod view;
 mod view_builder;
 
 pub use action::{LedgerAction, LedgerTransition, LedgerTransitionKind, RejectionOrigin};
+pub use checkpoint::LedgerCheckpoint;
 pub use ledger::AccountLedger;
 pub use types::{
     LedgerAccount, LedgerError, LedgerFillJournal, LedgerInstrument, LedgerOrder, LedgerOrderState,

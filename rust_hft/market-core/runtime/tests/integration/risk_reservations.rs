@@ -1,14 +1,14 @@
-//! Real Engine, risk factory, OMS and Portfolio; only external I/O is synthetic.
+//! Real Engine, risk factory, and canonical AccountLedger; only external I/O is synthetic.
 use engine::execution_worker::{ClientReconcileSnapshot, ControlCommand, WorkerReconcileSnapshot};
 use engine::{
-    create_execution_queues, Engine, EngineConfig, ExecutionControlHandle, ExecutionQueueConfig,
-    WorkerQueues,
+    create_execution_queues, AccountLedger, Engine, EngineConfig, ExecutionControlHandle,
+    ExecutionQueueConfig, LedgerAction, LedgerOrderState, WorkerQueues,
 };
 use hft_core::{
     now_micros, AccountId, HftResult, OrderId, OrderType, Price, Quantity, Side, Symbol,
     TimeInForce, VenueId,
 };
-use ports::{ExecutionEvent, OrderIntent, OrderIntentEnvelope, OrderIntentLifecycle, OrderStatus};
+use ports::{ExecutionEvent, OrderIntent, OrderIntentEnvelope, OrderIntentLifecycle};
 use runtime::{RiskConfig as SystemRiskConfig, RiskManagerFactory};
 use rust_decimal::Decimal;
 use std::{collections::HashMap, sync::Arc};
@@ -115,13 +115,13 @@ async fn ambiguous_submission_without_a_terminal_event_keeps_its_reservation() {
 
 impl Harness {
     fn new(capacity: usize) -> Self {
-        Self::new_with_portfolio(
+        Self::new_with_ledger(
             capacity,
-            portfolio_core::Portfolio::with_cash_balance(Decimal::from(1_000)),
+            AccountLedger::with_cash_balance(Decimal::from(1_000)),
         )
     }
 
-    fn new_with_portfolio(capacity: usize, portfolio: portfolio_core::Portfolio) -> Self {
+    fn new_with_ledger(capacity: usize, ledger: AccountLedger) -> Self {
         let config = SystemRiskConfig {
             risk_type: "Default".into(),
             global_position_limit: Decimal::from(100),
@@ -139,8 +139,7 @@ impl Harness {
         engine.register_risk_manager_boxed(RiskManagerFactory::create_strategy_aware_risk_manager(
             &config,
         ));
-        engine.set_order_manager(Box::new(oms_core::OmsCore::new()));
-        engine.set_portfolio_manager(Box::new(portfolio));
+        engine.set_account_ledger(ledger);
         // No network is involved; the test's limit orders do not require a market-data feed.
         engine.set_execution_price_protection(HashMap::from([(
             VenueId::BINANCE,
@@ -236,8 +235,10 @@ impl Harness {
                 .any(|fill| fill.order_id == *order_id && fill.fill_id == *fill_id)
             {
                 let engine = self.engine.lock().await;
-                let orders = engine.export_oms_state();
-                let order = &orders[order_id];
+                let order = engine
+                    .account_ledger()
+                    .order_by_id(order_id)
+                    .expect("bound order in ledger");
                 self.fills.push(ports::AccountFill {
                     fill_id: fill_id.clone(),
                     order_id: order_id.clone(),
@@ -262,29 +263,22 @@ impl Harness {
     async fn snapshot(&self, include_fills: bool) -> WorkerReconcileSnapshot {
         let engine = self.engine.lock().await;
         let account = engine.get_account_view();
-        let orders = engine.export_oms_state();
-        let open_orders = orders
-            .values()
-            .filter(|order| {
-                matches!(
-                    order.status,
-                    OrderStatus::New
-                        | OrderStatus::Acknowledged
-                        | OrderStatus::PartiallyFilled
-                        | OrderStatus::Unknown
-                )
-            })
+        let open_orders = engine
+            .account_ledger()
+            .open_bound_orders()
+            .into_iter()
             .map(|order| ports::OpenOrder {
-                order_id: order.order_id.clone(),
-                client_order_id: order.client_order_id.clone(),
+                order_id: order.order_id.clone().expect("bound order_id"),
+                client_order_id: (!order.external_client_id_absent)
+                    .then(|| order.client_order_id.clone()),
                 symbol: order.symbol.clone(),
                 side: order.side,
-                order_type: OrderType::Limit,
-                original_quantity: order.qty,
-                remaining_quantity: Quantity(order.qty.0 - order.cum_qty.0),
-                filled_quantity: order.cum_qty,
+                order_type: order.order_type,
+                original_quantity: order.original_qty,
+                remaining_quantity: order.remaining_qty,
+                filled_quantity: order.filled_qty,
                 price: order.limit_price,
-                status: order.status,
+                status: order.state.to_order_status(),
                 created_at: 1,
                 updated_at: now_micros(),
             })
@@ -348,8 +342,8 @@ async fn engine_keeps_queued_exposure_across_ticks_and_releases_definite_rejecti
         .engine
         .lock()
         .await
-        .export_oms_checkpoint()
-        .reconciliation_exceptions
+        .account_ledger()
+        .reconciliation_exceptions()
         .is_empty());
 }
 
@@ -389,8 +383,14 @@ async fn partial_and_duplicate_fills_convert_reservation_into_position_once() {
     })
     .await;
     assert_eq!(
-        h.engine.lock().await.export_oms_state()[&id].status,
-        OrderStatus::PartiallyFilled
+        h.engine
+            .lock()
+            .await
+            .account_ledger()
+            .order_by_id(&id)
+            .unwrap()
+            .state,
+        LedgerOrderState::PartiallyFilled
     );
     assert_eq!(
         h.engine.lock().await.get_account_view().positions[&Symbol::new("BTCUSDT")]
@@ -476,13 +476,13 @@ async fn queue_failure_does_not_leak_reservations() {
 async fn restored_queue_and_missing_valuation_cannot_resume_on_empty_snapshot() {
     let mut source = Harness::new(8);
     source.submit("BTCUSDT", Side::Buy, 60).await.unwrap();
-    let queued = source.engine.lock().await.export_risk_reservations();
+    let queued = source.engine.lock().await.export_ledger_checkpoint();
     let recovered = Harness::new(8);
     recovered
         .engine
         .lock()
         .await
-        .import_risk_reservations(queued)
+        .import_ledger_checkpoint(queued)
         .unwrap();
     recovered.engine.lock().await.resume_trading();
     assert_eq!(
@@ -492,23 +492,26 @@ async fn restored_queue_and_missing_valuation_cannot_resume_on_empty_snapshot() 
     assert!(!recovered.reconcile(true).await.healthy);
 
     source.bind_next().await;
-    let engine = source.engine.lock().await;
-    let oms = engine.export_oms_checkpoint();
-    let metadata = engine.export_risk_reservations();
-    drop(engine);
+    let bound = source.engine.lock().await.export_ledger_checkpoint();
+    let mut unvalued = bound.clone();
+    for order in unvalued.orders.values_mut() {
+        order.has_approved_reservation = false;
+    }
+    unvalued = unvalued.seal();
     let recovered = Harness::new(8);
     recovered
         .engine
         .lock()
         .await
-        .import_oms_checkpoint(oms)
+        .import_ledger_checkpoint(unvalued)
         .unwrap();
     assert!(!recovered.reconcile(true).await.healthy);
+    let recovered = Harness::new(8);
     recovered
         .engine
         .lock()
         .await
-        .import_risk_reservations(metadata)
+        .import_ledger_checkpoint(bound)
         .unwrap();
     assert!(recovered.reconcile(true).await.healthy);
     recovered.engine.lock().await.resume_trading();
@@ -618,9 +621,14 @@ impl Harness {
                 },
             );
         }
-        let mut portfolio = portfolio_core::Portfolio::new();
-        portfolio.publish_account_readback(account).unwrap();
-        let harness = Self::new_with_portfolio(capacity, portfolio);
+        let mut ledger = AccountLedger::new();
+        ledger
+            .apply(LedgerAction::PublishAccountReadback {
+                account_view: account,
+                observed_at_us: now_micros(),
+            })
+            .unwrap();
+        let harness = Self::new_with_ledger(capacity, ledger);
         let mut engine = harness.engine.lock().await;
         engine.register_risk_manager_boxed(RiskManagerFactory::create_strategy_aware_risk_manager(
             &config,
@@ -688,18 +696,21 @@ async fn crypto_pending_exposure_does_not_consume_the_tokenized_special_limit() 
 #[tokio::test]
 async fn restoring_empty_owners_without_risk_checkpoint_cannot_prove_no_lost_queue() {
     let h = Harness::new(8);
-    let oms = h.engine.lock().await.export_oms_checkpoint();
-    h.engine.lock().await.import_oms_checkpoint(oms).unwrap();
+    h.engine
+        .lock()
+        .await
+        .set_account_ledger(AccountLedger::with_cash_balance(Decimal::from(1_000)));
     assert!(!h.reconcile(true).await.healthy);
     h.engine.lock().await.resume_trading();
     assert_eq!(
         h.engine.lock().await.trading_mode(),
         engine::TradingMode::Paused
     );
+    let sealed_empty = AccountLedger::with_cash_balance(Decimal::from(1_000)).export_checkpoint();
     h.engine
         .lock()
         .await
-        .import_risk_reservations(engine::RiskReservationCheckpoint::default())
+        .import_ledger_checkpoint(sealed_empty)
         .unwrap();
     assert!(h.reconcile(true).await.healthy);
 }
@@ -709,19 +720,33 @@ async fn mismatched_terminal_oms_cannot_discard_admitted_risk_on_restore() {
     let mut source = Harness::new(8);
     source.submit("BTCUSDT", Side::Buy, 60).await.unwrap();
     let id = source.bind_next().await;
-    let engine = source.engine.lock().await;
-    let mut orders = engine.export_oms_state();
-    let reservations = engine.export_risk_reservations();
-    drop(engine);
-    let order = orders.get_mut(&id).unwrap();
-    order.status = OrderStatus::Rejected;
+    let still_open = source.snapshot(true).await;
+    let mut tampered = source.engine.lock().await.export_ledger_checkpoint();
+    let order = tampered
+        .orders
+        .values_mut()
+        .find(|o| o.order_id.as_ref() == Some(&id))
+        .expect("bound order");
+    order.state = LedgerOrderState::Rejected;
     order.symbol = Symbol::new("ETHUSDT");
     let recovered = Harness::new(8);
-    let mut engine = recovered.engine.lock().await;
-    engine.import_oms_state(orders);
-    engine.import_risk_reservations(reservations).unwrap();
-    drop(engine);
-    assert!(!recovered.reconcile(true).await.healthy);
+    assert!(
+        recovered
+            .engine
+            .lock()
+            .await
+            .import_ledger_checkpoint(tampered.clone())
+            .is_err(),
+        "unsigned mutation of a sealed ledger checkpoint must fail digest verification"
+    );
+    tampered = tampered.seal();
+    recovered
+        .engine
+        .lock()
+        .await
+        .import_ledger_checkpoint(tampered)
+        .unwrap();
+    assert!(!recovered.reconcile_snapshot(still_open).await.healthy);
     recovered.engine.lock().await.resume_trading();
     assert_eq!(
         recovered.engine.lock().await.trading_mode(),
@@ -853,8 +878,14 @@ async fn foreign_order_without_client_identity_blocks_new_admission() {
     })
     .await;
     assert_eq!(
-        h.engine.lock().await.export_oms_state()[&foreign].status,
-        OrderStatus::New
+        h.engine
+            .lock()
+            .await
+            .account_ledger()
+            .order_by_id(&foreign)
+            .unwrap()
+            .state,
+        LedgerOrderState::PendingNew
     );
     assert!(h.submit("ETHUSDT", Side::Buy, 60).await.is_err(),
         "the foreign open order lacks an admission binding and must not be treated as zero exposure");
@@ -889,38 +920,30 @@ async fn cancelled_order_still_open_at_provider_keeps_its_reservation() {
 
 #[tokio::test]
 async fn each_owner_restore_requires_a_new_risk_checkpoint() {
-    for owner in ["oms-state", "oms-checkpoint", "portfolio"] {
-        let h = Harness::new(8);
-        h.engine
-            .lock()
-            .await
-            .import_risk_reservations(engine::RiskReservationCheckpoint::default())
-            .unwrap();
-        assert!(h.reconcile(true).await.healthy);
-        let mut engine = h.engine.lock().await;
-        engine.resume_trading();
-        assert_eq!(engine.trading_mode(), engine::TradingMode::Normal);
-        let oms_state = engine.export_oms_state();
-        let oms_checkpoint = engine.export_oms_checkpoint();
-        let portfolio = engine.export_portfolio_state();
-        match owner {
-            "oms-state" => engine.import_oms_state(oms_state),
-            "oms-checkpoint" => engine.import_oms_checkpoint(oms_checkpoint).unwrap(),
-            "portfolio" => engine.import_portfolio_state(portfolio).unwrap(),
-            _ => unreachable!(),
-        }
-        drop(engine);
-        assert!(
-            !h.reconcile(true).await.healthy,
-            "{owner} reused a risk checkpoint from an earlier restore"
-        );
-        h.engine
-            .lock()
-            .await
-            .import_risk_reservations(engine::RiskReservationCheckpoint::default())
-            .unwrap();
-        assert!(h.reconcile(true).await.healthy);
-    }
+    let h = Harness::new(8);
+    let initial = AccountLedger::with_cash_balance(Decimal::from(1_000)).export_checkpoint();
+    h.engine
+        .lock()
+        .await
+        .import_ledger_checkpoint(initial)
+        .unwrap();
+    assert!(h.reconcile(true).await.healthy);
+    let mut engine = h.engine.lock().await;
+    engine.resume_trading();
+    assert_eq!(engine.trading_mode(), engine::TradingMode::Normal);
+    engine.set_account_ledger(AccountLedger::with_cash_balance(Decimal::from(1_000)));
+    drop(engine);
+    assert!(
+        !h.reconcile(true).await.healthy,
+        "replacing the canonical ledger cannot reuse an earlier checkpoint"
+    );
+    let replacement = AccountLedger::with_cash_balance(Decimal::from(1_000)).export_checkpoint();
+    h.engine
+        .lock()
+        .await
+        .import_ledger_checkpoint(replacement)
+        .unwrap();
+    assert!(h.reconcile(true).await.healthy);
 }
 
 #[tokio::test]
@@ -945,22 +968,27 @@ async fn unapproved_order_modification_latches_before_another_admission() {
             engine::TradingMode::Paused,
             "a venue-confirmed risk increase must latch without waiting for another intent"
         );
-        let actual = &engine.export_oms_state()[&order_id];
-        assert_eq!(actual.qty, quantity.unwrap_or(Quantity(Decimal::ONE)));
+        let actual = engine
+            .account_ledger()
+            .order_by_id(&order_id)
+            .expect("modified order");
+        assert_eq!(
+            actual.original_qty,
+            quantity.unwrap_or(Quantity(Decimal::ONE))
+        );
         assert_eq!(actual.limit_price, price.or(Some(Price(Decimal::from(60)))));
         engine.resume_trading();
         assert_eq!(engine.trading_mode(), engine::TradingMode::Paused);
-        let oms = engine.export_oms_checkpoint();
-        assert!(!oms.reconciliation_exceptions.is_empty());
-        let portfolio = engine.export_portfolio_state();
-        let risk = engine.export_risk_reservations();
+        let checkpoint = engine.export_ledger_checkpoint();
+        assert!(!checkpoint.reconciliation_exceptions.is_empty());
         drop(engine);
         let recovered = Harness::new(8);
-        let mut engine = recovered.engine.lock().await;
-        engine.import_oms_checkpoint(oms).unwrap();
-        engine.import_portfolio_state(portfolio).unwrap();
-        engine.import_risk_reservations(risk).unwrap();
-        drop(engine);
+        recovered
+            .engine
+            .lock()
+            .await
+            .import_ledger_checkpoint(checkpoint)
+            .unwrap();
         assert!(
             !recovered.reconcile(true).await.healthy,
             "a fresh restore cannot turn the unapproved venue amendment into a grant"
@@ -1053,18 +1081,22 @@ async fn halt_still_accounts_for_a_previously_admitted_inflight_order() {
     assert_eq!(engine.trading_mode(), engine::TradingMode::Paused);
     assert!(engine.reconciliation_halted());
     assert_eq!(
-        engine.export_oms_state()[&inflight_id].cum_qty,
+        engine
+            .account_ledger()
+            .order_by_id(&inflight_id)
+            .unwrap()
+            .filled_qty,
         Quantity(Decimal::new(5, 1))
     );
     assert_eq!(
         engine.get_account_view().positions[&Symbol::new("ETHUSDT")].quantity,
         Quantity(Decimal::new(5, 1))
     );
-    assert!(
-        serde_json::to_value(engine.export_risk_reservations()).unwrap()["orders"]
-            .get(&inflight_id.0)
-            .is_some()
-    );
+    assert!(engine
+        .account_ledger()
+        .order_by_id(&inflight_id)
+        .unwrap()
+        .has_active_reservation());
 }
 
 #[tokio::test]
@@ -1114,7 +1146,24 @@ async fn ambiguous_unsent_rejection_cannot_release_an_existing_venue_order() {
         .await
         .submit_order_intent_envelope(queued, now, None)
         .unwrap();
-    let before = h.engine.lock().await.export_risk_reservations();
+    let before: Vec<_> = h
+        .engine
+        .lock()
+        .await
+        .ledger_view()
+        .pending_risk_exposures()
+        .iter()
+        .map(|e| {
+            (
+                e.strategy_id.clone(),
+                e.symbol.clone(),
+                e.quantity,
+                e.notional,
+                e.reduce_only,
+                e.is_passive_post_only,
+            )
+        })
+        .collect();
     h.event(ExecutionEvent::OrderReject {
         order_id: existing.clone(),
         reason: "execution intake disabled by control".into(),
@@ -1122,11 +1171,35 @@ async fn ambiguous_unsent_rejection_cannot_release_an_existing_venue_order() {
     })
     .await;
     assert_eq!(
-        h.engine.lock().await.export_oms_state()[&existing].status,
-        OrderStatus::New,
+        h.engine
+            .lock()
+            .await
+            .account_ledger()
+            .order_by_id(&existing)
+            .unwrap()
+            .state,
+        LedgerOrderState::PendingNew,
         "an ambiguous unsent rejection must not mutate the live venue order"
     );
-    assert_eq!(h.engine.lock().await.export_risk_reservations(), before);
+    let after: Vec<_> = h
+        .engine
+        .lock()
+        .await
+        .ledger_view()
+        .pending_risk_exposures()
+        .iter()
+        .map(|e| {
+            (
+                e.strategy_id.clone(),
+                e.symbol.clone(),
+                e.quantity,
+                e.notional,
+                e.reduce_only,
+                e.is_passive_post_only,
+            )
+        })
+        .collect();
+    assert_eq!(after, before);
     assert_eq!(
         h.engine.lock().await.trading_mode(),
         engine::TradingMode::Paused
@@ -1182,9 +1255,10 @@ async fn replacing_portfolio_owner_cannot_erase_existing_exposure() {
     })
     .await;
     let authoritative = h.snapshot(true).await;
-    h.engine.lock().await.set_portfolio_manager(Box::new(
-        portfolio_core::Portfolio::with_cash_balance(Decimal::from(1_000)),
-    ));
+    h.engine
+        .lock()
+        .await
+        .set_account_ledger(AccountLedger::with_cash_balance(Decimal::from(1_000)));
     assert!(
         h.submit("ETHUSDT", Side::Buy, 60).await.is_err(),
         "replacement owner requires recovery before a new approval"
@@ -1201,7 +1275,6 @@ async fn restored_risk_price_history_must_match_the_exact_oms_revision() {
     let mut source = Harness::new(8);
     source.submit("BTCUSDT", Side::Sell, 60).await.unwrap();
     let order = source.bind_next().await;
-    let old = source.engine.lock().await.export_risk_reservations();
     source
         .event(ExecutionEvent::OrderModified {
             order_id: order.clone(),
@@ -1212,55 +1285,43 @@ async fn restored_risk_price_history_must_match_the_exact_oms_revision() {
         .await;
     source
         .event(ExecutionEvent::OrderModified {
-            order_id: order,
+            order_id: order.clone(),
             new_quantity: None,
             new_price: Some(Price(Decimal::from(60))),
             timestamp: now_micros(),
         })
         .await;
-    let engine = source.engine.lock().await;
-    let oms = engine.export_oms_checkpoint();
-    let portfolio = engine.export_portfolio_state();
-    let current = engine.export_risk_reservations();
-    drop(engine);
-    for (risk, should_reconcile) in [(old, false), (current, true)] {
-        let mut recovered = Harness::new(8);
-        let mut engine = recovered.engine.lock().await;
-        engine.import_oms_checkpoint(oms.clone()).unwrap();
-        engine.import_portfolio_state(portfolio.clone()).unwrap();
-        engine.import_risk_reservations(risk).unwrap();
-        drop(engine);
-        assert_eq!(
-            recovered.reconcile(true).await.healthy,
-            should_reconcile,
-            "old risk metadata cannot erase price history from a newer OMS revision"
-        );
-        if should_reconcile {
-            recovered.engine.lock().await.resume_trading();
-            assert!(recovered.submit("ETHUSDT", Side::Buy, 60).await.is_err());
-        } else {
-            let order_id = oms.orders.keys().next().unwrap().clone();
-            recovered
-                .event(ExecutionEvent::OrderModified {
-                    order_id,
-                    new_quantity: None,
-                    new_price: Some(Price(Decimal::from(60))),
-                    timestamp: now_micros(),
-                })
-                .await;
-            assert!(
-                !recovered.reconcile(true).await.healthy,
-                "a later modification cannot fill a gap in restored price history"
-            );
-            assert!(!recovered
-                .engine
-                .lock()
-                .await
-                .export_oms_checkpoint()
-                .reconciliation_exceptions
-                .is_empty());
-        }
-    }
+    let current = source.engine.lock().await.export_ledger_checkpoint();
+    let mut tampered = current.clone();
+    tampered
+        .orders
+        .values_mut()
+        .find(|o| o.order_id.as_ref() == Some(&order))
+        .unwrap()
+        .reservation
+        .observed_unit_price = Price(Decimal::from(60));
+    let mut recovered = Harness::new(8);
+    assert!(
+        recovered
+            .engine
+            .lock()
+            .await
+            .import_ledger_checkpoint(tampered)
+            .is_err(),
+        "erasing historical price peak in a sealed checkpoint must fail digest verification"
+    );
+    recovered
+        .engine
+        .lock()
+        .await
+        .import_ledger_checkpoint(current)
+        .unwrap();
+    assert!(recovered.reconcile(true).await.healthy);
+    recovered.engine.lock().await.resume_trading();
+    assert!(
+        recovered.submit("ETHUSDT", Side::Buy, 60).await.is_err(),
+        "restored checkpoint must preserve historical observed_unit_price=120"
+    );
 }
 
 #[tokio::test]
@@ -1268,23 +1329,23 @@ async fn saturated_oms_revision_cannot_be_treated_as_a_verified_amendment() {
     let mut source = Harness::new(8);
     source.submit("BTCUSDT", Side::Buy, 60).await.unwrap();
     let order_id = source.bind_next().await;
-    let engine = source.engine.lock().await;
-    let original_oms = engine.export_oms_checkpoint();
-    let portfolio = engine.export_portfolio_state();
-    let original_risk = serde_json::to_value(engine.export_risk_reservations()).unwrap();
-    drop(engine);
+    let original = source.engine.lock().await.export_ledger_checkpoint();
     for revision in [u32::MAX - 1, u32::MAX] {
-        let mut oms = original_oms.clone();
-        oms.orders.get_mut(&order_id).unwrap().revision = revision;
-        let mut risk = original_risk.clone();
-        risk["orders"][&order_id.0]["observed_revision"] = serde_json::json!(revision);
-        let risk = serde_json::from_value(risk).unwrap();
+        let mut checkpoint = original.clone();
+        checkpoint
+            .orders
+            .values_mut()
+            .find(|o| o.order_id.as_ref() == Some(&order_id))
+            .unwrap()
+            .revision = revision;
+        checkpoint = checkpoint.seal();
         let mut recovered = Harness::new(8);
-        let mut engine = recovered.engine.lock().await;
-        engine.import_oms_checkpoint(oms).unwrap();
-        engine.import_portfolio_state(portfolio.clone()).unwrap();
-        engine.import_risk_reservations(risk).unwrap();
-        drop(engine);
+        recovered
+            .engine
+            .lock()
+            .await
+            .import_ledger_checkpoint(checkpoint)
+            .unwrap();
         assert_eq!(
             recovered.reconcile(true).await.healthy,
             revision < u32::MAX,
@@ -1331,7 +1392,7 @@ async fn external_order_without_account_identity_requires_reconciliation() {
     assert_eq!(engine.trading_mode(), engine::TradingMode::Paused);
     assert!(engine.reconciliation_halted());
     assert_eq!(
-        engine.export_oms_checkpoint().reconciliation_exceptions[0].order_id,
+        engine.account_ledger().reconciliation_exceptions()[0].order_id,
         Some(order_id)
     );
     drop(engine);
@@ -1361,8 +1422,8 @@ async fn unknown_order_lifecycle_evidence_always_latches_intake() {
         h.event(event).await;
         let engine = h.engine.lock().await;
         assert!(!engine
-            .export_oms_checkpoint()
-            .reconciliation_exceptions
+            .account_ledger()
+            .reconciliation_exceptions()
             .is_empty());
         assert_eq!(engine.trading_mode(), engine::TradingMode::Paused);
         assert!(engine.reconciliation_halted());
@@ -1409,7 +1470,11 @@ async fn failed_execution_report_keeps_later_fills_and_withholds_stream_ack() {
         let mut engine = h.engine.lock().await;
         assert!(engine.tick().is_err());
         assert_eq!(
-            engine.export_oms_state()[&order_id].cum_qty,
+            engine
+                .account_ledger()
+                .order_by_id(&order_id)
+                .unwrap()
+                .filled_qty,
             Quantity(Decimal::new(5, 1)),
             "a prior report error must not discard a later authoritative fill"
         );
@@ -1426,7 +1491,11 @@ async fn failed_execution_report_keeps_later_fills_and_withholds_stream_ack() {
         );
         engine.tick().unwrap();
         assert_eq!(
-            engine.export_oms_state()[&order_id].cum_qty,
+            engine
+                .account_ledger()
+                .order_by_id(&order_id)
+                .unwrap()
+                .filled_qty,
             Quantity(Decimal::new(5, 1))
         );
         h.worker
@@ -1442,13 +1511,7 @@ async fn failed_execution_report_keeps_later_fills_and_withholds_stream_ack() {
             None,
             "a later marker cannot bypass the unresolved report failure"
         );
-        assert_eq!(
-            engine
-                .export_oms_checkpoint()
-                .reconciliation_exceptions
-                .len(),
-            1
-        );
+        assert_eq!(engine.account_ledger().reconciliation_exceptions().len(), 1);
     }
 }
 
@@ -1523,20 +1586,25 @@ async fn typed_unsent_rejection_releases_only_the_queued_identity() {
         .await;
     h.engine.lock().await.tick().unwrap();
     assert_eq!(
-        h.engine.lock().await.export_oms_state()[&existing].status,
-        OrderStatus::New
+        h.engine
+            .lock()
+            .await
+            .account_ledger()
+            .order_by_id(&existing)
+            .unwrap()
+            .state,
+        LedgerOrderState::PendingNew
     );
     assert!(!h.engine.lock().await.reconciliation_halted());
     assert!(h.submit("SOLUSDT", Side::Buy, 60).await.is_err());
     h.submit("BNBUSDT", Side::Buy, 40).await.unwrap();
 }
 
-async fn assert_stale_terminal_checkpoint_requires_absent_readback(empty_checkpoint: bool) {
+async fn assert_stale_terminal_checkpoint_requires_absent_readback(clear_readback_pin: bool) {
     for rejected in [false, true] {
         for partial in [false, true] {
             for changed_venue_id in [false, true] {
                 let mut source = Harness::new(8);
-                let empty = source.engine.lock().await.export_risk_reservations();
                 source.submit("BTCUSDT", Side::Buy, 60).await.unwrap();
                 let order_id = source.bind_next().await;
                 if partial {
@@ -1550,7 +1618,6 @@ async fn assert_stale_terminal_checkpoint_requires_absent_readback(empty_checkpo
                         })
                         .await;
                 }
-                let before_terminal = source.engine.lock().await.export_risk_reservations();
                 let mut still_open = source.snapshot(true).await;
                 if changed_venue_id {
                     still_open.clients[0].open_orders.as_mut().unwrap()[0].order_id =
@@ -1571,24 +1638,22 @@ async fn assert_stale_terminal_checkpoint_requires_absent_readback(empty_checkpo
                     })
                     .await;
                 let absent = source.snapshot(true).await;
-                let owner = source.engine.lock().await;
-                let oms = owner.export_oms_checkpoint();
-                let portfolio = owner.export_portfolio_state();
-                drop(owner);
+                let mut checkpoint = source.engine.lock().await.export_ledger_checkpoint();
+                if clear_readback_pin {
+                    for order in checkpoint.orders.values_mut() {
+                        order.reservation.awaiting_final_readback = false;
+                    }
+                    checkpoint = checkpoint.seal();
+                }
                 let mut recovered = Harness::new(8);
-                let mut engine = recovered.engine.lock().await;
-                engine.import_oms_checkpoint(oms).unwrap();
-                engine.import_portfolio_state(portfolio).unwrap();
-                engine
-                    .import_risk_reservations(if empty_checkpoint {
-                        empty
-                    } else {
-                        before_terminal
-                    })
+                recovered
+                    .engine
+                    .lock()
+                    .await
+                    .import_ledger_checkpoint(checkpoint)
                     .unwrap();
-                drop(engine);
                 assert!(!recovered.reconcile_snapshot(still_open).await.healthy,
-                    "terminal OMS with stale risk checkpoint cannot accept provider-open order: empty={empty_checkpoint}, rejected={rejected}, partial={partial}, alias={changed_venue_id}");
+                    "terminal ledger checkpoint cannot accept provider-open order: clear_pin={clear_readback_pin}, rejected={rejected}, partial={partial}, alias={changed_venue_id}");
                 recovered.engine.lock().await.resume_trading();
                 assert_eq!(
                     recovered.engine.lock().await.trading_mode(),

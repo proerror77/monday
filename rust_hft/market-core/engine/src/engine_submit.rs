@@ -1,14 +1,28 @@
 use crate::aggregation::MarketView;
 use crate::execution_queues;
-use crate::risk_reservations;
-use crate::Engine;
+use crate::{
+    Engine, LedgerAction, LedgerReservation, RejectionOrigin, OMS_MAX_RETAINED_TERMINAL_ORDERS,
+};
 use hft_core::{
-    monotonic_micros, now_micros, HftError, HftResult, OrderType, Price, Side, Timestamp, VenueId,
-    VenueSymbol,
+    monotonic_micros, now_micros, HftError, HftResult, OrderId, OrderType, Price, Side, Timestamp,
+    VenueId, VenueSymbol,
 };
 use rust_decimal::Decimal;
 use rustc_hash::FxHashMap;
+use std::borrow::Cow;
 use tracing::warn;
+
+fn reservation_envelope<'a>(
+    envelope: &'a ports::OrderIntentEnvelope,
+) -> Cow<'a, ports::OrderIntentEnvelope> {
+    if envelope.intent.order_type == OrderType::Market && envelope.intent.price.is_some() {
+        let mut normalized = envelope.clone();
+        normalized.intent.price = None;
+        Cow::Owned(normalized)
+    } else {
+        Cow::Borrowed(envelope)
+    }
+}
 
 impl Engine {
     /// 提交訂單意圖到執行隊列（用於 dry-run 測試）
@@ -98,37 +112,26 @@ impl Engine {
         if self.risk_manager.is_none() {
             return Ok(envelopes);
         }
-        if self.order_manager.is_none() || self.portfolio_manager.is_none() {
-            return Err(HftError::Risk(
-                "risk admission requires canonical OMS and Portfolio owners".into(),
-            ));
+        if let Err(error) = self.account_ledger.validate_risk_readiness() {
+            self.account_ledger.require_recovery();
+            self.pause_trading();
+            return Err(HftError::Risk(error.to_string()));
         }
-        let account = self.get_account_view();
-        let mut risk_view = match self
-            .risk_reservations
-            .view(&account, self.order_manager.as_deref())
-        {
-            Ok(view) => view,
-            Err(error) => {
-                self.risk_reservations.require_recovery();
-                self.pause_trading();
-                return Err(error);
-            }
-        };
         let mut prepared = Vec::with_capacity(envelopes.len());
         let mut market_prices: Option<FxHashMap<String, (Option<Price>, Price)>> = None;
         // Market execution keeps its actual arrival reference; risk reviews the admitted
         // worst-case price instead. Never value a market reservation from a later quote.
         for mut envelope in envelopes {
-            let valuation = match risk_reservations::Valuation::from_envelope(&envelope) {
-                Ok(valuation) => valuation,
-                Err(error) => {
-                    warn!(%error, "unpriceable pending order risk rejected");
-                    continue;
-                }
-            };
+            let reservation =
+                match LedgerReservation::from_envelope(&reservation_envelope(&envelope)) {
+                    Ok(reservation) => reservation,
+                    Err(error) => {
+                        warn!(%error, "unpriceable pending order risk rejected");
+                        continue;
+                    }
+                };
             if envelope.intent.order_type == OrderType::Market {
-                let bound = valuation.risk_price();
+                let bound = reservation.unit_price;
                 let tick = envelope
                     .intent
                     .target_venue
@@ -158,6 +161,8 @@ impl Engine {
         if prepared.is_empty() {
             return Ok(Vec::new());
         }
+        let account = self.account_ledger.account_view();
+        let pending_exposure = self.account_ledger.pending_risk_exposures();
         let reviewed = self
             .risk_manager
             .as_mut()
@@ -165,9 +170,9 @@ impl Engine {
             .review_envelopes_with_venue_specs(
                 prepared,
                 ports::RiskReviewContext {
-                    account: &account,
-                    exposure: &risk_view.account,
-                    pending_exposure: &risk_view.pending,
+                    account,
+                    exposure: account,
+                    pending_exposure,
                 },
                 &self.venue_specs,
             );
@@ -189,8 +194,8 @@ impl Engine {
                 }
                 envelope.intent.price = price;
             }
-            // Approved opposite orders remain gross risk until execution proves their fills.
-            risk_reservations::Valuation::from_envelope(&envelope)?.add_to_view(&mut risk_view)?;
+            LedgerReservation::from_envelope(&reservation_envelope(&envelope))
+                .map_err(|error| HftError::Risk(error.to_string()))?;
             accepted.push(envelope);
         }
         Ok(accepted)
@@ -204,21 +209,44 @@ impl Engine {
     ) -> HftResult<()> {
         self.ensure_accepting_intent(envelope.lifecycle.reduce_only)?;
         let price_protection = self.price_protection_for(&envelope.intent);
-        let valuation = risk_reservations::Valuation::from_envelope(&envelope)?;
+        if self.execution_queues.is_none() {
+            return Err(HftError::Execution(
+                "execution queues are not initialized".into(),
+            ));
+        }
         let client_id = envelope.client_order_id.clone();
-        let queues = self
+        self.account_ledger
+            .apply(LedgerAction::SubmitOrder {
+                envelope: reservation_envelope(&envelope).into_owned(),
+                timestamp_us: now,
+            })
+            .map_err(|error| HftError::Risk(error.to_string()))?;
+        let result = self
             .execution_queues
             .as_mut()
-            .ok_or_else(|| HftError::Execution("execution queues are not initialized".into()))?;
-        self.risk_reservations.reserve(valuation)?;
-        let result = queues.send_lifecycle_intent_with_price_protection(
-            envelope,
-            now,
-            latest_book_seq,
-            price_protection,
-        );
-        if result.is_err() {
-            self.risk_reservations.remove_unsent(&client_id);
+            .expect("checked execution queues")
+            .send_lifecycle_intent_with_price_protection(
+                envelope,
+                now,
+                latest_book_seq,
+                price_protection,
+            );
+        if let Err(ref error) = result {
+            let _ = self.account_ledger.apply(LedgerAction::RejectOrder {
+                order_id: OrderId(client_id),
+                origin: RejectionOrigin::UnsubmittedIntent,
+                reason: format!("intent rejected before queue admission: {error:?}"),
+                final_venue_proof: false,
+                timestamp_us: now,
+            });
+            if self.account_ledger.terminal_order_count() > OMS_MAX_RETAINED_TERMINAL_ORDERS {
+                let pruned = self
+                    .account_ledger
+                    .prune_terminal_orders_returning_ids(OMS_MAX_RETAINED_TERMINAL_ORDERS);
+                for oid in pruned {
+                    self.order_submit_ts.remove(&oid);
+                }
+            }
         }
         result.map_err(|error| match error {
             execution_queues::LifecycleIntentSubmitError::LifecycleRejected { reason, .. } => {

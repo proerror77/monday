@@ -256,8 +256,6 @@ async fn post_dispatch_rejection_keeps_risk_but_not_worker_open_order_tracking()
             intent_max_latency_us: 60_000_000,
             ..Default::default()
         });
-        engine.set_order_manager(Box::new(oms_core::OmsCore::new()));
-        engine.set_portfolio_manager(Box::new(portfolio_core::Portfolio::new()));
         engine.set_execution_queues(engine_queues);
         engine.set_execution_control_sender(control_tx);
         engine.set_execution_price_protection(HashMap::from([(
@@ -291,18 +289,18 @@ async fn post_dispatch_rejection_keeps_risk_but_not_worker_open_order_tracking()
         assert!(worker.order_to_client.is_empty());
         assert!(worker.tracked_orders.is_empty());
         assert!(worker.execution_timelines.is_empty());
-        let risk = serde_json::to_value(engine.export_risk_reservations()).unwrap();
-        assert!(risk["queued"].as_object().unwrap().is_empty());
+        assert!(!engine.account_ledger().has_queued_orders());
         if matches!(failure, TestPlacementFailure::NotAttempted) {
-            assert!(engine.export_oms_state().is_empty());
-            assert!(risk["orders"].as_object().unwrap().is_empty());
+            assert!(engine.ledger_view().open_orders().is_empty());
+            assert!(engine.ledger_view().pending_risk_exposures().is_empty());
         } else {
-            assert_eq!(
-                engine.export_oms_state()[&OrderId("post-dispatch".into())].status,
-                ports::OrderStatus::Rejected
-            );
-            assert!(risk["orders"].get("post-dispatch").is_some());
-            assert_eq!(risk["awaiting_final_readback"].as_array().unwrap().len(), 1);
+            let ord = engine
+                .account_ledger()
+                .order_by_id(&OrderId("post-dispatch".into()))
+                .unwrap();
+            assert_eq!(ord.state, crate::LedgerOrderState::Rejected);
+            assert!(ord.reservation.awaiting_final_readback);
+            assert_eq!(engine.ledger_view().pending_risk_exposures().len(), 1);
         }
     }
 }
@@ -329,8 +327,6 @@ async fn unknown_private_rejection_cannot_acknowledge_an_unsent_client_id() {
                 intent_max_latency_us: 60_000_000,
                 ..Default::default()
             });
-            engine.set_order_manager(Box::new(oms_core::OmsCore::new()));
-            engine.set_portfolio_manager(Box::new(portfolio_core::Portfolio::new()));
             engine.set_execution_queues(engine_queues);
             engine.set_execution_control_sender(control_tx);
             engine.set_execution_price_protection(HashMap::from([(
@@ -382,26 +378,27 @@ async fn unknown_private_rejection_cannot_acknowledge_an_unsent_client_id() {
                 worker.queues.send_event(event).unwrap();
             }
             engine.tick().unwrap();
-            let risk = serde_json::to_value(engine.export_risk_reservations()).unwrap();
             assert!(
-                risk["queued"].get("collision").is_some(),
+                engine.account_ledger().has_queued_client("collision"),
                 "unproven private rejection must retain the queued reservation"
             );
-            assert_eq!(
-                risk["orders"].as_object().unwrap().len(),
-                usize::from(prior_submission.is_some())
-            );
+            let bound_active = engine
+                .ledger_view()
+                .pending_risk_exposures()
+                .len()
+                .saturating_sub(1);
+            assert_eq!(bound_active, usize::from(prior_submission.is_some()));
             assert!(engine.reconciliation_halted());
             assert_eq!(engine.trading_mode(), crate::TradingMode::Paused);
-            assert!(!engine
-                .export_oms_state()
-                .contains_key(&OrderId("collision".into())));
+            assert!(engine
+                .account_ledger()
+                .order_by_id(&OrderId("collision".into()))
+                .is_none());
             let mut pending = worker.queues.receive_envelopes();
             worker.process_order_intents(&mut pending).await;
             engine.tick().unwrap();
-            let risk = serde_json::to_value(engine.export_risk_reservations()).unwrap();
             assert!(
-                risk["queued"].get("collision").is_none(),
+                !engine.account_ledger().has_queued_client("collision"),
                 "only the worker's subsequent confirmed unsent rejection can release it"
             );
             assert_eq!(
@@ -431,8 +428,6 @@ async fn engine_risk_halt_closes_worker_intake_for_an_already_dequeued_batch() {
         intent_max_latency_us: 60_000_000,
         ..Default::default()
     });
-    engine.set_order_manager(Box::new(oms_core::OmsCore::new()));
-    engine.set_portfolio_manager(Box::new(portfolio_core::Portfolio::new()));
     engine.set_execution_queues(engine_queues);
     engine.set_execution_control_sender(control_tx);
     engine.set_execution_price_protection(std::collections::HashMap::from([(
@@ -485,7 +480,7 @@ async fn engine_risk_halt_closes_worker_intake_for_an_already_dequeued_batch() {
     assert!(engine.reconciliation_halted());
     assert_eq!(engine.trading_mode(), crate::TradingMode::Paused);
     assert!(
-        engine.risk_reservations.has_queued(),
+        engine.account_ledger().has_queued_orders(),
         "a pause request alone is not rejection evidence"
     );
     // The worker consumes the existing control queue before its next submission.
@@ -498,13 +493,17 @@ async fn engine_risk_halt_closes_worker_intake_for_an_already_dequeued_batch() {
         "the dequeued intent must not reach the adapter"
     );
     assert!(
-        engine.risk_reservations.has_queued(),
+        engine.account_ledger().has_queued_orders(),
         "only applying the definite rejection may release queued risk"
     );
     engine.tick().unwrap();
-    assert!(!engine.risk_reservations.has_queued());
+    assert!(!engine.account_ledger().has_queued_orders());
     assert_eq!(
-        engine.export_oms_state()[&OrderId("placed".into())].qty,
+        engine
+            .account_ledger()
+            .order_by_id(&OrderId("placed".into()))
+            .unwrap()
+            .original_qty,
         Quantity(rust_decimal::Decimal::from(2))
     );
     assert!(engine.reconciliation_halted());

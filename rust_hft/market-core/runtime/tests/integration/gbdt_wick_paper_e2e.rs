@@ -388,9 +388,8 @@ async fn deterministic_paper_replay_end_to_end_warmup_fill_sl_during_cb_and_max_
             Some(Decimal::from(100_000)),
         )
         .unwrap();
-    engine.set_order_manager(Box::new(oms_core::OmsCore::new()));
-    engine.set_portfolio_manager(Box::new(portfolio_core::Portfolio::with_cash_balance(
-        Decimal::from(1_000),
+    engine.set_account_ledger(engine::AccountLedger::with_cash_balance(Decimal::from(
+        1_000,
     )));
     engine.register_risk_manager_boxed(RiskManagerFactory::create_strategy_aware_risk_manager(
         &risk_cfg,
@@ -1384,9 +1383,8 @@ async fn power_prob_partial_fill_and_burst_delayed_sl_ioc_full_e2e() {
             Some(Decimal::from(100_000)),
         )
         .unwrap();
-    engine.set_order_manager(Box::new(oms_core::OmsCore::new()));
-    engine.set_portfolio_manager(Box::new(portfolio_core::Portfolio::with_cash_balance(
-        Decimal::from(1_000),
+    engine.set_account_ledger(engine::AccountLedger::with_cash_balance(Decimal::from(
+        1_000,
     )));
     engine.register_risk_manager_boxed(RiskManagerFactory::create_strategy_aware_risk_manager(
         &risk_cfg,
@@ -1973,21 +1971,17 @@ async fn power_prob_partial_fill_and_burst_delayed_sl_ioc_full_e2e() {
     );
     assert!(sim.list_open_orders().await.unwrap().is_empty());
 
-    let risk_ckpt = serde_json::to_value(engine.export_risk_reservations()).unwrap();
     assert!(
-        risk_ckpt["queued"].as_object().unwrap().is_empty(),
-        "no leaked queued risk reservations: {risk_ckpt}"
+        !engine.account_ledger().has_queued_orders(),
+        "no leaked queued risk reservations"
     );
     assert!(
-        risk_ckpt["orders"].as_object().unwrap().is_empty(),
-        "no leaked active risk reservations (simulated OrderReject released immediately): {risk_ckpt}"
+        engine.ledger_view().open_orders().is_empty(),
+        "no leaked active risk reservations (simulated OrderReject released immediately)"
     );
     assert!(
-        risk_ckpt["awaiting_final_readback"]
-            .as_array()
-            .unwrap()
-            .is_empty(),
-        "no reservations pinned in awaiting_final_readback: {risk_ckpt}"
+        engine.ledger_view().pending_risk_exposures().is_empty(),
+        "no reservations pinned in awaiting_final_readback"
     );
 
     // 8. Verify GbdtWickCore has zero leaked open_positions and exact_open_qty == 0,
@@ -2658,18 +2652,17 @@ async fn full_stack_four_concurrent_positions_with_resting_reduce_only_tps_and_s
         total_filled_notional > Decimal::from(980) && total_filled_notional <= Decimal::from(1_000),
         "4/4 filled notional should be near $1,000, got {total_filled_notional}"
     );
-    let risk_ckpt = serde_json::to_value(engine.export_risk_reservations()).unwrap();
-    let tracked_orders = risk_ckpt["orders"].as_object().expect("orders map");
+    let tracked_orders = engine.ledger_view().pending_risk_exposures();
     assert_eq!(
         tracked_orders.len(),
         4,
-        "exactly 4 resting reduce_only TPs must be tracked in RiskReservations: {risk_ckpt}"
+        "exactly 4 resting reduce_only TPs must be tracked in AccountLedger: {tracked_orders:?}"
     );
-    for (oid, val) in tracked_orders {
-        assert_eq!(
-            val["reduce_only"].as_bool(),
-            Some(true),
-            "resting TP {oid} must record reduce_only=true in RiskReservationCheckpoint"
+    for exposure in tracked_orders {
+        assert!(
+            exposure.reduce_only,
+            "resting TP on {} must record reduce_only=true in AccountLedger",
+            exposure.symbol
         );
     }
 

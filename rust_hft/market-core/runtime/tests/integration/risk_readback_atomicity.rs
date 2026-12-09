@@ -1,8 +1,9 @@
-//! Actual risk/OMS/Portfolio owners with synthetic provider readback.
+//! Actual risk and canonical AccountLedger owner with synthetic provider readback.
 //! Tokio Mutex FIFO and the worker reply define the race; no sleep is needed.
 use engine::execution_worker::{ClientReconcileSnapshot, ControlCommand, WorkerReconcileSnapshot};
 use engine::{
-    create_execution_queues, Engine, EngineConfig, ExecutionControlHandle, ExecutionQueueConfig,
+    create_execution_queues, AccountLedger, Engine, EngineConfig, ExecutionControlHandle,
+    ExecutionQueueConfig, LedgerOrderState,
 };
 use hft_core::{
     now_micros, AccountId, OrderId, OrderType, Price, Quantity, Side, Symbol, TimeInForce, VenueId,
@@ -54,10 +55,7 @@ async fn cancellation_after_order_comparison_cannot_use_the_older_readback_to_re
             ..Default::default()
         },
     ));
-    engine.set_order_manager(Box::new(oms_core::OmsCore::new()));
-    engine.set_portfolio_manager(Box::new(portfolio_core::Portfolio::with_cash_balance(
-        Decimal::from(1_000),
-    )));
+    engine.set_account_ledger(AccountLedger::with_cash_balance(Decimal::from(1_000)));
     engine.set_execution_price_protection(HashMap::from([(
         VenueId::BINANCE,
         ports::ExecutionPriceProtection::VenueQuote,
@@ -166,8 +164,12 @@ async fn cancellation_after_order_comparison_cannot_use_the_older_readback_to_re
 
     let mut engine = engine.lock().await;
     assert_eq!(
-        engine.export_oms_state()[&order_id].status,
-        OrderStatus::Canceled
+        engine
+            .account_ledger()
+            .order_by_id(&order_id)
+            .expect("canceled order in ledger")
+            .state,
+        LedgerOrderState::Canceled
     );
     assert!(engine.get_account_view().positions.is_empty());
     assert!(

@@ -587,10 +587,10 @@ impl HftControl for HftControlService {
         _request: Request<Empty>,
     ) -> Result<Response<PortfolioStatus>, Status> {
         let engine = self.engine.lock().await;
-        let state = engine.export_portfolio_state();
+        let ledger_view = engine.ledger_view();
+        let account_view = ledger_view.account();
 
-        let positions: Vec<Position> = state
-            .account_view
+        let positions: Vec<Position> = account_view
             .positions
             .iter()
             .map(|(sym, pos)| {
@@ -608,36 +608,19 @@ impl HftControl for HftControlService {
             })
             .collect();
 
-        let cash: f64 = state
-            .account_view
-            .cash_balance
-            .to_string()
-            .parse()
-            .unwrap_or(0.0);
-        let unrealized: f64 = state
-            .account_view
+        let cash: f64 = account_view.cash_balance.to_string().parse().unwrap_or(0.0);
+        let unrealized: f64 = account_view
             .unrealized_pnl
             .to_string()
             .parse()
             .unwrap_or(0.0);
-        let realized: f64 = state
-            .account_view
-            .realized_pnl
-            .to_string()
-            .parse()
-            .unwrap_or(0.0);
-        let high_water: f64 = state
-            .account_view
+        let realized: f64 = account_view.realized_pnl.to_string().parse().unwrap_or(0.0);
+        let high_water: f64 = account_view
             .high_water_mark
             .to_string()
             .parse()
             .unwrap_or(0.0);
-        let total_equity = state
-            .account_view
-            .equity()
-            .to_string()
-            .parse()
-            .unwrap_or(0.0);
+        let total_equity = account_view.equity().to_string().parse().unwrap_or(0.0);
 
         Ok(Response::new(PortfolioStatus {
             cash_balance: cash,
@@ -645,8 +628,8 @@ impl HftControl for HftControlService {
             unrealized_pnl: unrealized,
             realized_pnl: realized,
             high_water_mark: high_water,
-            drawdown_pct: state.account_view.drawdown_pct,
-            max_drawdown_pct: state.account_view.max_drawdown_pct,
+            drawdown_pct: account_view.drawdown_pct,
+            max_drawdown_pct: account_view.max_drawdown_pct,
             positions,
             timestamp_us: Self::now_us(),
         }))
@@ -695,19 +678,8 @@ impl HftControl for HftControlService {
         let target_id = OrderId(order_id_raw);
         let local_symbol = {
             let engine = self.engine.lock().await;
-            let state = engine.export_oms_state();
-            match state.get(&target_id) {
-                Some(order)
-                    if matches!(
-                        order.status,
-                        ports::OrderStatus::New
-                            | ports::OrderStatus::Acknowledged
-                            | ports::OrderStatus::Accepted
-                            | ports::OrderStatus::PartiallyFilled
-                    ) =>
-                {
-                    Some(order.symbol.clone())
-                }
+            match engine.account_ledger().order_by_id(&target_id) {
+                Some(order) if order.state.is_open() => Some(order.symbol.clone()),
                 Some(_) => {
                     return Err(Status::failed_precondition(format!(
                         "OMS order is not open: {}",

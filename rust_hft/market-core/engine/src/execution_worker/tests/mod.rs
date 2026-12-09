@@ -433,10 +433,9 @@ pub(super) fn pause_readback_fixture() -> (
         intent_max_latency_us: 60_000_000,
         ..Default::default()
     });
-    engine.set_order_manager(Box::new(oms_core::OmsCore::new()));
-    engine.set_portfolio_manager(Box::new(portfolio_core::Portfolio::with_cash_balance(
+    engine.set_account_ledger(crate::AccountLedger::with_cash_balance(
         rust_decimal::Decimal::from(1000),
-    )));
+    ));
     engine.set_execution_queues(engine_queues);
     engine.set_execution_control_sender(control_tx.clone());
     engine.set_execution_price_protection(HashMap::from([(
@@ -492,11 +491,16 @@ pub(super) async fn drive_pause_readback_worker(
                     include_balances, include_positions, include_recent_fills, ..
                 } = &command {
                     assert!(*include_balances && *include_positions && *include_recent_fills);
-                    let checkpoint = serde_json::to_value(
-                        engine.lock().await.export_risk_reservations(),
-                    ).unwrap();
+                    let queued_count = engine
+                        .lock()
+                        .await
+                        .ledger_view()
+                        .open_orders()
+                        .iter()
+                        .filter(|ord| ord.order_id.is_none())
+                        .count();
                     queued_at_snapshot.store(
-                        checkpoint["queued"].as_object().unwrap().len(),
+                        queued_count,
                         std::sync::atomic::Ordering::SeqCst,
                     );
                 }
