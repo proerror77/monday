@@ -1,6 +1,6 @@
 mod book_matching;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, OnceLock,
@@ -17,7 +17,8 @@ use ports::{
     BoxStream, ConnectionHealth, ExecutionClient, ExecutionEvent, HftResult, OpenOrder,
     OrderIntent, OrderStatus,
 };
-use rust_decimal::Decimal;
+use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
+use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Deserialize, Serialize};
 use tokio::{
     sync::{
@@ -35,9 +36,83 @@ use book_matching::{displayed_snapshot, valid_book};
 const DEFAULT_FILL_DELAY_MS: u64 = 50;
 const DEFAULT_EVENT_QUEUE_CAPACITY: usize = 4096;
 const MAX_OPEN_ORDERS: usize = 4096;
+const TRADE_RATE_WINDOW: Duration = Duration::from_secs(1);
+const LAG_BASELINE_WINDOW: Duration = Duration::from_secs(60);
+const LAG_FRESHNESS_WINDOW: Duration = Duration::from_secs(2);
+const MAX_TRACKED_TRADES_PER_SYMBOL: usize = 4096;
+const MAX_LAG_SAMPLES: usize = 512;
+const POWER_PROB_SNAP_FULL_FRAC: f64 = 0.99;
 pub(super) type MarketBinding = Arc<OnceLock<Arc<dyn snapshot::SnapshotReader<MarketView>>>>;
 pub(super) type TradeBinding =
     Arc<OnceLock<std::sync::Mutex<Option<broadcast::Receiver<ports::Trade>>>>>;
+
+/// Passive limit fill model for `TradeThroughPaperConfig`.
+///
+/// Defaults to `Binary`, preserving bit-for-bit identical behavior to PR #1488.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TradeThroughFillModel {
+    /// Fill the full remaining quantity immediately on the first trade-through print (PR #1488 default).
+    #[default]
+    Binary,
+    /// FIFO queue-position partial fills: accumulate trade-through notional; once
+    /// `cum_trade_through_notional_usd > queue_ahead_usd`, fill proportionally to excess notional.
+    FifoPartial {
+        #[serde(default = "default_queue_ahead_usd")]
+        queue_ahead_usd: Decimal,
+    },
+    /// Deterministic cumulative fill fraction `f(V) = (V / (V + Q))^power`,
+    /// calibrated against RSI-R11 (`Q = $5,000`, `power = 2`).
+    PowerProbPartial {
+        #[serde(default = "default_queue_ahead_usd")]
+        queue_ahead_usd: Decimal,
+        #[serde(default = "default_power_prob_exponent")]
+        power: u32,
+    },
+}
+
+fn default_queue_ahead_usd() -> Decimal {
+    Decimal::from(5_000)
+}
+
+const fn default_power_prob_exponent() -> u32 {
+    2
+}
+
+impl TradeThroughFillModel {
+    /// RSI-R11 calibrated power-probability partial fill model (`Q = $5,000`, `power = 2`).
+    pub fn rsi_r11_power_prob() -> Self {
+        Self::PowerProbPartial {
+            queue_ahead_usd: default_queue_ahead_usd(),
+            power: default_power_prob_exponent(),
+        }
+    }
+
+    /// FIFO partial fill model with clamped non-negative queue depth ahead in USD.
+    pub fn fifo_partial(queue_ahead_usd: Decimal) -> Self {
+        Self::FifoPartial {
+            queue_ahead_usd: queue_ahead_usd.max(Decimal::ZERO),
+        }
+    }
+
+    /// Power-probability partial fill model with clamped `queue_ahead_usd >= 0` and `power >= 1`.
+    pub fn power_prob_partial(queue_ahead_usd: Decimal, power: u32) -> Self {
+        Self::PowerProbPartial {
+            queue_ahead_usd: queue_ahead_usd.max(Decimal::ZERO),
+            power: power.max(1),
+        }
+    }
+
+    fn default_queue_ahead_usd(&self) -> Decimal {
+        match self {
+            Self::Binary => Decimal::ZERO,
+            Self::FifoPartial { queue_ahead_usd }
+            | Self::PowerProbPartial {
+                queue_ahead_usd, ..
+            } => (*queue_ahead_usd).max(Decimal::ZERO),
+        }
+    }
+}
 
 /// Opt-in Bybit-faithful trade-through paper execution configuration (D2).
 /// When unset (`None`), `SimulatedExecutionClient` preserves existing L2 `BookBudget` matching.
@@ -55,6 +130,33 @@ pub struct TradeThroughPaperConfig {
     pub maker_fee_bps: Decimal,
     #[serde(default = "default_vip0_taker_fee_bps")]
     pub taker_fee_bps: Decimal,
+    /// Opt-in passive fill model (`Binary` default preserves exact PR #1488 behavior).
+    #[serde(default)]
+    pub fill_model: TradeThroughFillModel,
+    /// Optional separate queue depth ahead (USD) for `reduce_only` TP orders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tp_queue_ahead_usd: Option<Decimal>,
+    /// Minimum incremental partial-fill notional (USD). `0` disables minimum slicing.
+    #[serde(default)]
+    pub min_partial_fill_notional_usd: Decimal,
+    /// Per-symbol quantity step for partial-fill quantization (populated from `symbol_precisions`).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub symbol_qty_steps: HashMap<Symbol, Decimal>,
+    /// Extra delay (ms) added to placement, cancel, modify, and IOC activation under burst conditions (`0` = disabled).
+    #[serde(default)]
+    pub burst_extra_delay_ms: u64,
+    /// Per-symbol 1-second monotonic `publicTrade` rate threshold triggering `burst_extra_delay_ms` (`0` = disabled).
+    #[serde(default)]
+    pub burst_trade_rate_per_sec: u32,
+    /// Excess feed-lag threshold (ms above skew-proof rolling-min baseline) triggering `burst_extra_delay_ms` (`0` = disabled).
+    #[serde(default)]
+    pub burst_feed_lag_threshold_ms: u64,
+    /// Excess feed-lag delay multiplier (`0.0` = disabled; adds `excess_lag_ms * multiplier`).
+    #[serde(default)]
+    pub feed_lag_delay_multiplier: f64,
+    /// Hard upper bound (ms) on total computed burst extra delay.
+    #[serde(default = "default_max_burst_extra_delay_ms")]
+    pub max_burst_extra_delay_ms: u64,
 }
 
 const fn default_trade_through_fill_delay_ms() -> u64 {
@@ -62,6 +164,9 @@ const fn default_trade_through_fill_delay_ms() -> u64 {
 }
 const fn default_trade_through_cancel_delay_ms() -> u64 {
     250
+}
+const fn default_max_burst_extra_delay_ms() -> u64 {
+    2_000
 }
 const fn default_true() -> bool {
     true
@@ -82,6 +187,46 @@ impl Default for TradeThroughPaperConfig {
             strict_trade_through: true,
             maker_fee_bps: default_vip0_maker_fee_bps(),
             taker_fee_bps: default_vip0_taker_fee_bps(),
+            fill_model: TradeThroughFillModel::Binary,
+            tp_queue_ahead_usd: None,
+            min_partial_fill_notional_usd: Decimal::ZERO,
+            symbol_qty_steps: HashMap::new(),
+            burst_extra_delay_ms: 0,
+            burst_trade_rate_per_sec: 0,
+            burst_feed_lag_threshold_ms: 0,
+            feed_lag_delay_multiplier: 0.0,
+            max_burst_extra_delay_ms: default_max_burst_extra_delay_ms(),
+        }
+    }
+}
+
+/// Zero-allocation atomic execution-selectivity telemetry counters for `SimulatedExecutionClient`.
+#[derive(Debug, Default)]
+pub struct SimulatedExecutionTelemetry {
+    pub post_only_reject_count: AtomicU64,
+    pub cancel_race_fill_count: AtomicU64,
+    pub partial_fill_count: AtomicU64,
+    pub burst_latency_applied_count: AtomicU64,
+    pub missed_touch_queue_count: AtomicU64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SimulatedExecutionTelemetrySnapshot {
+    pub post_only_reject_count: u64,
+    pub cancel_race_fill_count: u64,
+    pub partial_fill_count: u64,
+    pub burst_latency_applied_count: u64,
+    pub missed_touch_queue_count: u64,
+}
+
+impl SimulatedExecutionTelemetry {
+    pub fn snapshot(&self) -> SimulatedExecutionTelemetrySnapshot {
+        SimulatedExecutionTelemetrySnapshot {
+            post_only_reject_count: self.post_only_reject_count.load(Ordering::Relaxed),
+            cancel_race_fill_count: self.cancel_race_fill_count.load(Ordering::Relaxed),
+            partial_fill_count: self.partial_fill_count.load(Ordering::Relaxed),
+            burst_latency_applied_count: self.burst_latency_applied_count.load(Ordering::Relaxed),
+            missed_touch_queue_count: self.missed_touch_queue_count.load(Ordering::Relaxed),
         }
     }
 }
@@ -96,6 +241,106 @@ struct PendingOrder {
     activated: bool,
     cancel_effective_at: Option<Instant>,
     filled_notional: Decimal,
+    cum_trade_through_notional_usd: Decimal,
+    queue_ahead_usd: Decimal,
+    missed_touch_recorded: bool,
+}
+
+#[derive(Default)]
+struct SymbolBurstState {
+    trade_instants: VecDeque<Instant>,
+    lag_samples: VecDeque<(Instant, i64)>,
+    last_excess_lag: Option<(Instant, u64)>,
+}
+
+impl SymbolBurstState {
+    fn observe_trade(&mut self, trade: &ports::Trade, instant: Instant, now: Timestamp) {
+        while self
+            .trade_instants
+            .front()
+            .is_some_and(|t| instant.saturating_duration_since(*t) > TRADE_RATE_WINDOW)
+        {
+            self.trade_instants.pop_front();
+        }
+        if self.trade_instants.len() >= MAX_TRACKED_TRADES_PER_SYMBOL {
+            self.trade_instants.pop_front();
+        }
+        self.trade_instants.push_back(instant);
+
+        let local_us = trade
+            .timestamps
+            .local_receive
+            .map_or(now, |ts| ts.as_micros());
+        let raw_lag_ms = ((i128::from(local_us) - i128::from(trade.timestamp)) / 1_000)
+            .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+
+        while self
+            .lag_samples
+            .front()
+            .is_some_and(|(t, _)| instant.saturating_duration_since(*t) > LAG_BASELINE_WINDOW)
+        {
+            self.lag_samples.pop_front();
+        }
+        if self.lag_samples.len() >= MAX_LAG_SAMPLES {
+            self.lag_samples.pop_front();
+        }
+        self.lag_samples.push_back((instant, raw_lag_ms));
+
+        let baseline_min_lag_ms = self
+            .lag_samples
+            .iter()
+            .map(|(_, lag)| *lag)
+            .min()
+            .unwrap_or(raw_lag_ms);
+        let excess_lag_ms = raw_lag_ms.saturating_sub(baseline_min_lag_ms).max(0) as u64;
+        self.last_excess_lag = Some((instant, excess_lag_ms));
+    }
+
+    fn compute_burst_extra_delay_ms(
+        &mut self,
+        cfg: &TradeThroughPaperConfig,
+        instant: Instant,
+    ) -> u64 {
+        while self
+            .trade_instants
+            .front()
+            .is_some_and(|t| instant.saturating_duration_since(*t) > TRADE_RATE_WINDOW)
+        {
+            self.trade_instants.pop_front();
+        }
+        let trade_rate = self.trade_instants.len() as u32;
+        let excess_lag_ms = self
+            .last_excess_lag
+            .filter(|(t, _)| instant.saturating_duration_since(*t) <= LAG_FRESHNESS_WINDOW)
+            .map_or(0, |(_, lag)| lag);
+
+        let mut extra = 0_u64;
+        let rate_triggered =
+            cfg.burst_trade_rate_per_sec > 0 && trade_rate >= cfg.burst_trade_rate_per_sec;
+        let lag_triggered =
+            cfg.burst_feed_lag_threshold_ms > 0 && excess_lag_ms >= cfg.burst_feed_lag_threshold_ms;
+        if (rate_triggered || lag_triggered) && cfg.burst_extra_delay_ms > 0 {
+            extra = extra.saturating_add(cfg.burst_extra_delay_ms);
+        }
+        if cfg.feed_lag_delay_multiplier.is_finite()
+            && cfg.feed_lag_delay_multiplier > 0.0
+            && excess_lag_ms > 0
+        {
+            let scaled = ((excess_lag_ms as f64) * cfg.feed_lag_delay_multiplier).round();
+            if scaled.is_finite() && scaled > 0.0 {
+                extra = extra.saturating_add(scaled.min(u64::MAX as f64) as u64);
+            }
+        }
+        if extra == 0 {
+            return 0;
+        }
+        let cap = if cfg.max_burst_extra_delay_ms > 0 {
+            cfg.max_burst_extra_delay_ms
+        } else {
+            default_max_burst_extra_delay_ms()
+        };
+        extra.min(cap)
+    }
 }
 
 #[derive(Default)]
@@ -103,6 +348,27 @@ struct PaperState {
     orders: HashMap<OrderId, PendingOrder>,
     books: HashMap<Symbol, BookBudget>,
     positions: HashMap<Symbol, Decimal>,
+    burst: HashMap<Symbol, SymbolBurstState>,
+}
+
+impl PaperState {
+    fn observe_trade(&mut self, trade: &ports::Trade, instant: Instant, now: Timestamp) {
+        self.burst
+            .entry(trade.symbol.clone())
+            .or_default()
+            .observe_trade(trade, instant, now);
+    }
+
+    fn compute_burst_extra_delay_ms(
+        &mut self,
+        symbol: &Symbol,
+        cfg: &TradeThroughPaperConfig,
+        instant: Instant,
+    ) -> u64 {
+        self.burst
+            .get_mut(symbol)
+            .map_or(0, |state| state.compute_burst_extra_delay_ms(cfg, instant))
+    }
 }
 
 fn apply_position_fill(
@@ -159,6 +425,7 @@ pub struct SimulatedExecutionClient {
     fill_delay_ms: u64,
     trade_through: Option<TradeThroughPaperConfig>,
     trade_stream_closed_count: Arc<AtomicU64>,
+    telemetry: Arc<SimulatedExecutionTelemetry>,
 }
 
 impl SimulatedExecutionClient {
@@ -182,6 +449,7 @@ impl SimulatedExecutionClient {
             fill_delay_ms: DEFAULT_FILL_DELAY_MS,
             trade_through: None,
             trade_stream_closed_count: Arc::new(AtomicU64::new(0)),
+            telemetry: Arc::new(SimulatedExecutionTelemetry::default()),
         }
     }
 
@@ -197,6 +465,22 @@ impl SimulatedExecutionClient {
 
     pub fn trade_through_config(&self) -> Option<&TradeThroughPaperConfig> {
         self.trade_through.as_ref()
+    }
+
+    pub fn telemetry(&self) -> Arc<SimulatedExecutionTelemetry> {
+        self.telemetry.clone()
+    }
+
+    pub fn telemetry_snapshot(&self) -> SimulatedExecutionTelemetrySnapshot {
+        self.telemetry.snapshot()
+    }
+
+    pub async fn burst_extra_delay_ms_at(&self, symbol: &Symbol, instant: Instant) -> u64 {
+        let Some(cfg) = &self.trade_through else {
+            return 0;
+        };
+        let mut state = self.state.lock().await;
+        state.compute_burst_extra_delay_ms(symbol, cfg, instant)
     }
 
     pub(super) fn market_binding(&self) -> MarketBinding {
@@ -215,9 +499,7 @@ impl SimulatedExecutionClient {
     }
 
     pub fn bind_trade_receiver(&self, rx: broadcast::Receiver<ports::Trade>) -> bool {
-        self.trades
-            .set(std::sync::Mutex::new(Some(rx)))
-            .is_ok()
+        self.trades.set(std::sync::Mutex::new(Some(rx))).is_ok()
     }
 
     pub fn trade_stream_closed_count(&self) -> u64 {
@@ -252,6 +534,7 @@ impl SimulatedExecutionClient {
             sender: &self.events_tx,
             dropped: &self.dropped_events,
             counter: &self.id_counter,
+            telemetry: &self.telemetry,
         };
         if let Some(cfg) = &self.trade_through {
             match_trade_through_orders(&mut state, view, &ctx, cfg, instant, now)
@@ -274,11 +557,13 @@ impl SimulatedExecutionClient {
             return Ok(());
         }
         let mut state = self.state.lock().await;
+        state.observe_trade(trade, instant, now);
         let ctx = MatchOrderContext {
             venue: self.venue,
             sender: &self.events_tx,
             dropped: &self.dropped_events,
             counter: &self.id_counter,
+            telemetry: &self.telemetry,
         };
         match_trade_through_orders(&mut state, view, &ctx, cfg, instant, now)?;
         match_trade_print(&mut state, trade, &ctx, cfg, instant, now)
@@ -316,6 +601,7 @@ impl SimulatedExecutionClient {
         let venue = self.venue;
         let trade_through = self.trade_through.clone();
         let trade_stream_closed_count = self.trade_stream_closed_count.clone();
+        let telemetry = self.telemetry.clone();
         self.matcher = Some(tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_millis(5));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -350,6 +636,7 @@ impl SimulatedExecutionClient {
                                 sender: &sender,
                                 dropped: &dropped,
                                 counter: &counter,
+                                telemetry: &telemetry,
                             };
                             if let Err(error) = match_trade_through_orders(
                                 &mut state,
@@ -405,9 +692,11 @@ impl SimulatedExecutionClient {
                                 sender: &sender,
                                 dropped: &dropped,
                                 counter: &counter,
+                                telemetry: &telemetry,
                             };
                             let now_inst = Instant::now();
                             let now_ts = Self::current_timestamp();
+                            state.observe_trade(&trade, now_inst, now_ts);
                             if let Err(error) = match_trade_through_orders(&mut state, &view, &ctx, cfg, now_inst, now_ts)
                                 .and_then(|()| match_trade_print(&mut state, &trade, &ctx, cfg, now_inst, now_ts))
                             {
@@ -435,6 +724,7 @@ impl SimulatedExecutionClient {
                             sender: &sender,
                             dropped: &dropped,
                             counter: &counter,
+                            telemetry: &telemetry,
                         },
                         Instant::now(),
                         Self::current_timestamp(),
@@ -475,6 +765,7 @@ struct MatchOrderContext<'a> {
     sender: &'a Sender<ExecutionEvent>,
     dropped: &'a AtomicU64,
     counter: &'a AtomicU64,
+    telemetry: &'a SimulatedExecutionTelemetry,
 }
 
 fn match_orders(
@@ -579,7 +870,12 @@ fn match_orders(
         let mut pending = state.orders[&id].clone();
         let mut events = Vec::with_capacity(count);
         for (price, quantity) in fills {
-            apply_position_fill(&mut state.positions, &symbol, pending.order.side, quantity.0);
+            apply_position_fill(
+                &mut state.positions,
+                &symbol,
+                pending.order.side,
+                quantity.0,
+            );
             pending.order.filled_quantity.0 += quantity.0;
             pending.order.remaining_quantity.0 -= quantity.0;
             pending.filled_notional = price
@@ -673,6 +969,14 @@ fn match_trade_through_orders(
             .is_some_and(|cancel_at| instant >= cancel_at)
         {
             let mut permits = reserve_events(ctx.sender, ctx.dropped, 1)?;
+            if pending.cum_trade_through_notional_usd > Decimal::ZERO
+                && pending.order.filled_quantity.0 == Decimal::ZERO
+                && !pending.missed_touch_recorded
+            {
+                ctx.telemetry
+                    .missed_touch_queue_count
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             state.orders.remove(&id);
             permits.next().unwrap().send(ExecutionEvent::OrderCanceled {
                 order_id: id,
@@ -708,6 +1012,9 @@ fn match_trade_through_orders(
                 if crosses_bbo {
                     let mut permits = reserve_events(ctx.sender, ctx.dropped, 1)?;
                     state.orders.remove(&id);
+                    ctx.telemetry
+                        .post_only_reject_count
+                        .fetch_add(1, Ordering::Relaxed);
                     permits.next().unwrap().send(ExecutionEvent::OrderReject {
                         order_id: id,
                         reason: "PostOnly order would cross BBO and take liquidity".to_string(),
@@ -753,7 +1060,9 @@ fn match_trade_through_orders(
                             state.orders.remove(&id);
                             permits.next().unwrap().send(ExecutionEvent::OrderReject {
                                 order_id: id,
-                                reason: "reduce_only IOC order rejected: no opposing simulated position".to_string(),
+                                reason:
+                                    "reduce_only IOC order rejected: no opposing simulated position"
+                                        .to_string(),
                                 timestamp: now,
                             });
                             continue;
@@ -836,6 +1145,91 @@ fn match_trade_through_orders(
     Ok(())
 }
 
+fn compute_partial_fill_delta(
+    pending: &PendingOrder,
+    cfg: &TradeThroughPaperConfig,
+    limit_px: Price,
+    cum_trade_through_notional_usd: Decimal,
+) -> Decimal {
+    let remaining = pending.order.remaining_quantity.0;
+    if remaining <= Decimal::ZERO || limit_px.0 <= Decimal::ZERO {
+        return Decimal::ZERO;
+    }
+
+    let raw_target_cum = match &cfg.fill_model {
+        TradeThroughFillModel::Binary => return remaining,
+        TradeThroughFillModel::FifoPartial { .. } => {
+            let queue_ahead = pending.queue_ahead_usd.max(Decimal::ZERO);
+            if cum_trade_through_notional_usd <= queue_ahead {
+                return Decimal::ZERO;
+            }
+            let excess = cum_trade_through_notional_usd - queue_ahead;
+            (excess / limit_px.0).min(pending.order.original_quantity.0)
+        }
+        TradeThroughFillModel::PowerProbPartial { power, .. } => {
+            let queue_ahead = pending.queue_ahead_usd.max(Decimal::ZERO);
+            if cum_trade_through_notional_usd <= Decimal::ZERO {
+                return Decimal::ZERO;
+            }
+            if queue_ahead <= Decimal::ZERO {
+                return remaining;
+            }
+            let v_f = cum_trade_through_notional_usd
+                .to_f64()
+                .unwrap_or(0.0)
+                .max(0.0);
+            let q_f = queue_ahead.to_f64().unwrap_or(0.0).max(0.0);
+            if q_f <= 0.0 || !v_f.is_finite() || !q_f.is_finite() {
+                return remaining;
+            }
+            let base = (v_f / (v_f + q_f)).clamp(0.0, 1.0);
+            let exp = (*power).clamp(1, 100) as i32;
+            let frac = base.powi(exp).clamp(0.0, 1.0);
+            if frac >= POWER_PROB_SNAP_FULL_FRAC {
+                return remaining;
+            }
+            let frac_dec = Decimal::from_f64(frac)
+                .unwrap_or(Decimal::ZERO)
+                .clamp(Decimal::ZERO, Decimal::ONE);
+            (pending.order.original_quantity.0 * frac_dec).min(pending.order.original_quantity.0)
+        }
+    };
+
+    let qty_step = cfg
+        .symbol_qty_steps
+        .get(&pending.order.symbol)
+        .copied()
+        .filter(|s| *s > Decimal::ZERO);
+    let quantized_target_cum = if let Some(step) = qty_step {
+        (raw_target_cum / step).floor() * step
+    } else {
+        raw_target_cum.round_dp_with_strategy(8, RoundingStrategy::ToZero)
+    }
+    .min(pending.order.original_quantity.0);
+
+    let mut delta = (quantized_target_cum - pending.order.filled_quantity.0)
+        .max(Decimal::ZERO)
+        .min(remaining);
+    if delta <= Decimal::ZERO {
+        return Decimal::ZERO;
+    }
+
+    let min_notional = cfg.min_partial_fill_notional_usd.max(Decimal::ZERO);
+    let remaining_after = remaining - delta;
+    let snap_to_full = remaining_after > Decimal::ZERO
+        && (qty_step.is_some_and(|step| remaining_after < step)
+            || (min_notional > Decimal::ZERO && remaining_after * limit_px.0 < min_notional));
+    if snap_to_full {
+        delta = remaining;
+    }
+
+    if delta < remaining && min_notional > Decimal::ZERO && delta * limit_px.0 < min_notional {
+        return Decimal::ZERO;
+    }
+
+    delta.normalize()
+}
+
 fn match_trade_print(
     state: &mut PaperState,
     trade: &ports::Trade,
@@ -860,6 +1254,8 @@ fn match_trade_print(
         .collect();
     order_ids.sort_unstable_by_key(|(ordinal, _)| *ordinal);
 
+    let trade_notional_usd = (trade.price.0 * trade.quantity.0).max(Decimal::ZERO);
+
     for (_, id) in order_ids {
         let Some(pending) = state.orders.get(&id).cloned() else {
             continue;
@@ -876,13 +1272,24 @@ fn match_trade_print(
         if !traded_through {
             continue;
         }
-        let requested_qty = pending.order.remaining_quantity;
+
+        let cum_trade_through_notional_usd =
+            pending.cum_trade_through_notional_usd + trade_notional_usd;
+        let desired_qty =
+            compute_partial_fill_delta(&pending, cfg, limit_px, cum_trade_through_notional_usd);
+        if desired_qty <= Decimal::ZERO {
+            if let Some(entry) = state.orders.get_mut(&id) {
+                entry.cum_trade_through_notional_usd = cum_trade_through_notional_usd;
+            }
+            continue;
+        }
+
         let (qty, clamped) = if pending.reduce_only {
             let allowed = reduce_only_allowed_qty(
                 &state.positions,
                 &pending.order.symbol,
                 pending.order.side,
-                requested_qty.0,
+                desired_qty,
             );
             if allowed <= Decimal::ZERO {
                 let mut permits = reserve_events(ctx.sender, ctx.dropped, 1)?;
@@ -895,18 +1302,28 @@ fn match_trade_print(
                 });
                 continue;
             }
-            (Quantity(allowed), allowed < requested_qty.0)
+            (Quantity(allowed), allowed < desired_qty)
         } else {
-            (requested_qty, false)
+            (Quantity(desired_qty), false)
         };
+
+        let new_filled_qty = (pending.order.filled_quantity.0 + qty.0).normalize();
+        let new_remaining_qty = (pending.order.remaining_quantity.0 - qty.0)
+            .max(Decimal::ZERO)
+            .normalize();
+        let completed = !clamped && new_remaining_qty <= Decimal::ZERO;
+        let is_partial = !completed && !clamped;
+
         let notional = limit_px.0 * qty.0;
+        let new_filled_notional = pending.filled_notional + notional;
         let fee = compute_fee_usd(notional, cfg.maker_fee_bps);
         let fill_id = format!(
             "sim_fill_{}_{}",
             ctx.venue.as_str(),
             ctx.counter.fetch_add(1, Ordering::Relaxed)
         );
-        let event_count = 2 + usize::from(fee > Decimal::ZERO);
+        let has_terminal = completed || clamped;
+        let event_count = 1 + usize::from(fee > Decimal::ZERO) + usize::from(has_terminal);
         let permits = reserve_events(ctx.sender, ctx.dropped, event_count)?;
         let mut events = Vec::with_capacity(event_count);
         events.push(ExecutionEvent::Fill {
@@ -929,11 +1346,12 @@ fn match_trade_print(
                 order_id: id.clone(),
                 timestamp: now,
             });
-        } else {
+        } else if completed {
+            let final_price = Price(new_filled_notional / new_filled_qty);
             events.push(ExecutionEvent::OrderCompleted {
                 order_id: id.clone(),
-                final_price: limit_px,
-                total_filled: qty,
+                final_price,
+                total_filled: Quantity(new_filled_qty),
                 timestamp: now,
             });
         }
@@ -943,7 +1361,26 @@ fn match_trade_print(
             pending.order.side,
             qty.0,
         );
-        state.orders.remove(&id);
+        if pending.cancel_effective_at.is_some() {
+            ctx.telemetry
+                .cancel_race_fill_count
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        if is_partial {
+            ctx.telemetry
+                .partial_fill_count
+                .fetch_add(1, Ordering::Relaxed);
+            if let Some(entry) = state.orders.get_mut(&id) {
+                entry.order.filled_quantity = Quantity(new_filled_qty);
+                entry.order.remaining_quantity = Quantity(new_remaining_qty);
+                entry.order.status = OrderStatus::PartiallyFilled;
+                entry.order.updated_at = now;
+                entry.filled_notional = new_filled_notional;
+                entry.cum_trade_through_notional_usd = cum_trade_through_notional_usd;
+            }
+        } else {
+            state.orders.remove(&id);
+        }
         for (permit, event) in permits.zip(events) {
             permit.send(event);
         }
@@ -1054,6 +1491,25 @@ impl SimulatedExecutionClient {
                     timestamp: now,
                 });
             }
+            let now_inst = Instant::now();
+            let extra_burst_ms = self.trade_through.as_ref().map_or(0, |cfg| {
+                state.compute_burst_extra_delay_ms(&intent.symbol, cfg, now_inst)
+            });
+            if extra_burst_ms > 0 {
+                self.telemetry
+                    .burst_latency_applied_count
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            let total_fill_delay_ms = self.fill_delay_ms.saturating_add(extra_burst_ms);
+            let queue_ahead_usd = self.trade_through.as_ref().map_or(Decimal::ZERO, |cfg| {
+                if reduce_only {
+                    cfg.tp_queue_ahead_usd
+                        .unwrap_or_else(|| cfg.fill_model.default_queue_ahead_usd())
+                        .max(Decimal::ZERO)
+                } else {
+                    cfg.fill_model.default_queue_ahead_usd()
+                }
+            });
             state.books.entry(intent.symbol.clone()).or_default();
             state.orders.insert(
                 id.clone(),
@@ -1079,10 +1535,13 @@ impl SimulatedExecutionClient {
                     tif: intent.time_in_force,
                     reduce_only,
                     ordinal,
-                    eligible_at: Instant::now() + Duration::from_millis(self.fill_delay_ms),
+                    eligible_at: now_inst + Duration::from_millis(total_fill_delay_ms),
                     activated: !trade_through_mode,
                     cancel_effective_at: None,
                     filled_notional: Decimal::ZERO,
+                    cum_trade_through_notional_usd: Decimal::ZERO,
+                    queue_ahead_usd,
+                    missed_touch_recorded: false,
                 },
             );
             for (permit, event) in permits.zip(events) {
@@ -1120,12 +1579,25 @@ impl ExecutionClient for SimulatedExecutionClient {
     async fn cancel_order(&mut self, id: &OrderId) -> HftResult<()> {
         let mut state = self.state.lock().await;
         if let Some(cfg) = &self.trade_through {
-            let pending = state
+            let symbol = state
                 .orders
-                .get_mut(id)
+                .get(id)
+                .map(|pending| pending.order.symbol.clone())
                 .ok_or_else(|| HftError::OrderNotFound(id.0.clone()))?;
-            if cfg.cancel_delay_ms > 0 {
-                let effective = Instant::now() + Duration::from_millis(cfg.cancel_delay_ms);
+            let now_inst = Instant::now();
+            let extra_burst_ms = state.compute_burst_extra_delay_ms(&symbol, cfg, now_inst);
+            if extra_burst_ms > 0 {
+                self.telemetry
+                    .burst_latency_applied_count
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            let total_cancel_delay_ms = cfg.cancel_delay_ms.saturating_add(extra_burst_ms);
+            if total_cancel_delay_ms > 0 {
+                let pending = state
+                    .orders
+                    .get_mut(id)
+                    .ok_or_else(|| HftError::OrderNotFound(id.0.clone()))?;
+                let effective = now_inst + Duration::from_millis(total_cancel_delay_ms);
                 pending.cancel_effective_at = Some(
                     pending
                         .cancel_effective_at
@@ -1137,7 +1609,16 @@ impl ExecutionClient for SimulatedExecutionClient {
             return Err(HftError::OrderNotFound(id.0.clone()));
         }
         let mut permits = self.reserve_events(1)?;
-        state.orders.remove(id);
+        if let Some(removed) = state.orders.remove(id) {
+            if removed.cum_trade_through_notional_usd > Decimal::ZERO
+                && removed.order.filled_quantity.0 == Decimal::ZERO
+                && !removed.missed_touch_recorded
+            {
+                self.telemetry
+                    .missed_touch_queue_count
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
         permits.next().unwrap().send(ExecutionEvent::OrderCanceled {
             order_id: id.clone(),
             timestamp: Self::current_timestamp(),
@@ -1152,6 +1633,15 @@ impl ExecutionClient for SimulatedExecutionClient {
         price: Option<Price>,
     ) -> HftResult<OrderId> {
         let mut state = self.state.lock().await;
+        let symbol = state
+            .orders
+            .get(id)
+            .map(|pending| pending.order.symbol.clone())
+            .ok_or_else(|| HftError::OrderNotFound(id.0.clone()))?;
+        let now_inst = Instant::now();
+        let extra_burst_ms = self.trade_through.as_ref().map_or(0, |cfg| {
+            state.compute_burst_extra_delay_ms(&symbol, cfg, now_inst)
+        });
         let pending = state
             .orders
             .get_mut(id)
@@ -1164,6 +1654,11 @@ impl ExecutionClient for SimulatedExecutionClient {
             ));
         }
         let mut permits = self.reserve_events(1)?;
+        if extra_burst_ms > 0 {
+            self.telemetry
+                .burst_latency_applied_count
+                .fetch_add(1, Ordering::Relaxed);
+        }
         if let Some(quantity) = quantity {
             pending.order.original_quantity = quantity;
             pending.order.remaining_quantity.0 = quantity.0 - pending.order.filled_quantity.0;
@@ -1172,7 +1667,8 @@ impl ExecutionClient for SimulatedExecutionClient {
             pending.order.price = Some(price);
         }
         pending.order.updated_at = Self::current_timestamp();
-        pending.eligible_at = Instant::now() + Duration::from_millis(self.fill_delay_ms);
+        pending.eligible_at =
+            now_inst + Duration::from_millis(self.fill_delay_ms.saturating_add(extra_burst_ms));
         pending.ordinal = self.id_counter.fetch_add(1, Ordering::Relaxed);
         permits.next().unwrap().send(ExecutionEvent::OrderModified {
             order_id: id.clone(),
@@ -1279,6 +1775,7 @@ mod tests {
                 sender: &client.events_tx,
                 dropped: &client.dropped_events,
                 counter: &client.id_counter,
+                telemetry: &client.telemetry,
             },
             Instant::now() + Duration::from_secs(60),
             hft_core::now_micros(),
@@ -1736,9 +2233,12 @@ mod tests {
         book.ask_prices.push(Price(Decimal::from(ask)).into());
         book.ask_quantities.push(Quantity(Decimal::from(10)).into());
         MarketView {
-            orderbooks: [(VenueSymbol::new(VenueId::BYBIT_LINEAR, symbol), Arc::new(book))]
-                .into_iter()
-                .collect(),
+            orderbooks: [(
+                VenueSymbol::new(VenueId::BYBIT_LINEAR, symbol),
+                Arc::new(book),
+            )]
+            .into_iter()
+            .collect(),
             arbitrage_opportunities: vec![],
             timestamp: received_at,
             version: sequence,
@@ -1941,7 +2441,9 @@ mod tests {
             .await
             .unwrap();
         let race_evs = events(&client).await;
-        assert!(race_evs.iter().any(|e| matches!(e, ExecutionEvent::Fill { order_id, .. } if *order_id == tp_id)));
+        assert!(race_evs
+            .iter()
+            .any(|e| matches!(e, ExecutionEvent::Fill { order_id, .. } if *order_id == tp_id)));
         assert!(client.list_open_orders().await.unwrap().is_empty());
 
         // Second order canceled and NOT traded through before +260ms -> cancels cleanly.
@@ -2069,37 +2571,52 @@ mod tests {
             .is_ok());
         client.connected.store(true, Ordering::Release);
 
-        let make_envelope = |side: Side, price: Decimal, qty: Decimal, tif: TimeInForce, reduce_only: bool| {
-            let mut lifecycle = ports::OrderIntentLifecycle::new(now, u64::MAX);
-            lifecycle.reduce_only = reduce_only;
-            lifecycle.max_latency_us = Some(60_000_000);
-            lifecycle.max_slippage_bps = Some(250);
-            lifecycle.max_order_notional = Some(Decimal::from(1_000));
-            lifecycle.max_order_quantity = Some(Decimal::from(100));
-            let ref_px = match side {
-                Side::Buy => Decimal::from(100),
-                Side::Sell => Decimal::from(99),
+        let make_envelope =
+            |side: Side, price: Decimal, qty: Decimal, tif: TimeInForce, reduce_only: bool| {
+                let mut lifecycle = ports::OrderIntentLifecycle::new(now, u64::MAX);
+                lifecycle.reduce_only = reduce_only;
+                lifecycle.max_latency_us = Some(60_000_000);
+                lifecycle.max_slippage_bps = Some(250);
+                lifecycle.max_order_notional = Some(Decimal::from(1_000));
+                lifecycle.max_order_quantity = Some(Decimal::from(100));
+                let ref_px = match side {
+                    Side::Buy => Decimal::from(100),
+                    Side::Sell => Decimal::from(99),
+                };
+                let mut env = ports::OrderIntentEnvelope::new(
+                    linear_intent(side, price, qty, tif),
+                    lifecycle,
+                );
+                env.price_reference = Some(ports::ExecutionPriceReference {
+                    venue: VenueId::BYBIT_LINEAR,
+                    symbol: Symbol::new("BTCUSDT"),
+                    side,
+                    price: Price(ref_px),
+                    book_sequence: 1,
+                    received_at: hft_core::LocalReceiveTimestamp::new(now),
+                });
+                env
             };
-            let mut env =
-                ports::OrderIntentEnvelope::new(linear_intent(side, price, qty, tif), lifecycle);
-            env.price_reference = Some(ports::ExecutionPriceReference {
-                venue: VenueId::BYBIT_LINEAR,
-                symbol: Symbol::new("BTCUSDT"),
-                side,
-                price: Price(ref_px),
-                book_sequence: 1,
-                received_at: hft_core::LocalReceiveTimestamp::new(now),
-            });
-            env
-        };
 
         // 1. Reduce-only SELL on flat simulated position must be rejected cleanly at placement.
-        let flat_ro = make_envelope(Side::Sell, Decimal::from(98), Decimal::from(2), TimeInForce::IOC, true);
+        let flat_ro = make_envelope(
+            Side::Sell,
+            Decimal::from(98),
+            Decimal::from(2),
+            TimeInForce::IOC,
+            true,
+        );
         assert!(client.place_order_envelope(&flat_ro).await.is_err());
 
         // 2. Fill a LONG 2.0 entry bid at 98.0 via strict trade-through at 97.99.
         let t0 = Instant::now();
-        let entry_env = make_envelope(Side::Buy, Decimal::from(98), Decimal::from(2), TimeInForce::PostOnly, false);
+        let entry_env = make_envelope(
+            Side::Buy,
+            Decimal::from(98),
+            Decimal::from(2),
+            TimeInForce::PostOnly,
+            false,
+        );
         client.place_order_envelope(&entry_env).await.unwrap();
         if let Some(task) = client.matcher.take() {
             task.abort();
@@ -2123,9 +2640,21 @@ mod tests {
         // 3. Place resting reduce-only TP SELL (qty=2 @ 100) AND simultaneously an in-flight
         //    reduce-only IOC SELL (qty=2 @ 97) simulating a cancel race before TP fills.
         let t1 = Instant::now();
-        let tp_env = make_envelope(Side::Sell, Decimal::from(100), Decimal::from(2), TimeInForce::PostOnly, true);
+        let tp_env = make_envelope(
+            Side::Sell,
+            Decimal::from(100),
+            Decimal::from(2),
+            TimeInForce::PostOnly,
+            true,
+        );
         let tp_id = client.place_order_envelope(&tp_env).await.unwrap();
-        let ioc_env = make_envelope(Side::Sell, Decimal::from(97), Decimal::from(2), TimeInForce::IOC, true);
+        let ioc_env = make_envelope(
+            Side::Sell,
+            Decimal::from(97),
+            Decimal::from(2),
+            TimeInForce::IOC,
+            true,
+        );
         let ioc_id = client.place_order_envelope(&ioc_env).await.unwrap();
         if let Some(task) = client.matcher.take() {
             task.abort();
@@ -2149,7 +2678,9 @@ mod tests {
             .await
             .unwrap();
         let tp_evs = events(&client).await;
-        assert!(tp_evs.iter().any(|e| matches!(e, ExecutionEvent::Fill { order_id, .. } if *order_id == tp_id)));
+        assert!(tp_evs
+            .iter()
+            .any(|e| matches!(e, ExecutionEvent::Fill { order_id, .. } if *order_id == tp_id)));
         assert_eq!(
             client.simulated_position(&Symbol::new("BTCUSDT")).await,
             Decimal::ZERO
@@ -2215,5 +2746,631 @@ mod tests {
             !client.is_matcher_running(),
             "matcher task must exit cleanly once event stream consumer is dropped"
         );
+    }
+
+    fn make_trade_with_qty_and_recv(
+        px: Decimal,
+        qty: Decimal,
+        exchange_ts_us: u64,
+        local_recv_us: u64,
+        id: &str,
+    ) -> ports::Trade {
+        ports::Trade {
+            symbol: Symbol::new("BTCUSDT"),
+            timestamp: exchange_ts_us,
+            price: Price(px),
+            quantity: Quantity(qty),
+            side: Side::Sell,
+            trade_id: id.to_string(),
+            source_venue: Some(VenueId::BYBIT_LINEAR),
+            timestamps: hft_core::MarketDataTimestamps {
+                exchange_event: Some(hft_core::ExchangeEventTimestamp::new(exchange_ts_us)),
+                exchange_trade: Some(hft_core::ExchangeTradeTimestamp::new(exchange_ts_us)),
+                local_receive: Some(hft_core::LocalReceiveTimestamp::new(local_recv_us)),
+            },
+            aggregate: None,
+        }
+    }
+
+    #[test]
+    fn trade_through_default_serde_is_backward_compatible_with_pr1488() {
+        let legacy_yaml = r#"
+fill_delay_ms: 250
+cancel_delay_ms: 250
+post_only_reject_on_cross: true
+strict_trade_through: true
+maker_fee_bps: "2.0"
+taker_fee_bps: "5.5"
+"#;
+        let parsed: TradeThroughPaperConfig =
+            serde_yaml::from_str(legacy_yaml).expect("legacy yaml must parse");
+        assert_eq!(parsed, TradeThroughPaperConfig::default());
+        assert_eq!(parsed.fill_model, TradeThroughFillModel::Binary);
+        assert_eq!(parsed.tp_queue_ahead_usd, None);
+        assert_eq!(parsed.min_partial_fill_notional_usd, Decimal::ZERO);
+        assert!(parsed.symbol_qty_steps.is_empty());
+        assert_eq!(parsed.burst_extra_delay_ms, 0);
+        assert_eq!(parsed.burst_trade_rate_per_sec, 0);
+        assert_eq!(parsed.burst_feed_lag_threshold_ms, 0);
+        assert_eq!(parsed.feed_lag_delay_multiplier, 0.0);
+
+        // Guard constructors clamp negative queue and zero power safely.
+        assert_eq!(
+            TradeThroughFillModel::fifo_partial(Decimal::from(-100)),
+            TradeThroughFillModel::FifoPartial {
+                queue_ahead_usd: Decimal::ZERO
+            }
+        );
+        assert_eq!(
+            TradeThroughFillModel::power_prob_partial(Decimal::from(-50), 0),
+            TradeThroughFillModel::PowerProbPartial {
+                queue_ahead_usd: Decimal::ZERO,
+                power: 1
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn fifo_partial_quantizes_snaps_dust_fixes_cumulative_completed_and_records_missed_touch()
+    {
+        let mut qty_steps = HashMap::new();
+        qty_steps.insert(Symbol::new("BTCUSDT"), Decimal::new(1, 2)); // 0.01
+        let cfg = TradeThroughPaperConfig {
+            fill_delay_ms: 100,
+            cancel_delay_ms: 100,
+            fill_model: TradeThroughFillModel::fifo_partial(Decimal::from(5_000)),
+            min_partial_fill_notional_usd: Decimal::from(5),
+            symbol_qty_steps: qty_steps,
+            ..Default::default()
+        };
+        let mut client =
+            SimulatedExecutionClient::with_trade_through_paper(VenueId::BYBIT_LINEAR, cfg);
+        let now = hft_core::now_micros();
+        let view = linear_book_view(101, 102, 1, now);
+        assert!(client
+            .market_binding()
+            .set(Arc::new(snapshot::ArcSwapPublisher::new(view.clone())))
+            .is_ok());
+        client.connected.store(true, Ordering::Release);
+
+        // Order 1: BUY 1.0 @ 100.
+        let t0 = Instant::now();
+        let o1 = client
+            .place_order(linear_intent(
+                Side::Buy,
+                Decimal::from(100),
+                Decimal::ONE,
+                TimeInForce::PostOnly,
+            ))
+            .await
+            .unwrap();
+        if let Some(task) = client.matcher.take() {
+            task.abort();
+        }
+        events(&client).await;
+
+        // Print 1: $4,000 <= $5,000 queue ahead -> activates OrderAck, zero fill.
+        client
+            .process_trade_at(
+                &make_trade_with_qty_and_recv(
+                    Decimal::from(99),
+                    Decimal::from(40),
+                    now + 150_000,
+                    now + 150_000,
+                    "p1",
+                ),
+                &view,
+                t0 + Duration::from_millis(150),
+                now + 150_000,
+            )
+            .await
+            .unwrap();
+        let evs1 = events(&client).await;
+        assert!(matches!(evs1.as_slice(), [ExecutionEvent::OrderAck { .. }]));
+
+        // Print 2: $1,060 -> cum = $5,020 (excess = $20 -> 0.20 BTC) -> partial fill WITHOUT OrderCompleted!
+        // Note: 99 * 40 = 3960; need 1060 / 99 = 10.707... Use px=100-1=99? Let's use exact $1,060: px=50? No, use px=99, qty=10.72 -> 1061.28; cum = 5021.28 -> excess = 21.28 -> 0.21!
+        client
+            .process_trade_at(
+                &make_trade_with_qty_and_recv(
+                    Decimal::from(99),
+                    Decimal::new(1072, 2),
+                    now + 200_000,
+                    now + 200_000,
+                    "p2",
+                ),
+                &view,
+                t0 + Duration::from_millis(200),
+                now + 200_000,
+            )
+            .await
+            .unwrap();
+        let evs2 = events(&client).await;
+        assert_eq!(
+            evs2.len(),
+            2,
+            "partial fill must emit [Fill, FeeCharged] only"
+        );
+        assert!(matches!(
+            &evs2[0],
+            ExecutionEvent::Fill { order_id, price, quantity, .. }
+            if *order_id == o1 && price.0 == Decimal::from(100) && quantity.0 == Decimal::new(21, 2)
+        ));
+        assert!(matches!(&evs2[1], ExecutionEvent::FeeCharged { .. }));
+        assert_eq!(client.telemetry_snapshot().partial_fill_count, 1);
+        let open = client.list_open_orders().await.unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].status, OrderStatus::PartiallyFilled);
+        assert_eq!(open[0].remaining_quantity.0, Decimal::new(79, 2));
+
+        // Print 3: add $75 -> cum = $5,096.28 -> excess = $96.28 -> raw 0.96 -> remaining_after = 0.04 ($4 < $5 min_notional!)
+        // Must snap to full remaining 0.79 and emit OrderCompleted with CUMULATIVE total_filled = 1.0!
+        client
+            .process_trade_at(
+                &make_trade_with_qty_and_recv(
+                    Decimal::from(75),
+                    Decimal::ONE,
+                    now + 250_000,
+                    now + 250_000,
+                    "p3",
+                ),
+                &view,
+                t0 + Duration::from_millis(250),
+                now + 250_000,
+            )
+            .await
+            .unwrap();
+        let evs3 = events(&client).await;
+        assert_eq!(evs3.len(), 3);
+        assert!(matches!(
+            &evs3[0],
+            ExecutionEvent::Fill { quantity, .. } if quantity.0 == Decimal::new(79, 2)
+        ));
+        assert!(matches!(
+            &evs3[2],
+            ExecutionEvent::OrderCompleted { final_price, total_filled, .. }
+            if final_price.0 == Decimal::from(100) && total_filled.0 == Decimal::ONE
+        ));
+        assert!(client.list_open_orders().await.unwrap().is_empty());
+
+        // Order 2: BUY 1.0 @ 95 -> trade through $3,000 (< $5,000 queue) -> cancel -> missed_touch_queue_count == 1!
+        let t1 = Instant::now();
+        let o2 = client
+            .place_order(linear_intent(
+                Side::Buy,
+                Decimal::from(95),
+                Decimal::ONE,
+                TimeInForce::PostOnly,
+            ))
+            .await
+            .unwrap();
+        if let Some(task) = client.matcher.take() {
+            task.abort();
+        }
+        events(&client).await;
+        client
+            .process_trade_at(
+                &make_trade_with_qty_and_recv(
+                    Decimal::from(94),
+                    Decimal::from(30),
+                    now + 400_000,
+                    now + 400_000,
+                    "p4",
+                ),
+                &view,
+                t1 + Duration::from_millis(150),
+                now + 400_000,
+            )
+            .await
+            .unwrap();
+        events(&client).await;
+        let t_c = Instant::now();
+        client.cancel_order(&o2).await.unwrap();
+        client
+            .tick_at(&view, t_c + Duration::from_millis(150), now + 600_000)
+            .await
+            .unwrap();
+        let cancel_evs = events(&client).await;
+        assert!(matches!(
+            cancel_evs.as_slice(),
+            [ExecutionEvent::OrderCanceled { order_id, .. }] if *order_id == o2
+        ));
+        assert_eq!(client.telemetry_snapshot().missed_touch_queue_count, 1);
+    }
+
+    #[tokio::test]
+    async fn power_prob_partial_respects_tp_queue_cancel_race_and_telemetry_counters() {
+        let mut qty_steps = HashMap::new();
+        qty_steps.insert(Symbol::new("BTCUSDT"), Decimal::new(1, 1)); // 0.1
+        let cfg = TradeThroughPaperConfig {
+            fill_delay_ms: 100,
+            cancel_delay_ms: 250,
+            fill_model: TradeThroughFillModel::rsi_r11_power_prob(),
+            tp_queue_ahead_usd: Some(Decimal::from(10_000)),
+            min_partial_fill_notional_usd: Decimal::from(5),
+            symbol_qty_steps: qty_steps,
+            ..Default::default()
+        };
+        let mut client =
+            SimulatedExecutionClient::with_trade_through_paper(VenueId::BYBIT_LINEAR, cfg);
+        let now = hft_core::now_micros();
+        let view = linear_book_view(100, 101, 1, now);
+        assert!(client
+            .market_binding()
+            .set(Arc::new(snapshot::ArcSwapPublisher::new(view.clone())))
+            .is_ok());
+        client.connected.store(true, Ordering::Release);
+
+        // 1. PostOnly cross increments post_only_reject_count.
+        let t0 = Instant::now();
+        let _bad = client
+            .place_order(linear_intent(
+                Side::Buy,
+                Decimal::from(101),
+                Decimal::ONE,
+                TimeInForce::PostOnly,
+            ))
+            .await
+            .unwrap();
+        if let Some(task) = client.matcher.take() {
+            task.abort();
+        }
+        events(&client).await;
+        client
+            .tick_at(&view, t0 + Duration::from_millis(150), now + 150_000)
+            .await
+            .unwrap();
+        events(&client).await;
+        assert_eq!(client.telemetry_snapshot().post_only_reject_count, 1);
+
+        // 2. Entry BUY 1.0 @ 98 (Q = $5,000, power = 2):
+        //    V = $2,500 -> (2500 / 7500)^2 = 0.1111 -> quantized 0.1 partial fill!
+        //    Then cancel order -> during 250ms cancel race, V += $5,000 (cum = $7,500, frac = 0.36 -> 0.3, delta = 0.2)!
+        //    Then cancel_effective_at -> OrderCanceled for remaining 0.7!
+        let t1 = Instant::now();
+        let bid = client
+            .place_order(linear_intent(
+                Side::Buy,
+                Decimal::from(98),
+                Decimal::ONE,
+                TimeInForce::PostOnly,
+            ))
+            .await
+            .unwrap();
+        if let Some(task) = client.matcher.take() {
+            task.abort();
+        }
+        events(&client).await;
+        client
+            .process_trade_at(
+                &make_trade_with_qty_and_recv(
+                    Decimal::from(95),
+                    Decimal::from(27), // $2,565 -> frac = (2565/7565)^2 = 0.1149 -> 0.1
+                    now + 300_000,
+                    now + 300_000,
+                    "pp-1",
+                ),
+                &view,
+                t1 + Duration::from_millis(150),
+                now + 300_000,
+            )
+            .await
+            .unwrap();
+        let evs1 = events(&client).await;
+        assert!(evs1.iter().any(|e| matches!(
+            e,
+            ExecutionEvent::Fill { quantity, .. } if quantity.0 == Decimal::new(1, 1)
+        )));
+
+        let t_cancel = Instant::now();
+        client.cancel_order(&bid).await.unwrap();
+        client
+            .process_trade_at(
+                &make_trade_with_qty_and_recv(
+                    Decimal::from(95),
+                    Decimal::from(53), // +$5,035 -> cum = $7,600 -> frac = (7600/12600)^2 = 0.3638 -> 0.3, delta = 0.2!
+                    now + 400_000,
+                    now + 400_000,
+                    "pp-race",
+                ),
+                &view,
+                t_cancel + Duration::from_millis(100),
+                now + 400_000,
+            )
+            .await
+            .unwrap();
+        let race_evs = events(&client).await;
+        assert!(race_evs.iter().any(|e| matches!(
+            e,
+            ExecutionEvent::Fill { quantity, .. } if quantity.0 == Decimal::new(2, 1)
+        )));
+        assert_eq!(client.telemetry_snapshot().cancel_race_fill_count, 1);
+        assert_eq!(client.telemetry_snapshot().partial_fill_count, 2);
+
+        client
+            .tick_at(&view, t_cancel + Duration::from_millis(300), now + 600_000)
+            .await
+            .unwrap();
+        let cancel_evs = events(&client).await;
+        assert!(matches!(
+            cancel_evs.as_slice(),
+            [ExecutionEvent::OrderCanceled { order_id, .. }] if *order_id == bid
+        ));
+        assert_eq!(
+            client.simulated_position(&Symbol::new("BTCUSDT")).await,
+            Decimal::new(3, 1)
+        );
+
+        // 3. Reduce-only TP SELL 0.3 @ 105 uses tp_queue_ahead_usd = $10,000 (not $5,000):
+        //    V = $5,000 -> under Q=$10k: (5000/15000)^2 = 0.1111 -> 0.3 * 0.1111 = 0.033 -> floored to 0.1 step = 0.0 (no fill!)
+        //    (Under Q=$5k it would have been 0.25 -> 0.075, and at V=$10,000: Q=$10k gives 0.25*0.3=0.075 -> 0, whereas Q=$5k would fill 0.1!)
+        let mut lifecycle = ports::OrderIntentLifecycle::new(now, u64::MAX);
+        lifecycle.reduce_only = true;
+        lifecycle.max_latency_us = Some(60_000_000);
+        lifecycle.max_slippage_bps = Some(250);
+        lifecycle.max_order_notional = Some(Decimal::from(1_000));
+        lifecycle.max_order_quantity = Some(Decimal::from(100));
+        let mut tp_env = ports::OrderIntentEnvelope::new(
+            linear_intent(
+                Side::Sell,
+                Decimal::from(105),
+                Decimal::new(3, 1),
+                TimeInForce::PostOnly,
+            ),
+            lifecycle,
+        );
+        tp_env.price_reference = Some(ports::ExecutionPriceReference {
+            venue: VenueId::BYBIT_LINEAR,
+            symbol: Symbol::new("BTCUSDT"),
+            side: Side::Sell,
+            price: Price(Decimal::from(100)),
+            book_sequence: 1,
+            received_at: hft_core::LocalReceiveTimestamp::new(now),
+        });
+        let t_tp = Instant::now();
+        let _tp = client.place_order_envelope(&tp_env).await.unwrap();
+        if let Some(task) = client.matcher.take() {
+            task.abort();
+        }
+        events(&client).await;
+        client
+            .process_trade_at(
+                &make_trade_with_qty_and_recv(
+                    Decimal::from(106),
+                    Decimal::from(94), // $9,964 -> under Q=$10k: (9964/19964)^2 = 0.249 -> 0.0747 -> 0.0 (vs Q=$5k: 0.443 -> 0.1!)
+                    now + 750_000,
+                    now + 750_000,
+                    "tp-1",
+                ),
+                &view,
+                t_tp + Duration::from_millis(150),
+                now + 750_000,
+            )
+            .await
+            .unwrap();
+        let tp_evs = events(&client).await;
+        assert!(
+            matches!(tp_evs.as_slice(), [ExecutionEvent::OrderAck { .. }]),
+            "tp_queue_ahead_usd=$10k must require higher trade-through volume than entry Q=$5k"
+        );
+    }
+
+    #[tokio::test]
+    async fn burst_latency_monotonic_rate_and_skew_proof_rolling_min_lag() {
+        // Subcase A: Monotonic 1s trade-rate burst applies symmetrically to place, cancel, modify.
+        let cfg_rate = TradeThroughPaperConfig {
+            fill_delay_ms: 250,
+            cancel_delay_ms: 250,
+            burst_extra_delay_ms: 500,
+            burst_trade_rate_per_sec: 5,
+            ..Default::default()
+        };
+        let mut client =
+            SimulatedExecutionClient::with_trade_through_paper(VenueId::BYBIT_LINEAR, cfg_rate);
+        let now = hft_core::now_micros();
+        let view = linear_book_view(100, 101, 1, now);
+        assert!(client
+            .market_binding()
+            .set(Arc::new(snapshot::ArcSwapPublisher::new(view.clone())))
+            .is_ok());
+        client.connected.store(true, Ordering::Release);
+
+        let t0 = Instant::now();
+        for i in 0..4u64 {
+            client
+                .process_trade_at(
+                    &make_trade_with_qty_and_recv(
+                        Decimal::from(100),
+                        Decimal::ONE,
+                        now + i * 10_000,
+                        now + i * 10_000,
+                        &format!("r-{i}"),
+                    ),
+                    &view,
+                    t0 + Duration::from_millis(i * 10),
+                    now + i * 10_000,
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            client
+                .burst_extra_delay_ms_at(&Symbol::new("BTCUSDT"), t0 + Duration::from_millis(50))
+                .await,
+            0
+        );
+        // 5th trade within 1s crosses threshold -> +500ms!
+        client
+            .process_trade_at(
+                &make_trade_with_qty_and_recv(
+                    Decimal::from(100),
+                    Decimal::ONE,
+                    now + 50_000,
+                    now + 50_000,
+                    "r-4",
+                ),
+                &view,
+                t0 + Duration::from_millis(50),
+                now + 50_000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            client
+                .burst_extra_delay_ms_at(&Symbol::new("BTCUSDT"), t0 + Duration::from_millis(60))
+                .await,
+            500
+        );
+        // Expires cleanly after 1s monotonic window.
+        assert_eq!(
+            client
+                .burst_extra_delay_ms_at(&Symbol::new("BTCUSDT"), t0 + Duration::from_millis(1_100))
+                .await,
+            0
+        );
+
+        // Re-arm burst at Instant::now() and verify place_order + modify_order + cancel_order apply +500ms (= 750ms total)!
+        let t_burst = Instant::now();
+        for i in 0..5u64 {
+            client
+                .process_trade_at(
+                    &make_trade_with_qty_and_recv(
+                        Decimal::from(100),
+                        Decimal::ONE,
+                        now + 100_000 + i * 1_000,
+                        now + 100_000 + i * 1_000,
+                        &format!("rb-{i}"),
+                    ),
+                    &view,
+                    t_burst,
+                    now + 100_000 + i * 1_000,
+                )
+                .await
+                .unwrap();
+        }
+        let oid = client
+            .place_order(linear_intent(
+                Side::Buy,
+                Decimal::from(98),
+                Decimal::ONE,
+                TimeInForce::PostOnly,
+            ))
+            .await
+            .unwrap();
+        if let Some(task) = client.matcher.take() {
+            task.abort();
+        }
+        events(&client).await;
+        // At +300ms (past 250ms base, before 750ms burst): MUST NOT activate yet!
+        client
+            .tick_at(&view, t_burst + Duration::from_millis(300), now + 400_000)
+            .await
+            .unwrap();
+        assert!(events(&client).await.is_empty());
+        // At +800ms (past 750ms burst): activates!
+        client
+            .tick_at(&view, t_burst + Duration::from_millis(800), now + 900_000)
+            .await
+            .unwrap();
+        assert!(matches!(
+            events(&client).await.as_slice(),
+            [ExecutionEvent::OrderAck { .. }]
+        ));
+        client
+            .modify_order(&oid, None, Some(Price(Decimal::from(97))))
+            .await
+            .unwrap();
+        events(&client).await;
+        client.cancel_order(&oid).await.unwrap();
+        // Cancel at +300ms: MUST NOT finalize yet (needs 750ms)!
+        client
+            .tick_at(&view, t_burst + Duration::from_millis(300), now + 1_200_000)
+            .await
+            .unwrap();
+        assert!(events(&client).await.is_empty());
+        // Cancel at +850ms: finalizes!
+        client
+            .tick_at(&view, t_burst + Duration::from_millis(850), now + 1_750_000)
+            .await
+            .unwrap();
+        assert!(matches!(
+            events(&client).await.as_slice(),
+            [ExecutionEvent::OrderCanceled { .. }]
+        ));
+        assert_eq!(client.telemetry_snapshot().burst_latency_applied_count, 3);
+
+        // Subcase B: Clock-skew proof rolling-min lag trigger (+150ms positive & -150ms negative skew!).
+        for skew_ms in [150_i64, -150_i64] {
+            let cfg_lag = TradeThroughPaperConfig {
+                burst_extra_delay_ms: 400,
+                burst_feed_lag_threshold_ms: 100,
+                feed_lag_delay_multiplier: 2.0,
+                max_burst_extra_delay_ms: 700,
+                ..Default::default()
+            };
+            let lag_client =
+                SimulatedExecutionClient::with_trade_through_paper(VenueId::BYBIT_LINEAR, cfg_lag);
+            let t_lag = Instant::now();
+            let base_exch_us: i64 = 1_765_152_000_000_000;
+            // Calm market (20ms true RTT + host skew): baseline learns (20 + skew_ms), excess_lag == 0 -> NO false trigger!
+            for i in 0..5_i64 {
+                let exch = (base_exch_us + i * 100_000) as u64;
+                let local = (base_exch_us + i * 100_000 + (20 + skew_ms) * 1_000) as u64;
+                lag_client
+                    .process_trade_at(
+                        &make_trade_with_qty_and_recv(
+                            Decimal::from(100),
+                            Decimal::ONE,
+                            exch,
+                            local,
+                            &format!("calm-{skew_ms}-{i}"),
+                        ),
+                        &view,
+                        t_lag + Duration::from_millis((i as u64) * 100),
+                        local,
+                    )
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(
+                lag_client
+                    .burst_extra_delay_ms_at(
+                        &Symbol::new("BTCUSDT"),
+                        t_lag + Duration::from_millis(450)
+                    )
+                    .await,
+                0,
+                "constant host clock skew ({skew_ms}ms) must never false-trigger burst mode"
+            );
+
+            // Real +200ms exchange feed-lag spike: excess_lag == 200ms -> 400 + 2.0*200 = 800ms, clamped to max=700ms!
+            let spike_exch = (base_exch_us + 500_000) as u64;
+            let spike_local = (base_exch_us + 500_000 + (220 + skew_ms) * 1_000) as u64;
+            lag_client
+                .process_trade_at(
+                    &make_trade_with_qty_and_recv(
+                        Decimal::from(100),
+                        Decimal::ONE,
+                        spike_exch,
+                        spike_local,
+                        &format!("spike-{skew_ms}"),
+                    ),
+                    &view,
+                    t_lag + Duration::from_millis(500),
+                    spike_local,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                lag_client
+                    .burst_extra_delay_ms_at(
+                        &Symbol::new("BTCUSDT"),
+                        t_lag + Duration::from_millis(550)
+                    )
+                    .await,
+                700,
+                "real +200ms excess feed lag must trigger under {skew_ms}ms skew and clamp to max_burst_extra_delay_ms"
+            );
+        }
     }
 }

@@ -9,7 +9,7 @@ use governance::{
     verify_envelope, AllowedIntentType, ApprovalClass, GovernanceError, RuntimeApprovalEvidence,
     RuntimeEnvelopePolicy, SignedDeploymentEnvelope, VerifiedDeploymentEnvelope,
 };
-use rust_decimal::prelude::ToPrimitive;
+use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -822,20 +822,45 @@ fn gbdt_wick_execution_contract(
     );
     venue.data_config = Some(serde_yaml::Value::Mapping(data_map));
 
-    let trade_through = runtime::TradeThroughPaperConfig {
-        fill_delay_ms: strategy.fill_delay_ms,
-        cancel_delay_ms: strategy.cancel_delay_ms,
-        post_only_reject_on_cross: true,
-        strict_trade_through: true,
-        maker_fee_bps: non_negative_decimal("maker_fee_bps", strategy.maker_fee_bps)?,
-        taker_fee_bps: non_negative_decimal("taker_fee_bps", strategy.taker_fee_bps)?,
-    };
     let mut exec_map = venue
         .execution_config
         .as_ref()
         .and_then(serde_yaml::Value::as_mapping)
         .cloned()
         .unwrap_or_default();
+    let mut trade_through = match exec_map
+        .get(serde_yaml::Value::String("trade_through".to_string()))
+    {
+        Some(existing) => {
+            serde_yaml::from_value::<runtime::TradeThroughPaperConfig>(existing.clone())
+                .map_err(|error| format!("invalid venue execution_config.trade_through: {error}"))?
+        }
+        None => runtime::TradeThroughPaperConfig::default(),
+    };
+    // Bundle-governed baseline parameters remain authoritative; opt-in local stress parameters
+    // (fill_model, tp_queue_ahead_usd, min_partial_fill_notional_usd, burst_*, feed_lag_delay_multiplier,
+    // max_burst_extra_delay_ms) survive from local runtime YAML.
+    trade_through.fill_delay_ms = strategy.fill_delay_ms;
+    trade_through.cancel_delay_ms = strategy.cancel_delay_ms;
+    trade_through.post_only_reject_on_cross = true;
+    trade_through.strict_trade_through = true;
+    trade_through.maker_fee_bps = non_negative_decimal("maker_fee_bps", strategy.maker_fee_bps)?;
+    trade_through.taker_fee_bps = non_negative_decimal("taker_fee_bps", strategy.taker_fee_bps)?;
+    trade_through.symbol_qty_steps.clear();
+    for precision in &strategy.symbol_precisions {
+        let step = rust_decimal::Decimal::from_f64(precision.qty_step)
+            .filter(|d| *d > rust_decimal::Decimal::ZERO)
+            .map(|d| d.normalize())
+            .ok_or_else(|| {
+                format!(
+                    "deployment symbol_precisions.qty_step={} for {} must be positive and representable",
+                    precision.qty_step, precision.symbol
+                )
+            })?;
+        trade_through
+            .symbol_qty_steps
+            .insert(hft_core::Symbol::new(&precision.symbol), step);
+    }
     exec_map.insert(
         serde_yaml::Value::String("simulation_mode".to_string()),
         serde_yaml::Value::String("trade_through".to_string()),

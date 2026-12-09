@@ -35,7 +35,10 @@ pub use config_types::{
     StrategyRiskLimits, StrategyRiskOverride, StrategyType, SystemEngineConfig,
     TokenizedSecuritiesRiskConfig, TradingWindowConfig, VenueCapabilities, VenueConfig, VenueType,
 };
-pub use simulated_execution::{SimulatedExecutionClient, TradeThroughPaperConfig};
+pub use simulated_execution::{
+    SimulatedExecutionClient, SimulatedExecutionTelemetry, SimulatedExecutionTelemetrySnapshot,
+    TradeThroughFillModel, TradeThroughPaperConfig,
+};
 
 // ClickHouse 行結構已移至 system_builder::infra_exporters（feature = "clickhouse"）
 
@@ -204,9 +207,8 @@ impl SystemBuilder {
         config: TradeThroughPaperConfig,
         account: Option<hft_core::AccountId>,
     ) -> Self {
-        let client = simulated_execution::SimulatedExecutionClient::with_trade_through_paper(
-            venue, config,
-        );
+        let client =
+            simulated_execution::SimulatedExecutionClient::with_trade_through_paper(venue, config);
         self.simulated_market_bindings.push(client.market_binding());
         self.simulated_trade_bindings.push(client.trade_binding());
         self = self.register_execution_client_with_key(client, venue, account);
@@ -1043,8 +1045,10 @@ impl SystemRuntime {
                             if let Some(rest_url) = &cfg.rest {
                                 stream = stream.with_rest_url(rest_url.clone());
                             }
-                            if let Some(mapping) =
-                                cfg.data_config.as_ref().and_then(serde_yaml::Value::as_mapping)
+                            if let Some(mapping) = cfg
+                                .data_config
+                                .as_ref()
+                                .and_then(serde_yaml::Value::as_mapping)
                             {
                                 if let Some(depth) = mapping
                                     .get(serde_yaml::Value::String("depth_levels".into()))
