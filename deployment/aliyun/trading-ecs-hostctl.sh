@@ -229,12 +229,17 @@ verify_local_image() {
 install_user_slice_cpu_weight() {
   local dropin_path=${1:-${USER_SLICE_DROPIN_PATH:-$USER_SLICE_DROPIN_DEFAULT}}
   local dropin_dir=${dropin_path%/*}
+  local parent_dir=${dropin_dir%/*}
   local staging_src temporary
+  [[ -n $parent_dir ]] || parent_dir=/
   [[ $dropin_path == /* && $dropin_path == */user.slice.d/cpu-weight.conf \
-    && $dropin_path != *'/../'* && $dropin_path != *'/./'* ]] \
+    && $dropin_path != *//* && $dropin_path != *'/../'* && $dropin_path != *'/./'* ]] \
     || return 1
+  [[ ! -L $parent_dir && -d $parent_dir ]] || return 1
+  [[ $(canonical_directory "$parent_dir") == "$parent_dir" ]] || return 1
   [[ ! -L $dropin_dir && ! -L $dropin_path ]] || return 1
   [[ ! -e $dropin_dir || -d $dropin_dir ]] || return 1
+  [[ ! -e $dropin_path || -f $dropin_path ]] || return 1
   install -d -o root -g root -m 0755 "$dropin_dir" || return 1
   [[ $(canonical_directory "$dropin_dir") == "$dropin_dir" ]] || return 1
   staging_src=$(mktemp) || return 1

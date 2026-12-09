@@ -45,6 +45,9 @@ for unit in "${upload_units[@]}"; do
   assert_service_setting "$unit" IOSchedulingClass idle
 done
 
+assert_service_setting binance-lob-archiver-upload@.service Slice system.slice
+assert_service_setting binance-lob-archiver-rust-upload@.service Slice system.slice
+
 assert_service_setting binance-usdm-reference-upload.service CPUQuota 20%
 assert_service_setting binance-usdm-reference-upload.service CPUWeight 20
 assert_service_setting binance-usdm-reference-upload.service Nice 10
@@ -63,6 +66,7 @@ for unit in "${patrol_units[@]}"; do
   assert_service_setting "$unit" Nice 10
 done
 
+assert_service_setting binance-lob-archiver-recovery@.service Slice system.slice
 assert_service_setting binance-lob-archiver-recovery@.service CPUQuota 25%
 assert_service_setting binance-lob-archiver-recovery@.service CPUWeight 20
 assert_service_setting binance-lob-archiver-recovery@.service Nice 10

@@ -1637,17 +1637,32 @@ grep -Fq 'install_user_slice_cpu_weight' "$HOSTCTL"
     command mv "$@"
   }
   sync() { return 0; }
+  mkdir -p "$tmp_dir/etc-systemd"
   target_dropin=$tmp_dir/etc-systemd/user.slice.d/cpu-weight.conf
   install_user_slice_cpu_weight "$target_dropin"
   cmp "$USER_SLICE_DROPIN" "$target_dropin"
   [[ $(stat_mode "$target_dropin") == 444 ]]
   ! install_user_slice_cpu_weight "relative/user.slice.d/cpu-weight.conf"
   ! install_user_slice_cpu_weight "$tmp_dir/etc-systemd/../etc-systemd/user.slice.d/cpu-weight.conf"
+  ! install_user_slice_cpu_weight "$tmp_dir/missing-parent/user.slice.d/cpu-weight.conf"
+  [[ ! -e $tmp_dir/missing-parent ]]
+  double_slash_root=$tmp_dir/double-slash-parent
+  mkdir -p "$double_slash_root"
+  ! install_user_slice_cpu_weight "$double_slash_root//user.slice.d/cpu-weight.conf"
+  [[ ! -e $double_slash_root/user.slice.d ]]
   ! install_user_slice_cpu_weight "$tmp_dir/etc-systemd/user.slice.d/other.conf"
+  symlink_parent_root=$tmp_dir/symlink-slice-parent
+  mkdir -p "$symlink_parent_root/real"
+  ln -s "$symlink_parent_root/real" "$symlink_parent_root/link"
+  ! install_user_slice_cpu_weight "$symlink_parent_root/link/user.slice.d/cpu-weight.conf"
+  [[ ! -e $symlink_parent_root/real/user.slice.d ]]
   file_at_dir_root=$tmp_dir/file-at-slice-dir
   mkdir -p "$file_at_dir_root"
   : >"$file_at_dir_root/user.slice.d"
   ! install_user_slice_cpu_weight "$file_at_dir_root/user.slice.d/cpu-weight.conf"
+  dir_at_file_root=$tmp_dir/dir-at-slice-file
+  mkdir -p "$dir_at_file_root/user.slice.d/cpu-weight.conf"
+  ! install_user_slice_cpu_weight "$dir_at_file_root/user.slice.d/cpu-weight.conf"
   symlink_dir_root=$tmp_dir/symlink-slice-dir
   mkdir -p "$symlink_dir_root/real"
   ln -s "$symlink_dir_root/real" "$symlink_dir_root/user.slice.d"

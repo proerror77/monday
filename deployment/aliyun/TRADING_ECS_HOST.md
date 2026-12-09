@@ -236,17 +236,27 @@ of kernel CPU isolation (`isolcpus`, `nohz_full`, and `BUSY_POLL` are forbidden)
   slice, `binance-usdm-account-archiver.service`,
   `binance-usdm-reference-collector.service`, `bybit-options-archiver.service`,
   `polymarket-market-tape.service`, and `polymarket-reference-collector.service`).
-  `trading-ecs-runtime.sh` passes `--cpu-shares 26214` to `docker run`. On
-  cgroup v2, `--cpu-shares 26214` maps to `cpu.weight=1000` under linear `runc`
-  conversion (`1 + ((shares - 2) * 9999) / 262142`) and `cpu.weight=1394` under
-  quadratic `runc >= 1.3.2` conversion, while staying portable across Docker
-  `systemd` and `cgroupfs` cgroup drivers without widening the five-file control
-  archive.
+  `trading-ecs-runtime.sh` passes `--cpu-shares 26214` to `docker run` without
+  widening the five-file control archive. On cgroup v2, `--cpu-shares 26214`
+  maps to `cpu.weight=1000` under linear `runc` conversion
+  (`1 + ((shares - 2) * 9999) / 262142`) and `cpu.weight=1394` under quadratic
+  `runc >= 1.3.2` conversion. Cross-service Tier-1 priority against
+  `system.slice` uploaders requires Docker's default `systemd` cgroup driver,
+  where containers run in `/sys/fs/cgroup/system.slice/docker-<id>.scope` as
+  direct siblings of host units. Under `cgroupfs`, containers sit under
+  `/sys/fs/cgroup/docker/<id>` whose parent `/sys/fs/cgroup/docker` keeps the
+  root default weight `100` (competing 1:1 with `system.slice`). Verify
+  `docker info --format '{{.CgroupDriver}}'` prints `systemd` during host setup.
 - **Tier-2 (`CPUWeight=20`)**: all background uploaders, watchdogs, recovery
-  workers, health patrols, and interactive SSH/user sessions. Every background
-  uploader also sets `IOSchedulingClass=idle` (preserving existing `CPUQuota=`
-  and `Nice=10` limits) so `zstd` archive compression and upload traffic never
-  starve live WAL, audit, or feedback `sync_data`.
+  workers, health patrols, and interactive SSH/user sessions. Instantiated
+  Tier-2 template units (`binance-lob-archiver-upload@.service`,
+  `binance-lob-archiver-rust-upload@.service`, and
+  `binance-lob-archiver-recovery@.service`) set `Slice=system.slice` so systemd
+  places them directly in `system.slice` instead of implicit `CPUWeight=100`
+  per-template slices. Every background uploader also sets
+  `IOSchedulingClass=idle` (preserving existing `CPUQuota=` and `Nice=10`
+  limits) so `zstd` archive compression and upload traffic never starve live
+  WAL, audit, or feedback `sync_data`.
 - **Interactive SSH drop-in**: `deployment/aliyun/user.slice.d/cpu-weight.conf`
   sets `[Slice] CPUWeight=20` so SSH sessions and ad-hoc tools yield CPU to
   Tier-1 services under contention without locking out operators.
