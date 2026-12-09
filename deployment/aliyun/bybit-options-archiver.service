@@ -33,6 +33,7 @@ ProtectHome=true
 ReadWritePaths=/data/monday/spool/bybit-options
 RestrictAddressFamilies=AF_INET AF_INET6
 UMask=0027
+CPUWeight=1000
 CPUQuota=80%
 MemoryHigh=1G
 MemoryMax=1536M

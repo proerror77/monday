@@ -27,6 +27,7 @@ RestrictSUIDSGID=true
 ReadWritePaths=/data/monday/spool/binance-usdm-reference
 RestrictAddressFamilies=AF_INET AF_INET6
 UMask=0027
+CPUWeight=1000
 CPUQuota=40%
 MemoryHigh=256M
 MemoryMax=320M

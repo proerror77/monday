@@ -24,5 +24,6 @@ LockPersonality=true
 RestrictSUIDSGID=true
 ReadWritePaths=-/data/monday/spool/binance-lob-recovery -/data/monday/evidence/recoveries
 CPUQuota=25%
+CPUWeight=20
 MemoryHigh=512M
 MemoryMax=768M

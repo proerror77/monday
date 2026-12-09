@@ -1,3 +1,4 @@
 [Slice]
+CPUWeight=1000
 MemoryHigh=3072M
 MemoryMax=3584M

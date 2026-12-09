@@ -1058,6 +1058,7 @@ monday_unit_normalized() {
         'Service|RestrictSUIDSGID|true'
         'Service|ReadWritePaths|-/data/monday/spool/binance-lob-recovery -/data/monday/evidence/recoveries'
         'Service|CPUQuota|25%'
+        'Service|CPUWeight|20'
         'Service|MemoryHigh|512M'
         'Service|MemoryMax|768M'
       )
@@ -1112,6 +1113,7 @@ monday_unit_normalized() {
         'Service|RestrictSUIDSGID|true'
         'Service|StateDirectory|hft-collector'
         'Service|ReadWritePaths|/data/monday/spool/binance-lob -/data/monday/spool/binance-lob-recovery'
+        'Service|CPUWeight|1000'
         'Service|CPUQuota|80%'
         'Service|MemoryHigh|2048M'
         'Service|MemoryMax|2560M'
@@ -1145,7 +1147,9 @@ monday_unit_normalized() {
         'Service|StateDirectory|hft-collector'
         'Service|ReadWritePaths|/data/monday/spool/binance-lob'
         'Service|CPUQuota|50%'
+        'Service|CPUWeight|20'
         'Service|Nice|10'
+        'Service|IOSchedulingClass|idle'
         'Service|MemoryHigh|384M'
         'Service|MemoryMax|512M'
       ) ;;
@@ -1215,7 +1219,9 @@ monday_unit_normalized() {
         'Service|StateDirectory|hft-collector'
         'Service|ReadWritePaths|/data/monday/spool/binance-lob-rust-shadow'
         'Service|CPUQuota|50%'
+        'Service|CPUWeight|20'
         'Service|Nice|10'
+        'Service|IOSchedulingClass|idle'
         'Service|MemoryHigh|384M'
         'Service|MemoryMax|512M'
       )
@@ -1305,17 +1311,19 @@ monday_slice_normalized() {
       section=Slice
       continue
     fi
-    [[ $section == Slice && $line =~ ^(MemoryHigh|MemoryMax)=(.*)$ ]] || return 1
+    [[ $section == Slice && $line =~ ^(CPUWeight|MemoryHigh|MemoryMax)=(.*)$ ]] || return 1
     key=${BASH_REMATCH[1]}; value=${BASH_REMATCH[2]}
     [[ -n $value && -z ${seen[$key]+x} ]] || return 1
     case "$key" in
+      CPUWeight) [[ $value == 1000 ]] || return 1 ;;
       MemoryHigh) [[ $value == 3072M ]] || return 1 ;;
       MemoryMax) [[ $value == 3584M ]] || return 1 ;;
     esac
     seen[$key]=1
     normalized+="Slice|$key|$value"$'\n'
   done <"$file"
-  [[ $section == Slice && ${seen[MemoryHigh]:-0} == 1 && ${seen[MemoryMax]:-0} == 1 ]] || return 1
+  [[ $section == Slice && ${seen[CPUWeight]:-0} == 1 \
+    && ${seen[MemoryHigh]:-0} == 1 && ${seen[MemoryMax]:-0} == 1 ]] || return 1
   printf '%s' "$normalized"
 }
 
@@ -1451,6 +1459,7 @@ monday_verify_production_runtime_assets() {
   monday_unit_exact_line "$service" RestrictSUIDSGID true || return 1
   monday_unit_exact_line "$service" StateDirectory hft-collector || return 1
   monday_unit_exact_line "$service" ReadWritePaths '/data/monday/spool/binance-lob -/data/monday/spool/binance-lob-recovery' || return 1
+  monday_unit_exact_line "$service" CPUWeight 1000 || return 1
   monday_unit_exact_line "$service" CPUQuota '80%' || return 1
   monday_unit_exact_line "$service" MemoryHigh '2048M' || return 1
   monday_unit_exact_line "$service" MemoryMax '2560M' || return 1
@@ -1481,7 +1490,9 @@ monday_verify_production_runtime_assets() {
   monday_unit_exact_line "$upload" StateDirectory hft-collector || return 1
   monday_unit_exact_line "$upload" ReadWritePaths /data/monday/spool/binance-lob || return 1
   monday_unit_exact_line "$upload" CPUQuota '50%' || return 1
+  monday_unit_exact_line "$upload" CPUWeight 20 || return 1
   monday_unit_exact_line "$upload" Nice 10 || return 1
+  monday_unit_exact_line "$upload" IOSchedulingClass idle || return 1
   monday_unit_exact_line "$upload" MemoryHigh '384M' || return 1
   monday_unit_exact_line "$upload" MemoryMax '512M' || return 1
   monday_unit_exact_line "$upload" AssertPathIsMountPoint /data || return 1

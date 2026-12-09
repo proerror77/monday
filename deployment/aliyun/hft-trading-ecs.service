@@ -27,6 +27,7 @@ PrivateTmp=yes
 ProtectHome=yes
 ProtectSystem=strict
 ReadWritePaths=/run/monday /var/lib/monday /var/run/docker.sock
+CPUWeight=1000
 
 # Deliberately no [Install] section. The service is static and cannot start at
 # boot. A reviewed hostctl cutover is the only supported start path.
