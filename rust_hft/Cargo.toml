@@ -24,7 +24,6 @@ members = [
   "infra-services/core/grpc-server",
   "infra-services/core/metrics",
   "infra-services/core/secrets",
-  "market-core/binance-depth",
   "market-core/core",
   "market-core/engine",
   "market-core/engine-benches",
@@ -46,7 +45,6 @@ members = [
   "strategy-framework/strategies/formula",
   "strategy-framework/strategies/gbdt_wick",
   "strategy-framework/strategies/probability_reversal",
-  "tools/binance-md",
   "tools/collector",
   "tools/foundry-seam",
 ]

@@ -762,7 +762,7 @@ assert_owning_packages "$preflight_and_rust" 'future-rust-tool'
 assert_flag "$preflight_and_rust" toolchain true
 
 owning_package_cases=(
-  'hft-binance-md|rust_hft/tools/binance-md/src/main.rs'
+  'hft-backtest|rust_hft/apps/backtest/src/lib.rs'
   'future-rust-tool|rust_hft/tools/future-rust-tool/src/lib.rs'
 )
 for owning_case in "${owning_package_cases[@]}"; do
@@ -787,11 +787,11 @@ for path in \
   grep -q '^jobs=.*ci/rust-hft-engine-fast-lane,' "$latency_output"
 done
 
-# Removing the engine dependency must not remove depth's actual 22-test gate.
+# Retired binance-depth and binance-md paths map to foundation and CI contract guards.
 "$script_dir/../../rust_hft/scripts/workspace-metadata.sh" >"$tmp_dir/depth-metadata.fixture"
-printf '%s\n' rust_hft/market-core/binance-depth/src/book_sync.rs >"$tmp_dir/depth-leaf.txt"
+printf '%s\n' rust_hft/market-core/binance-depth/src/book_sync.rs rust_hft/tools/binance-md/src/main.rs >"$tmp_dir/depth-leaf.txt"
 depth_output=$(run_case depth-leaf pull_request depth-leaf.txt "$tmp_dir/depth-metadata.fixture")
-grep -q '^jobs=.*ci/rust-hft-engine-fast-lane,' "$depth_output"
+assert_jobs "$depth_output" 'ci/research-foundation,ci/ci-contracts,ploy/commit-hygiene,ploy/safety-scans'
 
 printf '%s\n' \
   rust_hft/tools/collector/src/polymarket/reference.rs \

@@ -2383,35 +2383,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hft-binance-depth"
-version = "0.1.0"
-dependencies = [
- "criterion",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "hft-binance-md"
-version = "0.1.0"
-dependencies = [
- "clap",
- "futures-util",
- "hdrhistogram",
- "hft-binance-depth",
- "hft-core",
- "hft-data-adapter-binance",
- "rustls",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tokio-tungstenite 0.26.2",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "hft-cex-research-input"
 version = "0.1.0"
 dependencies = [
@@ -2437,14 +2408,11 @@ dependencies = [
  "fs4",
  "futures",
  "hex",
- "hft-binance-depth",
- "hft-cex-research-input",
  "hft-data",
  "hft-data-adapter-binance",
  "hft-data-adapter-polymarket",
  "hft-fs-safety",
  "hft-integration",
- "hft-research-manifest",
  "http 0.2.12",
  "libc",
  "polymarket-tape-contract",

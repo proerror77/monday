@@ -280,6 +280,8 @@ for path in "${paths[@]}"; do
     rust_hft/research-core/worker-contracts/*|\
     rust_hft/research-core/worker-io/*|\
     rust_hft/data-pipelines/cex-preparation/*|\
+    rust_hft/market-core/binance-depth/*|\
+    rust_hft/tools/binance-md/*|\
     deployment/aliyun/research/*)
       if git -C "$repo_root" ls-files --error-unmatch -- "$path" >/dev/null 2>&1; then
         printf 'retired Rust CEX offline research or DuckDB path remains tracked: %s\n' "$path" >&2
@@ -737,6 +739,7 @@ for path in "${paths[@]}"; do
     rust_hft/research-core/prepared-market-io/*|rust_hft/research-core/agent-contracts/*|\
     rust_hft/research-core/platform/*|rust_hft/research-core/worker-contracts/*|rust_hft/research-core/worker-io/*|\
     rust_hft/data-pipelines/cex-preparation/*|\
+    rust_hft/market-core/binance-depth/*|rust_hft/tools/binance-md/*|\
     rust_hft/rust-toolchain*|rust_hft/.cargo/*|\
     rust_hft/AGENTS.md|rust_hft/*/AGENTS.md|rust_hft/CLAUDE.md|rust_hft/*/CLAUDE.md)
       continue
@@ -868,7 +871,7 @@ if [[ $collector == true ]]; then control=true; fi
 if [[ $toolchain == true ]]; then select_job ci/rust; fi
 if [[ $image_collector == true ]]; then select_job ci/polymarket-evidence-compiler-image; fi
 select_job_if_affected ci/deployment-artifacts hft-live
-select_job_if_affected ci/rust-hft-engine-fast-lane hft-engine hft-binance-depth
+select_job_if_affected ci/rust-hft-engine-fast-lane hft-engine
 select_job_if_affected ci/research-foundation hft-data
 
 while IFS= read -r package; do
