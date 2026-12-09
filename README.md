@@ -10,15 +10,17 @@ This repository is locally production-gated for governed research plus signed **
 
 Legacy offline Rust research workspaces (`rust_hft/prediction-markets`,
 `rust_hft/alpha-harness`, `rust_hft/research-core/Cargo.toml`), bundled DuckDB
-(`libduckdb-sys`), and the paused PG/CH control-plane platform are retired.
+(`libduckdb-sys`), the paused PG/CH control-plane platform, and the legacy spot
+replay stack (`rust_hft/apps/backtest`, `rust_hft/research-core/{cex-input,manifest}`,
+`rust_hft/data-pipelines/core`, `parquet`) are retired.
 Ontology V2 lives in `proerror77/monday-foundry-solution` ([ADR-0005](docs/architecture/ADR-0005-foundry-ontology.md))
 and offline research uses Python/Rust workflows ([ADR-0006](docs/architecture/ADR-0006-python-allowed.md)).
 Monday connects across that boundary strictly through the external leaf crate
 `hft-foundry-seam` (`monday-export-manifests`, `monday-executor`,
-`monday-bundle-sign`) and deterministic replay (`hft-backtest`).
+`monday-bundle-sign`) and deterministic `Engine` + `SimulatedExecutionClient` replay.
 
 Cargo builds use one unified core workspace (`rust_hft/Cargo.toml` + `rust_hft/Cargo.lock`,
-46 crates, Rust 1.98.1), registered as `core` in the
+38 crates, Rust 1.98.1), registered as `core` in the
 [workspace registry](rust_hft/workspaces.json). Crate isolation and hot-path
 boundaries are enforced mechanically on per-package dependency trees by
 [test-rust-workspaces.sh](.github/scripts/test-rust-workspaces.sh). See the
@@ -31,7 +33,7 @@ Monday splits latency-sensitive execution from latency-insensitive governance ac
 | Layer | `proerror77/monday` (Hot Path & Host Seam) | `proerror77/monday-foundry-solution` (Cold Control Plane) |
 | --- | --- | --- |
 | **Latency & runtime** | Sub-millisecond to seconds; pure Rust `hft-live` with zero Foundry runtime dependency | Minutes to weeks; `MondayV2` Ontology on unified MDN Foundry (`4780`) |
-| **Market data & inference** | Multi-venue market data adapters, replay (`hft-backtest`), frozen model inference (`hft-model-runtime`, `hft-strategy-gbdt-wick`) | Offline RSI `research-pipeline/`, `Study -> ResearchPlanVersion -> ComputeLease`, `LearningDirective`, holdout markings |
+| **Market data & inference** | Multi-venue market data adapters, deterministic `Engine` + `SimulatedExecutionClient` replay, frozen model inference (`hft-model-runtime`, `hft-strategy-gbdt-wick`) | Offline RSI `research-pipeline/`, `Study -> ResearchPlanVersion -> ComputeLease`, `LearningDirective`, holdout markings |
 | **Risk authority** | Millisecond in-process hard risk (`risk-control`, `oms-core`, `portfolio-core`): pre-trade, sentinel, circuit breakers (`cb_moderate`), stops, slippage bounds | Cold governance mirrors only (`RiskPolicy`, `RiskAssessment`, four-eyes `RiskApproval`, `PromotionDecision`); never mutates live limits |
 | **Deployment & seam** | Offline Ed25519 signing (`monday-bundle-sign`), pull-mode host executor (`monday-executor`), manifest export (`monday-export-manifests`) in [tools/foundry-seam](rust_hft/tools/foundry-seam) | Desired-state intent (`StrategyDeployment`), single-source-of-truth [cold contract schemas](https://github.com/proerror77/monday-foundry-solution/tree/main/contracts), and verified `ExecutionReceipt` intake |
 
@@ -85,7 +87,7 @@ package's owning workspace; the list is not a required suite for every change.
 
 ```bash
 cargo test --manifest-path rust_hft/Cargo.toml --locked -p hft-collector
-cargo test --manifest-path rust_hft/Cargo.toml --locked -p hft-backtest -p hft-foundry-seam
+cargo test --manifest-path rust_hft/Cargo.toml --locked -p hft-governance-contracts -p hft-foundry-seam
 cargo clippy --manifest-path rust_hft/Cargo.toml --locked -p hft-collector --all-targets --features collector-binance --no-deps -- -D warnings
 cargo test --manifest-path rust_hft/Cargo.toml --locked -p hft-live --no-default-features --features formula-strategy,binance --test deployment_envelope
 cargo test --manifest-path rust_hft/Cargo.toml --locked -p hft-execution-adapter-binance-prediction

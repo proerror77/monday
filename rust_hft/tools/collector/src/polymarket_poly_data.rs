@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use csv::{Reader, ReaderBuilder, StringRecord};
-use data::polymarket_history::{
+use crate::polymarket_history::{
     history_sha256, validate_chain_hex, validate_hex, verify_history, HistoryFill,
     HistoryInputKind, HistoryManifest, HistoryMarket, HistoryQuality, HistoryQuarantine,
     HistoryRecord, HistoryRejectionReason as Reason, HistorySource, HistorySourceFile,

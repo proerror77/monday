@@ -115,29 +115,30 @@ fi
 if grep -Eq '^name = "(prometheus|protobuf|protobuf-support|hft-infra-metrics)"$' "$root/rust_hft/Cargo.lock"; then
   echo 'retired prometheus, protobuf, or hft-infra-metrics package must not appear in rust_hft/Cargo.lock (W2-PR2)' >&2; exit 1
 fi
+# Legacy spot backtest, cascading dead research/data crates, and parquet/arrow are retired (W3-PR5).
+for retired_w3_path in \
+  rust_hft/apps/backtest \
+  rust_hft/research-core/cex-input \
+  rust_hft/research-core/manifest \
+  rust_hft/data-pipelines/core; do
+  if [[ -e "$root/$retired_w3_path" ]]; then
+    echo "retired backtest, research, or data-pipelines/core path must not exist (W3-PR5): $retired_w3_path" >&2; exit 1
+  fi
+done
+if jq -e '.packages[] | select(.name == "hft-backtest" or .name == "hft-cex-research-input" or .name == "hft-research-manifest" or .name == "hft-data")' "$work/metadata.json" >/dev/null; then
+  echo 'retired hft-backtest, hft-cex-research-input, hft-research-manifest, or hft-data package must not appear in workspace metadata (W3-PR5)' >&2; exit 1
+fi
+if grep -Eq '^name = "(hft-backtest|hft-cex-research-input|hft-research-manifest|hft-data|parquet|arrow-[a-z0-9-]+)"$' "$root/rust_hft/Cargo.lock"; then
+  echo 'retired backtest/research/data crates or parquet/arrow must not appear in rust_hft/Cargo.lock (W3-PR5)' >&2; exit 1
+fi
 MONDAY_CARGO_DRY_RUN=1 "$root/rust_hft/scripts/cargo-scoped.sh" check \
-  -p hft-data -p hft-cex-research-input -p hft-live --locked >"$work/plan.jsonl"
+  -p hft-collector -p hft-governance-contracts -p hft-live --locked >"$work/plan.jsonl"
 jq -se 'length==1 and all(.[]; index("--locked")!=null) and
   (.[0][3] | endswith("/rust_hft/Cargo.toml"))' "$work/plan.jsonl" >/dev/null
 if "$root/rust_hft/scripts/cargo-scoped.sh" check -p missing-package --locked >"$work/rejected" 2>&1; then
   echo 'unknown owner was admitted' >&2; exit 1
 fi
 manifest="$root/rust_hft/Cargo.toml"
-cargo tree --manifest-path "$manifest" \
-  -p hft-cex-research-input --locked --edges normal --prefix none >"$work/input.tree"
-if grep -E '^(burn|tract-|ort |sqlx-|axum |reqwest |hft-(collector|research-platform|research-ml|execution-adapter-[a-z-]+) )' "$work/input.tree"; then
-  echo 'scientific input pulls database, transport, control, training or execution' >&2; exit 1
-fi
-cargo tree --manifest-path "$manifest" \
-  -p hft-backtest --locked --edges normal --prefix none >"$work/backtest.tree"
-if grep -E '^(hft-research-platform |alpha-|hft-research-ml |burn|ort )' "$work/backtest.tree"; then
-  echo 'backtest depends on retired research, ML, or control platform crates' >&2; exit 1
-fi
-cargo tree --manifest-path "$manifest" \
-  -p hft-cex-research-input --features streaming --locked --edges normal --prefix none >"$work/cex-input.tree"
-if grep -E '^(burn|ort |alpha-onnx-evaluator |hft-(infer-onnx|research-ml) )' "$work/cex-input.tree"; then
-  echo 'Immutable CEX input readers pull a scientific implementation' >&2; exit 1
-fi
 # Research platform and worker crates are retired under ADR-0006 (W1-PR1).
 for retired_platform_path in \
   deployment/aliyun/research/foundation \
@@ -208,8 +209,8 @@ if grep -E '^(hft-(live|engine|runtime|execution|execution-adapter-[a-z-]+) |alp
   echo 'hft-foundry-seam must remain strictly external to hft-live, engine, execution adapters, and alpha-harness' >&2; exit 1
 fi
 # Live edge acquisition must not compile the order-loop engine, execution adapters, or retired depth/research crates.
-if jq -e '.packages[] | select(.name == "hft-collector") | .dependencies[]? | select(.name == "hft-binance-depth" or .name == "hft-research-manifest" or .name == "hft-cex-research-input")' "$work/metadata.json" >/dev/null; then
-  echo 'hft-collector must not declare direct dependencies on hft-binance-depth, hft-research-manifest, or hft-cex-research-input' >&2; exit 1
+if jq -e '.packages[] | select(.name == "hft-collector") | .dependencies[]? | select(.name == "hft-binance-depth" or .name == "hft-research-manifest" or .name == "hft-cex-research-input" or .name == "hft-data")' "$work/metadata.json" >/dev/null; then
+  echo 'hft-collector must not declare direct dependencies on hft-binance-depth, hft-research-manifest, hft-cex-research-input, or hft-data' >&2; exit 1
 fi
 cargo tree --manifest-path "$manifest" -p hft-collector \
   --locked --edges normal --prefix none >"$work/depth.tree"
@@ -218,11 +219,6 @@ if grep -E '^(hft-live |hft-engine |alpha-(domain|engine|onnx-evaluator|harness)
 fi
 if grep -E '^(parquet |clickhouse |duckdb |libduckdb-sys |hft-(live|prepared-market-io|research-artifacts) )' "$work/depth.tree"; then
   echo 'live edge hft-collector must exclude Parquet, ClickHouse, DuckDB, hft-live, and offline research materializer crates' >&2; exit 1
-fi
-cargo tree --manifest-path "$manifest" \
-  -p hft-data --locked --edges normal --prefix none >"$work/data.tree"
-if grep -E '^(burn|ort |hft-(collector|research-ml|execution-adapter-[a-z-]+) )' "$work/data.tree"; then
-  echo 'data protocol library pulls acquisition, training or execution' >&2; exit 1
 fi
 cargo tree --manifest-path "$manifest" \
   -p hft-strategy-probability-reversal --locked --edges normal --prefix none >"$work/probability.tree"

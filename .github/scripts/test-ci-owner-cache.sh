@@ -96,7 +96,7 @@ if [[ $1 == metadata ]]; then
   jq -n --arg manifest "$manifest" --arg package "$package" --arg root "$FIXTURE" --argjson extra "$extra" '
     {workspace_root:($manifest|sub("/Cargo.toml$";"")),workspace_members:[$package],packages:(
      [{id:$package,name:$package,manifest_path:$manifest,targets:[{name:($package|gsub("-";"_"))}]},
-      {id:"hft-data",name:"hft-data",manifest_path:($root+"/rust_hft/data-pipelines/core/Cargo.toml"),targets:[{name:"data"}]}] +
+      {id:"hft-data-fixture",name:"hft-data-fixture",manifest_path:($root+"/rust_hft/data-pipelines/fixture/Cargo.toml"),targets:[{name:"data"}]}] +
      if $extra then [{id:"vendor",name:"hidden-local",manifest_path:($root+"/vendor/hidden/Cargo.toml"),targets:[{name:"hidden_local"}]},
        {id:"outside",name:"external-local",source:null,manifest_path:"/external/path/Cargo.toml",targets:[{name:"external_local"}]},
        {id:"registry",name:"native-ext-sys",source:"registry+https://github.com/rust-lang/crates.io-index",manifest_path:"/registry/native-ext-sys/Cargo.toml",targets:[{name:"native_ext_sys"}]},
@@ -186,11 +186,11 @@ while IFS= read -r manifest; do
   printf incremental >"$profile/incremental/data"
   printf executable >"$profile/examples/example"
   # The local target data must not remove the external package data-encoding.
-  mkdir -p "$profile/build/hft-data-hash/out" "$profile/.fingerprint/hft-data-hash" \
+  mkdir -p "$profile/build/hft-data-fixture-hash/out" "$profile/.fingerprint/hft-data-fixture-hash" \
     "$profile/.fingerprint/data-encoding-hash" "$profile/build/data-encoding-hash/out"
-  printf 'local data object' >"$profile/build/hft-data-hash/out/local.o"
-  printf 'local data fingerprint' >"$profile/.fingerprint/hft-data-hash/lib-data"
-  for artifact in data-hash.d libdata-hash.rlib libdata-hash.rmeta libdata-hash.so hft-data-hash; do
+  printf 'local data object' >"$profile/build/hft-data-fixture-hash/out/local.o"
+  printf 'local data fingerprint' >"$profile/.fingerprint/hft-data-fixture-hash/lib-data"
+  for artifact in data-hash.d libdata-hash.rlib libdata-hash.rmeta libdata-hash.so hft-data-fixture-hash; do
     printf 'local data' >"$profile/deps/$artifact"
   done
   printf 'external dependency fingerprint' >"$profile/.fingerprint/data-encoding-hash/lib-data_encoding"
@@ -211,8 +211,8 @@ while IFS= read -r manifest; do
   [[ ! -e $profile/deps/libexternal_local-hash.rlib && ! -e $profile/examples ]]
   [[ ! -e $profile/deps/libdeleted_local-hash.rlib && ! -e $profile/build/deleted-local-hash && ! -e $profile/.fingerprint/deleted-local-hash ]]
   [[ ! -e $profile/.fingerprint/$package-hash && ! -e $profile/$package && ! -e $profile/incremental ]]
-  [[ ! -e $profile/build/hft-data-hash && ! -e $profile/.fingerprint/hft-data-hash ]]
-  for artifact in data-hash.d libdata-hash.rlib libdata-hash.rmeta libdata-hash.so hft-data-hash; do
+  [[ ! -e $profile/build/hft-data-fixture-hash && ! -e $profile/.fingerprint/hft-data-fixture-hash ]]
+  for artifact in data-hash.d libdata-hash.rlib libdata-hash.rmeta libdata-hash.so hft-data-fixture-hash; do
     [[ ! -e $profile/deps/$artifact ]]
   done
   [[ $(cat "$profile/.fingerprint/data-encoding-hash/lib-data_encoding") == 'external dependency fingerprint' ]]
@@ -312,7 +312,7 @@ Dir.mktmpdir('ci-cache-coverage') do |fixture|
   _, _, status = Open3.capture3('git', '-C', fixture, 'add', '.')
   abort 'fixture git add failed' unless status.success?
   baseline = cache_inputs.call(fixture)
-  wide = cache_inputs.call(fixture, plan.merge('focused_packages' => 'hft-live,hft-backtest'))
+  wide = cache_inputs.call(fixture, plan.merge('focused_packages' => 'hft-live,hft-collector'))
   abort 'coverage changed compatible restore prefix' unless wide['compat_prefix'] == baseline['compat_prefix']
   abort 'coverage changed no exact key' if wide['key'] == baseline['key']
   abort 'exact key is not inside compatible prefix' unless baseline['key'].start_with?(baseline['compat_prefix'])
@@ -345,7 +345,7 @@ Dir.mktmpdir('ci-cache-coverage') do |fixture|
     '--features formula-strategy,binance,cache-fixture-feature ', true)
   change.call('.github/scripts/select-rust-ci-scope.sh',
     'focused_packages=hft-live',
-    'focused_packages=hft-live,hft-backtest', true)
+    'focused_packages=hft-live,hft-collector', true)
   change.call('rust_hft/scripts/workspace-metadata.sh', '.workspace_members | index($id)',
     '(.workspace_members + ["cache-fixture-member"]) | index($id)', true)
   change.call('rust_hft/Cargo.toml', '[workspace.dependencies]', "# changed dependency declaration\n[workspace.dependencies]", true)

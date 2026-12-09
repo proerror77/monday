@@ -3,7 +3,7 @@ pub use adapter_binance_data::reference::{
     OFFICIAL_USDM_SOURCE_ORIGIN,
 };
 use anyhow::{bail, Context, Result};
-use data::binance_usdm_reference::{
+use crate::binance_usdm_reference::{
     active_perpetual_contracts, mark_index_funding_observations, open_interest_observation,
     CompleteReferenceBatch, ReferenceClockValidator, ReferenceKind, ReferenceMarket,
 };
@@ -135,7 +135,7 @@ async fn collect_complete_reference_batch_once(
 mod tests {
     use super::*;
     use async_trait::async_trait;
-    use data::binance_usdm_reference::{OPEN_INTEREST_ENDPOINT, PREMIUM_INDEX_ENDPOINT};
+    use crate::binance_usdm_reference::{OPEN_INTEREST_ENDPOINT, PREMIUM_INDEX_ENDPOINT};
     use rust_decimal::Decimal;
     use serde_json::{json, Value};
     use std::collections::BTreeMap;

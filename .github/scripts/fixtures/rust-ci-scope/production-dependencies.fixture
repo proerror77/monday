@@ -23,7 +23,6 @@
       "manifest_path": "rust_hft/alpha-harness/app/Cargo.toml",
       "dependencies": [
         {"name": "alpha-engine", "path": "rust_hft/alpha-harness/engine", "kind": null},
-        {"name": "hft-backtest", "path": "rust_hft/apps/backtest", "kind": null},
         {"name": "hft-collector", "path": "rust_hft/tools/collector", "kind": null}
       ]
     },
@@ -52,13 +51,6 @@
     {
       "name": "hft-collector",
       "manifest_path": "rust_hft/tools/collector/Cargo.toml",
-      "dependencies": [
-        {"name": "hft-ci-test-input", "path": "rust_hft/selector-fixtures/test-input", "kind": "dev"}
-      ]
-    },
-    {
-      "name": "hft-backtest",
-      "manifest_path": "rust_hft/apps/backtest/Cargo.toml",
       "dependencies": [
         {"name": "hft-ci-test-input", "path": "rust_hft/selector-fixtures/test-input", "kind": "dev"}
       ]

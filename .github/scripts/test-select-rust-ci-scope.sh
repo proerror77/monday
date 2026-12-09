@@ -241,6 +241,10 @@ check_prediction_tool_scope() {
     rust_hft/native/libduckdb-sys/src/lib.rs \
     rust_hft/deployment/docker/Dockerfile.research \
     rust_hft/infra-services/core/metrics/src/lib.rs \
+    rust_hft/apps/backtest/src/main.rs \
+    rust_hft/research-core/cex-input/src/lib.rs \
+    rust_hft/research-core/manifest/src/lib.rs \
+    rust_hft/data-pipelines/core/src/lib.rs \
     deployment/aliyun/research/k8s/job.yaml; do
     rm -rf "$tracked_repo"
     mkdir -p "$tracked_repo/$(dirname "$path")"
@@ -531,7 +535,7 @@ job_cases=(
   'unknown-prediction|pull_request|unknown-prediction.txt|ploy/commit-hygiene,ploy/safety-scans'
   'mixed-prediction|pull_request|mixed-prediction.txt|ci/ci-contracts,ci/research-foundation,ploy/commit-hygiene,ploy/safety-scans'
   'frontend|pull_request|frontend.txt|ploy/commit-hygiene,ploy/safety-scans'
-  'backtest|pull_request|backtest.txt|ci/rust|hft-backtest'
+  'backtest|pull_request|backtest.txt|ci/research-foundation,ci/ci-contracts,ploy/commit-hygiene,ploy/safety-scans'
   'live-push|push|live.txt|ci/rust,ci/deployment-artifacts'
   'trading-dockerfile-push|push|trading-dockerfile.txt|ci/deployment-artifacts'
   'research-deployment-push|push|research-deployment.txt|ci/research-foundation,ci/ci-contracts,ploy/safety-scans'
@@ -586,7 +590,6 @@ fi
 for runtime_contract in \
   'hft-strategy-probability-reversal|rust_hft/strategy-framework/strategies/probability_reversal/src/lib.rs' \
   'hft-factor-dsl|rust_hft/research-core/factor-dsl/src/lib.rs' \
-  'hft-research-manifest|rust_hft/research-core/manifest/src/lib.rs' \
   'hft-governance-contracts|rust_hft/governance-contracts/src/lib.rs' \
   'hft-data-adapter-binance-prediction|rust_hft/data-pipelines/adapters/adapter-binance-prediction/src/lib.rs' \
   'hft-execution-adapter-binance-prediction|rust_hft/execution-gateway/adapters/adapter-binance-prediction/src/lib.rs'; do
@@ -710,11 +713,11 @@ for helper in verify-research-controller-image.sh test-research-controller-image
     assert_flag "$helper_scope" toolchain false
   done
 done
-# Backtest lives in runtime and has no retired research image product.
-printf '%s\n' rust_hft/apps/backtest/src/main.rs >"$tmp_dir/domain-image.txt"
+# Foundry seam lives in tools and has no retired research image product.
+printf '%s\n' rust_hft/tools/foundry-seam/src/lib.rs >"$tmp_dir/domain-image.txt"
 domain_scope=$(run_case cex-image push domain-image.txt)
 grep -Fqx research_product=none "$domain_scope"
-assert_owning_packages "$domain_scope" hft-backtest
+assert_owning_packages "$domain_scope" hft-foundry-seam
 assert_jobs "$domain_scope" 'ci/rust'
 # Live workspace metadata excludes retired alpha-* crates and preserves surviving owners.
 "$script_dir/../../rust_hft/scripts/workspace-metadata.sh" >"$tmp_dir/operator-metadata.fixture"
@@ -763,7 +766,7 @@ assert_owning_packages "$preflight_and_rust" 'future-rust-tool'
 assert_flag "$preflight_and_rust" toolchain true
 
 owning_package_cases=(
-  'hft-backtest|rust_hft/apps/backtest/src/lib.rs'
+  'hft-foundry-seam|rust_hft/tools/foundry-seam/src/lib.rs'
   'future-rust-tool|rust_hft/tools/future-rust-tool/src/lib.rs'
 )
 for owning_case in "${owning_package_cases[@]}"; do
@@ -788,9 +791,16 @@ for path in \
   grep -q '^jobs=.*ci/rust-hft-engine-fast-lane,' "$latency_output"
 done
 
-# Retired binance-depth, binance-md, and infra-services/core/metrics paths map to foundation and CI contract guards.
+# Retired binance-depth, binance-md, infra-services/core/metrics, backtest, and legacy research/data paths map to foundation and CI contract guards.
 "$script_dir/../../rust_hft/scripts/workspace-metadata.sh" >"$tmp_dir/depth-metadata.fixture"
-printf '%s\n' rust_hft/market-core/binance-depth/src/book_sync.rs rust_hft/tools/binance-md/src/main.rs rust_hft/infra-services/core/metrics/src/lib.rs >"$tmp_dir/depth-leaf.txt"
+printf '%s\n' \
+  rust_hft/market-core/binance-depth/src/book_sync.rs \
+  rust_hft/tools/binance-md/src/main.rs \
+  rust_hft/infra-services/core/metrics/src/lib.rs \
+  rust_hft/apps/backtest/src/main.rs \
+  rust_hft/research-core/cex-input/src/lib.rs \
+  rust_hft/research-core/manifest/src/lib.rs \
+  rust_hft/data-pipelines/core/src/lib.rs >"$tmp_dir/depth-leaf.txt"
 depth_output=$(run_case depth-leaf pull_request depth-leaf.txt "$tmp_dir/depth-metadata.fixture")
 assert_jobs "$depth_output" 'ci/research-foundation,ci/ci-contracts,ploy/commit-hygiene,ploy/safety-scans'
 
@@ -811,7 +821,7 @@ assert_jobs "$import_driver" 'ci/ci-contracts,ploy/workflow-lint,ploy/commit-hyg
 # including control -> Alpha. Keep the smaller fixture for its existing
 # scenarios, which deliberately model a different dependency graph.
 owners_metadata="$fixtures/workspace-owners.fixture"
-jq -e '.packages | length == 75 and (map(.name) | unique | length == 75)' "$owners_metadata" >/dev/null
+jq -e '.packages | length == 71 and (map(.name) | unique | length == 71)' "$owners_metadata" >/dev/null
 workspace_inputs=(
   rust_hft/Cargo.toml
   rust_hft/workspaces.json

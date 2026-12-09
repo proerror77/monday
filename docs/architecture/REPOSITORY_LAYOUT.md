@@ -17,9 +17,9 @@ an interface, not an exchange brand, deployment host, or temporary project name.
 | `rust_hft/risk-control` | Risk checks, OMS, portfolio truth, and reconciliation policy | Research or LLM decisions |
 | `rust_hft/execution-gateway` | Venue execution interfaces and concrete execution Adapters | Research evaluation |
 | `rust_hft/infra-services` | gRPC control server and tracked-secrets contract tests | Trading strategy or research state |
-| `rust_hft/apps` | Operator entrypoints (`hft-live`, `hft-backtest`) | Duplicated domain implementations |
+| `rust_hft/apps` | Operator entrypoint (`hft-live`) | Duplicated domain implementations |
 | `rust_hft/tools` | Live edge acquisition (`hft-collector`) and the external Foundry seam (`hft-foundry-seam`) | Live order-loop engine or execution adapters |
-| `rust_hft/research-core` | Pure research manifests (`manifest`), factor DSL (`factor-dsl`), and immutable CEX input codecs (`cex-input`) | Legacy offline search, DuckDB, worker wire crates, or PG/CH/release-tool orchestration |
+| `rust_hft/research-core` | Factor DSL (`factor-dsl`) | Legacy offline search, backtest inputs/manifests, DuckDB, worker wire crates, or PG/CH/release-tool orchestration |
 | `rust_hft/deployment` | Venue-neutral runtime Dockerfiles and release packaging | Provider-specific host inventory or cloud credentials |
 | `deployment/aliyun` | ECS, OSS, systemd, release, and health-control assets | Trading decisions or research models |
 | `docs/architecture` | Current architecture and ownership contracts | Generated reports or abandoned plans |
@@ -56,6 +56,12 @@ The following legacy trees are permanently retired and guarded by CI:
   `hft-infra-metrics`), `prometheus`/`protobuf` lockfile deps, and orphaned
   Prometheus/Grafana Docker and alert configs (W2-PR2): replaced by unconditional
   lock-free `EngineTelemetry` and zero-dep loopback HTTP/1.1 probes in `hft-live`.
+- Legacy spot backtest (`rust_hft/apps/backtest`, `hft-backtest`) and cascading
+  dead research/data crates (`rust_hft/research-core/cex-input`,
+  `rust_hft/research-core/manifest`, `rust_hft/data-pipelines/core`) plus
+  `parquet` lockfile deps (W3-PR5): offline replay is converged on production
+  `Engine` + `SimulatedExecutionClient`, and the live Binance USD-M reference
+  and Polymarket history modules live directly in `hft-collector`.
 
 ## Placement decision
 
@@ -77,7 +83,7 @@ names its interface, callers, invariants, failure modes, and owner.
 ## Cargo build boundaries
 
 `rust_hft/workspaces.json` registers one unified Cargo workspace (`core` ->
-`rust_hft/Cargo.toml`) owning all 42 Rust crates, one `rust_hft/Cargo.lock`,
+`rust_hft/Cargo.toml`) owning all 38 Rust crates, one `rust_hft/Cargo.lock`,
 Rust 1.98.1 (`rust-version.workspace = true`), resolver 2, unified
 `[workspace.lints]`, and `rust_hft/clippy.toml` wall-clock bans.
 
@@ -122,7 +128,7 @@ Monday Ontology V2 (`proerror77/monday-foundry-solution`) and ADR-0006 Python
 research workflows to Monday via three external binaries:
 
 - `monday-export-manifests`: exports content-addressed data/manifest metadata.
-- `monday-executor`: executes bounded offline replay via `hft-backtest` seams.
+- `monday-executor`: executes bounded host-side deployment/replay actions via signed contracts.
 - `monday-bundle-sign`: signs `monday.runtime_bundle.v1` handoff envelopes.
 
 `hft-live` consumes only signed `monday.runtime_bundle.v1` payloads (Formula,
@@ -134,8 +140,9 @@ ClickHouse, Redis, DuckDB, or research tools.
 
 - `products/ploy`, `rust_hft/prediction-markets`, `rust_hft/alpha-harness`,
   `rust_hft/research-core/Cargo.toml`, `rust_hft/native/libduckdb-sys`,
-  `rust_hft/infra-services/core/metrics`, and
-  `deployment/aliyun/research` must not exist.
+  `rust_hft/infra-services/core/metrics`, `rust_hft/apps/backtest`,
+  `rust_hft/research-core/cex-input`, `rust_hft/research-core/manifest`,
+  `rust_hft/data-pipelines/core`, and `deployment/aliyun/research` must not exist.
 - Monday owns both Polymarket market-data and execution Adapters.
 - Research and Foundry have no direct order, wallet, cancel, or reconciliation path.
 - Only `rust_hft/risk-control` and `rust_hft/execution-gateway` own live account mutation.
