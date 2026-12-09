@@ -145,6 +145,7 @@ pub struct GbdtWickStrategy {
     completed_order_ring: VecDeque<OrderId>,
     pending_cancels_by_client: HashSet<String>,
     pending_cancel_order_ids: Vec<OrderId>,
+    exact_open_qty: Vec<Decimal>,
     last_known_now_ms: i64,
     in_warmup: bool,
 }
@@ -164,6 +165,7 @@ impl GbdtWickStrategy {
             Some(path) => StrategyBV2PersistedState::load_from_path(path)?,
             None => None,
         };
+        let num_symbols = config.core_config.symbols.len();
         let symbol_lookup = FastSymbolLookup::new(&config.core_config.symbols);
         let core = GbdtWickCore::new(
             config.core_config,
@@ -187,6 +189,7 @@ impl GbdtWickStrategy {
             completed_order_ring: VecDeque::new(),
             pending_cancels_by_client: HashSet::new(),
             pending_cancel_order_ids: Vec::new(),
+            exact_open_qty: vec![Decimal::ZERO; num_symbols],
             last_known_now_ms: config.init_timestamp_ms,
             in_warmup: false,
         })
@@ -208,6 +211,13 @@ impl GbdtWickStrategy {
 
     pub fn core_mut(&mut self) -> &mut GbdtWickCore {
         &mut self.core
+    }
+
+    pub fn exact_open_qty(&self, sym_idx: usize) -> Decimal {
+        self.exact_open_qty
+            .get(sym_idx)
+            .copied()
+            .unwrap_or(Decimal::ZERO)
     }
 
     fn flush_state_if_dirty(&mut self) {
@@ -244,7 +254,66 @@ impl GbdtWickStrategy {
             .map(|d| Quantity(d.normalize()))
     }
 
-    fn queue_cancel_by_client_id(&mut self, client_order_id: String) {
+    fn resolve_exit_qty(&self, sym_idx: usize, core_qty: f64) -> Option<Quantity> {
+        let exact = self
+            .exact_open_qty
+            .get(sym_idx)
+            .copied()
+            .unwrap_or(Decimal::ZERO);
+        if exact > Decimal::ZERO {
+            let requested = Self::f64_to_qty(core_qty).map(|q| q.0);
+            let snapped = match requested {
+                // Keep deliberate partial-exit sizing capped by exact; snap full-position exits
+                // (within floating-point noise or slightly above due to f64 drift) directly to exact.
+                Some(req) if req < exact && (exact - req) > exact * Decimal::new(1, 9) => req,
+                _ => exact,
+            };
+            Some(Quantity(snapped.normalize()))
+        } else {
+            Self::f64_to_qty(core_qty)
+        }
+    }
+
+    fn queue_cancel_by_client_id(
+        &mut self,
+        client_order_id: String,
+        out: &mut Vec<PendingEmittedIntent>,
+    ) {
+        if let Some(pos) = self
+            .buffered_intents
+            .iter()
+            .position(|item| item.meta.client_order_id == client_order_id)
+        {
+            let removed = self.buffered_intents.remove(pos).expect("checked index");
+            self.submitted_by_client
+                .remove(&removed.meta.client_order_id);
+            self.pending_cancels_by_client
+                .remove(&removed.meta.client_order_id);
+            let actions = self.core.on_order_canceled(
+                removed.meta.sym_idx,
+                &removed.meta.client_order_id,
+                self.last_known_now_ms,
+            );
+            self.translate_actions(actions, out);
+            return;
+        }
+        if let Some(pos) = out
+            .iter()
+            .position(|item| item.meta.client_order_id == client_order_id)
+        {
+            let removed = out.remove(pos);
+            self.submitted_by_client
+                .remove(&removed.meta.client_order_id);
+            self.pending_cancels_by_client
+                .remove(&removed.meta.client_order_id);
+            let actions = self.core.on_order_canceled(
+                removed.meta.sym_idx,
+                &removed.meta.client_order_id,
+                self.last_known_now_ms,
+            );
+            self.translate_actions(actions, out);
+            return;
+        }
         if let Some(order_id) = self.client_to_order_id.get(&client_order_id).cloned() {
             self.pending_cancel_order_ids.push(order_id);
         } else {
@@ -299,9 +368,10 @@ impl GbdtWickStrategy {
                     qty,
                     ..
                 } => {
-                    let (Some(price_dec), Some(qty_dec)) =
-                        (Self::f64_to_price(price), Self::f64_to_qty(qty))
-                    else {
+                    let (Some(price_dec), Some(qty_dec)) = (
+                        Self::f64_to_price(price),
+                        self.resolve_exit_qty(sym_idx, qty),
+                    ) else {
                         continue;
                     };
                     let meta = SubmittedOrderMeta {
@@ -336,9 +406,10 @@ impl GbdtWickStrategy {
                     qty,
                     ..
                 } => {
-                    let (Some(price_dec), Some(qty_dec)) =
-                        (Self::f64_to_price(price), Self::f64_to_qty(qty))
-                    else {
+                    let (Some(price_dec), Some(qty_dec)) = (
+                        Self::f64_to_price(price),
+                        self.resolve_exit_qty(sym_idx, qty),
+                    ) else {
                         continue;
                     };
                     let meta = SubmittedOrderMeta {
@@ -369,7 +440,7 @@ impl GbdtWickStrategy {
                 WickAction::CancelOrder {
                     client_order_id, ..
                 } => {
-                    self.queue_cancel_by_client_id(client_order_id);
+                    self.queue_cancel_by_client_id(client_order_id, out);
                 }
                 WickAction::EmitExitEscalation {
                     symbol,
@@ -745,34 +816,66 @@ impl Strategy for GbdtWickStrategy {
                             fill_qty,
                             now_ms,
                         ) {
-                            Ok(actions) => self.translate_actions(actions, &mut deferred),
+                            Ok(actions) => {
+                                if let Some(slot) = self.exact_open_qty.get_mut(meta.sym_idx) {
+                                    *slot = (*slot + quantity.0).normalize();
+                                    if let Some(exact_f64) = slot.to_f64() {
+                                        self.core.sync_open_position_remaining_qty(
+                                            meta.sym_idx,
+                                            exact_f64,
+                                        );
+                                    }
+                                }
+                                self.translate_actions(actions, &mut deferred);
+                            }
                             Err(err) => {
                                 warn!(strategy = %self.name, error = %err, "entry fill handling failed");
                             }
                         }
                     }
-                    TrackedOrderKind::TpSell => {
-                        if let Err(err) = self.core.on_exit_fill(
+                    TrackedOrderKind::TpSell | TrackedOrderKind::IocSell => {
+                        let is_maker = matches!(meta.kind, TrackedOrderKind::TpSell);
+                        let exact_before = self
+                            .exact_open_qty
+                            .get(meta.sym_idx)
+                            .copied()
+                            .unwrap_or(Decimal::ZERO);
+                        let effective_fill_qty =
+                            if exact_before > Decimal::ZERO && quantity.0 >= exact_before {
+                                self.core
+                                    .open_position_snapshot(meta.sym_idx)
+                                    .map_or(fill_qty, |snap| snap.remaining_qty.max(fill_qty))
+                            } else {
+                                fill_qty
+                            };
+                        match self.core.on_exit_fill_with_actions(
                             meta.sym_idx,
                             &meta.client_order_id,
                             fill_px,
-                            fill_qty,
-                            true,
+                            effective_fill_qty,
+                            is_maker,
                             now_ms,
                         ) {
-                            warn!(strategy = %self.name, error = %err, "TP exit fill handling failed");
-                        }
-                    }
-                    TrackedOrderKind::IocSell => {
-                        if let Err(err) = self.core.on_exit_fill(
-                            meta.sym_idx,
-                            &meta.client_order_id,
-                            fill_px,
-                            fill_qty,
-                            false,
-                            now_ms,
-                        ) {
-                            warn!(strategy = %self.name, error = %err, "IOC exit fill handling failed");
+                            Ok((closed, actions)) => {
+                                if let Some(slot) = self.exact_open_qty.get_mut(meta.sym_idx) {
+                                    if closed.is_some() {
+                                        *slot = Decimal::ZERO;
+                                    } else {
+                                        *slot = (*slot - quantity.0).max(Decimal::ZERO).normalize();
+                                        if let Some(exact_f64) = slot.to_f64() {
+                                            self.core.sync_open_position_remaining_qty(
+                                                meta.sym_idx,
+                                                exact_f64,
+                                            );
+                                        }
+                                    }
+                                }
+                                self.translate_actions(actions, &mut deferred);
+                            }
+                            Err(err) => {
+                                let label = if is_maker { "TP" } else { "IOC" };
+                                warn!(strategy = %self.name, error = %err, "{label} exit fill handling failed");
+                            }
                         }
                     }
                 }
@@ -1133,7 +1236,7 @@ mod tests {
             "SL must gate IOC SELL until resting TP cancel is confirmed"
         );
         let cancels = strat.drain_cancel_requests();
-        assert_eq!(cancels, vec![tp2_oid.clone()]);
+        assert_eq!(cancels, vec![bid_oid.clone(), tp2_oid.clone()]);
 
         // Confirm OrderCanceled(tp2_oid) -> releases the gated SL Limit IOC SELL!
         strat.observe_execution_state(
@@ -1148,5 +1251,326 @@ mod tests {
         assert_eq!(ioc_batch[0].side, Side::Sell);
         assert_eq!(ioc_batch[0].time_in_force, TimeInForce::IOC);
         assert!(strat.intent_is_reduce_only(&ioc_batch[0]));
+    }
+
+    fn arm_btc_bid(strat: &mut GbdtWickStrategy, now_ms: i64) -> (OrderIntent, String, OrderId) {
+        let account = AccountView::default();
+        let first_open_ms = now_ms - (WARMUP_BARS_REQUIRED as i64) * MINUTE_MS;
+        for step in 0..(WARMUP_BARS_REQUIRED - 1) {
+            let open_ms = first_open_ms + (step as i64) * MINUTE_MS;
+            for sym in ESTABLISHED_ALL_36 {
+                strat.on_market_event(&make_bar(sym, open_ms, None), &account);
+            }
+        }
+        for sym in ESTABLISHED_ALL_36 {
+            strat.on_market_event(
+                &make_quote(sym, Decimal::new(9995, 2), Decimal::new(10005, 2), now_ms),
+                &account,
+            );
+        }
+        let live_open_ms = first_open_ms + ((WARMUP_BARS_REQUIRED - 1) as i64) * MINUTE_MS;
+        let mut armed = Vec::new();
+        for sym in ESTABLISHED_ALL_36 {
+            armed.extend(
+                strat.on_market_event(&make_bar(sym, live_open_ms, Some(now_ms + 100)), &account),
+            );
+        }
+        let btc_bid = armed
+            .iter()
+            .find(|i| i.symbol == Symbol::new("BTCUSDT"))
+            .expect("BTC bid")
+            .clone();
+        let btc_cid = strat.intent_client_order_id(&btc_bid).expect("cid");
+        let bid_oid = OrderId("sim-btc-bid".to_string());
+        strat.observe_execution_state(
+            &ExecutionEvent::OrderNew {
+                order_id: bid_oid.clone(),
+                client_order_id: Some(btc_cid.clone()),
+                account_id: None,
+                symbol: Symbol::new("BTCUSDT"),
+                side: Side::Buy,
+                quantity: btc_bid.quantity,
+                requested_price: btc_bid.price,
+                arrival_price: btc_bid.price,
+                timestamp: ((now_ms + 500) as u64) * 1000,
+                venue: Some(VenueId::BYBIT_LINEAR),
+                strategy_id: "strategy-b-v2".to_string(),
+            },
+            &account,
+        );
+        (btc_bid, btc_cid, bid_oid)
+    }
+
+    #[test]
+    fn multi_clip_decimal_precision_prevents_ieee754_reduce_only_drift_and_phantom_dust() {
+        // Confirm IEEE-754 hazard exists in Decimal -> f64 arithmetic.
+        let f_01 = Decimal::new(1, 1).to_f64().unwrap();
+        let f_02 = Decimal::new(2, 1).to_f64().unwrap();
+        let f_03 = Decimal::new(3, 1).to_f64().unwrap();
+        assert!(f_01 + f_02 > f_03);
+        assert!(f_03 - f_01 < f_02);
+
+        let now_ms: i64 = 1_765_152_000_000;
+        let mut strat = make_strategy(now_ms);
+        let account = AccountView::default();
+        let (_btc_bid, _btc_cid, bid_oid) = arm_btc_bid(&mut strat, now_ms);
+
+        // Clip 1: 0.1 -> flush TP1
+        strat.observe_execution_state(
+            &ExecutionEvent::Fill {
+                order_id: bid_oid.clone(),
+                price: Price(Decimal::from(98)),
+                quantity: Quantity(Decimal::new(1, 1)),
+                timestamp: ((now_ms + 1_000) as u64) * 1000,
+                fill_id: "clip-0.1".to_string(),
+            },
+            &account,
+        );
+        assert_eq!(strat.exact_open_qty(0), Decimal::new(1, 1));
+        let tp1_batch = strat.on_clock(((now_ms + 1_100) as u64) * 1000, &account);
+        assert_eq!(tp1_batch.len(), 1);
+        assert_eq!(tp1_batch[0].quantity.0, Decimal::new(1, 1));
+        let tp1_cid = strat
+            .intent_client_order_id(&tp1_batch[0])
+            .expect("tp1 cid");
+        let tp1_oid = OrderId("sim-tp-1".to_string());
+        strat.observe_execution_state(
+            &ExecutionEvent::OrderNew {
+                order_id: tp1_oid.clone(),
+                client_order_id: Some(tp1_cid),
+                account_id: None,
+                symbol: Symbol::new("BTCUSDT"),
+                side: Side::Sell,
+                quantity: tp1_batch[0].quantity,
+                requested_price: tp1_batch[0].price,
+                arrival_price: tp1_batch[0].price,
+                timestamp: ((now_ms + 1_150) as u64) * 1000,
+                venue: Some(VenueId::BYBIT_LINEAR),
+                strategy_id: "strategy-b-v2".to_string(),
+            },
+            &account,
+        );
+
+        // Clip 2: 0.2 -> cumulative position is exact Decimal(0.3), cancels TP1 -> TP2 MUST be exact 0.3!
+        strat.observe_execution_state(
+            &ExecutionEvent::Fill {
+                order_id: bid_oid.clone(),
+                price: Price(Decimal::from(98)),
+                quantity: Quantity(Decimal::new(2, 1)),
+                timestamp: ((now_ms + 1_300) as u64) * 1000,
+                fill_id: "clip-0.2".to_string(),
+            },
+            &account,
+        );
+        assert_eq!(strat.exact_open_qty(0), Decimal::new(3, 1));
+        assert_eq!(strat.drain_cancel_requests(), vec![tp1_oid.clone()]);
+        strat.observe_execution_state(
+            &ExecutionEvent::OrderCanceled {
+                order_id: tp1_oid,
+                timestamp: ((now_ms + 1_550) as u64) * 1000,
+            },
+            &account,
+        );
+        let tp2_batch = strat.on_clock(((now_ms + 1_600) as u64) * 1000, &account);
+        assert_eq!(tp2_batch.len(), 1);
+        assert_eq!(
+            tp2_batch[0].quantity.0,
+            Decimal::new(3, 1),
+            "TP2 must equal exact Decimal(0.3), never 0.30000000000000004"
+        );
+        assert!(tp2_batch[0].quantity.0 <= Decimal::new(3, 1));
+        let tp2_cid = strat
+            .intent_client_order_id(&tp2_batch[0])
+            .expect("tp2 cid");
+        let tp2_oid = OrderId("sim-tp-2".to_string());
+        strat.observe_execution_state(
+            &ExecutionEvent::OrderNew {
+                order_id: tp2_oid.clone(),
+                client_order_id: Some(tp2_cid),
+                account_id: None,
+                symbol: Symbol::new("BTCUSDT"),
+                side: Side::Sell,
+                quantity: tp2_batch[0].quantity,
+                requested_price: tp2_batch[0].price,
+                arrival_price: tp2_batch[0].price,
+                timestamp: ((now_ms + 1_650) as u64) * 1000,
+                venue: Some(VenueId::BYBIT_LINEAR),
+                strategy_id: "strategy-b-v2".to_string(),
+            },
+            &account,
+        );
+
+        // Partial TP2 fill of 0.1 -> exact remaining position is Decimal(0.2) (never 0.19999999999999998!).
+        strat.observe_execution_state(
+            &ExecutionEvent::Fill {
+                order_id: tp2_oid.clone(),
+                price: Price(Decimal::from(100)),
+                quantity: Quantity(Decimal::new(1, 1)),
+                timestamp: ((now_ms + 2_000) as u64) * 1000,
+                fill_id: "tp2-part-0.1".to_string(),
+            },
+            &account,
+        );
+        assert_eq!(strat.exact_open_qty(0), Decimal::new(2, 1));
+
+        // Trigger SL -> cancels resting entry bid & TP2 -> SL IOC MUST be exact Decimal(0.2)!
+        let sl_trade = MarketEvent::Trade(ports::Trade {
+            symbol: Symbol::new("BTCUSDT"),
+            timestamp: ((now_ms + 2_500) as u64) * 1000,
+            price: Price(Decimal::from(90)),
+            quantity: Quantity(Decimal::ONE),
+            side: Side::Sell,
+            trade_id: "sl-drop".to_string(),
+            source_venue: Some(VenueId::BYBIT_LINEAR),
+            timestamps: Default::default(),
+            aggregate: None,
+        });
+        assert!(strat.on_market_event(&sl_trade, &account).is_empty());
+        assert_eq!(
+            strat.drain_cancel_requests(),
+            vec![bid_oid, tp2_oid.clone()]
+        );
+        strat.observe_execution_state(
+            &ExecutionEvent::OrderCanceled {
+                order_id: tp2_oid,
+                timestamp: ((now_ms + 2_750) as u64) * 1000,
+            },
+            &account,
+        );
+        let ioc_batch = strat.on_clock(((now_ms + 2_800) as u64) * 1000, &account);
+        assert_eq!(ioc_batch.len(), 1);
+        assert_eq!(ioc_batch[0].time_in_force, TimeInForce::IOC);
+        assert_eq!(
+            ioc_batch[0].quantity.0,
+            Decimal::new(2, 1),
+            "SL IOC must equal exact Decimal(0.2) leaving zero phantom residual"
+        );
+        let ioc_cid = strat
+            .intent_client_order_id(&ioc_batch[0])
+            .expect("ioc cid");
+        let ioc_oid = OrderId("sim-ioc-1".to_string());
+        strat.observe_execution_state(
+            &ExecutionEvent::OrderNew {
+                order_id: ioc_oid.clone(),
+                client_order_id: Some(ioc_cid),
+                account_id: None,
+                symbol: Symbol::new("BTCUSDT"),
+                side: Side::Sell,
+                quantity: ioc_batch[0].quantity,
+                requested_price: ioc_batch[0].price,
+                arrival_price: ioc_batch[0].price,
+                timestamp: ((now_ms + 2_850) as u64) * 1000,
+                venue: Some(VenueId::BYBIT_LINEAR),
+                strategy_id: "strategy-b-v2".to_string(),
+            },
+            &account,
+        );
+        strat.observe_execution_state(
+            &ExecutionEvent::Fill {
+                order_id: ioc_oid,
+                price: Price(Decimal::from(90)),
+                quantity: Quantity(Decimal::new(2, 1)),
+                timestamp: ((now_ms + 3_000) as u64) * 1000,
+                fill_id: "ioc-fill-0.2".to_string(),
+            },
+            &account,
+        );
+        assert_eq!(strat.exact_open_qty(0), Decimal::ZERO);
+        assert_eq!(strat.core().open_position_count(), 0);
+    }
+
+    #[test]
+    fn rapid_clip1_and_clip2_in_same_drain_batch_drops_unsent_tp1_locally() {
+        let now_ms: i64 = 1_765_152_000_000;
+        let mut strat = make_strategy(now_ms);
+        let account = AccountView::default();
+        let (_btc_bid, _btc_cid, bid_oid) = arm_btc_bid(&mut strat, now_ms);
+
+        // Clip 1 (0.1) and Clip 2 (0.2) both arrive before any market/clock tick drains buffered_intents.
+        strat.observe_execution_state(
+            &ExecutionEvent::Fill {
+                order_id: bid_oid.clone(),
+                price: Price(Decimal::from(98)),
+                quantity: Quantity(Decimal::new(1, 1)),
+                timestamp: ((now_ms + 1_000) as u64) * 1000,
+                fill_id: "rapid-clip-1".to_string(),
+            },
+            &account,
+        );
+        strat.observe_execution_state(
+            &ExecutionEvent::Fill {
+                order_id: bid_oid,
+                price: Price(Decimal::from(98)),
+                quantity: Quantity(Decimal::new(2, 1)),
+                timestamp: ((now_ms + 1_010) as u64) * 1000,
+                fill_id: "rapid-clip-2".to_string(),
+            },
+            &account,
+        );
+
+        // Unsent TP1 must be dropped locally with ZERO venue cancel requests queued!
+        assert!(strat.drain_cancel_requests().is_empty());
+
+        // Next clock tick emits ONLY replacement TP2 for exact cumulative 0.3!
+        let batch = strat.on_clock(((now_ms + 1_100) as u64) * 1000, &account);
+        assert_eq!(batch.len(), 1, "stale unsent TP1 must never be submitted");
+        assert_eq!(batch[0].side, Side::Sell);
+        assert_eq!(batch[0].time_in_force, TimeInForce::PostOnly);
+        assert_eq!(batch[0].quantity.0, Decimal::new(3, 1));
+    }
+
+    #[test]
+    fn tp_close_on_partial_entry_queues_cancel_for_resting_entry_bid() {
+        let now_ms: i64 = 1_765_152_000_000;
+        let mut strat = make_strategy(now_ms);
+        let account = AccountView::default();
+        let (_btc_bid, _btc_cid, bid_oid) = arm_btc_bid(&mut strat, now_ms);
+
+        // Partial entry fill (0.3 out of ~2.55) -> TP1 for 0.3
+        strat.observe_execution_state(
+            &ExecutionEvent::Fill {
+                order_id: bid_oid.clone(),
+                price: Price(Decimal::from(98)),
+                quantity: Quantity(Decimal::new(3, 1)),
+                timestamp: ((now_ms + 1_000) as u64) * 1000,
+                fill_id: "partial-entry-0.3".to_string(),
+            },
+            &account,
+        );
+        let tp_batch = strat.on_clock(((now_ms + 1_100) as u64) * 1000, &account);
+        assert_eq!(tp_batch.len(), 1);
+        let tp_cid = strat.intent_client_order_id(&tp_batch[0]).expect("tp cid");
+        let tp_oid = OrderId("sim-tp-close".to_string());
+        strat.observe_execution_state(
+            &ExecutionEvent::OrderNew {
+                order_id: tp_oid.clone(),
+                client_order_id: Some(tp_cid),
+                account_id: None,
+                symbol: Symbol::new("BTCUSDT"),
+                side: Side::Sell,
+                quantity: tp_batch[0].quantity,
+                requested_price: tp_batch[0].price,
+                arrival_price: tp_batch[0].price,
+                timestamp: ((now_ms + 1_150) as u64) * 1000,
+                venue: Some(VenueId::BYBIT_LINEAR),
+                strategy_id: "strategy-b-v2".to_string(),
+            },
+            &account,
+        );
+
+        // Full TP fill closes the 0.3 position -> MUST queue cancel for resting entry bid_oid!
+        strat.observe_execution_state(
+            &ExecutionEvent::Fill {
+                order_id: tp_oid,
+                price: Price(Decimal::from(100)),
+                quantity: Quantity(Decimal::new(3, 1)),
+                timestamp: ((now_ms + 1_500) as u64) * 1000,
+                fill_id: "tp-full-0.3".to_string(),
+            },
+            &account,
+        );
+        assert_eq!(strat.exact_open_qty(0), Decimal::ZERO);
+        assert_eq!(strat.core().open_position_count(), 0);
+        assert_eq!(strat.drain_cancel_requests(), vec![bid_oid]);
     }
 }

@@ -114,6 +114,7 @@ struct ArmedBid {
     client_order_id: String,
     price: f64,
     qty: f64,
+    cum_filled_qty: f64,
     anchor_mid: f64,
     score: f64,
 }
@@ -144,6 +145,7 @@ struct GatedIocExit {
 #[derive(Debug, Clone)]
 struct PendingIocExit {
     client_order_id: String,
+    in_flight_order_ids: Vec<String>,
     reason: ExitReason,
     base_slippage_bps: f64,
     attempt: u32,
@@ -508,6 +510,7 @@ impl GbdtWickCore {
                 client_order_id: client_order_id.clone(),
                 price: quantized.price,
                 qty: quantized.qty,
+                cum_filled_qty: 0.0,
                 anchor_mid,
                 score: scored.ensemble_score,
             });
@@ -690,6 +693,7 @@ impl GbdtWickCore {
                             let limit_px =
                                 quantize_ioc_sell_limit_px(ref_px, slippage_bps, cap_bps, tick);
                             pending.client_order_id = next_order_id.clone();
+                            pending.in_flight_order_ids.push(next_order_id.clone());
                             pending.next_retry_ms = now_ms + self.config.ioc_retry_interval_ms;
                             actions.push(WickAction::PlaceLimitIocSell {
                                 client_order_id: next_order_id,
@@ -794,13 +798,23 @@ impl GbdtWickCore {
                 pos.initial_qty
             };
 
-            if self.armed_bids[sym_idx].as_ref().is_some_and(|b| {
-                b.client_order_id == client_order_id && total_filled_qty + 1e-12 >= b.qty
-            }) {
-                self.armed_bids[sym_idx] = None;
+            if let Some(bid) = self.armed_bids[sym_idx].as_mut() {
+                if bid.client_order_id == client_order_id {
+                    bid.cum_filled_qty += filled_qty;
+                    if bid.cum_filled_qty + 1e-12 >= bid.qty || total_filled_qty + 1e-12 >= bid.qty
+                    {
+                        self.armed_bids[sym_idx] = None;
+                    }
+                }
+            }
+            for bid in &mut self.canceling_bids[sym_idx] {
+                if bid.client_order_id == client_order_id {
+                    bid.cum_filled_qty += filled_qty;
+                }
             }
             self.canceling_bids[sym_idx].retain(|b| {
-                !(b.client_order_id == client_order_id && total_filled_qty + 1e-12 >= b.qty)
+                !(b.client_order_id == client_order_id
+                    && (b.cum_filled_qty + 1e-12 >= b.qty || total_filled_qty + 1e-12 >= b.qty))
             });
 
             if need_immediate_tp {
@@ -811,20 +825,34 @@ impl GbdtWickCore {
         }
 
         // First clip for this symbol: match active armed_bids OR in-flight canceling_bids (cancel-race!).
-        let (armed, from_canceling) = if self.armed_bids[sym_idx]
+        let (armed, from_canceling, first_fill_of_order) = if self.armed_bids[sym_idx]
             .as_ref()
             .is_some_and(|b| b.client_order_id == client_order_id)
         {
-            let bid = self.armed_bids[sym_idx].as_ref().expect("checked").clone();
-            if filled_qty + 1e-12 >= bid.qty {
+            let (bid, first_fill) = {
+                let bid = self.armed_bids[sym_idx].as_mut().expect("checked");
+                let first_fill = bid.cum_filled_qty <= 1e-12;
+                bid.cum_filled_qty += filled_qty;
+                (bid.clone(), first_fill)
+            };
+            if bid.cum_filled_qty + 1e-12 >= bid.qty {
                 self.armed_bids[sym_idx] = None;
             }
-            (bid, false)
+            (bid, false, first_fill)
         } else if let Some(idx) = self.canceling_bids[sym_idx]
             .iter()
             .position(|b| b.client_order_id == client_order_id)
         {
-            (self.canceling_bids[sym_idx].remove(idx), true)
+            let (bid, first_fill) = {
+                let bid = &mut self.canceling_bids[sym_idx][idx];
+                let first_fill = bid.cum_filled_qty <= 1e-12;
+                bid.cum_filled_qty += filled_qty;
+                (bid.clone(), first_fill)
+            };
+            if bid.cum_filled_qty + 1e-12 >= bid.qty {
+                self.canceling_bids[sym_idx].remove(idx);
+            }
+            (bid, true, first_fill)
         } else {
             return Err(GbdtWickError::InvalidExecutionEvent(format!(
                 "no armed or canceling bid for symbol {} matching '{client_order_id}'",
@@ -838,7 +866,9 @@ impl GbdtWickCore {
             ));
         }
 
-        self.rolling_q50.record_entry_fill(armed.score)?;
+        if first_fill_of_order {
+            self.rolling_q50.record_entry_fill(armed.score)?;
+        }
         self.state_dirty = true;
 
         let tp_px = ceil_to_tick(armed.anchor_mid, self.precisions[sym_idx].tick_size);
@@ -947,7 +977,14 @@ impl GbdtWickCore {
             return self.on_tp_post_only_rejected(sym_idx, client_order_id, now_ms);
         }
 
-        // Unfilled IOC cancel ack: keep pending_ioc active so on_clock retries on schedule.
+        // Unfilled IOC cancel ack: prune terminal order ID and keep pending_ioc active so on_clock retries on schedule.
+        if let Some(pos) = self.open_positions[sym_idx].as_mut() {
+            if let Some(pending) = pos.pending_ioc.as_mut() {
+                pending
+                    .in_flight_order_ids
+                    .retain(|id| id != client_order_id);
+            }
+        }
         actions
     }
 
@@ -986,10 +1023,18 @@ impl GbdtWickCore {
             return self.on_tp_post_only_rejected(sym_idx, client_order_id, now_ms);
         }
 
-        // Rejected IOC sell: keep pending_ioc retry schedule active so on_clock retries!
+        // Rejected IOC sell: prune terminal ID and keep pending_ioc retry schedule active so on_clock retries!
         if let Some(pos) = self.open_positions[sym_idx].as_mut() {
             if let Some(pending) = pos.pending_ioc.as_mut() {
-                if pending.client_order_id == client_order_id {
+                let matched = pending.client_order_id == client_order_id
+                    || pending
+                        .in_flight_order_ids
+                        .iter()
+                        .any(|id| id == client_order_id);
+                pending
+                    .in_flight_order_ids
+                    .retain(|id| id != client_order_id);
+                if matched {
                     let max_next = now_ms + self.config.ioc_retry_interval_ms;
                     if pending.next_retry_ms > max_next {
                         pending.next_retry_ms = max_next;
@@ -1060,6 +1105,17 @@ impl GbdtWickCore {
         actions
     }
 
+    /// Synchronize the internal `f64` remaining position quantity with an authoritative
+    /// `Decimal`-tracked quantity after partial fills so IEEE-754 rounding never accumulates.
+    pub fn sync_open_position_remaining_qty(&mut self, sym_idx: usize, remaining_qty: f64) {
+        if !remaining_qty.is_finite() || remaining_qty < 0.0 {
+            return;
+        }
+        if let Some(Some(pos)) = self.open_positions.get_mut(sym_idx) {
+            pos.remaining_qty = remaining_qty;
+        }
+    }
+
     pub fn on_exit_fill(
         &mut self,
         sym_idx: usize,
@@ -1069,6 +1125,26 @@ impl GbdtWickCore {
         is_maker: bool,
         now_ms: i64,
     ) -> Result<Option<ClosedTradeSummary>, GbdtWickError> {
+        self.on_exit_fill_with_actions(
+            sym_idx,
+            client_order_id,
+            exit_px,
+            filled_qty,
+            is_maker,
+            now_ms,
+        )
+        .map(|(closed, _actions)| closed)
+    }
+
+    pub fn on_exit_fill_with_actions(
+        &mut self,
+        sym_idx: usize,
+        client_order_id: &str,
+        exit_px: f64,
+        filled_qty: f64,
+        is_maker: bool,
+        now_ms: i64,
+    ) -> Result<(Option<ClosedTradeSummary>, Vec<WickAction>), GbdtWickError> {
         if sym_idx >= self.open_positions.len() {
             return Err(GbdtWickError::InvalidExecutionEvent(format!(
                 "sym_idx {sym_idx} out of range"
@@ -1095,10 +1171,10 @@ impl GbdtWickCore {
             .canceling_tp
             .as_ref()
             .is_some_and(|t| t.client_order_id == client_order_id);
-        let matched_ioc = pos
-            .pending_ioc
-            .as_ref()
-            .is_some_and(|p| p.client_order_id == client_order_id);
+        let matched_ioc = pos.pending_ioc.as_ref().is_some_and(|p| {
+            p.client_order_id == client_order_id
+                || p.in_flight_order_ids.iter().any(|id| id == client_order_id)
+        });
         if !matched_tp && !matched_canceling_tp && !matched_ioc {
             return Err(GbdtWickError::InvalidExecutionEvent(format!(
                 "exit fill client_order_id '{client_order_id}' does not match active exit order for {}",
@@ -1136,11 +1212,13 @@ impl GbdtWickCore {
                 }
             }
         }
+        let mut canceling_tp_cleared = false;
         if matched_canceling_tp {
             if let Some(canceling) = pos.canceling_tp.as_mut() {
                 canceling.remaining_qty = (canceling.remaining_qty - qty).max(0.0);
                 if canceling.remaining_qty <= 1e-12 {
                     pos.canceling_tp = None;
+                    canceling_tp_cleared = true;
                 }
             }
         }
@@ -1156,25 +1234,40 @@ impl GbdtWickCore {
         self.check_utc_rollover_and_halts(now_ms);
         self.state_dirty = true;
 
+        let mut actions = Vec::new();
         if is_closed {
             let closed = self.open_positions[sym_idx].take().expect("open pos");
+            let cancel_reason = match reason {
+                ExitReason::CatastrophicSl => CancelReason::CatastrophicSl,
+                ExitReason::TtlTimeout => CancelReason::TtlTimeout,
+                ExitReason::TpPassive | ExitReason::TpPostOnlyFallback => CancelReason::Requote,
+            };
+            // Cancel any unfilled remainder of the partially-filled entry bid still resting on the book.
+            self.cancel_armed_bid(sym_idx, cancel_reason, &mut actions);
             let total_net_pnl = closed.realized_gross_pnl_usd - closed.realized_fee_usd;
             let avg_exit_px = closed.realized_exit_notional_usd / closed.initial_qty;
-            return Ok(Some(ClosedTradeSummary {
-                symbol: self.config.symbols[sym_idx].clone(),
-                sym_idx,
-                entry_px: closed.fill_px,
-                avg_exit_px,
-                filled_qty: closed.initial_qty,
-                gross_pnl_usd: closed.realized_gross_pnl_usd,
-                fee_usd: closed.realized_fee_usd,
-                net_pnl_usd: total_net_pnl,
-                equity_after_usd: self.equity_usd,
-                reason,
-            }));
+            return Ok((
+                Some(ClosedTradeSummary {
+                    symbol: self.config.symbols[sym_idx].clone(),
+                    sym_idx,
+                    entry_px: closed.fill_px,
+                    avg_exit_px,
+                    filled_qty: closed.initial_qty,
+                    gross_pnl_usd: closed.realized_gross_pnl_usd,
+                    fee_usd: closed.realized_fee_usd,
+                    net_pnl_usd: total_net_pnl,
+                    equity_after_usd: self.equity_usd,
+                    reason,
+                }),
+                actions,
+            ));
         }
 
-        Ok(None)
+        if canceling_tp_cleared && !self.release_gated_ioc_if_ready(sym_idx, now_ms, &mut actions) {
+            self.place_replacement_tp_if_ready(sym_idx, &mut actions);
+        }
+
+        Ok((None, actions))
     }
 
     fn check_utc_rollover_and_halts(&mut self, now_ms: i64) {
@@ -1236,12 +1329,19 @@ impl GbdtWickCore {
     }
 
     fn start_ioc_exit(&mut self, req: IocExitRequest, actions: &mut Vec<WickAction>) {
+        if self.open_positions[req.sym_idx]
+            .as_ref()
+            .is_none_or(|pos| pos.remaining_qty <= 1e-12)
+        {
+            return;
+        }
+        // Cancel any unfilled remainder of a partially-filled entry bid still resting on the book
+        // so a crash/timeout exit cannot continue filling more entry qty mid-SL.
+        self.cancel_armed_bid(req.sym_idx, req.tp_cancel_reason, actions);
+
         let Some(pos) = self.open_positions[req.sym_idx].as_mut() else {
             return;
         };
-        if pos.remaining_qty <= 1e-12 {
-            return;
-        }
         pos.tp_replace_pending = false;
 
         // If a passive TP order is resting, cancel it first and GATE PlaceLimitIocSell until
@@ -1338,6 +1438,7 @@ impl GbdtWickCore {
         if let Some(pos) = self.open_positions[sym_idx].as_mut() {
             pos.pending_ioc = Some(PendingIocExit {
                 client_order_id: ioc_order_id.clone(),
+                in_flight_order_ids: vec![ioc_order_id.clone()],
                 reason: gated.reason,
                 base_slippage_bps: gated.base_slippage_bps,
                 attempt: 0,
@@ -2403,5 +2504,195 @@ mod tests {
                 ..
             }]
         ));
+    }
+
+    #[test]
+    fn burst_delayed_ioc_attempt_0_fill_after_retry_1_closes_position_without_leak() {
+        let t0 = 1_765_152_000_000;
+        let cfg = GbdtWickConfig::strategy_b_v2_default(test_precisions(), 1000.0);
+        let mut core = GbdtWickCore::new(cfg, test_ensemble(2.0), t0, None).expect("core");
+        warm_up_core(&mut core, t0);
+
+        let actions = core.on_minute_close(t0, t0 + 100).expect("requote");
+        let (bid_id, bid_px, bid_qty) = actions
+            .iter()
+            .find_map(|a| match a {
+                WickAction::PlacePostOnlyBid {
+                    sym_idx: 1,
+                    client_order_id,
+                    price,
+                    qty,
+                    ..
+                } => Some((client_order_id.clone(), *price, *qty)),
+                _ => None,
+            })
+            .expect("armed bid");
+
+        let fill = core
+            .on_entry_fill(1, &bid_id, bid_px, bid_qty, t0 + 1_000)
+            .expect("entry fill");
+        let tp_id = match &fill[0] {
+            WickAction::PlacePostOnlyTpSell {
+                client_order_id, ..
+            } => client_order_id.clone(),
+            other => panic!("expected TP sell, got {other:?}"),
+        };
+
+        // Trigger SL at t0 + 2_000, cancel TP, release IOC attempt 0 at t0 + 2_100.
+        core.on_quote(1, 90.0, 90.2);
+        let _ = core.on_trade(1, 90.16, t0 + 2_000);
+        let released = core.on_order_canceled(1, &tp_id, t0 + 2_100);
+        let ioc0_id = match released.as_slice() {
+            [WickAction::PlaceLimitIocSell {
+                client_order_id,
+                attempt: 0,
+                ..
+            }] => client_order_id.clone(),
+            other => panic!("expected IOC attempt 0, got {other:?}"),
+        };
+
+        // Under 750ms burst latency, 500ms clock fires retry attempt 1 BEFORE ioc0 settles.
+        let retry1 = core.on_clock(t0 + 2_600);
+        let ioc1_id = match retry1.as_slice() {
+            [WickAction::PlaceLimitIocSell {
+                client_order_id,
+                attempt: 1,
+                ..
+            }] => client_order_id.clone(),
+            other => panic!("expected IOC retry attempt 1, got {other:?}"),
+        };
+        assert_ne!(ioc0_id, ioc1_id);
+
+        // At t0 + 2_850 (750ms after ioc0), burst-delayed ioc0 fills in full -> MUST close cleanly!
+        let (closed, close_actions) = core
+            .on_exit_fill_with_actions(1, &ioc0_id, 90.0, bid_qty, false, t0 + 2_850)
+            .expect("burst-delayed attempt 0 fill must be accepted");
+        let closed = closed.expect("position closed");
+        assert_eq!(closed.reason, ExitReason::CatastrophicSl);
+        assert!(close_actions.is_empty());
+        assert_eq!(core.open_position_count(), 0);
+
+        // Late cancel/reject on orphaned retry attempt 1 must be a clean no-op with zero errors.
+        assert!(core.on_order_canceled(1, &ioc1_id, t0 + 3_350).is_empty());
+        assert!(core.on_order_rejected(1, &ioc1_id, t0 + 3_350).is_empty());
+        assert_eq!(core.open_position_count(), 0);
+    }
+
+    #[test]
+    fn partial_entry_cancels_resting_bid_on_sl_ttl_and_tp_close_and_retains_canceling_bid() {
+        let t0 = 1_765_152_000_000;
+        let cfg = GbdtWickConfig::strategy_b_v2_default(test_precisions(), 1000.0);
+        let mut core = GbdtWickCore::new(cfg, test_ensemble(2.0), t0, None).expect("core");
+        warm_up_core(&mut core, t0);
+
+        let actions = core.on_minute_close(t0, t0 + 100).expect("requote");
+        let find_bid = |sym: usize| {
+            actions
+                .iter()
+                .find_map(|a| match a {
+                    WickAction::PlacePostOnlyBid {
+                        sym_idx,
+                        client_order_id,
+                        price,
+                        qty,
+                        ..
+                    } if *sym_idx == sym => Some((client_order_id.clone(), *price, *qty)),
+                    _ => None,
+                })
+                .expect("armed bid")
+        };
+
+        // --- Subcase A: SL trigger while 70% of entry bid is still resting cancels entry bid + TP ---
+        let (bid1_id, bid1_px, bid1_qty) = find_bid(1);
+        let clip1 = (bid1_qty * 0.30 * 100.0).floor() / 100.0;
+        let a1 = core
+            .on_entry_fill(1, &bid1_id, bid1_px, clip1, t0 + 1_000)
+            .expect("clip 1");
+        let tp1_id = match a1.as_slice() {
+            [WickAction::PlacePostOnlyTpSell {
+                client_order_id, ..
+            }] => client_order_id.clone(),
+            other => panic!("expected TP1, got {other:?}"),
+        };
+
+        core.on_quote(1, 90.0, 90.2);
+        let sl_actions = core.on_trade(1, 90.16, t0 + 2_000);
+        assert_eq!(sl_actions.len(), 2);
+        assert!(matches!(
+            &sl_actions[0],
+            WickAction::CancelOrder {
+                client_order_id,
+                sym_idx: 1,
+                reason: CancelReason::CatastrophicSl,
+                ..
+            } if client_order_id == &bid1_id
+        ));
+        assert!(matches!(
+            &sl_actions[1],
+            WickAction::CancelOrder {
+                client_order_id,
+                sym_idx: 1,
+                reason: CancelReason::CatastrophicSl,
+                ..
+            } if client_order_id == &tp1_id
+        ));
+
+        // --- Subcase B: TP close while 70% of entry bid is still resting cancels entry bid ---
+        let (bid2_id, bid2_px, bid2_qty) = find_bid(2);
+        let clip2 = (bid2_qty * 0.30 * 100.0).floor() / 100.0;
+        let prev_q50_len = core.rolling_q50().len();
+        let a2 = core
+            .on_entry_fill(2, &bid2_id, bid2_px, clip2, t0 + 1_000)
+            .expect("sym 2 clip 1");
+        assert_eq!(core.rolling_q50().len(), prev_q50_len + 1);
+        let tp2_id = match a2.as_slice() {
+            [WickAction::PlacePostOnlyTpSell {
+                client_order_id, ..
+            }] => client_order_id.clone(),
+            other => panic!("expected TP2, got {other:?}"),
+        };
+
+        let (closed2, close_actions2) = core
+            .on_exit_fill_with_actions(2, &tp2_id, 100.0, clip2, true, t0 + 1_500)
+            .expect("TP2 close");
+        assert!(closed2.is_some());
+        assert_eq!(core.open_position_count(), 1); // sym 1 still open; sym 2 closed
+        assert!(matches!(
+            close_actions2.as_slice(),
+            [WickAction::CancelOrder {
+                client_order_id,
+                sym_idx: 2,
+                reason: CancelReason::Requote,
+                ..
+            }] if client_order_id == &bid2_id
+        ));
+
+        // --- Subcase C: Partial cancel-race fill on canceling_bids retains bid until full or canceled ---
+        let race_clip_a = (bid2_qty * 0.20 * 100.0).floor() / 100.0;
+        let race_clip_b = (bid2_qty * 0.25 * 100.0).floor() / 100.0;
+        let race_actions_a = core
+            .on_entry_fill(2, &bid2_id, bid2_px, race_clip_a, t0 + 1_600)
+            .expect("cancel-race partial clip A must find retained canceling bid");
+        assert!(matches!(
+            race_actions_a.as_slice(),
+            [WickAction::PlacePostOnlyTpSell { .. }]
+        ));
+        // Must NOT double-count rolling_q50 for the same entry order!
+        assert_eq!(core.rolling_q50().len(), prev_q50_len + 1);
+        // Remaining unfilled bid must STILL be tracked in canceling_bids until full or OrderCanceled.
+        let race_actions_b = core
+            .on_entry_fill(2, &bid2_id, bid2_px, race_clip_b, t0 + 1_650)
+            .expect("cancel-race partial clip B must succeed");
+        assert!(matches!(
+            race_actions_b.as_slice(),
+            [WickAction::CancelOrder {
+                reason: CancelReason::Requote,
+                ..
+            }]
+        ));
+        // OrderCanceled removes remaining canceling_bids entry cleanly.
+        let before_canceling = core.canceling_bid_count();
+        core.on_order_canceled(2, &bid2_id, t0 + 1_750);
+        assert_eq!(core.canceling_bid_count(), before_canceling - 1);
     }
 }

@@ -480,11 +480,20 @@ impl RiskReservations {
                 } else if self.checkpoint.orders.contains_key(order_id)
                     && order.is_some_and(|order| order.status == OrderStatus::Rejected)
                 {
-                    // Submitted rejection and fills can arrive on different private topics.
-                    self.checkpoint
-                        .awaiting_final_readback
-                        .insert(order_id.clone());
-                    self.cancel_requested_orders.remove(order_id);
+                    if order
+                        .and_then(|order| order.venue)
+                        .is_some_and(|venue| final_cancel_venues.contains(&venue))
+                    {
+                        self.checkpoint.orders.remove(order_id);
+                        self.checkpoint.awaiting_final_readback.remove(order_id);
+                        self.cancel_requested_orders.remove(order_id);
+                    } else {
+                        // Submitted rejection and fills can arrive on different private topics.
+                        self.checkpoint
+                            .awaiting_final_readback
+                            .insert(order_id.clone());
+                        self.cancel_requested_orders.remove(order_id);
+                    }
                 } else if order.is_none() {
                     self.recovery_required = true;
                 }
@@ -843,6 +852,77 @@ mod tests {
             assert!(restored.validate_new(&event(allowed_price)).is_ok());
             assert!(restored.validate_new(&event(64)).is_err(),
                 "a favorable sell price still cannot exceed the reserved gross notional at original quantity");
+        }
+    }
+
+    #[test]
+    fn order_reject_releases_immediately_for_final_cancel_venues_and_holds_for_live_venues() {
+        for (is_final_cancel_venue, expect_tracked) in [(true, false), (false, true)] {
+            let mut envelope = intent(Side::Buy);
+            envelope.intent.target_venue = Some(VenueId::BYBIT_LINEAR);
+            let order_id = OrderId("sim-reject-1".into());
+            let mut reservations = RiskReservations::default();
+            reservations
+                .reserve(Valuation::from_envelope(&envelope).unwrap())
+                .unwrap();
+
+            let new_event = ExecutionEvent::OrderNew {
+                order_id: order_id.clone(),
+                client_order_id: Some(envelope.client_order_id.clone()),
+                account_id: envelope.account_id.clone(),
+                symbol: envelope.intent.symbol.clone(),
+                side: Side::Buy,
+                quantity: envelope.intent.quantity,
+                requested_price: envelope.intent.price,
+                arrival_price: envelope.intent.price,
+                timestamp: hft_core::now_micros(),
+                venue: Some(VenueId::BYBIT_LINEAR),
+                strategy_id: envelope.intent.strategy_id.clone(),
+            };
+            let new_view = OrderRiskView {
+                order_id: &order_id,
+                client_order_id: Some(envelope.client_order_id.as_str()),
+                strategy_id: Some(envelope.intent.strategy_id.as_str()),
+                account_id: envelope.account_id.as_ref(),
+                venue: Some(VenueId::BYBIT_LINEAR),
+                symbol: &envelope.intent.symbol,
+                side: Side::Buy,
+                qty: envelope.intent.quantity,
+                cum_qty: Quantity::zero(),
+                limit_price: envelope.intent.price,
+                status: OrderStatus::New,
+                revision: 0,
+            };
+            let mut final_cancel_venues = HashSet::new();
+            if is_final_cancel_venue {
+                final_cancel_venues.insert(VenueId::BYBIT_LINEAR);
+            }
+            reservations.observe(&new_event, Some(new_view), &final_cancel_venues, false);
+            assert!(reservations.tracks_order(&order_id));
+
+            let reject_event = ExecutionEvent::OrderReject {
+                order_id: order_id.clone(),
+                reason: "PostOnly would cross".into(),
+                timestamp: hft_core::now_micros(),
+            };
+            let reject_view = OrderRiskView {
+                status: OrderStatus::Rejected,
+                ..new_view
+            };
+            reservations.observe(
+                &reject_event,
+                Some(reject_view),
+                &final_cancel_venues,
+                false,
+            );
+            assert_eq!(reservations.tracks_order(&order_id), expect_tracked);
+            if !expect_tracked {
+                let exposure = reservations.view(&AccountView::default(), None).unwrap();
+                assert!(
+                    exposure.pending.is_empty(),
+                    "simulated OrderReject must release pending exposure immediately"
+                );
+            }
         }
     }
 }
