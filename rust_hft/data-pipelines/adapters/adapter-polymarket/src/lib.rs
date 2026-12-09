@@ -1,5 +1,7 @@
 //! Polymarket public CLOB market data.
 
+#![forbid(unsafe_code)]
+
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -1059,6 +1061,78 @@ fn convert_message(
     }
 }
 
+fn stamp_local_receive(event: &mut MarketEvent, received_at_unix_us: Option<u64>) {
+    if let Some(timestamps) = event.timestamps_mut() {
+        timestamps.local_receive = received_at_unix_us.map(hft_core::LocalReceiveTimestamp::new);
+    }
+}
+
+/// Stateful, generation-aware Polymarket CLOB frame decoder wrapping the canonical
+/// wire parser, `BookState` book projection, `local_receive` stamping, and fail-closed
+/// disconnect invalidation.
+pub struct PolymarketFrameProcessor {
+    symbols: HashMap<String, Symbol>,
+    book_state: BookState,
+    generation: u64,
+}
+
+impl PolymarketFrameProcessor {
+    /// Creates a processor for canonical decimal outcome token IDs.
+    pub fn new(symbols: &[Symbol]) -> HftResult<Self> {
+        let (_, by_id) = token_ids(symbols)?;
+        Ok(Self {
+            symbols: by_id,
+            book_state: BookState::default(),
+            generation: 1,
+        })
+    }
+
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Parses one raw WebSocket JSON frame and converts it using the active generation.
+    pub fn process_text(
+        &mut self,
+        text: &str,
+        received_at_unix_us: Option<u64>,
+    ) -> HftResult<Vec<MarketEvent>> {
+        self.process_text_for_generation(self.generation, text, received_at_unix_us)
+    }
+
+    /// Parses and converts one frame stamped with `frame_generation`.
+    /// Frames belonging to a superseded generation are silently dropped.
+    pub fn process_text_for_generation(
+        &mut self,
+        frame_generation: u64,
+        text: &str,
+        received_at_unix_us: Option<u64>,
+    ) -> HftResult<Vec<MarketEvent>> {
+        if frame_generation != self.generation {
+            return Ok(Vec::new());
+        }
+        let messages = parse_messages(text)?;
+        let mut out = Vec::new();
+        for message in messages {
+            let mut events = convert_message(message, &self.symbols, &mut self.book_state)?;
+            for event in &mut events {
+                stamp_local_receive(event, received_at_unix_us);
+            }
+            out.extend(events);
+        }
+        Ok(out)
+    }
+
+    /// Invalidates the current generation, resets all cached book projections, and emits a
+    /// canonical venue-wide `MarketEvent::Disconnect`.
+    pub fn on_disconnect(&mut self, reason: impl Into<String>) -> MarketEvent {
+        self.generation = self.generation.saturating_add(1);
+        self.book_state.reset();
+        venue_disconnect(reason)
+    }
+}
+
 #[async_trait]
 impl MarketStream for PolymarketMarketStream {
     async fn subscribe(&self, symbols: Vec<Symbol>) -> HftResult<BoxStream<MarketEvent>> {
@@ -1177,7 +1251,8 @@ impl MarketStream for PolymarketMarketStream {
                             }
                             Some(Ok(Message::Text(text))) => {
                                 last_frame = Instant::now();
-                                state.last_heartbeat.store(hft_core::now_micros(), Ordering::Release);
+                                let received_at_unix_us = hft_core::now_micros();
+                                state.last_heartbeat.store(received_at_unix_us, Ordering::Release);
                                 match parse_messages(&text) {
                                     Ok(messages) => {
                                         for message in messages {
@@ -1185,7 +1260,13 @@ impl MarketStream for PolymarketMarketStream {
                                                 break 'socket None;
                                             }
                                             match convert_message(message, &symbols, &mut book_state) {
-                                                Ok(events) => {
+                                                Ok(mut events) => {
+                                                    for event in &mut events {
+                                                        stamp_local_receive(
+                                                            event,
+                                                            Some(received_at_unix_us),
+                                                        );
+                                                    }
                                                     let has_global_disconnect = events.iter().any(
                                                         |event| {
                                                             matches!(
@@ -2347,6 +2428,69 @@ mod tests {
                 .kind(),
             std::io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn frame_processor_stamps_local_receive_and_drops_stale_generation_after_disconnect() {
+        let mut processor =
+            PolymarketFrameProcessor::new(&[Symbol::new("123")]).expect("valid token id");
+        let market = polymarket_client_sdk::types::B256::ZERO.to_string();
+        let snap1 = format!(
+            r#"{{"event_type":"book","asset_id":"123","market":"{market}","timestamp":"1000","bids":[{{"price":"0.48","size":"15"}}],"asks":[{{"price":"0.52","size":"20"}}]}}"#
+        );
+        let gen1 = processor.generation();
+        let events = processor
+            .process_text_for_generation(gen1, &snap1, Some(1_000_555))
+            .expect("valid snapshot");
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0]
+                .timestamps()
+                .and_then(|ts| ts.local_receive)
+                .map(|ts| ts.as_micros()),
+            Some(1_000_555)
+        );
+
+        let disconnect = processor.on_disconnect("simulated reconnect");
+        assert!(matches!(
+            disconnect,
+            MarketEvent::Disconnect {
+                source_venue: Some(VenueId::POLYMARKET),
+                ..
+            }
+        ));
+        assert!(processor.generation() > gen1);
+
+        // Pre-disconnect gen1 message is dropped silently.
+        let stale_delta = format!(
+            r#"{{"event_type":"price_change","market":"{market}","timestamp":"1500","price_changes":[{{"asset_id":"123","price":"0.49","size":"5","side":"BUY","best_bid":"0.49","best_ask":"0.52"}}]}}"#
+        );
+        assert!(processor
+            .process_text_for_generation(gen1, &stale_delta, Some(1_500_111))
+            .unwrap()
+            .is_empty());
+
+        // New generation delta before fresh snapshot triggers fail-closed disconnect.
+        let gen2 = processor.generation();
+        let pre_snap = processor
+            .process_text_for_generation(gen2, &stale_delta, Some(1_500_222))
+            .unwrap();
+        assert!(matches!(
+            pre_snap.as_slice(),
+            [MarketEvent::Disconnect {
+                source_venue: Some(VenueId::POLYMARKET),
+                ..
+            }]
+        ));
+
+        // Fresh gen2 snapshot resumes cleanly.
+        let snap2 = format!(
+            r#"{{"event_type":"book","asset_id":"123","market":"{market}","timestamp":"2000","bids":[{{"price":"0.49","size":"10"}}],"asks":[{{"price":"0.51","size":"12"}}]}}"#
+        );
+        let resumed = processor
+            .process_text_for_generation(gen2, &snap2, Some(2_000_777))
+            .expect("fresh snapshot resumes");
+        assert!(matches!(resumed.as_slice(), [MarketEvent::Snapshot(_)]));
     }
 
     #[tokio::test]

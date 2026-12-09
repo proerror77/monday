@@ -2,6 +2,8 @@
 //! - 快照+增量/序號/checksum → 統一 MarketEvent
 //! - WebSocket 實時流 + REST 快照初始化
 
+#![forbid(unsafe_code)]
+
 use async_trait::async_trait;
 use bytes::BytesMut;
 use futures::StreamExt;
@@ -143,8 +145,9 @@ struct StreamInvalidation {
     terminal: bool,
 }
 
+/// Bounded queue delivery error returned by [`BinanceGenerationStream`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum QueuePublishError {
+pub enum StreamQueueError {
     Full,
     Closed,
 }
@@ -169,14 +172,14 @@ fn try_queue_market_event(
     tx: &mpsc::Sender<QueuedMarketEvent>,
     generation: &AtomicU64,
     event: TrackedMarketEvent,
-) -> Result<(), QueuePublishError> {
+) -> Result<(), StreamQueueError> {
     match tx.try_send(QueuedMarketEvent {
         generation: generation.load(Ordering::Acquire),
         event,
     }) {
         Ok(()) => Ok(()),
-        Err(mpsc::error::TrySendError::Full(_)) => Err(QueuePublishError::Full),
-        Err(mpsc::error::TrySendError::Closed(_)) => Err(QueuePublishError::Closed),
+        Err(mpsc::error::TrySendError::Full(_)) => Err(StreamQueueError::Full),
+        Err(mpsc::error::TrySendError::Closed(_)) => Err(StreamQueueError::Closed),
     }
 }
 
@@ -227,6 +230,118 @@ fn multiplex_market_events(
             }
         }
     })
+}
+
+/// Generation-gated market event multiplexer that emits `MarketEvent::Disconnect` on
+/// invalidation and discards queued events belonging to superseded generations.
+pub struct BinanceGenerationStream {
+    data_tx: mpsc::Sender<QueuedMarketEvent>,
+    control_tx: watch::Sender<Option<StreamInvalidation>>,
+    generation: Arc<AtomicU64>,
+}
+
+impl BinanceGenerationStream {
+    /// Creates a bounded generation-gated channel and its multiplexed output stream.
+    pub fn channel(
+        capacity: usize,
+        source_venue: hft_core::VenueId,
+    ) -> (Self, BoxStream<TrackedMarketEvent>) {
+        let (data_tx, data_rx) = mpsc::channel(capacity.max(1));
+        let (control_tx, control_rx) = watch::channel(None);
+        let generation = Arc::new(AtomicU64::new(1));
+        let stream =
+            multiplex_market_events(data_rx, control_rx, Arc::clone(&generation), source_venue);
+        (
+            Self {
+                data_tx,
+                control_tx,
+                generation,
+            },
+            stream,
+        )
+    }
+
+    pub fn current_generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.control_tx.is_closed()
+    }
+
+    pub async fn send(
+        &self,
+        generation: u64,
+        event: TrackedMarketEvent,
+    ) -> Result<(), StreamQueueError> {
+        self.data_tx
+            .send(QueuedMarketEvent { generation, event })
+            .await
+            .map_err(|_| StreamQueueError::Closed)
+    }
+
+    pub fn try_send(
+        &self,
+        generation: u64,
+        event: TrackedMarketEvent,
+    ) -> Result<(), StreamQueueError> {
+        self.data_tx
+            .try_send(QueuedMarketEvent { generation, event })
+            .map_err(|err| match err {
+                mpsc::error::TrySendError::Full(_) => StreamQueueError::Full,
+                mpsc::error::TrySendError::Closed(_) => StreamQueueError::Closed,
+            })
+    }
+
+    fn try_queue_current(&self, event: TrackedMarketEvent) -> Result<(), StreamQueueError> {
+        try_queue_market_event(&self.data_tx, &self.generation, event)
+    }
+
+    pub fn invalidate(&self, reason: String, error: Option<HftError>, terminal: bool) -> u64 {
+        publish_invalidation(&self.generation, &self.control_tx, reason, error, terminal);
+        self.current_generation()
+    }
+}
+
+/// Stamps `local_receive` onto a normalized Binance `MarketEvent` and aligns quotes/snapshots
+/// without an exchange event timestamp to the adapter receive timestamp.
+fn stamp_received_event(event: &mut MarketEvent, received_at_unix_us: Option<u64>) {
+    let has_exchange_event = event
+        .timestamps()
+        .and_then(|timestamps| timestamps.exchange_event)
+        .is_some();
+    let local_receive = received_at_unix_us.map(LocalReceiveTimestamp::new);
+    if let Some(timestamps) = event.timestamps_mut() {
+        timestamps.local_receive = local_receive;
+    }
+
+    if !has_exchange_event {
+        if let Some(local_receive) = local_receive {
+            match event {
+                MarketEvent::Quote(quote) => {
+                    quote.timestamp = local_receive.as_micros();
+                }
+                MarketEvent::Snapshot(snapshot) => {
+                    snapshot.timestamp = local_receive.as_micros();
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Parses one raw Binance WebSocket combined-stream frame and stamps `local_receive` at the
+/// adapter boundary.
+pub fn parse_received_stream_frame(
+    bytes: &mut [u8],
+    source_venue: hft_core::VenueId,
+    received_at_unix_us: Option<u64>,
+) -> HftResult<Option<MarketEvent>> {
+    let parsed = MessageConverter::parse_stream_message_bytes_with_metadata(bytes, source_venue)?;
+    Ok(parsed.map(|mut parsed| {
+        stamp_received_event(&mut parsed.event, received_at_unix_us);
+        parsed.event
+    }))
 }
 
 #[derive(Debug, Default)]
@@ -826,28 +941,7 @@ impl BinanceMarketStream {
                 LatencyStage::Parsing,
                 metrics.parsed_at_us.saturating_sub(metrics.received_at_us),
             );
-            let has_exchange_event = event
-                .timestamps()
-                .and_then(|timestamps| timestamps.exchange_event)
-                .is_some();
-            let local_receive = metrics.received_at_unix_us.map(LocalReceiveTimestamp::new);
-            if let Some(timestamps) = event.timestamps_mut() {
-                timestamps.local_receive = local_receive;
-            }
-
-            if !has_exchange_event {
-                if let Some(local_receive) = local_receive {
-                    match &mut event {
-                        MarketEvent::Quote(quote) => {
-                            quote.timestamp = local_receive.as_micros();
-                        }
-                        MarketEvent::Snapshot(snapshot) => {
-                            snapshot.timestamp = local_receive.as_micros();
-                        }
-                        _ => {}
-                    }
-                }
-            }
+            stamp_received_event(&mut event, metrics.received_at_unix_us);
 
             // In L1-only (`depth_levels = 1`) mode without a depth stream, promote `@bookTicker`
             // into a canonical 1-level `MarketSnapshot` so `AggregationEngine` populates
@@ -969,9 +1063,9 @@ impl MarketStream for BinanceMarketStream {
         }
 
         let event_queue_capacity = Self::event_queue_capacity();
-        let (tx, rx) = mpsc::channel(event_queue_capacity);
-        let generation = Arc::new(AtomicU64::new(1));
-        let (control_tx, control_rx) = watch::channel(None);
+        let source_venue = self.source_venue();
+        let (mux, output_stream) =
+            BinanceGenerationStream::channel(event_queue_capacity, source_venue);
 
         // Default mode is a WebSocket-only partial-depth snapshot stream. Full diff-depth mode is
         // opt-in and uses one rate-budgeted REST snapshot while explicitly buffering WS events.
@@ -989,13 +1083,11 @@ impl MarketStream for BinanceMarketStream {
             self.depth_enabled && !l1_book_ticker_only && !uses_ws_snapshot_depth;
         let snapshot_depth = Self::snapshot_depth(self.usdm);
         let usdm = self.usdm;
-        let source_venue = self.source_venue();
         let sync_buffer_capacity = Self::sync_buffer_capacity();
         let auto_reconnect = self.caps.auto_reconnect;
         let warmup_kline_1m_bars = self.warmup_kline_1m_bars;
         let is_connected = Arc::clone(&self.is_connected);
         let last_heartbeat = Arc::clone(&self.last_heartbeat);
-        let task_generation = Arc::clone(&generation);
 
         tokio::spawn(async move {
             use adapters_common::calculate_exponential_backoff;
@@ -1019,20 +1111,23 @@ impl MarketStream for BinanceMarketStream {
                             bars = warmup_bars.len(),
                             "Binance REST 1m kline warmup completed"
                         );
-                        let gen = task_generation.load(Ordering::Acquire);
+                        let gen = mux.current_generation();
                         for bar in warmup_bars {
                             let Some(bar) =
                                 filter_dedup_kline_bar(&mut last_emitted_kline_open_us, bar)
                             else {
                                 continue;
                             };
-                            let queued = QueuedMarketEvent {
-                                generation: gen,
-                                event: TrackedMarketEvent::from_snapshot_completion(
-                                    MarketEvent::Bar(bar),
-                                ),
-                            };
-                            if tx.send(queued).await.is_err() {
+                            if mux
+                                .send(
+                                    gen,
+                                    TrackedMarketEvent::from_snapshot_completion(MarketEvent::Bar(
+                                        bar,
+                                    )),
+                                )
+                                .await
+                                .is_err()
+                            {
                                 return;
                             }
                         }
@@ -1040,9 +1135,7 @@ impl MarketStream for BinanceMarketStream {
                     }
                     Err(error) => {
                         error!("Binance REST kline warmup failed: {}", error);
-                        publish_invalidation(
-                            &task_generation,
-                            &control_tx,
+                        mux.invalidate(
                             "Binance REST kline warmup failed".to_string(),
                             Some(error),
                             true,
@@ -1075,7 +1168,7 @@ impl MarketStream for BinanceMarketStream {
                                         .await
                                     {
                                         Ok(catchup_bars) => {
-                                            let gen = task_generation.load(Ordering::Acquire);
+                                            let gen = mux.current_generation();
                                             let mut emitted_catchup = 0usize;
                                             for bar in catchup_bars {
                                                 let Some(bar) = filter_dedup_kline_bar(
@@ -1084,14 +1177,16 @@ impl MarketStream for BinanceMarketStream {
                                                 ) else {
                                                     continue;
                                                 };
-                                                let queued = QueuedMarketEvent {
-                                                    generation: gen,
-                                                    event:
+                                                if mux
+                                                    .send(
+                                                        gen,
                                                         TrackedMarketEvent::from_snapshot_completion(
                                                             MarketEvent::Bar(bar),
                                                         ),
-                                                };
-                                                if tx.send(queued).await.is_err() {
+                                                    )
+                                                    .await
+                                                    .is_err()
+                                                {
                                                     return;
                                                 }
                                                 emitted_catchup += 1;
@@ -1163,18 +1258,14 @@ impl MarketStream for BinanceMarketStream {
                                     let mut tracker = LatencyTracker::from_time(completed_at_us);
                                     tracker.capture_boundary =
                                         hft_core::LatencyCaptureBoundary::SnapshotCompletion;
-                                    match try_queue_market_event(
-                                        &tx,
-                                        &task_generation,
-                                        TrackedMarketEvent {
-                                            event: MarketEvent::Snapshot(snapshot),
-                                            tracker,
-                                            previous_sequence: None,
-                                        },
-                                    ) {
+                                    match mux.try_queue_current(TrackedMarketEvent {
+                                        event: MarketEvent::Snapshot(snapshot),
+                                        tracker,
+                                        previous_sequence: None,
+                                    }) {
                                         Ok(()) => {}
-                                        Err(QueuePublishError::Closed) => return,
-                                        Err(QueuePublishError::Full) => {
+                                        Err(StreamQueueError::Closed) => return,
+                                        Err(StreamQueueError::Full) => {
                                             invalidation_reason = format!(
                                                 "Binance event queue exceeded {event_queue_capacity} events; rebuilding from snapshot"
                                             );
@@ -1196,14 +1287,10 @@ impl MarketStream for BinanceMarketStream {
                                     };
                                     match forward {
                                         Ok(true) => {
-                                            match try_queue_market_event(
-                                                &tx,
-                                                &task_generation,
-                                                event.into_tracked(),
-                                            ) {
+                                            match mux.try_queue_current(event.into_tracked()) {
                                                 Ok(()) => {}
-                                                Err(QueuePublishError::Closed) => return,
-                                                Err(QueuePublishError::Full) => {
+                                                Err(StreamQueueError::Closed) => return,
+                                                Err(StreamQueueError::Full) => {
                                                     invalidation_reason = format!(
                                                         "Binance event queue exceeded {event_queue_capacity} events; rebuilding from snapshot"
                                                     );
@@ -1262,16 +1349,14 @@ impl MarketStream for BinanceMarketStream {
                                                     };
                                                     match forward {
                                                         Ok(true) => {
-                                                            match try_queue_market_event(
-                                                                &tx,
-                                                                &task_generation,
+                                                            match mux.try_queue_current(
                                                                 event.into_tracked(),
                                                             ) {
                                                                 Ok(()) => {}
-                                                                Err(QueuePublishError::Closed) => {
+                                                                Err(StreamQueueError::Closed) => {
                                                                     return
                                                                 }
-                                                                Err(QueuePublishError::Full) => {
+                                                                Err(StreamQueueError::Full) => {
                                                                     invalidation_reason = format!(
                                                                         "Binance event queue exceeded {event_queue_capacity} events; rebuilding from snapshot"
                                                                     );
@@ -1335,14 +1420,8 @@ impl MarketStream for BinanceMarketStream {
                     }
                     pending_tail_catchup = true;
                 }
-                publish_invalidation(
-                    &task_generation,
-                    &control_tx,
-                    invalidation_reason,
-                    invalidation_error,
-                    false,
-                );
-                if control_tx.is_closed() {
+                mux.invalidate(invalidation_reason, invalidation_error, false);
+                if mux.is_closed() {
                     return;
                 }
 
@@ -1355,12 +1434,7 @@ impl MarketStream for BinanceMarketStream {
             }
         });
 
-        Ok(multiplex_market_events(
-            rx,
-            control_rx,
-            generation,
-            source_venue,
-        ))
+        Ok(output_stream)
     }
 
     async fn subscribe_instruments(

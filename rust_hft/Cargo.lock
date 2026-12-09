@@ -2499,6 +2499,7 @@ name = "hft-data-adapters-common"
 version = "0.1.0"
 dependencies = [
  "hft-core",
+ "hft-ports",
  "serde",
  "serde_json",
  "simd-json",
