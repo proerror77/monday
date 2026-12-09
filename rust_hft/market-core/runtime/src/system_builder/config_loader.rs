@@ -480,7 +480,9 @@ fn convert_venue_config(
             || capabilities.supports_incremental_book,
         supports_private_ws: cfg_caps.supports_private_ws || capabilities.supports_private_ws,
         allows_post_only: cfg_caps.allows_post_only || capabilities.allows_post_only,
-        max_subscriptions: cfg_caps.max_subscriptions.or(capabilities.max_subscriptions),
+        max_subscriptions: cfg_caps
+            .max_subscriptions
+            .or(capabilities.max_subscriptions),
         ws_order_placement: venue_overlay
             .capabilities
             .ws_order_placement
@@ -1629,5 +1631,106 @@ strategies: []
                 load_config_from_str(&content).expect_err("retired secret_ref_* must fail closed");
             assert!(error.to_string().contains("secret_ref_*"));
         }
+    }
+
+    #[test]
+    #[serial]
+    fn prod_bybit_strategy_b_v2_stressed_paper_yaml_deserializes_with_expected_stress_profile() {
+        let yaml = include_str!("../../../../config/prod/bybit_strategy_b_v2_stressed_paper.yaml");
+        let shared_cfg = shared_config::SystemConfig::from_yaml_str(yaml)
+            .expect("parse shared SystemConfig from stressed paper template");
+        assert_eq!(shared_cfg.schema_version.as_deref(), Some("v2"));
+
+        let cfg =
+            load_config_from_str(yaml).expect("load runtime SystemConfig from stressed paper yaml");
+        assert!(
+            cfg.quotes_only,
+            "template must start quotes_only until signed activation"
+        );
+        assert!(cfg.strategies.is_empty());
+        assert_eq!(cfg.venues.len(), 1);
+
+        let venue = &cfg.venues[0];
+        assert_eq!(venue.name, "bybit");
+        assert_eq!(venue.account_id.as_deref(), Some("bybit_linear_paper"));
+        assert_eq!(venue.venue_type, VenueType::Bybit);
+        assert_eq!(venue.inst_type.as_deref(), Some("linear"));
+        assert_eq!(
+            venue.ws_public.as_deref(),
+            Some("wss://stream.bybit.com/v5/public/linear")
+        );
+        assert_eq!(venue.rest.as_deref(), Some("https://api.bybit.com"));
+        assert!(venue.ws_private.is_none());
+        assert!(venue.api_key.is_none());
+        assert!(venue.secret.is_none());
+        assert!(venue.passphrase.is_none());
+        assert_eq!(venue.execution_mode.as_deref(), Some("Paper"));
+        assert!(venue.simulate_execution);
+        assert!(!venue.capabilities.supports_private_ws);
+        assert_eq!(venue.symbol_catalog.len(), 36);
+        assert!(venue
+            .symbol_catalog
+            .iter()
+            .any(|id| id.0 == "BTCUSDT@BYBIT_LINEAR"));
+
+        let data_map = venue
+            .data_config
+            .as_ref()
+            .and_then(serde_yaml::Value::as_mapping)
+            .expect("data_config mapping");
+        assert_eq!(
+            data_map
+                .get(serde_yaml::Value::String("depth_levels".into()))
+                .and_then(serde_yaml::Value::as_u64),
+            Some(1)
+        );
+        assert_eq!(
+            data_map
+                .get(serde_yaml::Value::String("subscribe_kline_1m".into()))
+                .and_then(serde_yaml::Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            data_map
+                .get(serde_yaml::Value::String("warmup_kline_1m_bars".into()))
+                .and_then(serde_yaml::Value::as_u64),
+            Some(1500)
+        );
+
+        let tt = super::super::execution_registry::parse_trade_through_paper_config(
+            venue.execution_config.as_ref(),
+        )
+        .expect("TradeThroughPaperConfig parsed from execution_config");
+        assert_eq!(tt.fill_delay_ms, 250);
+        assert_eq!(tt.cancel_delay_ms, 250);
+        assert!(tt.post_only_reject_on_cross);
+        assert!(tt.strict_trade_through);
+        assert_eq!(tt.maker_fee_bps, Decimal::new(20, 1));
+        assert_eq!(tt.taker_fee_bps, Decimal::new(55, 1));
+        assert_eq!(
+            tt.fill_model,
+            super::super::TradeThroughFillModel::PowerProbPartial {
+                queue_ahead_usd: Decimal::from(5_000),
+                power: 2,
+            }
+        );
+        assert_eq!(tt.min_partial_fill_notional_usd, Decimal::from(5));
+        assert_eq!(tt.burst_extra_delay_ms, 500);
+        assert_eq!(tt.burst_trade_rate_per_sec, 20);
+        assert_eq!(tt.burst_feed_lag_threshold_ms, 120);
+        assert!((tt.feed_lag_delay_multiplier - 1.5).abs() < 1e-12);
+        assert_eq!(tt.max_burst_extra_delay_ms, 1_500);
+
+        assert_eq!(cfg.risk.risk_type, "Enhanced");
+        assert_eq!(cfg.risk.global_notional_limit, Decimal::from(1_000));
+        assert_eq!(cfg.risk.starting_balance, Some(Decimal::from(1_000)));
+        assert_eq!(cfg.risk.max_concurrent_positions, Some(4));
+        assert_eq!(
+            cfg.risk.max_pending_order_notional,
+            Some(Decimal::from(9_000))
+        );
+        let enhanced = cfg.risk.enhanced.as_ref().expect("enhanced risk settings");
+        assert!(enhanced.circuit_breaker_enabled);
+        assert_eq!(enhanced.cb_consecutive_losses, 0);
     }
 }

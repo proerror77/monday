@@ -57,6 +57,9 @@ pub(super) struct Valuation {
     // Whether this admitted order is a passive PostOnly opening order.
     #[serde(default)]
     is_passive_post_only: bool,
+    // Whether this admitted order is a reduce_only closing order.
+    #[serde(default)]
+    reduce_only: bool,
 }
 
 impl Valuation {
@@ -117,6 +120,7 @@ impl Valuation {
             observed_revision: None,
             is_passive_post_only: intent.time_in_force == hft_core::TimeInForce::PostOnly
                 && !envelope.lifecycle.reduce_only,
+            reduce_only: envelope.lifecycle.reduce_only,
         };
         valuation.validate()?;
         Ok(valuation)
@@ -165,7 +169,9 @@ impl Valuation {
         price: Price,
         cancel_requested: bool,
     ) -> HftResult<()> {
-        add_gross(&mut view.account, &self.symbol, quantity, price)?;
+        if !self.reduce_only {
+            add_gross(&mut view.account, &self.symbol, quantity, price)?;
+        }
         if quantity.0 > Decimal::ZERO {
             view.pending.push(ports::PendingRiskExposure {
                 strategy_id: self.strategy_id.clone(),
@@ -179,6 +185,7 @@ impl Valuation {
                     .ok_or_else(|| risk_error("pending exposure overflow"))?,
                 is_passive_post_only: self.is_passive_post_only,
                 cancel_requested,
+                reduce_only: self.reduce_only,
             });
         }
         Ok(())
@@ -924,5 +931,253 @@ mod tests {
                 );
             }
         }
+    }
+
+    struct StaticOrderManager(HashMap<OrderId, OrderRecord>);
+
+    impl OrderManager for StaticOrderManager {
+        fn register_order(&mut self, _params: ports::RegisterOrderParams) -> bool {
+            false
+        }
+
+        fn on_execution_event(&mut self, _event: &ExecutionEvent) -> Option<ports::OrderUpdate> {
+            None
+        }
+
+        fn export_state(&self) -> HashMap<OrderId, OrderRecord> {
+            self.0.clone()
+        }
+
+        fn order_risk_view(&self, order_id: &OrderId) -> Option<OrderRiskView<'_>> {
+            self.0.get(order_id).map(OrderRiskView::from)
+        }
+
+        fn import_state(&mut self, state: HashMap<OrderId, OrderRecord>) {
+            self.0 = state;
+        }
+
+        fn open_order_pairs_by_strategy(&self, _strategy_id: &str) -> Vec<(OrderId, Symbol)> {
+            Vec::new()
+        }
+
+        fn reconcile_with_exchange(
+            &self,
+            _exchange_open: &[ports::OpenOrder],
+        ) -> ports::OrderReconciliationReport {
+            ports::OrderReconciliationReport::default()
+        }
+    }
+
+    #[test]
+    fn reduce_only_pending_exposure_tracks_flag_across_queue_oms_and_checkpoint_restore() {
+        let mut account = AccountView {
+            cash_balance: Decimal::from(1_000),
+            ..Default::default()
+        };
+        account.positions.insert(
+            Symbol::new("BTCUSDT"),
+            ports::Position {
+                symbol: Symbol::new("BTCUSDT"),
+                quantity: Quantity(Decimal::new(25, 1)),
+                avg_price: Price(Decimal::from(100)),
+                unrealized_pnl: Decimal::ZERO,
+                realized_pnl: Decimal::ZERO,
+            },
+        );
+
+        let mut tp_env = intent(Side::Sell);
+        tp_env.intent.symbol = Symbol::new("BTCUSDT");
+        tp_env.intent.quantity = Quantity(Decimal::new(25, 1));
+        tp_env.intent.price = Some(Price(Decimal::from(102))); // $255 TP on $250 filled long
+        tp_env.intent.time_in_force = hft_core::TimeInForce::PostOnly;
+        tp_env.intent.target_venue = Some(VenueId::BYBIT_LINEAR);
+        tp_env.lifecycle.reduce_only = true;
+
+        let mut open_env = intent(Side::Buy);
+        open_env.intent.symbol = Symbol::new("ETHUSDT");
+        open_env.intent.quantity = Quantity(Decimal::new(25, 1));
+        open_env.intent.price = Some(Price(Decimal::from(100))); // $250 passive opening bid
+        open_env.intent.time_in_force = hft_core::TimeInForce::PostOnly;
+        open_env.intent.target_venue = Some(VenueId::BYBIT_LINEAR);
+        open_env.lifecycle.reduce_only = false;
+
+        let mut reservations = RiskReservations::default();
+        reservations
+            .reserve(Valuation::from_envelope(&tp_env).unwrap())
+            .unwrap();
+        reservations
+            .reserve(Valuation::from_envelope(&open_env).unwrap())
+            .unwrap();
+
+        // 1. Queued state: reduce_only TP carries reduce_only=true and does NOT inflate view.account;
+        //    non-reduce_only opening bid carries reduce_only=false and DOES reserve gross exposure.
+        let queued_view = reservations.view(&account, None).unwrap();
+        assert_eq!(queued_view.pending.len(), 2);
+        let queued_tp = queued_view
+            .pending
+            .iter()
+            .find(|p| p.symbol == Symbol::new("BTCUSDT"))
+            .expect("queued TP exposure");
+        assert!(queued_tp.reduce_only);
+        assert!(!queued_tp.is_passive_post_only);
+        assert_eq!(queued_tp.notional, Decimal::from(255));
+        let queued_open = queued_view
+            .pending
+            .iter()
+            .find(|p| p.symbol == Symbol::new("ETHUSDT"))
+            .expect("queued open exposure");
+        assert!(!queued_open.reduce_only);
+        assert!(queued_open.is_passive_post_only);
+        assert_eq!(queued_open.notional, Decimal::from(250));
+        // BTCUSDT gross position remains 2.5 ($250), NOT 5.0 ($505).
+        let btc_gross = &queued_view.account.positions[&Symbol::new("BTCUSDT")];
+        assert_eq!(btc_gross.quantity.0, Decimal::new(25, 1));
+        assert_eq!(
+            btc_gross.avg_price.0 * btc_gross.quantity.0 + btc_gross.unrealized_pnl,
+            Decimal::from(250)
+        );
+        // ETHUSDT non-reduce_only opening bid IS reflected in gross account view.
+        let eth_gross = &queued_view.account.positions[&Symbol::new("ETHUSDT")];
+        assert_eq!(eth_gross.quantity.0, Decimal::new(25, 1));
+        assert_eq!(
+            eth_gross.avg_price.0 * eth_gross.quantity.0 + eth_gross.unrealized_pnl,
+            Decimal::from(250)
+        );
+
+        // 2. Bind both orders into OMS via OrderNew.
+        let tp_oid = OrderId("tp-ord-1".into());
+        let open_oid = OrderId("open-ord-1".into());
+        let tp_record = OrderRecord {
+            order_id: tp_oid.clone(),
+            client_order_id: Some(tp_env.client_order_id.clone()),
+            account_id: tp_env.account_id.clone(),
+            symbol: tp_env.intent.symbol.clone(),
+            side: Side::Sell,
+            qty: tp_env.intent.quantity,
+            limit_price: tp_env.intent.price,
+            cum_qty: Quantity::zero(),
+            avg_price: None,
+            status: OrderStatus::Acknowledged,
+            venue: tp_env.intent.target_venue,
+            strategy_id: Some(tp_env.intent.strategy_id.clone()),
+            revision: 0,
+            venue_order_id: None,
+            venue_order_history: Vec::new(),
+            rejection_reason: None,
+            last_error: None,
+            state_changed_at: None,
+            processed_fill_ids: HashSet::new(),
+        };
+        let open_record = OrderRecord {
+            order_id: open_oid.clone(),
+            client_order_id: Some(open_env.client_order_id.clone()),
+            account_id: open_env.account_id.clone(),
+            symbol: open_env.intent.symbol.clone(),
+            side: Side::Buy,
+            qty: open_env.intent.quantity,
+            limit_price: open_env.intent.price,
+            cum_qty: Quantity::zero(),
+            avg_price: None,
+            status: OrderStatus::Acknowledged,
+            venue: open_env.intent.target_venue,
+            strategy_id: Some(open_env.intent.strategy_id.clone()),
+            revision: 0,
+            venue_order_id: None,
+            venue_order_history: Vec::new(),
+            rejection_reason: None,
+            last_error: None,
+            state_changed_at: None,
+            processed_fill_ids: HashSet::new(),
+        };
+        let final_venues = HashSet::from([VenueId::BYBIT_LINEAR]);
+        for (oid, env, rec) in [
+            (&tp_oid, &tp_env, &tp_record),
+            (&open_oid, &open_env, &open_record),
+        ] {
+            reservations.observe(
+                &ExecutionEvent::OrderNew {
+                    order_id: oid.clone(),
+                    client_order_id: Some(env.client_order_id.clone()),
+                    account_id: env.account_id.clone(),
+                    symbol: env.intent.symbol.clone(),
+                    side: env.intent.side,
+                    quantity: env.intent.quantity,
+                    requested_price: env.intent.price,
+                    arrival_price: env.intent.price,
+                    timestamp: hft_core::now_micros(),
+                    venue: env.intent.target_venue,
+                    strategy_id: env.intent.strategy_id.clone(),
+                },
+                Some(OrderRiskView::from(rec)),
+                &final_venues,
+                false,
+            );
+        }
+        let orders = HashMap::from([(tp_oid.clone(), tp_record), (open_oid.clone(), open_record)]);
+        let oms = StaticOrderManager(orders.clone());
+
+        // 3. Export checkpoint -> JSON round-trip -> restore + confirm_readback:
+        //    OMS-restored resting orders preserve exact reduce_only flags.
+        let persisted = serde_json::to_vec(&reservations.export()).unwrap();
+        let mut restored = RiskReservations::default();
+        restored
+            .restore(serde_json::from_slice(&persisted).unwrap())
+            .unwrap();
+        let exch_ids: HashSet<&OrderId> = orders.keys().collect();
+        let exch_cids: HashSet<&str> = orders
+            .values()
+            .filter_map(|o| o.client_order_id.as_deref())
+            .collect();
+        restored
+            .confirm_readback(&account, &orders, &exch_ids, &exch_cids)
+            .unwrap();
+
+        let restored_view = restored.view(&account, Some(&oms)).unwrap();
+        let restored_tp = restored_view
+            .pending
+            .iter()
+            .find(|p| p.symbol == Symbol::new("BTCUSDT"))
+            .expect("restored TP exposure");
+        assert!(restored_tp.reduce_only);
+        assert!(!restored_tp.is_passive_post_only);
+        let restored_open = restored_view
+            .pending
+            .iter()
+            .find(|p| p.symbol == Symbol::new("ETHUSDT"))
+            .expect("restored open exposure");
+        assert!(!restored_open.reduce_only);
+        assert!(restored_open.is_passive_post_only);
+        let restored_btc = &restored_view.account.positions[&Symbol::new("BTCUSDT")];
+        assert_eq!(restored_btc.quantity.0, Decimal::new(25, 1));
+        assert_eq!(
+            restored_btc.avg_price.0 * restored_btc.quantity.0 + restored_btc.unrealized_pnl,
+            Decimal::from(250)
+        );
+
+        // 4. Legacy v3 checkpoint JSON missing `reduce_only` defaults fail-closed to false.
+        let mut legacy_json: serde_json::Value = serde_json::from_slice(&persisted).unwrap();
+        legacy_json["orders"]["tp-ord-1"]
+            .as_object_mut()
+            .unwrap()
+            .remove("reduce_only");
+        let legacy_ckpt: RiskReservationCheckpoint = serde_json::from_value(legacy_json).unwrap();
+        let mut legacy_restored = RiskReservations::default();
+        legacy_restored.restore(legacy_ckpt).unwrap();
+        legacy_restored
+            .confirm_readback(&account, &orders, &exch_ids, &exch_cids)
+            .unwrap();
+        let legacy_view = legacy_restored.view(&account, Some(&oms)).unwrap();
+        let legacy_tp = legacy_view
+            .pending
+            .iter()
+            .find(|p| p.symbol == Symbol::new("BTCUSDT"))
+            .expect("legacy TP exposure");
+        assert!(!legacy_tp.reduce_only);
+        assert_eq!(
+            legacy_view.account.positions[&Symbol::new("BTCUSDT")]
+                .quantity
+                .0,
+            Decimal::from(5)
+        );
     }
 }

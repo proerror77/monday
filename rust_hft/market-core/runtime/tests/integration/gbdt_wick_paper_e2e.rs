@@ -2046,3 +2046,737 @@ async fn power_prob_partial_fill_and_burst_delayed_sl_ioc_full_e2e() {
 
     sim.disconnect().await.unwrap();
 }
+
+/// Full-stack E2E regression test through `SystemBuilder + Engine + OmsCore + Portfolio +
+/// RiskReservations + ProjectedExposureRiskManager + SimulatedExecutionClient(TradeThroughPaperConfig)`:
+/// - Fills 4/4 concurrent positions (`~$247.94` each = `$991.76 <= $1,000`) while resting
+///   `reduce_only` TP SELL orders (`~$253.00` each = `$1,012.00` gross TP notional) accumulate
+///   on the book without blocking slots 3 and 4!
+/// - Verifies all 4 resting TPs carry `reduce_only: true` in `RiskReservationCheckpoint` and
+///   a 5th opening bid is blocked at 4/4 full slots.
+/// - Closes 1 slot via its resting `reduce_only` TP fill -> 3/4 filled (`$743.82`) + 3 resting
+///   `reduce_only` TPs (`$759.00`) -> verifies slot 3 -> 4 re-entry bid IS approved and fills!
+#[tokio::test]
+async fn full_stack_four_concurrent_positions_with_resting_reduce_only_tps_and_slot_reentry() {
+    let state_dir = tempfile::tempdir().expect("tempdir");
+    let state_path = state_dir.path().join("strategy_b_v2_4slot_state.json");
+    let symbols: Vec<Symbol> = ESTABLISHED_ALL_36.iter().map(|s| Symbol::new(*s)).collect();
+    let catalog: Vec<shared_instrument::InstrumentId> = ESTABLISHED_ALL_36
+        .iter()
+        .map(|s| shared_instrument::InstrumentId::new(format!("{s}@BYBIT_LINEAR")))
+        .collect();
+    let account_id = AccountId("paper-bybit-linear".to_string());
+
+    let cfg = SystemConfig {
+        engine: SystemEngineConfig {
+            queue_capacity: 4096,
+            stale_us: 60_000_000,
+            intent_max_latency_us: 60_000_000,
+            intent_max_slippage_bps: Some(250),
+            intent_max_order_notional: Some(Decimal::from(250)),
+            intent_max_order_quantity: Some(Decimal::from(1_000_000)),
+            top_n: 5,
+            ..Default::default()
+        },
+        venues: vec![VenueConfig {
+            name: "bybit_linear".to_string(),
+            account_id: Some(account_id.0.clone()),
+            venue_type: VenueType::Bybit,
+            ws_public: Some("wss://stream.bybit.com/v5/public/linear".to_string()),
+            ws_private: None,
+            rest: Some("https://api.bybit.com".to_string()),
+            api_key: None,
+            secret: None,
+            passphrase: None,
+            secret_ref_api_key: None,
+            secret_ref_secret: None,
+            secret_ref_passphrase: None,
+            execution_mode: Some("Paper".to_string()),
+            capabilities: VenueCapabilities::default(),
+            inst_type: Some("linear".to_string()),
+            simulate_execution: true,
+            symbol_catalog: catalog,
+            data_config: Some(
+                serde_yaml::from_str(
+                    "depth_levels: 1\nsubscribe_kline_1m: true\nwarmup_kline_1m_bars: 1500\n",
+                )
+                .unwrap(),
+            ),
+            execution_config: Some(
+                serde_yaml::from_str("simulation_mode: trade_through\n").unwrap(),
+            ),
+        }],
+        strategies: vec![RuntimeStrategyConfig {
+            name: "strategy-b-v2".to_string(),
+            strategy_type: StrategyType::GbdtWick,
+            symbols,
+            params: StrategyParams::GbdtWick {
+                ensemble: Box::new(make_test_ensemble(2.0)),
+                precisions: test_precisions(),
+                // $992 / 4 = $248/slot -> $247.94 entry, $253.00 TP; after 1 winning TP (+$5),
+                // compounded 4th replacement slot ($248.92) still fits exact $1,000 global cap.
+                initial_equity_usd: 992.0,
+                target_venue: VenueId::BYBIT_LINEAR,
+                clock_interval_micros: Some(500_000),
+                state_path: Some(state_path.to_string_lossy().to_string()),
+                init_timestamp_ms: 0,
+            },
+            risk_limits: StrategyRiskLimits::default(),
+        }],
+        risk: RiskConfig {
+            risk_type: "Enhanced".to_string(),
+            global_position_limit: Decimal::from(100_000),
+            global_notional_limit: Decimal::from(1_000),
+            max_daily_trades: 10_000,
+            max_orders_per_second: 500,
+            staleness_threshold_us: 60_000_000,
+            max_daily_loss: Decimal::from(50),
+            max_drawdown_pct: 15.0,
+            starting_balance: Some(Decimal::from(1_000)),
+            max_concurrent_positions: Some(4),
+            max_pending_order_notional: Some(Decimal::from(9_000)),
+            enhanced: Some(EnhancedRiskSettings {
+                max_position_per_symbol: Decimal::from(100_000),
+                circuit_breaker_enabled: true,
+                cb_daily_loss_threshold: Decimal::from(50),
+                cb_drawdown_threshold: 15.0,
+                cb_consecutive_losses: 0,
+                cb_recovery_time_minutes: 60,
+                starting_balance: Some(Decimal::from(1_000)),
+                max_concurrent_positions: Some(4),
+                max_pending_order_notional: Some(Decimal::from(9_000)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        quotes_only: false,
+        router: None,
+        infra: None,
+        strategy_accounts: HashMap::from([("strategy-b-v2".to_string(), account_id.0.clone())]),
+        portfolios: Vec::new(),
+    };
+
+    let (mut ingester, mut consumer) = EventIngester::new(IngestionConfig {
+        stale_threshold_us: u64::MAX,
+        ..Default::default()
+    });
+    consumer.set_trade_stream_mode(TradeStreamMode::None);
+
+    let builder = SystemBuilder::new(cfg).register_event_consumer(consumer);
+    let builder = if cfg!(feature = "adapter-bybit-data") {
+        builder
+            .auto_register_adapters_strict()
+            .expect("auto_register_adapters_strict")
+    } else {
+        builder
+            .register_strategies_from_config_strict()
+            .expect("register_strategies_from_config_strict")
+    };
+    let runtime = builder.build();
+
+    let (engine_queues, mut worker_queues) = create_execution_queues(ExecutionQueueConfig {
+        intent_queue_capacity: 512,
+        event_queue_capacity: 512,
+        ..Default::default()
+    });
+    let (control_tx, mut control_rx) = tokio::sync::mpsc::unbounded_channel();
+
+    let mut engine = runtime.engine.lock().await;
+    engine.set_execution_queues(engine_queues);
+    engine.set_execution_control_sender(control_tx);
+    engine.set_final_cancellation_venues([VenueId::BYBIT_LINEAR].into_iter().collect());
+
+    let mut sim = SimulatedExecutionClient::with_trade_through_paper(
+        VenueId::BYBIT_LINEAR,
+        TradeThroughPaperConfig::default(),
+    );
+    assert!(sim.bind_market_reader(engine.market_reader()));
+    sim.connect().await.expect("sim connect");
+    let mut sim_stream = sim.execution_stream().await.expect("sim stream");
+
+    // 1. Seed snapshots + historical warmup (1444 bars).
+    let base_now_us = hft_core::now_micros();
+    let t0_ms: i64 = ((base_now_us / 1_000) as i64 / MINUTE_MS) * MINUTE_MS;
+    let mut seq = 1u64;
+    for sym in ESTABLISHED_ALL_36 {
+        ingester
+            .ingest(snapshot_event(
+                sym,
+                Decimal::new(9995, 2),
+                Decimal::new(10005, 2),
+                seq,
+                base_now_us,
+            ))
+            .unwrap();
+        seq += 1;
+    }
+    engine.tick().unwrap();
+
+    let first_open_ms = t0_ms - (WARMUP_BARS_REQUIRED as i64) * MINUTE_MS;
+    for step in 0..(WARMUP_BARS_REQUIRED - 1) {
+        let open_ms = first_open_ms + (step as i64) * MINUTE_MS;
+        for sym in ESTABLISHED_ALL_36 {
+            let mut ev = bar_event(
+                sym,
+                open_ms,
+                Decimal::from(100),
+                Decimal::new(1005, 1),
+                Decimal::new(995, 1),
+                Decimal::from(100),
+            );
+            if let MarketEvent::Bar(ref mut b) = ev {
+                b.timestamps.local_receive = None;
+            }
+            ingester.ingest(ev).unwrap();
+        }
+        engine.tick().unwrap();
+    }
+
+    // 2. Minute T live bar -> arm all 36 passive bids -> fill slots 1 & 2 (BTCUSDT, ETHUSDT)
+    //    and place BOTH resting reduce_only TP SELL orders (~$253 each!).
+    let minute_t_open_ms = first_open_ms + ((WARMUP_BARS_REQUIRED - 1) as i64) * MINUTE_MS;
+    let now_t = hft_core::now_micros();
+    for sym in ESTABLISHED_ALL_36 {
+        ingester
+            .ingest(snapshot_event(
+                sym,
+                Decimal::new(9995, 2),
+                Decimal::new(10005, 2),
+                seq,
+                now_t,
+            ))
+            .unwrap();
+        seq += 1;
+    }
+    engine.tick().unwrap();
+    for sym in ESTABLISHED_ALL_36 {
+        ingester
+            .ingest(bar_event(
+                sym,
+                minute_t_open_ms,
+                Decimal::from(100),
+                Decimal::new(1005, 1),
+                Decimal::new(995, 1),
+                Decimal::from(100),
+            ))
+            .unwrap();
+    }
+    engine.tick().unwrap();
+
+    let minute_t_envs = drain_all_envelopes(&mut worker_queues);
+    assert_eq!(minute_t_envs.len(), 36);
+    for env in &minute_t_envs {
+        sim.place_order_envelope(env).await.expect("place minute T");
+    }
+    let mut sim_clock = Instant::now();
+    let mut sim_ts_us = now_t;
+    for ev in drain_sim_events(&mut sim_stream).await {
+        deliver_exec_event(
+            &mut engine,
+            &mut worker_queues,
+            attach_paper_account(ev, &account_id),
+        );
+    }
+
+    // Fill BTCUSDT & ETHUSDT entries at $97.99 after 260ms delay.
+    let mut resting_tp_oids: HashMap<Symbol, OrderId> = HashMap::new();
+    let fill_view_1 = engine.market_reader().load();
+    sim_clock += Duration::from_millis(260);
+    sim_ts_us += 260_000;
+    for (idx, sym) in ["BTCUSDT", "ETHUSDT"].iter().enumerate() {
+        sim.process_trade_at(
+            &trade_event(
+                sym,
+                Decimal::new(9799, 2),
+                sim_ts_us,
+                &format!("fill-1-{idx}"),
+            ),
+            &fill_view_1,
+            sim_clock,
+            sim_ts_us,
+        )
+        .await
+        .unwrap();
+    }
+    for ev in drain_sim_events(&mut sim_stream).await {
+        deliver_exec_event(
+            &mut engine,
+            &mut worker_queues,
+            attach_paper_account(ev, &account_id),
+        );
+    }
+    // Deliver post-fill BBO quotes near $98.00 (below $100 TP) so strategy posts resting PostOnly reduce_only TPs.
+    let tp_ts_1 = hft_core::now_micros();
+    for sym in ["BTCUSDT", "ETHUSDT"] {
+        ingester
+            .ingest(snapshot_event(
+                sym,
+                Decimal::new(9800, 2),
+                Decimal::new(9810, 2),
+                seq,
+                tp_ts_1,
+            ))
+            .unwrap();
+        seq += 1;
+    }
+    engine.tick().unwrap();
+    let tp_envs_1 = drain_all_envelopes(&mut worker_queues);
+    assert_eq!(
+        tp_envs_1.len(),
+        2,
+        "BTCUSDT & ETHUSDT must emit resting reduce_only TPs"
+    );
+    for env in &tp_envs_1 {
+        assert!(env.lifecycle.reduce_only);
+        assert_eq!(env.intent.side, Side::Sell);
+        let oid = sim.place_order_envelope(env).await.expect("place tp 1..2");
+        resting_tp_oids.insert(env.intent.symbol.clone(), oid);
+    }
+    for ev in drain_sim_events(&mut sim_stream).await {
+        deliver_exec_event(
+            &mut engine,
+            &mut worker_queues,
+            attach_paper_account(ev, &account_id),
+        );
+    }
+
+    // 3. Minute T+1 live bar with 2/4 filled (~$495.88) + 2 resting reduce_only TPs (~$506.00;
+    //    previously $1,001.88 > $1,000 blocked ALL remaining entries!):
+    //    All 34 flat symbols MUST clear ProjectedExposureRiskManager and arm fresh bids!
+    let now_t1 = hft_core::now_micros();
+    for sym in ESTABLISHED_ALL_36 {
+        let (bid, ask) = if resting_tp_oids.contains_key(&Symbol::new(sym)) {
+            (Decimal::new(9800, 2), Decimal::new(9810, 2))
+        } else {
+            (Decimal::new(9995, 2), Decimal::new(10005, 2))
+        };
+        ingester
+            .ingest(snapshot_event(sym, bid, ask, seq, now_t1))
+            .unwrap();
+        seq += 1;
+    }
+    engine.tick().unwrap();
+    let minute_t1_open_ms = minute_t_open_ms + MINUTE_MS;
+    for sym in ESTABLISHED_ALL_36 {
+        ingester
+            .ingest(bar_event(
+                sym,
+                minute_t1_open_ms,
+                Decimal::from(100),
+                Decimal::new(1005, 1),
+                Decimal::new(995, 1),
+                Decimal::from(100),
+            ))
+            .unwrap();
+    }
+    engine.tick().unwrap();
+
+    // Flush cancels for minute T flat bids.
+    while let Ok(cmd) = control_rx.try_recv() {
+        if let ControlCommand::CancelOrders { targets, .. } = cmd {
+            for t in targets {
+                let _ = sim.cancel_order(&t.order_id).await;
+            }
+        }
+    }
+    let minute_t1_envs = drain_all_envelopes(&mut worker_queues);
+    assert_eq!(
+        minute_t1_envs.len(),
+        34,
+        "2 filled + 2 resting reduce_only TPs must NOT block 34 flat opening bids"
+    );
+    let cancel_view_t1 = engine.market_reader().load();
+    sim_clock = Instant::now() + Duration::from_millis(260);
+    sim_ts_us = now_t1 + 260_000;
+    sim.tick_at(&cancel_view_t1, sim_clock, sim_ts_us)
+        .await
+        .unwrap();
+    for ev in drain_sim_events(&mut sim_stream).await {
+        deliver_exec_event(
+            &mut engine,
+            &mut worker_queues,
+            attach_paper_account(ev, &account_id),
+        );
+    }
+    for env in &minute_t1_envs {
+        sim.place_order_envelope(env)
+            .await
+            .expect("place minute T+1");
+    }
+    for ev in drain_sim_events(&mut sim_stream).await {
+        deliver_exec_event(
+            &mut engine,
+            &mut worker_queues,
+            attach_paper_account(ev, &account_id),
+        );
+    }
+
+    // Fill slot 3 (SOLUSDT) and place its resting reduce_only TP SELL.
+    let fill_view_3 = engine.market_reader().load();
+    sim_clock = Instant::now() + Duration::from_millis(260);
+    sim_ts_us = hft_core::now_micros() + 260_000;
+    sim.process_trade_at(
+        &trade_event("SOLUSDT", Decimal::new(9799, 2), sim_ts_us, "fill-3"),
+        &fill_view_3,
+        sim_clock,
+        sim_ts_us,
+    )
+    .await
+    .unwrap();
+    for ev in drain_sim_events(&mut sim_stream).await {
+        deliver_exec_event(
+            &mut engine,
+            &mut worker_queues,
+            attach_paper_account(ev, &account_id),
+        );
+    }
+    ingester
+        .ingest(snapshot_event(
+            "SOLUSDT",
+            Decimal::new(9800, 2),
+            Decimal::new(9810, 2),
+            seq,
+            hft_core::now_micros(),
+        ))
+        .unwrap();
+    seq += 1;
+    engine.tick().unwrap();
+    let tp_envs_3 = drain_all_envelopes(&mut worker_queues);
+    assert_eq!(
+        tp_envs_3.len(),
+        1,
+        "SOLUSDT must emit resting reduce_only TP"
+    );
+    assert!(tp_envs_3[0].lifecycle.reduce_only);
+    let sol_tp_oid = sim
+        .place_order_envelope(&tp_envs_3[0])
+        .await
+        .expect("place sol tp");
+    resting_tp_oids.insert(Symbol::new("SOLUSDT"), sol_tp_oid);
+    for ev in drain_sim_events(&mut sim_stream).await {
+        deliver_exec_event(
+            &mut engine,
+            &mut worker_queues,
+            attach_paper_account(ev, &account_id),
+        );
+    }
+
+    // 4. Minute T+2 live bar with 3/4 filled (~$743.82) + 3 resting reduce_only TPs (~$759.00;
+    //    previously $1,502.82 > $1,000 blocked slot 4!):
+    //    All 33 flat symbols MUST clear ProjectedExposureRiskManager and arm fresh bids!
+    let now_t2 = hft_core::now_micros();
+    for sym in ESTABLISHED_ALL_36 {
+        let (bid, ask) = if resting_tp_oids.contains_key(&Symbol::new(sym)) {
+            (Decimal::new(9800, 2), Decimal::new(9810, 2))
+        } else {
+            (Decimal::new(9995, 2), Decimal::new(10005, 2))
+        };
+        ingester
+            .ingest(snapshot_event(sym, bid, ask, seq, now_t2))
+            .unwrap();
+        seq += 1;
+    }
+    engine.tick().unwrap();
+    let minute_t2_open_ms = minute_t1_open_ms + MINUTE_MS;
+    for sym in ESTABLISHED_ALL_36 {
+        ingester
+            .ingest(bar_event(
+                sym,
+                minute_t2_open_ms,
+                Decimal::from(100),
+                Decimal::new(1005, 1),
+                Decimal::new(995, 1),
+                Decimal::from(100),
+            ))
+            .unwrap();
+    }
+    engine.tick().unwrap();
+
+    while let Ok(cmd) = control_rx.try_recv() {
+        if let ControlCommand::CancelOrders { targets, .. } = cmd {
+            for t in targets {
+                let _ = sim.cancel_order(&t.order_id).await;
+            }
+        }
+    }
+    let minute_t2_envs = drain_all_envelopes(&mut worker_queues);
+    assert_eq!(
+        minute_t2_envs.len(),
+        33,
+        "3/4 filled + 3 resting reduce_only TPs must allow all 33 flat symbols to arm slot 4"
+    );
+    let cancel_view_t2 = engine.market_reader().load();
+    sim_clock = Instant::now() + Duration::from_millis(260);
+    sim_ts_us = now_t2 + 260_000;
+    sim.tick_at(&cancel_view_t2, sim_clock, sim_ts_us)
+        .await
+        .unwrap();
+    for ev in drain_sim_events(&mut sim_stream).await {
+        deliver_exec_event(
+            &mut engine,
+            &mut worker_queues,
+            attach_paper_account(ev, &account_id),
+        );
+    }
+    for env in &minute_t2_envs {
+        sim.place_order_envelope(env)
+            .await
+            .expect("place minute T+2");
+    }
+    for ev in drain_sim_events(&mut sim_stream).await {
+        deliver_exec_event(
+            &mut engine,
+            &mut worker_queues,
+            attach_paper_account(ev, &account_id),
+        );
+    }
+
+    // Fill slot 4 (BNBUSDT) and place its resting reduce_only TP SELL -> 4/4 full slots!
+    let fill_view_4 = engine.market_reader().load();
+    sim_clock = Instant::now() + Duration::from_millis(260);
+    sim_ts_us = hft_core::now_micros() + 260_000;
+    sim.process_trade_at(
+        &trade_event("BNBUSDT", Decimal::new(9799, 2), sim_ts_us, "fill-4"),
+        &fill_view_4,
+        sim_clock,
+        sim_ts_us,
+    )
+    .await
+    .unwrap();
+    for ev in drain_sim_events(&mut sim_stream).await {
+        deliver_exec_event(
+            &mut engine,
+            &mut worker_queues,
+            attach_paper_account(ev, &account_id),
+        );
+    }
+    // At 4/4 filled, Strategy B v2 cancels remaining flat opening bids; flush those cancels.
+    while let Ok(cmd) = control_rx.try_recv() {
+        if let ControlCommand::CancelOrders { targets, .. } = cmd {
+            for t in targets {
+                let _ = sim.cancel_order(&t.order_id).await;
+            }
+        }
+    }
+    sim_clock = Instant::now() + Duration::from_millis(260);
+    sim_ts_us = hft_core::now_micros() + 260_000;
+    sim.tick_at(&fill_view_4, sim_clock, sim_ts_us)
+        .await
+        .unwrap();
+    for ev in drain_sim_events(&mut sim_stream).await {
+        deliver_exec_event(
+            &mut engine,
+            &mut worker_queues,
+            attach_paper_account(ev, &account_id),
+        );
+    }
+
+    ingester
+        .ingest(snapshot_event(
+            "BNBUSDT",
+            Decimal::new(9800, 2),
+            Decimal::new(9810, 2),
+            seq,
+            hft_core::now_micros(),
+        ))
+        .unwrap();
+    seq += 1;
+    engine.tick().unwrap();
+    let tp_envs_4 = drain_all_envelopes(&mut worker_queues);
+    assert_eq!(
+        tp_envs_4.len(),
+        1,
+        "BNBUSDT must emit resting reduce_only TP"
+    );
+    assert!(tp_envs_4[0].lifecycle.reduce_only);
+    let bnb_tp_oid = sim
+        .place_order_envelope(&tp_envs_4[0])
+        .await
+        .expect("place bnb tp");
+    resting_tp_oids.insert(Symbol::new("BNBUSDT"), bnb_tp_oid);
+    for ev in drain_sim_events(&mut sim_stream).await {
+        deliver_exec_event(
+            &mut engine,
+            &mut worker_queues,
+            attach_paper_account(ev, &account_id),
+        );
+    }
+
+    // 5. Verify 4/4 filled positions + 4 resting reduce_only TPs in Portfolio & RiskReservations!
+    let full_account = engine.account_reader().load();
+    let open_positions: Vec<_> = full_account
+        .positions
+        .values()
+        .filter(|p| p.quantity.0 != Decimal::ZERO)
+        .collect();
+    assert_eq!(
+        open_positions.len(),
+        4,
+        "must hold exactly 4/4 filled positions"
+    );
+    let total_filled_notional: Decimal = open_positions
+        .iter()
+        .map(|p| (p.avg_price.0 * p.quantity.0).abs())
+        .sum();
+    assert!(
+        total_filled_notional > Decimal::from(980) && total_filled_notional <= Decimal::from(1_000),
+        "4/4 filled notional should be near $1,000, got {total_filled_notional}"
+    );
+    let risk_ckpt = serde_json::to_value(engine.export_risk_reservations()).unwrap();
+    let tracked_orders = risk_ckpt["orders"].as_object().expect("orders map");
+    assert_eq!(
+        tracked_orders.len(),
+        4,
+        "exactly 4 resting reduce_only TPs must be tracked in RiskReservations: {risk_ckpt}"
+    );
+    for (oid, val) in tracked_orders {
+        assert_eq!(
+            val["reduce_only"].as_bool(),
+            Some(true),
+            "resting TP {oid} must record reduce_only=true in RiskReservationCheckpoint"
+        );
+    }
+
+    // Verify 5th symbol opening bid is rejected at 4/4 full slots.
+    let fifth_now = hft_core::now_micros();
+    let mut fifth_intent = ports::OrderIntent::crypto_spot(
+        ports::OrderIntentSpec {
+            symbol: Symbol::new("XRPUSDT"),
+            side: Side::Buy,
+            quantity: Quantity(Decimal::new(253, 2)),
+            order_type: OrderType::Limit,
+            price: Some(Price(Decimal::from(98))),
+            time_in_force: TimeInForce::PostOnly,
+            strategy_id: "strategy-b-v2".to_string(),
+        },
+        Some(VenueId::BYBIT_LINEAR),
+    );
+    fifth_intent.product_type = hft_core::ProductType::Perp;
+    let fifth_env = ports::OrderIntentEnvelope::new(
+        fifth_intent,
+        ports::OrderIntentLifecycle::new(fifth_now, u64::MAX),
+    )
+    .with_account_id(account_id.clone());
+    assert!(
+        engine
+            .submit_order_intent_envelope(fifth_env, fifth_now, None)
+            .is_err(),
+        "5th opening bid must be rejected while 4/4 slots are filled"
+    );
+
+    // 6. Close slot 1 (BTCUSDT) via its resting reduce_only TP fill -> 3/4 filled + 3 resting TPs!
+    let tp_fill_view = engine.market_reader().load();
+    sim_clock = Instant::now() + Duration::from_millis(260);
+    sim_ts_us = hft_core::now_micros() + 260_000;
+    sim.process_trade_at(
+        &trade_event("BTCUSDT", Decimal::new(10005, 2), sim_ts_us, "btc-tp-fill"),
+        &tp_fill_view,
+        sim_clock,
+        sim_ts_us,
+    )
+    .await
+    .unwrap();
+    for ev in drain_sim_events(&mut sim_stream).await {
+        deliver_exec_event(
+            &mut engine,
+            &mut worker_queues,
+            attach_paper_account(ev, &account_id),
+        );
+    }
+    resting_tp_oids.remove(&Symbol::new("BTCUSDT"));
+    let three_account = engine.account_reader().load();
+    assert_eq!(
+        three_account
+            .positions
+            .values()
+            .filter(|p| p.quantity.0 != Decimal::ZERO)
+            .count(),
+        3,
+        "after BTCUSDT TP fill, exactly 3/4 positions remain open"
+    );
+
+    // 7. Minute T+3 live bar with 3/4 filled + 3 resting reduce_only TPs:
+    //    Slot 3 -> 4 re-entry MUST be approved and XRPUSDT fills back to 4/4!
+    let now_t3 = hft_core::now_micros();
+    for sym in ESTABLISHED_ALL_36 {
+        let (bid, ask) = if resting_tp_oids.contains_key(&Symbol::new(sym)) {
+            (Decimal::new(9800, 2), Decimal::new(9810, 2))
+        } else {
+            (Decimal::new(9995, 2), Decimal::new(10005, 2))
+        };
+        ingester
+            .ingest(snapshot_event(sym, bid, ask, seq, now_t3))
+            .unwrap();
+        seq += 1;
+    }
+    engine.tick().unwrap();
+    let minute_t3_open_ms = minute_t2_open_ms + MINUTE_MS;
+    for sym in ESTABLISHED_ALL_36 {
+        ingester
+            .ingest(bar_event(
+                sym,
+                minute_t3_open_ms,
+                Decimal::from(100),
+                Decimal::new(1005, 1),
+                Decimal::new(995, 1),
+                Decimal::from(100),
+            ))
+            .unwrap();
+    }
+    engine.tick().unwrap();
+
+    let minute_t3_envs = drain_all_envelopes(&mut worker_queues);
+    assert_eq!(
+        minute_t3_envs.len(),
+        33,
+        "after slot 1 TP close (3/4 filled + 3 resting reduce_only TPs), all 33 flat symbols must re-arm"
+    );
+    assert!(minute_t3_envs
+        .iter()
+        .any(|e| e.intent.symbol == Symbol::new("XRPUSDT") && !e.lifecycle.reduce_only));
+    for env in &minute_t3_envs {
+        sim.place_order_envelope(env)
+            .await
+            .expect("place minute T+3");
+    }
+    for ev in drain_sim_events(&mut sim_stream).await {
+        deliver_exec_event(
+            &mut engine,
+            &mut worker_queues,
+            attach_paper_account(ev, &account_id),
+        );
+    }
+
+    // Fill XRPUSDT -> back to 4/4 positions!
+    let fill_view_xrp = engine.market_reader().load();
+    sim_clock = Instant::now() + Duration::from_millis(260);
+    sim_ts_us = hft_core::now_micros() + 260_000;
+    sim.process_trade_at(
+        &trade_event("XRPUSDT", Decimal::new(9799, 2), sim_ts_us, "xrp-fill"),
+        &fill_view_xrp,
+        sim_clock,
+        sim_ts_us,
+    )
+    .await
+    .unwrap();
+    for ev in drain_sim_events(&mut sim_stream).await {
+        deliver_exec_event(
+            &mut engine,
+            &mut worker_queues,
+            attach_paper_account(ev, &account_id),
+        );
+    }
+    let final_open_count = engine
+        .account_reader()
+        .load()
+        .positions
+        .values()
+        .filter(|p| p.quantity.0 != Decimal::ZERO)
+        .count();
+    assert_eq!(
+        final_open_count, 4,
+        "XRPUSDT re-entry must bring portfolio cleanly back to 4/4 concurrent positions"
+    );
+
+    sim.disconnect().await.unwrap();
+}

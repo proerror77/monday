@@ -555,6 +555,7 @@ mod tests {
                             notional: Decimal::from(950),
                             is_passive_post_only: false,
                             cancel_requested: false,
+                            reduce_only: false,
                         }],
                     },
                     &specs,
