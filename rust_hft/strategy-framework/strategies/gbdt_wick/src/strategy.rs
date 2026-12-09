@@ -797,9 +797,99 @@ impl GbdtWickStrategy {
                     self.translate_actions(actions, &mut emitted, ledger, Some(account));
                 }
             }
-            MarketEvent::Arbitrage(_) | MarketEvent::Disconnect { .. } => {}
+            MarketEvent::Arbitrage(_) => {}
+            MarketEvent::Disconnect {
+                source_venue,
+                symbol,
+                reason,
+                ..
+            } => {
+                self.handle_disconnect(*source_venue, symbol.as_ref(), reason, ledger);
+                self.current_batch_meta.clear();
+                self.flush_state_if_dirty();
+                return Vec::new();
+            }
         }
         self.finalize_batch(emitted)
+    }
+
+    fn handle_disconnect(
+        &mut self,
+        source_venue: Option<VenueId>,
+        symbol: Option<&Symbol>,
+        reason: &str,
+        ledger: Option<&dyn LedgerReadView>,
+    ) {
+        if source_venue.is_some_and(|venue| venue != self.target_venue) {
+            return;
+        }
+        let target_sym_idx = match symbol.filter(|sym| !sym.as_str().is_empty()) {
+            Some(sym) => match self.symbol_lookup.get(sym.as_str()) {
+                Some(idx) => Some(idx),
+                None => return,
+            },
+            None => None,
+        };
+
+        let mut dropped_buffered = 0usize;
+        let mut retained = VecDeque::with_capacity(self.buffered_intents.len());
+        while let Some(item) = self.buffered_intents.pop_front() {
+            let matches_scope = target_sym_idx.is_none_or(|idx| idx == item.meta.sym_idx);
+            if matches_scope {
+                dropped_buffered += 1;
+                self.strategy_order_kind.remove(&item.meta.client_order_id);
+                self.pending_cancels_by_client
+                    .remove(&item.meta.client_order_id);
+                if item.meta.kind == TrackedOrderKind::EntryBid {
+                    let _ = self.core.on_order_canceled(
+                        item.meta.sym_idx,
+                        &item.meta.client_order_id,
+                        self.last_known_now_ms,
+                    );
+                }
+            } else {
+                retained.push_back(item);
+            }
+        }
+        self.buffered_intents = retained;
+
+        let mut queued_cancels = 0usize;
+        let mut pending_pre_ack_cancels = 0usize;
+        for (client_order_id, &(sym_idx, kind)) in &self.strategy_order_kind {
+            if !target_sym_idx.is_none_or(|idx| idx == sym_idx) {
+                continue;
+            }
+            if !matches!(kind, TrackedOrderKind::EntryBid | TrackedOrderKind::TpSell) {
+                continue;
+            }
+            if let Some(order_id) =
+                ledger.and_then(|view| view.order_id_for_client(client_order_id))
+            {
+                let still_open = ledger
+                    .and_then(|view| view.order_info_by_id(order_id))
+                    .is_none_or(|info| info.is_open);
+                if still_open && !self.pending_cancel_order_ids.contains(order_id) {
+                    self.pending_cancel_order_ids.push(order_id.clone());
+                    queued_cancels += 1;
+                }
+            } else if self
+                .pending_cancels_by_client
+                .insert(client_order_id.clone())
+            {
+                pending_pre_ack_cancels += 1;
+            }
+        }
+
+        warn!(
+            strategy = %self.name,
+            ?source_venue,
+            symbol = symbol.map(Symbol::as_str).unwrap_or("*"),
+            %reason,
+            dropped_buffered,
+            queued_cancels,
+            pending_pre_ack_cancels,
+            "GbdtWickStrategy handled MarketEvent::Disconnect by canceling resting orders"
+        );
     }
 
     fn handle_clock(
@@ -2675,5 +2765,113 @@ mod tests {
             0,
             "stale strategy_order_kind entries must be swept once no longer open in ledger"
         );
+    }
+
+    #[test]
+    fn disconnect_cancels_resting_bound_and_pre_ack_orders_without_corrupting_ring() {
+        let now_ms: i64 = 1_765_152_000_000;
+        let mut strat = make_strategy(now_ms);
+        let mut ledger = TestLedger::with_cash(Decimal::from(1_000));
+        let armed = arm_all_36_bids(&mut strat, &mut ledger, now_ms);
+
+        let (btc_intent, btc_cid) = armed
+            .iter()
+            .find(|(intent, _)| intent.symbol == Symbol::new("BTCUSDT"))
+            .expect("BTC bid")
+            .clone();
+        let (eth_intent, eth_cid) = armed
+            .iter()
+            .find(|(intent, _)| intent.symbol == Symbol::new("ETHUSDT"))
+            .expect("ETH bid")
+            .clone();
+        let (sol_intent, sol_cid) = armed
+            .iter()
+            .find(|(intent, _)| intent.symbol == Symbol::new("SOLUSDT"))
+            .expect("SOL bid")
+            .clone();
+
+        // Bind BTC and ETH orders as open on exchange; keep SOL pre-ack (not yet bound in ledger).
+        let btc_oid = OrderId("oid-btc-disconnect".to_string());
+        let eth_oid = OrderId("oid-eth-disconnect".to_string());
+        ledger.bind_order_new(
+            &mut strat,
+            btc_oid.clone(),
+            btc_cid,
+            &btc_intent,
+            now_ms + 50,
+        );
+        ledger.bind_order_new(
+            &mut strat,
+            eth_oid.clone(),
+            eth_cid,
+            &eth_intent,
+            now_ms + 51,
+        );
+        let ring_close_before = strat.core().ring().last_committed_close_ms();
+        let ring_ready_before = strat.core().ring().is_ready();
+
+        // Unrelated venue disconnect must be ignored.
+        let ctx = StrategyContext {
+            account: ledger.account(),
+            book: None,
+            ledger: Some(&ledger),
+        };
+        let ignored = strat.on_market_event_with_context(
+            &MarketEvent::Disconnect {
+                reason: "other venue".to_string(),
+                source_venue: Some(VenueId::BINANCE_FUTURES),
+                symbol: None,
+                connection_started_at: None,
+            },
+            &ctx,
+        );
+        assert!(ignored.is_empty());
+        assert!(strat.drain_cancel_requests().is_empty());
+
+        // Per-symbol BTC disconnect cancels only BTC resting order and emits no new intents.
+        let out_btc = strat.on_market_event_with_context(
+            &MarketEvent::Disconnect {
+                reason: "bybit seq gap".to_string(),
+                source_venue: Some(VenueId::BYBIT_LINEAR),
+                symbol: Some(Symbol::new("BTCUSDT")),
+                connection_started_at: None,
+            },
+            &ctx,
+        );
+        assert!(out_btc.is_empty());
+        assert_eq!(strat.drain_cancel_requests(), vec![btc_oid]);
+
+        // Whole-venue disconnect (including defensive empty symbol `Some("")`) cancels remaining
+        // bound ETH order and marks pre-ack SOL order.
+        let out_all = strat.on_market_event_with_context(
+            &MarketEvent::Disconnect {
+                reason: "ws dropped".to_string(),
+                source_venue: Some(VenueId::BYBIT_LINEAR),
+                symbol: Some(Symbol::new("")),
+                connection_started_at: None,
+            },
+            &ctx,
+        );
+        assert!(out_all.is_empty());
+        let cancels_all = strat.drain_cancel_requests();
+        assert!(cancels_all.contains(&eth_oid));
+
+        // When pre-ack SOL order receives a racing OrderNew, it is immediately queued for cancel.
+        let sol_oid = OrderId("oid-sol-racing".to_string());
+        ledger.bind_order_new(
+            &mut strat,
+            sol_oid.clone(),
+            sol_cid,
+            &sol_intent,
+            now_ms + 100,
+        );
+        assert_eq!(strat.drain_cancel_requests(), vec![sol_oid]);
+
+        // Deterministic bar ring buffer and readiness are untouched.
+        assert_eq!(
+            strat.core().ring().last_committed_close_ms(),
+            ring_close_before
+        );
+        assert_eq!(strat.core().ring().is_ready(), ring_ready_before);
     }
 }

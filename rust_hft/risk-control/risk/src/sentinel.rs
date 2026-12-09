@@ -11,6 +11,7 @@
 //! - 配置驅動（可熱重載）
 //! - 自動恢復機制
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 use tracing::{error, info, warn};
 
@@ -54,6 +55,15 @@ pub struct SentinelConfig {
     /// Extra EmergencyExit cancel attempts after the first latch.
     /// Engine Emergency rejects new intents but does not cancel open venue orders.
     pub emergency_cancel_retries: u32,
+
+    /// Maximum time a symbol may remain in a feed fault before Sentinel stops trading.
+    pub max_unrecovered_feed_gap_us: u64,
+
+    /// Maximum recoverable per-symbol feed gap transitions tolerated within `feed_gap_window_secs`.
+    pub max_feed_gaps_per_window: u64,
+
+    /// Sliding window length for counting repeated recoverable feed gaps.
+    pub feed_gap_window_secs: u64,
 }
 
 impl Default for SentinelConfig {
@@ -83,6 +93,12 @@ impl Default for SentinelConfig {
 
             // First EmergencyExit plus this many follow-up cancel attempts.
             emergency_cancel_retries: 5,
+
+            // Tolerate isolated recoverable WS blips handled by FeedValidityGate while
+            // escalating prolonged unrecovered outages or reconnect storms to Stop.
+            max_unrecovered_feed_gap_us: 60_000_000,
+            max_feed_gaps_per_window: 10,
+            feed_gap_window_secs: 60,
         }
     }
 }
@@ -160,6 +176,12 @@ pub struct SystemStats {
     pub order_rate: f64,
     /// 數據間隙次數
     pub data_gap_count: u64,
+    /// Number of symbols currently in a FeedValidityGate fault state (Stale/Crossed/Gapped).
+    pub active_feed_fault_count: usize,
+    /// Longest active FeedValidityGate fault duration across symbols (microseconds).
+    pub max_feed_fault_duration_us: u64,
+    /// Monotonic count of recoverable per-symbol feed gap transitions.
+    pub feed_gap_transitions: u64,
 }
 
 /// Sentinel 哨兵 - 自動化風控核心
@@ -173,6 +195,8 @@ pub struct Sentinel {
     // 回撤追蹤
     consecutive_drawdown_violations: u32,
     last_data_gap_count: u64,
+    last_feed_gap_transitions: u64,
+    recent_feed_gaps: VecDeque<Instant>,
 
     // 恢復追蹤
     last_violation_time: Option<Instant>,
@@ -195,6 +219,8 @@ impl Sentinel {
             consecutive_latency_violations: 0,
             consecutive_drawdown_violations: 0,
             last_data_gap_count: 0,
+            last_feed_gap_transitions: 0,
+            recent_feed_gaps: VecDeque::new(),
             last_violation_time: None,
             degraded_since: None,
             emergency_cancel_retries_remaining: 0,
@@ -255,8 +281,13 @@ impl Sentinel {
             SentinelAction::Continue
         };
 
+        let feed_action = self.check_feed_health(stats);
+
         // 合併動作（取更嚴重的）
-        let action = latency_action.merge(drawdown_action).merge(data_action);
+        let action = latency_action
+            .merge(drawdown_action)
+            .merge(data_action)
+            .merge(feed_action);
 
         // 更新狀態
         self.update_state(action);
@@ -315,7 +346,75 @@ impl Sentinel {
         SentinelAction::Continue
     }
 
-    /// 檢查回撤
+    fn check_feed_health(&mut self, stats: &SystemStats) -> SentinelAction {
+        let now = Instant::now();
+        let delta_gaps = stats
+            .feed_gap_transitions
+            .saturating_sub(self.last_feed_gap_transitions);
+        self.last_feed_gap_transitions = stats.feed_gap_transitions;
+
+        if delta_gaps > 0 {
+            let cap = self
+                .config
+                .max_feed_gaps_per_window
+                .saturating_add(1)
+                .max(1) as usize;
+            let to_record = (delta_gaps as usize).min(cap);
+            for _ in 0..to_record {
+                self.recent_feed_gaps.push_back(now);
+            }
+        }
+
+        let window = Duration::from_secs(self.config.feed_gap_window_secs);
+        while let Some(&oldest) = self.recent_feed_gaps.front() {
+            if now.saturating_duration_since(oldest) >= window {
+                self.recent_feed_gaps.pop_front();
+            } else {
+                break;
+            }
+        }
+
+        if stats.active_feed_fault_count > 0
+            && self.config.max_unrecovered_feed_gap_us > 0
+            && stats.max_feed_fault_duration_us >= self.config.max_unrecovered_feed_gap_us
+        {
+            error!(
+                active_feed_fault_count = stats.active_feed_fault_count,
+                max_feed_fault_duration_us = stats.max_feed_fault_duration_us,
+                limit_us = self.config.max_unrecovered_feed_gap_us,
+                "Prolonged unrecovered feed fault detected; stopping trading"
+            );
+            self.last_violation_time = Some(now);
+            self.total_stops += 1;
+            return SentinelAction::Stop;
+        }
+
+        if self.config.max_feed_gaps_per_window > 0
+            && (self.recent_feed_gaps.len() as u64) > self.config.max_feed_gaps_per_window
+        {
+            error!(
+                gaps_in_window = self.recent_feed_gaps.len(),
+                limit = self.config.max_feed_gaps_per_window,
+                window_secs = self.config.feed_gap_window_secs,
+                "Excessive feed gap burst detected; stopping trading"
+            );
+            self.last_violation_time = Some(now);
+            self.total_stops += 1;
+            return SentinelAction::Stop;
+        }
+
+        if delta_gaps > 0 {
+            warn!(
+                delta_gaps,
+                active_feed_fault_count = stats.active_feed_fault_count,
+                "Transient per-symbol feed gap handled by FeedValidityGate"
+            );
+            self.total_warnings += 1;
+            return SentinelAction::Warn;
+        }
+
+        SentinelAction::Continue
+    }
     fn check_drawdown(&mut self, stats: &SystemStats) -> SentinelAction {
         let dd = stats.drawdown_pct;
 
@@ -415,6 +514,13 @@ impl Sentinel {
 
         // 檢查回撤是否恢復
         if stats.drawdown_pct > self.config.drawdown_warn_pct {
+            return false;
+        }
+
+        if stats.active_feed_fault_count > 0
+            && self.config.max_unrecovered_feed_gap_us > 0
+            && stats.max_feed_fault_duration_us >= self.config.max_unrecovered_feed_gap_us
+        {
             return false;
         }
 
@@ -657,6 +763,80 @@ mod tests {
 
         assert_eq!(action, SentinelAction::Stop);
         assert_eq!(sentinel.state(), SentinelState::Stopped);
+    }
+
+    #[test]
+    fn transient_feed_gap_does_not_latch_stopped_while_prolonged_and_storm_do() {
+        let mut sentinel = Sentinel::new(SentinelConfig {
+            max_unrecovered_feed_gap_us: 30_000_000,
+            max_feed_gaps_per_window: 3,
+            feed_gap_window_secs: 60,
+            ..Default::default()
+        });
+
+        let blip = sentinel.check(&SystemStats {
+            active_feed_fault_count: 1,
+            max_feed_fault_duration_us: 2_000_000,
+            feed_gap_transitions: 1,
+            ..Default::default()
+        });
+        assert_eq!(blip, SentinelAction::Warn);
+        assert_eq!(sentinel.state(), SentinelState::Normal);
+
+        let recovered = sentinel.check(&SystemStats {
+            active_feed_fault_count: 0,
+            max_feed_fault_duration_us: 0,
+            feed_gap_transitions: 1,
+            ..Default::default()
+        });
+        assert_eq!(recovered, SentinelAction::Continue);
+        assert_eq!(sentinel.state(), SentinelState::Normal);
+
+        let prolonged = sentinel.check(&SystemStats {
+            active_feed_fault_count: 1,
+            max_feed_fault_duration_us: 30_000_000,
+            feed_gap_transitions: 1,
+            ..Default::default()
+        });
+        assert_eq!(prolonged, SentinelAction::Stop);
+        assert_eq!(sentinel.state(), SentinelState::Stopped);
+
+        let mut burst_sentinel = Sentinel::new(SentinelConfig {
+            max_unrecovered_feed_gap_us: 60_000_000,
+            max_feed_gaps_per_window: 3,
+            feed_gap_window_secs: 60,
+            ..Default::default()
+        });
+        assert_eq!(
+            burst_sentinel.check(&SystemStats {
+                feed_gap_transitions: 1,
+                ..Default::default()
+            }),
+            SentinelAction::Warn
+        );
+        assert_eq!(
+            burst_sentinel.check(&SystemStats {
+                feed_gap_transitions: 2,
+                ..Default::default()
+            }),
+            SentinelAction::Warn
+        );
+        assert_eq!(
+            burst_sentinel.check(&SystemStats {
+                feed_gap_transitions: 3,
+                ..Default::default()
+            }),
+            SentinelAction::Warn
+        );
+        assert_eq!(burst_sentinel.state(), SentinelState::Normal);
+        assert_eq!(
+            burst_sentinel.check(&SystemStats {
+                feed_gap_transitions: 4,
+                ..Default::default()
+            }),
+            SentinelAction::Stop
+        );
+        assert_eq!(burst_sentinel.state(), SentinelState::Stopped);
     }
 
     #[test]
