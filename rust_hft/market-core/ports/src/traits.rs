@@ -773,7 +773,7 @@ impl VenueSpec {
 
 /// Approval-time classification and conservative remaining value of an unresolved order.
 /// This is exposure evidence, never an account balance or a new execution grant.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingRiskExposure {
     pub strategy_id: String,
     pub symbol: Symbol,
@@ -783,6 +783,8 @@ pub struct PendingRiskExposure {
     pub notional: rust_decimal::Decimal,
     pub is_passive_post_only: bool,
     pub cancel_requested: bool,
+    #[serde(default)]
+    pub reduce_only: bool,
 }
 
 /// Admission-only views: account remains the real Portfolio snapshot; exposure includes

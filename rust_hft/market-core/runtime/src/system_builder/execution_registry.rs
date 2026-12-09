@@ -688,7 +688,7 @@ impl SystemBuilder {
     }
 }
 
-fn parse_trade_through_paper_config(
+pub(super) fn parse_trade_through_paper_config(
     execution_config: Option<&serde_yaml::Value>,
 ) -> Option<super::TradeThroughPaperConfig> {
     let mapping = execution_config?.as_mapping()?;

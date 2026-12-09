@@ -119,7 +119,11 @@ impl ProjectedExposureRiskManager {
         real_account: &AccountView,
         pending_exposure: &[ports::PendingRiskExposure],
     ) -> Vec<OrderIntentEnvelope> {
-        let mut projector = ExposureProjector::new(exposure_account);
+        let mut projector = if pending_exposure.is_empty() {
+            ExposureProjector::new(exposure_account)
+        } else {
+            ExposureProjector::new(real_account)
+        };
         let filled_symbols: HashSet<hft_core::Symbol> = real_account
             .positions
             .iter()
@@ -130,7 +134,7 @@ impl ProjectedExposureRiskManager {
         let mut non_passive_projector = ExposureProjector::new(real_account);
         let mut active_passive_pending_notional = Decimal::ZERO;
         let mut active_passive_symbol_qty: HashMap<hft_core::Symbol, Decimal> = HashMap::new();
-        let mut passive_accounting_valid = true;
+        let mut pending_accounting_valid = true;
 
         if pending_exposure.is_empty() {
             if self.max_pending_order_notional.is_none() {
@@ -142,17 +146,26 @@ impl ProjectedExposureRiskManager {
             }
         } else {
             for pending in pending_exposure {
+                // Resting reduce_only closing orders can only reduce existing filled inventory;
+                // exclude them from opening notional, passive pending budget, and symbol caps.
+                if pending.reduce_only {
+                    continue;
+                }
+                if projector.reserve_pending(pending).is_err() {
+                    pending_accounting_valid = false;
+                    break;
+                }
                 if pending.is_passive_post_only {
                     if !pending.cancel_requested {
                         if pending.notional <= Decimal::ZERO || pending.quantity.0 <= Decimal::ZERO
                         {
-                            passive_accounting_valid = false;
+                            pending_accounting_valid = false;
                             break;
                         }
                         let Some(next_notional) =
                             active_passive_pending_notional.checked_add(pending.notional)
                         else {
-                            passive_accounting_valid = false;
+                            pending_accounting_valid = false;
                             break;
                         };
                         active_passive_pending_notional = next_notional;
@@ -160,7 +173,7 @@ impl ProjectedExposureRiskManager {
                             .entry(pending.symbol.clone())
                             .or_insert(Decimal::ZERO);
                         let Some(next_qty) = entry.checked_add(pending.quantity.0) else {
-                            passive_accounting_valid = false;
+                            pending_accounting_valid = false;
                             break;
                         };
                         *entry = next_qty;
@@ -170,7 +183,7 @@ impl ProjectedExposureRiskManager {
                         active_non_passive_symbols.insert(pending.symbol.clone());
                     }
                     if non_passive_projector.reserve_pending(pending).is_err() {
-                        passive_accounting_valid = false;
+                        pending_accounting_valid = false;
                         break;
                     }
                 }
@@ -227,7 +240,7 @@ impl ProjectedExposureRiskManager {
 
             if is_passive_post_only {
                 if let Some(pending_cap) = self.max_pending_order_notional {
-                    if !passive_accounting_valid || pending_cap <= Decimal::ZERO {
+                    if !pending_accounting_valid || pending_cap <= Decimal::ZERO {
                         warn!(
                             symbol = %envelope.intent.symbol,
                             "被动挂单敞口状态或限额无效，fail-closed 拒绝订单意图"
@@ -299,6 +312,13 @@ impl ProjectedExposureRiskManager {
                 }
             }
 
+            if !pending_accounting_valid {
+                warn!(
+                    symbol = %envelope.intent.symbol,
+                    "待成交敞口状态无效，fail-closed 拒绝订单意图"
+                );
+                continue;
+            }
             let Ok(projected) = projector.peek_project(&envelope.intent) else {
                 warn!(symbol = %envelope.intent.symbol, "全局敞口无法投影，拒绝订单意图");
                 continue;
@@ -1318,6 +1338,7 @@ mod tests {
                 notional: Decimal::from(250),
                 is_passive_post_only: true,
                 cancel_requested: false,
+                reduce_only: false,
             });
             exposure_t.positions.insert(
                 Symbol::new(&sym),
@@ -1367,6 +1388,7 @@ mod tests {
                 notional: Decimal::from(250),
                 is_passive_post_only: true,
                 cancel_requested: false,
+                reduce_only: false,
             });
         }
 
@@ -1419,6 +1441,292 @@ mod tests {
         // exposure_t already holds $9,000 gross -> strict manager must reject.
         assert!(strict_mgr
             .filter_envelopes_with_context(vec![strict_over], &exposure_t, &account, &[])
+            .is_empty());
+    }
+
+    #[test]
+    fn projected_exposure_excludes_resting_reduce_only_tps_and_enforces_non_reduce_only_fail_closed(
+    ) {
+        let specs = HashMap::from([(VenueId::BYBIT_LINEAR, VenueSpec::bybit_linear())]);
+        let make_mgr = |pending_cap: Option<Decimal>, max_concurrent: Option<usize>| {
+            let base = Box::new(DefaultRiskManager::new(PreTradeRiskConfig {
+                max_position_per_symbol: Quantity(Decimal::from(100)),
+                max_global_notional: Decimal::from(1_000),
+                max_orders_per_second: 500,
+                order_cooldown_ms: 0,
+                max_concurrent_positions: max_concurrent,
+                max_pending_order_notional: pending_cap,
+                starting_balance: Some(Decimal::from(1_000)),
+                ..Default::default()
+            }));
+            ProjectedExposureRiskManager::new(base, Decimal::from(100), Decimal::from(1_000))
+                .with_max_concurrent_positions(max_concurrent)
+                .with_max_pending_order_notional(pending_cap)
+        };
+        let make_pending = |sym: &str,
+                            qty: Decimal,
+                            notional: Decimal,
+                            is_passive_post_only: bool,
+                            reduce_only: bool| {
+            PendingRiskExposure {
+                strategy_id: "strategy-b-v2".to_string(),
+                symbol: Symbol::new(sym),
+                quantity: Quantity(qty),
+                asset_class: AssetClass::Crypto,
+                product_type: ProductType::Perp,
+                notional,
+                is_passive_post_only,
+                cancel_requested: false,
+                reduce_only,
+            }
+        };
+
+        // 1. 4/4 filled $250 positions ($1,000) + 4 resting reduce_only TPs ($1,020 gross TP):
+        //    - TPs must NOT inflate projected exposure or consume max_pending_order_notional.
+        //    - 5th opening bid is still blocked at 4/4 full slots.
+        //    - Valid reduce_only close passes; invalid reduce_only (over-close/same-side/flat) fails closed.
+        let mut mgr = make_mgr(Some(Decimal::from(500)), Some(4));
+        let mut four_filled = AccountView {
+            cash_balance: Decimal::from(1_000),
+            ..Default::default()
+        };
+        let mut four_tps = Vec::new();
+        for i in 0..4usize {
+            let sym = format!("SYM{i:02}USDT");
+            four_filled.positions.insert(
+                Symbol::new(&sym),
+                make_position(&sym, Decimal::new(25, 1), Decimal::from(100)),
+            );
+            four_tps.push(make_pending(
+                &sym,
+                Decimal::new(25, 1),
+                Decimal::from(255),
+                false,
+                true,
+            ));
+        }
+        // Even if caller passes a conservatively inflated exposure account alongside pending_exposure,
+        // ProjectedExposureRiskManager excludes reduce_only entries cleanly.
+        let mut inflated_four = four_filled.clone();
+        for pos in inflated_four.positions.values_mut() {
+            pos.quantity.0 += Decimal::new(25, 1);
+            pos.unrealized_pnl += Decimal::from(5);
+        }
+        let fifth_bid = make_envelope(
+            "SYM04USDT",
+            Side::Buy,
+            Decimal::from(100),
+            Decimal::new(25, 1),
+            TimeInForce::PostOnly,
+            false,
+        );
+        assert!(mgr
+            .review_envelopes_with_venue_specs(
+                vec![fifth_bid],
+                RiskReviewContext {
+                    account: &four_filled,
+                    exposure: &inflated_four,
+                    pending_exposure: &four_tps,
+                },
+                &specs,
+            )
+            .is_empty());
+
+        let valid_sl = make_envelope(
+            "SYM00USDT",
+            Side::Sell,
+            Decimal::from(92),
+            Decimal::new(25, 1),
+            TimeInForce::IOC,
+            true,
+        );
+        let over_sl = make_envelope(
+            "SYM00USDT",
+            Side::Sell,
+            Decimal::from(92),
+            Decimal::new(26, 1),
+            TimeInForce::IOC,
+            true,
+        );
+        let same_side_ro = make_envelope(
+            "SYM00USDT",
+            Side::Buy,
+            Decimal::from(100),
+            Decimal::ONE,
+            TimeInForce::IOC,
+            true,
+        );
+        let flat_ro = make_envelope(
+            "SYM04USDT",
+            Side::Sell,
+            Decimal::from(100),
+            Decimal::ONE,
+            TimeInForce::IOC,
+            true,
+        );
+        let approved_ro = mgr.review_envelopes_with_venue_specs(
+            vec![valid_sl, over_sl, same_side_ro, flat_ro],
+            RiskReviewContext {
+                account: &four_filled,
+                exposure: &inflated_four,
+                pending_exposure: &four_tps,
+            },
+            &specs,
+        );
+        assert_eq!(approved_ro.len(), 1);
+        assert_eq!(approved_ro[0].intent.symbol, Symbol::new("SYM00USDT"));
+        assert_eq!(approved_ro[0].intent.quantity.0, Decimal::new(25, 1));
+
+        // 2. 1 slot closes -> 3/4 filled ($750) + 3 resting reduce_only TPs ($765):
+        //    4th $250 passive opening bid MUST be approved (previously 3*$250 + 3*$255 = $1,515 > $1,000!).
+        //    Also with 1 resting $250 passive opening bid + 3 resting reduce_only TPs ($765),
+        //    a 2nd $250 passive bid clears tight max_pending_order_notional=$500 (proving TPs do NOT
+        //    count toward max_pending_order_notional), while a 3rd $250 passive bid ($750 > $500) is rejected!
+        let mut three_filled = four_filled.clone();
+        three_filled.positions.remove(&Symbol::new("SYM03USDT"));
+        let mut inflated_three = inflated_four.clone();
+        inflated_three.positions.remove(&Symbol::new("SYM03USDT"));
+        let three_tps: Vec<PendingRiskExposure> = four_tps.into_iter().take(3).collect();
+
+        let fourth_passive_bid = make_envelope(
+            "SYM03USDT",
+            Side::Buy,
+            Decimal::from(100),
+            Decimal::new(25, 1),
+            TimeInForce::PostOnly,
+            false,
+        );
+        let approved_fourth = mgr.review_envelopes_with_venue_specs(
+            vec![fourth_passive_bid],
+            RiskReviewContext {
+                account: &three_filled,
+                exposure: &inflated_three,
+                pending_exposure: &three_tps,
+            },
+            &specs,
+        );
+        assert_eq!(
+            approved_fourth.len(),
+            1,
+            "4th $250 passive bid must clear $1,000 limit when 3 filled ($750) + 3 reduce_only TPs ($765)"
+        );
+
+        let mut three_tps_plus_one_passive = three_tps.clone();
+        three_tps_plus_one_passive.push(make_pending(
+            "SYM04USDT",
+            Decimal::new(25, 1),
+            Decimal::from(250),
+            true,
+            false,
+        ));
+        let batch_two_more = vec![
+            make_envelope(
+                "SYM03USDT",
+                Side::Buy,
+                Decimal::from(100),
+                Decimal::new(25, 1),
+                TimeInForce::PostOnly,
+                false,
+            ),
+            make_envelope(
+                "SYM05USDT",
+                Side::Buy,
+                Decimal::from(100),
+                Decimal::new(25, 1),
+                TimeInForce::PostOnly,
+                false,
+            ),
+        ];
+        let approved_under_pending_cap = mgr.review_envelopes_with_venue_specs(
+            batch_two_more,
+            RiskReviewContext {
+                account: &three_filled,
+                exposure: &inflated_three,
+                pending_exposure: &three_tps_plus_one_passive,
+            },
+            &specs,
+        );
+        assert_eq!(
+            approved_under_pending_cap.len(),
+            1,
+            "1 resting passive ($250) + 1 new passive ($250) = $500 <= $500 cap (3 reduce_only TPs excluded), 3rd ($750 > $500) must reject"
+        );
+        assert_eq!(
+            approved_under_pending_cap[0].intent.symbol,
+            Symbol::new("SYM03USDT")
+        );
+
+        // Strict / non-passive path also excludes resting reduce_only TPs on 3/4 filled -> 4th GTC bid.
+        let mut strict_mgr = make_mgr(None, Some(4));
+        let fourth_gtc = make_envelope(
+            "SYM03USDT",
+            Side::Buy,
+            Decimal::from(100),
+            Decimal::new(25, 1),
+            TimeInForce::GTC,
+            false,
+        );
+        let approved_gtc = strict_mgr.review_envelopes_with_venue_specs(
+            vec![fourth_gtc],
+            RiskReviewContext {
+                account: &three_filled,
+                exposure: &inflated_three,
+                pending_exposure: &three_tps,
+            },
+            &specs,
+        );
+        assert_eq!(approved_gtc.len(), 1);
+
+        // 3. Non-reduce_only resting orders MUST still reserve projected exposure & fail closed!
+        let mut three_tps_plus_non_ro_gtc = three_tps;
+        three_tps_plus_non_ro_gtc.push(make_pending(
+            "SYM03USDT",
+            Decimal::new(25, 1),
+            Decimal::from(250),
+            false,
+            false,
+        ));
+        // 3 filled ($750) + 1 resting non-reduce_only GTC ($250) = $1,000 -> new $250 passive bid MUST reject!
+        let over_passive = make_envelope(
+            "SYM04USDT",
+            Side::Buy,
+            Decimal::from(100),
+            Decimal::new(25, 1),
+            TimeInForce::PostOnly,
+            false,
+        );
+        assert!(
+            mgr.review_envelopes_with_venue_specs(
+                vec![over_passive],
+                RiskReviewContext {
+                    account: &three_filled,
+                    exposure: &three_filled,
+                    pending_exposure: &three_tps_plus_non_ro_gtc,
+                },
+                &specs,
+            )
+            .is_empty(),
+            "non-reduce_only resting order must still reserve projected exposure against $1,000 cap"
+        );
+        // Same non-reduce_only resting GTC order also blocks a new GTC opening order fail-closed.
+        let over_gtc = make_envelope(
+            "SYM04USDT",
+            Side::Buy,
+            Decimal::from(100),
+            Decimal::new(25, 1),
+            TimeInForce::GTC,
+            false,
+        );
+        assert!(strict_mgr
+            .review_envelopes_with_venue_specs(
+                vec![over_gtc],
+                RiskReviewContext {
+                    account: &three_filled,
+                    exposure: &three_filled,
+                    pending_exposure: &three_tps_plus_non_ro_gtc,
+                },
+                &specs,
+            )
             .is_empty());
     }
 }
