@@ -39,7 +39,12 @@ pub use reference::{
     PREMIUM_INDEX_ENDPOINT as REFERENCE_PREMIUM_INDEX_ENDPOINT,
     SERVER_TIME_ENDPOINT as REFERENCE_SERVER_TIME_ENDPOINT,
 };
-pub use rest::BinanceRestClient;
+pub use rest::{
+    filter_dedup_kline_bar, merge_and_dedup_warmup_bars, parse_rest_kline_page,
+    parse_usdm_exchange_info_precisions, plan_rest_kline_pagination_end_ms, plan_tail_catchup_bars,
+    BinanceRestClient, BinanceSymbolPrecision, BINANCE_SPOT_REST_KLINE_MAX_LIMIT,
+    BINANCE_USDM_REST_KLINE_MAX_LIMIT,
+};
 pub use websocket::BinanceWebSocket;
 
 const DEFAULT_EVENT_QUEUE_CAPACITY: usize = 4096;
@@ -135,6 +140,7 @@ struct StreamInvalidation {
     generation: u64,
     reason: String,
     error: Option<HftError>,
+    terminal: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,12 +154,14 @@ fn publish_invalidation(
     control_tx: &watch::Sender<Option<StreamInvalidation>>,
     reason: String,
     error: Option<HftError>,
+    terminal: bool,
 ) {
     let generation = generation.fetch_add(1, Ordering::AcqRel).saturating_add(1);
     control_tx.send_replace(Some(StreamInvalidation {
         generation,
         reason,
         error,
+        terminal,
     }));
 }
 
@@ -203,6 +211,9 @@ fn multiplex_market_events(
                     }));
                     if let Some(error) = invalidation.error {
                         yield Err(error);
+                    }
+                    if invalidation.terminal {
+                        break;
                     }
                 }
                 queued = data_rx.recv() => {
@@ -496,10 +507,12 @@ pub struct BinanceMarketStream {
     ws_base_url: String,
     usdm: bool,
     source_venue: hft_core::VenueId,
-    trade_streams: BinanceTradeStreams,
+    trade_streams: Option<BinanceTradeStreams>,
     depth_levels: Option<usize>,
     depth_enabled: bool,
     book_ticker_enabled: bool,
+    subscribe_kline_1m: Option<bool>,
+    warmup_kline_1m_bars: usize,
 }
 
 impl Default for BinanceMarketStream {
@@ -518,10 +531,12 @@ impl BinanceMarketStream {
             ws_base_url: websocket::WS_BASE_URL.to_string(),
             usdm: false,
             source_venue: hft_core::VenueId::BINANCE,
-            trade_streams: BinanceTradeStreams::default(),
+            trade_streams: None,
             depth_levels: None,
             depth_enabled: true,
             book_ticker_enabled: true,
+            subscribe_kline_1m: None,
+            warmup_kline_1m_bars: 0,
         }
     }
 
@@ -534,10 +549,12 @@ impl BinanceMarketStream {
             ws_base_url: websocket::WS_BASE_URL.to_string(),
             usdm: false,
             source_venue: hft_core::VenueId::BINANCE,
-            trade_streams: BinanceTradeStreams::default(),
+            trade_streams: None,
             depth_levels: None,
             depth_enabled: true,
             book_ticker_enabled: true,
+            subscribe_kline_1m: None,
+            warmup_kline_1m_bars: 0,
         }
     }
 
@@ -568,7 +585,7 @@ impl BinanceMarketStream {
     /// Select raw, aggregate, both, or no trade channels for this subscription.
     #[must_use]
     pub const fn with_trade_streams(mut self, trade_streams: BinanceTradeStreams) -> Self {
-        self.trade_streams = trade_streams;
+        self.trade_streams = Some(trade_streams);
         self
     }
 
@@ -586,14 +603,37 @@ impl BinanceMarketStream {
         self
     }
 
+    /// Enable or disable config-driven 1m kline subscriptions (suppresses synthetic trade-bar
+    /// synthesis in `trade_stream_mode()` when enabled).
+    #[must_use]
+    pub const fn with_kline_1m(mut self, enabled: bool) -> Self {
+        self.subscribe_kline_1m = Some(enabled);
+        self
+    }
+
+    /// Configure historical REST 1m kline warmup bar count (e.g. 1500 for Strategy B v2).
+    #[must_use]
+    pub const fn with_warmup_kline_1m_bars(mut self, bars: usize) -> Self {
+        self.warmup_kline_1m_bars = bars;
+        self
+    }
+
     pub fn with_depth_levels(mut self, depth_levels: usize) -> HftResult<Self> {
-        if !matches!(depth_levels, 5 | 10 | 20) {
+        if !matches!(depth_levels, 1 | 5 | 10 | 20) {
             return Err(HftError::Config(format!(
-                "unsupported Binance partial depth {depth_levels}; use 5, 10, or 20"
+                "unsupported Binance depth {depth_levels}; use 1, 5, 10, or 20"
             )));
         }
         self.depth_levels = Some(depth_levels);
         Ok(self)
+    }
+
+    fn effective_trade_streams(&self) -> BinanceTradeStreams {
+        self.trade_streams.unwrap_or(if self.usdm {
+            BinanceTradeStreams::Aggregate
+        } else {
+            BinanceTradeStreams::Raw
+        })
     }
 
     /// Select the explicit venue identity for Spot-family streams such as B-Stock.
@@ -758,8 +798,17 @@ impl BinanceMarketStream {
 
     fn parse_tracked_socket_event(
         bytes: bytes::Bytes,
+        metrics: WsMessageMetrics,
+        source_venue: hft_core::VenueId,
+    ) -> HftResult<Option<ParsedTrackedMarketEvent>> {
+        Self::parse_tracked_socket_event_with_mode(bytes, metrics, source_venue, false)
+    }
+
+    fn parse_tracked_socket_event_with_mode(
+        bytes: bytes::Bytes,
         mut metrics: WsMessageMetrics,
         source_venue: hft_core::VenueId,
+        l1_book_ticker_as_snapshot: bool,
     ) -> HftResult<Option<ParsedTrackedMarketEvent>> {
         let mut bytes = match bytes.try_into_mut() {
             Ok(bytes) => bytes,
@@ -797,6 +846,24 @@ impl BinanceMarketStream {
                         }
                         _ => {}
                     }
+                }
+            }
+
+            // In L1-only (`depth_levels = 1`) mode without a depth stream, promote `@bookTicker`
+            // into a canonical 1-level `MarketSnapshot` so `AggregationEngine` populates
+            // `MarketView.orderbooks` identically to Bybit `orderbook.1`.
+            if l1_book_ticker_as_snapshot {
+                if let MarketEvent::Quote(quote) = event {
+                    event = MarketEvent::Snapshot(MarketSnapshot {
+                        symbol: quote.symbol,
+                        timestamp: quote.timestamp,
+                        bids: vec![quote.bid],
+                        asks: vec![quote.ask],
+                        sequence: quote.sequence,
+                        source_venue: quote.source_venue,
+                        timestamps: quote.timestamps,
+                        provider_identity: None,
+                    });
                 }
             }
 
@@ -856,7 +923,10 @@ impl BinanceMarketStream {
 #[async_trait]
 impl MarketStream for BinanceMarketStream {
     fn trade_stream_mode(&self) -> ports::TradeStreamMode {
-        match self.trade_streams {
+        if self.subscribe_kline_1m == Some(true) {
+            return ports::TradeStreamMode::None;
+        }
+        match self.effective_trade_streams() {
             BinanceTradeStreams::None => ports::TradeStreamMode::None,
             BinanceTradeStreams::Raw => ports::TradeStreamMode::Raw,
             BinanceTradeStreams::Aggregate => ports::TradeStreamMode::Aggregate,
@@ -881,11 +951,14 @@ impl MarketStream for BinanceMarketStream {
 
         info!("訂閱 Binance 市場數據，品種: {:?}", symbols);
 
-        let uses_ws_snapshot_depth = self.depth_enabled && Self::uses_ws_snapshot_depth();
+        let l1_book_ticker_only = self.depth_enabled && self.depth_levels == Some(1);
+        let uses_ws_snapshot_depth =
+            self.depth_enabled && !l1_book_ticker_only && Self::uses_ws_snapshot_depth();
         if uses_ws_snapshot_depth {
             websocket::validate_depth_frequency(self.usdm)?;
         }
         if self.depth_enabled
+            && !l1_book_ticker_only
             && !uses_ws_snapshot_depth
             && (!self.caps.snapshot_crc || !self.caps.rest_fallback)
         {
@@ -903,20 +976,23 @@ impl MarketStream for BinanceMarketStream {
         // Default mode is a WebSocket-only partial-depth snapshot stream. Full diff-depth mode is
         // opt-in and uses one rate-budgeted REST snapshot while explicitly buffering WS events.
         let mut ws_client = BinanceWebSocket::with_base_url(self.ws_base_url.clone());
-        ws_client = ws_client.with_trade_streams(self.trade_streams);
+        ws_client = ws_client.with_optional_trade_streams(self.trade_streams);
         ws_client = ws_client.with_depth_levels(self.depth_levels);
         ws_client = ws_client.with_depth_stream(self.depth_enabled);
         ws_client = ws_client.with_book_ticker(self.book_ticker_enabled);
+        ws_client = ws_client.with_optional_kline_1m(self.subscribe_kline_1m);
         if self.usdm {
             ws_client = ws_client.with_usdm();
         }
         let rest_client = self.rest_client.clone();
-        let snapshot_enabled = self.depth_enabled && !uses_ws_snapshot_depth;
+        let snapshot_enabled =
+            self.depth_enabled && !l1_book_ticker_only && !uses_ws_snapshot_depth;
         let snapshot_depth = Self::snapshot_depth(self.usdm);
         let usdm = self.usdm;
         let source_venue = self.source_venue();
         let sync_buffer_capacity = Self::sync_buffer_capacity();
         let auto_reconnect = self.caps.auto_reconnect;
+        let warmup_kline_1m_bars = self.warmup_kline_1m_bars;
         let is_connected = Arc::clone(&self.is_connected);
         let last_heartbeat = Arc::clone(&self.last_heartbeat);
         let task_generation = Arc::clone(&generation);
@@ -924,6 +1000,57 @@ impl MarketStream for BinanceMarketStream {
         tokio::spawn(async move {
             use adapters_common::calculate_exponential_backoff;
             use adapters_common::ws_helpers::constants::DEFAULT_BASE_DELAY_MS;
+
+            let mut last_emitted_kline_open_us: HashMap<Symbol, u64> = HashMap::new();
+            let mut warmup_cutoff_minute_open_ms: Option<u64> = None;
+            let mut pending_tail_catchup = false;
+
+            if warmup_kline_1m_bars > 0 {
+                let cutoff_ms = ((now_micros() / 1_000) / rest::MINUTE_MS) * rest::MINUTE_MS;
+                warmup_cutoff_minute_open_ms = Some(cutoff_ms);
+                match rest_client
+                    .fetch_all_warmup_bars(&symbols, warmup_kline_1m_bars, source_venue)
+                    .await
+                {
+                    Ok(warmup_bars) => {
+                        info!(
+                            venue = %source_venue,
+                            symbols = symbols.len(),
+                            bars = warmup_bars.len(),
+                            "Binance REST 1m kline warmup completed"
+                        );
+                        let gen = task_generation.load(Ordering::Acquire);
+                        for bar in warmup_bars {
+                            let Some(bar) =
+                                filter_dedup_kline_bar(&mut last_emitted_kline_open_us, bar)
+                            else {
+                                continue;
+                            };
+                            let queued = QueuedMarketEvent {
+                                generation: gen,
+                                event: TrackedMarketEvent::from_snapshot_completion(
+                                    MarketEvent::Bar(bar),
+                                ),
+                            };
+                            if tx.send(queued).await.is_err() {
+                                return;
+                            }
+                        }
+                        pending_tail_catchup = true;
+                    }
+                    Err(error) => {
+                        error!("Binance REST kline warmup failed: {}", error);
+                        publish_invalidation(
+                            &task_generation,
+                            &control_tx,
+                            "Binance REST kline warmup failed".to_string(),
+                            Some(error),
+                            true,
+                        );
+                        return;
+                    }
+                }
+            }
 
             let mut attempts: u32 = 0;
             let mut last_rest_snapshot_at: Option<tokio::time::Instant> = None;
@@ -934,6 +1061,61 @@ impl MarketStream for BinanceMarketStream {
                     "Binance public stream requires a fresh synchronized snapshot".to_string();
                 match ws_client.connect_and_subscribe(symbols.clone()).await {
                     Ok(()) => {
+                        if pending_tail_catchup {
+                            if let Some(cutoff_ms) = warmup_cutoff_minute_open_ms {
+                                let post_subscribe_minute_open_ms =
+                                    ((now_micros() / 1_000) / rest::MINUTE_MS) * rest::MINUTE_MS;
+                                let tail_bars = plan_tail_catchup_bars(
+                                    cutoff_ms,
+                                    post_subscribe_minute_open_ms,
+                                );
+                                if tail_bars > 0 {
+                                    match rest_client
+                                        .fetch_all_warmup_bars(&symbols, tail_bars, source_venue)
+                                        .await
+                                    {
+                                        Ok(catchup_bars) => {
+                                            let gen = task_generation.load(Ordering::Acquire);
+                                            let mut emitted_catchup = 0usize;
+                                            for bar in catchup_bars {
+                                                let Some(bar) = filter_dedup_kline_bar(
+                                                    &mut last_emitted_kline_open_us,
+                                                    bar,
+                                                ) else {
+                                                    continue;
+                                                };
+                                                let queued = QueuedMarketEvent {
+                                                    generation: gen,
+                                                    event:
+                                                        TrackedMarketEvent::from_snapshot_completion(
+                                                            MarketEvent::Bar(bar),
+                                                        ),
+                                                };
+                                                if tx.send(queued).await.is_err() {
+                                                    return;
+                                                }
+                                                emitted_catchup += 1;
+                                            }
+                                            info!(
+                                                venue = %source_venue,
+                                                tail_bars,
+                                                emitted_catchup,
+                                                "Binance REST tail catch-up bridged UTC minute boundary across warmup/WS handoff"
+                                            );
+                                        }
+                                        Err(error) => {
+                                            warn!(
+                                                venue = %source_venue,
+                                                %error,
+                                                "Binance REST tail catch-up failed after WS subscribe"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            pending_tail_catchup = false;
+                        }
+
                         let (snapshots, mut buffered_events) = if snapshot_enabled {
                             let synchronized = async {
                                 BinanceMarketStream::wait_for_rest_snapshot_budget(
@@ -1054,12 +1236,22 @@ impl MarketStream for BinanceMarketStream {
                                                 attempts = 0;
                                             }
                                             last_heartbeat.store(now_micros(), Ordering::Release);
-                                            match BinanceMarketStream::parse_tracked_socket_event(
+                                            match BinanceMarketStream::parse_tracked_socket_event_with_mode(
                                                 bytes,
                                                 metrics,
                                                 source_venue,
+                                                l1_book_ticker_only,
                                             ) {
-                                                Ok(Some(event)) => {
+                                                Ok(Some(mut event)) => {
+                                                    if let MarketEvent::Bar(bar) = event.event {
+                                                        let Some(bar) = filter_dedup_kline_bar(
+                                                            &mut last_emitted_kline_open_us,
+                                                            bar,
+                                                        ) else {
+                                                            continue;
+                                                        };
+                                                        event.event = MarketEvent::Bar(bar);
+                                                    }
                                                     let forward = match sequence_tracker.as_mut() {
                                                         Some(tracker) => tracker
                                                             .validate_and_advance(
@@ -1134,11 +1326,21 @@ impl MarketStream for BinanceMarketStream {
                 }
 
                 is_connected.store(false, Ordering::Release);
+                if warmup_kline_1m_bars > 0 {
+                    if let Some(earliest_open_us) =
+                        last_emitted_kline_open_us.values().copied().min()
+                    {
+                        warmup_cutoff_minute_open_ms =
+                            Some((earliest_open_us / 1_000).saturating_add(rest::MINUTE_MS));
+                    }
+                    pending_tail_catchup = true;
+                }
                 publish_invalidation(
                     &task_generation,
                     &control_tx,
                     invalidation_reason,
                     invalidation_error,
+                    false,
                 );
                 if control_tx.is_closed() {
                     return;
@@ -1280,8 +1482,51 @@ mod tests {
 
     #[test]
     fn explicit_depth_level_configuration_rejects_unsupported_values() {
+        assert!(BinanceMarketStream::new().with_depth_levels(1).is_ok());
         assert!(BinanceMarketStream::new().with_depth_levels(5).is_ok());
         assert!(BinanceMarketStream::new().with_depth_levels(50).is_err());
+    }
+
+    #[test]
+    fn usdm_strategy_b_configuration_suppresses_synthetic_trade_bars_and_promotes_l1_book_ticker() {
+        let stream = BinanceMarketStream::new()
+            .with_usdm()
+            .with_depth_levels(1)
+            .unwrap()
+            .with_kline_1m(true)
+            .with_warmup_kline_1m_bars(1500);
+        assert_eq!(stream.trade_stream_mode(), ports::TradeStreamMode::None);
+        assert_eq!(
+            stream.effective_trade_streams(),
+            BinanceTradeStreams::Aggregate
+        );
+        assert_eq!(stream.rest_client.klines_path(), "/fapi/v1/klines");
+        assert_eq!(stream.warmup_kline_1m_bars, 1500);
+
+        let received_at_unix_us = 1_765_152_060_123_000;
+        let tracked = BinanceMarketStream::parse_tracked_socket_event_with_mode(
+            bytes::Bytes::from_static(
+                br#"{"stream":"btcusdt@bookTicker","data":{"e":"bookTicker","u":400900217,"E":1765152060100,"T":1765152060099,"s":"BTCUSDT","b":"99.95","B":"31.21","a":"100.05","A":"40.66"}}"#,
+            ),
+            WsMessageMetrics::new_with_unix(hft_core::monotonic_micros(), received_at_unix_us, 0),
+            hft_core::VenueId::BINANCE_FUTURES,
+            true,
+        )
+        .unwrap()
+        .expect("L1 bookTicker promoted to MarketSnapshot");
+        let MarketEvent::Snapshot(snapshot) = tracked.event else {
+            panic!("expected 1-level MarketSnapshot in depth_levels=1 mode");
+        };
+        assert_eq!(snapshot.symbol, Symbol::new("BTCUSDT"));
+        assert_eq!(
+            snapshot.source_venue,
+            Some(hft_core::VenueId::BINANCE_FUTURES)
+        );
+        assert_eq!(snapshot.bids.len(), 1);
+        assert_eq!(snapshot.asks.len(), 1);
+        assert_eq!(snapshot.bids[0].price.to_string(), "99.95");
+        assert_eq!(snapshot.asks[0].price.to_string(), "100.05");
+        assert_eq!(snapshot.timestamp, received_at_unix_us);
     }
 
     #[test]
@@ -1575,9 +1820,9 @@ mod tests {
         let kline = r#"{
             "stream":"btcusdt@kline_1m",
             "data":{"e":"kline","E":123456789,"s":"BTCUSDT","k":{
-            "t":123456000,"T":123459999,"s":"BTCUSDT","i":"1m","f":1,"L":2,
+            "t":123456000,"T":123515999,"s":"BTCUSDT","i":"1m","f":1,"L":2,
             "o":"45000.00","c":"45001.00","h":"45002.00","l":"44999.00",
-            "v":"1.0","n":2,"x":false,"q":"45000.00","V":"0.5","Q":"22500.00","B":"0"}}
+            "v":"1.0","n":2,"x":true,"q":"45000.00","V":"0.5","Q":"22500.00","B":"0"}}
         }"#;
         let quote = br#"{"stream":"btcusdt@bookTicker","data":{"u":7,"s":"BTCUSDT","b":"45000.00","B":"1.0","a":"45001.00","A":"1.0"}}"#;
         let partial = br#"{"stream":"btcusdt@depth20@100ms","data":{"lastUpdateId":101,"bids":[["45000.00","0.1"]],"asks":[["45100.00","0.2"]]}}"#;
@@ -1785,7 +2030,13 @@ mod tests {
                 event: snapshot(1),
             })
             .unwrap();
-        publish_invalidation(&generation, &control_tx, "queue overflow".to_string(), None);
+        publish_invalidation(
+            &generation,
+            &control_tx,
+            "queue overflow".to_string(),
+            None,
+            false,
+        );
         data_tx
             .try_send(QueuedMarketEvent {
                 generation: 2,
@@ -1921,7 +2172,7 @@ mod tests {
         assert_eq!(quote.timestamp, local_receive.as_micros());
 
         let kline = parse(
-            br#"{"stream":"btcusdt@kline_1m","data":{"e":"kline","E":123456791,"s":"BTCUSDT","k":{"t":123456000,"T":123515999,"s":"BTCUSDT","i":"1m","f":100,"L":200,"o":"45000.00","c":"45001.00","h":"45002.00","l":"44999.00","v":"1.0","n":10,"x":false,"q":"45000.0","V":"0.5","Q":"22500.0","B":"0"}}}"#,
+            br#"{"stream":"btcusdt@kline_1m","data":{"e":"kline","E":123456791,"s":"BTCUSDT","k":{"t":123456000,"T":123515999,"s":"BTCUSDT","i":"1m","f":100,"L":200,"o":"45000.00","c":"45001.00","h":"45002.00","l":"44999.00","v":"1.0","n":10,"x":true,"q":"45000.0","V":"0.5","Q":"22500.0","B":"0"}}}"#,
         );
         assert_eq!(
             kline

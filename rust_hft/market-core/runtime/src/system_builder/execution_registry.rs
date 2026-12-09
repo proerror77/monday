@@ -1,8 +1,10 @@
+#[cfg(feature = "adapter-binance-execution")]
+use super::binance_execution_market;
 #[cfg(any(
     feature = "adapter-binance-data",
     feature = "adapter-binance-execution"
 ))]
-use super::{binance_execution_market, execution_config_value, BinanceMarketIdentity};
+use super::{binance_data_market, execution_config_value, BinanceMarketIdentity};
 use super::{SystemBuilder, VenueConfig, VenueType};
 use tracing::{info, warn};
 
@@ -443,10 +445,10 @@ impl SystemBuilder {
             return self;
         }
         if venue.simulate_execution {
-            let market = match binance_execution_market(venue.execution_config.as_ref()) {
+            let market = match binance_data_market(venue) {
                 Ok(market) => market,
                 Err(error) => {
-                    warn!(%error, "Binance execution_config market identity is unsupported; simulated execution client not registered");
+                    warn!(%error, "Binance market identity is unsupported; simulated execution client not registered");
                     return self;
                 }
             };
@@ -463,7 +465,27 @@ impl SystemBuilder {
             } else {
                 hft_core::VenueId::BINANCE
             };
-            return self.register_simulated_execution_client(simulated_venue);
+            let account = venue
+                .account_id
+                .as_ref()
+                .map(|s| hft_core::AccountId(s.clone()));
+            if let Some(cfg) = parse_trade_through_paper_config(venue.execution_config.as_ref()) {
+                info!(
+                    venue = %simulated_venue,
+                    fill_delay_ms = cfg.fill_delay_ms,
+                    cancel_delay_ms = cfg.cancel_delay_ms,
+                    "Binance simulate_execution enabled with TradeThroughPaperConfig"
+                );
+                return self.register_simulated_trade_through_execution_client(
+                    simulated_venue,
+                    cfg,
+                    account,
+                );
+            }
+            let client = super::simulated_execution::SimulatedExecutionClient::new(simulated_venue);
+            let mut this = self;
+            this.simulated_market_bindings.push(client.market_binding());
+            return this.register_execution_client_with_key(client, simulated_venue, account);
         }
         #[cfg(feature = "adapter-binance-execution")]
         {
@@ -591,7 +613,8 @@ impl SystemBuilder {
             .map(|s| hft_core::AccountId(s.clone()));
 
         if venue.simulate_execution {
-            let trade_through_cfg = parse_trade_through_paper_config(venue.execution_config.as_ref());
+            let trade_through_cfg =
+                parse_trade_through_paper_config(venue.execution_config.as_ref());
             if let Some(cfg) = trade_through_cfg {
                 info!(
                     venue = %target_venue,
@@ -897,6 +920,61 @@ mod tests {
             vec![hft_core::VenueId::BINANCE_FUTURES]
         );
         assert_eq!(builder.execution_client_is_binance_usdm, vec![false]);
+    }
+
+    #[cfg(any(
+        feature = "adapter-binance-data",
+        feature = "adapter-binance-execution"
+    ))]
+    #[test]
+    fn simulated_usdm_with_trade_through_binds_trade_stream_and_account() {
+        let venue = VenueConfig {
+            name: "binance".to_string(),
+            account_id: Some("binance_usdm_paper".to_string()),
+            venue_type: VenueType::Binance,
+            ws_public: Some("wss://fstream.binance.com/ws".to_string()),
+            ws_private: None,
+            rest: Some("https://fapi.binance.com".to_string()),
+            api_key: None,
+            secret: None,
+            passphrase: None,
+            secret_ref_api_key: None,
+            secret_ref_secret: None,
+            secret_ref_passphrase: None,
+            execution_mode: Some("Paper".to_string()),
+            capabilities: VenueCapabilities::default(),
+            inst_type: Some("usdm".to_string()),
+            simulate_execution: true,
+            symbol_catalog: vec![InstrumentId::new("BTCUSDT@BINANCE_FUTURES")],
+            data_config: Some(
+                serde_yaml::from_str(
+                    "depth_levels: 1\nsubscribe_kline_1m: true\nwarmup_kline_1m_bars: 1500\n",
+                )
+                .unwrap(),
+            ),
+            execution_config: Some(
+                serde_yaml::from_str(
+                    "market: usdm\nsimulation_mode: trade_through\ntrade_through:\n  maker_fee_bps: \"2.0\"\n  taker_fee_bps: \"5.0\"\n",
+                )
+                .unwrap(),
+            ),
+        };
+        let mut config = SystemConfig::default();
+        config.venues.push(venue);
+
+        let builder = SystemBuilder::new(config).register_execution_clients_from_config();
+
+        assert_eq!(
+            builder.execution_client_venues,
+            vec![hft_core::VenueId::BINANCE_FUTURES]
+        );
+        assert_eq!(
+            builder.execution_client_accounts,
+            vec![Some(hft_core::AccountId("binance_usdm_paper".to_string()))]
+        );
+        assert_eq!(builder.execution_client_is_binance_usdm, vec![false]);
+        assert_eq!(builder.simulated_market_bindings.len(), 1);
+        assert_eq!(builder.simulated_trade_bindings.len(), 1);
     }
 
     #[cfg(feature = "adapter-binance-prediction-execution")]

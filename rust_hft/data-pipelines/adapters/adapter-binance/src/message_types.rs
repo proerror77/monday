@@ -119,9 +119,9 @@ pub struct KlineData {
     #[serde(rename = "n")]
     pub trade_count: u32, // Number of trades
     #[serde(rename = "x")]
-    pub _is_closed: bool, // Is this kline closed?
+    pub is_closed: bool, // Is this kline closed?
     #[serde(rename = "q")]
-    pub _quote_volume: String, // Quote asset volume
+    pub quote_volume: String, // Quote asset volume
     #[serde(rename = "V")]
     pub _taker_buy_volume: String, // Taker buy base asset volume
     #[serde(rename = "Q")]

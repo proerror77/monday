@@ -139,36 +139,47 @@ impl MessageConverter {
         })
     }
 
-    /// 轉換 K 線事件
+    /// 轉換 K 線事件（僅當 `x == true` 已收盤時輸出完整 bar）
     pub fn convert_kline_event(
         kline_event: KlineEvent,
         source_venue: VenueId,
-    ) -> HftResult<AggregatedBar> {
+    ) -> HftResult<Option<AggregatedBar>> {
+        let kline = &kline_event.kline;
+        if !kline.is_closed {
+            return Ok(None);
+        }
+
         let symbol = Symbol::from(kline_event.symbol);
         let exchange_event_time_us = Self::millis_to_micros(kline_event.event_time, "kline event")?;
-        let kline = &kline_event.kline;
 
         let open = Self::parse_price(&kline.open_price)?;
         let high = Self::parse_price(&kline.high_price)?;
         let low = Self::parse_price(&kline.low_price)?;
         let close = Self::parse_price(&kline.close_price)?;
         let volume = Self::parse_quantity(&kline.volume)?;
+        let quote_volume = Self::parse_non_negative_decimal("quote_volume", &kline.quote_volume)?;
 
         // 解析間隔為毫秒
         let interval_ms = Self::parse_interval_ms(&kline.interval)?;
+        let open_time = Self::millis_to_micros(kline.start_time, "kline open")?;
+        let close_time_ms = kline
+            .start_time
+            .checked_add(interval_ms)
+            .ok_or_else(|| HftError::Parse("Binance kline close timestamp overflow".to_string()))?;
+        let close_time = Self::millis_to_micros(close_time_ms, "kline close")?;
 
-        Ok(AggregatedBar {
+        Ok(Some(AggregatedBar {
             symbol,
             interval_ms,
-            // K線起訖時間 (ms) → μs
-            open_time: Self::millis_to_micros(kline.start_time, "kline open")?,
-            close_time: Self::millis_to_micros(kline.close_time, "kline close")?,
+            // K線起訖時間 (ms) → μs（對齊 UTC 分鐘邊界，與 Bybit 適配器一致）
+            open_time,
+            close_time,
             open,
             high,
             low,
             close,
             volume,
-            quote_volume: None,
+            quote_volume: Some(quote_volume),
             trade_count: kline.trade_count,
             source_venue: Some(source_venue),
             timestamps: MarketDataTimestamps {
@@ -176,7 +187,7 @@ impl MessageConverter {
                 exchange_trade: None,
                 local_receive: None,
             },
-        })
+        }))
     }
 
     /// Convert Binance `@aggTrade` without collapsing its aggregate range into
@@ -271,6 +282,18 @@ impl MessageConverter {
         Decimal::from_str(qty_str)
             .map_err(|e| HftError::Parse(format!("解析數量失敗 '{}': {}", qty_str, e)))
             .map(Quantity)
+    }
+
+    /// 解析非負十進制數值（如成交額 `q`）
+    pub(crate) fn parse_non_negative_decimal(field: &str, value: &str) -> HftResult<Decimal> {
+        let parsed = Decimal::from_str(value)
+            .map_err(|e| HftError::Parse(format!("Binance {field} '{value}': {e}")))?;
+        if parsed < Decimal::ZERO {
+            return Err(HftError::Parse(format!(
+                "Binance {field} cannot be negative: '{value}'"
+            )));
+        }
+        Ok(parsed)
     }
 
     /// 解析間隔字符串為毫秒
@@ -407,10 +430,8 @@ impl MessageConverter {
                 return Ok(Some(MarketEvent::Quote(quote)));
             }
         } else if stream.contains("@kline") {
-            if let Ok(kline) = Self::parse_value::<KlineEvent>(data.clone()) {
-                let bar_event = Self::convert_kline_event(kline, source_venue)?;
-                return Ok(Some(MarketEvent::Bar(bar_event)));
-            }
+            let kline = Self::parse_value::<KlineEvent>(data.clone())?;
+            return Ok(Self::convert_kline_event(kline, source_venue)?.map(MarketEvent::Bar));
         }
 
         warn!("未知的流類型: {}", stream);
@@ -444,8 +465,7 @@ impl MessageConverter {
 
         // 嘗試解析為 K 線事件
         if let Ok(kline) = Self::parse_json::<KlineEvent>(text) {
-            let bar_event = Self::convert_kline_event(kline, source_venue)?;
-            return Ok(Some(MarketEvent::Bar(bar_event)));
+            return Ok(Self::convert_kline_event(kline, source_venue)?.map(MarketEvent::Bar));
         }
 
         // 如果都無法解析，返回 None
@@ -800,5 +820,102 @@ mod tests {
         let error =
             MessageConverter::parse_stream_message_bytes(&mut message, SPOT_VENUE).unwrap_err();
         assert!(matches!(error, HftError::Network(message) if message.contains("server shutdown")));
+    }
+
+    #[test]
+    fn kline_1m_drops_unclosed_and_emits_closed_with_exact_quote_volume() {
+        let unclosed = r#"{
+            "stream":"btcusdt@kline_1m",
+            "data":{
+                "e":"kline","E":1765152030000,"s":"BTCUSDT",
+                "k":{
+                    "t":1765152000000,"T":1765152059999,"s":"BTCUSDT","i":"1m",
+                    "f":100,"L":200,"o":"100.0","c":"100.5","h":"101.0","l":"99.5",
+                    "v":"12.5","n":101,"x":false,"q":"1256.25","V":"6.0","Q":"603.0","B":"0"
+                }
+            }
+        }"#;
+        assert!(
+            MessageConverter::parse_stream_message(unclosed, VenueId::BINANCE_FUTURES)
+                .unwrap()
+                .is_none(),
+            "unclosed kline tick (x=false) must be dropped"
+        );
+        let mut unclosed_bytes = unclosed.as_bytes().to_vec();
+        assert!(
+            MessageConverter::parse_stream_message_bytes(
+                &mut unclosed_bytes,
+                VenueId::BINANCE_FUTURES
+            )
+            .unwrap()
+            .is_none(),
+            "unclosed kline frame bytes (x=false) must be dropped"
+        );
+
+        let closed = r#"{
+            "stream":"btcusdt@kline_1m",
+            "data":{
+                "e":"kline","E":1765152060010,"s":"BTCUSDT",
+                "k":{
+                    "t":1765152000000,"T":1765152059999,"s":"BTCUSDT","i":"1m",
+                    "f":100,"L":250,"o":"100.0","c":"100.5","h":"101.0","l":"99.5",
+                    "v":"12.5","n":151,"x":true,"q":"1256.25","V":"6.0","Q":"603.0","B":"0"
+                }
+            }
+        }"#;
+        let MarketEvent::Bar(bar) =
+            MessageConverter::parse_stream_message(closed, VenueId::BINANCE_FUTURES)
+                .unwrap()
+                .expect("closed kline must emit MarketEvent::Bar")
+        else {
+            panic!("expected MarketEvent::Bar");
+        };
+        assert_eq!(bar.symbol, Symbol::new("BTCUSDT"));
+        assert_eq!(bar.interval_ms, 60_000);
+        assert_eq!(bar.open_time, 1_765_152_000_000_000);
+        assert_eq!(bar.close_time, 1_765_152_060_000_000);
+        assert_eq!(bar.open, Price::from_str("100.0").unwrap());
+        assert_eq!(bar.high, Price::from_str("101.0").unwrap());
+        assert_eq!(bar.low, Price::from_str("99.5").unwrap());
+        assert_eq!(bar.close, Price::from_str("100.5").unwrap());
+        assert_eq!(bar.volume, Quantity::from_str("12.5").unwrap());
+        assert_eq!(
+            bar.quote_volume,
+            Some(Decimal::from_str("1256.25").unwrap())
+        );
+        assert_eq!(bar.trade_count, 151);
+        assert_eq!(bar.source_venue, Some(VenueId::BINANCE_FUTURES));
+        assert_eq!(
+            bar.timestamps
+                .exchange_event
+                .map(|timestamp| timestamp.as_micros()),
+            Some(1_765_152_060_010_000)
+        );
+    }
+
+    #[test]
+    fn closed_kline_rejects_invalid_or_negative_quote_volume() {
+        for bad_q in ["not-a-number", "-12.5"] {
+            let msg = format!(
+                r#"{{
+                    "stream":"btcusdt@kline_1m",
+                    "data":{{
+                        "e":"kline","E":1765152060010,"s":"BTCUSDT",
+                        "k":{{
+                            "t":1765152000000,"T":1765152059999,"s":"BTCUSDT","i":"1m",
+                            "f":100,"L":250,"o":"100.0","c":"100.5","h":"101.0","l":"99.5",
+                            "v":"12.5","n":151,"x":true,"q":"{bad_q}","V":"6.0","Q":"603.0","B":"0"
+                        }}
+                    }}
+                }}"#
+            );
+            assert!(
+                matches!(
+                    MessageConverter::parse_stream_message(&msg, VenueId::BINANCE_FUTURES),
+                    Err(HftError::Parse(message)) if message.contains("quote_volume")
+                ),
+                "invalid quote_volume '{bad_q}' must fail closed"
+            );
+        }
     }
 }
