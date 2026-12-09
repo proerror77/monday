@@ -670,9 +670,9 @@ impl Default for VenueSpec {
     fn default() -> Self {
         Self {
             name: "DEFAULT".to_string(),
-            tick_size: Price::from_f64(0.01).unwrap(),
-            lot_size: Quantity::from_f64(0.001).unwrap(),
-            min_qty: Quantity::from_f64(0.001).unwrap(),
+            tick_size: Price(rust_decimal::Decimal::new(1, 2)),
+            lot_size: Quantity(rust_decimal::Decimal::new(1, 3)),
+            min_qty: Quantity(rust_decimal::Decimal::new(1, 3)),
             max_quantity: None,
             min_notional: rust_decimal::Decimal::from(10),
             maker_fee_bps: None,
@@ -687,10 +687,10 @@ impl VenueSpec {
     pub fn binance_spot() -> Self {
         Self {
             name: "BINANCE".to_string(),
-            tick_size: Price::from_f64(0.01).unwrap(), // 通用價格精度
-            lot_size: Quantity::from_f64(0.00001).unwrap(), // 5位小數
-            min_qty: Quantity::from_f64(0.00001).unwrap(),
-            max_quantity: Some(Quantity::from_f64(900000.0).unwrap()),
+            tick_size: Price(rust_decimal::Decimal::new(1, 2)), // 通用價格精度
+            lot_size: Quantity(rust_decimal::Decimal::new(1, 5)), // 5位小數
+            min_qty: Quantity(rust_decimal::Decimal::new(1, 5)),
+            max_quantity: Some(Quantity(rust_decimal::Decimal::new(900_000, 0))),
             min_notional: rust_decimal::Decimal::from(10), // 10 USDT
             maker_fee_bps: Some(rust_decimal::Decimal::new(10, 4)), // 0.1%
             taker_fee_bps: Some(rust_decimal::Decimal::new(10, 4)), // 0.1%
@@ -701,10 +701,10 @@ impl VenueSpec {
     pub fn bitget_spot() -> Self {
         Self {
             name: "BITGET".to_string(),
-            tick_size: Price::from_f64(0.01).unwrap(),
-            lot_size: Quantity::from_f64(0.0001).unwrap(), // 4位小數
-            min_qty: Quantity::from_f64(0.0001).unwrap(),
-            max_quantity: Some(Quantity::from_f64(1000000.0).unwrap()),
+            tick_size: Price(rust_decimal::Decimal::new(1, 2)),
+            lot_size: Quantity(rust_decimal::Decimal::new(1, 4)), // 4位小數
+            min_qty: Quantity(rust_decimal::Decimal::new(1, 4)),
+            max_quantity: Some(Quantity(rust_decimal::Decimal::new(1_000_000, 0))),
             min_notional: rust_decimal::Decimal::from(5), // 5 USDT
             maker_fee_bps: Some(rust_decimal::Decimal::new(10, 4)), // 0.1%
             taker_fee_bps: Some(rust_decimal::Decimal::new(10, 4)), // 0.1%
@@ -715,10 +715,10 @@ impl VenueSpec {
     pub fn bybit_spot() -> Self {
         Self {
             name: "BYBIT".to_string(),
-            tick_size: Price::from_f64(0.01).unwrap(),
-            lot_size: Quantity::from_f64(0.000001).unwrap(), // 6位小數
-            min_qty: Quantity::from_f64(0.000001).unwrap(),
-            max_quantity: Some(Quantity::from_f64(500000.0).unwrap()),
+            tick_size: Price(rust_decimal::Decimal::new(1, 2)),
+            lot_size: Quantity(rust_decimal::Decimal::new(1, 6)), // 6位小數
+            min_qty: Quantity(rust_decimal::Decimal::new(1, 6)),
+            max_quantity: Some(Quantity(rust_decimal::Decimal::new(500_000, 0))),
             min_notional: rust_decimal::Decimal::from(1), // 1 USDT
             maker_fee_bps: Some(rust_decimal::Decimal::new(10, 4)), // 0.1%
             taker_fee_bps: Some(rust_decimal::Decimal::new(10, 4)), // 0.1%
@@ -1279,5 +1279,31 @@ mod venue_spec_tests {
         assert_eq!(spec.tick_size.0, rust_decimal::Decimal::ZERO);
         assert_eq!(spec.lot_size.0, rust_decimal::Decimal::ZERO);
         assert_eq!(spec.min_notional, rust_decimal::Decimal::ZERO);
+    }
+
+    #[test]
+    fn venue_spec_constants_are_exact_decimals() {
+        let default = VenueSpec::default();
+        assert_eq!(default.tick_size.0.to_string(), "0.01");
+        assert_eq!(default.lot_size.0.to_string(), "0.001");
+        assert_eq!(default.min_qty.0.to_string(), "0.001");
+
+        let binance = VenueSpec::binance_spot();
+        assert_eq!(binance.tick_size.0.to_string(), "0.01");
+        assert_eq!(binance.lot_size.0.to_string(), "0.00001");
+        assert_eq!(binance.min_qty.0.to_string(), "0.00001");
+        assert_eq!(binance.max_quantity.unwrap().0.to_string(), "900000");
+
+        let bitget = VenueSpec::bitget_spot();
+        assert_eq!(bitget.tick_size.0.to_string(), "0.01");
+        assert_eq!(bitget.lot_size.0.to_string(), "0.0001");
+        assert_eq!(bitget.min_qty.0.to_string(), "0.0001");
+        assert_eq!(bitget.max_quantity.unwrap().0.to_string(), "1000000");
+
+        let bybit = VenueSpec::bybit_spot();
+        assert_eq!(bybit.tick_size.0.to_string(), "0.01");
+        assert_eq!(bybit.lot_size.0.to_string(), "0.000001");
+        assert_eq!(bybit.min_qty.0.to_string(), "0.000001");
+        assert_eq!(bybit.max_quantity.unwrap().0.to_string(), "500000");
     }
 }
