@@ -32,7 +32,6 @@ hft-fs-safety = { path = "../../shared/fs-safety" }
 tempfile = "3.10"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-data = { package = "hft-data", path = "../../data-pipelines/core" }
 thiserror = { workspace = true }
 toml = "0.8"
 uuid = { version = "1.0", features = ["v4"] }

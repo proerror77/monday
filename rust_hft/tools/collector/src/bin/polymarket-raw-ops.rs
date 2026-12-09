@@ -252,7 +252,8 @@ async fn run(cli: Cli) -> Result<()> {
             directory,
             manifest_sha256,
         } => {
-            let verified = data::polymarket_history::verify_history(&directory, &manifest_sha256)?;
+            let verified =
+                hft_collector::polymarket_history::verify_history(&directory, &manifest_sha256)?;
             println!("{}", serde_json::to_string_pretty(verified.manifest())?);
             Ok(())
         }
