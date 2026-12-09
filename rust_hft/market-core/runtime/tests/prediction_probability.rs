@@ -810,3 +810,108 @@ async fn rejection_provenance_preserves_real_strategy_pending_and_late_fill_coun
             matches!(event, ports::ExecutionEvent::Fill { order_id, .. } if order_id == venue_id)));
     }
 }
+
+#[test]
+fn account_ledger_observe_external_order_with_foreign_client_id_does_not_block_episode_2() {
+    use account_ledger::{AccountLedger, LedgerAction};
+    use ports::{LedgerReadView, Strategy};
+
+    let now = now_micros();
+    let mut fixed = spec(now);
+    fixed.max_daily_trades = 1;
+    let mut ep2 = fixed.episodes[0].clone();
+    ep2.episode_id = "next-episode".into();
+    ep2.condition_id = "next-condition".into();
+    ep2.up_token = "789".into();
+    ep2.down_token = "987".into();
+    fixed.episodes.push(ep2);
+
+    let mut strategy = strategy_probability_reversal::ProbabilityReversalStrategy::new(
+        strategy_probability_reversal::ProbabilityStrategyConfig {
+            name: "probability".into(),
+            spec: fixed,
+            max_order_notional: Decimal::from(10),
+            max_order_quantity: Decimal::from(100),
+        },
+    )
+    .unwrap();
+    let mut ledger = AccountLedger::with_cash_balance(Decimal::from(1000));
+
+    // Quote episode 1.
+    let q1 = outcome_snapshot("123", 25, now, 1);
+    assert!(strategy
+        .on_market_event_with_context(
+            &q1,
+            &ports::StrategyContext {
+                account: ledger.account_view(),
+                book: None,
+                ledger: Some(&ledger),
+            },
+        )
+        .is_empty());
+
+    // Commit ObserveExternalOrder with client_order_id: Some("foreign-client-id") & strategy_id: "probability" + ApplyFill.
+    let foreign_oid = hft_core::OrderId("foreign-venue-ord".into());
+    ledger
+        .apply(LedgerAction::ObserveExternalOrder {
+            order_id: foreign_oid.clone(),
+            client_order_id: Some("foreign-client-id".into()),
+            account_id: Some(hft_core::AccountId("paper-account".into())),
+            venue: Some(VenueId::POLYMARKET),
+            symbol: Symbol::new("123"),
+            side: hft_core::Side::Buy,
+            quantity: Quantity(Decimal::from(5)),
+            requested_price: Some(Price(Decimal::new(65, 2))),
+            strategy_id: "probability".into(),
+            timestamp_us: now + 10,
+        })
+        .unwrap();
+    ledger
+        .apply(LedgerAction::ApplyFill {
+            order_id: foreign_oid.clone(),
+            fill_id: "foreign-fill-1".into(),
+            price: Price(Decimal::new(65, 2)),
+            quantity: Quantity(Decimal::from(5)),
+            timestamp_us: now + 20,
+        })
+        .unwrap();
+    assert!(
+        !LedgerReadView::order_info_by_id(&ledger, &foreign_oid)
+            .unwrap()
+            .locally_admitted
+    );
+    strategy.observe_execution_state_with_ledger(
+        &ports::ExecutionEvent::Fill {
+            order_id: foreign_oid,
+            price: Price(Decimal::new(65, 2)),
+            quantity: Quantity(Decimal::from(5)),
+            timestamp: now + 20,
+            fill_id: "foreign-fill-1".into(),
+        },
+        &ledger,
+    );
+
+    // Trigger legitimate reversal on episode 2 ("789"): must NOT be blocked by foreign fill!
+    let mut ep2_q1 = outcome_snapshot("789", 25, now + 30, 1);
+    let mut ep2_q2 = outcome_snapshot("789", 65, now + 40, 2);
+    for ev in [&mut ep2_q1, &mut ep2_q2] {
+        if let MarketEvent::Snapshot(snap) = ev {
+            snap.provider_identity.as_mut().unwrap().market = "next-condition".into();
+        }
+    }
+    let ctx = ports::StrategyContext {
+        account: ledger.account_view(),
+        book: None,
+        ledger: Some(&ledger),
+    };
+    assert!(strategy
+        .on_market_event_with_context(&ep2_q1, &ctx)
+        .is_empty());
+    let ep2_intents = strategy.on_market_event_with_context(&ep2_q2, &ctx);
+    assert_eq!(
+        ep2_intents.len(),
+        1,
+        "ObserveExternalOrder with foreign client_order_id must not consume daily_entries"
+    );
+    assert_eq!(ep2_intents[0].symbol, Symbol::new("789"));
+}

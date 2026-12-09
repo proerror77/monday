@@ -186,6 +186,7 @@ impl ProbabilityReversalStrategy {
         if self.day != Some(day) {
             self.day = Some(day);
             self.daily_entries = 0;
+            self.counted_entry_orders.clear();
         }
         let probability = obs.ask.to_f64().unwrap_or(f64::NAN);
         let held = Self::position_qty(obs.token, account, ledger);
@@ -400,6 +401,7 @@ impl Strategy for ProbabilityReversalStrategy {
                     return;
                 };
                 if order.strategy_id != self.config.name
+                    || !order.locally_admitted
                     || order.client_order_id.is_none()
                     || !self.tokens.contains_key(order.symbol)
                 {
@@ -423,6 +425,7 @@ impl Strategy for ProbabilityReversalStrategy {
                     return;
                 };
                 if order.strategy_id != self.config.name
+                    || !order.locally_admitted
                     || order.client_order_id.is_none()
                     || !self.tokens.contains_key(order.symbol)
                 {

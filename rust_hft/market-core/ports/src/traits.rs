@@ -519,13 +519,16 @@ pub struct LedgerOrderSummary<'a> {
     pub tif: TimeInForce,
     pub reduce_only: bool,
     pub is_open: bool,
+    /// `true` when the order was locally submitted and risk-admitted (`false` for externally observed orders).
+    pub locally_admitted: bool,
 }
 
 /// Zero-copy borrowed read-only view of the canonical account ledger exposed to strategies.
 ///
-/// Implemented directly by `AccountLedger` (without materializing or cloning `LedgerView`
-/// on order-only lifecycle transitions) and by `LedgerView` snapshots for cross-thread
-/// or isolated test consumers.
+/// Implemented canonically by `AccountLedger` (covering both active open orders and
+/// retained terminal orders without materializing or cloning `LedgerView` on order-only
+/// lifecycle transitions). Open-only `LedgerView` snapshots intentionally do not implement
+/// this trait so strategies cannot receive truncated terminal-order or provenance views.
 pub trait LedgerReadView {
     /// Zero-copy borrow of the canonical [`AccountView`].
     fn account(&self) -> &AccountView;
@@ -543,6 +546,14 @@ pub trait LedgerReadView {
 
     /// Look up zero-copy order metadata by bound venue `OrderId` across open and retained terminal orders.
     fn order_info_by_id(&self, order_id: &OrderId) -> Option<LedgerOrderSummary<'_>>;
+
+    /// Returns `true` if `client_order_id` currently refers to an active non-terminal order
+    /// (including locally queued `PendingNew` orders awaiting venue `OrderId` binding).
+    fn is_client_order_open(&self, client_order_id: &str) -> bool {
+        self.order_id_for_client(client_order_id)
+            .and_then(|id| self.order_info_by_id(id))
+            .is_some_and(|info| info.is_open)
+    }
 
     /// Returns `true` if at least one active non-terminal order exists for `symbol`.
     fn has_open_order_for_symbol(&self, symbol: &Symbol) -> bool;

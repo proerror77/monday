@@ -20,6 +20,7 @@ struct TestOrder {
     symbol: Symbol,
     side: Side,
     is_open: bool,
+    locally_admitted: bool,
 }
 
 #[derive(Default)]
@@ -31,6 +32,27 @@ struct TestLedger {
 
 impl TestLedger {
     fn submit(&mut self, key: &str, client_order_id: Option<&str>, symbol: &Symbol, side: Side) {
+        self.insert_order(key, client_order_id, symbol, side, true);
+    }
+
+    fn observe_external(
+        &mut self,
+        key: &str,
+        client_order_id: Option<&str>,
+        symbol: &Symbol,
+        side: Side,
+    ) {
+        self.insert_order(key, client_order_id, symbol, side, false);
+    }
+
+    fn insert_order(
+        &mut self,
+        key: &str,
+        client_order_id: Option<&str>,
+        symbol: &Symbol,
+        side: Side,
+        locally_admitted: bool,
+    ) {
         self.orders.insert(
             key.to_string(),
             TestOrder {
@@ -40,6 +62,7 @@ impl TestLedger {
                 symbol: symbol.clone(),
                 side,
                 is_open: true,
+                locally_admitted,
             },
         );
     }
@@ -98,7 +121,14 @@ impl LedgerReadView for TestLedger {
             tif: TimeInForce::IOC,
             reduce_only: false,
             is_open: order.is_open,
+            locally_admitted: order.locally_admitted,
         })
+    }
+
+    fn is_client_order_open(&self, client_order_id: &str) -> bool {
+        self.orders
+            .values()
+            .any(|order| order.is_open && order.client_order_id.as_deref() == Some(client_order_id))
     }
 
     fn has_open_order_for_symbol(&self, symbol: &Symbol) -> bool {
@@ -461,4 +491,189 @@ fn authoritative_partial_position_remains_until_full_close_and_exit_is_bounded()
     assert!(strategy
         .on_market_event_with_context(&quote("123", 90, 301_000_000, 4), &ledger.context())
         .is_empty());
+}
+
+#[test]
+fn external_order_with_foreign_client_id_does_not_consume_daily_budget_or_retire_episode() {
+    let mut cfg = config();
+    cfg.spec.max_daily_trades = 1;
+    let mut ep2 = cfg.spec.episodes[0].clone();
+    ep2.episode_id = "episode-2".into();
+    ep2.condition_id = "condition-2".into();
+    ep2.up_token = "789".into();
+    ep2.down_token = "987".into();
+    cfg.spec.episodes.push(ep2);
+
+    let mut strategy = ProbabilityReversalStrategy::new(cfg).unwrap();
+    let mut ledger = TestLedger::default();
+    let ep1_token = Symbol::new("123");
+    let ep2_token = Symbol::new("789");
+
+    // Observe an initial quote on episode 1.
+    assert!(strategy
+        .on_market_event_with_context(&quote("123", 25, 297_000_000, 1), &ledger.context())
+        .is_empty());
+
+    // Foreign venue order carries a non-empty client_order_id AND matching strategy_id,
+    // but locally_admitted == false (ObserveExternalOrder).
+    let foreign_buy = OrderId("foreign-venue-ord".into());
+    ledger.observe_external(
+        "foreign-buy",
+        Some("foreign-client-id"),
+        &ep1_token,
+        Side::Buy,
+    );
+    ledger.bind("foreign-buy", foreign_buy.clone());
+    ledger.close_by_id(&foreign_buy);
+    strategy.observe_execution_state_with_ledger(
+        &ExecutionEvent::Fill {
+            order_id: foreign_buy.clone(),
+            price: Price(Decimal::new(65, 2)),
+            quantity: Quantity(Decimal::from(5)),
+            timestamp: 297_050_000,
+            fill_id: "foreign-buy-fill".into(),
+        },
+        &ledger,
+    );
+    strategy.observe_execution_state_with_ledger(
+        &ExecutionEvent::OrderCompleted {
+            order_id: foreign_buy,
+            final_price: Price(Decimal::new(65, 2)),
+            total_filled: Quantity(Decimal::from(5)),
+            timestamp: 297_050_000,
+        },
+        &ledger,
+    );
+
+    // Foreign sell close must also not retire episode 1.
+    let foreign_sell = OrderId("foreign-venue-sell".into());
+    ledger.observe_external(
+        "foreign-sell",
+        Some("foreign-sell-cid"),
+        &ep1_token,
+        Side::Sell,
+    );
+    ledger.bind("foreign-sell", foreign_sell.clone());
+    ledger.close_by_id(&foreign_sell);
+    strategy.observe_execution_state_with_ledger(
+        &ExecutionEvent::Fill {
+            order_id: foreign_sell,
+            price: Price(Decimal::new(90, 2)),
+            quantity: Quantity(Decimal::from(5)),
+            timestamp: 297_080_000,
+            fill_id: "foreign-sell-fill".into(),
+        },
+        &ledger,
+    );
+
+    // Legitimate reversal entry on episode 2 must still be allowed (daily_entries == 0).
+    let mut ep2_q1 = quote("789", 25, 297_100_000, 1);
+    let mut ep2_q2 = quote("789", 65, 297_200_000, 2);
+    for ev in [&mut ep2_q1, &mut ep2_q2] {
+        if let MarketEvent::Snapshot(snap) = ev {
+            snap.provider_identity.as_mut().unwrap().market = "condition-2".into();
+        }
+    }
+    assert!(strategy
+        .on_market_event_with_context(&ep2_q1, &ledger.context())
+        .is_empty());
+    let ep2_intents = strategy.on_market_event_with_context(&ep2_q2, &ledger.context());
+    assert_eq!(
+        ep2_intents.len(),
+        1,
+        "unsubmitted external order with client_order_id must not consume daily_entries"
+    );
+    assert_eq!(ep2_intents[0].symbol, ep2_token);
+
+    // Episode 1 must not have been retired by the foreign sell either.
+    let ep1_intents =
+        strategy.on_market_event_with_context(&quote("123", 65, 297_300_000, 2), &ledger.context());
+    assert_eq!(
+        ep1_intents.len(),
+        1,
+        "foreign sell fill must not retire episode 1"
+    );
+}
+
+#[test]
+fn utc_day_rollover_resets_daily_entries_and_clears_counted_entry_orders() {
+    let day_us: u64 = 86_400_000_000;
+    let mut cfg = config();
+    cfg.spec.max_daily_trades = 1;
+    let mut day2_ep = cfg.spec.episodes[0].clone();
+    day2_ep.episode_id = "episode-day2".into();
+    day2_ep.condition_id = "condition-day2".into();
+    day2_ep.up_token = "789".into();
+    day2_ep.down_token = "987".into();
+    day2_ep.start_us = day_us + 1_000_000;
+    day2_ep.end_us = day_us + 301_000_000;
+    cfg.spec.episodes.push(day2_ep);
+
+    let mut strategy = ProbabilityReversalStrategy::new(cfg).unwrap();
+    let mut ledger = TestLedger::default();
+    let ep1_token = Symbol::new("123");
+
+    // Consume the 1 daily entry on Day 0 with a locally admitted order.
+    strategy.on_market_event_with_context(&quote("123", 25, 297_000_000, 1), &ledger.context());
+    let intents =
+        strategy.on_market_event_with_context(&quote("123", 65, 297_100_000, 2), &ledger.context());
+    assert_eq!(intents.len(), 1);
+    let reused_oid = OrderId("reused-daily-oid".into());
+    ledger.submit("day0-cid", Some("day0-cid"), &ep1_token, Side::Buy);
+    ledger.bind("day0-cid", reused_oid.clone());
+    ledger.close_by_id(&reused_oid);
+    strategy.observe_execution_state_with_ledger(
+        &ExecutionEvent::Fill {
+            order_id: reused_oid.clone(),
+            price: Price(Decimal::new(65, 2)),
+            quantity: Quantity(Decimal::from(5)),
+            timestamp: 297_150_000,
+            fill_id: "day0-fill".into(),
+        },
+        &ledger,
+    );
+
+    // Day 1 quote triggers UTC rollover -> resets daily_entries AND clears counted_entry_orders.
+    let mut d2_q1 = quote("789", 25, day_us + 297_000_000, 1);
+    let mut d2_q2 = quote("789", 65, day_us + 297_100_000, 2);
+    for ev in [&mut d2_q1, &mut d2_q2] {
+        if let MarketEvent::Snapshot(snap) = ev {
+            snap.provider_identity.as_mut().unwrap().market = "condition-day2".into();
+        }
+    }
+    assert!(strategy
+        .on_market_event_with_context(&d2_q1, &ledger.context())
+        .is_empty());
+    let d2_intents = strategy.on_market_event_with_context(&d2_q2, &ledger.context());
+    assert_eq!(d2_intents.len(), 1);
+
+    // Reusing the same OrderId on Day 1 is counted again because counted_entry_orders was cleared!
+    let ep2_token = Symbol::new("789");
+    ledger.submit("day1-cid", Some("day1-cid"), &ep2_token, Side::Buy);
+    ledger.bind("day1-cid", reused_oid.clone());
+    ledger.close_by_id(&reused_oid);
+    strategy.observe_execution_state_with_ledger(
+        &ExecutionEvent::Fill {
+            order_id: reused_oid,
+            price: Price(Decimal::new(65, 2)),
+            quantity: Quantity(Decimal::from(5)),
+            timestamp: day_us + 297_150_000,
+            fill_id: "day1-fill".into(),
+        },
+        &ledger,
+    );
+    let mut d2_q3 = quote("789", 25, day_us + 297_200_000, 3);
+    let mut d2_q4 = quote("789", 65, day_us + 297_300_000, 4);
+    for ev in [&mut d2_q3, &mut d2_q4] {
+        if let MarketEvent::Snapshot(snap) = ev {
+            snap.provider_identity.as_mut().unwrap().market = "condition-day2".into();
+        }
+    }
+    strategy.on_market_event_with_context(&d2_q3, &ledger.context());
+    assert!(
+        strategy
+            .on_market_event_with_context(&d2_q4, &ledger.context())
+            .is_empty(),
+        "Day 1 entry fill must consume Day 1's single-entry budget after rollover cleared counted_entry_orders"
+    );
 }

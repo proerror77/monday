@@ -51,6 +51,8 @@ pub struct FormulaStrategyConfig {
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum FormulaStrategyError {
+    #[error("strategy name cannot be empty")]
+    InvalidName,
     #[error("invalid frozen model program: {0}")]
     InvalidModelProgram(String),
     #[error("max_order_notional must be positive and finite")]
@@ -107,6 +109,9 @@ pub struct FormulaStrategy {
 
 impl FormulaStrategy {
     pub fn new(config: FormulaStrategyConfig) -> Result<Self, FormulaStrategyError> {
+        if config.name.trim().is_empty() {
+            return Err(FormulaStrategyError::InvalidName);
+        }
         if config.max_order_notional <= Decimal::ZERO
             || !config
                 .max_order_notional
@@ -2833,5 +2838,21 @@ mod tests {
         let _ = ioc.on_market_event(&snapshot_at(3, 1, 3_000_000), &ledger.account);
         let ioc_retry = ioc.on_clock_with_ledger(3_000_000, &ledger);
         assert_eq!(ioc_retry.len(), 1);
+    }
+
+    #[test]
+    fn rejects_empty_strategy_name() {
+        let mut empty = config(field("book_imbalance"));
+        empty.name = String::new();
+        assert_eq!(
+            FormulaStrategy::new(empty).unwrap_err(),
+            FormulaStrategyError::InvalidName
+        );
+        let mut whitespace = config(field("book_imbalance"));
+        whitespace.name = "   ".to_string();
+        assert_eq!(
+            FormulaStrategy::new(whitespace).unwrap_err(),
+            FormulaStrategyError::InvalidName
+        );
     }
 }

@@ -370,7 +370,14 @@ impl LedgerReadView for AccountLedger {
             tif: order.tif,
             reduce_only: order.reduce_only,
             is_open: order.state.is_open(),
+            locally_admitted: order.has_approved_reservation,
         })
+    }
+
+    #[inline]
+    fn is_client_order_open(&self, client_order_id: &str) -> bool {
+        self.order_by_client(client_order_id)
+            .is_some_and(|order| order.state.is_open())
     }
 
     #[inline]
@@ -399,54 +406,6 @@ impl LedgerReadView for AccountLedger {
                 .values()
                 .map(|pos| pos.vwap_price * pos.quantity + pos.unrealized_pnl)
                 .sum::<Decimal>()
-    }
-}
-
-impl LedgerReadView for LedgerView {
-    #[inline]
-    fn account(&self) -> &AccountView {
-        LedgerView::account(self)
-    }
-
-    #[inline]
-    fn position_qty(&self, symbol: &Symbol) -> Decimal {
-        self.position(symbol)
-            .map_or(Decimal::ZERO, |pos| pos.quantity)
-    }
-
-    #[inline]
-    fn order_id_for_client(&self, client_order_id: &str) -> Option<&OrderId> {
-        self.open_order_by_client(client_order_id)
-            .and_then(|order| order.order_id.as_ref())
-    }
-
-    #[inline]
-    fn order_info_by_id(&self, order_id: &OrderId) -> Option<LedgerOrderSummary<'_>> {
-        self.open_order(order_id).map(|order| LedgerOrderSummary {
-            client_order_id: Some(order.client_order_id.as_str()),
-            order_id: order.order_id.as_ref(),
-            strategy_id: order.strategy_id.as_str(),
-            symbol: &order.symbol,
-            side: order.side,
-            tif: order.tif,
-            reduce_only: order.reduce_only,
-            is_open: order.state.is_open(),
-        })
-    }
-
-    #[inline]
-    fn has_open_order_for_symbol(&self, symbol: &Symbol) -> bool {
-        LedgerView::has_open_order_for_symbol(self, symbol)
-    }
-
-    #[inline]
-    fn has_open_order_for_strategy_symbol(&self, strategy_id: &str, symbol: &Symbol) -> bool {
-        LedgerView::has_open_order_for_strategy_symbol(self, strategy_id, symbol)
-    }
-
-    #[inline]
-    fn equity(&self) -> Decimal {
-        LedgerView::equity(self)
     }
 }
 

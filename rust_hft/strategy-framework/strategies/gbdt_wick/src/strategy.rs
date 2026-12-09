@@ -166,10 +166,11 @@ pub struct GbdtWickStrategy {
     /// Strategy-local pre-ack cancel intents requested before the venue binds an `OrderId`.
     pending_cancels_by_client: HashSet<String>,
     pending_cancel_order_ids: Vec<OrderId>,
-    /// Optional non-negative account-vs-strategy equity reserve captured on first non-zero
-    /// ledger observation so sub-allocated strategy budgets and persisted drawdown restarts
-    /// track canonical ledger PnL deltas without distorting per-slot sizing.
-    ledger_equity_reserve: Option<Decimal>,
+    /// Signed account-vs-strategy realized equity baseline offset (`realized_ledger_eq - core_eq`)
+    /// captured on the first non-zero ledger observation (including early `BalanceUpdate`).
+    /// Keeping this offset signed preserves both sub-allocated strategy budgets (`ledger > core`)
+    /// and persisted-profit restarts (`core > ledger`) without distorting slot sizing or drawdowns.
+    ledger_equity_offset: Option<Decimal>,
     last_known_now_ms: i64,
     in_warmup: bool,
 }
@@ -208,7 +209,7 @@ impl GbdtWickStrategy {
             strategy_order_kind: HashMap::new(),
             pending_cancels_by_client: HashSet::new(),
             pending_cancel_order_ids: Vec::new(),
-            ledger_equity_reserve: None,
+            ledger_equity_offset: None,
             last_known_now_ms: config.init_timestamp_ms,
             in_warmup: false,
         })
@@ -238,44 +239,73 @@ impl GbdtWickStrategy {
     }
 
     #[inline]
+    fn ledger_has_open_positions(ledger: &dyn LedgerReadView) -> bool {
+        ledger
+            .account()
+            .positions
+            .values()
+            .any(|pos| pos.quantity.0 != Decimal::ZERO)
+    }
+
+    #[inline]
+    fn ledger_realized_equity(ledger: &dyn LedgerReadView) -> Decimal {
+        let acct = ledger.account();
+        acct.cash_balance
+            + acct
+                .positions
+                .values()
+                .map(|pos| pos.avg_price.0 * pos.quantity.0)
+                .sum::<Decimal>()
+    }
+
+    #[inline]
     fn capture_ledger_equity_baseline(&mut self, ledger: &dyn LedgerReadView) {
-        if self.ledger_equity_reserve.is_none() {
-            let eq = ledger.equity();
-            if eq > Decimal::ZERO {
+        if self.ledger_equity_offset.is_none() {
+            let realized_eq = Self::ledger_realized_equity(ledger);
+            if realized_eq > Decimal::ZERO {
                 let core_eq = Decimal::from_f64(self.core.equity_usd()).unwrap_or(Decimal::ZERO);
-                self.ledger_equity_reserve = Some((eq - core_eq).max(Decimal::ZERO));
+                self.ledger_equity_offset = Some(realized_eq - core_eq);
             }
         }
     }
 
-    fn sync_equity_from_ledger(
-        &mut self,
-        ledger: &dyn LedgerReadView,
-        now_ms: i64,
-        is_reconciliation: bool,
-    ) {
-        if is_reconciliation {
-            let eq = ledger.equity();
-            if eq > Decimal::ZERO {
-                let reserve = *self.ledger_equity_reserve.get_or_insert(Decimal::ZERO);
-                let adjusted = eq - reserve;
-                if adjusted > Decimal::ZERO {
-                    if let Some(eq_f64) = adjusted.to_f64() {
-                        self.core.sync_equity_usd(eq_f64, now_ms);
-                    }
-                }
-            }
+    /// Reconcile `GbdtWickCore::equity_usd` against canonical ledger realized cash ONLY when
+    /// both the ledger and strategy hold zero open positions, ensuring unrealized PnL of
+    /// concurrent positions or other strategies never contaminates realized drawdown halts.
+    fn sync_equity_from_ledger_when_flat(&mut self, ledger: &dyn LedgerReadView, now_ms: i64) {
+        self.capture_ledger_equity_baseline(ledger);
+        if Self::ledger_has_open_positions(ledger) || self.core.open_position_count() > 0 {
             return;
         }
-        self.capture_ledger_equity_baseline(ledger);
-        if let Some(reserve) = self.ledger_equity_reserve {
-            let adjusted = ledger.equity() - reserve;
+        if let Some(offset) = self.ledger_equity_offset {
+            let adjusted = ledger.account().cash_balance - offset;
             if adjusted > Decimal::ZERO {
                 if let Some(eq_f64) = adjusted.to_f64() {
                     self.core.sync_equity_usd(eq_f64, now_ms);
                 }
             }
         }
+    }
+
+    /// Sweep stale `strategy_order_kind` entries that are no longer open in the canonical
+    /// ledger (e.g., cleared out-of-band by `ReconcileSnapshot`) while preserving deferred
+    /// intents still waiting in `buffered_intents`.
+    fn sweep_stale_order_kinds(&mut self, ledger: &dyn LedgerReadView) {
+        if self.strategy_order_kind.is_empty() {
+            return;
+        }
+        let buffered = &self.buffered_intents;
+        let pending_cancels = &mut self.pending_cancels_by_client;
+        self.strategy_order_kind.retain(|cid, _| {
+            let keep = ledger.is_client_order_open(cid)
+                || buffered
+                    .iter()
+                    .any(|item| item.meta.client_order_id == *cid);
+            if !keep {
+                pending_cancels.remove(cid);
+            }
+            keep
+        });
     }
 
     fn flush_state_if_dirty(&mut self) {
@@ -320,13 +350,7 @@ impl GbdtWickStrategy {
         account: Option<&AccountView>,
     ) -> Option<Quantity> {
         let sym = self.symbol_lookup.symbol_ref(sym_idx);
-        let exact = match ledger {
-            Some(view) => view.position_qty(sym),
-            None => account
-                .and_then(|acct| acct.positions.get(sym))
-                .map_or(Decimal::ZERO, |pos| pos.quantity.0),
-        };
-        if exact > Decimal::ZERO {
+        let snap_to_exact = |exact: Decimal| -> Quantity {
             let requested = Self::f64_to_qty(core_qty).map(|q| q.0);
             let snapped = match requested {
                 // Keep deliberate partial-exit sizing capped by exact; snap full-position exits
@@ -334,9 +358,27 @@ impl GbdtWickStrategy {
                 Some(req) if req < exact && (exact - req) > exact * Decimal::new(1, 9) => req,
                 _ => exact,
             };
-            Some(Quantity(snapped.normalize()))
-        } else {
-            Self::f64_to_qty(core_qty)
+            Quantity(snapped.normalize())
+        };
+        match ledger {
+            Some(view) => {
+                let exact = view.position_qty(sym);
+                if exact > Decimal::ZERO {
+                    Some(snap_to_exact(exact))
+                } else {
+                    None
+                }
+            }
+            None => {
+                let exact = account
+                    .and_then(|acct| acct.positions.get(sym))
+                    .map_or(Decimal::ZERO, |pos| pos.quantity.0);
+                if exact > Decimal::ZERO {
+                    Some(snap_to_exact(exact))
+                } else {
+                    Self::f64_to_qty(core_qty)
+                }
+            }
         }
     }
 
@@ -593,6 +635,7 @@ impl GbdtWickStrategy {
     ) -> Vec<OrderIntent> {
         if let Some(view) = ledger {
             self.capture_ledger_equity_baseline(view);
+            self.sweep_stale_order_kinds(view);
         }
         let mut emitted = Vec::new();
         match event {
@@ -663,6 +706,9 @@ impl GbdtWickStrategy {
                             }
                             match self.core.ring_mut().ingest_closed_bar(sym_idx, ohlcv) {
                                 Ok(Some(committed_close_ms)) if self.core.ring().is_ready() => {
+                                    if let Some(view) = ledger {
+                                        self.sweep_stale_order_kinds(view);
+                                    }
                                     let now_ms = bar_close_ms
                                         .max(committed_close_ms)
                                         .max(self.last_known_now_ms);
@@ -764,6 +810,7 @@ impl GbdtWickStrategy {
     ) -> Vec<OrderIntent> {
         if let Some(view) = ledger {
             self.capture_ledger_equity_baseline(view);
+            self.sweep_stale_order_kinds(view);
         }
         let now_ms = (timestamp / 1000) as i64;
         self.advance_clock_ms(now_ms);
@@ -976,7 +1023,7 @@ impl Strategy for GbdtWickStrategy {
                 let Some(info) = ledger.order_info_by_id(order_id) else {
                     return;
                 };
-                if info.strategy_id != self.name {
+                if info.strategy_id != self.name || !info.locally_admitted {
                     return;
                 }
                 let Some(cid) = info.client_order_id else {
@@ -984,11 +1031,9 @@ impl Strategy for GbdtWickStrategy {
                 };
                 let Some((sym_idx, kind)) =
                     self.strategy_order_kind.get(cid).copied().or_else(|| {
-                        (!info.is_open).then(|| {
-                            let idx = self.symbol_lookup.get(info.symbol.as_str())?;
-                            let derived = TrackedOrderKind::from_order_terms(info.side, info.tif)?;
-                            Some((idx, derived))
-                        })?
+                        let idx = self.symbol_lookup.get(info.symbol.as_str())?;
+                        let derived = TrackedOrderKind::from_order_terms(info.side, info.tif)?;
+                        Some((idx, derived))
                     })
                 else {
                     return;
@@ -1045,7 +1090,7 @@ impl Strategy for GbdtWickStrategy {
                         ) {
                             Ok((closed, actions)) => {
                                 if closed.is_some() {
-                                    self.sync_equity_from_ledger(ledger, now_ms, false);
+                                    self.sync_equity_from_ledger_when_flat(ledger, now_ms);
                                 } else if exact_after > Decimal::ZERO {
                                     if let Some(exact_f64) = exact_after.to_f64() {
                                         self.core
@@ -1075,7 +1120,7 @@ impl Strategy for GbdtWickStrategy {
                 let Some(info) = ledger.order_info_by_id(order_id) else {
                     return;
                 };
-                if info.strategy_id != self.name {
+                if info.strategy_id != self.name || !info.locally_admitted {
                     return;
                 }
                 let Some(cid) = info.client_order_id else {
@@ -1102,7 +1147,7 @@ impl Strategy for GbdtWickStrategy {
                 let Some(info) = ledger.order_info_by_id(order_id) else {
                     return;
                 };
-                if info.strategy_id != self.name {
+                if info.strategy_id != self.name || !info.locally_admitted {
                     return;
                 }
                 let Some(cid) = info.client_order_id else {
@@ -1121,9 +1166,24 @@ impl Strategy for GbdtWickStrategy {
                     );
                 }
             }
+            ExecutionEvent::FeeCharged {
+                order_id,
+                timestamp,
+                ..
+            } => {
+                let Some(info) = ledger.order_info_by_id(order_id) else {
+                    return;
+                };
+                if info.strategy_id != self.name || !info.locally_admitted {
+                    return;
+                }
+                let now_ms = (*timestamp / 1000) as i64;
+                self.advance_clock_ms(now_ms);
+                self.sync_equity_from_ledger_when_flat(ledger, now_ms);
+            }
             ExecutionEvent::OrderCompleted { order_id, .. } => {
                 if let Some(info) = ledger.order_info_by_id(order_id) {
-                    if info.strategy_id == self.name {
+                    if info.strategy_id == self.name && info.locally_admitted {
                         if let Some(cid) = info.client_order_id {
                             self.strategy_order_kind.remove(cid);
                             self.pending_cancels_by_client.remove(cid);
@@ -1134,7 +1194,8 @@ impl Strategy for GbdtWickStrategy {
             ExecutionEvent::BalanceUpdate { timestamp, .. } => {
                 let now_ms = (*timestamp / 1000) as i64;
                 self.advance_clock_ms(now_ms);
-                self.sync_equity_from_ledger(ledger, now_ms, true);
+                self.sweep_stale_order_kinds(ledger);
+                self.sync_equity_from_ledger_when_flat(ledger, now_ms);
             }
             _ => {}
         }
@@ -1178,6 +1239,7 @@ mod tests {
         tif: TimeInForce,
         reduce_only: bool,
         is_open: bool,
+        locally_admitted: bool,
     }
 
     struct TestLedger {
@@ -1220,6 +1282,7 @@ mod tests {
                     tif,
                     reduce_only,
                     is_open: true,
+                    locally_admitted: true,
                 },
             );
         }
@@ -1248,6 +1311,7 @@ mod tests {
                     tif: intent.time_in_force,
                     reduce_only,
                     is_open: true,
+                    locally_admitted: true,
                 });
             self.order_id_to_client
                 .insert(order_id.clone(), cid.clone());
@@ -1380,6 +1444,44 @@ mod tests {
             );
         }
 
+        fn mark_price(&mut self, sym: &Symbol, mark_px: Decimal) {
+            if let Some(pos) = self.account.positions.get_mut(sym) {
+                pos.unrealized_pnl = (mark_px - pos.avg_price.0) * pos.quantity.0;
+            }
+            self.account.unrealized_pnl = self
+                .account
+                .positions
+                .values()
+                .map(|p| p.unrealized_pnl)
+                .sum();
+        }
+
+        fn deliver_fee(
+            &mut self,
+            strat: &mut GbdtWickStrategy,
+            order_id: &OrderId,
+            amount: Decimal,
+            ts_ms: i64,
+            fill_id: &str,
+        ) {
+            self.account.cash_balance -= amount;
+            self.account.realized_pnl -= amount;
+            strat.observe_execution_state_with_ledger(
+                &ExecutionEvent::FeeCharged {
+                    order_id: order_id.clone(),
+                    amount,
+                    timestamp: (ts_ms as u64) * 1000,
+                    fill_id: fill_id.to_string(),
+                },
+                self,
+            );
+        }
+
+        fn clear_orders_reconcile_snapshot(&mut self) {
+            self.orders.clear();
+            self.order_id_to_client.clear();
+        }
+
         fn context(&self) -> StrategyContext<'_> {
             StrategyContext {
                 account: &self.account,
@@ -1412,7 +1514,12 @@ mod tests {
                 tif: ord.tif,
                 reduce_only: ord.reduce_only,
                 is_open: ord.is_open,
+                locally_admitted: ord.locally_admitted,
             })
+        }
+
+        fn is_client_order_open(&self, client_order_id: &str) -> bool {
+            self.orders.get(client_order_id).is_some_and(|o| o.is_open)
         }
 
         fn has_open_order_for_symbol(&self, symbol: &Symbol) -> bool {
@@ -2150,5 +2257,423 @@ mod tests {
 
         // Verify tracked_order_kind cleans up terminal orders cleanly (36 initial armed bids remain).
         assert!(strat.tracked_order_kind_len() <= 37);
+    }
+
+    fn make_strategy_with_equity(
+        init_timestamp_ms: i64,
+        initial_equity_usd: f64,
+    ) -> GbdtWickStrategy {
+        let precisions: Vec<SymbolPrecision> = ESTABLISHED_ALL_36
+            .iter()
+            .map(|sym| SymbolPrecision {
+                symbol: (*sym).to_string(),
+                tick_size: 0.01,
+                qty_step: 0.01,
+                min_order_qty: 0.01,
+                min_notional_value: 5.0,
+            })
+            .collect();
+        let core_config = GbdtWickConfig::strategy_b_v2_default(precisions, initial_equity_usd);
+        GbdtWickStrategy::new(GbdtWickStrategyConfig {
+            name: "strategy-b-v2".to_string(),
+            core_config,
+            ensemble: test_ensemble(2.0),
+            target_venue: VenueId::BYBIT_LINEAR,
+            clock_interval_micros: DEFAULT_CLOCK_INTERVAL_MICROS,
+            state_path: None,
+            init_timestamp_ms,
+        })
+        .expect("strategy")
+    }
+
+    fn arm_all_36_bids(
+        strat: &mut GbdtWickStrategy,
+        ledger: &mut TestLedger,
+        now_ms: i64,
+    ) -> Vec<(OrderIntent, String)> {
+        let first_open_ms = now_ms - (WARMUP_BARS_REQUIRED as i64) * MINUTE_MS;
+        for step in 0..(WARMUP_BARS_REQUIRED - 1) {
+            let open_ms = first_open_ms + (step as i64) * MINUTE_MS;
+            for sym in ESTABLISHED_ALL_36 {
+                strat
+                    .on_market_event_with_context(&make_bar(sym, open_ms, None), &ledger.context());
+            }
+        }
+        for sym in ESTABLISHED_ALL_36 {
+            strat.on_market_event_with_context(
+                &make_quote(sym, Decimal::new(9995, 2), Decimal::new(10005, 2), now_ms),
+                &ledger.context(),
+            );
+        }
+        let live_open_ms = first_open_ms + ((WARMUP_BARS_REQUIRED - 1) as i64) * MINUTE_MS;
+        let mut armed = Vec::new();
+        for sym in ESTABLISHED_ALL_36 {
+            let batch = strat.on_market_event_with_context(
+                &make_bar(sym, live_open_ms, Some(now_ms + 100)),
+                &ledger.context(),
+            );
+            for intent in batch {
+                let cid = strat
+                    .intent_client_order_id(&intent)
+                    .expect("emitted bid cid");
+                ledger.submit(
+                    cid.clone(),
+                    intent.symbol.clone(),
+                    intent.side,
+                    intent.time_in_force,
+                    false,
+                );
+                armed.push((intent, cid));
+            }
+        }
+        armed
+    }
+
+    fn bind_and_fill_slot(
+        strat: &mut GbdtWickStrategy,
+        ledger: &mut TestLedger,
+        armed: &[(OrderIntent, String)],
+        sym_name: &str,
+        entry_px: Decimal,
+        ts_ms: i64,
+    ) -> (OrderId, OrderId, Decimal) {
+        let (bid, cid) = armed
+            .iter()
+            .find(|(i, _)| i.symbol == Symbol::new(sym_name))
+            .expect("armed bid");
+        let bid_oid = OrderId(format!("bid-{sym_name}"));
+        ledger.bind_order_new(strat, bid_oid.clone(), cid.clone(), bid, ts_ms);
+        ledger.deliver_fill(
+            strat,
+            &bid_oid,
+            entry_px,
+            bid.quantity.0,
+            ts_ms + 10,
+            &format!("entry-{sym_name}"),
+        );
+        ledger.deliver_complete(strat, &bid_oid, entry_px, bid.quantity.0, ts_ms + 11);
+        let tp_batch = strat.on_clock_with_ledger(((ts_ms + 20) as u64) * 1000, ledger);
+        let tp = tp_batch
+            .iter()
+            .find(|i| i.symbol == Symbol::new(sym_name) && i.side == Side::Sell)
+            .expect("tp sell");
+        let tp_cid = strat.intent_client_order_id(tp).expect("tp cid");
+        let tp_oid = OrderId(format!("tp-{sym_name}"));
+        ledger.bind_order_new(strat, tp_oid.clone(), tp_cid, tp, ts_ms + 30);
+        (bid_oid, tp_oid, bid.quantity.0)
+    }
+
+    #[test]
+    fn concurrent_slot_unrealized_drawdown_never_trips_daily_kill_on_winning_tp_close() {
+        // P1-1(a): 4 concurrent $250 slots; mark ETH/SOL/BNB down -7.5% while BTC closes at TP (+$5.10).
+        let now_ms: i64 = 1_765_152_000_000;
+        let mut strat = make_strategy_with_equity(now_ms, 1_000.0);
+        let mut ledger = TestLedger::with_cash(Decimal::from(1_000));
+        let armed = arm_all_36_bids(&mut strat, &mut ledger, now_ms);
+
+        let (_, btc_tp, btc_qty) = bind_and_fill_slot(
+            &mut strat,
+            &mut ledger,
+            &armed,
+            "BTCUSDT",
+            Decimal::from(98),
+            now_ms + 1_000,
+        );
+        let (_, _eth_tp, _) = bind_and_fill_slot(
+            &mut strat,
+            &mut ledger,
+            &armed,
+            "ETHUSDT",
+            Decimal::from(98),
+            now_ms + 1_100,
+        );
+        let (_, _sol_tp, _) = bind_and_fill_slot(
+            &mut strat,
+            &mut ledger,
+            &armed,
+            "SOLUSDT",
+            Decimal::from(98),
+            now_ms + 1_200,
+        );
+        let (_, _bnb_tp, _) = bind_and_fill_slot(
+            &mut strat,
+            &mut ledger,
+            &armed,
+            "BNBUSDT",
+            Decimal::from(98),
+            now_ms + 1_300,
+        );
+
+        // Mark ETH/SOL/BNB down -7.5% (90.65 vs 98.00) -> whole-account MTM equity drops < $950!
+        let down_px = Decimal::new(9065, 2);
+        for sym in ["ETHUSDT", "SOLUSDT", "BNBUSDT"] {
+            ledger.mark_price(&Symbol::new(sym), down_px);
+        }
+        assert!(ledger.equity() < Decimal::from(950));
+
+        // Close BTC at TP (100.00 -> +$5.10 gross profit) while other 3 slots remain open.
+        ledger.deliver_fill(
+            &mut strat,
+            &btc_tp,
+            Decimal::from(100),
+            btc_qty,
+            now_ms + 2_000,
+            "btc-tp-win",
+        );
+        ledger.deliver_complete(
+            &mut strat,
+            &btc_tp,
+            Decimal::from(100),
+            btc_qty,
+            now_ms + 2_001,
+        );
+
+        assert!(
+            !strat.core().is_daily_kill_halted(),
+            "winning BTC TP close must NOT trip daily_kill_halted from other slots' unrealized drawdown (core_eq={})",
+            strat.core().equity_usd()
+        );
+        assert!(strat.core().equity_usd() > 1_000.0);
+    }
+
+    #[test]
+    fn concurrent_slot_transient_unrealized_spike_never_trips_emergency_dd_on_all_winners() {
+        // P1-1(b): 4/4 winning trades where ETH/SOL/BNB transiently mark +28% while BTC closes at TP.
+        let now_ms: i64 = 1_765_152_000_000;
+        let mut strat = make_strategy_with_equity(now_ms, 1_000.0);
+        let mut ledger = TestLedger::with_cash(Decimal::from(1_000));
+        let armed = arm_all_36_bids(&mut strat, &mut ledger, now_ms);
+
+        let (_, btc_tp, btc_qty) = bind_and_fill_slot(
+            &mut strat,
+            &mut ledger,
+            &armed,
+            "BTCUSDT",
+            Decimal::from(98),
+            now_ms + 1_000,
+        );
+        let (_, eth_tp, eth_qty) = bind_and_fill_slot(
+            &mut strat,
+            &mut ledger,
+            &armed,
+            "ETHUSDT",
+            Decimal::from(98),
+            now_ms + 1_100,
+        );
+        let (_, sol_tp, sol_qty) = bind_and_fill_slot(
+            &mut strat,
+            &mut ledger,
+            &armed,
+            "SOLUSDT",
+            Decimal::from(98),
+            now_ms + 1_200,
+        );
+        let (_, bnb_tp, bnb_qty) = bind_and_fill_slot(
+            &mut strat,
+            &mut ledger,
+            &armed,
+            "BNBUSDT",
+            Decimal::from(98),
+            now_ms + 1_300,
+        );
+
+        // Transient +28% unrealized mark on ETH/SOL/BNB (125.44 vs 98.00) -> MTM equity > $1,210!
+        let spike_px = Decimal::new(12544, 2);
+        for sym in ["ETHUSDT", "SOLUSDT", "BNBUSDT"] {
+            ledger.mark_price(&Symbol::new(sym), spike_px);
+        }
+        assert!(ledger.equity() > Decimal::from(1_200));
+
+        // Close all 4 slots profitably at TP (100.00 -> +$20.40 total gross realized profit).
+        for (idx, (tp_oid, qty)) in [
+            (btc_tp, btc_qty),
+            (eth_tp, eth_qty),
+            (sol_tp, sol_qty),
+            (bnb_tp, bnb_qty),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ts = now_ms + 2_000 + (idx as i64) * 100;
+            ledger.deliver_fill(
+                &mut strat,
+                &tp_oid,
+                Decimal::from(100),
+                qty,
+                ts,
+                &format!("tp-win-{idx}"),
+            );
+            ledger.deliver_complete(&mut strat, &tp_oid, Decimal::from(100), qty, ts + 1);
+        }
+
+        assert_eq!(strat.core().open_position_count(), 0);
+        assert!(
+            !strat.core().is_emergency_max_dd_halted(),
+            "4/4 winning trades must NEVER trip emergency_max_dd_halted (peak={}, eq={})",
+            strat.core().peak_usd(),
+            strat.core().equity_usd()
+        );
+        assert!(
+            strat.core().peak_usd() < 1_050.0,
+            "peak_usd must not be inflated by transient unrealized gains, got {}",
+            strat.core().peak_usd()
+        );
+        assert!((strat.core().equity_usd() - 1_020.4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn persisted_profit_restart_preserves_signed_offset_without_emergency_halt() {
+        // P1-1(c): Persisted-profit restart (core_eq=1200, ledger_eq=1000) closing a winning trade.
+        let now_ms: i64 = 1_765_152_000_000;
+        let mut strat = make_strategy_with_equity(now_ms, 1_200.0);
+        let mut ledger = TestLedger::with_cash(Decimal::from(1_000));
+        let armed = arm_all_36_bids(&mut strat, &mut ledger, now_ms);
+
+        let (_, btc_tp, btc_qty) = bind_and_fill_slot(
+            &mut strat,
+            &mut ledger,
+            &armed,
+            "BTCUSDT",
+            Decimal::from(98),
+            now_ms + 1_000,
+        );
+        ledger.deliver_fill(
+            &mut strat,
+            &btc_tp,
+            Decimal::from(100),
+            btc_qty,
+            now_ms + 2_000,
+            "persisted-profit-win",
+        );
+        ledger.deliver_complete(
+            &mut strat,
+            &btc_tp,
+            Decimal::from(100),
+            btc_qty,
+            now_ms + 2_001,
+        );
+
+        let expected_profit = (Decimal::from(2) * btc_qty).to_f64().unwrap();
+        assert!(!strat.core().is_emergency_max_dd_halted());
+        assert!(!strat.core().is_daily_kill_halted());
+        assert!(
+            (strat.core().equity_usd() - (1_200.0 + expected_profit)).abs() < 1e-6,
+            "core_eq must advance cleanly from 1200.0 by +{expected_profit}, got {}",
+            strat.core().equity_usd()
+        );
+    }
+
+    #[test]
+    fn fill_followed_by_fee_charged_reconciles_with_zero_fee_drift() {
+        // P1-1(d): [Fill, FeeCharged($0.50)] sequence -> zero fee drift between ledger and core.
+        let now_ms: i64 = 1_765_152_000_000;
+        let mut strat = make_strategy_with_equity(now_ms, 1_000.0);
+        let mut ledger = TestLedger::with_cash(Decimal::from(1_000));
+        let armed = arm_all_36_bids(&mut strat, &mut ledger, now_ms);
+
+        let (_, btc_tp, btc_qty) = bind_and_fill_slot(
+            &mut strat,
+            &mut ledger,
+            &armed,
+            "BTCUSDT",
+            Decimal::from(98),
+            now_ms + 1_000,
+        );
+        ledger.deliver_fill(
+            &mut strat,
+            &btc_tp,
+            Decimal::from(100),
+            btc_qty,
+            now_ms + 2_000,
+            "tp-fill-before-fee",
+        );
+        ledger.deliver_complete(
+            &mut strat,
+            &btc_tp,
+            Decimal::from(100),
+            btc_qty,
+            now_ms + 2_001,
+        );
+        ledger.deliver_fee(
+            &mut strat,
+            &btc_tp,
+            Decimal::new(50, 2),
+            now_ms + 2_002,
+            "tp-fill-before-fee",
+        );
+
+        let ledger_eq = ledger.equity().to_f64().unwrap();
+        assert!(
+            (strat.core().equity_usd() - ledger_eq).abs() < 1e-9,
+            "expected zero fee drift after [Fill, FeeCharged($0.50)]: ledger={ledger_eq} core={}",
+            strat.core().equity_usd()
+        );
+        assert!(!strat.core().is_daily_kill_halted());
+        assert!(!strat.core().is_emergency_max_dd_halted());
+    }
+
+    #[test]
+    fn early_balance_update_before_first_market_tick_preserves_suballocated_budget() {
+        // P1-2(e): Early BalanceUpdate prior to first market/clock tick with initial_equity_usd=1000
+        // on a $10,000 ledger must preserve equity_usd=1000, peak_usd=1000, and ~$250 slot sizing.
+        let now_ms: i64 = 1_765_152_000_000;
+        let mut strat = make_strategy_with_equity(now_ms, 1_000.0);
+        let mut ledger = TestLedger::with_cash(Decimal::from(10_000));
+
+        // Deliver BalanceUpdate BEFORE any market bar or clock event (Binance private WS connect).
+        strat.observe_execution_state_with_ledger(
+            &ExecutionEvent::BalanceUpdate {
+                asset: "USDT".to_string(),
+                balance: Quantity(Decimal::from(10_000)),
+                timestamp: (now_ms as u64) * 1000,
+            },
+            &ledger,
+        );
+        assert!((strat.core().equity_usd() - 1_000.0).abs() < 1e-9);
+        assert!((strat.core().peak_usd() - 1_000.0).abs() < 1e-9);
+
+        let armed = arm_all_36_bids(&mut strat, &mut ledger, now_ms + 60_000);
+        let (btc_bid, _) = armed
+            .iter()
+            .find(|(i, _)| i.symbol == Symbol::new("BTCUSDT"))
+            .expect("BTC bid");
+        let notional = (btc_bid.price.unwrap().0 * btc_bid.quantity.0)
+            .to_f64()
+            .unwrap();
+        assert!(
+            (240.0..=250.5).contains(&notional),
+            "first slot bid notional must stay ~$250 (not $2,500), got {notional}"
+        );
+    }
+
+    #[test]
+    fn resolve_exit_qty_does_not_invent_phantom_qty_when_ledger_is_flat_and_sweep_clears_reconciled_orders(
+    ) {
+        // P2-2 + P2-4: flat authoritative ledger returns None from resolve_exit_qty;
+        // out-of-band ReconcileSnapshot clearing ledger orders sweeps stale strategy_order_kind.
+        let now_ms: i64 = 1_765_152_000_000;
+        let mut strat = make_strategy(now_ms);
+        let mut ledger = TestLedger::with_cash(Decimal::from(1_000));
+        let (_btc_bid, _btc_cid, _bid_oid) = arm_btc_bid(&mut strat, &mut ledger, now_ms);
+
+        // Flat ledger (position_qty == 0) must return None, never fall back to core_qty.
+        assert!(strat
+            .resolve_exit_qty(0, 2.5, Some(&ledger), Some(ledger.account()))
+            .is_none());
+        // Legacy ledger=None mode still falls back to core_qty.
+        assert_eq!(
+            strat.resolve_exit_qty(0, 2.5, None, Some(ledger.account())),
+            Some(Quantity(Decimal::new(25, 1)))
+        );
+
+        // Out-of-band ReconcileSnapshot clears all open orders in ledger -> next clock sweeps all stale entries.
+        assert!(strat.tracked_order_kind_len() > 0);
+        ledger.clear_orders_reconcile_snapshot();
+        let _ = strat.on_clock_with_ledger(((now_ms + 1_000) as u64) * 1000, &ledger);
+        assert_eq!(
+            strat.tracked_order_kind_len(),
+            0,
+            "stale strategy_order_kind entries must be swept once no longer open in ledger"
+        );
     }
 }
