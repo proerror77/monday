@@ -1116,6 +1116,25 @@ impl GbdtWickCore {
         }
     }
 
+    /// Synchronize tracked `equity_usd` from an authoritative ledger equity snapshot
+    /// (e.g., on trade close or exchange balance reconciliation) while preserving
+    /// peak, UTC rollover, and drawdown/daily-kill halt invariants.
+    pub fn sync_equity_usd(&mut self, equity_usd: f64, now_ms: i64) {
+        if !equity_usd.is_finite() || equity_usd <= 0.0 {
+            return;
+        }
+        let clamped = equity_usd.max(1.0);
+        if (clamped - self.equity_usd).abs() <= 1e-12 {
+            return;
+        }
+        self.equity_usd = clamped;
+        if self.equity_usd > self.peak_usd {
+            self.peak_usd = self.equity_usd;
+        }
+        self.check_utc_rollover_and_halts(now_ms);
+        self.state_dirty = true;
+    }
+
     pub fn on_exit_fill(
         &mut self,
         sym_idx: usize,

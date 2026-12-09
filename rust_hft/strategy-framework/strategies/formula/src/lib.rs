@@ -12,8 +12,8 @@ use hft_factor_dsl::{
     FactorTerminal, LiveEventDomain, LiveFormulaCapabilityError,
 };
 use ports::{
-    AccountView, AggregatedBar, ExecutionEvent, L2BookView, MarketEvent, MarketSnapshot,
-    OrderIntent, Strategy, StrategyContext, VenueSpec,
+    AccountView, AggregatedBar, ExecutionEvent, L2BookView, LedgerReadView, MarketEvent,
+    MarketSnapshot, OrderIntent, Strategy, StrategyContext, VenueSpec,
 };
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
@@ -51,6 +51,8 @@ pub struct FormulaStrategyConfig {
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum FormulaStrategyError {
+    #[error("strategy name cannot be empty")]
+    InvalidName,
     #[error("invalid frozen model program: {0}")]
     InvalidModelProgram(String),
     #[error("max_order_notional must be positive and finite")]
@@ -107,6 +109,9 @@ pub struct FormulaStrategy {
 
 impl FormulaStrategy {
     pub fn new(config: FormulaStrategyConfig) -> Result<Self, FormulaStrategyError> {
+        if config.name.trim().is_empty() {
+            return Err(FormulaStrategyError::InvalidName);
+        }
         if config.max_order_notional <= Decimal::ZERO
             || !config
                 .max_order_notional
@@ -400,11 +405,23 @@ impl FormulaStrategy {
         }
     }
 
+    fn position_qty(&self, account: &AccountView, ledger: Option<&dyn LedgerReadView>) -> Decimal {
+        match ledger {
+            Some(view) => view.position_qty(&self.config.symbol),
+            None => account
+                .positions
+                .get(&self.config.symbol)
+                .map(|position| position.quantity.0)
+                .unwrap_or(Decimal::ZERO),
+        }
+    }
+
     fn emit_signal(
         &mut self,
         signal: f64,
         target_venue: hft_core::VenueId,
         account: &AccountView,
+        ledger: Option<&dyn LedgerReadView>,
         executable_price: impl Fn(Side) -> Option<Decimal>,
         decision_bucket: Option<u64>,
     ) -> Vec<OrderIntent> {
@@ -440,11 +457,7 @@ impl FormulaStrategy {
             let Some(decision_bucket) = decision_bucket else {
                 return Vec::new();
             };
-            let current = account
-                .positions
-                .get(&self.config.symbol)
-                .map(|position| position.quantity.0)
-                .unwrap_or(Decimal::ZERO);
+            let current = self.position_qty(account, ledger);
             let same_signal = self.signal_initialized
                 && next_state == self.signal_state
                 && (matches!(&self.config.program, FormulaProgram::Formula(_))
@@ -454,11 +467,17 @@ impl FormulaStrategy {
             if self.config.cross_spread == Some(false) {
                 if let Some(pending) = self.pending_target {
                     if current != pending.target_position {
-                        // This intent is a GTC target order. Without an
-                        // execution or cancellation readback, emitting a new
-                        // delta would stack orders against the still-live
-                        // original order.
-                        return Vec::new();
+                        // When canonical ledger is present, verify whether this strategy's GTC
+                        // order is still open; if no open order remains, clear stale pending_target.
+                        let still_open = ledger.is_none_or(|view| {
+                            view.has_open_order_for_strategy_symbol(
+                                &self.config.name,
+                                &self.config.symbol,
+                            )
+                        });
+                        if still_open {
+                            return Vec::new();
+                        }
                     }
                     self.pending_target = None;
                 }
@@ -511,10 +530,16 @@ impl FormulaStrategy {
                         self.pending_target = None;
                         return Vec::new();
                     }
-                    // ponytail: signed Paper/Shadow fills in 50 ms; wait one full research bucket
-                    // before retrying an unchanged position. Track order IDs before external execution.
-                    if current == pending.position_before
-                        && decision_bucket <= pending.emitted_bucket.saturating_add(1)
+                    let has_open_order = ledger.is_some_and(|view| {
+                        view.has_open_order_for_strategy_symbol(
+                            &self.config.name,
+                            &self.config.symbol,
+                        )
+                    });
+                    if has_open_order
+                        || (ledger.is_none()
+                            && current == pending.position_before
+                            && decision_bucket <= pending.emitted_bucket.saturating_add(1))
                     {
                         return Vec::new();
                     }
@@ -641,48 +666,12 @@ impl FormulaStrategy {
         }
         vec![intent]
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EventDomain {
-    Snapshot,
-    Bar,
-}
-
-fn frozen_model_target_venue(model: &FrozenFactorModelV1) -> Option<hft_core::VenueId> {
-    match (model.venue.as_str(), model.market.as_str()) {
-        ("binance", "spot") => Some(hft_core::VenueId::BINANCE_SPOT),
-        ("binance", "usdm") => Some(hft_core::VenueId::BINANCE_FUTURES),
-        _ => hft_core::VenueId::from_str(&model.venue),
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SignalState {
-    Neutral,
-    Buy,
-    Sell,
-}
-
-#[derive(Debug, Clone)]
-struct BucketSample {
-    observed_at: u64,
-    bucket: u64,
-    fields: Vec<f64>,
-    venue: hft_core::VenueId,
-    best_bid: Decimal,
-    best_ask: Decimal,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct PendingTarget {
-    position_before: Decimal,
-    target_position: Decimal,
-    emitted_bucket: u64,
-}
-
-impl Strategy for FormulaStrategy {
-    fn on_market_event(&mut self, event: &MarketEvent, account: &AccountView) -> Vec<OrderIntent> {
+    fn handle_market_event(
+        &mut self,
+        event: &MarketEvent,
+        account: &AccountView,
+        ledger: Option<&dyn LedgerReadView>,
+    ) -> Vec<OrderIntent> {
         if self.handle_disconnect(event) {
             return Vec::new();
         }
@@ -717,97 +706,18 @@ impl Strategy for FormulaStrategy {
             signal,
             target_venue,
             account,
+            ledger,
             |side| executable_price(event, side),
             None,
         )
     }
 
-    fn on_market_event_with_context(
+    fn handle_clock(
         &mut self,
-        event: &MarketEvent,
-        context: &StrategyContext<'_>,
+        timestamp: u64,
+        account: &AccountView,
+        ledger: Option<&dyn LedgerReadView>,
     ) -> Vec<OrderIntent> {
-        if self.handle_disconnect(event) {
-            return Vec::new();
-        }
-        if self.domain != EventDomain::Snapshot {
-            return self.on_market_event(event, context.account);
-        }
-        let event_symbol = match event {
-            MarketEvent::Snapshot(snapshot) => &snapshot.symbol,
-            MarketEvent::Update(update) => &update.symbol,
-            MarketEvent::Quote(quote) if !self.config.target_position => &quote.symbol,
-            _ => return Vec::new(),
-        };
-        if event_symbol != &self.config.symbol {
-            return Vec::new();
-        }
-        let Some(book) = context
-            .book
-            .filter(|book| book.symbol == &self.config.symbol)
-        else {
-            if self.config.target_position {
-                self.reset_target_series();
-            }
-            return Vec::new();
-        };
-        if self.config.target_position
-            && self
-                .config
-                .target_venue
-                .is_some_and(|target| target != book.venue)
-        {
-            return Vec::new();
-        }
-        let (Some(best_bid), Some(best_ask)) = (book.bid_prices.first(), book.ask_prices.first())
-        else {
-            if self.config.target_position {
-                self.reset_target_series();
-            }
-            return Vec::new();
-        };
-        let best_bid = Price::from(*best_bid).0;
-        let best_ask = Price::from(*best_ask).0;
-        if self.config.target_position {
-            let Some(fields) = sample_fields(&self.field_names, |field| book_value(book, field))
-            else {
-                self.reset_target_series();
-                return Vec::new();
-            };
-            let timestamp = event
-                .timestamps()
-                .and_then(|timestamps| timestamps.local_receive)
-                .map(|timestamp| timestamp.as_micros())
-                .unwrap_or(book.timestamp);
-            self.record_bucket_sample(timestamp, fields, book.venue, best_bid, best_ask);
-            return Vec::new();
-        }
-        let Some(ast) = self.config.program.formula_ast() else {
-            return Vec::new();
-        };
-        let Some(signal) = evaluate_book_formula(ast, book) else {
-            return Vec::new();
-        };
-        self.emit_signal(
-            signal,
-            book.venue,
-            context.account,
-            |side| match side {
-                Side::Buy => Some(best_ask),
-                Side::Sell => Some(best_bid),
-            },
-            None,
-        )
-    }
-
-    fn clock_interval_micros(&self) -> Option<u64> {
-        self.config
-            .target_position
-            .then_some(self.evaluation_interval_micros)
-            .flatten()
-    }
-
-    fn on_clock(&mut self, timestamp: u64, account: &AccountView) -> Vec<OrderIntent> {
         let Some(decision) = self.clocked_decision(timestamp) else {
             return Vec::new();
         };
@@ -819,11 +729,7 @@ impl Strategy for FormulaStrategy {
             FormulaProgram::FrozenModel(model) => model.decision_policy.holding.clone(),
             _ => None,
         };
-        let current_quantity = account
-            .positions
-            .get(&self.config.symbol)
-            .map(|p| p.quantity.0)
-            .unwrap_or(Decimal::ZERO);
+        let current_quantity = self.position_qty(account, ledger);
         let mut forced_exit = false;
         if let Some(policy) = &holding {
             if self.horizon_state.is_holding() {
@@ -913,6 +819,7 @@ impl Strategy for FormulaStrategy {
             signal,
             decision.venue,
             account,
+            ledger,
             |side| match side {
                 Side::Buy => buy_price,
                 Side::Sell => sell_price,
@@ -929,13 +836,15 @@ impl Strategy for FormulaStrategy {
         intents
     }
 
-    fn on_execution_event(
+    fn handle_execution_event(
         &mut self,
         event: &ExecutionEvent,
         account: &AccountView,
-    ) -> Vec<OrderIntent> {
+        ledger: Option<&dyn LedgerReadView>,
+    ) {
+        let is_flat = self.position_qty(account, ledger) == Decimal::ZERO;
         let Some((opened, order, filled)) = &mut self.horizon_pending_entry else {
-            return Vec::new();
+            return;
         };
         match event {
             ExecutionEvent::OrderNew {
@@ -958,12 +867,7 @@ impl Strategy for FormulaStrategy {
             | ExecutionEvent::OrderReject { order_id, .. }
                 if order.as_ref() == Some(order_id) =>
             {
-                if !*filled
-                    && account
-                        .positions
-                        .get(&self.config.symbol)
-                        .is_none_or(|p| p.quantity.0 == Decimal::ZERO)
-                {
+                if !*filled && is_flat {
                     let _ = self.horizon_state.reject_entry(*opened);
                     self.pending_target = None;
                     self.target_position = None;
@@ -977,13 +881,7 @@ impl Strategy for FormulaStrategy {
                 total_filled,
                 ..
             } if order.as_ref() == Some(order_id) => {
-                if !*filled
-                    && total_filled.0 == Decimal::ZERO
-                    && account
-                        .positions
-                        .get(&self.config.symbol)
-                        .is_none_or(|p| p.quantity.0 == Decimal::ZERO)
-                {
+                if !*filled && total_filled.0 == Decimal::ZERO && is_flat {
                     let _ = self.horizon_state.reject_entry(*opened);
                     self.pending_target = None;
                     self.target_position = None;
@@ -994,7 +892,165 @@ impl Strategy for FormulaStrategy {
             }
             _ => {}
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EventDomain {
+    Snapshot,
+    Bar,
+}
+
+fn frozen_model_target_venue(model: &FrozenFactorModelV1) -> Option<hft_core::VenueId> {
+    match (model.venue.as_str(), model.market.as_str()) {
+        ("binance", "spot") => Some(hft_core::VenueId::BINANCE_SPOT),
+        ("binance", "usdm") => Some(hft_core::VenueId::BINANCE_FUTURES),
+        _ => hft_core::VenueId::from_str(&model.venue),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SignalState {
+    Neutral,
+    Buy,
+    Sell,
+}
+
+#[derive(Debug, Clone)]
+struct BucketSample {
+    observed_at: u64,
+    bucket: u64,
+    fields: Vec<f64>,
+    venue: hft_core::VenueId,
+    best_bid: Decimal,
+    best_ask: Decimal,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingTarget {
+    position_before: Decimal,
+    target_position: Decimal,
+    emitted_bucket: u64,
+}
+
+impl Strategy for FormulaStrategy {
+    fn on_market_event(&mut self, event: &MarketEvent, account: &AccountView) -> Vec<OrderIntent> {
+        self.handle_market_event(event, account, None)
+    }
+
+    fn on_market_event_with_context(
+        &mut self,
+        event: &MarketEvent,
+        context: &StrategyContext<'_>,
+    ) -> Vec<OrderIntent> {
+        if self.handle_disconnect(event) {
+            return Vec::new();
+        }
+        if self.domain != EventDomain::Snapshot {
+            return self.handle_market_event(event, context.account, context.ledger);
+        }
+        let event_symbol = match event {
+            MarketEvent::Snapshot(snapshot) => &snapshot.symbol,
+            MarketEvent::Update(update) => &update.symbol,
+            MarketEvent::Quote(quote) if !self.config.target_position => &quote.symbol,
+            _ => return Vec::new(),
+        };
+        if event_symbol != &self.config.symbol {
+            return Vec::new();
+        }
+        let Some(book) = context
+            .book
+            .filter(|book| book.symbol == &self.config.symbol)
+        else {
+            if self.config.target_position {
+                self.reset_target_series();
+            }
+            return Vec::new();
+        };
+        if self.config.target_position
+            && self
+                .config
+                .target_venue
+                .is_some_and(|target| target != book.venue)
+        {
+            return Vec::new();
+        }
+        let (Some(best_bid), Some(best_ask)) = (book.bid_prices.first(), book.ask_prices.first())
+        else {
+            if self.config.target_position {
+                self.reset_target_series();
+            }
+            return Vec::new();
+        };
+        let best_bid = Price::from(*best_bid).0;
+        let best_ask = Price::from(*best_ask).0;
+        if self.config.target_position {
+            let Some(fields) = sample_fields(&self.field_names, |field| book_value(book, field))
+            else {
+                self.reset_target_series();
+                return Vec::new();
+            };
+            let timestamp = event
+                .timestamps()
+                .and_then(|timestamps| timestamps.local_receive)
+                .map(|timestamp| timestamp.as_micros())
+                .unwrap_or(book.timestamp);
+            self.record_bucket_sample(timestamp, fields, book.venue, best_bid, best_ask);
+            return Vec::new();
+        }
+        let Some(ast) = self.config.program.formula_ast() else {
+            return Vec::new();
+        };
+        let Some(signal) = evaluate_book_formula(ast, book) else {
+            return Vec::new();
+        };
+        self.emit_signal(
+            signal,
+            book.venue,
+            context.account,
+            context.ledger,
+            |side| match side {
+                Side::Buy => Some(best_ask),
+                Side::Sell => Some(best_bid),
+            },
+            None,
+        )
+    }
+
+    fn clock_interval_micros(&self) -> Option<u64> {
+        self.config
+            .target_position
+            .then_some(self.evaluation_interval_micros)
+            .flatten()
+    }
+
+    fn on_clock(&mut self, timestamp: u64, account: &AccountView) -> Vec<OrderIntent> {
+        self.handle_clock(timestamp, account, None)
+    }
+
+    fn on_clock_with_ledger(
+        &mut self,
+        timestamp: u64,
+        ledger: &dyn LedgerReadView,
+    ) -> Vec<OrderIntent> {
+        self.handle_clock(timestamp, ledger.account(), Some(ledger))
+    }
+
+    fn on_execution_event(
+        &mut self,
+        event: &ExecutionEvent,
+        account: &AccountView,
+    ) -> Vec<OrderIntent> {
+        self.handle_execution_event(event, account, None);
         Vec::new()
+    }
+
+    fn observe_execution_state_with_ledger(
+        &mut self,
+        event: &ExecutionEvent,
+        ledger: &dyn LedgerReadView,
+    ) {
+        self.handle_execution_event(event, ledger.account(), Some(ledger));
     }
 
     fn supported_asset_classes(&self) -> &'static [hft_core::AssetClass] {
@@ -2390,6 +2446,7 @@ mod tests {
                 &StrategyContext {
                     account: &account,
                     book: Some(book(100_000, 5)),
+                    ledger: None,
                 },
             )
             .is_empty());
@@ -2399,6 +2456,7 @@ mod tests {
                 &StrategyContext {
                     account: &account,
                     book: Some(book(900_000, 4)),
+                    ledger: None,
                 },
             )
             .is_empty());
@@ -2410,6 +2468,7 @@ mod tests {
                 &StrategyContext {
                     account: &account,
                     book: Some(book(1_100_000, 5)),
+                    ledger: None,
                 },
             )
             .is_empty());
@@ -2539,6 +2598,7 @@ mod tests {
                 ask_prices: &ask_prices,
                 ask_quantities: &ask_quantities,
             }),
+            ledger: None,
         };
         let quote = MarketEvent::Quote(TopOfBook {
             symbol: symbol.clone(),
@@ -2658,6 +2718,7 @@ mod tests {
                 ask_prices: &ask_prices,
                 ask_quantities: &ask_quantities,
             }),
+            ledger: None,
         };
         let event = MarketEvent::Update(ports::BookUpdate {
             symbol: symbol.clone(),
@@ -2691,5 +2752,107 @@ mod tests {
         let orders = target.on_clock(1_000_000, &account);
         assert_eq!(orders.len(), 1);
         assert_eq!(orders[0].product_type, ProductType::Perp);
+    }
+
+    #[test]
+    fn ledger_read_view_gates_and_releases_pending_target_for_gtc_and_ioc() {
+        struct MockFormulaLedger {
+            account: AccountView,
+            open_for_strategy: bool,
+            strategy_name: String,
+            symbol: Symbol,
+        }
+        impl LedgerReadView for MockFormulaLedger {
+            fn account(&self) -> &AccountView {
+                &self.account
+            }
+            fn order_id_for_client(&self, _client_order_id: &str) -> Option<&hft_core::OrderId> {
+                None
+            }
+            fn order_info_by_id(
+                &self,
+                _order_id: &hft_core::OrderId,
+            ) -> Option<ports::LedgerOrderSummary<'_>> {
+                None
+            }
+            fn has_open_order_for_symbol(&self, symbol: &Symbol) -> bool {
+                self.open_for_strategy && symbol == &self.symbol
+            }
+            fn has_open_order_for_strategy_symbol(
+                &self,
+                strategy_id: &str,
+                symbol: &Symbol,
+            ) -> bool {
+                self.open_for_strategy
+                    && strategy_id == self.strategy_name
+                    && symbol == &self.symbol
+            }
+        }
+
+        // 1. GTC (cross_spread == Some(false)): blocks while open in ledger, retries once cleared.
+        let mut gtc = FormulaStrategy::new(sealed_target_config(field("book_imbalance")))
+            .expect("valid sealed target strategy");
+        let mut ledger = MockFormulaLedger {
+            account: AccountView::default(),
+            open_for_strategy: false,
+            strategy_name: gtc.name().to_string(),
+            symbol: Symbol::from("BTCUSDT"),
+        };
+        let _ = gtc.on_market_event(&snapshot_at(3, 1, 1_000_000), &ledger.account);
+        let first = gtc.on_clock_with_ledger(1_000_000, &ledger);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].time_in_force, TimeInForce::GTC);
+
+        ledger.open_for_strategy = true;
+        let _ = gtc.on_market_event(&snapshot_at(3, 1, 2_000_000), &ledger.account);
+        assert!(
+            gtc.on_clock_with_ledger(2_000_000, &ledger).is_empty(),
+            "open GTC order in LedgerReadView must prevent stacking"
+        );
+
+        ledger.open_for_strategy = false;
+        let _ = gtc.on_market_event(&snapshot_at(3, 1, 3_000_000), &ledger.account);
+        let retried = gtc.on_clock_with_ledger(3_000_000, &ledger);
+        assert_eq!(
+            retried.len(),
+            1,
+            "once LedgerReadView shows no open GTC order, pending_target must clear and retry"
+        );
+
+        // 2. IOC (cross_spread == Some(true)): reads authoritative ledger position & open-order flag.
+        let mut ioc_cfg = sealed_target_config(field("book_imbalance"));
+        ioc_cfg.cross_spread = Some(true);
+        let mut ioc = FormulaStrategy::new(ioc_cfg).expect("valid IOC target strategy");
+        ledger.open_for_strategy = false;
+        let _ = ioc.on_market_event(&snapshot_at(3, 1, 1_000_000), &ledger.account);
+        let ioc_first = ioc.on_clock_with_ledger(1_000_000, &ledger);
+        assert_eq!(ioc_first.len(), 1);
+        assert_eq!(ioc_first[0].time_in_force, TimeInForce::IOC);
+
+        // While open in ledger, next bucket does not stack; once closed/unfilled, retries immediately!
+        ledger.open_for_strategy = true;
+        let _ = ioc.on_market_event(&snapshot_at(3, 1, 2_000_000), &ledger.account);
+        assert!(ioc.on_clock_with_ledger(2_000_000, &ledger).is_empty());
+
+        ledger.open_for_strategy = false;
+        let _ = ioc.on_market_event(&snapshot_at(3, 1, 3_000_000), &ledger.account);
+        let ioc_retry = ioc.on_clock_with_ledger(3_000_000, &ledger);
+        assert_eq!(ioc_retry.len(), 1);
+    }
+
+    #[test]
+    fn rejects_empty_strategy_name() {
+        let mut empty = config(field("book_imbalance"));
+        empty.name = String::new();
+        assert_eq!(
+            FormulaStrategy::new(empty).unwrap_err(),
+            FormulaStrategyError::InvalidName
+        );
+        let mut whitespace = config(field("book_imbalance"));
+        whitespace.name = "   ".to_string();
+        assert_eq!(
+            FormulaStrategy::new(whitespace).unwrap_err(),
+            FormulaStrategyError::InvalidName
+        );
     }
 }

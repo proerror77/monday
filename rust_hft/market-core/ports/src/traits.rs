@@ -508,12 +508,82 @@ pub struct L2BookView<'a> {
     pub ask_quantities: &'a [FixedQuantity],
 }
 
+/// Zero-copy read-only summary of a canonical ledger order (open or retained terminal).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LedgerOrderSummary<'a> {
+    pub client_order_id: Option<&'a str>,
+    pub order_id: Option<&'a OrderId>,
+    pub strategy_id: &'a str,
+    pub symbol: &'a Symbol,
+    pub side: Side,
+    pub tif: TimeInForce,
+    pub reduce_only: bool,
+    pub is_open: bool,
+    /// `true` when the order was locally submitted and risk-admitted (`false` for externally observed orders).
+    pub locally_admitted: bool,
+}
+
+/// Zero-copy borrowed read-only view of the canonical account ledger exposed to strategies.
+///
+/// Implemented canonically by `AccountLedger` (covering both active open orders and
+/// retained terminal orders without materializing or cloning `LedgerView` on order-only
+/// lifecycle transitions). Open-only `LedgerView` snapshots intentionally do not implement
+/// this trait so strategies cannot receive truncated terminal-order or provenance views.
+pub trait LedgerReadView {
+    /// Zero-copy borrow of the canonical [`AccountView`].
+    fn account(&self) -> &AccountView;
+
+    /// Authoritative signed open position quantity for `symbol` (`Decimal::ZERO` when flat).
+    fn position_qty(&self, symbol: &Symbol) -> rust_decimal::Decimal {
+        self.account()
+            .positions
+            .get(symbol)
+            .map_or(rust_decimal::Decimal::ZERO, |pos| pos.quantity.0)
+    }
+
+    /// Look up the bound venue `OrderId` for `client_order_id` across open and retained terminal orders.
+    fn order_id_for_client(&self, client_order_id: &str) -> Option<&OrderId>;
+
+    /// Look up zero-copy order metadata by bound venue `OrderId` across open and retained terminal orders.
+    fn order_info_by_id(&self, order_id: &OrderId) -> Option<LedgerOrderSummary<'_>>;
+
+    /// Returns `true` if `client_order_id` currently refers to an active non-terminal order
+    /// (including locally queued `PendingNew` orders awaiting venue `OrderId` binding).
+    fn is_client_order_open(&self, client_order_id: &str) -> bool {
+        self.order_id_for_client(client_order_id)
+            .and_then(|id| self.order_info_by_id(id))
+            .is_some_and(|info| info.is_open)
+    }
+
+    /// Returns `true` if at least one active non-terminal order exists for `symbol`.
+    fn has_open_order_for_symbol(&self, symbol: &Symbol) -> bool;
+
+    /// Returns `true` if at least one active non-terminal order exists for `(strategy_id, symbol)`.
+    fn has_open_order_for_strategy_symbol(&self, strategy_id: &str, symbol: &Symbol) -> bool;
+
+    /// Exact account equity (`cash_balance + sum(vwap * qty + unrealized_pnl)`).
+    fn equity(&self) -> rust_decimal::Decimal {
+        self.account().equity()
+    }
+}
+
 /// Stable strategy input. Time-bucketed strategies receive canonical L2 for snapshot/update
 /// events; event-driven strategies retain the published book, including newer BBO overlays.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct StrategyContext<'a> {
     pub account: &'a AccountView,
     pub book: Option<L2BookView<'a>>,
+    pub ledger: Option<&'a dyn LedgerReadView>,
+}
+
+impl std::fmt::Debug for StrategyContext<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StrategyContext")
+            .field("account", &self.account)
+            .field("book", &self.book)
+            .field("has_ledger", &self.ledger.is_some())
+            .finish()
+    }
 }
 
 /// Actual engine delivery result. This state notification grants no order authority.
@@ -574,6 +644,15 @@ pub trait Strategy: Send + Sync {
         Vec::new()
     }
 
+    /// Process one epoch-aligned clock boundary with zero-copy read-only ledger access.
+    fn on_clock_with_ledger(
+        &mut self,
+        timestamp: Timestamp,
+        ledger: &dyn LedgerReadView,
+    ) -> Vec<OrderIntent> {
+        self.on_clock(timestamp, ledger.account())
+    }
+
     /// 處理執行事件 (成交回報等)
     fn on_execution_event(
         &mut self,
@@ -586,9 +665,28 @@ pub trait Strategy: Send + Sync {
     /// uses the normal envelope and shared-risk path.
     fn observe_execution_state(&mut self, _event: &ExecutionEvent, _account: &AccountView) {}
 
+    /// Observe execution state with zero-copy read-only access to the canonical ledger.
+    /// Defaults to [`Self::observe_execution_state`] using `ledger.account()`.
+    fn observe_execution_state_with_ledger(
+        &mut self,
+        event: &ExecutionEvent,
+        ledger: &dyn LedgerReadView,
+    ) {
+        self.observe_execution_state(event, ledger.account());
+    }
+
     /// Confirmed unsent queue rejection, correlated only by client intent identity.
     /// This is not a venue OrderId lifecycle event and cannot produce new intents.
     fn observe_unsent_intent_rejection(&mut self, _client_order_id: &str) {}
+
+    /// Confirmed unsent queue rejection with zero-copy read-only ledger access.
+    fn observe_unsent_intent_rejection_with_ledger(
+        &mut self,
+        client_order_id: &str,
+        _ledger: &dyn LedgerReadView,
+    ) {
+        self.observe_unsent_intent_rejection(client_order_id);
+    }
 
     /// Known pre-submission rejection/failure is distinct from an enqueued
     /// order whose outcome is still unknown. This cannot return new intents.
@@ -597,6 +695,16 @@ pub trait Strategy: Send + Sync {
         _intent: &OrderIntent,
         _result: IntentSubmissionResult<'_>,
     ) {
+    }
+
+    /// Delivery outcome notification with zero-copy read-only ledger access.
+    fn observe_intent_submission_with_ledger(
+        &mut self,
+        intent: &OrderIntent,
+        result: IntentSubmissionResult<'_>,
+        _ledger: &dyn LedgerReadView,
+    ) {
+        self.observe_intent_submission(intent, result);
     }
 
     /// 策略名稱

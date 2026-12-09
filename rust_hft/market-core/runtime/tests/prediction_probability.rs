@@ -584,6 +584,16 @@ impl ports::Strategy for SharedProbability {
     ) -> Vec<ports::OrderIntent> {
         self.0.lock().unwrap().on_market_event(event, account)
     }
+    fn on_market_event_with_context(
+        &mut self,
+        event: &MarketEvent,
+        context: &ports::StrategyContext<'_>,
+    ) -> Vec<ports::OrderIntent> {
+        self.0
+            .lock()
+            .unwrap()
+            .on_market_event_with_context(event, context)
+    }
     fn on_execution_event(
         &mut self,
         event: &ports::ExecutionEvent,
@@ -600,6 +610,16 @@ impl ports::Strategy for SharedProbability {
             .lock()
             .unwrap()
             .observe_execution_state(event, account);
+    }
+    fn observe_execution_state_with_ledger(
+        &mut self,
+        event: &ports::ExecutionEvent,
+        ledger: &dyn ports::LedgerReadView,
+    ) {
+        self.0
+            .lock()
+            .unwrap()
+            .observe_execution_state_with_ledger(event, ledger);
     }
     fn observe_unsent_intent_rejection(&mut self, client_order_id: &str) {
         self.0
@@ -621,7 +641,7 @@ impl ports::Strategy for SharedProbability {
 
 #[tokio::test]
 async fn rejection_provenance_preserves_real_strategy_pending_and_late_fill_count() {
-    use ports::Strategy;
+    use ports::{LedgerReadView, Strategy};
     use std::sync::{Arc, Mutex};
     for colliding_venue_id in [true, false] {
         let now = now_micros();
@@ -660,18 +680,25 @@ async fn rejection_provenance_preserves_real_strategy_pending_and_late_fill_coun
             engine::create_execution_queues(engine::ExecutionQueueConfig::default());
         engine.set_execution_queues(queues);
         let mut venue_reports = engine.subscribe_execution_events();
-        let feed = |token: &str, ask: i64, sequence: u64, account: &ports::AccountView| {
+        let feed = |token: &str, ask: i64, sequence: u64, ledger: &dyn LedgerReadView| {
             let mut event = outcome_snapshot(token, ask, now_micros(), sequence);
             if token == "789" {
                 if let MarketEvent::Snapshot(snapshot) = &mut event {
                     snapshot.provider_identity.as_mut().unwrap().market = "next-condition".into();
                 }
             }
-            strategy.lock().unwrap().on_market_event(&event, account)
+            let ctx = ports::StrategyContext {
+                account: ledger.account(),
+                book: None,
+                ledger: Some(ledger),
+            };
+            strategy
+                .lock()
+                .unwrap()
+                .on_market_event_with_context(&event, &ctx)
         };
-        let account = engine.get_account_view();
-        assert!(feed("123", 25, 1, &account).is_empty());
-        let first = feed("123", 65, 2, &account).remove(0);
+        assert!(feed("123", 25, 1, engine.account_ledger()).is_empty());
+        let first = feed("123", 65, 2, engine.account_ledger()).remove(0);
         let mut first_envelope = ports::OrderIntentEnvelope::new(
             first.clone(),
             ports::OrderIntentLifecycle::new(now_micros(), u64::MAX),
@@ -681,12 +708,6 @@ async fn rejection_provenance_preserves_real_strategy_pending_and_late_fill_coun
         engine
             .submit_order_intent_envelope(first_envelope, now_micros(), None)
             .unwrap();
-        strategy.lock().unwrap().observe_intent_submission(
-            &first,
-            ports::IntentSubmissionResult::Enqueued {
-                client_order_id: "client-a",
-            },
-        );
         let accepted = worker.receive_envelopes().pop().unwrap();
         let venue_id = hft_core::OrderId(
             if colliding_venue_id {
@@ -716,9 +737,9 @@ async fn rejection_provenance_preserves_real_strategy_pending_and_late_fill_coun
             venue_reports.try_recv(),
             Ok(ports::ExecutionEvent::OrderNew { .. })
         ));
-        feed("123", 75, 3, &account);
-        feed("456", 20, 1, &account);
-        let second = feed("123", 35, 4, &account).remove(0);
+        feed("123", 75, 3, engine.account_ledger());
+        feed("456", 20, 1, engine.account_ledger());
+        let second = feed("123", 35, 4, engine.account_ledger()).remove(0);
         let mut second_envelope = ports::OrderIntentEnvelope::new(
             second.clone(),
             ports::OrderIntentLifecycle::new(now_micros(), u64::MAX),
@@ -728,12 +749,6 @@ async fn rejection_provenance_preserves_real_strategy_pending_and_late_fill_coun
         engine
             .submit_order_intent_envelope(second_envelope, now_micros(), None)
             .unwrap();
-        strategy.lock().unwrap().observe_intent_submission(
-            &second,
-            ports::IntentSubmissionResult::Enqueued {
-                client_order_id: "collision",
-            },
-        );
         let unsent = worker.receive_envelopes().pop().unwrap();
         worker
             .send_event(ports::ExecutionEvent::OrderReject {
@@ -744,24 +759,18 @@ async fn rejection_provenance_preserves_real_strategy_pending_and_late_fill_coun
             .unwrap();
         engine.tick().unwrap();
         let private_was_published = venue_reports.try_recv().is_ok();
-        feed("123", 75, 5, &account);
-        feed("456", 20, 2, &account);
-        let private_kept_pending = feed("123", 35, 6, &account).is_empty();
+        feed("123", 75, 5, engine.account_ledger());
+        feed("456", 20, 2, engine.account_ledger());
+        let private_kept_pending = feed("123", 35, 6, engine.account_ledger()).is_empty();
         worker
             .reject_unsent_intent(&unsent.client_order_id, "definitely not sent")
             .await;
         engine.tick().unwrap();
         let local_was_published = venue_reports.try_recv().is_ok();
-        feed("123", 75, 7, &account);
-        feed("456", 20, 3, &account);
-        let retried = feed("123", 35, 8, &account);
+        feed("123", 75, 7, engine.account_ledger());
+        feed("456", 20, 3, engine.account_ledger());
+        let retried = feed("123", 35, 8, engine.account_ledger());
         let local_released_pending = retried.len() == 1;
-        if let Some(intent) = retried.first() {
-            strategy
-                .lock()
-                .unwrap()
-                .observe_intent_submission(intent, ports::IntentSubmissionResult::NotSubmitted);
-        }
         worker
             .send_event(ports::ExecutionEvent::Fill {
                 order_id: venue_id.clone(),
@@ -780,10 +789,9 @@ async fn rejection_provenance_preserves_real_strategy_pending_and_late_fill_coun
                 .filled_qty,
             first.quantity
         );
-        let account = engine.get_account_view();
-        feed("789", 25, 1, &account);
+        feed("789", 25, 1, engine.account_ledger());
         assert!(
-            feed("789", 65, 2, &account).is_empty(),
+            feed("789", 65, 2, engine.account_ledger()).is_empty(),
             "A's late fill must consume the one-entry daily budget despite B's colliding client ID"
         );
         assert!(
@@ -801,4 +809,109 @@ async fn rejection_provenance_preserves_real_strategy_pending_and_late_fill_coun
         assert!(std::iter::from_fn(|| venue_reports.try_recv().ok()).any(|event|
             matches!(event, ports::ExecutionEvent::Fill { order_id, .. } if order_id == venue_id)));
     }
+}
+
+#[test]
+fn account_ledger_observe_external_order_with_foreign_client_id_does_not_block_episode_2() {
+    use account_ledger::{AccountLedger, LedgerAction};
+    use ports::{LedgerReadView, Strategy};
+
+    let now = now_micros();
+    let mut fixed = spec(now);
+    fixed.max_daily_trades = 1;
+    let mut ep2 = fixed.episodes[0].clone();
+    ep2.episode_id = "next-episode".into();
+    ep2.condition_id = "next-condition".into();
+    ep2.up_token = "789".into();
+    ep2.down_token = "987".into();
+    fixed.episodes.push(ep2);
+
+    let mut strategy = strategy_probability_reversal::ProbabilityReversalStrategy::new(
+        strategy_probability_reversal::ProbabilityStrategyConfig {
+            name: "probability".into(),
+            spec: fixed,
+            max_order_notional: Decimal::from(10),
+            max_order_quantity: Decimal::from(100),
+        },
+    )
+    .unwrap();
+    let mut ledger = AccountLedger::with_cash_balance(Decimal::from(1000));
+
+    // Quote episode 1.
+    let q1 = outcome_snapshot("123", 25, now, 1);
+    assert!(strategy
+        .on_market_event_with_context(
+            &q1,
+            &ports::StrategyContext {
+                account: ledger.account_view(),
+                book: None,
+                ledger: Some(&ledger),
+            },
+        )
+        .is_empty());
+
+    // Commit ObserveExternalOrder with client_order_id: Some("foreign-client-id") & strategy_id: "probability" + ApplyFill.
+    let foreign_oid = hft_core::OrderId("foreign-venue-ord".into());
+    ledger
+        .apply(LedgerAction::ObserveExternalOrder {
+            order_id: foreign_oid.clone(),
+            client_order_id: Some("foreign-client-id".into()),
+            account_id: Some(hft_core::AccountId("paper-account".into())),
+            venue: Some(VenueId::POLYMARKET),
+            symbol: Symbol::new("123"),
+            side: hft_core::Side::Buy,
+            quantity: Quantity(Decimal::from(5)),
+            requested_price: Some(Price(Decimal::new(65, 2))),
+            strategy_id: "probability".into(),
+            timestamp_us: now + 10,
+        })
+        .unwrap();
+    ledger
+        .apply(LedgerAction::ApplyFill {
+            order_id: foreign_oid.clone(),
+            fill_id: "foreign-fill-1".into(),
+            price: Price(Decimal::new(65, 2)),
+            quantity: Quantity(Decimal::from(5)),
+            timestamp_us: now + 20,
+        })
+        .unwrap();
+    assert!(
+        !LedgerReadView::order_info_by_id(&ledger, &foreign_oid)
+            .unwrap()
+            .locally_admitted
+    );
+    strategy.observe_execution_state_with_ledger(
+        &ports::ExecutionEvent::Fill {
+            order_id: foreign_oid,
+            price: Price(Decimal::new(65, 2)),
+            quantity: Quantity(Decimal::from(5)),
+            timestamp: now + 20,
+            fill_id: "foreign-fill-1".into(),
+        },
+        &ledger,
+    );
+
+    // Trigger legitimate reversal on episode 2 ("789"): must NOT be blocked by foreign fill!
+    let mut ep2_q1 = outcome_snapshot("789", 25, now + 30, 1);
+    let mut ep2_q2 = outcome_snapshot("789", 65, now + 40, 2);
+    for ev in [&mut ep2_q1, &mut ep2_q2] {
+        if let MarketEvent::Snapshot(snap) = ev {
+            snap.provider_identity.as_mut().unwrap().market = "next-condition".into();
+        }
+    }
+    let ctx = ports::StrategyContext {
+        account: ledger.account_view(),
+        book: None,
+        ledger: Some(&ledger),
+    };
+    assert!(strategy
+        .on_market_event_with_context(&ep2_q1, &ctx)
+        .is_empty());
+    let ep2_intents = strategy.on_market_event_with_context(&ep2_q2, &ctx);
+    assert_eq!(
+        ep2_intents.len(),
+        1,
+        "ObserveExternalOrder with foreign client_order_id must not consume daily_entries"
+    );
+    assert_eq!(ep2_intents[0].symbol, Symbol::new("789"));
 }

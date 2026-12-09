@@ -1,11 +1,12 @@
 //! Zero-copy borrowed [`LedgerView`] and cold projection input snapshots.
 
+use crate::ledger::AccountLedger;
 use crate::types::{LedgerOrderState, LedgerPosition};
 use hft_core::{
     AccountId, LotQty, OrderId, OrderType, Price, Quantity, Side, Symbol, TimeInForce, Timestamp,
     VenueId,
 };
-use ports::{AccountView, PendingRiskExposure};
+use ports::{AccountView, LedgerOrderSummary, LedgerReadView, PendingRiskExposure};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -182,6 +183,14 @@ impl LedgerView {
         self.open_orders.iter().any(|order| &order.symbol == symbol)
     }
 
+    /// Returns `true` if at least one active non-terminal order exists for `(strategy_id, symbol)`.
+    #[inline]
+    pub fn has_open_order_for_strategy_symbol(&self, strategy_id: &str, symbol: &Symbol) -> bool {
+        self.open_orders
+            .iter()
+            .any(|order| order.strategy_id == strategy_id && &order.symbol == symbol)
+    }
+
     /// Precomputed pending risk exposures covering all active non-terminal orders
     /// plus terminal orders pinned with `awaiting_final_readback == true`.
     #[inline]
@@ -328,6 +337,75 @@ impl LedgerView {
         hasher.update(self.reconciliation.last_reconciled_at_us.to_le_bytes());
         hasher.update((self.reconciliation.exception_count as u64).to_le_bytes());
         hex::encode(hasher.finalize())
+    }
+}
+
+impl LedgerReadView for AccountLedger {
+    #[inline]
+    fn account(&self) -> &AccountView {
+        self.account_view()
+    }
+
+    #[inline]
+    fn position_qty(&self, symbol: &Symbol) -> Decimal {
+        self.positions
+            .get(symbol)
+            .map_or(Decimal::ZERO, |pos| pos.quantity)
+    }
+
+    #[inline]
+    fn order_id_for_client(&self, client_order_id: &str) -> Option<&OrderId> {
+        self.order_by_client(client_order_id)
+            .and_then(|order| order.order_id.as_ref())
+    }
+
+    #[inline]
+    fn order_info_by_id(&self, order_id: &OrderId) -> Option<LedgerOrderSummary<'_>> {
+        self.order_by_id(order_id).map(|order| LedgerOrderSummary {
+            client_order_id: order.client_order_id_opt(),
+            order_id: order.order_id.as_ref(),
+            strategy_id: order.strategy_id.as_str(),
+            symbol: &order.symbol,
+            side: order.side,
+            tif: order.tif,
+            reduce_only: order.reduce_only,
+            is_open: order.state.is_open(),
+            locally_admitted: order.has_approved_reservation,
+        })
+    }
+
+    #[inline]
+    fn is_client_order_open(&self, client_order_id: &str) -> bool {
+        self.order_by_client(client_order_id)
+            .is_some_and(|order| order.state.is_open())
+    }
+
+    #[inline]
+    fn has_open_order_for_symbol(&self, symbol: &Symbol) -> bool {
+        self.active_order_clients.iter().any(|cid| {
+            self.orders
+                .get(cid)
+                .is_some_and(|order| order.state.is_open() && &order.symbol == symbol)
+        })
+    }
+
+    #[inline]
+    fn has_open_order_for_strategy_symbol(&self, strategy_id: &str, symbol: &Symbol) -> bool {
+        self.active_order_clients.iter().any(|cid| {
+            self.orders.get(cid).is_some_and(|order| {
+                order.state.is_open() && order.strategy_id == strategy_id && &order.symbol == symbol
+            })
+        })
+    }
+
+    #[inline]
+    fn equity(&self) -> Decimal {
+        self.account.cash_balance
+            + self
+                .positions
+                .values()
+                .map(|pos| pos.vwap_price * pos.quantity + pos.unrealized_pnl)
+                .sum::<Decimal>()
     }
 }
 

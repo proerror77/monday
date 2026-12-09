@@ -107,7 +107,10 @@ pub fn quantize_entry_bid(
     under_alloc_warn_ratio: f64,
 ) -> Result<QuantizedEntry, EntrySkipReason> {
     let price = floor_to_tick(raw_bid_px, precision.tick_size);
-    if !price.is_finite() || price <= 0.0 || !slot_notional_usd.is_finite() || slot_notional_usd <= 0.0
+    if !price.is_finite()
+        || price <= 0.0
+        || !slot_notional_usd.is_finite()
+        || slot_notional_usd <= 0.0
     {
         return Err(EntrySkipReason::InvalidPrice);
     }
@@ -213,5 +216,128 @@ mod tests {
         // Below cap: floor_to_tick stays below cap -> 100.5 * 0.995 = 99.9975 -> 99.99 (50.75 bps <= 250).
         let below_cap = quantize_ioc_sell_limit_px(100.5, 50.0, 250.0, 0.01);
         assert!((below_cap - 99.99).abs() < 1e-12, "got {below_cap}");
+    }
+
+    #[test]
+    fn quantize_boundary_equivalence_against_instrument_precision() {
+        use hft_core::{InstrumentPrecision, LotQty, LotSize, RoundingMode, TickSize};
+        use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
+        use rust_decimal::Decimal;
+        use std::str::FromStr;
+
+        let cases = [
+            // (symbol, tick_str, step_str, min_qty_str, min_notional_str, raw_bid_str, slot_usd_str)
+            ("BTCUSDT", "0.1", "0.001", "0.001", "5", "98000.07", "250"),
+            ("ETHUSDT", "0.01", "0.001", "0.001", "5", "3412.567", "250"),
+            ("SOLUSDT", "0.01", "0.1", "0.1", "5", "187.499", "250"),
+            ("XRPUSDT", "0.0001", "0.1", "0.1", "5", "2.34567", "250"),
+            ("DOGEUSDT", "0.00001", "1", "1", "5", "0.312456", "250"),
+            (
+                "1000PEPEUSDT",
+                "0.0000001",
+                "100",
+                "100",
+                "5",
+                "0.01987654",
+                "250",
+            ),
+        ];
+
+        for (sym, tick_s, step_s, min_q_s, min_n_s, raw_bid_s, slot_s) in cases {
+            let tick_dec = Decimal::from_str(tick_s).unwrap();
+            let step_dec = Decimal::from_str(step_s).unwrap();
+            let min_q_dec = Decimal::from_str(min_q_s).unwrap();
+            let min_n_dec = Decimal::from_str(min_n_s).unwrap();
+            let raw_bid_dec = Decimal::from_str(raw_bid_s).unwrap();
+            let slot_dec = Decimal::from_str(slot_s).unwrap();
+
+            let tick_size = TickSize::from_decimal(tick_dec).unwrap();
+            let lot_size = LotSize::from_decimal(step_dec).unwrap();
+            let min_order_lots = LotQty::from_lots(
+                lot_size
+                    .quantize_steps(min_q_dec, RoundingMode::Exact)
+                    .unwrap(),
+            );
+            let precision = InstrumentPrecision::new(
+                tick_size,
+                lot_size,
+                min_order_lots,
+                None,
+                min_n_dec,
+                None,
+            )
+            .expect("valid InstrumentPrecision");
+            let sym_prec = SymbolPrecision {
+                symbol: sym.to_string(),
+                tick_size: tick_dec.to_f64().unwrap(),
+                qty_step: step_dec.to_f64().unwrap(),
+                min_order_qty: min_q_dec.to_f64().unwrap(),
+                min_notional_value: min_n_dec.to_f64().unwrap(),
+            };
+
+            // Verify floor/ceil tick equivalence (0 tick drift).
+            let exact_floor_tick = precision
+                .quantize_price(raw_bid_dec, RoundingMode::Floor)
+                .unwrap();
+            let f64_floor_px = floor_to_tick(raw_bid_dec.to_f64().unwrap(), sym_prec.tick_size);
+            let f64_floor_tick = precision
+                .quantize_price(
+                    Decimal::from_f64(f64_floor_px).unwrap(),
+                    RoundingMode::NearestEven,
+                )
+                .unwrap();
+            assert_eq!(
+                f64_floor_tick.ticks() - exact_floor_tick.ticks(),
+                0,
+                "{sym}: floor_to_tick drifted from InstrumentPrecision"
+            );
+
+            let exact_ceil_tick = precision
+                .quantize_price(raw_bid_dec, RoundingMode::Ceil)
+                .unwrap();
+            let f64_ceil_px = ceil_to_tick(raw_bid_dec.to_f64().unwrap(), sym_prec.tick_size);
+            let f64_ceil_tick = precision
+                .quantize_price(
+                    Decimal::from_f64(f64_ceil_px).unwrap(),
+                    RoundingMode::NearestEven,
+                )
+                .unwrap();
+            assert_eq!(
+                f64_ceil_tick.ticks() - exact_ceil_tick.ticks(),
+                0,
+                "{sym}: ceil_to_tick drifted from InstrumentPrecision"
+            );
+
+            // Verify quantize_entry_bid matches InstrumentPrecision::quantize_order_by_notional (0 tick & 0 lot drift).
+            let (ref_ticks, ref_lots, _ref_notional) = precision
+                .quantize_order_by_notional(raw_bid_dec, slot_dec, RoundingMode::Floor)
+                .expect("exact notional quantization");
+            let q = quantize_entry_bid(
+                raw_bid_dec.to_f64().unwrap(),
+                slot_dec.to_f64().unwrap(),
+                &sym_prec,
+                0.60,
+            )
+            .expect("f64 quantized entry");
+            let q_ticks = precision
+                .quantize_price(
+                    Decimal::from_f64(q.price).unwrap(),
+                    RoundingMode::NearestEven,
+                )
+                .unwrap();
+            let q_lots = precision
+                .quantize_qty(Decimal::from_f64(q.qty).unwrap(), RoundingMode::NearestEven)
+                .unwrap();
+            assert_eq!(
+                q_ticks.ticks() - ref_ticks.ticks(),
+                0,
+                "{sym}: entry price tick drift"
+            );
+            assert_eq!(
+                q_lots.lots() - ref_lots.lots(),
+                0,
+                "{sym}: entry qty lot drift"
+            );
+        }
     }
 }

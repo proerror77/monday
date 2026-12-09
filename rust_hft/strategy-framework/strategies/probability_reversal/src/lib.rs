@@ -6,7 +6,10 @@ use hft_core::{
 };
 use hft_model_runtime::prediction_probability::{BinaryEpisodeV1, ProbabilityReversalSpecV1};
 use logic::{Outcome, Thresholds};
-use ports::{AccountView, ExecutionEvent, MarketEvent, OrderIntent, Strategy, StrategyContext};
+use ports::{
+    AccountView, ExecutionEvent, LedgerReadView, MarketEvent, OrderIntent, Strategy,
+    StrategyContext,
+};
 use rust_decimal::{prelude::ToPrimitive, Decimal};
 use std::collections::{HashMap, HashSet};
 use thiserror::Error;
@@ -31,15 +34,13 @@ struct Quote {
     observed: Timestamp,
     sequence: u64,
 }
-#[derive(Debug, Clone)]
-struct Pending {
-    symbol: Symbol,
-    side: Side,
-    filled_counted: bool,
-}
-struct PendingIntent {
-    side: Side,
-    queued_client_id: Option<String>,
+#[derive(Debug, Clone, Copy)]
+struct QuoteObservation<'a> {
+    token: &'a Symbol,
+    bid: Decimal,
+    ask: Decimal,
+    observed: Timestamp,
+    sequence: u64,
 }
 pub struct ProbabilityReversalStrategy {
     config: ProbabilityStrategyConfig,
@@ -48,9 +49,8 @@ pub struct ProbabilityReversalStrategy {
     quotes: HashMap<Symbol, Quote>,
     bound_books: HashSet<Symbol>,
     previous: HashMap<usize, f64>,
-    pending: HashMap<Symbol, PendingIntent>,
-    orders: HashMap<OrderId, Pending>,
     retired: HashSet<usize>,
+    counted_entry_orders: HashSet<OrderId>,
     day: Option<u64>,
     daily_entries: u32,
 }
@@ -84,28 +84,38 @@ impl ProbabilityReversalStrategy {
             quotes: HashMap::new(),
             bound_books: HashSet::new(),
             previous: HashMap::new(),
-            pending: HashMap::new(),
-            orders: HashMap::new(),
             retired: HashSet::new(),
+            counted_entry_orders: HashSet::new(),
             day: None,
             daily_entries: 0,
         })
     }
-    fn quantity(account: &AccountView, token: &Symbol) -> Decimal {
-        account
-            .positions
-            .get(token)
-            .map_or(Decimal::ZERO, |p| p.quantity.0)
+    fn position_qty(
+        token: &Symbol,
+        account: &AccountView,
+        ledger: Option<&dyn LedgerReadView>,
+    ) -> Decimal {
+        match ledger {
+            Some(view) => view.position_qty(token),
+            None => account
+                .positions
+                .get(token)
+                .map_or(Decimal::ZERO, |p| p.quantity.0),
+        }
+    }
+    fn has_open_order(token: &Symbol, ledger: Option<&dyn LedgerReadView>) -> bool {
+        ledger.is_some_and(|view| view.has_open_order_for_symbol(token))
     }
     fn intent(
-        &mut self,
+        &self,
         index: usize,
         token: Symbol,
         side: Side,
         price: Decimal,
         quantity: Decimal,
+        ledger: Option<&dyn LedgerReadView>,
     ) -> Vec<OrderIntent> {
-        if quantity <= Decimal::ZERO || self.pending.contains_key(&token) {
+        if quantity <= Decimal::ZERO || Self::has_open_order(&token, ledger) {
             return Vec::new();
         }
         let cap_by_price = self
@@ -120,13 +130,6 @@ impl ProbabilityReversalStrategy {
         if quantity <= Decimal::ZERO {
             return Vec::new();
         }
-        self.pending.insert(
-            token.clone(),
-            PendingIntent {
-                side,
-                queued_client_id: None,
-            },
-        );
         debug_assert!(index < self.config.spec.episodes.len());
         vec![OrderIntent::prediction_market(
             ports::OrderIntentSpec {
@@ -143,67 +146,66 @@ impl ProbabilityReversalStrategy {
     }
     fn quote(
         &mut self,
-        token: &Symbol,
-        bid: Decimal,
-        ask: Decimal,
-        observed: Timestamp,
-        sequence: u64,
+        obs: QuoteObservation<'_>,
         account: &AccountView,
+        ledger: Option<&dyn LedgerReadView>,
     ) -> Vec<OrderIntent> {
-        let Some(&(index, outcome)) = self.tokens.get(token) else {
+        let Some(&(index, outcome)) = self.tokens.get(obs.token) else {
             return Vec::new();
         };
         if self.retired.contains(&index)
             || self
                 .quotes
-                .get(token)
-                .is_some_and(|q| observed <= q.observed || sequence <= q.sequence)
+                .get(obs.token)
+                .is_some_and(|q| obs.observed <= q.observed || obs.sequence <= q.sequence)
         {
             return Vec::new();
         }
         let episode = &self.config.spec.episodes[index];
-        if observed < episode.start_us
-            || observed >= episode.end_us
-            || bid <= Decimal::ZERO
-            || bid >= Decimal::ONE
-            || ask <= Decimal::ZERO
-            || ask >= Decimal::ONE
-            || bid > ask
+        if obs.observed < episode.start_us
+            || obs.observed >= episode.end_us
+            || obs.bid <= Decimal::ZERO
+            || obs.bid >= Decimal::ONE
+            || obs.ask <= Decimal::ZERO
+            || obs.ask >= Decimal::ONE
+            || obs.bid > obs.ask
         {
-            self.quotes.remove(token);
+            self.quotes.remove(obs.token);
             self.previous.remove(&index);
             return Vec::new();
         }
         self.quotes.insert(
-            token.clone(),
+            obs.token.clone(),
             Quote {
-                ask,
-                observed,
-                sequence,
+                ask: obs.ask,
+                observed: obs.observed,
+                sequence: obs.sequence,
             },
         );
-        let day = observed / 86_400_000_000;
+        let day = obs.observed / 86_400_000_000;
         if self.day != Some(day) {
             self.day = Some(day);
             self.daily_entries = 0;
+            self.counted_entry_orders.clear();
         }
-        let probability = ask.to_f64().unwrap_or(f64::NAN);
-        let held = Self::quantity(account, token);
+        let probability = obs.ask.to_f64().unwrap_or(f64::NAN);
+        let held = Self::position_qty(obs.token, account, ledger);
         if held > Decimal::ZERO && self.thresholds.exit(probability) {
             if outcome == Outcome::Up {
                 self.previous.insert(index, probability);
             }
-            return self.intent(index, token.clone(), Side::Sell, bid, held);
+            return self.intent(index, obs.token.clone(), Side::Sell, obs.bid, held, ledger);
         }
         if outcome == Outcome::Down {
             return Vec::new();
         }
         let previous = self.previous.insert(index, probability);
-        let remaining = (episode.end_us - observed) / 1_000_000;
+        let remaining = (episode.end_us - obs.observed) / 1_000_000;
+        let canonical_account = ledger.map_or(account, LedgerReadView::account);
         if remaining < self.config.spec.min_time_remaining_secs
             || remaining > self.config.spec.max_time_remaining_secs
             || self.daily_entries >= self.config.spec.max_daily_trades
-            || account
+            || canonical_account
                 .positions
                 .iter()
                 .filter(|(symbol, p)| {
@@ -221,16 +223,16 @@ impl ProbabilityReversalStrategy {
             Outcome::Up => &episode.up_token,
             Outcome::Down => &episode.down_token,
         });
-        if Self::quantity(account, &selected) > Decimal::ZERO
-            || self.pending.contains_key(&selected)
+        if Self::position_qty(&selected, account, ledger) > Decimal::ZERO
+            || Self::has_open_order(&selected, ledger)
         {
             return Vec::new();
         }
         let Some(selected_quote) = self.quotes.get(&selected).copied() else {
             return Vec::new();
         };
-        if selected_quote.observed > observed
-            || observed - selected_quote.observed > self.config.spec.quote_max_age_us
+        if selected_quote.observed > obs.observed
+            || obs.observed - selected_quote.observed > self.config.spec.quote_max_age_us
         {
             return Vec::new();
         }
@@ -240,19 +242,15 @@ impl ProbabilityReversalStrategy {
             Side::Buy,
             selected_quote.ask,
             logic::entry_quantity(self.config.spec.stake_usd, selected_quote.ask),
+            ledger,
         )
     }
-    fn reset_quotes(&mut self) {
-        self.quotes.clear();
-        self.bound_books.clear();
-        self.previous.clear();
-    }
-    pub fn episodes(&self) -> &[BinaryEpisodeV1] {
-        &self.config.spec.episodes
-    }
-}
-impl Strategy for ProbabilityReversalStrategy {
-    fn on_market_event(&mut self, event: &MarketEvent, account: &AccountView) -> Vec<OrderIntent> {
+    fn handle_market_event(
+        &mut self,
+        event: &MarketEvent,
+        account: &AccountView,
+        ledger: Option<&dyn LedgerReadView>,
+    ) -> Vec<OrderIntent> {
         match event {
             MarketEvent::Snapshot(s) if s.source_venue == Some(VenueId::POLYMARKET) => {
                 let Some(&(index, _)) = self.tokens.get(&s.symbol) else {
@@ -276,12 +274,15 @@ impl Strategy for ProbabilityReversalStrategy {
                     {
                         self.bound_books.insert(s.symbol.clone());
                         self.quote(
-                            &s.symbol,
-                            b.price.0,
-                            a.price.0,
-                            received.as_micros(),
-                            s.sequence,
+                            QuoteObservation {
+                                token: &s.symbol,
+                                bid: b.price.0,
+                                ask: a.price.0,
+                                observed: received.as_micros(),
+                                sequence: s.sequence,
+                            },
                             account,
+                            ledger,
                         )
                     }
                     _ => {
@@ -303,12 +304,15 @@ impl Strategy for ProbabilityReversalStrategy {
                     return Vec::new();
                 };
                 self.quote(
-                    &q.symbol,
-                    q.bid.price.0,
-                    q.ask.price.0,
-                    received.as_micros(),
-                    q.sequence,
+                    QuoteObservation {
+                        token: &q.symbol,
+                        bid: q.bid.price.0,
+                        ask: q.ask.price.0,
+                        observed: received.as_micros(),
+                        sequence: q.sequence,
+                    },
                     account,
+                    ledger,
                 )
             }
             MarketEvent::Disconnect { source_venue, .. }
@@ -319,6 +323,19 @@ impl Strategy for ProbabilityReversalStrategy {
             }
             _ => Vec::new(),
         }
+    }
+    fn reset_quotes(&mut self) {
+        self.quotes.clear();
+        self.bound_books.clear();
+        self.previous.clear();
+    }
+    pub fn episodes(&self) -> &[BinaryEpisodeV1] {
+        &self.config.spec.episodes
+    }
+}
+impl Strategy for ProbabilityReversalStrategy {
+    fn on_market_event(&mut self, event: &MarketEvent, account: &AccountView) -> Vec<OrderIntent> {
+        self.handle_market_event(event, account, None)
     }
     fn on_market_event_with_context(
         &mut self,
@@ -353,118 +370,82 @@ impl Strategy for ProbabilityReversalStrategy {
                 return Vec::new();
             }
             return self.quote(
-                &update.symbol,
-                Decimal::new(bid.raw(), 6),
-                Decimal::new(ask.raw(), 6),
-                received.as_micros(),
-                book.sequence,
+                QuoteObservation {
+                    token: &update.symbol,
+                    bid: Decimal::new(bid.raw(), 6),
+                    ask: Decimal::new(ask.raw(), 6),
+                    observed: received.as_micros(),
+                    sequence: book.sequence,
+                },
                 context.account,
+                context.ledger,
             );
         }
-        self.on_market_event(event, context.account)
+        self.handle_market_event(event, context.account, context.ledger)
     }
     fn on_execution_event(
         &mut self,
-        event: &ExecutionEvent,
-        account: &AccountView,
+        _event: &ExecutionEvent,
+        _account: &AccountView,
     ) -> Vec<OrderIntent> {
+        Vec::new()
+    }
+    fn observe_execution_state_with_ledger(
+        &mut self,
+        event: &ExecutionEvent,
+        ledger: &dyn LedgerReadView,
+    ) {
         match event {
-            ExecutionEvent::OrderNew {
-                order_id,
-                client_order_id,
-                symbol,
-                side,
-                strategy_id,
-                ..
-            } if strategy_id == &self.config.name
-                && self.pending.get(symbol).is_some_and(|pending| {
-                    pending.side == *side
-                        && pending
-                            .queued_client_id
-                            .as_ref()
-                            .is_some_and(|id| client_order_id.as_ref() == Some(id))
-                }) =>
-            {
-                self.orders.entry(order_id.clone()).or_insert(Pending {
-                    symbol: symbol.clone(),
-                    side: *side,
-                    filled_counted: false,
-                });
-            }
             ExecutionEvent::Fill { order_id, .. } => {
-                if let Some(order) = self.orders.get_mut(order_id) {
-                    if order.side == Side::Buy && !order.filled_counted {
-                        self.daily_entries = self.daily_entries.saturating_add(1);
-                        order.filled_counted = true;
-                    }
-                    if order.side == Side::Sell
-                        && Self::quantity(account, &order.symbol) <= Decimal::ZERO
-                    {
-                        if let Some((index, _)) = self.tokens.get(&order.symbol) {
-                            self.retired.insert(*index);
-                        }
+                let Some(order) = ledger.order_info_by_id(order_id) else {
+                    return;
+                };
+                if order.strategy_id != self.config.name
+                    || !order.locally_admitted
+                    || order.client_order_id.is_none()
+                    || !self.tokens.contains_key(order.symbol)
+                {
+                    return;
+                }
+                if order.side == Side::Buy && self.counted_entry_orders.insert(order_id.clone()) {
+                    self.daily_entries = self.daily_entries.saturating_add(1);
+                }
+                if order.side == Side::Sell && ledger.position_qty(order.symbol) <= Decimal::ZERO {
+                    if let Some((index, _)) = self.tokens.get(order.symbol) {
+                        self.retired.insert(*index);
                     }
                 }
             }
-            ExecutionEvent::OrderReject { order_id, .. }
-            | ExecutionEvent::OrderCanceled { order_id, .. }
-            | ExecutionEvent::OrderCompleted { order_id, .. } => {
-                if let Some(order) = self.orders.remove(order_id) {
-                    // Canonical OMS may report completion before the original
-                    // Fill notification. Count the accepted entry exactly once.
-                    if matches!(event, ExecutionEvent::OrderCompleted { total_filled, .. } if total_filled.0 > Decimal::ZERO)
-                        && order.side == Side::Buy
-                        && !order.filled_counted
-                    {
-                        self.daily_entries = self.daily_entries.saturating_add(1);
+            ExecutionEvent::OrderCompleted {
+                order_id,
+                total_filled,
+                ..
+            } => {
+                let Some(order) = ledger.order_info_by_id(order_id) else {
+                    return;
+                };
+                if order.strategy_id != self.config.name
+                    || !order.locally_admitted
+                    || order.client_order_id.is_none()
+                    || !self.tokens.contains_key(order.symbol)
+                {
+                    return;
+                }
+                // Canonical ledger may report completion before the original
+                // Fill notification. Count the accepted entry exactly once.
+                if total_filled.0 > Decimal::ZERO
+                    && order.side == Side::Buy
+                    && self.counted_entry_orders.insert(order_id.clone())
+                {
+                    self.daily_entries = self.daily_entries.saturating_add(1);
+                }
+                if order.side == Side::Sell && ledger.position_qty(order.symbol) <= Decimal::ZERO {
+                    if let Some((index, _)) = self.tokens.get(order.symbol) {
+                        self.retired.insert(*index);
                     }
-                    if matches!(event, ExecutionEvent::OrderCompleted { .. })
-                        && order.side == Side::Sell
-                        && Self::quantity(account, &order.symbol) <= Decimal::ZERO
-                    {
-                        if let Some((index, _)) = self.tokens.get(&order.symbol) {
-                            self.retired.insert(*index);
-                        }
-                    }
-                    self.pending.remove(&order.symbol);
                 }
             }
             _ => {}
-        }
-        Vec::new()
-    }
-    fn observe_execution_state(&mut self, event: &ExecutionEvent, account: &AccountView) {
-        self.on_execution_event(event, account);
-    }
-    fn observe_unsent_intent_rejection(&mut self, client_order_id: &str) {
-        self.pending
-            .retain(|_, pending| pending.queued_client_id.as_deref() != Some(client_order_id));
-    }
-    fn observe_intent_submission(
-        &mut self,
-        intent: &OrderIntent,
-        result: ports::IntentSubmissionResult<'_>,
-    ) {
-        if intent.strategy_id != self.config.name {
-            return;
-        }
-        let Some(pending) = self
-            .pending
-            .get_mut(&intent.symbol)
-            .filter(|p| p.side == intent.side)
-        else {
-            return;
-        };
-        match result {
-            ports::IntentSubmissionResult::Enqueued { client_order_id } => {
-                if pending.queued_client_id.is_none() {
-                    pending.queued_client_id = Some(client_order_id.into());
-                }
-            }
-            ports::IntentSubmissionResult::NotSubmitted if pending.queued_client_id.is_none() => {
-                self.pending.remove(&intent.symbol);
-            }
-            ports::IntentSubmissionResult::NotSubmitted => {}
         }
     }
     fn name(&self) -> &str {

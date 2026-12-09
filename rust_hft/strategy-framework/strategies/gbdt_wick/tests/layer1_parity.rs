@@ -12,7 +12,9 @@ use strategy_gbdt_wick::config::{
 };
 use strategy_gbdt_wick::engine::{GbdtWickCore, WickAction};
 use strategy_gbdt_wick::features::compute_features_and_breaker;
-use strategy_gbdt_wick::ring_buffer::{MultiSymbolBarRing, OhlcvBar, MINUTE_MS, WARMUP_BARS_REQUIRED};
+use strategy_gbdt_wick::ring_buffer::{
+    MultiSymbolBarRing, OhlcvBar, MINUTE_MS, WARMUP_BARS_REQUIRED,
+};
 use strategy_gbdt_wick::rolling_quantile::RollingQuantileGate;
 
 const EXPECTED_MODEL_SHA256: &str =
@@ -56,13 +58,13 @@ fn load_frozen_model_json() -> String {
         std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR set by cargo test"),
     )
     .join("..")
-        .join("..")
-        .join("..")
-        .join("shared")
-        .join("model-runtime")
-        .join("tests")
-        .join("fixtures")
-        .join("strategy_b_gbdt_v2.json.gz");
+    .join("..")
+    .join("..")
+    .join("shared")
+    .join("model-runtime")
+    .join("tests")
+    .join("fixtures")
+    .join("strategy_b_gbdt_v2.json.gz");
     let file = File::open(&path).expect("open strategy_b_gbdt_v2.json.gz");
     let mut decoder = GzDecoder::new(file);
     let mut raw = String::new();
@@ -78,8 +80,8 @@ fn load_layer1_fixtures() -> Layer1FixtureFile {
         std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR set by cargo test"),
     )
     .join("tests")
-        .join("fixtures")
-        .join("strategy_b_v2_layer1_golden_fixtures.json.gz");
+    .join("fixtures")
+    .join("strategy_b_v2_layer1_golden_fixtures.json.gz");
     let gz_bytes = std::fs::read(&path).expect("read layer1 golden fixtures gz");
     assert_eq!(sha256_hex(&gz_bytes), EXPECTED_LAYER1_GZ_SHA256);
 
@@ -211,7 +213,10 @@ fn frozen_model_rolling_q50_seed_matches_numpy_median() {
 
 #[test]
 fn each_cb_moderate_60m_condition_triggers_independently() {
-    let symbols: Vec<String> = ESTABLISHED_ALL_36.iter().map(|s| (*s).to_string()).collect();
+    let symbols: Vec<String> = ESTABLISHED_ALL_36
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
     let base_ts = 1_765_152_000_000_i64;
 
     let build_flat_ring = || {
@@ -238,7 +243,8 @@ fn each_cb_moderate_60m_condition_triggers_independently() {
     };
 
     // Baseline flat market: CB must NOT trigger.
-    let (_, cb_flat) = compute_features_and_breaker(&build_flat_ring(), 200.0, base_ts).expect("cb");
+    let (_, cb_flat) =
+        compute_features_and_breaker(&build_flat_ring(), 200.0, base_ts).expect("cb");
     assert!(!cb_flat.triggered);
 
     // Condition 1: recent_wicks_15m >= 8

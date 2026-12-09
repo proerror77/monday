@@ -1984,7 +1984,7 @@ async fn power_prob_partial_fill_and_burst_delayed_sl_ioc_full_e2e() {
         "no reservations pinned in awaiting_final_readback"
     );
 
-    // 8. Verify GbdtWickCore has zero leaked open_positions and exact_open_qty == 0,
+    // 8. Verify GbdtWickCore has zero leaked open_positions and AccountLedger position == 0,
     //    then push one fresh minute bar and confirm BTCUSDT arms a brand-new PostOnly entry bid!
     {
         let strat = engine
@@ -1998,7 +1998,10 @@ async fn power_prob_partial_fill_and_burst_delayed_sl_ioc_full_e2e() {
             0,
             "GbdtWickCore must have zero leaked open_positions"
         );
-        assert_eq!(strat.exact_open_qty(0), Decimal::ZERO);
+        assert!(engine
+            .ledger_view()
+            .position(&Symbol::new("BTCUSDT"))
+            .is_none());
         assert_eq!(strat.core().armed_bid_count(), 0);
         assert_eq!(strat.core().canceling_bid_count(), 0);
         assert!(!strat.core().is_daily_kill_halted());
