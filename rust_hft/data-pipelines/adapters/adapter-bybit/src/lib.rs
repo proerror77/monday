@@ -824,30 +824,37 @@ fn convert_message_with_options(
     } else if topic.starts_with("publicTrade.") {
         let trades: Vec<PublicTradeData> = serde_json::from_value(data)
             .map_err(|error| HftError::Serialization(error.to_string()))?;
-        trades
-            .into_iter()
-            .map(|trade| {
-                Ok(MarketEvent::Trade(Trade {
-                    symbol: Symbol::from(trade.s),
-                    timestamp: trade.timestamp.saturating_mul(1000),
-                    price: Price::from_str(&trade.p).map_err(|error| {
-                        HftError::Parse(format!("Bybit trade price {}: {error}", trade.p))
-                    })?,
-                    quantity: Quantity::from_str(&trade.v).map_err(|error| {
-                        HftError::Parse(format!("Bybit trade volume {}: {error}", trade.v))
-                    })?,
-                    side: if trade.side.eq_ignore_ascii_case("Buy") {
-                        hft_core::Side::Buy
-                    } else {
-                        hft_core::Side::Sell
-                    },
-                    trade_id: trade.i,
-                    source_venue: Some(venue_id),
-                    timestamps: Default::default(),
-                    aggregate: None,
-                }))
-            })
-            .collect()
+        let mut events = Vec::with_capacity(trades.len());
+        for trade in trades {
+            let price = parse_decimal_field("trade price", &trade.p)?;
+            let quantity = parse_decimal_field("trade volume", &trade.v)?;
+            if price <= Decimal::ZERO || quantity <= Decimal::ZERO {
+                warn!(
+                    symbol = %trade.s,
+                    price = %price,
+                    quantity = %quantity,
+                    trade_id = %trade.i,
+                    "dropping dirty Bybit trade print"
+                );
+                continue;
+            }
+            events.push(MarketEvent::Trade(Trade {
+                symbol: Symbol::from(trade.s),
+                timestamp: trade.timestamp.saturating_mul(1000),
+                price: Price(price),
+                quantity: Quantity(quantity),
+                side: if trade.side.eq_ignore_ascii_case("Buy") {
+                    hft_core::Side::Buy
+                } else {
+                    hft_core::Side::Sell
+                },
+                trade_id: trade.i,
+                source_venue: Some(venue_id),
+                timestamps: Default::default(),
+                aggregate: None,
+            }));
+        }
+        Ok(events)
     } else if let Some(rest) = topic.strip_prefix("kline.") {
         let symbol_name = rest
             .split_once('.')
@@ -2613,5 +2620,59 @@ mod tests {
         );
         drop(rx);
         server.join().expect("mock ws server finished cleanly");
+    }
+
+    #[test]
+    fn dirty_trades_are_filtered_and_dirty_book_levels_fail_closed() {
+        let mut last_update_ids = HashMap::new();
+        let mixed_trades = r#"{
+            "topic": "publicTrade.BTCUSDT",
+            "type": "snapshot",
+            "ts": 1000,
+            "data": [
+                {"T": 1000, "s": "BTCUSDT", "S": "Buy", "v": "0.5", "p": "0", "i": "bad-zero-px"},
+                {"T": 1001, "s": "BTCUSDT", "S": "Buy", "v": "0.5", "p": "-10.0", "i": "bad-neg-px"},
+                {"T": 1002, "s": "BTCUSDT", "S": "Sell", "v": "0", "p": "100.5", "i": "bad-zero-qty"},
+                {"T": 1003, "s": "BTCUSDT", "S": "Sell", "v": "-1.0", "p": "100.5", "i": "bad-neg-qty"},
+                {"T": 1004, "s": "BTCUSDT", "S": "Buy", "v": "0.25", "p": "100.5", "i": "valid-1"}
+            ]
+        }"#;
+        let msg: BybitWsMsg = parse_json(mixed_trades).unwrap();
+        let events =
+            convert_message_with_options(msg, &mut last_update_ids, false, VenueId::BYBIT_LINEAR)
+                .expect("dirty prints should be filtered without failing the frame");
+        assert_eq!(events.len(), 1);
+        let MarketEvent::Trade(trade) = &events[0] else {
+            panic!("expected valid trade event");
+        };
+        assert_eq!(trade.trade_id, "valid-1");
+        assert_eq!(trade.price, Price::from_str("100.5").unwrap());
+        assert_eq!(trade.quantity, Quantity::from_str("0.25").unwrap());
+
+        let zero_price_book = r#"{
+            "topic": "orderbook.50.BTCUSDT",
+            "type": "snapshot",
+            "ts": 1000,
+            "data": {"s": "BTCUSDT", "b": [["0", "1.0"]], "a": [["101.0", "1.0"]], "u": 1, "seq": 10}
+        }"#;
+        let msg: BybitWsMsg = parse_json(zero_price_book).unwrap();
+        assert!(
+            convert_message_with_options(msg, &mut last_update_ids, false, VenueId::BYBIT_LINEAR)
+                .is_err(),
+            "zero-price book level must fail closed"
+        );
+
+        let neg_qty_book = r#"{
+            "topic": "orderbook.50.BTCUSDT",
+            "type": "snapshot",
+            "ts": 1000,
+            "data": {"s": "BTCUSDT", "b": [["100.0", "-1.0"]], "a": [["101.0", "1.0"]], "u": 1, "seq": 10}
+        }"#;
+        let msg: BybitWsMsg = parse_json(neg_qty_book).unwrap();
+        assert!(
+            convert_message_with_options(msg, &mut last_update_ids, false, VenueId::BYBIT_LINEAR)
+                .is_err(),
+            "negative-quantity book level must fail closed"
+        );
     }
 }

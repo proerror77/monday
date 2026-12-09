@@ -361,19 +361,19 @@ impl Strategy for ProbabilityReversalStrategy {
             if book
                 .bid_quantities
                 .first()
-                .is_none_or(|q| *q <= hft_core::FixedQuantity::ZERO)
+                .is_none_or(|q| *q <= Quantity::zero())
                 || book
                     .ask_quantities
                     .first()
-                    .is_none_or(|q| *q <= hft_core::FixedQuantity::ZERO)
+                    .is_none_or(|q| *q <= Quantity::zero())
             {
                 return Vec::new();
             }
             return self.quote(
                 QuoteObservation {
                     token: &update.symbol,
-                    bid: Decimal::new(bid.raw(), 6),
-                    ask: Decimal::new(ask.raw(), 6),
+                    bid: bid.0,
+                    ask: ask.0,
                     observed: received.as_micros(),
                     sequence: book.sequence,
                 },

@@ -244,8 +244,8 @@ fn arrival_quote_binds_ioc_to_the_sequenced_venue_without_replacing_its_limit() 
     intent.target_venue = None;
     let protection_limit = intent.price;
     let symbol = intent.symbol.clone();
-    let bid_prices = [hft_core::FixedPrice::from_f64(100.0)];
-    let ask_prices = [hft_core::FixedPrice::from_f64(101.0)];
+    let bid_prices = [Price::from_f64(100.0).unwrap()];
+    let ask_prices = [Price::from_f64(101.0).unwrap()];
     let book = ports::L2BookView {
         symbol: &symbol,
         venue: VenueId::BINANCE,
@@ -292,18 +292,10 @@ fn prediction_arrival_requires_exact_target_and_fresh_local_receipt() {
         None
     );
     let mut book = TopNSnapshot::new(intent.symbol.clone(), 1);
-    book.bid_prices
-        .push(hft_core::FixedPrice::from(Price(Decimal::new(18, 2))));
-    book.ask_prices
-        .push(hft_core::FixedPrice::from(Price(Decimal::new(20, 2))));
-    book.bid_quantities
-        .push(hft_core::FixedQuantity::from(hft_core::Quantity(
-            Decimal::ONE,
-        )));
-    book.ask_quantities
-        .push(hft_core::FixedQuantity::from(hft_core::Quantity(
-            Decimal::ONE,
-        )));
+    book.bid_prices.push(Price(Decimal::new(18, 2)));
+    book.ask_prices.push(Price(Decimal::new(20, 2)));
+    book.bid_quantities.push(hft_core::Quantity(Decimal::ONE));
+    book.ask_quantities.push(hft_core::Quantity(Decimal::ONE));
     book.local_receive = Some(hft_core::LocalReceiveTimestamp::new(90));
     market.orderbooks.insert(
         VenueSymbol::new(VenueId::BYBIT, intent.symbol.clone()),

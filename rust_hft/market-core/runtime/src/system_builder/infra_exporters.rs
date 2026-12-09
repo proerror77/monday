@@ -17,8 +17,8 @@ mod redis_export {
         // 計算中間價格
         fn calculate_mid_price(orderbook: &TopNSnapshot) -> Option<f64> {
             if !orderbook.bid_prices.is_empty() && !orderbook.ask_prices.is_empty() {
-                let best_bid = orderbook.bid_prices[0].to_f64();
-                let best_ask = orderbook.ask_prices[0].to_f64();
+                let best_bid = orderbook.bid_prices[0].to_f64()?;
+                let best_ask = orderbook.ask_prices[0].to_f64()?;
                 Some((best_bid + best_ask) / 2.0)
             } else {
                 None
@@ -27,8 +27,8 @@ mod redis_export {
         // 計算價差
         fn calculate_spread(orderbook: &TopNSnapshot) -> Option<f64> {
             if !orderbook.bid_prices.is_empty() && !orderbook.ask_prices.is_empty() {
-                let best_bid = orderbook.bid_prices[0].to_f64();
-                let best_ask = orderbook.ask_prices[0].to_f64();
+                let best_bid = orderbook.bid_prices[0].to_f64()?;
+                let best_ask = orderbook.ask_prices[0].to_f64()?;
                 Some(best_ask - best_bid)
             } else {
                 None
@@ -237,8 +237,8 @@ mod clickhouse_export {
                             venue: venue.clone(),
                             side: "bid".into(),
                             level: 0,
-                            price: orderbook.bid_prices[0].to_f64(),
-                            quantity: orderbook.bid_quantities[0].to_f64(),
+                            price: orderbook.bid_prices[0].to_f64().unwrap_or(0.0),
+                            quantity: orderbook.bid_quantities[0].to_f64().unwrap_or(0.0),
                         });
                     }
                     if !orderbook.ask_prices.is_empty() {
@@ -248,8 +248,8 @@ mod clickhouse_export {
                             venue: venue.clone(),
                             side: "ask".into(),
                             level: 0,
-                            price: orderbook.ask_prices[0].to_f64(),
-                            quantity: orderbook.ask_quantities[0].to_f64(),
+                            price: orderbook.ask_prices[0].to_f64().unwrap_or(0.0),
+                            quantity: orderbook.ask_quantities[0].to_f64().unwrap_or(0.0),
                         });
                     }
                 }
@@ -303,18 +303,18 @@ mod clickhouse_export {
                     let mut bid_qty_l5 = 0.0;
                     let mut ask_qty_l5 = 0.0;
                     if !ob.bid_prices.is_empty() {
-                        bid_px = ob.bid_prices[0].to_f64();
-                        bid_qty = ob.bid_quantities[0].to_f64();
+                        bid_px = ob.bid_prices[0].to_f64().unwrap_or(0.0);
+                        bid_qty = ob.bid_quantities[0].to_f64().unwrap_or(0.0);
                     }
                     if !ob.ask_prices.is_empty() {
-                        ask_px = ob.ask_prices[0].to_f64();
-                        ask_qty = ob.ask_quantities[0].to_f64();
+                        ask_px = ob.ask_prices[0].to_f64().unwrap_or(0.0);
+                        ask_qty = ob.ask_quantities[0].to_f64().unwrap_or(0.0);
                     }
                     for i in 0..ob.bid_prices.len().min(5) {
-                        bid_qty_l5 += ob.bid_quantities[i].to_f64();
+                        bid_qty_l5 += ob.bid_quantities[i].to_f64().unwrap_or(0.0);
                     }
                     for i in 0..ob.ask_prices.len().min(5) {
-                        ask_qty_l5 += ob.ask_quantities[i].to_f64();
+                        ask_qty_l5 += ob.ask_quantities[i].to_f64().unwrap_or(0.0);
                     }
                     let mid = if bid_px > 0.0 && ask_px > 0.0 {
                         (bid_px + ask_px) / 2.0

@@ -917,8 +917,8 @@ fn compute_fee_usd(notional: Decimal, fee_bps: Decimal) -> Decimal {
 
 fn bbo_prices(view: &MarketView, venue: VenueId, symbol: &Symbol) -> Option<(Price, Price)> {
     let book = view.get_orderbook(&VenueSymbol::new(venue, symbol.clone()))?;
-    let bid = book.bid_prices.first().copied().map(Price::from)?;
-    let ask = book.ask_prices.first().copied().map(Price::from)?;
+    let bid = book.bid_prices.first().copied()?;
+    let ask = book.ask_prices.first().copied()?;
     if bid.0 <= Decimal::ZERO || ask.0 <= Decimal::ZERO || bid.0 >= ask.0 {
         return None;
     }
@@ -1406,10 +1406,10 @@ impl SimulatedExecutionClient {
             .ok_or_else(|| {
                 HftError::Execution("paper execution requires a fresh valid observed book".into())
             })?;
-        let arrival_price = Some(Price::from(match intent.side {
+        let arrival_price = Some(match intent.side {
             hft_core::Side::Buy => book.ask_prices[0],
             hft_core::Side::Sell => book.bid_prices[0],
-        }));
+        });
         let ordinal = self.id_counter.fetch_add(1, Ordering::Relaxed);
         let id = OrderId(format!("sim_{}_{}", self.venue.as_str(), ordinal));
         let trade_through_mode = self.trade_through.is_some();
@@ -1720,13 +1720,13 @@ mod tests {
         book.sequence = sequence;
         book.generation = 1;
         book.local_receive = Some(hft_core::LocalReceiveTimestamp::new(received_at));
-        book.bid_prices.push(Price(Decimal::from(99)).into());
-        book.bid_quantities.push(Quantity(Decimal::from(10)).into());
-        book.ask_prices.push(Price(Decimal::from(101)).into());
+        book.bid_prices.push(Price(Decimal::from(99)));
+        book.bid_quantities.push(Quantity(Decimal::from(10)));
+        book.ask_prices.push(Price(Decimal::from(101)));
         book.ask_quantities
-            .push(Quantity(Decimal::from(ask_quantity)).into());
-        book.ask_prices.push(Price(Decimal::from(102)).into());
-        book.ask_quantities.push(Quantity(Decimal::from(2)).into());
+            .push(Quantity(Decimal::from(ask_quantity)));
+        book.ask_prices.push(Price(Decimal::from(102)));
+        book.ask_quantities.push(Quantity(Decimal::from(2)));
         MarketView {
             orderbooks: [(VenueSymbol::new(VenueId::MOCK, symbol), Arc::new(book))]
                 .into_iter()
@@ -2210,10 +2210,10 @@ mod tests {
         book.sequence = sequence;
         book.generation = 1;
         book.local_receive = Some(hft_core::LocalReceiveTimestamp::new(received_at));
-        book.bid_prices.push(Price(Decimal::from(bid)).into());
-        book.bid_quantities.push(Quantity(Decimal::from(10)).into());
-        book.ask_prices.push(Price(Decimal::from(ask)).into());
-        book.ask_quantities.push(Quantity(Decimal::from(10)).into());
+        book.bid_prices.push(Price(Decimal::from(bid)));
+        book.bid_quantities.push(Quantity(Decimal::from(10)));
+        book.ask_prices.push(Price(Decimal::from(ask)));
+        book.ask_quantities.push(Quantity(Decimal::from(10)));
         MarketView {
             orderbooks: [(
                 VenueSymbol::new(VenueId::BYBIT_LINEAR, symbol),

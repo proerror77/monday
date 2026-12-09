@@ -1,326 +1,12 @@
 //! 市場數據聚合：TopN SoA + BarBuilder + 多交易所 Joiner
+use crate::canonical_book::CanonicalDepthBook;
+pub use crate::top_n_snapshot::TopNSnapshot;
 use hft_core::latency::LatencyStage;
 use hft_core::*;
 use ports::*;
-use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 use rustc_hash::{FxHashMap, FxHashSet};
-use smallvec::SmallVec;
-use std::collections::BTreeMap;
 use std::sync::Arc;
-
-const INLINE_BOOK_LEVELS: usize = 16;
-
-/// TopN 深度快照 - 使用 SoA (Structure of Arrays) 提升性能
-/// 内部使用定点存储，边缘转换 Decimal
-#[derive(Debug, Clone)]
-pub struct TopNSnapshot {
-    pub symbol: Symbol,
-    pub timestamp: Timestamp,
-    /// Actual local receipt of the book/BBO used for this snapshot, not publication time.
-    pub local_receive: Option<LocalReceiveTimestamp>,
-    pub sequence: u64,
-    /// Canonical reconstruction identity, stable across ordinary updates and
-    /// snapshots. Zero is reserved for standalone, unbound snapshots.
-    pub generation: u64,
-
-    // SoA 定点存储: 提升 SIMD/缓存性能，避免 Decimal 开销
-    pub bid_prices: SmallVec<[FixedPrice; INLINE_BOOK_LEVELS]>,
-    pub bid_quantities: SmallVec<[FixedQuantity; INLINE_BOOK_LEVELS]>,
-    pub ask_prices: SmallVec<[FixedPrice; INLINE_BOOK_LEVELS]>,
-    pub ask_quantities: SmallVec<[FixedQuantity; INLINE_BOOK_LEVELS]>,
-    top_n: usize,
-}
-
-impl TopNSnapshot {
-    pub fn new(symbol: Symbol, top_n: usize) -> Self {
-        Self {
-            symbol,
-            timestamp: 0,
-            local_receive: None,
-            sequence: 0,
-            generation: 0,
-            bid_prices: SmallVec::with_capacity(top_n),
-            bid_quantities: SmallVec::with_capacity(top_n),
-            ask_prices: SmallVec::with_capacity(top_n),
-            ask_quantities: SmallVec::with_capacity(top_n),
-            top_n,
-        }
-    }
-
-    pub fn update_from_snapshot(&mut self, snapshot: &MarketSnapshot) {
-        self.timestamp = snapshot.timestamp;
-        self.local_receive = snapshot.timestamps.local_receive;
-        self.sequence = snapshot.sequence;
-
-        // 清空並重新填充
-        self.bid_prices.clear();
-        self.bid_quantities.clear();
-        self.ask_prices.clear();
-        self.ask_quantities.clear();
-
-        // 填充 bids (已按價格降序排列) - 边界转换 Decimal -> FixedPoint
-        for level in snapshot.bids.iter().take(self.top_n) {
-            self.bid_prices.push(level.price.into());
-            self.bid_quantities.push(level.quantity.into());
-        }
-
-        // 填充 asks (已按價格升序排列) - 边界转换 Decimal -> FixedPoint
-        for level in snapshot.asks.iter().take(self.top_n) {
-            self.ask_prices.push(level.price.into());
-            self.ask_quantities.push(level.quantity.into());
-        }
-    }
-
-    pub fn apply_update(&mut self, update: &BookUpdate) {
-        self.timestamp = update.timestamp;
-        self.local_receive = update.timestamps.local_receive;
-        self.sequence = update.sequence;
-        for level in &update.bids {
-            Self::apply_level(
-                &mut self.bid_prices,
-                &mut self.bid_quantities,
-                level,
-                self.top_n,
-                true,
-            );
-        }
-        for level in &update.asks {
-            Self::apply_level(
-                &mut self.ask_prices,
-                &mut self.ask_quantities,
-                level,
-                self.top_n,
-                false,
-            );
-        }
-    }
-
-    #[inline]
-    fn apply_level(
-        prices: &mut SmallVec<[FixedPrice; INLINE_BOOK_LEVELS]>,
-        quantities: &mut SmallVec<[FixedQuantity; INLINE_BOOK_LEVELS]>,
-        level: &BookLevel,
-        top_n: usize,
-        descending: bool,
-    ) {
-        let price = FixedPrice::from(level.price);
-        let quantity = FixedQuantity::from(level.quantity);
-        if let Some(index) = prices.iter().position(|candidate| *candidate == price) {
-            if quantity <= FixedQuantity::ZERO {
-                prices.remove(index);
-                quantities.remove(index);
-            } else {
-                quantities[index] = quantity;
-            }
-            return;
-        }
-
-        if quantity <= FixedQuantity::ZERO {
-            return;
-        }
-
-        let index = prices
-            .iter()
-            .position(|candidate| {
-                if descending {
-                    *candidate < price
-                } else {
-                    *candidate > price
-                }
-            })
-            .unwrap_or(prices.len());
-        if index >= top_n {
-            return;
-        }
-        prices.insert(index, price);
-        quantities.insert(index, quantity);
-        if prices.len() > top_n {
-            prices.truncate(top_n);
-            quantities.truncate(top_n);
-        }
-    }
-
-    /// Returns `true` when both sides are present and `best_bid > best_ask`.
-    #[inline]
-    pub fn is_crossed(&self) -> bool {
-        !self.bid_prices.is_empty()
-            && !self.ask_prices.is_empty()
-            && self.bid_prices[0] > self.ask_prices[0]
-    }
-
-    /// 获取中间价 (边界方法：转换回 Decimal 供系统边界使用)
-    pub fn get_mid_price(&self) -> Option<Price> {
-        // 使用定点快速计算后转换
-        let fixed_mid = self.get_mid_price_fast()?;
-        Some(fixed_mid.into())
-    }
-
-    /// 高性能中间价计算 (热路径优化版本) - 直接使用定点数据
-    #[inline]
-    pub fn get_mid_price_fast(&self) -> Option<FixedPrice> {
-        if self.bid_prices.is_empty() || self.ask_prices.is_empty() {
-            return None;
-        }
-
-        let best_bid = self.bid_prices[0];
-        let best_ask = self.ask_prices[0];
-
-        Some(FixedPrice::mid(best_bid, best_ask))
-    }
-
-    /// 获取价差基点 (边界方法：转换回 Decimal 供系统边界使用)
-    pub fn get_spread_bps(&self) -> Option<Bps> {
-        // 使用定点快速计算后转换
-        let fixed_bps = self.get_spread_bps_fast()?;
-        Some(fixed_bps.into())
-    }
-
-    /// 高性能价差计算 (热路径优化版本) - 直接使用定点数据
-    #[inline]
-    pub fn get_spread_bps_fast(&self) -> Option<FixedBps> {
-        if self.bid_prices.is_empty() || self.ask_prices.is_empty() {
-            return None;
-        }
-
-        let best_bid = self.bid_prices[0];
-        let best_ask = self.ask_prices[0];
-
-        if best_bid == FixedPrice::ZERO {
-            return None;
-        }
-
-        Some(FixedPrice::spread_bps(best_bid, best_ask))
-    }
-}
-
-/// Mutable full-depth reconstruction state. Readers never observe this structure directly;
-/// each accepted update publishes a compact immutable `TopNSnapshot`.
-#[derive(Debug)]
-struct CanonicalDepthBook {
-    symbol: Symbol,
-    timestamp: Timestamp,
-    local_receive: Option<LocalReceiveTimestamp>,
-    sequence: u64,
-    generation: u64,
-    bids: BTreeMap<FixedPrice, FixedQuantity>,
-    asks: BTreeMap<FixedPrice, FixedQuantity>,
-}
-
-impl CanonicalDepthBook {
-    fn from_snapshot(snapshot: &MarketSnapshot, generation: u64) -> Self {
-        let mut book = Self {
-            symbol: snapshot.symbol.clone(),
-            timestamp: snapshot.timestamp,
-            local_receive: snapshot.timestamps.local_receive,
-            sequence: snapshot.sequence,
-            generation,
-            bids: BTreeMap::new(),
-            asks: BTreeMap::new(),
-        };
-        for level in &snapshot.bids {
-            Self::apply_level(&mut book.bids, level);
-        }
-        for level in &snapshot.asks {
-            Self::apply_level(&mut book.asks, level);
-        }
-        book
-    }
-
-    fn apply_update(&mut self, update: &BookUpdate) {
-        self.timestamp = update.timestamp;
-        self.local_receive = update.timestamps.local_receive;
-        self.sequence = update.sequence;
-        for level in &update.bids {
-            Self::apply_level(&mut self.bids, level);
-        }
-        for level in &update.asks {
-            Self::apply_level(&mut self.asks, level);
-        }
-    }
-
-    #[inline]
-    fn apply_level(side: &mut BTreeMap<FixedPrice, FixedQuantity>, level: &BookLevel) {
-        let price = FixedPrice::from(level.price);
-        let quantity = FixedQuantity::from(level.quantity);
-        if quantity <= FixedQuantity::ZERO {
-            side.remove(&price);
-        } else {
-            side.insert(price, quantity);
-        }
-    }
-
-    #[inline]
-    fn is_crossed(&self) -> bool {
-        matches!(
-            (self.bids.keys().next_back(), self.asks.keys().next()),
-            (Some(best_bid), Some(best_ask)) if best_bid > best_ask
-        )
-    }
-
-    fn top_n(&self, levels: usize) -> TopNSnapshot {
-        let mut snapshot = TopNSnapshot::new(self.symbol.clone(), levels);
-        snapshot.timestamp = self.timestamp;
-        snapshot.local_receive = self.local_receive;
-        snapshot.sequence = self.sequence;
-        snapshot.generation = self.generation;
-        for (&price, &quantity) in self.bids.iter().rev().take(levels) {
-            snapshot.bid_prices.push(price);
-            snapshot.bid_quantities.push(quantity);
-        }
-        for (&price, &quantity) in self.asks.iter().take(levels) {
-            snapshot.ask_prices.push(price);
-            snapshot.ask_quantities.push(quantity);
-        }
-        snapshot
-    }
-
-    /// Publish a real-time BBO over a slower depth image without mutating reconstructed L2.
-    /// Levels that contradict the newer BBO are filtered until the depth stream catches up.
-    fn top_n_with_quote(&self, levels: usize, quote: &TopOfBook) -> TopNSnapshot {
-        let mut snapshot = TopNSnapshot::new(self.symbol.clone(), levels);
-        snapshot.timestamp = quote.timestamp;
-        snapshot.local_receive = quote.timestamps.local_receive;
-        snapshot.sequence = quote.sequence;
-
-        let bid_price = FixedPrice::from(quote.bid.price);
-        let bid_quantity = FixedQuantity::from(quote.bid.quantity);
-        let ask_price = FixedPrice::from(quote.ask.price);
-        let ask_quantity = FixedQuantity::from(quote.ask.quantity);
-
-        if levels > 0 && bid_quantity > FixedQuantity::ZERO {
-            snapshot.bid_prices.push(bid_price);
-            snapshot.bid_quantities.push(bid_quantity);
-        }
-        for (&price, &quantity) in self.bids.iter().rev() {
-            if snapshot.bid_prices.len() >= levels {
-                break;
-            }
-            if price >= bid_price {
-                continue;
-            }
-            snapshot.bid_prices.push(price);
-            snapshot.bid_quantities.push(quantity);
-        }
-
-        if levels > 0 && ask_quantity > FixedQuantity::ZERO {
-            snapshot.ask_prices.push(ask_price);
-            snapshot.ask_quantities.push(ask_quantity);
-        }
-        for (&price, &quantity) in &self.asks {
-            if snapshot.ask_prices.len() >= levels {
-                break;
-            }
-            if price <= ask_price {
-                continue;
-            }
-            snapshot.ask_prices.push(price);
-            snapshot.ask_quantities.push(quantity);
-        }
-
-        snapshot
-    }
-}
 
 /// K線建構器 - O(1) 累計
 pub use ports::TradeStreamMode as TradeBarMode;
@@ -360,6 +46,9 @@ impl BarBuilder {
     }
 
     pub fn add_trade(&mut self, trade: &Trade) {
+        if trade.price.0 <= Decimal::ZERO || trade.quantity.0 <= Decimal::ZERO {
+            return;
+        }
         // 設置來源交易所（Phase 1 重構：顯式 venue 語義）
         if self.source_venue.is_none() {
             self.source_venue = trade.source_venue;
@@ -453,7 +142,7 @@ impl CrossExchangeJoiner {
         self.exchanges.insert(exchange, snapshot);
     }
 
-    /// 檢查是否有套利機會（簡單版本：最佳買價 vs 最佳賣價）
+    /// 檢查是否有套利機會（精確 Decimal 比較，無 6-dp 截斷）
     pub fn check_arbitrage_opportunity(
         &self,
         min_spread_bps: Decimal,
@@ -462,119 +151,77 @@ impl CrossExchangeJoiner {
             return None;
         }
 
-        let mut best_bid = (FixedPrice::ZERO.raw(), VenueId::BINANCE); // 默認值，實際會被覆蓋
-        let mut best_ask = (FixedPrice::from_f64(f64::MAX).raw(), VenueId::BINANCE); // 默認值，實際會被覆蓋
+        let mut best_bid: Option<(Price, VenueId)> = None;
+        let mut best_ask: Option<(Price, VenueId)> = None;
 
         for (&exchange, snapshot) in &self.exchanges {
-            if !snapshot.bid_prices.is_empty() && snapshot.bid_prices[0].raw() > best_bid.0 {
-                best_bid = (snapshot.bid_prices[0].raw(), exchange);
+            if let Some(&bid_price) = snapshot.bid_prices.first() {
+                if bid_price.0 > Decimal::ZERO
+                    && best_bid.is_none_or(|(current, _)| bid_price > current)
+                {
+                    best_bid = Some((bid_price, exchange));
+                }
             }
 
-            if !snapshot.ask_prices.is_empty() && snapshot.ask_prices[0].raw() < best_ask.0 {
-                best_ask = (snapshot.ask_prices[0].raw(), exchange);
-            }
-        }
-
-        if best_bid.1 != best_ask.1 && best_bid.0 > best_ask.0 {
-            let best_bid_fixed = FixedPrice::from_f64(best_bid.0 as f64 / 1_000_000.0);
-            let best_ask_fixed = FixedPrice::from_f64(best_ask.0 as f64 / 1_000_000.0);
-            let spread_bps_fixed = FixedPrice::spread_bps(best_bid_fixed, best_ask_fixed);
-
-            let min_spread_bps_fixed = FixedBps::from_f64(min_spread_bps.to_f64().unwrap_or(0.0));
-            if spread_bps_fixed.raw() >= min_spread_bps_fixed.raw() {
-                // 計算最大可交易數量 (取兩邊最小值) - 转换为 Decimal 供边界使用
-                let bid_qty = self.exchanges[&best_bid.1]
-                    .bid_quantities
-                    .first()
-                    .copied()
-                    .unwrap_or(FixedQuantity::ZERO);
-                let ask_qty = self.exchanges[&best_ask.1]
-                    .ask_quantities
-                    .first()
-                    .copied()
-                    .unwrap_or(FixedQuantity::ZERO);
-                let max_qty = if bid_qty.raw() < ask_qty.raw() {
-                    bid_qty
-                } else {
-                    ask_qty
-                };
-
-                return Some(ArbitrageOpportunity {
-                    symbol: self.symbol.clone(),
-                    bid_venue: best_bid.1,
-                    ask_venue: best_ask.1,
-                    spread_bps: spread_bps_fixed.into(),
-                    max_quantity: max_qty.into(),
-                    timestamp: self.last_update,
-                });
+            if let Some(&ask_price) = snapshot.ask_prices.first() {
+                if ask_price.0 > Decimal::ZERO
+                    && best_ask.is_none_or(|(current, _)| ask_price < current)
+                {
+                    best_ask = Some((ask_price, exchange));
+                }
             }
         }
 
-        None
+        let ((bid_price, bid_venue), (ask_price, ask_venue)) = (best_bid?, best_ask?);
+        if bid_venue == ask_venue || bid_price <= ask_price {
+            return None;
+        }
+
+        let mid = bid_price
+            .0
+            .checked_add(ask_price.0)?
+            .checked_div(Decimal::TWO)?;
+        if mid <= Decimal::ZERO {
+            return None;
+        }
+        let spread_bps = bid_price
+            .0
+            .checked_sub(ask_price.0)?
+            .checked_mul(Decimal::from(10_000))?
+            .checked_div(mid)?;
+        if spread_bps < min_spread_bps {
+            return None;
+        }
+
+        let bid_qty = self.exchanges[&bid_venue]
+            .bid_quantities
+            .first()
+            .copied()
+            .unwrap_or_else(Quantity::zero);
+        let ask_qty = self.exchanges[&ask_venue]
+            .ask_quantities
+            .first()
+            .copied()
+            .unwrap_or_else(Quantity::zero);
+        let max_qty = if bid_qty < ask_qty { bid_qty } else { ask_qty };
+
+        Some(ArbitrageOpportunity {
+            symbol: self.symbol.clone(),
+            bid_venue,
+            ask_venue,
+            spread_bps: Bps(spread_bps.normalize()),
+            max_quantity: max_qty,
+            timestamp: self.last_update,
+        })
     }
 
-    /// 高性能套利机会检查 (热路径优化版本)
+    /// 高性能套利机会检查 (保留邊界簽名，轉交精確計算)
     #[inline]
     pub fn check_arbitrage_opportunity_fast(
         &self,
         min_spread_bps: FixedBps,
     ) -> Option<ArbitrageOpportunity> {
-        if self.exchanges.len() < 2 {
-            return None;
-        }
-
-        let mut best_bid = (FixedPrice::ZERO, VenueId::BINANCE);
-        let mut best_ask = (FixedPrice::from_f64(f64::MAX), VenueId::BINANCE);
-
-        for (&exchange, snapshot) in &self.exchanges {
-            if !snapshot.bid_prices.is_empty() {
-                let bid_price = snapshot.bid_prices[0]; // 已经是 FixedPrice
-                if bid_price.raw() > best_bid.0.raw() {
-                    best_bid = (bid_price, exchange);
-                }
-            }
-
-            if !snapshot.ask_prices.is_empty() {
-                let ask_price = snapshot.ask_prices[0]; // 已经是 FixedPrice
-                if ask_price.raw() < best_ask.0.raw() {
-                    best_ask = (ask_price, exchange);
-                }
-            }
-        }
-
-        if best_bid.1 != best_ask.1 && best_bid.0.raw() > best_ask.0.raw() {
-            let spread_bps = FixedPrice::spread_bps(best_ask.0, best_bid.0); // Note: ask-bid for positive spread
-
-            if spread_bps.raw() >= min_spread_bps.raw() {
-                // 计算最大可交易数量
-                let bid_qty = self.exchanges[&best_bid.1]
-                    .bid_quantities
-                    .first()
-                    .copied()
-                    .unwrap_or(FixedQuantity::ZERO);
-                let ask_qty = self.exchanges[&best_ask.1]
-                    .ask_quantities
-                    .first()
-                    .copied()
-                    .unwrap_or(FixedQuantity::ZERO);
-                let max_qty = if bid_qty.raw() < ask_qty.raw() {
-                    bid_qty
-                } else {
-                    ask_qty
-                };
-
-                return Some(ArbitrageOpportunity {
-                    symbol: self.symbol.clone(),
-                    bid_venue: best_bid.1,
-                    ask_venue: best_ask.1,
-                    spread_bps: spread_bps.into(), // 转回 Decimal 用于边界输出
-                    max_quantity: max_qty.into(),
-                    timestamp: self.last_update,
-                });
-            }
-        }
-
-        None
+        self.check_arbitrage_opportunity(min_spread_bps.to_decimal())
     }
 }
 
@@ -583,6 +230,8 @@ pub struct AggregationEngine {
     pub top_n: usize,
     /// Full sequence-validated books used to reconstruct published Top-N after level deletion.
     canonical_books: FxHashMap<VenueSymbol, CanonicalDepthBook>,
+    /// Optional per-instrument tick/lot precision contracts for exact integer canonical books.
+    instrument_precisions: FxHashMap<VenueSymbol, InstrumentPrecision>,
     last_book_generation: u64,
     /// Faster BBO feed overlaid on the latest depth image. It never mutates canonical L2.
     quote_overlays: FxHashMap<VenueSymbol, TopOfBook>,
@@ -610,6 +259,7 @@ impl AggregationEngine {
         Self {
             top_n: 10, // 預設 Top-10
             canonical_books: FxHashMap::with_capacity_and_hasher(64, Default::default()),
+            instrument_precisions: FxHashMap::with_capacity_and_hasher(64, Default::default()),
             last_book_generation: 0,
             quote_overlays: FxHashMap::with_capacity_and_hasher(64, Default::default()),
             orderbooks: FxHashMap::with_capacity_and_hasher(64, Default::default()),
@@ -627,6 +277,7 @@ impl AggregationEngine {
         Self {
             top_n,
             canonical_books: FxHashMap::with_capacity_and_hasher(64, Default::default()),
+            instrument_precisions: FxHashMap::with_capacity_and_hasher(64, Default::default()),
             last_book_generation: 0,
             quote_overlays: FxHashMap::with_capacity_and_hasher(64, Default::default()),
             orderbooks: FxHashMap::with_capacity_and_hasher(64, Default::default()),
@@ -660,6 +311,31 @@ impl AggregationEngine {
 
     pub fn set_trade_bar_mode(&mut self, mode: TradeBarMode) {
         self.trade_bar_mode = mode;
+    }
+
+    /// Register per-instrument fixed-point precision for canonical depth book reconstruction.
+    pub fn register_instrument_precision(
+        &mut self,
+        key: VenueSymbol,
+        precision: InstrumentPrecision,
+    ) {
+        if let Some(book) = self.canonical_books.get_mut(&key) {
+            book.try_upgrade_precision(precision.clone());
+        }
+        self.instrument_precisions.insert(key, precision);
+    }
+
+    /// Look up registered per-instrument precision for `(VenueId, Symbol)`.
+    #[inline]
+    pub fn instrument_precision(&self, key: &VenueSymbol) -> Option<&InstrumentPrecision> {
+        self.instrument_precisions.get(key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_canonical_book_tick_lot(&self, key: &VenueSymbol) -> bool {
+        self.canonical_books
+            .get(key)
+            .is_some_and(CanonicalDepthBook::is_tick_lot_backed)
     }
 
     /// 處理市場事件並生成輸出事件（不含延遲追蹤）
@@ -700,7 +376,11 @@ impl AggregationEngine {
                     if sequence_reset {
                         self.quote_overlays.remove(&key);
                     }
-                    let canonical = CanonicalDepthBook::from_snapshot(&snapshot, generation);
+                    let canonical = CanonicalDepthBook::from_snapshot(
+                        &snapshot,
+                        generation,
+                        self.instrument_precisions.get(&key),
+                    );
                     let quote = self.quote_overlays.get(&key).cloned();
                     let top_n = quote.as_ref().map_or_else(
                         || canonical.top_n(self.top_n),
@@ -871,7 +551,9 @@ impl AggregationEngine {
                 };
                 let key = VenueSymbol::new(venue, symbol.clone());
 
-                if quote.bid.quantity <= Quantity::zero()
+                if quote.bid.price <= Price::zero()
+                    || quote.ask.price <= Price::zero()
+                    || quote.bid.quantity <= Quantity::zero()
                     || quote.ask.quantity <= Quantity::zero()
                     || quote.bid.price >= quote.ask.price
                 {
@@ -926,6 +608,9 @@ impl AggregationEngine {
             }
 
             MarketEvent::Trade(trade) => {
+                if trade.price.0 <= Decimal::ZERO || trade.quantity.0 <= Decimal::ZERO {
+                    return;
+                }
                 // Skip synthetic trade-bar synthesis when exchange klines are authoritative
                 // (TradeBarMode::None) or synthesis is explicitly disabled.
                 if self.enable_trade_bar_synthesis && self.trade_bar_mode != TradeBarMode::None {
@@ -1414,19 +1099,19 @@ impl MarketView {
     ) -> Option<ExecutionPriceReference> {
         let venue = intent.target_venue?;
         let book = self.get_orderbook(&VenueSymbol::new(venue, intent.symbol.clone()))?;
-        let bid = book.bid_prices.first().copied().map(Price::from)?;
-        let ask = book.ask_prices.first().copied().map(Price::from)?;
+        let bid = book.bid_prices.first().copied()?;
+        let ask = book.ask_prices.first().copied()?;
         if bid.0 <= Decimal::ZERO
             || ask.0 <= Decimal::ZERO
             || bid.0 > ask.0
             || book
                 .bid_quantities
                 .first()
-                .is_none_or(|quantity| *quantity <= FixedQuantity::ZERO)
+                .is_none_or(|quantity| quantity.0 <= Decimal::ZERO)
             || book
                 .ask_quantities
                 .first()
-                .is_none_or(|quantity| *quantity <= FixedQuantity::ZERO)
+                .is_none_or(|quantity| quantity.0 <= Decimal::ZERO)
         {
             return None;
         }
@@ -1448,26 +1133,25 @@ impl MarketView {
         self.orderbooks.get(key).map(|arc| arc.as_ref())
     }
 
-    /// 獲取最佳買價 (边界方法：转换为 Decimal)
+    /// 獲取最佳買價 (精確 Decimal，無 6-dp 截斷)
     pub fn get_best_bid_for_venue(&self, key: &VenueSymbol) -> Option<(Price, Quantity)> {
         let orderbook = self.get_orderbook(key)?;
-        let fixed_price = orderbook.bid_prices.first()?;
-        let fixed_qty = orderbook.bid_quantities.first()?;
-        Some(((*fixed_price).into(), (*fixed_qty).into()))
+        let price = *orderbook.bid_prices.first()?;
+        let qty = *orderbook.bid_quantities.first()?;
+        Some((price, qty))
     }
 
-    /// 獲取最佳賣價 (边界方法：转换为 Decimal)
+    /// 獲取最佳賣價 (精確 Decimal，無 6-dp 截斷)
     pub fn get_best_ask_for_venue(&self, key: &VenueSymbol) -> Option<(Price, Quantity)> {
         let orderbook = self.get_orderbook(key)?;
-        let fixed_price = orderbook.ask_prices.first()?;
-        let fixed_qty = orderbook.ask_quantities.first()?;
-        Some(((*fixed_price).into(), (*fixed_qty).into()))
+        let price = *orderbook.ask_prices.first()?;
+        let qty = *orderbook.ask_quantities.first()?;
+        Some((price, qty))
     }
 
-    /// 獲取中間價 (边界方法：使用快速定点计算后转换)
+    /// 獲取中間價 (精確 Decimal，無 6-dp 截斷)
     pub fn get_mid_price_for_venue(&self, key: &VenueSymbol) -> Option<Price> {
-        let fixed_mid = self.get_mid_price_fast_for_venue(key)?;
-        Some(fixed_mid.into())
+        self.get_orderbook(key)?.get_mid_price()
     }
 
     /// 高性能中间价获取 (热路径优化)
@@ -1477,10 +1161,9 @@ impl MarketView {
         orderbook.get_mid_price_fast()
     }
 
-    /// 獲取價差 (基點) - 边界方法：使用快速定点计算后转换
+    /// 獲取價差 (基點) - 精確 Decimal，無 6-dp 截斷
     pub fn get_spread_bps_for_venue(&self, key: &VenueSymbol) -> Option<Bps> {
-        let fixed_bps = self.get_spread_bps_fast_for_venue(key)?;
-        Some(fixed_bps.into())
+        self.get_orderbook(key)?.get_spread_bps()
     }
 
     /// 高性能价差获取 (热路径优化)

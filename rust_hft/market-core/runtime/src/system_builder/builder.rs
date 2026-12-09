@@ -6,7 +6,7 @@ use super::venue_validation::{
 use super::{StrategyParams, SystemBuilder, SystemRuntime, VenueType};
 use crate::portfolio_manager::PortfolioManager;
 use engine::{Engine, EngineConfig};
-use hft_core::{HftError, HftResult, Price, Quantity, VenueId};
+use hft_core::{HftError, HftResult, VenueId};
 use ports::{ExecutionClient, RiskManager, Strategy};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -249,17 +249,7 @@ impl SystemBuilder {
                 } => {
                     engine.add_venue_spec(
                         VenueId::BINANCE_FUTURES,
-                        ports::VenueSpec {
-                            name: "BINANCE_FUTURES".to_string(),
-                            tick_size: Price(rust_decimal::Decimal::ZERO),
-                            lot_size: Quantity(rust_decimal::Decimal::ZERO),
-                            min_qty: Quantity(rust_decimal::Decimal::ZERO),
-                            max_quantity: None,
-                            min_notional: rust_decimal::Decimal::ZERO,
-                            maker_fee_bps: Some(rust_decimal::Decimal::new(20, 1)),
-                            taker_fee_bps: Some(rust_decimal::Decimal::new(50, 1)),
-                            rate_limit: Some(1200),
-                        },
+                        ports::VenueSpec::binance_futures(),
                     );
                 }
                 _ => {}

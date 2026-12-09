@@ -105,21 +105,21 @@ impl Strategy for TestObiStrategy {
         let Some(book) = context.book.filter(|book| book.symbol == &self.symbol) else {
             return Vec::new();
         };
-        let bid_sum: i128 = book
+        let bid_sum: f64 = book
             .bid_quantities
             .iter()
             .take(self.top_levels)
-            .map(|qty| i128::from(qty.raw()))
+            .filter_map(Quantity::to_f64)
             .sum();
-        let ask_sum: i128 = book
+        let ask_sum: f64 = book
             .ask_quantities
             .iter()
             .take(self.top_levels)
-            .map(|qty| i128::from(qty.raw()))
+            .filter_map(Quantity::to_f64)
             .sum();
-        let total = (bid_sum + ask_sum) as f64;
+        let total = bid_sum + ask_sum;
         let obi = if total > 0.0 {
-            (bid_sum - ask_sum) as f64 / total
+            (bid_sum - ask_sum) / total
         } else {
             0.0
         };
@@ -258,7 +258,7 @@ impl Strategy for ContextSequenceCaptureStrategy {
             self.captured
                 .lock()
                 .expect("capture lock")
-                .push((book.sequence, book.bid_prices[0].to_f64()));
+                .push((book.sequence, book.bid_prices[0].to_f64().unwrap()));
         }
         Vec::new()
     }
@@ -668,25 +668,19 @@ fn realtime_quote_overlays_bbo_without_destroying_deeper_l2() {
     assert_eq!(
         book.bid_prices.as_slice(),
         &[
-            hft_core::FixedPrice::from_f64(100.0),
-            hft_core::FixedPrice::from_f64(99.0),
+            Price::from_f64(100.0).unwrap(),
+            Price::from_f64(99.0).unwrap(),
         ]
     );
     assert_eq!(
         book.ask_prices.as_slice(),
         &[
-            hft_core::FixedPrice::from_f64(103.0),
-            hft_core::FixedPrice::from_f64(104.0),
+            Price::from_f64(103.0).unwrap(),
+            Price::from_f64(104.0).unwrap(),
         ]
     );
-    assert_eq!(
-        book.bid_quantities[0],
-        hft_core::FixedQuantity::from_f64(5.0)
-    );
-    assert_eq!(
-        book.ask_quantities[0],
-        hft_core::FixedQuantity::from_f64(6.0)
-    );
+    assert_eq!(book.bid_quantities[0], Quantity::from_f64(5.0).unwrap());
+    assert_eq!(book.ask_quantities[0], Quantity::from_f64(6.0).unwrap());
 }
 
 #[test]
@@ -1062,8 +1056,8 @@ fn deleting_top_level_refills_published_top_n_from_canonical_depth() {
     let view = engine.get_market_view();
     let book = view.get_orderbook(&key).expect("book remains synchronized");
     assert_eq!(book.bid_prices.len(), 2);
-    assert_eq!(book.bid_prices[0].to_f64(), 99.0);
-    assert_eq!(book.bid_prices[1].to_f64(), 98.0);
+    assert_eq!(book.bid_prices[0].to_f64(), Some(99.0));
+    assert_eq!(book.bid_prices[1].to_f64(), Some(98.0));
 }
 
 #[test]

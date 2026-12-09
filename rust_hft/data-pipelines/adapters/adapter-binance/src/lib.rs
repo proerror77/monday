@@ -17,13 +17,13 @@ pub use ports::{
     AggregateTradeMetadata, BookLevel, BookUpdate, BoxStream, ConnectionHealth, MarketEvent,
     MarketSnapshot, MarketStream, TrackedMarketEvent, Trade,
 };
-use rust_decimal::Decimal;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::{mpsc, watch};
 use tracing::{error, info, warn};
 
+mod book;
 mod converter;
 mod message_types;
 pub mod reference;
@@ -31,6 +31,10 @@ mod rest;
 mod websocket;
 
 // Re-export for benchmarks and external use
+pub use book::BinanceBook;
+#[cfg(test)]
+use book::DepthSequenceTracker;
+use book::LiveDepthBookValidator;
 pub use converter::MessageConverter;
 pub use message_types::{AggregateTradeEvent, BookTickerEvent, DepthSnapshot};
 pub use reference::{
@@ -342,256 +346,6 @@ pub fn parse_received_stream_frame(
         stamp_received_event(&mut parsed.event, received_at_unix_us);
         parsed.event
     }))
-}
-
-#[derive(Debug, Default)]
-struct DepthSequenceTracker {
-    last_update_ids: HashMap<Symbol, u64>,
-    synchronized_usdm_updates: HashSet<Symbol>,
-    usdm: bool,
-}
-
-impl DepthSequenceTracker {
-    fn from_snapshots<'a>(
-        snapshots: impl IntoIterator<Item = &'a MarketSnapshot>,
-        usdm: bool,
-    ) -> Self {
-        Self {
-            last_update_ids: snapshots
-                .into_iter()
-                .map(|snapshot| (snapshot.symbol.clone(), snapshot.sequence))
-                .collect(),
-            synchronized_usdm_updates: HashSet::new(),
-            usdm,
-        }
-    }
-
-    /// Returns `true` when the event must be forwarded and `false` for a stale depth event.
-    fn validate_and_advance(
-        &mut self,
-        event: &MarketEvent,
-        previous_update_id: Option<u64>,
-    ) -> HftResult<bool> {
-        let MarketEvent::Update(BookUpdate {
-            symbol,
-            first_sequence,
-            sequence,
-            ..
-        }) = event
-        else {
-            return Ok(true);
-        };
-        let Some(previous) = self.last_update_ids.get(symbol).copied() else {
-            return Err(HftError::Network(format!(
-                "Binance depth update arrived before snapshot for {}",
-                symbol.as_str()
-            )));
-        };
-        let expected = previous.saturating_add(1);
-        if *sequence < expected {
-            return Ok(false);
-        }
-        let first = first_sequence.unwrap_or(*sequence);
-        if first > expected {
-            return Err(HftError::Network(format!(
-                "Binance depth sequence gap for {}: expected {}, received {}-{}",
-                symbol.as_str(),
-                expected,
-                first,
-                sequence
-            )));
-        }
-        if self.usdm {
-            let previous_update_id = previous_update_id.ok_or_else(|| {
-                HftError::Network(format!(
-                    "Binance USD-M depth update omitted pu for {}",
-                    symbol.as_str()
-                ))
-            })?;
-            if self.synchronized_usdm_updates.contains(symbol) && previous_update_id != previous {
-                return Err(HftError::Network(format!(
-                    "Binance USD-M depth pu gap for {}: expected {}, received {}",
-                    symbol.as_str(),
-                    previous,
-                    previous_update_id
-                )));
-            }
-            self.synchronized_usdm_updates.insert(symbol.clone());
-        }
-        self.last_update_ids.insert(symbol.clone(), *sequence);
-        Ok(true)
-    }
-}
-
-/// Canonical cumulative Binance book projection.
-///
-/// The adapter owns snapshot/delta state so collectors do not reimplement a
-/// second parser or book merge. A disconnect or rejected sequence clears the
-/// projection; callers must wait for the next snapshot before persisting it.
-#[derive(Debug, Clone, Default)]
-pub struct BinanceBook {
-    symbol: Option<Symbol>,
-    bids: BTreeMap<Decimal, Decimal>,
-    asks: BTreeMap<Decimal, Decimal>,
-    sequence: u64,
-    ready: bool,
-}
-
-impl BinanceBook {
-    #[must_use]
-    pub const fn is_ready(&self) -> bool {
-        self.ready
-    }
-
-    pub fn clear(&mut self) {
-        *self = Self::default();
-    }
-
-    fn apply_levels(
-        levels: &[ports::BookLevel],
-        target: &mut BTreeMap<Decimal, Decimal>,
-    ) -> HftResult<()> {
-        for level in levels {
-            if level.price.0 <= Decimal::ZERO || level.quantity.0 < Decimal::ZERO {
-                return Err(HftError::Parse(format!(
-                    "Binance book level is invalid price={} quantity={}",
-                    level.price, level.quantity
-                )));
-            }
-            if level.quantity.0.is_zero() {
-                target.remove(&level.price.0);
-            } else {
-                target.insert(level.price.0, level.quantity.0);
-            }
-        }
-        Ok(())
-    }
-
-    fn validate_not_crossed(
-        bids: &BTreeMap<Decimal, Decimal>,
-        asks: &BTreeMap<Decimal, Decimal>,
-    ) -> HftResult<()> {
-        if let Some((best_bid, best_ask)) = bids
-            .last_key_value()
-            .zip(asks.first_key_value())
-            .map(|((bid, _), (ask, _))| (*bid, *ask))
-        {
-            if best_bid >= best_ask {
-                return Err(HftError::Parse(format!(
-                    "Binance book is crossed bid={best_bid} ask={best_ask}"
-                )));
-            }
-        }
-        Ok(())
-    }
-
-    fn snapshot(
-        &self,
-        timestamp: u64,
-        sequence: u64,
-        source_venue: Option<hft_core::VenueId>,
-        timestamps: hft_core::MarketDataTimestamps,
-    ) -> MarketSnapshot {
-        MarketSnapshot {
-            symbol: self.symbol.clone().expect("ready Binance book has symbol"),
-            timestamp,
-            bids: self
-                .bids
-                .iter()
-                .rev()
-                .map(|(price, quantity)| ports::BookLevel {
-                    price: Price(*price),
-                    quantity: Quantity(*quantity),
-                })
-                .collect(),
-            asks: self
-                .asks
-                .iter()
-                .map(|(price, quantity)| ports::BookLevel {
-                    price: Price(*price),
-                    quantity: Quantity(*quantity),
-                })
-                .collect(),
-            sequence,
-            source_venue,
-            timestamps,
-            provider_identity: None,
-        }
-    }
-
-    /// Apply one canonical snapshot or sequence-checked delta.
-    pub fn apply(&mut self, event: &MarketEvent) -> HftResult<Option<MarketSnapshot>> {
-        match event {
-            MarketEvent::Snapshot(snapshot) => {
-                let mut bids = BTreeMap::new();
-                let mut asks = BTreeMap::new();
-                Self::apply_levels(&snapshot.bids, &mut bids)?;
-                Self::apply_levels(&snapshot.asks, &mut asks)?;
-                Self::validate_not_crossed(&bids, &asks)?;
-                self.symbol = Some(snapshot.symbol.clone());
-                self.bids = bids;
-                self.asks = asks;
-                self.sequence = snapshot.sequence;
-                self.ready = true;
-                Ok(Some(self.snapshot(
-                    snapshot.timestamp,
-                    snapshot.sequence,
-                    snapshot.source_venue,
-                    snapshot.timestamps,
-                )))
-            }
-            MarketEvent::Update(update) => {
-                if !self.ready {
-                    return Err(HftError::Network(format!(
-                        "Binance book delta arrived before snapshot for {}",
-                        update.symbol
-                    )));
-                }
-                if self.symbol.as_ref() != Some(&update.symbol) {
-                    return Err(HftError::Network(format!(
-                        "Binance book symbol changed from {} to {}",
-                        self.symbol.as_ref().expect("ready Binance book has symbol"),
-                        update.symbol
-                    )));
-                }
-                if update.sequence <= self.sequence {
-                    return Err(HftError::Network(format!(
-                        "Binance book sequence regressed from {} to {}",
-                        self.sequence, update.sequence
-                    )));
-                }
-                let expected = self.sequence.saturating_add(1);
-                if update
-                    .first_sequence
-                    .is_some_and(|first_sequence| first_sequence > expected)
-                {
-                    return Err(HftError::Network(format!(
-                        "Binance book sequence gap for {}: expected {}, received {:?}-{}",
-                        update.symbol, expected, update.first_sequence, update.sequence
-                    )));
-                }
-                let mut bids = self.bids.clone();
-                let mut asks = self.asks.clone();
-                Self::apply_levels(&update.bids, &mut bids)?;
-                Self::apply_levels(&update.asks, &mut asks)?;
-                Self::validate_not_crossed(&bids, &asks)?;
-                self.bids = bids;
-                self.asks = asks;
-                self.sequence = update.sequence;
-                Ok(Some(self.snapshot(
-                    update.timestamp,
-                    update.sequence,
-                    update.source_venue,
-                    update.timestamps,
-                )))
-            }
-            MarketEvent::Disconnect { .. } => {
-                self.clear();
-                Ok(None)
-            }
-            _ => Ok(None),
-        }
-    }
 }
 
 pub mod capabilities {
@@ -1247,155 +1001,165 @@ impl MarketStream for BinanceMarketStream {
                         if snapshot_enabled && snapshots.is_empty() {
                             // Synchronization failed; invalidate the previous venue book below.
                         } else {
-                            let mut sequence_tracker = snapshot_enabled.then(|| {
-                                DepthSequenceTracker::from_snapshots(
+                            let validator_init = if snapshot_enabled {
+                                LiveDepthBookValidator::from_snapshots(
                                     snapshots.iter().map(|(snapshot, _)| snapshot),
                                     usdm,
                                 )
-                            });
-                            'generation: {
-                                for (snapshot, completed_at_us) in snapshots {
-                                    let mut tracker = LatencyTracker::from_time(completed_at_us);
-                                    tracker.capture_boundary =
-                                        hft_core::LatencyCaptureBoundary::SnapshotCompletion;
-                                    match mux.try_queue_current(TrackedMarketEvent {
-                                        event: MarketEvent::Snapshot(snapshot),
-                                        tracker,
-                                        previous_sequence: None,
-                                    }) {
-                                        Ok(()) => {}
-                                        Err(StreamQueueError::Closed) => return,
-                                        Err(StreamQueueError::Full) => {
-                                            invalidation_reason = format!(
-                                                "Binance event queue exceeded {event_queue_capacity} events; rebuilding from snapshot"
-                                            );
-                                            invalidation_error = Some(HftError::Network(
-                                                invalidation_reason.clone(),
-                                            ));
-                                            break 'generation;
+                            } else {
+                                Ok(LiveDepthBookValidator::new_snapshot_only())
+                            };
+                            let mut book_validator = match validator_init {
+                                Ok(validator) => Some(validator),
+                                Err(error) => {
+                                    invalidation_reason =
+                                        "Binance initial depth snapshot crossed or invalid"
+                                            .to_string();
+                                    invalidation_error = Some(error);
+                                    None
+                                }
+                            };
+                            if let Some(book_validator) = book_validator.as_mut() {
+                                'generation: {
+                                    for (snapshot, completed_at_us) in snapshots {
+                                        let mut tracker =
+                                            LatencyTracker::from_time(completed_at_us);
+                                        tracker.capture_boundary =
+                                            hft_core::LatencyCaptureBoundary::SnapshotCompletion;
+                                        match mux.try_queue_current(TrackedMarketEvent {
+                                            event: MarketEvent::Snapshot(snapshot),
+                                            tracker,
+                                            previous_sequence: None,
+                                        }) {
+                                            Ok(()) => {}
+                                            Err(StreamQueueError::Closed) => return,
+                                            Err(StreamQueueError::Full) => {
+                                                invalidation_reason = format!(
+                                                    "Binance event queue exceeded {event_queue_capacity} events; rebuilding from snapshot"
+                                                );
+                                                invalidation_error = Some(HftError::Network(
+                                                    invalidation_reason.clone(),
+                                                ));
+                                                break 'generation;
+                                            }
                                         }
                                     }
-                                }
 
-                                while let Some(event) = buffered_events.pop_front() {
-                                    let forward = match sequence_tracker.as_mut() {
-                                        Some(tracker) => tracker.validate_and_advance(
+                                    while let Some(event) = buffered_events.pop_front() {
+                                        match book_validator.validate_and_advance(
                                             &event.event,
                                             event.previous_update_id,
-                                        ),
-                                        None => Ok(true),
-                                    };
-                                    match forward {
-                                        Ok(true) => {
-                                            match mux.try_queue_current(event.into_tracked()) {
-                                                Ok(()) => {}
-                                                Err(StreamQueueError::Closed) => return,
-                                                Err(StreamQueueError::Full) => {
-                                                    invalidation_reason = format!(
-                                                        "Binance event queue exceeded {event_queue_capacity} events; rebuilding from snapshot"
-                                                    );
-                                                    invalidation_error = Some(HftError::Network(
-                                                        invalidation_reason.clone(),
-                                                    ));
-                                                    break 'generation;
+                                        ) {
+                                            Ok(true) => {
+                                                match mux.try_queue_current(event.into_tracked()) {
+                                                    Ok(()) => {}
+                                                    Err(StreamQueueError::Closed) => return,
+                                                    Err(StreamQueueError::Full) => {
+                                                        invalidation_reason = format!(
+                                                            "Binance event queue exceeded {event_queue_capacity} events; rebuilding from snapshot"
+                                                        );
+                                                        invalidation_error =
+                                                            Some(HftError::Network(
+                                                                invalidation_reason.clone(),
+                                                            ));
+                                                        break 'generation;
+                                                    }
                                                 }
                                             }
-                                        }
-                                        Ok(false) => {}
-                                        Err(error) => {
-                                            invalidation_reason =
-                                                "Binance buffered depth sequence gap".to_string();
-                                            invalidation_error = Some(error);
-                                            break 'generation;
+                                            Ok(false) => {}
+                                            Err(error) => {
+                                                invalidation_reason =
+                                                    "Binance buffered depth book rejected"
+                                                        .to_string();
+                                                invalidation_error = Some(error);
+                                                break 'generation;
+                                            }
                                         }
                                     }
-                                }
 
-                                is_connected.store(true, Ordering::Release);
-                                last_heartbeat.store(now_micros(), Ordering::Release);
-                                let live_since = tokio::time::Instant::now();
-                                loop {
-                                    match ws_client.receive_message_bytes_with_metrics().await {
-                                        Ok(Some((bytes, metrics))) => {
-                                            if live_since.elapsed()
-                                                >= std::time::Duration::from_secs(30)
-                                            {
-                                                attempts = 0;
-                                            }
-                                            last_heartbeat.store(now_micros(), Ordering::Release);
-                                            match BinanceMarketStream::parse_tracked_socket_event_with_mode(
-                                                bytes,
-                                                metrics,
-                                                source_venue,
-                                                l1_book_ticker_only,
-                                            ) {
-                                                Ok(Some(mut event)) => {
-                                                    if let MarketEvent::Bar(bar) = event.event {
-                                                        let Some(bar) = filter_dedup_kline_bar(
-                                                            &mut last_emitted_kline_open_us,
-                                                            bar,
-                                                        ) else {
-                                                            continue;
-                                                        };
-                                                        event.event = MarketEvent::Bar(bar);
-                                                    }
-                                                    let forward = match sequence_tracker.as_mut() {
-                                                        Some(tracker) => tracker
-                                                            .validate_and_advance(
-                                                                &event.event,
-                                                                event.previous_update_id,
-                                                            ),
-                                                        None => Ok(true),
-                                                    };
-                                                    match forward {
-                                                        Ok(true) => {
-                                                            match mux.try_queue_current(
-                                                                event.into_tracked(),
-                                                            ) {
-                                                                Ok(()) => {}
-                                                                Err(StreamQueueError::Closed) => {
-                                                                    return
-                                                                }
-                                                                Err(StreamQueueError::Full) => {
-                                                                    invalidation_reason = format!(
-                                                                        "Binance event queue exceeded {event_queue_capacity} events; rebuilding from snapshot"
-                                                                    );
-                                                                    invalidation_error =
-                                                                        Some(HftError::Network(
-                                                                            invalidation_reason
-                                                                                .clone(),
-                                                                        ));
-                                                                    break 'generation;
+                                    is_connected.store(true, Ordering::Release);
+                                    last_heartbeat.store(now_micros(), Ordering::Release);
+                                    let live_since = tokio::time::Instant::now();
+                                    loop {
+                                        match ws_client.receive_message_bytes_with_metrics().await {
+                                            Ok(Some((bytes, metrics))) => {
+                                                if live_since.elapsed()
+                                                    >= std::time::Duration::from_secs(30)
+                                                {
+                                                    attempts = 0;
+                                                }
+                                                last_heartbeat
+                                                    .store(now_micros(), Ordering::Release);
+                                                match BinanceMarketStream::parse_tracked_socket_event_with_mode(
+                                                    bytes,
+                                                    metrics,
+                                                    source_venue,
+                                                    l1_book_ticker_only,
+                                                ) {
+                                                    Ok(Some(mut event)) => {
+                                                        if let MarketEvent::Bar(bar) = event.event {
+                                                            let Some(bar) = filter_dedup_kline_bar(
+                                                                &mut last_emitted_kline_open_us,
+                                                                bar,
+                                                            ) else {
+                                                                continue;
+                                                            };
+                                                            event.event = MarketEvent::Bar(bar);
+                                                        }
+                                                        match book_validator.validate_and_advance(
+                                                            &event.event,
+                                                            event.previous_update_id,
+                                                        ) {
+                                                            Ok(true) => {
+                                                                match mux.try_queue_current(
+                                                                    event.into_tracked(),
+                                                                ) {
+                                                                    Ok(()) => {}
+                                                                    Err(StreamQueueError::Closed) => {
+                                                                        return
+                                                                    }
+                                                                    Err(StreamQueueError::Full) => {
+                                                                        invalidation_reason = format!(
+                                                                            "Binance event queue exceeded {event_queue_capacity} events; rebuilding from snapshot"
+                                                                        );
+                                                                        invalidation_error =
+                                                                            Some(HftError::Network(
+                                                                                invalidation_reason
+                                                                                    .clone(),
+                                                                            ));
+                                                                        break 'generation;
+                                                                    }
                                                                 }
                                                             }
-                                                        }
-                                                        Ok(false) => {}
-                                                        Err(error) => {
-                                                            invalidation_reason =
-                                                                "Binance live depth sequence gap"
-                                                                    .to_string();
-                                                            invalidation_error = Some(error);
-                                                            break 'generation;
+                                                            Ok(false) => {}
+                                                            Err(error) => {
+                                                                invalidation_reason =
+                                                                    "Binance live depth book rejected"
+                                                                        .to_string();
+                                                                invalidation_error = Some(error);
+                                                                break 'generation;
+                                                            }
                                                         }
                                                     }
-                                                }
-                                                Ok(None) => {}
-                                                Err(error) => {
-                                                    invalidation_reason =
-                                                        "Binance market frame rejected".to_string();
-                                                    invalidation_error = Some(error);
-                                                    break 'generation;
+                                                    Ok(None) => {}
+                                                    Err(error) => {
+                                                        invalidation_reason =
+                                                            "Binance market frame rejected"
+                                                                .to_string();
+                                                        invalidation_error = Some(error);
+                                                        break 'generation;
+                                                    }
                                                 }
                                             }
-                                        }
-                                        Ok(None) => {
-                                            warn!("Binance WS 關閉，準備重連");
-                                            break;
-                                        }
-                                        Err(error) => {
-                                            error!("Binance WS 錯誤: {}，準備重連", error);
-                                            invalidation_error = Some(error);
-                                            break 'generation;
+                                            Ok(None) => {
+                                                warn!("Binance WS 關閉，準備重連");
+                                                break;
+                                            }
+                                            Err(error) => {
+                                                error!("Binance WS 錯誤: {}，準備重連", error);
+                                                invalidation_error = Some(error);
+                                                break 'generation;
+                                            }
                                         }
                                     }
                                 }
@@ -2266,5 +2030,337 @@ mod tests {
                 .map(|timestamp| timestamp.as_micros()),
             Some(received_at_unix_us)
         );
+    }
+
+    #[test]
+    fn live_depth_book_validator_enforces_sequence_and_crossed_book_on_spot_and_usdm() {
+        let symbol = Symbol::new("BTCUSDT");
+        let snapshot = MarketSnapshot {
+            symbol: symbol.clone(),
+            timestamp: 1_000,
+            bids: vec![BookLevel::new(100.0, 2.0).unwrap()],
+            asks: vec![BookLevel::new(101.0, 3.0).unwrap()],
+            sequence: 100,
+            source_venue: Some(hft_core::VenueId::BINANCE_FUTURES),
+            timestamps: Default::default(),
+            provider_identity: None,
+        };
+
+        // Crossed initial REST snapshot must fail closed immediately.
+        let crossed_init = MarketSnapshot {
+            bids: vec![BookLevel::new(102.0, 2.0).unwrap()],
+            asks: vec![BookLevel::new(101.0, 3.0).unwrap()],
+            ..snapshot.clone()
+        };
+        assert!(LiveDepthBookValidator::from_snapshots([&crossed_init], true).is_err());
+
+        // USD-M: enforces pu == prev AND rejects crossed live deltas.
+        let mut usdm_validator = LiveDepthBookValidator::from_snapshots([&snapshot], true).unwrap();
+        let stale_delta = MarketEvent::Update(BookUpdate {
+            symbol: symbol.clone(),
+            timestamp: 1_100,
+            bids: vec![BookLevel::new(105.0, 1.0).unwrap()],
+            asks: vec![],
+            first_sequence: Some(99),
+            sequence: 100,
+            is_snapshot: false,
+            source_venue: Some(hft_core::VenueId::BINANCE_FUTURES),
+            timestamps: Default::default(),
+        });
+        assert!(!usdm_validator
+            .validate_and_advance(&stale_delta, Some(98))
+            .expect("stale pre-snapshot delta is ignored"));
+
+        let good_delta = MarketEvent::Update(BookUpdate {
+            symbol: symbol.clone(),
+            timestamp: 1_200,
+            bids: vec![BookLevel::new(100.5, 4.0).unwrap()],
+            asks: vec![],
+            first_sequence: Some(100),
+            sequence: 101,
+            is_snapshot: false,
+            source_venue: Some(hft_core::VenueId::BINANCE_FUTURES),
+            timestamps: Default::default(),
+        });
+        assert!(usdm_validator
+            .validate_and_advance(&good_delta, Some(99))
+            .expect("first contiguous USD-M delta passes"));
+
+        let pu_gap_delta = MarketEvent::Update(BookUpdate {
+            symbol: symbol.clone(),
+            timestamp: 1_300,
+            bids: vec![BookLevel::new(100.6, 4.0).unwrap()],
+            asks: vec![],
+            first_sequence: Some(102),
+            sequence: 102,
+            is_snapshot: false,
+            source_venue: Some(hft_core::VenueId::BINANCE_FUTURES),
+            timestamps: Default::default(),
+        });
+        assert!(
+            usdm_validator
+                .validate_and_advance(&pu_gap_delta, Some(100))
+                .is_err(),
+            "USD-M pu mismatch must fail closed"
+        );
+
+        let crossed_delta = MarketEvent::Update(BookUpdate {
+            symbol: symbol.clone(),
+            timestamp: 1_300,
+            bids: vec![BookLevel::new(101.0, 5.0).unwrap()],
+            asks: vec![],
+            first_sequence: Some(102),
+            sequence: 102,
+            is_snapshot: false,
+            source_venue: Some(hft_core::VenueId::BINANCE_FUTURES),
+            timestamps: Default::default(),
+        });
+        let err = usdm_validator
+            .validate_and_advance(&crossed_delta, Some(101))
+            .expect_err("crossed live delta must fail closed");
+        assert!(
+            err.to_string().contains("crossed"),
+            "expected crossed error, got {err}"
+        );
+
+        // Spot snapshot-only WS mode rejects crossed snapshots.
+        let mut ws_only = LiveDepthBookValidator::new_snapshot_only();
+        assert!(ws_only
+            .validate_and_advance(&MarketEvent::Snapshot(snapshot), None)
+            .unwrap());
+        let err = ws_only
+            .validate_and_advance(&MarketEvent::Snapshot(crossed_init), None)
+            .expect_err("crossed WS partial snapshot must fail closed");
+        assert!(err.to_string().contains("crossed"));
+    }
+
+    mod mock_ws {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+
+        fn sha1_digest(input: &[u8]) -> [u8; 20] {
+            let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+            let bit_len = (input.len() as u64) * 8;
+            let mut msg = input.to_vec();
+            msg.push(0x80);
+            while (msg.len() % 64) != 56 {
+                msg.push(0);
+            }
+            msg.extend_from_slice(&bit_len.to_be_bytes());
+            for chunk in msg.as_chunks::<64>().0 {
+                let mut w = [0u32; 80];
+                for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+                    w[i] = u32::from_be_bytes(*word);
+                }
+                for i in 16..80 {
+                    w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+                }
+                let [mut a, mut b, mut c, mut d, mut e] = h;
+                for (i, &wi) in w.iter().enumerate() {
+                    let (f, k) = match i {
+                        0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
+                        20..=39 => (b ^ c ^ d, 0x6ED9EBA1u32),
+                        40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32),
+                        _ => (b ^ c ^ d, 0xCA62C1D6u32),
+                    };
+                    let tmp = a
+                        .rotate_left(5)
+                        .wrapping_add(f)
+                        .wrapping_add(e)
+                        .wrapping_add(k)
+                        .wrapping_add(wi);
+                    e = d;
+                    d = c;
+                    c = b.rotate_left(30);
+                    b = a;
+                    a = tmp;
+                }
+                h[0] = h[0].wrapping_add(a);
+                h[1] = h[1].wrapping_add(b);
+                h[2] = h[2].wrapping_add(c);
+                h[3] = h[3].wrapping_add(d);
+                h[4] = h[4].wrapping_add(e);
+            }
+            let mut out = [0u8; 20];
+            for (i, word) in h.iter().enumerate() {
+                out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+            }
+            out
+        }
+
+        fn base64_encode(bytes: &[u8]) -> String {
+            const TABLE: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::new();
+            for chunk in bytes.chunks(3) {
+                let b0 = chunk[0] as u32;
+                let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+                let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+                let triple = (b0 << 16) | (b1 << 8) | b2;
+                out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+                out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+                out.push(if chunk.len() > 1 {
+                    TABLE[((triple >> 6) & 0x3F) as usize] as char
+                } else {
+                    '='
+                });
+                out.push(if chunk.len() > 2 {
+                    TABLE[(triple & 0x3F) as usize] as char
+                } else {
+                    '='
+                });
+            }
+            out
+        }
+
+        pub(super) fn accept(stream: &mut TcpStream) {
+            let mut buf = Vec::new();
+            let mut byte = [0u8; 1];
+            while !buf.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).expect("read handshake");
+                buf.push(byte[0]);
+            }
+            let req = String::from_utf8_lossy(&buf);
+            let key = req
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| v.trim().to_string())
+                })
+                .expect("Sec-WebSocket-Key");
+            let accept_input = format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+            let accept = base64_encode(&sha1_digest(accept_input.as_bytes()));
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            stream.write_all(resp.as_bytes()).expect("write 101");
+            stream.flush().expect("flush 101");
+        }
+
+        pub(super) fn write_text_frame(stream: &mut TcpStream, text: &str) {
+            let payload = text.as_bytes();
+            let mut frame = Vec::with_capacity(payload.len() + 10);
+            frame.push(0x81);
+            if payload.len() < 126 {
+                frame.push(payload.len() as u8);
+            } else {
+                frame.push(126);
+                frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            }
+            frame.extend_from_slice(payload);
+            stream.write_all(&frame).expect("write ws text");
+            stream.flush().expect("flush ws text");
+        }
+    }
+
+    #[tokio::test]
+    async fn live_binance_stream_disconnects_and_reconnects_on_crossed_book_and_filters_dirty_trades(
+    ) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock ws");
+        let addr = listener.local_addr().expect("local addr");
+        let (send_crossed_tx, send_crossed_rx) = std::sync::mpsc::channel::<()>();
+
+        let server = std::thread::spawn(move || {
+            // Connection 1: valid snapshot -> dirty trades (filtered!) -> valid trade ->
+            // wait for consumer to observe valid events -> crossed snapshot (must Disconnect + reconnect!).
+            let (mut s1, _) = listener.accept().expect("accept conn 1");
+            mock_ws::accept(&mut s1);
+            mock_ws::write_text_frame(
+                &mut s1,
+                r#"{"stream":"btcusdt@depth20@100ms","data":{"lastUpdateId":10,"bids":[["100.0","2.0"]],"asks":[["101.0","3.0"]]}}"#,
+            );
+            mock_ws::write_text_frame(
+                &mut s1,
+                r#"{"stream":"btcusdt@trade","data":{"e":"trade","E":123456789,"s":"BTCUSDT","t":1,"p":"0","q":"1.0","T":123456789,"m":false}}"#,
+            );
+            mock_ws::write_text_frame(
+                &mut s1,
+                r#"{"stream":"btcusdt@trade","data":{"e":"trade","E":123456790,"s":"BTCUSDT","t":2,"p":"100.5","q":"0","T":123456790,"m":false}}"#,
+            );
+            mock_ws::write_text_frame(
+                &mut s1,
+                r#"{"stream":"btcusdt@trade","data":{"e":"trade","E":123456791,"s":"BTCUSDT","t":3,"p":"100.5","q":"1.25","T":123456791,"m":false}}"#,
+            );
+            send_crossed_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("consumer observed valid snapshot and filtered trade");
+            // Crossed live snapshot (bid 105 >= ask 104) must trip BinanceBook::validate_not_crossed.
+            mock_ws::write_text_frame(
+                &mut s1,
+                r#"{"stream":"btcusdt@depth20@100ms","data":{"lastUpdateId":11,"bids":[["105.0","2.0"]],"asks":[["104.0","3.0"]]}}"#,
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            drop(s1);
+
+            // Connection 2: fresh uncrossed snapshot after reconnect.
+            let (mut s2, _) = listener.accept().expect("accept conn 2 after crossed book");
+            mock_ws::accept(&mut s2);
+            mock_ws::write_text_frame(
+                &mut s2,
+                r#"{"stream":"btcusdt@depth20@100ms","data":{"lastUpdateId":20,"bids":[["102.0","2.0"]],"asks":[["103.0","3.0"]]}}"#,
+            );
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        });
+
+        let stream = BinanceMarketStream::new()
+            .with_ws_base_url(format!("ws://{addr}/ws"))
+            .with_depth_levels(20)
+            .unwrap()
+            .with_trade_streams(BinanceTradeStreams::Raw)
+            .with_book_ticker(false);
+        let mut rx = stream
+            .subscribe(vec![Symbol::new("BTCUSDT")])
+            .await
+            .expect("subscribe");
+
+        let mut saw_snap_10 = false;
+        let mut observed_trade_ids = Vec::new();
+        let mut triggered_crossed = false;
+        let mut saw_disconnect = false;
+        let mut saw_crossed_err = false;
+        let mut saw_recovered_snap_20 = false;
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+        while tokio::time::Instant::now() < deadline && !saw_recovered_snap_20 {
+            let item = tokio::time::timeout(std::time::Duration::from_secs(5), rx.next())
+                .await
+                .expect("stream must not stall");
+            let Some(item) = item else {
+                panic!("stream terminated unexpectedly instead of reconnecting");
+            };
+            match item {
+                Ok(MarketEvent::Snapshot(s)) if s.sequence == 10 => saw_snap_10 = true,
+                Ok(MarketEvent::Snapshot(s)) if s.sequence == 11 => {
+                    panic!("crossed snapshot seq=11 must never be emitted downstream");
+                }
+                Ok(MarketEvent::Snapshot(s)) if s.sequence == 20 => saw_recovered_snap_20 = true,
+                Ok(MarketEvent::Trade(t)) => observed_trade_ids.push(t.trade_id),
+                Ok(MarketEvent::Disconnect { .. }) => saw_disconnect = true,
+                Err(err) if err.to_string().contains("crossed") => saw_crossed_err = true,
+                Ok(_) | Err(_) => {}
+            }
+            if saw_snap_10 && !observed_trade_ids.is_empty() && !triggered_crossed {
+                triggered_crossed = true;
+                send_crossed_tx.send(()).expect("signal crossed snapshot");
+            }
+        }
+
+        assert!(saw_snap_10, "must receive initial valid snapshot");
+        assert_eq!(
+            observed_trade_ids,
+            vec!["3".to_string()],
+            "dirty zero-price/zero-qty trades must be filtered while valid trade passes"
+        );
+        assert!(
+            saw_disconnect && saw_crossed_err,
+            "crossed live Binance book must emit Disconnect and crossed error"
+        );
+        assert!(
+            saw_recovered_snap_20,
+            "stream must reconnect and emit fresh uncrossed snapshot"
+        );
+        drop(rx);
+        server.join().expect("mock ws server finished cleanly");
     }
 }
