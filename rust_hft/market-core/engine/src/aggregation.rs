@@ -141,6 +141,14 @@ impl TopNSnapshot {
         }
     }
 
+    /// Returns `true` when both sides are present and `best_bid > best_ask`.
+    #[inline]
+    pub fn is_crossed(&self) -> bool {
+        !self.bid_prices.is_empty()
+            && !self.ask_prices.is_empty()
+            && self.bid_prices[0] > self.ask_prices[0]
+    }
+
     /// 获取中间价 (边界方法：转换回 Decimal 供系统边界使用)
     pub fn get_mid_price(&self) -> Option<Price> {
         // 使用定点快速计算后转换
@@ -998,20 +1006,37 @@ impl AggregationEngine {
     }
 
     pub fn cleanup_stale_data(&mut self, current_time: Timestamp) {
+        if self.stale_threshold_us == u64::MAX {
+            return;
+        }
         // 清理過期的訂單簿
         self.canonical_books.retain(|_, book| {
             current_time.saturating_sub(book.timestamp) < self.stale_threshold_us
         });
-        self.orderbooks.retain(|_, snapshot| {
-            current_time.saturating_sub(snapshot.timestamp) < self.stale_threshold_us
+        let mut evicted_keys: Vec<VenueSymbol> = Vec::new();
+        self.orderbooks.retain(|key, snapshot| {
+            let keep = current_time.saturating_sub(snapshot.timestamp) < self.stale_threshold_us;
+            if !keep {
+                evicted_keys.push(key.clone());
+            }
+            keep
         });
+        for key in evicted_keys {
+            if let Some(joiner) = self.joiners.get_mut(&key.symbol) {
+                joiner.exchanges.remove(&key.venue);
+            }
+            self.changed_symbols.insert(key.symbol);
+        }
+        self.joiners
+            .retain(|_, joiner| !joiner.exchanges.is_empty());
         self.quote_overlays.retain(|_, quote| {
             current_time.saturating_sub(quote.timestamp) < self.stale_threshold_us
         });
 
         // 清理過期的 K線建構器
-        self.bar_builders
-            .retain(|_, builder| current_time < builder.close_time + self.stale_threshold_us);
+        self.bar_builders.retain(|_, builder| {
+            current_time < builder.close_time.saturating_add(self.stale_threshold_us)
+        });
     }
 
     /// 處理帶延遲追蹤的市場事件（熱路徑優化版本）

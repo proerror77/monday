@@ -669,11 +669,17 @@ fn convert_message_with_options(
         let data: OrderBookData = serde_json::from_value(data)
             .map_err(|error| HftError::Serialization(error.to_string()))?;
         let symbol = Symbol::from(data.s.clone());
-        let timestamp = data
-            .cts
-            .or(message.ts)
+        let raw_exchange_ms = data.cts.or(message.ts);
+        let timestamp = raw_exchange_ms
             .unwrap_or_else(|| hft_core::now_micros() / 1000)
             .saturating_mul(1000);
+        let exchange_event =
+            raw_exchange_ms.map(|ms| ExchangeEventTimestamp::new(ms.saturating_mul(1000)));
+        let timestamps = MarketDataTimestamps {
+            exchange_event,
+            exchange_trade: None,
+            local_receive: None,
+        };
         let cross_sequence = data.seq.unwrap_or(data.u);
         if fast_bbo_enabled && topic.starts_with("orderbook.1.") {
             let bid = convert_levels(data.b)?
@@ -700,19 +706,33 @@ fn convert_message_with_options(
                 bid,
                 ask,
                 source_venue: Some(venue_id),
-                timestamps: Default::default(),
+                timestamps,
             })]);
         }
         let is_snapshot = message.ty.as_deref() == Some("snapshot") || data.u == 1;
         if !is_snapshot {
-            let Some(previous) = last_update_ids.get(&data.s).copied() else {
+            let Some(previous) = last_update_ids.get(&topic).copied() else {
                 return Ok(Vec::new());
             };
             if data.u <= previous {
                 return Ok(Vec::new());
             }
+            if previous.checked_add(1) != Some(data.u) {
+                let expected = previous.saturating_add(1);
+                last_update_ids.remove(&topic);
+                return Ok(vec![MarketEvent::Disconnect {
+                    reason: format!(
+                        "Bybit L2 sequence gap for {} ({topic}): expected u={expected}, received u={}",
+                        symbol.as_str(),
+                        data.u
+                    ),
+                    source_venue: Some(venue_id),
+                    symbol: Some(symbol),
+                    connection_started_at: None,
+                }]);
+            }
         }
-        last_update_ids.insert(data.s, data.u);
+        last_update_ids.insert(topic, data.u);
         let bids = convert_levels(data.b)?;
         let asks = convert_levels(data.a)?;
         if is_snapshot {
@@ -721,9 +741,9 @@ fn convert_message_with_options(
                 timestamp,
                 bids,
                 asks,
-                sequence: cross_sequence,
+                sequence: data.u,
                 source_venue: Some(venue_id),
-                timestamps: Default::default(),
+                timestamps,
 
                 provider_identity: None,
             })])
@@ -733,11 +753,11 @@ fn convert_message_with_options(
                 timestamp,
                 bids,
                 asks,
-                first_sequence: None,
-                sequence: cross_sequence,
+                first_sequence: Some(data.u),
+                sequence: data.u,
                 is_snapshot: false,
                 source_venue: Some(venue_id),
-                timestamps: Default::default(),
+                timestamps,
             })])
         }
     } else if topic.starts_with("publicTrade.") {
@@ -1156,6 +1176,16 @@ impl MarketStream for BybitMarketStream {
                                                     attempts = 0;
                                                 }
                                                 for event in events {
+                                                    let gap_resubscribe_topic = match &event {
+                                                        MarketEvent::Disconnect {
+                                                            symbol: Some(sym),
+                                                            ..
+                                                        } => Some(format!(
+                                                            "orderbook.{levels}.{}",
+                                                            sym.as_str()
+                                                        )),
+                                                        _ => None,
+                                                    };
                                                     let event = match event {
                                                         MarketEvent::Bar(bar) => {
                                                             let Some(bar) = filter_dedup_kline_bar(
@@ -1200,6 +1230,48 @@ impl MarketStream for BybitMarketStream {
                                                             invalidation_error =
                                                                 Some(HftError::Network(
                                                                     invalidation_reason.clone(),
+                                                                ));
+                                                            break 'socket;
+                                                        }
+                                                    }
+                                                    if let Some(resub_topic) = gap_resubscribe_topic
+                                                    {
+                                                        warn!(
+                                                            venue = %venue_id,
+                                                            topic = %resub_topic,
+                                                            "Bybit L2 sequence gap detected; resubscribing for fresh snapshot"
+                                                        );
+                                                        let unsub = serde_json::json!({
+                                                            "op": "unsubscribe",
+                                                            "args": [&resub_topic],
+                                                        });
+                                                        let resub = serde_json::json!({
+                                                            "op": "subscribe",
+                                                            "args": [&resub_topic],
+                                                        });
+                                                        if let Err(error) = ws
+                                                            .send_message(&unsub.to_string())
+                                                            .await
+                                                        {
+                                                            invalidation_reason = format!(
+                                                                "Bybit L2 gap unsubscribe failed for {resub_topic}"
+                                                            );
+                                                            invalidation_error =
+                                                                Some(HftError::Network(
+                                                                    error.to_string(),
+                                                                ));
+                                                            break 'socket;
+                                                        }
+                                                        if let Err(error) = ws
+                                                            .send_message(&resub.to_string())
+                                                            .await
+                                                        {
+                                                            invalidation_reason = format!(
+                                                                "Bybit L2 gap resubscribe failed for {resub_topic}"
+                                                            );
+                                                            invalidation_error =
+                                                                Some(HftError::Network(
+                                                                    error.to_string(),
                                                                 ));
                                                             break 'socket;
                                                         }
@@ -1584,24 +1656,159 @@ mod tests {
     }
 
     #[test]
-    fn monotonic_update_ids_do_not_assume_undocumented_contiguity() {
+    fn l2_contiguous_deltas_emit_first_sequence_and_advance() {
+        let mut last_update_ids = HashMap::new();
+        let snapshot: BybitWsMsg = serde_json::from_str(
+            r#"{"topic":"orderbook.50.BTCUSDT","type":"snapshot","ts":1000,"data":{"s":"BTCUSDT","b":[["100","2"]],"a":[["101","3"]],"u":10,"seq":200}}"#,
+        )
+        .unwrap();
+        let events = convert_message(snapshot, &mut last_update_ids).unwrap();
+        let [MarketEvent::Snapshot(snap)] = events.as_slice() else {
+            panic!("expected snapshot");
+        };
+        assert_eq!(snap.sequence, 10);
+
+        let delta11: BybitWsMsg = serde_json::from_str(
+            r#"{"topic":"orderbook.50.BTCUSDT","type":"delta","ts":1001,"data":{"s":"BTCUSDT","b":[["100","4"]],"a":[],"u":11,"seq":205}}"#,
+        )
+        .unwrap();
+        let events = convert_message(delta11, &mut last_update_ids).unwrap();
+        let [MarketEvent::Update(u11)] = events.as_slice() else {
+            panic!("expected contiguous delta 11");
+        };
+        assert_eq!(u11.first_sequence, Some(11));
+        assert_eq!(u11.sequence, 11);
+
+        let delta12: BybitWsMsg = serde_json::from_str(
+            r#"{"topic":"orderbook.50.BTCUSDT","type":"delta","ts":1002,"data":{"s":"BTCUSDT","b":[["100","5"]],"a":[],"u":12,"seq":210}}"#,
+        )
+        .unwrap();
+        let events = convert_message(delta12, &mut last_update_ids).unwrap();
+        let [MarketEvent::Update(u12)] = events.as_slice() else {
+            panic!("expected contiguous delta 12");
+        };
+        assert_eq!(u12.first_sequence, Some(12));
+        assert_eq!(u12.sequence, 12);
+    }
+
+    #[test]
+    fn l2_duplicate_and_stale_deltas_drop_cleanly_without_disconnect() {
+        let mut last_update_ids = HashMap::new();
+        // Unseeded delta before snapshot must be dropped cleanly.
+        let unseeded: BybitWsMsg = serde_json::from_str(
+            r#"{"topic":"orderbook.50.BTCUSDT","type":"delta","ts":999,"data":{"s":"BTCUSDT","b":[["100","1"]],"a":[],"u":9}}"#,
+        )
+        .unwrap();
+        assert!(convert_message(unseeded, &mut last_update_ids)
+            .unwrap()
+            .is_empty());
+
+        let snapshot: BybitWsMsg = serde_json::from_str(
+            r#"{"topic":"orderbook.50.BTCUSDT","type":"snapshot","ts":1000,"data":{"s":"BTCUSDT","b":[["100","2"]],"a":[["101","3"]],"u":10}}"#,
+        )
+        .unwrap();
+        convert_message(snapshot, &mut last_update_ids).unwrap();
+
+        let delta11: BybitWsMsg = serde_json::from_str(
+            r#"{"topic":"orderbook.50.BTCUSDT","type":"delta","ts":1001,"data":{"s":"BTCUSDT","b":[["100","3"]],"a":[],"u":11}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            convert_message(delta11, &mut last_update_ids)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        for stale_u in [10u64, 11u64] {
+            let msg: BybitWsMsg = serde_json::from_str(&format!(
+                r#"{{"topic":"orderbook.50.BTCUSDT","type":"delta","ts":1002,"data":{{"s":"BTCUSDT","b":[["100","4"]],"a":[],"u":{stale_u}}}}}"#
+            ))
+            .unwrap();
+            assert!(
+                convert_message(msg, &mut last_update_ids)
+                    .unwrap()
+                    .is_empty(),
+                "stale/duplicate delta u={stale_u} must drop cleanly"
+            );
+        }
+        assert_eq!(last_update_ids.get("orderbook.50.BTCUSDT"), Some(&11));
+    }
+
+    #[test]
+    fn l2_sequence_gap_emits_disconnect_and_clears_seeded_state() {
         let mut last_update_ids = HashMap::new();
         let snapshot: BybitWsMsg = serde_json::from_str(
             r#"{"topic":"orderbook.50.BTCUSDT","type":"snapshot","ts":1000,"data":{"s":"BTCUSDT","b":[["100","2"]],"a":[["101","3"]],"u":10}}"#,
         )
         .unwrap();
         convert_message(snapshot, &mut last_update_ids).unwrap();
+
         let gap: BybitWsMsg = serde_json::from_str(
             r#"{"topic":"orderbook.50.BTCUSDT","type":"delta","ts":1001,"data":{"s":"BTCUSDT","b":[["100","4"]],"a":[],"u":12}}"#,
         )
         .unwrap();
-
         let events = convert_message(gap, &mut last_update_ids).unwrap();
-        let [MarketEvent::Update(update)] = events.as_slice() else {
-            panic!("expected monotonic delta");
+        let [MarketEvent::Disconnect {
+            reason,
+            source_venue,
+            symbol,
+            ..
+        }] = events.as_slice()
+        else {
+            panic!("expected MarketEvent::Disconnect on sequence gap, got {events:?}");
         };
-        assert_eq!(update.sequence, 12);
-        assert_eq!(update.first_sequence, None);
+        assert_eq!(*source_venue, Some(VenueId::BYBIT));
+        assert_eq!(*symbol, Some(Symbol::new("BTCUSDT")));
+        assert!(reason.contains("BTCUSDT"), "reason={reason}");
+        assert!(reason.contains("expected u=11"), "reason={reason}");
+        assert!(reason.contains("received u=12"), "reason={reason}");
+        assert!(
+            !last_update_ids.contains_key("orderbook.50.BTCUSDT"),
+            "seeded state must be cleared on gap"
+        );
+
+        // Subsequent deltas must be dropped until a fresh snapshot re-seeds the book.
+        let follow_up: BybitWsMsg = serde_json::from_str(
+            r#"{"topic":"orderbook.50.BTCUSDT","type":"delta","ts":1002,"data":{"s":"BTCUSDT","b":[["100","5"]],"a":[],"u":13}}"#,
+        )
+        .unwrap();
+        assert!(convert_message(follow_up, &mut last_update_ids)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn l2_server_restart_u_eq_1_reseeds_cleanly() {
+        let mut last_update_ids = HashMap::new();
+        let snapshot10: BybitWsMsg = serde_json::from_str(
+            r#"{"topic":"orderbook.50.BTCUSDT","type":"snapshot","ts":1000,"data":{"s":"BTCUSDT","b":[["100","2"]],"a":[["101","3"]],"u":10}}"#,
+        )
+        .unwrap();
+        convert_message(snapshot10, &mut last_update_ids).unwrap();
+
+        // Bybit v5 server restart sends u == 1 snapshot semantics.
+        let restart: BybitWsMsg = serde_json::from_str(
+            r#"{"topic":"orderbook.50.BTCUSDT","type":"delta","ts":1001,"data":{"s":"BTCUSDT","b":[["100","2"]],"a":[["101","3"]],"u":1}}"#,
+        )
+        .unwrap();
+        let events = convert_message(restart, &mut last_update_ids).unwrap();
+        let [MarketEvent::Snapshot(snap)] = events.as_slice() else {
+            panic!("expected u==1 to re-seed as MarketEvent::Snapshot");
+        };
+        assert_eq!(snap.sequence, 1);
+        assert_eq!(last_update_ids.get("orderbook.50.BTCUSDT"), Some(&1));
+
+        let delta2: BybitWsMsg = serde_json::from_str(
+            r#"{"topic":"orderbook.50.BTCUSDT","type":"delta","ts":1002,"data":{"s":"BTCUSDT","b":[["100","6"]],"a":[],"u":2}}"#,
+        )
+        .unwrap();
+        let events = convert_message(delta2, &mut last_update_ids).unwrap();
+        let [MarketEvent::Update(u2)] = events.as_slice() else {
+            panic!("expected contiguous delta u=2 after restart reseed");
+        };
+        assert_eq!(u2.first_sequence, Some(2));
+        assert_eq!(u2.sequence, 2);
     }
 
     #[test]

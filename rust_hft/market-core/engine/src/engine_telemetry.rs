@@ -169,6 +169,13 @@ impl Engine {
         let position_count = self.account_ledger.positions().len() as i64;
         let notional_value = notional.to_f64().unwrap_or(0.0);
 
+        let feed_summary = self.feed_validity.summary(now_micros());
+        let feed_gap_transitions = self
+            .telemetry
+            .counters
+            .feed_gapped_transitions
+            .load(Ordering::Relaxed);
+
         SentinelStats {
             latency_p99_us,
             latency_p50_us,
@@ -179,6 +186,9 @@ impl Engine {
             high_water_mark,
             position_count,
             notional_value,
+            active_feed_fault_count: feed_summary.active_fault_count,
+            max_feed_fault_duration_us: feed_summary.max_fault_duration_us,
+            feed_gap_transitions,
         }
     }
 

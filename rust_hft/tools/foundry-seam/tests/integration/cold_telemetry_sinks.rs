@@ -13,7 +13,7 @@ use hft_foundry_seam::telemetry::{
 };
 use hft_foundry_seam::SeamError;
 use hft_governance_contracts::cold_telemetry::{
-    ExecutionEnvironment, ExecutionQualityRollup, SelectivityCounters,
+    ExecutionEnvironment, ExecutionQualityRollup, FeedValidityTransitions, SelectivityCounters,
     EXECUTION_QUALITY_ROLLUP_SCHEMA_VERSION,
 };
 use serde_json::json;
@@ -163,6 +163,16 @@ fn sample_rollup(anomalous: bool, window_to: &str) -> ExecutionQualityRollup {
         portfolio_snapshot_id: Some("snap:paper-b-v2-20261209T0400".to_string()),
         execution_receipt_ids: Some(vec!["rcpt:exec:dep-001:rev-3:activate".to_string()]),
         notes: Some("24h cold rollup synced to QuestDB and MondayV2 Ontology SQL.".to_string()),
+        feed_validity_transitions: if anomalous {
+            Some(FeedValidityTransitions {
+                stale_count: 2,
+                crossed_count: 1,
+                gapped_count: 3,
+                cancel_all_triggers: 4,
+            })
+        } else {
+            None
+        },
     }
     .finalize()
     .expect("finalize rollup")
@@ -267,6 +277,10 @@ async fn questdb_ilp_sink_flushes_chunked_batches_over_http_and_fails_closed_on_
     assert!(combined.contains("monday_exec_orders_v1,"));
     assert!(combined.contains("monday_exec_fills_v1,"));
     assert!(combined.contains("monday_exec_rollups_v1,"));
+    assert!(combined.contains("feed_cancel_all_triggers=4i"));
+    assert!(combined.contains("feed_crossed_transitions=1i"));
+    assert!(combined.contains("feed_gapped_transitions=3i"));
+    assert!(combined.contains("feed_stale_transitions=2i"));
     assert!(combined.contains(" 1765252800100000000\n"));
 
     // Non-2xx HTTP status fails closed and redacts response body secrets.
@@ -585,13 +599,20 @@ async fn monday_v2_rollup_sink_emits_minimal_full_and_zero_trade_rollups() {
         portfolio_snapshot_id: None,
         execution_receipt_ids: None,
         notes: None,
+        feed_validity_transitions: None,
     }
     .finalize()
     .expect("finalize minimal");
 
     let mut full = sample_rollup(false, "2026-12-09T05:00:00Z");
     full.missed_deep_wicks_count = Some(0);
-    let full = full.finalize().expect("finalize full 27-field rollup");
+    full.feed_validity_transitions = Some(FeedValidityTransitions {
+        stale_count: 2,
+        crossed_count: 1,
+        gapped_count: 3,
+        cancel_all_triggers: 4,
+    });
+    let full = full.finalize().expect("finalize full 28-field rollup");
 
     let zero_trade = ExecutionQualityRollup {
         schema_version: EXECUTION_QUALITY_ROLLUP_SCHEMA_VERSION.to_string(),
@@ -621,6 +642,7 @@ async fn monday_v2_rollup_sink_emits_minimal_full_and_zero_trade_rollups() {
         portfolio_snapshot_id: None,
         execution_receipt_ids: None,
         notes: None,
+        feed_validity_transitions: None,
     }
     .finalize()
     .expect("finalize zero_trade");

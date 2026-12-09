@@ -537,6 +537,7 @@ mod tests {
             portfolio_snapshot_id: None,
             execution_receipt_ids: None,
             notes: Some("Clean cold rollup".to_string()),
+            feed_validity_transitions: None,
         }
         .finalize()
         .expect("finalize")

@@ -20,6 +20,7 @@ mod engine_tick;
 pub mod execution_control;
 pub mod execution_queues;
 pub mod execution_worker;
+pub mod feed_validity;
 pub mod latency_monitor;
 pub mod rate_budget;
 pub mod telemetry;
@@ -56,6 +57,10 @@ pub use execution_queues::{
 };
 pub use execution_worker::{
     spawn_execution_worker, ExecutionWorker, ExecutionWorkerBuilder, ExecutionWorkerConfig,
+};
+pub use feed_validity::{
+    FeedTransitionOutcome, FeedValidity, FeedValidityConfig, FeedValidityGate, FeedValiditySummary,
+    StaleReason,
 };
 pub use telemetry::{
     create_telemetry_event_ring, EngineTelemetry, EngineTelemetrySnapshot, HotAtomicCounters,
@@ -128,6 +133,7 @@ pub struct EngineConfig {
     pub aggregation_symbols: Vec<Symbol>,
     pub top_n: usize,
     pub latency_monitor: LatencyMonitorConfig,
+    pub feed_validity: FeedValidityConfig,
 }
 
 enum PendingStrategyInput {
@@ -162,6 +168,7 @@ impl Default for EngineConfig {
             aggregation_symbols: vec![],
             top_n: 10,
             latency_monitor: LatencyMonitorConfig::default(),
+            feed_validity: FeedValidityConfig::default(),
         }
     }
 }
@@ -174,6 +181,12 @@ pub struct Engine {
     event_consumers: Vec<EventConsumer>,
     /// 聚合引擎
     aggregation_engine: AggregationEngine,
+    /// Unified per-`(VenueId, Symbol)` market-feed validity gate.
+    feed_validity: FeedValidityGate,
+    /// Reused scratch buffer for silence-timeout evaluations.
+    feed_silence_buf: Vec<hft_core::VenueSymbol>,
+    /// Last timestamp when `AggregationEngine::cleanup_stale_data` ran.
+    last_stale_cleanup_us: Timestamp,
     /// 市場快照發佈容器
     market_snapshots: SnapshotContainer<MarketView>,
     /// 帳戶快照發佈容器
@@ -269,10 +282,17 @@ impl Engine {
             start_time_us,
             selectivity,
         ));
-        let aggregation_engine = AggregationEngine::with_config(
-            config.top_n.max(1),
-            config.ingestion.stale_threshold_us,
-        );
+        let aggregation_stale_threshold_us = if config.ingestion.stale_threshold_us == u64::MAX {
+            u64::MAX
+        } else {
+            config
+                .feed_validity
+                .silence_limit_us
+                .max(config.ingestion.stale_threshold_us)
+        };
+        let aggregation_engine =
+            AggregationEngine::with_config(config.top_n.max(1), aggregation_stale_threshold_us);
+        let feed_validity = FeedValidityGate::new(config.feed_validity);
         let (exec_event_tx, _rx) = broadcast::channel(1024);
         let (market_trade_tx, _rx_trade) = broadcast::channel(4096);
         let (market_event_tx, _rx_mev) = broadcast::channel(4096);
@@ -286,6 +306,9 @@ impl Engine {
             config,
             event_consumers: Vec::new(),
             aggregation_engine,
+            feed_validity,
+            feed_silence_buf: Vec::new(),
+            last_stale_cleanup_us: start_time_us,
             market_snapshots: SnapshotContainer::new(initial_market_view),
             account_snapshots: SnapshotContainer::new(initial_account_view),
             runtime_truth_snapshots: SnapshotContainer::new(RuntimeTruthStatus::default()),
@@ -373,6 +396,12 @@ pub struct SentinelStats {
     pub position_count: i64,
     /// Gross marked notional across authoritative positions.
     pub notional_value: f64,
+    /// Count of symbols currently in a feed fault (`Stale | Crossed | Gapped`).
+    pub active_feed_fault_count: usize,
+    /// Longest uninterrupted unrecovered feed fault duration across tracked symbols (us).
+    pub max_feed_fault_duration_us: u64,
+    /// Cumulative recoverable feed gap transitions tracked by `FeedValidityGate`.
+    pub feed_gap_transitions: u64,
 }
 
 /// 引擎延遲統計信息

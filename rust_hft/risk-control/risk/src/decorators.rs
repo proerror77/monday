@@ -393,6 +393,15 @@ impl RiskManager for ProjectedExposureRiskManager {
             .on_unsent_intent_rejection(reason, timestamp);
     }
 
+    fn update_market_data_timestamp(
+        &mut self,
+        symbol: &hft_core::Symbol,
+        timestamp_us: hft_core::Timestamp,
+    ) {
+        self.base_risk_manager
+            .update_market_data_timestamp(symbol, timestamp_us);
+    }
+
     fn emergency_stop(&mut self) -> Result<(), hft_core::HftError> {
         self.base_risk_manager.emergency_stop()
     }
@@ -761,6 +770,15 @@ impl<C: RiskClock> RiskManager for TokenizedSecuritiesRiskManager<C> {
             .on_unsent_intent_rejection(reason, timestamp);
     }
 
+    fn update_market_data_timestamp(
+        &mut self,
+        symbol: &hft_core::Symbol,
+        timestamp_us: hft_core::Timestamp,
+    ) {
+        self.base_risk_manager
+            .update_market_data_timestamp(symbol, timestamp_us);
+    }
+
     fn emergency_stop(&mut self) -> Result<(), hft_core::HftError> {
         self.base_risk_manager.emergency_stop()
     }
@@ -877,6 +895,15 @@ impl RiskManager for StrategyAwareRiskManager {
     fn on_unsent_intent_rejection(&mut self, reason: &str, timestamp: hft_core::Timestamp) {
         self.base_risk_manager
             .on_unsent_intent_rejection(reason, timestamp);
+    }
+
+    fn update_market_data_timestamp(
+        &mut self,
+        symbol: &hft_core::Symbol,
+        timestamp_us: hft_core::Timestamp,
+    ) {
+        self.base_risk_manager
+            .update_market_data_timestamp(symbol, timestamp_us);
     }
 
     fn emergency_stop(&mut self) -> Result<(), hft_core::HftError> {
@@ -1128,6 +1155,15 @@ impl RiskManager for PortfolioBudgetRiskManager {
     fn on_unsent_intent_rejection(&mut self, reason: &str, timestamp: hft_core::Timestamp) {
         self.base_risk_manager
             .on_unsent_intent_rejection(reason, timestamp);
+    }
+
+    fn update_market_data_timestamp(
+        &mut self,
+        symbol: &hft_core::Symbol,
+        timestamp_us: hft_core::Timestamp,
+    ) {
+        self.base_risk_manager
+            .update_market_data_timestamp(symbol, timestamp_us);
     }
 
     fn emergency_stop(&mut self) -> Result<(), hft_core::HftError> {
@@ -1743,5 +1779,79 @@ mod tests {
                 &specs,
             )
             .is_empty());
+    }
+
+    #[test]
+    fn market_data_timestamp_forwards_through_risk_decorators_to_enforce_staleness() {
+        let specs = HashMap::from([(VenueId::BYBIT_LINEAR, VenueSpec::bybit_linear())]);
+        let clock_now = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(10_000_000));
+        #[derive(Clone)]
+        struct FixedClock(std::sync::Arc<std::sync::atomic::AtomicU64>);
+        impl RiskClock for FixedClock {
+            fn now_us(&self) -> hft_core::Timestamp {
+                self.0.load(std::sync::atomic::Ordering::Relaxed)
+            }
+        }
+        let base = Box::new(DefaultRiskManager::with_clock(
+            PreTradeRiskConfig {
+                max_position_per_symbol: Quantity(Decimal::from(100)),
+                max_global_notional: Decimal::from(10_000),
+                max_orders_per_second: 100,
+                order_cooldown_ms: 0,
+                staleness_threshold_us: 1_000_000,
+                ..Default::default()
+            },
+            FixedClock(std::sync::Arc::clone(&clock_now)),
+        ));
+        let projected =
+            ProjectedExposureRiskManager::new(base, Decimal::from(100), Decimal::from(10_000));
+        let strategy_aware = StrategyAwareRiskManager::new(Box::new(projected), HashMap::new());
+        let mut stack = PortfolioBudgetRiskManager::new(Box::new(strategy_aware), Vec::new(), &[]);
+
+        let account = AccountView {
+            cash_balance: Decimal::from(5_000),
+            ..Default::default()
+        };
+        let sym = Symbol::new("BTCUSDT");
+        stack.update_market_data_timestamp(&sym, 9_500_000);
+        let fresh = make_envelope(
+            "BTCUSDT",
+            Side::Buy,
+            Decimal::from(100),
+            Decimal::ONE,
+            TimeInForce::PostOnly,
+            false,
+        );
+        assert_eq!(
+            stack
+                .review_envelopes_with_venue_specs(
+                    vec![fresh],
+                    RiskReviewContext::from_account(&account),
+                    &specs,
+                )
+                .len(),
+            1
+        );
+
+        // Advance clock past staleness_threshold_us (1s) -> fail-closed rejection!
+        clock_now.store(12_000_000, std::sync::atomic::Ordering::Relaxed);
+        let stale = make_envelope(
+            "BTCUSDT",
+            Side::Buy,
+            Decimal::from(100),
+            Decimal::ONE,
+            TimeInForce::PostOnly,
+            false,
+        );
+        assert!(
+            stack
+                .review_envelopes_with_venue_specs(
+                    vec![stale],
+                    RiskReviewContext::from_account(&account),
+                    &specs,
+                )
+                .is_empty(),
+            "stale market data timestamp forwarded through decorators must reject orders"
+        );
     }
 }

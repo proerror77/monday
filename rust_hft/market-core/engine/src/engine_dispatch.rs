@@ -33,6 +33,7 @@ impl Engine {
                     ports::MarketEvent::Quote(quote) => quote.source_venue,
                     ports::MarketEvent::Trade(trade) => trade.source_venue,
                     ports::MarketEvent::Bar(bar) => bar.source_venue,
+                    ports::MarketEvent::Disconnect { source_venue, .. } => *source_venue,
                     _ => None,
                 };
                 if let Some(&expected_venue) = self.strategy_venue_mapping.get(strategy_instance_id)
@@ -83,6 +84,19 @@ impl Engine {
             };
 
             debug!(event_kind, symbol, "處理市場事件給策略");
+
+            if let Some(market_event) = event {
+                if self.feed_validity.should_suppress_dispatch(market_event) {
+                    debug!(
+                        event_kind,
+                        symbol, "FeedValidityGate suppressed strategy dispatch for invalid feed"
+                    );
+                    continue;
+                }
+                if let Some(key) = Self::event_venue_symbol(market_event) {
+                    let _ = self.feed_validity.take_requote_due(&key);
+                }
+            }
 
             // 復用策略意圖工作緩衝，避免熱路徑重分配
             let mut intents_work_buf = std::mem::take(&mut self.intents_work_buf);
@@ -153,6 +167,7 @@ impl Engine {
                         Some(ports::MarketEvent::Quote(quote)) => quote.source_venue,
                         Some(ports::MarketEvent::Trade(trade)) => trade.source_venue,
                         Some(ports::MarketEvent::Bar(bar)) => bar.source_venue,
+                        Some(ports::MarketEvent::Disconnect { source_venue, .. }) => *source_venue,
                         _ => None,
                     };
                     if let Some(&expected_venue) =
@@ -283,6 +298,12 @@ impl Engine {
             let strategy_latency = now_micros().saturating_sub(strategy_start);
             self.latency_monitor
                 .record_latency(LatencyStage::Strategy, strategy_latency);
+
+            if !intents_work_buf.is_empty() {
+                intents_work_buf.retain(|envelope| {
+                    !self.feed_validity.should_suppress_intent(&envelope.intent)
+                });
+            }
 
             // Risk must see an executable reference price for every market intent. Arrival-cost
             // evidence also covers IOC orders without replacing their protection limit.

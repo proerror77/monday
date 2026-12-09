@@ -1326,6 +1326,10 @@ impl<C: RiskClock> RiskManager for DefaultRiskManager<C> {
         let _ = self.check_circuit_breaker_at(account, timestamp);
     }
 
+    fn update_market_data_timestamp(&mut self, symbol: &Symbol, timestamp_us: Timestamp) {
+        DefaultRiskManager::update_market_data_timestamp(self, symbol.clone(), timestamp_us);
+    }
+
     fn emergency_stop(&mut self) -> Result<(), HftError> {
         let now_us = self.clock.now_us();
         self.emergency_stop_at(now_us)

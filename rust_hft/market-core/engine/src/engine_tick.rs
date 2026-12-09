@@ -1,5 +1,8 @@
 use crate::aggregation::MarketView;
 use crate::dataflow::EventConsumer;
+use crate::engine_order_lifecycle::{
+    observe_aggregated_feed_event, AggregatedEventObservation, FeedCancelRequest,
+};
 use crate::{
     Engine, EngineTickResult, LedgerAction, PendingMarketEvent, PendingStrategyInput, TradingMode,
 };
@@ -41,6 +44,7 @@ impl Engine {
         // 階段 1: 消費市場事件
         let mut total_events = 0;
         let mut should_flip = false;
+        let mut pending_feed_cancels: Vec<FeedCancelRequest> = Vec::new();
 
         for (idx, consumer) in self.event_consumers.iter_mut().enumerate() {
             let mut consumer_events = 0;
@@ -106,6 +110,12 @@ impl Engine {
 
                 // 處理事件 -> 聚合引擎
                 let aggregation_start = now_micros();
+                let crossed_quote_key = match &tracked_event.event {
+                    ports::MarketEvent::Quote(quote) if quote.bid.price > quote.ask.price => quote
+                        .source_venue
+                        .map(|venue| hft_core::VenueSymbol::new(venue, quote.symbol.clone())),
+                    _ => None,
+                };
                 let mut aggregation_events = std::mem::take(&mut self.aggregation_events_buf);
                 aggregation_events.clear();
                 match self
@@ -119,7 +129,15 @@ impl Engine {
                         }
 
                         for event in aggregation_events.drain(..) {
-                            if matches!(event, ports::MarketEvent::Disconnect { .. }) {
+                            if crossed_quote_key.is_none()
+                                && matches!(
+                                    &event,
+                                    ports::MarketEvent::Disconnect {
+                                        source_venue: None,
+                                        ..
+                                    }
+                                )
+                            {
                                 self.stats.data_integrity_gaps =
                                     self.stats.data_integrity_gaps.saturating_add(1);
                                 self.telemetry
@@ -139,6 +157,26 @@ impl Engine {
                                     .cloned()
                                     .map(|snapshot| (key.venue, snapshot))
                             });
+                            let book_is_crossed =
+                                book.as_ref().is_some_and(|(_, snap)| snap.is_crossed());
+                            if let Some(risk_ts_us) = observe_aggregated_feed_event(
+                                &mut self.feed_validity,
+                                AggregatedEventObservation {
+                                    event: &event,
+                                    key: key.as_ref(),
+                                    crossed_quote_key: crossed_quote_key.as_ref(),
+                                    recv_us: aggregation_start,
+                                    book_is_crossed,
+                                },
+                                &self.telemetry.counters,
+                                &mut pending_feed_cancels,
+                            ) {
+                                if let (Some(risk_manager), Some(sym)) =
+                                    (self.risk_manager.as_mut(), Self::event_symbol(&event))
+                                {
+                                    risk_manager.update_market_data_timestamp(sym, risk_ts_us);
+                                }
+                            }
                             let canonical_book = if canonical_l2 {
                                 key.as_ref().and_then(|key| {
                                     self.aggregation_engine
@@ -190,8 +228,20 @@ impl Engine {
             self.event_consumers.rotate_left(1);
         }
 
+        for req in pending_feed_cancels {
+            let _ =
+                self.cancel_open_orders_for_feed_fault(req.venue, req.symbol.as_ref(), req.reason);
+        }
+
         result.events_total = total_events;
         let tick_now = now_micros();
+        self.evaluate_feed_silence(tick_now);
+        if tick_now.saturating_sub(self.last_stale_cleanup_us)
+            >= self.config.feed_validity.cleanup_interval_us
+        {
+            self.aggregation_engine.cleanup_stale_data(tick_now);
+            self.last_stale_cleanup_us = tick_now;
+        }
         if self.event_consumers.iter().all(EventConsumer::is_empty) {
             self.queue_due_strategy_clock(tick_now);
         }
@@ -492,6 +542,17 @@ impl Engine {
         self.telemetry.set_running(false);
         // 確保喚醒 run() 內的等待者，讓其能夠立即退出
         self.wakeup_notify.notify_waiters();
+    }
+
+    pub(crate) fn event_symbol(event: &ports::MarketEvent) -> Option<&Symbol> {
+        match event {
+            ports::MarketEvent::Snapshot(snapshot) => Some(&snapshot.symbol),
+            ports::MarketEvent::Update(update) => Some(&update.symbol),
+            ports::MarketEvent::Quote(quote) => Some(&quote.symbol),
+            ports::MarketEvent::Trade(trade) => Some(&trade.symbol),
+            ports::MarketEvent::Bar(bar) => Some(&bar.symbol),
+            ports::MarketEvent::Arbitrage(_) | ports::MarketEvent::Disconnect { .. } => None,
+        }
     }
 
     pub(crate) fn event_venue_symbol(event: &ports::MarketEvent) -> Option<hft_core::VenueSymbol> {

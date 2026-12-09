@@ -581,6 +581,22 @@ mod tests {
             .orders_submitted
             .fetch_add(7, Ordering::Relaxed);
         telemetry
+            .counters
+            .feed_stale_transitions
+            .fetch_add(2, Ordering::Relaxed);
+        telemetry
+            .counters
+            .feed_crossed_transitions
+            .fetch_add(3, Ordering::Relaxed);
+        telemetry
+            .counters
+            .feed_gapped_transitions
+            .fetch_add(4, Ordering::Relaxed);
+        telemetry
+            .counters
+            .feed_cancel_all_triggers
+            .fetch_add(5, Ordering::Relaxed);
+        telemetry
             .selectivity
             .post_only_reject_count
             .fetch_add(3, Ordering::Relaxed);
@@ -654,6 +670,10 @@ mod tests {
         assert_eq!(r_metrics.0, 200);
         let metrics_json: MetricsJsonResponse = serde_json::from_str(&r_metrics.2).unwrap();
         assert_eq!(metrics_json.counters.orders_submitted, 7);
+        assert_eq!(metrics_json.counters.feed_stale_transitions, 2);
+        assert_eq!(metrics_json.counters.feed_crossed_transitions, 3);
+        assert_eq!(metrics_json.counters.feed_gapped_transitions, 4);
+        assert_eq!(metrics_json.counters.feed_cancel_all_triggers, 5);
         assert_eq!(metrics_json.selectivity_counters.post_only_reject_count, 3);
         assert_eq!(metrics_json.selectivity_counters.cancel_race_fill_count, 1);
         assert_eq!(metrics_json.selectivity_counters.partial_fill_count, 4);

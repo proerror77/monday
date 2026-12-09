@@ -446,6 +446,24 @@ fn encode_rollup_ilp(rollup: &ExecutionQualityRollup, table: &str) -> Result<Str
             IlpFieldValue::Str(snapshot_id.clone()),
         ));
     }
+    if let Some(fvt) = rollup.feed_validity_transitions {
+        fields.push((
+            "feed_stale_transitions",
+            u64_to_ilp_int("feed_stale_transitions", fvt.stale_count)?,
+        ));
+        fields.push((
+            "feed_crossed_transitions",
+            u64_to_ilp_int("feed_crossed_transitions", fvt.crossed_count)?,
+        ));
+        fields.push((
+            "feed_gapped_transitions",
+            u64_to_ilp_int("feed_gapped_transitions", fvt.gapped_count)?,
+        ));
+        fields.push((
+            "feed_cancel_all_triggers",
+            u64_to_ilp_int("feed_cancel_all_triggers", fvt.cancel_all_triggers)?,
+        ));
+    }
     encode_ilp_line(table, &tags, &fields, ts_ns)
 }
 
@@ -947,6 +965,7 @@ mod tests {
             portfolio_snapshot_id: None,
             execution_receipt_ids: None,
             notes: None,
+            feed_validity_transitions: None,
         }
         .finalize()
         .expect("finalize");

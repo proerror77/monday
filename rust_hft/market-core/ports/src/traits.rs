@@ -951,6 +951,10 @@ pub trait RiskManager: Send + Sync {
     /// Preserve rejection accounting/cooldown without inventing a venue order identity.
     fn on_unsent_intent_rejection(&mut self, _reason: &str, _timestamp: Timestamp) {}
 
+    /// Record the latest local market-data receipt timestamp for `symbol` so
+    /// pre-trade staleness checks evaluate live feed freshness.
+    fn update_market_data_timestamp(&mut self, _symbol: &Symbol, _timestamp_us: Timestamp) {}
+
     /// 緊急停止
     fn emergency_stop(&mut self) -> Result<(), HftError>;
 

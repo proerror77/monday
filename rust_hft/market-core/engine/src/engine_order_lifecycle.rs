@@ -1,10 +1,111 @@
 use crate::execution_worker;
-use crate::telemetry::TelemetryEventRecord;
-use crate::{Engine, LedgerAction, OMS_MAX_RETAINED_TERMINAL_ORDERS};
-use hft_core::{now_micros, HftError, Symbol, Timestamp};
-use ports::ExecutionEvent;
+use crate::feed_validity::{FeedTransitionOutcome, FeedValidityGate};
+use crate::telemetry::{HotAtomicCounters, TelemetryEventRecord};
+use crate::{Engine, LedgerAction, LedgerOrderState, OMS_MAX_RETAINED_TERMINAL_ORDERS};
+use hft_core::{now_micros, HftError, OrderId, Symbol, Timestamp, VenueId, VenueSymbol};
+use ports::{ExecutionEvent, MarketEvent};
 use std::sync::atomic::Ordering;
 use tracing::{debug, warn};
+
+pub(crate) struct FeedCancelRequest {
+    pub venue: Option<VenueId>,
+    pub symbol: Option<Symbol>,
+    pub reason: &'static str,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct AggregatedEventObservation<'a> {
+    pub event: &'a MarketEvent,
+    pub key: Option<&'a VenueSymbol>,
+    pub crossed_quote_key: Option<&'a VenueSymbol>,
+    pub recv_us: Timestamp,
+    pub book_is_crossed: bool,
+}
+
+pub(crate) fn observe_aggregated_feed_event(
+    gate: &mut FeedValidityGate,
+    obs: AggregatedEventObservation<'_>,
+    counters: &HotAtomicCounters,
+    cancels_out: &mut Vec<FeedCancelRequest>,
+) -> Option<Timestamp> {
+    let AggregatedEventObservation {
+        event,
+        key,
+        crossed_quote_key,
+        recv_us: aggregation_start,
+        book_is_crossed,
+    } = obs;
+    let recv_us = match event
+        .timestamps()
+        .and_then(|ts| ts.local_receive)
+        .map(|ts| ts.as_micros())
+    {
+        Some(ts) if ts > aggregation_start && ts - aggregation_start <= 1_000 => aggregation_start,
+        Some(ts) => ts,
+        None => aggregation_start,
+    };
+    let (outcome, cancel_venue, cancel_symbol, reason) =
+        if let (Some(cq), MarketEvent::Disconnect { .. }) = (crossed_quote_key, event) {
+            (
+                gate.on_crossed_quote(cq.clone(), recv_us),
+                Some(cq.venue),
+                Some(cq.symbol.clone()),
+                "crossed top-of-book quote",
+            )
+        } else {
+            let outcome = gate.on_market_event(event, recv_us, book_is_crossed);
+            let (venue, sym) = match event {
+                MarketEvent::Disconnect {
+                    source_venue,
+                    symbol,
+                    ..
+                } => (*source_venue, symbol.clone()),
+                _ => key.map_or((None, None), |k| (Some(k.venue), Some(k.symbol.clone()))),
+            };
+            let reason = if outcome.entered_crossed {
+                "crossed orderbook"
+            } else if outcome.entered_stale {
+                "stale feed arrival lag"
+            } else {
+                "feed disconnect or sequence gap"
+            };
+            (outcome, venue, sym, reason)
+        };
+
+    if outcome.entered_stale {
+        counters
+            .feed_stale_transitions
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    if outcome.entered_crossed {
+        counters
+            .feed_crossed_transitions
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    if outcome.entered_gapped {
+        counters
+            .feed_gapped_transitions
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    if outcome.should_cancel_open_orders {
+        cancels_out.push(FeedCancelRequest {
+            venue: cancel_venue,
+            symbol: cancel_symbol,
+            reason,
+        });
+    }
+
+    let is_warmup_bar =
+        matches!(event, MarketEvent::Bar(bar) if bar.timestamps.local_receive.is_none());
+    let valid_for_risk = !is_warmup_bar
+        && !book_is_crossed
+        && !outcome.entered_stale
+        && !outcome.entered_crossed
+        && !outcome.entered_gapped
+        && !matches!(event, MarketEvent::Disconnect { .. })
+        && !key.is_some_and(|k| gate.is_faulted(k));
+    valid_for_risk.then_some(recv_us)
+}
 
 impl Engine {
     pub(crate) fn dispatch_strategy_cancel_requests(
@@ -247,6 +348,178 @@ impl Engine {
         }
         self.latch_reconciliation_halt();
         Ok(true)
+    }
+
+    pub(crate) fn record_feed_transition_outcome(
+        &mut self,
+        outcome: FeedTransitionOutcome,
+        venue: Option<VenueId>,
+        symbol: Option<&Symbol>,
+        reason: &str,
+    ) {
+        if outcome.entered_stale {
+            self.telemetry
+                .counters
+                .feed_stale_transitions
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        if outcome.entered_crossed {
+            self.telemetry
+                .counters
+                .feed_crossed_transitions
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        if outcome.entered_gapped {
+            self.telemetry
+                .counters
+                .feed_gapped_transitions
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        if outcome.should_cancel_open_orders {
+            let _ = self.cancel_open_orders_for_feed_fault(venue, symbol, reason);
+        }
+    }
+
+    /// Synchronously cancel all open orders not already `CancelPending` for `(venue, symbol)`
+    /// through `ExecutionWorker` and record `LedgerAction::RequestCancel` in `AccountLedger`.
+    pub(crate) fn cancel_open_orders_for_feed_fault(
+        &mut self,
+        venue: Option<VenueId>,
+        symbol: Option<&Symbol>,
+        reason: &str,
+    ) -> usize {
+        let targets: Vec<execution_worker::CancelTarget> = self
+            .account_ledger
+            .open_bound_orders()
+            .into_iter()
+            .filter(|order| order.state != LedgerOrderState::CancelPending)
+            .filter(|order| venue.is_none_or(|v| order.venue.is_none_or(|ov| ov == v)))
+            .filter(|order| symbol.is_none_or(|s| &order.symbol == s))
+            .filter_map(|order| {
+                order
+                    .order_id
+                    .as_ref()
+                    .map(|order_id| execution_worker::CancelTarget {
+                        order_id: order_id.clone(),
+                        symbol: order.symbol.clone(),
+                        venue: order.venue.or(venue),
+                        account_id: order.account_id.clone(),
+                    })
+            })
+            .collect();
+        if targets.is_empty() {
+            return 0;
+        }
+        let canceled_count = targets.len();
+        self.telemetry
+            .counters
+            .feed_cancel_all_triggers
+            .fetch_add(1, Ordering::Relaxed);
+        let cancel_ids: Vec<OrderId> = targets.iter().map(|t| t.order_id.clone()).collect();
+        let Some(sender) = &self.execution_control_sender else {
+            warn!(
+                count = canceled_count,
+                ?venue,
+                symbol = ?symbol.map(Symbol::as_str),
+                reason,
+                "FeedValidityGate fault requires cancel-all without an execution control sender"
+            );
+            return canceled_count;
+        };
+        let scope = match (symbol, venue) {
+            (None, None) => execution_worker::CancelScope::All,
+            _ => execution_worker::CancelScope::Filter {
+                symbol: symbol.cloned(),
+                venue,
+            },
+        };
+        let (reply, _) = tokio::sync::oneshot::channel();
+        if sender
+            .send(execution_worker::ControlCommand::CancelOrders {
+                targets,
+                scope,
+                reply,
+            })
+            .is_err()
+        {
+            warn!(
+                count = canceled_count,
+                reason, "execution worker control queue closed during FeedValidityGate cancel-all"
+            );
+            return 0;
+        }
+        let timestamp_us = now_micros();
+        for order_id in cancel_ids {
+            if self
+                .account_ledger
+                .order_by_id(&order_id)
+                .is_some_and(|order| {
+                    order.state.is_open() && order.state != LedgerOrderState::CancelPending
+                })
+            {
+                let _ = self.account_ledger.apply(LedgerAction::RequestCancel {
+                    order_id,
+                    timestamp_us,
+                });
+            }
+        }
+        canceled_count
+    }
+
+    /// Racing-ack defense: immediately cancel a newly acknowledged `OrderNew` whose feed is
+    /// currently in `Stale | Crossed | Gapped` so racing acks never stay stranded on the book.
+    pub(crate) fn cancel_racing_ack_order(
+        &mut self,
+        order_id: &OrderId,
+        symbol: &Symbol,
+        venue: Option<VenueId>,
+    ) -> bool {
+        let Some(order) = self.account_ledger.order_by_id(order_id) else {
+            return false;
+        };
+        if !order.state.is_open() || order.state == LedgerOrderState::CancelPending {
+            return false;
+        }
+        let target = execution_worker::CancelTarget {
+            order_id: order_id.clone(),
+            symbol: order.symbol.clone(),
+            venue: order.venue.or(venue),
+            account_id: order.account_id.clone(),
+        };
+        self.telemetry
+            .counters
+            .feed_cancel_all_triggers
+            .fetch_add(1, Ordering::Relaxed);
+        let Some(sender) = &self.execution_control_sender else {
+            warn!(
+                order_id = %order_id.0,
+                symbol = %symbol.as_str(),
+                ?venue,
+                "FeedValidityGate racing-ack cancel triggered without an execution control sender"
+            );
+            return true;
+        };
+        let (reply, _) = tokio::sync::oneshot::channel();
+        if sender
+            .send(execution_worker::ControlCommand::CancelOrders {
+                targets: vec![target],
+                scope: execution_worker::CancelScope::Explicit,
+                reply,
+            })
+            .is_err()
+        {
+            warn!(
+                order_id = %order_id.0,
+                symbol = %symbol.as_str(),
+                "execution worker control queue closed during racing-ack cancel"
+            );
+            return false;
+        }
+        let _ = self.account_ledger.apply(LedgerAction::RequestCancel {
+            order_id: order_id.clone(),
+            timestamp_us: now_micros(),
+        });
+        true
     }
 
     pub(crate) fn prune_ledger_terminal_orders(&mut self) {
