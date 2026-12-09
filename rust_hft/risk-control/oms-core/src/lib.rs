@@ -292,6 +292,7 @@ impl OmsCore {
             | ExecutionEvent::OrderReject { order_id, .. }
             | ExecutionEvent::OrderCompleted { order_id, .. }
             | ExecutionEvent::OrderCanceled { order_id, .. }
+            | ExecutionEvent::CancelRejected { order_id, .. }
             | ExecutionEvent::OrderModified { order_id, .. } => Some(order_id),
         };
         if let Some(order_id) = referenced_order.filter(|id| !self.orders.contains_key(*id)) {
@@ -578,6 +579,46 @@ impl OmsCore {
                     *new_price,
                     *timestamp,
                 )
+            }
+            ExecutionEvent::CancelRejected {
+                order_id,
+                kind,
+                timestamp,
+                ..
+            } => {
+                if let Some(ord) = self.orders.get_mut(order_id) {
+                    let previous_status = ord.status;
+                    if !matches!(
+                        ord.status,
+                        OrderStatus::Filled
+                            | OrderStatus::Canceled
+                            | OrderStatus::Rejected
+                            | OrderStatus::Expired
+                            | OrderStatus::Replaced
+                    ) {
+                        ord.status = match kind {
+                            ports::CancelRejectKind::AlreadyFilledOrUnknown => {
+                                OrderStatus::PendingFill
+                            }
+                            ports::CancelRejectKind::TransientOrRateLimit
+                            | ports::CancelRejectKind::Other => {
+                                if ord.cum_qty.0 > rust_decimal::Decimal::ZERO {
+                                    OrderStatus::PartiallyFilled
+                                } else {
+                                    OrderStatus::Acknowledged
+                                }
+                            }
+                        };
+                        ord.state_changed_at = Some(*timestamp);
+                    }
+                    return Some(OrderUpdate {
+                        order_id: order_id.clone(),
+                        status: ord.status,
+                        cum_qty: ord.cum_qty,
+                        avg_price: ord.avg_price,
+                        previous_status,
+                    });
+                }
             }
             ExecutionEvent::OrderCompleted { .. } => {
                 // OrderCompleted 是由引擎層基於 OMS 狀態變化生成的，這裡不處理避免循環

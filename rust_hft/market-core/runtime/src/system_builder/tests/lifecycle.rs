@@ -295,3 +295,109 @@ async fn market_data_planning_rejection_survives_runtime_and_ipc_clone() {
     assert!(runtime.exec_control_tx.is_none());
     assert!(runtime.adapter_bridge.is_none());
 }
+
+#[tokio::test]
+async fn initial_trading_mode_paused_keeps_engine_paused_after_start_with_strategy() {
+    let mut config = SystemConfig {
+        venues: vec![live_venue_config()],
+        strategies: vec![configured_strategy()],
+        ..Default::default()
+    };
+    config.engine.reconcile_interval_ms = 0;
+    let mut runtime = SystemBuilder::new(config)
+        .with_initial_trading_mode(InitialTradingMode::Paused)
+        .register_execution_client_with_venue(
+            AuthoritativeBalanceClient {
+                equity_usd: Decimal::ZERO,
+                open_orders: Vec::new(),
+                recent_fills: Some(Vec::new()),
+                ..Default::default()
+            },
+            VenueId::MOCK,
+        )
+        .build();
+
+    assert_eq!(runtime.initial_trading_mode(), InitialTradingMode::Paused);
+    runtime
+        .start()
+        .await
+        .expect("initial paused runtime starts cleanly");
+    assert_eq!(
+        runtime.engine.lock().await.trading_mode(),
+        engine::TradingMode::Paused,
+        "InitialTradingMode::Paused must keep Engine paused after startup reconciliation"
+    );
+    assert!(
+        !runtime.execution_worker_tasks.is_empty(),
+        "execution workers must stay connected while paused for operator ResumeTrading"
+    );
+    runtime.stop().await.expect("paused runtime stops cleanly");
+}
+
+#[tokio::test]
+async fn engine_event_loop_renotifies_on_try_lock_contention_and_drains_full_batch_without_sleep() {
+    let mut eng = engine::Engine::new(engine::EngineConfig {
+        max_events_per_cycle: 2,
+        ..Default::default()
+    });
+    let ingester = eng.create_event_ingester_pair();
+    let market_reader = eng.market_reader();
+    let engine_arc = Arc::new(tokio::sync::Mutex::new(eng));
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let loop_task = tokio::spawn(super::super::runtime_lifecycle::engine_event_loop(
+        Arc::clone(&engine_arc),
+        Arc::clone(&notify),
+    ));
+
+    // Hold the engine mutex, push 5 market events (> max_events_per_cycle = 2), and notify
+    // while locked so the loop hits `try_lock() -> Err(_)` and must re-notify instead of
+    // dropping the permit into a sleep!
+    let guard = engine_arc.lock().await;
+    let now = now_micros();
+    for seq in 1..=5_u64 {
+        ingester
+            .lock()
+            .unwrap()
+            .ingest(ports::MarketEvent::Snapshot(ports::MarketSnapshot {
+                symbol: Symbol::new("BTCUSDT"),
+                timestamp: now + seq,
+                bids: vec![ports::BookLevel {
+                    price: Price(Decimal::from(50_000 + seq as i64)),
+                    quantity: Quantity(Decimal::ONE),
+                }],
+                asks: vec![ports::BookLevel {
+                    price: Price(Decimal::from(50_001 + seq as i64)),
+                    quantity: Quantity(Decimal::ONE),
+                }],
+                sequence: seq,
+                source_venue: Some(VenueId::BINANCE),
+                timestamps: Default::default(),
+                provider_identity: None,
+            }))
+            .expect("ingest succeeds");
+    }
+    notify.notify_one();
+    tokio::task::yield_now().await;
+    drop(guard);
+
+    // Wait briefly — all 5 events (3 ticks of max_events_per_cycle=2) must drain well within 50ms!
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(50);
+    loop {
+        let view = market_reader.load();
+        let seq = view
+            .get_orderbook(&VenueSymbol::new(VenueId::BINANCE, Symbol::new("BTCUSDT")))
+            .map(|ob| ob.sequence);
+        if seq == Some(5) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected final seq=5 promptly without dropped wakeup, got {seq:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+
+    engine_arc.lock().await.stop();
+    notify.notify_one();
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(100), loop_task).await;
+}

@@ -143,6 +143,39 @@ pub fn resolve_sentinel_drawdown_thresholds(
     }
 }
 
+/// Resolves the initial post-reconciliation trading mode from an optional CLI flag,
+/// optional signed activation mode, and the effective `SystemConfig`.
+///
+/// - When `--initial-trading-mode` is omitted: defaults to `Normal` for Paper/Shadow so
+///   unattended Paper soaks keep auto-starting, and defaults to `Paused` for `StartLiveSmall`
+///   or real-money `Live` execution venues so live processes connect feeds, finish startup
+///   reconciliation, expose `/health` & `/metrics.json`, and wait for explicit `ResumeTrading`.
+/// - When explicitly supplied: honors the override (without weakening `StartLiveSmall`,
+///   `SameClassAutoLiveSmall`, or `policy_document.runtime_paused` hard-locks).
+pub fn resolve_initial_trading_mode(
+    cli_override: Option<runtime::InitialTradingMode>,
+    activation_mode: Option<ActivationMode>,
+    config: &runtime::SystemConfig,
+) -> runtime::InitialTradingMode {
+    if let Some(explicit) = cli_override {
+        return explicit;
+    }
+    let is_live_execution = matches!(activation_mode, Some(ActivationMode::LiveSmall))
+        || (!config.quotes_only
+            && config.venues.iter().any(|venue| {
+                !venue.simulate_execution
+                    && venue
+                        .execution_mode
+                        .as_deref()
+                        .is_some_and(|mode| mode.eq_ignore_ascii_case("live"))
+            }));
+    if is_live_execution {
+        runtime::InitialTradingMode::Paused
+    } else {
+        runtime::InitialTradingMode::Normal
+    }
+}
+
 pub trait RuntimeActivationAdapter {
     fn activate(&mut self, request: &mut ActivationRequest) -> Result<(), String>;
 

@@ -17,7 +17,7 @@ use ports::{
     AccountExecutionAdmission, AccountExecutionEnvironment, ExecutionClient, ExecutionRouter,
     OrderIntentEnvelope,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
@@ -112,6 +112,10 @@ pub struct ExecutionWorker {
     stats: ExecutionWorkerStats,
     /// 订单 ID 到客户端索引的映射
     order_to_client: FxHashMap<OrderId, usize>,
+    /// Optional client_order_id lookup for bound venue orders (used in `CancelRejected` reports).
+    order_to_client_order_id: FxHashMap<OrderId, String>,
+    /// Single in-flight cancel guard: orders with an active cancel request awaiting outcome.
+    in_flight_cancels: FxHashSet<OrderId>,
     tracked_orders: FxHashMap<OrderId, TrackedOrder>,
     /// Authoritative open orders returned by the latest complete reconciliation, scoped by account.
     reconciled_open_order_ids: FxHashMap<AccountId, HashSet<OrderId>>,
@@ -190,6 +194,8 @@ impl ExecutionWorker {
             execution_streams: SelectAll::new(),
             stats: ExecutionWorkerStats::default(),
             order_to_client: FxHashMap::default(),
+            order_to_client_order_id: FxHashMap::default(),
+            in_flight_cancels: FxHashSet::default(),
             tracked_orders: FxHashMap::default(),
             reconciled_open_order_ids: FxHashMap::default(),
             round_robin_counter: AtomicUsize::new(0),
@@ -243,6 +249,8 @@ impl ExecutionWorker {
             execution_streams: SelectAll::new(),
             stats: ExecutionWorkerStats::default(),
             order_to_client: FxHashMap::default(),
+            order_to_client_order_id: FxHashMap::default(),
+            in_flight_cancels: FxHashSet::default(),
             tracked_orders: FxHashMap::default(),
             reconciled_open_order_ids: FxHashMap::default(),
             round_robin_counter: AtomicUsize::new(0),

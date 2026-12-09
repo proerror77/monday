@@ -242,6 +242,22 @@ impl ExecutionWorker {
                 .await;
                 continue;
             }
+            let caps = self.capabilities_for_client(client_idx);
+            if !caps.supports_tif(envelope.intent.time_in_force) {
+                self.reject_intent(
+                    &envelope.client_order_id,
+                    format!(
+                        "venue {} does not support time_in_force {:?}",
+                        caps.venue, envelope.intent.time_in_force
+                    ),
+                )
+                .await;
+                continue;
+            }
+            if let Err(reason) = caps.validate_client_order_id_len(&envelope.client_order_id) {
+                self.reject_intent(&envelope.client_order_id, reason).await;
+                continue;
+            }
             let trace_id = OrderId(envelope.client_order_id.clone());
             self.execution_timelines.insert(
                 trace_id.clone(),
@@ -289,6 +305,8 @@ impl ExecutionWorker {
                         self.execution_timelines.insert(order_id.clone(), timeline);
                     }
                     self.order_to_client.insert(order_id.clone(), client_idx);
+                    self.order_to_client_order_id
+                        .insert(order_id.clone(), envelope.client_order_id.clone());
 
                     let venue_for_client = intent
                         .target_venue
@@ -377,6 +395,8 @@ impl ExecutionWorker {
                         self.latch_stream_recovery();
                         self.stream_cancellations_pending = true;
                         self.order_to_client.insert(order_id.clone(), client_idx);
+                        self.order_to_client_order_id
+                            .insert(order_id.clone(), envelope.client_order_id.clone());
                         self.tracked_orders.insert(
                             order_id.clone(),
                             TrackedOrder {

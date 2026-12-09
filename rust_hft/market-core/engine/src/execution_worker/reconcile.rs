@@ -191,6 +191,7 @@ impl ExecutionWorker {
             );
         }
         self.reconciled_open_order_ids = reconciled;
+        self.in_flight_cancels.clear();
     }
 
     pub(super) async fn execution_clients_currently_healthy(&mut self) -> bool {

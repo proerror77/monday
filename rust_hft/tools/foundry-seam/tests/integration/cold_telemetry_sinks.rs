@@ -173,6 +173,7 @@ fn sample_rollup(anomalous: bool, window_to: &str) -> ExecutionQualityRollup {
         } else {
             None
         },
+        oms_reject_escalation: None,
     }
     .finalize()
     .expect("finalize rollup")
@@ -600,6 +601,7 @@ async fn monday_v2_rollup_sink_emits_minimal_full_and_zero_trade_rollups() {
         execution_receipt_ids: None,
         notes: None,
         feed_validity_transitions: None,
+        oms_reject_escalation: None,
     }
     .finalize()
     .expect("finalize minimal");
@@ -612,7 +614,15 @@ async fn monday_v2_rollup_sink_emits_minimal_full_and_zero_trade_rollups() {
         gapped_count: 3,
         cancel_all_triggers: 4,
     });
-    let full = full.finalize().expect("finalize full 28-field rollup");
+    full.oms_reject_escalation = Some(
+        hft_governance_contracts::cold_telemetry::OmsRejectEscalation {
+            cancel_rejected_count: 3,
+            pending_fill_transitions: 1,
+            expected_reject_cooldowns: 2,
+            fatal_reject_halts: 0,
+        },
+    );
+    let full = full.finalize().expect("finalize full 29-field rollup");
 
     let zero_trade = ExecutionQualityRollup {
         schema_version: EXECUTION_QUALITY_ROLLUP_SCHEMA_VERSION.to_string(),
@@ -643,6 +653,7 @@ async fn monday_v2_rollup_sink_emits_minimal_full_and_zero_trade_rollups() {
         execution_receipt_ids: None,
         notes: None,
         feed_validity_transitions: None,
+        oms_reject_escalation: None,
     }
     .finalize()
     .expect("finalize zero_trade");

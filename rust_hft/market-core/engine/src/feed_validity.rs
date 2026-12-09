@@ -246,17 +246,16 @@ impl FeedValidityGate {
         }
     }
 
-    pub fn summary(&self, now_us: Timestamp) -> FeedValiditySummary {
+    pub fn active_fault_snapshot(&self) -> (usize, Option<Timestamp>) {
         if self.active_fault_count == 0 && self.venue_gaps.is_empty() {
-            return FeedValiditySummary::default();
+            return (0, None);
         }
-        let mut summary = FeedValiditySummary::default();
+        let mut count = 0usize;
+        let mut oldest: Option<Timestamp> = None;
         for slot in self.slots.values().filter(|s| s.state.is_faulted()) {
-            summary.active_fault_count += 1;
+            count += 1;
             if let Some(started) = slot.fault_started_us {
-                summary.max_fault_duration_us = summary
-                    .max_fault_duration_us
-                    .max(now_us.saturating_sub(started));
+                oldest = Some(oldest.map_or(started, |prev| prev.min(started)));
             }
         }
         for (&venue, gap) in &self.venue_gaps {
@@ -265,13 +264,19 @@ impl FeedValidityGate {
                 .iter()
                 .any(|(k, s)| k.venue == venue && s.state.is_faulted());
             if !has_faulted_slot {
-                summary.active_fault_count += 1;
+                count += 1;
             }
-            summary.max_fault_duration_us = summary
-                .max_fault_duration_us
-                .max(now_us.saturating_sub(gap.started_us));
+            oldest = Some(oldest.map_or(gap.started_us, |prev| prev.min(gap.started_us)));
         }
-        summary
+        (count, oldest)
+    }
+
+    pub fn summary(&self, now_us: Timestamp) -> FeedValiditySummary {
+        let (active_fault_count, oldest) = self.active_fault_snapshot();
+        FeedValiditySummary {
+            active_fault_count,
+            max_fault_duration_us: oldest.map_or(0, |started| now_us.saturating_sub(started)),
+        }
     }
 
     #[inline]

@@ -130,13 +130,19 @@ impl Engine {
             .unwrap_or("unknown");
         let default_venue = self.strategy_venue_mapping.get(strategy_id).copied();
         let default_account = self.strategy_account_mapping.get(strategy_id).cloned();
+        let mut seen_ids = rustc_hash::FxHashSet::default();
         let targets: Vec<execution_worker::CancelTarget> = order_ids
             .into_iter()
+            .filter(|order_id| seen_ids.insert(order_id.clone()))
             .filter(|order_id| {
                 self.account_ledger
                     .order_by_id(order_id)
                     .is_none_or(|order| {
-                        order.state.is_open() && order.state != LedgerOrderState::CancelPending
+                        order.state.is_open()
+                            && !matches!(
+                                order.state,
+                                LedgerOrderState::CancelPending | LedgerOrderState::PendingFill
+                            )
                     })
             })
             .map(|order_id| {
@@ -177,7 +183,13 @@ impl Engine {
                 if self
                     .account_ledger
                     .order_by_id(&order_id)
-                    .is_some_and(|order| order.state.is_open())
+                    .is_some_and(|order| {
+                        order.state.is_open()
+                            && !matches!(
+                                order.state,
+                                LedgerOrderState::CancelPending | LedgerOrderState::PendingFill
+                            )
+                    })
                 {
                     let _ = self.account_ledger.apply(LedgerAction::RequestCancel {
                         order_id,
@@ -390,19 +402,39 @@ impl Engine {
         }
     }
 
-    /// Synchronously cancel all open orders not already `CancelPending` for `(venue, symbol)`
-    /// through `ExecutionWorker` and record `LedgerAction::RequestCancel` in `AccountLedger`.
+    /// Synchronously cancel all open orders not already `CancelPending` or `PendingFill` for
+    /// `(venue, symbol)` through `ExecutionWorker` and record `LedgerAction::RequestCancel`.
     pub(crate) fn cancel_open_orders_for_feed_fault(
         &mut self,
         venue: Option<VenueId>,
         symbol: Option<&Symbol>,
         reason: &str,
     ) -> usize {
+        self.dispatch_protective_cancel_all(venue, symbol, reason, true)
+    }
+
+    /// Protective cancel-all triggered by fatal submit-rejection escalation.
+    pub(crate) fn cancel_open_orders_for_reject_halt(&mut self, reason: &str) -> usize {
+        self.dispatch_protective_cancel_all(None, None, reason, false)
+    }
+
+    fn dispatch_protective_cancel_all(
+        &mut self,
+        venue: Option<VenueId>,
+        symbol: Option<&Symbol>,
+        reason: &str,
+        count_feed_metric: bool,
+    ) -> usize {
         let targets: Vec<execution_worker::CancelTarget> = self
             .account_ledger
             .open_bound_orders()
             .into_iter()
-            .filter(|order| order.state != LedgerOrderState::CancelPending)
+            .filter(|order| {
+                !matches!(
+                    order.state,
+                    LedgerOrderState::CancelPending | LedgerOrderState::PendingFill
+                )
+            })
             .filter(|order| venue.is_none_or(|v| order.venue.is_none_or(|ov| ov == v)))
             .filter(|order| symbol.is_none_or(|s| &order.symbol == s))
             .filter_map(|order| {
@@ -421,10 +453,12 @@ impl Engine {
             return 0;
         }
         let canceled_count = targets.len();
-        self.telemetry
-            .counters
-            .feed_cancel_all_triggers
-            .fetch_add(1, Ordering::Relaxed);
+        if count_feed_metric {
+            self.telemetry
+                .counters
+                .feed_cancel_all_triggers
+                .fetch_add(1, Ordering::Relaxed);
+        }
         let cancel_ids: Vec<OrderId> = targets.iter().map(|t| t.order_id.clone()).collect();
         let Some(sender) = &self.execution_control_sender else {
             warn!(
@@ -432,7 +466,7 @@ impl Engine {
                 ?venue,
                 symbol = ?symbol.map(Symbol::as_str),
                 reason,
-                "FeedValidityGate fault requires cancel-all without an execution control sender"
+                "protective cancel-all triggered without an execution control sender"
             );
             return canceled_count;
         };
@@ -454,7 +488,7 @@ impl Engine {
         {
             warn!(
                 count = canceled_count,
-                reason, "execution worker control queue closed during FeedValidityGate cancel-all"
+                reason, "execution worker control queue closed during protective cancel-all"
             );
             return 0;
         }
@@ -464,7 +498,11 @@ impl Engine {
                 .account_ledger
                 .order_by_id(&order_id)
                 .is_some_and(|order| {
-                    order.state.is_open() && order.state != LedgerOrderState::CancelPending
+                    order.state.is_open()
+                        && !matches!(
+                            order.state,
+                            LedgerOrderState::CancelPending | LedgerOrderState::PendingFill
+                        )
                 })
             {
                 let _ = self.account_ledger.apply(LedgerAction::RequestCancel {
@@ -487,7 +525,12 @@ impl Engine {
         let Some(order) = self.account_ledger.order_by_id(order_id) else {
             return false;
         };
-        if !order.state.is_open() || order.state == LedgerOrderState::CancelPending {
+        if !order.state.is_open()
+            || matches!(
+                order.state,
+                LedgerOrderState::CancelPending | LedgerOrderState::PendingFill
+            )
+        {
             return false;
         }
         let target = execution_worker::CancelTarget {
@@ -532,14 +575,14 @@ impl Engine {
         true
     }
 
-    pub(crate) fn prune_ledger_terminal_orders(&mut self) {
-        if self.account_ledger.terminal_order_count() > OMS_MAX_RETAINED_TERMINAL_ORDERS {
-            let pruned = self
-                .account_ledger
-                .prune_terminal_orders_returning_ids(OMS_MAX_RETAINED_TERMINAL_ORDERS);
-            for oid in pruned {
-                self.order_submit_ts.remove(&oid);
-            }
+    pub(crate) fn prune_ledger_terminal_orders(&mut self, now_us: Timestamp) {
+        let pruned = self.account_ledger.prune_terminal_orders_at_returning_ids(
+            now_us,
+            OMS_MAX_RETAINED_TERMINAL_ORDERS,
+            account_ledger::DEFAULT_MIN_TERMINAL_RETENTION_US,
+        );
+        for oid in pruned {
+            self.order_submit_ts.remove(&oid);
         }
     }
 }

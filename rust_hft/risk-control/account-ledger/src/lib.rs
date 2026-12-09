@@ -9,10 +9,13 @@
 
 mod accounting;
 pub mod action;
+mod cancel_recovery;
 pub mod checkpoint;
 mod checkpoint_digest;
+mod journal;
 pub mod ledger;
 mod order_updates;
+mod pruning;
 mod reconcile;
 mod settlement;
 mod transitions;
@@ -26,7 +29,8 @@ pub use ledger::AccountLedger;
 pub use types::{
     LedgerAccount, LedgerError, LedgerFillJournal, LedgerInstrument, LedgerOrder, LedgerOrderState,
     LedgerPosition, LedgerReconciliation, LedgerReservation, ACCOUNTING_EVENT_REPLAY_CAPACITY,
-    DEFAULT_MAX_RETAINED_TERMINAL_ORDERS,
+    DEFAULT_MAX_JOURNAL_ID_ENTRIES, DEFAULT_MAX_RETAINED_TERMINAL_ORDERS,
+    DEFAULT_MIN_TERMINAL_RETENTION_US, DEFAULT_PENDING_FILL_TIMEOUT_US,
 };
 pub use view::{
     AccountLedgerProjectionInput, LedgerOpenOrderProjectionInput, LedgerOrderView,

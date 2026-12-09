@@ -101,6 +101,8 @@ impl AccountLedger {
             reservation,
             has_approved_reservation: true,
             external_client_id_absent: false,
+            pending_fill_since_us: None,
+            pending_fill_timeout_flagged: false,
         };
 
         let pending_exposure = crate::view_builder::order_to_pending_exposure(&order);
@@ -337,6 +339,8 @@ impl AccountLedger {
             },
             has_approved_reservation: false,
             external_client_id_absent,
+            pending_fill_since_us: None,
+            pending_fill_timeout_flagged: false,
         };
 
         self.orders.insert(key.clone(), order);

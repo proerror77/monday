@@ -29,10 +29,11 @@ mod tests;
 
 pub use config_types::{
     ClickHouseConfig, CpuAffinityConfig, EnhancedRiskSettings, ExecutionQueueSettings,
-    FormulaExecutionContract, GbdtWickSymbolPrecisionConfig, InfraConfig, PortfolioSpec,
-    RedisConfig, RiskConfig, RuntimeStrategyConfig, StrategyEnhancedRiskOverride, StrategyParams,
-    StrategyRiskLimits, StrategyRiskOverride, StrategyType, SystemEngineConfig,
-    TokenizedSecuritiesRiskConfig, TradingWindowConfig, VenueCapabilities, VenueConfig, VenueType,
+    FormulaExecutionContract, GbdtWickSymbolPrecisionConfig, InfraConfig, InitialTradingMode,
+    InstrumentId, PortfolioSpec, RedisConfig, RiskConfig, RuntimeStrategyConfig,
+    StrategyEnhancedRiskOverride, StrategyParams, StrategyRiskLimits, StrategyRiskOverride,
+    StrategyType, SystemEngineConfig, TokenizedSecuritiesRiskConfig, TradingWindowConfig,
+    VenueCapabilities, VenueConfig, VenueType,
 };
 pub use runtime_lifecycle::SystemRuntime;
 pub use simulated_execution::{
@@ -75,6 +76,18 @@ pub struct SystemConfig {
     pub portfolios: Vec<PortfolioSpec>,
 }
 
+impl SystemConfig {
+    /// Returns a clone with plaintext `VenueConfig.{api_key, secret, passphrase}` cleared
+    /// for deterministic `runtime_config_hash` computation.
+    pub fn redacted_for_hash(&self) -> Self {
+        let mut copy = self.clone();
+        for venue in &mut copy.venues {
+            *venue = venue.redacted_for_hash();
+        }
+        copy
+    }
+}
+
 // RiskConfig 與相關型別已移至 config_types 模組
 
 /// 系統建構器 - 使用構建者模式
@@ -104,6 +117,7 @@ pub struct SystemBuilder {
     execution_account_admissions: HashMap<hft_core::AccountId, AccountExecutionAdmission>,
     execution_rate_budget: RateBudget,
     execution_account_egress: HashMap<AccountId, String>,
+    initial_trading_mode: InitialTradingMode,
 }
 
 impl SystemBuilder {
@@ -127,7 +141,14 @@ impl SystemBuilder {
             execution_account_admissions: HashMap::new(),
             execution_rate_budget: RateBudget::default(),
             execution_account_egress: HashMap::new(),
+            initial_trading_mode: InitialTradingMode::Normal,
         }
+    }
+
+    /// Sets the initial trading mode applied after startup reconciliation.
+    pub fn with_initial_trading_mode(mut self, mode: InitialTradingMode) -> Self {
+        self.initial_trading_mode = mode;
+        self
     }
 
     /// 設置分片配置

@@ -1,8 +1,6 @@
 use crate::aggregation::MarketView;
 use crate::execution_queues;
-use crate::{
-    Engine, LedgerAction, LedgerReservation, RejectionOrigin, OMS_MAX_RETAINED_TERMINAL_ORDERS,
-};
+use crate::{Engine, LedgerAction, LedgerReservation, RejectionOrigin};
 use hft_core::{
     monotonic_micros, now_micros, HftError, HftResult, OrderId, OrderType, Price, Side, Timestamp,
     VenueId, VenueSymbol,
@@ -239,14 +237,7 @@ impl Engine {
                 final_venue_proof: false,
                 timestamp_us: now,
             });
-            if self.account_ledger.terminal_order_count() > OMS_MAX_RETAINED_TERMINAL_ORDERS {
-                let pruned = self
-                    .account_ledger
-                    .prune_terminal_orders_returning_ids(OMS_MAX_RETAINED_TERMINAL_ORDERS);
-                for oid in pruned {
-                    self.order_submit_ts.remove(&oid);
-                }
-            }
+            self.prune_ledger_terminal_orders(now);
         }
         result.map_err(|error| match error {
             execution_queues::LifecycleIntentSubmitError::LifecycleRejected { reason, .. } => {

@@ -8,6 +8,20 @@ use ports::VenueSpec;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
+/// Initial trading mode applied after startup reconciliation.
+///
+/// Intentionally excluded from [`crate::SystemConfig`] so startup mode flags never
+/// invalidate `SignedDeploymentEnvelope.runtime_config_hash`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InitialTradingMode {
+    /// Resume normal trading after startup reconciliation (default for Paper / Shadow).
+    #[default]
+    Normal,
+    /// Remain in `TradingMode::Paused` with execution intake disabled after connecting feeds
+    /// and finishing startup reconciliation until explicit operator `ResumeTrading`.
+    Paused,
+}
+
 /// 基礎設施配置
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InfraConfig {
@@ -253,6 +267,18 @@ pub struct VenueConfig {
     pub execution_config: Option<serde_yaml::Value>,
 }
 
+impl VenueConfig {
+    /// Returns a clone with plaintext credentials (`api_key`, `secret`, `passphrase`) cleared
+    /// so rotating `${VAR}` credentials never invalidates `runtime_config_hash`.
+    pub fn redacted_for_hash(&self) -> Self {
+        let mut copy = self.clone();
+        copy.api_key = None;
+        copy.secret = None;
+        copy.passphrase = None;
+        copy
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum VenueType {
     Bitget,
@@ -266,7 +292,7 @@ pub enum VenueType {
     Mock,
 }
 
-pub use shared_instrument::VenueCapabilities;
+pub use shared_instrument::{InstrumentId, VenueCapabilities};
 
 // Strategy definitions
 

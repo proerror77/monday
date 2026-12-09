@@ -442,6 +442,8 @@ pub(crate) fn plan_fill_update(
         (LedgerOrderState::Filled, true, true)
     } else if prev_state == LedgerOrderState::CancelPending {
         (LedgerOrderState::CancelPending, false, false)
+    } else if prev_state == LedgerOrderState::PendingFill {
+        (LedgerOrderState::PendingFill, false, false)
     } else {
         (LedgerOrderState::PartiallyFilled, false, false)
     };

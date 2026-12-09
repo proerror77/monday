@@ -1237,6 +1237,10 @@ fn publish_private_ws_event(tx: &broadcast::Sender<ExecutionEvent>, value: &serd
 
 #[async_trait]
 impl ExecutionClient for BybitExecutionClient {
+    fn execution_capabilities(&self) -> ports::VenueExecutionCapabilities {
+        ports::VenueExecutionCapabilities::for_venue(hft_core::VenueId::BYBIT_LINEAR)
+    }
+
     async fn place_order(&mut self, intent: ports::OrderIntent) -> HftResult<OrderId> {
         self.place_order_envelope(&OrderIntentEnvelope::new(intent, Default::default()))
             .await
@@ -1244,6 +1248,13 @@ impl ExecutionClient for BybitExecutionClient {
 
     async fn place_order_envelope(&mut self, envelope: &OrderIntentEnvelope) -> HftResult<OrderId> {
         let intent = &envelope.intent;
+        let caps = self.execution_capabilities();
+        if !caps.supports_tif(intent.time_in_force) {
+            return Err(HftError::InvalidOrder(format!(
+                "Bybit does not support time_in_force {:?}",
+                intent.time_in_force
+            )));
+        }
         require_spot_intent(intent)?;
         let client_order_id = validate_cex_envelope_order_id(
             envelope,
@@ -2806,8 +2817,9 @@ mod tests {
         let mut config = make_test_config(ExecutionMode::Testnet);
         config.rest_base_url = base_url;
         let mut client = BybitExecutionClient::new(config).unwrap();
-        client.resilience.set_executor(Arc::new(
-            execution::ResilientExecutor::new(
+        client
+            .resilience
+            .set_executor(Arc::new(execution::ResilientExecutor::new(
                 "bybit-test",
                 execution::RetryConfig {
                     max_retries: 2,
@@ -2817,8 +2829,7 @@ mod tests {
                     retry_on_init_error: true,
                 },
                 execution::CircuitBreakerConfig::default(),
-            ),
-        ));
+            )));
 
         let error = client
             .submit_order_mutation(
@@ -3094,8 +3105,9 @@ mod tests {
         let mut config = make_test_config(ExecutionMode::Testnet);
         config.rest_base_url = base_url;
         let mut client = BybitExecutionClient::new(config).unwrap();
-        client.resilience.set_executor(Arc::new(
-            execution::ResilientExecutor::new(
+        client
+            .resilience
+            .set_executor(Arc::new(execution::ResilientExecutor::new(
                 "bybit-test",
                 execution::RetryConfig {
                     max_retries: 2,
@@ -3105,8 +3117,7 @@ mod tests {
                     retry_on_init_error: true,
                 },
                 execution::CircuitBreakerConfig::default(),
-            ),
-        ));
+            )));
 
         let error = client
             .submit_order_mutation(

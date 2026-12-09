@@ -1344,6 +1344,10 @@ impl BinanceUsdMExecutionClient {
 
 #[async_trait]
 impl ExecutionClient for BinanceUsdMExecutionClient {
+    fn execution_capabilities(&self) -> ports::VenueExecutionCapabilities {
+        ports::VenueExecutionCapabilities::for_venue(hft_core::VenueId::BINANCE_FUTURES)
+    }
+
     async fn place_order(&mut self, intent: ports::OrderIntent) -> HftResult<OrderId> {
         self.place_order_envelope(&OrderIntentEnvelope::new(intent, Default::default()))
             .await
@@ -1351,6 +1355,13 @@ impl ExecutionClient for BinanceUsdMExecutionClient {
 
     async fn place_order_envelope(&mut self, envelope: &OrderIntentEnvelope) -> HftResult<OrderId> {
         let intent = &envelope.intent;
+        let caps = self.execution_capabilities();
+        if !caps.supports_tif(intent.time_in_force) {
+            return Err(HftError::InvalidOrder(format!(
+                "Binance USD-M does not support time_in_force {:?}",
+                intent.time_in_force
+            )));
+        }
         self.validate_intent(intent)?;
         envelope
             .validate_cex_pre_execution(hft_core::now_micros(), None)

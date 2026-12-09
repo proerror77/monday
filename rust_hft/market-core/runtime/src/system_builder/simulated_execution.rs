@@ -1392,6 +1392,18 @@ impl SimulatedExecutionClient {
                     .into(),
             ));
         }
+        let caps = ports::VenueExecutionCapabilities::for_venue(self.venue);
+        if !caps.supports_tif(intent.time_in_force) {
+            return Err(HftError::InvalidOrder(format!(
+                "venue {} does not support time_in_force {:?}",
+                self.venue, intent.time_in_force
+            )));
+        }
+        if let Some(cid) = client_order_id.as_deref() {
+            if let Err(reason) = caps.validate_client_order_id_len(cid) {
+                return Err(HftError::InvalidOrder(reason));
+            }
+        }
         let now = Self::current_timestamp();
         let view = self
             .market
@@ -1537,6 +1549,10 @@ impl SimulatedExecutionClient {
 
 #[async_trait]
 impl ExecutionClient for SimulatedExecutionClient {
+    fn execution_capabilities(&self) -> ports::VenueExecutionCapabilities {
+        ports::VenueExecutionCapabilities::for_venue(self.venue)
+    }
+
     async fn place_order(&mut self, intent: OrderIntent) -> HftResult<OrderId> {
         self.place_order_inner(intent, None, false).await
     }
@@ -1614,6 +1630,13 @@ impl ExecutionClient for SimulatedExecutionClient {
         quantity: Option<Quantity>,
         price: Option<Price>,
     ) -> HftResult<OrderId> {
+        let caps = ports::VenueExecutionCapabilities::for_venue(self.venue);
+        if !caps.supports_native_modify {
+            return Err(HftError::InvalidOrder(format!(
+                "venue {} does not support native order modify",
+                self.venue
+            )));
+        }
         let mut state = self.state.lock().await;
         let symbol = state
             .orders

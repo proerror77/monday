@@ -334,4 +334,31 @@ impl Engine {
         info!("緊急平倉: 發現 {} 個待取消訂單", all_open_orders.len());
         all_open_orders
     }
+
+    /// Synchronizes active feed-fault summary into lock-free `EngineTelemetry` only when
+    /// changed so healthy steady-state ticks pay zero extra atomic writes.
+    #[inline]
+    pub(crate) fn sync_feed_validity_telemetry(&mut self) {
+        let (count, oldest) = self.feed_validity.active_fault_snapshot();
+        let next = (count, oldest.unwrap_or(0));
+        if next != self.last_synced_feed_fault {
+            self.last_synced_feed_fault = next;
+            self.telemetry.set_feed_fault_summary(count, oldest);
+        }
+    }
+
+    /// Flags `PendingFill` orders exceeding the bounded timeout for reconciliation and pauses
+    /// trading if any timed out. O(1) no-op when no orders are in `PendingFill`.
+    #[inline]
+    pub(crate) fn check_pending_fill_timeouts(&mut self, now_us: hft_core::Timestamp) {
+        if !self.account_ledger.has_pending_fill_orders() {
+            return;
+        }
+        let expired = self
+            .account_ledger
+            .expire_stale_pending_fills(now_us, account_ledger::DEFAULT_PENDING_FILL_TIMEOUT_US);
+        if !expired.is_empty() {
+            self.latch_reconciliation_halt();
+        }
+    }
 }

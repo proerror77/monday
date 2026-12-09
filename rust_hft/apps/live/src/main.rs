@@ -8,22 +8,37 @@
 
 mod helpers;
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use governance::attribution::{
     AttributionKind, AttributionMode, AttributionOutcome, RuntimeAttributionEvent,
 };
 use governance::runtime_bundle::RuntimeBundle;
 use governance::SignedDeploymentEnvelope;
 use hft_live::deployment_envelope::{
-    decode_trusted_keys, resolve_sentinel_drawdown_thresholds, ActivationRequest, DeploymentIntake,
-    DeploymentReservation, RuntimeAuditLog, RuntimeFeedbackLog, RuntimeNonceLedger,
-    RuntimePolicyDocument, SystemConfigActivationAdapter,
+    decode_trusted_keys, resolve_initial_trading_mode, resolve_sentinel_drawdown_thresholds,
+    ActivationRequest, DeploymentIntake, DeploymentReservation, RuntimeAuditLog,
+    RuntimeFeedbackLog, RuntimeNonceLedger, RuntimePolicyDocument, SystemConfigActivationAdapter,
 };
 use hft_live::runtime_attribution::RuntimeAttributionObserver;
 use hft_live::structured_log::{AsyncFeedbackLog, StructuredEventLogWriter};
 use hft_live::telemetry_http::TelemetryHttpState;
-use runtime::{ShardConfig, ShardStrategy, SystemBuilder, SystemConfig};
+use runtime::{InitialTradingMode, ShardConfig, ShardStrategy, SystemBuilder, SystemConfig};
 use tracing::info;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliInitialTradingMode {
+    Paused,
+    Normal,
+}
+
+impl From<CliInitialTradingMode> for InitialTradingMode {
+    fn from(mode: CliInitialTradingMode) -> Self {
+        match mode {
+            CliInitialTradingMode::Paused => Self::Paused,
+            CliInitialTradingMode::Normal => Self::Normal,
+        }
+    }
+}
 
 #[derive(Parser)]
 #[command(author, version, about, long_about = None)]
@@ -118,6 +133,11 @@ struct Args {
     #[arg(long)]
     sentinel_drawdown_stop_pct: Option<f64>,
 
+    /// Initial trading mode after startup reconciliation (`paused` or `normal`).
+    /// Defaults to `normal` for Paper/Shadow and `paused` for `StartLiveSmall`/Live runs.
+    #[arg(long, value_enum)]
+    initial_trading_mode: Option<CliInitialTradingMode>,
+
     /// gRPC 控制服務端口（啟用 grpc feature 時生效）
     #[cfg(feature = "grpc")]
     #[arg(long, default_value = "9092")]
@@ -179,7 +199,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "Engine 配置已載入"
     );
     let market_stale_us = cfg.engine.stale_us;
-    let builder = SystemBuilder::new(cfg);
+    let initial_trading_mode = resolve_initial_trading_mode(
+        args.initial_trading_mode.map(Into::into),
+        activation.as_ref().map(|a| a.request.mode),
+        &cfg,
+    );
+    info!(
+        ?initial_trading_mode,
+        "resolved initial post-reconciliation trading mode"
+    );
+    let builder = SystemBuilder::new(cfg).with_initial_trading_mode(initial_trading_mode);
     let builder = if let (Some(shard_index), Some(shard_count)) =
         (args.shard_index, args.shard_count)
     {
@@ -318,12 +347,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     info!("系統正在運行...");
 
-    // 啟動 Sentinel 風控 worker（默認啟用）
+    // 啟動無鎖 Sentinel 風控 worker（默認啟用）
     let _sentinel_handle = if args.sentinel_enable {
         let sentinel_config =
             build_sentinel_worker_config(&args, &system.config, activation.is_some());
+        let sentinel_sources = helpers::SentinelTelemetrySources {
+            telemetry: system.telemetry(),
+            latency_monitor: system.latency_monitor(),
+            account_reader: system.account_reader(),
+        };
         Some(helpers::spawn_sentinel_worker(
             system.execution_control_handle(),
+            sentinel_sources,
             sentinel_config,
         ))
     } else {
@@ -438,7 +473,8 @@ fn build_sentinel_worker_config(
 fn deployment_hashes(config: &SystemConfig) -> anyhow::Result<(String, String)> {
     use sha2::{Digest, Sha256};
 
-    let runtime = serde_json::to_vec(&serde_json::to_value(config)?)?;
+    let hashable = config.redacted_for_hash();
+    let runtime = serde_json::to_vec(&serde_json::to_value(&hashable)?)?;
     let risk = serde_json::to_vec(&serde_json::to_value(&config.risk)?)?;
     Ok((
         hex::encode(Sha256::digest(runtime)),
@@ -766,5 +802,134 @@ mod tests {
             build_sentinel_worker_config(&default_args, &SystemConfig::default(), false).into();
         assert_eq!(unsigned_cfg.drawdown_stop_pct, 5.0);
         assert_eq!(unsigned_cfg.drawdown_emergency_pct, 7.0);
+    }
+
+    #[test]
+    fn runtime_config_hash_excludes_venue_secrets_but_covers_non_secret_venue_params() {
+        let mut base = SystemConfig::default();
+        base.venues.push(runtime::VenueConfig {
+            name: "bybit".to_string(),
+            account_id: Some("acct:bybit-live".to_string()),
+            venue_type: runtime::VenueType::Bybit,
+            ws_public: Some("wss://stream.bybit.com/v5/public/linear".to_string()),
+            ws_private: Some("wss://stream.bybit.com/v5/private".to_string()),
+            rest: Some("https://api.bybit.com".to_string()),
+            api_key: Some("key-alpha-1".to_string()),
+            secret: Some("secret-alpha-1".to_string()),
+            passphrase: Some("pass-alpha-1".to_string()),
+            secret_ref_api_key: None,
+            secret_ref_secret: None,
+            secret_ref_passphrase: None,
+            execution_mode: Some("Live".to_string()),
+            capabilities: runtime::VenueCapabilities::default(),
+            inst_type: Some("linear".to_string()),
+            simulate_execution: false,
+            symbol_catalog: vec![runtime::InstrumentId::new("BTCUSDT@bybit")],
+            data_config: None,
+            execution_config: Some(serde_yaml::Value::String("fee_bps=5".to_string())),
+        });
+        let (base_hash, base_risk_hash) = deployment_hashes(&base).expect("base hash");
+
+        // Rotating api_key, secret, passphrase MUST produce the exact same runtime_config_hash!
+        let mut rotated = base.clone();
+        rotated.venues[0].api_key = Some("key-beta-2-rotated".to_string());
+        rotated.venues[0].secret = Some("secret-beta-2-rotated".to_string());
+        rotated.venues[0].passphrase = Some("pass-beta-2-rotated".to_string());
+        let (rotated_hash, rotated_risk_hash) = deployment_hashes(&rotated).expect("rotated hash");
+        assert_eq!(rotated_hash, base_hash);
+        assert_eq!(rotated_risk_hash, base_risk_hash);
+
+        let mut cleared = base.clone();
+        cleared.venues[0].api_key = None;
+        cleared.venues[0].secret = None;
+        cleared.venues[0].passphrase = None;
+        assert_eq!(deployment_hashes(&cleared).unwrap().0, base_hash);
+
+        // Changing ANY non-secret venue param (symbol, fee, endpoint, capabilities) MUST change hash!
+        let mut diff_sym = base.clone();
+        diff_sym.venues[0]
+            .symbol_catalog
+            .push(runtime::InstrumentId::new("ETHUSDT@bybit"));
+        assert_ne!(deployment_hashes(&diff_sym).unwrap().0, base_hash);
+
+        let mut diff_fee = base.clone();
+        diff_fee.venues[0].execution_config =
+            Some(serde_yaml::Value::String("fee_bps=10".to_string()));
+        assert_ne!(deployment_hashes(&diff_fee).unwrap().0, base_hash);
+
+        let mut diff_endpoint = base.clone();
+        diff_endpoint.venues[0].rest = Some("https://api-testnet.bybit.com".to_string());
+        assert_ne!(deployment_hashes(&diff_endpoint).unwrap().0, base_hash);
+
+        let mut diff_caps = base.clone();
+        diff_caps.venues[0].capabilities.ws_order_placement =
+            !diff_caps.venues[0].capabilities.ws_order_placement;
+        assert_ne!(deployment_hashes(&diff_caps).unwrap().0, base_hash);
+    }
+
+    #[test]
+    fn initial_trading_mode_defaults_normal_for_paper_shadow_and_paused_for_live() {
+        use hft_live::deployment_envelope::ActivationMode;
+
+        let paper_cfg = SystemConfig::default();
+        assert_eq!(
+            resolve_initial_trading_mode(None, Some(ActivationMode::Paper), &paper_cfg),
+            InitialTradingMode::Normal
+        );
+        assert_eq!(
+            resolve_initial_trading_mode(None, Some(ActivationMode::Shadow), &paper_cfg),
+            InitialTradingMode::Normal
+        );
+        assert_eq!(
+            resolve_initial_trading_mode(None, Some(ActivationMode::LiveSmall), &paper_cfg),
+            InitialTradingMode::Paused
+        );
+
+        let mut live_cfg = SystemConfig::default();
+        live_cfg.venues.push(runtime::VenueConfig {
+            name: "bybit".to_string(),
+            account_id: None,
+            venue_type: runtime::VenueType::Bybit,
+            ws_public: None,
+            ws_private: None,
+            rest: None,
+            api_key: None,
+            secret: None,
+            passphrase: None,
+            secret_ref_api_key: None,
+            secret_ref_secret: None,
+            secret_ref_passphrase: None,
+            execution_mode: Some("Live".to_string()),
+            capabilities: runtime::VenueCapabilities::default(),
+            inst_type: None,
+            simulate_execution: false,
+            symbol_catalog: vec![],
+            data_config: None,
+            execution_config: None,
+        });
+        assert_eq!(
+            resolve_initial_trading_mode(None, None, &live_cfg),
+            InitialTradingMode::Paused
+        );
+
+        // Explicit CLI flags are honored for both paused and normal.
+        let paused_args = Args::parse_from(["hft-live", "--initial-trading-mode", "paused"]);
+        assert_eq!(
+            resolve_initial_trading_mode(
+                paused_args.initial_trading_mode.map(Into::into),
+                Some(ActivationMode::Paper),
+                &paper_cfg
+            ),
+            InitialTradingMode::Paused
+        );
+        let normal_args = Args::parse_from(["hft-live", "--initial-trading-mode", "normal"]);
+        assert_eq!(
+            resolve_initial_trading_mode(
+                normal_args.initial_trading_mode.map(Into::into),
+                Some(ActivationMode::LiveSmall),
+                &live_cfg
+            ),
+            InitialTradingMode::Normal
+        );
     }
 }

@@ -1,6 +1,9 @@
 //! 核心 traits - 適配器實現的穩定契約
 
 use crate::events::*;
+use crate::venue_capabilities::{
+    RejectEscalationOutcome, SubmitRejectContext, VenueExecutionCapabilities,
+};
 use async_trait::async_trait;
 use futures::{Stream, StreamExt};
 use hft_core::*;
@@ -94,6 +97,11 @@ pub trait MarketStream: Send + Sync {
 pub trait ExecutionClient: Send + Sync {
     fn price_protection(&self) -> ExecutionPriceProtection {
         ExecutionPriceProtection::CanonicalBook
+    }
+
+    /// Declares this adapter's authoritative execution capability profile.
+    fn execution_capabilities(&self) -> VenueExecutionCapabilities {
+        VenueExecutionCapabilities::for_venue(VenueId::MOCK)
     }
     /// 下單 (live/mock 實現不同)
     async fn place_order(&mut self, intent: OrderIntent) -> HftResult<OrderId>;
@@ -967,6 +975,27 @@ pub trait RiskManager: Send + Sync {
 
     /// Preserve rejection accounting/cooldown without inventing a venue order identity.
     fn on_unsent_intent_rejection(&mut self, _reason: &str, _timestamp: Timestamp) {}
+
+    /// Evaluate a submit rejection with ledger-resolved `(venue, symbol, side)` context,
+    /// returning graduated escalation directives (per-key cooldown or fatal halt).
+    fn on_order_rejection_with_context(
+        &mut self,
+        _reason: &str,
+        _context: &SubmitRejectContext,
+        _is_unsent: bool,
+    ) -> RejectEscalationOutcome {
+        RejectEscalationOutcome::default()
+    }
+
+    /// Notify risk that an order was accepted or filled so consecutive rejection counters reset.
+    fn on_order_accepted_or_filled(
+        &mut self,
+        _venue: Option<VenueId>,
+        _symbol: &Symbol,
+        _side: Side,
+        _timestamp: Timestamp,
+    ) {
+    }
 
     /// Record the latest local market-data receipt timestamp for `symbol` so
     /// pre-trade staleness checks evaluate live feed freshness.

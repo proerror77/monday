@@ -239,10 +239,13 @@ impl Engine {
         result.events_total = total_events;
         let tick_now = now_micros();
         self.evaluate_feed_silence(tick_now);
+        self.sync_feed_validity_telemetry();
+        self.check_pending_fill_timeouts(tick_now);
         if tick_now.saturating_sub(self.last_stale_cleanup_us)
             >= self.config.feed_validity.cleanup_interval_us
         {
             self.aggregation_engine.cleanup_stale_data(tick_now);
+            self.prune_ledger_terminal_orders(tick_now);
             self.last_stale_cleanup_us = tick_now;
         }
         if self.event_consumers.iter().all(EventConsumer::is_empty) {
@@ -304,6 +307,13 @@ impl Engine {
         if self.stats.cycle_count.is_multiple_of(100) || total_events > 0 || exec_processed > 0 {
             self.latency_monitor.report_if_due();
         }
+
+        result.more_work_pending = total_events >= self.config.max_events_per_cycle
+            || self.event_consumers.iter().any(|c| !c.is_empty())
+            || self
+                .execution_queues
+                .as_ref()
+                .is_some_and(crate::execution_queues::EngineQueues::has_pending_events);
 
         Ok(result)
     }

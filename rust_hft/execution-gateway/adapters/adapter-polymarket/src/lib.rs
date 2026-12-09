@@ -3900,12 +3900,23 @@ impl ExecutionClient for PolymarketExecutionClient {
         ports::ExecutionPriceProtection::VenueQuote
     }
 
+    fn execution_capabilities(&self) -> ports::VenueExecutionCapabilities {
+        ports::VenueExecutionCapabilities::for_venue(hft_core::VenueId::POLYMARKET)
+    }
+
     async fn place_order(&mut self, intent: OrderIntent) -> HftResult<OrderId> {
         let envelope = OrderIntentEnvelope::new(intent, Default::default());
         self.place_order_envelope(&envelope).await
     }
 
     async fn place_order_envelope(&mut self, envelope: &OrderIntentEnvelope) -> HftResult<OrderId> {
+        let caps = self.execution_capabilities();
+        if !caps.supports_tif(envelope.intent.time_in_force) {
+            return Err(submission_not_attempted(HftError::InvalidOrder(format!(
+                "Polymarket does not support time_in_force {:?}",
+                envelope.intent.time_in_force
+            ))));
+        }
         let mut event_permit =
             Some(reserve_event_batch(&self.event_tx).map_err(submission_not_attempted)?);
         self.submit_envelope(
