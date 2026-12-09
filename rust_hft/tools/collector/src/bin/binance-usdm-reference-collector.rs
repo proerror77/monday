@@ -1,6 +1,6 @@
 use anyhow::{anyhow, bail, Context, Result};
 use clap::Parser;
-use data::binance_usdm_reference::{CompleteReferenceBatch, ReferenceClockValidator};
+use hft_collector::binance_usdm_reference::{CompleteReferenceBatch, ReferenceClockValidator};
 use hft_collector::binance_usdm_reference_artifact::{
     publish_reference_batch, verify_reference_artifact, ReferenceArtifactConfig,
 };

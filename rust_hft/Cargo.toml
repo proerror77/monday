@@ -4,7 +4,6 @@
 [workspace]
 resolver = "2"
 members = [
-  "apps/backtest",
   "apps/live",
   "data-pipelines/adapters-common",
   "data-pipelines/adapters/adapter-binance",
@@ -13,7 +12,6 @@ members = [
   "data-pipelines/adapters/adapter-bybit",
   "data-pipelines/adapters/adapter-mock",
   "data-pipelines/adapters/adapter-polymarket",
-  "data-pipelines/core",
   "execution-gateway/adapters/adapter-binance",
   "execution-gateway/adapters/adapter-binance-prediction",
   "execution-gateway/adapters/adapter-bitget",
@@ -30,9 +28,7 @@ members = [
   "market-core/ports",
   "market-core/runtime",
   "market-core/snapshot",
-  "research-core/cex-input",
   "research-core/factor-dsl",
-  "research-core/manifest",
   "risk-control/oms-core",
   "risk-control/portfolio-core",
   "risk-control/risk",

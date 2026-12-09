@@ -209,8 +209,8 @@ future authorized transition; this PR does not edit or stop deployed collection.
 ```sh
 cd rust_hft
 cargo test -p hft-collector --lib --locked poly_data
-cargo test -p hft-data --lib --locked history_token_ids
-cargo clippy -p hft-data -p hft-collector --lib --bin polymarket-raw-ops --locked --no-deps -- -D warnings
+cargo test -p hft-collector --lib --locked history_token_ids
+cargo clippy -p hft-collector --lib --bin polymarket-raw-ops --locked --no-deps -- -D warnings
 cd prediction-markets
 cargo test -p ploy-research --lib --locked historical_trade_consumer
 cargo clippy -p ploy-research --lib --bin monday-prediction-research --locked --no-deps -- -D warnings

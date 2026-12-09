@@ -4,7 +4,6 @@
     { "name": "hft-ports", "manifest_path": "rust_hft/market-core/ports/Cargo.toml", "dependencies": [{ "name": "hft-core", "path": "../core" }] },
     { "name": "hft-engine", "manifest_path": "rust_hft/market-core/engine/Cargo.toml", "dependencies": [{ "name": "hft-ports", "path": "../ports" }] },
     { "name": "hft-factor-dsl", "manifest_path": "rust_hft/research-core/factor-dsl/Cargo.toml", "dependencies": [] },
-    { "name": "hft-research-manifest", "manifest_path": "rust_hft/research-core/manifest/Cargo.toml", "dependencies": [] },
     { "name": "hft-governance-contracts", "manifest_path": "rust_hft/governance-contracts/Cargo.toml", "dependencies": [] },
     { "name": "hft-search-kernel", "manifest_path": "rust_hft/research-core/search-kernel/Cargo.toml", "dependencies": [] },
     { "name": "hft-collector", "manifest_path": "rust_hft/tools/collector/Cargo.toml", "dependencies": [] },
@@ -27,7 +26,6 @@
       "manifest_path": "rust_hft/market-core/runtime/Cargo.toml",
       "dependencies": [
         { "name": "hft-factor-dsl", "path": "../../research-core/factor-dsl" },
-        { "name": "hft-research-manifest", "path": "../../research-core/manifest" },
         { "name": "hft-data-adapter-binance-prediction", "path": "../../data-pipelines/adapters/adapter-binance-prediction" },
         { "name": "hft-execution-adapter-binance-prediction", "path": "../../execution-gateway/adapters/adapter-binance-prediction" },
         { "name": "hft-strategy-probability-reversal", "path": "../../strategy-framework/strategies/probability_reversal" }
@@ -42,7 +40,7 @@
       ]
     },
     { "name": "hft-integration", "manifest_path": "rust_hft/market-core/integration/Cargo.toml", "dependencies": [] },
-    { "name": "hft-backtest", "manifest_path": "rust_hft/apps/backtest/Cargo.toml", "dependencies": [] },
+    { "name": "hft-foundry-seam", "manifest_path": "rust_hft/tools/foundry-seam/Cargo.toml", "dependencies": [] },
     { "name": "hft-binance-md", "manifest_path": "rust_hft/tools/binance-md/Cargo.toml", "dependencies": [] },
     { "name": "future-rust-tool", "manifest_path": "rust_hft/tools/future-rust-tool/Cargo.toml", "dependencies": [] },
     { "name": "ploy-market-contracts", "manifest_path": "rust_hft/prediction-markets/crates/ploy-market-contracts/Cargo.toml", "dependencies": [] },

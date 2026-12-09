@@ -2,13 +2,14 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, Utc};
-use crate::binance_market_tape::{MAX_SOURCE_DELAY_MS, MAX_SOURCE_LEAD_MS};
+use crate::binance_reference_common::{
+    CEX_DERIVATIVES_MAX_GAP_NS, MAX_SOURCE_DELAY_MS, MAX_SOURCE_LEAD_MS,
+};
 use crate::binance_usdm_reference::{
     ActivePerpetualContract, CompleteReferenceBatch, MarkIndexFundingObservation,
     OpenInterestObservation, ReferenceCoverage, EXCHANGE_INFO_ENDPOINT, OPEN_INTEREST_ENDPOINT,
     PREMIUM_INDEX_ENDPOINT, REFERENCE_SCHEMA, SERVER_TIME_ENDPOINT,
 };
-use hft_research_manifest::CEX_DERIVATIVES_MAX_GAP_NS;
 use rand::random;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};

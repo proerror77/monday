@@ -18,7 +18,7 @@ for scenario in collector live research policy core root-ignore; do
     core) path=rust_hft/deployment/docker/Dockerfile.trading ;;
     collector) path=rust_hft/tools/collector/src/lib.rs ;;
     live) path=rust_hft/apps/live/src/main.rs ;;
-    research) path=rust_hft/apps/backtest/src/lib.rs ;;
+    research) path=rust_hft/tools/foundry-seam/src/lib.rs ;;
     policy) path=.github/workflows/docker-publish.yml ;;
   esac
   printf '%s\n' "$path" >"$tmp/paths"

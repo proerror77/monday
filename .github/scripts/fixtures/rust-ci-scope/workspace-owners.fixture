@@ -5,13 +5,6 @@
       "manifest_path": "rust_hft/research-core/platform/Cargo.toml",
       "dependencies": [
         {
-          "name": "hft-cex-research-input",
-          "path": "rust_hft/research-core/cex-input",
-          "kind": null,
-          "target": null,
-          "optional": false
-        },
-        {
           "name": "hft-research-agent-contracts",
           "path": "rust_hft/research-core/agent-contracts",
           "kind": null,
@@ -46,13 +39,6 @@
       "manifest_path": "rust_hft/data-pipelines/cex-preparation/Cargo.toml",
       "dependencies": [
         {
-          "name": "hft-cex-research-input",
-          "path": "rust_hft/research-core/cex-input",
-          "kind": null,
-          "target": null,
-          "optional": false
-        },
-        {
           "name": "hft-collector",
           "path": "rust_hft/tools/collector",
           "kind": null,
@@ -62,13 +48,6 @@
         {
           "name": "hft-research-artifacts",
           "path": "rust_hft/research-core/artifacts",
-          "kind": null,
-          "target": null,
-          "optional": false
-        },
-        {
-          "name": "hft-research-manifest",
-          "path": "rust_hft/research-core/manifest",
           "kind": null,
           "target": null,
           "optional": false
@@ -87,22 +66,8 @@
           "optional": false
         },
         {
-          "name": "hft-data",
-          "path": "rust_hft/data-pipelines/core",
-          "kind": null,
-          "target": null,
-          "optional": false
-        },
-        {
           "name": "hft-binance-depth",
           "path": "rust_hft/market-core/binance-depth",
-          "kind": null,
-          "target": null,
-          "optional": false
-        },
-        {
-          "name": "hft-cex-research-input",
-          "path": "rust_hft/research-core/cex-input",
           "kind": null,
           "target": null,
           "optional": false
@@ -124,13 +89,6 @@
         {
           "name": "hft-research-artifacts",
           "path": "rust_hft/research-core/artifacts",
-          "kind": null,
-          "target": null,
-          "optional": false
-        },
-        {
-          "name": "hft-research-manifest",
-          "path": "rust_hft/research-core/manifest",
           "kind": null,
           "target": null,
           "optional": false
@@ -192,40 +150,6 @@
         {
           "name": "hft-core",
           "path": "rust_hft/market-core/core",
-          "kind": null,
-          "target": null,
-          "optional": false
-        }
-      ]
-    },
-    {
-      "name": "hft-data",
-      "manifest_path": "rust_hft/data-pipelines/core/Cargo.toml",
-      "dependencies": [
-        {
-          "name": "hft-core",
-          "path": "rust_hft/market-core/core",
-          "kind": null,
-          "target": null,
-          "optional": false
-        },
-        {
-          "name": "hft-research-manifest",
-          "path": "rust_hft/research-core/manifest",
-          "kind": null,
-          "target": null,
-          "optional": false
-        },
-        {
-          "name": "hft-integration",
-          "path": "rust_hft/market-core/integration",
-          "kind": null,
-          "target": null,
-          "optional": false
-        },
-        {
-          "name": "hft-ports",
-          "path": "rust_hft/market-core/ports",
           "kind": null,
           "target": null,
           "optional": false
@@ -390,15 +314,7 @@
     {
       "name": "hft-market-pipeline",
       "manifest_path": "rust_hft/data-pipelines/market-pipeline/Cargo.toml",
-      "dependencies": [
-        {
-          "name": "hft-data",
-          "path": "rust_hft/data-pipelines/core",
-          "kind": null,
-          "target": null,
-          "optional": false
-        }
-      ]
+      "dependencies": []
     },
     {
       "name": "new-ployd",
@@ -532,13 +448,6 @@
           "optional": false
         },
         {
-          "name": "hft-research-manifest",
-          "path": "rust_hft/research-core/manifest",
-          "kind": null,
-          "target": null,
-          "optional": false
-        },
-        {
           "name": "ploy-market-contracts",
           "path": "rust_hft/prediction-markets/crates/ploy-market-contracts",
           "kind": null,
@@ -647,13 +556,6 @@
       "manifest_path": "rust_hft/prediction-markets/crates/ploy-research/Cargo.toml",
       "dependencies": [
         {
-          "name": "hft-data",
-          "path": "rust_hft/data-pipelines/core",
-          "kind": null,
-          "target": null,
-          "optional": false
-        },
-        {
           "name": "hft-core",
           "path": "rust_hft/market-core/core",
           "kind": null,
@@ -670,13 +572,6 @@
         {
           "name": "hft-ports",
           "path": "rust_hft/market-core/ports",
-          "kind": null,
-          "target": null,
-          "optional": false
-        },
-        {
-          "name": "hft-research-manifest",
-          "path": "rust_hft/research-core/manifest",
           "kind": null,
           "target": null,
           "optional": false
@@ -897,20 +792,6 @@
       "manifest_path": "rust_hft/research-core/ml/Cargo.toml",
       "dependencies": [
         {
-          "name": "hft-cex-research-input",
-          "path": "rust_hft/research-core/cex-input",
-          "kind": null,
-          "target": null,
-          "optional": false
-        },
-        {
-          "name": "hft-research-manifest",
-          "path": "rust_hft/research-core/manifest",
-          "kind": null,
-          "target": null,
-          "optional": false
-        },
-        {
           "name": "hft-prepared-market-io",
           "path": "rust_hft/research-core/prepared-market-io",
           "kind": "dev",
@@ -954,13 +835,6 @@
           "kind": null,
           "target": null,
           "optional": false
-        },
-        {
-          "name": "hft-research-manifest",
-          "path": "rust_hft/research-core/manifest",
-          "kind": null,
-          "target": null,
-          "optional": false
         }
       ]
     },
@@ -988,13 +862,6 @@
           "kind": "dev",
           "target": null,
           "optional": false
-        },
-        {
-          "name": "hft-research-manifest",
-          "path": "rust_hft/research-core/manifest",
-          "kind": "dev",
-          "target": null,
-          "optional": false
         }
       ]
     },
@@ -1017,22 +884,8 @@
           "optional": false
         },
         {
-          "name": "hft-cex-research-input",
-          "path": "rust_hft/research-core/cex-input",
-          "kind": null,
-          "target": null,
-          "optional": false
-        },
-        {
           "name": "hft-factor-dsl",
           "path": "rust_hft/research-core/factor-dsl",
-          "kind": null,
-          "target": null,
-          "optional": false
-        },
-        {
-          "name": "hft-research-manifest",
-          "path": "rust_hft/research-core/manifest",
           "kind": null,
           "target": null,
           "optional": false
@@ -1093,29 +946,8 @@
           "optional": false
         },
         {
-          "name": "hft-data",
-          "path": "rust_hft/data-pipelines/core",
-          "kind": null,
-          "target": null,
-          "optional": false
-        },
-        {
           "name": "hft-governance-contracts",
           "path": "rust_hft/governance-contracts",
-          "kind": null,
-          "target": null,
-          "optional": false
-        },
-        {
-          "name": "hft-backtest",
-          "path": "rust_hft/apps/backtest",
-          "kind": null,
-          "target": null,
-          "optional": false
-        },
-        {
-          "name": "hft-cex-research-input",
-          "path": "rust_hft/research-core/cex-input",
           "kind": null,
           "target": null,
           "optional": false
@@ -1147,13 +979,6 @@
           "kind": null,
           "target": null,
           "optional": true
-        },
-        {
-          "name": "hft-research-manifest",
-          "path": "rust_hft/research-core/manifest",
-          "kind": null,
-          "target": null,
-          "optional": false
         },
         {
           "name": "hft-research-platform",
@@ -1194,40 +1019,6 @@
           "name": "hft-research-platform",
           "path": "rust_hft/research-core/platform",
           "kind": "dev",
-          "target": null,
-          "optional": false
-        }
-      ]
-    },
-    {
-      "name": "hft-backtest",
-      "manifest_path": "rust_hft/apps/backtest/Cargo.toml",
-      "dependencies": [
-        {
-          "name": "hft-data",
-          "path": "rust_hft/data-pipelines/core",
-          "kind": null,
-          "target": null,
-          "optional": false
-        },
-        {
-          "name": "hft-cex-research-input",
-          "path": "rust_hft/research-core/cex-input",
-          "kind": null,
-          "target": null,
-          "optional": false
-        },
-        {
-          "name": "hft-research-manifest",
-          "path": "rust_hft/research-core/manifest",
-          "kind": null,
-          "target": null,
-          "optional": false
-        },
-        {
-          "name": "hft-core",
-          "path": "rust_hft/market-core/core",
-          "kind": null,
           "target": null,
           "optional": false
         }
@@ -1471,13 +1262,6 @@
         {
           "name": "hft-factor-dsl",
           "path": "rust_hft/research-core/factor-dsl",
-          "kind": null,
-          "target": null,
-          "optional": false
-        },
-        {
-          "name": "hft-research-manifest",
-          "path": "rust_hft/research-core/manifest",
           "kind": null,
           "target": null,
           "optional": false
@@ -1767,13 +1551,6 @@
           "kind": null,
           "target": null,
           "optional": false
-        },
-        {
-          "name": "hft-research-manifest",
-          "path": "rust_hft/research-core/manifest",
-          "kind": "dev",
-          "target": null,
-          "optional": false
         }
       ]
     },
@@ -1784,13 +1561,6 @@
         {
           "name": "hft-core",
           "path": "rust_hft/market-core/core",
-          "kind": null,
-          "target": null,
-          "optional": false
-        },
-        {
-          "name": "hft-research-manifest",
-          "path": "rust_hft/research-core/manifest",
           "kind": null,
           "target": null,
           "optional": false
@@ -1902,13 +1672,6 @@
           "kind": "dev",
           "target": null,
           "optional": false
-        },
-        {
-          "name": "hft-research-manifest",
-          "path": "rust_hft/research-core/manifest",
-          "kind": "dev",
-          "target": null,
-          "optional": false
         }
       ]
     },
@@ -1976,33 +1739,12 @@
     {
       "name": "hft-factor-dsl",
       "manifest_path": "rust_hft/research-core/factor-dsl/Cargo.toml",
-      "dependencies": [
-        {
-          "name": "hft-research-manifest",
-          "path": "rust_hft/research-core/manifest",
-          "kind": null,
-          "target": null,
-          "optional": false
-        }
-      ]
-    },
-    {
-      "name": "hft-research-manifest",
-      "manifest_path": "rust_hft/research-core/manifest/Cargo.toml",
       "dependencies": []
     },
     {
       "name": "hft-prepared-market-io",
       "manifest_path": "rust_hft/research-core/prepared-market-io/Cargo.toml",
-      "dependencies": [
-        {
-          "name": "hft-research-manifest",
-          "path": "rust_hft/research-core/manifest",
-          "kind": null,
-          "target": null,
-          "optional": false
-        }
-      ]
+      "dependencies": []
     },
     {
       "name": "hft-shared-config",
@@ -2054,13 +1796,6 @@
           "kind": null,
           "target": null,
           "optional": false
-        },
-        {
-          "name": "hft-research-manifest",
-          "path": "rust_hft/research-core/manifest",
-          "kind": null,
-          "target": null,
-          "optional": false
         }
       ]
     },
@@ -2070,33 +1805,6 @@
       "dependencies": []
     },
     {
-      "name": "hft-cex-research-input",
-      "manifest_path": "rust_hft/research-core/cex-input/Cargo.toml",
-      "dependencies": [
-        {
-          "name": "hft-prepared-market-io",
-          "path": "rust_hft/research-core/prepared-market-io",
-          "kind": null,
-          "target": null,
-          "optional": true
-        },
-        {
-          "name": "hft-research-artifacts",
-          "path": "rust_hft/research-core/artifacts",
-          "kind": null,
-          "target": null,
-          "optional": true
-        },
-        {
-          "name": "hft-research-manifest",
-          "path": "rust_hft/research-core/manifest",
-          "kind": null,
-          "target": null,
-          "optional": true
-        }
-      ]
-    },
-    {
       "name": "hft-research-agent-contracts",
       "manifest_path": "rust_hft/research-core/agent-contracts/Cargo.toml",
       "dependencies": []
@@ -2104,15 +1812,7 @@
     {
       "name": "hft-research-worker-contracts",
       "manifest_path": "rust_hft/research-core/worker-contracts/Cargo.toml",
-      "dependencies": [
-        {
-          "name": "hft-cex-research-input",
-          "path": "rust_hft/research-core/cex-input",
-          "kind": null,
-          "target": null,
-          "optional": false
-        }
-      ]
+      "dependencies": []
     },
     {
       "name": "hft-research-worker-io",
