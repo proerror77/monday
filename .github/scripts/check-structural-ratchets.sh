@@ -53,7 +53,14 @@ too_many_args_re = /#\[allow\(clippy::too_many_arguments\)\]/
 zero_tma_files = %w[
   rust_hft/market-core/ports/src/events.rs
   rust_hft/shared/model-runtime/src/model.rs
-  rust_hft/market-core/engine/src/execution_worker.rs
+  rust_hft/market-core/engine/src/execution_worker/mod.rs
+  rust_hft/market-core/engine/src/execution_worker/admission.rs
+  rust_hft/market-core/engine/src/execution_worker/builder.rs
+  rust_hft/market-core/engine/src/execution_worker/control.rs
+  rust_hft/market-core/engine/src/execution_worker/reconcile.rs
+  rust_hft/market-core/engine/src/execution_worker/streams.rs
+  rust_hft/market-core/engine/src/execution_worker/submission.rs
+  rust_hft/market-core/engine/src/execution_worker/types.rs
   rust_hft/market-core/runtime/src/system_builder/simulated_execution.rs
   rust_hft/execution-gateway/adapters/adapter-polymarket/src/lib.rs
   rust_hft/tools/collector/src/archive_io.rs

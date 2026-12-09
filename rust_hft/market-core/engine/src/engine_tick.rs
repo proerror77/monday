@@ -1,0 +1,505 @@
+use crate::aggregation::MarketView;
+use crate::dataflow::EventConsumer;
+use crate::{Engine, EngineTickResult, PendingMarketEvent, PendingStrategyInput, TradingMode};
+use hft_core::{now_micros, HftError, HftResult, LatencyStage, Price, Symbol, VenueId};
+use ports::ExecutionEvent;
+use std::collections::HashMap;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use tracing::{debug, error, info, trace, warn};
+
+impl Engine {
+    pub(crate) fn current_max_queue_utilization(&self) -> f64 {
+        let mut max_util = 0.0_f64;
+        for consumer in &self.event_consumers {
+            max_util = max_util.max(consumer.utilization());
+        }
+        if let Some(exec_queues) = &self.execution_queues {
+            max_util = max_util
+                .max(exec_queues.intent_queue_utilization())
+                .max(exec_queues.event_queue_utilization());
+        }
+        max_util
+    }
+
+    /// 單次事件循環
+    pub fn tick(&mut self) -> Result<EngineTickResult, HftError> {
+        self.stats.cycle_count += 1;
+        self.telemetry
+            .counters
+            .cycle_count
+            .fetch_add(1, Ordering::Relaxed);
+        let mut result = EngineTickResult::default();
+
+        // 只在前 100 個循環和有事件時記錄
+        if self.stats.cycle_count <= 100 || self.stats.cycle_count.is_multiple_of(1000) {
+            debug!("引擎 tick #{}", self.stats.cycle_count);
+        }
+
+        // 階段 1: 消費市場事件
+        let mut total_events = 0;
+        let mut should_flip = false;
+
+        for (idx, consumer) in self.event_consumers.iter_mut().enumerate() {
+            let mut consumer_events = 0;
+            let remaining = self
+                .config
+                .max_events_per_cycle
+                .saturating_sub(total_events);
+            self.aggregation_engine
+                .set_trade_bar_mode(consumer.trade_stream_mode());
+            let consumer_should_flip = consumer.consume_events_up_to(remaining, |event| {
+                consumer_events += 1;
+                total_events += 1;
+                result.events_processed += 1;
+
+                let capture_boundary = event.tracker.capture_boundary;
+                if capture_boundary.is_receive_latency_cohort() {
+                    let ingestion_latency = now_micros().saturating_sub(event.tracker.origin_time);
+                    self.latency_monitor
+                        .record_latency(LatencyStage::Ingestion, ingestion_latency);
+                }
+
+                // 記錄聚合階段開始（零拷貝：直接使用隊列彈出的事件所有權）
+                let mut tracked_event = event;
+                tracked_event.record_stage(hft_core::latency::LatencyStage::Aggregation);
+                let received_at = tracked_event.tracker.origin_time;
+                self.recent_market_event_timestamp =
+                    Self::receive_latency_anchor(capture_boundary, received_at);
+
+                // 日誌降噪：逐事件日誌改為 debug 級別
+                let (event_kind, symbol) = match &tracked_event.event {
+                    ports::MarketEvent::Bar(bar) => ("bar", bar.symbol.as_str()),
+                    ports::MarketEvent::Trade(trade) => ("trade", trade.symbol.as_str()),
+                    ports::MarketEvent::Snapshot(snap) => ("snapshot", snap.symbol.as_str()),
+                    ports::MarketEvent::Quote(quote) => ("quote", quote.symbol.as_str()),
+                    _ => ("other", ""),
+                };
+
+                debug!(
+                    cycle = self.stats.cycle_count,
+                    seq = total_events,
+                    consumer = idx,
+                    event_kind,
+                    symbol,
+                    "引擎 tick 處理事件"
+                );
+
+                // 若為 Trade 事件，廣播一份給外部訂閱方（最佳努力）
+                if let ports::MarketEvent::Trade(t) = &tracked_event.event {
+                    if self.broadcasters.market_trade_tx.receiver_count() > 0 {
+                        let _ = self.broadcasters.market_trade_tx.send(t.clone());
+                    }
+                }
+                // 廣播原始市場事件（含 Snapshot/Update/Trade/Bar），供外部導出或監控
+                if self.broadcasters.market_event_tx.receiver_count() > 0 {
+                    #[allow(unused_must_use)]
+                    {
+                        let _ = self
+                            .broadcasters
+                            .market_event_tx
+                            .send(tracked_event.event.clone());
+                    }
+                }
+
+                // 處理事件 -> 聚合引擎
+                let aggregation_start = now_micros();
+                let mut aggregation_events = std::mem::take(&mut self.aggregation_events_buf);
+                aggregation_events.clear();
+                match self
+                    .aggregation_engine
+                    .handle_event_into(tracked_event.event, &mut aggregation_events)
+                {
+                    Ok(()) => {
+                        let event_count = aggregation_events.len();
+                        if event_count > 0 {
+                            debug!("聚合引擎生成 {} 個事件", event_count);
+                        }
+
+                        for event in aggregation_events.drain(..) {
+                            if matches!(event, ports::MarketEvent::Disconnect { .. }) {
+                                self.stats.data_integrity_gaps =
+                                    self.stats.data_integrity_gaps.saturating_add(1);
+                                self.telemetry
+                                    .counters
+                                    .data_integrity_gaps
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                            let canonical_l2 = matches!(
+                                &event,
+                                ports::MarketEvent::Snapshot(_) | ports::MarketEvent::Update(_)
+                            );
+                            let key = Self::event_venue_symbol(&event);
+                            let book = key.as_ref().and_then(|key| {
+                                self.aggregation_engine
+                                    .orderbooks
+                                    .get(key)
+                                    .cloned()
+                                    .map(|snapshot| (key.venue, snapshot))
+                            });
+                            let canonical_book = if canonical_l2 {
+                                key.as_ref().and_then(|key| {
+                                    self.aggregation_engine
+                                        .canonical_top_n(key)
+                                        .map(|snapshot| (key.venue, snapshot))
+                                })
+                            } else {
+                                None
+                            };
+                            self.pending_market_events.push(PendingMarketEvent {
+                                input: PendingStrategyInput::Market(event),
+                                received_at,
+                                capture_boundary,
+                                book,
+                                canonical_book,
+                            });
+                        }
+                        self.aggregation_events_buf = aggregation_events;
+
+                        // 記錄聚合階段延遲到統一監控器
+                        let aggregation_latency = now_micros().saturating_sub(aggregation_start);
+                        self.latency_monitor
+                            .record_latency(LatencyStage::Aggregation, aggregation_latency);
+
+                        // 如果此輸入有新事件產生，觸發快照發佈
+                        event_count > 0
+                    }
+                    Err(e) => {
+                        self.aggregation_events_buf = aggregation_events;
+                        warn!("聚合引擎處理事件失敗: {}", e);
+                        false
+                    }
+                }
+            });
+
+            // 日誌降噪：批量統計改為 debug，只有當有事件時才記錄
+            if consumer_events > 0 {
+                debug!("消費者 {} 處理了 {} 個事件", idx, consumer_events);
+            }
+
+            should_flip = should_flip || consumer_should_flip;
+
+            // 批處理限制
+            if total_events >= self.config.max_events_per_cycle {
+                break;
+            }
+        }
+        if self.event_consumers.len() > 1 {
+            self.event_consumers.rotate_left(1);
+        }
+
+        result.events_total = total_events;
+        let tick_now = now_micros();
+        if self.event_consumers.iter().all(EventConsumer::is_empty) {
+            self.queue_due_strategy_clock(tick_now);
+        }
+
+        // 階段 2: 處理執行事件 (來自执行队列) - 非阻塞批量接收
+        let exec_processed = self.drain_execution_reports()?;
+        result.execution_events_processed = exec_processed;
+
+        // 階段 3: 檢查是否需要發佈快照
+        if should_flip
+            || self.aggregation_engine.should_publish_snapshot()
+            || result.execution_events_processed > 0
+        {
+            self.publish_market_snapshot(&mut result)?;
+            self.publish_account_snapshot(&mut result)?;
+        }
+
+        // 階段 4: 策略決策 (基於最新快照)
+        if !self.pending_market_events.is_empty() {
+            // Note: run_strategies simplified to sync for tick() compatibility
+            self.run_strategies_sync(&mut result)?;
+        }
+
+        // 🔥 降低日誌等級：只在每 100 個 tick 或有大量活動時記錄（避免洪流）
+        let should_log = self.stats.cycle_count.is_multiple_of(100)
+            || total_events > 100
+            || result.orders_generated > 10;
+
+        if should_log && (total_events > 0 || exec_processed > 0 || result.orders_generated > 0) {
+            debug!(
+                "Tick #{}: {} market events, {} exec events, {} orders, snapshot: {}",
+                self.stats.cycle_count,
+                total_events,
+                exec_processed,
+                result.orders_generated,
+                result.snapshot_published
+            );
+        } else if total_events > 0 || exec_processed > 0 || result.orders_generated > 0 {
+            // 其他活動 tick 使用 debug! 級別
+            trace!(
+                "Tick #{}: {} market events, {} exec events, {} orders, snapshot: {}",
+                self.stats.cycle_count,
+                total_events,
+                exec_processed,
+                result.orders_generated,
+                result.snapshot_published
+            );
+        }
+
+        if self.stats.cycle_count.is_multiple_of(10) || total_events > 0 || exec_processed > 0 {
+            self.telemetry
+                .set_queue_utilization(self.current_max_queue_utilization());
+            self.telemetry.note_activity(tick_now);
+        }
+
+        // 定期觸發延遲監控報告（每 100 個 tick 或有活動時）
+        if self.stats.cycle_count.is_multiple_of(100) || total_events > 0 || exec_processed > 0 {
+            self.latency_monitor.report_if_due();
+        }
+
+        Ok(result)
+    }
+
+    /// Apply one bounded batch through the canonical owners without running strategies.
+    /// Startup bootstrap uses this same path for connection/synchronization markers.
+    pub(crate) fn drain_execution_reports(&mut self) -> HftResult<u32> {
+        let limit = self
+            .execution_queues
+            .as_ref()
+            .map_or(0, |queues| queues.report_batch_size());
+        self.drain_execution_reports_up_to(limit)
+    }
+
+    /// After the worker pause ACK, apply the already-published FIFO prefix before readback.
+    /// The Engine guard keeps the consumer exclusive; new producer appends cannot extend work.
+    pub(crate) fn drain_pause_readback_prefix(&mut self) -> HftResult<u32> {
+        let limit = self
+            .execution_queues
+            .as_ref()
+            .map_or(0, |queues| queues.pending_report_count());
+        self.drain_execution_reports_up_to(limit)
+    }
+
+    pub(crate) fn drain_execution_reports_up_to(&mut self, limit: usize) -> HftResult<u32> {
+        let mut processed = 0u32;
+        let mut events = std::mem::take(&mut self.execution_events_buf);
+        events.clear();
+        if let Some(queues) = &mut self.execution_queues {
+            queues.receive_reports_into(&mut events, limit);
+        }
+        let mut first_error = None;
+        for report in &events {
+            if let Err(error) = self.handle_execution_report(&report.event, report.origin) {
+                self.latch_reconciliation_halt();
+                first_error.get_or_insert(error);
+                // Later reports may contain already-admitted fills. Apply the entire
+                // bounded batch while intake stays closed, retaining the original error.
+                continue;
+            }
+            processed += 1;
+            self.stats.execution_events_processed += 1;
+            self.telemetry
+                .counters
+                .execution_events_processed
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        // A marker may precede a failing report in the same batch. Confirm only once
+        // every report has been applied, reusing the batch without another allocation.
+        if first_error.is_none() && !self.reconciliation_halt {
+            for report in &events {
+                if let ExecutionEvent::ExecutionStreamSynchronized { stream_id, .. } = &report.event
+                {
+                    if let Some(queues) = &self.execution_queues {
+                        queues.acknowledge_applied_execution_stream(*stream_id);
+                    }
+                }
+            }
+        }
+        events.clear();
+        self.execution_events_buf = events;
+        // tick() returns early on an error. Publish successfully applied accounting now
+        // so independent reconciliation cannot read a snapshot from before this batch.
+        if processed > 0 {
+            if let Some(manager) = &self.portfolio_manager {
+                self.account_snapshots.store(manager.reader().load());
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(processed),
+        }
+    }
+
+    // 注意：执行客户端连接和流准备现在由 ExecutionWorker 处理
+
+    /// 發佈市場快照（增量版本）
+    pub(crate) fn publish_market_snapshot(
+        &mut self,
+        result: &mut EngineTickResult,
+    ) -> Result<(), HftError> {
+        // 检查是否需要发布快照
+        if !self.aggregation_engine.should_publish_snapshot() {
+            return Ok(()); // 没有变化，跳过发布
+        }
+
+        let market_view = self.aggregation_engine.build_market_view();
+
+        // The portfolio ledger is symbol-only. Refuse to choose one venue's price when the
+        // same symbol is simultaneously present on multiple venues; updating the ledger in
+        // that state would silently mix Spot and USD-M mark-to-market values.
+        let market_prices = if self.portfolio_manager.is_some() {
+            match Self::portfolio_market_prices(&market_view) {
+                Ok(prices) => prices,
+                Err(error) => {
+                    self.stats.snapshot_publish_failed =
+                        self.stats.snapshot_publish_failed.saturating_add(1);
+                    self.telemetry
+                        .counters
+                        .snapshot_publish_failed
+                        .fetch_add(1, Ordering::Relaxed);
+                    self.set_trading_mode(TradingMode::Paused);
+                    return Err(error);
+                }
+            }
+        } else {
+            HashMap::new()
+        };
+        if !market_prices.is_empty() {
+            if let Some(pm) = &mut self.portfolio_manager {
+                pm.update_market_prices(&market_prices);
+            }
+        }
+
+        // 發佈快照
+        self.market_snapshots.store(Arc::new(market_view));
+        result.snapshot_published = true;
+        result.snapshot_sequence += 1;
+        self.telemetry
+            .counters
+            .snapshot_flips
+            .fetch_add(1, Ordering::Relaxed);
+        self.telemetry
+            .counters
+            .snapshot_version
+            .store(self.aggregation_engine.snapshot_version, Ordering::Relaxed);
+
+        // 标记快照已发布，清除变更标记
+        self.aggregation_engine.mark_snapshot_published();
+
+        debug!(
+            "發佈增量市場快照 #{} (版本 {})",
+            result.snapshot_sequence, self.aggregation_engine.snapshot_version
+        );
+        Ok(())
+    }
+
+    pub(crate) fn portfolio_market_prices(
+        market_view: &MarketView,
+    ) -> HftResult<HashMap<Symbol, Price>> {
+        let mut venues_by_symbol = HashMap::<Symbol, VenueId>::new();
+        let mut market_prices = HashMap::with_capacity(market_view.orderbooks.len());
+        for venue_symbol in market_view.orderbooks.keys() {
+            if let Some(previous_venue) =
+                venues_by_symbol.insert(venue_symbol.symbol.clone(), venue_symbol.venue)
+            {
+                if previous_venue != venue_symbol.venue {
+                    return Err(HftError::Execution(format!(
+                        "portfolio mark-to-market collision for {} across venues {} and {}",
+                        venue_symbol.symbol, previous_venue, venue_symbol.venue
+                    )));
+                }
+            }
+            if let Some(mid_price) = market_view.get_mid_price_for_venue(venue_symbol) {
+                market_prices.insert(venue_symbol.symbol.clone(), mid_price);
+            }
+        }
+        Ok(market_prices)
+    }
+
+    /// 發佈帳戶快照
+    pub(crate) fn publish_account_snapshot(
+        &mut self,
+        result: &mut EngineTickResult,
+    ) -> Result<(), HftError> {
+        // Portfolio 內部已經自動更新快照，我們只需要獲取最新的
+        if let Some(pm) = &self.portfolio_manager {
+            let account_view = pm.reader().load();
+            self.account_snapshots.store(account_view);
+        }
+
+        debug!("發佈帳戶快照 #{}", result.snapshot_sequence);
+        Ok(())
+    }
+
+    /// 主循環
+    pub async fn run(&mut self) -> Result<(), HftError> {
+        info!("引擎開始運行");
+        self.stats.is_running = true;
+        self.telemetry.set_running(true);
+
+        // 採用事件驅動 + 輕量退避：
+        // - 正常情況完全事件驅動（Notify 喚醒）
+        // - 若上游未傳遞 Notify（某些適配器路徑），小幅超時作為保險
+        let mut backoff_us: u64 = 50; // 初始 50us
+        let max_backoff_us: u64 = 10_000; // 最大 10ms（極低負載時）
+
+        while self.stats.is_running {
+            // 等待事件或超時計時（保證 liveness）
+            tokio::select! {
+                _ = self.wakeup_notify.notified() => {
+                    backoff_us = 50; // 收到事件，重置退避
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_micros(backoff_us)) => {
+                    // 無通知，維持/增加退避
+                    backoff_us = (backoff_us.saturating_mul(2)).min(max_backoff_us);
+                }
+            }
+
+            // 被喚醒/超時後，緊湊處理直到隊列清空
+            loop {
+                match self.tick() {
+                    Ok(tick_result) => {
+                        // 無活動則退出內層循環，回到等待狀態
+                        if tick_result.events_total == 0
+                            && tick_result.execution_events_processed == 0
+                        {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        error!("引擎循環錯誤: {}", e);
+                        // 輕微等待避免刷屏後返回等待狀態
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        break;
+                    }
+                }
+            }
+        }
+
+        info!("引擎停止運行");
+        Ok(())
+    }
+
+    /// 停止引擎
+    pub fn stop(&mut self) {
+        info!("正在停止引擎");
+        self.stats.is_running = false;
+        self.telemetry.set_running(false);
+        // 確保喚醒 run() 內的等待者，讓其能夠立即退出
+        self.wakeup_notify.notify_waiters();
+    }
+
+    pub(crate) fn event_venue_symbol(event: &ports::MarketEvent) -> Option<hft_core::VenueSymbol> {
+        match event {
+            ports::MarketEvent::Snapshot(snapshot) => snapshot
+                .source_venue
+                .map(|venue| hft_core::VenueSymbol::new(venue, snapshot.symbol.clone())),
+            ports::MarketEvent::Update(update) => update
+                .source_venue
+                .map(|venue| hft_core::VenueSymbol::new(venue, update.symbol.clone())),
+            ports::MarketEvent::Quote(quote) => quote
+                .source_venue
+                .map(|venue| hft_core::VenueSymbol::new(venue, quote.symbol.clone())),
+            ports::MarketEvent::Trade(trade) => trade
+                .source_venue
+                .map(|venue| hft_core::VenueSymbol::new(venue, trade.symbol.clone())),
+            ports::MarketEvent::Bar(bar) => bar
+                .source_venue
+                .map(|venue| hft_core::VenueSymbol::new(venue, bar.symbol.clone())),
+            ports::MarketEvent::Arbitrage(_) | ports::MarketEvent::Disconnect { .. } => None,
+        }
+    }
+}

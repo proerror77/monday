@@ -1,0 +1,852 @@
+use super::*;
+use hft_core::{OrderType, Price, Quantity, Side, Symbol};
+use std::collections::HashSet;
+use std::sync::Mutex as StdMutex;
+
+#[test]
+fn explicit_exchange_rejections_are_known_but_transport_failures_are_ambiguous() {
+    assert!(!ExecutionWorker::submission_outcome_may_be_unknown(
+        &HftError::RateLimit("429".to_string())
+    ));
+    assert!(!ExecutionWorker::submission_outcome_may_be_unknown(
+        &HftError::Exchange("invalid quantity".to_string())
+    ));
+    assert!(!ExecutionWorker::submission_outcome_may_be_unknown(
+        &HftError::SubmissionNotAttempted("private stream recovering".to_string())
+    ));
+    assert!(ExecutionWorker::submission_outcome_may_be_unknown(
+        &HftError::Network("connection reset".to_string())
+    ));
+    assert!(ExecutionWorker::submission_outcome_may_be_unknown(
+        &HftError::Execution("accepted response was malformed".to_string())
+    ));
+    assert!(ExecutionWorker::submission_outcome_may_be_unknown(
+        &HftError::Serialization("malformed response".to_string())
+    ));
+}
+
+#[tokio::test]
+async fn routine_source_book_stale_rejects_only_that_intent_without_emergency_or_cancels() {
+    let now = now_micros();
+    let existing_id = OrderId("resting-order".to_string());
+    let state = Arc::new(StdMutex::new(MockExecutionState {
+        simulated: true,
+        ..Default::default()
+    }));
+    let client = MockExecutionClient {
+        state: Arc::clone(&state),
+        place_error: false,
+        list_error: false,
+        cancel_error: false,
+    };
+    let (_engine_queues, mut queues) =
+        crate::create_execution_queues(crate::ExecutionQueueConfig::default());
+    let market = crate::tests::execution_test_market(now, 100.0);
+    let book_identity = market
+        .orderbooks
+        .keys()
+        .next()
+        .cloned()
+        .expect("test market has an orderbook");
+    let latest_seq = market.orderbooks[&book_identity].sequence;
+    let snapshots = snapshot::SnapshotContainer::new(market);
+    queues.set_market_reader(snapshots.reader());
+    let (_tx, rx) = mpsc::unbounded_channel();
+    let mut worker = ExecutionWorker::new(
+        ExecutionWorkerConfig::default(),
+        queues,
+        vec![Box::new(client)],
+        rx,
+    );
+    worker.venue_to_client.insert(VenueId::MOCK, 0);
+    worker.order_to_client.insert(existing_id.clone(), 0);
+    worker.tracked_orders.insert(
+        existing_id.clone(),
+        TrackedOrder {
+            symbol: Symbol::new("BTCUSDT"),
+            strategy_id: "test".to_string(),
+            venue: Some(VenueId::MOCK),
+            account_id: None,
+            side: Side::Buy,
+            limit_price: Some(Price::from_f64(100.0).unwrap()),
+            remaining_quantity: Quantity::from_f64(1.0).unwrap(),
+            processed_fill_ids: HashSet::new(),
+        },
+    );
+
+    let mut stale_intent = create_test_intent("BTCUSDT");
+    stale_intent.target_venue = Some(VenueId::MOCK);
+    stale_intent.order_type = OrderType::Limit;
+    let mut stale_lifecycle = ports::OrderIntentLifecycle::new(now, now + 1_000_000);
+    stale_lifecycle.source_book_seq = Some(latest_seq.saturating_sub(1));
+    stale_lifecycle.max_slippage_bps = Some(25);
+    let mut stale_envelope = OrderIntentEnvelope::new(stale_intent, stale_lifecycle);
+    stale_envelope.source_book_identity = Some(book_identity.clone());
+    stale_envelope.price_reference = snapshots
+        .load()
+        .execution_price_reference(&stale_envelope.intent);
+
+    let mut fresh_intent = create_test_intent("BTCUSDT");
+    fresh_intent.target_venue = Some(VenueId::MOCK);
+    fresh_intent.order_type = OrderType::Limit;
+    let mut fresh_lifecycle = ports::OrderIntentLifecycle::new(now, now + 1_000_000);
+    fresh_lifecycle.source_book_seq = Some(latest_seq);
+    fresh_lifecycle.max_slippage_bps = Some(25);
+    let mut fresh_envelope = OrderIntentEnvelope::new(fresh_intent, fresh_lifecycle);
+    fresh_envelope.source_book_identity = Some(book_identity);
+    fresh_envelope.price_reference = snapshots
+        .load()
+        .execution_price_reference(&fresh_envelope.intent);
+
+    worker
+        .process_order_intents(&mut vec![stale_envelope, fresh_envelope])
+        .await;
+
+    let state = state.lock().unwrap();
+    assert_eq!(state.placed, vec![Symbol::new("BTCUSDT")]);
+    assert!(
+        state.canceled.is_empty(),
+        "routine SourceBookStale must never cancel resting orders"
+    );
+    assert_eq!(worker.stats.orders_failed, 1);
+    assert_eq!(worker.stats.orders_placed, 1);
+    assert!(worker.accepting_intents);
+    assert!(!worker.emergency_latched);
+    assert!(!worker.stream_recovery_pending);
+}
+
+#[tokio::test]
+async fn outcome_unknown_latches_recovery_and_cancels_tracked_and_provisional_orders() {
+    let existing_id = OrderId("resting-order".to_string());
+    let state = Arc::new(StdMutex::new(MockExecutionState::default()));
+    let client = MockExecutionClient {
+        state: Arc::clone(&state),
+        place_error: true,
+        list_error: false,
+        cancel_error: false,
+    };
+    let (mut engine_queues, worker_queues) =
+        crate::create_execution_queues(crate::ExecutionQueueConfig::default());
+    let account = AccountId("outcome-unknown-cancel-test".to_string());
+    engine_queues
+        .send_intent(account.clone(), create_test_intent("BTCUSDT"))
+        .unwrap();
+    let (_tx, rx) = mpsc::unbounded_channel();
+    let mut worker = ExecutionWorker::new(
+        ExecutionWorkerConfig::default(),
+        worker_queues,
+        vec![Box::new(client)],
+        rx,
+    );
+    bind_ready_spot_admission(&mut worker, account.clone(), 0, VenueId::BYBIT);
+    worker.order_to_client.insert(existing_id.clone(), 0);
+    worker.tracked_orders.insert(
+        existing_id.clone(),
+        TrackedOrder {
+            symbol: Symbol::new("ETHUSDT"),
+            strategy_id: "test".to_string(),
+            venue: Some(VenueId::BYBIT),
+            account_id: Some(account),
+            side: Side::Buy,
+            limit_price: Some(Price::from_f64(100.0).unwrap()),
+            remaining_quantity: Quantity::from_f64(1.0).unwrap(),
+            processed_fill_ids: HashSet::new(),
+        },
+    );
+
+    let mut queued = worker.queues.receive_envelopes();
+    let provisional_id = OrderId(queued[0].client_order_id.clone());
+    worker.process_order_intents(&mut queued).await;
+
+    assert!(!worker.accepting_intents);
+    assert!(worker.emergency_latched);
+    assert!(worker.stream_recovery_pending);
+    let canceled: HashSet<_> = state.lock().unwrap().canceled.iter().cloned().collect();
+    assert_eq!(canceled, HashSet::from([existing_id, provisional_id]));
+}
+
+#[test]
+fn arrival_price_requires_engine_quote_provenance() {
+    let intent = create_test_intent("BTCUSDT");
+    let mut envelope = OrderIntentEnvelope::new(intent.clone(), Default::default());
+    assert_eq!(arrival_price(&envelope), None);
+
+    envelope.lifecycle.arrival_price = intent.price;
+    assert_eq!(arrival_price(&envelope), intent.price);
+}
+
+#[tokio::test]
+async fn disconnect_during_first_submission_rejects_the_rest_of_the_batch() {
+    let (disconnect_tx, disconnect_rx) = mpsc::unbounded_channel();
+    let state = Arc::new(StdMutex::new(MockExecutionState {
+        disconnect_on_first_place: Some(disconnect_tx),
+        ..Default::default()
+    }));
+    let client = MockExecutionClient {
+        state: Arc::clone(&state),
+        place_error: false,
+        list_error: false,
+        cancel_error: false,
+    };
+    let (mut engine_queues, worker_queues) =
+        crate::create_execution_queues(crate::ExecutionQueueConfig::default());
+    let account_id = AccountId("disconnect-test".to_string());
+    engine_queues
+        .send_intent(account_id.clone(), create_test_intent("FIRST"))
+        .expect("queue first intent");
+    engine_queues
+        .send_intent(account_id.clone(), create_test_intent("SECOND"))
+        .expect("queue second intent");
+    let (_control_tx, control_rx) = mpsc::unbounded_channel();
+    let mut worker = ExecutionWorker::new(
+        ExecutionWorkerConfig::default(),
+        worker_queues,
+        vec![Box::new(client)],
+        control_rx,
+    );
+    bind_ready_spot_admission(&mut worker, account_id, 0, VenueId::BYBIT);
+    worker
+        .execution_streams
+        .push(Box::pin(futures::stream::unfold(
+            disconnect_rx,
+            |mut receiver| async move {
+                receiver.recv().await.map(|event| {
+                    (
+                        IndexedExecutionStreamItem::Event {
+                            client_idx: 0,
+                            result: Ok(event),
+                        },
+                        receiver,
+                    )
+                })
+            },
+        )));
+    let mut intents = worker.queues.receive_envelopes();
+
+    worker.process_order_intents(&mut intents).await;
+
+    assert_eq!(state.lock().unwrap().placed.len(), 1);
+    assert_eq!(worker.stats.orders_placed, 1);
+    assert_eq!(worker.stats.orders_failed, 1);
+    assert!(!worker.accepting_intents);
+    assert!(worker.stream_recovery_pending);
+}
+
+#[tokio::test]
+async fn post_dispatch_rejection_keeps_risk_but_not_worker_open_order_tracking() {
+    for failure in [
+        TestPlacementFailure::NotAttempted,
+        TestPlacementFailure::Rejected,
+    ] {
+        let state = Arc::new(StdMutex::new(MockExecutionState {
+            simulated: true,
+            placement_failure: Some(failure),
+            ..Default::default()
+        }));
+        let client = MockExecutionClient {
+            state: Arc::clone(&state),
+            place_error: false,
+            list_error: false,
+            cancel_error: false,
+        };
+        let (engine_queues, worker_queues) =
+            crate::create_execution_queues(crate::ExecutionQueueConfig::default());
+        let (control_tx, control_rx) = mpsc::unbounded_channel();
+        let mut engine = crate::Engine::new(crate::EngineConfig {
+            intent_max_latency_us: 60_000_000,
+            ..Default::default()
+        });
+        engine.set_order_manager(Box::new(oms_core::OmsCore::new()));
+        engine.set_portfolio_manager(Box::new(portfolio_core::Portfolio::new()));
+        engine.set_execution_queues(engine_queues);
+        engine.set_execution_control_sender(control_tx);
+        engine.set_execution_price_protection(HashMap::from([(
+            VenueId::MOCK,
+            ports::ExecutionPriceProtection::VenueQuote,
+        )]));
+        let mut worker = ExecutionWorker::new(
+            ExecutionWorkerConfig::default(),
+            worker_queues,
+            vec![Box::new(client)],
+            control_rx,
+        );
+        worker.venue_to_client.insert(VenueId::MOCK, 0);
+        let mut intent = create_test_intent("BTCUSDT");
+        intent.order_type = OrderType::Limit;
+        intent.target_venue = Some(VenueId::MOCK);
+        let mut envelope = OrderIntentEnvelope::new(
+            intent,
+            ports::OrderIntentLifecycle::new(now_micros(), u64::MAX),
+        )
+        .with_account_id(AccountId("simulated-venue:99".into()));
+        envelope.client_order_id = "post-dispatch".into();
+        engine
+            .submit_order_intent_envelope(envelope, now_micros(), None)
+            .unwrap();
+        let mut pending = worker.queues.receive_envelopes();
+        worker.process_order_intents(&mut pending).await;
+        engine.tick().unwrap();
+        assert_eq!(state.lock().unwrap().placed.len(), 1);
+        assert!(worker.pending_acks.is_empty());
+        assert!(worker.order_to_client.is_empty());
+        assert!(worker.tracked_orders.is_empty());
+        assert!(worker.execution_timelines.is_empty());
+        let risk = serde_json::to_value(engine.export_risk_reservations()).unwrap();
+        assert!(risk["queued"].as_object().unwrap().is_empty());
+        if matches!(failure, TestPlacementFailure::NotAttempted) {
+            assert!(engine.export_oms_state().is_empty());
+            assert!(risk["orders"].as_object().unwrap().is_empty());
+        } else {
+            assert_eq!(
+                engine.export_oms_state()[&OrderId("post-dispatch".into())].status,
+                ports::OrderStatus::Rejected
+            );
+            assert!(risk["orders"].get("post-dispatch").is_some());
+            assert_eq!(risk["awaiting_final_readback"].as_array().unwrap().len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn unknown_private_rejection_cannot_acknowledge_an_unsent_client_id() {
+    for via_private_stream in [false, true] {
+        // No prior submission, accepted OrderNew not yet applied, and unknown POST outcome.
+        for prior_submission in [None, Some(false), Some(true)] {
+            let state = Arc::new(StdMutex::new(MockExecutionState {
+                simulated: true,
+                ..Default::default()
+            }));
+            let client = MockExecutionClient {
+                state: Arc::clone(&state),
+                place_error: prior_submission == Some(true),
+                list_error: false,
+                cancel_error: false,
+            };
+            let (engine_queues, worker_queues) =
+                crate::create_execution_queues(crate::ExecutionQueueConfig::default());
+            let (control_tx, control_rx) = mpsc::unbounded_channel();
+            let mut engine = crate::Engine::new(crate::EngineConfig {
+                intent_max_latency_us: 60_000_000,
+                ..Default::default()
+            });
+            engine.set_order_manager(Box::new(oms_core::OmsCore::new()));
+            engine.set_portfolio_manager(Box::new(portfolio_core::Portfolio::new()));
+            engine.set_execution_queues(engine_queues);
+            engine.set_execution_control_sender(control_tx);
+            engine.set_execution_price_protection(HashMap::from([(
+                VenueId::MOCK,
+                ports::ExecutionPriceProtection::VenueQuote,
+            )]));
+            let mut worker = ExecutionWorker::new(
+                ExecutionWorkerConfig::default(),
+                worker_queues,
+                vec![Box::new(client)],
+                control_rx,
+            );
+            worker.venue_to_client.insert(VenueId::MOCK, 0);
+            let candidate = |client_id: &str| {
+                let mut intent = create_test_intent("BTCUSDT");
+                intent.order_type = OrderType::Limit;
+                intent.target_venue = Some(VenueId::MOCK);
+                let mut envelope = OrderIntentEnvelope::new(
+                    intent,
+                    ports::OrderIntentLifecycle::new(now_micros(), u64::MAX),
+                )
+                .with_account_id(AccountId("simulated-venue:99".into()));
+                envelope.client_order_id = client_id.into();
+                envelope
+            };
+            if prior_submission.is_some() {
+                engine
+                    .submit_order_intent_envelope(candidate("earlier"), now_micros(), None)
+                    .unwrap();
+                let mut earlier = worker.queues.receive_envelopes();
+                worker.process_order_intents(&mut earlier).await;
+            }
+            engine
+                .submit_order_intent_envelope(candidate("collision"), now_micros(), None)
+                .unwrap();
+            let event = ExecutionEvent::OrderReject {
+                order_id: OrderId("collision".into()),
+                reason: "untracked private venue rejection".into(),
+                timestamp: now_micros(),
+            };
+            if via_private_stream {
+                worker
+                    .handle_execution_stream_item(Some(IndexedExecutionStreamItem::Event {
+                        client_idx: 0,
+                        result: Ok(event),
+                    }))
+                    .await;
+            } else {
+                worker.queues.send_event(event).unwrap();
+            }
+            engine.tick().unwrap();
+            let risk = serde_json::to_value(engine.export_risk_reservations()).unwrap();
+            assert!(
+                risk["queued"].get("collision").is_some(),
+                "unproven private rejection must retain the queued reservation"
+            );
+            assert_eq!(
+                risk["orders"].as_object().unwrap().len(),
+                usize::from(prior_submission.is_some())
+            );
+            assert!(engine.reconciliation_halted());
+            assert_eq!(engine.trading_mode(), crate::TradingMode::Paused);
+            assert!(!engine
+                .export_oms_state()
+                .contains_key(&OrderId("collision".into())));
+            let mut pending = worker.queues.receive_envelopes();
+            worker.process_order_intents(&mut pending).await;
+            engine.tick().unwrap();
+            let risk = serde_json::to_value(engine.export_risk_reservations()).unwrap();
+            assert!(
+                risk["queued"].get("collision").is_none(),
+                "only the worker's subsequent confirmed unsent rejection can release it"
+            );
+            assert_eq!(
+                state.lock().unwrap().placed.len(),
+                usize::from(prior_submission.is_some())
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn engine_risk_halt_closes_worker_intake_for_an_already_dequeued_batch() {
+    let state = Arc::new(StdMutex::new(MockExecutionState {
+        simulated: true,
+        ..Default::default()
+    }));
+    let client = MockExecutionClient {
+        state: Arc::clone(&state),
+        place_error: false,
+        list_error: false,
+        cancel_error: false,
+    };
+    let (engine_queues, worker_queues) =
+        crate::create_execution_queues(crate::ExecutionQueueConfig::default());
+    let (control_tx, control_rx) = mpsc::unbounded_channel();
+    let mut engine = crate::Engine::new(crate::EngineConfig {
+        intent_max_latency_us: 60_000_000,
+        ..Default::default()
+    });
+    engine.set_order_manager(Box::new(oms_core::OmsCore::new()));
+    engine.set_portfolio_manager(Box::new(portfolio_core::Portfolio::new()));
+    engine.set_execution_queues(engine_queues);
+    engine.set_execution_control_sender(control_tx);
+    engine.set_execution_price_protection(std::collections::HashMap::from([(
+        VenueId::MOCK,
+        ports::ExecutionPriceProtection::VenueQuote,
+    )]));
+    let mut worker = ExecutionWorker::new(
+        ExecutionWorkerConfig::default(),
+        worker_queues,
+        vec![Box::new(client)],
+        control_rx,
+    );
+    worker.venue_to_client.insert(VenueId::MOCK, 0);
+    let candidate = |symbol| {
+        let mut intent = create_test_intent(symbol);
+        intent.order_type = OrderType::Limit;
+        intent.target_venue = Some(VenueId::MOCK);
+        OrderIntentEnvelope::new(
+            intent,
+            ports::OrderIntentLifecycle::new(now_micros(), u64::MAX),
+        )
+        .with_account_id(AccountId("simulated-venue:99".into()))
+    };
+    engine
+        .submit_order_intent_envelope(candidate("BTCUSDT"), now_micros(), None)
+        .unwrap();
+    let mut first = worker.queues.receive_envelopes();
+    worker.process_order_intents(&mut first).await;
+    engine.tick().unwrap();
+    assert_eq!(
+        state.lock().unwrap().placed.len(),
+        1,
+        "the adapter path must be viable before the halt"
+    );
+    engine
+        .submit_order_intent_envelope(candidate("ETHUSDT"), now_micros(), None)
+        .unwrap();
+    let mut queued = worker.queues.receive_envelopes();
+    assert_eq!(queued.len(), 1);
+    worker
+        .queues
+        .send_event(ExecutionEvent::OrderModified {
+            order_id: OrderId("placed".into()),
+            new_quantity: Some(Quantity(rust_decimal::Decimal::from(2))),
+            new_price: None,
+            timestamp: now_micros(),
+        })
+        .unwrap();
+    engine.tick().unwrap();
+    assert!(engine.reconciliation_halted());
+    assert_eq!(engine.trading_mode(), crate::TradingMode::Paused);
+    assert!(
+        engine.risk_reservations.has_queued(),
+        "a pause request alone is not rejection evidence"
+    );
+    // The worker consumes the existing control queue before its next submission.
+    worker.process_order_intents(&mut queued).await;
+    assert!(!worker.accepting_intents);
+    assert!(!worker.operator_intake_enabled);
+    assert_eq!(
+        state.lock().unwrap().placed.len(),
+        1,
+        "the dequeued intent must not reach the adapter"
+    );
+    assert!(
+        engine.risk_reservations.has_queued(),
+        "only applying the definite rejection may release queued risk"
+    );
+    engine.tick().unwrap();
+    assert!(!engine.risk_reservations.has_queued());
+    assert_eq!(
+        engine.export_oms_state()[&OrderId("placed".into())].qty,
+        Quantity(rust_decimal::Decimal::from(2))
+    );
+    assert!(engine.reconciliation_halted());
+}
+
+#[tokio::test]
+async fn ambiguous_submission_keeps_a_provisional_order_for_reconciliation() {
+    let client = MockExecutionClient {
+        state: Arc::new(StdMutex::new(MockExecutionState::default())),
+        place_error: true,
+        list_error: false,
+        cancel_error: false,
+    };
+    let (mut engine_queues, worker_queues) =
+        crate::create_execution_queues(crate::ExecutionQueueConfig::default());
+    let account_id = AccountId("ambiguous-test".to_string());
+    engine_queues
+        .send_intent(account_id.clone(), create_test_intent("BTCUSDT"))
+        .expect("queue intent");
+    let (_control_tx, control_rx) = mpsc::unbounded_channel();
+    let mut worker = ExecutionWorker::new(
+        ExecutionWorkerConfig::default(),
+        worker_queues,
+        vec![Box::new(client)],
+        control_rx,
+    );
+    bind_ready_spot_admission(&mut worker, account_id, 0, VenueId::BYBIT);
+    let mut queued = worker.queues.receive_envelopes();
+    let client_order_id = queued[0].client_order_id.clone();
+
+    worker.process_order_intents(&mut queued).await;
+
+    let provisional_id = OrderId(client_order_id.clone());
+    assert!(!worker.accepting_intents);
+    assert!(worker.emergency_latched);
+    assert!(worker.tracked_orders.contains_key(&provisional_id));
+    assert!(worker.pending_acks.contains_key(&provisional_id));
+    let mut events = Vec::new();
+    engine_queues.receive_events_into(&mut events);
+    assert!(matches!(
+        events.as_slice(),
+        [ExecutionEvent::OrderNew {
+            order_id,
+            client_order_id: Some(event_client_id),
+            ..
+        }] if order_id == &provisional_id && event_client_id == &client_order_id
+    ));
+}
+
+#[test]
+fn private_ack_keeps_its_actual_ordering_around_sync_response() {
+    let lifecycle = ports::OrderIntentLifecycle {
+        timing: ports::ExecutionTiming {
+            intent_emitted_mono_us: Some(10),
+            risk_completed_mono_us: Some(20),
+            ..Default::default()
+        },
+        ..ports::OrderIntentLifecycle::default()
+    };
+    let receipt = ports::ExecutionSubmissionAttempt {
+        outcome: Ok(OrderId("client-42".to_string())),
+        userspace_write_started_mono_us: Some(30),
+        userspace_write_returned_mono_us: Some(35),
+        response_received_mono_us: Some(50),
+    };
+
+    let mut before = ExecutionTimeline::from_lifecycle(&lifecycle, 0);
+    before.apply_submission(&receipt);
+    before.apply_private(ports::PrivateOrderEventKind::Ack, 40);
+    assert_eq!(before.spans().write_to_response_us, Some(15));
+    assert_eq!(before.spans().write_to_private_ack_us, Some(5));
+    before.apply_private(ports::PrivateOrderEventKind::Report, 45);
+    assert_eq!(before.spans().write_to_private_report_us, Some(10));
+    assert_eq!(before.spans().intent_to_private_report_us, Some(35));
+
+    let mut after = ExecutionTimeline::from_lifecycle(&lifecycle, 0);
+    after.apply_submission(&receipt);
+    after.apply_private(ports::PrivateOrderEventKind::Ack, 60);
+    assert_eq!(after.spans().write_to_response_us, Some(15));
+    assert_eq!(after.spans().write_to_private_ack_us, Some(25));
+}
+
+#[test]
+fn adapter_cannot_supply_worker_owned_lifecycle_timing() {
+    let client = MockExecutionClient {
+        state: Arc::new(StdMutex::new(MockExecutionState::default())),
+        place_error: false,
+        list_error: false,
+        cancel_error: false,
+    };
+    let (_engine_queues, worker_queues) =
+        crate::create_execution_queues(crate::ExecutionQueueConfig::default());
+    let (_control_tx, control_rx) = mpsc::unbounded_channel();
+    let mut worker = ExecutionWorker::new(
+        ExecutionWorkerConfig::default(),
+        worker_queues,
+        vec![Box::new(client)],
+        control_rx,
+    );
+
+    let (captured, forwarded) = worker.capture_private_timing(
+        0,
+        &ExecutionEvent::OrderLifecycleTiming {
+            order_id: OrderId("forged".to_string()),
+            observed_at: now_micros(),
+            write_to_private_ack_us: Some(1),
+            write_to_private_report_us: Some(1),
+            intent_to_private_report_us: Some(1),
+        },
+    );
+
+    assert!(captured);
+    assert!(forwarded.is_none());
+    assert!(worker.emergency_latched);
+    assert!(!worker.accepting_intents);
+    assert!(worker.stream_recovery_pending);
+}
+
+#[tokio::test]
+async fn duplicate_order_id_across_clients_latches_without_overwriting_first_order() {
+    let first_state = Arc::new(StdMutex::new(MockExecutionState::default()));
+    let second_state = Arc::new(StdMutex::new(MockExecutionState::default()));
+    let clients = vec![
+        Box::new(MockExecutionClient {
+            state: first_state,
+            place_error: false,
+            list_error: false,
+            cancel_error: false,
+        }) as Box<dyn ExecutionClient>,
+        Box::new(MockExecutionClient {
+            state: second_state,
+            place_error: false,
+            list_error: false,
+            cancel_error: false,
+        }) as Box<dyn ExecutionClient>,
+    ];
+    let (mut engine_queues, worker_queues) =
+        crate::create_execution_queues(crate::ExecutionQueueConfig::default());
+    let mut first = create_test_intent("BTCUSDT");
+    first.order_type = OrderType::Limit;
+    first.strategy_id = "binance".to_string();
+    first.target_venue = Some(VenueId::BINANCE);
+    let mut second = create_test_intent("ETHUSDT");
+    second.strategy_id = "bitget".to_string();
+    second.target_venue = Some(VenueId::BITGET);
+    engine_queues
+        .send_intent(AccountId("binance-main".to_string()), first)
+        .expect("queue first intent");
+    engine_queues
+        .send_intent(AccountId("bitget-main".to_string()), second)
+        .expect("queue second intent");
+    let (_control_tx, control_rx) = mpsc::unbounded_channel();
+    let mut worker = ExecutionWorker::new(
+        ExecutionWorkerConfig::default(),
+        worker_queues,
+        clients,
+        control_rx,
+    );
+    bind_ready_spot_admission(
+        &mut worker,
+        AccountId("binance-main".to_string()),
+        0,
+        VenueId::BINANCE,
+    );
+    bind_ready_spot_admission(
+        &mut worker,
+        AccountId("bitget-main".to_string()),
+        1,
+        VenueId::BITGET,
+    );
+    let mut queued = worker.queues.receive_envelopes();
+
+    worker.process_order_intents(&mut queued).await;
+
+    let order_id = OrderId("placed".to_string());
+    assert!(!worker.accepting_intents);
+    assert!(worker.emergency_latched);
+    assert_eq!(worker.order_to_client.get(&order_id), Some(&0));
+    assert_eq!(
+        worker
+            .tracked_orders
+            .get(&order_id)
+            .map(|order| &order.symbol),
+        Some(&Symbol::new("BTCUSDT"))
+    );
+    assert!(worker.pending_acks.contains_key(&order_id));
+    assert_eq!(worker.execution_timelines.len(), 1);
+    assert!(worker.execution_timelines.contains_key(&order_id));
+    assert_eq!(
+        worker
+            .tracked_orders
+            .get(&order_id)
+            .and_then(|order| order.venue),
+        Some(VenueId::BINANCE)
+    );
+    assert_eq!(
+        worker
+            .tracked_orders
+            .get(&order_id)
+            .and_then(|order| order.account_id.as_ref()),
+        Some(&AccountId("binance-main".to_string()))
+    );
+    assert_eq!(worker.stats.orders_placed, 2);
+    assert_eq!(worker.stats.orders_failed, 1);
+    let mut events = Vec::new();
+    engine_queues.receive_events_into(&mut events);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, ExecutionEvent::OrderNew { .. }))
+            .count(),
+        1
+    );
+    assert!(matches!(
+        events.as_slice(),
+        [ExecutionEvent::OrderNew {
+            account_id: Some(account_id),
+            arrival_price: None,
+            ..
+        }] if account_id == &AccountId("binance-main".to_string())
+    ));
+
+    worker
+        .execution_streams
+        .push(Box::pin(futures::stream::iter(
+            [
+                ExecutionEvent::Fill {
+                    order_id: order_id.clone(),
+                    price: Price::from_f64(100.0).unwrap(),
+                    quantity: Quantity::from_f64(0.25).unwrap(),
+                    timestamp: 1,
+                    fill_id: "bitget-fill".to_string(),
+                },
+                ExecutionEvent::OrderCanceled {
+                    order_id: order_id.clone(),
+                    timestamp: 2,
+                },
+            ]
+            .into_iter()
+            .map(|event| IndexedExecutionStreamItem::Event {
+                client_idx: 1,
+                result: Ok::<_, HftError>(event),
+            }),
+        )));
+
+    assert_eq!(worker.poll_execution_events().await, 2);
+    assert!(worker.emergency_latched);
+    assert!(worker.stream_recovery_pending);
+    assert_eq!(worker.order_to_client.get(&order_id), Some(&0));
+    assert_eq!(
+        worker
+            .tracked_orders
+            .get(&order_id)
+            .map(|order| order.remaining_quantity),
+        Some(Quantity::from_f64(1.0).unwrap())
+    );
+    assert!(worker.pending_acks.contains_key(&order_id));
+    events.clear();
+    engine_queues.receive_events_into(&mut events);
+    assert!(events.is_empty());
+}
+
+#[tokio::test]
+async fn ack_timeout_latches_intake_and_keeps_the_order_pending_when_cancel_fails() {
+    let state = Arc::new(StdMutex::new(MockExecutionState::default()));
+    let client = MockExecutionClient {
+        state: state.clone(),
+        place_error: false,
+        list_error: false,
+        cancel_error: true,
+    };
+    let (_engine_queues, worker_queues) =
+        crate::create_execution_queues(crate::ExecutionQueueConfig::default());
+    let (_control_tx, control_rx) = mpsc::unbounded_channel();
+    let mut worker = ExecutionWorker::new(
+        ExecutionWorkerConfig {
+            ack_timeout_ms: 1,
+            ..ExecutionWorkerConfig::default()
+        },
+        worker_queues,
+        vec![Box::new(client)],
+        control_rx,
+    );
+    let order_id = OrderId("unknown-order".to_string());
+    worker.order_to_client.insert(order_id.clone(), 0);
+    worker.pending_acks.insert(
+        order_id.clone(),
+        PendingAck {
+            symbol: Symbol::new("BTCUSDT"),
+            submitted_at: Instant::now() - Duration::from_millis(10),
+            cancel_sent: false,
+        },
+    );
+
+    assert_eq!(worker.check_ack_timeouts().await, 1);
+    assert!(!worker.accepting_intents);
+    assert!(worker.emergency_latched);
+    assert!(worker.pending_acks.contains_key(&order_id));
+    assert_eq!(state.lock().unwrap().canceled, vec![order_id]);
+}
+
+#[test]
+fn terminal_fill_removes_worker_order_tracking() {
+    let client = MockExecutionClient {
+        state: Arc::new(StdMutex::new(MockExecutionState::default())),
+        place_error: false,
+        list_error: false,
+        cancel_error: false,
+    };
+    let (_engine_queues, worker_queues) =
+        crate::create_execution_queues(crate::ExecutionQueueConfig::default());
+    let (_control_tx, control_rx) = mpsc::unbounded_channel();
+    let mut worker = ExecutionWorker::new(
+        ExecutionWorkerConfig::default(),
+        worker_queues,
+        vec![Box::new(client)],
+        control_rx,
+    );
+    let order_id = OrderId("filled-order".to_string());
+    worker.order_to_client.insert(order_id.clone(), 0);
+    worker.tracked_orders.insert(
+        order_id.clone(),
+        TrackedOrder {
+            symbol: Symbol::new("BTCUSDT"),
+            strategy_id: "test".to_string(),
+            venue: Some(VenueId::MOCK),
+            account_id: None,
+            side: Side::Buy,
+            limit_price: Some(Price::from_f64(100.0).unwrap()),
+            remaining_quantity: Quantity::from_f64(1.0).unwrap(),
+            processed_fill_ids: HashSet::new(),
+        },
+    );
+
+    worker.update_execution_tracking(&ExecutionEvent::Fill {
+        order_id: order_id.clone(),
+        price: Price::from_f64(100.0).unwrap(),
+        quantity: Quantity::from_f64(1.0).unwrap(),
+        timestamp: now_micros(),
+        fill_id: "fill-1".to_string(),
+    });
+
+    assert!(!worker.tracked_orders.contains_key(&order_id));
+    assert!(!worker.order_to_client.contains_key(&order_id));
+}
