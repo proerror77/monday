@@ -172,12 +172,12 @@ impl TopNSnapshot {
         }
     }
 
-    /// Returns `true` when both sides are present and `best_bid > best_ask`.
+    /// Returns `true` when both sides are present and `best_bid >= best_ask`.
     #[inline]
     pub fn is_crossed(&self) -> bool {
         !self.bid_prices.is_empty()
             && !self.ask_prices.is_empty()
-            && self.bid_prices[0] > self.ask_prices[0]
+            && self.bid_prices[0] >= self.ask_prices[0]
     }
 
     /// Computes exact midpoint `(best_bid + best_ask) / 2` without 6-dp truncation.

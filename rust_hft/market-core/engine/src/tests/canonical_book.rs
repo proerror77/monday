@@ -184,15 +184,18 @@ fn sub_1e6_altcoin_prices_round_trip_with_registered_precision_and_fallback() {
     engine.register_instrument_precision(pepe_key.clone(), precision("0.00000001", "1"));
     let (mut ingester, consumer) = EventIngester::new(IngestionConfig::default());
     engine.register_event_consumer(consumer);
+    // Capture timestamp after Engine/queue initialization so slow CI runners never trip
+    // `IngestionConfig::default().stale_threshold_us` (3000 us).
+    let engine_now = now_micros();
     ingester
         .ingest(MarketEvent::Snapshot(MarketSnapshot {
             symbol: pepecoin.clone(),
-            timestamp: now,
+            timestamp: engine_now,
             bids: vec![lvl("0.00000012", "1000")],
             asks: vec![lvl("0.00000013", "2000")],
             sequence: 1,
             source_venue: Some(venue),
-            timestamps: live_timestamps(now),
+            timestamps: live_timestamps(engine_now),
             provider_identity: None,
         }))
         .unwrap();
@@ -670,4 +673,229 @@ fn same_batch_insert_and_cancel_is_not_false_self_cross_and_off_grid_promotes_cl
         book.bid_prices.as_slice(),
         &[Price(dec("20.005")), Price(dec("20.00"))]
     );
+}
+
+#[test]
+fn locked_self_crossing_wire_batch_trips_feed_validity_cancels_orders_and_refuses_auto_eviction() {
+    for register_prec in [false, true] {
+        let (mut engine, mut ingester, mut ctrl_rx) = engine_with_ledger_and_ctrl();
+        let venue = VenueId::BYBIT_LINEAR;
+        let symbol = Symbol::new("ETHUSDT");
+        let key = VenueSymbol::new(venue, symbol.clone());
+        if register_prec {
+            engine.register_instrument_precision(key.clone(), precision("0.1", "0.1"));
+        }
+        let now = now_micros();
+
+        ingester
+            .ingest(MarketEvent::Snapshot(MarketSnapshot {
+                symbol: symbol.clone(),
+                timestamp: now,
+                bids: vec![lvl("100", "5")],
+                asks: vec![lvl("106", "5")],
+                sequence: 1,
+                source_venue: Some(venue),
+                timestamps: live_timestamps(now),
+                provider_identity: None,
+            }))
+            .unwrap();
+        engine.tick().unwrap();
+        assert_eq!(engine.feed_validity().state(&key), FeedValidity::Valid);
+
+        admit_resting_order(
+            &mut engine,
+            venue,
+            "ETHUSDT",
+            "ord-lock-1",
+            "cid-lock-1",
+            dec("99"),
+            now,
+        );
+
+        // Locked self-crossing wire batch: bids [(105, 2)] and asks [(105, 2)] in the same update.
+        ingester
+            .ingest(MarketEvent::Update(BookUpdate {
+                symbol: symbol.clone(),
+                timestamp: now + 100,
+                bids: vec![lvl("105", "2")],
+                asks: vec![lvl("105", "2")],
+                first_sequence: Some(2),
+                sequence: 2,
+                is_snapshot: false,
+                source_venue: Some(venue),
+                timestamps: live_timestamps(now + 100),
+            }))
+            .unwrap();
+        engine.tick().unwrap();
+
+        assert!(
+            engine.aggregation_engine.is_canonical_book_crossed(&key),
+            "locked self-crossing batch (register_prec={register_prec}) must keep canonical book crossed"
+        );
+        let view = engine.get_market_view();
+        let snap = view.get_orderbook(&key).expect("locked snapshot");
+        assert!(
+            snap.is_crossed(),
+            "locked TopNSnapshot (register_prec={register_prec}) must report is_crossed() == true"
+        );
+        assert!(
+            matches!(
+                engine.feed_validity().state(&key),
+                FeedValidity::Crossed { .. }
+            ),
+            "locked self-crossing batch (register_prec={register_prec}) must trip FeedValidity::Crossed"
+        );
+        match ctrl_rx.try_recv().expect("sync cancel-all emitted") {
+            ControlCommand::CancelOrders { targets, .. } => {
+                assert_eq!(targets.len(), 1);
+                assert_eq!(
+                    targets[0].order_id,
+                    hft_core::OrderId("ord-lock-1".to_string())
+                );
+            }
+            other => panic!("expected CancelOrders on locked self-crossing batch, got {other:?}"),
+        }
+
+        let probe_intent = OrderIntent {
+            symbol: symbol.clone(),
+            asset_class: hft_core::AssetClass::Crypto,
+            product_type: hft_core::ProductType::Perp,
+            compliance_context: hft_core::ComplianceContext::default(),
+            side: Side::Buy,
+            quantity: Quantity(dec("1")),
+            order_type: OrderType::Limit,
+            price: Some(Price(dec("105"))),
+            time_in_force: hft_core::TimeInForce::IOC,
+            strategy_id: "test".to_string(),
+            target_venue: Some(venue),
+        };
+        assert!(
+            view.execution_price_reference(&probe_intent).is_none(),
+            "locked book (register_prec={register_prec}) must not emit an execution price reference"
+        );
+
+        // Follow-up single-sided refresh bids: [(105, 3)] must NOT auto-evict ask=105.
+        ingester
+            .ingest(MarketEvent::Update(BookUpdate {
+                symbol: symbol.clone(),
+                timestamp: now + 200,
+                bids: vec![lvl("105", "3")],
+                asks: vec![],
+                first_sequence: Some(3),
+                sequence: 3,
+                is_snapshot: false,
+                source_venue: Some(venue),
+                timestamps: live_timestamps(now + 200),
+            }))
+            .unwrap();
+        engine.tick().unwrap();
+
+        assert!(engine.aggregation_engine.is_canonical_book_crossed(&key));
+        assert!(matches!(
+            engine.feed_validity().state(&key),
+            FeedValidity::Crossed { .. }
+        ));
+        let followup_book = engine
+            .get_market_view()
+            .get_orderbook(&key)
+            .expect("followup book")
+            .clone();
+        assert!(followup_book.is_crossed());
+        assert_eq!(
+            followup_book.bid_prices.as_slice(),
+            &[Price(dec("105")), Price(dec("100"))]
+        );
+        assert_eq!(
+            followup_book.ask_prices.as_slice(),
+            &[Price(dec("105")), Price(dec("106"))]
+        );
+    }
+}
+
+#[test]
+fn re_registering_instrument_precision_requantizes_active_tick_lot_book() {
+    let venue = VenueId::BINANCE_FUTURES;
+    let symbol = Symbol::new("LINKUSDT");
+    let key = VenueSymbol::new(venue, symbol.clone());
+    let now = now_micros();
+
+    let mut agg = AggregationEngine::new();
+    agg.register_instrument_precision(key.clone(), precision("0.10", "0.1"));
+    let mut out = Vec::new();
+
+    agg.process_market_event_into(
+        MarketEvent::Snapshot(MarketSnapshot {
+            symbol: symbol.clone(),
+            timestamp: now,
+            bids: vec![lvl("9.90", "5.0")],
+            asks: vec![lvl("10.10", "4.0")],
+            sequence: 1,
+            source_venue: Some(venue),
+            timestamps: live_timestamps(now),
+            provider_identity: None,
+        }),
+        &mut out,
+    );
+    assert!(agg.is_canonical_book_tick_lot(&key));
+
+    // Re-register finer precision (0.10 -> 0.01) on active TickLot book.
+    agg.register_instrument_precision(key.clone(), precision("0.01", "0.1"));
+    assert!(
+        agg.is_canonical_book_tick_lot(&key),
+        "re-registering finer precision must keep resting book on TickLot"
+    );
+
+    // Next delta aligned to new 0.01 grid must stay on TickLot without demoting to ExactDecimal.
+    agg.process_market_event_into(
+        MarketEvent::Update(BookUpdate {
+            symbol: symbol.clone(),
+            timestamp: now + 100,
+            bids: vec![lvl("9.95", "2.5")],
+            asks: vec![],
+            first_sequence: Some(2),
+            sequence: 2,
+            is_snapshot: false,
+            source_venue: Some(venue),
+            timestamps: live_timestamps(now + 100),
+        }),
+        &mut out,
+    );
+    assert!(
+        agg.is_canonical_book_tick_lot(&key),
+        "0.01-aligned update after re-registration must stay on TickLot"
+    );
+    let book = agg.orderbooks.get(&key).expect("requantized book");
+    assert_eq!(
+        book.bid_prices.as_slice(),
+        &[Price(dec("9.95")), Price(dec("9.90"))]
+    );
+    assert_eq!(book.ask_prices.as_slice(), &[Price(dec("10.10"))]);
+
+    // Re-registering coarser precision (0.01 -> 0.10) when resting 9.95 is off the new grid
+    // must fall back cleanly to ExactDecimal without losing resting levels.
+    agg.register_instrument_precision(key.clone(), precision("0.10", "0.1"));
+    assert!(
+        !agg.is_canonical_book_tick_lot(&key),
+        "off-grid resting level must promote cleanly to ExactDecimal on coarser re-registration"
+    );
+    agg.process_market_event_into(
+        MarketEvent::Update(BookUpdate {
+            symbol,
+            timestamp: now + 200,
+            bids: vec![lvl("9.96", "1.0")],
+            asks: vec![],
+            first_sequence: Some(3),
+            sequence: 3,
+            is_snapshot: false,
+            source_venue: Some(venue),
+            timestamps: live_timestamps(now + 200),
+        }),
+        &mut out,
+    );
+    let book = agg.orderbooks.get(&key).expect("fallback book");
+    assert_eq!(
+        book.bid_prices.as_slice(),
+        &[Price(dec("9.96")), Price(dec("9.95")), Price(dec("9.90"))]
+    );
+    assert_eq!(book.ask_prices.as_slice(), &[Price(dec("10.10"))]);
 }

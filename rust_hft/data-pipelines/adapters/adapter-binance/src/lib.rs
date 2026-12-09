@@ -2363,4 +2363,81 @@ mod tests {
         drop(rx);
         server.join().expect("mock ws server finished cleanly");
     }
+
+    #[test]
+    fn binance_book_validate_and_apply_update_rejects_mid_batch_invalid_ask_atomically() {
+        use rust_decimal::Decimal;
+        let mut book = BinanceBook::default();
+        let symbol = Symbol::new("BTCUSDT");
+        book.validate_and_apply_snapshot(&MarketSnapshot {
+            symbol: symbol.clone(),
+            timestamp: 1_000,
+            bids: vec![BookLevel {
+                price: Price(Decimal::from(100)),
+                quantity: Quantity(Decimal::from(5)),
+            }],
+            asks: vec![BookLevel {
+                price: Price(Decimal::from(102)),
+                quantity: Quantity(Decimal::from(5)),
+            }],
+            sequence: 10,
+            source_venue: Some(VenueId::BINANCE),
+            timestamps: hft_core::MarketDataTimestamps::default(),
+            provider_identity: None,
+        })
+        .expect("seed valid snapshot");
+
+        let err = book
+            .validate_and_apply_update(&BookUpdate {
+                symbol: symbol.clone(),
+                timestamp: 1_100,
+                bids: vec![BookLevel {
+                    price: Price(Decimal::from(101)),
+                    quantity: Quantity(Decimal::from(3)),
+                }],
+                asks: vec![
+                    BookLevel {
+                        price: Price(Decimal::from(103)),
+                        quantity: Quantity(Decimal::from(2)),
+                    },
+                    BookLevel {
+                        price: Price(Decimal::from(104)),
+                        quantity: Quantity(Decimal::from(-1)),
+                    },
+                ],
+                first_sequence: Some(11),
+                sequence: 11,
+                is_snapshot: false,
+                source_venue: Some(VenueId::BINANCE),
+                timestamps: hft_core::MarketDataTimestamps::default(),
+            })
+            .expect_err("negative ask quantity must fail closed");
+        assert!(err.to_string().contains("invalid"));
+
+        // Verify `self.bids` was NOT partially mutated by the failed mid-batch update:
+        // applying a subsequent valid update with seq=11 yields only bid=100 (no phantom 101).
+        let snap = book
+            .apply(&MarketEvent::Update(BookUpdate {
+                symbol,
+                timestamp: 1_200,
+                bids: vec![],
+                asks: vec![BookLevel {
+                    price: Price(Decimal::from(102)),
+                    quantity: Quantity(Decimal::from(4)),
+                }],
+                first_sequence: Some(11),
+                sequence: 11,
+                is_snapshot: false,
+                source_venue: Some(VenueId::BINANCE),
+                timestamps: hft_core::MarketDataTimestamps::default(),
+            }))
+            .expect("clean retry at seq 11 succeeds")
+            .expect("emits snapshot");
+        assert_eq!(snap.bids.len(), 1);
+        assert_eq!(snap.bids[0].price, Price(Decimal::from(100)));
+        assert_eq!(snap.bids[0].quantity, Quantity(Decimal::from(5)));
+        assert_eq!(snap.asks.len(), 1);
+        assert_eq!(snap.asks[0].price, Price(Decimal::from(102)));
+        assert_eq!(snap.asks[0].quantity, Quantity(Decimal::from(4)));
+    }
 }

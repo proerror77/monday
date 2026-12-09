@@ -129,10 +129,7 @@ impl BinanceBook {
         *self = Self::default();
     }
 
-    fn apply_levels(
-        levels: &[BookLevel],
-        target: &mut BTreeMap<Decimal, Decimal>,
-    ) -> HftResult<()> {
+    fn validate_levels(levels: &[BookLevel]) -> HftResult<()> {
         for level in levels {
             if level.price.0 <= Decimal::ZERO || level.quantity.0 < Decimal::ZERO {
                 return Err(HftError::Parse(format!(
@@ -140,6 +137,16 @@ impl BinanceBook {
                     level.price, level.quantity
                 )));
             }
+        }
+        Ok(())
+    }
+
+    fn apply_levels(
+        levels: &[BookLevel],
+        target: &mut BTreeMap<Decimal, Decimal>,
+    ) -> HftResult<()> {
+        Self::validate_levels(levels)?;
+        for level in levels {
             if level.quantity.0.is_zero() {
                 target.remove(&level.price.0);
             } else {
@@ -248,6 +255,10 @@ impl BinanceBook {
                 update.symbol, expected, update.first_sequence, update.sequence
             )));
         }
+        // Validate both sides before mutating so a mid-batch invalid ask cannot
+        // leave `self.bids` partially updated.
+        Self::validate_levels(&update.bids)?;
+        Self::validate_levels(&update.asks)?;
         Self::apply_levels(&update.bids, &mut self.bids)?;
         Self::apply_levels(&update.asks, &mut self.asks)?;
         if let Err(error) = Self::validate_not_crossed(&self.bids, &self.asks) {

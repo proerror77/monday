@@ -1103,7 +1103,7 @@ impl MarketView {
         let ask = book.ask_prices.first().copied()?;
         if bid.0 <= Decimal::ZERO
             || ask.0 <= Decimal::ZERO
-            || bid.0 > ask.0
+            || bid.0 >= ask.0
             || book
                 .bid_quantities
                 .first()

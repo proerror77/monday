@@ -120,7 +120,7 @@ impl<P: Ord + Copy, Q: Copy> StagedSide<P, Q> {
 fn is_crossed_map<P: Ord, Q>(bids: &BTreeMap<P, Q>, asks: &BTreeMap<P, Q>) -> bool {
     matches!(
         (bids.keys().next_back(), asks.keys().next()),
-        (Some(best_bid), Some(best_ask)) if best_bid > best_ask
+        (Some(best_bid), Some(best_ask)) if best_bid >= best_ask
     )
 }
 
@@ -282,6 +282,15 @@ impl CanonicalDepthBook {
     }
 
     pub(crate) fn try_upgrade_precision(&mut self, precision: InstrumentPrecision) {
+        if let BookLevels::TickLot {
+            precision: current, ..
+        } = &self.levels
+        {
+            if *current == precision {
+                return;
+            }
+            self.promote_to_exact_decimal();
+        }
         let BookLevels::ExactDecimal { bids, asks } = &self.levels else {
             return;
         };
