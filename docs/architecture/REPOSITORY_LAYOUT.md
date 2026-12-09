@@ -19,7 +19,7 @@ an interface, not an exchange brand, deployment host, or temporary project name.
 | `rust_hft/infra-services` | Metrics, gRPC control server, and tracked-secrets contract tests | Trading strategy or research state |
 | `rust_hft/apps` | Operator entrypoints (`hft-live`, `hft-backtest`) | Duplicated domain implementations |
 | `rust_hft/tools` | Live edge acquisition (`hft-collector`, `hft-binance-md`) and the external Foundry seam (`hft-foundry-seam`) | Live order-loop engine or execution adapters |
-| `rust_hft/research-core` | Pure research manifests, factor DSL, immutable CEX input codecs, worker wire contracts, and stateless CI release tools (`hft-research-platform`) | Legacy offline search, DuckDB, or PG/CH orchestration |
+| `rust_hft/research-core` | Pure research manifests (`manifest`), factor DSL (`factor-dsl`), and immutable CEX input codecs (`cex-input`) | Legacy offline search, DuckDB, worker wire crates, or PG/CH/release-tool orchestration |
 | `rust_hft/deployment` | Venue-neutral runtime Dockerfiles and release packaging | Provider-specific host inventory or cloud credentials |
 | `deployment/aliyun` | ECS, OSS, systemd, release, and health-control assets | Trading decisions or research models |
 | `docs/architecture` | Current architecture and ownership contracts | Generated reports or abandoned plans |
@@ -45,6 +45,9 @@ The following legacy trees are permanently retired and guarded by CI:
 - Redundant sub-workspace manifests and lockfiles (`shared/Cargo.{toml,lock}`,
   `data-pipelines/Cargo.{toml,lock}`, `runtime/Cargo.{toml,lock}`,
   `research-core/platform/Cargo.lock`, Wave 5).
+- Stateless research release tools and worker wire crates (`rust_hft/research-core/platform`,
+  `rust_hft/research-core/worker-contracts`, `rust_hft/research-core/worker-io`) and unused
+  columnar parquet scaffold (`rust_hft/data-pipelines/core/src/market_columnar.rs`, W1-PR1).
 
 ## Placement decision
 
@@ -66,7 +69,7 @@ names its interface, callers, invariants, failure modes, and owner.
 ## Cargo build boundaries
 
 `rust_hft/workspaces.json` registers one unified Cargo workspace (`core` ->
-`rust_hft/Cargo.toml`) owning all 46 Rust crates, one `rust_hft/Cargo.lock`,
+`rust_hft/Cargo.toml`) owning all 45 Rust crates, one `rust_hft/Cargo.lock`,
 Rust 1.98.1 (`rust-version.workspace = true`), resolver 2, unified
 `[workspace.lints]`, and `rust_hft/clippy.toml` wall-clock bans.
 
@@ -84,7 +87,6 @@ boundary is enforced mechanically on per-package `cargo tree` graphs in
 | `hft-collector` (live edge acquisition) | Excludes `parquet`, `clickhouse`, `duckdb`, `libduckdb-sys`, `hft-live`, `hft-engine`, `hft-research-platform`, and execution adapters |
 | `hft-fs-safety` | Zero network, zero async (`reqwest`, `tokio`, `sqlx-*`, `axum`, `clickhouse`, `redis` excluded) |
 | `hft-model-runtime` | Pure inference runtime without `hft-research-manifest`, `chrono`, network, or database crates |
-| `hft-research-platform` (stateless CI release tools) | Excludes acquisition, training, Parquet, SQLx, Axum, JWT, and ClickHouse |
 | Structural ratchets (`.github/scripts/check-structural-ratchets.sh`) | `0` `#[allow(clippy::too_many_arguments)]` across the entire workspace; bans comment banners and commented-out `use` lines; verifies `rust_hft/clippy.toml` wall-clock bans |
 
 ### Market data and execution selection

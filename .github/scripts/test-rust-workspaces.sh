@@ -45,7 +45,12 @@ for retired_cex_path in \
   rust_hft/research-core/dispatch-io \
   rust_hft/research-core/prepared-market-io \
   rust_hft/research-core/agent-contracts \
+  rust_hft/research-core/platform \
+  rust_hft/research-core/worker-contracts \
+  rust_hft/research-core/worker-io \
   rust_hft/data-pipelines/cex-preparation \
+  rust_hft/data-pipelines/core/src/market_columnar.rs \
+  rust_hft/data-pipelines/core/src/market_events_v1.parquet-schema \
   rust_hft/native/libduckdb-sys \
   rust_hft/deployment/docker/Dockerfile.research \
   deployment/aliyun/research; do
@@ -56,8 +61,8 @@ done
 if jq -e '.workspaces[] | select(.id == "research" or .manifest == "research-core/Cargo.toml")' "$root/rust_hft/workspaces.json" >/dev/null; then
   echo 'retired research workspace must not appear in rust_hft/workspaces.json' >&2; exit 1
 fi
-if jq -e '.packages[] | select((.name | startswith("alpha-")) or .name == "libduckdb-sys" or .name == "duckdb" or .name == "hft-research-ml" or .name == "hft-research-materializer" or .name == "hft-search-kernel" or .name == "hft-research-agent-improvement" or .name == "hft-cex-research-worker" or .name == "hft-cex-search-driver" or .name == "hft-cex-data-preparation" or .name == "hft-research-artifacts" or .name == "hft-research-dispatch-io" or .name == "hft-prepared-market-io" or .name == "hft-research-agent-contracts")' "$work/metadata.json" >/dev/null; then
-  echo 'retired Rust CEX research or DuckDB package must not appear in workspace metadata' >&2; exit 1
+if jq -e '.packages[] | select((.name | startswith("alpha-")) or .name == "libduckdb-sys" or .name == "duckdb" or .name == "hft-research-ml" or .name == "hft-research-materializer" or .name == "hft-search-kernel" or .name == "hft-research-agent-improvement" or .name == "hft-cex-research-worker" or .name == "hft-cex-search-driver" or .name == "hft-cex-data-preparation" or .name == "hft-research-artifacts" or .name == "hft-research-dispatch-io" or .name == "hft-prepared-market-io" or .name == "hft-research-agent-contracts" or .name == "hft-research-platform" or .name == "hft-research-worker-contracts" or .name == "hft-research-worker-io")' "$work/metadata.json" >/dev/null; then
+  echo 'retired Rust CEX research, worker, platform, or DuckDB package must not appear in workspace metadata' >&2; exit 1
 fi
 # Wave 5: redundant sub-workspace manifests and lockfiles are consolidated into rust_hft/Cargo.{toml,lock}.
 for retired_sub_ws in \
@@ -72,11 +77,11 @@ for retired_sub_ws in \
     echo "retired sub-workspace manifest or lockfile must not exist (Wave 5): $retired_sub_ws" >&2; exit 1
   fi
 done
-if grep -Eq '^name = "(libduckdb-sys|duckdb|alpha-harness|alpha-store|alpha-engine|alpha-domain)"$' "$root/rust_hft/Cargo.lock"; then
-  echo 'retired DuckDB or alpha-* package must not appear in rust_hft/Cargo.lock' >&2; exit 1
+if grep -Eq '^name = "(libduckdb-sys|duckdb|alpha-harness|alpha-store|alpha-engine|alpha-domain|hft-research-platform|hft-research-worker-contracts|hft-research-worker-io)"$' "$root/rust_hft/Cargo.lock"; then
+  echo 'retired DuckDB, alpha-*, or research platform/worker package must not appear in rust_hft/Cargo.lock' >&2; exit 1
 fi
 MONDAY_CARGO_DRY_RUN=1 "$root/rust_hft/scripts/cargo-scoped.sh" check \
-  -p hft-data -p hft-cex-research-input -p hft-research-platform -p hft-live --locked >"$work/plan.jsonl"
+  -p hft-data -p hft-cex-research-input -p hft-live --locked >"$work/plan.jsonl"
 jq -se 'length==1 and all(.[]; index("--locked")!=null) and
   (.[0][3] | endswith("/rust_hft/Cargo.toml"))' "$work/plan.jsonl" >/dev/null
 if "$root/rust_hft/scripts/cargo-scoped.sh" check -p missing-package --locked >"$work/rejected" 2>&1; then
@@ -98,41 +103,16 @@ cargo tree --manifest-path "$manifest" \
 if grep -E '^(burn|ort |alpha-onnx-evaluator |hft-(infer-onnx|research-ml) )' "$work/cex-input.tree"; then
   echo 'Immutable CEX input readers pull a scientific implementation' >&2; exit 1
 fi
-# Paused PG/CH research platform subsystems and foundation templates are retired (Wave 4B).
+# Research platform and worker crates are retired under ADR-0006 (W1-PR1).
 for retired_platform_path in \
   deployment/aliyun/research/foundation \
-  rust_hft/research-core/platform/sql \
-  rust_hft/research-core/platform/src/postgres.rs \
-  rust_hft/research-core/platform/src/clickhouse.rs \
-  rust_hft/research-core/platform/src/bin/research-orchestrator.rs \
-  rust_hft/research-core/platform/src/bin/researchctl.rs \
-  rust_hft/research-core/platform/src/bin/research-prepare.rs \
-  rust_hft/research-core/platform/src/bin/research-session.rs \
-  rust_hft/research-core/platform/src/bin/research-artifact-gateway.rs \
-  rust_hft/research-core/platform/src/bin/research-release-capability-broker.rs; do
+  rust_hft/research-core/platform \
+  rust_hft/research-core/worker-contracts \
+  rust_hft/research-core/worker-io; do
   if [[ -e "$root/$retired_platform_path" ]]; then
-    echo "retired paused research platform path must not exist: $retired_platform_path" >&2; exit 1
+    echo "retired research platform or worker path must not exist: $retired_platform_path" >&2; exit 1
   fi
 done
-for profile in default release-verification publisher; do
-  options=()
-  [[ $profile == default ]] || options=(--features "$profile")
-  cargo tree --manifest-path "$manifest" \
-    -p hft-research-platform ${options[@]+"${options[@]}"} --locked --edges normal --prefix none >"$work/control.tree"
-  if grep -E '^(alpha-(domain|engine|harness|store|onnx-evaluator) |burn|ort |hft-(collector|research-ml|research-agent-improvement|data|backtest|cex-research-worker) |parquet |sqlx-|axum |jsonwebtoken |clickhouse )' "$work/control.tree"; then
-    echo 'control pulls scientific domain, acquisition, training, Parquet, SQLx, Axum, JWT, or ClickHouse' >&2; exit 1
-  fi
-done
-cargo tree --manifest-path "$manifest" \
-  -p hft-research-worker-contracts --locked --edges normal --prefix none >"$work/worker-contracts.tree"
-if grep -E '^(alpha-|burn|ort |reqwest |tokio |zip |parquet |sqlx|axum |hft-(collector|data|research-platform|research-worker-io|research-dispatch-io|research-ml|execution-adapter-[a-z-]+) )' "$work/worker-contracts.tree"; then
-  echo 'worker contracts import IO, control, science or execution' >&2; exit 1
-fi
-cargo tree --manifest-path "$manifest" \
-  -p hft-research-worker-io --locked --edges normal --prefix none >"$work/worker-io.tree"
-if grep -E '^(alpha-|burn|ort |parquet |sqlx|axum |hft-(collector|data|research-platform|research-dispatch-io|research-ml|execution-adapter-[a-z-]+) )' "$work/worker-io.tree"; then
-  echo 'worker IO imports control, science, acquisition or execution' >&2; exit 1
-fi
 cargo tree --manifest-path "$manifest" \
   -p hft-fs-safety --locked --edges normal --prefix none >"$work/fs-safety.tree"
 if grep -E '^(reqwest |zip |tokio |sqlx-|axum |clickhouse |redis |burn|ort )' "$work/fs-safety.tree"; then

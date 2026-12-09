@@ -472,7 +472,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Validate workspace ownership and dependency closures
         run: bash .github/scripts/test-rust-workspaces.sh
-      - name: Verify retired CEX offline research workspace, DuckDB, and paused PG/CH platform remain absent
+      - name: Verify retired CEX offline research workspace, DuckDB, and research platform crates remain absent
         run: |
           set -euo pipefail
           test ! -e deployment/aliyun/research
@@ -480,16 +480,9 @@ jobs:
           test ! -e rust_hft/research-core/Cargo.toml
           test ! -e rust_hft/native/libduckdb-sys
           test ! -e rust_hft/deployment/docker/Dockerfile.research
-          test ! -e rust_hft/research-core/platform/sql
-          for bin in research-orchestrator researchctl research-prepare research-session research-artifact-gateway research-release-capability-broker; do
-            test ! -e "rust_hft/research-core/platform/src/bin/${bin}.rs"
-          done
-      - name: Validate stateless release tools and shared Build verification contracts
-        working-directory: rust_hft
-        run: |
-          "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" fmt -p hft-research-platform -- --check
-          "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" test -p hft-research-platform --features release-verification,publisher --locked
-          "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" clippy -p hft-research-platform --features release-verification,publisher --all-targets --locked -- -D warnings
+          test ! -e rust_hft/research-core/platform
+          test ! -e rust_hft/research-core/worker-contracts
+          test ! -e rust_hft/research-core/worker-io
 
   rust_fast_gates:
     name: Rust Fast Gates

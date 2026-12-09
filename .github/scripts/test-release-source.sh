@@ -115,10 +115,7 @@ printf 'PASS: exact Release/CI attempts preserve original source and reject miss
 
 ruby -ryaml - "$root/.github/workflows/release.yml" "$root/.github/workflows/acr-publish.yml" <<'RUBY'
 release, acr = ARGV.map { |file| YAML.load_file(file) }
-tools = acr.fetch('jobs').fetch('research-release-tools')
-permissions = tools.fetch('permissions', acr.fetch('permissions'))
-abort 'compiler can mint credentials research-release-tools' if permissions.key?('id-token')
-abort 'compiler has write permission research-release-tools' if permissions.values.any? { |value| value != 'read' }
+abort 'retired research-release-tools job remains in acr-publish.yml' if acr.fetch('jobs').key?('research-release-tools')
 marker = release.fetch('jobs').fetch('source')
 abort 'original admission name changed' unless release.dig('jobs','admit','name') == 'Admit release'
 abort 'marker depends on publication' if marker.key?('needs')

@@ -15,7 +15,6 @@ on:
         type: choice
         options:
           - all
-          - research-release-tools
           - research-source-test
           - hft-trading
           - binance-lob-archiver
@@ -50,7 +49,7 @@ concurrency:
 
 jobs:
   selector:
-    if: github.event_name == 'workflow_dispatch' && (inputs.target == 'research-source-test' || inputs.target == 'research-release-tools')
+    if: github.event_name == 'workflow_dispatch' && inputs.target == 'research-source-test'
     runs-on: ubuntu-latest
     outputs:
       publish_target: ${{ steps.source.outputs.publish_target }}
@@ -78,27 +77,19 @@ jobs:
           test "$CURRENT_REF" = refs/heads/main
           main_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')
           test "$CURRENT_SHA" = "$main_sha"
-          if [[ "$PUBLISH_TARGET" == research-source-test ]]; then
-            target_sha=${SOURCE_TEST_SOURCE_SHA:-$main_sha}
-            [[ $target_sha =~ ^[0-9a-f]{40}$ ]]
-            test "$target_sha" = "$main_sha"
-            case "$SOURCE_TEST_PROFILE" in
-              binance-bstocks-attestation|bybit-spot) ;;
-              *) echo 'unapproved source-test profile' >&2; exit 2 ;;
-            esac
-            printf '%s\n' \
-              "publish_target=$PUBLISH_TARGET" \
-              "source_sha=$target_sha" \
-              "source_test_profile=$SOURCE_TEST_PROFILE" \
-              "source_test_tag=source-test-${target_sha:0:12}-${SOURCE_TEST_PROFILE}" >> "$GITHUB_OUTPUT"
-          else
-            .github/scripts/wait-release-required-checks.sh "$main_sha" current-main
-            printf '%s\n' \
-              "publish_target=$PUBLISH_TARGET" \
-              "source_sha=$main_sha" \
-              "source_test_profile=" \
-              "source_test_tag=" >> "$GITHUB_OUTPUT"
-          fi
+          test "$PUBLISH_TARGET" = research-source-test
+          target_sha=${SOURCE_TEST_SOURCE_SHA:-$main_sha}
+          [[ $target_sha =~ ^[0-9a-f]{40}$ ]]
+          test "$target_sha" = "$main_sha"
+          case "$SOURCE_TEST_PROFILE" in
+            binance-bstocks-attestation|bybit-spot) ;;
+            *) echo 'unapproved source-test profile' >&2; exit 2 ;;
+          esac
+          printf '%s\n' \
+            "publish_target=$PUBLISH_TARGET" \
+            "source_sha=$target_sha" \
+            "source_test_profile=$SOURCE_TEST_PROFILE" \
+            "source_test_tag=source-test-${target_sha:0:12}-${SOURCE_TEST_PROFILE}" >> "$GITHUB_OUTPUT"
 
   ordinary-selector:
     if: github.event_name == 'workflow_dispatch' && (inputs.target == 'all' || inputs.target == 'hft-trading' || inputs.target == 'binance-lob-archiver' || inputs.target == 'polymarket-raw-ops' || inputs.target == 'polymarket-evidence-compiler' || inputs.target == 'polymarket-market-recorder')
@@ -129,54 +120,6 @@ jobs:
         run: |
           if [[ "$TARGET" == polymarket-raw-ops ]]; then export TARGET=binance-lob-archiver; fi
           bash .github/scripts/select-acr-image-matrix.sh
-
-
-  research-release-tools:
-    name: Research release tools
-    needs: selector
-    if: needs.selector.outputs.publish_target == 'research-release-tools'
-    permissions:
-      contents: read
-      actions: read
-    runs-on: ubuntu-latest
-    container:
-      image: rust:1.98.1-bookworm@sha256:c49256cbe5ea0188bc658a689500d70c41eb51f009a7a7be209caf60a944f3ec
-    timeout-minutes: 45
-    defaults:
-      run:
-        working-directory: .
-    env:
-      CARGO_INCREMENTAL: "0"
-      CARGO_PROFILE_RELEASE_DEBUG: "0"
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          ref: ${{ needs.selector.outputs.source_sha }}
-      - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d
-        with:
-          toolchain: 1.98.1
-      - name: Install release tool build dependencies
-        run: |
-          apt-get update
-          apt-get install -y --no-install-recommends clang mold pkg-config gh jq ruby binutils
-      - name: Restore release tool dependencies
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with:
-          workspaces: rust_hft -> target/release-tools
-          shared-key: research-release-tools-1.98.1-bookworm-v1
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Build and verify immutable release tools
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: bash .github/scripts/build-research-release-tools.sh
-      - name: Upload immutable release tools
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: research-release-tools-${{ needs.selector.outputs.source_sha }}
-          path: ${{ runner.temp }}/research-release-tools.tar
-          if-no-files-found: error
-          retention-days: 7
-
 
   publish-ordinary:
     name: Publish ${{ matrix.repository }}

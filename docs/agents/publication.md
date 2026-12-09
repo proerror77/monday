@@ -157,7 +157,10 @@ original software producer, immutable OCI programs and OSS bytes agree.
 Preflight binds operator policy and TLS to the selected publication before
 registry writes. Keys remain outside research services and the PG ledger.
 Signed proofs use `research/builds/{build}/releases/{oci}/{proof}/`; shared
-executable blobs keep their Build prefix. See the [release publisher contract](../../rust_hft/research-core/platform/RELEASE_PUBLISHER.md).
+executable blobs keep their Build prefix. The legacy Rust
+`hft-research-platform` (`research-release-publisher`,
+`research-release-capability`) crate and CI `research-release-tools` producer
+jobs were retired in W1-PR1 under ADR-0006.
 
 Collector publication loads the successful Monorepo CI image. It checks the
 producer, platform, archive hash, image ID and source before promotion. The

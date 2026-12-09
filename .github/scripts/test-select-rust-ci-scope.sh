@@ -3,7 +3,7 @@
 set -euo pipefail
 
 case ${1:-} in
-  ''|--strategy-config|--production-scope|--documentation-scope|--prediction-tools|--publisher-scope) ;;
+  ''|--strategy-config|--production-scope|--documentation-scope|--prediction-tools) ;;
   *) printf 'unknown test scope: %s\n' "$1" >&2; exit 2 ;;
 esac
 
@@ -122,168 +122,6 @@ assert_security_jobs() {
   }
 }
 
-check_publisher_scope() {
-  ruby -I "$script_dir/vendor/tomlrb/lib" -rtomlrb -rjson -rfileutils -ropen3 - "$script_dir/../.." "$selector" "$fixtures/workspace-owners.fixture" "$tmp_dir" <<'RUBY'
-root, selector, metadata, tmp = ARGV
-repo = File.join(tmp, 'publisher-repo')
-FileUtils.mkdir_p(repo)
-PUBLISHER_REPO = repo
-platform = 'rust_hft/research-core/platform/Cargo.toml'
-lock = 'rust_hft/Cargo.lock'
-lib = 'rust_hft/research-core/platform/src/lib.rs'
-source = 'rust_hft/research-core/platform/src/release_oss.rs'
-shared_source = 'rust_hft/research-core/platform/src/build_objects.rs'
-consumer = 'rust_hft/synthetic-consumer/Cargo.toml'
-tools_recipe = '.github/scripts/research-release-tools.json'
-def check(value, message)
-  raise ArgumentError, message unless value
-end
-def git(*args)
-  value, status = Open3.capture2('git', *args, chdir: PUBLISHER_REPO, err: File::NULL)
-  check(status.success?, "fixture git failed: #{args.first}")
-  value.strip
-end
-write = lambda do |path, value|
-  target = File.join(repo, path)
-  FileUtils.mkdir_p(File.dirname(target))
-  File.write(target, value)
-end
-commit = lambda do
-  git('add', '.')
-  git('commit', '-qm', 'scope fixture')
-  git('rev-parse', 'HEAD')
-end
-git('init', '-q')
-git('config', 'user.name', 'CI scope contract')
-git('config', 'user.email', 'ci@example.invalid')
-current = [platform, lock, lib, tools_recipe].map { |p| [p, File.read(File.join(root, p))] }.to_h
-current[consumer] = <<~TOML
-  [package]
-  name = "synthetic-consumer"
-  version = "0.1.0"
-  edition = "2021"
-
-  [dependencies]
-  hft-research-platform = { path = "../research-core/platform", default-features = false, features = ["release-verification"] }
-
-  [features]
-  default = []
-TOML
-current[source] = "// publisher source fixture\n"
-current[shared_source] = "// shared OSS transport and Build reader fixture\n"
-publisher_gate = "#[cfg(feature = \"publisher\")]\npub mod release_oss;"
-check(current[lib].include?(publisher_gate), 'publisher gate fixture no longer matches the real module boundary')
-ungated_lib = current[lib].sub(publisher_gate, 'pub mod release_oss;')
-check(ungated_lib != current[lib], 'publisher gate removal fixture made no change')
-dependency = Tomlrb.parse(current[platform]).fetch('dependencies').fetch('roxmltree')
-next_version = dependency.fetch('version').sub(/\d+\z/) { |v| (v.to_i + 1).to_s }
-xml_package = Tomlrb.parse(current[lock]).fetch('package').find { |p| p.fetch('name') == 'roxmltree' }
-xml_checksum = xml_package.fetch('checksum')
-xml_header = "name = \"roxmltree\"\nversion = \"#{xml_package.fetch('version')}\""
-changed_manifest = current[platform].sub(/^(roxmltree = .*version = ")[^"]+/) { "#{Regexp.last_match(1)}#{next_version}" }
-# Reconstruct the XML addition without Git history, network or registry metadata.
-baseline = current.dup
-baseline[source] = "// previous publisher source fixture\n"
-baseline[platform] = baseline[platform].gsub(/^roxmltree = .*\n/, '').sub('"dep:roxmltree", ', '')
-parts = baseline[lock].split("[[package]]\n")
-baseline[lock] = parts.first + parts.drop(1).reject { |p| p.start_with?("name = \"roxmltree\"\n") }.map { |p| "[[package]]\n#{p}" }.join
-baseline[lock] = baseline[lock].sub(" \"roxmltree\",\n", '')
-baseline.each { |path, value| write.call(path, value) }
-base = commit.call
-current.each { |path, value| write.call(path, value) }
-full = commit.call
-plan = lambda do |label, starting, edits, expected, event: 'push', supplied_base: true, extra_env: {}, selected_paths: nil|
-  git('reset', '--hard', starting)
-  edits.each { |path, value| write.call(path, value) }
-  head = commit.call
-  paths = File.join(tmp, "publisher-#{label}-#{event}.paths")
-  File.write(paths, selected_paths ? selected_paths.join("\n") + "\n" : git('diff', '--name-only', starting, head) + "\n")
-  output = File.join(tmp, "publisher-#{label}-#{event}.out")
-  args = ['bash', selector, '--event', event, '--head', head, '--changed-files', paths, '--metadata', metadata, '--output', output]
-  args += ['--base', starting] if supplied_base
-  _, errors, status = Open3.capture3({'GITHUB_REF' => 'refs/heads/main'}.merge(extra_env), *args, chdir: repo)
-  check(status.success?, "#{label}: selector failed: #{errors}")
-  values = File.readlines(output).map { |line| line.chomp.split('=', 2) }.to_h
-  if expected == 'publisher'
-    check(values['research_product'] == 'none', "#{label}: expected no image product; got #{values}")
-    check(values['owning_packages'] == ',,', "#{label}: unrelated owners selected")
-    %w[ci/rust ci/research-foundation ploy/research-image-binaries ploy/research-image-smoke].each do |job|
-      check(!values.fetch('jobs').include?(",#{job},"), "#{label}: selected unrelated #{job}")
-    end
-    check(JSON.parse(values.fetch('image_matrix')) == {'include' => []}, "#{label}: unrelated runtime images selected")
-    %w[loop handoff focused collector control production_trading_image production_collector_image].each do |flag|
-      check(values[flag] == 'false', "#{label}: unexpected #{flag}")
-    end
-    %w[ploy/research-release-tools].each do |job|
-      check(values.fetch('jobs').include?(",#{job},"), "#{label}: omitted #{job}")
-    end
-  else
-    check(values.fetch('jobs').include?(',ci/rust,') && values.fetch('jobs').include?(',ploy/research-release-tools,') && values['toolchain'] == 'true', "#{label}: unknown/shared impact narrowed: #{values}")
-  end
-  %w[security/sast-semgrep security/cargo-audit security/secret-presence security/license-check security/cargo-machete security/secret-detection].each do |job|
-    check(values.fetch('security_jobs').include?(",#{job},"), "#{label}: omitted #{job}")
-  end
-  puts "PASS publisher scope: #{label} #{event} -> #{values.fetch('research_product')}"
-end
-%w[pull_request push].each do |event|
-  plan.call('xml-addition', base, current.select { |p, _| [platform, lock, source].include?(p) }, 'publisher', event: event)
-  plan.call('source-only', full, {source => current[source] + "// XML parser edit\n"}, 'publisher', event: event)
-  plan.call('shared-oss-reader', full, {shared_source => current[shared_source] + "// signed read change\n"}, 'broad', event: event)
-  plan.call('manifest-only', full, {platform => changed_manifest}, 'publisher', event: event)
-  plan.call('lock-only', full, {lock => current[lock].sub(xml_checksum, 'f' * 64)}, 'publisher', event: event)
-  {
-    'profile' => current[platform] + "\n[profile.release]\nlto = false\n",
-    'resolver' => current[platform] + "\n[workspace]\nresolver = \"3\"\n",
-    'shared-dependency' => current[platform].sub('anyhow = "1"', 'anyhow = "1.0.99"'),
-    'shared-feature' => current[platform].sub('default = []', 'default = ["publisher"]'),
-    'publisher-edge' => current[platform].sub('"dep:roxmltree", ', '"dep:roxmltree", "gateway", '),
-    'implicit-optional' => current[platform].sub('"dep:roxmltree", ', ''),
-    'nonoptional' => current[platform].sub(/^roxmltree = .+$/, "roxmltree = \"#{dependency.fetch('version')}\""),
-    'renamed-dependency' => current[platform].sub(/^(roxmltree = \{)/) { "#{Regexp.last_match(1)} package = \"other-xml\"," },
-    'unknown-dependency-key' => current[platform].sub(/^(roxmltree = \{)/) { "#{Regexp.last_match(1)} unknown = true," },
-    'dev-dependency' => current[platform].sub("[dev-dependencies]\n", "[dev-dependencies]\nother = \"1\"\n"),
-    'patch' => current[platform] + "\n[patch.crates-io]\nroxmltree = { path = \"../replacement\" }\n",
-    'malformed' => current[platform] + "\n[features]\n",
-    'unknown-key' => current[platform] + "\n[unknown]\nvalue = true\n"
-  }.each { |label, value| plan.call(label, full, {platform => value}, 'broad', event: event) }
-  other = Tomlrb.parse(current[lock]).fetch('package').find { |p| p.fetch('name') == 'serde' }
-  plan.call('lock-other-owner', full, {lock => current[lock].sub("name = \"serde\"\nversion = \"#{other.fetch('version')}\"", "name = \"serde\"\nversion = \"9.0.0\"")}, 'broad', event: event)
-  plan.call('lock-foreign-source', full, {lock => current[lock].sub(xml_header + "\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"", xml_header + "\nsource = \"git+https://example.invalid/roxmltree\"")}, 'broad', event: event)
-  plan.call('lock-transitive', full, {lock => current[lock].sub("checksum = \"#{xml_checksum}\"", "checksum = \"#{xml_checksum}\"\ndependencies = [\"serde\"]")}, 'broad', event: event)
-  plan.call('lock-unowned-leaf', full, {lock => current[lock] + "\n[[package]]\nname = \"unowned-parser\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"#{'a' * 64}\"\n"}, 'broad', event: event)
-  plan.call('lock-unknown-key', full, {lock => current[lock].sub("checksum = \"#{xml_checksum}\"", "checksum = \"#{xml_checksum}\"\nunknown = true")}, 'broad', event: event)
-  git('reset', '--hard', full)
-  shared_lock = current[lock] + "\n[[package]]\nname = \"other-xml-user\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"#{'a' * 64}\"\ndependencies = [\"roxmltree\"]\n"
-  write.call(lock, shared_lock)
-  shared_base = commit.call
-  plan.call('lock-existing-shared-leaf', shared_base, {lock => shared_lock.sub(xml_checksum, 'f' * 64)}, 'broad', event: event)
-  plan.call('gate-change', full, {source => current[source] + "// edit\n", lib => ungated_lib}, 'broad', event: event, selected_paths: [source])
-  publisher_consumer = current[consumer].sub('features = ["release-verification"]', 'features = ["publisher", "release-verification"]')
-  raise 'publisher consumer fixture did not change the active dependency' if publisher_consumer == current[consumer]
-  plan.call('consumer-publisher', full, {source => current[source] + "// edit\n", consumer => publisher_consumer}, 'broad', event: event, selected_paths: [source])
-  plan.call('consumer-feature-publisher', full, {source => current[source] + "// edit\n", consumer => current[consumer].sub("[features]\n", "[features]\npublisher-client = [\"hft-research-platform/publisher\"]\n")}, 'broad', event: event, selected_paths: [source])
-  plan.call('consumer-alias-publisher', full, {source => current[source] + "// edit\n", consumer => current[consumer].sub('hft-research-platform = { path', 'platform-client = { package = "hft-research-platform", path').sub("[features]\n", "[features]\npublisher-client = [\"platform-client?/publisher\"]\n")}, 'broad', event: event, selected_paths: [source])
-  workspace_alias = "[workspace]\n[workspace.dependencies]\nplatform-client = { package = \"hft-research-platform\", path = \"research-core/platform\" }\n"
-  aliased_consumer = current[consumer].sub(/^hft-research-platform = .*$/, 'platform-client = { workspace = true, features = ["publisher"] }')
-  plan.call('workspace-alias-publisher', full, {source => current[source] + "// edit\n", 'rust_hft/Cargo.toml' => workspace_alias, consumer => aliased_consumer}, 'broad', event: event, selected_paths: [source])
-  aliased_consumer = current[consumer].sub(/^hft-research-platform = .*$/, 'platform-client = { workspace = true }').sub("[features]\n", "[features]\npublisher-client = [\"platform-client?/publisher\"]\n")
-  plan.call('workspace-alias-feature-publisher', full, {source => current[source] + "// edit\n", 'rust_hft/Cargo.toml' => workspace_alias, consumer => aliased_consumer}, 'broad', event: event, selected_paths: [source])
-  plan.call('shared-profile-with-source', full, {source => current[source] + "// edit\n", platform => current[platform] + "\n[profile.release]\nlto = false\n"}, 'broad', event: event, selected_paths: [source])
-  plan.call('recipe-feature', full, {source => current[source] + "// edit\n", tools_recipe => current[tools_recipe].sub('"features": "publisher"', '"features": "control"')}, 'broad', event: event, selected_paths: [source])
-  plan.call('shared-source', full, {source => current[source] + "// edit\n", 'rust_hft/research-core/platform/src/build.rs' => "// shared build change\n"}, 'broad', event: event)
-  plan.call('no-base', full, {platform => changed_manifest}, 'broad', event: event, supplied_base: false)
-  unavailable = File.join(tmp, 'without-toml-parser')
-  FileUtils.mkdir_p(unavailable)
-  shim = File.join(unavailable, 'ruby')
-  File.write(shim, "#!/usr/bin/env bash\nexit 3\n")
-  FileUtils.chmod(0o755, shim)
-  plan.call('unavailable-parser', full, {platform => changed_manifest}, 'broad', event: event, extra_env: {'PATH' => unavailable + File::PATH_SEPARATOR + ENV.fetch('PATH')})
-end
-puts 'Publisher-only and conservative fallback scope contracts passed'
-RUBY
-}
-
-check_publisher_scope
 for event in pull_request push; do
   for vendor_path in lib/tomlrb.rb lib/tomlrb/scanner.rb LICENSE.txt; do
     printf '%s\n' ".github/scripts/vendor/tomlrb/$vendor_path" >"$tmp_dir/toml-vendor.txt"
@@ -292,12 +130,14 @@ for event in pull_request push; do
     assert_flag "$vendor_scope" loop false
     for flag in handoff focused collector control toolchain; do assert_flag "$vendor_scope" "$flag" true; done
     grep -Fqx 'image_matrix={"include":[]}' "$vendor_scope"
-    for job in ci/rust ci/ci-contracts ploy/workflow-lint ploy/research-release-tools; do
+    for job in ci/rust ci/ci-contracts ploy/workflow-lint; do
       grep -Fq ",$job," "$vendor_scope"
     done
+    if grep -Fq ',ploy/research-release-tools,' "$vendor_scope"; then
+      echo 'retired ploy/research-release-tools selected for toml-vendor' >&2; exit 1
+    fi
   done
 done
-[[ ${1:-} != --publisher-scope ]] || exit 0
 
 check_prediction_contract_runners() {
   local event output path expected_jobs
@@ -542,7 +382,7 @@ check_mixed_rust_shell_scope() {
         for flag in handoff collector control; do assert_flag "$broad" "$flag" true; done
         grep -Eq '^jobs=.*,(ci/rust),' "$broad"
         grep -Eq '^jobs=.*,(ploy/safety-scans),' "$broad"
-        grep -Eq '^jobs=.*,(ploy/research-release-tools),' "$broad"
+        if grep -Eq '^jobs=.*,(ploy/research-release-tools),' "$broad"; then exit 1; fi
       done
     done
 
@@ -659,8 +499,8 @@ job_cases=(
   'prediction-lock|pull_request|prediction-lock.txt|ploy/commit-hygiene,ploy/safety-scans'
   'research-dockerfile|pull_request|research-dockerfile.txt|ci/ci-contracts,ci/research-foundation'
   'campaign-controller-dockerfile|pull_request|campaign-controller-dockerfile.txt|ci/research-foundation,ci/ci-contracts,ploy/commit-hygiene,ploy/safety-scans'
-  'unknown-docker|pull_request|unknown-docker.txt|ci/rust-shell-scripts,ci/rust,ci/research-foundation,ci/market-recorder-contract,ci/deployment-artifacts,ci/polymarket-evidence-compiler-image,ci/rust-hft-engine-fast-lane,ci/node-install,ploy/commit-hygiene,ploy/research-release-tools,ploy/safety-scans'
-  'prediction-workflow|pull_request|prediction-workflow.txt|ci/ci-contracts,ploy/workflow-lint,ploy/commit-hygiene,ploy/research-release-tools'
+  'unknown-docker|pull_request|unknown-docker.txt|ci/rust-shell-scripts,ci/rust,ci/research-foundation,ci/market-recorder-contract,ci/deployment-artifacts,ci/polymarket-evidence-compiler-image,ci/rust-hft-engine-fast-lane,ci/node-install,ploy/commit-hygiene,ploy/safety-scans'
+  'prediction-workflow|pull_request|prediction-workflow.txt|ci/ci-contracts,ploy/workflow-lint,ploy/commit-hygiene'
   'platform-smoke-runner|pull_request|platform-smoke-runner.txt|ci/ci-contracts,ploy/workflow-lint,ploy/commit-hygiene'
   'platform-smoke-runner-push|push|platform-smoke-runner.txt|ci/ci-contracts,ploy/workflow-lint'
   'root-node|pull_request|root-node.txt|ci/node-install'
@@ -681,7 +521,7 @@ job_cases=(
   'agent-instructions|pull_request|agent-instructions.txt|ploy/commit-hygiene'
   'agent-instructions-with-code|pull_request|agent-instructions-with-code.txt|ploy/commit-hygiene,ci/rust,ci/polymarket-evidence-compiler-image,ci/deployment-artifacts'
   'preflight-only|pull_request|preflight-only.txt|ploy/commit-hygiene'
-  'unknown-root|pull_request|unknown-root.txt|ci/rust-shell-scripts,ci/rust,ci/research-foundation,ci/market-recorder-contract,ci/deployment-artifacts,ci/polymarket-evidence-compiler-image,ci/rust-hft-engine-fast-lane,ci/node-install,ploy/commit-hygiene,ploy/research-release-tools,ploy/safety-scans'
+  'unknown-root|pull_request|unknown-root.txt|ci/rust-shell-scripts,ci/rust,ci/research-foundation,ci/market-recorder-contract,ci/deployment-artifacts,ci/polymarket-evidence-compiler-image,ci/rust-hft-engine-fast-lane,ci/node-install,ploy/commit-hygiene,ploy/safety-scans'
   'unknown-nested|pull_request|unknown-nested.txt|'
   'rust-docs|pull_request|rust-docs.txt|'
   'package-readme|pull_request|package-readme.txt|'
@@ -694,7 +534,7 @@ job_cases=(
   'live-push|push|live.txt|ci/rust,ci/deployment-artifacts'
   'trading-dockerfile-push|push|trading-dockerfile.txt|ci/deployment-artifacts'
   'research-deployment-push|push|research-deployment.txt|ci/research-foundation,ci/ci-contracts,ploy/safety-scans'
-  'acr-workflow-push|push|acr-workflow.txt|ci/ci-contracts,ploy/workflow-lint,ploy/research-release-tools'
+  'acr-workflow-push|push|acr-workflow.txt|ci/ci-contracts,ploy/workflow-lint'
   'full|push|collector.txt|ci/rust,ci/polymarket-evidence-compiler-image,ci/deployment-artifacts'
 )
 for job_case in "${job_cases[@]}"; do
@@ -801,7 +641,6 @@ for kind in ack release; do
     for event in pull_request push; do
       scoped=$(run_case infrastructure "$event" infrastructure.txt)
       expected='ci/ci-contracts,ploy/workflow-lint'
-      [[ $path != .github/workflows/acr-publish.yml ]] || expected+=',ploy/research-release-tools'
       [[ $event == pull_request ]] && expected+=',ploy/commit-hygiene'
       assert_jobs "$scoped" "$expected"
       assert_owning_packages "$scoped" ''
@@ -810,9 +649,7 @@ for kind in ack release; do
       done
       # Policy-only source still receives repository security scans; it has no
       # dependency/toolchain impact and must not trigger Cargo or image audits.
-      if [[ $path == .github/workflows/acr-publish.yml ]]; then
-        assert_security_jobs "$scoped" 'security/sast-semgrep,security/cargo-audit,security/secret-presence,security/license-check,security/cargo-machete,security/secret-detection'
-      elif [[ $path == *.md ]]; then
+      if [[ $path == *.md ]]; then
         assert_security_jobs "$scoped" 'security/secret-detection'
       else
         assert_security_jobs "$scoped" 'security/sast-semgrep,security/secret-presence,security/secret-detection'
@@ -820,28 +657,28 @@ for kind in ack release; do
     done
   done
 done
-# These workflow paths also validate the independent tools producer. They do
-# not add an image product; mixed source/image inputs retain their own gates.
+# Workflow and ACK policy paths validate CI contracts without adding image
+# products or retired release-tools jobs; mixed source/image inputs retain their own gates.
 for event in pull_request push; do
   ack_flow_pr=$(run_case "ack-flow-pr-$event" "$event" ack-flow-pr-1266.txt)
-  expected='ci/ci-contracts,ploy/workflow-lint,ploy/research-release-tools'
+  expected='ci/ci-contracts,ploy/workflow-lint'
   [[ $event == pull_request ]] && expected+=',ploy/commit-hygiene'
   assert_jobs "$ack_flow_pr" "$expected"
-  assert_security_jobs "$ack_flow_pr" 'security/sast-semgrep,security/cargo-audit,security/secret-presence,security/license-check,security/cargo-machete,security/secret-detection'
+  assert_security_jobs "$ack_flow_pr" 'security/sast-semgrep,security/secret-presence,security/secret-detection'
   assert_owning_packages "$ack_flow_pr" ''
   for flag in loop handoff json collector control focused toolchain clippy_loop clippy_handoff; do
     assert_flag "$ack_flow_pr" "$flag" false
   done
   cat "$fixtures/ack-flow-pr-1266.txt" "$fixtures/collector.txt" >"$tmp_dir/ack-flow-pr-with-collector.txt"
   ack_flow_mixed=$(run_case "ack-flow-collector-$event" "$event" ack-flow-pr-with-collector.txt)
-  expected='ci/ci-contracts,ploy/workflow-lint,ci/rust,ci/polymarket-evidence-compiler-image,ci/deployment-artifacts,ploy/research-release-tools'
+  expected='ci/ci-contracts,ploy/workflow-lint,ci/rust,ci/polymarket-evidence-compiler-image,ci/deployment-artifacts'
   [[ $event == pull_request ]] && expected+=',ploy/commit-hygiene'
   assert_jobs "$ack_flow_mixed" "$expected"
   for flag in collector control toolchain; do assert_flag "$ack_flow_mixed" "$flag" true; done
   assert_flag "$ack_flow_mixed" loop false
   cat "$fixtures/ack-flow-pr-1266.txt" "$fixtures/research-dockerfile.txt" >"$tmp_dir/ack-flow-pr-with-image.txt"
   ack_flow_image=$(run_case "ack-flow-image-$event" "$event" ack-flow-pr-with-image.txt)
-  expected='ci/ci-contracts,ci/research-foundation,ploy/workflow-lint,ploy/research-release-tools'
+  expected='ci/ci-contracts,ci/research-foundation,ploy/workflow-lint'
   [[ $event == pull_request ]] && expected+=',ploy/commit-hygiene'
   assert_jobs "$ack_flow_image" "$expected"
 done
@@ -979,7 +816,6 @@ workspace_inputs=(
   rust_hft/workspaces.json
   rust_hft/shared/Cargo.toml
   rust_hft/data-pipelines/Cargo.toml
-  rust_hft/research-core/platform/Cargo.toml
   rust_hft/runtime/Cargo.toml
 )
 for event in pull_request push; do
@@ -992,30 +828,34 @@ for event in pull_request push; do
     }
     assert_flag "$owner_config" selection_complete true
   done
-  printf '%s\n' rust_hft/research-core/platform/src/build.rs >"$tmp_dir/control-owner.txt"
-  control_owner=$(run_case "control-owner-$event" "$event" control-owner.txt "$owners_metadata")
-  assert_owning_packages "$control_owner" hft-research-platform
-  grep -Fqx 'research_product=none' "$control_owner"
-  grep -Fqx 'loop_packages=,,' "$control_owner"
-  grep -Eq '^jobs=.*,(ci/research-foundation),' "$control_owner"
-  grep -Eq '^jobs=.*,(ploy/research-release-tools),' "$control_owner"
+  for retired_path in \
+    rust_hft/research-core/platform/src/build.rs \
+    rust_hft/research-core/worker-contracts/src/lib.rs \
+    rust_hft/research-core/worker-io/src/lib.rs; do
+    printf '%s\n' "$retired_path" >"$tmp_dir/retired-platform-owner.txt"
+    retired_owner=$(run_case "retired-platform-$event" "$event" retired-platform-owner.txt "$owners_metadata")
+    expected='ci/research-foundation,ci/ci-contracts,ploy/safety-scans'
+    [[ $event == pull_request ]] && expected+=',ploy/commit-hygiene'
+    assert_jobs "$retired_owner" "$expected"
+    assert_flag "$retired_owner" toolchain false
+    grep -Fqx 'research_product=none' "$retired_owner"
+  done
+  for retired_script in \
+    .github/scripts/research-release-tools.json \
+    .github/scripts/build-research-release-tools.sh \
+    .github/scripts/test-research-release-tools.sh; do
+    printf '%s\n' "$retired_script" >"$tmp_dir/retired-release-script.txt"
+    retired_script_out=$(run_case "retired-release-script-$event" "$event" retired-release-script.txt "$owners_metadata")
+    expected='ci/ci-contracts,ploy/workflow-lint'
+    [[ $event == pull_request ]] && expected+=',ploy/commit-hygiene'
+    assert_jobs "$retired_script_out" "$expected"
+    assert_flag "$retired_script_out" toolchain false
+  done
   owner_docs=$(run_case "owner-docs-$event" "$event" docs.txt "$owners_metadata")
   assert_flag "$owner_docs" toolchain false
   if grep -Eq '^jobs=.*,(ci/rust|ci/research-foundation),' "$owner_docs"; then
     echo 'docs-only owner graph selected compilation' >&2; exit 1
   fi
-done
-
-# A future platform-only change must rebuild its direct controller product even
-# when no Alpha/CEX package depends on that workspace.
-jq '.packages |= map(.dependencies |= map(select(.name != "hft-research-platform")))' "$owners_metadata" >"$tmp_dir/isolated-platform.metadata"
-for event in pull_request push; do
-  isolated_platform=$(run_case "isolated-platform-$event" "$event" control-owner.txt "$tmp_dir/isolated-platform.metadata")
-  assert_owning_packages "$isolated_platform" hft-research-platform
-  grep -Fqx 'loop_packages=,,' "$isolated_platform"
-  grep -Fqx 'research_product=none' "$isolated_platform"
-  grep -Eq '^jobs=.*,(ploy/research-release-tools),' "$isolated_platform"
-  if grep -Eq '^jobs=.*,(ploy/research-image-(binaries|smoke)),' "$isolated_platform"; then exit 1; fi
 done
 
 same_suite=$(run_case same-suite pull_request same-suite.txt)
@@ -1093,8 +933,6 @@ for workflow in \
   pinned_toolchains=$(grep -Fxc '          toolchain: 1.98.1' "$workflow")
   test "$stable_uses" -eq "$pinned_toolchains"
 done
-# Research release tools are built by ploy-ci's dedicated producer job.
-grep -Fq 'bash .github/scripts/build-research-release-tools.sh' "$script_dir/../workflows/ploy-ci.yml"
 # shellcheck disable=SC2016
 always_condition='    if: ${{ always() }}'
 grep -Fqx '    needs: selector' "$ci_workflow"
@@ -1259,6 +1097,9 @@ grep -Fq 'test ! -e rust_hft/prediction-markets' <<<"$retired_guard_block"
 grep -Fq 'test ! -e rust_hft/alpha-harness' <<<"$retired_guard_block"
 grep -Fq 'test ! -e rust_hft/native' <<<"$retired_guard_block"
 grep -Fq 'test ! -e rust_hft/research-core/Cargo.toml' <<<"$retired_guard_block"
+grep -Fq 'test ! -e rust_hft/research-core/platform' <<<"$retired_guard_block"
+grep -Fq 'test ! -e rust_hft/research-core/worker-contracts' <<<"$retired_guard_block"
+grep -Fq 'test ! -e rust_hft/research-core/worker-io' <<<"$retired_guard_block"
 grep -Fq 'test ! -e deployment/aliyun/research' <<<"$retired_guard_block"
 grep -Fq 'test ! -e rust_hft/deployment/docker/Dockerfile.research' <<<"$retired_guard_block"
 # Docker GHA cache exports final layers only, and only from main. Pull requests
@@ -1286,13 +1127,12 @@ abort 'Security still polls native Clippy' if security.fetch('clippy-strict').to
 %w[rust_loop_nextest_archive rust_loop_nextest_shard].each do |retired_job|
   abort "retired loop nextest job must not exist: #{retired_job}" if ci.key?(retired_job)
 end
-%w[rust-format audit rust-runner-lean rust-runner-full rust-market-data strategy-config-contracts rust-research-heavy research-image-binaries research-image-smoke].each do |retired_job|
+%w[rust-format audit rust-runner-lean rust-runner-full rust-market-data strategy-config-contracts rust-research-heavy research-image-binaries research-image-smoke research-release-tools].each do |retired_job|
   abort "retired ploy job must not exist: #{retired_job}" if ploy.key?(retired_job)
 end
 guard_job = ploy.fetch('retired-prediction-workspace-guard')
 abort 'retired workspace guard must fail closed' if guard_job['continue-on-error']
 abort 'retired workspace guard missing from required gate' unless ploy.fetch('prediction-markets-gate').fetch('needs').include?('retired-prediction-workspace-guard')
-abort 'native compiler absent research-release-tools' unless ploy.fetch('research-release-tools').to_s.include?('dtolnay/rust-toolchain@')
 RUBY
 
 deletion_repo="$tmp_dir/deletion-repo"
@@ -1440,7 +1280,9 @@ for event in pull_request push; do
     assert_flag "$output" research_product none
     grep -q '^jobs=.*ci/ci-contracts' "$output"
     grep -q '^jobs=.*ploy/workflow-lint' "$output"
-    grep -q '^jobs=.*ploy/research-release-tools' "$output"
+    if grep -q '^jobs=.*ploy/research-release-tools' "$output"; then
+      echo 'retired ploy/research-release-tools selected for cache-parser' >&2; exit 1
+    fi
   done
 done
 
