@@ -1,0 +1,130 @@
+# PAPER_ONLY — Strategy B v2 (GBDT Wick) Stressed Paper Template on Bybit Linear.
+#
+# Runtime execution stays disabled (quotes_only: true, strategies: [],
+# simulate_execution: true, execution_mode: "Paper") until a signed
+# deployment bundle activates bounded Paper or Shadow execution.
+#
+# Safety & observability notes:
+# - Zero live execution: no private WS, no exchange credentials, and no secrets.
+# - Local metrics only: hft-live binds its metrics HTTP server to loopback
+#   127.0.0.1 by default (no 0.0.0.0 network exposure).
+# - Opt-in PR #1493 TradeThroughPaperConfig stress profile:
+#   - PowerProbPartial calibrated to RSI-R11 (Q = $5,000, power = 2) with $5 min slice.
+#   - 250ms calm / 750ms storm (+500ms burst) symmetric delay using monotonic 1s
+#     trade-rate and skew-proof rolling-min feed-lag detection.
+schema_version: v2
+quotes_only: true
+
+engine:
+  queue_capacity: 16384
+  stale_us: 30000000
+  top_n: 1
+  intent_max_latency_us: 30000000
+  intent_max_slippage_bps: 250
+  intent_max_order_notional: 250
+  intent_max_order_quantity: 100000
+  ack_timeout_ms: 3000
+  reconcile_interval_ms: 5000
+  balance_reconcile_tolerance_usd: 1
+  auto_cancel_exchange_only: false
+
+venues:
+  - name: bybit
+    account_id: bybit_linear_paper
+    venue_type: BYBIT
+    inst_type: "linear"
+    ws_public: "wss://stream.bybit.com/v5/public/linear"
+    rest: "https://api.bybit.com"
+    execution_mode: "Paper"
+    simulate_execution: true
+    symbol_catalog:
+      - BTCUSDT@BYBIT_LINEAR
+      - ETHUSDT@BYBIT_LINEAR
+      - SOLUSDT@BYBIT_LINEAR
+      - BNBUSDT@BYBIT_LINEAR
+      - XRPUSDT@BYBIT_LINEAR
+      - DOGEUSDT@BYBIT_LINEAR
+      - ADAUSDT@BYBIT_LINEAR
+      - AVAXUSDT@BYBIT_LINEAR
+      - SUIUSDT@BYBIT_LINEAR
+      - LINKUSDT@BYBIT_LINEAR
+      - LTCUSDT@BYBIT_LINEAR
+      - BCHUSDT@BYBIT_LINEAR
+      - NEARUSDT@BYBIT_LINEAR
+      - UNIUSDT@BYBIT_LINEAR
+      - AAVEUSDT@BYBIT_LINEAR
+      - TAOUSDT@BYBIT_LINEAR
+      - HYPEUSDT@BYBIT_LINEAR
+      - ENAUSDT@BYBIT_LINEAR
+      - WLDUSDT@BYBIT_LINEAR
+      - XMRUSDT@BYBIT_LINEAR
+      - ZECUSDT@BYBIT_LINEAR
+      - 1000PEPEUSDT@BYBIT_LINEAR
+      - ARBUSDT@BYBIT_LINEAR
+      - INJUSDT@BYBIT_LINEAR
+      - TRUMPUSDT@BYBIT_LINEAR
+      - FARTCOINUSDT@BYBIT_LINEAR
+      - PENGUUSDT@BYBIT_LINEAR
+      - MEMEUSDT@BYBIT_LINEAR
+      - STRKUSDT@BYBIT_LINEAR
+      - ONDOUSDT@BYBIT_LINEAR
+      - TIAUSDT@BYBIT_LINEAR
+      - ETHFIUSDT@BYBIT_LINEAR
+      - OPUSDT@BYBIT_LINEAR
+      - APTUSDT@BYBIT_LINEAR
+      - JUPUSDT@BYBIT_LINEAR
+      - WIFUSDT@BYBIT_LINEAR
+    capabilities:
+      supports_incremental_book: true
+      supports_private_ws: false
+      allows_post_only: true
+    data_config:
+      depth_levels: 1
+      subscribe_kline_1m: true
+      warmup_kline_1m_bars: 1500
+    execution_config:
+      simulation_mode: "trade_through"
+      trade_through:
+        fill_delay_ms: 250
+        cancel_delay_ms: 250
+        post_only_reject_on_cross: true
+        strict_trade_through: true
+        maker_fee_bps: "2.0"
+        taker_fee_bps: "5.5"
+        fill_model:
+          kind: power_prob_partial
+          queue_ahead_usd: "5000"
+          power: 2
+        min_partial_fill_notional_usd: "5"
+        burst_extra_delay_ms: 500
+        burst_trade_rate_per_sec: 20
+        burst_feed_lag_threshold_ms: 120
+        feed_lag_delay_multiplier: 1.5
+        max_burst_extra_delay_ms: 1500
+
+strategies: []
+
+risk:
+  risk_type: Enhanced
+  global_position_limit: 100000
+  global_notional_limit: 1000
+  max_daily_trades: 10000
+  max_orders_per_second: 500
+  staleness_threshold_us: 30000000
+  max_daily_loss: 50
+  max_drawdown_pct: 15.0
+  starting_balance: 1000
+  max_concurrent_positions: 4
+  max_pending_order_notional: 9000
+  enhanced:
+    max_position_per_symbol: 100000
+    max_daily_loss: 50
+    max_drawdown_pct: 15.0
+    circuit_breaker_enabled: true
+    cb_daily_loss_threshold: 50
+    cb_drawdown_threshold: 15.0
+    cb_consecutive_losses: 0
+    cb_recovery_time_minutes: 60
+    starting_balance: 1000
+    max_concurrent_positions: 4
+    max_pending_order_notional: 9000

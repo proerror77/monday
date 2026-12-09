@@ -591,7 +591,8 @@ impl SystemBuilder {
             .map(|s| hft_core::AccountId(s.clone()));
 
         if venue.simulate_execution {
-            let trade_through_cfg = parse_trade_through_paper_config(venue.execution_config.as_ref());
+            let trade_through_cfg =
+                parse_trade_through_paper_config(venue.execution_config.as_ref());
             if let Some(cfg) = trade_through_cfg {
                 info!(
                     venue = %target_venue,
@@ -665,7 +666,7 @@ impl SystemBuilder {
     }
 }
 
-fn parse_trade_through_paper_config(
+pub(super) fn parse_trade_through_paper_config(
     execution_config: Option<&serde_yaml::Value>,
 ) -> Option<super::TradeThroughPaperConfig> {
     let mapping = execution_config?.as_mapping()?;
