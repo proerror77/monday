@@ -56,8 +56,16 @@ fn prod_system_yaml_round_trips_through_canonical_shared_config() {
     let parsed = SystemConfig::from_yaml_str(prod_yaml).expect("parse prod system.yaml");
     assert_eq!(parsed.schema_version.as_deref(), Some("v2"));
     assert_eq!(parsed.venues.len(), 1);
+    assert_eq!(parsed.venues[0].venue_type, VenueId::BYBIT);
+    assert_eq!(
+        parsed.venues[0].account_id.as_deref(),
+        Some("bybit_linear_paper")
+    );
+    assert_eq!(parsed.venues[0].inst_type.as_deref(), Some("linear"));
+    assert!(parsed.venues[0].simulate_execution);
+    assert_eq!(parsed.venues[0].execution_mode.as_deref(), Some("Paper"));
     assert!(parsed.venues[0].capabilities.supports_incremental_book);
-    assert!(parsed.venues[0].capabilities.supports_private_ws);
+    assert!(!parsed.venues[0].capabilities.supports_private_ws);
     assert!(parsed.venues[0].capabilities.allows_post_only);
     assert_eq!(parsed.risk.risk_type, "Default");
     assert_eq!(parsed.risk.global_position_limit, Decimal::from(100));

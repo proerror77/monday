@@ -13,18 +13,19 @@ engine:
   auto_cancel_exchange_only: false
 
 venues:
-  - name: bitget
-    account_id: bitget_main
-    venue_type: BITGET
-    ws_public: "wss://ws.bitget.com/v2/ws/public"
-    rest: "https://api.bitget.com"
+  - name: bybit
+    account_id: bybit_linear_paper
+    venue_type: BYBIT
+    inst_type: "linear"
+    ws_public: "wss://stream.bybit.com/v5/public/linear"
+    rest: "https://api.bybit.com"
     execution_mode: "Paper"
     symbol_catalog:
-      - BTCUSDT@BITGET
-      - ETHUSDT@BITGET
+      - BTCUSDT@BYBIT_LINEAR
+      - ETHUSDT@BYBIT_LINEAR
     capabilities:
       supports_incremental_book: true
-      supports_private_ws: true
+      supports_private_ws: false
       allows_post_only: true
     simulate_execution: true
 

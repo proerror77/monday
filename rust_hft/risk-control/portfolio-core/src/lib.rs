@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "prediction")]
 pub mod prediction;
 
 use rust_decimal::Decimal;

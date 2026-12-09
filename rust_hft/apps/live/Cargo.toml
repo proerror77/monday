@@ -38,7 +38,11 @@ hft-grpc-server = { path = "../../infra-services/core/grpc-server", optional = t
 anyhow = "1"
 
 [features]
-default = ["bitget", "formula-strategy", "metrics", "simd"]
+default = ["bybit-data", "binance-data", "gbdt-wick-strategy", "metrics", "simd"]
+
+# Prediction-market accounting projection (opt-in; automatically enabled by
+# polymarket*, binance-prediction*, and probability-reversal-strategy)
+prediction = ["runtime/prediction"]
 
 # Market data and execution are independently selectable. Composite venue
 # features include both; selecting execution never grants live authority.
