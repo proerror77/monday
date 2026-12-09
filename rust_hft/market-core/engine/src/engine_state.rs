@@ -1,26 +1,33 @@
-use crate::engine_dedup::{AccountingEventDeduper, ACCOUNTING_EVENT_DEDUP_CAPACITY};
 use crate::execution_worker;
-use crate::risk_reservations::RiskReservationCheckpoint;
-use crate::{Engine, TradingMode};
-use hft_core::{HftError, HftResult, Price};
+use crate::{Engine, LedgerAction, LedgerCheckpoint, TradingMode};
+use hft_core::{now_micros, HftError, HftResult, OrderId, Price};
 use ports::AccountView;
 use rust_decimal::Decimal;
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::collections::HashSet;
 use tracing::{error, info, warn};
 
 impl Engine {
-    pub fn export_risk_reservations(&self) -> RiskReservationCheckpoint {
-        self.risk_reservations.export()
+    /// Exports a SHA-256-sealed canonical [`LedgerCheckpoint`] unifying orders, reservations,
+    /// positions, balances, fill/fee idempotency journal, and reconciliation exceptions.
+    pub fn export_ledger_checkpoint(&self) -> LedgerCheckpoint {
+        self.account_ledger.export_checkpoint()
     }
 
-    /// Restore alongside OMS/Portfolio. A snapshot alone never grants permission to resume.
-    pub fn import_risk_reservations(
-        &mut self,
-        checkpoint: RiskReservationCheckpoint,
-    ) -> HftResult<()> {
+    /// Restores canonical state from a validated [`LedgerCheckpoint`].
+    ///
+    /// Import always pauses trading and latches recovery until independent readback succeeds.
+    pub fn import_ledger_checkpoint(&mut self, checkpoint: LedgerCheckpoint) -> HftResult<()> {
         self.pause_trading();
-        self.risk_reservations.restore(checkpoint)
+        let has_exceptions = !checkpoint.reconciliation_exceptions.is_empty();
+        if let Err(error) = self.account_ledger.import_checkpoint(checkpoint) {
+            self.account_ledger.require_recovery();
+            return Err(HftError::Execution(error.to_string()));
+        }
+        if has_exceptions {
+            self.latch_reconciliation_halt();
+        }
+        self.sync_account_snapshot_now();
+        Ok(())
     }
 
     pub(crate) fn ensure_risk_resume_ready(&self) -> HftResult<()> {
@@ -29,13 +36,14 @@ impl Engine {
                 "canonical execution state requires independent reconciliation".into(),
             ));
         }
-        if self.risk_reservations.has_queued() {
+        if self.account_ledger.has_queued_orders() {
             return Err(HftError::Risk(
                 "queued or unknown submissions must reconcile before resume".into(),
             ));
         }
-        self.risk_reservations
-            .view(&self.get_account_view(), self.order_manager.as_deref())?;
+        self.account_ledger
+            .validate_risk_readiness()
+            .map_err(|error| HftError::Risk(error.to_string()))?;
         Ok(())
     }
 
@@ -48,8 +56,6 @@ impl Engine {
                 "unresolved canonical execution exceptions prevent risk confirmation".into(),
             ));
         }
-        let account = self.get_account_view();
-        let orders = self.export_oms_state();
         let mut exchange_order_ids = HashSet::new();
         let mut exchange_client_ids = HashSet::new();
         for order in snapshot
@@ -63,76 +69,29 @@ impl Engine {
                 exchange_client_ids.insert(client_id);
             }
         }
-        self.risk_reservations.confirm_readback(
-            &account,
-            &orders,
-            &exchange_order_ids,
-            &exchange_client_ids,
-        )
+        self.account_ledger
+            .confirm_exchange_readback(&exchange_order_ids, &exchange_client_ids, now_micros())
+            .map_err(|error| HftError::Risk(error.to_string()))?;
+        self.sync_account_snapshot_if_dirty();
+        Ok(())
     }
 
     pub(crate) fn validate_replacement_risk(
         &self,
-        order: &ports::OrderRecord,
+        order_id: &OrderId,
         quantity: Option<hft_core::Quantity>,
         price: Option<Price>,
     ) -> HftResult<()> {
-        self.risk_reservations
-            .validate_replace(order.into(), quantity, price)
+        self.account_ledger
+            .validate_replacement_risk(order_id, quantity, price)
+            .map_err(|error| HftError::Risk(error.to_string()))
     }
 
-    /// 導出 OMS 狀態（供恢復/持久化使用）
-    pub fn export_oms_state(&self) -> HashMap<hft_core::OrderId, ports::OrderRecord> {
-        self.order_manager
-            .as_ref()
-            .map(|om| om.export_state())
-            .unwrap_or_default()
-    }
-
-    pub fn export_oms_checkpoint(&self) -> ports::OmsCheckpoint {
-        self.order_manager
-            .as_ref()
-            .map(|om| om.export_checkpoint())
-            .unwrap_or_else(|| ports::OmsCheckpoint {
-                orders: HashMap::new(),
-                notional_contracts: HashMap::new(),
-                reconciliation_exceptions: Vec::new(),
-            })
-    }
-
-    /// Compare the OMS source of truth with an authoritative exchange snapshot.
+    /// Compares canonical [`AccountLedger`] open orders against an authoritative exchange snapshot.
     pub fn reconcile_open_orders(
         &self,
         snapshot: &execution_worker::WorkerReconcileSnapshot,
     ) -> ports::OrderReconciliationReport {
-        let Some(manager) = self.order_manager.as_ref() else {
-            return ports::OrderReconciliationReport {
-                exchange_only: snapshot
-                    .clients
-                    .iter()
-                    .flat_map(|client| {
-                        let standard = client
-                            .open_orders
-                            .as_ref()
-                            .ok()
-                            .into_iter()
-                            .flatten()
-                            .map(|order| order.order_id.clone());
-                        let cancellable = client
-                            .cancellable_orders
-                            .as_ref()
-                            .ok()
-                            .into_iter()
-                            .flatten()
-                            .map(|order| order.order_id.clone());
-                        standard.chain(cancellable)
-                    })
-                    .collect(),
-                ..Default::default()
-            };
-        };
-
-        let local_orders = manager.export_state();
         let mut exchange_orders = Vec::new();
         let mut identity_conflicts = Vec::new();
         for client in &snapshot.clients {
@@ -140,20 +99,20 @@ impl Engine {
                 continue;
             };
             for exchange_order in open_orders {
-                let local_order = local_orders.get(&exchange_order.order_id).or_else(|| {
-                    exchange_order
-                        .client_order_id
-                        .as_ref()
-                        .and_then(|client_order_id| {
-                            local_orders.values().find(|order| {
-                                order.client_order_id.as_ref() == Some(client_order_id)
-                            })
-                        })
-                });
+                let local_order = self
+                    .account_ledger
+                    .order_by_id(&exchange_order.order_id)
+                    .or_else(|| {
+                        exchange_order
+                            .client_order_id
+                            .as_deref()
+                            .and_then(|cid| self.account_ledger.order_by_client(cid))
+                            .filter(|ord| !ord.external_client_id_absent && ord.order_id.is_some())
+                    });
                 let identity_matches = local_order.is_none_or(|order| {
                     order.symbol == exchange_order.symbol
                         && order.venue == client.venue
-                        && self.order_account_map.get(&order.order_id) == client.account_id.as_ref()
+                        && order.account_id == client.account_id
                 });
                 if identity_matches {
                     exchange_orders.push(exchange_order.clone());
@@ -170,7 +129,9 @@ impl Engine {
             }
         }
 
-        let mut report = manager.reconcile_with_exchange(&exchange_orders);
+        let mut report = self
+            .account_ledger
+            .reconcile_open_orders_report(&exchange_orders);
         report.exchange_only.extend(identity_conflicts);
         report
     }
@@ -180,117 +141,19 @@ impl Engine {
         &self,
         strategy_id: &str,
     ) -> Vec<(hft_core::OrderId, hft_core::Symbol)> {
-        self.order_manager
-            .as_ref()
-            .map(|om| om.open_order_pairs_by_strategy(strategy_id))
-            .unwrap_or_default()
+        self.account_ledger
+            .open_order_pairs_by_strategy(strategy_id)
     }
 
-    /// 導入 OMS 狀態（供恢復/持久化使用）
-    pub fn import_oms_state(&mut self, state: HashMap<hft_core::OrderId, ports::OrderRecord>) {
-        self.risk_reservations.owners_restored();
+    /// Clears the fail-closed execution latch only after the caller supplies an
+    /// independently read-back, exception-free [`LedgerCheckpoint`].
+    pub fn clear_reconciliation_halt(&mut self, checkpoint: LedgerCheckpoint) -> HftResult<()> {
         self.pause_trading();
-        self.order_account_map.clear();
-        self.order_account_map
-            .extend(state.iter().filter_map(|(order_id, record)| {
-                record
-                    .account_id
-                    .as_ref()
-                    .map(|account_id| (order_id.clone(), account_id.clone()))
-            }));
-        if let Some(om) = &mut self.order_manager {
-            om.import_state(state);
-        }
-    }
-
-    pub fn import_oms_checkpoint(&mut self, checkpoint: ports::OmsCheckpoint) -> HftResult<()> {
-        self.risk_reservations.owners_restored();
-        self.pause_trading();
-        self.order_account_map.clear();
-        self.order_account_map
-            .extend(checkpoint.orders.iter().filter_map(|(order_id, record)| {
-                record
-                    .account_id
-                    .as_ref()
-                    .map(|account_id| (order_id.clone(), account_id.clone()))
-            }));
-        if !checkpoint.reconciliation_exceptions.is_empty() {
-            self.latch_reconciliation_halt();
-        }
-        if let Some(om) = &mut self.order_manager {
-            om.import_checkpoint(checkpoint)
-                .map_err(HftError::Execution)?;
-        }
-        Ok(())
-    }
-
-    /// 導出 Portfolio 狀態（供恢復/持久化使用）
-    pub fn export_portfolio_state(&self) -> ports::PortfolioState {
-        let mut state = self
-            .portfolio_manager
-            .as_ref()
-            .map(|pm| pm.export_state())
-            .unwrap_or_else(|| ports::PortfolioState {
-                account_view: AccountView::default(),
-                total_fees: Decimal::ZERO,
-                order_meta: HashMap::new(),
-                market_prices: HashMap::new(),
-                processed_fill_ids: HashMap::new(),
-                processed_fee_ids: HashMap::new(),
-                recent_accounting_event_ids: Vec::new(),
-                reconciliation_exceptions: Vec::new(),
-                canonical_state_digest: None,
-            });
-        // Canonical Portfolio owns the accounting journal and digest.  A
-        // legacy manager without a digest still receives the engine horizon
-        // for migration, but a canonical checkpoint must not be rewritten by
-        // this outer engine layer.
-        if state.canonical_state_digest.is_none() {
-            state.recent_accounting_event_ids = self
-                .applied_accounting_event_ids
-                .fifo
-                .iter()
-                .cloned()
-                .collect();
-        }
-        state
-    }
-
-    /// 導入 Portfolio 狀態（供恢復/持久化使用）
-    pub fn import_portfolio_state(&mut self, state: ports::PortfolioState) -> HftResult<()> {
-        self.risk_reservations.owners_restored();
-        self.pause_trading();
-        let restored_deduper =
-            AccountingEventDeduper::from_portfolio_state(&state, ACCOUNTING_EVENT_DEDUP_CAPACITY)?;
-        self.applied_accounting_event_ids = restored_deduper;
-        if !state.reconciliation_exceptions.is_empty() {
-            self.latch_reconciliation_halt();
-        }
-        if let Some(pm) = &mut self.portfolio_manager {
-            pm.try_import_state(state).map_err(HftError::Execution)?;
-            self.account_snapshots.store(pm.reader().load());
-        }
-        Ok(())
-    }
-
-    /// Clear the fail-closed execution latch only after the caller supplies
-    /// independently read-back, exception-free OMS and Portfolio checkpoints.
-    pub fn clear_reconciliation_halt(
-        &mut self,
-        oms: ports::OmsCheckpoint,
-        portfolio: ports::PortfolioState,
-    ) -> HftResult<()> {
-        if !oms.reconciliation_exceptions.is_empty()
-            || !portfolio.reconciliation_exceptions.is_empty()
-        {
-            return Err(HftError::Execution(
-                "cannot clear reconciliation halt with unresolved checkpoint exceptions"
-                    .to_string(),
-            ));
-        }
-        self.import_oms_checkpoint(oms)?;
-        self.import_portfolio_state(portfolio)?;
+        self.account_ledger
+            .replace_from_reconciled_checkpoint(checkpoint)
+            .map_err(|error| HftError::Execution(error.to_string()))?;
         self.reconciliation_halt = false;
+        self.sync_account_snapshot_now();
         Ok(())
     }
 
@@ -298,39 +161,28 @@ impl Engine {
         self.reconciliation_halt
     }
 
-    /// Publish an externally read-back account view through the engine's canonical snapshot.
-    /// The caller must validate the account scope and evidence before invoking this writer.
+    /// Publishes an externally read-back account view through the canonical [`AccountLedger`].
     pub(crate) fn publish_account_readback(&mut self, account_view: AccountView) -> HftResult<()> {
-        if let Some(portfolio_manager) = &mut self.portfolio_manager {
-            portfolio_manager
-                .publish_account_readback(account_view.clone())
-                .map_err(HftError::Execution)?;
-        } else {
-            return Err(HftError::Execution(
-                "portfolio manager unavailable for account readback".to_string(),
-            ));
-        }
-        self.account_snapshots.store(Arc::new(account_view));
+        self.account_ledger
+            .apply(LedgerAction::PublishAccountReadback {
+                account_view,
+                observed_at_us: now_micros(),
+            })
+            .map_err(|error| HftError::Execution(error.to_string()))?;
+        self.sync_account_snapshot_now();
         Ok(())
     }
 
-    /// Update only the authoritative cash balance through the PortfolioManager
-    /// boundary. This keeps canonical digest ownership inside Portfolio.
+    /// Updates only the authoritative cash balance through the canonical [`AccountLedger`].
     pub fn update_cash_balance(&mut self, cash_balance: Decimal) -> HftResult<()> {
-        let Some(portfolio_manager) = &mut self.portfolio_manager else {
-            return Err(HftError::Execution(
-                "portfolio manager unavailable for cash readback".to_string(),
-            ));
-        };
-        portfolio_manager
-            .update_cash_balance(cash_balance)
-            .map_err(HftError::Execution)?;
-        self.account_snapshots
-            .store(portfolio_manager.reader().load());
+        self.account_ledger
+            .apply(LedgerAction::UpdateCashBalance { cash_balance })
+            .map_err(|error| HftError::Execution(error.to_string()))?;
+        self.sync_account_snapshot_now();
         Ok(())
     }
 
-    // Sentinel 控制方法
+    // Sentinel control methods
 
     /// 獲取當前交易模式
     pub fn trading_mode(&self) -> TradingMode {
@@ -359,7 +211,7 @@ impl Engine {
     }
 
     pub(crate) fn ensure_accepting_intent(&self, reduce_only: bool) -> Result<(), HftError> {
-        if self.reconciliation_halt || !self.risk_reservations.is_ready() {
+        if self.reconciliation_halt || !self.account_ledger.is_risk_ready() {
             return Err(HftError::Risk(
                 "canonical execution state is halted pending independent reconciliation"
                     .to_string(),
@@ -427,7 +279,7 @@ impl Engine {
             return;
         }
         if let Err(error) = self.ensure_risk_resume_ready() {
-            warn!(%error, "risk reservations block runtime resume");
+            warn!(%error, "ledger readiness checks block runtime resume");
             return;
         }
         info!("Sentinel: 恢復正常交易");
@@ -437,8 +289,9 @@ impl Engine {
 
     pub(crate) fn ensure_active_degrade_ready(&self) -> HftResult<()> {
         self.ensure_accepting_new_intents()?;
-        self.risk_reservations
-            .view(&self.get_account_view(), self.order_manager.as_deref())?;
+        self.account_ledger
+            .validate_risk_readiness()
+            .map_err(|error| HftError::Risk(error.to_string()))?;
         Ok(())
     }
 
@@ -466,20 +319,15 @@ impl Engine {
         self.telemetry.set_trading_mode(TradingMode::Emergency);
         self.request_worker_intake_pause();
 
-        // Export every OMS-open order, including manually submitted or restored
-        // orders that are not attached to a currently registered strategy.
         let all_open_orders = self
-            .export_oms_state()
+            .account_ledger
+            .open_bound_orders()
             .into_iter()
-            .filter_map(|(order_id, record)| {
-                matches!(
-                    record.status,
-                    ports::OrderStatus::New
-                        | ports::OrderStatus::Acknowledged
-                        | ports::OrderStatus::Accepted
-                        | ports::OrderStatus::PartiallyFilled
-                )
-                .then_some((order_id, record.symbol))
+            .filter_map(|order| {
+                order
+                    .order_id
+                    .as_ref()
+                    .map(|oid| (oid.clone(), order.symbol.clone()))
             })
             .collect::<Vec<_>>();
 

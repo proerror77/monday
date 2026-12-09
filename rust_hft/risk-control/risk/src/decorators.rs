@@ -119,11 +119,15 @@ impl ProjectedExposureRiskManager {
         real_account: &AccountView,
         pending_exposure: &[ports::PendingRiskExposure],
     ) -> Vec<OrderIntentEnvelope> {
-        let mut projector = if pending_exposure.is_empty() {
-            ExposureProjector::new(exposure_account)
-        } else {
-            ExposureProjector::new(real_account)
-        };
+        if envelopes.is_empty() {
+            return Vec::new();
+        }
+        let mut projector =
+            if pending_exposure.is_empty() && !std::ptr::eq(exposure_account, real_account) {
+                ExposureProjector::new(exposure_account)
+            } else {
+                ExposureProjector::new(real_account)
+            };
         let filled_symbols: HashSet<hft_core::Symbol> = real_account
             .positions
             .iter()
@@ -131,13 +135,17 @@ impl ProjectedExposureRiskManager {
             .map(|(sym, _)| sym.clone())
             .collect();
         let mut active_non_passive_symbols: HashSet<hft_core::Symbol> = filled_symbols.clone();
-        let mut non_passive_projector = ExposureProjector::new(real_account);
+        let mut non_passive_projector = self
+            .max_pending_order_notional
+            .map(|_| ExposureProjector::new(real_account));
         let mut active_passive_pending_notional = Decimal::ZERO;
         let mut active_passive_symbol_qty: HashMap<hft_core::Symbol, Decimal> = HashMap::new();
         let mut pending_accounting_valid = true;
 
         if pending_exposure.is_empty() {
-            if self.max_pending_order_notional.is_none() {
+            if self.max_pending_order_notional.is_none()
+                && !std::ptr::eq(exposure_account, real_account)
+            {
                 for (sym, pos) in &exposure_account.positions {
                     if pos.quantity.0 != Decimal::ZERO {
                         active_non_passive_symbols.insert(sym.clone());
@@ -182,9 +190,11 @@ impl ProjectedExposureRiskManager {
                     if pending.quantity.0 != Decimal::ZERO {
                         active_non_passive_symbols.insert(pending.symbol.clone());
                     }
-                    if non_passive_projector.reserve_pending(pending).is_err() {
-                        pending_accounting_valid = false;
-                        break;
+                    if let Some(ref mut np_proj) = non_passive_projector {
+                        if np_proj.reserve_pending(pending).is_err() {
+                            pending_accounting_valid = false;
+                            break;
+                        }
                     }
                 }
             }
@@ -277,7 +287,10 @@ impl ProjectedExposureRiskManager {
                         );
                         continue;
                     }
-                    let Ok(projected_filled) = non_passive_projector.peek_project(&envelope.intent)
+                    let Ok(projected_filled) = non_passive_projector
+                        .as_ref()
+                        .expect("initialized when max_pending_order_notional is set")
+                        .peek_project(&envelope.intent)
                     else {
                         warn!(symbol = %envelope.intent.symbol, "被动挂单无法投影至持仓敞口，拒绝订单意图");
                         continue;
@@ -332,7 +345,9 @@ impl ProjectedExposureRiskManager {
             let _ = projector.project(&envelope.intent);
             if !is_passive_post_only {
                 active_non_passive_symbols.insert(envelope.intent.symbol.clone());
-                let _ = non_passive_projector.project(&envelope.intent);
+                if let Some(ref mut np_proj) = non_passive_projector {
+                    let _ = np_proj.project(&envelope.intent);
+                }
             }
             approved.push(envelope);
         }

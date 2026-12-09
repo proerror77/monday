@@ -1,7 +1,7 @@
 use crate::execution_worker;
 use crate::telemetry::TelemetryEventRecord;
-use crate::Engine;
-use hft_core::{HftError, Symbol};
+use crate::{Engine, LedgerAction, OMS_MAX_RETAINED_TERMINAL_ORDERS};
+use hft_core::{now_micros, HftError, Symbol, Timestamp};
 use ports::ExecutionEvent;
 use std::sync::atomic::Ordering;
 use tracing::{debug, warn};
@@ -32,21 +32,13 @@ impl Engine {
         let targets: Vec<execution_worker::CancelTarget> = order_ids
             .into_iter()
             .map(|order_id| {
-                let oms_order = self
-                    .order_manager
-                    .as_ref()
-                    .and_then(|om| om.order_risk_view(&order_id));
-                let symbol = oms_order
-                    .as_ref()
+                let ledger_order = self.account_ledger.order_by_id(&order_id);
+                let symbol = ledger_order
                     .map(|order| order.symbol.clone())
                     .unwrap_or_else(|| Symbol::new(""));
-                let venue = oms_order
-                    .as_ref()
-                    .and_then(|order| order.venue)
-                    .or(default_venue);
-                let account_id = oms_order
-                    .as_ref()
-                    .and_then(|order| order.account_id.cloned())
+                let venue = ledger_order.and_then(|order| order.venue).or(default_venue);
+                let account_id = ledger_order
+                    .and_then(|order| order.account_id.clone())
                     .or_else(|| default_account.clone());
                 execution_worker::CancelTarget {
                     order_id,
@@ -69,7 +61,19 @@ impl Engine {
         {
             warn!("execution worker control queue is closed while dispatching strategy cancels");
         } else {
-            self.risk_reservations.mark_cancel_requested(&cancel_ids);
+            let timestamp_us = now_micros();
+            for order_id in cancel_ids {
+                if self
+                    .account_ledger
+                    .order_by_id(&order_id)
+                    .is_some_and(|order| order.state.is_open())
+                {
+                    let _ = self.account_ledger.apply(LedgerAction::RequestCancel {
+                        order_id,
+                        timestamp_us,
+                    });
+                }
+            }
         }
     }
 
@@ -80,27 +84,21 @@ impl Engine {
         reason: String,
     ) -> Result<(), HftError> {
         self.latch_reconciliation_halt();
-        if let Some(manager) = &mut self.order_manager {
-            let mut checkpoint = manager.export_checkpoint();
-            checkpoint
-                .reconciliation_exceptions
-                .push(ports::ReconciliationException {
-                    order_id: Some(order_id.clone()),
-                    reason,
-                    event: Some(event.clone()),
-                });
-            manager
-                .import_checkpoint(checkpoint)
-                .map_err(HftError::Execution)?;
-        }
+        self.account_ledger.record_reconciliation_exception(
+            Some(order_id.clone()),
+            reason,
+            Some(event.clone()),
+        );
         Ok(())
     }
 
-    pub(crate) fn register_order_new_event(
+    /// Commits an incoming `OrderNew` report into `AccountLedger` (`AckOrder` or
+    /// `ObserveExternalOrder`). Returns `Ok(false)` when quarantined for missing account identity.
+    pub(crate) fn apply_order_new_event(
         &mut self,
         event: &ExecutionEvent,
     ) -> Result<bool, HftError> {
-        if let ExecutionEvent::OrderNew {
+        let ExecutionEvent::OrderNew {
             order_id,
             client_order_id,
             symbol,
@@ -113,119 +111,152 @@ impl Engine {
             requested_price,
             ..
         } = event
+        else {
+            return Ok(true);
+        };
+
+        let bound_account = self
+            .account_ledger
+            .order_by_id(order_id)
+            .and_then(|ord| ord.account_id.clone());
+        let resolved_account = match (event_account_id.clone(), bound_account) {
+            (Some(ev_acct), Some(bound_acct)) if ev_acct != bound_acct => {
+                self.latch_reconciliation_halt();
+                return Err(HftError::Execution(format!(
+                    "order {} changed canonical account identity from {} to {}",
+                    order_id.0, bound_acct.0, ev_acct.0
+                )));
+            }
+            (Some(acct), _) | (None, Some(acct)) => acct,
+            (None, None) => {
+                self.quarantine_execution_event(
+                    event,
+                    order_id,
+                    "OrderNew lacks a canonical account identity".into(),
+                )?;
+                return Ok(false);
+            }
+        };
+
+        let existing_by_id = self.account_ledger.order_by_id(order_id);
+        let existing_by_client = client_order_id
+            .as_deref()
+            .and_then(|cid| self.account_ledger.order_by_client(cid));
+        if let Some(existing) = existing_by_id.filter(|ord| ord.state.is_terminal()) {
+            let same_payload = existing.client_order_id_opt() == client_order_id.as_deref()
+                && existing.account_id.as_ref() == Some(&resolved_account)
+                && existing.symbol == *symbol
+                && existing.side == *side
+                && existing.original_qty == *quantity
+                && existing.venue == *venue
+                && existing.strategy_id == *strategy_id;
+            if !same_payload {
+                self.latch_reconciliation_halt();
+                return Err(HftError::Execution(format!(
+                    "conflicting OrderNew for terminal order {}",
+                    order_id.0
+                )));
+            }
+        } else if existing_by_id.is_some() || existing_by_client.is_some() {
+            if let Err(err) = self.account_ledger.apply(LedgerAction::AckOrder {
+                order_id: order_id.clone(),
+                client_order_id: client_order_id.clone(),
+                account_id: Some(resolved_account),
+                venue: *venue,
+                symbol: symbol.clone(),
+                side: *side,
+                quantity: *quantity,
+                requested_price: *requested_price,
+                strategy_id: strategy_id.clone(),
+                is_venue_ack: false,
+                timestamp_us: *timestamp,
+            }) {
+                self.latch_reconciliation_halt();
+                return Err(HftError::Risk(err.to_string()));
+            }
+        } else if let Err(err) = self
+            .account_ledger
+            .apply(LedgerAction::ObserveExternalOrder {
+                order_id: order_id.clone(),
+                client_order_id: client_order_id.clone(),
+                account_id: Some(resolved_account),
+                venue: *venue,
+                symbol: symbol.clone(),
+                side: *side,
+                quantity: *quantity,
+                requested_price: *requested_price,
+                strategy_id: strategy_id.clone(),
+                timestamp_us: *timestamp,
+            })
         {
-            let mapped_account_id = self.order_account_map.get(order_id).cloned();
-            let account_id = match (event_account_id.clone(), mapped_account_id) {
-                (Some(event_account_id), Some(mapped_account_id))
-                    if event_account_id != mapped_account_id =>
-                {
-                    return Err(HftError::Execution(format!(
-                        "order {} changed canonical account identity from {} to {}",
-                        order_id.0, mapped_account_id.0, event_account_id.0
-                    )));
-                }
-                (Some(account_id), _) | (None, Some(account_id)) => account_id,
-                (None, None) => {
-                    self.quarantine_execution_event(
-                        event,
-                        order_id,
-                        "OrderNew lacks a canonical account identity".into(),
-                    )?;
-                    return Ok(false);
-                }
-            };
-            // 註冊到 OMS 與 Portfolio（供後續 Fill 計算倉位/PnL）
-            let oms_targeted_rollback = self
-                .order_manager
-                .as_ref()
-                .is_some_and(|om| om.supports_targeted_rollback());
-            let prior_oms_order_limit = if oms_targeted_rollback {
-                self.order_manager
-                    .as_ref()
-                    .and_then(|om| om.order_risk_view(order_id).map(|v| v.limit_price))
-            } else {
-                None
-            };
-            let oms_registration_checkpoint = if oms_targeted_rollback {
-                None
-            } else {
-                self.order_manager.as_ref().map(|om| om.export_checkpoint())
-            };
-            if let Some(om) = &mut self.order_manager {
-                let accepted = om.register_order(ports::RegisterOrderParams {
-                    order_id: order_id.clone(),
-                    client_order_id: client_order_id.clone(),
-                    account_id: Some(account_id.clone()),
-                    symbol: symbol.clone(),
-                    side: *side,
-                    qty: *quantity,
-                    venue: *venue,
-                    strategy_id: Some(strategy_id.clone()),
-                });
-                if !accepted {
-                    return Err(HftError::Execution(format!(
-                        "canonical OMS refused OrderNew registration for {}",
-                        order_id.0
-                    )));
-                }
-                if let Some(limit_price) = requested_price {
-                    if !om.set_limit_price(order_id, *limit_price) {
-                        return Err(HftError::Execution(format!(
-                            "canonical OMS refused OrderNew limit price for {}",
-                            order_id.0
-                        )));
-                    }
-                }
-            }
-            self.order_account_map.insert(order_id.clone(), account_id);
-            if let Some(pm) = &mut self.portfolio_manager {
-                if !pm.register_order(order_id.clone(), symbol.clone(), *side) {
-                    if let Some(om) = &mut self.order_manager {
-                        if oms_targeted_rollback {
-                            let existed_before = prior_oms_order_limit.is_some();
-                            let prev_limit = prior_oms_order_limit.flatten();
-                            let _ = om.rollback_order_registration(
-                                order_id,
-                                prev_limit,
-                                existed_before,
-                            );
-                        } else if let Some(checkpoint) = oms_registration_checkpoint {
-                            let _ = om.import_checkpoint(checkpoint);
-                        }
-                    }
-                    self.order_account_map.remove(order_id);
-                    return Err(HftError::Execution(format!(
-                        "canonical Portfolio refused OrderNew registration for {}",
-                        order_id.0
-                    )));
-                }
-            }
-            self.stats.orders_submitted = self.stats.orders_submitted.saturating_add(1);
-            self.telemetry
-                .counters
-                .orders_submitted
-                .fetch_add(1, Ordering::Relaxed);
-            if let Some(tx) = &mut self.telemetry_event_tx {
-                tx.try_push(TelemetryEventRecord::OrderSubmitted {
-                    timestamp_us: *timestamp,
-                    order_id: order_id.0.clone(),
-                    symbol: symbol.as_str().to_string(),
-                    venue: venue.map(|v| v.to_string()),
-                    strategy_id: strategy_id.clone(),
-                    side: format!("{side:?}"),
-                    quantity: quantity.0.to_string(),
-                    price: requested_price.map(|p| p.0.to_string()),
-                });
-            }
-            self.order_submit_ts.insert(order_id.clone(), *timestamp);
-            debug!(
-                order_id = %order_id.0,
-                sym = %symbol.as_str(),
-                side = ?side,
-                qty = %quantity.0,
-                "已註冊新訂單到 OMS/Portfolio"
-            );
+            self.latch_reconciliation_halt();
+            return Err(HftError::Execution(err.to_string()));
         }
+
+        self.stats.orders_submitted = self.stats.orders_submitted.saturating_add(1);
+        self.telemetry
+            .counters
+            .orders_submitted
+            .fetch_add(1, Ordering::Relaxed);
+        if let Some(tx) = &mut self.telemetry_event_tx {
+            tx.try_push(TelemetryEventRecord::OrderSubmitted {
+                timestamp_us: *timestamp,
+                order_id: order_id.0.clone(),
+                symbol: symbol.as_str().to_string(),
+                venue: venue.map(|v| v.to_string()),
+                strategy_id: strategy_id.clone(),
+                side: format!("{side:?}"),
+                quantity: quantity.0.to_string(),
+                price: requested_price.map(|p| p.0.to_string()),
+            });
+        }
+        self.order_submit_ts.insert(order_id.clone(), *timestamp);
         Ok(true)
+    }
+
+    /// Records an unapproved venue modification against `AccountLedger`.
+    ///
+    /// Returns `Ok(true)` when the modification mutated live open order exposure in
+    /// `AccountLedger` (caller may forward to risk/strategy consumers), or `Ok(false)` when
+    /// the event was structurally invalid (e.g., terminal order, `new_qty < filled_qty`, or
+    /// non-positive price/qty) and quarantined without mutation (caller must return early
+    /// without broadcasting).
+    pub(crate) fn apply_unapproved_modification(
+        &mut self,
+        event: &ExecutionEvent,
+        order_id: &hft_core::OrderId,
+        new_quantity: Option<hft_core::Quantity>,
+        new_price: Option<hft_core::Price>,
+        timestamp: Timestamp,
+        reason: String,
+    ) -> Result<bool, HftError> {
+        if self
+            .account_ledger
+            .record_unapproved_venue_modification(
+                order_id,
+                new_quantity,
+                new_price,
+                timestamp,
+                reason.clone(),
+                Some(event.clone()),
+            )
+            .is_err()
+        {
+            self.quarantine_execution_event(event, order_id, reason)?;
+            return Ok(false);
+        }
+        self.latch_reconciliation_halt();
+        Ok(true)
+    }
+
+    pub(crate) fn prune_ledger_terminal_orders(&mut self) {
+        if self.account_ledger.terminal_order_count() > OMS_MAX_RETAINED_TERMINAL_ORDERS {
+            let pruned = self
+                .account_ledger
+                .prune_terminal_orders_returning_ids(OMS_MAX_RETAINED_TERMINAL_ORDERS);
+            for oid in pruned {
+                self.order_submit_ts.remove(&oid);
+            }
+        }
     }
 }

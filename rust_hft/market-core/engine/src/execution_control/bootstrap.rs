@@ -45,7 +45,7 @@ impl ExecutionControlHandle {
         let order_report = engine.reconcile_open_orders(&worker_snapshot);
         let (balance_report, asset_inventory_report, position_report, fill_report) =
             if include_balances {
-                let account_view = engine.get_account_view().as_ref().clone();
+                let account_view = engine.ledger_view().account().clone();
                 let mut candidate_account_view = account_view.clone();
                 let (inventory_candidate_ready, inventory_write_error) =
                     match apply_bybit_spot_admission_backed_inventory(
@@ -57,7 +57,6 @@ impl ExecutionControlHandle {
                         Ok(false) => (false, None),
                         Err(error) => (false, Some(error)),
                     };
-                let portfolio_state = engine.export_portfolio_state();
                 let local_account_value =
                     spot_inventory_account_value(&worker_snapshot, &candidate_account_view)
                         .unwrap_or_else(|| candidate_account_view.equity());
@@ -94,7 +93,7 @@ impl ExecutionControlHandle {
                     reconcile_positions(&worker_snapshot, &account_view.positions);
                 let fill_report = Some(reconcile_recent_fills(
                     &worker_snapshot,
-                    &portfolio_state.processed_fill_ids,
+                    &engine.account_ledger().journal().processed_fill_ids,
                 ));
                 (
                     balance_report,
@@ -380,37 +379,19 @@ impl ExecutionControlHandle {
             }
             processed = processed.saturating_add(batch);
         }
-        let current = engine.export_portfolio_state();
-        let oms = engine.export_oms_checkpoint();
-        let pristine = engine.risk_reservations.is_pristine()
+        let pristine = engine.account_ledger.is_pristine()
             && !engine.reconciliation_halted()
             && engine.trading_mode() != crate::TradingMode::Emergency
             && engine.order_submit_ts.is_empty()
-            && engine.order_account_map.is_empty()
             && engine
                 .execution_queues
                 .as_ref()
-                .is_none_or(|queues| !queues.has_sent_intents())
-            && current.account_view.cash_balance == Decimal::ZERO
-            && current.account_view.positions.is_empty()
-            && current.account_view.realized_pnl == Decimal::ZERO
-            && current.account_view.unrealized_pnl == Decimal::ZERO
-            && current.account_view.high_water_mark == Decimal::ZERO
-            && current.account_view.drawdown_pct == 0.0
-            && current.account_view.max_drawdown_pct == 0.0
-            && current.total_fees == Decimal::ZERO
-            && current.order_meta.is_empty()
-            && current.processed_fill_ids.is_empty()
-            && current.processed_fee_ids.is_empty()
-            && current.recent_accounting_event_ids.is_empty()
-            && current.reconciliation_exceptions.is_empty()
-            && oms.orders.is_empty()
-            && oms.notional_contracts.is_empty()
-            && oms.reconciliation_exceptions.is_empty();
+                .is_none_or(|queues| !queues.has_sent_intents());
         if !pristine {
             return Ok(false);
         }
 
+        let observed_at_us = hft_core::now_micros();
         let unrealized_pnl = positions
             .values()
             .map(|position| position.unrealized_pnl)
@@ -426,23 +407,22 @@ impl ExecutionControlHandle {
             high_water_mark: Decimal::ZERO,
             drawdown_pct: 0.0,
             max_drawdown_pct: 0.0,
-            session_start_us: hft_core::now_micros(),
+            session_start_us: observed_at_us,
         };
         account_view.high_water_mark = account_view.equity();
-        engine.import_portfolio_state(ports::PortfolioState {
-            account_view,
-            total_fees: Decimal::ZERO,
-            order_meta: baseline_order_meta,
-            market_prices: current.market_prices,
-            processed_fill_ids: baseline_processed_fill_ids,
-            processed_fee_ids: HashMap::new(),
-            recent_accounting_event_ids: baseline_recent_accounting_event_ids,
-            reconciliation_exceptions: Vec::new(),
-            canonical_state_digest: None,
-        })?;
-        // The same guarded pristine check proves there was no queued or submitted risk to lose.
+        // The guarded pristine check proves there was no queued or submitted risk to lose.
         // Import remains paused until the subsequent complete independent readback succeeds.
-        engine.import_risk_reservations(crate::RiskReservationCheckpoint::default())?;
+        engine.pause_trading();
+        engine
+            .account_ledger
+            .bootstrap_pristine_account(
+                account_view,
+                baseline_processed_fill_ids,
+                baseline_recent_accounting_event_ids,
+                observed_at_us,
+            )
+            .map_err(|error| HftError::Execution(error.to_string()))?;
+        engine.sync_account_snapshot_now();
         Ok(true)
     }
 }

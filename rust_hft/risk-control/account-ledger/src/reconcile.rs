@@ -28,7 +28,6 @@ impl AccountLedger {
         &mut self,
         input: ReconcileInput,
     ) -> Result<LedgerTransition, LedgerError> {
-        // Validate every snapshot precondition before mutating any state.
         let next_seq = self
             .ledger_sequence
             .checked_add(1)
@@ -57,33 +56,37 @@ impl AccountLedger {
         let mut matched_exchange_ids: HashSet<&OrderId> = HashSet::new();
         let mut release_clients: Vec<String> = Vec::new();
 
-        // 1. Inspect every local order for open mismatches and readback releases.
         for (client_id, order) in &self.orders {
+            if order.state == LedgerOrderState::PendingNew && order.order_id.is_none() {
+                mismatch_count = mismatch_count.saturating_add(1);
+                new_exceptions.push(ReconciliationException {
+                    order_id: None,
+                    reason: format!(
+                        "reconcile: queued PendingNew intent '{client_id}' lacks exchange binding"
+                    ),
+                    event: None,
+                });
+                continue;
+            }
             let matched = order
                 .order_id
                 .as_ref()
                 .and_then(|oid| exchange_by_order_id.get(oid).copied())
-                .or_else(|| exchange_by_client_id.get(client_id.as_str()).copied());
+                .or_else(|| {
+                    order
+                        .client_order_id_opt()
+                        .and_then(|cid| exchange_by_client_id.get(cid).copied())
+                        .filter(|ex_order| {
+                            order.state.is_terminal()
+                                || order.order_id.as_ref() == Some(&ex_order.order_id)
+                                || order.venue_order_history.contains(&ex_order.order_id.0)
+                        })
+                });
             if let Some(ex_order) = matched {
                 matched_exchange_ids.insert(&ex_order.order_id);
             }
 
             if order.state.is_open() {
-                if order.state == LedgerOrderState::PendingNew
-                    && order.order_id.is_none()
-                    && matched.is_none()
-                {
-                    mismatch_count = mismatch_count.saturating_add(1);
-                    new_exceptions.push(ReconciliationException {
-                        order_id: None,
-                        reason: format!(
-                            "reconcile: queued PendingNew intent '{client_id}' lacks exchange binding"
-                        ),
-                        event: None,
-                    });
-                    continue;
-                }
-
                 match matched {
                     Some(ex_order) => {
                         if ex_order.symbol != order.symbol
@@ -151,35 +154,21 @@ impl AccountLedger {
             }
         }
 
-        // 2. Detect exchange-only open orders unknown to local ledger.
         for ex_order in &input.exchange_orders {
             if matched_exchange_ids.contains(&ex_order.order_id) {
                 continue;
             }
-            let local_open = self
-                .order_id_to_client
-                .get(&ex_order.order_id)
-                .and_then(|cid| self.orders.get(cid))
-                .is_some_and(|ord| ord.state.is_open())
-                || ex_order
-                    .client_order_id
-                    .as_deref()
-                    .and_then(|cid| self.orders.get(cid))
-                    .is_some_and(|ord| ord.state.is_open());
-            if !local_open {
-                mismatch_count = mismatch_count.saturating_add(1);
-                new_exceptions.push(ReconciliationException {
-                    order_id: Some(ex_order.order_id.clone()),
-                    reason: format!(
-                        "reconcile: exchange open order '{}' missing from local open orders",
-                        ex_order.order_id.0
-                    ),
-                    event: None,
-                });
-            }
+            mismatch_count = mismatch_count.saturating_add(1);
+            new_exceptions.push(ReconciliationException {
+                order_id: Some(ex_order.order_id.clone()),
+                reason: format!(
+                    "reconcile: exchange open order '{}' missing from local open orders",
+                    ex_order.order_id.0
+                ),
+                event: None,
+            });
         }
 
-        // 3. Compare exchange positions when supplied.
         if let Some(ref ex_positions) = input.exchange_positions {
             let mut ex_qty_by_symbol: HashMap<Symbol, Decimal> = HashMap::new();
             for pos in ex_positions {
@@ -218,7 +207,6 @@ impl AccountLedger {
             }
         }
 
-        // Precompute checked mark-to-market and drawdown BEFORE committing any mutation.
         let planned_readback = if let Some(readback) = input.exchange_account_readback {
             let synced_positions = self.build_readback_positions(&readback, input.reconciled_at_us);
             let hwm = self.account.high_water_mark.max(readback.high_water_mark);
@@ -254,14 +242,17 @@ impl AccountLedger {
             None
         };
 
-        // Commit all validated reconciliation updates atomically.
         let released_readback_count = release_clients.len();
         for client_id in &release_clients {
             if let Some(order) = self.orders.get_mut(client_id) {
                 order.reservation.awaiting_final_readback = false;
+                if !order.has_active_reservation() {
+                    self.active_order_clients.remove(client_id);
+                }
             }
         }
 
+        let account_changed = planned_readback.is_some();
         match planned_readback {
             Some(PlannedReconcileBalance::Readback {
                 readback,
@@ -311,8 +302,7 @@ impl AccountLedger {
         }
 
         self.ledger_sequence = next_seq;
-        self.rebuild_cached_view();
-        self.dirty = true;
+        self.invalidate_view(account_changed);
 
         Ok(LedgerTransition::Committed {
             sequence: self.ledger_sequence,
@@ -324,7 +314,10 @@ impl AccountLedger {
         })
     }
 
-    fn validate_account_readback_scope(&self, readback: &AccountView) -> Result<(), LedgerError> {
+    pub(crate) fn validate_account_readback_scope(
+        &self,
+        readback: &AccountView,
+    ) -> Result<(), LedgerError> {
         if let Some(ref existing) = self.account.account_id {
             if readback.account_id.as_ref() != Some(existing) {
                 return Err(LedgerError::InvalidReconciliationSnapshot(
@@ -385,7 +378,7 @@ impl AccountLedger {
         Ok(())
     }
 
-    fn build_readback_positions(
+    pub(crate) fn build_readback_positions(
         &self,
         readback: &AccountView,
         reconciled_at_us: Timestamp,

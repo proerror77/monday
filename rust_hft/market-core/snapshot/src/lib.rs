@@ -111,6 +111,13 @@ where
     pub fn load(&self) -> Arc<T> {
         SnapshotPublisher::load(self.publisher.as_ref())
     }
+
+    /// Returns `true` if at least one external `SnapshotReader` or `SnapshotPublisher`
+    /// clone currently observes this container.
+    #[inline]
+    pub fn has_readers(&self) -> bool {
+        Arc::strong_count(&self.publisher) > 1
+    }
 }
 
 impl<T> Clone for SnapshotContainer<T> {

@@ -1,26 +1,14 @@
 #![allow(unused_imports)]
 use super::*;
-use crate::aggregation::MarketView;
-use crate::engine_dedup::AccountingEventDeduper;
 use crate::*;
-use hft_core::{
-    now_micros, HftError, LatencyCaptureBoundary, LatencyStage, MarketDataTimestamps, OrderType,
-    Price, Quantity, Side, Symbol, VenueId, VenueSymbol,
-};
-use ports::{
-    AggregateTradeMetadata, AggregatedBar, ExecutionEvent, MarketEvent, OrderIntent,
-    OrderIntentEnvelope, OrderIntentLifecycle, Trade, TradeStreamMode,
-};
+use hft_core::{Price, Quantity, Side, Symbol, VenueId, VenueSymbol};
+use ports::{ExecutionEvent, MarketEvent};
 use rust_decimal::Decimal;
-use std::collections::{HashMap, HashSet};
-use std::sync::atomic::Ordering;
-use std::sync::Arc;
 
 #[test]
 fn portfolio_mtm_collision_fails_before_update_and_disconnect_keeps_spot() {
-    let updates = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut engine = Engine::new(EngineConfig::default());
-    engine.set_portfolio_manager(Box::new(RecordingPortfolio::new(updates.clone())));
+    engine.set_account_ledger(AccountLedger::new());
     let ingester = engine.create_event_ingester_pair();
 
     ingester
@@ -29,7 +17,14 @@ fn portfolio_mtm_collision_fails_before_update_and_disconnect_keeps_spot() {
         .ingest(venue_snapshot(VenueId::BINANCE, 1, 99.0, 101.0))
         .unwrap();
     engine.tick().expect("Spot snapshot publishes");
-    assert_eq!(updates.lock().unwrap().len(), 1);
+    let seq_after_spot = engine.account_ledger().sequence();
+    assert_eq!(
+        engine
+            .account_ledger()
+            .market_prices()
+            .get(&Symbol::new("BTCUSDT")),
+        Some(&Price(Decimal::from(100)))
+    );
 
     ingester
         .lock()
@@ -41,7 +36,14 @@ fn portfolio_mtm_collision_fails_before_update_and_disconnect_keeps_spot() {
         .expect_err("same-symbol Spot/USD-M collision must fail closed");
     assert!(error.to_string().contains("mark-to-market collision"));
     assert_eq!(engine.trading_mode(), TradingMode::Paused);
-    assert_eq!(updates.lock().unwrap().len(), 1);
+    assert_eq!(engine.account_ledger().sequence(), seq_after_spot);
+    assert_eq!(
+        engine
+            .account_ledger()
+            .market_prices()
+            .get(&Symbol::new("BTCUSDT")),
+        Some(&Price(Decimal::from(100)))
+    );
 
     ingester
         .lock()
@@ -64,77 +66,55 @@ fn portfolio_mtm_collision_fails_before_update_and_disconnect_keeps_spot() {
         VenueId::BINANCE_FUTURES,
         Symbol::new("BTCUSDT")
     )));
-    assert_eq!(updates.lock().unwrap().len(), 2);
+    assert!(engine.account_ledger().sequence() > seq_after_spot);
 }
 
 #[test]
-fn accounting_event_deduper_has_a_bounded_replay_horizon() {
-    let mut deduper = AccountingEventDeduper::with_capacity(2);
-    let key = |id: &str| (hft_core::OrderId("logical-1".to_string()), id.to_string());
-
-    assert!(deduper.insert(key("fill:1")));
-    assert!(deduper.insert(key("fill:2")));
-    assert!(!deduper.insert(key("fill:1")));
-    assert!(deduper.insert(key("fill:3")));
-    assert_eq!(deduper.ids.len(), 2);
-    assert_eq!(deduper.fifo.len(), 2);
-    assert!(deduper.insert(key("fill:1")), "oldest ID was evicted");
-    assert_eq!(deduper.ids.len(), 2);
-}
-
-#[test]
-fn accounting_event_deduper_restores_the_ordered_recent_horizon() {
+fn ledger_checkpoint_preserves_accounting_idempotency_across_restore() {
+    let mut src = Engine::new(EngineConfig::default());
+    src.set_account_ledger(AccountLedger::with_cash_balance(Decimal::from(1_000)));
     let order_id = hft_core::OrderId("logical-1".to_string());
-    let state = ports::PortfolioState {
-        account_view: ports::AccountView::default(),
-        total_fees: Decimal::ZERO,
-        order_meta: HashMap::new(),
-        market_prices: HashMap::new(),
-        processed_fill_ids: HashMap::from([(
-            order_id.clone(),
-            HashSet::from([
-                "old".to_string(),
-                "recent-1".to_string(),
-                "recent-2".to_string(),
-            ]),
-        )]),
-        processed_fee_ids: HashMap::new(),
-        recent_accounting_event_ids: vec![
-            (order_id.clone(), "fill:recent-1".to_string()),
-            (order_id.clone(), "fill:recent-2".to_string()),
-        ],
-        reconciliation_exceptions: Vec::new(),
-        canonical_state_digest: None,
+    src.handle_execution_event(&ExecutionEvent::OrderNew {
+        order_id: order_id.clone(),
+        client_order_id: Some("cid-1".to_string()),
+        account_id: Some(hft_core::AccountId("acct-1".to_string())),
+        symbol: Symbol::new("BTCUSDT"),
+        side: Side::Buy,
+        quantity: Quantity(Decimal::ONE),
+        requested_price: Some(Price(Decimal::from(100))),
+        arrival_price: None,
+        timestamp: 1,
+        venue: Some(VenueId::BYBIT_LINEAR),
+        strategy_id: "strat-1".to_string(),
+    })
+    .unwrap();
+    let fill = ExecutionEvent::Fill {
+        order_id: order_id.clone(),
+        price: Price(Decimal::from(100)),
+        quantity: Quantity(Decimal::ONE),
+        timestamp: 2,
+        fill_id: "fill-1".to_string(),
     };
-
-    let mut restored =
-        AccountingEventDeduper::from_portfolio_state(&state, 2).expect("ordered replay state");
-
-    assert!(!restored.insert((order_id.clone(), "fill:recent-1".to_string())));
-    assert!(!restored.insert((order_id.clone(), "fill:recent-2".to_string())));
-    assert!(restored.insert((order_id, "fill:old".to_string())));
-}
-
-#[test]
-fn accounting_event_deduper_rejects_oversized_unordered_legacy_state() {
-    let state = ports::PortfolioState {
-        account_view: ports::AccountView::default(),
-        total_fees: Decimal::ZERO,
-        order_meta: HashMap::new(),
-        market_prices: HashMap::new(),
-        processed_fill_ids: HashMap::from([(
-            hft_core::OrderId("logical-1".to_string()),
-            HashSet::from(["one".to_string(), "two".to_string(), "three".to_string()]),
-        )]),
-        processed_fee_ids: HashMap::new(),
-        recent_accounting_event_ids: Vec::new(),
-        reconciliation_exceptions: Vec::new(),
-        canonical_state_digest: None,
+    let fee = ExecutionEvent::FeeCharged {
+        order_id: order_id.clone(),
+        amount: Decimal::ONE,
+        timestamp: 2,
+        fill_id: "fill-1".to_string(),
     };
+    src.handle_execution_event(&fill).unwrap();
+    src.handle_execution_event(&fee).unwrap();
+    let ckpt = src.export_ledger_checkpoint();
 
-    let error = match AccountingEventDeduper::from_portfolio_state(&state, 2) {
-        Ok(_) => panic!("unordered state beyond the bounded horizon must fail closed"),
-        Err(error) => error,
-    };
-    assert!(error.to_string().contains("unordered accounting IDs"));
+    let mut restored = Engine::new(EngineConfig::default());
+    restored.import_ledger_checkpoint(ckpt).unwrap();
+    let cash_before = restored.ledger_view().account().cash_balance;
+    restored.handle_execution_event(&fill).unwrap();
+    restored.handle_execution_event(&fee).unwrap();
+    assert_eq!(restored.ledger_view().account().cash_balance, cash_before);
+    assert!(restored
+        .account_ledger()
+        .has_accounting_event(&order_id, "fill-1", false));
+    assert!(restored
+        .account_ledger()
+        .has_accounting_event(&order_id, "fill-1", true));
 }

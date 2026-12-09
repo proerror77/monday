@@ -9,7 +9,6 @@
 pub mod adapter_bridge;
 pub mod aggregation;
 pub mod dataflow;
-mod engine_dedup;
 mod engine_dispatch;
 mod engine_execution;
 mod engine_order_lifecycle;
@@ -23,7 +22,6 @@ pub mod execution_queues;
 pub mod execution_worker;
 pub mod latency_monitor;
 pub mod rate_budget;
-mod risk_reservations;
 pub mod telemetry;
 
 #[cfg(test)]
@@ -31,12 +29,11 @@ pub(crate) mod tests;
 
 use aggregation::{AggregationEngine, MarketView, TopNSnapshot};
 use dataflow::{EventConsumer, IngestionConfig};
-use engine_dedup::{AccountingEventDeduper, ACCOUNTING_EVENT_DEDUP_CAPACITY};
 use execution_queues::EngineQueues;
 use hft_core::{now_micros, AccountId, Symbol, Timestamp, VenueId};
 use latency_monitor::{LatencyMonitor, LatencyMonitorConfig};
 use ports::Trade as MarketTrade;
-use ports::{AccountView, ExecutionClient, OrderManager, PortfolioManager, Strategy, VenueSpec};
+use ports::{AccountView, ExecutionClient, Strategy, VenueSpec};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use snapshot::SnapshotContainer;
@@ -44,7 +41,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::{broadcast, Notify};
 
-// 重新導出關鍵類型
+// Re-export key engine and canonical ledger types
+pub use account_ledger::{
+    AccountLedger, LedgerAction, LedgerCheckpoint, LedgerError, LedgerInstrument, LedgerOrder,
+    LedgerOrderState, LedgerOrderView, LedgerPosition, LedgerPositionView,
+    LedgerReconciliationView, LedgerReservation, LedgerTransition, LedgerTransitionKind,
+    LedgerView, RejectionOrigin,
+};
 pub use adapter_bridge::{AdapterBridge, AdapterBridgeConfig};
 pub use dataflow::{BackpressurePolicy, BackpressureStatus, FlipPolicy};
 pub use execution_control::{ExecutionControlHandle, RuntimeReconciliationReport};
@@ -54,7 +57,6 @@ pub use execution_queues::{
 pub use execution_worker::{
     spawn_execution_worker, ExecutionWorker, ExecutionWorkerBuilder, ExecutionWorkerConfig,
 };
-pub use risk_reservations::RiskReservationCheckpoint;
 pub use telemetry::{
     create_telemetry_event_ring, EngineTelemetry, EngineTelemetrySnapshot, HotAtomicCounters,
     HotCountersSnapshot, ReadinessDetail, SelectivityCountersAtomic, SelectivityCountersSnapshot,
@@ -188,12 +190,11 @@ pub struct Engine {
     /// Runtime-owned state awaiting transfer to the single execution worker.
     pending_execution_rate_budget: (rate_budget::RateBudget, HashMap<AccountId, String>),
     execution_price_protection: HashMap<VenueId, ports::ExecutionPriceProtection>,
-    risk_reservations: risk_reservations::RiskReservations,
+    /// Single-writer canonical in-process ledger owning orders, positions, cash/PnL,
+    /// reservations, fill/fee idempotency, and exchange reconciliation state.
+    account_ledger: AccountLedger,
+    ledger_configured: bool,
     final_cancel_venues: HashSet<VenueId>,
-    /// OMS 核心 - 訂單生命週期管理（通過 trait 注入）
-    order_manager: Option<Box<dyn OrderManager>>,
-    /// Portfolio 核心 - 會計與資金管理（通過 trait 注入）
-    portfolio_manager: Option<Box<dyn PortfolioManager>>,
     /// 执行队列系统 (SPSC)
     execution_queues: Option<EngineQueues>,
     execution_control_sender:
@@ -215,10 +216,6 @@ pub struct Engine {
     wakeup_notify: Arc<Notify>,
     /// 訂單提交時間（用於 Ack/Fill 延遲計算）
     order_submit_ts: FxHashMap<hft_core::OrderId, u64>,
-    /// End-to-end accounting idempotency boundary. Adapter recovery may replay an entire Fill/Fee
-    /// batch after cancellation, so suppress duplicates before OMS, portfolio, risk, metrics, and
-    /// broadcasts rather than relying on only some downstream consumers to deduplicate.
-    applied_accounting_event_ids: AccountingEventDeduper,
     /// Fail-closed latch set when a real execution event cannot be applied
     /// atomically. It is cleared only after independent reconciliation readback.
     reconciliation_halt: bool,
@@ -238,8 +235,6 @@ pub struct Engine {
     strategy_instance_ids: Vec<String>,
     /// 已禁用的策略索引集合（索引對應 strategies Vec）
     disabled_strategy_indices: std::collections::HashSet<usize>,
-    /// 订单到帳戶映射（Phase 1）
-    order_account_map: FxHashMap<hft_core::OrderId, hft_core::AccountId>,
     /// 策略到帳戶映射（Phase 1：由 runtime 配置）
     strategy_account_mapping: FxHashMap<String, hft_core::AccountId>,
     /// Limits copied from a verified deployment envelope and attached to every generated intent.
@@ -300,10 +295,9 @@ impl Engine {
             execution_clients: Vec::new(),
             pending_execution_rate_budget: Default::default(),
             execution_price_protection: HashMap::new(),
-            risk_reservations: Default::default(),
+            account_ledger: AccountLedger::new(),
+            ledger_configured: false,
             final_cancel_venues: HashSet::new(),
-            order_manager: None,
-            portfolio_manager: None,
             execution_queues: None,
             execution_control_sender: None,
             stats: EngineStats {
@@ -330,9 +324,6 @@ impl Engine {
             execution_events_buf: Vec::new(),
             wakeup_notify: Arc::new(Notify::new()),
             order_submit_ts: FxHashMap::default(),
-            applied_accounting_event_ids: AccountingEventDeduper::with_capacity(
-                ACCOUNTING_EVENT_DEDUP_CAPACITY,
-            ),
             reconciliation_halt: false,
             recent_market_event_timestamp: None,
             latency_monitor,
@@ -342,7 +333,6 @@ impl Engine {
             strategy_venue_mapping: FxHashMap::default(),
             strategy_instance_ids: Vec::new(),
             disabled_strategy_indices: std::collections::HashSet::new(),
-            order_account_map: FxHashMap::default(),
             strategy_account_mapping: FxHashMap::default(),
             intent_max_slippage_bps: None,
             intent_max_order_notional: None,

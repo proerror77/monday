@@ -4,17 +4,15 @@ use super::super::reconcile_holdings::*;
 use super::super::*;
 use super::*;
 use crate::execution_worker::{CancelDispatchReport, CancelScope, CancelTarget, ControlCommand};
-use crate::{EngineConfig, TradingMode};
+use crate::{EngineConfig, LedgerAction, LedgerOrderState, TradingMode};
 use hft_core::{
     AccountCapability, AccountId, HftError, HftResult, OrderId, Price, ProductType, Quantity, Side,
     Symbol, VenueId,
 };
-use oms_core::OmsCore;
 use ports::{
     AccountBalance, AccountExecutionAdmission, AccountExecutionEnvironment,
     AccountExternalReadback, AccountReadbackState, AssetInventoryCapability, AssetInventoryRecord,
-    ExecutionEvent, OrderManager, OrderRecord, OrderStatus, OrderUpdate, PortfolioManager,
-    RegisterOrderParams,
+    ExecutionEvent, OrderStatus,
 };
 use rust_decimal::Decimal;
 use std::collections::HashMap;
@@ -23,8 +21,7 @@ use tokio::sync::{mpsc, Mutex};
 
 #[tokio::test]
 async fn emergency_releases_engine_lock_before_waiting_for_worker() {
-    let mut engine_value = Engine::new(EngineConfig::default());
-    engine_value.set_portfolio_manager(Box::new(portfolio_core::Portfolio::new()));
+    let engine_value = Engine::new(EngineConfig::default());
     let engine = Arc::new(Mutex::new(engine_value));
     let (worker_tx, mut worker_rx) = mpsc::unbounded_channel();
     let control = ExecutionControlHandle::new(engine.clone(), Some(worker_tx), true);
@@ -109,19 +106,21 @@ async fn emergency_without_cancellation_drains_and_closes_worker_intake() {
     }
 
     let existing_order = OrderId("existing-open-order".into());
-    let mut oms = OmsCore::new();
-    oms.register_order(oms_core::RegisterOrderParams {
-        order_id: existing_order.clone(),
-        client_order_id: None,
-        account_id: Some(AccountId("paper".into())),
-        symbol: Symbol::new("BTCUSDT"),
-        side: Side::Buy,
-        qty: Quantity::from_f64(1.0).unwrap(),
-        venue: Some(VenueId::MOCK),
-        strategy_id: None,
-    });
     let mut engine_value = Engine::new(EngineConfig::default());
-    engine_value.set_order_manager(Box::new(oms));
+    seed_admitted_open_order(
+        &mut engine_value,
+        SeedOrderSpec {
+            order_id: existing_order.clone(),
+            client_order_id: "cid-existing-open",
+            account_id: Some(AccountId("paper".into())),
+            venue: Some(VenueId::MOCK),
+            symbol: Symbol::new("BTCUSDT"),
+            side: Side::Buy,
+            qty: Quantity::from_f64(1.0).unwrap(),
+            limit_price: Price::from_f64(100.0).unwrap(),
+            strategy_id: "stop-test",
+        },
+    );
     let engine = Arc::new(Mutex::new(engine_value));
     let (mut queues, worker_queues) =
         crate::create_execution_queues(crate::ExecutionQueueConfig::default());
@@ -203,8 +202,12 @@ async fn emergency_without_cancellation_drains_and_closes_worker_intake() {
     let engine = engine.lock().await;
     assert_eq!(engine.trading_mode(), TradingMode::Paused);
     assert_eq!(
-        engine.export_oms_state()[&existing_order].status,
-        OrderStatus::New
+        engine
+            .account_ledger()
+            .order_by_id(&existing_order)
+            .unwrap()
+            .state,
+        LedgerOrderState::Accepted
     );
 }
 
@@ -282,10 +285,13 @@ async fn active_degrade_preserves_known_queued_reservations() {
         ports::OrderIntentLifecycle::new(hft_core::now_micros(), u64::MAX),
     );
     initial
-        .risk_reservations
-        .reserve(crate::risk_reservations::Valuation::from_envelope(&admitted).unwrap())
+        .account_ledger
+        .apply(LedgerAction::SubmitOrder {
+            envelope: admitted,
+            timestamp_us: hft_core::now_micros(),
+        })
         .unwrap();
-    let before = initial.export_risk_reservations();
+    let before = initial.export_ledger_checkpoint().canonical_state_digest;
     assert!(initial.ensure_risk_resume_ready().is_err());
     let engine = Arc::new(Mutex::new(initial));
     let (worker_tx, mut worker_rx) = mpsc::unbounded_channel();
@@ -295,7 +301,10 @@ async fn active_degrade_preserves_known_queued_reservations() {
 
     let engine = engine.lock().await;
     assert_eq!(engine.trading_mode(), TradingMode::Degraded);
-    assert_eq!(engine.export_risk_reservations(), before);
+    assert_eq!(
+        engine.export_ledger_checkpoint().canonical_state_digest,
+        before
+    );
     assert!(engine.ensure_risk_resume_ready().is_err());
     assert!(
         worker_rx.try_recv().is_err(),
@@ -306,79 +315,20 @@ async fn active_degrade_preserves_known_queued_reservations() {
 #[tokio::test]
 async fn replacement_round_trips_through_execution_worker_control() {
     let mut engine = Engine::new(EngineConfig::default());
-    let mut admitted = ports::OrderIntentEnvelope::new(
-        ports::OrderIntent::crypto_spot(
-            ports::OrderIntentSpec {
-                symbol: Symbol::new("123"),
-                side: Side::Buy,
-                quantity: Quantity(Decimal::from(3)),
-                order_type: hft_core::OrderType::Limit,
-                price: Some(Price(Decimal::new(60, 2))),
-                time_in_force: hft_core::TimeInForce::GTC,
-                strategy_id: "test".into(),
-            },
-            Some(VenueId::POLYMARKET),
-        ),
-        ports::OrderIntentLifecycle::new(hft_core::now_micros(), u64::MAX),
-    );
-    admitted.client_order_id = "admitted-client".into();
-    engine
-        .risk_reservations
-        .reserve(crate::risk_reservations::Valuation::from_envelope(&admitted).unwrap())
-        .unwrap();
-    engine.set_order_manager(Box::new(ReconcileOrderManager {
-        order: OrderRecord {
+    seed_admitted_open_order(
+        &mut engine,
+        SeedOrderSpec {
             order_id: OrderId("venue-order-1".to_string()),
-            client_order_id: Some(admitted.client_order_id.clone()),
+            client_order_id: "admitted-client",
             account_id: None,
+            venue: Some(VenueId::POLYMARKET),
             symbol: Symbol::new("123"),
             side: Side::Buy,
             qty: Quantity(Decimal::from(3)),
-            cum_qty: Quantity::zero(),
-            avg_price: None,
-            status: OrderStatus::Acknowledged,
-            venue: Some(VenueId::POLYMARKET),
-            strategy_id: Some("test".to_string()),
-            limit_price: admitted.intent.price,
-            revision: 0,
-            venue_order_id: None,
-            venue_order_history: Vec::new(),
-            rejection_reason: None,
-            last_error: None,
-            state_changed_at: None,
-            processed_fill_ids: std::collections::HashSet::new(),
+            limit_price: Price(Decimal::new(60, 2)),
+            strategy_id: "test",
         },
-    }));
-    let known_orders = engine.export_oms_state();
-    engine.risk_reservations.observe(
-        &ExecutionEvent::OrderNew {
-            order_id: OrderId("venue-order-1".into()),
-            client_order_id: Some(admitted.client_order_id),
-            account_id: None,
-            symbol: admitted.intent.symbol,
-            side: admitted.intent.side,
-            quantity: admitted.intent.quantity,
-            requested_price: admitted.intent.price,
-            arrival_price: None,
-            timestamp: hft_core::now_micros(),
-            venue: admitted.intent.target_venue,
-            strategy_id: admitted.intent.strategy_id,
-        },
-        known_orders
-            .get(&OrderId("venue-order-1".into()))
-            .map(Into::into),
-        &std::collections::HashSet::new(),
-        false,
     );
-    engine
-        .import_risk_reservations(engine.export_risk_reservations())
-        .unwrap();
-    engine
-        .confirm_risk_readback(&WorkerReconcileSnapshot {
-            clients: Vec::new(),
-        })
-        .unwrap();
-    engine.resume_trading();
     let engine = Arc::new(Mutex::new(engine));
     let (worker_tx, mut worker_rx) = mpsc::unbounded_channel();
     let control = ExecutionControlHandle::new(engine, Some(worker_tx), true);
@@ -418,30 +368,30 @@ async fn replacement_rejects_unknown_partial_and_quantity_increasing_orders() {
     let order_id = OrderId("venue-order-1".to_string());
     let symbol = Symbol::new("123");
     let mut engine = Engine::new(EngineConfig::default());
-    engine.set_order_manager(Box::new(ReconcileOrderManager {
-        order: OrderRecord {
+    seed_admitted_open_order(
+        &mut engine,
+        SeedOrderSpec {
             order_id: order_id.clone(),
-            client_order_id: None,
+            client_order_id: "admitted-venue-order-1",
             account_id: None,
+            venue: Some(VenueId::POLYMARKET),
             symbol: symbol.clone(),
             side: Side::Buy,
             qty: Quantity(Decimal::from(3)),
-            cum_qty: Quantity(Decimal::ONE),
-            avg_price: Some(Price(Decimal::new(50, 2))),
-            status: OrderStatus::PartiallyFilled,
-            venue: Some(VenueId::POLYMARKET),
-            strategy_id: Some("test".to_string()),
-            limit_price: None,
-            revision: 0,
-            venue_order_id: None,
-            venue_order_history: Vec::new(),
-            rejection_reason: None,
-            last_error: None,
-            state_changed_at: None,
-            processed_fill_ids: std::collections::HashSet::new(),
+            limit_price: Price(Decimal::new(50, 2)),
+            strategy_id: "test",
         },
-    }));
-    admit_replacement_fixture(&mut engine);
+    );
+    engine
+        .account_ledger
+        .apply(LedgerAction::ApplyFill {
+            order_id: order_id.clone(),
+            fill_id: "partial-1".into(),
+            price: Price(Decimal::new(50, 2)),
+            quantity: Quantity(Decimal::ONE),
+            timestamp_us: hft_core::now_micros(),
+        })
+        .unwrap();
     let (worker_tx, mut worker_rx) = mpsc::unbounded_channel();
     let control = ExecutionControlHandle::new(Arc::new(Mutex::new(engine)), Some(worker_tx), true);
 
@@ -467,30 +417,20 @@ async fn replacement_rejects_unknown_partial_and_quantity_increasing_orders() {
     );
 
     let mut engine = Engine::new(EngineConfig::default());
-    engine.set_order_manager(Box::new(ReconcileOrderManager {
-        order: OrderRecord {
+    seed_admitted_open_order(
+        &mut engine,
+        SeedOrderSpec {
             order_id: OrderId("unfilled-order".to_string()),
-            client_order_id: None,
+            client_order_id: "admitted-unfilled-order",
             account_id: None,
+            venue: Some(VenueId::POLYMARKET),
             symbol: Symbol::new("123"),
             side: Side::Buy,
             qty: Quantity(Decimal::from(3)),
-            cum_qty: Quantity::zero(),
-            avg_price: None,
-            status: OrderStatus::Acknowledged,
-            venue: Some(VenueId::POLYMARKET),
-            strategy_id: Some("test".to_string()),
-            limit_price: None,
-            revision: 0,
-            venue_order_id: None,
-            venue_order_history: Vec::new(),
-            rejection_reason: None,
-            last_error: None,
-            state_changed_at: None,
-            processed_fill_ids: std::collections::HashSet::new(),
+            limit_price: Price(Decimal::ONE),
+            strategy_id: "test",
         },
-    }));
-    admit_replacement_fixture(&mut engine);
+    );
     let (worker_tx, mut worker_rx) = mpsc::unbounded_channel();
     let control = ExecutionControlHandle::new(Arc::new(Mutex::new(engine)), Some(worker_tx), true);
     let increase = control

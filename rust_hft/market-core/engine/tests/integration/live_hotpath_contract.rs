@@ -1134,8 +1134,6 @@ fn market_order_risk_uses_slippage_bound_but_execution_keeps_arrival_quote() {
         VenueId::BINANCE,
         ports::ExecutionPriceProtection::VenueQuote,
     )]));
-    engine.set_order_manager(Box::new(oms_core::OmsCore::new()));
-    engine.set_portfolio_manager(Box::new(portfolio_core::Portfolio::new()));
     engine
         .set_intent_execution_limits(Some(100), Some(Decimal::from(100)), Some(Decimal::ONE))
         .unwrap();

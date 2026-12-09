@@ -370,18 +370,19 @@ impl Engine {
                 }
             });
             let intents_total_before_risk = intents_work_buf.len();
-            let (mut intents_to_send, risk_completed_mono_us) = if self.risk_manager.is_some() {
-                let risk_start = now_micros();
-                let reviewed = self.review_risk_envelopes(intents_work_buf)?;
-                let risk_latency = now_micros().saturating_sub(risk_start);
-                let completed_at = monotonic_micros();
-                event_tracker.record_stage(LatencyStage::Risk);
-                self.latency_monitor
-                    .record_latency(LatencyStage::Risk, risk_latency);
-                (reviewed, Some(completed_at))
-            } else {
-                (intents_work_buf, None) // 沒有風控則全部通過（移動所有權）
-            };
+            let (mut intents_to_send, risk_completed_mono_us) =
+                if !intents_work_buf.is_empty() && self.risk_manager.is_some() {
+                    let risk_start = now_micros();
+                    let reviewed = self.review_risk_envelopes(intents_work_buf)?;
+                    let risk_latency = now_micros().saturating_sub(risk_start);
+                    let completed_at = monotonic_micros();
+                    event_tracker.record_stage(LatencyStage::Risk);
+                    self.latency_monitor
+                        .record_latency(LatencyStage::Risk, risk_latency);
+                    (reviewed, Some(completed_at))
+                } else {
+                    (intents_work_buf, None) // 無意圖或無風控時零開銷直通
+                };
 
             let orders_count = intents_to_send.len() as u32;
             result.orders_generated += orders_count;

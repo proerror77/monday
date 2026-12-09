@@ -1,7 +1,6 @@
 #![allow(unused_imports)]
 use super::*;
 use crate::aggregation::MarketView;
-use crate::engine_dedup::AccountingEventDeduper;
 use crate::*;
 use hft_core::{
     now_micros, HftError, LatencyCaptureBoundary, LatencyStage, MarketDataTimestamps, OrderType,
@@ -19,8 +18,6 @@ use std::sync::Arc;
 #[test]
 fn strategy_hot_path_preserves_risk_tightened_quantity_limit() {
     let mut engine = Engine::new(EngineConfig::default());
-    engine.set_order_manager(Box::new(oms_core::OmsCore::new()));
-    engine.set_portfolio_manager(Box::new(portfolio_core::Portfolio::new()));
     let (engine_queues, mut worker_queues) =
         create_execution_queues(ExecutionQueueConfig::default());
     engine.set_execution_queues(engine_queues);
@@ -385,21 +382,55 @@ fn paused_trading_mode_blocks_opening_entries_but_allows_verified_reduce_only_ex
         });
     engine.set_execution_queues(engine_queues);
     let now_us = now_micros();
-    let mut portfolio = portfolio_core::Portfolio::with_cash_balance(Decimal::from(1_000));
-    portfolio.register_order(
-        OrderId("seed-open-1".to_string()),
-        Symbol::new("BTCUSDT"),
-        Side::Buy,
-    );
-    portfolio.on_execution_event(&ExecutionEvent::Fill {
-        order_id: OrderId("seed-open-1".to_string()),
-        price: Price(Decimal::from(100)),
-        quantity: Quantity(Decimal::from(2)),
-        timestamp: now_us + 1,
-        fill_id: "seed-fill-1".to_string(),
-    });
-    engine.set_order_manager(Box::new(oms_core::OmsCore::new()));
-    engine.set_portfolio_manager(Box::new(portfolio));
+    let mut ledger = AccountLedger::with_cash_balance(Decimal::from(1_000));
+    let seed_envelope = OrderIntentEnvelope::new(
+        OrderIntent::crypto_spot(
+            ports::OrderIntentSpec {
+                symbol: Symbol::new("BTCUSDT"),
+                side: Side::Buy,
+                quantity: Quantity(Decimal::from(2)),
+                order_type: OrderType::Limit,
+                price: Some(Price(Decimal::from(100))),
+                time_in_force: TimeInForce::GTC,
+                strategy_id: "dual-strat".to_string(),
+            },
+            Some(VenueId::BYBIT_LINEAR),
+        ),
+        OrderIntentLifecycle::new(now_us, u64::MAX),
+    )
+    .with_client_order_id("seed-cid-1");
+    ledger
+        .apply(LedgerAction::SubmitOrder {
+            envelope: seed_envelope,
+            timestamp_us: now_us,
+        })
+        .unwrap();
+    ledger
+        .apply(LedgerAction::AckOrder {
+            order_id: OrderId("seed-open-1".to_string()),
+            client_order_id: Some("seed-cid-1".to_string()),
+            account_id: None,
+            venue: Some(VenueId::BYBIT_LINEAR),
+            symbol: Symbol::new("BTCUSDT"),
+            side: Side::Buy,
+            quantity: Quantity(Decimal::from(2)),
+            requested_price: Some(Price(Decimal::from(100))),
+            strategy_id: "dual-strat".to_string(),
+            is_venue_ack: true,
+            timestamp_us: now_us,
+        })
+        .unwrap();
+    ledger
+        .apply(LedgerAction::ApplyFill {
+            order_id: OrderId("seed-open-1".to_string()),
+            fill_id: "seed-fill-1".to_string(),
+            price: Price(Decimal::from(100)),
+            quantity: Quantity(Decimal::from(2)),
+            timestamp_us: now_us + 1,
+        })
+        .unwrap();
+    engine.account_ledger = ledger;
+    engine.sync_account_snapshot_now();
     engine.register_strategy(DualIntentStrategy {
         emit_open: true,
         emit_valid_close: true,

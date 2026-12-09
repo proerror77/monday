@@ -101,6 +101,33 @@ pub enum LedgerAction {
         prices: HashMap<Symbol, Price>,
         timestamp_us: Timestamp,
     },
+    /// Record an externally reported venue order that lacks a prior local `SubmitOrder`
+    /// admission, latching `recovery_required = true` while preserving order/fill accounting.
+    ObserveExternalOrder {
+        order_id: OrderId,
+        client_order_id: Option<String>,
+        account_id: Option<AccountId>,
+        venue: Option<VenueId>,
+        symbol: Symbol,
+        side: Side,
+        quantity: Quantity,
+        requested_price: Option<Price>,
+        strategy_id: String,
+        timestamp_us: Timestamp,
+    },
+    /// Confirm venue acknowledgement (`PendingNew -> Accepted`) for an already-bound `OrderId`.
+    ConfirmVenueAck {
+        order_id: OrderId,
+        timestamp_us: Timestamp,
+    },
+    /// Update only the authoritative cash balance and recompute drawdown atomically.
+    UpdateCashBalance { cash_balance: Decimal },
+    /// Publish an externally validated account readback (cash, positions, inventory, attestations)
+    /// without releasing pending order readback holds.
+    PublishAccountReadback {
+        account_view: AccountView,
+        observed_at_us: Timestamp,
+    },
 }
 
 /// Outcome returned by [`crate::AccountLedger::apply`].
@@ -183,4 +210,15 @@ pub enum LedgerTransitionKind {
     PricesMarked {
         updated_symbols: usize,
     },
+    ExternalOrderObserved {
+        order_id: OrderId,
+    },
+    VenueAckConfirmed {
+        order_id: OrderId,
+        state: LedgerOrderState,
+    },
+    CashBalanceUpdated {
+        cash_balance: Decimal,
+    },
+    AccountReadbackPublished,
 }

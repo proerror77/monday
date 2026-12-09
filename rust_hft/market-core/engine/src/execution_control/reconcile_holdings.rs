@@ -3,9 +3,9 @@ use super::{
     PositionReconciliationReport,
 };
 use crate::execution_worker::{CancelTarget, WorkerReconcileSnapshot};
-use crate::Engine;
+use crate::{Engine, LedgerOrder};
 use hft_core::{ProductType, Quantity, Symbol, VenueId};
-use ports::{AssetInventoryCapability, AssetInventoryRecord, OrderRecord, OrderStatus};
+use ports::{AssetInventoryCapability, AssetInventoryRecord};
 use rust_decimal::Decimal;
 use std::collections::BTreeMap;
 
@@ -338,33 +338,24 @@ pub(super) fn collect_open_targets(
     strategy_id: Option<&str>,
 ) -> Vec<CancelTarget> {
     engine
-        .export_oms_state()
-        .values()
-        .filter(|record| is_open(record.status))
-        .filter(|record| symbol.is_none_or(|value| &record.symbol == value))
-        .filter(|record| venue.is_none_or(|value| record.venue == Some(value)))
-        .filter(|record| {
-            strategy_id.is_none_or(|value| record.strategy_id.as_deref() == Some(value))
-        })
-        .map(|record| cancel_target(engine, record))
+        .account_ledger()
+        .open_bound_orders()
+        .into_iter()
+        .filter(|order| symbol.is_none_or(|value| &order.symbol == value))
+        .filter(|order| venue.is_none_or(|value| order.venue == Some(value)))
+        .filter(|order| strategy_id.is_none_or(|value| order.strategy_id == value))
+        .map(cancel_target)
         .collect()
 }
 
-pub(super) fn cancel_target(engine: &Engine, record: &OrderRecord) -> CancelTarget {
+pub(super) fn cancel_target(order: &LedgerOrder) -> CancelTarget {
     CancelTarget {
-        order_id: record.order_id.clone(),
-        symbol: record.symbol.clone(),
-        venue: record.venue,
-        account_id: engine.get_account_for_order(&record.order_id),
+        order_id: order
+            .order_id
+            .clone()
+            .expect("open bound order has OrderId"),
+        symbol: order.symbol.clone(),
+        venue: order.venue,
+        account_id: order.account_id.clone(),
     }
-}
-
-pub(super) fn is_open(status: OrderStatus) -> bool {
-    matches!(
-        status,
-        OrderStatus::New
-            | OrderStatus::Acknowledged
-            | OrderStatus::Accepted
-            | OrderStatus::PartiallyFilled
-    )
 }

@@ -469,7 +469,7 @@ async fn pause_readback_prefix_applies_all_unsent_reports_before_snapshot() {
         );
         assert!(report.healthy);
         let engine = engine.lock().await;
-        assert!(!engine.risk_reservations.has_queued());
+        assert!(!engine.account_ledger().has_queued_orders());
         assert_eq!(engine.get_statistics().orders_rejected, 6);
         assert_eq!(engine.trading_mode(), mode);
         assert_eq!(
@@ -552,30 +552,23 @@ async fn pause_readback_prefix_keeps_first_error_and_later_accounting() {
     let error = result
         .expect("failed readback is bounded")
         .expect_err("the first report failed");
-    assert!(error.to_string().contains("canonical OMS retained"));
+    assert!(error
+        .to_string()
+        .contains("canonical account ledger retained fill for reconciliation"));
     let engine = engine.lock().await;
     assert_eq!(
-        engine.export_oms_state()[&order_id].cum_qty,
+        engine
+            .account_ledger()
+            .order_by_id(&order_id)
+            .unwrap()
+            .filled_qty,
         Quantity(rust_decimal::Decimal::new(5, 1))
     );
     assert_eq!(
         engine.get_account_view().positions[&Symbol::new("BTCUSDT")].quantity,
         Quantity(rust_decimal::Decimal::new(5, 1))
     );
-    assert_eq!(
-        engine
-            .export_oms_checkpoint()
-            .reconciliation_exceptions
-            .len(),
-        2
-    );
-    assert_eq!(
-        engine
-            .export_portfolio_state()
-            .reconciliation_exceptions
-            .len(),
-        2
-    );
+    assert_eq!(engine.account_ledger().reconciliation_exceptions().len(), 4);
     assert_eq!(engine.trading_mode(), crate::TradingMode::Paused);
     assert!(engine.reconciliation_halted());
     assert!(!worker.accepting_intents);

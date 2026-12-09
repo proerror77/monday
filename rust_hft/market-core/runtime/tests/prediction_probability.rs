@@ -8,7 +8,8 @@ use hft_model_runtime::prediction_probability::{
 };
 use ports::{BookLevel, MarketEvent, MarketSnapshot, ProviderBookIdentity};
 use runtime::{
-    RuntimeStrategyConfig, StrategyParams, StrategyRiskLimits, StrategyType, SystemBuilder, SystemConfig,
+    RuntimeStrategyConfig, StrategyParams, StrategyRiskLimits, StrategyType, SystemBuilder,
+    SystemConfig,
 };
 use rust_decimal::Decimal;
 
@@ -122,7 +123,7 @@ async fn configured_probability_runs_through_shared_engine_risk_oms_and_queue() 
     // The per-order runtime ceiling rejects this $10 proposal rather than
     // allowing a strategy configuration to enlarge the verified $5 ceiling.
     assert!(intents.is_empty());
-    assert!(engine.export_oms_state().is_empty());
+    assert!(engine.export_ledger_checkpoint().orders.is_empty());
     engine
         .set_intent_execution_limits(None, Some(Decimal::from(10)), Some(Decimal::from(100)))
         .unwrap();
@@ -240,7 +241,11 @@ async fn configured_probability_runs_through_shared_engine_risk_oms_and_queue() 
         Quantity(Decimal::ONE)
     );
     assert_eq!(
-        engine.export_oms_state()[&cex].cum_qty,
+        engine
+            .account_ledger()
+            .order_by_id(&cex)
+            .unwrap()
+            .filled_qty,
         Quantity(Decimal::ONE)
     );
     ingester
@@ -267,8 +272,16 @@ async fn configured_probability_runs_through_shared_engine_risk_oms_and_queue() 
         intents[0].lifecycle.max_order_quantity,
         Some(Decimal::from(100))
     );
-    assert_eq!(engine.export_oms_state().len(), 1);
-    assert!(engine.export_oms_state().contains_key(&cex));
+    assert_eq!(
+        engine
+            .export_ledger_checkpoint()
+            .orders
+            .values()
+            .filter(|order| order.order_id.is_some())
+            .count(),
+        1
+    );
+    assert!(engine.account_ledger().order_by_id(&cex).is_some());
     // Reports cross the real FIFO queue, then canonical OMS and Portfolio.
     let buy = hft_core::OrderId("paper-buy".into());
     reader
@@ -297,7 +310,11 @@ async fn configured_probability_runs_through_shared_engine_risk_oms_and_queue() 
         .unwrap();
     engine.tick().unwrap();
     assert_eq!(
-        engine.export_oms_state()[&buy].cum_qty,
+        engine
+            .account_ledger()
+            .order_by_id(&buy)
+            .unwrap()
+            .filled_qty,
         Quantity(Decimal::from(3))
     );
     assert_eq!(
@@ -317,7 +334,11 @@ async fn configured_probability_runs_through_shared_engine_risk_oms_and_queue() 
     engine.tick().unwrap();
     assert_eq!(engine.account_reader().load().cash_balance, cash);
     assert_eq!(
-        engine.export_oms_state()[&buy].cum_qty,
+        engine
+            .account_ledger()
+            .order_by_id(&buy)
+            .unwrap()
+            .filled_qty,
         Quantity(Decimal::from(3))
     );
     ingester
@@ -458,7 +479,11 @@ async fn configured_probability_runs_through_shared_engine_risk_oms_and_queue() 
         .unwrap();
     engine.tick().unwrap();
     assert_eq!(
-        engine.export_oms_state()[&order].cum_qty,
+        engine
+            .account_ledger()
+            .order_by_id(&order)
+            .unwrap()
+            .filled_qty,
         Quantity(Decimal::ONE)
     );
     assert_eq!(
@@ -623,9 +648,8 @@ async fn rejection_provenance_preserves_real_strategy_pending_and_late_fill_coun
             intent_max_latency_us: 60_000_000,
             ..Default::default()
         });
-        engine.set_order_manager(Box::new(oms_core::OmsCore::new()));
-        engine.set_portfolio_manager(Box::new(portfolio_core::Portfolio::with_cash_balance(
-            Decimal::from(1000),
+        engine.set_account_ledger(engine::AccountLedger::with_cash_balance(Decimal::from(
+            1000,
         )));
         engine.set_execution_price_protection(std::collections::HashMap::from([(
             VenueId::POLYMARKET,
@@ -748,7 +772,14 @@ async fn rejection_provenance_preserves_real_strategy_pending_and_late_fill_coun
             })
             .unwrap();
         engine.tick().unwrap();
-        assert_eq!(engine.export_oms_state()[&venue_id].cum_qty, first.quantity);
+        assert_eq!(
+            engine
+                .account_ledger()
+                .order_by_id(&venue_id)
+                .unwrap()
+                .filled_qty,
+            first.quantity
+        );
         let account = engine.get_account_view();
         feed("789", 25, 1, &account);
         assert!(

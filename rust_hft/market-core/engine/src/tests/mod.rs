@@ -1,6 +1,5 @@
 #![allow(unused_imports)]
 use crate::aggregation::MarketView;
-use crate::engine_dedup::AccountingEventDeduper;
 use crate::*;
 use hft_core::{
     now_micros, HftError, LatencyCaptureBoundary, LatencyStage, MarketDataTimestamps, OrderType,
@@ -184,59 +183,6 @@ pub(super) fn execution_test_market_for_venue(
 
 pub(crate) fn execution_test_market(received_at: u64, ask: f64) -> MarketView {
     execution_test_market_for_venue(received_at, ask, VenueId::MOCK)
-}
-
-pub(super) struct RecordingPortfolio {
-    pub(super) account_snapshot: SnapshotContainer<AccountView>,
-    pub(super) updates: std::sync::Arc<std::sync::Mutex<Vec<HashMap<Symbol, Price>>>>,
-}
-
-impl RecordingPortfolio {
-    pub(super) fn new(
-        updates: std::sync::Arc<std::sync::Mutex<Vec<HashMap<Symbol, Price>>>>,
-    ) -> Self {
-        Self {
-            account_snapshot: SnapshotContainer::new(AccountView::default()),
-            updates,
-        }
-    }
-}
-
-impl ports::PortfolioManager for RecordingPortfolio {
-    fn register_order(
-        &mut self,
-        _order_id: hft_core::OrderId,
-        _symbol: Symbol,
-        _side: hft_core::Side,
-    ) -> bool {
-        true
-    }
-
-    fn on_execution_event(&mut self, _event: &ports::ExecutionEvent) {}
-
-    fn reader(&self) -> Arc<dyn snapshot::SnapshotReader<AccountView>> {
-        self.account_snapshot.reader()
-    }
-
-    fn update_market_prices(&mut self, prices: &HashMap<Symbol, Price>) {
-        self.updates.lock().unwrap().push(prices.clone());
-    }
-
-    fn export_state(&self) -> ports::PortfolioState {
-        ports::PortfolioState {
-            account_view: AccountView::default(),
-            total_fees: Decimal::ZERO,
-            order_meta: HashMap::new(),
-            market_prices: HashMap::new(),
-            processed_fill_ids: HashMap::new(),
-            processed_fee_ids: HashMap::new(),
-            recent_accounting_event_ids: Vec::new(),
-            reconciliation_exceptions: Vec::new(),
-            canonical_state_digest: None,
-        }
-    }
-
-    fn import_state(&mut self, _state: ports::PortfolioState) {}
 }
 
 pub(super) fn venue_snapshot(venue: VenueId, sequence: u64, bid: f64, ask: f64) -> MarketEvent {

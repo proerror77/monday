@@ -1,7 +1,6 @@
 #![allow(unused_imports)]
 use super::*;
 use crate::aggregation::MarketView;
-use crate::engine_dedup::AccountingEventDeduper;
 use crate::*;
 use hft_core::{
     now_micros, HftError, LatencyCaptureBoundary, LatencyStage, MarketDataTimestamps, OrderType,
@@ -613,7 +612,46 @@ fn strategy_cancel_requests_route_to_execution_control_worker() {
         other => panic!("expected CancelOrders, got {other:?}"),
     }
 
-    // Also verify drain_cancel_requests after observe_execution_state
+    // Also verify drain_cancel_requests after observe_execution_state for a tracked order
+    let seed = OrderIntentEnvelope::new(
+        OrderIntent::crypto_spot(
+            ports::OrderIntentSpec {
+                symbol: Symbol::new("BTCUSDT"),
+                side: Side::Buy,
+                quantity: Quantity(Decimal::ONE),
+                order_type: OrderType::Limit,
+                price: Some(Price(Decimal::from(100))),
+                time_in_force: hft_core::TimeInForce::GTC,
+                strategy_id: "cancel-strat".to_string(),
+            },
+            Some(VenueId::BYBIT_LINEAR),
+        ),
+        OrderIntentLifecycle::new(now, u64::MAX),
+    )
+    .with_client_order_id("cid-ord-from-market");
+    engine
+        .account_ledger
+        .apply(LedgerAction::SubmitOrder {
+            envelope: seed,
+            timestamp_us: now,
+        })
+        .unwrap();
+    engine
+        .account_ledger
+        .apply(LedgerAction::AckOrder {
+            order_id: OrderId("ord-from-market".to_string()),
+            client_order_id: Some("cid-ord-from-market".to_string()),
+            account_id: None,
+            venue: Some(VenueId::BYBIT_LINEAR),
+            symbol: Symbol::new("BTCUSDT"),
+            side: Side::Buy,
+            quantity: Quantity(Decimal::ONE),
+            requested_price: Some(Price(Decimal::from(100))),
+            strategy_id: "cancel-strat".to_string(),
+            is_venue_ack: false,
+            timestamp_us: now,
+        })
+        .unwrap();
     engine
         .handle_execution_event(&ExecutionEvent::OrderAck {
             order_id: OrderId("ord-from-market".to_string()),

@@ -1,4 +1,5 @@
-//! In-place zero-copy [`LedgerView`] rebuild helpers for [`AccountLedger`].
+//! In-place zero-copy [`LedgerView`] and lightweight [`AccountView`] builders
+//! for [`AccountLedger`].
 
 use crate::ledger::AccountLedger;
 use crate::types::{LedgerOrder, LedgerOrderState};
@@ -9,8 +10,62 @@ use rust_decimal::Decimal;
 use std::collections::HashMap;
 
 impl AccountLedger {
-    /// Rebuilds the in-place zero-copy [`LedgerView`] deterministically after any state mutation.
-    pub(crate) fn rebuild_cached_view(&mut self) {
+    /// Builds a fresh [`AccountView`] from canonical account balances and non-zero positions
+    /// without materializing open orders or pending risk exposures.
+    pub fn build_account_view(&self) -> AccountView {
+        let mut account_positions = HashMap::with_capacity(self.positions.len());
+        for pos in self.positions.values() {
+            if pos.quantity == Decimal::ZERO {
+                continue;
+            }
+            account_positions.insert(
+                pos.symbol.clone(),
+                Position {
+                    symbol: pos.symbol.clone(),
+                    quantity: Quantity(pos.quantity),
+                    avg_price: Price(pos.vwap_price),
+                    unrealized_pnl: pos.unrealized_pnl,
+                    realized_pnl: pos.realized_pnl,
+                },
+            );
+        }
+        AccountView {
+            account_id: self.account.account_id.clone(),
+            tokenized_securities_attestations: self
+                .account
+                .tokenized_securities_attestations
+                .clone(),
+            asset_inventory: self.account.asset_inventory.clone(),
+            cash_balance: self.account.cash_balance,
+            positions: account_positions,
+            unrealized_pnl: self.account.unrealized_pnl,
+            realized_pnl: self.account.realized_pnl,
+            high_water_mark: self.account.high_water_mark,
+            drawdown_pct: self.account.drawdown_pct,
+            max_drawdown_pct: self.account.max_drawdown_pct,
+            session_start_us: self.account.session_start_us,
+        }
+    }
+
+    /// Builds active pending risk exposures directly from `active_order_clients` without
+    /// cloning `AccountView`, `LedgerOrderView`, or order lookup maps.
+    pub(crate) fn build_pending_risk_exposures(&self) -> Vec<PendingRiskExposure> {
+        let mut exposures = Vec::with_capacity(self.active_order_clients.len());
+        for client_id in &self.active_order_clients {
+            let Some(order) = self.orders.get(client_id) else {
+                continue;
+            };
+            if order.has_active_reservation() && order.remaining_qty.0 > Decimal::ZERO {
+                exposures.push(order_to_pending_exposure(order));
+            }
+        }
+        exposures
+    }
+
+    /// Materializes the canonical zero-copy [`LedgerView`] deterministically from
+    /// active/pinned orders and non-zero positions (O(active_orders + positions), never
+    /// scanning retained terminal orders).
+    pub(crate) fn build_view(&self) -> LedgerView {
         let mut positions: Vec<LedgerPositionView> = self
             .positions
             .values()
@@ -57,12 +112,21 @@ impl AccountLedger {
             session_start_us: self.account.session_start_us,
         };
 
-        let mut open_orders: Vec<LedgerOrderView> = self
-            .orders
-            .values()
-            .filter(|order| order.state.is_open())
-            .map(order_to_view)
-            .collect();
+        let mut open_orders: Vec<LedgerOrderView> =
+            Vec::with_capacity(self.active_order_clients.len());
+        let mut exposure_orders: Vec<&LedgerOrder> =
+            Vec::with_capacity(self.active_order_clients.len());
+        for client_id in &self.active_order_clients {
+            let Some(order) = self.orders.get(client_id) else {
+                continue;
+            };
+            if order.state.is_open() {
+                open_orders.push(order_to_view(order));
+            }
+            if order.has_active_reservation() && order.remaining_qty.0 > Decimal::ZERO {
+                exposure_orders.push(order);
+            }
+        }
         open_orders.sort_by(|a, b| {
             a.client_order_id.cmp(&b.client_order_id).then_with(|| {
                 a.order_id
@@ -81,11 +145,6 @@ impl AccountLedger {
             }
         }
 
-        let mut exposure_orders: Vec<&LedgerOrder> = self
-            .orders
-            .values()
-            .filter(|order| order.has_active_reservation() && order.remaining_qty.0 > Decimal::ZERO)
-            .collect();
         exposure_orders.sort_by(|a, b| {
             a.client_order_id.cmp(&b.client_order_id).then_with(|| {
                 a.order_id
@@ -96,25 +155,7 @@ impl AccountLedger {
         });
         let pending_risk_exposures: Vec<PendingRiskExposure> = exposure_orders
             .into_iter()
-            .map(|order| {
-                let risk_price = order.conservative_risk_price();
-                let notional = order
-                    .remaining_qty
-                    .0
-                    .checked_mul(risk_price.0)
-                    .unwrap_or(Decimal::MAX);
-                PendingRiskExposure {
-                    strategy_id: order.strategy_id.clone(),
-                    symbol: order.symbol.clone(),
-                    quantity: order.remaining_qty,
-                    asset_class: order.asset_class,
-                    product_type: order.product_type,
-                    notional,
-                    is_passive_post_only: order.reservation.is_passive_post_only,
-                    cancel_requested: order.state == LedgerOrderState::CancelPending,
-                    reduce_only: order.reduce_only,
-                }
-            })
+            .map(order_to_pending_exposure)
             .collect();
 
         let reconciliation = LedgerReconciliationView {
@@ -126,7 +167,7 @@ impl AccountLedger {
             exception_count: self.reconciliation.exceptions.len(),
         };
 
-        self.cached_view = LedgerView {
+        LedgerView {
             ledger_sequence: self.ledger_sequence,
             account,
             total_fees: self.account.total_fees,
@@ -137,21 +178,27 @@ impl AccountLedger {
             open_orders,
             pending_risk_exposures,
             reconciliation,
-        };
+        }
     }
+}
 
-    /// Refreshes only the reconciliation summary inside `cached_view` when an error
-    /// records a `ReconciliationException` without mutating balances, positions, or orders.
-    pub(crate) fn refresh_reconciliation_view_only(&mut self) {
-        self.cached_view.reconciliation = LedgerReconciliationView {
-            exchange_reconciled: self.reconciliation.exchange_reconciled,
-            mismatch_count: self.reconciliation.mismatch_count,
-            last_reconciled_at_us: self.reconciliation.last_reconciled_at_us,
-            recovery_required: self.reconciliation.recovery_required,
-            checkpoint_supplied: self.reconciliation.checkpoint_supplied,
-            exception_count: self.reconciliation.exceptions.len(),
-        };
-        self.dirty = true;
+pub(crate) fn order_to_pending_exposure(order: &LedgerOrder) -> PendingRiskExposure {
+    let risk_price = order.conservative_risk_price();
+    let notional = order
+        .remaining_qty
+        .0
+        .checked_mul(risk_price.0)
+        .unwrap_or(Decimal::MAX);
+    PendingRiskExposure {
+        strategy_id: order.strategy_id.clone(),
+        symbol: order.symbol.clone(),
+        quantity: order.remaining_qty,
+        asset_class: order.asset_class,
+        product_type: order.product_type,
+        notional,
+        is_passive_post_only: order.reservation.is_passive_post_only,
+        cancel_requested: order.state == LedgerOrderState::CancelPending,
+        reduce_only: order.reduce_only,
     }
 }
 

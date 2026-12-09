@@ -7,6 +7,7 @@ rust-version.workspace = true
 description = "單 writer 事件循環：Scheduler/Joiner/BarBuilder/Router"
 
 [dependencies]
+account_ledger = { package = "hft-account-ledger", path = "../../risk-control/account-ledger" }
 hft-core = { package = "hft-core", path = "../core", features = ["histogram"] }
 snapshot = { package = "hft-snapshot", path = "../snapshot" }
 rtrb = "0.4"
@@ -25,8 +26,6 @@ smallvec = { version = "1.15", features = ["serde"] }
 default = []
 
 [dev-dependencies]
-hft-oms-core = { path = "../../risk-control/oms-core" }
-hft-portfolio-core = { path = "../../risk-control/portfolio-core" }
 async-trait = "0.1"
 
 [lib]

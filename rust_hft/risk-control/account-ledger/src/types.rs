@@ -360,9 +360,34 @@ pub struct LedgerOrder {
     pub state_changed_at_us: Timestamp,
     pub rejection_reason: Option<String>,
     pub reservation: LedgerReservation,
+    /// `true` when admitted through [`crate::LedgerAction::SubmitOrder`] with an approved
+    /// reservation; `false` for externally observed or unapproved venue-modified orders.
+    #[serde(default = "default_true")]
+    pub has_approved_reservation: bool,
+    /// `true` when an externally observed venue order lacked a `client_order_id` and uses
+    /// an internal synthetic key rather than an exchange client identity.
+    #[serde(default)]
+    pub external_client_id_absent: bool,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 impl LedgerOrder {
+    /// Returns the venue-visible `client_order_id`, or `None` for external orders observed
+    /// without a client identity.
+    #[inline]
+    pub fn client_order_id_opt(&self) -> Option<&str> {
+        (!self.external_client_id_absent).then_some(self.client_order_id.as_str())
+    }
+
+    /// Returns `true` while this order is queued locally and not yet bound to a venue `OrderId`.
+    #[inline]
+    pub fn is_queued(&self) -> bool {
+        self.state == LedgerOrderState::PendingNew && self.order_id.is_none()
+    }
+
     /// Returns `true` while this order holds an active or readback-pinned risk reservation.
     #[inline]
     pub fn has_active_reservation(&self) -> bool {

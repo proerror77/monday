@@ -65,6 +65,11 @@ impl SystemRuntime {
         Arc::clone(&self.runtime_truth_reader)
     }
 
+    /// Lock-free canonical ledger snapshot reader backed by the engine's `AccountLedger`.
+    pub async fn ledger_reader(&self) -> Arc<dyn snapshot::SnapshotReader<engine::LedgerView>> {
+        self.engine.lock().await.ledger_reader()
+    }
+
     /// Attached simulated execution selectivity telemetry handles.
     pub fn selectivity_telemetry(&self) -> &[Arc<SimulatedExecutionTelemetry>] {
         &self.simulated_execution_telemetries

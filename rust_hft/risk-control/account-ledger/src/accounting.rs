@@ -4,10 +4,10 @@
 use crate::types::{
     LedgerAccount, LedgerError, LedgerInstrument, LedgerOrder, LedgerOrderState, LedgerPosition,
 };
-use hft_core::{Price, Quantity, RoundingMode, Side, Symbol, Timestamp};
+use hft_core::{Price, Quantity, RoundingMode, Side, Symbol, TimeInForce, Timestamp};
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Validated, precomputed fill mutation ready to commit atomically.
 pub(crate) struct PlannedFillUpdate {
@@ -24,23 +24,47 @@ pub(crate) struct PlannedFillUpdate {
     pub became_terminal: bool,
 }
 
+/// Parameters describing a candidate `reduce_only` order or modification.
+pub(crate) struct ReduceOnlyCheck<'a> {
+    pub symbol: &'a Symbol,
+    pub side: Side,
+    pub requested_qty: Decimal,
+    pub incoming_tif: TimeInForce,
+    pub exclude_client_order_id: Option<&'a str>,
+}
+
 /// Validates strict `reduce_only` closing preconditions against current non-zero inventory
 /// and all other active (open or readback-pinned) `reduce_only` reservations on `(symbol, side)`.
+///
+/// Non-resting `IOC` exits are permitted alongside another in-flight `IOC` retry or after a
+/// resting `GTC`/`PostOnly` exit has transitioned to a terminal state (`Canceled`/`Rejected`,
+/// even while `awaiting_final_readback` remains true) so stop-loss exits fire immediately after
+/// TP cancellation while the venue's native `reduce_only` flag and fill-time flip guard remain
+/// enforced. Resting `GTC`/`PostOnly` orders remain strictly gated by all active reservations.
 pub(crate) fn validate_reduce_only(
-    symbol: &Symbol,
-    side: Side,
-    requested_qty: Decimal,
+    check: ReduceOnlyCheck<'_>,
     positions: &HashMap<Symbol, LedgerPosition>,
     orders: &HashMap<String, LedgerOrder>,
-    exclude_client_order_id: Option<&str>,
+    active_order_clients: &HashSet<String>,
 ) -> Result<(), LedgerError> {
+    let ReduceOnlyCheck {
+        symbol,
+        side,
+        requested_qty,
+        incoming_tif,
+        exclude_client_order_id,
+    } = check;
     let position_qty = positions
         .get(symbol)
         .map(|pos| pos.quantity)
         .unwrap_or(Decimal::ZERO);
     let opposes_sign = (position_qty > Decimal::ZERO && side == Side::Sell)
         || (position_qty < Decimal::ZERO && side == Side::Buy);
-    if position_qty == Decimal::ZERO || !opposes_sign || requested_qty <= Decimal::ZERO {
+    if position_qty == Decimal::ZERO
+        || !opposes_sign
+        || requested_qty <= Decimal::ZERO
+        || requested_qty > position_qty.abs()
+    {
         return Err(LedgerError::ReduceOnlyRejected {
             symbol: symbol.clone(),
             side,
@@ -49,8 +73,16 @@ pub(crate) fn validate_reduce_only(
         });
     }
     let mut reserved_reduce_only_qty = Decimal::ZERO;
-    for order in orders.values() {
-        if exclude_client_order_id.is_some_and(|cid| cid == order.client_order_id) {
+    for client_id in active_order_clients {
+        if exclude_client_order_id.is_some_and(|cid| cid == client_id.as_str()) {
+            continue;
+        }
+        let Some(order) = orders.get(client_id) else {
+            continue;
+        };
+        if incoming_tif == TimeInForce::IOC
+            && (order.tif == TimeInForce::IOC || !order.state.is_open())
+        {
             continue;
         }
         if order.reduce_only
