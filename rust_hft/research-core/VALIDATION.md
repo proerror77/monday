@@ -8,7 +8,6 @@ Use targeted checks in the unified workspace (`rust_hft/Cargo.toml`):
 cargo test --manifest-path rust_hft/Cargo.toml -p hft-research-manifest --locked
 cargo test --manifest-path rust_hft/Cargo.toml -p hft-factor-dsl --locked
 cargo test --manifest-path rust_hft/Cargo.toml -p hft-cex-research-input --locked
-cargo test --manifest-path rust_hft/Cargo.toml -p hft-research-platform --features release-verification,publisher --locked
 cargo test --manifest-path rust_hft/Cargo.toml -p hft-live --no-default-features --test deployment_envelope --locked
 cargo check --manifest-path rust_hft/Cargo.toml -p hft-collector --locked
 ```

@@ -24,8 +24,6 @@ tracing = { workspace = true }
 libc = "0.2"
 rand = "0.8"
 zstd = "0.13"
-parquet = { version = "59.1", default-features = false, features = ["zstd"], optional = true }
-bytes = { version = "1", optional = true }
 
 [dev-dependencies]
 tempfile = "3.10"
@@ -33,7 +31,6 @@ tempfile = "3.10"
 [features]
 default = []
 json-simd = ["dep:simd-json"]
-columnar = ["dep:parquet", "dep:bytes"]
 
 [dependencies.simd-json]
 workspace = true

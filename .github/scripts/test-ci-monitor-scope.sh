@@ -28,7 +28,7 @@ abort 'scope performs verification instead of planning' if scope.fetch('steps').
 end
 prediction = YAML.safe_load(File.read("#{repo}/.github/workflows/ploy-ci.yml")).fetch('jobs')
 abort 'retired SQLx equivalence job remains in ploy-ci.yml' if prediction.key?('sqlx-cli-equivalence')
-%w[research-image-scope research-image-binaries research-image-smoke].each do |retired|
+%w[research-image-scope research-image-binaries research-image-smoke research-release-tools].each do |retired|
   abort "retired research image job remains in ploy-ci.yml: #{retired}" if prediction.key?(retired)
 end
 abort 'prediction-markets-gate lost expected job binding' unless prediction.fetch('prediction-markets-gate').to_s.include?('needs.image-smoke-scope.outputs.jobs')
@@ -68,14 +68,14 @@ for complete in false ''; do
   fi
   [[ ! -s $output ]]
 done
-ploy_needs='{"image-smoke-selector":{"result":"success"},"image-smoke-scope":{"result":"success"},"workflow-lint":{"result":"success"},"research-release-tools":{"result":"success"}}'
-printf '%s' "$ploy_needs" | bash "$script_dir/verify-ci-gate.sh" --job-prefix ploy --expected-jobs ',ploy/workflow-lint,ploy/research-release-tools,'
-for job in image-smoke-selector image-smoke-scope workflow-lint research-release-tools; do
+ploy_needs='{"image-smoke-selector":{"result":"success"},"image-smoke-scope":{"result":"success"},"workflow-lint":{"result":"success"},"safety-scans":{"result":"success"}}'
+printf '%s' "$ploy_needs" | bash "$script_dir/verify-ci-gate.sh" --job-prefix ploy --expected-jobs ',ploy/workflow-lint,ploy/safety-scans,'
+for job in image-smoke-selector image-smoke-scope workflow-lint safety-scans; do
   for result in skipped failure cancelled missing; do
     payload=$(jq -c --arg job "$job" --arg result "$result" \
       'if $result=="missing" then del(.[$job]) else .[$job].result=$result end' <<<"$ploy_needs")
     if [[ $result == missing && $job == *scope || $result == missing && $job == *selector ]]; then continue; fi
-    if printf '%s' "$payload" | bash "$script_dir/verify-ci-gate.sh" --job-prefix ploy --expected-jobs ',ploy/workflow-lint,ploy/research-release-tools,' >"$work/ploy-gate.out" 2>&1; then
+    if printf '%s' "$payload" | bash "$script_dir/verify-ci-gate.sh" --job-prefix ploy --expected-jobs ',ploy/workflow-lint,ploy/safety-scans,' >"$work/ploy-gate.out" 2>&1; then
       echo "ploy gate accepted $job=$result" >&2; exit 1
     fi
   done

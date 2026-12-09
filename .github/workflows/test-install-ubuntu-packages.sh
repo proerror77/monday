@@ -118,8 +118,8 @@ if grep -nF 'sudo apt-get update' "$ci_workflow" "$ploy_workflow"; then
   echo "host workflow still uses the ambient apt source list" >&2
   exit 1
 fi
-# The digest-pinned Debian release-tools builder installs from its container sources.
-[[ "$(grep -cE '^[[:space:]]+apt-get update$' "$ploy_workflow")" == 1 ]]
+# The retired release-tools container job is absent; ploy-ci runs no apt-get update.
+[[ "$(grep -cE '^[[:space:]]+apt-get update$' "$ploy_workflow" || true)" == 0 ]]
 grep -F 'install-ubuntu-packages.sh" clang mold protobuf-compiler' "$ci_workflow" >/dev/null
 grep -F 'install-ubuntu-packages.sh" shellcheck' "$ci_workflow" >/dev/null
 
