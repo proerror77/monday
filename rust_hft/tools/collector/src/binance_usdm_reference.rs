@@ -8,10 +8,9 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::binance_market_tape::MAX_SOURCE_LEAD_MS;
 use crate::binance_reference_common::{
     required_decimal, required_filter_decimal, required_string, required_u64,
-    validate_receive_clock, validate_source_clock_not_future, validate_symbol,
+    validate_receive_clock, validate_source_clock_not_future, validate_symbol, MAX_SOURCE_LEAD_MS,
 };
 pub use crate::binance_reference_common::{
     ReferenceClockValidator, ReferenceKind, ReferenceMarket,

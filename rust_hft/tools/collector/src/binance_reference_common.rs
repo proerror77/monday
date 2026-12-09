@@ -7,7 +7,9 @@ use anyhow::{bail, Context, Result};
 use rust_decimal::Decimal;
 use serde_json::Value;
 
-use crate::binance_market_tape::{MAX_SOURCE_DELAY_MS, MAX_SOURCE_LEAD_MS};
+pub const MAX_SOURCE_LEAD_MS: u64 = 1_000;
+pub const MAX_SOURCE_DELAY_MS: u64 = 30_000;
+pub const CEX_DERIVATIVES_MAX_GAP_NS: u64 = 90_000_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ReferenceKind {

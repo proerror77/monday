@@ -310,9 +310,6 @@ jobs:
             args+=(-p "$package")
           done
           "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" test "${args[@]}" --locked
-          if [[ ",$package_list," == *",hft-cex-research-input,"* ]]; then
-            "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" test -p hft-cex-research-input --locked --features feature-jsonl
-          fi
           clippy_args=()
           for package in "${packages[@]}"; do
             [[ ",${{ needs.scope.outputs.loop_packages }}," == *",$package,"* ]] || clippy_args+=(-p "$package")
@@ -335,8 +332,8 @@ jobs:
           "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" test -p hft-runtime --no-default-features --features adapter-binance-execution,adapter-binance-prediction-execution --lib system_builder::execution_registry::tests --locked
           "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" clippy -p hft-live --no-default-features --features binance-data,binance-prediction-data,polymarket-data --all-targets --locked --no-deps -- -D warnings
           "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" check -p hft-live --no-default-features --features binance-prediction --locked
-          "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" test -p hft-factor-dsl -p hft-research-manifest -p hft-governance-contracts -p hft-data-adapter-binance-prediction -p hft-execution-adapter-binance-prediction --locked
-          "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" clippy -p hft-factor-dsl -p hft-research-manifest -p hft-governance-contracts -p hft-data-adapter-binance-prediction -p hft-execution-adapter-binance-prediction --all-targets --locked --no-deps -- -D warnings
+          "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" test -p hft-factor-dsl -p hft-governance-contracts -p hft-data-adapter-binance-prediction -p hft-execution-adapter-binance-prediction --locked
+          "$GITHUB_WORKSPACE/rust_hft/scripts/cargo-scoped.sh" clippy -p hft-factor-dsl -p hft-governance-contracts -p hft-data-adapter-binance-prediction -p hft-execution-adapter-binance-prediction --all-targets --locked --no-deps -- -D warnings
 
       - name: Check JSON feature matrix
         id: json
@@ -483,6 +480,10 @@ jobs:
           test ! -e rust_hft/research-core/platform
           test ! -e rust_hft/research-core/worker-contracts
           test ! -e rust_hft/research-core/worker-io
+          test ! -e rust_hft/apps/backtest
+          test ! -e rust_hft/research-core/cex-input
+          test ! -e rust_hft/research-core/manifest
+          test ! -e rust_hft/data-pipelines/core
 
   rust_fast_gates:
     name: Rust Fast Gates
@@ -510,6 +511,10 @@ jobs:
           test ! -e rust_hft/market-core/binance-depth
           test ! -e rust_hft/tools/binance-md
           test ! -e rust_hft/tools/collector/src/bin/binance-lob-archiver.rs
+          test ! -e rust_hft/apps/backtest
+          test ! -e rust_hft/research-core/cex-input
+          test ! -e rust_hft/research-core/manifest
+          test ! -e rust_hft/data-pipelines/core
           test -f rust_hft/data-pipelines/adapters/adapter-polymarket/Cargo.toml
           test -f rust_hft/execution-gateway/adapters/adapter-polymarket/Cargo.toml
 

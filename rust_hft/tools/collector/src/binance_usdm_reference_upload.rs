@@ -626,7 +626,7 @@ mod tests {
         publish_reference_batch, ReferenceArtifactConfig,
     };
     use crate::binance_usdm_reference_collector::OFFICIAL_USDM_SOURCE_ORIGIN;
-    use data::binance_usdm_reference::{
+    use crate::binance_usdm_reference::{
         ActivePerpetualContract, CompleteReferenceBatch, MarkIndexFundingObservation,
         OpenInterestObservation, EXCHANGE_INFO_ENDPOINT, OPEN_INTEREST_ENDPOINT,
         PREMIUM_INDEX_ENDPOINT, REFERENCE_SCHEMA, SERVER_TIME_ENDPOINT,

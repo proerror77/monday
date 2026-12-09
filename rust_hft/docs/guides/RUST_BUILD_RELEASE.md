@@ -126,7 +126,6 @@ The Debian runtime layer contains CA certificates, `curl` for `/readiness`, and 
 倉庫根目錄 `.github/workflows/release-rust.yml` 會在 `v*` tag 或手動 dispatch 時發布核心二進制：
 
 - `hft-live`
-- `hft-backtest`
 
 每個平台產出一個 `tar.gz` 和一個 `.sha256`。發布 job 使用 `--locked`，所以 `Cargo.lock` 必須納入版本控制；這是 release 可復現的基本邊界。
 

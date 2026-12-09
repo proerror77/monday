@@ -337,7 +337,6 @@ jobs:
           for crate in \
             governance-contracts \
             research-core/factor-dsl \
-            research-core/manifest \
             data-pipelines/adapters/adapter-binance-prediction \
             execution-gateway/adapters/adapter-binance-prediction; do
             (cd "$crate" && cargo machete --with-metadata)
