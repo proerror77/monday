@@ -2034,9 +2034,9 @@ trade_through:
         engine.tick().unwrap();
 
         let first_open_ms = t0_ms - (WARMUP_BARS_REQUIRED as i64) * MINUTE_MS;
-        for step in 0..WARMUP_BARS_REQUIRED {
+        let historical_steps = WARMUP_BARS_REQUIRED - 1;
+        for step in 0..historical_steps {
             let open_ms = first_open_ms + (step as i64) * MINUTE_MS;
-            let local_recv = (step + 1 == WARMUP_BARS_REQUIRED).then_some(base_now_us);
             for sym in STRATEGY_B_36_SYMBOLS {
                 let (o, h, l, c) = if sym == "BTCUSDT" {
                     (
@@ -2054,11 +2054,48 @@ trade_through:
                     )
                 };
                 ingester
-                    .ingest(bar_event(sym, open_ms, o, h, l, c, local_recv))
+                    .ingest(bar_event(sym, open_ms, o, h, l, c, None))
                     .unwrap();
             }
             engine.tick().unwrap();
         }
+
+        // Refresh L1 book snapshots after historical warmup so paper execution always sees a fresh book.
+        let req_t_us = hft_core::now_micros();
+        for (idx, sym) in STRATEGY_B_36_SYMBOLS.iter().enumerate() {
+            let (bid, ask) = if *sym == "BTCUSDT" {
+                (Decimal::new(24995, 2), Decimal::new(25005, 2))
+            } else {
+                (Decimal::new(9995, 2), Decimal::new(10005, 2))
+            };
+            ingester
+                .ingest(snapshot_event(sym, bid, ask, 100 + idx as u64, req_t_us))
+                .unwrap();
+        }
+        engine.tick().unwrap();
+
+        let live_open_ms = first_open_ms + (historical_steps as i64) * MINUTE_MS;
+        for sym in STRATEGY_B_36_SYMBOLS {
+            let (o, h, l, c) = if sym == "BTCUSDT" {
+                (
+                    Decimal::from(250),
+                    Decimal::new(2505, 1),
+                    Decimal::new(2495, 1),
+                    Decimal::from(250),
+                )
+            } else {
+                (
+                    Decimal::from(100),
+                    Decimal::new(1005, 1),
+                    Decimal::new(995, 1),
+                    Decimal::from(100),
+                )
+            };
+            ingester
+                .ingest(bar_event(sym, live_open_ms, o, h, l, c, Some(req_t_us)))
+                .unwrap();
+        }
+        engine.tick().unwrap();
         let armed = drain_all_envelopes(&mut worker_queues);
         let btc_env = armed
             .iter()
@@ -2098,12 +2135,12 @@ trade_through:
             &make_qty_trade(
                 Decimal::from(244),
                 Decimal::new(1025, 2),
-                base_now_us + 260_000,
+                req_t_us + 260_000,
                 "clip-1",
             ),
             &view,
             t_place + StdDuration::from_millis(260),
-            base_now_us + 260_000,
+            req_t_us + 260_000,
         )
         .await
         .unwrap();
@@ -2118,12 +2155,12 @@ trade_through:
             &make_qty_trade(
                 Decimal::from(244),
                 Decimal::new(2050, 2),
-                base_now_us + 320_000,
+                req_t_us + 320_000,
                 "clip-2",
             ),
             &view,
             t_place + StdDuration::from_millis(320),
-            base_now_us + 320_000,
+            req_t_us + 320_000,
         )
         .await
         .unwrap();
