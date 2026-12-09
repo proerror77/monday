@@ -253,15 +253,24 @@ impl LedgerView {
     pub fn state_digest(&self) -> String {
         let mut hasher = Sha256::new();
         hasher.update(self.ledger_sequence.to_le_bytes());
+        update_opt_str(
+            &mut hasher,
+            self.account.account_id.as_ref().map(|id| id.0.as_str()),
+        );
         update_decimal(&mut hasher, self.account.cash_balance);
         update_decimal(&mut hasher, self.total_fees);
         update_decimal(&mut hasher, self.account.realized_pnl);
         update_decimal(&mut hasher, self.account.unrealized_pnl);
+        update_decimal(&mut hasher, self.account.high_water_mark);
+        update_f64(&mut hasher, self.account.drawdown_pct);
+        update_f64(&mut hasher, self.account.max_drawdown_pct);
+        hasher.update(self.account.session_start_us.to_le_bytes());
         hasher.update((self.positions.len() as u64).to_le_bytes());
         for pos in &self.positions {
             update_str(&mut hasher, pos.symbol.as_str());
             update_str(&mut hasher, &pos.venue_symbol);
             update_decimal(&mut hasher, pos.quantity);
+            update_opt_i64(&mut hasher, pos.lot_qty.map(LotQty::lots));
             update_decimal(&mut hasher, pos.vwap_price);
             update_decimal(&mut hasher, pos.realized_pnl);
             update_decimal(&mut hasher, pos.unrealized_pnl);
@@ -270,23 +279,54 @@ impl LedgerView {
         hasher.update((self.open_orders.len() as u64).to_le_bytes());
         for order in &self.open_orders {
             update_str(&mut hasher, &order.client_order_id);
-            update_str(
+            update_opt_str(&mut hasher, order.order_id.as_ref().map(|id| id.0.as_str()));
+            update_opt_str(&mut hasher, order.venue_order_id.as_deref());
+            update_str(&mut hasher, &order.strategy_id);
+            update_opt_str(
                 &mut hasher,
-                order.order_id.as_ref().map_or("", |id| id.0.as_str()),
+                order.account_id.as_ref().map(|id| id.0.as_str()),
             );
+            update_opt_u16(&mut hasher, order.venue.map(|v| v.0));
             update_str(&mut hasher, order.symbol.as_str());
+            hasher.update([
+                side_tag(order.side),
+                order_type_tag(order.order_type),
+                tif_tag(order.tif),
+                u8::from(order.reduce_only),
+                order.state as u8,
+                u8::from(order.is_passive_post_only),
+                u8::from(order.awaiting_final_readback),
+            ]);
+            update_opt_decimal(&mut hasher, order.limit_price.map(|p| p.0));
             update_decimal(&mut hasher, order.original_qty.0);
             update_decimal(&mut hasher, order.filled_qty.0);
             update_decimal(&mut hasher, order.remaining_qty.0);
-            hasher.update([order.state as u8, u8::from(order.reduce_only)]);
+            update_opt_decimal(&mut hasher, order.avg_fill_price.map(|p| p.0));
             hasher.update(order.revision.to_le_bytes());
+            hasher.update(order.state_changed_at_us.to_le_bytes());
+        }
+        hasher.update((self.pending_risk_exposures.len() as u64).to_le_bytes());
+        for exp in &self.pending_risk_exposures {
+            update_str(&mut hasher, &exp.strategy_id);
+            update_str(&mut hasher, exp.symbol.as_str());
+            update_decimal(&mut hasher, exp.quantity.0);
+            update_decimal(&mut hasher, exp.notional);
+            hasher.update([
+                exp.asset_class as u8,
+                exp.product_type as u8,
+                u8::from(exp.is_passive_post_only),
+                u8::from(exp.cancel_requested),
+                u8::from(exp.reduce_only),
+            ]);
         }
         hasher.update([
             u8::from(self.reconciliation.exchange_reconciled),
             u8::from(self.reconciliation.recovery_required),
+            u8::from(self.reconciliation.checkpoint_supplied),
         ]);
         hasher.update(self.reconciliation.mismatch_count.to_le_bytes());
         hasher.update(self.reconciliation.last_reconciled_at_us.to_le_bytes());
+        hasher.update((self.reconciliation.exception_count as u64).to_le_bytes());
         hex::encode(hasher.finalize())
     }
 }
@@ -296,6 +336,41 @@ fn update_str(hasher: &mut Sha256, value: &str) {
     hasher.update(value.as_bytes());
 }
 
+fn update_opt_str(hasher: &mut Sha256, value: Option<&str>) {
+    match value {
+        Some(s) => {
+            hasher.update([1u8]);
+            update_str(hasher, s);
+        }
+        None => hasher.update([0u8]),
+    }
+}
+
+fn update_opt_u16(hasher: &mut Sha256, value: Option<u16>) {
+    match value {
+        Some(v) => {
+            hasher.update([1u8]);
+            hasher.update(v.to_le_bytes());
+        }
+        None => hasher.update([0u8]),
+    }
+}
+
+fn update_opt_i64(hasher: &mut Sha256, value: Option<i64>) {
+    match value {
+        Some(v) => {
+            hasher.update([1u8]);
+            hasher.update(v.to_le_bytes());
+        }
+        None => hasher.update([0u8]),
+    }
+}
+
+fn update_f64(hasher: &mut Sha256, value: f64) {
+    let normalized = if value == 0.0 { 0.0 } else { value };
+    hasher.update(normalized.to_le_bytes());
+}
+
 fn update_decimal(hasher: &mut Sha256, value: Decimal) {
     let normalized = if value.is_zero() {
         Decimal::ZERO
@@ -303,6 +378,39 @@ fn update_decimal(hasher: &mut Sha256, value: Decimal) {
         value.normalize()
     };
     hasher.update(normalized.serialize());
+}
+
+fn update_opt_decimal(hasher: &mut Sha256, value: Option<Decimal>) {
+    match value {
+        Some(d) => {
+            hasher.update([1u8]);
+            update_decimal(hasher, d);
+        }
+        None => hasher.update([0u8]),
+    }
+}
+
+const fn side_tag(side: Side) -> u8 {
+    match side {
+        Side::Buy => 0,
+        Side::Sell => 1,
+    }
+}
+
+const fn order_type_tag(order_type: OrderType) -> u8 {
+    match order_type {
+        OrderType::Market => 0,
+        OrderType::Limit => 1,
+    }
+}
+
+const fn tif_tag(tif: TimeInForce) -> u8 {
+    match tif {
+        TimeInForce::GTC => 0,
+        TimeInForce::IOC => 1,
+        TimeInForce::FOK => 2,
+        TimeInForce::PostOnly => 3,
+    }
 }
 
 /// Pure in-process snapshot of fields needed by cold `AccountLedgerProjectionV1` builders.

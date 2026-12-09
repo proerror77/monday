@@ -55,62 +55,159 @@ pub(crate) fn validate_reduce_only(
     Ok(())
 }
 
-/// Computes total account equity using exact `Decimal` arithmetic:
-/// `cash_balance + sum(vwap_price * quantity + unrealized_pnl)`.
-pub(crate) fn account_equity(
-    cash_balance: Decimal,
-    positions: &HashMap<Symbol, LedgerPosition>,
-) -> Decimal {
-    let position_value: Decimal = positions
-        .values()
-        .map(|pos| pos.vwap_price * pos.quantity + pos.unrealized_pnl)
-        .sum();
-    cash_balance + position_value
+/// Validated, precomputed drawdown metrics ready to commit infallibly.
+pub(crate) struct PlannedDrawdown {
+    pub high_water_mark: Decimal,
+    pub drawdown_pct: f64,
+    pub max_drawdown_pct: f64,
 }
 
-/// Recomputes mark-to-market unrealized PnL for every open position and updates drawdown.
-pub(crate) fn recalculate_unrealized_pnl(
+/// Validated, precomputed mark-to-market PnL and drawdown ready to commit infallibly.
+pub(crate) struct PlannedMarkToMarket {
+    pub position_unrealized: Vec<(Symbol, Decimal)>,
+    pub total_unrealized: Decimal,
+    pub drawdown: PlannedDrawdown,
+}
+
+/// Optional pending overrides evaluated without mutating live ledger state.
+#[derive(Default)]
+pub(crate) struct MarkToMarketOverrides<'a> {
+    pub prices: Option<&'a HashMap<Symbol, Price>>,
+    pub single_price: Option<(&'a Symbol, Price)>,
+    pub single_position: Option<(&'a Symbol, Option<&'a LedgerPosition>)>,
+    pub cash_balance: Option<Decimal>,
+    pub high_water_mark: Option<Decimal>,
+    pub max_drawdown_pct: Option<f64>,
+}
+
+/// Computes mark-to-market unrealized PnL, total equity, and drawdown using strictly
+/// checked `Decimal` arithmetic BEFORE mutating any ledger state.
+pub(crate) fn plan_mark_to_market(
+    account: &LedgerAccount,
+    positions: &HashMap<Symbol, LedgerPosition>,
+    base_market_prices: &HashMap<Symbol, Price>,
+    overrides: MarkToMarketOverrides<'_>,
+) -> Result<PlannedMarkToMarket, LedgerError> {
+    let cash_balance = overrides.cash_balance.unwrap_or(account.cash_balance);
+    let base_hwm = overrides.high_water_mark.unwrap_or(account.high_water_mark);
+    let base_max_dd = overrides
+        .max_drawdown_pct
+        .unwrap_or(account.max_drawdown_pct);
+
+    let mut position_unrealized = Vec::with_capacity(positions.len() + 1);
+    let mut total_unrealized = Decimal::ZERO;
+    let mut equity = cash_balance;
+
+    let mut eval_position = |symbol: &Symbol, pos: &LedgerPosition| -> Result<(), LedgerError> {
+        let effective_mark = overrides
+            .single_price
+            .filter(|(s, _)| *s == symbol)
+            .map(|(_, p)| p)
+            .or_else(|| overrides.prices.and_then(|map| map.get(symbol).copied()))
+            .or_else(|| base_market_prices.get(symbol).copied());
+
+        let unrealized = if let Some(mark_price) = effective_mark {
+            let price_diff = mark_price
+                .0
+                .checked_sub(pos.vwap_price)
+                .ok_or(LedgerError::ArithmeticOverflow("mark price difference"))?;
+            price_diff
+                .checked_mul(pos.quantity)
+                .ok_or(LedgerError::ArithmeticOverflow("position unrealized pnl"))?
+        } else {
+            pos.unrealized_pnl
+        };
+
+        total_unrealized = total_unrealized
+            .checked_add(unrealized)
+            .ok_or(LedgerError::ArithmeticOverflow("total unrealized pnl"))?;
+        let cost_basis = pos
+            .vwap_price
+            .checked_mul(pos.quantity)
+            .ok_or(LedgerError::ArithmeticOverflow("position cost basis"))?;
+        let pos_value = cost_basis
+            .checked_add(unrealized)
+            .ok_or(LedgerError::ArithmeticOverflow("position equity value"))?;
+        equity = equity
+            .checked_add(pos_value)
+            .ok_or(LedgerError::ArithmeticOverflow("account equity"))?;
+        position_unrealized.push((symbol.clone(), unrealized));
+        Ok(())
+    };
+
+    for (symbol, pos) in positions {
+        if let Some((override_sym, _)) = overrides.single_position {
+            if symbol == override_sym {
+                continue;
+            }
+        }
+        eval_position(symbol, pos)?;
+    }
+    if let Some((override_sym, Some(override_pos))) = overrides.single_position {
+        eval_position(override_sym, override_pos)?;
+    }
+
+    let drawdown = compute_checked_drawdown(equity, base_hwm, base_max_dd)?;
+    Ok(PlannedMarkToMarket {
+        position_unrealized,
+        total_unrealized,
+        drawdown,
+    })
+}
+
+fn compute_checked_drawdown(
+    equity: Decimal,
+    current_hwm: Decimal,
+    current_max_dd: f64,
+) -> Result<PlannedDrawdown, LedgerError> {
+    let high_water_mark = if equity > current_hwm {
+        equity
+    } else {
+        current_hwm
+    };
+    let (drawdown_pct, max_drawdown_pct) = if high_water_mark > Decimal::ZERO {
+        let drawdown = high_water_mark
+            .checked_sub(equity)
+            .ok_or(LedgerError::ArithmeticOverflow("drawdown magnitude"))?
+            .max(Decimal::ZERO);
+        let ratio = drawdown
+            .checked_div(high_water_mark)
+            .ok_or(LedgerError::ArithmeticOverflow("drawdown ratio"))?;
+        let pct_dec = ratio
+            .checked_mul(Decimal::from(100))
+            .ok_or(LedgerError::ArithmeticOverflow("drawdown percentage"))?;
+        let dd_pct = pct_dec.to_f64().unwrap_or(0.0).max(0.0);
+        let max_dd = if dd_pct > current_max_dd {
+            dd_pct
+        } else {
+            current_max_dd
+        };
+        (dd_pct, max_dd)
+    } else {
+        (0.0, current_max_dd)
+    };
+    Ok(PlannedDrawdown {
+        high_water_mark,
+        drawdown_pct,
+        max_drawdown_pct,
+    })
+}
+
+/// Infallibly commits precomputed mark-to-market PnL and drawdown values.
+pub(crate) fn apply_planned_mark_to_market(
     account: &mut LedgerAccount,
     positions: &mut HashMap<Symbol, LedgerPosition>,
-    market_prices: &HashMap<Symbol, Price>,
+    planned: PlannedMarkToMarket,
 ) {
-    let mut total_unrealized = Decimal::ZERO;
-    for (symbol, position) in positions.iter_mut() {
-        if let Some(mark_price) = market_prices.get(symbol) {
-            let unrealized = (mark_price.0 - position.vwap_price) * position.quantity;
-            position.unrealized_pnl = unrealized;
-            total_unrealized += unrealized;
-        } else {
-            total_unrealized += position.unrealized_pnl;
+    for (symbol, unrealized) in planned.position_unrealized {
+        if let Some(pos) = positions.get_mut(&symbol) {
+            pos.unrealized_pnl = unrealized;
         }
     }
-    account.unrealized_pnl = total_unrealized;
-    update_drawdown_stats(account, positions);
-}
-
-/// Updates high-water mark and drawdown percentages using exact `Decimal` division
-/// followed by direct `Decimal::to_f64()` (zero string allocation).
-pub(crate) fn update_drawdown_stats(
-    account: &mut LedgerAccount,
-    positions: &HashMap<Symbol, LedgerPosition>,
-) {
-    let equity = account_equity(account.cash_balance, positions);
-    if equity > account.high_water_mark {
-        account.high_water_mark = equity;
-    }
-    if account.high_water_mark > Decimal::ZERO {
-        let drawdown = (account.high_water_mark - equity).max(Decimal::ZERO);
-        let dd_pct = ((drawdown / account.high_water_mark) * Decimal::from(100))
-            .to_f64()
-            .unwrap_or(0.0)
-            .max(0.0);
-        account.drawdown_pct = dd_pct;
-        if dd_pct > account.max_drawdown_pct {
-            account.max_drawdown_pct = dd_pct;
-        }
-    } else {
-        account.drawdown_pct = 0.0;
-    }
+    account.unrealized_pnl = planned.total_unrealized;
+    account.high_water_mark = planned.drawdown.high_water_mark;
+    account.drawdown_pct = planned.drawdown.drawdown_pct;
+    account.max_drawdown_pct = planned.drawdown.max_drawdown_pct;
 }
 
 /// Precomputes and validates every arithmetic step of `ApplyFill` before mutating ledger state.

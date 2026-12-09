@@ -4,7 +4,7 @@
 //! orders and positions against exchange truth, records reconciliation exceptions,
 //! and releases `awaiting_final_readback` orders proven absent from exchange open orders.
 
-use crate::accounting::{recalculate_unrealized_pnl, update_drawdown_stats};
+use crate::accounting::{apply_planned_mark_to_market, plan_mark_to_market, MarkToMarketOverrides};
 use crate::action::{LedgerTransition, LedgerTransitionKind};
 use crate::ledger::AccountLedger;
 use crate::types::{LedgerError, LedgerOrderState, LedgerPosition};
@@ -69,32 +69,45 @@ impl AccountLedger {
             }
 
             if order.state.is_open() {
-                if order.state == LedgerOrderState::PendingNew && order.order_id.is_none() {
-                    if matched.is_none() {
-                        mismatch_count = mismatch_count.saturating_add(1);
-                        new_exceptions.push(ReconciliationException {
-                            order_id: None,
-                            reason: format!(
-                                "reconcile: queued PendingNew intent '{client_id}' lacks exchange binding"
-                            ),
-                            event: None,
-                        });
-                    }
+                if order.state == LedgerOrderState::PendingNew
+                    && order.order_id.is_none()
+                    && matched.is_none()
+                {
+                    mismatch_count = mismatch_count.saturating_add(1);
+                    new_exceptions.push(ReconciliationException {
+                        order_id: None,
+                        reason: format!(
+                            "reconcile: queued PendingNew intent '{client_id}' lacks exchange binding"
+                        ),
+                        event: None,
+                    });
                     continue;
                 }
 
                 match matched {
                     Some(ex_order) => {
-                        if ex_order.filled_quantity != order.filled_qty
+                        if ex_order.symbol != order.symbol
+                            || ex_order.side != order.side
+                            || ex_order.order_type != order.order_type
+                            || ex_order.price != order.limit_price
+                            || ex_order.filled_quantity != order.filled_qty
                             || ex_order.original_quantity != order.original_qty
                         {
                             mismatch_count = mismatch_count.saturating_add(1);
                             new_exceptions.push(ReconciliationException {
                                 order_id: Some(ex_order.order_id.clone()),
                                 reason: format!(
-                                    "reconcile: order quantity mismatch (local filled={}, orig={}; exchange filled={}, orig={})",
+                                    "reconcile: order parameter mismatch (local symbol={}, side={:?}, type={:?}, price={:?}, filled={}, orig={}; exchange symbol={}, side={:?}, type={:?}, price={:?}, filled={}, orig={})",
+                                    order.symbol,
+                                    order.side,
+                                    order.order_type,
+                                    order.limit_price,
                                     order.filled_qty.0,
                                     order.original_qty.0,
+                                    ex_order.symbol,
+                                    ex_order.side,
+                                    ex_order.order_type,
+                                    ex_order.price,
                                     ex_order.filled_quantity.0,
                                     ex_order.original_quantity.0,
                                 ),
@@ -205,6 +218,42 @@ impl AccountLedger {
             }
         }
 
+        // Precompute checked mark-to-market and drawdown BEFORE committing any mutation.
+        let planned_readback = if let Some(readback) = input.exchange_account_readback {
+            let synced_positions = self.build_readback_positions(&readback, input.reconciled_at_us);
+            let hwm = self.account.high_water_mark.max(readback.high_water_mark);
+            let max_dd = self.account.max_drawdown_pct.max(readback.max_drawdown_pct);
+            let planned_mtm = plan_mark_to_market(
+                &self.account,
+                &synced_positions,
+                &self.market_prices,
+                MarkToMarketOverrides {
+                    cash_balance: Some(readback.cash_balance),
+                    high_water_mark: Some(hwm),
+                    max_drawdown_pct: Some(max_dd),
+                    ..MarkToMarketOverrides::default()
+                },
+            )?;
+            Some(PlannedReconcileBalance::Readback {
+                readback: Box::new(readback),
+                synced_positions,
+                planned_mtm,
+            })
+        } else if let Some(cash) = input.exchange_cash_balance {
+            let planned_mtm = plan_mark_to_market(
+                &self.account,
+                &self.positions,
+                &self.market_prices,
+                MarkToMarketOverrides {
+                    cash_balance: Some(cash),
+                    ..MarkToMarketOverrides::default()
+                },
+            )?;
+            Some(PlannedReconcileBalance::CashOnly { cash, planned_mtm })
+        } else {
+            None
+        };
+
         // Commit all validated reconciliation updates atomically.
         let released_readback_count = release_clients.len();
         for client_id in &release_clients {
@@ -213,11 +262,31 @@ impl AccountLedger {
             }
         }
 
-        if let Some(readback) = input.exchange_account_readback {
-            self.apply_account_readback(readback, input.reconciled_at_us);
-        } else if let Some(cash) = input.exchange_cash_balance {
-            self.account.cash_balance = cash;
-            update_drawdown_stats(&mut self.account, &self.positions);
+        match planned_readback {
+            Some(PlannedReconcileBalance::Readback {
+                readback,
+                synced_positions,
+                planned_mtm,
+            }) => {
+                if self.account.account_id.is_none() {
+                    self.account.account_id = readback.account_id;
+                }
+                self.account.cash_balance = readback.cash_balance;
+                self.account.asset_inventory = readback.asset_inventory;
+                self.account.tokenized_securities_attestations =
+                    readback.tokenized_securities_attestations;
+                if readback.session_start_us != 0 {
+                    self.account.session_start_us = readback.session_start_us;
+                }
+                self.account.realized_pnl = readback.realized_pnl;
+                self.positions = synced_positions;
+                apply_planned_mark_to_market(&mut self.account, &mut self.positions, planned_mtm);
+            }
+            Some(PlannedReconcileBalance::CashOnly { cash, planned_mtm }) => {
+                self.account.cash_balance = cash;
+                apply_planned_mark_to_market(&mut self.account, &mut self.positions, planned_mtm);
+            }
+            None => {}
         }
 
         let exchange_reconciled = mismatch_count == 0;
@@ -306,43 +375,30 @@ impl AccountLedger {
         Ok(())
     }
 
-    fn apply_account_readback(&mut self, readback: AccountView, reconciled_at_us: Timestamp) {
-        if self.account.account_id.is_none() {
-            self.account.account_id = readback.account_id;
-        }
-        self.account.cash_balance = readback.cash_balance;
-        self.account.asset_inventory = readback.asset_inventory;
-        self.account.tokenized_securities_attestations = readback.tokenized_securities_attestations;
-        if readback.session_start_us != 0 {
-            self.account.session_start_us = readback.session_start_us;
-        }
-        self.account.realized_pnl = readback.realized_pnl;
-        if readback.high_water_mark > self.account.high_water_mark {
-            self.account.high_water_mark = readback.high_water_mark;
-        }
-        if readback.max_drawdown_pct > self.account.max_drawdown_pct {
-            self.account.max_drawdown_pct = readback.max_drawdown_pct;
-        }
-
+    fn build_readback_positions(
+        &self,
+        readback: &AccountView,
+        reconciled_at_us: Timestamp,
+    ) -> HashMap<Symbol, LedgerPosition> {
         let mut synced_positions = HashMap::new();
-        for (symbol, pos) in readback.positions {
+        for (symbol, pos) in &readback.positions {
             if pos.quantity.0 == Decimal::ZERO {
                 continue;
             }
             let venue_symbol = self
                 .instruments
-                .get(&symbol)
+                .get(symbol)
                 .map(|inst| inst.venue_symbol.clone())
                 .unwrap_or_else(|| symbol.as_str().to_string());
             let lot_qty = self
                 .instruments
-                .get(&symbol)
+                .get(symbol)
                 .and_then(|inst| inst.precision.as_ref())
                 .and_then(|prec| prec.quantize_qty(pos.quantity.0, RoundingMode::Exact).ok());
             synced_positions.insert(
                 symbol.clone(),
                 LedgerPosition {
-                    symbol,
+                    symbol: symbol.clone(),
                     venue_symbol,
                     quantity: pos.quantity.0,
                     lot_qty,
@@ -353,9 +409,20 @@ impl AccountLedger {
                 },
             );
         }
-        self.positions = synced_positions;
-        recalculate_unrealized_pnl(&mut self.account, &mut self.positions, &self.market_prices);
+        synced_positions
     }
+}
+
+enum PlannedReconcileBalance {
+    Readback {
+        readback: Box<AccountView>,
+        synced_positions: HashMap<Symbol, LedgerPosition>,
+        planned_mtm: crate::accounting::PlannedMarkToMarket,
+    },
+    CashOnly {
+        cash: Decimal,
+        planned_mtm: crate::accounting::PlannedMarkToMarket,
+    },
 }
 
 fn validate_exchange_orders(orders: &[OpenOrder]) -> Result<(), LedgerError> {

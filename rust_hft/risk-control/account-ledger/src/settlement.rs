@@ -1,7 +1,9 @@
 //! Fill, fee, and mark-price settlement handlers (`ApplyFill`, `ApplyFee`, `MarkPrices`)
 //! for [`AccountLedger`].
 
-use crate::accounting::{plan_fill_update, recalculate_unrealized_pnl, update_drawdown_stats};
+use crate::accounting::{
+    apply_planned_mark_to_market, plan_fill_update, plan_mark_to_market, MarkToMarketOverrides,
+};
 use crate::action::{LedgerTransition, LedgerTransitionKind};
 use crate::ledger::AccountLedger;
 use crate::types::LedgerError;
@@ -67,6 +69,18 @@ impl AccountLedger {
         };
 
         let symbol = order.symbol.clone();
+        let planned_mtm = plan_mark_to_market(
+            &self.account,
+            &self.positions,
+            &self.market_prices,
+            MarkToMarketOverrides {
+                single_price: Some((&symbol, price)),
+                single_position: Some((&symbol, planned.new_position.as_ref())),
+                cash_balance: Some(planned.new_cash_balance),
+                ..MarkToMarketOverrides::default()
+            },
+        )?;
+
         self.journal
             .processed_fill_ids
             .entry(order_id.clone())
@@ -104,7 +118,7 @@ impl AccountLedger {
         self.account.cash_balance = planned.new_cash_balance;
         self.account.realized_pnl = planned.new_account_realized_pnl;
         self.market_prices.insert(symbol, price);
-        recalculate_unrealized_pnl(&mut self.account, &mut self.positions, &self.market_prices);
+        apply_planned_mark_to_market(&mut self.account, &mut self.positions, planned_mtm);
 
         self.ledger_sequence = next_seq;
         self.rebuild_cached_view();
@@ -166,6 +180,15 @@ impl AccountLedger {
             .total_fees
             .checked_add(amount)
             .ok_or(LedgerError::ArithmeticOverflow("total fees"))?;
+        let planned_mtm = plan_mark_to_market(
+            &self.account,
+            &self.positions,
+            &self.market_prices,
+            MarkToMarketOverrides {
+                cash_balance: Some(new_cash),
+                ..MarkToMarketOverrides::default()
+            },
+        )?;
 
         self.journal
             .processed_fee_ids
@@ -177,7 +200,7 @@ impl AccountLedger {
         self.account.cash_balance = new_cash;
         self.account.realized_pnl = new_realized;
         self.account.total_fees = new_total_fees;
-        update_drawdown_stats(&mut self.account, &self.positions);
+        apply_planned_mark_to_market(&mut self.account, &mut self.positions, planned_mtm);
 
         self.ledger_sequence = next_seq;
         self.rebuild_cached_view();
@@ -209,6 +232,15 @@ impl AccountLedger {
                 });
             }
         }
+        let planned_mtm = plan_mark_to_market(
+            &self.account,
+            &self.positions,
+            &self.market_prices,
+            MarkToMarketOverrides {
+                prices: Some(&prices),
+                ..MarkToMarketOverrides::default()
+            },
+        )?;
         let updated_symbols = prices.len();
         for (symbol, price) in prices {
             self.market_prices.insert(symbol.clone(), price);
@@ -216,7 +248,7 @@ impl AccountLedger {
                 pos.updated_at_us = timestamp_us;
             }
         }
-        recalculate_unrealized_pnl(&mut self.account, &mut self.positions, &self.market_prices);
+        apply_planned_mark_to_market(&mut self.account, &mut self.positions, planned_mtm);
 
         self.ledger_sequence = next_seq;
         self.rebuild_cached_view();

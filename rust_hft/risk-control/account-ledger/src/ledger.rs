@@ -155,6 +155,30 @@ impl AccountLedger {
             .orders
             .get_mut(&client_id)
             .ok_or_else(|| LedgerError::UnknownOrderId(order_id.0.clone()))?;
+        if let Some(existing) = &order.reservation.notional_contract {
+            if existing.limit_price == limit_price
+                && existing.approved_quantity == order.original_qty
+                && order.filled_qty.0 == Decimal::ZERO
+                && existing.filled_notional == Decimal::ZERO
+            {
+                return Ok(());
+            }
+            return Err(LedgerError::InvalidOrderIntent(
+                "notional fill contract already registered for this order",
+            ));
+        }
+        if !order.state.is_open() {
+            return Err(LedgerError::InvalidStateTransition {
+                order_id: order_id.0.clone(),
+                from: order.state,
+                action: "register_notional_fill_contract",
+            });
+        }
+        if order.filled_qty.0 > Decimal::ZERO {
+            return Err(LedgerError::InvalidOrderIntent(
+                "cannot register notional fill contract on a partially filled order",
+            ));
+        }
         if order.side != Side::Buy || order.reduce_only {
             return Err(LedgerError::InvalidOrderIntent(
                 "notional fill contract is only valid for non-reduce BUY orders",
