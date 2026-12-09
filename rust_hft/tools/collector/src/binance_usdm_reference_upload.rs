@@ -3,7 +3,7 @@
 use crate::binance_usdm_reference_artifact::{
     verify_reference_artifact, PublishedReferenceArtifact,
 };
-use crate::lob_archiver::{command_status_with_timeout, sha256_file};
+use crate::archive_io::{command_status_with_timeout, sha256_file};
 use crate::polymarket_upload::{
     atomic_json, ensure_canonical_directory, read_status, utc_now, ExclusiveTempDir,
 };

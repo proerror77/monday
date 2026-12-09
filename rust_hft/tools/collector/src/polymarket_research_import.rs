@@ -1,4 +1,4 @@
-use crate::lob_archiver::command_status_with_timeout;
+use crate::archive_io::command_status_with_timeout;
 use crate::polymarket_upload::{
     ensure_canonical_directory, scan_tape, validate_canonical_trade, validate_market_settlement,
     TRADE_COMPLETION_KIND,
@@ -954,7 +954,7 @@ pub fn validate_research_segments(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lob_archiver::sha256_file;
+    use crate::archive_io::sha256_file;
     use crate::polymarket_upload::{derived_trade_record_id, trade_record_ids_sha256};
     use serde_json::json;
     use std::collections::BTreeSet;
