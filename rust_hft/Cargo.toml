@@ -29,6 +29,7 @@ members = [
   "market-core/runtime",
   "market-core/snapshot",
   "research-core/factor-dsl",
+  "risk-control/account-ledger",
   "risk-control/oms-core",
   "risk-control/portfolio-core",
   "risk-control/risk",
@@ -90,6 +91,7 @@ async-trait = "0.1"
 rust_decimal = { version = "1.33", features = ["serde"] }
 clap = { version = "4.0", features = ["derive"] }
 flate2 = "1.1"
+hft-account-ledger = { path = "risk-control/account-ledger" }
 
 [profile.dev]
 # Fast compile profile for local development.

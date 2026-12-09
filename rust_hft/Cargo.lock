@@ -2326,6 +2326,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "hft-account-ledger"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "hft-core",
+ "hft-ports",
+ "hft-snapshot",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.18",
+ "tracing",
+]
+
+[[package]]
 name = "hft-collector"
 version = "0.2.0"
 dependencies = [
@@ -2712,8 +2728,11 @@ dependencies = [
  "ed25519-dalek 3.0.0",
  "flate2",
  "hex",
+ "hft-account-ledger",
+ "hft-core",
  "hft-factor-dsl",
  "hft-model-runtime",
+ "hft-ports",
  "rust_decimal",
  "serde",
  "serde_json",

@@ -188,6 +188,7 @@ if jq -e '.packages[] | select(.dependencies[]?.name == "hft-foundry-seam")' "$w
   echo 'hft-foundry-seam must remain strictly leaf-only with zero workspace dependents (ADR-0005)' >&2; exit 1
 fi
 for hotpath_pkg in \
+  hft-account-ledger \
   hft-engine \
   hft-runtime \
   hft-risk \
@@ -203,6 +204,11 @@ for hotpath_pkg in \
     echo "live hot-path crate $hotpath_pkg must never depend on hft-foundry-seam (ADR-0005)" >&2; exit 1
   fi
 done
+# W3-PR2 / ADR-0005 / §7.3: hft-account-ledger must stay 100% pure in-process with zero Foundry,
+# governance contracts, HTTP, async runtime, DB, chrono, prometheus, or parquet dependencies.
+if grep -E '^(hft-(foundry-seam|governance-contracts|collector|research-[a-z-]+|execution-adapter-[a-z-]+) |reqwest |tokio |sqlx-|axum |clickhouse |redis |chrono |prometheus |parquet |arrow-[a-z0-9-]+ |duckdb |libduckdb-sys )' "$work/hotpath-hft-account-ledger.tree"; then
+  echo 'hft-account-ledger must remain 100% pure in-process without Foundry, governance contracts, HTTP, async, DB, chrono, prometheus, or parquet dependencies (ADR-0005)' >&2; exit 1
+fi
 cargo tree --manifest-path "$manifest" -p hft-foundry-seam \
   --locked --edges normal --prefix none >"$work/foundry-seam.tree"
 if grep -E '^(hft-(live|engine|runtime|execution|execution-adapter-[a-z-]+) |alpha-(domain|engine|harness|store|onnx-evaluator) |burn(-[a-z-]+)? )' "$work/foundry-seam.tree"; then
