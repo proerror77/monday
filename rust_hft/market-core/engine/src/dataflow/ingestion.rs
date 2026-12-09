@@ -21,17 +21,6 @@ const STALE_WARN_INTERVAL_US: u64 = 500_000; // 0.5 秒
 const LATENCY_HISTOGRAM_MAX_US: u64 = 60_000_000; // 60 秒上限，覆蓋慢速環境
 const LATENCY_HISTOGRAM_SIGFIGS: u8 = 3;
 
-#[cfg(feature = "metrics")]
-fn record_stale_metrics(metrics: &infra_metrics::MetricsRegistry, delay_us: u64) {
-    metrics.inc_events_stale();
-    metrics.record_staleness(delay_us as f64 / 1000.0);
-}
-
-#[cfg(feature = "metrics")]
-fn record_ingestion_metric(metrics: &infra_metrics::MetricsRegistry, delay_us: u64) {
-    metrics.record_ingestion_latency(delay_us as f64);
-}
-
 /// 事件攝取配置
 #[derive(Debug, Clone)]
 pub struct IngestionConfig {
@@ -274,8 +263,6 @@ impl EventIngester {
 
         if let Some(delay) = Self::event_latency_us(&event) {
             self.metrics.record_latency(delay);
-            #[cfg(feature = "metrics")]
-            record_ingestion_metric(infra_metrics::MetricsRegistry::global(), delay);
         }
 
         // Compatibility timestamp only controls ordering/staleness; it is not latency evidence.
@@ -292,8 +279,6 @@ impl EventIngester {
                         .events_stale
                         .fetch_add(1, Ordering::Relaxed);
                 }
-                #[cfg(feature = "metrics")]
-                record_stale_metrics(infra_metrics::MetricsRegistry::global(), delay);
                 // Hot path: already throttled via record_stale_warn; trace only for deep diagnostics.
                 if let Some(suppressed) =
                     self.metrics.record_stale_warn(now, STALE_WARN_INTERVAL_US)
@@ -386,8 +371,6 @@ impl EventIngester {
                                 .events_dropped
                                 .fetch_add(1, Ordering::Relaxed);
                         }
-                        #[cfg(feature = "metrics")]
-                        infra_metrics::MetricsRegistry::global().inc_events_dropped();
                         // Hot path: Backpressure is tracked via metrics, use debug! for diagnostics
                         debug!(
                             "Ring buffer 滿載 ({:.1}% 利用率)，丟棄新事件",
@@ -404,8 +387,6 @@ impl EventIngester {
                                 .events_dropped
                                 .fetch_add(1, Ordering::Relaxed);
                         }
-                        #[cfg(feature = "metrics")]
-                        infra_metrics::MetricsRegistry::global().inc_events_dropped();
                         debug!(
                             "Ring buffer 滿載 ({:.1}% 利用率)，LastWins 回退為 DropNew",
                             current_utilization * 100.0
@@ -457,8 +438,6 @@ impl EventIngester {
         let received_at = current_timestamp_us();
         if let Some(delay) = Self::event_latency_us(&tracked_event.event) {
             self.metrics.record_latency(delay);
-            #[cfg(feature = "metrics")]
-            record_ingestion_metric(infra_metrics::MetricsRegistry::global(), delay);
         }
         let event_ts = self.extract_timestamp(&tracked_event.event);
         if let Some(timestamp) = event_ts {
@@ -799,26 +778,68 @@ mod tests {
         assert_eq!(ingester.metrics().events_stale, 1);
     }
 
-    #[cfg(feature = "metrics")]
     #[test]
     fn stale_metrics_do_not_mix_staleness_into_ingestion_latency() {
-        let metrics = infra_metrics::MetricsRegistry::isolated();
+        let config = IngestionConfig {
+            stale_threshold_us: 1_000,
+            ..Default::default()
+        };
+        let (mut ingester, _consumer) = EventIngester::new(config);
+        let telemetry = Arc::new(EngineTelemetry::new(current_timestamp_us()));
+        ingester.set_telemetry(Arc::clone(&telemetry));
 
-        record_stale_metrics(&metrics, 10_000);
+        let stale_snapshot = MarketSnapshot {
+            symbol: Symbol::new("BTCUSDT"),
+            timestamp: 0,
+            bids: vec![],
+            asks: vec![],
+            sequence: 1,
+            source_venue: None,
+            timestamps: Default::default(),
+            provider_identity: None,
+        };
 
-        assert_eq!(metrics.events_stale.get(), 1);
-        assert_eq!(metrics.latency_ingestion.get_sample_count(), 0);
+        assert!(ingester
+            .ingest(MarketEvent::Snapshot(stale_snapshot))
+            .is_ok());
+
+        assert_eq!(ingester.metrics().events_stale, 1);
+        assert_eq!(telemetry.counters.events_stale.load(Ordering::Relaxed), 1);
+        assert_eq!(ingester.metrics().latency_histogram().len(), 0);
+        assert_eq!(ingester.metrics().recent_latency_micros, None);
     }
 
-    #[cfg(feature = "metrics")]
     #[test]
     fn ingestion_metric_exports_each_real_sample_once() {
-        let metrics = infra_metrics::MetricsRegistry::isolated();
+        let (mut ingester, _consumer) = EventIngester::new(IngestionConfig::default());
+        let telemetry = Arc::new(EngineTelemetry::new(current_timestamp_us()));
+        ingester.set_telemetry(Arc::clone(&telemetry));
 
-        record_ingestion_metric(&metrics, 100);
+        let snapshot = MarketSnapshot {
+            symbol: Symbol::new("BTCUSDT"),
+            timestamp: current_timestamp_us(),
+            bids: vec![],
+            asks: vec![],
+            sequence: 1,
+            source_venue: None,
+            timestamps: MarketDataTimestamps {
+                exchange_event: Some(ExchangeEventTimestamp::new(900)),
+                exchange_trade: None,
+                local_receive: Some(LocalReceiveTimestamp::new(1_000)),
+            },
+            provider_identity: None,
+        };
 
-        assert_eq!(metrics.latency_ingestion.get_sample_count(), 1);
-        assert_eq!(metrics.latency_ingestion.get_sample_sum(), 100.0);
+        assert!(ingester.ingest(MarketEvent::Snapshot(snapshot)).is_ok());
+
+        assert_eq!(
+            telemetry.counters.events_received.load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(telemetry.counters.events_stale.load(Ordering::Relaxed), 0);
+        assert_eq!(ingester.metrics().latency_histogram().len(), 1);
+        assert_eq!(ingester.metrics().recent_latency_micros, Some(100));
+        assert!((ingester.metrics().average_latency().unwrap() - 100.0).abs() < 1.0);
     }
 
     #[test]

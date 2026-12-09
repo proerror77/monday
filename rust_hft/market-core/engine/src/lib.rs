@@ -1160,52 +1160,6 @@ impl Engine {
         self.broadcasters.market_event_tx.subscribe()
     }
 
-    /// 同步引擎 gauges 到 Prometheus（可選）。
-    ///
-    /// 延遲 histogram 在各階段產生樣本時直接記錄；rolling summary 不能還原原始分布。
-    #[cfg(feature = "metrics")]
-    pub fn sync_metrics_to_prometheus(&self) {
-        self.sync_metrics_to_registry(infra_metrics::MetricsRegistry::global());
-    }
-
-    #[cfg(feature = "metrics")]
-    fn sync_metrics_to_registry(&self, metrics: &infra_metrics::MetricsRegistry) {
-        let runtime_truth = self.runtime_truth_snapshots.load();
-        let export = infra_metrics::EngineStatisticsExport {
-            cycle_count: self.stats.cycle_count,
-            execution_events_processed: self.stats.execution_events_processed,
-            orders_submitted: self.stats.orders_submitted,
-            orders_ack: self.stats.orders_ack,
-            orders_filled: self.stats.orders_filled,
-            orders_rejected: self.stats.orders_rejected,
-            orders_canceled: self.stats.orders_canceled,
-            runtime_truth_observed_at_us: runtime_truth.observed_at_us,
-            reconciliation_complete: runtime_truth.reconciliation_complete,
-            reconciliation_healthy: runtime_truth.reconciliation_healthy,
-            risk_halted: matches!(
-                self.stats.trading_mode,
-                TradingMode::Paused | TradingMode::Emergency
-            ),
-            data_integrity_gaps: self.stats.data_integrity_gaps,
-        };
-        metrics.update_engine_statistics(&export);
-    }
-
-    #[cfg(feature = "metrics")]
-    fn record_end_to_end_latency_sample(
-        latency_monitor: &LatencyMonitor,
-        metrics: &infra_metrics::MetricsRegistry,
-        latency_us: u64,
-    ) {
-        latency_monitor.record_latency(LatencyStage::EndToEnd, latency_us);
-        metrics.record_end_to_end_latency(latency_us as f64);
-    }
-
-    #[cfg(not(feature = "metrics"))]
-    pub fn sync_metrics_to_prometheus(&self) {
-        // No-op when metrics disabled
-    }
-
     /// 註冊事件消費者 (對應一個 market adapter)
     pub fn register_event_consumer(&mut self, mut consumer: EventConsumer) {
         // 为消费者设置引擎唤醒通知器
@@ -1836,11 +1790,6 @@ impl Engine {
                         self.latency_monitor
                             .record_latency(LatencyStage::Aggregation, aggregation_latency);
 
-                        // 記錄聚合延遲到 Prometheus
-                        #[cfg(feature = "metrics")]
-                        infra_metrics::MetricsRegistry::global()
-                            .record_aggregation_latency(aggregation_latency as f64);
-
                         // 如果此輸入有新事件產生，觸發快照發佈
                         event_count > 0
                     }
@@ -1925,9 +1874,8 @@ impl Engine {
             self.telemetry.note_activity(tick_now);
         }
 
-        // 定期同步引擎 gauges 到 Prometheus（每 100 個 tick 或有活動時）
+        // 定期觸發延遲監控報告（每 100 個 tick 或有活動時）
         if self.stats.cycle_count.is_multiple_of(100) || total_events > 0 || exec_processed > 0 {
-            self.sync_metrics_to_prometheus();
             self.latency_monitor.report_if_due();
         }
 
@@ -2053,13 +2001,6 @@ impl Engine {
             .counters
             .snapshot_version
             .store(self.aggregation_engine.snapshot_version, Ordering::Relaxed);
-        // P3: 指標 - 快照翻轉與版本
-        #[cfg(feature = "metrics")]
-        {
-            infra_metrics::MetricsRegistry::global().inc_snapshot_flips();
-            infra_metrics::MetricsRegistry::global()
-                .update_snapshot_version(self.aggregation_engine.snapshot_version);
-        }
 
         // 标记快照已发布，清除变更标记
         self.aggregation_engine.mark_snapshot_published();
@@ -2314,8 +2255,6 @@ impl Engine {
                     price: requested_price.map(|p| p.0.to_string()),
                 });
             }
-            #[cfg(feature = "metrics")]
-            infra_metrics::MetricsRegistry::global().inc_orders_submitted();
             self.order_submit_ts.insert(order_id.clone(), *timestamp);
             debug!(
                 order_id = %order_id.0,
@@ -2604,11 +2543,6 @@ impl Engine {
                     .order_submit_ts
                     .get(order_id)
                     .map(|start_ts| timestamp.saturating_sub(*start_ts));
-                #[cfg(feature = "metrics")]
-                if let Some(lat_us) = ack_latency_us {
-                    infra_metrics::MetricsRegistry::global()
-                        .record_order_ack_latency(lat_us as f64);
-                }
                 if let Some(tx) = &mut self.telemetry_event_tx {
                     tx.try_push(TelemetryEventRecord::OrderAck {
                         timestamp_us: *timestamp,
@@ -2629,25 +2563,15 @@ impl Engine {
                     .counters
                     .orders_filled
                     .fetch_add(1, Ordering::Relaxed);
-                #[cfg(feature = "metrics")]
-                infra_metrics::MetricsRegistry::global().inc_orders_filled();
                 let fill_latency_us = self
                     .order_submit_ts
                     .get(order_id)
                     .map(|start_ts| timestamp.saturating_sub(*start_ts));
-                #[cfg(feature = "metrics")]
-                if let Some(lat_us) = fill_latency_us {
-                    infra_metrics::MetricsRegistry::global()
-                        .record_order_fill_latency(lat_us as f64);
-                }
                 let end_to_end_latency_us = self
                     .recent_market_event_timestamp
                     .map(|market_ts| timestamp.saturating_sub(market_ts));
                 if let Some(e2e_us) = end_to_end_latency_us {
                     let end_to_end_latency = e2e_us as f64;
-                    #[cfg(feature = "metrics")]
-                    infra_metrics::MetricsRegistry::global()
-                        .record_end_to_end_latency(end_to_end_latency);
                     debug!(
                         "訂單 {} 端到端延遲: {:.2}μs",
                         order_id.0, end_to_end_latency
@@ -2675,8 +2599,6 @@ impl Engine {
                     .counters
                     .orders_rejected
                     .fetch_add(1, Ordering::Relaxed);
-                #[cfg(feature = "metrics")]
-                infra_metrics::MetricsRegistry::global().inc_orders_rejected();
                 if let Some(tx) = &mut self.telemetry_event_tx {
                     tx.try_push(TelemetryEventRecord::OrderReject {
                         timestamp_us: *timestamp,
@@ -3019,11 +2941,6 @@ impl Engine {
             self.latency_monitor
                 .record_latency(LatencyStage::Strategy, strategy_latency);
 
-            // 記錄策略延遲到 Prometheus
-            #[cfg(feature = "metrics")]
-            infra_metrics::MetricsRegistry::global()
-                .record_strategy_latency(strategy_latency as f64);
-
             // Risk must see an executable reference price for every market intent. Arrival-cost
             // evidence also covers IOC orders without replacing their protection limit.
             let current_market = self.market_snapshots.load();
@@ -3119,8 +3036,6 @@ impl Engine {
                 event_tracker.record_stage(LatencyStage::Risk);
                 self.latency_monitor
                     .record_latency(LatencyStage::Risk, risk_latency);
-                #[cfg(feature = "metrics")]
-                infra_metrics::MetricsRegistry::global().record_risk_latency(risk_latency as f64);
                 (reviewed, Some(completed_at))
             } else {
                 (intents_work_buf, None) // 沒有風控則全部通過（移動所有權）
@@ -3231,8 +3146,6 @@ impl Engine {
                         .counters
                         .intents_dropped
                         .fetch_add(dropped as u64, Ordering::Relaxed);
-                    #[cfg(feature = "metrics")]
-                    infra_metrics::MetricsRegistry::global().add_intents_dropped(dropped as u64);
                 }
             } else {
                 intents_to_send.clear();
@@ -3265,21 +3178,9 @@ impl Engine {
             event_tracker.record_stage(LatencyStage::EndToEnd);
             if capture_boundary.is_receive_latency_cohort() {
                 let end_to_end_latency = now_micros().saturating_sub(received_at);
-                #[cfg(feature = "metrics")]
-                Self::record_end_to_end_latency_sample(
-                    &self.latency_monitor,
-                    infra_metrics::MetricsRegistry::global(),
-                    end_to_end_latency,
-                );
-                #[cfg(not(feature = "metrics"))]
                 self.latency_monitor
                     .record_latency(LatencyStage::EndToEnd, end_to_end_latency);
             }
-
-            // 記錄執行延遲到 Prometheus
-            #[cfg(feature = "metrics")]
-            infra_metrics::MetricsRegistry::global()
-                .record_execution_latency(execution_latency as f64);
         }
 
         events_to_process.clear();
@@ -3962,43 +3863,38 @@ mod tests {
         assert_eq!(builder.trade_count, 2);
     }
 
-    #[cfg(feature = "metrics")]
     #[test]
     fn production_recording_and_sync_preserve_real_end_to_end_samples() {
         let engine = Engine::new(EngineConfig::default());
-        let metrics = infra_metrics::MetricsRegistry::isolated();
+        let monitor = engine.latency_monitor_arc();
 
         for sample in [1_u64, 1, 1_000] {
-            Engine::record_end_to_end_latency_sample(&engine.latency_monitor, &metrics, sample);
+            monitor.record_latency(LatencyStage::EndToEnd, sample);
         }
-        engine.sync_metrics_to_registry(&metrics);
 
-        assert_eq!(metrics.latency_end_to_end.get_sample_count(), 3);
-        assert_eq!(metrics.latency_end_to_end.get_sample_sum(), 1_002.0);
-        let family = metrics
-            .registry
-            .gather()
-            .into_iter()
-            .find(|family| family.name() == "hft_latency_end_to_end_microseconds")
-            .unwrap();
-        let histogram = family.metric[0].histogram.as_ref().unwrap();
-        assert_eq!(
-            histogram
-                .bucket
-                .iter()
-                .find(|bucket| bucket.upper_bound() == 2.0)
-                .unwrap()
-                .cumulative_count(),
-            2
+        // Reading EngineTelemetry lock-free snapshot must not disturb raw latency samples.
+        let snapshot = engine.telemetry().snapshot();
+        assert_eq!(snapshot.counters.cycle_count, 0);
+
+        let stats = monitor
+            .get_stage_stats(LatencyStage::EndToEnd)
+            .expect("end-to-end latency samples recorded");
+        assert_eq!(stats.count, 3);
+        assert_eq!(stats.min_micros, 1);
+        assert!(
+            stats.p50_micros <= 2,
+            "p50 should reflect raw median, got {}",
+            stats.p50_micros
         );
-        assert_eq!(
-            histogram
-                .bucket
-                .iter()
-                .find(|bucket| bucket.upper_bound() == 1_000.0)
-                .unwrap()
-                .cumulative_count(),
-            3
+        assert!(
+            stats.p99_micros >= 999,
+            "p99 should reflect raw 1000us tail sample, got {}",
+            stats.p99_micros
+        );
+        assert!(
+            (stats.mean_micros - 334.0).abs() < 1.0,
+            "mean should match (1 + 1 + 1000) / 3, got {}",
+            stats.mean_micros
         );
     }
 

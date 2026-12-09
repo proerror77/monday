@@ -100,6 +100,21 @@ fi
 if grep -Eq '^name = "(hft-binance-depth|hft-binance-md)"$' "$root/rust_hft/Cargo.lock"; then
   echo 'retired hft-binance-depth or hft-binance-md package must not appear in rust_hft/Cargo.lock (W1-PR2)' >&2; exit 1
 fi
+# Prometheus metrics crate and orphaned Prometheus/Grafana artifacts are retired (W2-PR2).
+for retired_prometheus_path in \
+  rust_hft/infra-services/core/metrics \
+  rust_hft/config/prometheus_alerts.yaml \
+  rust_hft/deployment/docker/prometheus; do
+  if [[ -e "$root/$retired_prometheus_path" ]]; then
+    echo "retired Prometheus or hft-infra-metrics path must not exist (W2-PR2): $retired_prometheus_path" >&2; exit 1
+  fi
+done
+if jq -e '.packages[] | select(.name == "hft-infra-metrics")' "$work/metadata.json" >/dev/null; then
+  echo 'retired hft-infra-metrics package must not appear in workspace metadata (W2-PR2)' >&2; exit 1
+fi
+if grep -Eq '^name = "(prometheus|protobuf|protobuf-support|hft-infra-metrics)"$' "$root/rust_hft/Cargo.lock"; then
+  echo 'retired prometheus, protobuf, or hft-infra-metrics package must not appear in rust_hft/Cargo.lock (W2-PR2)' >&2; exit 1
+fi
 MONDAY_CARGO_DRY_RUN=1 "$root/rust_hft/scripts/cargo-scoped.sh" check \
   -p hft-data -p hft-cex-research-input -p hft-live --locked >"$work/plan.jsonl"
 jq -se 'length==1 and all(.[]; index("--locked")!=null) and

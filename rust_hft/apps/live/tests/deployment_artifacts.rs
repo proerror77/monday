@@ -24,8 +24,6 @@ use hft_live::deployment_envelope::{
 use runtime::SystemBuilder;
 
 const TRADING_DOCKERFILE: &str = include_str!("../../../deployment/docker/Dockerfile.trading");
-const TRADING_PROMETHEUS: &str =
-    include_str!("../../../deployment/docker/prometheus/prometheus.yml");
 const TRADING_COMPOSE: &str = include_str!("../../../deployment/docker/docker-compose.yml");
 
 fn assert_text_contract(label: &str, content: &str, required: &[&str], forbidden: &[&str]) {
@@ -456,13 +454,12 @@ fn docker_artifacts_enforce_the_live_runtime_contract() {
         "rust_hft/deployment/docker/docker-compose.yml",
         TRADING_COMPOSE,
         &["19090:9090"],
-        &["command: [\"hft-live\"", "command: [\"hft-paper\""],
-    );
-    assert_text_contract(
-        "rust_hft/deployment/docker/prometheus/prometheus.yml",
-        TRADING_PROMETHEUS,
-        &["trader:9090"],
-        &["trader:8080"],
+        &[
+            "command: [\"hft-live\"",
+            "command: [\"hft-paper\"",
+            "prom/prometheus",
+            "grafana/grafana",
+        ],
     );
 
     let compose_required = [

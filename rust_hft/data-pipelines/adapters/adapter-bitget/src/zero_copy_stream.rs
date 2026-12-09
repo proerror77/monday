@@ -18,9 +18,6 @@ use tracing::{debug, error, info, trace, warn};
 #[cfg(feature = "json-simd")]
 use simd_json::prelude::{ValueAsArray, ValueAsScalar, ValueObjectAccess};
 
-#[cfg(feature = "metrics")]
-use infra_metrics::MetricsRegistry;
-
 use hft_core::*;
 use integration::ws::{MessageHandler, ReconnectingWsClient, WsClientConfig};
 use ports::*;
@@ -355,9 +352,6 @@ impl MessageHandler for ZeroCopyMessageHandler {
 
         let parse_latency = metrics.parsed_at_us.saturating_sub(metrics.received_at_us);
         trace!("零拷貝解析完成，耗時 {}μs", parse_latency);
-
-        #[cfg(feature = "metrics")]
-        MetricsRegistry::global().record_parsing_latency(parse_latency as f64);
 
         // 檢查消息類型
         if let Some(arg) = value.get("arg") {

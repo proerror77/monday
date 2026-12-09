@@ -32,13 +32,12 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = "0.9"
 thiserror = { workspace = true }
-infra-metrics = { package = "hft-infra-metrics", path = "../../infra-services/core/metrics", features = ["http-server"], optional = true }
 risk = { package = "hft-risk", path = "../../risk-control/risk" }
 hft-grpc-server = { path = "../../infra-services/core/grpc-server", optional = true }
 anyhow = "1"
 
 [features]
-default = ["bybit-data", "binance-data", "gbdt-wick-strategy", "metrics", "simd"]
+default = ["bybit-data", "binance-data", "gbdt-wick-strategy", "simd"]
 
 # Prediction-market accounting projection (opt-in; automatically enabled by
 # polymarket*, binance-prediction*, and probability-reversal-strategy)
@@ -76,13 +75,8 @@ all-strategies = [
 # 基礎設施 (轉發到 runtime)
 clickhouse = ["runtime/clickhouse"]
 redis = ["runtime/redis"]
-metrics = [
-  "runtime/metrics",
-  "dep:infra-metrics",
-  "infra-metrics/http-server"
-]
 grpc = ["dep:hft-grpc-server"]
-full-infra = ["clickhouse", "redis", "metrics", "grpc"]
+full-infra = ["clickhouse", "redis", "grpc"]
 
 # SIMD 優化 (生產環境應默認啟用)
 simd = ["runtime/json-simd"]

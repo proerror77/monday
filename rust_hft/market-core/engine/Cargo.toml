@@ -17,15 +17,12 @@ tokio = { workspace = true, features = ["time", "sync", "rt", "macros"] }
 futures = { workspace = true }
 rust_decimal = { version = "1.33", features = ["serde"] }
 ports = { package = "hft-ports", path = "../ports" }
-infra-metrics = { package = "hft-infra-metrics", path = "../../infra-services/core/metrics", optional = true }
 rustc-hash = "1.1"
 hdrhistogram = "7"
 smallvec = { version = "1.15", features = ["serde"] }
 
 [features]
 default = []
-# 指標收集開關：顯式開啟才連帶引入 infra-metrics 依賴
-metrics = ["dep:infra-metrics"]
 
 [dev-dependencies]
 hft-oms-core = { path = "../../risk-control/oms-core" }

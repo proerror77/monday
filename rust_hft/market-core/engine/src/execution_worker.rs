@@ -1130,8 +1130,6 @@ impl ExecutionWorker {
                 self.latency_monitor
                     .record_latency(LatencyStage::EndToEnd, end_to_end);
             }
-            #[cfg(feature = "metrics")]
-            Self::record_submission_timeline_metrics(*timeline);
 
             match attempt.outcome {
                 Ok(order_id) => {
@@ -1417,24 +1415,6 @@ impl ExecutionWorker {
         )
     }
 
-    #[cfg(feature = "metrics")]
-    fn record_submission_timeline_metrics(timeline: ExecutionTimeline) {
-        let spans = timeline.spans();
-        let metrics = infra_metrics::MetricsRegistry::global();
-        if let Some(value) = spans.intent_to_risk_us {
-            metrics.record_execution_intent_to_risk(value as f64);
-        }
-        if let Some(value) = spans.risk_to_write_us {
-            metrics.record_execution_risk_to_write(value as f64);
-        }
-        if let Some(value) = spans.userspace_write_us {
-            metrics.record_execution_userspace_write(value as f64);
-        }
-        if let Some(value) = spans.write_to_response_us {
-            metrics.record_execution_write_to_response(value as f64);
-        }
-    }
-
     fn capture_private_timing(
         &mut self,
         client_idx: usize,
@@ -1472,25 +1452,6 @@ impl ExecutionWorker {
             }
             timeline.apply_private(*kind, *received_mono_us);
             let spans = timeline.spans();
-            #[cfg(feature = "metrics")]
-            match kind {
-                ports::PrivateOrderEventKind::Ack => {
-                    if let Some(value) = timeline.spans().write_to_private_ack_us {
-                        infra_metrics::MetricsRegistry::global()
-                            .record_execution_write_to_private_ack(value as f64);
-                    }
-                }
-                ports::PrivateOrderEventKind::Report => {
-                    if let Some(value) = spans.write_to_private_report_us {
-                        infra_metrics::MetricsRegistry::global()
-                            .record_execution_write_to_private_report(value as f64);
-                    }
-                    if let Some(value) = spans.intent_to_private_report_us {
-                        infra_metrics::MetricsRegistry::global()
-                            .record_execution_intent_to_private_report(value as f64);
-                    }
-                }
-            }
             return (
                 true,
                 Some(ExecutionEvent::OrderLifecycleTiming {
@@ -2908,13 +2869,6 @@ impl ExecutionWorker {
                         .counters
                         .reconcile_errors
                         .fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            #[cfg(feature = "metrics")]
-            {
-                infra_metrics::MetricsRegistry::global().inc_reconcile_runs();
-                if open_orders.is_err() {
-                    infra_metrics::MetricsRegistry::global().inc_reconcile_errors();
                 }
             }
 

@@ -293,6 +293,17 @@ for path in "${paths[@]}"; do
       select_job ploy/safety-scans
       continue
       ;;
+    rust_hft/infra-services/core/metrics/*)
+      if git -C "$repo_root" ls-files --error-unmatch -- "$path" >/dev/null 2>&1; then
+        printf 'retired Prometheus metrics crate path remains tracked: %s\n' "$path" >&2
+        exit 2
+      fi
+      select_job ci/research-foundation
+      select_job ci/ci-contracts
+      [[ $event == pull_request ]] && select_job ploy/commit-hygiene
+      select_job ploy/safety-scans
+      continue
+      ;;
     .dockerignore)
       select_job ci/deployment-artifacts
       continue
@@ -739,7 +750,7 @@ for path in "${paths[@]}"; do
     rust_hft/research-core/prepared-market-io/*|rust_hft/research-core/agent-contracts/*|\
     rust_hft/research-core/platform/*|rust_hft/research-core/worker-contracts/*|rust_hft/research-core/worker-io/*|\
     rust_hft/data-pipelines/cex-preparation/*|\
-    rust_hft/market-core/binance-depth/*|rust_hft/tools/binance-md/*|\
+    rust_hft/market-core/binance-depth/*|rust_hft/tools/binance-md/*|rust_hft/infra-services/core/metrics/*|\
     rust_hft/rust-toolchain*|rust_hft/.cargo/*|\
     rust_hft/AGENTS.md|rust_hft/*/AGENTS.md|rust_hft/CLAUDE.md|rust_hft/*/CLAUDE.md)
       continue

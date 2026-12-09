@@ -22,7 +22,6 @@ members = [
   "execution-gateway/execution",
   "governance-contracts",
   "infra-services/core/grpc-server",
-  "infra-services/core/metrics",
   "infra-services/core/secrets",
   "market-core/core",
   "market-core/engine",
@@ -88,7 +87,6 @@ serde_json = "1.0"
 simd-json = "0.14"
 clickhouse = "0.14"
 redis = "1.0"
-prometheus = "0.14"
 tracing = "0.1"
 tracing-subscriber = "0.3"
 chrono = { version = "0.4", features = ["serde"] }
