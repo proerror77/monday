@@ -7,10 +7,12 @@
 //! - flip 策略控制快照發佈頻率
 
 use super::ring_buffer::{spsc_ring_buffer, SpscConsumer, SpscProducer};
+use crate::telemetry::EngineTelemetry;
 use hdrhistogram::Histogram;
 use hft_core::{now_micros, HftError, LatencyStage, LatencyTracker};
 use ports::{MarketEvent, TrackedMarketEvent, TradeStreamMode};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tokio::sync::Notify;
 use tracing::{debug, error, trace};
@@ -219,6 +221,7 @@ pub struct EventIngester {
     /// 引擎喚醒通知器（可選）：成功入隊時喚醒引擎
     engine_notify: Option<Arc<Notify>>,
     queue_space_notify: Arc<Notify>,
+    telemetry: Option<Arc<EngineTelemetry>>,
 }
 
 impl EventIngester {
@@ -232,6 +235,7 @@ impl EventIngester {
             metrics: IngestionMetrics::default(),
             engine_notify: None,
             queue_space_notify: Arc::clone(&queue_space_notify),
+            telemetry: None,
         };
 
         let event_consumer = EventConsumer::new(consumer, config, queue_space_notify);
@@ -242,6 +246,11 @@ impl EventIngester {
     /// 設置引擎喚醒通知器（成功入隊時喚醒）
     pub fn set_engine_notify(&mut self, notify: Arc<Notify>) {
         self.engine_notify = Some(notify);
+    }
+
+    /// Attach lock-free engine telemetry counters for hot-path ingestion increments.
+    pub fn set_telemetry(&mut self, telemetry: Arc<EngineTelemetry>) {
+        self.telemetry = Some(telemetry);
     }
 
     /// 攝取單個事件，應用背壓與陳舊度策略
@@ -256,6 +265,12 @@ impl EventIngester {
     ) -> Result<(), HftError> {
         let _ingestion_start = now_micros();
         self.metrics.events_received += 1;
+        if let Some(telemetry) = &self.telemetry {
+            telemetry
+                .counters
+                .events_received
+                .fetch_add(1, Ordering::Relaxed);
+        }
 
         if let Some(delay) = Self::event_latency_us(&event) {
             self.metrics.record_latency(delay);
@@ -271,6 +286,12 @@ impl EventIngester {
 
             if delay > self.config.stale_threshold_us {
                 self.metrics.events_stale += 1;
+                if let Some(telemetry) = &self.telemetry {
+                    telemetry
+                        .counters
+                        .events_stale
+                        .fetch_add(1, Ordering::Relaxed);
+                }
                 #[cfg(feature = "metrics")]
                 record_stale_metrics(infra_metrics::MetricsRegistry::global(), delay);
                 // Hot path: already throttled via record_stale_warn; trace only for deep diagnostics.
@@ -359,6 +380,12 @@ impl EventIngester {
                 match effective_policy {
                     BackpressurePolicy::DropNew => {
                         self.metrics.events_dropped += 1;
+                        if let Some(telemetry) = &self.telemetry {
+                            telemetry
+                                .counters
+                                .events_dropped
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
                         #[cfg(feature = "metrics")]
                         infra_metrics::MetricsRegistry::global().inc_events_dropped();
                         // Hot path: Backpressure is tracked via metrics, use debug! for diagnostics
@@ -371,6 +398,12 @@ impl EventIngester {
                     BackpressurePolicy::LastWins => {
                         // 安全起見：SPSC 實作不支持在 producer 側前移 tail，改為 DropNew
                         self.metrics.events_dropped += 1;
+                        if let Some(telemetry) = &self.telemetry {
+                            telemetry
+                                .counters
+                                .events_dropped
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
                         #[cfg(feature = "metrics")]
                         infra_metrics::MetricsRegistry::global().inc_events_dropped();
                         debug!(
@@ -415,6 +448,12 @@ impl EventIngester {
         mut tracked_event: TrackedMarketEvent,
     ) -> Result<(), HftError> {
         self.metrics.events_received += 1;
+        if let Some(telemetry) = &self.telemetry {
+            telemetry
+                .counters
+                .events_received
+                .fetch_add(1, Ordering::Relaxed);
+        }
         let received_at = current_timestamp_us();
         if let Some(delay) = Self::event_latency_us(&tracked_event.event) {
             self.metrics.record_latency(delay);
@@ -426,6 +465,12 @@ impl EventIngester {
             let delay = received_at.saturating_sub(timestamp);
             if delay > self.config.stale_threshold_us {
                 self.metrics.events_stale += 1;
+                if let Some(telemetry) = &self.telemetry {
+                    telemetry
+                        .counters
+                        .events_stale
+                        .fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
 
@@ -982,5 +1027,45 @@ mod tests {
             .tracker
             .get_measurement(LatencyStage::Ingestion)
             .is_some());
+    }
+
+    #[test]
+    fn ingester_updates_lockfree_engine_telemetry_counters() {
+        let telemetry = Arc::new(EngineTelemetry::new(current_timestamp_us()));
+        let config = IngestionConfig {
+            queue_capacity: 2,
+            stale_threshold_us: 1_000,
+            backpressure_policy: BackpressurePolicy::DropNew,
+            ..Default::default()
+        };
+        let (mut ingester, _consumer) = EventIngester::new(config);
+        ingester.set_telemetry(Arc::clone(&telemetry));
+
+        let make_snapshot = |ts: u64, seq: u64| {
+            MarketEvent::Snapshot(MarketSnapshot {
+                symbol: Symbol::new("BTCUSDT"),
+                timestamp: ts,
+                bids: vec![],
+                asks: vec![],
+                sequence: seq,
+                source_venue: None,
+                timestamps: Default::default(),
+                provider_identity: None,
+            })
+        };
+
+        let now = current_timestamp_us();
+        // `spsc_ring_buffer(2)` reserves one sentinel slot (usable capacity = 1):
+        // seq 1 enqueues, seq 2 & seq 3 drop, seq 4 is rejected as stale.
+        ingester.ingest(make_snapshot(now, 1)).unwrap();
+        ingester.ingest(make_snapshot(now, 2)).unwrap();
+        ingester.ingest(make_snapshot(now, 3)).unwrap();
+        ingester.ingest(make_snapshot(0, 4)).unwrap();
+
+        let snap = telemetry.counters.snapshot();
+        assert_eq!(snap.events_received, 4);
+        assert_eq!(snap.events_dropped, 2);
+        assert_eq!(snap.events_dropped, ingester.metrics().events_dropped);
+        assert_eq!(snap.events_stale, 1);
     }
 }

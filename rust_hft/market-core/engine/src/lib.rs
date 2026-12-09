@@ -15,6 +15,7 @@ pub mod execution_worker;
 pub mod latency_monitor;
 pub mod rate_budget;
 mod risk_reservations;
+pub mod telemetry;
 
 use aggregation::{AggregationEngine, MarketView, TopNSnapshot};
 use dataflow::{EventConsumer, IngestionConfig};
@@ -31,8 +32,10 @@ use ports::{
 };
 use rust_decimal::Decimal;
 use rustc_hash::FxHashMap;
+use serde::{Deserialize, Serialize};
 use snapshot::SnapshotContainer;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tokio::sync::broadcast;
 use tokio::sync::Notify;
@@ -49,9 +52,16 @@ pub use execution_worker::{
     spawn_execution_worker, ExecutionWorker, ExecutionWorkerBuilder, ExecutionWorkerConfig,
 };
 pub use risk_reservations::RiskReservationCheckpoint;
+pub use telemetry::{
+    create_telemetry_event_ring, EngineTelemetry, EngineTelemetrySnapshot, HotAtomicCounters,
+    HotCountersSnapshot, ReadinessDetail, SelectivityCountersAtomic, SelectivityCountersSnapshot,
+    TelemetryEventConsumer, TelemetryEventProducer, TelemetryEventRecord,
+    DEFAULT_TELEMETRY_EVENT_RING_CAPACITY,
+};
 
 /// 交易狀態模式（由 Sentinel 控制）
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TradingMode {
     /// 正常交易
     #[default]
@@ -317,7 +327,11 @@ pub struct Engine {
     /// 最近處理的市場事件時間戳（用於端到端延遲計算）
     recent_market_event_timestamp: Option<u64>,
     /// 延遲監控器 - 統一收集所有階段延遲
-    latency_monitor: LatencyMonitor,
+    latency_monitor: Arc<LatencyMonitor>,
+    /// Lock-free atomic telemetry surface shared with cold readers.
+    telemetry: Arc<EngineTelemetry>,
+    /// Optional wait-free SPSC producer for structured cold execution telemetry records.
+    telemetry_event_tx: Option<TelemetryEventProducer>,
     /// 事件廣播器
     broadcasters: EventBroadcasters,
     /// 策略到場所的映射（用於單場策略事件過濾）
@@ -338,6 +352,13 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(config: EngineConfig) -> Self {
+        Self::new_with_selectivity(config, Arc::new(SelectivityCountersAtomic::default()))
+    }
+
+    pub fn new_with_selectivity(
+        config: EngineConfig,
+        selectivity: Arc<SelectivityCountersAtomic>,
+    ) -> Self {
         // 創建初始空的市場視圖
         let initial_market_view = MarketView {
             orderbooks: FxHashMap::default(),
@@ -349,7 +370,12 @@ impl Engine {
         // 創建初始空的帳戶視圖
         let initial_account_view = AccountView::default();
 
-        let latency_monitor = LatencyMonitor::new(config.latency_monitor.clone());
+        let start_time_us = now_micros();
+        let latency_monitor = Arc::new(LatencyMonitor::new(config.latency_monitor.clone()));
+        let telemetry = Arc::new(EngineTelemetry::with_selectivity(
+            start_time_us,
+            selectivity,
+        ));
         let aggregation_engine = AggregationEngine::with_config(
             config.top_n.max(1),
             config.ingestion.stale_threshold_us,
@@ -396,7 +422,7 @@ impl Engine {
                 snapshot_publish_failed: 0,
                 data_integrity_gaps: 0,
                 trading_mode: TradingMode::Normal,
-                start_time_us: now_micros(),
+                start_time_us,
             },
             pending_market_events: Vec::new(),
             strategy_clock_quantum_us: None,
@@ -412,6 +438,8 @@ impl Engine {
             reconciliation_halt: false,
             recent_market_event_timestamp: None,
             latency_monitor,
+            telemetry,
+            telemetry_event_tx: None,
             broadcasters,
             strategy_venue_mapping: FxHashMap::default(),
             strategy_instance_ids: Vec::new(),
@@ -422,6 +450,27 @@ impl Engine {
             intent_max_order_notional: None,
             intent_max_order_quantity: None,
         }
+    }
+
+    /// Return the shared lock-free telemetry surface for cold observers and HTTP endpoints.
+    pub fn telemetry(&self) -> Arc<EngineTelemetry> {
+        Arc::clone(&self.telemetry)
+    }
+
+    /// Return the shared lock-free latency monitor for cold quantile reads.
+    pub fn latency_monitor_arc(&self) -> Arc<LatencyMonitor> {
+        Arc::clone(&self.latency_monitor)
+    }
+
+    /// Zero-allocation running check for the engine event loop.
+    #[inline]
+    pub fn is_running(&self) -> bool {
+        self.stats.is_running
+    }
+
+    /// Attach an optional wait-free SPSC producer for structured cold execution telemetry records.
+    pub fn set_telemetry_event_producer(&mut self, producer: TelemetryEventProducer) {
+        self.telemetry_event_tx = Some(producer);
     }
 
     /// Attach verified deployment ceilings to every strategy intent at the engine boundary.
@@ -1121,16 +1170,15 @@ impl Engine {
 
     #[cfg(feature = "metrics")]
     fn sync_metrics_to_registry(&self, metrics: &infra_metrics::MetricsRegistry) {
-        let s = self.get_statistics();
         let runtime_truth = self.runtime_truth_snapshots.load();
         let export = infra_metrics::EngineStatisticsExport {
-            cycle_count: s.cycle_count,
-            execution_events_processed: s.execution_events_processed,
-            orders_submitted: s.orders_submitted,
-            orders_ack: s.orders_ack,
-            orders_filled: s.orders_filled,
-            orders_rejected: s.orders_rejected,
-            orders_canceled: s.orders_canceled,
+            cycle_count: self.stats.cycle_count,
+            execution_events_processed: self.stats.execution_events_processed,
+            orders_submitted: self.stats.orders_submitted,
+            orders_ack: self.stats.orders_ack,
+            orders_filled: self.stats.orders_filled,
+            orders_rejected: self.stats.orders_rejected,
+            orders_canceled: self.stats.orders_canceled,
             runtime_truth_observed_at_us: runtime_truth.observed_at_us,
             reconciliation_complete: runtime_truth.reconciliation_complete,
             reconciliation_healthy: runtime_truth.reconciliation_healthy,
@@ -1138,7 +1186,7 @@ impl Engine {
                 self.stats.trading_mode,
                 TradingMode::Paused | TradingMode::Emergency
             ),
-            data_integrity_gaps: s.data_integrity_gaps,
+            data_integrity_gaps: self.stats.data_integrity_gaps,
         };
         metrics.update_engine_statistics(&export);
     }
@@ -1163,6 +1211,9 @@ impl Engine {
         // 为消费者设置引擎唤醒通知器
         consumer.set_engine_notify(self.wakeup_notify.clone());
         self.event_consumers.push(consumer);
+        self.telemetry
+            .consumers_count
+            .store(self.event_consumers.len() as u64, Ordering::Relaxed);
     }
 
     /// 創建配對的 EventIngester 和 EventConsumer (用於零拷貝適配器)
@@ -1178,10 +1229,14 @@ impl Engine {
         // 將引擎喚醒通知器掛載到攝取器與消費者
         let notify = self.wakeup_notify.clone();
         ingester.set_engine_notify(notify.clone());
+        ingester.set_telemetry(Arc::clone(&self.telemetry));
         consumer.set_engine_notify(notify);
 
         // 註冊消費者到引擎
         self.event_consumers.push(consumer);
+        self.telemetry
+            .consumers_count
+            .store(self.event_consumers.len() as u64, Ordering::Relaxed);
 
         // 返回攝取器供零拷貝適配器使用
         Arc::new(std::sync::Mutex::new(ingester))
@@ -1194,6 +1249,9 @@ impl Engine {
         self.register_strategy_clock(s.clock_interval_micros());
         self.strategy_instance_ids.push(instance_id);
         self.strategies.push(Box::new(s));
+        self.telemetry
+            .strategies_count
+            .store(self.strategies.len() as u64, Ordering::Relaxed);
     }
 
     pub fn register_strategy_boxed(&mut self, s: Box<dyn Strategy>) {
@@ -1202,6 +1260,9 @@ impl Engine {
         self.register_strategy_clock(s.clock_interval_micros());
         self.strategy_instance_ids.push(instance_id);
         self.strategies.push(s);
+        self.telemetry
+            .strategies_count
+            .store(self.strategies.len() as u64, Ordering::Relaxed);
     }
 
     fn register_strategy_clock(&mut self, interval_us: Option<u64>) {
@@ -1234,6 +1295,10 @@ impl Engine {
         let scheduled_at = now - now % quantum;
         if scheduled_at > next {
             self.stats.data_integrity_gaps = self.stats.data_integrity_gaps.saturating_add(1);
+            self.telemetry
+                .counters
+                .data_integrity_gaps
+                .fetch_add(1, Ordering::Relaxed);
             self.pause_trading();
         }
         self.next_strategy_clock_us = Some(scheduled_at.saturating_add(quantum));
@@ -1339,10 +1404,16 @@ impl Engine {
     /// 註冊執行客戶端
     pub fn register_execution_client<E: ExecutionClient + 'static>(&mut self, e: E) {
         self.execution_clients.push(Box::new(e));
+        self.telemetry
+            .execution_clients_count
+            .store(self.execution_clients.len() as u64, Ordering::Relaxed);
     }
 
     pub fn register_execution_client_boxed(&mut self, e: Box<dyn ExecutionClient>) {
         self.execution_clients.push(e);
+        self.telemetry
+            .execution_clients_count
+            .store(self.execution_clients.len() as u64, Ordering::Relaxed);
     }
 
     /// 獲取當前市場視圖快照
@@ -1613,9 +1684,26 @@ impl Engine {
         })
     }
 
+    fn current_max_queue_utilization(&self) -> f64 {
+        let mut max_util = 0.0_f64;
+        for consumer in &self.event_consumers {
+            max_util = max_util.max(consumer.utilization());
+        }
+        if let Some(exec_queues) = &self.execution_queues {
+            max_util = max_util
+                .max(exec_queues.intent_queue_utilization())
+                .max(exec_queues.event_queue_utilization());
+        }
+        max_util
+    }
+
     /// 單次事件循環
     pub fn tick(&mut self) -> Result<EngineTickResult, HftError> {
         self.stats.cycle_count += 1;
+        self.telemetry
+            .counters
+            .cycle_count
+            .fetch_add(1, Ordering::Relaxed);
         let mut result = EngineTickResult::default();
 
         // 只在前 100 個循環和有事件時記錄
@@ -1707,6 +1795,10 @@ impl Engine {
                             if matches!(event, ports::MarketEvent::Disconnect { .. }) {
                                 self.stats.data_integrity_gaps =
                                     self.stats.data_integrity_gaps.saturating_add(1);
+                                self.telemetry
+                                    .counters
+                                    .data_integrity_gaps
+                                    .fetch_add(1, Ordering::Relaxed);
                             }
                             let canonical_l2 = matches!(
                                 &event,
@@ -1777,8 +1869,9 @@ impl Engine {
         }
 
         result.events_total = total_events;
+        let tick_now = now_micros();
         if self.event_consumers.iter().all(EventConsumer::is_empty) {
-            self.queue_due_strategy_clock(now_micros());
+            self.queue_due_strategy_clock(tick_now);
         }
 
         // 階段 2: 處理執行事件 (來自执行队列) - 非阻塞批量接收
@@ -1824,6 +1917,12 @@ impl Engine {
                 result.orders_generated,
                 result.snapshot_published
             );
+        }
+
+        if self.stats.cycle_count.is_multiple_of(10) || total_events > 0 || exec_processed > 0 {
+            self.telemetry
+                .set_queue_utilization(self.current_max_queue_utilization());
+            self.telemetry.note_activity(tick_now);
         }
 
         // 定期同步引擎 gauges 到 Prometheus（每 100 個 tick 或有活動時）
@@ -1873,6 +1972,10 @@ impl Engine {
             }
             processed += 1;
             self.stats.execution_events_processed += 1;
+            self.telemetry
+                .counters
+                .execution_events_processed
+                .fetch_add(1, Ordering::Relaxed);
         }
         // A marker may precede a failing report in the same batch. Confirm only once
         // every report has been applied, reusing the batch without another allocation.
@@ -1921,6 +2024,10 @@ impl Engine {
                 Err(error) => {
                     self.stats.snapshot_publish_failed =
                         self.stats.snapshot_publish_failed.saturating_add(1);
+                    self.telemetry
+                        .counters
+                        .snapshot_publish_failed
+                        .fetch_add(1, Ordering::Relaxed);
                     self.set_trading_mode(TradingMode::Paused);
                     return Err(error);
                 }
@@ -1938,6 +2045,14 @@ impl Engine {
         self.market_snapshots.store(Arc::new(market_view));
         result.snapshot_published = true;
         result.snapshot_sequence += 1;
+        self.telemetry
+            .counters
+            .snapshot_flips
+            .fetch_add(1, Ordering::Relaxed);
+        self.telemetry
+            .counters
+            .snapshot_version
+            .store(self.aggregation_engine.snapshot_version, Ordering::Relaxed);
         // P3: 指標 - 快照翻轉與版本
         #[cfg(feature = "metrics")]
         {
@@ -2183,6 +2298,22 @@ impl Engine {
                 }
             }
             self.stats.orders_submitted = self.stats.orders_submitted.saturating_add(1);
+            self.telemetry
+                .counters
+                .orders_submitted
+                .fetch_add(1, Ordering::Relaxed);
+            if let Some(tx) = &mut self.telemetry_event_tx {
+                tx.try_push(TelemetryEventRecord::OrderSubmitted {
+                    timestamp_us: *timestamp,
+                    order_id: order_id.0.clone(),
+                    symbol: symbol.as_str().to_string(),
+                    venue: venue.map(|v| v.to_string()),
+                    strategy_id: strategy_id.clone(),
+                    side: format!("{side:?}"),
+                    quantity: quantity.0.to_string(),
+                    price: requested_price.map(|p| p.0.to_string()),
+                });
+            }
             #[cfg(feature = "metrics")]
             infra_metrics::MetricsRegistry::global().inc_orders_submitted();
             self.order_submit_ts.insert(order_id.clone(), *timestamp);
@@ -2462,34 +2593,58 @@ impl Engine {
         match event {
             ExecutionEvent::OrderAck {
                 order_id,
-                timestamp: _timestamp,
+                timestamp,
             } => {
                 self.stats.orders_ack = self.stats.orders_ack.saturating_add(1);
-                if let Some(&_start_ts) = self.order_submit_ts.get(order_id) {
-                    #[cfg(feature = "metrics")]
-                    {
-                        let lat = (*_timestamp).saturating_sub(_start_ts) as f64;
-                        infra_metrics::MetricsRegistry::global().record_order_ack_latency(lat);
-                    }
+                self.telemetry
+                    .counters
+                    .orders_ack
+                    .fetch_add(1, Ordering::Relaxed);
+                let ack_latency_us = self
+                    .order_submit_ts
+                    .get(order_id)
+                    .map(|start_ts| timestamp.saturating_sub(*start_ts));
+                #[cfg(feature = "metrics")]
+                if let Some(lat_us) = ack_latency_us {
+                    infra_metrics::MetricsRegistry::global()
+                        .record_order_ack_latency(lat_us as f64);
+                }
+                if let Some(tx) = &mut self.telemetry_event_tx {
+                    tx.try_push(TelemetryEventRecord::OrderAck {
+                        timestamp_us: *timestamp,
+                        order_id: order_id.0.clone(),
+                        ack_latency_us,
+                    });
                 }
             }
             ExecutionEvent::Fill {
                 order_id,
+                price,
+                quantity,
                 timestamp,
-                ..
+                fill_id,
             } => {
                 self.stats.orders_filled = self.stats.orders_filled.saturating_add(1);
+                self.telemetry
+                    .counters
+                    .orders_filled
+                    .fetch_add(1, Ordering::Relaxed);
                 #[cfg(feature = "metrics")]
                 infra_metrics::MetricsRegistry::global().inc_orders_filled();
-                if let Some(&_start_ts) = self.order_submit_ts.get(order_id) {
-                    #[cfg(feature = "metrics")]
-                    {
-                        let lat = (*timestamp).saturating_sub(_start_ts) as f64;
-                        infra_metrics::MetricsRegistry::global().record_order_fill_latency(lat);
-                    }
+                let fill_latency_us = self
+                    .order_submit_ts
+                    .get(order_id)
+                    .map(|start_ts| timestamp.saturating_sub(*start_ts));
+                #[cfg(feature = "metrics")]
+                if let Some(lat_us) = fill_latency_us {
+                    infra_metrics::MetricsRegistry::global()
+                        .record_order_fill_latency(lat_us as f64);
                 }
-                if let Some(market_ts) = self.recent_market_event_timestamp {
-                    let end_to_end_latency = timestamp.saturating_sub(market_ts) as f64;
+                let end_to_end_latency_us = self
+                    .recent_market_event_timestamp
+                    .map(|market_ts| timestamp.saturating_sub(market_ts));
+                if let Some(e2e_us) = end_to_end_latency_us {
+                    let end_to_end_latency = e2e_us as f64;
                     #[cfg(feature = "metrics")]
                     infra_metrics::MetricsRegistry::global()
                         .record_end_to_end_latency(end_to_end_latency);
@@ -2498,14 +2653,53 @@ impl Engine {
                         order_id.0, end_to_end_latency
                     );
                 }
+                if let Some(tx) = &mut self.telemetry_event_tx {
+                    tx.try_push(TelemetryEventRecord::OrderFill {
+                        timestamp_us: *timestamp,
+                        order_id: order_id.0.clone(),
+                        fill_id: fill_id.clone(),
+                        price: price.0.to_string(),
+                        quantity: quantity.0.to_string(),
+                        fill_latency_us,
+                        end_to_end_latency_us,
+                    });
+                }
             }
-            ExecutionEvent::OrderReject { .. } => {
+            ExecutionEvent::OrderReject {
+                order_id,
+                reason,
+                timestamp,
+            } => {
                 self.stats.orders_rejected = self.stats.orders_rejected.saturating_add(1);
+                self.telemetry
+                    .counters
+                    .orders_rejected
+                    .fetch_add(1, Ordering::Relaxed);
                 #[cfg(feature = "metrics")]
                 infra_metrics::MetricsRegistry::global().inc_orders_rejected();
+                if let Some(tx) = &mut self.telemetry_event_tx {
+                    tx.try_push(TelemetryEventRecord::OrderReject {
+                        timestamp_us: *timestamp,
+                        order_id: order_id.0.clone(),
+                        reason: reason.clone(),
+                    });
+                }
             }
-            ExecutionEvent::OrderCanceled { .. } => {
+            ExecutionEvent::OrderCanceled {
+                order_id,
+                timestamp,
+            } => {
                 self.stats.orders_canceled = self.stats.orders_canceled.saturating_add(1);
+                self.telemetry
+                    .counters
+                    .orders_canceled
+                    .fetch_add(1, Ordering::Relaxed);
+                if let Some(tx) = &mut self.telemetry_event_tx {
+                    tx.try_push(TelemetryEventRecord::OrderCancel {
+                        timestamp_us: *timestamp,
+                        order_id: order_id.0.clone(),
+                    });
+                }
             }
             _ => {}
         }
@@ -3033,6 +3227,10 @@ impl Engine {
                     // P3: 更新引擎統計與指標
                     self.stats.intents_dropped =
                         self.stats.intents_dropped.saturating_add(dropped as u64);
+                    self.telemetry
+                        .counters
+                        .intents_dropped
+                        .fetch_add(dropped as u64, Ordering::Relaxed);
                     #[cfg(feature = "metrics")]
                     infra_metrics::MetricsRegistry::global().add_intents_dropped(dropped as u64);
                 }
@@ -3094,6 +3292,7 @@ impl Engine {
     pub async fn run(&mut self) -> Result<(), HftError> {
         info!("引擎開始運行");
         self.stats.is_running = true;
+        self.telemetry.set_running(true);
 
         // 採用事件驅動 + 輕量退避：
         // - 正常情況完全事件驅動（Notify 喚醒）
@@ -3142,6 +3341,7 @@ impl Engine {
     pub fn stop(&mut self) {
         info!("正在停止引擎");
         self.stats.is_running = false;
+        self.telemetry.set_running(false);
         // 確保喚醒 run() 內的等待者，讓其能夠立即退出
         self.wakeup_notify.notify_waiters();
     }
@@ -3216,6 +3416,7 @@ impl Engine {
         if self.stats.trading_mode != mode {
             info!("交易模式變更: {:?} -> {:?}", self.stats.trading_mode, mode);
             self.stats.trading_mode = mode;
+            self.telemetry.set_trading_mode(mode);
             if matches!(mode, TradingMode::Paused | TradingMode::Emergency) {
                 self.request_worker_intake_pause();
             }
@@ -3230,6 +3431,7 @@ impl Engine {
         let changed = self.stats.trading_mode != TradingMode::Paused;
         warn!("Sentinel: 暫停交易");
         self.stats.trading_mode = TradingMode::Paused;
+        self.telemetry.set_trading_mode(TradingMode::Paused);
         if changed {
             self.request_worker_intake_pause();
         }
@@ -3246,6 +3448,7 @@ impl Engine {
         }
         info!("Sentinel: 恢復正常交易");
         self.stats.trading_mode = TradingMode::Normal;
+        self.telemetry.set_trading_mode(TradingMode::Normal);
     }
 
     pub(crate) fn ensure_active_degrade_ready(&self) -> HftResult<()> {
@@ -3269,12 +3472,14 @@ impl Engine {
         }
         warn!("Sentinel: 進入降頻模式");
         self.stats.trading_mode = TradingMode::Degraded;
+        self.telemetry.set_trading_mode(TradingMode::Degraded);
     }
 
     /// 觸發緊急平倉
     pub fn emergency_exit(&mut self) -> Vec<(hft_core::OrderId, hft_core::Symbol)> {
         error!("Sentinel: 緊急平倉觸發！");
         self.stats.trading_mode = TradingMode::Emergency;
+        self.telemetry.set_trading_mode(TradingMode::Emergency);
         self.request_worker_intake_pause();
 
         // Export every OMS-open order, including manually submitted or restored
@@ -3470,7 +3675,12 @@ impl Engine {
             orders_filled: self.stats.orders_filled,
             orders_rejected: self.stats.orders_rejected,
             orders_canceled: self.stats.orders_canceled,
-            market_events_dropped: self.stats.market_events_dropped,
+            market_events_dropped: self.stats.market_events_dropped.max(
+                self.telemetry
+                    .counters
+                    .events_dropped
+                    .load(Ordering::Relaxed),
+            ),
             intents_dropped: self.stats.intents_dropped,
             snapshot_publish_failed: self.stats.snapshot_publish_failed,
             data_integrity_gaps: self.stats.data_integrity_gaps,
@@ -5845,5 +6055,80 @@ mod tests {
                 .status,
             ports::OrderStatus::New
         );
+    }
+
+    #[test]
+    fn engine_updates_lockfree_telemetry_and_streams_spsc_records() {
+        let mut engine = Engine::new(EngineConfig::default());
+        let telemetry = engine.telemetry();
+        let (producer, mut consumer) = create_telemetry_event_ring(16, Arc::clone(&telemetry));
+        engine.set_telemetry_event_producer(producer);
+
+        engine.tick().unwrap();
+        assert_eq!(telemetry.counters.cycle_count.load(Ordering::Relaxed), 1);
+
+        let account = AccountId("paper-1".to_string());
+        let order_id = hft_core::OrderId("ord-telemetry-1".to_string());
+        let symbol = Symbol::new("BTCUSDT");
+        engine
+            .handle_execution_report(
+                &ExecutionEvent::OrderNew {
+                    order_id: order_id.clone(),
+                    client_order_id: None,
+                    symbol: symbol.clone(),
+                    side: Side::Buy,
+                    quantity: Quantity(Decimal::ONE),
+                    requested_price: Some(Price(Decimal::from(50_000))),
+                    arrival_price: None,
+                    timestamp: 10_000,
+                    venue: Some(VenueId::BYBIT_LINEAR),
+                    strategy_id: "strat-1".to_string(),
+                    account_id: Some(account),
+                },
+                execution_queues::ExecutionReportOrigin::PrivateOrUnknown,
+            )
+            .unwrap();
+        engine
+            .handle_execution_report(
+                &ExecutionEvent::OrderAck {
+                    order_id: order_id.clone(),
+                    timestamp: 10_250,
+                },
+                execution_queues::ExecutionReportOrigin::PrivateOrUnknown,
+            )
+            .unwrap();
+        engine
+            .handle_execution_report(
+                &ExecutionEvent::OrderCanceled {
+                    order_id: order_id.clone(),
+                    timestamp: 10_500,
+                },
+                execution_queues::ExecutionReportOrigin::PrivateOrUnknown,
+            )
+            .unwrap();
+
+        let snap = telemetry.snapshot();
+        assert_eq!(snap.counters.orders_submitted, 1);
+        assert_eq!(snap.counters.orders_ack, 1);
+        assert_eq!(snap.counters.orders_canceled, 1);
+
+        let mut drained = Vec::new();
+        assert_eq!(consumer.drain_batch(&mut drained, 16), 3);
+        assert!(matches!(
+            &drained[0],
+            TelemetryEventRecord::OrderSubmitted { order_id: id, .. } if id == "ord-telemetry-1"
+        ));
+        assert!(matches!(
+            &drained[1],
+            TelemetryEventRecord::OrderAck {
+                order_id: id,
+                ack_latency_us: Some(250),
+                ..
+            } if id == "ord-telemetry-1"
+        ));
+        assert!(matches!(
+            &drained[2],
+            TelemetryEventRecord::OrderCancel { order_id: id, .. } if id == "ord-telemetry-1"
+        ));
     }
 }

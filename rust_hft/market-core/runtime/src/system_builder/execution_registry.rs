@@ -482,9 +482,12 @@ impl SystemBuilder {
                     account,
                 );
             }
-            let client = super::simulated_execution::SimulatedExecutionClient::new(simulated_venue);
+            let client = super::simulated_execution::SimulatedExecutionClient::new(simulated_venue)
+                .with_telemetry(std::sync::Arc::clone(&self.selectivity_telemetry));
             let mut this = self;
             this.simulated_market_bindings.push(client.market_binding());
+            this.simulated_execution_telemetries
+                .push(client.telemetry());
             return this.register_execution_client_with_key(client, simulated_venue, account);
         }
         #[cfg(feature = "adapter-binance-execution")]
@@ -632,8 +635,11 @@ impl SystemBuilder {
                 venue = %target_venue,
                 "Bybit simulate_execution enabled; registering SimulatedExecutionClient"
             );
-            let client = super::simulated_execution::SimulatedExecutionClient::new(target_venue);
+            let client = super::simulated_execution::SimulatedExecutionClient::new(target_venue)
+                .with_telemetry(std::sync::Arc::clone(&self.selectivity_telemetry));
             self.simulated_market_bindings.push(client.market_binding());
+            self.simulated_execution_telemetries
+                .push(client.telemetry());
             return self.register_execution_client_with_key(client, target_venue, account);
         }
 

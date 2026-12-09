@@ -4,6 +4,7 @@
 //! 實現有界匯流與背壓控制
 
 use crate::dataflow::{EventConsumer, EventIngester, IngestionConfig};
+use crate::telemetry::EngineTelemetry;
 use futures::StreamExt;
 use hft_core::{HftError, InstrumentSpec, Symbol};
 use ports::MarketStream;
@@ -35,6 +36,7 @@ pub struct AdapterBridge {
     is_running: bool,
     /// 可選：引擎喚醒通知器，用於入隊後立即喚醒引擎
     engine_notify: Option<Arc<Notify>>,
+    telemetry: Option<Arc<EngineTelemetry>>,
 }
 
 impl AdapterBridge {
@@ -44,12 +46,18 @@ impl AdapterBridge {
             shutdown_notify: Arc::new(Notify::new()),
             is_running: false,
             engine_notify: None,
+            telemetry: None,
         }
     }
 
     /// 設置引擎喚醒通知器，使攝取成功入隊時能立即喚醒引擎
     pub fn set_engine_notify(&mut self, notify: Arc<Notify>) {
         self.engine_notify = Some(notify);
+    }
+
+    /// Attach lock-free engine telemetry to every `EventIngester` spawned by this bridge.
+    pub fn set_telemetry(&mut self, telemetry: Arc<EngineTelemetry>) {
+        self.telemetry = Some(telemetry);
     }
 
     /// 橋接單個 MarketStream 到 Engine
@@ -71,6 +79,9 @@ impl AdapterBridge {
         // 若有引擎 Notify，掛載到 ingester 以實現真正事件驅動
         if let Some(n) = &self.engine_notify {
             ingester.set_engine_notify(n.clone());
+        }
+        if let Some(t) = &self.telemetry {
+            ingester.set_telemetry(Arc::clone(t));
         }
         consumer.set_trade_stream_mode(trade_stream_mode);
 
@@ -107,6 +118,9 @@ impl AdapterBridge {
         let (mut ingester, mut consumer) = EventIngester::new(self.config.ingestion.clone());
         if let Some(n) = &self.engine_notify {
             ingester.set_engine_notify(n.clone());
+        }
+        if let Some(t) = &self.telemetry {
+            ingester.set_telemetry(Arc::clone(t));
         }
         consumer.set_trade_stream_mode(trade_stream_mode);
 
