@@ -81,25 +81,28 @@ json-simd = [
     "adapter-bybit-data?/json-simd",
 ]
 
+# Prediction-market accounting projection (opt-in; automatically enabled by prediction/Polymarket features)
+prediction = ["portfolio_core/prediction"]
+
 # Data adapters
 adapter-bitget-data = ["dep:adapter-bitget-data"]
 adapter-binance-data = ["dep:adapter-binance-data"]
-adapter-binance-prediction-data = ["dep:adapter-binance-prediction-data"]
+adapter-binance-prediction-data = ["dep:adapter-binance-prediction-data", "prediction"]
 adapter-bybit-data = ["dep:adapter-bybit-data"]
 adapter-mock-data = ["dep:adapter-mock-data"]
-adapter-polymarket-data = ["dep:adapter-polymarket-data"]
+adapter-polymarket-data = ["dep:adapter-polymarket-data", "prediction"]
 
 # Execution adapters
 adapter-bitget-execution = ["dep:adapter-bitget-execution"]
 adapter-binance-execution = ["dep:adapter-binance-execution"]
-adapter-binance-prediction-execution = ["dep:adapter-binance-prediction-execution"]
+adapter-binance-prediction-execution = ["dep:adapter-binance-prediction-execution", "prediction"]
 adapter-bybit-execution = ["dep:adapter-bybit-execution"]
-adapter-polymarket-execution = ["dep:adapter-polymarket-execution", "dep:secrecy"]
+adapter-polymarket-execution = ["dep:adapter-polymarket-execution", "dep:secrecy", "prediction"]
 
 # Strategies
 strategy-formula = ["dep:strategy-formula"]
 strategy-gbdt-wick = ["dep:strategy-gbdt-wick"]
-strategy-probability-reversal = ["dep:strategy-probability-reversal"]
+strategy-probability-reversal = ["dep:strategy-probability-reversal", "prediction"]
 
 # Infrastructure
 clickhouse = ["dep:clickhouse"]

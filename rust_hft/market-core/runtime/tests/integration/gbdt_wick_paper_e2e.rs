@@ -1464,7 +1464,8 @@ async fn power_prob_partial_fill_and_burst_delayed_sl_ioc_full_e2e() {
     engine.tick().unwrap();
 
     let first_open_ms = t0_ms - (WARMUP_BARS_REQUIRED as i64) * MINUTE_MS;
-    for step in 0..WARMUP_BARS_REQUIRED {
+    let historical_steps = WARMUP_BARS_REQUIRED - 1;
+    for step in 0..historical_steps {
         let open_ms = first_open_ms + (step as i64) * MINUTE_MS;
         for sym in ESTABLISHED_ALL_36 {
             let (o, h, l, c) = if sym == "BTCUSDT" {
@@ -1483,15 +1484,50 @@ async fn power_prob_partial_fill_and_burst_delayed_sl_ioc_full_e2e() {
                 )
             };
             let mut ev = bar_event(sym, open_ms, o, h, l, c);
-            if step + 1 < WARMUP_BARS_REQUIRED {
-                if let MarketEvent::Bar(ref mut b) = ev {
-                    b.timestamps.local_receive = None;
-                }
+            if let MarketEvent::Bar(ref mut b) = ev {
+                b.timestamps.local_receive = None;
             }
             ingester.ingest(ev).unwrap();
         }
         engine.tick().unwrap();
     }
+
+    // Refresh L1 book snapshots after historical warmup so paper execution always sees a fresh book.
+    let req_t_us = hft_core::now_micros();
+    for (idx, sym) in ESTABLISHED_ALL_36.iter().enumerate() {
+        let (bid, ask) = if *sym == "BTCUSDT" {
+            (Decimal::new(24995, 2), Decimal::new(25005, 2))
+        } else {
+            (Decimal::new(9995, 2), Decimal::new(10005, 2))
+        };
+        ingester
+            .ingest(snapshot_event(sym, bid, ask, 100 + idx as u64, req_t_us))
+            .unwrap();
+    }
+    engine.tick().unwrap();
+
+    let live_open_ms = first_open_ms + (historical_steps as i64) * MINUTE_MS;
+    for sym in ESTABLISHED_ALL_36 {
+        let (o, h, l, c) = if sym == "BTCUSDT" {
+            (
+                Decimal::from(250),
+                Decimal::new(2505, 1),
+                Decimal::new(2495, 1),
+                Decimal::from(250),
+            )
+        } else {
+            (
+                Decimal::from(100),
+                Decimal::new(1005, 1),
+                Decimal::new(995, 1),
+                Decimal::from(100),
+            )
+        };
+        ingester
+            .ingest(bar_event(sym, live_open_ms, o, h, l, c))
+            .unwrap();
+    }
+    engine.tick().unwrap();
 
     let armed = drain_all_envelopes(&mut worker_queues);
     assert_eq!(armed.len(), 36);
@@ -1530,12 +1566,12 @@ async fn power_prob_partial_fill_and_burst_delayed_sl_ioc_full_e2e() {
             "BTCUSDT",
             Decimal::from(244),
             Decimal::new(1025, 2),
-            base_now_us + 260_000,
+            req_t_us + 260_000,
             "entry-clip-1",
         ),
         &view1,
         t_place + Duration::from_millis(260),
-        base_now_us + 260_000,
+        req_t_us + 260_000,
     )
     .await
     .unwrap();
