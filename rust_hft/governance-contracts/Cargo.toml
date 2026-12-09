@@ -20,6 +20,9 @@ rust_decimal = { workspace = true }
 
 [dev-dependencies]
 flate2 = { workspace = true }
+hft-account-ledger = { workspace = true }
+hft-core = { path = "../market-core/core" }
+ports = { package = "hft-ports", path = "../market-core/ports" }
 
 [lints]
 workspace = true

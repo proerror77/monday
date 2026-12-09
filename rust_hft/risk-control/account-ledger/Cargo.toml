@@ -1,0 +1,28 @@
+[package]
+workspace = "../.."
+name = "hft-account-ledger"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+publish = false
+description = "Canonical pure in-process AccountLedger, atomic LedgerAction transitions, and zero-copy LedgerView"
+
+[dependencies]
+hft-core = { package = "hft-core", path = "../../market-core/core" }
+ports = { package = "hft-ports", path = "../../market-core/ports" }
+snapshot = { package = "hft-snapshot", path = "../../market-core/snapshot" }
+rust_decimal = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+sha2 = { workspace = true }
+hex = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+
+[lib]
+name = "account_ledger"
+
+[lints]
+workspace = true

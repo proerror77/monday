@@ -513,6 +513,7 @@ fn validate_runtime_policy(policy: &RuntimeEnvelopePolicy) -> Result<(), Governa
     }
     Ok(())
 }
+pub mod account_ledger_projection;
 pub mod attribution;
 pub mod cold_telemetry;
 pub mod runtime_bundle;
