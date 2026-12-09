@@ -4,7 +4,7 @@ This directory deploys the deterministic Rust runtime. It does not deploy an LLM
 
 ## Supported Artifacts
 
-- `docker/Dockerfile.trading`: release `hft-live` image with Formula strategy, Bitget, Polymarket, metrics, and gRPC support (zero external database clients).
+- `docker/Dockerfile.trading`: release `hft-live` image with GBDT wick strategy, Bybit data, Polymarket, lock-free loopback telemetry (`/health`, `/healthz`, `/readiness`, `/metrics.json`), and gRPC support (zero external database clients).
 - `docker/docker-compose.yml`: local Docker Compose wiring for signed bundle and feedback-key runtime checks.
 
 The research LoopRun is invoked separately and cannot mutate these artifacts or runtime secrets.

@@ -16,7 +16,7 @@ an interface, not an exchange brand, deployment host, or temporary project name.
 | `rust_hft/strategy-framework` | Deterministic strategies (`formula`, `probability_reversal`) and typed intent production | Direct venue calls |
 | `rust_hft/risk-control` | Risk checks, OMS, portfolio truth, and reconciliation policy | Research or LLM decisions |
 | `rust_hft/execution-gateway` | Venue execution interfaces and concrete execution Adapters | Research evaluation |
-| `rust_hft/infra-services` | Metrics, gRPC control server, and tracked-secrets contract tests | Trading strategy or research state |
+| `rust_hft/infra-services` | gRPC control server and tracked-secrets contract tests | Trading strategy or research state |
 | `rust_hft/apps` | Operator entrypoints (`hft-live`, `hft-backtest`) | Duplicated domain implementations |
 | `rust_hft/tools` | Live edge acquisition (`hft-collector`) and the external Foundry seam (`hft-foundry-seam`) | Live order-loop engine or execution adapters |
 | `rust_hft/research-core` | Pure research manifests (`manifest`), factor DSL (`factor-dsl`), and immutable CEX input codecs (`cex-input`) | Legacy offline search, DuckDB, worker wire crates, or PG/CH/release-tool orchestration |
@@ -52,6 +52,10 @@ The following legacy trees are permanently retired and guarded by CI:
   `rust_hft/tools/binance-md`, `binance-lob-archiver`, and dead CEX collector
   library modules (`archive_continuity`, `lob_archiver`, `research_inventory`,
   `binance_spot_reference_collector`, `source_catalog`) (W1-PR2).
+- Legacy Prometheus metrics crate (`rust_hft/infra-services/core/metrics`,
+  `hft-infra-metrics`), `prometheus`/`protobuf` lockfile deps, and orphaned
+  Prometheus/Grafana Docker and alert configs (W2-PR2): replaced by unconditional
+  lock-free `EngineTelemetry` and zero-dep loopback HTTP/1.1 probes in `hft-live`.
 
 ## Placement decision
 
@@ -73,7 +77,7 @@ names its interface, callers, invariants, failure modes, and owner.
 ## Cargo build boundaries
 
 `rust_hft/workspaces.json` registers one unified Cargo workspace (`core` ->
-`rust_hft/Cargo.toml`) owning all 43 Rust crates, one `rust_hft/Cargo.lock`,
+`rust_hft/Cargo.toml`) owning all 42 Rust crates, one `rust_hft/Cargo.lock`,
 Rust 1.98.1 (`rust-version.workspace = true`), resolver 2, unified
 `[workspace.lints]`, and `rust_hft/clippy.toml` wall-clock bans.
 
@@ -129,7 +133,8 @@ ClickHouse, Redis, DuckDB, or research tools.
 ## Enforced invariants
 
 - `products/ploy`, `rust_hft/prediction-markets`, `rust_hft/alpha-harness`,
-  `rust_hft/research-core/Cargo.toml`, `rust_hft/native/libduckdb-sys`, and
+  `rust_hft/research-core/Cargo.toml`, `rust_hft/native/libduckdb-sys`,
+  `rust_hft/infra-services/core/metrics`, and
   `deployment/aliyun/research` must not exist.
 - Monday owns both Polymarket market-data and execution Adapters.
 - Research and Foundry have no direct order, wallet, cancel, or reconciliation path.

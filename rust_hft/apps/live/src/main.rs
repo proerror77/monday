@@ -1,7 +1,7 @@
 //! HFT 真盤交易應用
 //!
 //! 特性開關示例：
-//! - cargo run --features="bybit-data,binance-data,gbdt-wick-strategy,metrics"
+//! - cargo run --features="bybit-data,binance-data,gbdt-wick-strategy"
 //! - cargo run --features="full"  # 開啟所有特性
 
 #![forbid(unsafe_code)]

@@ -14,9 +14,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, trace, warn};
 
-#[cfg(feature = "metrics")]
-use infra_metrics::MetricsRegistry;
-
 use hft_core::*;
 use integration::latency::WsMessageMetrics;
 use integration::ws::{MessageHandler, ReconnectingWsClient, WsClientConfig};
@@ -852,9 +849,6 @@ impl MessageHandler for BitgetMessageHandler {
 
         let parse_latency = metrics.parsed_at_us.saturating_sub(metrics.received_at_us);
         trace!("Bitget JSON 解析完成，耗時 {}μs", parse_latency);
-
-        #[cfg(feature = "metrics")]
-        MetricsRegistry::global().record_parsing_latency(parse_latency as f64);
 
         Ok(())
     }

@@ -41,7 +41,7 @@ flowchart TB
 
 ## Workspace & Packages
 
-All 43 surviving Rust crates live in one unified Cargo workspace (`rust_hft/Cargo.toml`,
+All 42 surviving Rust crates live in one unified Cargo workspace (`rust_hft/Cargo.toml`,
 registered as `core` in `rust_hft/workspaces.json`), sharing one `rust_hft/Cargo.lock`,
 Rust 1.98.1, resolver 2, unified `[workspace.lints]`, and `rust_hft/clippy.toml`.
 
@@ -52,7 +52,7 @@ Rust 1.98.1, resolver 2, unified `[workspace.lints]`, and `rust_hft/clippy.toml`
 - `strategy-framework/strategies/*` (`formula`, `probability_reversal`): deterministic Formula, `FrozenModel`, and `ProbabilityReversal` strategies.
 - `risk-control/*` (`oms-core`, `portfolio-core`, `risk`): risk checks, OMS, portfolio accounting, and reconciliation policy.
 - `execution-gateway/*` (`execution`, `adapters/*`): venue execution interfaces and concrete adapters for Binance, Binance Prediction, Bitget, Bybit, and Polymarket.
-- `infra-services/core/*` (`metrics`, `grpc-server`, `secrets`): Prometheus metrics, operator gRPC server, and tracked-secrets contract tests.
+- `infra-services/core/*` (`grpc-server`, `secrets`): operator gRPC server and tracked-secrets contract tests (lock-free loopback telemetry lives in `hft-engine` and `hft-live`).
 - `apps/*` (`live`, `backtest`): signed runtime entrypoint (`hft-live`) and deterministic replay engine (`hft-backtest`).
 - `tools/*` (`collector`, `foundry-seam`): live acquisition daemons (`polymarket-market-recorder`, `polymarket-raw-ops`, and retained reference/fee/account/options archivers) and the strict leaf Foundry seam (`monday-export-manifests`, `monday-executor`, `monday-bundle-sign`).
 - `research-core/*` (`factor-dsl`, `manifest`, `cex-input`): factor ASTs and immutable input/manifest schemas.
@@ -60,8 +60,9 @@ Rust 1.98.1, resolver 2, unified `[workspace.lints]`, and `rust_hft/clippy.toml`
 Legacy workspaces and subsystems (`prediction-markets`, `alpha-harness`,
 `research-core/Cargo.toml`, `research-core/{platform,worker-contracts,worker-io}`,
 `native/libduckdb-sys`, `hft-ontology-schema`, the paused PG/CH research control
-plane, `market-core/binance-depth`, `tools/binance-md`, and
-`binance-lob-archiver`) are retired.
+plane, `market-core/binance-depth`, `tools/binance-md`,
+`binance-lob-archiver`, and `infra-services/core/metrics` / `prometheus`) are
+retired.
 
 ## Frozen Supervised Inference
 
@@ -121,4 +122,4 @@ workspace-graph change. They mechanically enforce:
 - `hft-foundry-seam` has zero workspace reverse dependencies and excludes the live engine and execution adapters.
 - `hft-collector` excludes Parquet, ClickHouse, DuckDB, `hft-live`, and execution adapters.
 - Wall-clock methods (`SystemTime::now`, `Utc::now`, `Local::now`) are denied by `rust_hft/clippy.toml` outside explicit boundary `#[expect]` sites.
-- Zero `#[allow(clippy::too_many_arguments)]` across all 43 crates.
+- Zero `#[allow(clippy::too_many_arguments)]` across all 42 crates.

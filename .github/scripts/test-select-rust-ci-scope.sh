@@ -240,6 +240,7 @@ check_prediction_tool_scope() {
     rust_hft/alpha-harness/app/src/main.rs \
     rust_hft/native/libduckdb-sys/src/lib.rs \
     rust_hft/deployment/docker/Dockerfile.research \
+    rust_hft/infra-services/core/metrics/src/lib.rs \
     deployment/aliyun/research/k8s/job.yaml; do
     rm -rf "$tracked_repo"
     mkdir -p "$tracked_repo/$(dirname "$path")"
@@ -787,9 +788,9 @@ for path in \
   grep -q '^jobs=.*ci/rust-hft-engine-fast-lane,' "$latency_output"
 done
 
-# Retired binance-depth and binance-md paths map to foundation and CI contract guards.
+# Retired binance-depth, binance-md, and infra-services/core/metrics paths map to foundation and CI contract guards.
 "$script_dir/../../rust_hft/scripts/workspace-metadata.sh" >"$tmp_dir/depth-metadata.fixture"
-printf '%s\n' rust_hft/market-core/binance-depth/src/book_sync.rs rust_hft/tools/binance-md/src/main.rs >"$tmp_dir/depth-leaf.txt"
+printf '%s\n' rust_hft/market-core/binance-depth/src/book_sync.rs rust_hft/tools/binance-md/src/main.rs rust_hft/infra-services/core/metrics/src/lib.rs >"$tmp_dir/depth-leaf.txt"
 depth_output=$(run_case depth-leaf pull_request depth-leaf.txt "$tmp_dir/depth-metadata.fixture")
 assert_jobs "$depth_output" 'ci/research-foundation,ci/ci-contracts,ploy/commit-hygiene,ploy/safety-scans'
 
@@ -810,7 +811,7 @@ assert_jobs "$import_driver" 'ci/ci-contracts,ploy/workflow-lint,ploy/commit-hyg
 # including control -> Alpha. Keep the smaller fixture for its existing
 # scenarios, which deliberately model a different dependency graph.
 owners_metadata="$fixtures/workspace-owners.fixture"
-jq -e '.packages | length == 76 and (map(.name) | unique | length == 76)' "$owners_metadata" >/dev/null
+jq -e '.packages | length == 75 and (map(.name) | unique | length == 75)' "$owners_metadata" >/dev/null
 workspace_inputs=(
   rust_hft/Cargo.toml
   rust_hft/workspaces.json

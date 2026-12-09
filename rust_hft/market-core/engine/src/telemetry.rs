@@ -314,8 +314,8 @@ impl EngineTelemetry {
         }
     }
 
-    /// Lock-free fail-closed readiness assessment with exact parity to legacy
-    /// `MetricsRegistry::assess_readiness`.
+    /// Lock-free fail-closed readiness assessment (idle timeout, queue utilization,
+    /// reconciliation freshness/health, risk halt, and data integrity gaps).
     pub fn assess_readiness(
         &self,
         runtime_truth: &RuntimeTruthStatus,

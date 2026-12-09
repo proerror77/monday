@@ -49,23 +49,17 @@
 **立即行動** (5分鐘內):
 1. **確認熔斷原因**:
    ```bash
-   # 檢查熔斷觸發原因
-   curl -s http://localhost:9090/api/v1/query?query=hft_circuit_breaker_active | jq
-   
-   # 檢查最近的告警
-   curl -s http://localhost:9093/api/v1/alerts?active=true | jq '.data[] | select(.labels.component=="risk_manager")'
+   # 檢查進程就緒態與風控熔斷狀態（零依賴回環 HTTP 端點）
+   curl -s http://127.0.0.1:9090/readiness | jq
+   curl -s http://127.0.0.1:9090/metrics.json | jq '.runtime'
    ```
 
 2. **評估系統狀態**:
    ```bash
-   # 檢查 PnL
-   curl -s http://localhost:9090/api/v1/query?query=hft_daily_pnl_usd
-   
-   # 檢查連續虧損
-   curl -s http://localhost:9090/api/v1/query?query=hft_consecutive_losses
-   
-   # 檢查回撤
-   curl -s http://localhost:9090/api/v1/query?query=hft_drawdown_percentage
+   # 檢查實時原子計數器、選擇性計數器與運行態
+   curl -s http://127.0.0.1:9090/metrics.json | jq '{runtime, counters, selectivity_counters}'
+
+   # 離線窗口 PnL、回撤與執行品質請查詢冷路徑匯總（QuestDB / MondayV2 SQL `monday.execution_quality_rollup.v1`）
    ```
 
 3. **決策樹**:
@@ -98,8 +92,8 @@
    # 檢查最近的拒單日志
    grep "OrderReject" /var/log/hft/execution.log | tail -20
    
-   # 檢查風控拒絕統計
-   curl -s http://localhost:9090/api/v1/query?query=rate(hft_orders_rejected_total[5m])
+   # 檢查拒單與意圖丟棄原子計數器
+   curl -s http://127.0.0.1:9090/metrics.json | jq '{orders_submitted: .counters.orders_submitted, orders_rejected: .counters.orders_rejected, intents_dropped: .counters.intents_dropped}'
    ```
 
 3. **常見解決方案**:
@@ -115,10 +109,8 @@
 **診斷步驟**:
 1. **延遲分解分析**:
    ```bash
-   # 檢查各階段延遲
-   curl -s 'http://localhost:9090/api/v1/query?query=histogram_quantile(0.99,rate(hft_latency_ingestion_microseconds_bucket[1m]))'
-   curl -s 'http://localhost:9090/api/v1/query?query=histogram_quantile(0.99,rate(hft_latency_risk_microseconds_bucket[1m]))'
-   curl -s 'http://localhost:9090/api/v1/query?query=histogram_quantile(0.99,rate(hft_latency_execution_microseconds_bucket[1m]))'
+   # 檢查各階段實時延遲（微秒，來自 LatencyMonitor 原子視窗）
+   curl -s http://127.0.0.1:9090/metrics.json | jq '.latency_us | {ingestion, aggregation, strategy, risk, execution, submission, end_to_end}'
    ```
 
 2. **系統資源檢查**:
@@ -148,8 +140,8 @@
 **處理措施**:
 1. **監控趨勢**:
    ```bash
-   # 檢查隊列利用率趨勢
-   curl -s 'http://localhost:9090/api/v1/query_range?query=hft_queue_utilization_ratio&start='$(date -d '10 minutes ago' +%s)'&end='$(date +%s)'&step=30s'
+   # 檢查隊列利用率與事件丟棄計數
+   curl -s http://127.0.0.1:9090/metrics.json | jq '{queue_utilization: .runtime.queue_utilization, events_dropped: .counters.events_dropped, events_stale: .counters.events_stale}'
    ```
 
 2. **暫時措施**:
@@ -184,27 +176,25 @@
 
 ---
 
-## 3. 監控看板使用指南
+## 3. 本地回環探針與離線觀測指南
 
-### 3.1 核心 SLO 儀表板
+### 3.1 本地無鎖遙測端點（熱路徑外零依賴 HTTP/1.1）
 
-訪問地址: `http://grafana.internal/d/hft-slo`
+所有 `hft-live` 進程默認監聽 `127.0.0.1:9090`（`--metrics-port`），無需 Prometheus 或 Grafana：
+- `GET http://127.0.0.1:9090/health` / `GET http://127.0.0.1:9090/healthz`: 進程存活探針（JSON）
+- `GET http://127.0.0.1:9090/readiness`: Fail-closed 就緒探針（覆蓋空閒超時、隊列利用率、對帳新鮮度與健康、風控熔斷與數據完整性缺口）
+- `GET http://127.0.0.1:9090/metrics.json`: 無鎖原子計數器、選擇性計數器、各階段微秒延遲百分位與運行時狀態快照
 
-**關鍵面板**:
-- **🎯 核心 SLO 總覽**: 一眼看到所有關鍵指標狀態
-- **📊 執行性能 SLO**: 下單成功率與拒單率趨勢
-- **⚡ 延遲分解**: 各階段延遲分解，定位性能瓶頸
-- **🛡️ 風控熔斷監控**: 熔斷器狀態與風控指標
-- **💰 PnL & 風控指標**: 實時盈虧與風控狀態
+### 3.2 離線執行品質與告警分析
 
-### 3.2 告警查看
+窗口趨勢、成交滑點與策略歸因由機外冷路徑處理，絕不接入交易主機熱路徑：
+- **QuestDB ILP**: 微秒級 tick / order / fill / rollup 時序表（支援 `ASOF JOIN`）
+- **MondayV2 Ontology SQL**: 經簽名與校驗的 `monday.execution_quality_rollup.v1` 與 `feedback.jsonl` 歸因事件流
 
-Alertmanager 地址: `http://alertmanager.internal`
-
-**告警分類**:
-- **🔴 Critical**: 需要立即處理，可能影響系統穩定性
-- **⚠️ Warning**: 需要關注，但不會立即影響交易
-- **ℹ️ Info**: 信息性告警，如系統恢復通知
+**異常分級**:
+- **🔴 Critical**: 需要立即處理，可能影響系統穩定性（如 `/readiness` 返回 `503` 或 `risk_halted: true`）
+- **⚠️ Warning**: 需要關注，但不會立即影響交易（如 `queue_utilization` 或 `selectivity_counters` 異常抬升）
+- **ℹ️ Info**: 信息性事件，如簽名啟動或正常停機恢復記錄
 
 ---
 
