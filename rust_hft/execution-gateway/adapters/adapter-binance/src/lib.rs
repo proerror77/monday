@@ -869,6 +869,10 @@ impl BinanceExecutionClient {
 
 #[async_trait]
 impl ExecutionClient for BinanceExecutionClient {
+    fn execution_capabilities(&self) -> ports::VenueExecutionCapabilities {
+        ports::VenueExecutionCapabilities::for_venue(hft_core::VenueId::BINANCE)
+    }
+
     async fn place_order(&mut self, intent: ports::OrderIntent) -> HftResult<OrderId> {
         self.place_order_envelope(&OrderIntentEnvelope::new(intent, Default::default()))
             .await
@@ -877,6 +881,13 @@ impl ExecutionClient for BinanceExecutionClient {
     async fn place_order_envelope(&mut self, envelope: &OrderIntentEnvelope) -> HftResult<OrderId> {
         self.last_submission_timing = None;
         let intent = &envelope.intent;
+        let caps = self.execution_capabilities();
+        if !caps.supports_tif(intent.time_in_force) {
+            return Err(hft_core::HftError::InvalidOrder(format!(
+                "Binance does not support time_in_force {:?}",
+                intent.time_in_force
+            )));
+        }
         self.validate_product_gate(intent)?;
         let client_order_id = validate_cex_envelope_order_id(
             envelope,

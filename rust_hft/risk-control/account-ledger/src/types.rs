@@ -11,14 +11,14 @@ use ports::{
 };
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashMap;
 use thiserror::Error;
 
-/// Bounded FIFO replay capacity for recent accounting event keys.
-pub const ACCOUNTING_EVENT_REPLAY_CAPACITY: usize = 200_000;
-
-/// Default maximum number of terminal orders retained before FIFO pruning.
-pub const DEFAULT_MAX_RETAINED_TERMINAL_ORDERS: usize = 4_096;
+pub use crate::journal::{
+    LedgerFillJournal, ACCOUNTING_EVENT_REPLAY_CAPACITY, DEFAULT_MAX_JOURNAL_ID_ENTRIES,
+    DEFAULT_MAX_RETAINED_TERMINAL_ORDERS, DEFAULT_MIN_TERMINAL_RETENTION_US,
+    DEFAULT_PENDING_FILL_TIMEOUT_US,
+};
 
 /// Errors emitted by [`crate::AccountLedger::apply`] or configuration checks.
 ///
@@ -146,6 +146,9 @@ pub enum LedgerOrderState {
     Accepted,
     PartiallyFilled,
     CancelPending,
+    /// Cancel was rejected as already filled or unknown; awaiting final fill/cancel or
+    /// reconciliation while retaining full open risk reservation.
+    PendingFill,
     Filled,
     Canceled,
     Rejected,
@@ -159,7 +162,11 @@ impl LedgerOrderState {
     pub const fn is_open(self) -> bool {
         matches!(
             self,
-            Self::PendingNew | Self::Accepted | Self::PartiallyFilled | Self::CancelPending
+            Self::PendingNew
+                | Self::Accepted
+                | Self::PartiallyFilled
+                | Self::CancelPending
+                | Self::PendingFill
         )
     }
 
@@ -176,6 +183,7 @@ impl LedgerOrderState {
             Self::PendingNew => OrderStatus::New,
             Self::Accepted | Self::CancelPending => OrderStatus::Accepted,
             Self::PartiallyFilled => OrderStatus::PartiallyFilled,
+            Self::PendingFill => OrderStatus::PendingFill,
             Self::Filled => OrderStatus::Filled,
             Self::Canceled => OrderStatus::Canceled,
             Self::Rejected => OrderStatus::Rejected,
@@ -368,6 +376,12 @@ pub struct LedgerOrder {
     /// an internal synthetic key rather than an exchange client identity.
     #[serde(default)]
     pub external_client_id_absent: bool,
+    /// Market/engine timestamp (us) when this order entered [`LedgerOrderState::PendingFill`].
+    #[serde(default)]
+    pub pending_fill_since_us: Option<Timestamp>,
+    /// `true` once a `PendingFill` timeout has latched a reconciliation exception.
+    #[serde(default)]
+    pub pending_fill_timeout_flagged: bool,
 }
 
 const fn default_true() -> bool {
@@ -403,37 +417,6 @@ impl LedgerOrder {
                     limit.0.max(self.reservation.observed_unit_price.0)
                 }),
         )
-    }
-}
-
-/// Separate fill and fee idempotency namespaces plus bounded replay and terminal queues.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct LedgerFillJournal {
-    pub processed_fill_ids: HashMap<OrderId, HashSet<String>>,
-    pub processed_fee_ids: HashMap<OrderId, HashSet<String>>,
-    pub recent_accounting_event_ids: VecDeque<(OrderId, String)>,
-    pub terminal_order_queue: VecDeque<String>,
-}
-
-impl LedgerFillJournal {
-    pub(crate) fn record_accounting_event(&mut self, order_id: OrderId, event_key: String) {
-        if self.recent_accounting_event_ids.len() >= ACCOUNTING_EVENT_REPLAY_CAPACITY {
-            self.recent_accounting_event_ids.pop_front();
-        }
-        self.recent_accounting_event_ids
-            .push_back((order_id, event_key));
-    }
-
-    pub(crate) fn has_fill(&self, order_id: &OrderId, fill_id: &str) -> bool {
-        self.processed_fill_ids
-            .get(order_id)
-            .is_some_and(|ids| ids.contains(fill_id))
-    }
-
-    pub(crate) fn has_fee(&self, order_id: &OrderId, fee_id: &str) -> bool {
-        self.processed_fee_ids
-            .get(order_id)
-            .is_some_and(|ids| ids.contains(fee_id))
     }
 }
 

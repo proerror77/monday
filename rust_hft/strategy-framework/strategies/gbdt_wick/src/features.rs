@@ -141,8 +141,8 @@ pub fn compute_features_and_breaker(
     let rw60_v = f64::from(rw60_total);
 
     let cond_recent_wicks_15m = rw15_v >= CB_RECENT_WICKS_15M_THRESHOLD;
-    let cond_btc_r15m = btc_r15_v <= CB_BTC_R15M_THRESHOLD_BPS;
-    let cond_btc_r60m = btc_r60_v <= CB_BTC_R60M_THRESHOLD_BPS;
+    let cond_btc_r15m = !btc_r15_v.is_finite() || btc_r15_v <= CB_BTC_R15M_THRESHOLD_BPS;
+    let cond_btc_r60m = !btc_r60_v.is_finite() || btc_r60_v <= CB_BTC_R60M_THRESHOLD_BPS;
     let cond_cs_waterfall =
         cs_fd15_v >= CB_CS_FRAC_DOWN_15M_THRESHOLD && cs_med15_v <= CB_CS_MED_R15M_THRESHOLD_BPS;
     let triggered = cond_recent_wicks_15m || cond_btc_r15m || cond_btc_r60m || cond_cs_waterfall;
@@ -517,8 +517,8 @@ mod tests {
         let rw60_v: f64 = wick_counts_60.iter().map(|&c| f64::from(c)).sum();
 
         let cond_recent_wicks_15m = rw15_v >= CB_RECENT_WICKS_15M_THRESHOLD;
-        let cond_btc_r15m = btc_r15_v <= CB_BTC_R15M_THRESHOLD_BPS;
-        let cond_btc_r60m = btc_r60_v <= CB_BTC_R60M_THRESHOLD_BPS;
+        let cond_btc_r15m = !btc_r15_v.is_finite() || btc_r15_v <= CB_BTC_R15M_THRESHOLD_BPS;
+        let cond_btc_r60m = !btc_r60_v.is_finite() || btc_r60_v <= CB_BTC_R60M_THRESHOLD_BPS;
         let cond_cs_waterfall = cs_fd15_v >= CB_CS_FRAC_DOWN_15M_THRESHOLD
             && cs_med15_v <= CB_CS_MED_R15M_THRESHOLD_BPS;
         let triggered =
@@ -780,5 +780,89 @@ mod tests {
         eprintln!(
             "Incremental SoA 5,200-bar stress test ({compared_minutes} checked minutes): max_abs_diff={max_abs_diff:.3e}"
         );
+    }
+
+    #[test]
+    fn btc_circuit_breaker_fails_closed_on_nan_and_infinite_returns() {
+        let symbols: Vec<String> = ESTABLISHED_ALL_36
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let base_ts = 1_765_152_000_000_i64;
+        let first_open = base_ts - (WARMUP_BARS_REQUIRED as i64) * MINUTE_MS;
+
+        for bad_close in [f64::NAN, f64::INFINITY] {
+            let mut ring = MultiSymbolBarRing::new(symbols.clone(), 1_500).expect("ring");
+            for step in 0..WARMUP_BARS_REQUIRED {
+                let open_ms = first_open + (step as i64) * MINUTE_MS;
+                for s in 0..EXPECTED_SYMBOL_COUNT {
+                    ring.push_warmup_bar(
+                        s,
+                        OhlcvBar {
+                            bar_open_ms: open_ms,
+                            open: 100.0,
+                            high: 100.1,
+                            low: 99.9,
+                            close: 100.0,
+                            turnover: 1_000.0,
+                        },
+                    )
+                    .expect("push warmup");
+                }
+            }
+            let btc = ring.btc_idx();
+            let (_, cb_before) =
+                compute_features_and_breaker(&ring, 200.0, base_ts).expect("cb before");
+            assert!(
+                !cb_before.triggered,
+                "healthy flat baseline must not trip CB"
+            );
+
+            let next_open_ms = base_ts;
+            for s in 0..EXPECTED_SYMBOL_COUNT {
+                let close = if s == btc { bad_close } else { 100.0 };
+                ring.ingest_closed_bar(
+                    s,
+                    OhlcvBar {
+                        bar_open_ms: next_open_ms,
+                        open: 100.0,
+                        high: 100.1,
+                        low: 99.9,
+                        close,
+                        turnover: 1_000.0,
+                    },
+                )
+                .expect("ingest corrupted btc bar");
+            }
+            let (features, cb_after) =
+                compute_features_and_breaker(&ring, 200.0, next_open_ms + MINUTE_MS)
+                    .expect("cb after");
+            assert!(
+                !cb_after.btc_r15m.is_finite(),
+                "corrupt close {bad_close:?} must yield non-finite btc_r15m"
+            );
+            assert!(
+                !cb_after.btc_r60m.is_finite(),
+                "corrupt close {bad_close:?} must yield non-finite btc_r60m"
+            );
+            assert!(
+                cb_after.cond_btc_r15m,
+                "cond_btc_r15m must fail closed on {bad_close:?}"
+            );
+            assert!(
+                cb_after.cond_btc_r60m,
+                "cond_btc_r60m must fail closed on {bad_close:?}"
+            );
+            assert!(
+                cb_after.triggered,
+                "circuit breaker must fail closed on {bad_close:?}"
+            );
+            // Feature vector 0.0_f32 normalization invariant stays untouched.
+            for row in &features {
+                for &val in row {
+                    assert!(val.is_finite(), "feature vector must stay finite");
+                }
+            }
+        }
     }
 }

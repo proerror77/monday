@@ -26,6 +26,7 @@ mod feed_validity_types;
 pub mod latency_monitor;
 pub mod rate_budget;
 pub mod telemetry;
+mod telemetry_ring;
 mod top_n_snapshot;
 
 #[cfg(test)]
@@ -124,7 +125,8 @@ pub struct EventBroadcasters {
     pub market_event_tx: broadcast::Sender<ports::MarketEvent>,
 }
 
-const OMS_MAX_RETAINED_TERMINAL_ORDERS: usize = 1_024;
+const OMS_MAX_RETAINED_TERMINAL_ORDERS: usize =
+    account_ledger::DEFAULT_MAX_RETAINED_TERMINAL_ORDERS;
 
 /// 引擎運行時配置
 #[derive(Debug, Clone)]
@@ -186,6 +188,8 @@ pub struct Engine {
     aggregation_engine: AggregationEngine,
     /// Unified per-`(VenueId, Symbol)` market-feed validity gate.
     feed_validity: FeedValidityGate,
+    /// Last synced `(active_fault_count, oldest_fault_since_us)` pushed to `EngineTelemetry`.
+    last_synced_feed_fault: (usize, u64),
     /// Reused scratch buffer for silence-timeout evaluations.
     feed_silence_buf: Vec<hft_core::VenueSymbol>,
     /// Last timestamp when `AggregationEngine::cleanup_stale_data` ran.
@@ -310,6 +314,7 @@ impl Engine {
             event_consumers: Vec::new(),
             aggregation_engine,
             feed_validity,
+            last_synced_feed_fault: (0, 0),
             feed_silence_buf: Vec::new(),
             last_stale_cleanup_us: start_time_us,
             market_snapshots: SnapshotContainer::new(initial_market_view),
@@ -376,6 +381,9 @@ pub struct EngineTickResult {
     pub snapshot_published: bool,
     pub snapshot_sequence: u64,
     pub orders_generated: u32,
+    /// `true` when `Engine::tick` hit `max_events_per_cycle` or pending market/execution
+    /// queues still hold work that should be drained immediately without sleeping.
+    pub more_work_pending: bool,
 }
 
 /// Sentinel 監控所需的統計數據

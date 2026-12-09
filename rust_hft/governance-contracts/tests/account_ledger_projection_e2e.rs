@@ -67,7 +67,9 @@ fn project_from_input(
                 LedgerOrderState::PendingNew => LedgerOpenOrderStateV1::PendingNew,
                 LedgerOrderState::Accepted => LedgerOpenOrderStateV1::Accepted,
                 LedgerOrderState::PartiallyFilled => LedgerOpenOrderStateV1::PartiallyFilled,
-                LedgerOrderState::CancelPending => LedgerOpenOrderStateV1::CancelPending,
+                LedgerOrderState::CancelPending | LedgerOrderState::PendingFill => {
+                    LedgerOpenOrderStateV1::CancelPending
+                }
                 terminal => panic!("terminal state {terminal:?} must never appear in open_orders"),
             };
             LedgerOpenOrderProjectionV1 {

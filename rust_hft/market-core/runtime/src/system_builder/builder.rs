@@ -372,6 +372,10 @@ impl SystemBuilder {
             Some(manager)
         };
 
+        if self.initial_trading_mode == super::InitialTradingMode::Paused {
+            engine.pause_trading();
+        }
+
         let telemetry = engine.telemetry();
         let latency_monitor = engine.latency_monitor_arc();
         let account_reader = engine.account_reader();
@@ -386,6 +390,7 @@ impl SystemBuilder {
             simulated_execution_telemetries: self.simulated_execution_telemetries,
             execution_control_gate: Arc::new(Mutex::new(())),
             config: self.config,
+            initial_trading_mode: self.initial_trading_mode,
             tasks: Vec::new(),
             execution_worker_tasks: Vec::new(),
             exec_control_tx: None,

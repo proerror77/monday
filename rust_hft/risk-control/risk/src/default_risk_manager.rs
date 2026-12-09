@@ -10,11 +10,12 @@
 //! boundaries. Duration calculations use `saturating_sub` and fail closed on
 //! backward clock jumps so NTP steps never panic or bypass guards.
 
+use crate::reject_policy::SubmitRejectPolicy;
 use chrono::{DateTime, Datelike, Timelike, Utc, Weekday};
-use hft_core::{HftError, Price, Quantity, Symbol, Timestamp};
+use hft_core::{HftError, Price, Quantity, Side, Symbol, Timestamp, VenueId};
 use ports::{
-    AccountView, ExecutionEvent, OrderIntent, RiskConfigSnapshot, RiskConfigUpdate, RiskManager,
-    RiskMetrics, VenueSpec,
+    AccountView, ExecutionEvent, OrderIntent, RejectEscalationOutcome, RiskConfigSnapshot,
+    RiskConfigUpdate, RiskManager, RiskMetrics, SubmitRejectContext, VenueSpec,
 };
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
@@ -261,6 +262,7 @@ pub struct DefaultRiskManager<C: RiskClock = SystemClock> {
     total_orders_today: u64,
     total_rejected_today: u64,
     rejection_reasons: HashMap<String, u64>,
+    submit_reject_policy: SubmitRejectPolicy,
 }
 
 impl DefaultRiskManager<SystemClock> {
@@ -312,6 +314,7 @@ impl<C: RiskClock> DefaultRiskManager<C> {
             total_orders_today: 0,
             total_rejected_today: 0,
             rejection_reasons: HashMap::new(),
+            submit_reject_policy: SubmitRejectPolicy::default(),
         }
     }
 
@@ -1020,6 +1023,12 @@ impl<C: RiskClock> DefaultRiskManager<C> {
                 self.check_rate_limit_at(&intent.symbol, now_us)
             };
             let staleness_check = self.check_staleness_at(&intent.symbol, now_us);
+            let reject_cooldown_check = self.submit_reject_policy.check_expected_cooldown(
+                intent.target_venue,
+                &intent.symbol,
+                intent.side,
+                now_us,
+            );
             let proj_view = projected_account.as_ref().unwrap_or(real_account);
             let concurrent_check = self.check_max_concurrent_positions(&intent, proj_view);
 
@@ -1030,6 +1039,7 @@ impl<C: RiskClock> DefaultRiskManager<C> {
                 order_notional_check,
                 rate_check,
                 staleness_check,
+                reject_cooldown_check,
                 concurrent_check,
                 self.check_position_limits(&intent, proj_view),
                 self.check_daily_loss(real_account),
@@ -1288,6 +1298,29 @@ impl<C: RiskClock> RiskManager for DefaultRiskManager<C> {
             self.last_global_order_time_us
                 .map_or(timestamp, |prev| prev.max(timestamp)),
         );
+    }
+
+    fn on_order_rejection_with_context(
+        &mut self,
+        reason: &str,
+        context: &SubmitRejectContext,
+        _is_unsent: bool,
+    ) -> RejectEscalationOutcome {
+        let mut anchored = context.clone();
+        anchored.timestamp_us = self.clock.now_us();
+        let (_class, outcome) = self.submit_reject_policy.on_reject(reason, &anchored);
+        outcome
+    }
+
+    fn on_order_accepted_or_filled(
+        &mut self,
+        venue: Option<VenueId>,
+        symbol: &Symbol,
+        side: Side,
+        _timestamp: Timestamp,
+    ) {
+        self.submit_reject_policy
+            .on_accepted_or_filled(venue, symbol, side);
     }
 
     fn on_execution_event(&mut self, event: &ExecutionEvent) {

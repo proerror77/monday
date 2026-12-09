@@ -387,6 +387,7 @@ impl ExecutionWorker {
             | ExecutionEvent::OrderReject { order_id, .. }
             | ExecutionEvent::OrderCompleted { order_id, .. }
             | ExecutionEvent::OrderCanceled { order_id, .. }
+            | ExecutionEvent::CancelRejected { order_id, .. }
             | ExecutionEvent::OrderModified { order_id, .. }
             | ExecutionEvent::PrivateOrderTiming { order_id, .. }
             | ExecutionEvent::OrderLifecycleTiming { order_id, .. } => order_id,
@@ -414,6 +415,7 @@ impl ExecutionWorker {
         if !self.stream_recovery_pending {
             self.stream_cancellations_pending = true;
         }
+        self.in_flight_cancels.clear();
         self.accepting_intents = false;
         self.stream_recovery_pending = true;
         self.recovery_intent_drain_required = true;
@@ -526,6 +528,8 @@ impl ExecutionWorker {
                 if terminal {
                     self.pending_acks.remove(order_id);
                     self.order_to_client.remove(order_id);
+                    self.order_to_client_order_id.remove(order_id);
+                    self.in_flight_cancels.remove(order_id);
                     self.tracked_orders.remove(order_id);
                     self.execution_timelines.remove(order_id);
                     for reconciled in self.reconciled_open_order_ids.values_mut() {
@@ -533,11 +537,16 @@ impl ExecutionWorker {
                     }
                 }
             }
+            ExecutionEvent::CancelRejected { order_id, .. } => {
+                self.in_flight_cancels.remove(order_id);
+            }
             ExecutionEvent::OrderCanceled { order_id, .. }
             | ExecutionEvent::OrderReject { order_id, .. }
             | ExecutionEvent::OrderCompleted { order_id, .. } => {
                 self.pending_acks.remove(order_id);
                 self.order_to_client.remove(order_id);
+                self.order_to_client_order_id.remove(order_id);
+                self.in_flight_cancels.remove(order_id);
                 self.tracked_orders.remove(order_id);
                 self.execution_timelines.remove(order_id);
                 for reconciled in self.reconciled_open_order_ids.values_mut() {

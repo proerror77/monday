@@ -327,6 +327,9 @@ pub enum OrderStatus {
     Accepted,
     /// 部分成交
     PartiallyFilled,
+    /// Cancel was rejected because the venue reports the order unknown or already filled;
+    /// exposure remains open until an authoritative fill, cancel, or reconciliation settles it.
+    PendingFill,
     /// 完全成交
     Filled,
     /// 已撤銷
@@ -931,6 +934,15 @@ pub enum ExecutionEvent {
         order_id: OrderId,
         timestamp: Timestamp,
     },
+    /// Order cancellation rejected by venue or execution adapter.
+    CancelRejected {
+        order_id: OrderId,
+        #[serde(default)]
+        client_order_id: Option<String>,
+        reason: String,
+        kind: CancelRejectKind,
+        timestamp: Timestamp,
+    },
     /// 訂單修改確認
     OrderModified {
         order_id: OrderId,
@@ -989,6 +1001,17 @@ pub enum ExecutionEvent {
         reason: String,
         timestamp: Timestamp,
     },
+}
+
+/// Classification of a venue or adapter cancel rejection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CancelRejectKind {
+    /// Venue reported the order unknown or already filled/closed (e.g., Binance `-2011`, Bybit `110001`).
+    AlreadyFilledOrUnknown,
+    /// Transient transport, timeout, or rate-limit failure; the order likely remains open.
+    TransientOrRateLimit,
+    /// Any other explicit cancel rejection; retain open state for retry or reconciliation.
+    Other,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

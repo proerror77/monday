@@ -3,7 +3,7 @@ use super::venue_validation::{
     requires_authoritative_balance_reconciliation, validate_market_data_plans,
     validate_shared_portfolio_market_scope,
 };
-use super::{SystemConfig, VenueType};
+use super::{InitialTradingMode, SystemConfig, VenueType};
 use crate::portfolio_manager::PortfolioManager;
 use engine::Engine;
 use hft_core::{HftError, InstrumentSpec, VenueId};
@@ -23,6 +23,7 @@ pub struct SystemRuntime {
     pub(super) simulated_execution_telemetries: Vec<Arc<SimulatedExecutionTelemetry>>,
     pub(super) execution_control_gate: Arc<Mutex<()>>,
     pub config: SystemConfig,
+    pub(super) initial_trading_mode: InitialTradingMode,
     // 後台任務控制
     pub(super) tasks: Vec<tokio::task::JoinHandle<()>>,
     // 执行 worker 任务
@@ -56,6 +57,16 @@ impl SystemRuntime {
     /// Lock-free latency monitor for cold quantile reads.
     pub fn latency_monitor(&self) -> Arc<engine::latency_monitor::LatencyMonitor> {
         Arc::clone(&self.latency_monitor)
+    }
+
+    /// Lock-free authoritative account snapshot reader for Sentinel and telemetry observers.
+    pub fn account_reader(&self) -> Arc<dyn snapshot::SnapshotReader<AccountView>> {
+        Arc::clone(&self.account_reader)
+    }
+
+    /// Configured initial trading mode applied post-reconciliation.
+    pub const fn initial_trading_mode(&self) -> InitialTradingMode {
+        self.initial_trading_mode
     }
 
     /// Lock-free runtime reconciliation truth reader.
@@ -93,6 +104,11 @@ impl SystemRuntime {
         if require_authoritative_balances {
             self.run_initial_live_reconciliation(operator_control_only)
                 .await?;
+        } else if self.initial_trading_mode == InitialTradingMode::Paused {
+            self.execution_control_handle().pause_trading().await?;
+            info!(
+                "initial trading mode is paused; feeds connected and awaiting explicit ResumeTrading"
+            );
         }
         self.start_engine_loop(require_authoritative_balances).await;
         self.start_infra_exporters().await?;
@@ -190,6 +206,11 @@ impl SystemRuntime {
                 if operator_control_only {
                     info!(
                         "authoritative account is reconciled; no-strategy operator control remains paused"
+                    );
+                    Ok(())
+                } else if self.initial_trading_mode == InitialTradingMode::Paused {
+                    info!(
+                        "authoritative account is reconciled; initial trading mode is paused and awaiting explicit ResumeTrading"
                     );
                     Ok(())
                 } else {
@@ -368,42 +389,64 @@ fn spawn_engine_loop(
     }
 }
 
-async fn engine_event_loop(engine_arc: Arc<Mutex<Engine>>, notify: Arc<Notify>) {
+pub(super) async fn engine_event_loop(engine_arc: Arc<Mutex<Engine>>, notify: Arc<Notify>) {
     let mut backoff_ms = 1u64; // 从 1ms 开始
     let max_backoff_ms = 100u64; // 最大 100ms
+    let mut continue_immediately = false;
 
     loop {
-        // 事件驱动：等待唤醒通知或自适应超时
-        let was_notified = tokio::select! {
-            _ = notify.notified() => {
-                backoff_ms = 1;
-                true
-            }
-            _ = tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)) => {
-                false
+        let was_notified = if continue_immediately {
+            continue_immediately = false;
+            backoff_ms = 1;
+            true
+        } else {
+            // 事件驱动：等待唤醒通知或自适应超时
+            tokio::select! {
+                _ = notify.notified() => {
+                    backoff_ms = 1;
+                    true
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)) => {
+                    false
+                }
             }
         };
 
         let mut guard = match engine_arc.try_lock() {
             Ok(eng) => eng,
             Err(_) => {
+                // Re-arm wakeup permit so a consumed notification is never dropped into a 1ms sleep.
+                notify.notify_one();
                 tokio::task::yield_now().await;
                 continue;
             }
         };
 
         let tick_result = guard.tick();
-        let had_activity = tick_result.as_ref().is_ok_and(|result| {
-            result.events_total > 0
-                || result.execution_events_processed > 0
-                || result.orders_generated > 0
-                || result.snapshot_published
-        });
+        let (had_activity, more_work_pending) =
+            tick_result.as_ref().map_or((false, false), |result| {
+                let active = result.events_total > 0
+                    || result.execution_events_processed > 0
+                    || result.orders_generated > 0
+                    || result.snapshot_published;
+                (active, result.more_work_pending)
+            });
         let running = guard.is_running();
         drop(guard);
 
         if let Err(e) = tick_result {
             error!("Engine tick error: {}", e);
+        }
+
+        if !running {
+            break;
+        }
+
+        if more_work_pending {
+            continue_immediately = true;
+            backoff_ms = 1;
+            tokio::task::yield_now().await;
+            continue;
         }
 
         if !was_notified {
@@ -412,10 +455,6 @@ async fn engine_event_loop(engine_arc: Arc<Mutex<Engine>>, notify: Arc<Notify>) 
             } else {
                 backoff_ms = (backoff_ms * 2).min(max_backoff_ms);
             }
-        }
-
-        if !running {
-            break;
         }
     }
 }

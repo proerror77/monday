@@ -1151,7 +1151,10 @@ impl BitgetExecutionClient {
     }
 
     /// 獲取當前時間戳
-    #[expect(clippy::disallowed_methods, reason = "Bitget execution adapter wall-clock boundary")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Bitget execution adapter wall-clock boundary"
+    )]
     fn current_timestamp() -> Timestamp {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1188,6 +1191,10 @@ impl BitgetExecutionClient {
 
 #[async_trait]
 impl ExecutionClient for BitgetExecutionClient {
+    fn execution_capabilities(&self) -> ports::VenueExecutionCapabilities {
+        ports::VenueExecutionCapabilities::for_venue(hft_core::VenueId::BITGET)
+    }
+
     async fn place_order(&mut self, intent: OrderIntent) -> HftResult<OrderId> {
         // 調用帶校驗的版本，但不传入 VenueSpec
         self.place_order_with_spec(intent, None).await
@@ -1374,7 +1381,10 @@ impl ExecutionClient for BitgetExecutionClient {
                         if let Some(ref tx) = tx {
                             let _ = tx.send(ExecutionEvent::OrderCanceled {
                                 order_id: oid,
-                                #[expect(clippy::disallowed_methods, reason = "Bitget execution adapter wall-clock boundary")]
+                                #[expect(
+                                    clippy::disallowed_methods,
+                                    reason = "Bitget execution adapter wall-clock boundary"
+                                )]
                                 timestamp: std::time::SystemTime::now()
                                     .duration_since(std::time::UNIX_EPOCH)
                                     .unwrap_or_default()
@@ -1496,7 +1506,10 @@ impl ExecutionClient for BitgetExecutionClient {
                                 order_id: oid,
                                 new_quantity: qty,
                                 new_price: px,
-                                #[expect(clippy::disallowed_methods, reason = "Bitget execution adapter wall-clock boundary")]
+                                #[expect(
+                                    clippy::disallowed_methods,
+                                    reason = "Bitget execution adapter wall-clock boundary"
+                                )]
                                 timestamp: std::time::SystemTime::now()
                                     .duration_since(std::time::UNIX_EPOCH)
                                     .unwrap_or_default()

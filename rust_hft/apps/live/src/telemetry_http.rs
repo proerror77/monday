@@ -597,6 +597,22 @@ mod tests {
             .feed_cancel_all_triggers
             .fetch_add(5, Ordering::Relaxed);
         telemetry
+            .counters
+            .cancel_rejected_count
+            .fetch_add(6, Ordering::Relaxed);
+        telemetry
+            .counters
+            .pending_fill_transitions
+            .fetch_add(2, Ordering::Relaxed);
+        telemetry
+            .counters
+            .expected_reject_cooldowns
+            .fetch_add(3, Ordering::Relaxed);
+        telemetry
+            .counters
+            .fatal_reject_halts
+            .fetch_add(1, Ordering::Relaxed);
+        telemetry
             .selectivity
             .post_only_reject_count
             .fetch_add(3, Ordering::Relaxed);
@@ -674,6 +690,10 @@ mod tests {
         assert_eq!(metrics_json.counters.feed_crossed_transitions, 3);
         assert_eq!(metrics_json.counters.feed_gapped_transitions, 4);
         assert_eq!(metrics_json.counters.feed_cancel_all_triggers, 5);
+        assert_eq!(metrics_json.counters.cancel_rejected_count, 6);
+        assert_eq!(metrics_json.counters.pending_fill_transitions, 2);
+        assert_eq!(metrics_json.counters.expected_reject_cooldowns, 3);
+        assert_eq!(metrics_json.counters.fatal_reject_halts, 1);
         assert_eq!(metrics_json.selectivity_counters.post_only_reject_count, 3);
         assert_eq!(metrics_json.selectivity_counters.cancel_race_fill_count, 1);
         assert_eq!(metrics_json.selectivity_counters.partial_fill_count, 4);

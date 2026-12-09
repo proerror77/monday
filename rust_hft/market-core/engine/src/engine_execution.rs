@@ -3,8 +3,9 @@ use crate::{
     Engine, LedgerAction, LedgerOrderState, LedgerTransition, LedgerTransitionKind, RejectionOrigin,
 };
 use hft_core::{now_micros, HftError, LatencyCaptureBoundary, Timestamp};
-use ports::ExecutionEvent;
+use ports::{ExecutionEvent, SubmitRejectContext};
 use rust_decimal::Decimal;
+use std::sync::atomic::Ordering;
 use tracing::{debug, info, warn};
 
 impl Engine {
@@ -17,6 +18,7 @@ impl Engine {
             | ExecutionEvent::OrderReject { timestamp, .. }
             | ExecutionEvent::OrderCompleted { timestamp, .. }
             | ExecutionEvent::OrderCanceled { timestamp, .. }
+            | ExecutionEvent::CancelRejected { timestamp, .. }
             | ExecutionEvent::OrderModified { timestamp, .. }
             | ExecutionEvent::BalanceUpdate { timestamp, .. } => *timestamp,
             ExecutionEvent::OrderLifecycleTiming { observed_at, .. } => *observed_at,
@@ -107,6 +109,23 @@ impl Engine {
         } = event
         {
             if queued_rejection {
+                let reject_ctx = self
+                    .account_ledger
+                    .order_by_client(&order_id.0)
+                    .map_or_else(
+                        || SubmitRejectContext {
+                            venue: None,
+                            symbol: None,
+                            side: None,
+                            timestamp_us: *timestamp,
+                        },
+                        |ord| SubmitRejectContext {
+                            venue: ord.venue,
+                            symbol: Some(ord.symbol.clone()),
+                            side: Some(ord.side),
+                            timestamp_us: *timestamp,
+                        },
+                    );
                 if self.account_ledger.has_queued_client(&order_id.0) {
                     self.account_ledger
                         .apply(LedgerAction::RejectOrder {
@@ -117,11 +136,14 @@ impl Engine {
                             timestamp_us: *timestamp,
                         })
                         .map_err(|err| HftError::Execution(err.to_string()))?;
-                    self.prune_ledger_terminal_orders();
+                    self.prune_ledger_terminal_orders(*timestamp);
                 }
                 self.record_execution_event_telemetry(event);
                 if let Some(risk_manager) = &mut self.risk_manager {
                     risk_manager.on_unsent_intent_rejection(reason, *timestamp);
+                    let outcome =
+                        risk_manager.on_order_rejection_with_context(reason, &reject_ctx, true);
+                    self.apply_submit_reject_escalation(outcome, reason);
                 }
                 let ledger: &dyn ports::LedgerReadView = &self.account_ledger;
                 for strategy in &mut self.strategies {
@@ -143,16 +165,28 @@ impl Engine {
 
         let mut completed_event: Option<ExecutionEvent> = None;
         let mut realized_pnl_delta = Decimal::ZERO;
+        let mut reject_escalation_input: Option<(SubmitRejectContext, String)> = None;
+        let mut accepted_or_filled_key: Option<(
+            Option<hft_core::VenueId>,
+            hft_core::Symbol,
+            hft_core::Side,
+            Timestamp,
+        )> = None;
 
         match event {
             ExecutionEvent::OrderNew {
                 order_id,
                 symbol,
+                side,
                 venue,
+                timestamp,
                 ..
             } => {
                 if !self.apply_order_new_event(event)? {
                     return Ok(());
+                }
+                if origin != execution_queues::ExecutionReportOrigin::FailedSubmissionBinding {
+                    accepted_or_filled_key = Some((*venue, symbol.clone(), *side, *timestamp));
                 }
                 if self.feed_validity.is_faulted_for_order(*venue, symbol) {
                     self.cancel_racing_ack_order(order_id, symbol, *venue);
@@ -170,6 +204,8 @@ impl Engine {
                     )?;
                     return Ok(());
                 };
+                accepted_or_filled_key =
+                    Some((order.venue, order.symbol.clone(), order.side, *timestamp));
                 if order.state.is_open() {
                     if let Err(err) = self.account_ledger.apply(LedgerAction::ConfirmVenueAck {
                         order_id: order_id.clone(),
@@ -187,10 +223,15 @@ impl Engine {
                 fill_id,
                 timestamp,
             } => {
-                let was_open = self
-                    .account_ledger
-                    .order_by_id(order_id)
-                    .is_some_and(|ord| ord.state.is_open());
+                let (was_open, fill_key) =
+                    self.account_ledger
+                        .order_by_id(order_id)
+                        .map_or((false, None), |ord| {
+                            (
+                                ord.state.is_open(),
+                                Some((ord.venue, ord.symbol.clone(), ord.side, *timestamp)),
+                            )
+                        });
                 match self.account_ledger.apply(LedgerAction::ApplyFill {
                     order_id: order_id.clone(),
                     fill_id: fill_id.clone(),
@@ -209,6 +250,7 @@ impl Engine {
                         ..
                     }) => {
                         realized_pnl_delta = delta;
+                        accepted_or_filled_key = fill_key;
                         if was_open && order_state == LedgerOrderState::Filled {
                             if let Some(ord) = self.account_ledger.order_by_id(order_id) {
                                 info!(
@@ -221,15 +263,7 @@ impl Engine {
                                         .avg_fill_price
                                         .unwrap_or(hft_core::Price::zero()),
                                     total_filled: ord.filled_qty,
-                                    #[expect(
-                                        clippy::disallowed_methods,
-                                        reason = "engine OrderCompleted event wall-clock boundary"
-                                    )]
-                                    timestamp: std::time::SystemTime::now()
-                                        .duration_since(std::time::UNIX_EPOCH)
-                                        .unwrap_or_default()
-                                        .as_micros()
-                                        as u64,
+                                    timestamp: *timestamp,
                                 });
                             }
                         }
@@ -242,7 +276,7 @@ impl Engine {
                         )));
                     }
                 }
-                self.prune_ledger_terminal_orders();
+                self.prune_ledger_terminal_orders(*timestamp);
             }
             ExecutionEvent::FeeCharged {
                 order_id,
@@ -298,7 +332,47 @@ impl Engine {
                         return Ok(());
                     }
                 }
-                self.prune_ledger_terminal_orders();
+                self.prune_ledger_terminal_orders(*timestamp);
+            }
+            ExecutionEvent::CancelRejected {
+                order_id,
+                reason,
+                kind,
+                timestamp,
+                ..
+            } => {
+                self.telemetry
+                    .counters
+                    .cancel_rejected_count
+                    .fetch_add(1, Ordering::Relaxed);
+                if self.account_ledger.order_by_id(order_id).is_some() {
+                    match self.account_ledger.apply(LedgerAction::CancelRejected {
+                        order_id: order_id.clone(),
+                        kind: *kind,
+                        reason: reason.clone(),
+                        timestamp_us: *timestamp,
+                    }) {
+                        Ok(LedgerTransition::Committed {
+                            kind:
+                                LedgerTransitionKind::CancelRejected {
+                                    state: LedgerOrderState::PendingFill,
+                                    ..
+                                },
+                            ..
+                        }) => {
+                            self.telemetry
+                                .counters
+                                .pending_fill_transitions
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            warn!(order_id = %order_id.0, %err, "CancelRejected ledger transition ignored");
+                        }
+                    }
+                } else {
+                    debug!(order_id = %order_id.0, ?kind, "CancelRejected arrived for unknown/pruned order");
+                }
             }
             ExecutionEvent::OrderReject {
                 order_id,
@@ -313,6 +387,15 @@ impl Engine {
                     )?;
                     return Ok(());
                 };
+                reject_escalation_input = Some((
+                    SubmitRejectContext {
+                        venue: order.venue,
+                        symbol: Some(order.symbol.clone()),
+                        side: Some(order.side),
+                        timestamp_us: *timestamp,
+                    },
+                    reason.clone(),
+                ));
                 let final_venue_proof = order
                     .venue
                     .is_some_and(|venue| self.final_cancel_venues.contains(&venue));
@@ -332,7 +415,7 @@ impl Engine {
                         return Ok(());
                     }
                 }
-                self.prune_ledger_terminal_orders();
+                self.prune_ledger_terminal_orders(*timestamp);
             }
             ExecutionEvent::OrderModified {
                 order_id,
@@ -376,15 +459,7 @@ impl Engine {
                                             .avg_fill_price
                                             .unwrap_or(hft_core::Price::zero()),
                                         total_filled: ord.filled_qty,
-                                        #[expect(
-                                            clippy::disallowed_methods,
-                                            reason = "engine OrderCompleted event wall-clock boundary"
-                                        )]
-                                        timestamp: std::time::SystemTime::now()
-                                            .duration_since(std::time::UNIX_EPOCH)
-                                            .unwrap_or_default()
-                                            .as_micros()
-                                            as u64,
+                                        timestamp: *timestamp,
                                     });
                                 }
                             }
@@ -454,10 +529,19 @@ impl Engine {
                 | ExecutionEvent::FeeCharged { .. }
                 | ExecutionEvent::BalanceUpdate { .. }
         );
+        let mut pending_reject_escalation: Option<(ports::RejectEscalationOutcome, String)> = None;
         let mut strategy_cancels: Vec<(usize, Vec<hft_core::OrderId>)> = Vec::new();
         {
             if let Some(risk_manager) = &mut self.risk_manager {
                 risk_manager.on_execution_event(event);
+                if let Some((venue, symbol, side, ts)) = accepted_or_filled_key {
+                    risk_manager.on_order_accepted_or_filled(venue, &symbol, side, ts);
+                }
+                if let Some((ctx, reason)) = reject_escalation_input {
+                    let outcome =
+                        risk_manager.on_order_rejection_with_context(&reason, &ctx, false);
+                    pending_reject_escalation = Some((outcome, reason));
+                }
                 if notify_account_update {
                     let account = self.account_ledger.account_view();
                     risk_manager.on_account_update(account, realized_pnl_delta, event_ts);
@@ -474,6 +558,9 @@ impl Engine {
                 }
             }
         }
+        if let Some((outcome, reason)) = pending_reject_escalation {
+            self.apply_submit_reject_escalation(outcome, &reason);
+        }
         for (strategy_idx, cancels) in strategy_cancels {
             self.dispatch_strategy_cancel_requests(strategy_idx, cancels);
         }
@@ -483,5 +570,30 @@ impl Engine {
         }
 
         Ok(())
+    }
+
+    pub(crate) fn apply_submit_reject_escalation(
+        &mut self,
+        outcome: ports::RejectEscalationOutcome,
+        reason: &str,
+    ) {
+        if outcome.activated_expected_cooldown {
+            self.telemetry
+                .counters
+                .expected_reject_cooldowns
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        if outcome.trigger_fatal_halt {
+            self.telemetry
+                .counters
+                .fatal_reject_halts
+                .fetch_add(1, Ordering::Relaxed);
+            warn!(
+                reason,
+                "fatal submit-reject escalation triggered protective cancel-all and Paused mode"
+            );
+            let _ = self.cancel_open_orders_for_reject_halt(reason);
+            self.pause_trading();
+        }
     }
 }

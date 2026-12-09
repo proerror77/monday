@@ -464,6 +464,24 @@ fn encode_rollup_ilp(rollup: &ExecutionQualityRollup, table: &str) -> Result<Str
             u64_to_ilp_int("feed_cancel_all_triggers", fvt.cancel_all_triggers)?,
         ));
     }
+    if let Some(oms) = rollup.oms_reject_escalation {
+        fields.push((
+            "cancel_rejected_count",
+            u64_to_ilp_int("cancel_rejected_count", oms.cancel_rejected_count)?,
+        ));
+        fields.push((
+            "pending_fill_transitions",
+            u64_to_ilp_int("pending_fill_transitions", oms.pending_fill_transitions)?,
+        ));
+        fields.push((
+            "expected_reject_cooldowns",
+            u64_to_ilp_int("expected_reject_cooldowns", oms.expected_reject_cooldowns)?,
+        ));
+        fields.push((
+            "fatal_reject_halts",
+            u64_to_ilp_int("fatal_reject_halts", oms.fatal_reject_halts)?,
+        ));
+    }
     encode_ilp_line(table, &tags, &fields, ts_ns)
 }
 
@@ -966,6 +984,14 @@ mod tests {
             execution_receipt_ids: None,
             notes: None,
             feed_validity_transitions: None,
+            oms_reject_escalation: Some(
+                hft_governance_contracts::cold_telemetry::OmsRejectEscalation {
+                    cancel_rejected_count: 3,
+                    pending_fill_transitions: 1,
+                    expected_reject_cooldowns: 2,
+                    fatal_reject_halts: 0,
+                },
+            ),
         }
         .finalize()
         .expect("finalize");
@@ -973,6 +999,10 @@ mod tests {
             .expect("encode rollup");
         assert!(rollup_line.starts_with("monday_exec_rollups_v1,"));
         assert!(rollup_line.contains("post_only_reject_count=5i"));
+        assert!(rollup_line.contains("cancel_rejected_count=3i"));
+        assert!(rollup_line.contains("pending_fill_transitions=1i"));
+        assert!(rollup_line.contains("expected_reject_cooldowns=2i"));
+        assert!(rollup_line.contains("fatal_reject_halts=0i"));
         assert!(rollup_line.contains(&format!("payload_digest=\"{}\"", rollup.payload_digest)));
     }
 

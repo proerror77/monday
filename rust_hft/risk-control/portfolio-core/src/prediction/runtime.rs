@@ -401,9 +401,9 @@ impl<C: Clock> TradingRuntime<C> {
             let canonical_state = match canonical.status {
                 ports::OrderStatus::Unknown => OrderState::Unknown,
                 ports::OrderStatus::New => OrderState::Pending,
-                ports::OrderStatus::Acknowledged | ports::OrderStatus::Accepted => {
-                    OrderState::Acknowledged
-                }
+                ports::OrderStatus::Acknowledged
+                | ports::OrderStatus::Accepted
+                | ports::OrderStatus::PendingFill => OrderState::Acknowledged,
                 ports::OrderStatus::PartiallyFilled => OrderState::PartiallyFilled,
                 ports::OrderStatus::Filled => OrderState::Filled,
                 ports::OrderStatus::Canceled
@@ -560,8 +560,9 @@ impl<C: Clock> TradingRuntime<C> {
             let state = match record.status {
                 ports::OrderStatus::Unknown => OrderState::Unknown,
                 ports::OrderStatus::New => OrderState::Pending,
-                ports::OrderStatus::Acknowledged => OrderState::Acknowledged,
-                ports::OrderStatus::Accepted => OrderState::Acknowledged,
+                ports::OrderStatus::Acknowledged
+                | ports::OrderStatus::Accepted
+                | ports::OrderStatus::PendingFill => OrderState::Acknowledged,
                 ports::OrderStatus::PartiallyFilled => OrderState::PartiallyFilled,
                 ports::OrderStatus::Filled => OrderState::Filled,
                 ports::OrderStatus::Canceled => OrderState::Canceled,
@@ -863,13 +864,7 @@ impl<C: Clock> TradingRuntime<C> {
         venue_order_id: impl Into<String>,
     ) -> Option<&super::orders::OrderRecord> {
         let now = self.now_timestamp();
-        self.replace_order_at(
-            order_id,
-            requested_qty,
-            limit_price,
-            venue_order_id,
-            now,
-        )
+        self.replace_order_at(order_id, requested_qty, limit_price, venue_order_id, now)
     }
 
     pub fn replace_order_at(
@@ -1411,10 +1406,10 @@ mod tests {
     };
     use super::{TradingRuntime, TradingRuntimeError};
     use chrono::{DateTime, Utc};
+    use hft_core::FixedClock;
     use ports::ExecutionEvent;
     use rust_decimal::Decimal;
     use rust_decimal_macros::dec;
-    use hft_core::FixedClock;
     use std::collections::BTreeMap;
 
     fn fixed_test_utc() -> DateTime<Utc> {
@@ -2605,7 +2600,9 @@ mod tests {
                 None,
             )
             .unwrap();
-        let acked = runtime.acknowledge_order("order-clock", "venue-clock").unwrap();
+        let acked = runtime
+            .acknowledge_order("order-clock", "venue-clock")
+            .unwrap();
         assert_eq!(
             acked.state_changed_at,
             DateTime::from_timestamp_micros(1_700_000_123_456_789)

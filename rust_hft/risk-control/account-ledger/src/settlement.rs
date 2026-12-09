@@ -7,7 +7,7 @@ use crate::accounting::{
 };
 use crate::action::{LedgerTransition, LedgerTransitionKind};
 use crate::ledger::AccountLedger;
-use crate::types::LedgerError;
+use crate::types::{LedgerError, LedgerOrderState, DEFAULT_MAX_JOURNAL_ID_ENTRIES};
 use hft_core::{OrderId, OrderType, Price, Quantity, Side, Symbol, Timestamp};
 use ports::{AccountView, NotionalFillContract};
 use rust_decimal::Decimal;
@@ -83,20 +83,25 @@ impl AccountLedger {
             },
         )?;
 
-        self.journal
-            .processed_fill_ids
-            .entry(order_id.clone())
-            .or_default()
-            .insert(fill_id.clone());
+        self.journal.insert_fill(
+            order_id.clone(),
+            fill_id.clone(),
+            DEFAULT_MAX_JOURNAL_ID_ENTRIES,
+        );
         self.journal
             .record_accounting_event(order_id.clone(), format!("fill:{fill_id}"));
 
         let order_mut = self.orders.get_mut(&client_id).expect("checked");
+        let was_pending_fill = order_mut.state == LedgerOrderState::PendingFill;
         order_mut.filled_qty = Quantity(planned.new_filled_qty);
         order_mut.remaining_qty = Quantity(planned.new_remaining_qty);
         order_mut.avg_fill_price = Some(planned.new_avg_fill_price);
         order_mut.state = planned.next_state;
         order_mut.state_changed_at_us = timestamp_us;
+        if planned.became_terminal {
+            order_mut.pending_fill_since_us = None;
+            order_mut.pending_fill_timeout_flagged = false;
+        }
         if planned.clear_readback {
             order_mut.reservation.awaiting_final_readback = false;
         }
@@ -107,6 +112,9 @@ impl AccountLedger {
             contract.filled_notional = next_notional;
         }
         let still_active = order_mut.has_active_reservation();
+        if was_pending_fill && planned.next_state != LedgerOrderState::PendingFill {
+            self.pending_fill_count = self.pending_fill_count.saturating_sub(1);
+        }
         if !still_active {
             self.active_order_clients.remove(&client_id);
         }
@@ -195,11 +203,11 @@ impl AccountLedger {
             },
         )?;
 
-        self.journal
-            .processed_fee_ids
-            .entry(order_id.clone())
-            .or_default()
-            .insert(fee_id.clone());
+        self.journal.insert_fee(
+            order_id.clone(),
+            fee_id.clone(),
+            DEFAULT_MAX_JOURNAL_ID_ENTRIES,
+        );
         self.journal
             .record_accounting_event(order_id.clone(), format!("fee:{fee_id}"));
         self.account.cash_balance = new_cash;
@@ -464,65 +472,5 @@ impl AccountLedger {
             self.invalidate_view(false);
         }
         Ok(())
-    }
-
-    /// Prunes oldest terminal orders above `max_retained_terminal` in FIFO order,
-    /// NEVER evicting any order where `awaiting_final_readback == true`.
-    /// Returns the evicted `client_order_id`s.
-    pub fn prune_terminal_orders(&mut self, max_retained_terminal: usize) -> Vec<String> {
-        self.prune_terminal_orders_inner(max_retained_terminal).0
-    }
-
-    /// Prunes oldest terminal orders above `max_retained_terminal` in FIFO order,
-    /// returning evicted bound `OrderId`s so callers can clean auxiliary telemetry maps.
-    pub fn prune_terminal_orders_returning_ids(
-        &mut self,
-        max_retained_terminal: usize,
-    ) -> Vec<OrderId> {
-        self.prune_terminal_orders_inner(max_retained_terminal).1
-    }
-
-    fn prune_terminal_orders_inner(
-        &mut self,
-        max_retained_terminal: usize,
-    ) -> (Vec<String>, Vec<OrderId>) {
-        if self.terminal_order_count <= max_retained_terminal {
-            return (Vec::new(), Vec::new());
-        }
-        let mut pruned_clients = Vec::new();
-        let mut pruned_ids = Vec::new();
-        let mut pinned = Vec::new();
-        let scan_limit = self.journal.terminal_order_queue.len();
-        for _ in 0..scan_limit {
-            if self.terminal_order_count <= max_retained_terminal {
-                break;
-            }
-            let Some(client_id) = self.journal.terminal_order_queue.pop_front() else {
-                break;
-            };
-            let Some(order) = self.orders.get(&client_id) else {
-                continue;
-            };
-            if !order.state.is_terminal() {
-                continue;
-            }
-            if order.reservation.awaiting_final_readback {
-                pinned.push(client_id);
-                continue;
-            }
-            if let Some(removed) = self.orders.remove(&client_id) {
-                self.active_order_clients.remove(&client_id);
-                if let Some(oid) = removed.order_id {
-                    self.order_id_to_client.remove(&oid);
-                    pruned_ids.push(oid);
-                }
-                self.terminal_order_count = self.terminal_order_count.saturating_sub(1);
-                pruned_clients.push(client_id);
-            }
-        }
-        for client_id in pinned.into_iter().rev() {
-            self.journal.terminal_order_queue.push_front(client_id);
-        }
-        (pruned_clients, pruned_ids)
     }
 }

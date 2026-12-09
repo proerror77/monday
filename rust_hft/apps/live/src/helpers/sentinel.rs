@@ -1,11 +1,21 @@
-//! Sentinel Worker - 自動化風控監控
+//! Sentinel Worker - Lock-Free 自動化風控監控
 //!
-//! 定期檢查系統狀態，根據延遲和回撤自動調整交易行為
+//! 定期從無鎖 `EngineTelemetry`、`LatencyMonitor` 與 `SnapshotReader<AccountView>` 讀取
+//! 系統延遲、回撤與行情健康狀態（零 `Mutex<Engine>` 穩態鎖定），僅於觸發
+//! `Degrade` / `Stop` / `EmergencyExit` 時才透過控制面執行處置動作。
 
+use std::sync::Arc;
 use std::time::Duration;
 
+use engine::latency_monitor::LatencyMonitor;
+use engine::telemetry::EngineTelemetry;
 use engine::ExecutionControlHandle;
+use hft_core::{now_micros, LatencyStage};
+use ports::AccountView;
 use risk::{Sentinel, SentinelAction, SentinelConfig, SentinelState, SystemStats};
+use rust_decimal::prelude::ToPrimitive;
+use rust_decimal::Decimal;
+use snapshot::SnapshotReader;
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
@@ -55,13 +65,83 @@ impl From<SentinelWorkerConfig> for SentinelConfig {
     }
 }
 
+/// Lock-free telemetry handles sampled by Sentinel on every 100ms cycle without acquiring
+/// `Mutex<Engine>`.
+#[derive(Clone)]
+pub struct SentinelTelemetrySources {
+    pub telemetry: Arc<EngineTelemetry>,
+    pub latency_monitor: Arc<LatencyMonitor>,
+    pub account_reader: Arc<dyn SnapshotReader<AccountView>>,
+}
+
+/// Samples a complete [`SystemStats`] snapshot and engine running bit without acquiring any
+/// `Engine` mutex.
+pub fn sample_sentinel_system_stats(
+    sources: &SentinelTelemetrySources,
+    last_orders_submitted: &mut u64,
+    check_interval_ms: u64,
+) -> (SystemStats, bool) {
+    let now_us = now_micros();
+    let snap = sources.telemetry.snapshot_at(now_us);
+    let latency_stats = sources
+        .latency_monitor
+        .get_stage_stats(LatencyStage::EndToEnd);
+    let (latency_p99_us, latency_p50_us) = latency_stats
+        .map(|s| (s.p99_micros, s.p50_micros))
+        .unwrap_or((0, 0));
+
+    let account = sources.account_reader.load();
+    let total_pnl = account.realized_pnl + account.unrealized_pnl;
+    let notional: Decimal = account
+        .positions
+        .values()
+        .map(|pos| (pos.avg_price.0 * pos.quantity.0 + pos.unrealized_pnl).abs())
+        .sum();
+    let pnl = total_pnl.to_f64().unwrap_or(0.0);
+    let high_water_mark = account.high_water_mark.to_f64().unwrap_or(0.0);
+    let position_count = account.positions.len() as i64;
+    let notional_value = notional.to_f64().unwrap_or(0.0);
+
+    let orders_submitted = snap.counters.orders_submitted;
+    let order_rate = orders_submitted.saturating_sub(*last_orders_submitted) as f64
+        / (check_interval_ms.max(1) as f64 / 1_000.0);
+    *last_orders_submitted = orders_submitted;
+
+    let data_gap_count = snap
+        .counters
+        .events_dropped
+        .saturating_add(snap.counters.snapshot_publish_failed)
+        .saturating_add(snap.counters.data_integrity_gaps);
+    let (active_feed_fault_count, max_feed_fault_duration_us) =
+        sources.telemetry.feed_fault_snapshot(now_us);
+    let feed_gap_transitions = snap.counters.feed_gapped_transitions;
+
+    let stats = SystemStats {
+        latency_p99_us,
+        latency_p50_us,
+        drawdown_pct: account.drawdown_pct,
+        pnl,
+        high_water_mark,
+        position_count,
+        notional_value,
+        order_rate,
+        data_gap_count,
+        active_feed_fault_count,
+        max_feed_fault_duration_us,
+        feed_gap_transitions,
+    };
+
+    (stats, snap.is_running)
+}
+
 /// 啟動 Sentinel 監控 Worker
 pub fn spawn_sentinel_worker(
     control: ExecutionControlHandle,
+    sources: SentinelTelemetrySources,
     config: SentinelWorkerConfig,
 ) -> JoinHandle<()> {
     info!(
-        "啟動 Sentinel 監控: check_interval={}ms, latency_warn={}us, drawdown_stop={}%, drawdown_emergency={}%",
+        "啟動無鎖 Sentinel 監控: check_interval={}ms, latency_warn={}us, drawdown_stop={}%, drawdown_emergency={}%",
         config.check_interval_ms,
         config.latency_warn_us,
         config.drawdown_stop_pct,
@@ -72,13 +152,14 @@ pub fn spawn_sentinel_worker(
     let sentinel_config: SentinelConfig = config.into();
 
     tokio::spawn(async move {
-        run_sentinel_loop(control, sentinel_config, check_interval).await;
+        run_sentinel_loop(control, sources, sentinel_config, check_interval).await;
     })
 }
 
-/// Sentinel 主循環
+/// Sentinel 主循環（穩態監控全程零 Engine 鎖定）
 async fn run_sentinel_loop(
     control: ExecutionControlHandle,
+    sources: SentinelTelemetrySources,
     config: SentinelConfig,
     check_interval_ms: u64,
 ) {
@@ -92,48 +173,16 @@ async fn run_sentinel_loop(
     loop {
         interval.tick().await;
 
-        // 獲取引擎統計
-        let (stats, is_running) = {
-            let engine = engine_arc.lock().await;
-            let engine_stats = engine.get_statistics();
-
-            // 從引擎獲取真實 PnL、延遲和回撤統計 (drawdown 現在由 Portfolio 計算)
-            let sentinel_stats = engine.get_sentinel_stats();
-
-            let stats = SystemStats {
-                latency_p99_us: sentinel_stats.latency_p99_us,
-                latency_p50_us: sentinel_stats.latency_p50_us,
-                drawdown_pct: sentinel_stats.drawdown_pct,
-                pnl: sentinel_stats.pnl,
-                high_water_mark: sentinel_stats.high_water_mark,
-                position_count: sentinel_stats.position_count,
-                notional_value: sentinel_stats.notional_value,
-                order_rate: engine_stats
-                    .orders_submitted
-                    .saturating_sub(last_orders_submitted) as f64
-                    / (check_interval_ms.max(1) as f64 / 1_000.0),
-                data_gap_count: engine_stats
-                    .market_events_dropped
-                    .saturating_add(engine_stats.snapshot_publish_failed)
-                    .saturating_add(engine_stats.data_integrity_gaps),
-                active_feed_fault_count: sentinel_stats.active_feed_fault_count,
-                max_feed_fault_duration_us: sentinel_stats.max_feed_fault_duration_us,
-                feed_gap_transitions: sentinel_stats.feed_gap_transitions,
-            };
-            last_orders_submitted = engine_stats.orders_submitted;
-
-            (stats, engine_stats.is_running)
-        };
+        let (stats, is_running) =
+            sample_sentinel_system_stats(&sources, &mut last_orders_submitted, check_interval_ms);
 
         if !is_running {
             info!("引擎已停止，Sentinel 退出");
             break;
         }
 
-        // 檢查並獲取動作
         let action = sentinel.check(&stats);
 
-        // 狀態變化時記錄
         let current_state = sentinel.state();
         if current_state != last_state {
             match current_state {
@@ -146,14 +195,9 @@ async fn run_sentinel_loop(
             last_state = current_state;
         }
 
-        // 根據動作執行操作
         match action {
-            SentinelAction::Continue => {}
-            SentinelAction::Warn => {
-                // 警告已在 Sentinel 內部記錄
-            }
+            SentinelAction::Continue | SentinelAction::Warn => {}
             SentinelAction::Degrade => {
-                // 降頻模式 - 減少交易頻率
                 warn!(
                     "進入降頻模式: latency_p99={}us, drawdown={:.2}%",
                     stats.latency_p99_us, stats.drawdown_pct
@@ -233,17 +277,24 @@ fn apply_degrade_mode(engine: &mut engine::Engine) {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_degrade_mode, apply_stop_action};
+    use super::{
+        apply_degrade_mode, apply_stop_action, run_sentinel_loop, sample_sentinel_system_stats,
+        SentinelTelemetrySources,
+    };
     use engine::execution_worker::{CancelDispatchReport, CancelScope, ControlCommand};
     use engine::{
         create_execution_queues, Engine, EngineConfig, ExecutionControlHandle,
         ExecutionQueueConfig, TradingMode,
     };
-    use hft_core::{AccountId, OrderId, Price, Quantity, Side, Symbol, VenueId};
+    use hft_core::{
+        now_micros, AccountId, LatencyStage, OrderId, Price, Quantity, Side, Symbol, VenueId,
+    };
     use ports::ExecutionEvent;
-    use risk::SystemStats;
+    use risk::{SentinelConfig, SystemStats};
     use rust_decimal::Decimal;
+    use std::sync::atomic::Ordering;
     use std::sync::Arc;
+    use std::time::Duration;
     use tokio::sync::{mpsc, Mutex};
 
     #[test]
@@ -263,6 +314,70 @@ mod tests {
         apply_degrade_mode(&mut engine);
 
         assert_eq!(engine.trading_mode(), TradingMode::Degraded);
+    }
+
+    #[tokio::test]
+    async fn sentinel_loop_polls_and_exits_lock_free_while_engine_mutex_is_held() {
+        let engine = Engine::new(EngineConfig::default());
+        let sources = SentinelTelemetrySources {
+            telemetry: engine.telemetry(),
+            latency_monitor: engine.latency_monitor_arc(),
+            account_reader: engine.account_reader(),
+        };
+        let now_us = now_micros();
+        sources
+            .latency_monitor
+            .record_latency(LatencyStage::EndToEnd, 420);
+        sources
+            .telemetry
+            .counters
+            .orders_submitted
+            .fetch_add(10, Ordering::Relaxed);
+        sources
+            .telemetry
+            .counters
+            .data_integrity_gaps
+            .fetch_add(2, Ordering::Relaxed);
+        sources
+            .telemetry
+            .set_feed_fault_summary(3, Some(now_us.saturating_sub(500_000)));
+
+        let engine_arc = Arc::new(Mutex::new(engine));
+        let control = ExecutionControlHandle::new(Arc::clone(&engine_arc), None, true);
+
+        // Hold Mutex<Engine> across both sampling and multiple Sentinel loop cycles!
+        let _guard = engine_arc.lock().await;
+        let mut last_orders = 0_u64;
+        let (stats, running) = sample_sentinel_system_stats(&sources, &mut last_orders, 100);
+        assert!(running);
+        assert_eq!(stats.latency_p99_us, 420);
+        assert_eq!(stats.data_gap_count, 2);
+        assert_eq!(stats.active_feed_fault_count, 3);
+        assert!(stats.max_feed_fault_duration_us >= 500_000);
+        assert_eq!(last_orders, 10);
+
+        // Reset gap/fault so the loop stays in Normal and terminates solely via lock-free is_running=false.
+        sources
+            .telemetry
+            .counters
+            .data_integrity_gaps
+            .store(0, Ordering::Relaxed);
+        sources.telemetry.set_feed_fault_summary(0, None);
+        let telemetry_for_stop = Arc::clone(&sources.telemetry);
+        let loop_handle = tokio::spawn(run_sentinel_loop(
+            control,
+            sources,
+            SentinelConfig::default(),
+            5,
+        ));
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        telemetry_for_stop.set_running(false);
+
+        tokio::time::timeout(Duration::from_millis(200), loop_handle)
+            .await
+            .expect("lock-free Sentinel must not deadlock on held Engine mutex")
+            .expect("sentinel task panicked");
+        drop(_guard);
     }
 
     #[tokio::test]

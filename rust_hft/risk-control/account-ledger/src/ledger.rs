@@ -39,6 +39,7 @@ pub struct AccountLedger {
     pub(crate) dirty: bool,
     pub(crate) account_dirty: bool,
     pub(crate) terminal_order_count: usize,
+    pub(crate) pending_fill_count: usize,
 }
 
 impl Default for AccountLedger {
@@ -70,6 +71,7 @@ impl AccountLedger {
             dirty: false,
             account_dirty: false,
             terminal_order_count: 0,
+            pending_fill_count: 0,
         }
     }
 
@@ -421,6 +423,12 @@ impl AccountLedger {
                 order_id,
                 timestamp_us,
             } => self.apply_request_cancel(order_id, timestamp_us),
+            LedgerAction::CancelRejected {
+                order_id,
+                kind,
+                reason,
+                timestamp_us,
+            } => self.apply_cancel_rejected(order_id, kind, reason, timestamp_us),
             LedgerAction::CancelOrder {
                 order_id,
                 final_venue_proof,

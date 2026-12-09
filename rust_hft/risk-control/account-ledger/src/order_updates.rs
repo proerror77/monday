@@ -149,12 +149,18 @@ impl AccountLedger {
         order_mut.revision = order_mut.revision.saturating_add(1);
         order_mut.state_changed_at_us = timestamp_us;
         order_mut.has_approved_reservation = false;
+        let was_pending_fill = order_mut.state == LedgerOrderState::PendingFill;
         let became_filled = order_mut.filled_qty.0 >= order_mut.original_qty.0;
         if became_filled {
             order_mut.state = LedgerOrderState::Filled;
             order_mut.reservation.awaiting_final_readback = false;
+            order_mut.pending_fill_since_us = None;
+            order_mut.pending_fill_timeout_flagged = false;
         }
         if became_filled {
+            if was_pending_fill {
+                self.pending_fill_count = self.pending_fill_count.saturating_sub(1);
+            }
             self.active_order_clients.remove(&client_id);
             self.track_terminal(client_id);
         }
@@ -187,7 +193,12 @@ impl AccountLedger {
             .cloned()
             .ok_or_else(|| LedgerError::UnknownOrderId(order_id.0.clone()))?;
         let order = self.orders.get(&client_id).expect("indexed order exists");
-        if !order.state.is_open() {
+        if !order.state.is_open()
+            || matches!(
+                order.state,
+                LedgerOrderState::CancelPending | LedgerOrderState::PendingFill
+            )
+        {
             return Err(LedgerError::InvalidStateTransition {
                 order_id: order_id.0,
                 from: order.state,
@@ -235,12 +246,18 @@ impl AccountLedger {
         }
 
         let was_open = order.state.is_open();
+        let was_pending_fill = order.state == LedgerOrderState::PendingFill;
         let awaiting_final_readback =
             !(final_venue_proof || order.remaining_qty.0 == Decimal::ZERO);
         let order_mut = self.orders.get_mut(&client_id).expect("checked");
         order_mut.state = LedgerOrderState::Canceled;
         order_mut.state_changed_at_us = timestamp_us;
         order_mut.reservation.awaiting_final_readback = awaiting_final_readback;
+        order_mut.pending_fill_since_us = None;
+        order_mut.pending_fill_timeout_flagged = false;
+        if was_pending_fill {
+            self.pending_fill_count = self.pending_fill_count.saturating_sub(1);
+        }
         if !awaiting_final_readback {
             self.active_order_clients.remove(&client_id);
         }
@@ -325,6 +342,7 @@ impl AccountLedger {
                     });
                 }
                 let was_open = order.state.is_open();
+                let was_pending_fill = order.state == LedgerOrderState::PendingFill;
                 let awaiting_final_readback =
                     !(final_venue_proof || order.remaining_qty.0 == Decimal::ZERO);
                 let order_mut = self.orders.get_mut(&client_id).expect("checked");
@@ -332,6 +350,11 @@ impl AccountLedger {
                 order_mut.rejection_reason = Some(reason);
                 order_mut.state_changed_at_us = timestamp_us;
                 order_mut.reservation.awaiting_final_readback = awaiting_final_readback;
+                order_mut.pending_fill_since_us = None;
+                order_mut.pending_fill_timeout_flagged = false;
+                if was_pending_fill {
+                    self.pending_fill_count = self.pending_fill_count.saturating_sub(1);
+                }
                 if !awaiting_final_readback {
                     self.active_order_clients.remove(&client_id);
                 }
@@ -478,13 +501,19 @@ impl AccountLedger {
         }
         order_mut.revision = next_revision;
         order_mut.state_changed_at_us = timestamp_us;
+        let was_pending_fill = order_mut.state == LedgerOrderState::PendingFill;
         let became_filled = order_mut.filled_qty.0 >= order_mut.original_qty.0;
         if became_filled {
             order_mut.state = LedgerOrderState::Filled;
             order_mut.reservation.awaiting_final_readback = false;
+            order_mut.pending_fill_since_us = None;
+            order_mut.pending_fill_timeout_flagged = false;
         }
         let final_state = order_mut.state;
         if became_filled {
+            if was_pending_fill {
+                self.pending_fill_count = self.pending_fill_count.saturating_sub(1);
+            }
             self.active_order_clients.remove(&client_id);
             self.track_terminal(client_id);
         }

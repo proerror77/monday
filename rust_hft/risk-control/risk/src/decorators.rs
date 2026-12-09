@@ -393,6 +393,27 @@ impl RiskManager for ProjectedExposureRiskManager {
             .on_unsent_intent_rejection(reason, timestamp);
     }
 
+    fn on_order_rejection_with_context(
+        &mut self,
+        reason: &str,
+        context: &ports::SubmitRejectContext,
+        is_unsent: bool,
+    ) -> ports::RejectEscalationOutcome {
+        self.base_risk_manager
+            .on_order_rejection_with_context(reason, context, is_unsent)
+    }
+
+    fn on_order_accepted_or_filled(
+        &mut self,
+        venue: Option<VenueId>,
+        symbol: &hft_core::Symbol,
+        side: Side,
+        timestamp: hft_core::Timestamp,
+    ) {
+        self.base_risk_manager
+            .on_order_accepted_or_filled(venue, symbol, side, timestamp);
+    }
+
     fn update_market_data_timestamp(
         &mut self,
         symbol: &hft_core::Symbol,
@@ -770,6 +791,27 @@ impl<C: RiskClock> RiskManager for TokenizedSecuritiesRiskManager<C> {
             .on_unsent_intent_rejection(reason, timestamp);
     }
 
+    fn on_order_rejection_with_context(
+        &mut self,
+        reason: &str,
+        context: &ports::SubmitRejectContext,
+        is_unsent: bool,
+    ) -> ports::RejectEscalationOutcome {
+        self.base_risk_manager
+            .on_order_rejection_with_context(reason, context, is_unsent)
+    }
+
+    fn on_order_accepted_or_filled(
+        &mut self,
+        venue: Option<VenueId>,
+        symbol: &hft_core::Symbol,
+        side: Side,
+        timestamp: hft_core::Timestamp,
+    ) {
+        self.base_risk_manager
+            .on_order_accepted_or_filled(venue, symbol, side, timestamp);
+    }
+
     fn update_market_data_timestamp(
         &mut self,
         symbol: &hft_core::Symbol,
@@ -895,6 +937,27 @@ impl RiskManager for StrategyAwareRiskManager {
     fn on_unsent_intent_rejection(&mut self, reason: &str, timestamp: hft_core::Timestamp) {
         self.base_risk_manager
             .on_unsent_intent_rejection(reason, timestamp);
+    }
+
+    fn on_order_rejection_with_context(
+        &mut self,
+        reason: &str,
+        context: &ports::SubmitRejectContext,
+        is_unsent: bool,
+    ) -> ports::RejectEscalationOutcome {
+        self.base_risk_manager
+            .on_order_rejection_with_context(reason, context, is_unsent)
+    }
+
+    fn on_order_accepted_or_filled(
+        &mut self,
+        venue: Option<VenueId>,
+        symbol: &hft_core::Symbol,
+        side: Side,
+        timestamp: hft_core::Timestamp,
+    ) {
+        self.base_risk_manager
+            .on_order_accepted_or_filled(venue, symbol, side, timestamp);
     }
 
     fn update_market_data_timestamp(
@@ -1155,6 +1218,27 @@ impl RiskManager for PortfolioBudgetRiskManager {
     fn on_unsent_intent_rejection(&mut self, reason: &str, timestamp: hft_core::Timestamp) {
         self.base_risk_manager
             .on_unsent_intent_rejection(reason, timestamp);
+    }
+
+    fn on_order_rejection_with_context(
+        &mut self,
+        reason: &str,
+        context: &ports::SubmitRejectContext,
+        is_unsent: bool,
+    ) -> ports::RejectEscalationOutcome {
+        self.base_risk_manager
+            .on_order_rejection_with_context(reason, context, is_unsent)
+    }
+
+    fn on_order_accepted_or_filled(
+        &mut self,
+        venue: Option<VenueId>,
+        symbol: &hft_core::Symbol,
+        side: Side,
+        timestamp: hft_core::Timestamp,
+    ) {
+        self.base_risk_manager
+            .on_order_accepted_or_filled(venue, symbol, side, timestamp);
     }
 
     fn update_market_data_timestamp(

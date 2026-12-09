@@ -5,14 +5,15 @@
 //! Cold consumers (`/health`, `/readiness`, `/metrics.json`, status-bar logging, and
 //! cold NDJSON writers) read snapshots without ever acquiring `Mutex<Engine>`.
 
+pub use crate::telemetry_ring::{
+    create_telemetry_event_ring, TelemetryEventConsumer, TelemetryEventProducer,
+    TelemetryEventRecord, DEFAULT_TELEMETRY_EVENT_RING_CAPACITY,
+};
 use crate::{RuntimeTruthStatus, TradingMode};
 use hft_core::now_micros;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
-
-/// Default capacity for the wait-free SPSC structured telemetry event ring.
-pub const DEFAULT_TELEMETRY_EVENT_RING_CAPACITY: usize = 16_384;
 
 const MODE_NORMAL: u8 = 0;
 const MODE_DEGRADED: u8 = 1;
@@ -65,6 +66,10 @@ pub struct HotAtomicCounters {
     pub feed_crossed_transitions: AtomicU64,
     pub feed_gapped_transitions: AtomicU64,
     pub feed_cancel_all_triggers: AtomicU64,
+    pub cancel_rejected_count: AtomicU64,
+    pub pending_fill_transitions: AtomicU64,
+    pub expected_reject_cooldowns: AtomicU64,
+    pub fatal_reject_halts: AtomicU64,
 }
 
 /// Point-in-time snapshot of [`HotAtomicCounters`].
@@ -92,6 +97,10 @@ pub struct HotCountersSnapshot {
     pub feed_crossed_transitions: u64,
     pub feed_gapped_transitions: u64,
     pub feed_cancel_all_triggers: u64,
+    pub cancel_rejected_count: u64,
+    pub pending_fill_transitions: u64,
+    pub expected_reject_cooldowns: u64,
+    pub fatal_reject_halts: u64,
 }
 
 impl HotAtomicCounters {
@@ -120,6 +129,10 @@ impl HotAtomicCounters {
             feed_crossed_transitions: self.feed_crossed_transitions.load(Ordering::Relaxed),
             feed_gapped_transitions: self.feed_gapped_transitions.load(Ordering::Relaxed),
             feed_cancel_all_triggers: self.feed_cancel_all_triggers.load(Ordering::Relaxed),
+            cancel_rejected_count: self.cancel_rejected_count.load(Ordering::Relaxed),
+            pending_fill_transitions: self.pending_fill_transitions.load(Ordering::Relaxed),
+            expected_reject_cooldowns: self.expected_reject_cooldowns.load(Ordering::Relaxed),
+            fatal_reject_halts: self.fatal_reject_halts.load(Ordering::Relaxed),
         }
     }
 }
@@ -227,6 +240,8 @@ pub struct EngineTelemetry {
     pub consumers_count: AtomicU64,
     pub strategies_count: AtomicU64,
     pub execution_clients_count: AtomicU64,
+    pub active_feed_fault_count: AtomicU64,
+    pub oldest_feed_fault_since_us: AtomicU64,
 }
 
 impl EngineTelemetry {
@@ -253,6 +268,8 @@ impl EngineTelemetry {
             consumers_count: AtomicU64::new(0),
             strategies_count: AtomicU64::new(0),
             execution_clients_count: AtomicU64::new(0),
+            active_feed_fault_count: AtomicU64::new(0),
+            oldest_feed_fault_since_us: AtomicU64::new(0),
         }
     }
 
@@ -300,6 +317,30 @@ impl EngineTelemetry {
     #[inline]
     pub fn queue_utilization(&self) -> f64 {
         self.queue_utilization_ppm.load(Ordering::Relaxed) as f64 / 1_000_000.0
+    }
+
+    #[inline]
+    pub fn set_feed_fault_summary(&self, active_count: usize, oldest_fault_since_us: Option<u64>) {
+        self.active_feed_fault_count
+            .store(active_count as u64, Ordering::Relaxed);
+        self.oldest_feed_fault_since_us
+            .store(oldest_fault_since_us.unwrap_or(0), Ordering::Relaxed);
+    }
+
+    /// Returns `(active_feed_fault_count, max_feed_fault_duration_us)` without locking `Engine`.
+    #[inline]
+    pub fn feed_fault_snapshot(&self, now_us: u64) -> (usize, u64) {
+        let active = self.active_feed_fault_count.load(Ordering::Relaxed) as usize;
+        if active == 0 {
+            return (0, 0);
+        }
+        let oldest = self.oldest_feed_fault_since_us.load(Ordering::Relaxed);
+        let max_duration_us = if oldest > 0 {
+            now_us.saturating_sub(oldest)
+        } else {
+            0
+        };
+        (active, max_duration_us)
     }
 
     /// Capture a lock-free snapshot using `hft_core::now_micros()`.
@@ -373,119 +414,6 @@ impl EngineTelemetry {
             },
         )
     }
-}
-
-/// Typed cold execution telemetry record streamed over a wait-free `rtrb` SPSC ring
-/// for off-hot-path NDJSON persistence and downstream cold rollup ingestion.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum TelemetryEventRecord {
-    OrderSubmitted {
-        timestamp_us: u64,
-        order_id: String,
-        symbol: String,
-        venue: Option<String>,
-        strategy_id: String,
-        side: String,
-        quantity: String,
-        price: Option<String>,
-    },
-    OrderAck {
-        timestamp_us: u64,
-        order_id: String,
-        ack_latency_us: Option<u64>,
-    },
-    OrderFill {
-        timestamp_us: u64,
-        order_id: String,
-        fill_id: String,
-        price: String,
-        quantity: String,
-        fill_latency_us: Option<u64>,
-        end_to_end_latency_us: Option<u64>,
-    },
-    OrderReject {
-        timestamp_us: u64,
-        order_id: String,
-        reason: String,
-    },
-    OrderCancel {
-        timestamp_us: u64,
-        order_id: String,
-    },
-    SelectivitySnapshot {
-        timestamp_us: u64,
-        counters: SelectivityCountersSnapshot,
-    },
-}
-
-/// Wait-free SPSC producer end for cold structured telemetry records.
-/// Never blocks; increments `telemetry.counters.telemetry_events_dropped` when full.
-pub struct TelemetryEventProducer {
-    producer: rtrb::Producer<TelemetryEventRecord>,
-    telemetry: Arc<EngineTelemetry>,
-}
-
-impl TelemetryEventProducer {
-    #[inline]
-    pub fn try_push(&mut self, record: TelemetryEventRecord) -> bool {
-        match self.producer.push(record) {
-            Ok(()) => true,
-            Err(_) => {
-                self.telemetry
-                    .counters
-                    .telemetry_events_dropped
-                    .fetch_add(1, Ordering::Relaxed);
-                false
-            }
-        }
-    }
-
-    #[inline]
-    pub fn is_abandoned(&self) -> bool {
-        self.producer.is_abandoned()
-    }
-}
-
-/// Wait-free SPSC consumer end drained on a dedicated cold OS writer thread.
-pub struct TelemetryEventConsumer {
-    consumer: rtrb::Consumer<TelemetryEventRecord>,
-}
-
-impl TelemetryEventConsumer {
-    pub fn drain_batch(&mut self, out: &mut Vec<TelemetryEventRecord>, max_items: usize) -> usize {
-        let mut count = 0;
-        while count < max_items {
-            match self.consumer.pop() {
-                Ok(record) => {
-                    out.push(record);
-                    count += 1;
-                }
-                Err(_) => break,
-            }
-        }
-        count
-    }
-
-    #[inline]
-    pub fn is_abandoned(&self) -> bool {
-        self.consumer.is_abandoned()
-    }
-}
-
-/// Create a bounded wait-free SPSC ring for structured cold telemetry records.
-pub fn create_telemetry_event_ring(
-    capacity: usize,
-    telemetry: Arc<EngineTelemetry>,
-) -> (TelemetryEventProducer, TelemetryEventConsumer) {
-    let (producer, consumer) = rtrb::RingBuffer::new(capacity.max(1));
-    (
-        TelemetryEventProducer {
-            producer,
-            telemetry,
-        },
-        TelemetryEventConsumer { consumer },
-    )
 }
 
 #[cfg(test)]

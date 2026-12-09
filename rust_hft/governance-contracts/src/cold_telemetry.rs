@@ -115,6 +115,17 @@ pub struct FeedValidityTransitions {
     pub cancel_all_triggers: u64,
 }
 
+/// Non-negative OMS cancel-rejection, `PendingFill`, and `SubmitRejectPolicy` escalation counters
+/// aligned with `#/$defs/omsRejectEscalation`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OmsRejectEscalation {
+    pub cancel_rejected_count: u64,
+    pub pending_fill_transitions: u64,
+    pub expected_reject_cooldowns: u64,
+    pub fatal_reject_halts: u64,
+}
+
 /// Deserializes an optional field that must NOT accept explicit JSON `null`.
 ///
 /// When the key is absent, `#[serde(default)]` yields `None` without invoking this function.
@@ -249,6 +260,13 @@ pub struct ExecutionQualityRollup {
         deserialize_with = "deserialize_non_null_option"
     )]
     pub feed_validity_transitions: Option<FeedValidityTransitions>,
+    /// Non-nullable optional field (`#/$defs/omsRejectEscalation`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_non_null_option"
+    )]
+    pub oms_reject_escalation: Option<OmsRejectEscalation>,
 }
 
 /// Deterministic pre-digest projection containing every field except `payload_digest`.
@@ -291,6 +309,8 @@ struct ExecutionQualityRollupDigestInput<'a> {
     notes: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     feed_validity_transitions: Option<FeedValidityTransitions>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    oms_reject_escalation: Option<OmsRejectEscalation>,
 }
 
 impl ExecutionQualityRollup {
@@ -377,6 +397,7 @@ impl ExecutionQualityRollup {
             execution_receipt_ids: self.execution_receipt_ids.as_deref(),
             notes: self.notes.as_deref(),
             feed_validity_transitions: self.feed_validity_transitions,
+            oms_reject_escalation: self.oms_reject_escalation,
         };
         Ok(canonical_hash(&input)?)
     }
@@ -454,6 +475,7 @@ mod tests {
             execution_receipt_ids: None,
             notes: None,
             feed_validity_transitions: None,
+            oms_reject_escalation: None,
         }
     }
 
@@ -481,6 +503,7 @@ mod tests {
             "execution_receipt_ids",
             "notes",
             "feed_validity_transitions",
+            "oms_reject_escalation",
         ] {
             assert!(
                 !obj.contains_key(omitted),
@@ -523,6 +546,12 @@ mod tests {
                 crossed_count: 1,
                 gapped_count: 3,
                 cancel_all_triggers: 4,
+            });
+            rollup.oms_reject_escalation = Some(OmsRejectEscalation {
+                cancel_rejected_count: 3,
+                pending_fill_transitions: 1,
+                expected_reject_cooldowns: 2,
+                fatal_reject_halts: 0,
             });
 
             let finalized = rollup.finalize().expect("finalize full");
@@ -569,6 +598,7 @@ mod tests {
             "execution_receipt_ids",
             "notes",
             "feed_validity_transitions",
+            "oms_reject_escalation",
         ] {
             let mut bad = serde_json::to_value(&finalized).expect("to_value");
             bad.as_object_mut()
@@ -804,7 +834,7 @@ mod tests {
         );
         assert!(serde_json::from_value::<ExecutionQualityRollup>(extra_fvt).is_err());
 
-        let mut neg_fvt = base;
+        let mut neg_fvt = base.clone();
         neg_fvt.as_object_mut().expect("object").insert(
             "feed_validity_transitions".to_string(),
             json!({
@@ -815,5 +845,31 @@ mod tests {
             }),
         );
         assert!(serde_json::from_value::<ExecutionQualityRollup>(neg_fvt).is_err());
+
+        // Unknown subfield or negative count inside oms_reject_escalation fails closed.
+        let mut extra_oms = base.clone();
+        extra_oms.as_object_mut().expect("object").insert(
+            "oms_reject_escalation".to_string(),
+            json!({
+                "cancel_rejected_count": 1,
+                "pending_fill_transitions": 0,
+                "expected_reject_cooldowns": 2,
+                "fatal_reject_halts": 0,
+                "extra": 0
+            }),
+        );
+        assert!(serde_json::from_value::<ExecutionQualityRollup>(extra_oms).is_err());
+
+        let mut neg_oms = base;
+        neg_oms.as_object_mut().expect("object").insert(
+            "oms_reject_escalation".to_string(),
+            json!({
+                "cancel_rejected_count": -1,
+                "pending_fill_transitions": 0,
+                "expected_reject_cooldowns": 0,
+                "fatal_reject_halts": 0
+            }),
+        );
+        assert!(serde_json::from_value::<ExecutionQualityRollup>(neg_oms).is_err());
     }
 }

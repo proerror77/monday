@@ -3,7 +3,7 @@
 
 use crate::types::LedgerOrderState;
 use hft_core::{AccountId, OrderId, Price, Quantity, Side, Symbol, Timestamp, VenueId};
-use ports::{AccountView, OpenOrder, OrderIntentEnvelope, Position};
+use ports::{AccountView, CancelRejectKind, OpenOrder, OrderIntentEnvelope, Position};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -61,6 +61,15 @@ pub enum LedgerAction {
     /// Transition an active open order to `CancelPending`.
     RequestCancel {
         order_id: OrderId,
+        timestamp_us: Timestamp,
+    },
+    /// Handle a rejected cancel request: `AlreadyFilledOrUnknown` transitions to `PendingFill`
+    /// while preserving exposure; `TransientOrRateLimit`/`Other` rolls `CancelPending` back
+    /// to `PartiallyFilled` or `Accepted`.
+    CancelRejected {
+        order_id: OrderId,
+        kind: CancelRejectKind,
+        reason: String,
         timestamp_us: Timestamp,
     },
     /// Transition an order to `Canceled`, releasing reservation immediately iff
@@ -187,6 +196,11 @@ pub enum LedgerTransitionKind {
     },
     CancelRequested {
         order_id: OrderId,
+    },
+    CancelRejected {
+        order_id: OrderId,
+        state: LedgerOrderState,
+        kind: CancelRejectKind,
     },
     OrderCanceled {
         order_id: OrderId,

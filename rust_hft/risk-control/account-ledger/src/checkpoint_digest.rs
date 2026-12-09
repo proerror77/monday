@@ -217,7 +217,9 @@ fn hash_order(hasher: &mut Sha256, order: &LedgerOrder) {
         u8::from(order.reservation.awaiting_final_readback),
         u8::from(order.has_approved_reservation),
         u8::from(order.external_client_id_absent),
+        u8::from(order.pending_fill_timeout_flagged),
     ]);
+    update_opt_u64(hasher, order.pending_fill_since_us);
     update_opt_decimal(hasher, order.limit_price.map(|p| p.0));
     update_decimal(hasher, order.original_qty.0);
     update_decimal(hasher, order.filled_qty.0);
@@ -292,6 +294,16 @@ fn update_opt_str(hasher: &mut Sha256, value: Option<&str>) {
 }
 
 fn update_opt_u16(hasher: &mut Sha256, value: Option<u16>) {
+    match value {
+        Some(v) => {
+            hasher.update([1u8]);
+            hasher.update(v.to_le_bytes());
+        }
+        None => hasher.update([0u8]),
+    }
+}
+
+fn update_opt_u64(hasher: &mut Sha256, value: Option<u64>) {
     match value {
         Some(v) => {
             hasher.update([1u8]);

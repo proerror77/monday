@@ -41,6 +41,12 @@ pub fn has_execution_health_anomaly(rollup: &ExecutionQualityRollup) -> bool {
         || rollup
             .feed_validity_transitions
             .is_some_and(|fvt| fvt.cancel_all_triggers > 0)
+        || rollup.oms_reject_escalation.is_some_and(|oms| {
+            oms.cancel_rejected_count > 0
+                || oms.pending_fill_transitions > 0
+                || oms.expected_reject_cooldowns > 0
+                || oms.fatal_reject_halts > 0
+        })
 }
 
 /// Normalized MondayV2 `*Source` records projected from one validated [`ExecutionQualityRollup`].
@@ -173,6 +179,30 @@ pub fn project_rollup_to_domain_records(
                 rollup
                     .feed_validity_transitions
                     .map_or(0, |fvt| fvt.cancel_all_triggers),
+            ),
+            (
+                "cancel_rejected_count",
+                rollup
+                    .oms_reject_escalation
+                    .map_or(0, |oms| oms.cancel_rejected_count),
+            ),
+            (
+                "pending_fill_transitions",
+                rollup
+                    .oms_reject_escalation
+                    .map_or(0, |oms| oms.pending_fill_transitions),
+            ),
+            (
+                "expected_reject_cooldowns",
+                rollup
+                    .oms_reject_escalation
+                    .map_or(0, |oms| oms.expected_reject_cooldowns),
+            ),
+            (
+                "fatal_reject_halts",
+                rollup
+                    .oms_reject_escalation
+                    .map_or(0, |oms| oms.fatal_reject_halts),
             ),
         ] {
             if count > 0 {
@@ -488,105 +518,5 @@ pub(crate) fn ingest_execution_rollups_dir(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use chrono::{DateTime, Utc};
-    use hft_governance_contracts::cold_telemetry::{
-        ExecutionEnvironment, SelectivityCounters, EXECUTION_QUALITY_ROLLUP_SCHEMA_VERSION,
-    };
-
-    fn ts(rfc3339: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(rfc3339)
-            .expect("valid timestamp")
-            .with_timezone(&Utc)
-    }
-
-    fn sample_rollup(anomalous: bool) -> ExecutionQualityRollup {
-        ExecutionQualityRollup {
-            schema_version: EXECUTION_QUALITY_ROLLUP_SCHEMA_VERSION.to_string(),
-            generated_at: ts("2026-12-09T04:00:00Z"),
-            strategy_version_id: "sv:strategy-b-gbdt-v2".to_string(),
-            account_id: "acct:paper-bybit-tokyo-v2".to_string(),
-            venue_id: "venue:bybit-usdt-perps".to_string(),
-            environment: ExecutionEnvironment::Paper,
-            window_from: ts("2026-12-08T04:00:00Z"),
-            window_to: ts("2026-12-09T04:00:00Z"),
-            trade_count: 18,
-            tp_hits: 12,
-            sl_hits: 2,
-            ttl_exits: 4,
-            selectivity_counters: SelectivityCounters {
-                post_only_reject_count: if anomalous { 5 } else { 0 },
-                cancel_race_fill_count: if anomalous { 1 } else { 0 },
-                partial_fill_count: 3,
-                burst_latency_applied_count: 0,
-                missed_touch_queue_count: 0,
-            },
-            realized_half_spread_p50_bps: 1.8,
-            realized_half_spread_p90_bps: 4.2,
-            mean_net_bps: 6.4,
-            max_drawdown_pct: 1.45,
-            payload_digest: String::new(),
-            fill_selectivity_gap_bps: Some(-1.1),
-            evaluated_armed_signals: Some(64),
-            missed_deep_wicks_count: if anomalous { Some(2) } else { None },
-            top_symbol: Some("SOLUSDT".to_string()),
-            top_symbol_share_pct: Some(22.2),
-            questdb_table_ref: Some("questdb:monday_exec_fills_v1".to_string()),
-            portfolio_snapshot_id: None,
-            execution_receipt_ids: None,
-            notes: Some("Clean cold rollup".to_string()),
-            feed_validity_transitions: None,
-        }
-        .finalize()
-        .expect("finalize")
-    }
-
-    #[test]
-    fn projects_trading_perf_strategy_perf_and_conditional_exec_health() {
-        let clean = sample_rollup(false);
-        let projected_clean = project_rollup_to_domain_records(&clean).expect("project clean");
-        assert!(projected_clean.execution_health_observation.is_none());
-        assert!(projected_clean.trading_performance_snapshot["snapshotId"]
-            .as_str()
-            .expect("snapshotId")
-            .starts_with("src:exec-rollup:"));
-        assert!(projected_clean.performance_observation["observationId"]
-            .as_str()
-            .expect("observationId")
-            .starts_with("src:perf-obs:"));
-        assert_eq!(
-            projected_clean.performance_observation["strategyVersionRef"],
-            "sv:strategy-b-gbdt-v2"
-        );
-
-        let anomalous = sample_rollup(true);
-        let projected_anom =
-            project_rollup_to_domain_records(&anomalous).expect("project anomalous");
-        let health = projected_anom
-            .execution_health_observation
-            .expect("anomaly emits ExecutionHealthObservation");
-        assert!(health["observationId"]
-            .as_str()
-            .expect("observationId")
-            .starts_with("src:exec-health-rollup:"));
-        assert!(health["orderAnomalies"]
-            .as_str()
-            .expect("orderAnomalies")
-            .contains("post_only_reject_count=5"));
-        assert!(health["orderAnomalies"]
-            .as_str()
-            .expect("orderAnomalies")
-            .contains("cancel_race_fill_count=1"));
-    }
-
-    #[test]
-    fn projection_rejects_unredacted_secrets_in_notes_fail_closed() {
-        let mut leaky = sample_rollup(false);
-        leaky.notes = Some(["leaked token ", "ghp_", "0123456789abcdefABCD"].concat());
-        let finalized = leaky.finalize().expect("finalize");
-        let err = project_rollup_to_domain_records(&finalized)
-            .expect_err("unredacted secret must fail closed");
-        assert!(matches!(err, SeamError::RedactionViolation(_)));
-    }
-}
+#[path = "monday_v2_rollup_tests.rs"]
+mod tests;

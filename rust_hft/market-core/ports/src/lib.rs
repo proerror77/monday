@@ -8,6 +8,7 @@
 pub mod events;
 pub mod router;
 pub mod traits;
+pub mod venue_capabilities;
 
 // 重新導出
 #[allow(ambiguous_glob_reexports)]
@@ -16,3 +17,4 @@ pub use hft_core::{HftError, HftResult};
 pub use router::*;
 #[allow(ambiguous_glob_reexports)]
 pub use traits::*;
+pub use venue_capabilities::*;

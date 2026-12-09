@@ -1,7 +1,8 @@
 use super::reconcile::WorkerReconcileSnapshot;
 use super::types::{ClientSelectionStrategy, TrackedOrder};
 use super::ExecutionWorker;
-use hft_core::{AccountId, OrderId, Price, Quantity, Symbol, VenueId};
+use hft_core::{now_micros, AccountId, OrderId, Price, Quantity, Symbol, VenueId};
+use ports::{classify_cancel_reject, CancelRejectKind, ExecutionEvent, VenueExecutionCapabilities};
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use tokio::sync::oneshot;
@@ -30,6 +31,9 @@ impl ExecutionWorker {
         }
 
         for (order_id, symbol) in &timed_out {
+            if !self.in_flight_cancels.insert(order_id.clone()) {
+                continue;
+            }
             let client_idx = match self.order_to_client.get(order_id).copied() {
                 Some(i) => i,
                 None => self.select_client_by_symbol(symbol),
@@ -38,7 +42,20 @@ impl ExecutionWorker {
                 let oid = order_id.clone();
                 let sym = symbol.clone();
                 if let Err(e) = client.cancel_order(&oid).await {
+                    self.in_flight_cancels.remove(&oid);
                     tracing::warn!("Ack timeout cancel failed: {} - {}", oid.0, e);
+                    let kind = classify_cancel_reject(&e);
+                    let client_order_id = self.order_to_client_order_id.get(&oid).cloned();
+                    self.queues
+                        .send_event_reliable(ExecutionEvent::CancelRejected {
+                            order_id: oid.clone(),
+                            client_order_id,
+                            reason: e.to_string(),
+                            kind,
+                            timestamp: now_micros(),
+                        })
+                        .await;
+                    self.stats.events_sent += 1;
                     if let Some(pending) = self.pending_acks.get_mut(order_id) {
                         pending.submitted_at = Instant::now();
                         pending.cancel_sent = false;
@@ -46,6 +63,8 @@ impl ExecutionWorker {
                 } else {
                     tracing::info!("Ack timeout: cancel sent for {} ({})", oid.0, sym.as_str());
                 }
+            } else {
+                self.in_flight_cancels.remove(order_id);
             }
         }
         timed_out.len()
@@ -235,12 +254,32 @@ impl ExecutionWorker {
             }
         }
 
-        self.select_client_for_cancel(&CancelTarget {
+        let client_idx = self.select_client_for_cancel(&CancelTarget {
             order_id: order_id.clone(),
             symbol: symbol.clone(),
             venue: tracked.venue,
             account_id: tracked.account_id.clone(),
-        })
+        })?;
+        let caps = self.capabilities_for_client(client_idx);
+        if !caps.supports_native_modify {
+            return Err(format!(
+                "venue {} does not support native order modify; cancel and resubmit instead",
+                caps.venue
+            ));
+        }
+        Ok(client_idx)
+    }
+
+    pub(super) fn capabilities_for_client(&self, client_idx: usize) -> VenueExecutionCapabilities {
+        if let Some(client) = self.execution_clients.get(client_idx) {
+            let caps = client.execution_capabilities();
+            if caps.venue != VenueId::MOCK {
+                return caps;
+            }
+        }
+        self.venue_for_client(client_idx)
+            .map(VenueExecutionCapabilities::for_venue)
+            .unwrap_or_else(|| VenueExecutionCapabilities::for_venue(VenueId::MOCK))
     }
 
     pub(super) fn include_worker_tracked_orders(
@@ -273,16 +312,35 @@ impl ExecutionWorker {
         &mut self,
         targets: Vec<CancelTarget>,
     ) -> CancelDispatchReport {
+        let mut seen_batch = HashSet::with_capacity(targets.len());
+        let filtered: Vec<CancelTarget> = targets
+            .into_iter()
+            .filter(|target| {
+                !self.in_flight_cancels.contains(&target.order_id)
+                    && seen_batch.insert(target.order_id.clone())
+            })
+            .collect();
         let mut report = CancelDispatchReport {
-            requested: targets.len(),
+            requested: filtered.len(),
             ..Default::default()
         };
         info!("控制指令: 取消 {} 個訂單", report.requested);
 
-        for target in targets {
+        for target in filtered {
+            let client_order_id = self.order_to_client_order_id.get(&target.order_id).cloned();
             let client_idx = match self.select_client_for_cancel(&target) {
                 Ok(client_idx) => client_idx,
                 Err(reason) => {
+                    self.queues
+                        .send_event_reliable(ExecutionEvent::CancelRejected {
+                            order_id: target.order_id.clone(),
+                            client_order_id,
+                            reason: reason.clone(),
+                            kind: CancelRejectKind::Other,
+                            timestamp: now_micros(),
+                        })
+                        .await;
+                    self.stats.events_sent += 1;
                     report.failures.push(CancelFailure {
                         order_id: target.order_id,
                         reason,
@@ -292,14 +350,26 @@ impl ExecutionWorker {
                 }
             };
             let Some(client) = self.execution_clients.get_mut(client_idx) else {
+                let reason = format!("execution client index {client_idx} is unavailable");
+                self.queues
+                    .send_event_reliable(ExecutionEvent::CancelRejected {
+                        order_id: target.order_id.clone(),
+                        client_order_id,
+                        reason: reason.clone(),
+                        kind: CancelRejectKind::Other,
+                        timestamp: now_micros(),
+                    })
+                    .await;
+                self.stats.events_sent += 1;
                 report.failures.push(CancelFailure {
                     order_id: target.order_id,
-                    reason: format!("execution client index {client_idx} is unavailable"),
+                    reason,
                     outcome_unknown: false,
                 });
                 continue;
             };
 
+            self.in_flight_cancels.insert(target.order_id.clone());
             match client.cancel_order(&target.order_id).await {
                 Ok(()) => {
                     debug!(
@@ -309,14 +379,27 @@ impl ExecutionWorker {
                     report.submitted.push(target.order_id);
                 }
                 Err(error) => {
+                    self.in_flight_cancels.remove(&target.order_id);
                     let outcome_unknown = Self::submission_outcome_may_be_unknown(&error);
                     if outcome_unknown {
                         self.accepting_intents = false;
                         self.emergency_latched = true;
                     }
+                    let kind = classify_cancel_reject(&error);
+                    let reason = error.to_string();
+                    self.queues
+                        .send_event_reliable(ExecutionEvent::CancelRejected {
+                            order_id: target.order_id.clone(),
+                            client_order_id,
+                            reason: reason.clone(),
+                            kind,
+                            timestamp: now_micros(),
+                        })
+                        .await;
+                    self.stats.events_sent += 1;
                     report.failures.push(CancelFailure {
                         order_id: target.order_id,
-                        reason: error.to_string(),
+                        reason,
                         outcome_unknown,
                     });
                 }

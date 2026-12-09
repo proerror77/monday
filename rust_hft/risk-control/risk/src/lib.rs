@@ -9,6 +9,7 @@
 pub mod decorators;
 pub mod default_risk_manager;
 pub mod exposure_projection;
+pub mod reject_policy;
 pub mod sentinel;
 
 pub use decorators::{
@@ -21,6 +22,11 @@ pub use default_risk_manager::{
     PrecisionNormalizer, RiskClock, RiskReport, StalenessPolicy, SystemClock, TradingWindow,
 };
 pub use exposure_projection::{ExposureProjection, ExposureProjector};
+pub use reject_policy::{
+    classify_submit_reject, SubmitRejectClass, SubmitRejectPolicy, SubmitRejectPolicyConfig,
+    DEFAULT_EXPECTED_REJECT_COOLDOWN_US, DEFAULT_EXPECTED_REJECT_THRESHOLD,
+    DEFAULT_FATAL_REJECT_THRESHOLD,
+};
 pub use sentinel::{
     Sentinel, SentinelAction, SentinelConfig, SentinelState, SentinelStats, SystemStats,
 };

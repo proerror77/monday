@@ -141,6 +141,7 @@ impl AccountLedger {
         self.positions = synced_positions;
         self.journal.processed_fill_ids = processed_fill_ids;
         self.journal.recent_accounting_event_ids = recent_accounting_event_ids.into();
+        self.journal.rebuild_entry_index();
         self.reconciliation.recovery_required = true;
         self.reconciliation.checkpoint_supplied = true;
         self.reconciliation.exchange_reconciled = false;
@@ -347,12 +348,16 @@ impl AccountLedger {
         let mut order_id_to_client = HashMap::with_capacity(checkpoint.orders.len());
         let mut active_order_clients = HashSet::new();
         let mut terminal_order_count = 0usize;
+        let mut pending_fill_count = 0usize;
         for (cid, order) in &checkpoint.orders {
             if let Some(ref oid) = order.order_id {
                 order_id_to_client.insert(oid.clone(), cid.clone());
             }
             if order.has_active_reservation() {
                 active_order_clients.insert(cid.clone());
+            }
+            if order.state == crate::types::LedgerOrderState::PendingFill {
+                pending_fill_count = pending_fill_count.saturating_add(1);
             }
             if order.state.is_terminal() {
                 terminal_order_count = terminal_order_count.saturating_add(1);
@@ -367,11 +372,13 @@ impl AccountLedger {
         self.active_order_clients = active_order_clients;
         self.market_prices = checkpoint.market_prices;
         self.journal = checkpoint.journal;
+        self.journal.rebuild_entry_index();
         self.reconciliation.exceptions = checkpoint.reconciliation_exceptions;
         self.reconciliation.recovery_required = true;
         self.reconciliation.checkpoint_supplied = true;
         self.reconciliation.exchange_reconciled = false;
         self.terminal_order_count = terminal_order_count;
+        self.pending_fill_count = pending_fill_count;
         self.invalidate_view(true);
     }
 }
