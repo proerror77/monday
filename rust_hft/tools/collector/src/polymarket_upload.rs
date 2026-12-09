@@ -1,6 +1,6 @@
 //! Validation and fail-closed OSS upload for closed Polymarket raw tapes.
 
-use crate::lob_archiver::{command_status_with_timeout, sha256_file, write_success_marker};
+use crate::archive_io::{command_status_with_timeout, sha256_file, write_success_marker};
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, NaiveDateTime, TimeDelta, Utc};
 use polymarket_tape_contract::{

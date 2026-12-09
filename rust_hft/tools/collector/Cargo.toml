@@ -32,15 +32,12 @@ hft-fs-safety = { path = "../../shared/fs-safety" }
 tempfile = "3.10"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-hft-binance-depth = { path = "../../market-core/binance-depth" }
 data = { package = "hft-data", path = "../../data-pipelines/core" }
 thiserror = { workspace = true }
 toml = "0.8"
 uuid = { version = "1.0", features = ["v4"] }
 adapter-polymarket-data = { package = "hft-data-adapter-polymarket", path = "../../data-pipelines/adapters/adapter-polymarket" }
 adapter-binance-data = { package = "hft-data-adapter-binance", path = "../../data-pipelines/adapters/adapter-binance" }
-hft-research-manifest = { path = "../../research-core/manifest" }
-hft-cex-research-input = { path = "../../research-core/cex-input", features = ["streaming"] }
 integration = { package = "hft-integration", path = "../../market-core/integration" }
 polymarket-tape-contract = { path = "../../shared/polymarket-tape" }
 
@@ -70,10 +67,6 @@ collector-bitget = []
 collector-bybit = []
 
 [dev-dependencies]
-
-[[bin]]
-name = "binance-lob-archiver"
-path = "src/bin/binance-lob-archiver.rs"
 
 [[bin]]
 name = "binance-usdm-account-archiver"
