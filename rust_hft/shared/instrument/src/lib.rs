@@ -1,4 +1,8 @@
-use hft_core::{AssetClass, ProductType, RegulatoryProfile, Symbol, VenueId};
+use hft_core::tick_lot::Decimal;
+use hft_core::{
+    AssetClass, InstrumentPrecision, LotQty, LotSize, PrecisionError, ProductType,
+    RegulatoryProfile, RoundingMode, Symbol, TickPrice, TickSize, VenueId,
+};
 use serde::de::{self, Deserializer};
 use serde::ser::Serializer;
 use serde::{Deserialize, Serialize};
@@ -60,11 +64,71 @@ pub struct InstrumentMeta {
     pub tick_size: f64,
     pub lot_size: f64,
     #[serde(default)]
+    pub min_order_qty: Option<Decimal>,
+    #[serde(default)]
+    pub min_notional_value: Option<Decimal>,
+    #[serde(default)]
     pub contract_multiplier: Option<f64>,
     #[serde(default)]
     pub leverage: Option<f64>,
     #[serde(default)]
     pub metadata: HashMap<String, String>,
+}
+
+impl InstrumentMeta {
+    /// Builds an exact `InstrumentPrecision` from catalog metadata.
+    pub fn precision(&self) -> Result<InstrumentPrecision, PrecisionError> {
+        let tick_size = TickSize::from_decimal(catalog_f64_to_decimal(self.tick_size)?)?;
+        let lot_size = LotSize::from_decimal(catalog_f64_to_decimal(self.lot_size)?)?;
+        let is_prediction_market = self.asset_class == AssetClass::PredictionMarket
+            || self.product_type == ProductType::PredictionMarket;
+
+        let min_order_lots = match self.min_order_qty {
+            Some(min_qty) if min_qty.is_sign_negative() => {
+                return Err(PrecisionError::InvalidMinOrderQty(min_qty));
+            }
+            Some(min_qty) if min_qty.is_zero() => LotQty::ZERO,
+            Some(min_qty) => {
+                LotQty::from_lots(lot_size.quantize_steps(min_qty, RoundingMode::Ceil)?)
+            }
+            None if is_prediction_market => LotQty::ZERO,
+            None => LotQty::from_lots(1),
+        };
+
+        let min_notional_quote = match self.min_notional_value {
+            Some(min_notional) if min_notional.is_sign_negative() => {
+                return Err(PrecisionError::NegativeMinNotional(min_notional));
+            }
+            Some(min_notional) => min_notional.normalize(),
+            None => Decimal::ZERO,
+        };
+
+        let price_bounds = if is_prediction_market {
+            let max_tick =
+                TickPrice::from_ticks(tick_size.quantize_steps(Decimal::ONE, RoundingMode::Exact)?);
+            Some((TickPrice::ZERO, max_tick))
+        } else {
+            None
+        };
+
+        InstrumentPrecision::new(
+            tick_size,
+            lot_size,
+            min_order_lots,
+            None,
+            min_notional_quote,
+            price_bounds,
+        )
+    }
+}
+
+fn catalog_f64_to_decimal(value: f64) -> Result<Decimal, PrecisionError> {
+    if !value.is_finite() {
+        return Err(PrecisionError::InvalidStepValue(value.to_string()));
+    }
+    Decimal::try_from(value)
+        .map(|dec| dec.normalize())
+        .map_err(|_| PrecisionError::InvalidStepValue(value.to_string()))
 }
 
 /// 交易所能力描述：支援的功能、限制等（跨 shared / runtime 的單一規範定義）。
@@ -280,6 +344,8 @@ mod tests {
                 issuer: None,
                 tick_size: 0.1,
                 lot_size: 0.001,
+                min_order_qty: Some(Decimal::new(1, 3)),
+                min_notional_value: Some(Decimal::from(5)),
                 contract_multiplier: None,
                 leverage: Some(50.0),
                 metadata: HashMap::new(),
@@ -297,6 +363,13 @@ mod tests {
         assert_eq!(meta.tick_size, 0.1);
         assert!(catalog.has_symbol(&Symbol::new("BTCUSDT")));
 
+        let precision = meta.precision().expect("valid BTCUSDT precision");
+        assert_eq!(precision.tick_size.exact(), Decimal::new(1, 1));
+        assert_eq!(precision.lot_size.exact(), Decimal::new(1, 3));
+        assert_eq!(precision.min_order_lots, LotQty::from_lots(1));
+        assert_eq!(precision.min_notional_quote, Decimal::from(5));
+        assert_eq!(precision.price_bounds, None);
+
         let instrument_id = InstrumentId::new(format!("BTCUSDT@{}", VenueId::BINANCE.as_str()));
         let (symbol, venue) = instrument_id.split().expect("split instrument id");
         assert_eq!(symbol.as_str(), "BTCUSDT");
@@ -308,5 +381,115 @@ mod tests {
         let ids = catalog.instrument_ids_for_venue(&VenueId::BINANCE);
         assert_eq!(ids.len(), 1);
         assert_eq!(ids[0].0, instrument_id.0);
+    }
+
+    #[test]
+    fn test_instrument_meta_serde_backward_compatibility_and_precision() {
+        // Legacy catalog payload without min_order_qty or min_notional_value still deserializes.
+        let legacy_json = r#"{
+            "symbol": "1000PEPEUSDT",
+            "venue": "BYBIT_LINEAR",
+            "base": "1000PEPE",
+            "quote": "USDT",
+            "product_type": "Perp",
+            "tick_size": 0.0000001,
+            "lot_size": 100.0
+        }"#;
+        let meta: InstrumentMeta =
+            serde_json::from_str(legacy_json).expect("legacy InstrumentMeta deserializes");
+        assert_eq!(meta.min_order_qty, None);
+        assert_eq!(meta.min_notional_value, None);
+
+        let precision = meta.precision().expect("1000PEPEUSDT precision");
+        assert_eq!(precision.tick_size.scale(), 7);
+        assert_eq!(precision.tick_size.exact(), Decimal::new(1, 7));
+        assert_eq!(precision.lot_size.exact(), Decimal::from(100));
+        assert_eq!(precision.min_order_lots, LotQty::from_lots(1));
+        assert_eq!(precision.min_notional_quote, Decimal::ZERO);
+        assert_eq!(precision.price_bounds, None);
+
+        // Polymarket catalog entry derives [0, 1] tick bounds and dynamic min_order_lots = 0.
+        let poly_json = r#"{
+            "symbol": "token-yes",
+            "venue": "POLYMARKET",
+            "base": "YES",
+            "quote": "USDC",
+            "asset_class": "PredictionMarket",
+            "product_type": "PredictionMarket",
+            "tick_size": 0.01,
+            "lot_size": 0.000001
+        }"#;
+        let poly_meta: InstrumentMeta =
+            serde_json::from_str(poly_json).expect("Polymarket InstrumentMeta deserializes");
+        let poly_precision = poly_meta.precision().expect("Polymarket precision");
+        assert_eq!(poly_precision.min_order_lots, LotQty::ZERO);
+        assert_eq!(
+            poly_precision.price_bounds,
+            Some((TickPrice::ZERO, TickPrice::from_ticks(100)))
+        );
+
+        // Optional exact decimal fields deserialize from JSON strings.
+        let explicit_json = r#"{
+            "symbol": "BTCUSDT",
+            "venue": "BINANCE_FUTURES",
+            "base": "BTC",
+            "quote": "USDT",
+            "product_type": "Perp",
+            "tick_size": 0.1,
+            "lot_size": 0.001,
+            "min_order_qty": "0.002",
+            "min_notional_value": "5.5"
+        }"#;
+        let explicit_meta: InstrumentMeta =
+            serde_json::from_str(explicit_json).expect("explicit InstrumentMeta deserializes");
+        let explicit_precision = explicit_meta.precision().expect("explicit precision");
+        assert_eq!(explicit_precision.min_order_lots, LotQty::from_lots(2));
+        assert_eq!(explicit_precision.min_notional_quote, Decimal::new(55, 1));
+    }
+
+    #[test]
+    fn test_instrument_meta_precision_rejects_invalid_steps_and_minimums() {
+        let mut meta = InstrumentMeta {
+            symbol: Symbol::new("BADUSDT"),
+            venue: VenueId::BYBIT_LINEAR,
+            base: "BAD".into(),
+            quote: "USDT".into(),
+            asset_class: AssetClass::Crypto,
+            product_type: ProductType::Perp,
+            regulatory_profile: RegulatoryProfile::None,
+            underlying_symbol: None,
+            issuer: None,
+            tick_size: 0.0,
+            lot_size: 0.001,
+            min_order_qty: None,
+            min_notional_value: None,
+            contract_multiplier: None,
+            leverage: None,
+            metadata: HashMap::new(),
+        };
+        assert!(matches!(
+            meta.precision(),
+            Err(PrecisionError::NonPositiveStep(_))
+        ));
+
+        meta.tick_size = f64::NAN;
+        assert!(matches!(
+            meta.precision(),
+            Err(PrecisionError::InvalidStepValue(_))
+        ));
+
+        meta.tick_size = 0.1;
+        meta.min_order_qty = Some(Decimal::new(-1, 3));
+        assert!(matches!(
+            meta.precision(),
+            Err(PrecisionError::InvalidMinOrderQty(_))
+        ));
+
+        meta.min_order_qty = None;
+        meta.min_notional_value = Some(Decimal::from(-1));
+        assert!(matches!(
+            meta.precision(),
+            Err(PrecisionError::NegativeMinNotional(_))
+        ));
     }
 }
