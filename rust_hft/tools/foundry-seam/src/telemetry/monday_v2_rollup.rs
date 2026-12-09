@@ -38,6 +38,9 @@ pub fn has_execution_health_anomaly(rollup: &ExecutionQualityRollup) -> bool {
         || sc.burst_latency_applied_count > 0
         || sc.missed_touch_queue_count > 0
         || rollup.missed_deep_wicks_count.unwrap_or(0) > 0
+        || rollup
+            .feed_validity_transitions
+            .is_some_and(|fvt| fvt.cancel_all_triggers > 0)
 }
 
 /// Normalized MondayV2 `*Source` records projected from one validated [`ExecutionQualityRollup`].
@@ -153,32 +156,28 @@ pub fn project_rollup_to_domain_records(
 
     let execution_health_observation = if has_execution_health_anomaly(rollup) {
         let mut anomalies = Vec::new();
-        if sc.post_only_reject_count > 0 {
-            anomalies.push(format!(
-                "post_only_reject_count={}",
-                sc.post_only_reject_count
-            ));
-        }
-        if sc.cancel_race_fill_count > 0 {
-            anomalies.push(format!(
-                "cancel_race_fill_count={}",
-                sc.cancel_race_fill_count
-            ));
-        }
-        if sc.burst_latency_applied_count > 0 {
-            anomalies.push(format!(
-                "burst_latency_applied_count={}",
-                sc.burst_latency_applied_count
-            ));
-        }
-        if sc.missed_touch_queue_count > 0 {
-            anomalies.push(format!(
-                "missed_touch_queue_count={}",
-                sc.missed_touch_queue_count
-            ));
-        }
-        if let Some(missed) = rollup.missed_deep_wicks_count.filter(|&c| c > 0) {
-            anomalies.push(format!("missed_deep_wicks_count={missed}"));
+        for (name, count) in [
+            ("post_only_reject_count", sc.post_only_reject_count),
+            ("cancel_race_fill_count", sc.cancel_race_fill_count),
+            (
+                "burst_latency_applied_count",
+                sc.burst_latency_applied_count,
+            ),
+            ("missed_touch_queue_count", sc.missed_touch_queue_count),
+            (
+                "missed_deep_wicks_count",
+                rollup.missed_deep_wicks_count.unwrap_or(0),
+            ),
+            (
+                "feed_cancel_all_triggers",
+                rollup
+                    .feed_validity_transitions
+                    .map_or(0, |fvt| fvt.cancel_all_triggers),
+            ),
+        ] {
+            if count > 0 {
+                anomalies.push(format!("{name}={count}"));
+            }
         }
         let denom = rollup.trade_count.saturating_add(sc.post_only_reject_count);
         let rejection_rate = if denom > 0 {

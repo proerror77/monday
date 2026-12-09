@@ -647,6 +647,19 @@ async fn monday_v2_rollup_sink_emits_minimal_full_and_zero_trade_rollups() {
     .finalize()
     .expect("finalize zero_trade");
 
+    let projected_full = hft_foundry_seam::telemetry::project_rollup_to_domain_records(&full)
+        .expect("project full rollup");
+    let full_health = projected_full
+        .execution_health_observation
+        .expect("feed_validity_transitions.cancel_all_triggers > 0 must emit health observation");
+    assert!(
+        full_health["orderAnomalies"]
+            .as_str()
+            .unwrap_or("")
+            .contains("feed_cancel_all_triggers=4"),
+        "expected feed_cancel_all_triggers=4 in {full_health}"
+    );
+
     let sink =
         MondayV2RollupSink::new(MondayV2RollupConfig::new(&root)).expect("construct rollup sink");
     let receipt = sink
@@ -678,6 +691,6 @@ async fn monday_v2_rollup_sink_emits_minimal_full_and_zero_trade_rollups() {
     let verified = verify_manifest_bundle(&bundle_dir).expect("verify bundle");
     assert!(verified.domains["Trading"].complete);
     assert!(verified.domains["Strategy"].complete);
-    assert_eq!(verified.domains["Trading"].record_count, 4);
+    assert_eq!(verified.domains["Trading"].record_count, 5);
     assert_eq!(verified.domains["Strategy"].record_count, 3);
 }

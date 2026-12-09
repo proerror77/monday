@@ -250,6 +250,14 @@ impl CanonicalDepthBook {
         }
     }
 
+    #[inline]
+    fn is_crossed(&self) -> bool {
+        matches!(
+            (self.bids.keys().next_back(), self.asks.keys().next()),
+            (Some(best_bid), Some(best_ask)) if best_bid > best_ask
+        )
+    }
+
     fn top_n(&self, levels: usize) -> TopNSnapshot {
         let mut snapshot = TopNSnapshot::new(self.symbol.clone(), levels);
         snapshot.timestamp = self.timestamp;
@@ -685,6 +693,13 @@ impl AggregationEngine {
                         });
                         return;
                     };
+                    let sequence_reset = self
+                        .canonical_books
+                        .get(&key)
+                        .is_some_and(|old| snapshot.sequence < old.sequence);
+                    if sequence_reset {
+                        self.quote_overlays.remove(&key);
+                    }
                     let canonical = CanonicalDepthBook::from_snapshot(&snapshot, generation);
                     let quote = self.quote_overlays.get(&key).cloned();
                     let top_n = quote.as_ref().map_or_else(
@@ -948,13 +963,15 @@ impl AggregationEngine {
                 symbol,
                 connection_started_at,
             } => {
+                let scoped_symbol = symbol.as_ref().filter(|value| !value.as_str().is_empty());
+                let matches_disconnect = |key: &VenueSymbol| {
+                    source_venue.is_none_or(|venue| key.venue == venue)
+                        && scoped_symbol.is_none_or(|value| &key.symbol == value)
+                };
                 let invalidated: Vec<VenueSymbol> = self
                     .orderbooks
                     .keys()
-                    .filter(|key| {
-                        source_venue.is_none_or(|venue| key.venue == venue)
-                            && symbol.as_ref().is_none_or(|value| &key.symbol == value)
-                    })
+                    .filter(|key| matches_disconnect(key))
                     .cloned()
                     .collect();
                 for key in invalidated {
@@ -966,12 +983,12 @@ impl AggregationEngine {
                     }
                     self.changed_symbols.insert(key.symbol);
                 }
+                self.canonical_books
+                    .retain(|key, _| !matches_disconnect(key));
                 self.joiners
                     .retain(|_, joiner| !joiner.exchanges.is_empty());
-                self.quote_overlays.retain(|key, _| {
-                    !(source_venue.is_none_or(|venue| key.venue == venue)
-                        && symbol.as_ref().is_none_or(|value| &key.symbol == value))
-                });
+                self.quote_overlays
+                    .retain(|key, _| !matches_disconnect(key));
                 output_events.push(MarketEvent::Disconnect {
                     reason,
                     source_venue,
@@ -1005,23 +1022,46 @@ impl AggregationEngine {
             .map(|book| Arc::new(book.top_n(self.top_n)))
     }
 
+    #[inline]
+    pub(crate) fn is_canonical_book_crossed(&self, key: &VenueSymbol) -> bool {
+        self.canonical_books
+            .get(key)
+            .is_some_and(CanonicalDepthBook::is_crossed)
+    }
+
+    #[inline]
+    fn is_stale_for_cleanup(
+        &self,
+        current_time: Timestamp,
+        local_receive: Option<LocalReceiveTimestamp>,
+        fallback_timestamp: Timestamp,
+    ) -> bool {
+        // Guard against historical/synthetic replay timestamps (>24h clock skew) while still
+        // evicting genuinely stale live views using local receive time when available.
+        const MAX_CLEANUP_CLOCK_SKEW_US: u64 = 86_400_000_000;
+        let reference = local_receive
+            .map(LocalReceiveTimestamp::as_micros)
+            .unwrap_or(fallback_timestamp);
+        let age = current_time.saturating_sub(reference);
+        age >= self.stale_threshold_us && age <= MAX_CLEANUP_CLOCK_SKEW_US
+    }
+
     pub fn cleanup_stale_data(&mut self, current_time: Timestamp) {
         if self.stale_threshold_us == u64::MAX {
             return;
         }
-        // 清理過期的訂單簿
-        self.canonical_books.retain(|_, book| {
-            current_time.saturating_sub(book.timestamp) < self.stale_threshold_us
-        });
+        // Keep sequence-validated `canonical_books` intact across quiet lulls: adapters retain
+        // their per-topic L2 sequence seeds without a backchannel from Engine, so evicting
+        // `canonical_books` here would turn the next valid contiguous delta (`u == prev + 1`)
+        // into a permanent "delta arrived before snapshot" Disconnect loop.
         let mut evicted_keys: Vec<VenueSymbol> = Vec::new();
-        self.orderbooks.retain(|key, snapshot| {
-            let keep = current_time.saturating_sub(snapshot.timestamp) < self.stale_threshold_us;
-            if !keep {
+        for (key, snapshot) in &self.orderbooks {
+            if self.is_stale_for_cleanup(current_time, snapshot.local_receive, snapshot.timestamp) {
                 evicted_keys.push(key.clone());
             }
-            keep
-        });
+        }
         for key in evicted_keys {
+            self.orderbooks.remove(&key);
             if let Some(joiner) = self.joiners.get_mut(&key.symbol) {
                 joiner.exchanges.remove(&key.venue);
             }
@@ -1029,13 +1069,21 @@ impl AggregationEngine {
         }
         self.joiners
             .retain(|_, joiner| !joiner.exchanges.is_empty());
+        let stale_threshold_us = self.stale_threshold_us;
         self.quote_overlays.retain(|_, quote| {
-            current_time.saturating_sub(quote.timestamp) < self.stale_threshold_us
+            let reference = quote
+                .timestamps
+                .local_receive
+                .map(LocalReceiveTimestamp::as_micros)
+                .unwrap_or(quote.timestamp);
+            let age = current_time.saturating_sub(reference);
+            !(age >= stale_threshold_us && age <= 86_400_000_000)
         });
 
         // 清理過期的 K線建構器
         self.bar_builders.retain(|_, builder| {
-            current_time < builder.close_time.saturating_add(self.stale_threshold_us)
+            let age = current_time.saturating_sub(builder.close_time);
+            !(age >= stale_threshold_us && age <= 86_400_000_000)
         });
     }
 

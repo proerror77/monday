@@ -23,7 +23,7 @@ use ports::{
 pub use precision::parse_linear_instruments_info_precisions;
 use rust_decimal::Decimal;
 use serde::{de::DeserializeOwned, Deserialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -34,6 +34,7 @@ const DEFAULT_EVENT_QUEUE_CAPACITY: usize = 4096;
 const BYBIT_MAX_SUBSCRIPTION_ARGS: usize = 10;
 const BYBIT_REST_KLINE_MAX_LIMIT: usize = 1000;
 const BYBIT_WARMUP_CONCURRENCY: usize = 6;
+const BYBIT_GAP_UNSUB_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 #[derive(Debug)]
 struct QueuedMarketEvent {
@@ -53,9 +54,20 @@ fn stamp_local_receive(event: &mut MarketEvent, received_at_unix_us: Option<u64>
     timestamps.local_receive = received_at_unix_us.map(hft_core::LocalReceiveTimestamp::new);
 }
 
+/// Per-topic Bybit L2 orderbook sequence tracking state.
+///
+/// Tracks `data.u` for strict `u == prev + 1` per-topic delta continuity while
+/// preserving `data.seq` (cross-depth sequence) so L1 `orderbook.1` quotes and
+/// L2 `orderbook.{50,200,500}` snapshots/deltas share one comparable sequence space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BybitL2TopicSequence {
+    pub update_id: u64,
+    pub cross_sequence: u64,
+}
+
 fn convert_received_message(
     message: BybitWsMsg,
-    last_update_ids: &mut HashMap<String, u64>,
+    last_update_ids: &mut HashMap<String, BybitL2TopicSequence>,
     fast_bbo_enabled: bool,
     venue_id: VenueId,
     received_at_unix_us: Option<u64>,
@@ -68,22 +80,59 @@ fn convert_received_message(
     Ok(events)
 }
 
-/// Parses a raw Bybit WebSocket JSON frame and stamps `local_receive` onto emitted events.
-pub fn parse_received_ws_frame(
+struct BybitControlAck {
+    op: Option<String>,
+    req_id: Option<String>,
+    success: bool,
+}
+
+struct ParsedWsFrame {
+    events: Vec<MarketEvent>,
+    control_ack: Option<BybitControlAck>,
+}
+
+fn parse_received_ws_frame_with_ack(
     bytes: &mut [u8],
-    last_update_ids: &mut HashMap<String, u64>,
+    last_update_ids: &mut HashMap<String, BybitL2TopicSequence>,
     fast_bbo_enabled: bool,
     venue_id: VenueId,
     received_at_unix_us: Option<u64>,
-) -> HftResult<Vec<MarketEvent>> {
+) -> HftResult<ParsedWsFrame> {
     let message = parse_bytes::<BybitWsMsg>(bytes)?;
-    convert_received_message(
+    let control_ack = message.success.map(|success| BybitControlAck {
+        op: message.op.clone(),
+        req_id: message.req_id.clone(),
+        success,
+    });
+    let events = convert_received_message(
         message,
         last_update_ids,
         fast_bbo_enabled,
         venue_id,
         received_at_unix_us,
+    )?;
+    Ok(ParsedWsFrame {
+        events,
+        control_ack,
+    })
+}
+
+/// Parses a raw Bybit WebSocket JSON frame and stamps `local_receive` onto emitted events.
+pub fn parse_received_ws_frame(
+    bytes: &mut [u8],
+    last_update_ids: &mut HashMap<String, BybitL2TopicSequence>,
+    fast_bbo_enabled: bool,
+    venue_id: VenueId,
+    received_at_unix_us: Option<u64>,
+) -> HftResult<Vec<MarketEvent>> {
+    parse_received_ws_frame_with_ack(
+        bytes,
+        last_update_ids,
+        fast_bbo_enabled,
+        venue_id,
+        received_at_unix_us,
     )
+    .map(|parsed| parsed.events)
 }
 
 /// Bounded queue delivery error returned by [`BybitGenerationStream`].
@@ -301,6 +350,8 @@ struct BybitWsMsg {
     success: Option<bool>,
     ret_msg: Option<String>,
     op: Option<String>,
+    #[serde(default)]
+    req_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -647,7 +698,7 @@ fn convert_levels(levels: Vec<[String; 2]>) -> HftResult<Vec<BookLevel>> {
 
 fn convert_message_with_options(
     message: BybitWsMsg,
-    last_update_ids: &mut HashMap<String, u64>,
+    last_update_ids: &mut HashMap<String, BybitL2TopicSequence>,
     fast_bbo_enabled: bool,
     venue_id: VenueId,
 ) -> HftResult<Vec<MarketEvent>> {
@@ -710,15 +761,15 @@ fn convert_message_with_options(
             })]);
         }
         let is_snapshot = message.ty.as_deref() == Some("snapshot") || data.u == 1;
-        if !is_snapshot {
+        let (first_sequence, emitted_sequence) = if !is_snapshot {
             let Some(previous) = last_update_ids.get(&topic).copied() else {
                 return Ok(Vec::new());
             };
-            if data.u <= previous {
+            if data.u <= previous.update_id {
                 return Ok(Vec::new());
             }
-            if previous.checked_add(1) != Some(data.u) {
-                let expected = previous.saturating_add(1);
+            if previous.update_id.checked_add(1) != Some(data.u) {
+                let expected = previous.update_id.saturating_add(1);
                 last_update_ids.remove(&topic);
                 return Ok(vec![MarketEvent::Disconnect {
                     reason: format!(
@@ -731,8 +782,18 @@ fn convert_message_with_options(
                     connection_started_at: None,
                 }]);
             }
-        }
-        last_update_ids.insert(topic, data.u);
+            let first_seq = previous.cross_sequence.saturating_add(1);
+            (Some(first_seq), cross_sequence.max(first_seq))
+        } else {
+            (None, cross_sequence)
+        };
+        last_update_ids.insert(
+            topic,
+            BybitL2TopicSequence {
+                update_id: data.u,
+                cross_sequence: emitted_sequence,
+            },
+        );
         let bids = convert_levels(data.b)?;
         let asks = convert_levels(data.a)?;
         if is_snapshot {
@@ -741,7 +802,7 @@ fn convert_message_with_options(
                 timestamp,
                 bids,
                 asks,
-                sequence: data.u,
+                sequence: emitted_sequence,
                 source_venue: Some(venue_id),
                 timestamps,
 
@@ -753,8 +814,8 @@ fn convert_message_with_options(
                 timestamp,
                 bids,
                 asks,
-                first_sequence: Some(data.u),
-                sequence: data.u,
+                first_sequence,
+                sequence: emitted_sequence,
                 is_snapshot: false,
                 source_venue: Some(venue_id),
                 timestamps,
@@ -844,7 +905,7 @@ fn convert_message_with_options(
 #[cfg(test)]
 fn convert_message_with_fast_bbo(
     message: BybitWsMsg,
-    last_update_ids: &mut HashMap<String, u64>,
+    last_update_ids: &mut HashMap<String, BybitL2TopicSequence>,
     fast_bbo_enabled: bool,
 ) -> HftResult<Vec<MarketEvent>> {
     convert_message_with_options(message, last_update_ids, fast_bbo_enabled, VenueId::BYBIT)
@@ -853,7 +914,7 @@ fn convert_message_with_fast_bbo(
 #[cfg(test)]
 fn convert_message(
     message: BybitWsMsg,
-    last_update_ids: &mut HashMap<String, u64>,
+    last_update_ids: &mut HashMap<String, BybitL2TopicSequence>,
 ) -> HftResult<Vec<MarketEvent>> {
     convert_message_with_fast_bbo(message, last_update_ids, false)
 }
@@ -1133,13 +1194,46 @@ impl MarketStream for BybitMarketStream {
                             last_heartbeat.store(hft_core::now_micros(), Ordering::Release);
                             let live_since = tokio::time::Instant::now();
                             let mut last_update_ids = HashMap::new();
+                            let mut initial_stream_established = false;
+                            let mut gap_resubscribe_in_flight = false;
+                            let mut next_resub_req_seq: u64 = 1;
+                            let mut pending_gap_unsub: VecDeque<(
+                                String,
+                                String,
+                                tokio::time::Instant,
+                            )> = VecDeque::new();
                             let mut next_ping =
                                 tokio::time::Instant::now() + std::time::Duration::from_secs(20);
                             'socket: loop {
-                                let wait = next_ping
-                                    .saturating_duration_since(tokio::time::Instant::now());
+                                let now_inst = tokio::time::Instant::now();
+                                let next_deadline = pending_gap_unsub
+                                    .front()
+                                    .map_or(next_ping, |(_, _, deadline)| {
+                                        (*deadline).min(next_ping)
+                                    });
+                                let wait = next_deadline.saturating_duration_since(now_inst);
                                 match tokio::time::timeout(wait, ws.receive_message_bytes()).await {
                                     Err(_) => {
+                                        let timed_out_unsub = pending_gap_unsub
+                                            .front()
+                                            .is_some_and(|(_, _, deadline)| {
+                                                tokio::time::Instant::now() >= *deadline
+                                            });
+                                        if timed_out_unsub {
+                                            if let Some((_, topic, _)) =
+                                                pending_gap_unsub.pop_front()
+                                            {
+                                                warn!(
+                                                    venue = %venue_id,
+                                                    %topic,
+                                                    "Bybit L2 gap unsubscribe ack timed out; reconnecting for fresh snapshot"
+                                                );
+                                                invalidation_reason = format!(
+                                                    "Bybit L2 gap unsubscribe ack timed out for {topic}; reconnecting"
+                                                );
+                                            }
+                                            break 'socket;
+                                        }
                                         if let Err(error) =
                                             ws.send_message(r#"{"op":"ping"}"#).await
                                         {
@@ -1160,22 +1254,94 @@ impl MarketStream for BybitMarketStream {
                                             Ok(bytes) => bytes,
                                             Err(bytes) => BytesMut::from(bytes.as_ref()),
                                         };
-                                        match parse_received_ws_frame(
+                                        match parse_received_ws_frame_with_ack(
                                             &mut bytes,
                                             &mut last_update_ids,
                                             fast_bbo_enabled,
                                             venue_id,
                                             metrics.received_at_unix_us,
                                         ) {
-                                            Ok(events) => {
+                                            Ok(parsed) => {
                                                 metrics.mark_parsed();
-                                                if !events.is_empty()
+                                                if !parsed.events.is_empty()
+                                                    || parsed.control_ack.as_ref().is_some_and(
+                                                        |ack| {
+                                                            ack.success
+                                                                && ack.op.as_deref()
+                                                                    == Some("subscribe")
+                                                        },
+                                                    )
+                                                {
+                                                    initial_stream_established = true;
+                                                }
+                                                if let Some(ack) = parsed.control_ack {
+                                                    if ack.success
+                                                        && ack.op.as_deref() == Some("unsubscribe")
+                                                    {
+                                                        let matched_idx =
+                                                            ack.req_id.as_deref().and_then(|rid| {
+                                                                pending_gap_unsub.iter().position(
+                                                                    |(pending_rid, _, _)| {
+                                                                        pending_rid == rid
+                                                                    },
+                                                                )
+                                                            });
+                                                        let entry = match matched_idx {
+                                                            Some(idx) => {
+                                                                pending_gap_unsub.remove(idx)
+                                                            }
+                                                            None => pending_gap_unsub.pop_front(),
+                                                        };
+                                                        if let Some((_, resub_topic, _)) = entry {
+                                                            let sub_req_id = format!(
+                                                                "gap-sub-{next_resub_req_seq}"
+                                                            );
+                                                            next_resub_req_seq = next_resub_req_seq
+                                                                .saturating_add(1);
+                                                            let resub = serde_json::json!({
+                                                                "op": "subscribe",
+                                                                "req_id": sub_req_id,
+                                                                "args": [&resub_topic],
+                                                            });
+                                                            if let Err(error) = ws
+                                                                .send_message(&resub.to_string())
+                                                                .await
+                                                            {
+                                                                invalidation_reason = format!(
+                                                                    "Bybit L2 gap resubscribe failed for {resub_topic}"
+                                                                );
+                                                                invalidation_error =
+                                                                    Some(HftError::Network(
+                                                                        error.to_string(),
+                                                                    ));
+                                                                break 'socket;
+                                                            }
+                                                        }
+                                                    } else if ack.success
+                                                        && ack.op.as_deref() == Some("subscribe")
+                                                        && pending_gap_unsub.is_empty()
+                                                    {
+                                                        gap_resubscribe_in_flight = false;
+                                                    }
+                                                }
+                                                if !parsed.events.is_empty()
                                                     && live_since.elapsed()
                                                         >= std::time::Duration::from_secs(30)
                                                 {
                                                     attempts = 0;
                                                 }
-                                                for event in events {
+                                                for event in parsed.events {
+                                                    if let MarketEvent::Snapshot(snap) = &event {
+                                                        let snap_topic = format!(
+                                                            "orderbook.{levels}.{}",
+                                                            snap.symbol.as_str()
+                                                        );
+                                                        pending_gap_unsub
+                                                            .retain(|(_, t, _)| t != &snap_topic);
+                                                        if pending_gap_unsub.is_empty() {
+                                                            gap_resubscribe_in_flight = false;
+                                                        }
+                                                    }
                                                     let gap_resubscribe_topic = match &event {
                                                         MarketEvent::Disconnect {
                                                             symbol: Some(sym),
@@ -1236,53 +1402,59 @@ impl MarketStream for BybitMarketStream {
                                                     }
                                                     if let Some(resub_topic) = gap_resubscribe_topic
                                                     {
-                                                        warn!(
-                                                            venue = %venue_id,
-                                                            topic = %resub_topic,
-                                                            "Bybit L2 sequence gap detected; resubscribing for fresh snapshot"
-                                                        );
-                                                        let unsub = serde_json::json!({
-                                                            "op": "unsubscribe",
-                                                            "args": [&resub_topic],
-                                                        });
-                                                        let resub = serde_json::json!({
-                                                            "op": "subscribe",
-                                                            "args": [&resub_topic],
-                                                        });
-                                                        if let Err(error) = ws
-                                                            .send_message(&unsub.to_string())
-                                                            .await
+                                                        if !pending_gap_unsub
+                                                            .iter()
+                                                            .any(|(_, t, _)| t == &resub_topic)
                                                         {
-                                                            invalidation_reason = format!(
-                                                                "Bybit L2 gap unsubscribe failed for {resub_topic}"
+                                                            warn!(
+                                                                venue = %venue_id,
+                                                                topic = %resub_topic,
+                                                                "Bybit L2 sequence gap detected; unsubscribing before resubscribe for fresh snapshot"
                                                             );
-                                                            invalidation_error =
-                                                                Some(HftError::Network(
-                                                                    error.to_string(),
-                                                                ));
-                                                            break 'socket;
-                                                        }
-                                                        if let Err(error) = ws
-                                                            .send_message(&resub.to_string())
-                                                            .await
-                                                        {
-                                                            invalidation_reason = format!(
-                                                                "Bybit L2 gap resubscribe failed for {resub_topic}"
+                                                            let req_id = format!(
+                                                                "gap-unsub-{next_resub_req_seq}"
                                                             );
-                                                            invalidation_error =
-                                                                Some(HftError::Network(
-                                                                    error.to_string(),
-                                                                ));
-                                                            break 'socket;
+                                                            next_resub_req_seq = next_resub_req_seq
+                                                                .saturating_add(1);
+                                                            let unsub = serde_json::json!({
+                                                                "op": "unsubscribe",
+                                                                "req_id": &req_id,
+                                                                "args": [&resub_topic],
+                                                            });
+                                                            if let Err(error) = ws
+                                                                .send_message(&unsub.to_string())
+                                                                .await
+                                                            {
+                                                                invalidation_reason = format!(
+                                                                    "Bybit L2 gap unsubscribe failed for {resub_topic}"
+                                                                );
+                                                                invalidation_error =
+                                                                    Some(HftError::Network(
+                                                                        error.to_string(),
+                                                                    ));
+                                                                break 'socket;
+                                                            }
+                                                            pending_gap_unsub.push_back((
+                                                                req_id,
+                                                                resub_topic,
+                                                                tokio::time::Instant::now()
+                                                                    + BYBIT_GAP_UNSUB_ACK_TIMEOUT,
+                                                            ));
+                                                            gap_resubscribe_in_flight = true;
                                                         }
                                                     }
                                                 }
                                             }
                                             Err(error) => {
-                                                let terminal =
+                                                let is_config_rejection =
                                                     matches!(&error, HftError::Config(_));
+                                                let terminal = is_config_rejection
+                                                    && !initial_stream_established
+                                                    && !gap_resubscribe_in_flight;
                                                 let reason = if terminal {
                                                     "Bybit subscription rejected"
+                                                } else if is_config_rejection {
+                                                    "Bybit resubscription rejected; reconnecting for fresh snapshot"
                                                 } else {
                                                     "Bybit market frame rejected; rebuilding from snapshot"
                                                 }
@@ -1291,6 +1463,11 @@ impl MarketStream for BybitMarketStream {
                                                     mux.invalidate(reason, Some(error), true);
                                                     return;
                                                 }
+                                                warn!(
+                                                    venue = %venue_id,
+                                                    %error,
+                                                    "Recoverable Bybit WS error; reconnecting for fresh snapshot"
+                                                );
                                                 invalidation_reason = reason;
                                                 invalidation_error = Some(error);
                                                 break 'socket;
@@ -1666,7 +1843,7 @@ mod tests {
         let [MarketEvent::Snapshot(snap)] = events.as_slice() else {
             panic!("expected snapshot");
         };
-        assert_eq!(snap.sequence, 10);
+        assert_eq!(snap.sequence, 200);
 
         let delta11: BybitWsMsg = serde_json::from_str(
             r#"{"topic":"orderbook.50.BTCUSDT","type":"delta","ts":1001,"data":{"s":"BTCUSDT","b":[["100","4"]],"a":[],"u":11,"seq":205}}"#,
@@ -1676,8 +1853,8 @@ mod tests {
         let [MarketEvent::Update(u11)] = events.as_slice() else {
             panic!("expected contiguous delta 11");
         };
-        assert_eq!(u11.first_sequence, Some(11));
-        assert_eq!(u11.sequence, 11);
+        assert_eq!(u11.first_sequence, Some(201));
+        assert_eq!(u11.sequence, 205);
 
         let delta12: BybitWsMsg = serde_json::from_str(
             r#"{"topic":"orderbook.50.BTCUSDT","type":"delta","ts":1002,"data":{"s":"BTCUSDT","b":[["100","5"]],"a":[],"u":12,"seq":210}}"#,
@@ -1687,8 +1864,15 @@ mod tests {
         let [MarketEvent::Update(u12)] = events.as_slice() else {
             panic!("expected contiguous delta 12");
         };
-        assert_eq!(u12.first_sequence, Some(12));
-        assert_eq!(u12.sequence, 12);
+        assert_eq!(u12.first_sequence, Some(206));
+        assert_eq!(u12.sequence, 210);
+        assert_eq!(
+            last_update_ids.get("orderbook.50.BTCUSDT"),
+            Some(&BybitL2TopicSequence {
+                update_id: 12,
+                cross_sequence: 210,
+            })
+        );
     }
 
     #[test]
@@ -1732,7 +1916,12 @@ mod tests {
                 "stale/duplicate delta u={stale_u} must drop cleanly"
             );
         }
-        assert_eq!(last_update_ids.get("orderbook.50.BTCUSDT"), Some(&11));
+        assert_eq!(
+            last_update_ids
+                .get("orderbook.50.BTCUSDT")
+                .map(|s| s.update_id),
+            Some(11)
+        );
     }
 
     #[test]
@@ -1797,7 +1986,12 @@ mod tests {
             panic!("expected u==1 to re-seed as MarketEvent::Snapshot");
         };
         assert_eq!(snap.sequence, 1);
-        assert_eq!(last_update_ids.get("orderbook.50.BTCUSDT"), Some(&1));
+        assert_eq!(
+            last_update_ids
+                .get("orderbook.50.BTCUSDT")
+                .map(|s| s.update_id),
+            Some(1)
+        );
 
         let delta2: BybitWsMsg = serde_json::from_str(
             r#"{"topic":"orderbook.50.BTCUSDT","type":"delta","ts":1002,"data":{"s":"BTCUSDT","b":[["100","6"]],"a":[],"u":2}}"#,
@@ -2090,5 +2284,334 @@ mod tests {
         );
         // ETHUSDT independent tracking still accepts m1.
         assert!(filter_dedup_kline_bar(&mut seen, make_bar("ETHUSDT", m0 + MINUTE_MS)).is_some());
+    }
+
+    #[test]
+    fn l2_cross_sequence_aligns_with_l1_quote_while_enforcing_u_contiguity() {
+        let mut last_update_ids = HashMap::new();
+        let snap: BybitWsMsg = serde_json::from_str(
+            r#"{"topic":"orderbook.50.BTCUSDT","type":"snapshot","ts":1000,"data":{"s":"BTCUSDT","b":[["100","2"]],"a":[["101","3"]],"u":10,"seq":500000}}"#,
+        )
+        .unwrap();
+        let snap_events = convert_message_with_fast_bbo(snap, &mut last_update_ids, true).unwrap();
+        let [MarketEvent::Snapshot(snap)] = snap_events.as_slice() else {
+            panic!("expected L2 snapshot");
+        };
+        assert_eq!(snap.sequence, 500_000);
+
+        let quote: BybitWsMsg = serde_json::from_str(
+            r#"{"topic":"orderbook.1.BTCUSDT","type":"snapshot","ts":1001,"data":{"s":"BTCUSDT","b":[["100","2"]],"a":[["101","3"]],"u":1,"seq":500000}}"#,
+        )
+        .unwrap();
+        let quote_events =
+            convert_message_with_fast_bbo(quote, &mut last_update_ids, true).unwrap();
+        let [MarketEvent::Quote(quote)] = quote_events.as_slice() else {
+            panic!("expected L1 quote");
+        };
+        assert_eq!(quote.sequence, 500_000);
+
+        // L2 delta u=11 with seq=500_005 shares cross-sequence domain (> quote.sequence) so
+        // quote_overlays evicts cleanly while u == prev + 1 is strictly enforced.
+        let delta: BybitWsMsg = serde_json::from_str(
+            r#"{"topic":"orderbook.50.BTCUSDT","type":"delta","ts":1002,"data":{"s":"BTCUSDT","b":[["105","2"]],"a":[["106","3"]],"u":11,"seq":500005}}"#,
+        )
+        .unwrap();
+        let delta_events =
+            convert_message_with_fast_bbo(delta, &mut last_update_ids, true).unwrap();
+        let [MarketEvent::Update(upd)] = delta_events.as_slice() else {
+            panic!("expected L2 delta");
+        };
+        assert_eq!(upd.first_sequence, Some(500_001));
+        assert_eq!(upd.sequence, 500_005);
+        assert!(upd.sequence > quote.sequence);
+
+        // Forward u skip (u=13 after u=11) still trips Disconnect even with contiguous seq.
+        let gap: BybitWsMsg = serde_json::from_str(
+            r#"{"topic":"orderbook.50.BTCUSDT","type":"delta","ts":1003,"data":{"s":"BTCUSDT","b":[["106","2"]],"a":[],"u":13,"seq":500006}}"#,
+        )
+        .unwrap();
+        let events = convert_message_with_fast_bbo(gap, &mut last_update_ids, true).unwrap();
+        assert!(matches!(
+            events.as_slice(),
+            [MarketEvent::Disconnect {
+                symbol: Some(sym),
+                ..
+            }] if sym.as_str() == "BTCUSDT"
+        ));
+    }
+
+    mod mock_rfc6455 {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+
+        fn sha1_digest(input: &[u8]) -> [u8; 20] {
+            let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+            let mut msg = input.to_vec();
+            let bit_len = (input.len() as u64).wrapping_mul(8);
+            msg.push(0x80);
+            while (msg.len() % 64) != 56 {
+                msg.push(0);
+            }
+            msg.extend_from_slice(&bit_len.to_be_bytes());
+            for chunk in msg.as_chunks::<64>().0 {
+                let mut w = [0u32; 80];
+                for i in 0..16 {
+                    w[i] = u32::from_be_bytes([
+                        chunk[4 * i],
+                        chunk[4 * i + 1],
+                        chunk[4 * i + 2],
+                        chunk[4 * i + 3],
+                    ]);
+                }
+                for i in 16..80 {
+                    w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+                }
+                let [mut a, mut b, mut c, mut d, mut e] = h;
+                for (i, &wi) in w.iter().enumerate() {
+                    let (f, k) = match i {
+                        0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
+                        20..=39 => (b ^ c ^ d, 0x6ED9EBA1u32),
+                        40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32),
+                        _ => (b ^ c ^ d, 0xCA62C1D6u32),
+                    };
+                    let tmp = a
+                        .rotate_left(5)
+                        .wrapping_add(f)
+                        .wrapping_add(e)
+                        .wrapping_add(k)
+                        .wrapping_add(wi);
+                    e = d;
+                    d = c;
+                    c = b.rotate_left(30);
+                    b = a;
+                    a = tmp;
+                }
+                h[0] = h[0].wrapping_add(a);
+                h[1] = h[1].wrapping_add(b);
+                h[2] = h[2].wrapping_add(c);
+                h[3] = h[3].wrapping_add(d);
+                h[4] = h[4].wrapping_add(e);
+            }
+            let mut out = [0u8; 20];
+            for (i, &word) in h.iter().enumerate() {
+                out[4 * i..4 * i + 4].copy_from_slice(&word.to_be_bytes());
+            }
+            out
+        }
+
+        fn base64_encode(bytes: &[u8]) -> String {
+            const TABLE: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::new();
+            for chunk in bytes.chunks(3) {
+                let b0 = chunk[0] as u32;
+                let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+                let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+                let triple = (b0 << 16) | (b1 << 8) | b2;
+                out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+                out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+                out.push(if chunk.len() > 1 {
+                    TABLE[((triple >> 6) & 0x3F) as usize] as char
+                } else {
+                    '='
+                });
+                out.push(if chunk.len() > 2 {
+                    TABLE[(triple & 0x3F) as usize] as char
+                } else {
+                    '='
+                });
+            }
+            out
+        }
+
+        pub(super) fn accept(stream: &mut TcpStream) {
+            let mut buf = Vec::new();
+            let mut byte = [0u8; 1];
+            while !buf.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).expect("read handshake");
+                buf.push(byte[0]);
+            }
+            let req = String::from_utf8_lossy(&buf);
+            let key = req
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| v.trim().to_string())
+                })
+                .expect("Sec-WebSocket-Key");
+            let accept_input = format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+            let accept = base64_encode(&sha1_digest(accept_input.as_bytes()));
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            stream.write_all(resp.as_bytes()).expect("write 101");
+            stream.flush().expect("flush 101");
+        }
+
+        pub(super) fn read_text_frame(stream: &mut TcpStream) -> Option<String> {
+            let mut hdr = [0u8; 2];
+            if stream.read_exact(&mut hdr).is_err() {
+                return None;
+            }
+            let opcode = hdr[0] & 0x0F;
+            if opcode == 8 {
+                return None;
+            }
+            let masked = (hdr[1] & 0x80) != 0;
+            let mut len = (hdr[1] & 0x7F) as usize;
+            if len == 126 {
+                let mut ext = [0u8; 2];
+                stream.read_exact(&mut ext).ok()?;
+                len = u16::from_be_bytes(ext) as usize;
+            } else if len == 127 {
+                let mut ext = [0u8; 8];
+                stream.read_exact(&mut ext).ok()?;
+                len = u64::from_be_bytes(ext) as usize;
+            }
+            let mut mask = [0u8; 4];
+            if masked {
+                stream.read_exact(&mut mask).ok()?;
+            }
+            let mut payload = vec![0u8; len];
+            stream.read_exact(&mut payload).ok()?;
+            if masked {
+                for (i, b) in payload.iter_mut().enumerate() {
+                    *b ^= mask[i % 4];
+                }
+            }
+            String::from_utf8(payload).ok()
+        }
+
+        pub(super) fn write_text_frame(stream: &mut TcpStream, text: &str) {
+            let payload = text.as_bytes();
+            let mut frame = Vec::with_capacity(payload.len() + 10);
+            frame.push(0x81);
+            if payload.len() < 126 {
+                frame.push(payload.len() as u8);
+            } else {
+                frame.push(126);
+                frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            }
+            frame.extend_from_slice(payload);
+            stream.write_all(&frame).expect("write ws text");
+            stream.flush().expect("flush ws text");
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_1c_gap_resubscribe_awaits_unsub_ack_and_recovers_from_already_subscribed_race() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock ws");
+        let addr = listener.local_addr().expect("local addr");
+
+        let server = std::thread::spawn(move || {
+            // Connection 1: initial subscribe -> Snap(u=10) -> Gap(u=12) -> verify ONLY unsubscribe
+            // is sent first (not pipelined) -> ack unsub -> receive subscribe -> inject
+            // {"success":false,"op":"subscribe","ret_msg":"Already subscribed"} race error!
+            let (mut s1, _) = listener.accept().expect("accept conn 1");
+            s1.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            mock_rfc6455::accept(&mut s1);
+            let sub1 = mock_rfc6455::read_text_frame(&mut s1).expect("initial sub");
+            assert!(sub1.contains("\"op\":\"subscribe\""), "sub1={sub1}");
+            mock_rfc6455::write_text_frame(&mut s1, r#"{"success":true,"op":"subscribe"}"#);
+            mock_rfc6455::write_text_frame(
+                &mut s1,
+                r#"{"topic":"orderbook.50.BTCUSDT","type":"snapshot","ts":1000,"data":{"s":"BTCUSDT","b":[["100","2"]],"a":[["101","3"]],"u":10,"seq":100}}"#,
+            );
+            mock_rfc6455::write_text_frame(
+                &mut s1,
+                r#"{"topic":"orderbook.50.BTCUSDT","type":"delta","ts":1001,"data":{"s":"BTCUSDT","b":[["100","4"]],"a":[],"u":12,"seq":105}}"#,
+            );
+
+            // Client must send unsubscribe first and wait for ack before sending subscribe.
+            let unsub = mock_rfc6455::read_text_frame(&mut s1).expect("gap unsub");
+            let unsub_val: serde_json::Value = serde_json::from_str(&unsub).unwrap();
+            assert_eq!(unsub_val["op"], "unsubscribe");
+            let req_id = unsub_val["req_id"].as_str().unwrap_or("");
+            mock_rfc6455::write_text_frame(
+                &mut s1,
+                &format!(r#"{{"success":true,"op":"unsubscribe","req_id":"{req_id}"}}"#),
+            );
+
+            let resub = mock_rfc6455::read_text_frame(&mut s1).expect("gap resub");
+            let resub_val: serde_json::Value = serde_json::from_str(&resub).unwrap();
+            assert_eq!(resub_val["op"], "subscribe");
+
+            // Simulate Bybit race rejection on post-gap resubscribe.
+            mock_rfc6455::write_text_frame(
+                &mut s1,
+                r#"{"success":false,"op":"subscribe","ret_msg":"handler not found or Already subscribed"}"#,
+            );
+            drop(s1);
+
+            // Connection 2: stream must reconnect cleanly (NOT terminate fatally!) and receive
+            // fresh snapshot u=30 + contiguous delta u=31.
+            let (mut s2, _) = listener.accept().expect("accept conn 2 after race");
+            s2.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            mock_rfc6455::accept(&mut s2);
+            let sub2 = mock_rfc6455::read_text_frame(&mut s2).expect("reconnect sub");
+            assert!(sub2.contains("\"op\":\"subscribe\""), "sub2={sub2}");
+            mock_rfc6455::write_text_frame(&mut s2, r#"{"success":true,"op":"subscribe"}"#);
+            mock_rfc6455::write_text_frame(
+                &mut s2,
+                r#"{"topic":"orderbook.50.BTCUSDT","type":"snapshot","ts":2000,"data":{"s":"BTCUSDT","b":[["105","2"]],"a":[["106","3"]],"u":30,"seq":300}}"#,
+            );
+            mock_rfc6455::write_text_frame(
+                &mut s2,
+                r#"{"topic":"orderbook.50.BTCUSDT","type":"delta","ts":2001,"data":{"s":"BTCUSDT","b":[["105","5"]],"a":[],"u":31,"seq":305}}"#,
+            );
+            // Keep socket open briefly while test consumes events.
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        });
+
+        let stream = BybitMarketStream::new()
+            .with_linear()
+            .with_ws_url(format!("ws://{addr}"))
+            .with_depth_levels(50);
+        let mut rx = stream
+            .subscribe(vec![Symbol::new("BTCUSDT")])
+            .await
+            .expect("subscribe");
+
+        let mut saw_snap_100 = false;
+        let mut saw_gap_disconnect = false;
+        let mut saw_recovered_snap_300 = false;
+        let mut saw_recovered_delta_305 = false;
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+        while tokio::time::Instant::now() < deadline && !saw_recovered_delta_305 {
+            let item = tokio::time::timeout(std::time::Duration::from_secs(5), rx.next())
+                .await
+                .expect("stream must not stall");
+            let Some(item) = item else {
+                panic!(
+                    "stream terminated fatally instead of reconnecting after Already subscribed"
+                );
+            };
+            match item {
+                Ok(MarketEvent::Snapshot(s)) if s.sequence == 100 => saw_snap_100 = true,
+                Ok(MarketEvent::Disconnect {
+                    symbol: Some(sym), ..
+                }) if sym.as_str() == "BTCUSDT" => saw_gap_disconnect = true,
+                Ok(MarketEvent::Snapshot(s)) if s.sequence == 300 => {
+                    saw_recovered_snap_300 = true;
+                }
+                Ok(MarketEvent::Update(u)) if u.sequence == 305 => {
+                    assert_eq!(u.first_sequence, Some(301));
+                    saw_recovered_delta_305 = true;
+                }
+                Ok(_) | Err(_) => {}
+            }
+        }
+        assert!(saw_snap_100, "must receive initial snapshot");
+        assert!(saw_gap_disconnect, "must emit per-symbol gap Disconnect");
+        assert!(
+            saw_recovered_snap_300 && saw_recovered_delta_305,
+            "must recover via reconnect and resume streaming fresh L2 snapshot + delta"
+        );
+        drop(rx);
+        server.join().expect("mock ws server finished cleanly");
     }
 }

@@ -823,7 +823,7 @@ impl GbdtWickStrategy {
         if source_venue.is_some_and(|venue| venue != self.target_venue) {
             return;
         }
-        let target_sym_idx = match symbol {
+        let target_sym_idx = match symbol.filter(|sym| !sym.as_str().is_empty()) {
             Some(sym) => match self.symbol_lookup.get(sym.as_str()) {
                 Some(idx) => Some(idx),
                 None => return,
@@ -2841,12 +2841,13 @@ mod tests {
         assert!(out_btc.is_empty());
         assert_eq!(strat.drain_cancel_requests(), vec![btc_oid]);
 
-        // Whole-venue disconnect cancels remaining bound ETH order and marks pre-ack SOL order.
+        // Whole-venue disconnect (including defensive empty symbol `Some("")`) cancels remaining
+        // bound ETH order and marks pre-ack SOL order.
         let out_all = strat.on_market_event_with_context(
             &MarketEvent::Disconnect {
                 reason: "ws dropped".to_string(),
                 source_venue: Some(VenueId::BYBIT_LINEAR),
-                symbol: None,
+                symbol: Some(Symbol::new("")),
                 connection_started_at: None,
             },
             &ctx,

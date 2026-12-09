@@ -158,7 +158,10 @@ impl Engine {
                                     .map(|snapshot| (key.venue, snapshot))
                             });
                             let book_is_crossed =
-                                book.as_ref().is_some_and(|(_, snap)| snap.is_crossed());
+                                book.as_ref().is_some_and(|(_, snap)| snap.is_crossed())
+                                    || key.as_ref().is_some_and(|k| {
+                                        self.aggregation_engine.is_canonical_book_crossed(k)
+                                    });
                             if let Some(risk_ts_us) = observe_aggregated_feed_event(
                                 &mut self.feed_validity,
                                 AggregatedEventObservation {

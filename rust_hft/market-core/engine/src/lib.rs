@@ -21,6 +21,7 @@ pub mod execution_control;
 pub mod execution_queues;
 pub mod execution_worker;
 pub mod feed_validity;
+mod feed_validity_types;
 pub mod latency_monitor;
 pub mod rate_budget;
 pub mod telemetry;

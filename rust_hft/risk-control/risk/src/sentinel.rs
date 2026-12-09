@@ -390,7 +390,7 @@ impl Sentinel {
         }
 
         if self.config.max_feed_gaps_per_window > 0
-            && (self.recent_feed_gaps.len() as u64) >= self.config.max_feed_gaps_per_window
+            && (self.recent_feed_gaps.len() as u64) > self.config.max_feed_gaps_per_window
         {
             error!(
                 gaps_in_window = self.recent_feed_gaps.len(),
@@ -824,6 +824,14 @@ mod tests {
         assert_eq!(
             burst_sentinel.check(&SystemStats {
                 feed_gap_transitions: 3,
+                ..Default::default()
+            }),
+            SentinelAction::Warn
+        );
+        assert_eq!(burst_sentinel.state(), SentinelState::Normal);
+        assert_eq!(
+            burst_sentinel.check(&SystemStats {
+                feed_gap_transitions: 4,
                 ..Default::default()
             }),
             SentinelAction::Stop

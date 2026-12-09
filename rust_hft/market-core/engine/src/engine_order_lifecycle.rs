@@ -132,6 +132,13 @@ impl Engine {
         let default_account = self.strategy_account_mapping.get(strategy_id).cloned();
         let targets: Vec<execution_worker::CancelTarget> = order_ids
             .into_iter()
+            .filter(|order_id| {
+                self.account_ledger
+                    .order_by_id(order_id)
+                    .is_none_or(|order| {
+                        order.state.is_open() && order.state != LedgerOrderState::CancelPending
+                    })
+            })
             .map(|order_id| {
                 let ledger_order = self.account_ledger.order_by_id(&order_id);
                 let symbol = ledger_order
@@ -149,6 +156,9 @@ impl Engine {
                 }
             })
             .collect();
+        if targets.is_empty() {
+            return;
+        }
         let cancel_ids: Vec<hft_core::OrderId> =
             targets.iter().map(|t| t.order_id.clone()).collect();
         let (reply, _) = tokio::sync::oneshot::channel();

@@ -1,4 +1,5 @@
 use super::*;
+use crate::dataflow::EventIngester;
 use crate::execution_worker::{CancelScope, ControlCommand};
 use crate::feed_validity::{FeedValidity, FeedValidityConfig, FeedValidityGate, StaleReason};
 use hft_core::{
@@ -794,4 +795,679 @@ fn engine_silence_cancels_orders_evicts_stale_book_and_wires_risk_timestamps() {
     let snap = engine.telemetry().counters.snapshot();
     assert_eq!(snap.feed_stale_transitions, 1);
     assert_eq!(snap.feed_cancel_all_triggers, 1);
+}
+
+#[test]
+fn probe_1a_bybit_cross_seq_overlay_eviction_and_canonical_crossed_detection() {
+    let mut engine = Engine::new(EngineConfig::default());
+    let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
+    engine.set_execution_control_sender(ctrl_tx);
+    let (mut ingester, consumer) = EventIngester::new(IngestionConfig::default());
+    engine.register_event_consumer(consumer);
+
+    let key = VenueSymbol::new(VenueId::BYBIT_LINEAR, Symbol::new("BTCUSDT"));
+    let now = now_micros();
+
+    // Seed L2 snapshot at cross-sequence 500_000 (100/101), then L1 Quote at seq=500_000 (100/101).
+    ingester
+        .ingest(snapshot_with_ts(
+            VenueId::BYBIT_LINEAR,
+            "BTCUSDT",
+            500_000,
+            100.0,
+            101.0,
+            now,
+            now,
+        ))
+        .unwrap();
+    ingester
+        .ingest(quote_with_ts(
+            VenueId::BYBIT_LINEAR,
+            "BTCUSDT",
+            500_000,
+            100.0,
+            101.0,
+            now + 100,
+            now + 100,
+        ))
+        .unwrap();
+    engine.tick().unwrap();
+    assert_eq!(engine.feed_validity().state(&key), FeedValidity::Valid);
+
+    // Seed an open resting order on Bybit BTCUSDT.
+    let order_id = OrderId("ord-probe-1a".to_string());
+    admit_local_intent(
+        &mut engine,
+        "cid-probe-1a",
+        VenueId::BYBIT_LINEAR,
+        "BTCUSDT",
+        99,
+        "test",
+        now,
+    );
+    engine
+        .handle_execution_event(&ExecutionEvent::OrderNew {
+            order_id: order_id.clone(),
+            client_order_id: Some("cid-probe-1a".to_string()),
+            account_id: Some(AccountId("acct-test".to_string())),
+            symbol: Symbol::new("BTCUSDT"),
+            side: Side::Buy,
+            quantity: Quantity(Decimal::ONE),
+            requested_price: Some(Price(Decimal::from(99))),
+            arrival_price: Some(Price(Decimal::from(99))),
+            timestamp: now,
+            venue: Some(VenueId::BYBIT_LINEAR),
+            strategy_id: "test".to_string(),
+        })
+        .unwrap();
+
+    // L2 rally to 105/106 (first_sequence=500_001, sequence=500_005) must evict the older
+    // 100/101 L1 quote overlay and publish 105/106.
+    ingester
+        .ingest(MarketEvent::Update(BookUpdate {
+            symbol: Symbol::new("BTCUSDT"),
+            timestamp: now + 200,
+            bids: vec![
+                BookLevel::new_unchecked(100.0, 0.0),
+                BookLevel::new_unchecked(105.0, 5.0),
+            ],
+            asks: vec![
+                BookLevel::new_unchecked(101.0, 0.0),
+                BookLevel::new_unchecked(106.0, 5.0),
+            ],
+            first_sequence: Some(500_001),
+            sequence: 500_005,
+            is_snapshot: false,
+            source_venue: Some(VenueId::BYBIT_LINEAR),
+            timestamps: MarketDataTimestamps {
+                exchange_event: Some(ExchangeEventTimestamp::new(now + 200)),
+                exchange_trade: None,
+                local_receive: Some(LocalReceiveTimestamp::new(now + 200)),
+            },
+        }))
+        .unwrap();
+    engine.tick().unwrap();
+
+    let published = engine
+        .aggregation_engine
+        .orderbooks
+        .get(&key)
+        .expect("published book");
+    assert_eq!(
+        published.bid_prices.first().copied().map(Price::from),
+        Some(Price(Decimal::from(105)))
+    );
+    assert_eq!(
+        published.ask_prices.first().copied().map(Price::from),
+        Some(Price(Decimal::from(106)))
+    );
+
+    // Even if a newer uncrossed L1 Quote (seq=500_012, 105/106) overlays the book, a crossed
+    // canonical L2 delta (seq=500_010, bid=108 > ask=106) must STILL trip FeedValidity::Crossed
+    // and synchronously cancel open orders.
+    ingester
+        .ingest(quote_with_ts(
+            VenueId::BYBIT_LINEAR,
+            "BTCUSDT",
+            500_012,
+            105.0,
+            106.0,
+            now + 250,
+            now + 250,
+        ))
+        .unwrap();
+    ingester
+        .ingest(MarketEvent::Update(BookUpdate {
+            symbol: Symbol::new("BTCUSDT"),
+            timestamp: now + 300,
+            bids: vec![BookLevel::new_unchecked(108.0, 5.0)],
+            asks: vec![],
+            first_sequence: Some(500_006),
+            sequence: 500_010,
+            is_snapshot: false,
+            source_venue: Some(VenueId::BYBIT_LINEAR),
+            timestamps: MarketDataTimestamps {
+                exchange_event: Some(ExchangeEventTimestamp::new(now + 300)),
+                exchange_trade: None,
+                local_receive: Some(LocalReceiveTimestamp::new(now + 300)),
+            },
+        }))
+        .unwrap();
+    engine.tick().unwrap();
+
+    assert!(
+        matches!(
+            engine.feed_validity().state(&key),
+            FeedValidity::Crossed { .. }
+        ),
+        "crossed canonical L2 book must trip FeedValidity::Crossed even under L1 quote overlay"
+    );
+    match ctrl_rx.try_recv().expect("crossed cancel-all emitted") {
+        ControlCommand::CancelOrders { targets, .. } => {
+            assert_eq!(targets.len(), 1);
+            assert_eq!(targets[0].order_id, order_id);
+        }
+        other => panic!("expected CancelOrders on crossed canonical L2, got {other:?}"),
+    }
+}
+
+#[test]
+fn probe_3a_cleanup_stale_data_preserves_canonical_books_across_quiet_lull() {
+    let mut cfg = EngineConfig::default();
+    cfg.ingestion.stale_threshold_us = 30_000_000;
+    cfg.feed_validity.silence_limit_us = 30_000_000;
+    cfg.feed_validity.fresh_age_us = 2_000_000;
+    let mut engine = Engine::new(cfg);
+    let (mut ingester, consumer) = EventIngester::new(IngestionConfig {
+        stale_threshold_us: u64::MAX,
+        ..Default::default()
+    });
+    engine.register_event_consumer(consumer);
+
+    let key = VenueSymbol::new(VenueId::BYBIT_LINEAR, Symbol::new("SANDUSDT"));
+    let t0 = now_micros();
+
+    // Seed L2 snapshot at u=10.
+    ingester
+        .ingest(snapshot_with_ts(
+            VenueId::BYBIT_LINEAR,
+            "SANDUSDT",
+            10,
+            0.50,
+            0.51,
+            t0,
+            t0,
+        ))
+        .unwrap();
+    engine.tick().unwrap();
+    assert_eq!(engine.feed_validity().state(&key), FeedValidity::Valid);
+
+    // Simulate a 31s quiet lull + periodic cleanup_stale_data.
+    let lull_now = t0 + 31_000_000;
+    engine.evaluate_feed_silence(lull_now);
+    engine.aggregation_engine.cleanup_stale_data(lull_now);
+    assert!(
+        matches!(
+            engine.feed_validity().state(&key),
+            FeedValidity::Stale {
+                reason: StaleReason::Silence,
+                ..
+            }
+        ),
+        "31s quiet lull should mark the feed Stale(Silence)"
+    );
+    assert!(
+        !engine.aggregation_engine.orderbooks.contains_key(&key),
+        "stale published orderbook view should be evicted after 31s lull"
+    );
+
+    // Valid contiguous delta u=11 arrives fresh after the lull: canonical_books must still
+    // be intact so u=11 applies cleanly and recovers Valid (NOT permanent Gapped!).
+    let after_lull = lull_now + 100_000;
+    ingester
+        .ingest(update_with_ts(
+            VenueId::BYBIT_LINEAR,
+            "SANDUSDT",
+            11,
+            0.505,
+            0.515,
+            after_lull,
+            after_lull,
+        ))
+        .unwrap();
+    engine.tick().unwrap();
+
+    assert_eq!(
+        engine.feed_validity().state(&key),
+        FeedValidity::Valid,
+        "valid contiguous delta u=11 after quiet lull must recover Valid, not Gapped"
+    );
+    assert_eq!(
+        engine
+            .telemetry()
+            .counters
+            .snapshot()
+            .feed_gapped_transitions,
+        0
+    );
+    let republished = engine
+        .aggregation_engine
+        .orderbooks
+        .get(&key)
+        .expect("republished orderbook after u=11");
+    assert_eq!(republished.sequence, 11);
+}
+
+#[test]
+fn probe_1b_l2_gapped_does_not_recover_on_l1_quote_without_l2_snapshot() {
+    let mut gate = FeedValidityGate::new(FeedValidityConfig {
+        stale_age_us: 30_000_000,
+        fresh_age_us: 2_000_000,
+        silence_limit_us: 30_000_000,
+        gap_hold_us: 10_000_000,
+        ..FeedValidityConfig::default()
+    });
+    let key = VenueSymbol::new(VenueId::BYBIT_LINEAR, Symbol::new("BTCUSDT"));
+    let t0 = 5_000_000_000u64;
+
+    // Seed as L2-depth-backed via Snapshot.
+    gate.on_market_event(
+        &snapshot_with_ts(VenueId::BYBIT_LINEAR, "BTCUSDT", 10, 100.0, 101.0, t0, t0),
+        t0,
+        false,
+    );
+    assert_eq!(gate.state(&key), FeedValidity::Valid);
+
+    // L2 sequence gap enters Gapped for 10s.
+    gate.on_market_event(
+        &MarketEvent::Disconnect {
+            reason: "Bybit L2 sequence gap".to_string(),
+            source_venue: Some(VenueId::BYBIT_LINEAR),
+            symbol: Some(Symbol::new("BTCUSDT")),
+            connection_started_at: None,
+        },
+        t0 + 1_000_000,
+        false,
+    );
+    assert!(matches!(gate.state(&key), FeedValidity::Gapped { .. }));
+
+    // Uninterrupted L1 Quote after gap_hold_us MUST NOT recover an L2-backed symbol!
+    let t_after_hold = t0 + 12_000_000;
+    gate.on_market_event(
+        &quote_with_ts(
+            VenueId::BYBIT_LINEAR,
+            "BTCUSDT",
+            500_000,
+            100.0,
+            101.0,
+            t_after_hold,
+            t_after_hold,
+        ),
+        t_after_hold,
+        false,
+    );
+    assert!(
+        matches!(gate.state(&key), FeedValidity::Gapped { .. }),
+        "L2-backed symbol must remain Gapped on L1 Quote without L2 Snapshot"
+    );
+
+    let mut newly_stale = Vec::new();
+    gate.evaluate_silence(t_after_hold + 1_000_000, &mut newly_stale);
+    assert!(
+        matches!(gate.state(&key), FeedValidity::Gapped { .. }),
+        "evaluate_silence must not promote L2-backed symbol without L2 Snapshot"
+    );
+
+    // Fresh uncrossed L2 Snapshot recovers cleanly to Valid.
+    let t_snap = t_after_hold + 2_000_000;
+    let outcome = gate.on_market_event(
+        &snapshot_with_ts(
+            VenueId::BYBIT_LINEAR,
+            "BTCUSDT",
+            500_010,
+            100.0,
+            101.0,
+            t_snap,
+            t_snap,
+        ),
+        t_snap,
+        false,
+    );
+    assert!(outcome.recovered_valid);
+    assert_eq!(gate.state(&key), FeedValidity::Valid);
+}
+
+#[test]
+fn probe_2a_recovery_hysteresis_stale_reseed_and_unseeded_update_guards() {
+    let cfg = FeedValidityConfig {
+        stale_age_us: 30_000_000,
+        fresh_age_us: 2_000_000,
+        silence_limit_us: 30_000_000,
+        gap_hold_us: 10_000_000,
+        ..FeedValidityConfig::default()
+    };
+    let t0 = 6_000_000_000u64;
+
+    // (1) Stale(35s) -> Crossed(35s) -> Uncross(15s) must preserve hysteresis and NOT promote to Valid.
+    let mut gate1 = FeedValidityGate::new(cfg);
+    let key1 = VenueSymbol::new(VenueId::BYBIT_LINEAR, Symbol::new("BTCUSDT"));
+    gate1.on_market_event(
+        &snapshot_with_ts(VenueId::BYBIT_LINEAR, "BTCUSDT", 1, 100.0, 101.0, t0, t0),
+        t0,
+        false,
+    );
+    gate1.on_market_event(
+        &update_with_ts(
+            VenueId::BYBIT_LINEAR,
+            "BTCUSDT",
+            2,
+            100.0,
+            101.0,
+            t0 + 1_000_000,
+            t0 + 36_000_000,
+        ),
+        t0 + 36_000_000,
+        false,
+    );
+    assert!(matches!(gate1.state(&key1), FeedValidity::Stale { .. }));
+    gate1.on_market_event(
+        &update_with_ts(
+            VenueId::BYBIT_LINEAR,
+            "BTCUSDT",
+            3,
+            102.0,
+            101.0,
+            t0 + 2_000_000,
+            t0 + 37_000_000,
+        ),
+        t0 + 37_000_000,
+        true,
+    );
+    assert!(matches!(gate1.state(&key1), FeedValidity::Crossed { .. }));
+    // Uncross with 15s lag (between 2s fresh_age and 30s stale_age) -> must enter Stale, NOT Valid!
+    gate1.on_market_event(
+        &update_with_ts(
+            VenueId::BYBIT_LINEAR,
+            "BTCUSDT",
+            4,
+            100.0,
+            101.0,
+            t0 + 23_000_000,
+            t0 + 38_000_000,
+        ),
+        t0 + 38_000_000,
+        false,
+    );
+    assert!(
+        matches!(
+            gate1.state(&key1),
+            FeedValidity::Stale {
+                reason: StaleReason::ArrivalLag,
+                ..
+            }
+        ),
+        "15s uncross after Stale(35s)->Crossed(35s) must stay Stale, got {:?}",
+        gate1.state(&key1)
+    );
+    // Fresh <2s uncross now recovers to Valid.
+    gate1.on_market_event(
+        &update_with_ts(
+            VenueId::BYBIT_LINEAR,
+            "BTCUSDT",
+            5,
+            100.0,
+            101.0,
+            t0 + 38_500_000,
+            t0 + 39_000_000,
+        ),
+        t0 + 39_000_000,
+        false,
+    );
+    assert_eq!(gate1.state(&key1), FeedValidity::Valid);
+
+    // (2) Gapped -> stale Snapshot (45s lag) -> evaluate_silence at gap_hold expiry must NOT promote!
+    let mut gate2 = FeedValidityGate::new(cfg);
+    let key2 = VenueSymbol::new(VenueId::BYBIT_LINEAR, Symbol::new("ETHUSDT"));
+    gate2.on_market_event(
+        &snapshot_with_ts(VenueId::BYBIT_LINEAR, "ETHUSDT", 1, 2000.0, 2001.0, t0, t0),
+        t0,
+        false,
+    );
+    gate2.on_disconnect(
+        Some(VenueId::BYBIT_LINEAR),
+        Some(&Symbol::new("ETHUSDT")),
+        t0 + 1_000_000,
+    );
+    // 45s-stale snapshot arrives at t0 + 3s (while Gapped until t0 + 11s).
+    gate2.on_market_event(
+        &snapshot_with_ts(
+            VenueId::BYBIT_LINEAR,
+            "ETHUSDT",
+            2,
+            2000.0,
+            2001.0,
+            t0 - 42_000_000,
+            t0 + 3_000_000,
+        ),
+        t0 + 3_000_000,
+        false,
+    );
+    let mut newly_stale = Vec::new();
+    gate2.evaluate_silence(t0 + 11_000_000, &mut newly_stale);
+    assert!(
+        matches!(gate2.state(&key2), FeedValidity::Gapped { .. }),
+        "45s-stale snapshot must not satisfy gap reseed or promote via evaluate_silence, got {:?}",
+        gate2.state(&key2)
+    );
+    // Fresh snapshot (<2s lag) after gap hold recovers cleanly.
+    gate2.on_market_event(
+        &snapshot_with_ts(
+            VenueId::BYBIT_LINEAR,
+            "ETHUSDT",
+            3,
+            2000.0,
+            2001.0,
+            t0 + 11_500_000,
+            t0 + 12_000_000,
+        ),
+        t0 + 12_000_000,
+        false,
+    );
+    assert_eq!(gate2.state(&key2), FeedValidity::Valid);
+
+    // (3) NotSeeded -> Stale Update (35s) -> Fresh Update (0.1s) must NOT promote without Snapshot!
+    let mut gate3 = FeedValidityGate::new(cfg);
+    let key3 = VenueSymbol::new(VenueId::BYBIT_LINEAR, Symbol::new("SOLUSDT"));
+    gate3.on_market_event(
+        &update_with_ts(
+            VenueId::BYBIT_LINEAR,
+            "SOLUSDT",
+            1,
+            100.0,
+            101.0,
+            t0,
+            t0 + 35_000_000,
+        ),
+        t0 + 35_000_000,
+        false,
+    );
+    assert!(matches!(gate3.state(&key3), FeedValidity::Stale { .. }));
+    gate3.on_market_event(
+        &update_with_ts(
+            VenueId::BYBIT_LINEAR,
+            "SOLUSDT",
+            2,
+            100.0,
+            101.0,
+            t0 + 35_900_000,
+            t0 + 36_000_000,
+        ),
+        t0 + 36_000_000,
+        false,
+    );
+    assert!(
+        !gate3.is_valid(&key3),
+        "bare Update must never promote an unseeded slot to Valid, got {:?}",
+        gate3.state(&key3)
+    );
+    // Only a real fresh Snapshot seeds and promotes to Valid.
+    gate3.on_market_event(
+        &snapshot_with_ts(
+            VenueId::BYBIT_LINEAR,
+            "SOLUSDT",
+            3,
+            100.0,
+            101.0,
+            t0 + 36_900_000,
+            t0 + 37_000_000,
+        ),
+        t0 + 37_000_000,
+        false,
+    );
+    assert_eq!(gate3.state(&key3), FeedValidity::Valid);
+}
+
+#[test]
+fn probe_5b_cold_start_venue_wide_disconnect_visible_in_summary_and_clears_on_recovery() {
+    let mut gate = FeedValidityGate::new(FeedValidityConfig {
+        gap_hold_us: 10_000_000,
+        silence_limit_us: 30_000_000,
+        ..FeedValidityConfig::default()
+    });
+    let t0 = 7_000_000_000u64;
+
+    // Cold-start venue-wide disconnect BEFORE any symbol slot exists.
+    let outcome = gate.on_disconnect(Some(VenueId::BYBIT_LINEAR), None, t0);
+    assert!(outcome.entered_gapped);
+    assert!(outcome.should_cancel_open_orders);
+
+    // 61s later with still zero snapshots: summary MUST expose active_fault_count >= 1
+    // and max_fault_duration_us >= 60s so Sentinel triggers SentinelAction::Stop.
+    let summary_61s = gate.summary(t0 + 61_000_000);
+    assert_eq!(summary_61s.active_fault_count, 1);
+    assert_eq!(summary_61s.max_fault_duration_us, 61_000_000);
+
+    // Now test clean expiry in evaluate_silence after reseed: fresh snapshot arrives during
+    // gap hold, then evaluate_silence at gap_hold expiry promotes to Valid and clears venue_gaps.
+    let mut gate2 = FeedValidityGate::new(FeedValidityConfig {
+        gap_hold_us: 10_000_000,
+        silence_limit_us: 30_000_000,
+        ..FeedValidityConfig::default()
+    });
+    let key = VenueSymbol::new(VenueId::BYBIT_LINEAR, Symbol::new("BTCUSDT"));
+    gate2.on_disconnect(Some(VenueId::BYBIT_LINEAR), None, t0);
+    gate2.on_market_event(
+        &snapshot_with_ts(
+            VenueId::BYBIT_LINEAR,
+            "BTCUSDT",
+            1,
+            100.0,
+            101.0,
+            t0 + 2_000_000,
+            t0 + 2_000_000,
+        ),
+        t0 + 2_000_000,
+        false,
+    );
+    assert!(matches!(gate2.state(&key), FeedValidity::Gapped { .. }));
+
+    let mut newly_stale = Vec::new();
+    gate2.evaluate_silence(t0 + 10_000_000, &mut newly_stale);
+    assert_eq!(gate2.state(&key), FeedValidity::Valid);
+    let summary_recovered = gate2.summary(t0 + 10_000_000);
+    assert_eq!(summary_recovered.active_fault_count, 0);
+    assert_eq!(summary_recovered.max_fault_duration_us, 0);
+}
+
+#[test]
+fn p2_1_strategy_cancel_requests_skip_already_cancel_pending_orders() {
+    struct DuplicateCancelOnDisconnectStrategy {
+        cancel_id: OrderId,
+        armed: bool,
+    }
+    impl Strategy for DuplicateCancelOnDisconnectStrategy {
+        fn on_market_event(
+            &mut self,
+            event: &MarketEvent,
+            _account: &ports::AccountView,
+        ) -> Vec<OrderIntent> {
+            if matches!(event, MarketEvent::Disconnect { .. }) {
+                self.armed = true;
+            }
+            Vec::new()
+        }
+        fn on_execution_event(
+            &mut self,
+            _event: &ExecutionEvent,
+            _account: &ports::AccountView,
+        ) -> Vec<OrderIntent> {
+            Vec::new()
+        }
+        fn drain_cancel_requests(&mut self) -> Vec<OrderId> {
+            if self.armed {
+                self.armed = false;
+                vec![self.cancel_id.clone()]
+            } else {
+                Vec::new()
+            }
+        }
+        fn name(&self) -> &str {
+            "dup_cancel_strat"
+        }
+    }
+
+    let order_id = OrderId("ord-dedup-cancel-1".to_string());
+    let mut engine = Engine::new(EngineConfig::default());
+    let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
+    engine.set_execution_control_sender(ctrl_tx);
+    let (mut ingester, consumer) = EventIngester::new(IngestionConfig::default());
+    engine.register_event_consumer(consumer);
+    engine.register_strategy(DuplicateCancelOnDisconnectStrategy {
+        cancel_id: order_id.clone(),
+        armed: false,
+    });
+    engine.set_strategy_venue_mapping(HashMap::from([(
+        "dup_cancel_strat".to_string(),
+        VenueId::BYBIT_LINEAR,
+    )]));
+
+    let now = now_micros();
+    ingester
+        .ingest(snapshot_with_ts(
+            VenueId::BYBIT_LINEAR,
+            "BTCUSDT",
+            1,
+            100.0,
+            101.0,
+            now,
+            now,
+        ))
+        .unwrap();
+    engine.tick().unwrap();
+
+    admit_local_intent(
+        &mut engine,
+        "cid-dedup-1",
+        VenueId::BYBIT_LINEAR,
+        "BTCUSDT",
+        99,
+        "dup_cancel_strat",
+        now,
+    );
+    engine
+        .handle_execution_event(&ExecutionEvent::OrderNew {
+            order_id: order_id.clone(),
+            client_order_id: Some("cid-dedup-1".to_string()),
+            account_id: Some(AccountId("acct-test".to_string())),
+            symbol: Symbol::new("BTCUSDT"),
+            side: Side::Buy,
+            quantity: Quantity(Decimal::ONE),
+            requested_price: Some(Price(Decimal::from(99))),
+            arrival_price: Some(Price(Decimal::from(99))),
+            timestamp: now,
+            venue: Some(VenueId::BYBIT_LINEAR),
+            strategy_id: "dup_cancel_strat".to_string(),
+        })
+        .unwrap();
+
+    // Disconnect triggers FeedValidityGate cancel-all AND strategy's drain_cancel_requests in the
+    // same tick; only ONE ControlCommand::CancelOrders must be dispatched.
+    ingester
+        .ingest(MarketEvent::Disconnect {
+            reason: "bybit gap".to_string(),
+            source_venue: Some(VenueId::BYBIT_LINEAR),
+            symbol: Some(Symbol::new("BTCUSDT")),
+            connection_started_at: None,
+        })
+        .unwrap();
+    engine.tick().unwrap();
+
+    assert!(matches!(
+        ctrl_rx.try_recv(),
+        Ok(ControlCommand::CancelOrders { .. })
+    ));
+    assert!(
+        ctrl_rx.try_recv().is_err(),
+        "strategy cancel request for already CancelPending order must not dispatch duplicate CancelOrders"
+    );
 }

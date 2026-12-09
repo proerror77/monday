@@ -6,90 +6,23 @@
 
 #![forbid(unsafe_code)]
 
+use crate::feed_validity_types::event_exchange_us;
+pub(crate) use crate::feed_validity_types::market_event_key;
+pub use crate::feed_validity_types::{
+    FeedTransitionOutcome, FeedValidity, FeedValidityConfig, FeedValiditySummary, StaleReason,
+    DEFAULT_FEED_FRESH_AGE_US, DEFAULT_FEED_GAP_HOLD_US, DEFAULT_FEED_SILENCE_LIMIT_US,
+    DEFAULT_FEED_STALE_AGE_US, DEFAULT_MAX_COMPARABLE_CLOCK_SKEW_US,
+    DEFAULT_STALE_CLEANUP_INTERVAL_US,
+};
+
 use hft_core::{Symbol, Timestamp, VenueId, VenueSymbol};
 use ports::{MarketEvent, OrderIntent};
 use rustc_hash::FxHashMap;
 
-pub const DEFAULT_FEED_STALE_AGE_US: u64 = 30_000_000;
-pub const DEFAULT_FEED_FRESH_AGE_US: u64 = 2_000_000;
-pub const DEFAULT_FEED_SILENCE_LIMIT_US: u64 = 30_000_000;
-pub const DEFAULT_FEED_GAP_HOLD_US: u64 = 10_000_000;
-pub const DEFAULT_MAX_COMPARABLE_CLOCK_SKEW_US: u64 = 86_400_000_000;
-pub const DEFAULT_STALE_CLEANUP_INTERVAL_US: u64 = 1_000_000;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StaleReason {
-    ArrivalLag,
-    Silence,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum FeedValidity {
-    #[default]
-    NotSeeded,
-    Valid,
-    Stale {
-        since_us: Timestamp,
-        reason: StaleReason,
-    },
-    Crossed {
-        since_us: Timestamp,
-    },
-    Gapped {
-        until_us: Timestamp,
-    },
-}
-
-impl FeedValidity {
-    #[inline]
-    pub const fn is_valid(self) -> bool {
-        matches!(self, Self::Valid)
-    }
-
-    #[inline]
-    pub const fn is_faulted(self) -> bool {
-        !matches!(self, Self::NotSeeded | Self::Valid)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FeedValidityConfig {
-    pub stale_age_us: u64,
-    pub fresh_age_us: u64,
-    pub silence_limit_us: u64,
-    pub gap_hold_us: u64,
-    /// Ceiling above which `local_receive - exchange_event` is treated as synthetic/replay skew.
-    pub max_comparable_clock_skew_us: Option<u64>,
-    /// Periodic maintenance interval for `AggregationEngine::cleanup_stale_data`.
-    pub cleanup_interval_us: u64,
-}
-
-impl Default for FeedValidityConfig {
-    fn default() -> Self {
-        Self {
-            stale_age_us: DEFAULT_FEED_STALE_AGE_US,
-            fresh_age_us: DEFAULT_FEED_FRESH_AGE_US,
-            silence_limit_us: DEFAULT_FEED_SILENCE_LIMIT_US,
-            gap_hold_us: DEFAULT_FEED_GAP_HOLD_US,
-            max_comparable_clock_skew_us: Some(DEFAULT_MAX_COMPARABLE_CLOCK_SKEW_US),
-            cleanup_interval_us: DEFAULT_STALE_CLEANUP_INTERVAL_US,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct FeedTransitionOutcome {
-    pub entered_stale: bool,
-    pub entered_crossed: bool,
-    pub entered_gapped: bool,
-    pub recovered_valid: bool,
-    pub should_cancel_open_orders: bool,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct FeedValiditySummary {
-    pub active_fault_count: usize,
-    pub max_fault_duration_us: u64,
+#[derive(Debug, Clone, Copy)]
+struct VenueGapState {
+    started_us: Timestamp,
+    until_us: Timestamp,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -102,6 +35,9 @@ struct SymbolFeedSlot {
     requote_due: bool,
     reseeded_since_gap: bool,
     requires_book_seed: bool,
+    has_book_seed: bool,
+    saw_l2_depth: bool,
+    fresh_recovery_reason: Option<StaleReason>,
 }
 
 impl SymbolFeedSlot {
@@ -114,11 +50,23 @@ impl SymbolFeedSlot {
     }
 
     #[inline]
+    fn lag_meets_freshness(&self, lag_us: Option<u64>, fresh_age_us: u64) -> bool {
+        match self.fresh_recovery_reason {
+            None => true,
+            Some(StaleReason::ArrivalLag) => lag_us.is_some_and(|l| l < fresh_age_us),
+            Some(StaleReason::Silence) => lag_us.is_none_or(|l| l < fresh_age_us),
+        }
+    }
+
+    #[inline]
     fn enter_fault(&mut self, next: FeedValidity, now: Timestamp, out: &mut FeedTransitionOutcome) {
         let same = std::mem::discriminant(&self.state) == std::mem::discriminant(&next);
         self.fault_started_us.get_or_insert(now);
         self.invalid_since_seen_valid |= self.seen_valid;
         self.requote_due = false;
+        if let FeedValidity::Stale { reason, .. } = next {
+            self.fresh_recovery_reason = Some(reason);
+        }
         self.state = next;
         if !same {
             match next {
@@ -149,6 +97,7 @@ impl SymbolFeedSlot {
         self.seen_valid = true;
         self.invalid_since_seen_valid = false;
         self.reseeded_since_gap = false;
+        self.fresh_recovery_reason = None;
         if !was_valid {
             self.requote_due = true;
             out.recovered_valid = true;
@@ -172,7 +121,7 @@ impl SymbolFeedSlot {
 pub struct FeedValidityGate {
     config: FeedValidityConfig,
     slots: FxHashMap<VenueSymbol, SymbolFeedSlot>,
-    venue_gap_until: FxHashMap<VenueId, Timestamp>,
+    venue_gaps: FxHashMap<VenueId, VenueGapState>,
     active_fault_count: usize,
     not_seeded_count: usize,
     next_silence_deadline_us: Timestamp,
@@ -189,7 +138,7 @@ impl FeedValidityGate {
         Self {
             config,
             slots: FxHashMap::with_capacity_and_hasher(64, Default::default()),
-            venue_gap_until: FxHashMap::with_capacity_and_hasher(8, Default::default()),
+            venue_gaps: FxHashMap::with_capacity_and_hasher(8, Default::default()),
             active_fault_count: 0,
             not_seeded_count: 0,
             next_silence_deadline_us: Timestamp::MAX,
@@ -245,9 +194,11 @@ impl FeedValidityGate {
             .get(key)
             .map(|s| s.state)
             .or_else(|| {
-                self.venue_gap_until
+                self.venue_gaps
                     .get(&key.venue)
-                    .map(|&until_us| FeedValidity::Gapped { until_us })
+                    .map(|gap| FeedValidity::Gapped {
+                        until_us: gap.until_us,
+                    })
             })
             .unwrap_or(FeedValidity::NotSeeded)
     }
@@ -256,20 +207,24 @@ impl FeedValidityGate {
     pub fn is_valid(&self, key: &VenueSymbol) -> bool {
         self.state(key).is_valid()
     }
+
     #[inline]
     pub fn is_faulted(&self, key: &VenueSymbol) -> bool {
         self.state(key).is_faulted()
     }
+
     #[inline]
     pub fn invalid_since_seen_valid(&self, key: &VenueSymbol) -> bool {
         self.slots
             .get(key)
             .is_some_and(|s| s.invalid_since_seen_valid)
     }
+
     #[inline]
     pub fn requote_due(&self, key: &VenueSymbol) -> bool {
         self.slots.get(key).is_some_and(|s| s.requote_due)
     }
+
     #[inline]
     pub fn take_requote_due(&mut self, key: &VenueSymbol) -> bool {
         self.slots
@@ -279,7 +234,7 @@ impl FeedValidityGate {
 
     #[inline]
     pub fn is_faulted_for_order(&self, venue: Option<VenueId>, symbol: &Symbol) -> bool {
-        if self.active_fault_count == 0 && self.venue_gap_until.is_empty() {
+        if self.active_fault_count == 0 && self.venue_gaps.is_empty() {
             return false;
         }
         match venue {
@@ -292,7 +247,7 @@ impl FeedValidityGate {
     }
 
     pub fn summary(&self, now_us: Timestamp) -> FeedValiditySummary {
-        if self.active_fault_count == 0 {
+        if self.active_fault_count == 0 && self.venue_gaps.is_empty() {
             return FeedValiditySummary::default();
         }
         let mut summary = FeedValiditySummary::default();
@@ -304,14 +259,24 @@ impl FeedValidityGate {
                     .max(now_us.saturating_sub(started));
             }
         }
+        for (&venue, gap) in &self.venue_gaps {
+            let has_faulted_slot = self
+                .slots
+                .iter()
+                .any(|(k, s)| k.venue == venue && s.state.is_faulted());
+            if !has_faulted_slot {
+                summary.active_fault_count += 1;
+            }
+            summary.max_fault_duration_us = summary
+                .max_fault_duration_us
+                .max(now_us.saturating_sub(gap.started_us));
+        }
         summary
     }
 
     #[inline]
     pub fn should_suppress_dispatch(&self, event: &MarketEvent) -> bool {
-        if self.active_fault_count == 0
-            && self.not_seeded_count == 0
-            && self.venue_gap_until.is_empty()
+        if self.active_fault_count == 0 && self.not_seeded_count == 0 && self.venue_gaps.is_empty()
         {
             return false;
         }
@@ -323,7 +288,7 @@ impl FeedValidityGate {
             _ => market_event_key(event).is_some_and(|key| match self.slots.get(&key) {
                 Some(s) if s.state.is_faulted() => true,
                 Some(s) if !s.state.is_valid() && s.requires_book_seed => true,
-                None if self.venue_gap_until.contains_key(&key.venue) => true,
+                None if self.venue_gaps.contains_key(&key.venue) => true,
                 _ => false,
             }),
         }
@@ -331,7 +296,7 @@ impl FeedValidityGate {
 
     pub fn should_suppress_intent(&self, intent: &OrderIntent) -> bool {
         let Some(venue) = intent.target_venue else {
-            return self.active_fault_count > 0
+            return (self.active_fault_count > 0 || !self.venue_gaps.is_empty())
                 && self
                     .slots
                     .iter()
@@ -343,8 +308,7 @@ impl FeedValidityGate {
         {
             Some(slot) => !slot.state.is_valid(),
             None => {
-                self.venue_gap_until.contains_key(&venue)
-                    || self.slots.keys().any(|k| k.venue == venue)
+                self.venue_gaps.contains_key(&venue) || self.slots.keys().any(|k| k.venue == venue)
             }
         }
     }
@@ -382,7 +346,8 @@ impl FeedValidityGate {
     ) -> FeedTransitionOutcome {
         let until = now.saturating_add(self.config.gap_hold_us);
         let mut out = FeedTransitionOutcome::default();
-        if let (Some(venue), Some(sym)) = (source_venue, symbol) {
+        let scoped_symbol = symbol.filter(|s| !s.as_str().is_empty());
+        if let (Some(venue), Some(sym)) = (source_venue, scoped_symbol) {
             let key = VenueSymbol::new(venue, sym.clone());
             let before = self.slots.get(&key).map(|s| s.state);
             let after = {
@@ -395,15 +360,18 @@ impl FeedValidityGate {
             return out;
         }
         if let Some(venue) = source_venue {
-            self.venue_gap_until
+            self.venue_gaps
                 .entry(venue)
-                .and_modify(|prev| *prev = (*prev).max(until))
-                .or_insert(until);
+                .and_modify(|prev| prev.until_us = prev.until_us.max(until))
+                .or_insert(VenueGapState {
+                    started_us: now,
+                    until_us: until,
+                });
         }
         let mut matched = false;
         for (key, slot) in &mut self.slots {
             if source_venue.is_none_or(|v| key.venue == v)
-                && symbol.is_none_or(|s| &key.symbol == s)
+                && scoped_symbol.is_none_or(|s| &key.symbol == s)
             {
                 matched = true;
                 slot.enter_gap(now, until, &mut out);
@@ -436,8 +404,10 @@ impl FeedValidityGate {
             return out;
         };
         let cfg = self.config;
-        let is_seed = matches!(event, MarketEvent::Snapshot(_) | MarketEvent::Quote(_));
-        let is_book = is_seed || matches!(event, MarketEvent::Update(_));
+        let is_snapshot = matches!(event, MarketEvent::Snapshot(_));
+        let is_l2 = is_snapshot || matches!(event, MarketEvent::Update(_));
+        let is_seed = is_snapshot || matches!(event, MarketEvent::Quote(_));
+        let is_book = is_l2 || matches!(event, MarketEvent::Quote(_));
         let is_live_bar = matches!(
             event,
             MarketEvent::Bar(b)
@@ -446,16 +416,19 @@ impl FeedValidityGate {
         );
         let is_warmup = matches!(event, MarketEvent::Bar(_)) && !is_live_bar;
         let lag_us = self.comparable_arrival_lag_us(event, recv);
-        let v_gap = self.venue_gap_until.get(&key.venue).copied();
+        let lag_stale = lag_us.is_some_and(|l| l > cfg.stale_age_us);
+        let v_gap = self.venue_gaps.get(&key.venue).copied();
 
         let (before, after, deadline) = {
             let (before, slot) = if let Some(existing) = self.slots.get_mut(&key) {
                 (Some(existing.state), existing)
             } else {
                 let mut init = SymbolFeedSlot::not_seeded(is_book);
-                if let Some(until_us) = v_gap {
-                    init.state = FeedValidity::Gapped { until_us };
-                    init.fault_started_us = Some(recv);
+                if let Some(gap) = v_gap {
+                    init.state = FeedValidity::Gapped {
+                        until_us: gap.until_us,
+                    };
+                    init.fault_started_us = Some(gap.started_us);
                     init.requires_book_seed = true;
                 }
                 (None, self.slots.entry(key.clone()).or_insert(init))
@@ -463,51 +436,82 @@ impl FeedValidityGate {
             if is_book {
                 slot.requires_book_seed = true;
             }
+            if is_l2 {
+                slot.saw_l2_depth = true;
+            }
             if !is_warmup {
                 slot.last_event_recv_us = recv;
             }
+            let qualifies_seed = if slot.saw_l2_depth {
+                is_snapshot
+            } else {
+                is_seed
+            };
+            let fresh_lag_ok = !lag_stale && slot.lag_meets_freshness(lag_us, cfg.fresh_age_us);
+            if qualifies_seed && !crossed && !lag_stale {
+                slot.has_book_seed = true;
+            }
+            let seed_ready = !slot.requires_book_seed || slot.has_book_seed;
+            let lag_fault = FeedValidity::Stale {
+                since_us: recv,
+                reason: StaleReason::ArrivalLag,
+            };
+
             if is_book && crossed {
                 slot.reseeded_since_gap = false;
+                if lag_stale {
+                    slot.fresh_recovery_reason = Some(StaleReason::ArrivalLag);
+                }
                 slot.enter_fault(FeedValidity::Crossed { since_us: recv }, recv, &mut out);
             } else {
-                let lag_stale = lag_us.is_some_and(|l| l > cfg.stale_age_us);
-                let lag_fault = FeedValidity::Stale {
-                    since_us: recv,
-                    reason: StaleReason::ArrivalLag,
-                };
                 match slot.state {
                     FeedValidity::NotSeeded | FeedValidity::Valid if lag_stale => {
                         slot.enter_fault(lag_fault, recv, &mut out);
                     }
                     FeedValidity::NotSeeded
-                        if is_seed || (is_live_bar && !slot.requires_book_seed) =>
+                        if qualifies_seed || (is_live_bar && !slot.requires_book_seed) =>
                     {
                         slot.recover_valid(&mut out);
                     }
-                    FeedValidity::Stale { reason, .. } if !lag_stale && !is_warmup => {
-                        let ok = match reason {
-                            StaleReason::ArrivalLag => lag_us.is_some_and(|l| l < cfg.fresh_age_us),
-                            StaleReason::Silence => lag_us.is_none_or(|l| l < cfg.fresh_age_us),
-                        };
-                        if ok && (is_book || !slot.requires_book_seed) {
+                    FeedValidity::Stale { .. } if !is_warmup && fresh_lag_ok => {
+                        if seed_ready && (is_book || !slot.requires_book_seed) {
                             slot.recover_valid(&mut out);
                         }
                     }
                     FeedValidity::Crossed { .. } if is_book && !crossed => {
-                        if lag_stale {
-                            slot.enter_fault(lag_fault, recv, &mut out);
-                        } else {
+                        if lag_stale || !fresh_lag_ok {
+                            let reason = if lag_stale {
+                                StaleReason::ArrivalLag
+                            } else {
+                                slot.fresh_recovery_reason
+                                    .unwrap_or(StaleReason::ArrivalLag)
+                            };
+                            slot.enter_fault(
+                                FeedValidity::Stale {
+                                    since_us: recv,
+                                    reason,
+                                },
+                                recv,
+                                &mut out,
+                            );
+                        } else if seed_ready {
                             slot.recover_valid(&mut out);
                         }
                     }
                     FeedValidity::Gapped { until_us } => {
-                        slot.reseeded_since_gap |= is_seed && !crossed;
-                        if slot.reseeded_since_gap && recv >= until_us {
-                            if lag_stale {
-                                slot.enter_fault(lag_fault, recv, &mut out);
-                            } else {
-                                slot.recover_valid(&mut out);
+                        if lag_stale {
+                            slot.reseeded_since_gap = false;
+                            slot.fresh_recovery_reason = Some(StaleReason::ArrivalLag);
+                        } else if !slot.lag_meets_freshness(lag_us, cfg.fresh_age_us) {
+                            if is_book {
+                                slot.reseeded_since_gap = false;
                             }
+                        } else if qualifies_seed && !crossed {
+                            slot.reseeded_since_gap = true;
+                            slot.fresh_recovery_reason = None;
+                        }
+                        if slot.reseeded_since_gap && recv >= until_us && fresh_lag_ok {
+                            slot.recover_valid(&mut out);
                         }
                     }
                     _ => {}
@@ -520,11 +524,11 @@ impl FeedValidityGate {
         self.next_silence_deadline_us = self.next_silence_deadline_us.min(deadline);
         if after.is_valid()
             && self
-                .venue_gap_until
+                .venue_gaps
                 .get(&key.venue)
-                .is_some_and(|&u| recv >= u)
+                .is_some_and(|gap| recv >= gap.until_us)
         {
-            self.venue_gap_until.remove(&key.venue);
+            self.venue_gaps.remove(&key.venue);
         }
         out
     }
@@ -548,7 +552,9 @@ impl FeedValidityGate {
                 FeedValidity::Gapped { until_us } if slot.reseeded_since_gap && now >= until_us => {
                     if silent {
                         slot.enter_fault(silence_fault, now, &mut out);
-                    } else {
+                    } else if slot.fresh_recovery_reason.is_none()
+                        && (!slot.requires_book_seed || slot.has_book_seed)
+                    {
                         slot.recover_valid(&mut out);
                     }
                 }
@@ -558,35 +564,21 @@ impl FeedValidityGate {
                 newly_stale.push(key.clone());
             }
         }
+        if !self.venue_gaps.is_empty() {
+            let slots = &self.slots;
+            self.venue_gaps.retain(|&venue, gap| {
+                if now < gap.until_us {
+                    return true;
+                }
+                let has_valid = slots
+                    .iter()
+                    .any(|(k, s)| k.venue == venue && s.state.is_valid());
+                let has_gapped = slots.iter().any(|(k, s)| {
+                    k.venue == venue && matches!(s.state, FeedValidity::Gapped { .. })
+                });
+                !(has_valid && !has_gapped)
+            });
+        }
         self.refresh_slot_counters();
     }
-}
-
-#[inline]
-fn event_exchange_us(event: &MarketEvent) -> Option<Timestamp> {
-    let (ts, fallback) = match event {
-        MarketEvent::Snapshot(s) => (s.timestamps.exchange_event, s.timestamp),
-        MarketEvent::Update(u) => (u.timestamps.exchange_event, u.timestamp),
-        MarketEvent::Quote(q) => (q.timestamps.exchange_event, q.timestamp),
-        MarketEvent::Trade(t) => (t.timestamps.exchange_event, 0),
-        MarketEvent::Bar(_) | MarketEvent::Arbitrage(_) | MarketEvent::Disconnect { .. } => {
-            return None;
-        }
-    };
-    ts.map(|v| v.as_micros())
-        .filter(|&v| v > 0)
-        .or((fallback > 0).then_some(fallback))
-}
-
-#[inline]
-pub(crate) fn market_event_key(event: &MarketEvent) -> Option<VenueSymbol> {
-    let (venue, sym) = match event {
-        MarketEvent::Snapshot(s) => (s.source_venue?, &s.symbol),
-        MarketEvent::Update(u) => (u.source_venue?, &u.symbol),
-        MarketEvent::Quote(q) => (q.source_venue?, &q.symbol),
-        MarketEvent::Trade(t) => (t.source_venue?, &t.symbol),
-        MarketEvent::Bar(b) => (b.source_venue?, &b.symbol),
-        MarketEvent::Arbitrage(_) | MarketEvent::Disconnect { .. } => return None,
-    };
-    Some(VenueSymbol::new(venue, sym.clone()))
 }
