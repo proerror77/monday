@@ -774,6 +774,252 @@ fn gbdt_wick_rejects_live_small_same_class_auto_replay_and_invalid_contracts() {
     }
 }
 
+#[test]
+fn default_deployment_stays_binary_and_opt_in_stress_config_survives_intake_while_live_small_stays_locked(
+) {
+    let now_ms = (hft_core::now_micros() / 1_000) as i64;
+    let now = DateTime::<Utc>::from_timestamp_millis(now_ms).expect("valid utc now");
+    let key = SigningKey::from_bytes(&[91u8; 32]);
+    let keys = BTreeMap::from([("deploy-key-1".to_string(), key.verifying_key())]);
+    let bundle = gbdt_wick_bundle(now);
+
+    // 1. Default deployment without local trade_through stress YAML -> stays Binary, burst=0, depth_levels=1,
+    //    and populates all 36 symbol_qty_steps from strategy.symbol_precisions.
+    {
+        let dir = tempdir().expect("tempdir");
+        let mut config = bybit_linear_runtime_config();
+        let env = envelope_for(
+            now,
+            &bundle,
+            "dep-gbdt-default-binary",
+            "nonce-gbdt-default-binary",
+            AllowedIntentType::StartPaper,
+            ApprovalClass::Paper,
+            symbols_36(),
+        );
+        let policy = policy_for(&env);
+        let signed = sign_envelope(env, "deploy-key-1", &key).expect("sign");
+        run_intake(
+            &signed,
+            &keys,
+            &policy,
+            now,
+            dir.path(),
+            &mut config,
+            bundle.clone(),
+        )
+        .expect("default intake succeeds");
+
+        let venue = &config.venues[0];
+        let data_map = venue
+            .data_config
+            .as_ref()
+            .and_then(serde_yaml::Value::as_mapping)
+            .expect("data_config");
+        assert_eq!(
+            data_map
+                .get(serde_yaml::Value::String("depth_levels".into()))
+                .and_then(serde_yaml::Value::as_u64),
+            Some(1)
+        );
+        let exec_map = venue
+            .execution_config
+            .as_ref()
+            .and_then(serde_yaml::Value::as_mapping)
+            .expect("execution_config");
+        let tt: runtime::TradeThroughPaperConfig = serde_yaml::from_value(
+            exec_map
+                .get(serde_yaml::Value::String("trade_through".into()))
+                .expect("trade_through")
+                .clone(),
+        )
+        .expect("deserialize TradeThroughPaperConfig");
+        assert_eq!(tt.fill_model, runtime::TradeThroughFillModel::Binary);
+        assert_eq!(tt.tp_queue_ahead_usd, None);
+        assert_eq!(tt.min_partial_fill_notional_usd, Decimal::ZERO);
+        assert_eq!(tt.burst_extra_delay_ms, 0);
+        assert_eq!(tt.burst_trade_rate_per_sec, 0);
+        assert_eq!(tt.burst_feed_lag_threshold_ms, 0);
+        assert_eq!(tt.feed_lag_delay_multiplier, 0.0);
+        assert_eq!(tt.symbol_qty_steps.len(), 36);
+        assert_eq!(
+            tt.symbol_qty_steps
+                .get(&hft_core::Symbol::new("BTCUSDT"))
+                .copied(),
+            Some(Decimal::new(1, 3))
+        );
+    }
+
+    // 2. Opt-in local YAML stress fields survive DeploymentIntake while bundle-governed baseline
+    //    parameters (fill_delay_ms, cancel_delay_ms, fees, post_only, strict_trade_through, depth_levels=1)
+    //    remain authoritative and immutable.
+    {
+        let dir = tempdir().expect("tempdir");
+        let mut config = bybit_linear_runtime_config();
+        config.venues[0].execution_config = Some(
+            serde_yaml::from_str(
+                r#"
+simulation_mode: trade_through
+trade_through:
+  fill_delay_ms: 1
+  cancel_delay_ms: 1
+  post_only_reject_on_cross: false
+  strict_trade_through: false
+  maker_fee_bps: "0"
+  taker_fee_bps: "0"
+  fill_model:
+    kind: power_prob_partial
+    queue_ahead_usd: "5000"
+    power: 2
+  tp_queue_ahead_usd: "8000"
+  min_partial_fill_notional_usd: "5"
+  burst_extra_delay_ms: 500
+  burst_trade_rate_per_sec: 20
+  burst_feed_lag_threshold_ms: 120
+  feed_lag_delay_multiplier: 1.5
+  max_burst_extra_delay_ms: 1500
+"#,
+            )
+            .expect("stress yaml"),
+        );
+
+        let env = envelope_for(
+            now,
+            &bundle,
+            "dep-gbdt-optin-stress",
+            "nonce-gbdt-optin-stress",
+            AllowedIntentType::StartPaper,
+            ApprovalClass::Paper,
+            symbols_36(),
+        );
+        let policy = policy_for(&env);
+        let signed = sign_envelope(env, "deploy-key-1", &key).expect("sign");
+        run_intake(
+            &signed,
+            &keys,
+            &policy,
+            now,
+            dir.path(),
+            &mut config,
+            bundle.clone(),
+        )
+        .expect("opt-in stress intake succeeds");
+
+        let venue = &config.venues[0];
+        let data_map = venue
+            .data_config
+            .as_ref()
+            .and_then(serde_yaml::Value::as_mapping)
+            .expect("data_config");
+        assert_eq!(
+            data_map
+                .get(serde_yaml::Value::String("depth_levels".into()))
+                .and_then(serde_yaml::Value::as_u64),
+            Some(1)
+        );
+        let exec_map = venue
+            .execution_config
+            .as_ref()
+            .and_then(serde_yaml::Value::as_mapping)
+            .expect("execution_config");
+        let tt: runtime::TradeThroughPaperConfig = serde_yaml::from_value(
+            exec_map
+                .get(serde_yaml::Value::String("trade_through".into()))
+                .expect("trade_through")
+                .clone(),
+        )
+        .expect("deserialize merged TradeThroughPaperConfig");
+
+        // Bundle-governed authoritative fields cannot be spoofed by local YAML.
+        assert_eq!(tt.fill_delay_ms, 250);
+        assert_eq!(tt.cancel_delay_ms, 250);
+        assert!(tt.post_only_reject_on_cross);
+        assert!(tt.strict_trade_through);
+        assert_eq!(tt.maker_fee_bps, Decimal::new(20, 1));
+        assert_eq!(tt.taker_fee_bps, Decimal::new(55, 1));
+
+        // Opt-in stress parameters survive intake intact and symbol_qty_steps is populated!
+        assert_eq!(
+            tt.fill_model,
+            runtime::TradeThroughFillModel::PowerProbPartial {
+                queue_ahead_usd: Decimal::from(5_000),
+                power: 2,
+            }
+        );
+        assert_eq!(tt.tp_queue_ahead_usd, Some(Decimal::from(8_000)));
+        assert_eq!(tt.min_partial_fill_notional_usd, Decimal::from(5));
+        assert_eq!(tt.burst_extra_delay_ms, 500);
+        assert_eq!(tt.burst_trade_rate_per_sec, 20);
+        assert_eq!(tt.burst_feed_lag_threshold_ms, 120);
+        assert!((tt.feed_lag_delay_multiplier - 1.5).abs() < 1e-12);
+        assert_eq!(tt.max_burst_extra_delay_ms, 1_500);
+        assert_eq!(tt.symbol_qty_steps.len(), 36);
+        assert_eq!(
+            tt.symbol_qty_steps
+                .get(&hft_core::Symbol::new("BTCUSDT"))
+                .copied(),
+            Some(Decimal::new(1, 3))
+        );
+    }
+
+    // 3. StartLiveSmall and SameClassAutoLiveSmall remain hard-locked even with stressed Paper config.
+    {
+        let dir = tempdir().expect("tempdir");
+        let mut config = bybit_linear_runtime_config();
+        let env = envelope_for(
+            now,
+            &bundle,
+            "dep-gbdt-live-small-locked",
+            "nonce-stress-live-small-1",
+            AllowedIntentType::StartLiveSmall,
+            ApprovalClass::HumanApprovedLiveSmall,
+            symbols_36(),
+        );
+        let policy = policy_for(&env);
+        let signed = sign_envelope(env, "deploy-key-1", &key).expect("sign");
+        let err = run_intake(
+            &signed,
+            &keys,
+            &policy,
+            now,
+            dir.path(),
+            &mut config,
+            bundle.clone(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, IntakeError::Activation(_)));
+    }
+    {
+        let dir = tempdir().expect("tempdir");
+        let mut config = bybit_linear_runtime_config();
+        let env = envelope_for(
+            now,
+            &bundle,
+            "dep-gbdt-auto-live-small-locked",
+            "nonce-stress-live-small-2",
+            AllowedIntentType::StartLiveSmall,
+            ApprovalClass::SameClassAutoLiveSmall,
+            symbols_36(),
+        );
+        let policy = policy_for(&env);
+        let signed = sign_envelope(env, "deploy-key-1", &key).expect("sign");
+        let err = run_intake(
+            &signed,
+            &keys,
+            &policy,
+            now,
+            dir.path(),
+            &mut config,
+            bundle.clone(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            IntakeError::Domain(GovernanceError::ApprovalEvidenceMismatch)
+        ));
+    }
+}
+
 #[cfg(all(feature = "bybit-data", feature = "gbdt-wick-strategy"))]
 mod full_stack_boot_e2e {
     use super::*;
@@ -1636,5 +1882,437 @@ mod full_stack_boot_e2e {
             Some(today_utc.as_str())
         );
         assert_eq!(persisted_after["daily_kill_halted"].as_bool(), Some(true));
+    }
+
+    #[tokio::test]
+    async fn runtime_attribution_observer_tracks_multi_clip_partial_fills_and_burst_sl_close() {
+        let now_ms = (hft_core::now_micros() / 1_000) as i64;
+        let now = DateTime::<Utc>::from_timestamp_millis(now_ms).expect("valid utc now");
+        let dir = tempdir().expect("tempdir");
+        let state_path = dir.path().join("strategy_b_v2_partial_state.json");
+        let feedback_path = dir.path().join("feedback_partial.jsonl");
+
+        let deploy_key = SigningKey::from_bytes(&[83u8; 32]);
+        let keys = BTreeMap::from([("deploy-key-1".to_string(), deploy_key.verifying_key())]);
+        let feedback_key = SigningKey::from_bytes(&[84u8; 32]);
+
+        let ensemble = make_high_score_ensemble(2.0);
+        let mut bundle = intake_bundle_for_test(now, &state_path, ensemble);
+        if let RuntimeArtifact::GbdtWick { strategy } = &mut bundle.artifact {
+            for p in &mut strategy.symbol_precisions {
+                if p.symbol == "BTCUSDT" {
+                    p.qty_step = 0.1;
+                    p.min_order_qty = 0.1;
+                }
+            }
+        }
+        let bundle = bundle.finalize().expect("finalize partial bundle");
+
+        let mut config = bybit_linear_runtime_config();
+        config.engine.stale_us = 60_000_000;
+        config.engine.intent_max_latency_us = 60_000_000;
+        config.risk.staleness_threshold_us = 60_000_000;
+        config.venues[0].execution_config = Some(
+            serde_yaml::from_str(
+                r#"
+simulation_mode: trade_through
+trade_through:
+  fill_model:
+    kind: power_prob_partial
+    queue_ahead_usd: "5000"
+    power: 2
+  min_partial_fill_notional_usd: "5"
+  burst_extra_delay_ms: 500
+  burst_trade_rate_per_sec: 5
+"#,
+            )
+            .expect("stress yaml"),
+        );
+
+        let env = envelope_for(
+            now,
+            &bundle,
+            "dep-gbdt-partial-attr",
+            "nonce-gbdt-partial-attr",
+            AllowedIntentType::StartPaper,
+            ApprovalClass::Paper,
+            symbols_36(),
+        );
+        let policy = policy_for(&env);
+        let signed = sign_envelope(env, "deploy-key-1", &deploy_key).expect("sign");
+        let request = run_intake(
+            &signed,
+            &keys,
+            &policy,
+            now,
+            dir.path(),
+            &mut config,
+            bundle,
+        )
+        .expect("intake succeeds");
+
+        let merged_tt: TradeThroughPaperConfig = serde_yaml::from_value(
+            config.venues[0]
+                .execution_config
+                .as_ref()
+                .and_then(serde_yaml::Value::as_mapping)
+                .and_then(|m| m.get(serde_yaml::Value::String("trade_through".into())))
+                .expect("merged trade_through")
+                .clone(),
+        )
+        .expect("deserialize merged trade_through");
+
+        let (mut ingester, mut consumer) = EventIngester::new(IngestionConfig {
+            stale_threshold_us: u64::MAX,
+            ..Default::default()
+        });
+        consumer.set_trade_stream_mode(TradeStreamMode::None);
+        let runtime = SystemBuilder::new(config)
+            .register_event_consumer(consumer)
+            .auto_register_adapters_strict()
+            .expect("strict registration")
+            .build();
+        let (engine_queues, mut worker_queues) = create_execution_queues(ExecutionQueueConfig {
+            intent_queue_capacity: 512,
+            event_queue_capacity: 512,
+            ..Default::default()
+        });
+        let (control_tx, mut control_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (execution_rx, market_reader, account_reader) = {
+            let mut engine = runtime.engine.lock().await;
+            engine.set_execution_queues(engine_queues);
+            engine.set_execution_control_sender(control_tx);
+            (
+                engine.subscribe_execution_events(),
+                engine.market_reader(),
+                engine.account_reader(),
+            )
+        };
+        let feedback_log =
+            RuntimeFeedbackLog::open(&feedback_path, "feedback-key-1", feedback_key.clone())
+                .expect("open feedback log");
+        let runtime_truth_reader = snapshot::SnapshotContainer::new(engine::RuntimeTruthStatus {
+            reconciliation_complete: true,
+            reconciliation_healthy: true,
+            observed_at_us: hft_core::now_micros(),
+            account_id: Some(AccountId(request.account_id.clone())),
+        })
+        .reader();
+        let observer = RuntimeAttributionObserver::new(
+            execution_rx,
+            market_reader,
+            account_reader,
+            runtime_truth_reader,
+            request.clone(),
+            feedback_log,
+            u64::MAX,
+        );
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let observer_handle = tokio::spawn(observer.run(shutdown_rx));
+
+        let account_id = AccountId(request.account_id.clone());
+        let mut engine = runtime.engine.lock().await;
+        let mut sim =
+            SimulatedExecutionClient::with_trade_through_paper(VenueId::BYBIT_LINEAR, merged_tt);
+        assert!(sim.bind_market_reader(engine.market_reader()));
+        sim.connect().await.expect("sim connect");
+        let mut sim_stream = sim.execution_stream().await.expect("sim stream");
+
+        // Warmup with BTCUSDT @ 250.0 so $250 slot -> qty = 1.0 @ 245.0 (qty_step = 0.1).
+        let base_now_us = hft_core::now_micros();
+        let t0_ms: i64 = ((base_now_us / 1_000) as i64 / MINUTE_MS) * MINUTE_MS;
+        for (idx, sym) in STRATEGY_B_36_SYMBOLS.iter().enumerate() {
+            let (bid, ask) = if *sym == "BTCUSDT" {
+                (Decimal::new(24995, 2), Decimal::new(25005, 2))
+            } else {
+                (Decimal::new(9995, 2), Decimal::new(10005, 2))
+            };
+            ingester
+                .ingest(snapshot_event(sym, bid, ask, 1 + idx as u64, base_now_us))
+                .unwrap();
+        }
+        engine.tick().unwrap();
+
+        let first_open_ms = t0_ms - (WARMUP_BARS_REQUIRED as i64) * MINUTE_MS;
+        for step in 0..WARMUP_BARS_REQUIRED {
+            let open_ms = first_open_ms + (step as i64) * MINUTE_MS;
+            let local_recv = (step + 1 == WARMUP_BARS_REQUIRED).then_some(base_now_us);
+            for sym in STRATEGY_B_36_SYMBOLS {
+                let (o, h, l, c) = if sym == "BTCUSDT" {
+                    (
+                        Decimal::from(250),
+                        Decimal::new(2505, 1),
+                        Decimal::new(2495, 1),
+                        Decimal::from(250),
+                    )
+                } else {
+                    (
+                        Decimal::from(100),
+                        Decimal::new(1005, 1),
+                        Decimal::new(995, 1),
+                        Decimal::from(100),
+                    )
+                };
+                ingester
+                    .ingest(bar_event(sym, open_ms, o, h, l, c, local_recv))
+                    .unwrap();
+            }
+            engine.tick().unwrap();
+        }
+        let armed = drain_all_envelopes(&mut worker_queues);
+        let btc_env = armed
+            .iter()
+            .find(|e| e.intent.symbol == Symbol::new("BTCUSDT"))
+            .expect("BTC bid");
+        assert_eq!(btc_env.intent.quantity.0, Decimal::ONE);
+        assert_eq!(btc_env.intent.price, Some(Price(Decimal::from(245))));
+
+        let t_place = Instant::now();
+        let btc_bid_oid = sim.place_order_envelope(btc_env).await.expect("place bid");
+        for ev in drain_sim_events(&mut sim_stream).await {
+            deliver_exec_event(
+                &mut engine,
+                &mut worker_queues,
+                attach_paper_account(ev, &account_id),
+            );
+        }
+
+        // Clip 1 (0.1) + Clip 2 (0.2) -> cumulative 0.3 exact Decimal!
+        let view = engine.market_reader().load();
+        let make_qty_trade = |px: Decimal, qty: Decimal, ts_us: u64, id: &str| Trade {
+            symbol: Symbol::new("BTCUSDT"),
+            timestamp: ts_us,
+            price: Price(px),
+            quantity: Quantity(qty),
+            side: Side::Sell,
+            trade_id: id.to_string(),
+            source_venue: Some(VenueId::BYBIT_LINEAR),
+            timestamps: hft_core::MarketDataTimestamps {
+                exchange_event: Some(hft_core::ExchangeEventTimestamp::new(ts_us)),
+                exchange_trade: Some(hft_core::ExchangeTradeTimestamp::new(ts_us)),
+                local_receive: Some(hft_core::LocalReceiveTimestamp::new(ts_us)),
+            },
+            aggregate: None,
+        };
+        sim.process_trade_at(
+            &make_qty_trade(
+                Decimal::from(244),
+                Decimal::new(1025, 2),
+                base_now_us + 260_000,
+                "clip-1",
+            ),
+            &view,
+            t_place + StdDuration::from_millis(260),
+            base_now_us + 260_000,
+        )
+        .await
+        .unwrap();
+        for ev in drain_sim_events(&mut sim_stream).await {
+            deliver_exec_event(
+                &mut engine,
+                &mut worker_queues,
+                attach_paper_account(ev, &account_id),
+            );
+        }
+        sim.process_trade_at(
+            &make_qty_trade(
+                Decimal::from(244),
+                Decimal::new(2050, 2),
+                base_now_us + 320_000,
+                "clip-2",
+            ),
+            &view,
+            t_place + StdDuration::from_millis(320),
+            base_now_us + 320_000,
+        )
+        .await
+        .unwrap();
+        for ev in drain_sim_events(&mut sim_stream).await {
+            deliver_exec_event(
+                &mut engine,
+                &mut worker_queues,
+                attach_paper_account(ev, &account_id),
+            );
+        }
+
+        // Unsent TP1 was dropped locally -> single TP2 for exact 0.3!
+        let tp_now_us = hft_core::now_micros();
+        ingester
+            .ingest(snapshot_event(
+                "BTCUSDT",
+                Decimal::new(24900, 2),
+                Decimal::new(24950, 2),
+                200,
+                tp_now_us,
+            ))
+            .unwrap();
+        engine.tick().unwrap();
+        let tp_envs = drain_all_envelopes(&mut worker_queues);
+        assert_eq!(tp_envs.len(), 1);
+        assert_eq!(tp_envs[0].intent.quantity.0, Decimal::new(3, 1));
+        let tp_oid = sim
+            .place_order_envelope(&tp_envs[0])
+            .await
+            .expect("place tp");
+        let t_tp = Instant::now();
+        for ev in drain_sim_events(&mut sim_stream).await {
+            deliver_exec_event(
+                &mut engine,
+                &mut worker_queues,
+                attach_paper_account(ev, &account_id),
+            );
+        }
+
+        // Partial TP fill (0.1) -> 0.2 remaining -> SL cancels resting entry bid + TP -> SL IOC closes 0.2!
+        let tp_view = engine.market_reader().load();
+        sim.process_trade_at(
+            &make_qty_trade(
+                Decimal::from(251),
+                Decimal::from(35),
+                tp_now_us + 260_000,
+                "tp-part",
+            ),
+            &tp_view,
+            t_tp + StdDuration::from_millis(260),
+            tp_now_us + 260_000,
+        )
+        .await
+        .unwrap();
+        for ev in drain_sim_events(&mut sim_stream).await {
+            deliver_exec_event(
+                &mut engine,
+                &mut worker_queues,
+                attach_paper_account(ev, &account_id),
+            );
+        }
+
+        let sl_now_us = hft_core::now_micros();
+        ingester
+            .ingest(snapshot_event(
+                "BTCUSDT",
+                Decimal::from(225),
+                Decimal::new(2255, 1),
+                201,
+                sl_now_us,
+            ))
+            .unwrap();
+        ingester
+            .ingest(MarketEvent::Trade(make_qty_trade(
+                Decimal::from(225),
+                Decimal::ONE,
+                sl_now_us,
+                "sl-crash",
+            )))
+            .unwrap();
+        engine.tick().unwrap();
+
+        let mut canceled = Vec::new();
+        while let Ok(cmd) = control_rx.try_recv() {
+            if let ControlCommand::CancelOrders { targets, .. } = cmd {
+                canceled.extend(targets.into_iter().map(|t| t.order_id));
+            }
+        }
+        assert!(canceled.contains(&btc_bid_oid));
+        assert!(canceled.contains(&tp_oid));
+        let t_c = Instant::now();
+        for oid in &canceled {
+            let _ = sim.cancel_order(oid).await;
+        }
+        let sl_view = engine.market_reader().load();
+        sim.tick_at(
+            &sl_view,
+            t_c + StdDuration::from_millis(800),
+            sl_now_us + 800_000,
+        )
+        .await
+        .unwrap();
+        for ev in drain_sim_events(&mut sim_stream).await {
+            deliver_exec_event(
+                &mut engine,
+                &mut worker_queues,
+                attach_paper_account(ev, &account_id),
+            );
+        }
+        ingester
+            .ingest(snapshot_event(
+                "BTCUSDT",
+                Decimal::from(225),
+                Decimal::new(2255, 1),
+                202,
+                hft_core::now_micros(),
+            ))
+            .unwrap();
+        engine.tick().unwrap();
+        let ioc_envs = drain_all_envelopes(&mut worker_queues);
+        assert_eq!(ioc_envs.len(), 1);
+        assert_eq!(ioc_envs[0].intent.quantity.0, Decimal::new(2, 1));
+        let t_ioc = Instant::now();
+        let _ioc_oid = sim
+            .place_order_envelope(&ioc_envs[0])
+            .await
+            .expect("place sl ioc");
+        for ev in drain_sim_events(&mut sim_stream).await {
+            deliver_exec_event(
+                &mut engine,
+                &mut worker_queues,
+                attach_paper_account(ev, &account_id),
+            );
+        }
+        let ioc_view = engine.market_reader().load();
+        sim.tick_at(
+            &ioc_view,
+            t_ioc + StdDuration::from_millis(800),
+            hft_core::now_micros() + 800_000,
+        )
+        .await
+        .unwrap();
+        for ev in drain_sim_events(&mut sim_stream).await {
+            deliver_exec_event(
+                &mut engine,
+                &mut worker_queues,
+                attach_paper_account(ev, &account_id),
+            );
+        }
+
+        assert_eq!(
+            engine
+                .account_reader()
+                .load()
+                .positions
+                .get(&Symbol::new("BTCUSDT"))
+                .map(|p| p.quantity.0)
+                .unwrap_or(Decimal::ZERO),
+            Decimal::ZERO
+        );
+        sim.disconnect().await.unwrap();
+        drop(engine);
+
+        let _ = shutdown_tx.send(());
+        observer_handle
+            .await
+            .expect("observer task")
+            .expect("observer run");
+
+        let raw = std::fs::read_to_string(&feedback_path).expect("read attribution log");
+        let events: Vec<SignedRuntimeAttributionEvent> = raw
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).expect("parse attribution event"))
+            .collect();
+        let fill_events: Vec<_> = events
+            .iter()
+            .filter(|e| e.event.kind == AttributionKind::Fill)
+            .collect();
+        assert_eq!(
+            fill_events.len(),
+            4,
+            "RuntimeAttributionObserver must record all 4 fill slices (clip1, clip2, partial TP, SL IOC)"
+        );
+        let feedback_keys =
+            BTreeMap::from([("feedback-key-1".to_string(), feedback_key.verifying_key())]);
+        for ev in &events {
+            verify_runtime_attribution_event(ev, &feedback_keys)
+                .expect("valid attribution signature");
+        }
     }
 }
