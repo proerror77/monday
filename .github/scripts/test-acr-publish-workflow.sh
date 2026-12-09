@@ -25,10 +25,10 @@ abort 'selector needs complete main history' unless checkout.fetch('with') == {'
 abort 'ACR source planning compiles software' if acr_selector.to_s.match?(/\bcargo\s+(build|test|check|clippy|run)\b/)
 dispatch = (acr['on'] || acr[true]).fetch('workflow_dispatch').fetch('inputs')
 options = dispatch.fetch('target').fetch('options')
-%w[all research-release-tools research-source-test hft-trading binance-lob-archiver polymarket-raw-ops polymarket-evidence-compiler polymarket-market-recorder].each do |target|
+%w[all research-source-test hft-trading binance-lob-archiver polymarket-raw-ops polymarket-evidence-compiler polymarket-market-recorder].each do |target|
   abort "missing ACR dispatch target: #{target}" unless options.include?(target)
 end
-%w[research-products research-runner campaign-cycle-controller].each do |retired|
+%w[research-products research-runner campaign-cycle-controller research-release-tools].each do |retired|
   abort "retired research ACR target remains: #{retired}" if options.include?(retired)
 end
 [acr, ploy, ci, security].each do |doc|
@@ -41,9 +41,7 @@ fast = ci.fetch('jobs').fetch('rust_fast_gates')
 abort 'static Fast dispatches compute' if fast.to_s.include?('wait-ack') || fast.to_s.include?('ack_research')
 abort 'static Fast compiles research' if fast.to_s.match?(/\bcargo\s+(build|test|check|clippy)\b/)
 [[ploy, 'research-release-tools'], [acr, 'research-release-tools']].each do |doc, id|
-  job = doc.fetch('jobs').fetch(id)
-  abort 'release tools lost bookworm ABI binding' unless job.fetch('container').fetch('image') == 'rust:1.98.1-bookworm@sha256:c49256cbe5ea0188bc658a689500d70c41eb51f009a7a7be209caf60a944f3ec'
-  abort 'release tools lost builder script' unless job.fetch('steps').any? { |s| s.fetch('run','').include?('build-research-release-tools.sh') }
+  abort "retired release tools job remains: #{id}" if doc.fetch('jobs').key?(id)
 end
 job = acr.fetch('jobs').fetch('publish-ordinary')
 build = job.fetch('steps').find { |step| step['name'] == 'Build and push' }
@@ -147,4 +145,4 @@ if CARGO_HOME="$source_test_tmp_dir/cargo-home" XDG_RUNTIME_DIR="$source_test_tm
   exit 1
 fi
 
-printf 'ACR ordinary image, release-tools, and source-test contracts passed\n'
+printf 'ACR ordinary image and source-test contracts passed\n'

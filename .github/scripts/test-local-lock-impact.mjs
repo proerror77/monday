@@ -73,8 +73,7 @@ try {
   execFileSync('bash',[selector,'--base',base,'--head',git('rev-parse','HEAD'),'--event','pull_request','--metadata',metadata,'--output',`${repo}/scope.out`],{cwd:repo,encoding:'utf8',stdio:['ignore','pipe','pipe']});
   const out = readFileSync(`${repo}/scope.out`, 'utf8');
   assert.match(out,/collector=true/);
-  assert.match(out,/ploy\/research-release-tools/);
-  assert.doesNotMatch(out,/research-image-binaries/);
+  assert.doesNotMatch(out,/ploy\/research-release-tools|research-image-binaries/);
   for (const [workspace,name,broad] of [
     ['rust_hft','rust-hft-workspace',true],
   ]) {
@@ -88,7 +87,7 @@ try {
     writeFileSync(`${repo}/scope.out`,'');
     execFileSync('bash',[selector,'--base',scenarioBase,'--head',git('rev-parse','HEAD'),'--event','pull_request','--metadata',metadata,'--output',`${repo}/scope.out`],{cwd:repo,encoding:'utf8'});
     const out=readFileSync(`${repo}/scope.out`,'utf8');
-    if(broad) { assert.match(out, /collector=true/); assert.match(out, /ploy\/research-release-tools/); }
+    if(broad) { assert.match(out, /collector=true/); assert.doesNotMatch(out, /ploy\/research-release-tools/); }
     else { assert.match(out,/ci\/rust-hft-engine-fast-lane/); assert.match(out,/owning_packages=,hft-core,/); }
   }
 } finally { rmSync(repo,{recursive:true,force:true}); }

@@ -41,7 +41,7 @@ flowchart TB
 
 ## Workspace & Packages
 
-All 46 surviving Rust crates live in one unified Cargo workspace (`rust_hft/Cargo.toml`,
+All 45 surviving Rust crates live in one unified Cargo workspace (`rust_hft/Cargo.toml`,
 registered as `core` in `rust_hft/workspaces.json`), sharing one `rust_hft/Cargo.lock`,
 Rust 1.98.1, resolver 2, unified `[workspace.lints]`, and `rust_hft/clippy.toml`.
 
@@ -55,11 +55,12 @@ Rust 1.98.1, resolver 2, unified `[workspace.lints]`, and `rust_hft/clippy.toml`
 - `infra-services/core/*` (`metrics`, `grpc-server`, `secrets`): Prometheus metrics, operator gRPC server, and tracked-secrets contract tests.
 - `apps/*` (`live`, `backtest`): signed runtime entrypoint (`hft-live`) and deterministic replay engine (`hft-backtest`).
 - `tools/*` (`collector`, `binance-md`, `foundry-seam`): live acquisition daemons (`binance-lob-archiver`, `polymarket-market-recorder`, `polymarket-raw-ops`, etc.), market-data CLI, and the strict leaf Foundry seam (`monday-export-manifests`, `monday-executor`, `monday-bundle-sign`).
-- `research-core/*` (`factor-dsl`, `manifest`, `cex-input`, `worker-contracts`, `worker-io`, `platform`): factor ASTs, immutable input/manifest schemas, worker wire contracts, and stateless CI release tools (`research-release-publisher`, `research-release-capability`).
+- `research-core/*` (`factor-dsl`, `manifest`, `cex-input`): factor ASTs and immutable input/manifest schemas.
 
 Legacy workspaces and subsystems (`prediction-markets`, `alpha-harness`,
-`research-core/Cargo.toml`, `native/libduckdb-sys`, `hft-ontology-schema`, and
-the paused PG/CH research control plane) are retired.
+`research-core/Cargo.toml`, `research-core/{platform,worker-contracts,worker-io}`,
+`native/libduckdb-sys`, `hft-ontology-schema`, and the paused PG/CH research control
+plane) are retired.
 
 ## Frozen Supervised Inference
 
