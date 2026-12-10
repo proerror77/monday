@@ -719,6 +719,7 @@ async fn crypto_market_discovery_maps_outcomes_and_requires_opening_reference() 
 fn binance_canonical_trade_and_book_project_cleanly() {
     let timestamps = adapter_binance_data::MarketDataTimestamps {
         exchange_event: Some(adapter_binance_data::ExchangeEventTimestamp::new(1_000_100)),
+        exchange_publish: None,
         exchange_trade: Some(adapter_binance_data::ExchangeTradeTimestamp::new(1_000_000)),
         local_receive: Some(adapter_binance_data::LocalReceiveTimestamp::new(1_000_200)),
     };
@@ -751,10 +752,12 @@ fn binance_canonical_trade_and_book_project_cleanly() {
         source_venue: Some(adapter_binance_data::VenueId::BINANCE),
         timestamps: adapter_binance_data::MarketDataTimestamps {
             exchange_event: None,
+            exchange_publish: None,
             exchange_trade: None,
             local_receive: Some(adapter_binance_data::LocalReceiveTimestamp::new(1_000_000)),
         },
         provider_identity: None,
+        is_synthetic: false,
     };
     let updates = market_updates_from_canonical_book(&snapshot).expect("l2 updates");
     assert_eq!(updates.len(), 2);

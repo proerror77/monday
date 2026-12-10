@@ -116,13 +116,13 @@ impl Engine {
         if order_ids.is_empty() {
             return;
         }
-        let Some(sender) = &self.execution_control_sender else {
+        if self.replay_cancel_sink.is_none() && self.execution_control_sender.is_none() {
             debug!(
                 count = order_ids.len(),
                 "strategy requested order cancellations without an execution control sender"
             );
             return;
-        };
+        }
         let strategy_id = self
             .strategy_instance_ids
             .get(strategy_idx)
@@ -167,6 +167,12 @@ impl Engine {
         }
         let cancel_ids: Vec<hft_core::OrderId> =
             targets.iter().map(|t| t.order_id.clone()).collect();
+        if self.record_replay_cancels(&cancel_ids) {
+            return;
+        }
+        let Some(sender) = &self.execution_control_sender else {
+            return;
+        };
         let (reply, _) = tokio::sync::oneshot::channel();
         if sender
             .send(execution_worker::ControlCommand::CancelOrders {
@@ -178,25 +184,7 @@ impl Engine {
         {
             warn!("execution worker control queue is closed while dispatching strategy cancels");
         } else {
-            let timestamp_us = now_micros();
-            for order_id in cancel_ids {
-                if self
-                    .account_ledger
-                    .order_by_id(&order_id)
-                    .is_some_and(|order| {
-                        order.state.is_open()
-                            && !matches!(
-                                order.state,
-                                LedgerOrderState::CancelPending | LedgerOrderState::PendingFill
-                            )
-                    })
-                {
-                    let _ = self.account_ledger.apply(LedgerAction::RequestCancel {
-                        order_id,
-                        timestamp_us,
-                    });
-                }
-            }
+            self.record_request_cancels_in_ledger(cancel_ids, now_micros());
         }
     }
 
@@ -460,6 +448,9 @@ impl Engine {
                 .fetch_add(1, Ordering::Relaxed);
         }
         let cancel_ids: Vec<OrderId> = targets.iter().map(|t| t.order_id.clone()).collect();
+        if self.record_replay_cancels(&cancel_ids) {
+            return canceled_count;
+        }
         let Some(sender) = &self.execution_control_sender else {
             warn!(
                 count = canceled_count,
@@ -492,25 +483,7 @@ impl Engine {
             );
             return 0;
         }
-        let timestamp_us = now_micros();
-        for order_id in cancel_ids {
-            if self
-                .account_ledger
-                .order_by_id(&order_id)
-                .is_some_and(|order| {
-                    order.state.is_open()
-                        && !matches!(
-                            order.state,
-                            LedgerOrderState::CancelPending | LedgerOrderState::PendingFill
-                        )
-                })
-            {
-                let _ = self.account_ledger.apply(LedgerAction::RequestCancel {
-                    order_id,
-                    timestamp_us,
-                });
-            }
-        }
+        self.record_request_cancels_in_ledger(cancel_ids, now_micros());
         canceled_count
     }
 
@@ -543,6 +516,9 @@ impl Engine {
             .counters
             .feed_cancel_all_triggers
             .fetch_add(1, Ordering::Relaxed);
+        if self.record_replay_cancels(std::slice::from_ref(order_id)) {
+            return true;
+        }
         let Some(sender) = &self.execution_control_sender else {
             warn!(
                 order_id = %order_id.0,
@@ -583,6 +559,31 @@ impl Engine {
         );
         for oid in pruned {
             self.order_submit_ts.remove(&oid);
+        }
+    }
+
+    pub(crate) fn apply_submit_reject_escalation(
+        &mut self,
+        outcome: ports::RejectEscalationOutcome,
+        reason: &str,
+    ) {
+        if outcome.activated_expected_cooldown {
+            self.telemetry
+                .counters
+                .expected_reject_cooldowns
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        if outcome.trigger_fatal_halt {
+            self.telemetry
+                .counters
+                .fatal_reject_halts
+                .fetch_add(1, Ordering::Relaxed);
+            warn!(
+                reason,
+                "fatal submit-reject escalation triggered protective cancel-all and Paused mode"
+            );
+            let _ = self.cancel_open_orders_for_reject_halt(reason);
+            self.pause_trading();
         }
     }
 }

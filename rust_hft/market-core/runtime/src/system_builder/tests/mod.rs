@@ -299,6 +299,7 @@ pub(super) async fn check_system_builder_rate_budget(
                     hft_core::LocalReceiveTimestamp::new(now),
                 ),
                 provider_identity: None,
+                is_synthetic: false,
             }))
             .unwrap();
         engine.tick().unwrap();

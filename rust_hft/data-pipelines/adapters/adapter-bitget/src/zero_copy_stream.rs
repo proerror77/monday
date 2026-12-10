@@ -180,6 +180,7 @@ impl ZeroCopyBitgetStream {
             timestamps: Default::default(),
 
             provider_identity: None,
+            is_synthetic: false,
         })
     }
 
@@ -391,6 +392,7 @@ impl MessageHandler for ZeroCopyMessageHandler {
                         timestamps: Default::default(),
 
                         provider_identity: None,
+                        is_synthetic: false,
                     };
 
                     let event = MarketEvent::Snapshot(snapshot);

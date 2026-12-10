@@ -46,6 +46,8 @@ pub struct TopNSnapshot {
     pub bid_quantities: SmallVec<[Quantity; INLINE_BOOK_LEVELS]>,
     pub ask_prices: SmallVec<[Price; INLINE_BOOK_LEVELS]>,
     pub ask_quantities: SmallVec<[Quantity; INLINE_BOOK_LEVELS]>,
+    /// True when produced by a synthetic overlay rather than an authoritative venue feed.
+    pub is_synthetic: bool,
     top_n: usize,
 }
 
@@ -61,6 +63,7 @@ impl TopNSnapshot {
             bid_quantities: SmallVec::with_capacity(top_n),
             ask_prices: SmallVec::with_capacity(top_n),
             ask_quantities: SmallVec::with_capacity(top_n),
+            is_synthetic: false,
             top_n,
         }
     }
@@ -69,6 +72,7 @@ impl TopNSnapshot {
         self.timestamp = snapshot.timestamp;
         self.local_receive = snapshot.timestamps.local_receive;
         self.sequence = snapshot.sequence;
+        self.is_synthetic = snapshot.is_synthetic;
 
         self.bid_prices.clear();
         self.bid_quantities.clear();
@@ -104,6 +108,7 @@ impl TopNSnapshot {
         self.timestamp = update.timestamp;
         self.local_receive = update.timestamps.local_receive;
         self.sequence = update.sequence;
+        self.is_synthetic = update.is_synthetic;
         for level in &update.bids {
             Self::apply_level(
                 &mut self.bid_prices,

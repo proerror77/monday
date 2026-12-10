@@ -269,6 +269,7 @@ impl Engine {
         if !self.pending_market_events.is_empty() {
             // Note: run_strategies simplified to sync for tick() compatibility
             self.run_strategies_sync(&mut result)?;
+            self.notify_strategies_packet_end(tick_now);
         }
 
         // 🔥 降低日誌等級：只在每 100 個 tick 或有大量活動時記錄（避免洪流）

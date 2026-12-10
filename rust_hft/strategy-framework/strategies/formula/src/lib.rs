@@ -1444,6 +1444,7 @@ mod tests {
             timestamps: Default::default(),
 
             provider_identity: None,
+            is_synthetic: false,
         })
     }
 
@@ -2006,6 +2007,7 @@ mod tests {
             timestamps: Default::default(),
 
             provider_identity: None,
+            is_synthetic: false,
         };
         let exact_bid_prices = bid_prices.map(|value| Price(Decimal::from(value)));
         let exact_ask_prices = ask_prices.map(|value| Price(Decimal::from(value)));
@@ -2020,6 +2022,7 @@ mod tests {
             bid_quantities: &exact_bid_quantities,
             ask_prices: &exact_ask_prices,
             ask_quantities: &exact_ask_quantities,
+            is_synthetic: false,
         };
 
         for (field, expected) in [
@@ -2445,6 +2448,7 @@ mod tests {
             bid_quantities: &bid_quantities[..depth],
             ask_prices: &ask_prices[..depth],
             ask_quantities: &ask_quantities[..depth],
+            is_synthetic: false,
         };
 
         assert!(strategy
@@ -2604,6 +2608,7 @@ mod tests {
                 bid_quantities: &bid_quantities,
                 ask_prices: &ask_prices,
                 ask_quantities: &ask_quantities,
+                is_synthetic: false,
             }),
             ledger: None,
         };
@@ -2636,6 +2641,7 @@ mod tests {
             is_snapshot: false,
             source_venue: Some(VenueId::BITGET),
             timestamps: Default::default(),
+            is_synthetic: false,
         });
         assert!(strategy
             .on_market_event_with_context(&update, &context)
@@ -2724,6 +2730,7 @@ mod tests {
                 bid_quantities: &bid_quantities,
                 ask_prices: &ask_prices,
                 ask_quantities: &ask_quantities,
+                is_synthetic: false,
             }),
             ledger: None,
         };
@@ -2740,6 +2747,7 @@ mod tests {
             is_snapshot: false,
             source_venue: Some(VenueId::BITGET),
             timestamps: Default::default(),
+            is_synthetic: false,
         });
 
         let orders = strategy.on_market_event_with_context(&event, &context);

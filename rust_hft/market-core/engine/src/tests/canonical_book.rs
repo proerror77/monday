@@ -28,6 +28,7 @@ fn live_timestamps(ts: u64) -> MarketDataTimestamps {
         exchange_event: Some(ExchangeEventTimestamp::new(ts)),
         exchange_trade: None,
         local_receive: Some(LocalReceiveTimestamp::new(ts)),
+        exchange_publish: None,
     }
 }
 
@@ -128,6 +129,7 @@ fn sub_1e6_altcoin_prices_round_trip_with_registered_precision_and_fallback() {
             source_venue: Some(venue),
             timestamps: live_timestamps(now),
             provider_identity: None,
+            is_synthetic: false,
         }),
         &mut out,
     );
@@ -147,6 +149,7 @@ fn sub_1e6_altcoin_prices_round_trip_with_registered_precision_and_fallback() {
             source_venue: Some(venue),
             timestamps: live_timestamps(now),
             provider_identity: None,
+            is_synthetic: false,
         }),
         &mut out,
     );
@@ -197,6 +200,7 @@ fn sub_1e6_altcoin_prices_round_trip_with_registered_precision_and_fallback() {
             source_venue: Some(venue),
             timestamps: live_timestamps(engine_now),
             provider_identity: None,
+            is_synthetic: false,
         }))
         .unwrap();
     engine.tick().unwrap();
@@ -251,6 +255,7 @@ fn non_self_crossing_bid_jump_and_ask_drop_evict_stale_opposite_levels_in_both_m
                 source_venue: Some(venue),
                 timestamps: live_timestamps(now),
                 provider_identity: None,
+                is_synthetic: false,
             }))
             .unwrap();
         engine.tick().unwrap();
@@ -272,6 +277,7 @@ fn non_self_crossing_bid_jump_and_ask_drop_evict_stale_opposite_levels_in_both_m
                 is_snapshot: false,
                 source_venue: Some(venue),
                 timestamps: live_timestamps(now + 100),
+                is_synthetic: false,
             }))
             .unwrap();
         engine.tick().unwrap();
@@ -299,6 +305,7 @@ fn non_self_crossing_bid_jump_and_ask_drop_evict_stale_opposite_levels_in_both_m
                 is_snapshot: false,
                 source_venue: Some(venue),
                 timestamps: live_timestamps(now + 200),
+                is_synthetic: false,
             }))
             .unwrap();
         engine.tick().unwrap();
@@ -341,6 +348,7 @@ fn self_crossing_wire_batch_refuses_eviction_and_triggers_crossed_cancel_all() {
                 source_venue: Some(venue),
                 timestamps: live_timestamps(now),
                 provider_identity: None,
+                is_synthetic: false,
             }))
             .unwrap();
         engine.tick().unwrap();
@@ -368,6 +376,7 @@ fn self_crossing_wire_batch_refuses_eviction_and_triggers_crossed_cancel_all() {
                 is_snapshot: false,
                 source_venue: Some(venue),
                 timestamps: live_timestamps(now + 100),
+                is_synthetic: false,
             }))
             .unwrap();
         engine.tick().unwrap();
@@ -411,6 +420,7 @@ fn crossed_snapshot_trips_feed_validity_crossed_and_does_not_auto_heal_via_evict
             source_venue: Some(venue),
             timestamps: live_timestamps(now),
             provider_identity: None,
+            is_synthetic: false,
         }))
         .unwrap();
     engine.tick().unwrap();
@@ -435,6 +445,7 @@ fn crossed_snapshot_trips_feed_validity_crossed_and_does_not_auto_heal_via_evict
             source_venue: Some(venue),
             timestamps: live_timestamps(now + 100),
             provider_identity: None,
+            is_synthetic: false,
         }))
         .unwrap();
     engine.tick().unwrap();
@@ -460,6 +471,7 @@ fn crossed_snapshot_trips_feed_validity_crossed_and_does_not_auto_heal_via_evict
             is_snapshot: false,
             source_venue: Some(venue),
             timestamps: live_timestamps(now + 200),
+            is_synthetic: false,
         }))
         .unwrap();
     engine.tick().unwrap();
@@ -482,6 +494,7 @@ fn crossed_snapshot_trips_feed_validity_crossed_and_does_not_auto_heal_via_evict
             source_venue: Some(venue),
             timestamps: live_timestamps(now + 300),
             provider_identity: None,
+            is_synthetic: false,
         }))
         .unwrap();
     engine.tick().unwrap();
@@ -516,6 +529,7 @@ fn dirty_book_levels_and_dirty_trades_are_rejected_fail_closed() {
             source_venue: Some(venue),
             timestamps: live_timestamps(now),
             provider_identity: None,
+            is_synthetic: false,
         }),
         &mut out,
     );
@@ -537,6 +551,7 @@ fn dirty_book_levels_and_dirty_trades_are_rejected_fail_closed() {
             is_snapshot: false,
             source_venue: Some(venue),
             timestamps: live_timestamps(now + 100),
+            is_synthetic: false,
         }),
         &mut out,
     );
@@ -623,6 +638,7 @@ fn same_batch_insert_and_cancel_is_not_false_self_cross_and_off_grid_promotes_cl
             source_venue: Some(venue),
             timestamps: live_timestamps(now),
             provider_identity: None,
+            is_synthetic: false,
         }),
         &mut out,
     );
@@ -640,6 +656,7 @@ fn same_batch_insert_and_cancel_is_not_false_self_cross_and_off_grid_promotes_cl
             is_snapshot: false,
             source_venue: Some(venue),
             timestamps: live_timestamps(now + 100),
+            is_synthetic: false,
         }),
         &mut out,
     );
@@ -664,6 +681,7 @@ fn same_batch_insert_and_cancel_is_not_false_self_cross_and_off_grid_promotes_cl
             is_snapshot: false,
             source_venue: Some(venue),
             timestamps: live_timestamps(now + 200),
+            is_synthetic: false,
         }),
         &mut out,
     );
@@ -697,6 +715,7 @@ fn locked_self_crossing_wire_batch_trips_feed_validity_cancels_orders_and_refuse
                 source_venue: Some(venue),
                 timestamps: live_timestamps(now),
                 provider_identity: None,
+                is_synthetic: false,
             }))
             .unwrap();
         engine.tick().unwrap();
@@ -724,6 +743,7 @@ fn locked_self_crossing_wire_batch_trips_feed_validity_cancels_orders_and_refuse
                 is_snapshot: false,
                 source_venue: Some(venue),
                 timestamps: live_timestamps(now + 100),
+                is_synthetic: false,
             }))
             .unwrap();
         engine.tick().unwrap();
@@ -786,6 +806,7 @@ fn locked_self_crossing_wire_batch_trips_feed_validity_cancels_orders_and_refuse
                 is_snapshot: false,
                 source_venue: Some(venue),
                 timestamps: live_timestamps(now + 200),
+                is_synthetic: false,
             }))
             .unwrap();
         engine.tick().unwrap();
@@ -833,6 +854,7 @@ fn re_registering_instrument_precision_requantizes_active_tick_lot_book() {
             source_venue: Some(venue),
             timestamps: live_timestamps(now),
             provider_identity: None,
+            is_synthetic: false,
         }),
         &mut out,
     );
@@ -857,6 +879,7 @@ fn re_registering_instrument_precision_requantizes_active_tick_lot_book() {
             is_snapshot: false,
             source_venue: Some(venue),
             timestamps: live_timestamps(now + 100),
+            is_synthetic: false,
         }),
         &mut out,
     );
@@ -889,6 +912,7 @@ fn re_registering_instrument_precision_requantizes_active_tick_lot_book() {
             is_snapshot: false,
             source_venue: Some(venue),
             timestamps: live_timestamps(now + 200),
+            is_synthetic: false,
         }),
         &mut out,
     );

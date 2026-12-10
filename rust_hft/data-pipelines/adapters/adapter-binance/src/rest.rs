@@ -168,6 +168,7 @@ pub fn parse_rest_kline_page(
             timestamps: MarketDataTimestamps {
                 exchange_event: Some(ExchangeEventTimestamp::new(close_time_us)),
                 exchange_trade: None,
+                exchange_publish: None,
                 local_receive: None,
             },
         });

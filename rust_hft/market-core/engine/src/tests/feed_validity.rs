@@ -36,8 +36,10 @@ fn snapshot_with_ts(
             exchange_event: Some(ExchangeEventTimestamp::new(exchange_us)),
             exchange_trade: None,
             local_receive: Some(LocalReceiveTimestamp::new(recv_us)),
+            exchange_publish: None,
         },
         provider_identity: None,
+        is_synthetic: false,
     })
 }
 
@@ -63,7 +65,9 @@ fn update_with_ts(
             exchange_event: Some(ExchangeEventTimestamp::new(exchange_us)),
             exchange_trade: None,
             local_receive: Some(LocalReceiveTimestamp::new(recv_us)),
+            exchange_publish: None,
         },
+        is_synthetic: false,
     })
 }
 
@@ -87,6 +91,7 @@ fn quote_with_ts(
             exchange_event: Some(ExchangeEventTimestamp::new(exchange_us)),
             exchange_trade: None,
             local_receive: Some(LocalReceiveTimestamp::new(recv_us)),
+            exchange_publish: None,
         },
     })
 }
@@ -452,6 +457,7 @@ fn engine_not_seeded_suppresses_quoting_without_cancel_all() {
                 exchange_event: Some(ExchangeEventTimestamp::new(now)),
                 exchange_trade: None,
                 local_receive: Some(LocalReceiveTimestamp::new(now)),
+                exchange_publish: None,
             },
         }))
         .unwrap();
@@ -883,7 +889,9 @@ fn probe_1a_bybit_cross_seq_overlay_eviction_and_canonical_crossed_detection() {
                 exchange_event: Some(ExchangeEventTimestamp::new(now + 200)),
                 exchange_trade: None,
                 local_receive: Some(LocalReceiveTimestamp::new(now + 200)),
+                exchange_publish: None,
             },
+            is_synthetic: false,
         }))
         .unwrap();
     engine.tick().unwrap();
@@ -931,7 +939,9 @@ fn probe_1a_bybit_cross_seq_overlay_eviction_and_canonical_crossed_detection() {
                 exchange_event: Some(ExchangeEventTimestamp::new(now + 300)),
                 exchange_trade: None,
                 local_receive: Some(LocalReceiveTimestamp::new(now + 300)),
+                exchange_publish: None,
             },
+            is_synthetic: false,
         }))
         .unwrap();
     engine.tick().unwrap();

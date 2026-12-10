@@ -1087,8 +1087,10 @@ mod full_stack_boot_e2e {
                 exchange_event: Some(hft_core::ExchangeEventTimestamp::new(ts_us)),
                 exchange_trade: None,
                 local_receive: Some(hft_core::LocalReceiveTimestamp::new(ts_us)),
+                exchange_publish: None,
             },
             provider_identity: None,
+            is_synthetic: false,
         })
     }
 
@@ -1120,6 +1122,7 @@ mod full_stack_boot_e2e {
                 exchange_event: Some(hft_core::ExchangeEventTimestamp::new(close_us)),
                 exchange_trade: None,
                 local_receive: local_recv_us.map(hft_core::LocalReceiveTimestamp::new),
+                exchange_publish: None,
             },
         })
     }
@@ -1137,6 +1140,7 @@ mod full_stack_boot_e2e {
                 exchange_event: Some(hft_core::ExchangeEventTimestamp::new(ts_us)),
                 exchange_trade: Some(hft_core::ExchangeTradeTimestamp::new(ts_us)),
                 local_receive: Some(hft_core::LocalReceiveTimestamp::new(ts_us)),
+                exchange_publish: None,
             },
             aggregate: None,
         }
@@ -2128,6 +2132,7 @@ trade_through:
                 exchange_event: Some(hft_core::ExchangeEventTimestamp::new(ts_us)),
                 exchange_trade: Some(hft_core::ExchangeTradeTimestamp::new(ts_us)),
                 local_receive: Some(hft_core::LocalReceiveTimestamp::new(ts_us)),
+                exchange_publish: None,
             },
             aggregate: None,
         };
@@ -2981,8 +2986,10 @@ mod binance_usdm_full_stack_boot_e2e {
                 exchange_event: Some(hft_core::ExchangeEventTimestamp::new(ts_us)),
                 exchange_trade: None,
                 local_receive: Some(hft_core::LocalReceiveTimestamp::new(ts_us)),
+                exchange_publish: None,
             },
             provider_identity: None,
+            is_synthetic: false,
         })
     }
 
@@ -3006,6 +3013,7 @@ mod binance_usdm_full_stack_boot_e2e {
                 exchange_event: Some(hft_core::ExchangeEventTimestamp::new(close_us)),
                 exchange_trade: None,
                 local_receive: local_recv_us.map(hft_core::LocalReceiveTimestamp::new),
+                exchange_publish: None,
             },
         })
     }
@@ -3273,6 +3281,7 @@ mod binance_usdm_full_stack_boot_e2e {
                     local_receive: Some(hft_core::LocalReceiveTimestamp::new(
                         base_now_us + 260_000,
                     )),
+                    exchange_publish: None,
                 },
                 aggregate: None,
             },

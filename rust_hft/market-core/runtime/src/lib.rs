@@ -11,6 +11,8 @@
 //! - Event consumers
 
 pub mod portfolio_manager;
+#[cfg(feature = "deterministic-replay")]
+pub mod replay;
 pub mod risk_manager_factory;
 pub mod sharding;
 pub mod system_builder;

@@ -1,0 +1,177 @@
+{
+  "schema_version": "monday.golden_tape_fixtures.v1",
+  "generated_at_utc": "2026-12-09T17:49:35Z",
+  "sealed_holdout_cutoff_utc": "2026-12-08T00:00:00Z",
+  "sealed_holdout_cutoff_us": 1796688000000000,
+  "all_strictly_before_sealed_holdout": true,
+  "all_under_200kb": true,
+  "fixtures": [
+    {
+      "file": "bybit_calm_solusdt_20261205_0005.ndjson.gz",
+      "venue": "bybit_linear",
+      "symbol": "SOLUSDT",
+      "regime": "calm",
+      "bytes_gz": 195677,
+      "sha256": "c16b0f15c947ed3a797370e1e884181b685dbce09a5af09a12f810630329ca5c",
+      "line_count": 1080,
+      "stream_counts": {
+        "bybit_trades": 629,
+        "bybit_ob200": 450,
+        "bybit_ob200_seed_snapshot": 1
+      },
+      "min_event_ts_ms": 1796429100041,
+      "max_event_ts_ms": 1796429144973,
+      "max_event_ts_us": 1796429144973000,
+      "sealed_holdout_cutoff_us": 1796688000000000,
+      "strictly_before_sealed_holdout": true,
+      "bybit_seq_gaps": 0,
+      "replay_crossed_frames": 0
+    },
+    {
+      "file": "binance_calm_solusdt_20261205_0005.ndjson.gz",
+      "venue": "binance_usdm",
+      "symbol": "SOLUSDT",
+      "regime": "calm",
+      "bytes_gz": 187312,
+      "sha256": "0747ae936deacd134fe3225a040167a0737bb1ae6fd3f033095a409d6d7a624f",
+      "line_count": 11973,
+      "stream_counts": {
+        "binance_aggtrade": 280,
+        "binance_bookticker": 11567,
+        "binance_depth20": 126
+      },
+      "min_event_ts_ms": 1796429100007,
+      "max_event_ts_ms": 1796429113032,
+      "max_event_ts_us": 1796429113032000,
+      "sealed_holdout_cutoff_us": 1796688000000000,
+      "strictly_before_sealed_holdout": true
+    },
+    {
+      "file": "bybit_burst_strkusdt_20261206_0204.ndjson.gz",
+      "venue": "bybit_linear",
+      "symbol": "STRKUSDT",
+      "regime": "burst_wick",
+      "bytes_gz": 157941,
+      "sha256": "1b07965550004ca45710b693d2b1a18ae500b53c8a089ea2f49f3a699a3a9804",
+      "line_count": 839,
+      "stream_counts": {
+        "bybit_ob200": 76,
+        "bybit_trades": 762,
+        "bybit_ob200_seed_snapshot": 1
+      },
+      "min_event_ts_ms": 1796522690021,
+      "max_event_ts_ms": 1796522697598,
+      "max_event_ts_us": 1796522697598000,
+      "sealed_holdout_cutoff_us": 1796688000000000,
+      "strictly_before_sealed_holdout": true,
+      "bybit_seq_gaps": 0,
+      "replay_crossed_frames": 13,
+      "replay_crossed_naive": 0,
+      "replay_crossed_after_p02_purge": 0
+    },
+    {
+      "file": "binance_burst_strkusdt_20261206_0204.ndjson.gz",
+      "venue": "binance_usdm",
+      "symbol": "STRKUSDT",
+      "regime": "burst_wick",
+      "bytes_gz": 195264,
+      "sha256": "6316d576aaed502f531a5678e21df5d1db9bfa4942d3eb198150754afceca7b9",
+      "line_count": 9432,
+      "stream_counts": {
+        "binance_bookticker": 6802,
+        "binance_aggtrade": 2527,
+        "binance_depth20": 103
+      },
+      "min_event_ts_ms": 1796522690001,
+      "max_event_ts_ms": 1796522700566,
+      "max_event_ts_us": 1796522700566000,
+      "sealed_holdout_cutoff_us": 1796688000000000,
+      "strictly_before_sealed_holdout": true
+    }
+  ],
+  "p1_3_leading_trades_empirical_audit": {
+    "calm_solusdt_20261205_0005": {
+      "symbol": "SOLUSDT",
+      "audit_window_utc": [
+        "2026-12-05T00:05:00Z",
+        "2026-12-05T00:10:00Z"
+      ],
+      "bybit_publicTrade_vs_ob200": {
+        "n_trades": 14525,
+        "n_matched_drops": 13765,
+        "trade_leads_count": 8575,
+        "book_leads_or_tie_count": 5190,
+        "trade_leads_pct": 62.3,
+        "lead_recv_ms_p50": 37.0,
+        "lead_recv_ms_p90": 94.0,
+        "lead_venue_ms_p50": 40.0
+      },
+      "binance_usdm": {
+        "aggtrade_vs_depth20_100ms": {
+          "n_trades": 4508,
+          "n_matched_drops": 4238,
+          "trade_leads_count": 2021,
+          "book_leads_or_tie_count": 2217,
+          "trade_leads_pct": 47.69,
+          "trade_lead_recv_ms_p50": 46.0,
+          "trade_lead_recv_ms_p90": 158.0,
+          "book_lead_recv_ms_p50": -39.0,
+          "trade_lead_venue_ms_p50": 98.0
+        },
+        "aggtrade_vs_fast_l1_bookticker": {
+          "n_trades": 4508,
+          "n_matched_drops": 4492,
+          "trade_leads_count": 1015,
+          "book_leads_or_tie_count": 3477,
+          "trade_leads_pct": 22.6,
+          "trade_lead_recv_ms_p50": 3.0,
+          "trade_lead_recv_ms_p90": 38.0,
+          "book_lead_recv_ms_p50": -6.0,
+          "trade_lead_venue_ms_p50": 76.0
+        }
+      }
+    },
+    "burst_strkusdt_20261206_0204": {
+      "symbol": "STRKUSDT",
+      "audit_window_utc": [
+        "2026-12-06T02:03:00Z",
+        "2026-12-06T02:08:00Z"
+      ],
+      "bybit_publicTrade_vs_ob200": {
+        "n_trades": 94097,
+        "n_matched_drops": 86624,
+        "trade_leads_count": 60244,
+        "book_leads_or_tie_count": 26380,
+        "trade_leads_pct": 69.55,
+        "lead_recv_ms_p50": 43.0,
+        "lead_recv_ms_p90": 104.0,
+        "lead_venue_ms_p50": 45.0
+      },
+      "binance_usdm": {
+        "aggtrade_vs_depth20_100ms": {
+          "n_trades": 58436,
+          "n_matched_drops": 48206,
+          "trade_leads_count": 30968,
+          "book_leads_or_tie_count": 17238,
+          "trade_leads_pct": 64.24,
+          "trade_lead_recv_ms_p50": 57.0,
+          "trade_lead_recv_ms_p90": 179.0,
+          "book_lead_recv_ms_p50": -42.0,
+          "trade_lead_venue_ms_p50": 62.0
+        },
+        "aggtrade_vs_fast_l1_bookticker": {
+          "n_trades": 58436,
+          "n_matched_drops": 55215,
+          "trade_leads_count": 12315,
+          "book_leads_or_tie_count": 42900,
+          "trade_leads_pct": 22.3,
+          "trade_lead_recv_ms_p50": 8.0,
+          "trade_lead_recv_ms_p90": 100.0,
+          "book_lead_recv_ms_p50": -1.0,
+          "trade_lead_venue_ms_p50": 16.0
+        }
+      }
+    }
+  },
+  "elapsed_sec": 282.5
+}

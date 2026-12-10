@@ -62,6 +62,7 @@ fn outcome_snapshot(token: &str, ask: i64, now: u64, sequence: u64) -> MarketEve
             market: "paper-condition".into(),
             book_hash: None,
         }),
+        is_synthetic: false,
     })
 }
 #[tokio::test]

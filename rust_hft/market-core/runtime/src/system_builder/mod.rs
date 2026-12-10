@@ -37,7 +37,8 @@ pub use config_types::{
 };
 pub use runtime_lifecycle::SystemRuntime;
 pub use simulated_execution::{
-    SimulatedExecutionClient, SimulatedExecutionTelemetry, SimulatedExecutionTelemetrySnapshot,
+    validate_replay_clock_config, ClockMode, ReplayClockSource, SimulatedExecutionClient,
+    SimulatedExecutionConfig, SimulatedExecutionTelemetry, SimulatedExecutionTelemetrySnapshot,
     TradeThroughFillModel, TradeThroughPaperConfig,
 };
 

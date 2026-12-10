@@ -121,6 +121,7 @@ impl Engine {
                     bid_quantities: &book.bid_quantities,
                     ask_prices: &book.ask_prices,
                     ask_quantities: &book.ask_quantities,
+                    is_synthetic: book.is_synthetic,
                 });
             let canonical_l2_book =
                 pending
@@ -135,6 +136,7 @@ impl Engine {
                         bid_quantities: &book.bid_quantities,
                         ask_prices: &book.ask_prices,
                         ask_quantities: &book.ask_quantities,
+                        is_synthetic: book.is_synthetic,
                     });
             // 使用策略實例 ID（而不是類型名稱）進行事件過濾
             // strategy_instance_ids 與 strategies Vec 順序對應

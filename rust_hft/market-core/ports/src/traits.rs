@@ -514,6 +514,8 @@ pub struct L2BookView<'a> {
     pub bid_quantities: &'a [Quantity],
     pub ask_prices: &'a [Price],
     pub ask_quantities: &'a [Quantity],
+    /// True when derived from a synthetic overlay rather than an authoritative venue book.
+    pub is_synthetic: bool,
 }
 
 /// Zero-copy read-only summary of a canonical ledger order (open or retained terminal).
@@ -641,6 +643,10 @@ pub trait Strategy: Send + Sync {
     ) -> Vec<OrderIntent> {
         self.on_market_event(event, context.account)
     }
+
+    /// Invoked once at the end of a wire-frame market data packet (after all events
+    /// in the packet have been dispatched) so strategies can clear per-packet impulses.
+    fn on_packet_end(&mut self, _packet_ts_us: Timestamp) {}
 
     /// Optional wall-clock cadence for strategies whose research contract is time-bucketed.
     fn clock_interval_micros(&self) -> Option<u64> {

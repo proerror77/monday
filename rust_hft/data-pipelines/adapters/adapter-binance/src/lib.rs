@@ -29,6 +29,7 @@ mod message_types;
 pub mod reference;
 mod rest;
 mod websocket;
+mod wire_decoder;
 
 // Re-export for benchmarks and external use
 pub use book::BinanceBook;
@@ -52,6 +53,7 @@ pub use rest::{
     BINANCE_USDM_REST_KLINE_MAX_LIMIT,
 };
 pub use websocket::BinanceWebSocket;
+pub use wire_decoder::{parse_binance_ws_frame_with_recv_ts, BinanceWireDecoder};
 
 const DEFAULT_EVENT_QUEUE_CAPACITY: usize = 4096;
 const DEFAULT_SYNC_BUFFER_CAPACITY: usize = 16_384;
@@ -683,8 +685,11 @@ impl BinanceMarketStream {
             Ok(bytes) => bytes,
             Err(bytes) => BytesMut::from(bytes.as_ref()),
         };
-        let parsed =
-            MessageConverter::parse_stream_message_bytes_with_metadata(&mut bytes, source_venue)?;
+        let parsed = MessageConverter::parse_stream_message_bytes_with_metadata_and_fallback(
+            &mut bytes,
+            source_venue,
+            metrics.received_at_unix_us,
+        )?;
         metrics.mark_parsed();
         Ok(parsed.map(|parsed| {
             let mut event = parsed.event;
@@ -711,6 +716,7 @@ impl BinanceMarketStream {
                         source_venue: quote.source_venue,
                         timestamps: quote.timestamps,
                         provider_identity: None,
+                        is_synthetic: false,
                     });
                 }
             }
@@ -1364,7 +1370,22 @@ mod tests {
         assert_eq!(snapshot.asks.len(), 1);
         assert_eq!(snapshot.bids[0].price.to_string(), "99.95");
         assert_eq!(snapshot.asks[0].price.to_string(), "100.05");
-        assert_eq!(snapshot.timestamp, received_at_unix_us);
+        assert_eq!(snapshot.timestamp, 1_765_152_060_099_000);
+        assert_eq!(
+            snapshot.timestamps.exchange_event.map(|ts| ts.as_micros()),
+            Some(1_765_152_060_099_000)
+        );
+        assert_eq!(
+            snapshot
+                .timestamps
+                .exchange_publish
+                .map(|ts| ts.as_micros()),
+            Some(1_765_152_060_100_000)
+        );
+        assert_eq!(
+            snapshot.timestamps.local_receive.map(|ts| ts.as_micros()),
+            Some(received_at_unix_us)
+        );
     }
 
     #[test]
@@ -1473,6 +1494,7 @@ mod tests {
             source_venue: Some(hft_core::VenueId::BINANCE),
             timestamps: Default::default(),
             provider_identity: None,
+            is_synthetic: false,
         });
         let projected = book.apply(&snapshot).unwrap().unwrap();
         assert!(book.is_ready());
@@ -1491,6 +1513,7 @@ mod tests {
             is_snapshot: false,
             source_venue: Some(hft_core::VenueId::BINANCE),
             timestamps: Default::default(),
+            is_synthetic: false,
         });
         let projected = book.apply(&delta).unwrap().unwrap();
         assert!(projected.bids.is_empty());
@@ -1507,6 +1530,7 @@ mod tests {
             is_snapshot: false,
             source_venue: Some(hft_core::VenueId::BINANCE),
             timestamps: Default::default(),
+            is_synthetic: false,
         });
         assert!(book.apply(&crossed).is_err());
         assert!(book.is_ready());
@@ -1534,6 +1558,7 @@ mod tests {
             source_venue: Some(hft_core::VenueId::BINANCE),
             timestamps: Default::default(),
             provider_identity: None,
+            is_synthetic: false,
         });
         book.apply(&snapshot).unwrap();
 
@@ -1547,6 +1572,7 @@ mod tests {
             is_snapshot: false,
             source_venue: Some(hft_core::VenueId::BINANCE),
             timestamps: Default::default(),
+            is_synthetic: false,
         });
         assert!(book.apply(&gap).is_err());
         let retained = book
@@ -1560,6 +1586,7 @@ mod tests {
                 is_snapshot: false,
                 source_venue: Some(hft_core::VenueId::BINANCE),
                 timestamps: Default::default(),
+                is_synthetic: false,
             }))
             .unwrap()
             .unwrap();
@@ -1734,6 +1761,7 @@ mod tests {
             timestamps: Default::default(),
 
             provider_identity: None,
+            is_synthetic: false,
         }];
         let mut tracker = DepthSequenceTracker::from_snapshots(&snapshots, false);
         let update = |first_sequence, sequence| {
@@ -1747,6 +1775,7 @@ mod tests {
                 is_snapshot: false,
                 source_venue: Some(hft_core::VenueId::BINANCE),
                 timestamps: Default::default(),
+                is_synthetic: false,
             })
         };
 
@@ -1774,6 +1803,7 @@ mod tests {
             timestamps: Default::default(),
 
             provider_identity: None,
+            is_synthetic: false,
         }];
         let update = |first_sequence, sequence| {
             MarketEvent::Update(BookUpdate {
@@ -1786,6 +1816,7 @@ mod tests {
                 is_snapshot: false,
                 source_venue: Some(hft_core::VenueId::BINANCE),
                 timestamps: Default::default(),
+                is_synthetic: false,
             })
         };
         let mut tracker = DepthSequenceTracker::from_snapshots(&snapshots, true);
@@ -1819,6 +1850,7 @@ mod tests {
             is_snapshot: false,
             source_venue: Some(hft_core::VenueId::BINANCE),
             timestamps: Default::default(),
+            is_synthetic: false,
         });
         let quote = MarketEvent::Quote(ports::TopOfBook {
             symbol: Symbol::new("BTCUSDT"),
@@ -1860,6 +1892,7 @@ mod tests {
                 timestamps: Default::default(),
 
                 provider_identity: None,
+                is_synthetic: false,
             }))
         };
         data_tx
@@ -1981,6 +2014,15 @@ mod tests {
                 .unwrap()
                 .exchange_event
                 .map(|timestamp| timestamp.as_micros()),
+            Some(123456789000)
+        );
+        assert_eq!(
+            trade
+                .event
+                .timestamps()
+                .unwrap()
+                .exchange_publish
+                .map(|timestamp| timestamp.as_micros()),
             Some(123456790000)
         );
         assert_eq!(
@@ -2044,6 +2086,7 @@ mod tests {
             source_venue: Some(hft_core::VenueId::BINANCE_FUTURES),
             timestamps: Default::default(),
             provider_identity: None,
+            is_synthetic: false,
         };
 
         // Crossed initial REST snapshot must fail closed immediately.
@@ -2066,6 +2109,7 @@ mod tests {
             is_snapshot: false,
             source_venue: Some(hft_core::VenueId::BINANCE_FUTURES),
             timestamps: Default::default(),
+            is_synthetic: false,
         });
         assert!(!usdm_validator
             .validate_and_advance(&stale_delta, Some(98))
@@ -2081,6 +2125,7 @@ mod tests {
             is_snapshot: false,
             source_venue: Some(hft_core::VenueId::BINANCE_FUTURES),
             timestamps: Default::default(),
+            is_synthetic: false,
         });
         assert!(usdm_validator
             .validate_and_advance(&good_delta, Some(99))
@@ -2096,6 +2141,7 @@ mod tests {
             is_snapshot: false,
             source_venue: Some(hft_core::VenueId::BINANCE_FUTURES),
             timestamps: Default::default(),
+            is_synthetic: false,
         });
         assert!(
             usdm_validator
@@ -2114,6 +2160,7 @@ mod tests {
             is_snapshot: false,
             source_venue: Some(hft_core::VenueId::BINANCE_FUTURES),
             timestamps: Default::default(),
+            is_synthetic: false,
         });
         let err = usdm_validator
             .validate_and_advance(&crossed_delta, Some(101))
@@ -2384,6 +2431,7 @@ mod tests {
             source_venue: Some(VenueId::BINANCE),
             timestamps: hft_core::MarketDataTimestamps::default(),
             provider_identity: None,
+            is_synthetic: false,
         })
         .expect("seed valid snapshot");
 
@@ -2410,6 +2458,7 @@ mod tests {
                 is_snapshot: false,
                 source_venue: Some(VenueId::BINANCE),
                 timestamps: hft_core::MarketDataTimestamps::default(),
+                is_synthetic: false,
             })
             .expect_err("negative ask quantity must fail closed");
         assert!(err.to_string().contains("invalid"));
@@ -2430,6 +2479,7 @@ mod tests {
                 is_snapshot: false,
                 source_venue: Some(VenueId::BINANCE),
                 timestamps: hft_core::MarketDataTimestamps::default(),
+                is_synthetic: false,
             }))
             .expect("clean retry at seq 11 succeeds")
             .expect("emits snapshot");

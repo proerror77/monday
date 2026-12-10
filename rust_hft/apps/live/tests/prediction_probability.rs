@@ -195,6 +195,7 @@ async fn signed_paper_and_shadow_consume_exact_fixed_probability_config() {
                         market: "condition".into(),
                         book_hash: None,
                     }),
+                    is_synthetic: false,
                 }))
                 .unwrap();
             engine.tick().unwrap();

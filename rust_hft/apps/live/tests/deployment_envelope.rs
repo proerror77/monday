@@ -853,6 +853,7 @@ async fn shadow_activation_waits_for_market_then_produces_loop_consumable_eviden
             ),
 
             provider_identity: None,
+            is_synthetic: false,
         }))
         .unwrap();
 

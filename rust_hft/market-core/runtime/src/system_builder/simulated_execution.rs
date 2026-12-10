@@ -1,6 +1,11 @@
 mod book_matching;
+mod burst_and_math;
+mod types;
+mod virtual_clock;
+mod virtual_matching;
+mod virtual_orders;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, OnceLock,
@@ -10,16 +15,14 @@ use async_trait::async_trait;
 use engine::aggregation::MarketView;
 use futures::StreamExt;
 use hft_core::{
-    BookBudget, HftError, OrderId, OrderType, Price, Quantity, Symbol, TimeInForce, Timestamp,
-    VenueId, VenueSymbol,
+    BookBudget, HftError, InstrumentPrecision, OrderId, OrderType, Price, Quantity, Symbol,
+    TimeInForce, Timestamp, VenueId, VenueSymbol,
 };
 use ports::{
-    BoxStream, ConnectionHealth, ExecutionClient, ExecutionEvent, HftResult, OpenOrder,
-    OrderIntent, OrderStatus,
+    BoxStream, ConnectionHealth, ExecutionClient, ExecutionEvent, HftResult, MarketEvent,
+    OpenOrder, OrderIntent, OrderIntentEnvelope, OrderStatus,
 };
-use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
-use rust_decimal::{Decimal, RoundingStrategy};
-use serde::{Deserialize, Serialize};
+use rust_decimal::Decimal;
 use tokio::{
     sync::{
         broadcast,
@@ -32,173 +35,20 @@ use tokio::{
 use tokio_stream::wrappers::ReceiverStream;
 
 use book_matching::{displayed_snapshot, valid_book};
+use burst_and_math::{
+    apply_position_fill, compute_fee_usd, compute_partial_fill_delta_from_input,
+    instant_to_clock_us, reduce_only_allowed_qty, PartialFillInput, SymbolBurstState,
+};
+pub use types::{
+    validate_replay_clock_config, ClockMode, ReplayClockSource, SimulatedExecutionConfig,
+    TradeThroughFillModel, TradeThroughPaperConfig,
+};
+use types::{DEFAULT_EVENT_QUEUE_CAPACITY, DEFAULT_FILL_DELAY_MS, MAX_OPEN_ORDERS};
+use virtual_clock::VirtualSimState;
 
-const DEFAULT_FILL_DELAY_MS: u64 = 50;
-const DEFAULT_EVENT_QUEUE_CAPACITY: usize = 4096;
-const MAX_OPEN_ORDERS: usize = 4096;
-const TRADE_RATE_WINDOW: Duration = Duration::from_secs(1);
-const LAG_BASELINE_WINDOW: Duration = Duration::from_secs(60);
-const LAG_FRESHNESS_WINDOW: Duration = Duration::from_secs(2);
-const MAX_TRACKED_TRADES_PER_SYMBOL: usize = 4096;
-const MAX_LAG_SAMPLES: usize = 512;
-const POWER_PROB_SNAP_FULL_FRAC: f64 = 0.99;
 pub(super) type MarketBinding = Arc<OnceLock<Arc<dyn snapshot::SnapshotReader<MarketView>>>>;
 pub(super) type TradeBinding =
     Arc<OnceLock<std::sync::Mutex<Option<broadcast::Receiver<ports::Trade>>>>>;
-
-/// Passive limit fill model for `TradeThroughPaperConfig`.
-///
-/// Defaults to `Binary`, preserving bit-for-bit identical behavior to PR #1488.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum TradeThroughFillModel {
-    /// Fill the full remaining quantity immediately on the first trade-through print (PR #1488 default).
-    #[default]
-    Binary,
-    /// FIFO queue-position partial fills: accumulate trade-through notional; once
-    /// `cum_trade_through_notional_usd > queue_ahead_usd`, fill proportionally to excess notional.
-    FifoPartial {
-        #[serde(default = "default_queue_ahead_usd")]
-        queue_ahead_usd: Decimal,
-    },
-    /// Deterministic cumulative fill fraction `f(V) = (V / (V + Q))^power`,
-    /// calibrated against RSI-R11 (`Q = $5,000`, `power = 2`).
-    PowerProbPartial {
-        #[serde(default = "default_queue_ahead_usd")]
-        queue_ahead_usd: Decimal,
-        #[serde(default = "default_power_prob_exponent")]
-        power: u32,
-    },
-}
-
-fn default_queue_ahead_usd() -> Decimal {
-    Decimal::from(5_000)
-}
-
-const fn default_power_prob_exponent() -> u32 {
-    2
-}
-
-impl TradeThroughFillModel {
-    /// RSI-R11 calibrated power-probability partial fill model (`Q = $5,000`, `power = 2`).
-    pub fn rsi_r11_power_prob() -> Self {
-        Self::PowerProbPartial {
-            queue_ahead_usd: default_queue_ahead_usd(),
-            power: default_power_prob_exponent(),
-        }
-    }
-
-    /// FIFO partial fill model with clamped non-negative queue depth ahead in USD.
-    pub fn fifo_partial(queue_ahead_usd: Decimal) -> Self {
-        Self::FifoPartial {
-            queue_ahead_usd: queue_ahead_usd.max(Decimal::ZERO),
-        }
-    }
-
-    /// Power-probability partial fill model with clamped `queue_ahead_usd >= 0` and `power >= 1`.
-    pub fn power_prob_partial(queue_ahead_usd: Decimal, power: u32) -> Self {
-        Self::PowerProbPartial {
-            queue_ahead_usd: queue_ahead_usd.max(Decimal::ZERO),
-            power: power.max(1),
-        }
-    }
-
-    fn default_queue_ahead_usd(&self) -> Decimal {
-        match self {
-            Self::Binary => Decimal::ZERO,
-            Self::FifoPartial { queue_ahead_usd }
-            | Self::PowerProbPartial {
-                queue_ahead_usd, ..
-            } => (*queue_ahead_usd).max(Decimal::ZERO),
-        }
-    }
-}
-
-/// Opt-in Bybit-faithful trade-through paper execution configuration (D2).
-/// When unset (`None`), `SimulatedExecutionClient` preserves existing L2 `BookBudget` matching.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct TradeThroughPaperConfig {
-    #[serde(default = "default_trade_through_fill_delay_ms")]
-    pub fill_delay_ms: u64,
-    #[serde(default = "default_trade_through_cancel_delay_ms")]
-    pub cancel_delay_ms: u64,
-    #[serde(default = "default_true")]
-    pub post_only_reject_on_cross: bool,
-    #[serde(default = "default_true")]
-    pub strict_trade_through: bool,
-    #[serde(default = "default_vip0_maker_fee_bps")]
-    pub maker_fee_bps: Decimal,
-    #[serde(default = "default_vip0_taker_fee_bps")]
-    pub taker_fee_bps: Decimal,
-    /// Opt-in passive fill model (`Binary` default preserves exact PR #1488 behavior).
-    #[serde(default)]
-    pub fill_model: TradeThroughFillModel,
-    /// Optional separate queue depth ahead (USD) for `reduce_only` TP orders.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tp_queue_ahead_usd: Option<Decimal>,
-    /// Minimum incremental partial-fill notional (USD). `0` disables minimum slicing.
-    #[serde(default)]
-    pub min_partial_fill_notional_usd: Decimal,
-    /// Per-symbol quantity step for partial-fill quantization (populated from `symbol_precisions`).
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub symbol_qty_steps: HashMap<Symbol, Decimal>,
-    /// Extra delay (ms) added to placement, cancel, modify, and IOC activation under burst conditions (`0` = disabled).
-    #[serde(default)]
-    pub burst_extra_delay_ms: u64,
-    /// Per-symbol 1-second monotonic `publicTrade` rate threshold triggering `burst_extra_delay_ms` (`0` = disabled).
-    #[serde(default)]
-    pub burst_trade_rate_per_sec: u32,
-    /// Excess feed-lag threshold (ms above skew-proof rolling-min baseline) triggering `burst_extra_delay_ms` (`0` = disabled).
-    #[serde(default)]
-    pub burst_feed_lag_threshold_ms: u64,
-    /// Excess feed-lag delay multiplier (`0.0` = disabled; adds `excess_lag_ms * multiplier`).
-    #[serde(default)]
-    pub feed_lag_delay_multiplier: f64,
-    /// Hard upper bound (ms) on total computed burst extra delay.
-    #[serde(default = "default_max_burst_extra_delay_ms")]
-    pub max_burst_extra_delay_ms: u64,
-}
-
-const fn default_trade_through_fill_delay_ms() -> u64 {
-    250
-}
-const fn default_trade_through_cancel_delay_ms() -> u64 {
-    250
-}
-const fn default_max_burst_extra_delay_ms() -> u64 {
-    2_000
-}
-const fn default_true() -> bool {
-    true
-}
-fn default_vip0_maker_fee_bps() -> Decimal {
-    Decimal::new(20, 1) // 2.0 bps
-}
-fn default_vip0_taker_fee_bps() -> Decimal {
-    Decimal::new(55, 1) // 5.5 bps
-}
-
-impl Default for TradeThroughPaperConfig {
-    fn default() -> Self {
-        Self {
-            fill_delay_ms: default_trade_through_fill_delay_ms(),
-            cancel_delay_ms: default_trade_through_cancel_delay_ms(),
-            post_only_reject_on_cross: true,
-            strict_trade_through: true,
-            maker_fee_bps: default_vip0_maker_fee_bps(),
-            taker_fee_bps: default_vip0_taker_fee_bps(),
-            fill_model: TradeThroughFillModel::Binary,
-            tp_queue_ahead_usd: None,
-            min_partial_fill_notional_usd: Decimal::ZERO,
-            symbol_qty_steps: HashMap::new(),
-            burst_extra_delay_ms: 0,
-            burst_trade_rate_per_sec: 0,
-            burst_feed_lag_threshold_ms: 0,
-            feed_lag_delay_multiplier: 0.0,
-            max_burst_extra_delay_ms: default_max_burst_extra_delay_ms(),
-        }
-    }
-}
 
 /// Zero-allocation atomic execution-selectivity telemetry counters for `SimulatedExecutionClient`,
 /// unified with `engine::telemetry::SelectivityCountersAtomic`.
@@ -222,117 +72,33 @@ struct PendingOrder {
     missed_touch_recorded: bool,
 }
 
-#[derive(Default)]
-struct SymbolBurstState {
-    trade_instants: VecDeque<Instant>,
-    lag_samples: VecDeque<(Instant, i64)>,
-    last_excess_lag: Option<(Instant, u64)>,
-}
-
-impl SymbolBurstState {
-    fn observe_trade(&mut self, trade: &ports::Trade, instant: Instant, now: Timestamp) {
-        while self
-            .trade_instants
-            .front()
-            .is_some_and(|t| instant.saturating_duration_since(*t) > TRADE_RATE_WINDOW)
-        {
-            self.trade_instants.pop_front();
-        }
-        if self.trade_instants.len() >= MAX_TRACKED_TRADES_PER_SYMBOL {
-            self.trade_instants.pop_front();
-        }
-        self.trade_instants.push_back(instant);
-
-        let local_us = trade
-            .timestamps
-            .local_receive
-            .map_or(now, |ts| ts.as_micros());
-        let raw_lag_ms = ((i128::from(local_us) - i128::from(trade.timestamp)) / 1_000)
-            .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
-
-        while self
-            .lag_samples
-            .front()
-            .is_some_and(|(t, _)| instant.saturating_duration_since(*t) > LAG_BASELINE_WINDOW)
-        {
-            self.lag_samples.pop_front();
-        }
-        if self.lag_samples.len() >= MAX_LAG_SAMPLES {
-            self.lag_samples.pop_front();
-        }
-        self.lag_samples.push_back((instant, raw_lag_ms));
-
-        let baseline_min_lag_ms = self
-            .lag_samples
-            .iter()
-            .map(|(_, lag)| *lag)
-            .min()
-            .unwrap_or(raw_lag_ms);
-        let excess_lag_ms = raw_lag_ms.saturating_sub(baseline_min_lag_ms).max(0) as u64;
-        self.last_excess_lag = Some((instant, excess_lag_ms));
-    }
-
-    fn compute_burst_extra_delay_ms(
-        &mut self,
-        cfg: &TradeThroughPaperConfig,
-        instant: Instant,
-    ) -> u64 {
-        while self
-            .trade_instants
-            .front()
-            .is_some_and(|t| instant.saturating_duration_since(*t) > TRADE_RATE_WINDOW)
-        {
-            self.trade_instants.pop_front();
-        }
-        let trade_rate = self.trade_instants.len() as u32;
-        let excess_lag_ms = self
-            .last_excess_lag
-            .filter(|(t, _)| instant.saturating_duration_since(*t) <= LAG_FRESHNESS_WINDOW)
-            .map_or(0, |(_, lag)| lag);
-
-        let mut extra = 0_u64;
-        let rate_triggered =
-            cfg.burst_trade_rate_per_sec > 0 && trade_rate >= cfg.burst_trade_rate_per_sec;
-        let lag_triggered =
-            cfg.burst_feed_lag_threshold_ms > 0 && excess_lag_ms >= cfg.burst_feed_lag_threshold_ms;
-        if (rate_triggered || lag_triggered) && cfg.burst_extra_delay_ms > 0 {
-            extra = extra.saturating_add(cfg.burst_extra_delay_ms);
-        }
-        if cfg.feed_lag_delay_multiplier.is_finite()
-            && cfg.feed_lag_delay_multiplier > 0.0
-            && excess_lag_ms > 0
-        {
-            let scaled = ((excess_lag_ms as f64) * cfg.feed_lag_delay_multiplier).round();
-            if scaled.is_finite() && scaled > 0.0 {
-                extra = extra.saturating_add(scaled.min(u64::MAX as f64) as u64);
-            }
-        }
-        if extra == 0 {
-            return 0;
-        }
-        let cap = if cfg.max_burst_extra_delay_ms > 0 {
-            cfg.max_burst_extra_delay_ms
-        } else {
-            default_max_burst_extra_delay_ms()
-        };
-        extra.min(cap)
-    }
-}
-
-#[derive(Default)]
 struct PaperState {
+    wall_clock_origin: Instant,
     orders: HashMap<OrderId, PendingOrder>,
     books: HashMap<Symbol, BookBudget>,
     positions: HashMap<Symbol, Decimal>,
     burst: HashMap<Symbol, SymbolBurstState>,
 }
 
+impl Default for PaperState {
+    fn default() -> Self {
+        Self {
+            wall_clock_origin: Instant::now(),
+            orders: HashMap::new(),
+            books: HashMap::new(),
+            positions: HashMap::new(),
+            burst: HashMap::new(),
+        }
+    }
+}
+
 impl PaperState {
     fn observe_trade(&mut self, trade: &ports::Trade, instant: Instant, now: Timestamp) {
+        let clock_us = instant_to_clock_us(self.wall_clock_origin, instant);
         self.burst
             .entry(trade.symbol.clone())
             .or_default()
-            .observe_trade(trade, instant, now);
+            .observe_trade(trade, clock_us, now);
     }
 
     fn compute_burst_extra_delay_ms(
@@ -341,54 +107,16 @@ impl PaperState {
         cfg: &TradeThroughPaperConfig,
         instant: Instant,
     ) -> u64 {
+        let clock_us = instant_to_clock_us(self.wall_clock_origin, instant);
         self.burst
             .get_mut(symbol)
-            .map_or(0, |state| state.compute_burst_extra_delay_ms(cfg, instant))
-    }
-}
-
-fn apply_position_fill(
-    positions: &mut HashMap<Symbol, Decimal>,
-    symbol: &Symbol,
-    side: hft_core::Side,
-    qty: Decimal,
-) {
-    if qty <= Decimal::ZERO {
-        return;
-    }
-    let delta = match side {
-        hft_core::Side::Buy => qty,
-        hft_core::Side::Sell => -qty,
-    };
-    let next = positions.get(symbol).copied().unwrap_or(Decimal::ZERO) + delta;
-    if next.is_zero() {
-        positions.remove(symbol);
-    } else {
-        positions.insert(symbol.clone(), next);
-    }
-}
-
-fn reduce_only_allowed_qty(
-    positions: &HashMap<Symbol, Decimal>,
-    symbol: &Symbol,
-    side: hft_core::Side,
-    requested: Decimal,
-) -> Decimal {
-    if requested <= Decimal::ZERO {
-        return Decimal::ZERO;
-    }
-    let current = positions.get(symbol).copied().unwrap_or(Decimal::ZERO);
-    if current > Decimal::ZERO && side == hft_core::Side::Sell {
-        requested.min(current)
-    } else if current < Decimal::ZERO && side == hft_core::Side::Buy {
-        requested.min(current.abs())
-    } else {
-        Decimal::ZERO
+            .map_or(0, |state| state.compute_burst_extra_delay_ms(cfg, clock_us))
     }
 }
 
 pub struct SimulatedExecutionClient {
     venue: VenueId,
+    clock_mode: ClockMode,
     events_tx: Sender<ExecutionEvent>,
     events_rx: Arc<Mutex<Option<Receiver<ExecutionEvent>>>>,
     id_counter: Arc<AtomicU64>,
@@ -402,6 +130,7 @@ pub struct SimulatedExecutionClient {
     trade_through: Option<TradeThroughPaperConfig>,
     trade_stream_closed_count: Arc<AtomicU64>,
     telemetry: Arc<SimulatedExecutionTelemetry>,
+    virtual_sim: Option<VirtualSimState>,
 }
 
 impl SimulatedExecutionClient {
@@ -413,6 +142,7 @@ impl SimulatedExecutionClient {
         let (tx, rx) = channel(event_queue_capacity.max(1));
         Self {
             venue,
+            clock_mode: ClockMode::WallClock,
             events_tx: tx,
             events_rx: Arc::new(Mutex::new(Some(rx))),
             id_counter: Arc::new(AtomicU64::new(1)),
@@ -426,7 +156,44 @@ impl SimulatedExecutionClient {
             trade_through: None,
             trade_stream_closed_count: Arc::new(AtomicU64::new(0)),
             telemetry: Arc::new(SimulatedExecutionTelemetry::default()),
+            virtual_sim: None,
         }
+    }
+
+    /// Construct a lock-step virtual-event-time simulator validated fail-closed
+    /// against replay clock causality constraints.
+    pub fn try_new_virtual(
+        venue: VenueId,
+        mut config: SimulatedExecutionConfig,
+    ) -> HftResult<Self> {
+        config.clock_mode = ClockMode::VirtualEventTime;
+        if let Some(tt) = &mut config.trade_through {
+            tt.clock_mode = ClockMode::VirtualEventTime;
+            tt.replay_clock = config.replay_clock;
+            tt.response_latency_ms = config.response_latency_ms;
+            tt.fill_delta_vs_md_ms = config.fill_delta_vs_md_ms;
+        }
+        config.validate()?;
+        let mut client = Self::new(venue);
+        client.clock_mode = ClockMode::VirtualEventTime;
+        client.fill_delay_ms = config.submit_latency_ms;
+        client.trade_through = config.trade_through.clone();
+        client.connected.store(true, Ordering::Release);
+        client.virtual_sim = Some(VirtualSimState::new(
+            venue,
+            config,
+            client.telemetry.clone(),
+        ));
+        Ok(client)
+    }
+
+    /// Construct a trade-through virtual-event-time simulator with fail-closed validation.
+    pub fn try_with_trade_through_virtual(
+        venue: VenueId,
+        mut config: TradeThroughPaperConfig,
+    ) -> HftResult<Self> {
+        config.clock_mode = ClockMode::VirtualEventTime;
+        Self::try_new_virtual(venue, SimulatedExecutionConfig::from_trade_through(config))
     }
 
     pub fn with_trade_through_paper(venue: VenueId, config: TradeThroughPaperConfig) -> Self {
@@ -434,7 +201,16 @@ impl SimulatedExecutionClient {
     }
 
     pub fn with_trade_through_config(mut self, config: TradeThroughPaperConfig) -> Self {
+        self.clock_mode = config.clock_mode;
         self.fill_delay_ms = config.fill_delay_ms;
+        if config.clock_mode == ClockMode::VirtualEventTime {
+            let sim_cfg = SimulatedExecutionConfig::from_trade_through(config.clone());
+            self.virtual_sim = Some(VirtualSimState::new(
+                self.venue,
+                sim_cfg,
+                self.telemetry.clone(),
+            ));
+        }
         self.trade_through = Some(config);
         self
     }
@@ -442,7 +218,125 @@ impl SimulatedExecutionClient {
     /// Share an external `SelectivityCountersAtomic` with `EngineTelemetry` / `SystemRuntime`.
     pub fn with_telemetry(mut self, telemetry: Arc<SimulatedExecutionTelemetry>) -> Self {
         self.telemetry = telemetry;
+        if let Some(sim) = &mut self.virtual_sim {
+            sim.telemetry = self.telemetry.clone();
+        }
         self
+    }
+
+    pub const fn clock_mode(&self) -> ClockMode {
+        self.clock_mode
+    }
+
+    pub fn virtual_config(&self) -> Option<&SimulatedExecutionConfig> {
+        self.virtual_sim.as_ref().map(VirtualSimState::config)
+    }
+
+    pub fn register_instrument_precision_virtual(
+        &mut self,
+        symbol: Symbol,
+        precision: InstrumentPrecision,
+    ) {
+        if let Some(sim) = &mut self.virtual_sim {
+            sim.register_instrument_precision(symbol, precision);
+        }
+    }
+
+    pub fn on_market_event_virtual(
+        &mut self,
+        event: &MarketEvent,
+        exchange_now_us: Timestamp,
+    ) -> HftResult<()> {
+        let sim = self.virtual_sim.as_mut().ok_or_else(|| {
+            HftError::Config("on_market_event_virtual requires ClockMode::VirtualEventTime".into())
+        })?;
+        sim.on_market_event_virtual(event, exchange_now_us)
+    }
+
+    pub fn advance_virtual_deadlines_up_to(&mut self, exchange_now_us: Timestamp) -> HftResult<()> {
+        let sim = self.virtual_sim.as_mut().ok_or_else(|| {
+            HftError::Config(
+                "advance_virtual_deadlines_up_to requires ClockMode::VirtualEventTime".into(),
+            )
+        })?;
+        sim.advance_internal_deadlines_up_to(exchange_now_us, false)
+    }
+
+    pub fn place_order_virtual(
+        &mut self,
+        envelope: &OrderIntentEnvelope,
+        submit_ts_us: Timestamp,
+    ) -> HftResult<OrderId> {
+        let sim = self.virtual_sim.as_mut().ok_or_else(|| {
+            HftError::Config("place_order_virtual requires ClockMode::VirtualEventTime".into())
+        })?;
+        sim.place_order_virtual(envelope, submit_ts_us)
+    }
+
+    pub fn cancel_order_virtual(
+        &mut self,
+        order_id: &OrderId,
+        cancel_ts_us: Timestamp,
+    ) -> HftResult<()> {
+        let sim = self.virtual_sim.as_mut().ok_or_else(|| {
+            HftError::Config("cancel_order_virtual requires ClockMode::VirtualEventTime".into())
+        })?;
+        sim.cancel_order_virtual(order_id, cancel_ts_us)
+    }
+
+    pub fn modify_order_virtual(
+        &mut self,
+        order_id: &OrderId,
+        new_quantity: Option<Quantity>,
+        new_price: Option<Price>,
+        modify_ts_us: Timestamp,
+    ) -> HftResult<OrderId> {
+        let sim = self.virtual_sim.as_mut().ok_or_else(|| {
+            HftError::Config("modify_order_virtual requires ClockMode::VirtualEventTime".into())
+        })?;
+        sim.modify_order_virtual(order_id, new_quantity, new_price, modify_ts_us)
+    }
+
+    pub fn next_due_event_ts(&self) -> Option<Timestamp> {
+        self.virtual_sim
+            .as_ref()
+            .and_then(VirtualSimState::next_due_event_ts)
+    }
+
+    pub fn next_internal_deadline_ts(&self) -> Option<Timestamp> {
+        self.virtual_sim
+            .as_ref()
+            .and_then(VirtualSimState::next_internal_deadline_ts)
+    }
+
+    pub fn drain_due_events(&mut self, up_to_ts_us: Timestamp) -> Vec<ExecutionEvent> {
+        self.virtual_sim
+            .as_mut()
+            .map_or_else(Vec::new, |sim| sim.drain_due_events(up_to_ts_us))
+    }
+
+    pub fn simulated_position_virtual(&self, symbol: &Symbol) -> Decimal {
+        self.virtual_sim
+            .as_ref()
+            .map_or(Decimal::ZERO, |sim| sim.simulated_position(symbol))
+    }
+
+    pub fn open_orders_virtual(&self) -> Vec<OpenOrder> {
+        self.virtual_sim
+            .as_ref()
+            .map_or_else(Vec::new, VirtualSimState::open_orders)
+    }
+
+    pub fn bbo_virtual(&self, symbol: &Symbol) -> Option<(Price, Price)> {
+        self.virtual_sim
+            .as_ref()
+            .and_then(|sim| sim.bbo_for(symbol))
+    }
+
+    pub fn burst_extra_delay_ms_virtual(&mut self, symbol: &Symbol, now_us: Timestamp) -> u64 {
+        self.virtual_sim
+            .as_mut()
+            .map_or(0, |sim| sim.burst_extra_delay_ms_virtual(symbol, now_us))
     }
 
     pub fn trade_through_config(&self) -> Option<&TradeThroughPaperConfig> {
@@ -566,6 +460,9 @@ impl SimulatedExecutionClient {
     }
 
     fn start_matcher(&mut self) {
+        if self.clock_mode == ClockMode::VirtualEventTime {
+            return;
+        }
         if self
             .matcher
             .as_ref()
@@ -765,6 +662,9 @@ fn match_orders(
     // orders, so disappearance/reappearance is not mistaken for unchanged depth.
     for (symbol, budget) in &mut state.books {
         if let Some(book) = view.get_orderbook(&VenueSymbol::new(venue, symbol.clone())) {
+            if book.is_synthetic {
+                continue;
+            }
             if let Some(snapshot) = displayed_snapshot(book) {
                 budget.observe(&snapshot, now);
             } else {
@@ -811,12 +711,18 @@ fn match_orders(
         let reduce_only_clamped =
             pending.reduce_only && effective_remaining.0 < pending.order.remaining_quantity.0;
         let mut budget = state.books.get(&symbol).cloned().unwrap_or_default();
-        let observed = view
-            .get_orderbook(&VenueSymbol::new(venue, symbol.clone()))
-            .and_then(displayed_snapshot)
-            .is_some_and(|snapshot| budget.observe(&snapshot, now));
+        let observed_book = view.get_orderbook(&VenueSymbol::new(venue, symbol.clone()));
+        let observed = if observed_book.is_some_and(|book| book.is_synthetic) {
+            false
+        } else {
+            observed_book
+                .and_then(displayed_snapshot)
+                .is_some_and(|snapshot| budget.observe(&snapshot, now))
+        };
         let original_budget = budget.clone();
-        let mut fills = if observed {
+        let mut fills = if observed
+            || (observed_book.is_some_and(|b| b.is_synthetic) && budget.is_fresh(now))
+        {
             budget
                 .fills(
                     pending.order.side,
@@ -907,16 +813,11 @@ fn match_orders(
     Ok(())
 }
 
-fn compute_fee_usd(notional: Decimal, fee_bps: Decimal) -> Decimal {
-    if notional <= Decimal::ZERO || fee_bps <= Decimal::ZERO {
-        Decimal::ZERO
-    } else {
-        notional * fee_bps / Decimal::from(10_000)
-    }
-}
-
 fn bbo_prices(view: &MarketView, venue: VenueId, symbol: &Symbol) -> Option<(Price, Price)> {
     let book = view.get_orderbook(&VenueSymbol::new(venue, symbol.clone()))?;
+    if book.is_synthetic {
+        return None;
+    }
     let bid = book.bid_prices.first().copied()?;
     let ask = book.ask_prices.first().copied()?;
     if bid.0 <= Decimal::ZERO || ask.0 <= Decimal::ZERO || bid.0 >= ask.0 {
@@ -1133,83 +1034,18 @@ fn compute_partial_fill_delta(
     limit_px: Price,
     cum_trade_through_notional_usd: Decimal,
 ) -> Decimal {
-    let remaining = pending.order.remaining_quantity.0;
-    if remaining <= Decimal::ZERO || limit_px.0 <= Decimal::ZERO {
-        return Decimal::ZERO;
-    }
-
-    let raw_target_cum = match &cfg.fill_model {
-        TradeThroughFillModel::Binary => return remaining,
-        TradeThroughFillModel::FifoPartial { .. } => {
-            let queue_ahead = pending.queue_ahead_usd.max(Decimal::ZERO);
-            if cum_trade_through_notional_usd <= queue_ahead {
-                return Decimal::ZERO;
-            }
-            let excess = cum_trade_through_notional_usd - queue_ahead;
-            (excess / limit_px.0).min(pending.order.original_quantity.0)
-        }
-        TradeThroughFillModel::PowerProbPartial { power, .. } => {
-            let queue_ahead = pending.queue_ahead_usd.max(Decimal::ZERO);
-            if cum_trade_through_notional_usd <= Decimal::ZERO {
-                return Decimal::ZERO;
-            }
-            if queue_ahead <= Decimal::ZERO {
-                return remaining;
-            }
-            let v_f = cum_trade_through_notional_usd
-                .to_f64()
-                .unwrap_or(0.0)
-                .max(0.0);
-            let q_f = queue_ahead.to_f64().unwrap_or(0.0).max(0.0);
-            if q_f <= 0.0 || !v_f.is_finite() || !q_f.is_finite() {
-                return remaining;
-            }
-            let base = (v_f / (v_f + q_f)).clamp(0.0, 1.0);
-            let exp = (*power).clamp(1, 100) as i32;
-            let frac = base.powi(exp).clamp(0.0, 1.0);
-            if frac >= POWER_PROB_SNAP_FULL_FRAC {
-                return remaining;
-            }
-            let frac_dec = Decimal::from_f64(frac)
-                .unwrap_or(Decimal::ZERO)
-                .clamp(Decimal::ZERO, Decimal::ONE);
-            (pending.order.original_quantity.0 * frac_dec).min(pending.order.original_quantity.0)
-        }
-    };
-
-    let qty_step = cfg
-        .symbol_qty_steps
-        .get(&pending.order.symbol)
-        .copied()
-        .filter(|s| *s > Decimal::ZERO);
-    let quantized_target_cum = if let Some(step) = qty_step {
-        (raw_target_cum / step).floor() * step
-    } else {
-        raw_target_cum.round_dp_with_strategy(8, RoundingStrategy::ToZero)
-    }
-    .min(pending.order.original_quantity.0);
-
-    let mut delta = (quantized_target_cum - pending.order.filled_quantity.0)
-        .max(Decimal::ZERO)
-        .min(remaining);
-    if delta <= Decimal::ZERO {
-        return Decimal::ZERO;
-    }
-
-    let min_notional = cfg.min_partial_fill_notional_usd.max(Decimal::ZERO);
-    let remaining_after = remaining - delta;
-    let snap_to_full = remaining_after > Decimal::ZERO
-        && (qty_step.is_some_and(|step| remaining_after < step)
-            || (min_notional > Decimal::ZERO && remaining_after * limit_px.0 < min_notional));
-    if snap_to_full {
-        delta = remaining;
-    }
-
-    if delta < remaining && min_notional > Decimal::ZERO && delta * limit_px.0 < min_notional {
-        return Decimal::ZERO;
-    }
-
-    delta.normalize()
+    compute_partial_fill_delta_from_input(
+        &PartialFillInput {
+            symbol: &pending.order.symbol,
+            original_qty: pending.order.original_quantity.0,
+            filled_qty: pending.order.filled_quantity.0,
+            remaining_qty: pending.order.remaining_quantity.0,
+            queue_ahead_usd: pending.queue_ahead_usd,
+            limit_px,
+            cum_trade_through_notional_usd,
+        },
+        cfg,
+    )
 }
 
 fn match_trade_print(
@@ -1414,7 +1250,7 @@ impl SimulatedExecutionClient {
             .load();
         let book = view
             .get_orderbook(&VenueSymbol::new(self.venue, intent.symbol.clone()))
-            .filter(|book| valid_book(book, now))
+            .filter(|book| !book.is_synthetic && valid_book(book, now))
             .ok_or_else(|| {
                 HftError::Execution("paper execution requires a fresh valid observed book".into())
             })?;
@@ -2772,6 +2608,7 @@ mod tests {
                 exchange_event: Some(hft_core::ExchangeEventTimestamp::new(exchange_ts_us)),
                 exchange_trade: Some(hft_core::ExchangeTradeTimestamp::new(exchange_ts_us)),
                 local_receive: Some(hft_core::LocalReceiveTimestamp::new(local_recv_us)),
+                exchange_publish: None,
             },
             aggregate: None,
         }

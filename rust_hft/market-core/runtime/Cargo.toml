@@ -56,6 +56,9 @@ chrono = { workspace = true }
 regex = "1.5"
 redis = { workspace = true, features = ["tokio-comp", "aio"], optional = true }
 serde_json = { version = "1.0", optional = true }
+flate2 = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+hex = { workspace = true, optional = true }
 clickhouse = { workspace = true, optional = true }
 async-trait = "0.1"
 futures = { workspace = true }
@@ -118,6 +121,16 @@ polymarket = ["adapter-polymarket-data", "adapter-polymarket-execution"]
 mock = ["adapter-mock-data"]
 all-strategies = ["strategy-formula", "strategy-gbdt-wick", "strategy-probability-reversal"]
 full = ["bitget", "binance", "binance-prediction", "bybit", "polymarket", "all-strategies", "adapter-mock-data"]
+
+# Deterministic real-tape replay runner (opt-in; never enabled by hft-live)
+deterministic-replay = [
+    "dep:flate2",
+    "dep:sha2",
+    "dep:hex",
+    "dep:serde_json",
+    "adapter-bybit-data",
+    "adapter-binance-data",
+]
 
 [lints]
 workspace = true

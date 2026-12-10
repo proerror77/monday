@@ -58,6 +58,9 @@ pub struct MarketSnapshot {
     /// Raw provider market/hash identity for this complete book image.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_identity: Option<ProviderBookIdentity>,
+    /// True when produced by a synthetic overlay rather than an authoritative venue feed.
+    #[serde(default)]
+    pub is_synthetic: bool,
 }
 
 /// 訂單簿增量更新
@@ -79,6 +82,9 @@ pub struct BookUpdate {
     pub source_venue: Option<VenueId>,
     #[serde(default)]
     pub timestamps: MarketDataTimestamps,
+    /// True when produced by a synthetic overlay rather than an authoritative venue feed.
+    #[serde(default)]
+    pub is_synthetic: bool,
 }
 
 /// Sequence-tagged best bid/ask update.

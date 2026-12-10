@@ -37,6 +37,8 @@ pub struct DisplayedBookSnapshot {
     pub received_at_us: u64,
     pub bids: Vec<DisplayedBookLevel>,
     pub asks: Vec<DisplayedBookLevel>,
+    /// True when derived from a synthetic overlay rather than an authoritative venue book.
+    pub is_synthetic: bool,
 }
 
 impl DisplayedBookSnapshot {
@@ -53,7 +55,13 @@ impl DisplayedBookSnapshot {
             received_at_us,
             bids,
             asks,
+            is_synthetic: false,
         }
+    }
+
+    pub const fn with_synthetic(mut self, is_synthetic: bool) -> Self {
+        self.is_synthetic = is_synthetic;
+        self
     }
 }
 
@@ -81,7 +89,8 @@ struct BudgetLevel {
 impl BookBudget {
     /// Validate a supplied book against the standard displayed-depth rules.
     pub fn valid_snapshot(book: &DisplayedBookSnapshot, now_us: u64) -> bool {
-        if book.generation == 0
+        if book.is_synthetic
+            || book.generation == 0
             || book.received_at_us == 0
             || book.received_at_us > now_us
             || now_us - book.received_at_us > MAX_DISPLAYED_BOOK_AGE_US

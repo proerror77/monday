@@ -172,6 +172,7 @@ pub(super) fn execution_test_market_for_venue(
         ),
 
         provider_identity: None,
+        is_synthetic: false,
     });
     MarketView {
         orderbooks: [(VenueSymbol::new(venue, symbol), Arc::new(book))]
@@ -198,6 +199,7 @@ pub(super) fn venue_snapshot(venue: VenueId, sequence: u64, bid: f64, ask: f64) 
         timestamps: Default::default(),
 
         provider_identity: None,
+        is_synthetic: false,
     })
 }
 

@@ -48,6 +48,7 @@ fn bench_topn_aggregation(c: &mut Criterion) {
         timestamps: Default::default(),
 
         provider_identity: None,
+        is_synthetic: false,
     };
 
     c.bench_function("TopN::update_from_snapshot+mid", |b| {
@@ -77,6 +78,7 @@ fn benchmark_snapshot(symbol: &Symbol) -> MarketSnapshot {
         source_venue: Some(VenueId::BINANCE),
         timestamps: Default::default(),
         provider_identity: None,
+        is_synthetic: false,
     }
 }
 
@@ -109,6 +111,7 @@ fn bench_canonical_market_events(c: &mut Criterion) {
                         is_snapshot: false,
                         source_venue: Some(VenueId::BINANCE),
                         timestamps: Default::default(),
+                        is_synthetic: false,
                     }),
                     &mut depth_output,
                 )

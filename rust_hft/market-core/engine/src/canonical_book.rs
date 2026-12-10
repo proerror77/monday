@@ -259,6 +259,7 @@ pub(crate) struct CanonicalDepthBook {
     pub(crate) local_receive: Option<LocalReceiveTimestamp>,
     pub(crate) sequence: u64,
     pub(crate) generation: u64,
+    pub(crate) is_synthetic: bool,
     levels: BookLevels,
 }
 
@@ -277,6 +278,7 @@ impl CanonicalDepthBook {
             local_receive: snapshot.timestamps.local_receive,
             sequence: snapshot.sequence,
             generation,
+            is_synthetic: snapshot.is_synthetic,
             levels,
         }
     }
@@ -373,6 +375,7 @@ impl CanonicalDepthBook {
         self.timestamp = update.timestamp;
         self.local_receive = update.timestamps.local_receive;
         self.sequence = update.sequence;
+        self.is_synthetic = update.is_synthetic;
 
         if let BookLevels::TickLot {
             precision,
@@ -439,6 +442,7 @@ impl CanonicalDepthBook {
         snapshot.local_receive = self.local_receive;
         snapshot.sequence = self.sequence;
         snapshot.generation = self.generation;
+        snapshot.is_synthetic = self.is_synthetic;
 
         match &self.levels {
             BookLevels::TickLot {
@@ -486,6 +490,7 @@ impl CanonicalDepthBook {
         snapshot.timestamp = quote.timestamp;
         snapshot.local_receive = quote.timestamps.local_receive;
         snapshot.sequence = quote.sequence;
+        snapshot.is_synthetic = self.is_synthetic;
 
         let bid_price = Price(normalize_decimal(quote.bid.price.0));
         let bid_quantity = Quantity(normalize_decimal(quote.bid.quantity.0));

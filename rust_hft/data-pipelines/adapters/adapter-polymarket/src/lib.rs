@@ -293,6 +293,7 @@ impl PolymarketBook {
             source_venue,
             timestamps,
             provider_identity: self.provider_identity.clone(),
+            is_synthetic: false,
         }
     }
 
@@ -839,6 +840,7 @@ fn convert_message(
                 source_venue: Some(VenueId::POLYMARKET),
                 timestamps: Default::default(),
                 provider_identity,
+                is_synthetic: false,
             });
             state
                 .books
@@ -963,6 +965,7 @@ fn convert_message(
                         is_snapshot: false,
                         source_venue: Some(VenueId::POLYMARKET),
                         timestamps: Default::default(),
+                        is_synthetic: false,
                     };
                     let _ = staged.apply_batch(&update, batch.best_bid, batch.best_ask)?;
                 }
@@ -1006,6 +1009,7 @@ fn convert_message(
                     is_snapshot: false,
                     source_venue: Some(VenueId::POLYMARKET),
                     timestamps: Default::default(),
+                    is_synthetic: false,
                 }));
             }
             Ok(events)
@@ -1463,6 +1467,7 @@ mod tests {
             source_venue: Some(VenueId::POLYMARKET),
             timestamps: Default::default(),
             provider_identity: None,
+            is_synthetic: false,
         })
     }
 
@@ -1482,6 +1487,7 @@ mod tests {
             is_snapshot: false,
             source_venue: Some(VenueId::POLYMARKET),
             timestamps: Default::default(),
+            is_synthetic: false,
         });
 
         assert!(book.apply(&delta).is_err());
@@ -1506,6 +1512,7 @@ mod tests {
             is_snapshot: false,
             source_venue: Some(VenueId::POLYMARKET),
             timestamps: Default::default(),
+            is_synthetic: false,
         });
         let projected = book.apply(&deleted).unwrap().expect("delta projection");
         assert!(projected.bids.is_empty());
@@ -1531,6 +1538,7 @@ mod tests {
             source_venue: Some(VenueId::POLYMARKET),
             timestamps: Default::default(),
             provider_identity: None,
+            is_synthetic: false,
         });
         assert!(book.apply(&invalid_snapshot).is_err());
         assert!(!book.is_ready());
@@ -1563,6 +1571,7 @@ mod tests {
             source_venue: Some(VenueId::POLYMARKET),
             timestamps: Default::default(),
             provider_identity: Some(identity.clone()),
+            is_synthetic: false,
         });
         let projected = book.apply(&snapshot).unwrap().unwrap();
         assert_eq!(projected.provider_identity, Some(identity.clone()));
@@ -1577,6 +1586,7 @@ mod tests {
             is_snapshot: false,
             source_venue: Some(VenueId::POLYMARKET),
             timestamps: Default::default(),
+            is_synthetic: false,
         });
         let projected = book.apply(&delta).unwrap().unwrap();
         assert_eq!(
@@ -1609,6 +1619,7 @@ mod tests {
             is_snapshot: false,
             source_venue: Some(VenueId::POLYMARKET),
             timestamps: Default::default(),
+            is_synthetic: false,
         });
         assert!(book.apply(&regressed).is_err());
 
@@ -1622,6 +1633,7 @@ mod tests {
             is_snapshot: false,
             source_venue: Some(VenueId::POLYMARKET),
             timestamps: Default::default(),
+            is_synthetic: false,
         });
         assert!(book.apply(&crossed).is_err());
         assert!(
@@ -2176,6 +2188,7 @@ mod tests {
                     market: polymarket_client_sdk::types::B256::ZERO.to_string(),
                     book_hash: None,
                 }),
+                is_synthetic: false,
             });
             state
                 .books

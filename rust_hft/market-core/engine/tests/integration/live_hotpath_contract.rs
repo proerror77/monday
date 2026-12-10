@@ -387,6 +387,7 @@ async fn receive_latency_cohort_excludes_non_receive_boundaries() {
         timestamps: Default::default(),
 
         provider_identity: None,
+        is_synthetic: false,
     }));
     assert_eq!(
         adapter_publish.tracker.capture_boundary,
@@ -416,6 +417,7 @@ async fn receive_latency_cohort_excludes_non_receive_boundaries() {
                 timestamps: Default::default(),
 
                 provider_identity: None,
+                is_synthetic: false,
             }),
         ))
         .await
@@ -443,6 +445,7 @@ async fn receive_latency_cohort_excludes_non_receive_boundaries() {
                 is_snapshot: false,
                 source_venue: Some(VenueId::BINANCE),
                 timestamps: Default::default(),
+                is_synthetic: false,
             }),
             tracker,
             previous_sequence: None,
@@ -478,6 +481,7 @@ async fn receive_latency_cohort_excludes_non_receive_boundaries() {
             is_snapshot: false,
             source_venue: Some(VenueId::BINANCE),
             timestamps: Default::default(),
+            is_synthetic: false,
         })))
         .await
         .expect("later adapter publish accepted");
@@ -526,6 +530,7 @@ fn live_delta_updates_market_view_and_runs_strategy() {
             timestamps: Default::default(),
 
             provider_identity: None,
+            is_synthetic: false,
         }))
         .expect("snapshot accepted");
     let first = engine.tick().expect("snapshot tick");
@@ -545,6 +550,7 @@ fn live_delta_updates_market_view_and_runs_strategy() {
             is_snapshot: false,
             source_venue: Some(VenueId::BINANCE),
             timestamps: Default::default(),
+            is_synthetic: false,
         }))
         .expect("delta accepted");
     let second = engine.tick().expect("delta tick");
@@ -588,6 +594,7 @@ fn live_delta_updates_market_view_and_runs_strategy() {
             is_snapshot: false,
             source_venue: Some(VenueId::BINANCE),
             timestamps: Default::default(),
+            is_synthetic: false,
         }))
         .expect("gap event accepted");
     let gap = engine.tick().expect("gap tick");
@@ -625,6 +632,7 @@ fn realtime_quote_overlays_bbo_without_destroying_deeper_l2() {
             timestamps: hft_core::MarketDataTimestamps::local_only(snapshot_receive),
 
             provider_identity: None,
+            is_synthetic: false,
         }))
         .expect("snapshot accepted");
     engine.tick().expect("snapshot tick");
@@ -714,6 +722,7 @@ fn only_bucketed_strategies_exclude_a_newer_quote_overlay() {
             timestamps: Default::default(),
 
             provider_identity: None,
+            is_synthetic: false,
         }))
         .expect("snapshot accepted");
     engine.tick().expect("snapshot tick");
@@ -744,6 +753,7 @@ fn only_bucketed_strategies_exclude_a_newer_quote_overlay() {
             is_snapshot: false,
             source_venue: Some(VenueId::BINANCE),
             timestamps: Default::default(),
+            is_synthetic: false,
         }))
         .expect("delta accepted");
     engine.tick().expect("delta tick");
@@ -793,6 +803,7 @@ fn realtime_quote_drives_production_imbalance_strategy_with_quote_sequence() {
             ),
 
             provider_identity: None,
+            is_synthetic: false,
         }))
         .expect("snapshot accepted");
     engine.tick().expect("snapshot tick");
@@ -844,6 +855,7 @@ fn crossed_realtime_quote_invalidates_the_venue_book() {
             timestamps: Default::default(),
 
             provider_identity: None,
+            is_synthetic: false,
         }))
         .expect("snapshot accepted");
     engine.tick().expect("snapshot tick");
@@ -908,6 +920,7 @@ fn rebuilt_lob_delta_drives_production_imbalance_strategy() {
             ),
 
             provider_identity: None,
+            is_synthetic: false,
         }))
         .expect("snapshot accepted");
     engine.tick().expect("snapshot tick");
@@ -931,6 +944,7 @@ fn rebuilt_lob_delta_drives_production_imbalance_strategy() {
             timestamps: hft_core::MarketDataTimestamps::local_only(
                 hft_core::LocalReceiveTimestamp::new(now_micros()),
             ),
+            is_synthetic: false,
         }))
         .expect("delta accepted");
     engine.tick().expect("delta tick");
@@ -977,6 +991,7 @@ fn cross_venue_delta_recomputes_and_publishes_arbitrage_opportunity() {
                 timestamps: Default::default(),
 
                 provider_identity: None,
+                is_synthetic: false,
             }))
             .expect("snapshot accepted");
         engine.tick().expect("snapshot tick");
@@ -996,6 +1011,7 @@ fn cross_venue_delta_recomputes_and_publishes_arbitrage_opportunity() {
             is_snapshot: false,
             source_venue: Some(VenueId::BINANCE),
             timestamps: Default::default(),
+            is_synthetic: false,
         }))
         .expect("delta accepted");
     engine.tick().expect("delta tick");
@@ -1031,6 +1047,7 @@ fn deleting_top_level_refills_published_top_n_from_canonical_depth() {
             timestamps: Default::default(),
 
             provider_identity: None,
+            is_synthetic: false,
         }))
         .expect("snapshot accepted");
     engine.tick().expect("snapshot tick");
@@ -1048,6 +1065,7 @@ fn deleting_top_level_refills_published_top_n_from_canonical_depth() {
             is_snapshot: false,
             source_venue: Some(VenueId::BINANCE),
             timestamps: Default::default(),
+            is_synthetic: false,
         }))
         .expect("delta accepted");
     engine.tick().expect("delta tick");
@@ -1085,6 +1103,7 @@ fn batched_deltas_keep_the_lob_state_from_their_own_sequence() {
             timestamps: Default::default(),
 
             provider_identity: None,
+            is_synthetic: false,
         }))
         .expect("snapshot accepted");
     engine.tick().expect("snapshot tick");
@@ -1102,6 +1121,7 @@ fn batched_deltas_keep_the_lob_state_from_their_own_sequence() {
                 is_snapshot: false,
                 source_venue: Some(VenueId::BINANCE),
                 timestamps: Default::default(),
+                is_synthetic: false,
             }))
             .expect("delta accepted");
     }
@@ -1156,6 +1176,7 @@ fn market_order_risk_uses_slippage_bound_but_execution_keeps_arrival_quote() {
             ),
 
             provider_identity: None,
+            is_synthetic: false,
         }))
         .expect("snapshot accepted");
     engine.tick().expect("snapshot tick");
@@ -1191,6 +1212,7 @@ fn venue_disconnect_invalidates_stale_books_until_a_fresh_snapshot() {
             timestamps: Default::default(),
 
             provider_identity: None,
+            is_synthetic: false,
         })
     };
     let disconnect = || MarketEvent::Disconnect {
@@ -1312,6 +1334,7 @@ fn strategy_order_reaches_worker_with_lifecycle_and_idempotency_key() {
             ),
 
             provider_identity: None,
+            is_synthetic: false,
         }))
         .expect("snapshot accepted");
     engine.tick().expect("strategy tick");
@@ -1349,6 +1372,7 @@ fn intent_from_an_older_event_in_the_same_batch_is_rejected() {
             timestamps: Default::default(),
 
             provider_identity: None,
+            is_synthetic: false,
         }))
         .expect("snapshot accepted");
     ingester
@@ -1362,6 +1386,7 @@ fn intent_from_an_older_event_in_the_same_batch_is_rejected() {
             is_snapshot: false,
             source_venue: Some(VenueId::BINANCE),
             timestamps: Default::default(),
+            is_synthetic: false,
         }))
         .expect("delta accepted");
     drop(ingester);
@@ -1393,6 +1418,7 @@ fn market_consumers_rotate_without_exceeding_the_global_tick_budget() {
             timestamps: Default::default(),
 
             provider_identity: None,
+            is_synthetic: false,
         })
     };
     first
@@ -1413,6 +1439,7 @@ fn market_consumers_rotate_without_exceeding_the_global_tick_budget() {
             is_snapshot: false,
             source_venue: Some(VenueId::BINANCE),
             timestamps: Default::default(),
+            is_synthetic: false,
         }))
         .unwrap();
     second

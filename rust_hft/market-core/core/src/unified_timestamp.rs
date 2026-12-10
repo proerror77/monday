@@ -69,6 +69,9 @@ impl LocalReceiveTimestamp {
 pub struct MarketDataTimestamps {
     pub exchange_event: Option<ExchangeEventTimestamp>,
     pub exchange_trade: Option<ExchangeTradeTimestamp>,
+    /// Venue publish / envelope timestamp (e.g. Bybit `ts`, Binance `E`) in Unix microseconds.
+    #[serde(default)]
+    pub exchange_publish: Option<ExchangeEventTimestamp>,
     pub local_receive: Option<LocalReceiveTimestamp>,
 }
 
@@ -77,6 +80,7 @@ impl MarketDataTimestamps {
         Self {
             exchange_event: None,
             exchange_trade: None,
+            exchange_publish: None,
             local_receive: Some(local_receive),
         }
     }
