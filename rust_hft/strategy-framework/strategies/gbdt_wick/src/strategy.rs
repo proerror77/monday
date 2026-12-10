@@ -1689,6 +1689,7 @@ mod tests {
                 exchange_trade: None,
                 local_receive: local_recv_ms
                     .map(|ms| hft_core::LocalReceiveTimestamp::new((ms as u64) * 1000)),
+                exchange_publish: None,
             },
         })
     }

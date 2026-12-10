@@ -46,6 +46,7 @@ fn queued_price_protection_reloads_market_identity_and_freshness() {
             )),
 
             provider_identity: None,
+            is_synthetic: false,
         });
         MarketView {
             orderbooks: [(

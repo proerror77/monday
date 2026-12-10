@@ -733,6 +733,7 @@ mod tests {
             timestamps: Default::default(),
 
             provider_identity: None,
+            is_synthetic: false,
         };
 
         // 攝取事件
@@ -769,6 +770,7 @@ mod tests {
             timestamps: Default::default(),
 
             provider_identity: None,
+            is_synthetic: false,
         };
 
         // 應該被拒絕但不返回錯誤
@@ -797,6 +799,7 @@ mod tests {
             source_venue: None,
             timestamps: Default::default(),
             provider_identity: None,
+            is_synthetic: false,
         };
 
         assert!(ingester
@@ -826,8 +829,10 @@ mod tests {
                 exchange_event: Some(ExchangeEventTimestamp::new(900)),
                 exchange_trade: None,
                 local_receive: Some(LocalReceiveTimestamp::new(1_000)),
+                exchange_publish: None,
             },
             provider_identity: None,
+            is_synthetic: false,
         };
 
         assert!(ingester.ingest(MarketEvent::Snapshot(snapshot)).is_ok());
@@ -855,6 +860,7 @@ mod tests {
                 timestamps,
 
                 provider_identity: None,
+                is_synthetic: false,
             })
         };
         let (mut ingester, _consumer) = EventIngester::new(IngestionConfig::default());
@@ -864,6 +870,7 @@ mod tests {
                 exchange_event: None,
                 exchange_trade: Some(ExchangeTradeTimestamp::new(900)),
                 local_receive: Some(LocalReceiveTimestamp::new(1_000)),
+                exchange_publish: None,
             }))
             .unwrap();
         assert_eq!(ingester.metrics().recent_latency_micros, None);
@@ -873,6 +880,7 @@ mod tests {
                 exchange_event: Some(ExchangeEventTimestamp::new(900)),
                 exchange_trade: None,
                 local_receive: Some(LocalReceiveTimestamp::new(1_000)),
+                exchange_publish: None,
             }))
             .unwrap();
         assert_eq!(ingester.metrics().recent_latency_micros, Some(100));
@@ -884,6 +892,7 @@ mod tests {
                 exchange_event: Some(ExchangeEventTimestamp::new(1_100)),
                 exchange_trade: None,
                 local_receive: Some(LocalReceiveTimestamp::new(1_000)),
+                exchange_publish: None,
             }))
             .unwrap();
         assert_eq!(ingester.metrics().recent_latency_micros, None);
@@ -906,9 +915,11 @@ mod tests {
                 exchange_event: Some(ExchangeEventTimestamp::new(900)),
                 exchange_trade: None,
                 local_receive: Some(LocalReceiveTimestamp::new(1_000)),
+                exchange_publish: None,
             },
 
             provider_identity: None,
+            is_synthetic: false,
         });
 
         ingester.ingest(event).unwrap();
@@ -937,6 +948,7 @@ mod tests {
                 timestamps: Default::default(),
 
                 provider_identity: None,
+                is_synthetic: false,
             })
         };
         for sequence in 1..=3 {
@@ -988,6 +1000,7 @@ mod tests {
                 timestamps: Default::default(),
 
                 provider_identity: None,
+                is_synthetic: false,
             }))
             .await
             .unwrap();
@@ -1023,6 +1036,7 @@ mod tests {
                 timestamps: Default::default(),
 
                 provider_identity: None,
+                is_synthetic: false,
             }),
             tracker,
             previous_sequence: None,
@@ -1072,6 +1086,7 @@ mod tests {
                 source_venue: None,
                 timestamps: Default::default(),
                 provider_identity: None,
+                is_synthetic: false,
             })
         };
 

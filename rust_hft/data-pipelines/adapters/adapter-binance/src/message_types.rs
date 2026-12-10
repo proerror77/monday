@@ -19,6 +19,8 @@ pub struct DepthUpdate {
     pub _event_type: String, // "depthUpdate"
     #[serde(rename = "E")]
     pub event_time: u64, // Event time
+    #[serde(rename = "T", default)]
+    pub transaction_time: Option<u64>, // USD-M transaction time
     #[serde(rename = "s")]
     pub symbol: String, // Symbol
     #[serde(rename = "U")]
@@ -154,4 +156,8 @@ pub struct BookTickerEvent {
     pub best_ask_price: String,
     #[serde(rename = "A")]
     pub best_ask_qty: String,
+    #[serde(rename = "T", default)]
+    pub transaction_time: Option<u64>,
+    #[serde(rename = "E", default)]
+    pub event_time: Option<u64>,
 }

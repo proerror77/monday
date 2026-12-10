@@ -202,6 +202,7 @@ fn snapshot_from_levels(
         timestamps: Default::default(),
 
         provider_identity: None,
+        is_synthetic: false,
     })
 }
 

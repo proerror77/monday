@@ -1460,6 +1460,7 @@ mod tests {
                 timestamps: Default::default(),
 
                 provider_identity: None,
+                is_synthetic: false,
             };
             let mut topn = TopNSnapshot::new(Symbol::new(*symbol), 1);
             topn.update_from_snapshot(&snapshot);
@@ -2622,6 +2623,7 @@ mod tests {
                         hft_core::LocalReceiveTimestamp::new(NOW_US),
                     ),
                     provider_identity: None,
+                    is_synthetic: false,
                 };
                 let mut topn = TopNSnapshot::new(Symbol::new(sym), 1);
                 topn.update_from_snapshot(&snapshot);
@@ -2751,6 +2753,7 @@ mod tests {
                         hft_core::LocalReceiveTimestamp::new(NOW_US),
                     ),
                     provider_identity: None,
+                    is_synthetic: false,
                 };
                 let mut topn = TopNSnapshot::new(Symbol::new(sym), 1);
                 topn.update_from_snapshot(&snapshot);

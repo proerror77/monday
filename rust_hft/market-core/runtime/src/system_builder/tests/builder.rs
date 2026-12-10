@@ -89,6 +89,7 @@ fn frozen_model_factory_uses_the_native_clocked_strategy_actor() {
                 timestamps: Default::default(),
 
                 provider_identity: None,
+                is_synthetic: false,
             }),
             &account
         )
@@ -127,6 +128,7 @@ async fn simulated_execution_reads_the_builders_canonical_book() {
                 timestamps: MarketDataTimestamps::local_only(LocalReceiveTimestamp::new(now)),
 
                 provider_identity: None,
+                is_synthetic: false,
             }))
             .unwrap();
         engine.tick().unwrap();
@@ -230,6 +232,7 @@ fn builder_writes_verified_execution_limits_into_engine() {
             ),
 
             provider_identity: None,
+            is_synthetic: false,
         }))
         .unwrap();
     engine.tick().unwrap();

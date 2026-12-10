@@ -88,6 +88,7 @@ fn snapshot(sequence: u64, timestamp: u64) -> MarketEvent {
         timestamps: Default::default(),
 
         provider_identity: None,
+        is_synthetic: false,
     })
 }
 

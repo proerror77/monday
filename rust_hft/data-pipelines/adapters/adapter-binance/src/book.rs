@@ -205,6 +205,7 @@ impl BinanceBook {
             source_venue,
             timestamps,
             provider_identity: None,
+            is_synthetic: false,
         }
     }
 

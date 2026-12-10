@@ -77,8 +77,10 @@ fn snapshot_event(sym: &str, bid: Decimal, ask: Decimal, seq: u64, ts_us: u64) -
             exchange_event: Some(hft_core::ExchangeEventTimestamp::new(ts_us)),
             exchange_trade: None,
             local_receive: Some(hft_core::LocalReceiveTimestamp::new(ts_us)),
+            exchange_publish: None,
         },
         provider_identity: None,
+        is_synthetic: false,
     })
 }
 
@@ -110,6 +112,7 @@ fn bar_event(
             exchange_event: Some(hft_core::ExchangeEventTimestamp::new(close_us)),
             exchange_trade: None,
             local_receive: Some(hft_core::LocalReceiveTimestamp::new(local_recv_us)),
+            exchange_publish: None,
         },
     })
 }
@@ -127,6 +130,7 @@ fn trade_event(sym: &str, px: Decimal, ts_us: u64, id: &str) -> Trade {
             exchange_event: Some(hft_core::ExchangeEventTimestamp::new(ts_us)),
             exchange_trade: Some(hft_core::ExchangeTradeTimestamp::new(ts_us)),
             local_receive: Some(hft_core::LocalReceiveTimestamp::new(ts_us)),
+            exchange_publish: None,
         },
         aggregate: None,
     }
@@ -1444,6 +1448,7 @@ async fn power_prob_partial_fill_and_burst_delayed_sl_ioc_full_e2e() {
             exchange_event: Some(hft_core::ExchangeEventTimestamp::new(ts_us)),
             exchange_trade: Some(hft_core::ExchangeTradeTimestamp::new(ts_us)),
             local_receive: Some(hft_core::LocalReceiveTimestamp::new(ts_us)),
+            exchange_publish: None,
         },
         aggregate: None,
     };

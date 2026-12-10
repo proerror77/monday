@@ -258,6 +258,7 @@ fn orderbook_data_ref_to_snapshot(
         timestamps: Default::default(),
 
         provider_identity: None,
+        is_synthetic: false,
     })
 }
 
@@ -521,6 +522,7 @@ impl BitgetMarketStream {
             timestamps: Default::default(),
 
             provider_identity: None,
+            is_synthetic: false,
         })
     }
 
@@ -1380,6 +1382,7 @@ impl BitgetMessageHandler {
             timestamps: Default::default(),
 
             provider_identity: None,
+            is_synthetic: false,
         })
     }
 
@@ -1588,6 +1591,7 @@ impl OrderBookState {
             timestamps: Default::default(),
 
             provider_identity: None,
+            is_synthetic: false,
         })
     }
 }

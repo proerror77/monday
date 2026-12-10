@@ -10,6 +10,7 @@ pub mod displayed_liquidity;
 pub mod error;
 pub mod fixed_point;
 pub mod latency;
+pub mod signal_value;
 pub mod tick_lot;
 pub mod types;
 pub mod unified_timestamp;
@@ -28,6 +29,7 @@ pub use latency::{
     monotonic_micros, now_micros, LatencyCaptureBoundary, LatencyMeasurement, LatencyStage,
     LatencyStats, LatencyTracker, MicrosTimestamp,
 };
+pub use signal_value::SignalValue;
 pub use tick_lot::{
     tick_lot_product_i128, DecimalStep, InstrumentPrecision, LotQty, LotSize, PrecisionError,
     RoundingMode, TickPrice, TickSize, MAX_STEP_SCALE,

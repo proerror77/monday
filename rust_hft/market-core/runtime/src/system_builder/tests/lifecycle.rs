@@ -373,6 +373,7 @@ async fn engine_event_loop_renotifies_on_try_lock_contention_and_drains_full_bat
                 source_venue: Some(VenueId::BINANCE),
                 timestamps: Default::default(),
                 provider_identity: None,
+                is_synthetic: false,
             }))
             .expect("ingest succeeds");
     }

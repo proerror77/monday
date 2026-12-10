@@ -9,7 +9,10 @@ use std::sync::atomic::Ordering;
 use tracing::{debug, info, warn};
 
 impl Engine {
-    pub(crate) fn execution_event_timestamp(event: &ExecutionEvent) -> Timestamp {
+    pub(crate) fn execution_event_timestamp_or(
+        event: &ExecutionEvent,
+        fallback_ts_us: Timestamp,
+    ) -> Timestamp {
         match event {
             ExecutionEvent::OrderNew { timestamp, .. }
             | ExecutionEvent::OrderAck { timestamp, .. }
@@ -22,7 +25,7 @@ impl Engine {
             | ExecutionEvent::OrderModified { timestamp, .. }
             | ExecutionEvent::BalanceUpdate { timestamp, .. } => *timestamp,
             ExecutionEvent::OrderLifecycleTiming { observed_at, .. } => *observed_at,
-            _ => now_micros(),
+            _ => fallback_ts_us,
         }
     }
 
@@ -42,6 +45,7 @@ impl Engine {
     }
 
     /// 處理單個執行事件
+    #[cfg(test)]
     pub(crate) fn handle_execution_event(
         &mut self,
         event: &ExecutionEvent,
@@ -56,6 +60,19 @@ impl Engine {
         &mut self,
         event: &ExecutionEvent,
         origin: execution_queues::ExecutionReportOrigin,
+    ) -> Result<(), HftError> {
+        let fallback_ts = self
+            .replay_cancel_sink
+            .as_ref()
+            .map_or_else(now_micros, |(ts, _)| *ts);
+        self.handle_execution_report_at(event, origin, fallback_ts)
+    }
+
+    pub(crate) fn handle_execution_report_at(
+        &mut self,
+        event: &ExecutionEvent,
+        origin: execution_queues::ExecutionReportOrigin,
+        fallback_ts_us: Timestamp,
     ) -> Result<(), HftError> {
         let admitted_inflight = matches!(
             event,
@@ -517,7 +534,7 @@ impl Engine {
             let _ = self.broadcasters.exec_event_tx.send(event.clone());
         }
 
-        let event_ts = Self::execution_event_timestamp(event);
+        let event_ts = Self::execution_event_timestamp_or(event, fallback_ts_us);
         let notify_account_update = matches!(
             event,
             ExecutionEvent::Fill { .. }
@@ -561,34 +578,13 @@ impl Engine {
         }
 
         if let Some(completed_event) = completed_event {
-            self.handle_execution_event(&completed_event)?;
+            self.handle_execution_report_at(
+                &completed_event,
+                execution_queues::ExecutionReportOrigin::PrivateOrUnknown,
+                fallback_ts_us,
+            )?;
         }
 
         Ok(())
-    }
-
-    pub(crate) fn apply_submit_reject_escalation(
-        &mut self,
-        outcome: ports::RejectEscalationOutcome,
-        reason: &str,
-    ) {
-        if outcome.activated_expected_cooldown {
-            self.telemetry
-                .counters
-                .expected_reject_cooldowns
-                .fetch_add(1, Ordering::Relaxed);
-        }
-        if outcome.trigger_fatal_halt {
-            self.telemetry
-                .counters
-                .fatal_reject_halts
-                .fetch_add(1, Ordering::Relaxed);
-            warn!(
-                reason,
-                "fatal submit-reject escalation triggered protective cancel-all and Paused mode"
-            );
-            let _ = self.cancel_open_orders_for_reject_halt(reason);
-            self.pause_trading();
-        }
     }
 }

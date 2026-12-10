@@ -451,6 +451,7 @@ impl AggregationEngine {
                         source_venue: Some(venue),
                         timestamps: update.timestamps,
                         provider_identity: None,
+                        is_synthetic: update.is_synthetic,
                     };
                     self.process_market_event_into(MarketEvent::Snapshot(snapshot), output_events);
                     return;

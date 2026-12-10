@@ -888,8 +888,10 @@ async fn simulated_trade_through_post_only_rejects_after_order_new_trigger_expec
                 exchange_event: Some(hft_core::ExchangeEventTimestamp::new(t0)),
                 exchange_trade: None,
                 local_receive: Some(hft_core::LocalReceiveTimestamp::new(t0)),
+                exchange_publish: None,
             },
             provider_identity: None,
+            is_synthetic: false,
         }))
         .unwrap();
     engine.tick().unwrap();

@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod precision;
+mod wire_decoder;
 
 pub use adapters_common::kline_warmup::{
     filter_dedup_kline_bar, merge_and_dedup_warmup_bars, plan_rest_kline_pagination_end_ms,
@@ -12,8 +13,8 @@ use async_trait::async_trait;
 use bytes::BytesMut;
 use futures::StreamExt;
 use hft_core::{
-    ExchangeEventTimestamp, HftError, HftResult, LatencyStage, LatencyTracker,
-    MarketDataTimestamps, Price, Quantity, Symbol, VenueId,
+    ExchangeEventTimestamp, ExchangeTradeTimestamp, HftError, HftResult, LatencyStage,
+    LatencyTracker, MarketDataTimestamps, Price, Quantity, Symbol, Timestamp, VenueId,
 };
 use integration::ws::{WsClient, WsClientConfig};
 use ports::{
@@ -29,6 +30,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::{mpsc, watch, Semaphore};
 use tracing::{error, info, warn};
+pub use wire_decoder::{parse_bybit_ws_message_with_recv_ts, BybitWireDecoder};
 
 const DEFAULT_EVENT_QUEUE_CAPACITY: usize = 4096;
 const BYBIT_MAX_SUBSCRIPTION_ARGS: usize = 10;
@@ -72,8 +74,13 @@ fn convert_received_message(
     venue_id: VenueId,
     received_at_unix_us: Option<u64>,
 ) -> HftResult<Vec<MarketEvent>> {
-    let mut events =
-        convert_message_with_options(message, last_update_ids, fast_bbo_enabled, venue_id)?;
+    let mut events = convert_message_with_options_and_fallback(
+        message,
+        last_update_ids,
+        fast_bbo_enabled,
+        venue_id,
+        received_at_unix_us,
+    )?;
     for event in &mut events {
         stamp_local_receive(event, received_at_unix_us);
     }
@@ -346,6 +353,8 @@ struct BybitWsMsg {
     #[serde(rename = "type")]
     ty: Option<String>,
     ts: Option<u64>,
+    #[serde(default)]
+    cts: Option<u64>,
     data: Option<serde_json::Value>,
     success: Option<bool>,
     ret_msg: Option<String>,
@@ -511,6 +520,7 @@ pub fn parse_rest_kline_page(
             timestamps: MarketDataTimestamps {
                 exchange_event: Some(ExchangeEventTimestamp::new(close_time_us)),
                 exchange_trade: None,
+                exchange_publish: None,
                 local_receive: None,
             },
         });
@@ -696,11 +706,28 @@ fn convert_levels(levels: Vec<[String; 2]>) -> HftResult<Vec<BookLevel>> {
         .collect()
 }
 
+#[cfg(test)]
 fn convert_message_with_options(
     message: BybitWsMsg,
     last_update_ids: &mut HashMap<String, BybitL2TopicSequence>,
     fast_bbo_enabled: bool,
     venue_id: VenueId,
+) -> HftResult<Vec<MarketEvent>> {
+    convert_message_with_options_and_fallback(
+        message,
+        last_update_ids,
+        fast_bbo_enabled,
+        venue_id,
+        None,
+    )
+}
+
+fn convert_message_with_options_and_fallback(
+    message: BybitWsMsg,
+    last_update_ids: &mut HashMap<String, BybitL2TopicSequence>,
+    fast_bbo_enabled: bool,
+    venue_id: VenueId,
+    fallback_ts_us: Option<Timestamp>,
 ) -> HftResult<Vec<MarketEvent>> {
     if message.success == Some(false) {
         return Err(HftError::Config(format!(
@@ -720,15 +747,20 @@ fn convert_message_with_options(
         let data: OrderBookData = serde_json::from_value(data)
             .map_err(|error| HftError::Serialization(error.to_string()))?;
         let symbol = Symbol::from(data.s.clone());
-        let raw_exchange_ms = data.cts.or(message.ts);
+        let raw_exchange_ms = message.cts.or(data.cts).or(message.ts);
         let timestamp = raw_exchange_ms
-            .unwrap_or_else(|| hft_core::now_micros() / 1000)
-            .saturating_mul(1000);
+            .map(|ms| ms.saturating_mul(1000))
+            .or(fallback_ts_us)
+            .unwrap_or_else(hft_core::now_micros);
         let exchange_event =
             raw_exchange_ms.map(|ms| ExchangeEventTimestamp::new(ms.saturating_mul(1000)));
+        let exchange_publish = message
+            .ts
+            .map(|ms| ExchangeEventTimestamp::new(ms.saturating_mul(1000)));
         let timestamps = MarketDataTimestamps {
             exchange_event,
             exchange_trade: None,
+            exchange_publish,
             local_receive: None,
         };
         let cross_sequence = data.seq.unwrap_or(data.u);
@@ -805,8 +837,8 @@ fn convert_message_with_options(
                 sequence: emitted_sequence,
                 source_venue: Some(venue_id),
                 timestamps,
-
                 provider_identity: None,
+                is_synthetic: false,
             })])
         } else {
             Ok(vec![MarketEvent::Update(BookUpdate {
@@ -819,11 +851,15 @@ fn convert_message_with_options(
                 is_snapshot: false,
                 source_venue: Some(venue_id),
                 timestamps,
+                is_synthetic: false,
             })])
         }
     } else if topic.starts_with("publicTrade.") {
         let trades: Vec<PublicTradeData> = serde_json::from_value(data)
             .map_err(|error| HftError::Serialization(error.to_string()))?;
+        let exchange_publish = message
+            .ts
+            .map(|ms| ExchangeEventTimestamp::new(ms.saturating_mul(1000)));
         let mut events = Vec::with_capacity(trades.len());
         for trade in trades {
             let price = parse_decimal_field("trade price", &trade.p)?;
@@ -838,9 +874,16 @@ fn convert_message_with_options(
                 );
                 continue;
             }
+            let trade_event_ms = if trade.timestamp > 0 {
+                Some(trade.timestamp)
+            } else {
+                message.ts
+            };
+            let trade_event_us = trade_event_ms.map(|ms| ms.saturating_mul(1000));
+            let trade_ts_us = (trade.timestamp > 0).then(|| trade.timestamp.saturating_mul(1000));
             events.push(MarketEvent::Trade(Trade {
                 symbol: Symbol::from(trade.s),
-                timestamp: trade.timestamp.saturating_mul(1000),
+                timestamp: trade_event_us.or(fallback_ts_us).unwrap_or(0),
                 price: Price(price),
                 quantity: Quantity(quantity),
                 side: if trade.side.eq_ignore_ascii_case("Buy") {
@@ -850,7 +893,12 @@ fn convert_message_with_options(
                 },
                 trade_id: trade.i,
                 source_venue: Some(venue_id),
-                timestamps: Default::default(),
+                timestamps: MarketDataTimestamps {
+                    exchange_event: trade_event_us.map(ExchangeEventTimestamp::new),
+                    exchange_trade: trade_ts_us.map(ExchangeTradeTimestamp::new),
+                    exchange_publish,
+                    local_receive: None,
+                },
                 aggregate: None,
             }));
         }
@@ -899,6 +947,9 @@ fn convert_message_with_options(
                 timestamps: MarketDataTimestamps {
                     exchange_event: Some(ExchangeEventTimestamp::new(exchange_event_us)),
                     exchange_trade: None,
+                    exchange_publish: message
+                        .ts
+                        .map(|ms| ExchangeEventTimestamp::new(ms.saturating_mul(1000))),
                     local_receive: None,
                 },
             }));

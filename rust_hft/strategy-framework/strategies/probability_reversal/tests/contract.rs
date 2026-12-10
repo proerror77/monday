@@ -195,6 +195,7 @@ fn quote(token: &str, ask: i64, time: u64, sequence: u64) -> MarketEvent {
             market: "condition-1".into(),
             book_hash: None,
         }),
+        is_synthetic: false,
     })
 }
 
@@ -443,6 +444,7 @@ fn authoritative_partial_position_remains_until_full_close_and_exit_is_bounded()
         is_snapshot: false,
         source_venue: Some(VenueId::POLYMARKET),
         timestamps: MarketDataTimestamps::local_only(LocalReceiveTimestamp::new(297_050_000)),
+        is_synthetic: false,
     });
     let l2_ctx = StrategyContext {
         account: &ledger.account,
@@ -455,6 +457,7 @@ fn authoritative_partial_position_remains_until_full_close_and_exit_is_bounded()
             bid_quantities: &bid_quantities,
             ask_prices: &ask_prices,
             ask_quantities: &ask_quantities,
+            is_synthetic: false,
         }),
         ledger: Some(&ledger),
     };

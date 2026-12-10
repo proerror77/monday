@@ -255,6 +255,7 @@ fn arrival_quote_binds_ioc_to_the_sequenced_venue_without_replacing_its_limit() 
         bid_quantities: &[],
         ask_prices: &ask_prices,
         ask_quantities: &[],
+        is_synthetic: false,
     };
     let arrival = Engine::capture_arrival_price(&mut intent, Some(book));
 

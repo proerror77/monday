@@ -73,6 +73,7 @@ impl MessageConverter {
             source_venue: Some(source_venue),
             timestamps: MarketDataTimestamps::default(),
             provider_identity: None,
+            is_synthetic: false,
         })
     }
 
@@ -84,7 +85,11 @@ impl MessageConverter {
         let symbol = Symbol::from(update.symbol);
         let bids = Self::convert_price_levels(&update.bids)?;
         let asks = Self::convert_price_levels(&update.asks)?;
-        let exchange_event_time_us = Self::millis_to_micros(update.event_time, "E")?;
+        let exchange_publish_time_us = Self::millis_to_micros(update.event_time, "E")?;
+        let exchange_event_time_us = match update.transaction_time {
+            Some(tx_ms) => Self::millis_to_micros(tx_ms, "T")?,
+            None => exchange_publish_time_us,
+        };
 
         Ok(BookUpdate {
             symbol,
@@ -99,8 +104,10 @@ impl MessageConverter {
             timestamps: MarketDataTimestamps {
                 exchange_event: Some(ExchangeEventTimestamp::new(exchange_event_time_us)),
                 exchange_trade: None,
+                exchange_publish: Some(ExchangeEventTimestamp::new(exchange_publish_time_us)),
                 local_receive: None,
             },
+            is_synthetic: false,
         })
     }
 
@@ -114,7 +121,7 @@ impl MessageConverter {
                 "Binance trade price and quantity must be positive".to_string(),
             ));
         }
-        let exchange_event_time_us = Self::millis_to_micros(trade.event_time, "E")?;
+        let exchange_publish_time_us = Self::millis_to_micros(trade.event_time, "E")?;
         let exchange_trade_time_us = Self::millis_to_micros(trade.trade_time, "T")?;
 
         // Binance 用 is_buyer_maker 判斷方向
@@ -136,8 +143,9 @@ impl MessageConverter {
             trade_id: trade.trade_id.to_string(),
             source_venue: Some(source_venue),
             timestamps: MarketDataTimestamps {
-                exchange_event: Some(ExchangeEventTimestamp::new(exchange_event_time_us)),
+                exchange_event: Some(ExchangeEventTimestamp::new(exchange_trade_time_us)),
                 exchange_trade: Some(ExchangeTradeTimestamp::new(exchange_trade_time_us)),
+                exchange_publish: Some(ExchangeEventTimestamp::new(exchange_publish_time_us)),
                 local_receive: None,
             },
             aggregate: None,
@@ -190,6 +198,7 @@ impl MessageConverter {
             timestamps: MarketDataTimestamps {
                 exchange_event: Some(ExchangeEventTimestamp::new(exchange_event_time_us)),
                 exchange_trade: None,
+                exchange_publish: Some(ExchangeEventTimestamp::new(exchange_event_time_us)),
                 local_receive: None,
             },
         }))
@@ -224,7 +233,7 @@ impl MessageConverter {
                 "Binance aggregate trade price and quantity must be positive".to_string(),
             ));
         }
-        let exchange_event_time_us = Self::millis_to_micros(trade.event_time, "E")?;
+        let exchange_publish_time_us = Self::millis_to_micros(trade.event_time, "E")?;
         let exchange_trade_time_us = Self::millis_to_micros(trade.trade_time, "T")?;
         let side = if trade.is_buyer_maker {
             Side::Sell
@@ -243,8 +252,9 @@ impl MessageConverter {
             trade_id: trade.aggregate_trade_id.to_string(),
             source_venue: Some(source_venue),
             timestamps: MarketDataTimestamps {
-                exchange_event: Some(ExchangeEventTimestamp::new(exchange_event_time_us)),
+                exchange_event: Some(ExchangeEventTimestamp::new(exchange_trade_time_us)),
                 exchange_trade: Some(ExchangeTradeTimestamp::new(exchange_trade_time_us)),
+                exchange_publish: Some(ExchangeEventTimestamp::new(exchange_publish_time_us)),
                 local_receive: None,
             },
             aggregate: Some(AggregateTradeMetadata {
@@ -356,6 +366,14 @@ impl MessageConverter {
         bytes: &mut [u8],
         source_venue: VenueId,
     ) -> HftResult<Option<ParsedMarketEvent>> {
+        Self::parse_stream_message_bytes_with_metadata_and_fallback(bytes, source_venue, None)
+    }
+
+    pub(crate) fn parse_stream_message_bytes_with_metadata_and_fallback(
+        bytes: &mut [u8],
+        source_venue: VenueId,
+        fallback_ts_us: Option<Timestamp>,
+    ) -> HftResult<Option<ParsedMarketEvent>> {
         const BOOK_TICKER_MARKER: &[u8] = b"@bookTicker";
         if bytes
             .windows(BOOK_TICKER_MARKER.len())
@@ -363,13 +381,17 @@ impl MessageConverter {
         {
             let envelope: BookTickerStreamMessage = serde_json::from_slice(bytes)
                 .map_err(|error| HftError::Serialization(error.to_string()))?;
-            return Self::convert_book_ticker_event(envelope.data, source_venue)
-                .map(MarketEvent::Quote)
-                .map(|event| ParsedMarketEvent {
-                    event,
-                    previous_update_id: None,
-                })
-                .map(Some);
+            return Self::convert_book_ticker_event_with_fallback(
+                envelope.data,
+                source_venue,
+                fallback_ts_us,
+            )
+            .map(MarketEvent::Quote)
+            .map(|event| ParsedMarketEvent {
+                event,
+                previous_update_id: None,
+            })
+            .map(Some);
         }
         let stream_msg = Self::parse_bytes::<StreamMessage>(bytes)?;
         if stream_msg.stream.contains("@depth") {
@@ -383,7 +405,13 @@ impl MessageConverter {
                     .map(Some);
             }
         }
-        Self::process_stream_data(&stream_msg.stream, &stream_msg.data, source_venue).map(|event| {
+        Self::process_stream_data_with_fallback(
+            &stream_msg.stream,
+            &stream_msg.data,
+            source_venue,
+            fallback_ts_us,
+        )
+        .map(|event| {
             event.map(|event| ParsedMarketEvent {
                 event,
                 previous_update_id: None,
@@ -405,6 +433,15 @@ impl MessageConverter {
         data: &Value,
         source_venue: VenueId,
     ) -> HftResult<Option<MarketEvent>> {
+        Self::process_stream_data_with_fallback(stream, data, source_venue, None)
+    }
+
+    fn process_stream_data_with_fallback(
+        stream: &str,
+        data: &Value,
+        source_venue: VenueId,
+        fallback_ts_us: Option<Timestamp>,
+    ) -> HftResult<Option<MarketEvent>> {
         if stream == "!serverShutdown" {
             return Err(HftError::Network(
                 "Binance announced WebSocket server shutdown; reconnect immediately".to_string(),
@@ -425,7 +462,7 @@ impl MessageConverter {
                 return Self::convert_depth_snapshot(
                     Symbol::from(symbol),
                     snapshot,
-                    now_micros(),
+                    fallback_ts_us.unwrap_or_else(now_micros),
                     source_venue,
                 )
                 .map(MarketEvent::Snapshot)
@@ -461,7 +498,11 @@ impl MessageConverter {
             }
         } else if stream.contains("bookTicker") {
             if let Ok(bt) = Self::parse_value::<BookTickerEvent>(data.clone()) {
-                let quote = Self::convert_book_ticker_event(bt, source_venue)?;
+                let quote = Self::convert_book_ticker_event_with_fallback(
+                    bt,
+                    source_venue,
+                    fallback_ts_us,
+                )?;
                 return Ok(Some(MarketEvent::Quote(quote)));
             }
         } else if stream.contains("@kline") {
@@ -558,6 +599,14 @@ impl MessageConverter {
         bt: BookTickerEvent,
         source_venue: VenueId,
     ) -> HftResult<TopOfBook> {
+        Self::convert_book_ticker_event_with_fallback(bt, source_venue, None)
+    }
+
+    pub(crate) fn convert_book_ticker_event_with_fallback(
+        bt: BookTickerEvent,
+        source_venue: VenueId,
+        fallback_ts_us: Option<Timestamp>,
+    ) -> HftResult<TopOfBook> {
         let symbol = Symbol::from(bt.symbol);
         let bid = Self::convert_book_ticker_level("bid", bt.best_bid_price, bt.best_bid_qty)?;
         let ask = Self::convert_book_ticker_level("ask", bt.best_ask_price, bt.best_ask_qty)?;
@@ -567,15 +616,34 @@ impl MessageConverter {
                 symbol.as_str()
             )));
         }
+        let exchange_publish = bt
+            .event_time
+            .map(|ms| Self::millis_to_micros(ms, "E"))
+            .transpose()?
+            .map(ExchangeEventTimestamp::new);
+        let exchange_event = bt
+            .transaction_time
+            .or(bt.event_time)
+            .map(|ms| Self::millis_to_micros(ms, "T"))
+            .transpose()?
+            .map(ExchangeEventTimestamp::new);
+        let timestamp = exchange_event
+            .map(ExchangeEventTimestamp::as_micros)
+            .or(fallback_ts_us)
+            .unwrap_or_else(now_micros);
         Ok(TopOfBook {
             symbol,
-            // Spot bookTicker has no exchange timestamp; stamp the frame at the adapter boundary.
-            timestamp: now_micros(),
+            timestamp,
             sequence: bt.update_id,
             bid,
             ask,
             source_venue: Some(source_venue),
-            timestamps: MarketDataTimestamps::default(),
+            timestamps: MarketDataTimestamps {
+                exchange_event,
+                exchange_trade: None,
+                exchange_publish,
+                local_receive: None,
+            },
         })
     }
 
@@ -598,6 +666,7 @@ impl MessageConverter {
                 source_venue: update.source_venue,
                 timestamps: update.timestamps,
                 provider_identity: None,
+                is_synthetic: false,
             }));
         }
         Ok(MarketEvent::Update(update))
@@ -634,6 +703,7 @@ mod tests {
         let update = DepthUpdate {
             _event_type: "depthUpdate".to_string(),
             event_time: 123456789,
+            transaction_time: None,
             symbol: "BTCUSDT".to_string(),
             first_update_id: 100,
             final_update_id: 101,
@@ -709,6 +779,13 @@ mod tests {
                 .timestamps
                 .exchange_event
                 .map(|timestamp| timestamp.as_micros()),
+            Some(123456789 * 1000)
+        );
+        assert_eq!(
+            trade
+                .timestamps
+                .exchange_publish
+                .map(|timestamp| timestamp.as_micros()),
             Some(123456790 * 1000)
         );
         assert_eq!(
@@ -742,6 +819,7 @@ mod tests {
         let update = DepthUpdate {
             _event_type: "depthUpdate".to_string(),
             event_time: u64::MAX,
+            transaction_time: None,
             symbol: "BTCUSDT".to_string(),
             first_update_id: 100,
             final_update_id: 101,
@@ -856,6 +934,8 @@ mod tests {
             best_bid_qty: "31.21".to_string(),
             best_ask_price: "25.3652".to_string(),
             best_ask_qty: "40.66".to_string(),
+            transaction_time: None,
+            event_time: None,
         };
 
         assert!(matches!(
@@ -1025,6 +1105,7 @@ mod tests {
         let zero_price = DepthUpdate {
             _event_type: "depthUpdate".to_string(),
             event_time: 123456789,
+            transaction_time: None,
             symbol: "BTCUSDT".to_string(),
             first_update_id: 100,
             final_update_id: 101,
@@ -1037,6 +1118,7 @@ mod tests {
         let neg_qty = DepthUpdate {
             _event_type: "depthUpdate".to_string(),
             event_time: 123456789,
+            transaction_time: None,
             symbol: "BTCUSDT".to_string(),
             first_update_id: 100,
             final_update_id: 101,

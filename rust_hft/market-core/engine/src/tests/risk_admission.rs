@@ -478,8 +478,10 @@ fn paused_trading_mode_blocks_opening_entries_but_allows_verified_reduce_only_ex
                     exchange_event: Some(hft_core::ExchangeEventTimestamp::new(snap_now_us)),
                     exchange_trade: None,
                     local_receive: Some(hft_core::LocalReceiveTimestamp::new(snap_now_us)),
+                    exchange_publish: None,
                 },
                 provider_identity: None,
+                is_synthetic: false,
             }))
             .unwrap();
     }
@@ -514,6 +516,7 @@ fn paused_trading_mode_blocks_opening_entries_but_allows_verified_reduce_only_ex
             source_venue: Some(VenueId::BYBIT_LINEAR),
             timestamps: Default::default(),
             provider_identity: None,
+            is_synthetic: false,
         }))
         .unwrap();
     engine.tick().unwrap();

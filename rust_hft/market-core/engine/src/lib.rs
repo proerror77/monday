@@ -13,6 +13,8 @@ pub mod dataflow;
 mod engine_dispatch;
 mod engine_execution;
 mod engine_order_lifecycle;
+mod engine_replay;
+mod engine_replay_dispatch;
 mod engine_setup;
 mod engine_state;
 mod engine_submit;
@@ -55,6 +57,7 @@ pub use account_ledger::{
 };
 pub use adapter_bridge::{AdapterBridge, AdapterBridgeConfig};
 pub use dataflow::{BackpressurePolicy, BackpressureStatus, FlipPolicy};
+pub use engine_replay::DeterministicPacketOutput;
 pub use execution_control::{ExecutionControlHandle, RuntimeReconciliationReport};
 pub use execution_queues::{
     create_execution_queues, ExecutionQueueConfig, LifecycleIntentSubmitError, WorkerQueues,
@@ -141,6 +144,8 @@ pub struct EngineConfig {
     pub feed_validity: FeedValidityConfig,
 }
 
+// Kept inline to avoid per-event heap allocation on the engine dispatch hot path.
+#[allow(clippy::large_enum_variant)]
 enum PendingStrategyInput {
     Market(ports::MarketEvent),
     Clock(Timestamp),
@@ -261,6 +266,10 @@ pub struct Engine {
     intent_max_slippage_bps: Option<i32>,
     intent_max_order_notional: Option<rust_decimal::Decimal>,
     intent_max_order_quantity: Option<rust_decimal::Decimal>,
+    /// Per-engine deterministic sequence counter used by virtual-clock replay.
+    replay_intent_seq: u64,
+    /// Synchronous cancel sink armed only during deterministic replay steps.
+    replay_cancel_sink: Option<(Timestamp, Vec<hft_core::OrderId>)>,
 }
 
 impl Engine {
@@ -268,9 +277,27 @@ impl Engine {
         Self::new_with_selectivity(config, Arc::new(SelectivityCountersAtomic::default()))
     }
 
+    /// Construct an engine anchored at an explicit deterministic start timestamp
+    /// (zero wall-clock queries during initialization).
+    pub fn new_deterministic(config: EngineConfig, start_time_us: Timestamp) -> Self {
+        Self::new_internal(
+            config,
+            Arc::new(SelectivityCountersAtomic::default()),
+            start_time_us,
+        )
+    }
+
     pub fn new_with_selectivity(
         config: EngineConfig,
         selectivity: Arc<SelectivityCountersAtomic>,
+    ) -> Self {
+        Self::new_internal(config, selectivity, now_micros())
+    }
+
+    fn new_internal(
+        config: EngineConfig,
+        selectivity: Arc<SelectivityCountersAtomic>,
+        start_time_us: Timestamp,
     ) -> Self {
         // 創建初始空的市場視圖
         let initial_market_view = MarketView {
@@ -283,8 +310,10 @@ impl Engine {
         // 創建初始空的帳戶視圖
         let initial_account_view = AccountView::default();
 
-        let start_time_us = now_micros();
-        let latency_monitor = Arc::new(LatencyMonitor::new(config.latency_monitor.clone()));
+        let latency_monitor = Arc::new(LatencyMonitor::new_at(
+            config.latency_monitor.clone(),
+            start_time_us,
+        ));
         let telemetry = Arc::new(EngineTelemetry::with_selectivity(
             start_time_us,
             selectivity,
@@ -368,6 +397,8 @@ impl Engine {
             intent_max_slippage_bps: None,
             intent_max_order_notional: None,
             intent_max_order_quantity: None,
+            replay_intent_seq: 0,
+            replay_cancel_sink: None,
         }
     }
 }
