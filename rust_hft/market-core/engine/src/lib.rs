@@ -310,7 +310,10 @@ impl Engine {
         // 創建初始空的帳戶視圖
         let initial_account_view = AccountView::default();
 
-        let latency_monitor = Arc::new(LatencyMonitor::new(config.latency_monitor.clone()));
+        let latency_monitor = Arc::new(LatencyMonitor::new_at(
+            config.latency_monitor.clone(),
+            start_time_us,
+        ));
         let telemetry = Arc::new(EngineTelemetry::with_selectivity(
             start_time_us,
             selectivity,

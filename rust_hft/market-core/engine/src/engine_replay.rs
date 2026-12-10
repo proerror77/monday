@@ -268,10 +268,17 @@ impl Engine {
                     book_is_crossed,
                     &mut pending_feed_cancels,
                 );
-                if outcome.entered_crossed || book_is_crossed {
+                let is_crossed_disconnect = matches!(
+                    &event,
+                    MarketEvent::Disconnect { reason, .. }
+                        if reason.to_ascii_lowercase().contains("crossed")
+                );
+                if outcome.entered_crossed || book_is_crossed || is_crossed_disconnect {
                     any_crossed_in_frame = true;
                 }
-                if outcome.entered_gapped || matches!(&event, MarketEvent::Disconnect { .. }) {
+                if !is_crossed_disconnect
+                    && (outcome.entered_gapped || matches!(&event, MarketEvent::Disconnect { .. }))
+                {
                     any_gapped_in_frame = true;
                 }
                 if outcome.entered_stale {

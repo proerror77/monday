@@ -43,12 +43,13 @@ impl VirtualSimState {
         order_ids.sort_unstable_by_key(|(ordinal, _)| *ordinal);
 
         let trade_notional_usd = (trade.price.0 * trade.quantity.0).max(Decimal::ZERO);
-        let fill_visible = self.fill_visible_at_us(exchange_now_us);
+        let raw_fill_visible = self.fill_visible_at_us(exchange_now_us);
 
         for (_, id) in order_ids {
             let Some(pending) = self.orders.get(&id).cloned() else {
                 continue;
             };
+            let fill_visible = raw_fill_visible.max(pending.ack_visible_at_us);
             let Some(limit_px) = pending.order.price else {
                 continue;
             };
@@ -138,6 +139,7 @@ impl VirtualSimState {
                     entry.order.remaining_quantity = Quantity(new_remaining);
                     entry.order.status = OrderStatus::PartiallyFilled;
                     entry.order.updated_at = fill_visible;
+                    entry.last_fill_visible_at_us = entry.last_fill_visible_at_us.max(fill_visible);
                     entry.filled_notional = new_filled_notional;
                     entry.cum_trade_through_notional_usd = cum_notional;
                 }
@@ -170,16 +172,6 @@ impl VirtualSimState {
                     fill_visible,
                     ExecutionEvent::OrderCanceled {
                         order_id: id,
-                        timestamp: fill_visible,
-                    },
-                );
-            } else if completed {
-                self.schedule_event(
-                    fill_visible,
-                    ExecutionEvent::OrderCompleted {
-                        order_id: id,
-                        final_price: Price(new_filled_notional / new_filled),
-                        total_filled: Quantity(new_filled),
                         timestamp: fill_visible,
                     },
                 );
@@ -217,7 +209,7 @@ impl VirtualSimState {
             caps.validate_client_order_id_len(cid)
                 .map_err(HftError::InvalidOrder)?;
         }
-        let (best_bid, best_ask) = self.bbo_for(&intent.symbol).ok_or_else(|| {
+        let (best_bid, best_ask) = self.public_bbo_for(&intent.symbol).ok_or_else(|| {
             HftError::Execution(
                 "virtual paper execution requires a non-synthetic observed book".into(),
             )
@@ -253,7 +245,7 @@ impl VirtualSimState {
         self.next_order_ordinal = self.next_order_ordinal.saturating_add(1);
         let id = OrderId(format!("sim_{}_{}", self.venue.as_str(), ordinal));
 
-        let extra_burst_ms = self.burst_extra_delay_ms_virtual(&intent.symbol, submit_ts_us);
+        let extra_burst_ms = self.public_burst_extra_delay_ms(&intent.symbol, submit_ts_us);
         if extra_burst_ms > 0 {
             self.telemetry
                 .burst_latency_applied_count
@@ -317,6 +309,8 @@ impl VirtualSimState {
                 ordinal,
                 eligible_at_us,
                 activated: false,
+                ack_visible_at_us: 0,
+                last_fill_visible_at_us: 0,
                 cancel_effective_at_us: None,
                 pending_modify: None,
                 filled_notional: Decimal::ZERO,
@@ -352,7 +346,7 @@ impl VirtualSimState {
             );
             return Ok(());
         };
-        let extra_burst_ms = self.burst_extra_delay_ms_virtual(&symbol, cancel_ts_us);
+        let extra_burst_ms = self.public_burst_extra_delay_ms(&symbol, cancel_ts_us);
         if extra_burst_ms > 0 {
             self.telemetry
                 .burst_latency_applied_count
@@ -403,7 +397,7 @@ impl VirtualSimState {
                 "virtual amendment needs quantity above filled total and positive price".into(),
             ));
         }
-        let extra_burst_ms = self.burst_extra_delay_ms_virtual(&symbol, modify_ts_us);
+        let extra_burst_ms = self.public_burst_extra_delay_ms(&symbol, modify_ts_us);
         if extra_burst_ms > 0 {
             self.telemetry
                 .burst_latency_applied_count

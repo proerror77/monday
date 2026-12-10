@@ -121,11 +121,17 @@ pub struct LatencyMonitor {
 impl LatencyMonitor {
     /// 創建新的延遲監控器
     pub fn new(config: LatencyMonitorConfig) -> Self {
+        Self::new_at(config, now_micros())
+    }
+
+    /// Construct a latency monitor anchored at an explicit timestamp without
+    /// querying system wall time.
+    pub fn new_at(config: LatencyMonitorConfig, start_time_us: u64) -> Self {
         let window_size = config.window_size.max(1);
         Self {
             config,
             samples: std::array::from_fn(|_| AtomicLatencyWindow::new(window_size)),
-            last_report_time: AtomicU64::new(now_micros()),
+            last_report_time: AtomicU64::new(start_time_us),
         }
     }
 

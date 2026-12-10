@@ -119,11 +119,19 @@ impl ReplayDriver {
         } else {
             0
         };
+        let response_latency_us = config
+            .simulator_config
+            .response_latency_ms
+            .saturating_mul(1_000);
+        let ex_lead_us = lookahead_us.saturating_sub(response_latency_us);
 
         let mut simulator = SimulatedExecutionClient::try_new_virtual(
             config.venue,
             config.simulator_config.clone(),
         )?;
+        if ex_lead_us > 0 {
+            simulator.enable_split_public_feed_virtual();
+        }
         let mut engine = Engine::new_deterministic(config.engine_config.clone(), initial_ts_us);
         let virtual_clock = VirtualRiskClock::new(initial_ts_us);
 
@@ -136,88 +144,111 @@ impl ReplayDriver {
             &mut simulator,
         );
 
-        let mut bbo_hasher = BboTraceHasher::new();
-        let mut exec_hasher = ExecutionTraceHasher::new();
-        let mut crossed_frames = load_stats.crossed_frames;
-        let mut gapped_frames = load_stats.gapped_frames;
-        let mut stale_frames: u64 = 0;
-        let mut packet_end_count: u64 = 0;
+        let mut run_state = ReplayRunState::new();
 
-        let mut sim_idx: usize = 0;
-        let mut pub_idx: usize = 0;
+        if ex_lead_us == 0 {
+            let mut pub_idx: usize = 0;
+            loop {
+                let t_pub_md = frames.get(pub_idx).map(|frame| frame.replay_ts_us);
+                let t_sim_internal = simulator.next_internal_deadline_ts();
+                let t_due_exec = simulator.next_due_event_ts();
 
-        loop {
-            let t_sim_md = frames
-                .get(sim_idx)
-                .map(|frame| frame.replay_ts_us.saturating_sub(lookahead_us));
-            let t_pub_md = frames.get(pub_idx).map(|frame| frame.replay_ts_us);
-            let t_sim_internal = simulator.next_internal_deadline_ts();
-            let t_due_exec = simulator.next_due_event_ts();
-
-            let Some(t_next) = [t_sim_md, t_pub_md, t_sim_internal, t_due_exec]
-                .into_iter()
-                .flatten()
-                .min()
-            else {
-                break;
-            };
-
-            simulator.advance_virtual_deadlines_up_to(t_next)?;
-
-            while let Some(frame) = frames.get(sim_idx) {
-                let trigger_ts = frame.replay_ts_us.saturating_sub(lookahead_us);
-                if trigger_ts > t_next {
+                let Some(t_next) = [t_pub_md, t_sim_internal, t_due_exec]
+                    .into_iter()
+                    .flatten()
+                    .min()
+                else {
                     break;
+                };
+
+                simulator.advance_virtual_deadlines_up_to(t_next)?;
+
+                if simulator
+                    .next_due_event_ts()
+                    .is_some_and(|due_ts| due_ts <= t_next)
+                {
+                    drain_and_apply_due_exec(
+                        &mut engine,
+                        &mut simulator,
+                        &virtual_clock,
+                        &mut run_state.exec_hasher,
+                        t_next,
+                    )?;
+                } else if t_pub_md == Some(t_next) {
+                    let frame = &frames[pub_idx];
+                    for event in &frame.events {
+                        simulator.on_market_event_virtual(event, t_next)?;
+                    }
+                    step_public_frame(
+                        &mut engine,
+                        &mut simulator,
+                        &virtual_clock,
+                        frame,
+                        t_next,
+                        &mut run_state,
+                    )?;
+                    pub_idx += 1;
                 }
-                for event in &frame.events {
-                    simulator.on_market_event_virtual(event, trigger_ts)?;
-                }
-                sim_idx += 1;
             }
+        } else {
+            let mut sim_idx: usize = 0;
+            let mut pub_idx: usize = 0;
+            let mut current_strategy_ts: Timestamp = initial_ts_us;
+            loop {
+                let t_pub_md = frames.get(pub_idx).map(|frame| frame.replay_ts_us);
+                let t_due_exec = simulator.next_due_event_ts();
+                let t_pot_fill = frames.get(sim_idx).map(|frame| {
+                    frame
+                        .replay_ts_us
+                        .saturating_sub(ex_lead_us)
+                        .max(current_strategy_ts)
+                });
+                let t_pot_int = simulator
+                    .next_internal_deadline_ts()
+                    .map(|ts| ts.saturating_sub(ex_lead_us).max(current_strategy_ts));
 
-            if t_pub_md == Some(t_next) {
-                virtual_clock.set(t_next);
-                let frame = &frames[pub_idx];
-                let packet_out =
-                    engine.step_wire_packet_deterministic(t_next, frame.events.clone(), |ts| {
-                        let reports = simulator.drain_due_events(ts);
-                        for report in &reports {
-                            exec_hasher.record_event(report);
-                        }
-                        reports
-                    })?;
+                let Some(t_next) = [t_pub_md, t_due_exec, t_pot_fill, t_pot_int]
+                    .into_iter()
+                    .flatten()
+                    .min()
+                else {
+                    break;
+                };
+                current_strategy_ts = current_strategy_ts.max(t_next);
 
-                let any_book_crossed =
-                    bbo_hasher.record_orderbooks(t_next, engine.latest_orderbooks());
-                if any_book_crossed || packet_out.entered_crossed > 0 {
-                    crossed_frames = crossed_frames.saturating_add(1);
-                }
-                gapped_frames = gapped_frames.saturating_add(packet_out.entered_gapped);
-                stale_frames = stale_frames.saturating_add(packet_out.entered_stale);
-                if packet_out.packet_end_notified {
-                    packet_end_count = packet_end_count.saturating_add(1);
-                }
-
-                forward_cancels(&mut simulator, &packet_out.cancel_requests, t_next)?;
-                forward_intents(
-                    &mut engine,
+                advance_exchange_up_to(
                     &mut simulator,
-                    &packet_out.submitted_intents,
-                    t_next,
-                    &mut exec_hasher,
+                    frames,
+                    &mut sim_idx,
+                    t_next.saturating_add(ex_lead_us),
                 )?;
-                pub_idx += 1;
-            } else if simulator
-                .next_due_event_ts()
-                .is_some_and(|due_ts| due_ts <= t_next)
-            {
-                virtual_clock.set(t_next);
-                let reports = simulator.drain_due_events(t_next);
-                for report in &reports {
-                    exec_hasher.record_event(report);
+
+                if simulator
+                    .next_due_event_ts()
+                    .is_some_and(|due_ts| due_ts <= t_next)
+                {
+                    drain_and_apply_due_exec(
+                        &mut engine,
+                        &mut simulator,
+                        &virtual_clock,
+                        &mut run_state.exec_hasher,
+                        t_next,
+                    )?;
+                } else if t_pub_md == Some(t_next) {
+                    let frame = &frames[pub_idx];
+                    for event in &frame.events {
+                        simulator.on_public_market_event_virtual(event, t_next)?;
+                    }
+                    step_public_frame(
+                        &mut engine,
+                        &mut simulator,
+                        &virtual_clock,
+                        frame,
+                        t_next,
+                        &mut run_state,
+                    )?;
+                    pub_idx += 1;
                 }
-                let cancels = engine.apply_execution_reports_deterministic(&reports, t_next)?;
-                forward_cancels(&mut simulator, &cancels, t_next)?;
             }
         }
 
@@ -245,18 +276,132 @@ impl ReplayDriver {
             event_count,
             min_event_ts_us,
             max_event_ts_us,
-            crossed_frames,
-            gapped_frames,
-            stale_frames,
-            order_count: exec_hasher.order_count,
-            fill_count: exec_hasher.fill_count,
-            cancel_count: exec_hasher.cancel_count,
-            packet_end_count,
-            bbo_trace_sha256: bbo_hasher.finalize_hex(),
-            execution_events_sha256: exec_hasher.finalize_hex(),
+            crossed_frames: run_state.crossed_frames,
+            gapped_frames: run_state.gapped_frames,
+            stale_frames: run_state.stale_frames,
+            order_count: run_state.exec_hasher.order_count,
+            fill_count: run_state.exec_hasher.fill_count,
+            cancel_count: run_state.exec_hasher.cancel_count,
+            packet_end_count: run_state.packet_end_count,
+            bbo_trace_sha256: run_state.bbo_hasher.finalize_hex(),
+            execution_events_sha256: run_state.exec_hasher.finalize_hex(),
             ledger_checkpoint_digest,
         })
     }
+}
+
+struct ReplayRunState {
+    bbo_hasher: BboTraceHasher,
+    exec_hasher: ExecutionTraceHasher,
+    crossed_frames: u64,
+    gapped_frames: u64,
+    stale_frames: u64,
+    packet_end_count: u64,
+}
+
+impl ReplayRunState {
+    fn new() -> Self {
+        Self {
+            bbo_hasher: BboTraceHasher::new(),
+            exec_hasher: ExecutionTraceHasher::new(),
+            crossed_frames: 0,
+            gapped_frames: 0,
+            stale_frames: 0,
+            packet_end_count: 0,
+        }
+    }
+}
+
+fn advance_exchange_up_to(
+    simulator: &mut SimulatedExecutionClient,
+    frames: &[ReplayTapeFrame],
+    sim_idx: &mut usize,
+    target_ex_ts: Timestamp,
+) -> HftResult<()> {
+    loop {
+        let next_int = simulator
+            .next_internal_deadline_ts()
+            .filter(|&ts| ts <= target_ex_ts);
+        let next_md = frames
+            .get(*sim_idx)
+            .map(|f| f.replay_ts_us)
+            .filter(|&ts| ts <= target_ex_ts);
+        match (next_int, next_md) {
+            (Some(ti), Some(tm)) if ti <= tm => {
+                simulator.advance_virtual_deadlines_up_to(ti)?;
+            }
+            (Some(ti), None) => {
+                simulator.advance_virtual_deadlines_up_to(ti)?;
+            }
+            (_, Some(tm)) => {
+                for event in &frames[*sim_idx].events {
+                    simulator.on_market_event_virtual(event, tm)?;
+                }
+                *sim_idx += 1;
+            }
+            (None, None) => break,
+        }
+    }
+    Ok(())
+}
+
+fn drain_and_apply_due_exec(
+    engine: &mut Engine,
+    simulator: &mut SimulatedExecutionClient,
+    virtual_clock: &VirtualRiskClock,
+    exec_hasher: &mut ExecutionTraceHasher,
+    t_next: Timestamp,
+) -> HftResult<()> {
+    virtual_clock.set(t_next);
+    let reports = simulator.drain_due_events(t_next);
+    for report in &reports {
+        exec_hasher.record_event(report);
+    }
+    let cancels = engine.apply_execution_reports_deterministic(&reports, t_next)?;
+    forward_cancels(simulator, &cancels, t_next)
+}
+
+fn step_public_frame(
+    engine: &mut Engine,
+    simulator: &mut SimulatedExecutionClient,
+    virtual_clock: &VirtualRiskClock,
+    frame: &ReplayTapeFrame,
+    t_next: Timestamp,
+    run_state: &mut ReplayRunState,
+) -> HftResult<()> {
+    virtual_clock.set(t_next);
+    let packet_out = engine.step_wire_packet_deterministic(t_next, frame.events.clone(), |ts| {
+        let reports = simulator.drain_due_events(ts);
+        for report in &reports {
+            run_state.exec_hasher.record_event(report);
+        }
+        reports
+    })?;
+
+    let any_book_crossed = run_state
+        .bbo_hasher
+        .record_orderbooks(t_next, engine.latest_orderbooks());
+    if any_book_crossed || packet_out.entered_crossed > 0 {
+        run_state.crossed_frames = run_state.crossed_frames.saturating_add(1);
+    }
+    run_state.gapped_frames = run_state
+        .gapped_frames
+        .saturating_add(packet_out.entered_gapped);
+    run_state.stale_frames = run_state
+        .stale_frames
+        .saturating_add(packet_out.entered_stale);
+    if packet_out.packet_end_notified {
+        run_state.packet_end_count = run_state.packet_end_count.saturating_add(1);
+    }
+
+    forward_cancels(simulator, &packet_out.cancel_requests, t_next)?;
+    forward_intents(
+        engine,
+        simulator,
+        &packet_out.submitted_intents,
+        t_next,
+        &mut run_state.exec_hasher,
+    )
 }
 
 fn validate_replay_config(config: &ReplayConfig) -> HftResult<()> {

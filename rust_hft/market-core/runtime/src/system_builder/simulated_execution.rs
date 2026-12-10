@@ -200,17 +200,11 @@ impl SimulatedExecutionClient {
         Self::new(venue).with_trade_through_config(config)
     }
 
-    pub fn with_trade_through_config(mut self, config: TradeThroughPaperConfig) -> Self {
-        self.clock_mode = config.clock_mode;
+    pub fn with_trade_through_config(mut self, mut config: TradeThroughPaperConfig) -> Self {
+        config.clock_mode = ClockMode::WallClock;
+        self.clock_mode = ClockMode::WallClock;
         self.fill_delay_ms = config.fill_delay_ms;
-        if config.clock_mode == ClockMode::VirtualEventTime {
-            let sim_cfg = SimulatedExecutionConfig::from_trade_through(config.clone());
-            self.virtual_sim = Some(VirtualSimState::new(
-                self.venue,
-                sim_cfg,
-                self.telemetry.clone(),
-            ));
-        }
+        self.virtual_sim = None;
         self.trade_through = Some(config);
         self
     }
@@ -240,6 +234,25 @@ impl SimulatedExecutionClient {
         if let Some(sim) = &mut self.virtual_sim {
             sim.register_instrument_precision(symbol, precision);
         }
+    }
+
+    pub fn enable_split_public_feed_virtual(&mut self) {
+        if let Some(sim) = &mut self.virtual_sim {
+            sim.enable_split_public_feed();
+        }
+    }
+
+    pub fn on_public_market_event_virtual(
+        &mut self,
+        event: &MarketEvent,
+        public_now_us: Timestamp,
+    ) -> HftResult<()> {
+        let sim = self.virtual_sim.as_mut().ok_or_else(|| {
+            HftError::Config(
+                "on_public_market_event_virtual requires ClockMode::VirtualEventTime".into(),
+            )
+        })?;
+        sim.on_public_market_event_virtual(event, public_now_us)
     }
 
     pub fn on_market_event_virtual(
@@ -336,7 +349,7 @@ impl SimulatedExecutionClient {
     pub fn burst_extra_delay_ms_virtual(&mut self, symbol: &Symbol, now_us: Timestamp) -> u64 {
         self.virtual_sim
             .as_mut()
-            .map_or(0, |sim| sim.burst_extra_delay_ms_virtual(symbol, now_us))
+            .map_or(0, |sim| sim.public_burst_extra_delay_ms(symbol, now_us))
     }
 
     pub fn trade_through_config(&self) -> Option<&TradeThroughPaperConfig> {
@@ -747,6 +760,7 @@ fn match_orders(
             && (pending.tif != TimeInForce::GTC
                 || pending.order.order_type == OrderType::Market
                 || (reduce_only_clamped && total == effective_remaining.0));
+        let had_fills = !fills.is_empty();
         let count = fills.len() + usize::from(completed || canceled);
         if count == 0 {
             if observed {
@@ -798,7 +812,7 @@ fn match_orders(
                 timestamp: now,
             });
         }
-        if observed {
+        if observed || had_fills {
             state.books.insert(symbol, budget);
         }
         if completed || canceled {

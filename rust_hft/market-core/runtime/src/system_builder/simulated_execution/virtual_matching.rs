@@ -5,9 +5,7 @@
 
 use std::sync::atomic::Ordering as AtomicOrdering;
 
-use hft_core::{
-    HftError, HftResult, OrderId, OrderType, Price, Quantity, Side, TimeInForce, Timestamp,
-};
+use hft_core::{HftError, HftResult, OrderId, OrderType, Quantity, Side, TimeInForce, Timestamp};
 use ports::{ExecutionEvent, OrderStatus};
 use rust_decimal::Decimal;
 
@@ -43,7 +41,9 @@ impl VirtualSimState {
                             .fetch_add(1, AtomicOrdering::Relaxed);
                     }
                     self.orders.remove(&id);
-                    let visible_at = self.ack_visible_at_us(cancel_at);
+                    let visible_at = self
+                        .ack_visible_at_us(cancel_at)
+                        .max(pending.last_fill_visible_at_us);
                     self.schedule_event(
                         visible_at,
                         ExecutionEvent::OrderCanceled {
@@ -57,7 +57,9 @@ impl VirtualSimState {
 
             if let Some(modify) = pending.pending_modify.clone() {
                 if modify.effective_at_us <= exchange_now_us {
-                    let visible_at = self.ack_visible_at_us(modify.effective_at_us);
+                    let visible_at = self
+                        .ack_visible_at_us(modify.effective_at_us)
+                        .max(pending.last_fill_visible_at_us);
                     if let Some(entry) = self.orders.get_mut(&id) {
                         if let Some(qty) = modify.new_quantity {
                             entry.order.original_quantity = qty;
@@ -96,7 +98,7 @@ impl VirtualSimState {
                     allow_fill_clock_clamp,
                 )?;
             } else if self.config.trade_through.is_none() {
-                self.match_displayed_book_order_virtual(&id, exchange_now_us)?;
+                self.match_displayed_book_order_virtual(&id, exchange_now_us, false)?;
             }
         }
         Ok(())
@@ -115,6 +117,7 @@ impl VirtualSimState {
         let Some(cfg) = self.config.trade_through.clone() else {
             if let Some(entry) = self.orders.get_mut(id) {
                 entry.activated = true;
+                entry.ack_visible_at_us = ack_visible;
                 entry.order.status = OrderStatus::Accepted;
                 entry.order.updated_at = ack_visible;
             }
@@ -125,7 +128,7 @@ impl VirtualSimState {
                     timestamp: ack_visible,
                 },
             );
-            return self.match_displayed_book_order_virtual(id, exchange_now_us);
+            return self.match_displayed_book_order_virtual(id, pending.eligible_at_us, true);
         };
 
         let bbo = self.bbo_for(&pending.order.symbol);
@@ -164,6 +167,7 @@ impl VirtualSimState {
                 } else {
                     if let Some(entry) = self.orders.get_mut(id) {
                         entry.activated = true;
+                        entry.ack_visible_at_us = ack_visible;
                         entry.order.status = OrderStatus::Accepted;
                         entry.order.updated_at = ack_visible;
                     }
@@ -189,7 +193,7 @@ impl VirtualSimState {
                         marketable.then_some(bid1)
                     }
                 });
-                let fill_visible = self.fill_visible_at_us(pending.eligible_at_us);
+                let fill_visible = self.activation_fill_visible_at_us(pending.eligible_at_us);
                 if let Some(exec_px) = fill_px {
                     let requested = pending.order.remaining_quantity;
                     let (qty, clamped) = if pending.reduce_only {
@@ -253,16 +257,6 @@ impl VirtualSimState {
                                 timestamp: fill_visible,
                             },
                         );
-                    } else {
-                        self.schedule_event(
-                            fill_visible,
-                            ExecutionEvent::OrderCompleted {
-                                order_id: id.clone(),
-                                final_price: exec_px,
-                                total_filled: qty,
-                                timestamp: fill_visible,
-                            },
-                        );
                     }
                 } else {
                     self.orders.remove(id);
@@ -278,6 +272,7 @@ impl VirtualSimState {
             _ => {
                 if let Some(entry) = self.orders.get_mut(id) {
                     entry.activated = true;
+                    entry.ack_visible_at_us = ack_visible;
                     entry.order.status = OrderStatus::Accepted;
                     entry.order.updated_at = ack_visible;
                 }
@@ -297,6 +292,7 @@ impl VirtualSimState {
         &mut self,
         id: &OrderId,
         exchange_now_us: Timestamp,
+        is_activation: bool,
     ) -> HftResult<()> {
         let Some(pending) = self.orders.get(id).cloned() else {
             return Ok(());
@@ -352,19 +348,25 @@ impl VirtualSimState {
             fills.clear();
             budget = original_budget;
         }
+        let had_fills = !fills.is_empty();
         let total: Decimal = fills.iter().map(|(_, q)| q.0).sum();
         let completed = total == pending.order.remaining_quantity.0;
         let canceled = !completed
             && (pending.tif != TimeInForce::GTC
                 || pending.order.order_type == OrderType::Market
                 || (reduce_only_clamped && total == effective_remaining.0));
-        if observed {
+        if observed || had_fills {
             self.books.insert(symbol.clone(), budget);
         }
-        if fills.is_empty() && !completed && !canceled {
+        if !had_fills && !completed && !canceled {
             return Ok(());
         }
-        let fill_visible = self.fill_visible_at_us(exchange_now_us);
+        let fill_visible = if is_activation {
+            self.activation_fill_visible_at_us(exchange_now_us)
+        } else {
+            self.fill_visible_at_us(exchange_now_us)
+                .max(pending.ack_visible_at_us)
+        };
         let mut updated = pending;
         for (price, quantity) in fills {
             apply_position_fill(&mut self.positions, &symbol, updated.order.side, quantity.0);
@@ -377,6 +379,7 @@ impl VirtualSimState {
                 .ok_or_else(|| HftError::Execution("virtual fill notional overflow".into()))?;
             updated.order.updated_at = fill_visible;
             updated.order.status = OrderStatus::PartiallyFilled;
+            updated.last_fill_visible_at_us = updated.last_fill_visible_at_us.max(fill_visible);
             let fill_id = self.next_fill_id();
             self.schedule_event(
                 fill_visible,
@@ -391,18 +394,14 @@ impl VirtualSimState {
         }
         if completed {
             self.orders.remove(id);
-            self.schedule_event(
-                fill_visible,
-                ExecutionEvent::OrderCompleted {
-                    order_id: id.clone(),
-                    final_price: Price(updated.filled_notional / updated.order.filled_quantity.0),
-                    total_filled: updated.order.filled_quantity,
-                    timestamp: fill_visible,
-                },
-            );
         } else if canceled {
             self.orders.remove(id);
-            let cancel_visible = self.ack_visible_at_us(exchange_now_us);
+            let cancel_visible = if had_fills {
+                fill_visible
+            } else {
+                self.ack_visible_at_us(exchange_now_us)
+                    .max(updated.last_fill_visible_at_us)
+            };
             self.schedule_event(
                 cancel_visible,
                 ExecutionEvent::OrderCanceled {

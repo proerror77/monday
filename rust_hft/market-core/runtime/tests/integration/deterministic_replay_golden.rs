@@ -424,7 +424,7 @@ const GOLDEN_LOCKS: [(&str, [GoldenClockLock; 2]); 4] = [
                 bbo_trace_sha256:
                     "e6da6f76679e2c77be52f7feac268b7c198b85b4968fe0e72ac9c14fde5c90da",
                 execution_events_sha256:
-                    "f7e5fda162a7fac3a0f8fa561591f228ce1edbcf6024542970623b425307a95e",
+                    "67e27d07cab9c7c07cffe75c2dc6e85a09b03f14f88ebb5e2adda0dc513803bc",
                 ledger_checkpoint_digest:
                     "e938748b1b98b90b1651c99b8f71d5d9c7552a9544f71fea7bdffeca06201219",
             },
@@ -438,7 +438,7 @@ const GOLDEN_LOCKS: [(&str, [GoldenClockLock; 2]); 4] = [
                 bbo_trace_sha256:
                     "3fe738b99942f9d6f2aa758d403806a6c7371f9e0ef50328c008a15f74730ca4",
                 execution_events_sha256:
-                    "a604f951552e9d693c3628e793fdd733bf1f25cd5ff08ec948ca813dfe0b9105",
+                    "3c6fe1d84f7f2681fbf563040511dae03cd07b08f9e8206e7fd8f86a3298fb57",
                 ledger_checkpoint_digest:
                     "41b907a00f2095f01686448a00788ea54301b6acaa0404fe96a75e4d61eacd8a",
             },
@@ -457,7 +457,7 @@ const GOLDEN_LOCKS: [(&str, [GoldenClockLock; 2]); 4] = [
                 bbo_trace_sha256:
                     "428e88c061d8411c38e5987b4f4a3cf83250883ff115b3a7cfae8b8cc81dc6a2",
                 execution_events_sha256:
-                    "92add4d736f675423aa65752c99cf7a2e437af9bd3a164928e45ab589232585d",
+                    "99b83147a4463f92c8a1cba55dd81dfec30f9bbf865a455083b14d0a2523a7b4",
                 ledger_checkpoint_digest:
                     "23a8312edf6bd4cad454ef23b08bb64a51a6c9b5d6dcb78ab99d741fb84763f5",
             },
@@ -471,7 +471,7 @@ const GOLDEN_LOCKS: [(&str, [GoldenClockLock; 2]); 4] = [
                 bbo_trace_sha256:
                     "3945c99aa6e5c388c18a475a4bd2e91beabd236082afae29442ba380cfb024de",
                 execution_events_sha256:
-                    "7c1cc3232de84aa1904821e25cda5a9fa160a3248edc236a79c9c8379d0e13a4",
+                    "f8b360156aa852ba9dc4b885e1fcbaad787a23e1149ff751b3c9eedb3ab4295e",
                 ledger_checkpoint_digest:
                     "51e9d14551fb40c311cb215f9e40611a5a0b4f4ca6845e89c808b26a5c985a4a",
             },
@@ -490,7 +490,7 @@ const GOLDEN_LOCKS: [(&str, [GoldenClockLock; 2]); 4] = [
                 bbo_trace_sha256:
                     "3d951d14c3d49e1d9e53421cc7a19fec0c8bb95b7aa49ebc51aaa567b854697e",
                 execution_events_sha256:
-                    "e29feee4a07e1f0654088db7f2cbd16f19b27063b84582d00c80f2e86e5bf4d3",
+                    "00d425fbd817963e5bbe4848e2a07e205e0788452613961c9d78293bb8bd7c4a",
                 ledger_checkpoint_digest:
                     "6bf494ba9fe4b30d8671e3ff1df53c0f4b0a0647f60092192ba58dc1f0ec6032",
             },
@@ -504,7 +504,7 @@ const GOLDEN_LOCKS: [(&str, [GoldenClockLock; 2]); 4] = [
                 bbo_trace_sha256:
                     "5768796a2e6188d5b62c17abd45b6583daa4c7afe20c474dbc42e7ef1f8b3cb1",
                 execution_events_sha256:
-                    "c0775d926f634d404dd641dc4421f9ccd29f03f37241f6e6bd6fbdad9fdc76b3",
+                    "34edbe9fd8ef1eb45285eef45558ee2875dba6092b20e38802a23ee44374bfed",
                 ledger_checkpoint_digest:
                     "f757d5c1d2360c94078ecf60521e82e2a2e43082a40d61ddd73be90188fc53ae",
             },
@@ -523,7 +523,7 @@ const GOLDEN_LOCKS: [(&str, [GoldenClockLock; 2]); 4] = [
                 bbo_trace_sha256:
                     "715c2fe64645aa5966c471b9215e3f32f46db00dc25588d466dbf36f0bacfe7c",
                 execution_events_sha256:
-                    "8c0727f021a1c31e13206b4a1823634aa49f28d970704430b777fcf68b4f802b",
+                    "879301f2705618573456da3b3cd353b576fbea5349af0904dc59863cdcc67e6a",
                 ledger_checkpoint_digest:
                     "eb3e1bd1aaed90d29bb5a03f9e03374594e39a4accde00b5d232c13fd45cb806",
             },
@@ -537,7 +537,7 @@ const GOLDEN_LOCKS: [(&str, [GoldenClockLock; 2]); 4] = [
                 bbo_trace_sha256:
                     "ab6b56fdde6567c7e0502b034aa8d04c9275a276d6eabc64c229f031fb90aecc",
                 execution_events_sha256:
-                    "9724f14ae1186eed461f90677f02aec39d092254d8867a67dc0b859ec4f3c615",
+                    "5a44a5aff3d054893a03303789103da9c8fb8e296cc24f50a0f609f2f03c316a",
                 ledger_checkpoint_digest:
                     "2c1343b927d1b0dfbbf7381ac34a05df2ef1d5a809720a59e01bc5d26c64d544",
             },

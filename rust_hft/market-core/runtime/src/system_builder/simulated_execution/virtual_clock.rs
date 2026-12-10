@@ -62,6 +62,8 @@ pub(super) struct VirtualPendingOrder {
     pub(super) ordinal: u64,
     pub(super) eligible_at_us: Timestamp,
     pub(super) activated: bool,
+    pub(super) ack_visible_at_us: Timestamp,
+    pub(super) last_fill_visible_at_us: Timestamp,
     pub(super) cancel_effective_at_us: Option<Timestamp>,
     pub(super) pending_modify: Option<PendingVirtualModify>,
     pub(super) filled_notional: Decimal,
@@ -78,15 +80,41 @@ pub(super) struct QuoteFallback {
     pub(super) observed_at_us: Timestamp,
 }
 
+struct PublicFeedState {
+    aggregation: AggregationEngine,
+    quote_fallbacks: HashMap<Symbol, QuoteFallback>,
+    burst: HashMap<Symbol, SymbolBurstState>,
+}
+
+impl PublicFeedState {
+    fn new(venue: VenueId, precisions: &HashMap<Symbol, InstrumentPrecision>) -> Self {
+        let mut aggregation = AggregationEngine::with_config(20, u64::MAX);
+        for (symbol, precision) in precisions {
+            aggregation.register_instrument_precision(
+                VenueSymbol::new(venue, symbol.clone()),
+                precision.clone(),
+            );
+        }
+        Self {
+            aggregation,
+            quote_fallbacks: HashMap::new(),
+            burst: HashMap::new(),
+        }
+    }
+}
+
 pub(super) struct VirtualSimState {
     pub(super) venue: VenueId,
     pub(super) config: SimulatedExecutionConfig,
     pub(super) orders: HashMap<OrderId, VirtualPendingOrder>,
     pub(super) books: HashMap<Symbol, BookBudget>,
+    pub(super) book_observed_at: HashMap<Symbol, Timestamp>,
     pub(super) aggregation: AggregationEngine,
     pub(super) quote_fallbacks: HashMap<Symbol, QuoteFallback>,
     pub(super) positions: HashMap<Symbol, Decimal>,
     pub(super) burst: HashMap<Symbol, SymbolBurstState>,
+    precisions: HashMap<Symbol, InstrumentPrecision>,
+    public_feed: Option<PublicFeedState>,
     pub(super) due_events: BinaryHeap<Reverse<ScheduledExecutionEvent>>,
     pub(super) next_event_seq: u64,
     pub(super) next_order_ordinal: u64,
@@ -105,10 +133,13 @@ impl VirtualSimState {
             config,
             orders: HashMap::new(),
             books: HashMap::new(),
+            book_observed_at: HashMap::new(),
             aggregation: AggregationEngine::with_config(20, u64::MAX),
             quote_fallbacks: HashMap::new(),
             positions: HashMap::new(),
             burst: HashMap::new(),
+            precisions: HashMap::new(),
+            public_feed: None,
             due_events: BinaryHeap::new(),
             next_event_seq: 0,
             next_order_ordinal: 1,
@@ -121,16 +152,30 @@ impl VirtualSimState {
         &self.config
     }
 
+    pub(super) fn enable_split_public_feed(&mut self) {
+        if self.public_feed.is_none() {
+            self.public_feed = Some(PublicFeedState::new(self.venue, &self.precisions));
+        }
+    }
+
     pub(super) fn register_instrument_precision(
         &mut self,
         symbol: Symbol,
         precision: InstrumentPrecision,
     ) {
-        self.aggregation
-            .register_instrument_precision(VenueSymbol::new(self.venue, symbol), precision);
+        self.precisions.insert(symbol.clone(), precision.clone());
+        self.aggregation.register_instrument_precision(
+            VenueSymbol::new(self.venue, symbol.clone()),
+            precision.clone(),
+        );
+        if let Some(pub_feed) = &mut self.public_feed {
+            pub_feed
+                .aggregation
+                .register_instrument_precision(VenueSymbol::new(self.venue, symbol), precision);
+        }
     }
 
-    pub(super) fn burst_extra_delay_ms_virtual(
+    pub(super) fn public_burst_extra_delay_ms(
         &mut self,
         symbol: &Symbol,
         now_us: Timestamp,
@@ -138,7 +183,11 @@ impl VirtualSimState {
         let Some(cfg) = &self.config.trade_through else {
             return 0;
         };
-        self.burst
+        let burst_map = match &mut self.public_feed {
+            Some(pub_feed) => &mut pub_feed.burst,
+            None => &mut self.burst,
+        };
+        burst_map
             .get_mut(symbol)
             .map_or(0, |s| s.compute_burst_extra_delay_ms(cfg, now_us))
     }
@@ -158,21 +207,19 @@ impl VirtualSimState {
     }
 
     pub(super) fn bbo_for(&self, symbol: &Symbol) -> Option<(Price, Price)> {
-        let key = VenueSymbol::new(self.venue, symbol.clone());
-        if let Some(book) = self.aggregation.orderbooks.get(&key) {
-            if !book.is_synthetic {
-                if let (Some(&bid), Some(&ask)) = (book.bid_prices.first(), book.ask_prices.first())
-                {
-                    if bid.0 > Decimal::ZERO && ask.0 > Decimal::ZERO && bid.0 < ask.0 {
-                        return Some((bid, ask));
-                    }
-                }
-            }
+        bbo_from_state(self.venue, &self.aggregation, &self.quote_fallbacks, symbol)
+    }
+
+    pub(super) fn public_bbo_for(&self, symbol: &Symbol) -> Option<(Price, Price)> {
+        match &self.public_feed {
+            Some(pub_feed) => bbo_from_state(
+                self.venue,
+                &pub_feed.aggregation,
+                &pub_feed.quote_fallbacks,
+                symbol,
+            ),
+            None => self.bbo_for(symbol),
         }
-        self.quote_fallbacks
-            .get(symbol)
-            .filter(|q| q.bid.0 .0 > Decimal::ZERO && q.ask.0 .0 > q.bid.0 .0)
-            .map(|q| (q.bid.0, q.ask.0))
     }
 
     pub(super) fn response_latency_us(&self) -> u64 {
@@ -180,14 +227,19 @@ impl VirtualSimState {
     }
 
     pub(super) fn fill_visible_at_us(&self, match_exchange_ts_us: Timestamp) -> Timestamp {
-        let positive_delta_us = if self.config.fill_delta_vs_md_ms > 0 {
-            (self.config.fill_delta_vs_md_ms as u64).saturating_mul(1_000)
-        } else {
+        let delta_us = i128::from(self.config.fill_delta_vs_md_ms) * 1_000;
+        let resp_us = i128::from(self.response_latency_us());
+        let signed = i128::from(match_exchange_ts_us) + delta_us + resp_us;
+        if signed <= 0 {
             0
-        };
-        match_exchange_ts_us
-            .saturating_add(positive_delta_us)
-            .saturating_add(self.response_latency_us())
+        } else {
+            signed.min(i128::from(Timestamp::MAX)) as Timestamp
+        }
+    }
+
+    pub(super) fn activation_fill_visible_at_us(&self, eligible_at_us: Timestamp) -> Timestamp {
+        self.fill_visible_at_us(eligible_at_us)
+            .max(self.ack_visible_at_us(eligible_at_us))
     }
 
     pub(super) fn ack_visible_at_us(&self, effective_ts_us: Timestamp) -> Timestamp {
@@ -254,7 +306,12 @@ impl VirtualSimState {
     ) -> Option<DisplayedBookSnapshot> {
         let key = VenueSymbol::new(self.venue, symbol.clone());
         if let Some(book) = self.aggregation.orderbooks.get(&key) {
-            return snapshot_to_displayed(book, exchange_now_us);
+            let observed_at_us = self
+                .book_observed_at
+                .get(symbol)
+                .copied()
+                .unwrap_or(book.timestamp);
+            return snapshot_to_displayed(book, observed_at_us);
         }
         let quote = self.quote_fallbacks.get(symbol)?;
         Some(DisplayedBookSnapshot::new(
@@ -266,27 +323,82 @@ impl VirtualSimState {
         ))
     }
 
+    pub(super) fn on_public_market_event_virtual(
+        &mut self,
+        event: &MarketEvent,
+        public_now_us: Timestamp,
+    ) -> HftResult<()> {
+        if self.public_feed.is_none() || is_synthetic_book_event(event) {
+            return Ok(());
+        }
+        if event_source_venue(event).is_some_and(|v| v != self.venue) {
+            return Ok(());
+        }
+        let track_burst = self.config.trade_through.is_some();
+        let Some(pub_feed) = &mut self.public_feed else {
+            return Ok(());
+        };
+        match event {
+            MarketEvent::Snapshot(_) | MarketEvent::Update(_) => {
+                let mut agg_out = Vec::with_capacity(2);
+                pub_feed
+                    .aggregation
+                    .process_market_event_into(event.clone(), &mut agg_out);
+            }
+            MarketEvent::Quote(quote) => {
+                if quote.bid.price > Price::zero()
+                    && quote.ask.price > quote.bid.price
+                    && quote.bid.quantity > Quantity::zero()
+                    && quote.ask.quantity > Quantity::zero()
+                {
+                    pub_feed.quote_fallbacks.insert(
+                        quote.symbol.clone(),
+                        QuoteFallback {
+                            bid: (quote.bid.price, quote.bid.quantity),
+                            ask: (quote.ask.price, quote.ask.quantity),
+                            sequence: quote.sequence,
+                            observed_at_us: public_now_us,
+                        },
+                    );
+                }
+                let mut agg_out = Vec::with_capacity(2);
+                pub_feed
+                    .aggregation
+                    .process_market_event_into(event.clone(), &mut agg_out);
+            }
+            MarketEvent::Trade(trade) => {
+                if track_burst {
+                    pub_feed
+                        .burst
+                        .entry(trade.symbol.clone())
+                        .or_default()
+                        .observe_trade(trade, public_now_us, public_now_us);
+                }
+            }
+            MarketEvent::Disconnect { symbol, .. } => {
+                let mut agg_out = Vec::with_capacity(2);
+                pub_feed
+                    .aggregation
+                    .process_market_event_into(event.clone(), &mut agg_out);
+                if let Some(sym) = symbol {
+                    pub_feed.quote_fallbacks.remove(sym);
+                } else {
+                    pub_feed.quote_fallbacks.clear();
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     pub(super) fn on_market_event_virtual(
         &mut self,
         event: &MarketEvent,
         exchange_now_us: Timestamp,
     ) -> HftResult<()> {
-        // Hard-bypass synthetic book overlays so they never mutate simulator books or queue state.
-        match event {
-            MarketEvent::Snapshot(s) if s.is_synthetic => return Ok(()),
-            MarketEvent::Update(u) if u.is_synthetic => return Ok(()),
-            _ => {}
-        }
-
-        let event_venue = match event {
-            MarketEvent::Snapshot(s) => s.source_venue,
-            MarketEvent::Update(u) => u.source_venue,
-            MarketEvent::Quote(q) => q.source_venue,
-            MarketEvent::Trade(t) => t.source_venue,
-            MarketEvent::Disconnect { source_venue, .. } => *source_venue,
-            _ => None,
-        };
-        if event_venue.is_some_and(|v| v != self.venue) {
+        if is_synthetic_book_event(event)
+            || event_source_venue(event).is_some_and(|v| v != self.venue)
+        {
             return Ok(());
         }
 
@@ -300,6 +412,7 @@ impl VirtualSimState {
                     MarketEvent::Update(u) => &u.symbol,
                     _ => unreachable!(),
                 };
+                self.book_observed_at.insert(sym.clone(), exchange_now_us);
                 self.refresh_book_budget(sym, exchange_now_us);
                 self.advance_internal_deadlines_up_to(exchange_now_us, true)?;
             }
@@ -322,6 +435,13 @@ impl VirtualSimState {
                 let mut agg_out = Vec::with_capacity(2);
                 self.aggregation
                     .process_market_event_into(event.clone(), &mut agg_out);
+                if agg_out.iter().any(|ev| {
+                    matches!(ev, MarketEvent::Snapshot(s) if !s.is_synthetic)
+                        || matches!(ev, MarketEvent::Update(u) if !u.is_synthetic)
+                }) {
+                    self.book_observed_at
+                        .insert(quote.symbol.clone(), exchange_now_us);
+                }
                 self.refresh_book_budget(&quote.symbol, exchange_now_us);
                 self.advance_internal_deadlines_up_to(exchange_now_us, true)?;
             }
@@ -343,11 +463,13 @@ impl VirtualSimState {
                     .process_market_event_into(event.clone(), &mut agg_out);
                 if let Some(sym) = symbol {
                     self.quote_fallbacks.remove(sym);
+                    self.book_observed_at.remove(sym);
                     if let Some(budget) = self.books.get_mut(sym) {
                         budget.clear_levels();
                     }
                 } else {
                     self.quote_fallbacks.clear();
+                    self.book_observed_at.clear();
                     for budget in self.books.values_mut() {
                         budget.clear_levels();
                     }
@@ -368,9 +490,52 @@ impl VirtualSimState {
     }
 }
 
+fn is_synthetic_book_event(event: &MarketEvent) -> bool {
+    matches!(
+        event,
+        MarketEvent::Snapshot(s) if s.is_synthetic
+    ) || matches!(
+        event,
+        MarketEvent::Update(u) if u.is_synthetic
+    )
+}
+
+fn event_source_venue(event: &MarketEvent) -> Option<VenueId> {
+    match event {
+        MarketEvent::Snapshot(s) => s.source_venue,
+        MarketEvent::Update(u) => u.source_venue,
+        MarketEvent::Quote(q) => q.source_venue,
+        MarketEvent::Trade(t) => t.source_venue,
+        MarketEvent::Disconnect { source_venue, .. } => *source_venue,
+        _ => None,
+    }
+}
+
+fn bbo_from_state(
+    venue: VenueId,
+    aggregation: &AggregationEngine,
+    quote_fallbacks: &HashMap<Symbol, QuoteFallback>,
+    symbol: &Symbol,
+) -> Option<(Price, Price)> {
+    let key = VenueSymbol::new(venue, symbol.clone());
+    if let Some(book) = aggregation.orderbooks.get(&key) {
+        if !book.is_synthetic {
+            if let (Some(&bid), Some(&ask)) = (book.bid_prices.first(), book.ask_prices.first()) {
+                if bid.0 > Decimal::ZERO && ask.0 > Decimal::ZERO && bid.0 < ask.0 {
+                    return Some((bid, ask));
+                }
+            }
+        }
+    }
+    quote_fallbacks
+        .get(symbol)
+        .filter(|q| q.bid.0 .0 > Decimal::ZERO && q.ask.0 .0 > q.bid.0 .0)
+        .map(|q| (q.bid.0, q.ask.0))
+}
+
 fn snapshot_to_displayed(
     book: &TopNSnapshot,
-    exchange_now_us: Timestamp,
+    observed_at_us: Timestamp,
 ) -> Option<DisplayedBookSnapshot> {
     if book.is_synthetic
         || book.bid_prices.len() != book.bid_quantities.len()
@@ -382,7 +547,7 @@ fn snapshot_to_displayed(
         DisplayedBookSnapshot::new(
             book.sequence,
             book.generation,
-            exchange_now_us,
+            observed_at_us,
             book.bid_prices
                 .iter()
                 .zip(&book.bid_quantities)
