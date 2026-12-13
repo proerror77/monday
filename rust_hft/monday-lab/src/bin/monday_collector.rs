@@ -3,6 +3,7 @@
 //! Records strictly read-only public market data (ZERO API keys, ZERO trading authority):
 //! - Bybit V5 Linear Perpetuals (`wss://stream.bybit.com/v5/public/linear`):
 //!     * `orderbook.200.{sym}`  (full L2 200-level order book snapshots + deltas)
+//!     * `orderbook.1.{sym}`    (opt-in 10ms unthrottled L1 BBO on dedicated sharded WS connections)
 //!     * `publicTrade.{sym}`    (tick-by-tick aggressive trades)
 //!     * `tickers.{sym}`        (1s-5s live Open Interest, Funding Rate, Mark/Index Basis)
 //!     * `allLiquidation.{sym}` (real-time forced liquidation cascade stream)
@@ -34,15 +35,22 @@ use tokio_tungstenite::tungstenite::Message;
 
 const BYBIT_WS: &str = "wss://stream.bybit.com/v5/public/linear";
 const DEFAULT_BYBIT_SYMS: &str = "BTCUSDT,ETHUSDT,ZECUSDT,HYPEUSDT,SOLUSDT,ENAUSDT,DOGEUSDT,1000PEPEUSDT,SOXSUSDT,SNDKUSDT,SOXLUSDT,NVDAUSDT,ANTUSDT,SNXXUSDT";
-const DEFAULT_BINANCE_SYMS: &str = "btcusdt,ethusdt,solusdt,dogeusdt,1000pepeusdt,enausdt,zecusdt,hypeusdt";
+const DEFAULT_BINANCE_SYMS: &str =
+    "btcusdt,ethusdt,solusdt,dogeusdt,1000pepeusdt,enausdt,zecusdt,hypeusdt";
 
 #[derive(Parser, Debug)]
-#[command(about = "Monday Dedicated Pure-Rust Multi-Stream Collector (Bybit OI/Liq/OB200/Trades + Binance Lead)")]
+#[command(
+    about = "Monday Dedicated Pure-Rust Multi-Stream Collector (Bybit OI/Liq/OB200/OB1/Trades + Binance Lead)"
+)]
 struct Cli {
     #[arg(long, default_value = "/data/market_raw")]
     data_dir: PathBuf,
     #[arg(long, default_value = DEFAULT_BYBIT_SYMS)]
     bybit_symbols: String,
+    #[arg(long, default_value = "")]
+    bybit_ob1_symbols: String,
+    #[arg(long, default_value_t = 12)]
+    bybit_ob1_shard_size: usize,
     #[arg(long, default_value = DEFAULT_BINANCE_SYMS)]
     binance_symbols: String,
     #[arg(long, default_value_t = 30)]
@@ -104,7 +112,10 @@ impl Rotator {
                 .create(true)
                 .append(true)
                 .open(&path)?;
-            let enc = GzEncoder::new(BufWriter::with_capacity(256 * 1024, file), Compression::fast());
+            let enc = GzEncoder::new(
+                BufWriter::with_capacity(256 * 1024, file),
+                Compression::fast(),
+            );
             self.writers.insert(
                 msg.stream_tag,
                 HourlyGzWriter {
@@ -133,7 +144,9 @@ impl Rotator {
 }
 
 fn bybit_stream_tag(raw: &str) -> &'static str {
-    if raw.contains("\"orderbook.200.") {
+    if raw.contains("\"orderbook.1.") {
+        "bybit_ob1"
+    } else if raw.contains("\"orderbook.200.") {
         "bybit_ob200"
     } else if raw.contains("\"publicTrade.") {
         "bybit_trades"
@@ -144,6 +157,37 @@ fn bybit_stream_tag(raw: &str) -> &'static str {
     } else {
         "bybit_misc"
     }
+}
+
+fn parse_symbol_csv(csv: &str, uppercase: bool) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for part in csv.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let normalized = if uppercase {
+            trimmed.to_ascii_uppercase()
+        } else {
+            trimmed.to_ascii_lowercase()
+        };
+        if seen.insert(normalized.clone()) {
+            out.push(normalized);
+        }
+    }
+    out
+}
+
+fn build_bybit_ob1_shards(symbols: &[String], shard_size: usize) -> Vec<Vec<String>> {
+    if symbols.is_empty() {
+        return Vec::new();
+    }
+    let sz = shard_size.max(1);
+    symbols
+        .chunks(sz)
+        .map(|chunk| chunk.iter().map(|s| format!("orderbook.1.{s}")).collect())
+        .collect()
 }
 
 fn binance_stream_tag(raw: &str) -> &'static str {
@@ -160,19 +204,16 @@ fn binance_stream_tag(raw: &str) -> &'static str {
     }
 }
 
-async fn run_bybit_ws(
-    symbols: Vec<String>,
+async fn run_bybit_ws_topics(
+    label: String,
+    topics: Vec<String>,
     tx: mpsc::Sender<RecordMsg>,
     cnt_msgs: Arc<AtomicU64>,
     cnt_reconn: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
 ) {
-    let mut topics = Vec::new();
-    for s in &symbols {
-        topics.push(format!("orderbook.200.{s}"));
-        topics.push(format!("publicTrade.{s}"));
-        topics.push(format!("tickers.{s}"));
-        topics.push(format!("allLiquidation.{s}"));
+    if topics.is_empty() {
+        return;
     }
 
     let mut first = true;
@@ -205,7 +246,10 @@ async fn run_bybit_ws(
         if !ok {
             continue;
         }
-        eprintln!("[BYBIT WS] Connected & subscribed to {} topics", topics.len());
+        eprintln!(
+            "[BYBIT {label} WS] Connected & subscribed to {} topics",
+            topics.len()
+        );
 
         let mut ping_iv = tokio::time::interval(Duration::from_secs(20));
         ping_iv.tick().await;
@@ -245,6 +289,50 @@ async fn run_bybit_ws(
                 _ => {}
             }
         }
+    }
+}
+
+async fn run_bybit_ws(
+    symbols: Vec<String>,
+    tx: mpsc::Sender<RecordMsg>,
+    cnt_msgs: Arc<AtomicU64>,
+    cnt_reconn: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+) {
+    let mut topics = Vec::with_capacity(symbols.len() * 4);
+    for s in &symbols {
+        topics.push(format!("orderbook.200.{s}"));
+        topics.push(format!("publicTrade.{s}"));
+        topics.push(format!("tickers.{s}"));
+        topics.push(format!("allLiquidation.{s}"));
+    }
+    run_bybit_ws_topics("MAIN".to_string(), topics, tx, cnt_msgs, cnt_reconn, stop).await;
+}
+
+async fn run_bybit_ob1_ws(
+    symbols: Vec<String>,
+    shard_size: usize,
+    tx: mpsc::Sender<RecordMsg>,
+    cnt_msgs: Arc<AtomicU64>,
+    cnt_reconn: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+) {
+    // Dedicated sharded connections (default <= 12 symbols/conn) for Bybit 10ms L1 orderbook.1
+    // so 10ms top-of-book churn never head-of-line blocks ob200, trades, tickers, or liquidations.
+    let shards = build_bybit_ob1_shards(&symbols, shard_size);
+    let mut handles = Vec::with_capacity(shards.len());
+    for (shard_idx, topics) in shards.into_iter().enumerate() {
+        handles.push(tokio::spawn(run_bybit_ws_topics(
+            format!("OB1-{shard_idx}"),
+            topics,
+            tx.clone(),
+            cnt_msgs.clone(),
+            cnt_reconn.clone(),
+            stop.clone(),
+        )));
+    }
+    for h in handles {
+        let _ = h.await;
     }
 }
 
@@ -328,8 +416,14 @@ async fn run_binance_ws(
         .collect();
     mkt_streams.push("!forceOrder@arr".to_string());
 
-    let pub_url = format!("wss://fstream.binance.com/public/stream?streams={}", pub_streams.join("/"));
-    let mkt_url = format!("wss://fstream.binance.com/market/stream?streams={}", mkt_streams.join("/"));
+    let pub_url = format!(
+        "wss://fstream.binance.com/public/stream?streams={}",
+        pub_streams.join("/")
+    );
+    let mkt_url = format!(
+        "wss://fstream.binance.com/market/stream?streams={}",
+        mkt_streams.join("/")
+    );
 
     let mut handles = Vec::new();
     handles.push(tokio::spawn(run_binance_ws_endpoint(
@@ -393,22 +487,14 @@ fn dir_size_mb(p: &Path) -> f64 {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let cli = Cli::parse();
     fs::create_dir_all(&cli.data_dir)?;
 
-    let bybit_syms: Vec<String> = cli
-        .bybit_symbols
-        .split(',')
-        .map(|s| s.trim().to_ascii_uppercase())
-        .filter(|s| !s.is_empty())
-        .collect();
-    let binance_syms: Vec<String> = cli
-        .binance_symbols
-        .split(',')
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-        .collect();
+    let bybit_syms = parse_symbol_csv(&cli.bybit_symbols, true);
+    let bybit_ob1_syms = parse_symbol_csv(&cli.bybit_ob1_symbols, true);
+    let binance_syms = parse_symbol_csv(&cli.binance_symbols, false);
 
     let stop = Arc::new(AtomicBool::new(false));
     {
@@ -433,26 +519,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    let (tx, mut rx) = mpsc::channel::<RecordMsg>(131_072);
+    let (tx, mut rx) = mpsc::channel::<RecordMsg>(262_144);
     let bybit_msgs = Arc::new(AtomicU64::new(0));
     let bybit_reconn = Arc::new(AtomicU64::new(0));
+    let bybit_ob1_msgs = Arc::new(AtomicU64::new(0));
+    let bybit_ob1_reconn = Arc::new(AtomicU64::new(0));
     let binance_msgs = Arc::new(AtomicU64::new(0));
     let binance_reconn = Arc::new(AtomicU64::new(0));
 
-    tokio::spawn(run_bybit_ws(
-        bybit_syms,
-        tx.clone(),
-        bybit_msgs.clone(),
-        bybit_reconn.clone(),
-        stop.clone(),
-    ));
-    tokio::spawn(run_binance_ws(
-        binance_syms,
-        tx.clone(),
-        binance_msgs.clone(),
-        binance_reconn.clone(),
-        stop.clone(),
-    ));
+    if !bybit_syms.is_empty() {
+        tokio::spawn(run_bybit_ws(
+            bybit_syms,
+            tx.clone(),
+            bybit_msgs.clone(),
+            bybit_reconn.clone(),
+            stop.clone(),
+        ));
+    }
+    if !bybit_ob1_syms.is_empty() {
+        tokio::spawn(run_bybit_ob1_ws(
+            bybit_ob1_syms,
+            cli.bybit_ob1_shard_size,
+            tx.clone(),
+            bybit_ob1_msgs.clone(),
+            bybit_ob1_reconn.clone(),
+            stop.clone(),
+        ));
+    }
+    if !binance_syms.is_empty() {
+        tokio::spawn(run_binance_ws(
+            binance_syms,
+            tx.clone(),
+            binance_msgs.clone(),
+            binance_reconn.clone(),
+            stop.clone(),
+        ));
+    }
     drop(tx);
 
     let mut rot = Rotator::new(cli.data_dir.clone());
@@ -478,15 +580,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if last_status.elapsed() >= Duration::from_secs(cli.status_interval_secs) {
             last_status = Instant::now();
             let mb = dir_size_mb(&cli.data_dir);
-            let mut summary: Vec<String> = counts
-                .iter()
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect();
+            let mut summary: Vec<String> = counts.iter().map(|(k, v)| format!("{k}={v}")).collect();
             summary.sort();
             eprintln!(
-                "[COLLECTOR STATUS] disk={mb:.1}MB | bybit={} (reconn={}) | binance={} (reconn={}) | {}",
+                "[COLLECTOR STATUS] disk={mb:.1}MB | bybit={} (reconn={}) | bybit_ob1={} (reconn={}) | binance={} (reconn={}) | {}",
                 bybit_msgs.load(Ordering::Relaxed),
                 bybit_reconn.load(Ordering::Relaxed),
+                bybit_ob1_msgs.load(Ordering::Relaxed),
+                bybit_ob1_reconn.load(Ordering::Relaxed),
                 binance_msgs.load(Ordering::Relaxed),
                 binance_reconn.load(Ordering::Relaxed),
                 summary.join(" "),
@@ -497,4 +598,64 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     rot.finish_all();
     eprintln!("[COLLECTOR] Cleanly closed all gzip streams.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bybit_stream_tag_disambiguates_ob1_and_ob200() {
+        assert_eq!(
+            bybit_stream_tag(r#"{"topic":"orderbook.1.BTCUSDT","type":"snapshot"}"#),
+            "bybit_ob1"
+        );
+        assert_eq!(
+            bybit_stream_tag(r#"{"topic":"orderbook.200.BTCUSDT","type":"delta"}"#),
+            "bybit_ob200"
+        );
+        assert_eq!(
+            bybit_stream_tag(r#"{"topic":"orderbook.1000.BTCUSDT","type":"delta"}"#),
+            "bybit_misc"
+        );
+        assert_eq!(
+            bybit_stream_tag(r#"{"topic":"publicTrade.ETHUSDT","data":[]}"#),
+            "bybit_trades"
+        );
+        assert_eq!(
+            bybit_stream_tag(r#"{"topic":"tickers.SOLUSDT","data":{}}"#),
+            "bybit_tickers_oi"
+        );
+        assert_eq!(
+            bybit_stream_tag(r#"{"topic":"allLiquidation.BTCUSDT","data":[]}"#),
+            "bybit_liquidations"
+        );
+    }
+
+    #[test]
+    fn parse_symbol_csv_normalizes_and_deduplicates() {
+        assert!(parse_symbol_csv("", true).is_empty());
+        assert!(parse_symbol_csv(" , , ", true).is_empty());
+        assert_eq!(
+            parse_symbol_csv("btcusdt, ETHUSDT , btcusdt, solusdt", true),
+            vec!["BTCUSDT", "ETHUSDT", "SOLUSDT"]
+        );
+        assert_eq!(
+            parse_symbol_csv("BTCUSDT, ethusdt, BTCUSDT", false),
+            vec!["btcusdt", "ethusdt"]
+        );
+    }
+
+    #[test]
+    fn build_bybit_ob1_shards_splits_cleanly() {
+        assert!(build_bybit_ob1_shards(&[], 12).is_empty());
+        let syms: Vec<String> = (0..36).map(|i| format!("SYM{i}USDT")).collect();
+        let shards = build_bybit_ob1_shards(&syms, 12);
+        assert_eq!(shards.len(), 3);
+        assert_eq!(shards[0].len(), 12);
+        assert_eq!(shards[1].len(), 12);
+        assert_eq!(shards[2].len(), 12);
+        assert_eq!(shards[0][0], "orderbook.1.SYM0USDT");
+        assert_eq!(shards[2][11], "orderbook.1.SYM35USDT");
+    }
 }
