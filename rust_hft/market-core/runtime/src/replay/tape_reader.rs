@@ -101,7 +101,7 @@ pub fn load_wire_tape_from_bytes(
         _ => VenueId::BINANCE_FUTURES,
     };
     let mut decode_state = WireDecodeState {
-        venue,
+        binance_venue,
         bybit: BybitWireDecoder::new(bybit_venue),
         binance: BinanceWireDecoder::new(binance_venue),
         stats: TapeLoadStats::default(),
@@ -192,7 +192,7 @@ pub fn load_wire_tape_from_bytes(
 }
 
 struct WireDecodeState {
-    venue: VenueId,
+    binance_venue: VenueId,
     bybit: BybitWireDecoder,
     binance: BinanceWireDecoder,
     stats: TapeLoadStats,
@@ -269,7 +269,7 @@ impl WireDecodeState {
                         self.stats.crossed_frames = self.stats.crossed_frames.saturating_add(1);
                         Ok(vec![MarketEvent::Disconnect {
                             reason: msg,
-                            source_venue: Some(self.venue),
+                            source_venue: Some(self.binance_venue),
                             symbol: None,
                             connection_started_at: None,
                         }])
@@ -277,7 +277,7 @@ impl WireDecodeState {
                         self.stats.gapped_frames = self.stats.gapped_frames.saturating_add(1);
                         Ok(vec![MarketEvent::Disconnect {
                             reason: msg,
-                            source_venue: Some(self.venue),
+                            source_venue: Some(self.binance_venue),
                             symbol: None,
                             connection_started_at: None,
                         }])
@@ -410,5 +410,33 @@ fn event_venue(event: &MarketEvent) -> Option<VenueId> {
         MarketEvent::Liquidation(l) => l.source_venue,
         MarketEvent::Disconnect { source_venue, .. } => *source_venue,
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixed_tape_binance_fault_disconnect_attributes_to_binance_decoder_venue() {
+        let crossed_binance_frame = concat!(
+            r#"{"stream":"binance_depth20","event":{"r":1797192001000,"d":{"stream":"btcusdt@depth20@100ms","data":{"e":"depthUpdate","E":1797192001000,"s":"BTCUSDT","U":10,"u":11,"b":[["101.0","1.0"]],"a":[["100.0","1.0"]]}}}}"#,
+            "\n"
+        );
+        let loaded = load_wire_tape_from_bytes(
+            crossed_binance_frame.as_bytes(),
+            VenueId::BYBIT_LINEAR,
+            ReplayClockSource::Receive,
+            None,
+        )
+        .expect("crossed binance depth frame should map to Disconnect");
+        assert_eq!(loaded.stats.crossed_frames, 1);
+        assert_eq!(loaded.frames.len(), 1);
+        match loaded.frames[0].events.as_slice() {
+            [MarketEvent::Disconnect { source_venue, .. }] => {
+                assert_eq!(*source_venue, Some(VenueId::BINANCE_FUTURES));
+            }
+            other => panic!("expected Binance Disconnect event, got {other:?}"),
+        }
     }
 }
