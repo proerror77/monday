@@ -63,6 +63,7 @@ impl Engine {
                     ports::MarketEvent::Trade(trade) => ("trade", trade.symbol.as_str()),
                     ports::MarketEvent::Snapshot(snap) => ("snapshot", snap.symbol.as_str()),
                     ports::MarketEvent::Quote(quote) => ("quote", quote.symbol.as_str()),
+                    ports::MarketEvent::Liquidation(liq) => ("liquidation", liq.symbol.as_str()),
                     _ => ("other", ""),
                 };
 
@@ -579,7 +580,9 @@ impl Engine {
             ports::MarketEvent::Quote(quote) => Some(&quote.symbol),
             ports::MarketEvent::Trade(trade) => Some(&trade.symbol),
             ports::MarketEvent::Bar(bar) => Some(&bar.symbol),
-            ports::MarketEvent::Arbitrage(_) | ports::MarketEvent::Disconnect { .. } => None,
+            ports::MarketEvent::Liquidation(_)
+            | ports::MarketEvent::Arbitrage(_)
+            | ports::MarketEvent::Disconnect { .. } => None,
         }
     }
 
@@ -600,7 +603,9 @@ impl Engine {
             ports::MarketEvent::Bar(bar) => bar
                 .source_venue
                 .map(|venue| hft_core::VenueSymbol::new(venue, bar.symbol.clone())),
-            ports::MarketEvent::Arbitrage(_) | ports::MarketEvent::Disconnect { .. } => None,
+            ports::MarketEvent::Liquidation(_)
+            | ports::MarketEvent::Arbitrage(_)
+            | ports::MarketEvent::Disconnect { .. } => None,
         }
     }
 }

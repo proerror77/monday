@@ -161,6 +161,29 @@ pub struct AggregatedBar {
     pub timestamps: MarketDataTimestamps,
 }
 
+/// Forced liquidation observation normalized across perpetual venues.
+///
+/// Intentionally separate from `Trade` so forced liquidations never contaminate
+/// bar aggregation, trade-through fill models, or order-book state.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LiquidationEvent {
+    pub symbol: Symbol,
+    /// Legacy ordering/staleness projection in microseconds (exchange event time when available).
+    pub timestamp: Timestamp,
+    pub price: Price,
+    pub quantity: Quantity,
+    /// Raw venue side before direction normalization (`Side::Sell` on Binance `!forceOrder`
+    /// and `Side::Buy` on Bybit `allLiquidation` both represent long liquidations).
+    pub raw_side: Side,
+    /// Normalized direction: `true` = long position liquidated (forced sell),
+    /// `false` = short position liquidated (forced buy).
+    pub is_long_liquidation: bool,
+    #[serde(default)]
+    pub source_venue: Option<VenueId>,
+    #[serde(default)]
+    pub timestamps: MarketDataTimestamps,
+}
+
 /// 統一市場事件
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum MarketEvent {
@@ -169,6 +192,7 @@ pub enum MarketEvent {
     Quote(TopOfBook),
     Trade(Trade),
     Bar(AggregatedBar),
+    Liquidation(LiquidationEvent),
     Arbitrage(ArbitrageOpportunity),
     Disconnect {
         reason: String,
@@ -193,6 +217,7 @@ impl MarketEvent {
             Self::Quote(quote) => Some(quote.timestamp),
             Self::Trade(trade) => Some(trade.timestamp),
             Self::Bar(bar) => Some(bar.close_time),
+            Self::Liquidation(liq) => Some(liq.timestamp),
             Self::Arbitrage(arbitrage) => Some(arbitrage.timestamp),
             Self::Disconnect { .. } => None,
         }
@@ -205,6 +230,7 @@ impl MarketEvent {
             Self::Quote(quote) => Some(&quote.timestamps),
             Self::Trade(trade) => Some(&trade.timestamps),
             Self::Bar(bar) => Some(&bar.timestamps),
+            Self::Liquidation(liq) => Some(&liq.timestamps),
             _ => None,
         }
     }
@@ -216,6 +242,7 @@ impl MarketEvent {
             Self::Quote(quote) => Some(&mut quote.timestamps),
             Self::Trade(trade) => Some(&mut trade.timestamps),
             Self::Bar(bar) => Some(&mut bar.timestamps),
+            Self::Liquidation(liq) => Some(&mut liq.timestamps),
             _ => None,
         }
     }
@@ -278,6 +305,7 @@ impl TrackedMarketEvent {
             MarketEvent::Quote(q) => Some(&q.symbol),
             MarketEvent::Trade(t) => Some(&t.symbol),
             MarketEvent::Bar(b) => Some(&b.symbol),
+            MarketEvent::Liquidation(l) => Some(&l.symbol),
             MarketEvent::Arbitrage(arb) => Some(&arb.symbol),
             MarketEvent::Disconnect { symbol, .. } => symbol.as_ref(),
         }

@@ -2817,3 +2817,406 @@ async fn full_stack_four_concurrent_positions_with_resting_reduce_only_tps_and_s
 
     sim.disconnect().await.unwrap();
 }
+
+#[cfg(feature = "deterministic-replay")]
+#[test]
+fn dual_venue_real_wire_liquidation_tape_reaches_single_venue_bybit_gbdt_wick_with_zero_order_impact(
+) {
+    use std::any::Any;
+    use std::sync::{Arc, Mutex};
+
+    use ports::{
+        AccountView, IntentSubmissionResult, LedgerReadView, OrderIntent, Strategy,
+        StrategyContext, VenueScope,
+    };
+    use runtime::replay::load_wire_tape_from_bytes;
+    use runtime::system_builder::ReplayClockSource;
+    use strategy_gbdt_wick::dual_liq_shadow::DualLiqShadowSnapshot;
+
+    struct ShadowObservingGbdtWick {
+        inner: GbdtWickStrategy,
+        last_shadow: Arc<Mutex<Option<DualLiqShadowSnapshot>>>,
+    }
+
+    impl Strategy for ShadowObservingGbdtWick {
+        fn on_market_event(
+            &mut self,
+            event: &MarketEvent,
+            account: &AccountView,
+        ) -> Vec<OrderIntent> {
+            let out = self.inner.on_market_event(event, account);
+            *self.last_shadow.lock().unwrap() = self.inner.last_shadow_dual_liq_snapshot();
+            out
+        }
+
+        fn on_market_event_with_context(
+            &mut self,
+            event: &MarketEvent,
+            context: &StrategyContext<'_>,
+        ) -> Vec<OrderIntent> {
+            let out = self.inner.on_market_event_with_context(event, context);
+            *self.last_shadow.lock().unwrap() = self.inner.last_shadow_dual_liq_snapshot();
+            out
+        }
+
+        fn on_clock(
+            &mut self,
+            timestamp: hft_core::Timestamp,
+            account: &AccountView,
+        ) -> Vec<OrderIntent> {
+            let out = self.inner.on_clock(timestamp, account);
+            *self.last_shadow.lock().unwrap() = self.inner.last_shadow_dual_liq_snapshot();
+            out
+        }
+
+        fn on_clock_with_ledger(
+            &mut self,
+            timestamp: hft_core::Timestamp,
+            ledger: &dyn LedgerReadView,
+        ) -> Vec<OrderIntent> {
+            let out = self.inner.on_clock_with_ledger(timestamp, ledger);
+            *self.last_shadow.lock().unwrap() = self.inner.last_shadow_dual_liq_snapshot();
+            out
+        }
+
+        fn on_execution_event(
+            &mut self,
+            event: &ExecutionEvent,
+            account: &AccountView,
+        ) -> Vec<OrderIntent> {
+            self.inner.on_execution_event(event, account)
+        }
+
+        fn observe_intent_submission(
+            &mut self,
+            intent: &OrderIntent,
+            result: IntentSubmissionResult<'_>,
+        ) {
+            self.inner.observe_intent_submission(intent, result);
+        }
+
+        fn observe_intent_submission_with_ledger(
+            &mut self,
+            intent: &OrderIntent,
+            result: IntentSubmissionResult<'_>,
+            ledger: &dyn LedgerReadView,
+        ) {
+            self.inner
+                .observe_intent_submission_with_ledger(intent, result, ledger);
+        }
+
+        fn observe_unsent_intent_rejection(&mut self, client_order_id: &str) {
+            self.inner.observe_unsent_intent_rejection(client_order_id);
+        }
+
+        fn observe_unsent_intent_rejection_with_ledger(
+            &mut self,
+            client_order_id: &str,
+            ledger: &dyn LedgerReadView,
+        ) {
+            self.inner
+                .observe_unsent_intent_rejection_with_ledger(client_order_id, ledger);
+        }
+
+        fn observe_execution_state(&mut self, event: &ExecutionEvent, account: &AccountView) {
+            self.inner.observe_execution_state(event, account);
+        }
+
+        fn observe_execution_state_with_ledger(
+            &mut self,
+            event: &ExecutionEvent,
+            ledger: &dyn LedgerReadView,
+        ) {
+            self.inner
+                .observe_execution_state_with_ledger(event, ledger);
+        }
+
+        fn intent_is_reduce_only(&self, intent: &OrderIntent) -> bool {
+            self.inner.intent_is_reduce_only(intent)
+        }
+
+        fn intent_client_order_id(&self, intent: &OrderIntent) -> Option<String> {
+            self.inner.intent_client_order_id(intent)
+        }
+
+        fn wants_delivery_feedback(&self) -> bool {
+            self.inner.wants_delivery_feedback()
+        }
+
+        fn drain_cancel_requests(&mut self) -> Vec<OrderId> {
+            self.inner.drain_cancel_requests()
+        }
+
+        fn clock_interval_micros(&self) -> Option<u64> {
+            self.inner.clock_interval_micros()
+        }
+
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+
+        fn venue_scope(&self) -> VenueScope {
+            self.inner.venue_scope()
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+    }
+
+    let base_open_ms: i64 = 1_797_192_000_000 - (1_797_192_000_000 % MINUTE_MS);
+    let live_open_ms = base_open_ms + (WARMUP_BARS_REQUIRED as i64) * MINUTE_MS;
+    let live_close_ms = live_open_ms + MINUTE_MS;
+    let t_ev1_ms = (live_close_ms - 15_000) as u64;
+    let t_ev2_ms = (live_close_ms - 10_000) as u64;
+    let t_ev3_ms = (live_close_ms - 5_000) as u64;
+
+    // Exact GCS collector wire format: bybit_ob1 + bybit_liquidations + binance_liquidations.
+    let wire_tape = format!(
+        concat!(
+            "{{\"stream\":\"bybit_ob1\",\"event\":{{\"r\":{r1},\"d\":{{\"topic\":\"orderbook.1.BTCUSDT\",\"ts\":{r1},\"type\":\"snapshot\",\"data\":{{\"s\":\"BTCUSDT\",\"b\":[[\"99.95\",\"100\"]],\"a\":[[\"100.05\",\"100\"]],\"u\":10,\"seq\":100}},\"cts\":{r1}}}}}}}\n",
+            "{{\"stream\":\"bybit_liquidations\",\"event\":{{\"r\":{r2},\"d\":{{\"topic\":\"allLiquidation.BTCUSDT\",\"type\":\"snapshot\",\"ts\":{r2},\"data\":[{{\"T\":{r2},\"s\":\"BTCUSDT\",\"S\":\"Buy\",\"v\":\"15000\",\"p\":\"100.0\"}},{{\"T\":{r2},\"s\":\"BTCUSDT\",\"S\":\"Sell\",\"v\":\"200000\",\"p\":\"100.0\"}}]}}}}}}\n",
+            "{{\"stream\":\"binance_liquidations\",\"event\":{{\"r\":{r3},\"d\":{{\"stream\":\"!forceOrder@arr\",\"data\":{{\"e\":\"forceOrder\",\"E\":{r3},\"o\":{{\"s\":\"1000000MOGUSDT\",\"S\":\"SELL\",\"o\":\"LIMIT\",\"f\":\"IOC\",\"q\":\"2000000\",\"p\":\"1.0\",\"ap\":\"1.0\",\"X\":\"FILLED\",\"T\":{r3}}}}}}}}}}}\n",
+            "{{\"stream\":\"binance_liquidations\",\"event\":{{\"r\":{r3},\"d\":{{\"stream\":\"!forceOrder@arr\",\"data\":{{\"e\":\"forceOrder\",\"E\":{r3},\"o\":{{\"s\":\"ETHUSDT\",\"S\":\"BUY\",\"o\":\"LIMIT\",\"f\":\"IOC\",\"q\":\"500000\",\"p\":\"100.0\",\"ap\":\"100.0\",\"X\":\"FILLED\",\"T\":{r3}}}}}}}}}}}\n"
+        ),
+        r1 = t_ev1_ms,
+        r2 = t_ev2_ms,
+        r3 = t_ev3_ms,
+    );
+
+    let loaded = load_wire_tape_from_bytes(
+        wire_tape.as_bytes(),
+        VenueId::BYBIT_LINEAR,
+        ReplayClockSource::Receive,
+        None,
+    )
+    .expect("mixed Bybit+Binance wire tape should decode");
+    assert_eq!(loaded.frames.len(), 4);
+    assert_eq!(loaded.stats.event_count, 5);
+    // Verify cross-venue `binance_liquidations` preserves `BINANCE_FUTURES` even on a Bybit tape.
+    let binance_ev = &loaded.frames[2].events[0];
+    match binance_ev {
+        MarketEvent::Liquidation(liq) => {
+            assert_eq!(liq.source_venue, Some(VenueId::BINANCE_FUTURES));
+            assert_eq!(liq.raw_side, Side::Sell);
+            assert!(liq.is_long_liquidation);
+        }
+        other => panic!("expected Liquidation, got {other:?}"),
+    }
+
+    let build_engine = |init_ms: i64| {
+        let precisions: Vec<strategy_gbdt_wick::config::SymbolPrecision> = ESTABLISHED_ALL_36
+            .iter()
+            .map(|sym| strategy_gbdt_wick::config::SymbolPrecision {
+                symbol: (*sym).to_string(),
+                tick_size: 0.01,
+                qty_step: 0.01,
+                min_order_qty: 0.01,
+                min_notional_value: 5.0,
+            })
+            .collect();
+        let core_cfg =
+            strategy_gbdt_wick::config::GbdtWickConfig::strategy_b_v2_default(precisions, 1_000.0);
+        let strat = GbdtWickStrategy::new(GbdtWickStrategyConfig {
+            name: "strategy-b-v2".to_string(),
+            core_config: core_cfg,
+            ensemble: make_test_ensemble(2.0),
+            target_venue: VenueId::BYBIT_LINEAR,
+            clock_interval_micros: strategy_gbdt_wick::strategy::DEFAULT_CLOCK_INTERVAL_MICROS,
+            state_path: None,
+            init_timestamp_ms: init_ms,
+        })
+        .expect("gbdt_wick strategy");
+        let last_shadow = Arc::new(Mutex::new(None));
+        let mut engine = Engine::new_deterministic(
+            EngineConfig {
+                intent_max_latency_us: 60_000_000,
+                top_n: 5,
+                ..EngineConfig::default()
+            },
+            (init_ms as u64) * 1_000,
+        );
+        engine
+            .set_intent_execution_limits(
+                Some(250),
+                Some(Decimal::from(500)),
+                Some(Decimal::from(100_000)),
+            )
+            .unwrap();
+        engine.set_account_ledger(engine::AccountLedger::with_cash_balance(Decimal::from(
+            1_000,
+        )));
+        engine.register_strategy(ShadowObservingGbdtWick {
+            inner: strat,
+            last_shadow: Arc::clone(&last_shadow),
+        });
+        engine.set_strategy_venue_mapping(HashMap::from([(
+            "strategy-b-v2".to_string(),
+            VenueId::BYBIT_LINEAR,
+        )]));
+        (engine, last_shadow)
+    };
+
+    let seed_ms = live_close_ms - 18_000;
+    let seed_ts_us = (seed_ms as u64) * 1_000;
+    let (mut engine_with_liq, shadow_with_liq) = build_engine(seed_ms);
+    let (mut engine_baseline, shadow_baseline) = build_engine(seed_ms);
+    let seed_snaps: Vec<MarketEvent> = ESTABLISHED_ALL_36
+        .iter()
+        .enumerate()
+        .map(|(idx, sym)| {
+            snapshot_event(
+                sym,
+                Decimal::new(9995, 2),
+                Decimal::new(10005, 2),
+                1 + idx as u64,
+                seed_ts_us,
+            )
+        })
+        .collect();
+    engine_with_liq
+        .step_wire_packet_deterministic(seed_ts_us, seed_snaps.clone(), |_| Vec::new())
+        .unwrap();
+    engine_baseline
+        .step_wire_packet_deterministic(seed_ts_us, seed_snaps, |_| Vec::new())
+        .unwrap();
+
+    // Warm up 1445 historical bars (local_receive = None) in both engines.
+    for step in 0..WARMUP_BARS_REQUIRED {
+        let open_ms = base_open_ms + (step as i64) * MINUTE_MS;
+        let open_us = (open_ms as u64) * 1_000;
+        let close_us = ((open_ms + MINUTE_MS) as u64) * 1_000;
+        let warmup_bars: Vec<MarketEvent> = ESTABLISHED_ALL_36
+            .iter()
+            .map(|sym| {
+                MarketEvent::Bar(AggregatedBar {
+                    symbol: Symbol::new(*sym),
+                    interval_ms: 60_000,
+                    open_time: open_us,
+                    close_time: close_us,
+                    open: Price(Decimal::from(100)),
+                    high: Price(Decimal::new(1005, 1)),
+                    low: Price(Decimal::new(995, 1)),
+                    close: Price(Decimal::from(100)),
+                    volume: Quantity(Decimal::from(100)),
+                    quote_volume: Some(Decimal::from(10_000)),
+                    trade_count: 0,
+                    source_venue: Some(VenueId::BYBIT_LINEAR),
+                    timestamps: hft_core::MarketDataTimestamps {
+                        exchange_event: Some(hft_core::ExchangeEventTimestamp::new(close_us)),
+                        exchange_trade: None,
+                        exchange_publish: None,
+                        local_receive: None,
+                    },
+                })
+            })
+            .collect();
+        engine_with_liq
+            .step_wire_packet_deterministic(seed_ts_us, warmup_bars.clone(), |_| Vec::new())
+            .unwrap();
+        engine_baseline
+            .step_wire_packet_deterministic(seed_ts_us, warmup_bars, |_| Vec::new())
+            .unwrap();
+    }
+
+    // Dispatch decoded wire tape frames: `engine_with_liq` gets all 4 frames (ob1 + Bybit & Binance
+    // liquidations); `engine_baseline` gets only the `bybit_ob1` frame.
+    let books_before = engine_with_liq.latest_orderbooks().len();
+    for frame in &loaded.frames {
+        let out = engine_with_liq
+            .step_wire_packet_deterministic(frame.replay_ts_us, frame.events.clone(), |_| {
+                Vec::new()
+            })
+            .unwrap();
+        assert!(out.submitted_intents.is_empty());
+        assert_eq!(out.entered_crossed, 0);
+        assert_eq!(out.entered_gapped, 0);
+        assert_eq!(out.entered_stale, 0);
+        if frame.stream == "bybit_ob1" {
+            let base_out = engine_baseline
+                .step_wire_packet_deterministic(frame.replay_ts_us, frame.events.clone(), |_| {
+                    Vec::new()
+                })
+                .unwrap();
+            assert!(base_out.submitted_intents.is_empty());
+        }
+    }
+    // Out-of-universe Binance liquidation symbol (`1000000MOGUSDT`) must never enter Engine books.
+    assert_eq!(engine_with_liq.latest_orderbooks().len(), books_before);
+
+    // Close live minute across all 36 symbols in both engines.
+    let close_ts_us = ((live_close_ms + 500) as u64) * 1_000;
+    let live_bars: Vec<MarketEvent> = ESTABLISHED_ALL_36
+        .iter()
+        .map(|sym| {
+            let open_us = (live_open_ms as u64) * 1_000;
+            let close_us = (live_close_ms as u64) * 1_000;
+            MarketEvent::Bar(AggregatedBar {
+                symbol: Symbol::new(*sym),
+                interval_ms: 60_000,
+                open_time: open_us,
+                close_time: close_us,
+                open: Price(Decimal::from(100)),
+                high: Price(Decimal::new(1005, 1)),
+                low: Price(Decimal::new(995, 1)),
+                close: Price(Decimal::from(100)),
+                volume: Quantity(Decimal::from(100)),
+                quote_volume: Some(Decimal::from(10_000)),
+                trade_count: 0,
+                source_venue: Some(VenueId::BYBIT_LINEAR),
+                timestamps: hft_core::MarketDataTimestamps {
+                    exchange_event: Some(hft_core::ExchangeEventTimestamp::new(close_us)),
+                    exchange_trade: None,
+                    exchange_publish: None,
+                    local_receive: Some(hft_core::LocalReceiveTimestamp::new(close_ts_us)),
+                },
+            })
+        })
+        .collect();
+    let liq_out = engine_with_liq
+        .step_wire_packet_deterministic(close_ts_us, live_bars.clone(), |_| Vec::new())
+        .unwrap();
+    let base_out = engine_baseline
+        .step_wire_packet_deterministic(close_ts_us, live_bars, |_| Vec::new())
+        .unwrap();
+
+    assert!(!liq_out.submitted_intents.is_empty());
+    assert_eq!(
+        liq_out.submitted_intents.len(),
+        base_out.submitted_intents.len(),
+        "real-wire dual-venue liquidations must have zero order impact"
+    );
+    for (a, b) in liq_out
+        .submitted_intents
+        .iter()
+        .zip(base_out.submitted_intents.iter())
+    {
+        assert_eq!(a.intent.symbol, b.intent.symbol);
+        assert_eq!(a.intent.side, b.intent.side);
+        assert_eq!(a.intent.price, b.intent.price);
+        assert_eq!(a.intent.quantity, b.intent.quantity);
+        assert_eq!(a.client_order_id, b.client_order_id);
+    }
+
+    let snap = shadow_with_liq
+        .lock()
+        .unwrap()
+        .expect("Bybit VenueScope::Single strategy must observe cross-venue liquidations");
+    assert!((snap.market_long_liq_60s_usd - 3_500_000.0).abs() < 1e-6);
+    assert!((snap.max_symbol_long_liq_60s_usd - 1_500_000.0).abs() < 1e-6);
+    assert!(snap.cond_dual_liq_60s);
+    assert!(!snap.native_cb_active);
+    assert!(snap.shadow_led_native_cb);
+    assert_eq!(snap.shadow_lead_count, 1);
+
+    let base_snap = shadow_baseline
+        .lock()
+        .unwrap()
+        .expect("baseline shadow snapshot present");
+    assert!((base_snap.market_long_liq_60s_usd - 0.0).abs() < 1e-6);
+    assert!(!base_snap.cond_dual_liq_60s);
+}

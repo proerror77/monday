@@ -339,6 +339,9 @@ fn stamp_received_event(event: &mut MarketEvent, received_at_unix_us: Option<u64
                 MarketEvent::Snapshot(snapshot) => {
                     snapshot.timestamp = local_receive.as_micros();
                 }
+                MarketEvent::Liquidation(liq) => {
+                    liq.timestamp = local_receive.as_micros();
+                }
                 _ => {}
             }
         }
@@ -394,6 +397,7 @@ pub struct BinanceMarketStream {
     depth_enabled: bool,
     book_ticker_enabled: bool,
     subscribe_kline_1m: Option<bool>,
+    subscribe_liquidations: Option<bool>,
     warmup_kline_1m_bars: usize,
 }
 
@@ -420,6 +424,7 @@ impl BinanceMarketStream {
             depth_enabled: true,
             book_ticker_enabled: true,
             subscribe_kline_1m: None,
+            subscribe_liquidations: None,
             warmup_kline_1m_bars: 0,
         }
     }
@@ -440,6 +445,7 @@ impl BinanceMarketStream {
             depth_enabled: true,
             book_ticker_enabled: true,
             subscribe_kline_1m: None,
+            subscribe_liquidations: None,
             warmup_kline_1m_bars: 0,
         }
     }
@@ -525,6 +531,13 @@ impl BinanceMarketStream {
     #[must_use]
     pub const fn with_kline_1m(mut self, enabled: bool) -> Self {
         self.subscribe_kline_1m = Some(enabled);
+        self
+    }
+
+    /// Enable or disable opt-in USD-M `!forceOrder@arr` forced-liquidation notifications.
+    #[must_use]
+    pub const fn with_liquidations(mut self, enabled: bool) -> Self {
+        self.subscribe_liquidations = Some(enabled);
         self
     }
 
@@ -974,6 +987,7 @@ impl MarketStream for BinanceMarketStream {
         ws_client = ws_client.with_depth_stream(self.depth_enabled);
         ws_client = ws_client.with_book_ticker(self.book_ticker_enabled);
         ws_client = ws_client.with_optional_kline_1m(self.subscribe_kline_1m);
+        ws_client = ws_client.with_optional_liquidations(self.subscribe_liquidations);
         if self.usdm {
             ws_client = ws_client.with_usdm();
         }
@@ -1858,6 +1872,7 @@ mod tests {
             MarketEvent::Quote(quote) => quote.source_venue,
             MarketEvent::Trade(trade) => trade.source_venue,
             MarketEvent::Bar(bar) => bar.source_venue,
+            MarketEvent::Liquidation(liq) => liq.source_venue,
             MarketEvent::Arbitrage(_) | MarketEvent::Disconnect { .. } => None,
         };
         for message in [trade, depth, kline] {

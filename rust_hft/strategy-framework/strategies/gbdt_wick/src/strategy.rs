@@ -97,7 +97,9 @@ impl SymbolDecimalSteps {
 }
 
 use crate::config::GbdtWickConfig;
-use crate::dual_liq_shadow::{DualLiqShadowSnapshot, LiquidationVenue, RawLiquidationSide};
+use crate::dual_liq_shadow::{
+    is_long_liquidation, DualLiqShadowSnapshot, LiquidationVenue, RawLiquidationSide,
+};
 use crate::engine::{GbdtWickCore, WickAction};
 use crate::ring_buffer::{OhlcvBar, MINUTE_MS};
 use crate::state::StrategyBV2PersistedState;
@@ -838,6 +840,58 @@ impl GbdtWickStrategy {
         account: &AccountView,
         ledger: Option<&dyn LedgerReadView>,
     ) -> Vec<OrderIntent> {
+        if let MarketEvent::Liquidation(liq) = event {
+            // Purely observational shadow consumer: return immediately before ledger sweeps,
+            // clock advances, `finalize_batch` (preserving deferred `buffered_intents`), or
+            // state persistence flushes so liquidation traffic has provably zero trading impact.
+            let venue = match liq.source_venue {
+                Some(VenueId::BINANCE_FUTURES) => Some(LiquidationVenue::BinanceUsdm),
+                Some(VenueId::BYBIT_LINEAR) => Some(LiquidationVenue::BybitLinear),
+                _ => None,
+            };
+            if let Some(venue) = venue {
+                let raw_side = match liq.raw_side {
+                    Side::Buy => RawLiquidationSide::Buy,
+                    Side::Sell => RawLiquidationSide::Sell,
+                };
+                if is_long_liquidation(venue, raw_side) != liq.is_long_liquidation {
+                    warn!(
+                        strategy = %self.name,
+                        symbol = %liq.symbol,
+                        ?venue,
+                        raw_side = ?liq.raw_side,
+                        is_long_liquidation = liq.is_long_liquidation,
+                        "dropping inconsistent LiquidationEvent side metadata"
+                    );
+                    return Vec::new();
+                }
+                let notional_usd = decimal_to_f64_fast(liq.price.0)
+                    .zip(decimal_to_f64_fast(liq.quantity.0))
+                    .map_or(0.0, |(px, qty)| px * qty);
+                // PIT availability timestamp: take `max(exchange_publish, timestamp, local_receive)`
+                // so neither exchange publish throttle lag (`E > bar_close`) nor network receive
+                // delay across the minute close (`local_receive > bar_close` during grace flush)
+                // can leak future observations into a closed minute's shadow snapshot.
+                let pit_ts_us = liq
+                    .timestamps
+                    .exchange_publish
+                    .map(|ts| ts.as_micros())
+                    .max((liq.timestamp > 0).then_some(liq.timestamp))
+                    .max(liq.timestamps.local_receive.map(|ts| ts.as_micros()))
+                    .unwrap_or(0);
+                if pit_ts_us > 0 {
+                    let ts_ms = (pit_ts_us / 1_000) as i64;
+                    self.on_liquidation_event(
+                        liq.symbol.as_str(),
+                        venue,
+                        raw_side,
+                        notional_usd,
+                        ts_ms,
+                    );
+                }
+            }
+            return Vec::new();
+        }
         if let Some(view) = ledger {
             self.capture_ledger_equity_baseline(view);
             self.sweep_stale_order_kinds(view);
@@ -1001,7 +1055,7 @@ impl GbdtWickStrategy {
                     self.translate_actions(actions, &mut emitted, ledger, Some(account));
                 }
             }
-            MarketEvent::Arbitrage(_) => {}
+            MarketEvent::Liquidation(_) | MarketEvent::Arbitrage(_) => {}
             MarketEvent::Disconnect {
                 source_venue,
                 symbol,
@@ -3079,5 +3133,233 @@ mod tests {
             ring_close_before
         );
         assert_eq!(strat.core().ring().is_ready(), ring_ready_before);
+    }
+
+    #[test]
+    fn market_event_liquidation_is_strictly_shadow_only_and_enforces_pit_publish_time() {
+        let base_open_ms: i64 = 1_797_000_000_000 - (1_797_000_000_000 % MINUTE_MS);
+        let init_ms = base_open_ms + (WARMUP_BARS_REQUIRED as i64 + 1) * MINUTE_MS;
+        let mut with_liq = make_strategy(init_ms);
+        let mut baseline = make_strategy(init_ms);
+        let ledger = TestLedger::with_cash(Decimal::from(1_000));
+
+        // Seed fresh BBOs + 1445 warmup bars into both strategies identically.
+        for sym in ESTABLISHED_ALL_36 {
+            let q = make_quote(sym, Decimal::new(9995, 2), Decimal::new(10005, 2), init_ms);
+            assert!(with_liq
+                .on_market_event_with_context(&q, &ledger.context())
+                .is_empty());
+            assert!(baseline
+                .on_market_event_with_context(&q, &ledger.context())
+                .is_empty());
+        }
+        for step in 0..WARMUP_BARS_REQUIRED {
+            let open_ms = base_open_ms + (step as i64) * MINUTE_MS;
+            for sym in ESTABLISHED_ALL_36 {
+                let bar = make_bar(sym, open_ms, None);
+                assert!(with_liq
+                    .on_market_event_with_context(&bar, &ledger.context())
+                    .is_empty());
+                assert!(baseline
+                    .on_market_event_with_context(&bar, &ledger.context())
+                    .is_empty());
+            }
+        }
+
+        let live_open_ms = base_open_ms + (WARMUP_BARS_REQUIRED as i64) * MINUTE_MS;
+        let live_close_ms = live_open_ms + MINUTE_MS;
+        let clock_before = with_liq.last_known_now_ms;
+
+        // 1. Binance USD-M SELL = long liquidated ($2.0M, out-of-universe symbol still counts).
+        let binance_long = MarketEvent::Liquidation(ports::LiquidationEvent {
+            symbol: Symbol::new("1000000MOGUSDT"),
+            timestamp: ((live_close_ms - 10_000) as u64) * 1_000,
+            price: Price(Decimal::from(1)),
+            quantity: Quantity(Decimal::from(2_000_000)),
+            raw_side: Side::Sell,
+            is_long_liquidation: true,
+            source_venue: Some(VenueId::BINANCE_FUTURES),
+            timestamps: hft_core::MarketDataTimestamps {
+                exchange_event: Some(hft_core::ExchangeEventTimestamp::new(
+                    ((live_close_ms - 10_000) as u64) * 1_000,
+                )),
+                exchange_trade: None,
+                exchange_publish: Some(hft_core::ExchangeEventTimestamp::new(
+                    ((live_close_ms - 9_500) as u64) * 1_000,
+                )),
+                local_receive: Some(hft_core::LocalReceiveTimestamp::new(
+                    ((live_close_ms - 9_400) as u64) * 1_000,
+                )),
+            },
+        });
+        assert!(with_liq
+            .on_market_event_with_context(&binance_long, &ledger.context())
+            .is_empty());
+
+        // 2. Bybit Linear Buy = long liquidated ($1.5M, in-universe BTCUSDT).
+        let bybit_long = MarketEvent::Liquidation(ports::LiquidationEvent {
+            symbol: Symbol::new("BTCUSDT"),
+            timestamp: ((live_close_ms - 5_000) as u64) * 1_000,
+            price: Price(Decimal::from(100_000)),
+            quantity: Quantity(Decimal::from(15)),
+            raw_side: Side::Buy,
+            is_long_liquidation: true,
+            source_venue: Some(VenueId::BYBIT_LINEAR),
+            timestamps: hft_core::MarketDataTimestamps {
+                exchange_event: Some(hft_core::ExchangeEventTimestamp::new(
+                    ((live_close_ms - 5_000) as u64) * 1_000,
+                )),
+                exchange_trade: None,
+                exchange_publish: Some(hft_core::ExchangeEventTimestamp::new(
+                    ((live_close_ms - 4_900) as u64) * 1_000,
+                )),
+                local_receive: Some(hft_core::LocalReceiveTimestamp::new(
+                    ((live_close_ms - 4_800) as u64) * 1_000,
+                )),
+            },
+        });
+        assert!(with_liq
+            .on_market_event_with_context(&bybit_long, &ledger.context())
+            .is_empty());
+
+        // 3. Binance USD-M BUY = short liquidated ($50M) must be ignored.
+        let binance_short = MarketEvent::Liquidation(ports::LiquidationEvent {
+            symbol: Symbol::new("ETHUSDT"),
+            timestamp: ((live_close_ms - 4_000) as u64) * 1_000,
+            price: Price(Decimal::from(5_000)),
+            quantity: Quantity(Decimal::from(10_000)),
+            raw_side: Side::Buy,
+            is_long_liquidation: false,
+            source_venue: Some(VenueId::BINANCE_FUTURES),
+            timestamps: Default::default(),
+        });
+        assert!(with_liq
+            .on_market_event_with_context(&binance_short, &ledger.context())
+            .is_empty());
+
+        // 4. Inconsistent `is_long_liquidation` metadata must be rejected defensively.
+        let inconsistent = MarketEvent::Liquidation(ports::LiquidationEvent {
+            symbol: Symbol::new("SOLUSDT"),
+            timestamp: ((live_close_ms - 3_000) as u64) * 1_000,
+            price: Price(Decimal::from(100)),
+            quantity: Quantity(Decimal::from(100_000)),
+            raw_side: Side::Sell,
+            is_long_liquidation: false,
+            source_venue: Some(VenueId::BINANCE_FUTURES),
+            timestamps: Default::default(),
+        });
+        assert!(with_liq
+            .on_market_event_with_context(&inconsistent, &ledger.context())
+            .is_empty());
+
+        // 5. PIT publish-time guard: trade time `o.T` is 500ms before `live_close_ms`,
+        //    but Binance published `E` 200ms AFTER `live_close_ms` (throttle lag). Must NOT
+        //    leak into the `live_close_ms` minute-close shadow evaluation.
+        let delayed_publish = MarketEvent::Liquidation(ports::LiquidationEvent {
+            symbol: Symbol::new("BTCUSDT"),
+            timestamp: ((live_close_ms - 500) as u64) * 1_000,
+            price: Price(Decimal::from(100_000)),
+            quantity: Quantity(Decimal::from(90)),
+            raw_side: Side::Sell,
+            is_long_liquidation: true,
+            source_venue: Some(VenueId::BINANCE_FUTURES),
+            timestamps: hft_core::MarketDataTimestamps {
+                exchange_event: Some(hft_core::ExchangeEventTimestamp::new(
+                    ((live_close_ms - 500) as u64) * 1_000,
+                )),
+                exchange_trade: None,
+                exchange_publish: Some(hft_core::ExchangeEventTimestamp::new(
+                    ((live_close_ms + 200) as u64) * 1_000,
+                )),
+                local_receive: Some(hft_core::LocalReceiveTimestamp::new(
+                    ((live_close_ms + 250) as u64) * 1_000,
+                )),
+            },
+        });
+        assert!(with_liq
+            .on_market_event_with_context(&delayed_publish, &ledger.context())
+            .is_empty());
+
+        // 6. PIT receive-time guard: published 100ms BEFORE `live_close_ms`, but received over
+        //    the network 250ms AFTER `live_close_ms` (during grace window). Must NOT leak into
+        //    the `live_close_ms` shadow snapshot.
+        let delayed_receive = MarketEvent::Liquidation(ports::LiquidationEvent {
+            symbol: Symbol::new("ETHUSDT"),
+            timestamp: ((live_close_ms - 200) as u64) * 1_000,
+            price: Price(Decimal::from(5_000)),
+            quantity: Quantity(Decimal::from(1_000)),
+            raw_side: Side::Buy,
+            is_long_liquidation: true,
+            source_venue: Some(VenueId::BYBIT_LINEAR),
+            timestamps: hft_core::MarketDataTimestamps {
+                exchange_event: Some(hft_core::ExchangeEventTimestamp::new(
+                    ((live_close_ms - 200) as u64) * 1_000,
+                )),
+                exchange_trade: None,
+                exchange_publish: Some(hft_core::ExchangeEventTimestamp::new(
+                    ((live_close_ms - 100) as u64) * 1_000,
+                )),
+                local_receive: Some(hft_core::LocalReceiveTimestamp::new(
+                    ((live_close_ms + 250) as u64) * 1_000,
+                )),
+            },
+        });
+        assert!(with_liq
+            .on_market_event_with_context(&delayed_receive, &ledger.context())
+            .is_empty());
+
+        // Cross-venue liquidations must never advance strategy clock.
+        assert_eq!(with_liq.last_known_now_ms, clock_before);
+
+        // Close the live minute across all 36 symbols in both strategies and compare intents.
+        let mut liq_intents = Vec::new();
+        let mut base_intents = Vec::new();
+        for sym in ESTABLISHED_ALL_36 {
+            let bar = make_bar(sym, live_open_ms, Some(live_close_ms + 500));
+            liq_intents.extend(with_liq.on_market_event_with_context(&bar, &ledger.context()));
+            base_intents.extend(baseline.on_market_event_with_context(&bar, &ledger.context()));
+        }
+
+        assert!(
+            !liq_intents.is_empty(),
+            "warmed strategy should emit quotes"
+        );
+        assert_eq!(
+            liq_intents.len(),
+            base_intents.len(),
+            "shadow liquidations must produce identical order count"
+        );
+        for (a, b) in liq_intents.iter().zip(base_intents.iter()) {
+            assert_eq!(a.symbol, b.symbol);
+            assert_eq!(a.side, b.side);
+            assert_eq!(a.price, b.price);
+            assert_eq!(a.quantity, b.quantity);
+            assert_eq!(a.time_in_force, b.time_in_force);
+        }
+
+        let snap = with_liq
+            .last_shadow_dual_liq_snapshot()
+            .expect("shadow snapshot should be populated on minute close");
+        assert!((snap.market_long_liq_60s_usd - 3_500_000.0).abs() < 1e-6);
+        assert!((snap.max_symbol_long_liq_60s_usd - 1_500_000.0).abs() < 1e-6);
+        assert!(snap.cond_dual_liq_60s);
+        assert!(!snap.native_cb_active);
+        assert!(snap.shadow_led_native_cb);
+        assert_eq!(snap.shadow_lead_count, 1);
+
+        // Both cross-close delayed events (`$9.0M` publish-lag + `$5.0M` receive-lag) belong to
+        // the following minute's 60s window and must appear cleanly on the next minute close.
+        let next_open_ms = live_open_ms + MINUTE_MS;
+        let next_close_ms = next_open_ms + MINUTE_MS;
+        for sym in ESTABLISHED_ALL_36 {
+            let bar = make_bar(sym, next_open_ms, Some(next_close_ms + 500));
+            let _ = with_liq.on_market_event_with_context(&bar, &ledger.context());
+        }
+        let next_snap = with_liq
+            .last_shadow_dual_liq_snapshot()
+            .expect("next minute shadow snapshot should be populated");
+        assert!((next_snap.market_long_liq_60s_usd - 14_000_000.0).abs() < 1e-6);
+        assert!((next_snap.max_symbol_long_liq_60s_usd - 9_000_000.0).abs() < 1e-6);
+        assert!(next_snap.cond_dual_liq_60s);
     }
 }

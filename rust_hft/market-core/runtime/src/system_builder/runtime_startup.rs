@@ -136,6 +136,12 @@ impl SystemRuntime {
                                 {
                                     stream = stream.with_kline_1m(kline);
                                 }
+                                if let Some(liquidations) = mapping
+                                    .get(serde_yaml::Value::String("subscribe_liquidations".into()))
+                                    .and_then(serde_yaml::Value::as_bool)
+                                {
+                                    stream = stream.with_liquidations(liquidations);
+                                }
                                 if let Some(warmup) = mapping
                                     .get(serde_yaml::Value::String("warmup_kline_1m_bars".into()))
                                     .and_then(serde_yaml::Value::as_u64)
@@ -206,6 +212,12 @@ impl SystemRuntime {
                                     .and_then(serde_yaml::Value::as_bool)
                                 {
                                     stream = stream.with_kline_1m(kline);
+                                }
+                                if let Some(liquidations) = mapping
+                                    .get(serde_yaml::Value::String("subscribe_liquidations".into()))
+                                    .and_then(serde_yaml::Value::as_bool)
+                                {
+                                    stream = stream.with_liquidations(liquidations);
                                 }
                                 if let Some(warmup) = mapping
                                     .get(serde_yaml::Value::String("warmup_kline_1m_bars".into()))

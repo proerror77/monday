@@ -161,3 +161,31 @@ pub struct BookTickerEvent {
     #[serde(rename = "E", default)]
     pub event_time: Option<u64>,
 }
+
+/// Binance USD-M Futures forced liquidation order payload (`!forceOrder@arr` / `<sym>@forceOrder`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct ForceOrderPayload {
+    #[serde(rename = "s")]
+    pub symbol: String,
+    #[serde(rename = "S")]
+    pub side: String,
+    #[serde(rename = "q")]
+    pub quantity: String,
+    #[serde(rename = "p")]
+    pub price: String,
+    #[serde(rename = "ap", default)]
+    pub average_price: Option<String>,
+    #[serde(rename = "T", default)]
+    pub trade_time: Option<u64>,
+}
+
+/// Binance USD-M Futures forced liquidation event (`"e": "forceOrder"`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct ForceOrderEvent {
+    #[serde(rename = "e")]
+    pub event_type: String,
+    #[serde(rename = "E", default)]
+    pub event_time: Option<u64>,
+    #[serde(rename = "o")]
+    pub order: ForceOrderPayload,
+}
