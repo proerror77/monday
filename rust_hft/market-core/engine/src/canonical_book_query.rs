@@ -139,17 +139,17 @@ impl CanonicalDepthBook {
                 bids,
                 asks,
             } => {
-                let (&tp, &lq) = match side {
-                    Side::Buy => bids.last_key_value()?,
-                    Side::Sell => asks.first_key_value()?,
+                let (tp, lq) = match side {
+                    Side::Buy => bids.best()?,
+                    Side::Sell => asks.best()?,
                 };
                 let p = precision.price_to_decimal(tp).ok()?;
                 let q = precision.qty_to_decimal(lq).ok()?;
                 Some((Price(p), Quantity(q)))
             }
             BookLevels::ExactDecimal { bids, asks } => match side {
-                Side::Buy => bids.last_key_value().map(|(&p, &q)| (p, q)),
-                Side::Sell => asks.first_key_value().map(|(&p, &q)| (p, q)),
+                Side::Buy => bids.best(),
+                Side::Sell => asks.best(),
             },
         }
     }
@@ -161,15 +161,15 @@ impl CanonicalDepthBook {
                 bids,
                 asks,
             } => {
-                let (&tp, _) = match side {
-                    Side::Buy => bids.first_key_value()?,
-                    Side::Sell => asks.last_key_value()?,
+                let (tp, _) = match side {
+                    Side::Buy => bids.deepest()?,
+                    Side::Sell => asks.deepest()?,
                 };
                 precision.price_to_decimal(tp).ok().map(Price)
             }
             BookLevels::ExactDecimal { bids, asks } => match side {
-                Side::Buy => bids.first_key_value().map(|(&p, _)| p),
-                Side::Sell => asks.last_key_value().map(|(&p, _)| p),
+                Side::Buy => bids.deepest().map(|(p, _)| p),
+                Side::Sell => asks.deepest().map(|(p, _)| p),
             },
         }
     }
@@ -184,25 +184,17 @@ impl CanonicalDepthBook {
                 let Ok(tp) = precision.quantize_price(limit_price.0, RoundingMode::Exact) else {
                     return Quantity::zero();
                 };
-                let side_map = match side {
-                    Side::Buy => bids,
-                    Side::Sell => asks,
+                let lq = match side {
+                    Side::Buy => bids.get(tp),
+                    Side::Sell => asks.get(tp),
                 };
-                side_map
-                    .get(&tp)
-                    .and_then(|&lq| precision.qty_to_decimal(lq).ok())
+                lq.and_then(|lq| precision.qty_to_decimal(lq).ok())
                     .map_or_else(Quantity::zero, Quantity)
             }
-            BookLevels::ExactDecimal { bids, asks } => {
-                let side_map = match side {
-                    Side::Buy => bids,
-                    Side::Sell => asks,
-                };
-                side_map
-                    .get(&limit_price)
-                    .copied()
-                    .unwrap_or_else(Quantity::zero)
-            }
+            BookLevels::ExactDecimal { bids, asks } => match side {
+                Side::Buy => bids.get(limit_price).unwrap_or_else(Quantity::zero),
+                Side::Sell => asks.get(limit_price).unwrap_or_else(Quantity::zero),
+            },
         }
     }
 
@@ -224,7 +216,7 @@ impl CanonicalDepthBook {
                 asks,
             } => match side {
                 Side::Buy => {
-                    for (&tp, &lq) in bids.iter().rev() {
+                    for &(tp, lq) in bids.iter_best_to_worst() {
                         if count >= max_levels {
                             break;
                         }
@@ -241,7 +233,7 @@ impl CanonicalDepthBook {
                     }
                 }
                 Side::Sell => {
-                    for (&tp, &lq) in asks {
+                    for &(tp, lq) in asks.iter_best_to_worst() {
                         if count >= max_levels {
                             break;
                         }
@@ -260,7 +252,7 @@ impl CanonicalDepthBook {
             },
             BookLevels::ExactDecimal { bids, asks } => match side {
                 Side::Buy => {
-                    for (&p, &q) in bids.iter().rev() {
+                    for &(p, q) in bids.iter_best_to_worst() {
                         if count >= max_levels {
                             break;
                         }
@@ -272,7 +264,7 @@ impl CanonicalDepthBook {
                     }
                 }
                 Side::Sell => {
-                    for (&p, &q) in asks {
+                    for &(p, q) in asks.iter_best_to_worst() {
                         if count >= max_levels {
                             break;
                         }
@@ -375,7 +367,7 @@ impl CanonicalDepthBook {
                 bids,
                 asks,
             } => {
-                for (&tp, &lq) in bids.iter().rev() {
+                for &(tp, lq) in bids.iter_best_to_worst() {
                     if out.bid_len >= MARKOUT_TOP_LEVELS {
                         break;
                     }
@@ -392,7 +384,7 @@ impl CanonicalDepthBook {
                         out.push_bid(price, Quantity(q));
                     }
                 }
-                for (&tp, &lq) in asks {
+                for &(tp, lq) in asks.iter_best_to_worst() {
                     if out.ask_len >= MARKOUT_TOP_LEVELS {
                         break;
                     }
@@ -411,7 +403,7 @@ impl CanonicalDepthBook {
                 }
             }
             BookLevels::ExactDecimal { bids, asks } => {
-                for (&price, &qty) in bids.iter().rev() {
+                for &(price, qty) in bids.iter_best_to_worst() {
                     if out.bid_len >= MARKOUT_TOP_LEVELS {
                         break;
                     }
@@ -422,7 +414,7 @@ impl CanonicalDepthBook {
                         out.push_bid(price, qty);
                     }
                 }
-                for (&price, &qty) in asks {
+                for &(price, qty) in asks.iter_best_to_worst() {
                     if out.ask_len >= MARKOUT_TOP_LEVELS {
                         break;
                     }

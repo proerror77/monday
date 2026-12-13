@@ -296,10 +296,8 @@ impl<'a> ProjectedPositionOverlay<'a> {
     }
 
     #[inline]
-    fn other_notional_for(&self, symbol: &Symbol) -> Decimal {
-        let sym_notional = self
-            .position(symbol)
-            .map_or(Decimal::ZERO, position_abs_notional);
+    fn other_notional_with_pos(&self, current_pos: Option<&Position>) -> Decimal {
+        let sym_notional = current_pos.map_or(Decimal::ZERO, position_abs_notional);
         self.total_position_notional - sym_notional
     }
 
@@ -365,6 +363,7 @@ struct BatchRiskContext {
     trading_window_err: Option<String>,
     daily_loss_err: Option<String>,
     drawdown_err: Option<String>,
+    inference_staleness_err: Option<String>,
 }
 
 /// Single canonical pre-trade risk manager parameterized by a zero-sized monomorphized clock.
@@ -743,8 +742,11 @@ impl<C: RiskClock> DefaultRiskManager<C> {
         Ok(())
     }
 
-    /// 检查行情与推理数据陈旧度（时钟回拨或超前时间戳按 fail-closed 拒绝）。
-    pub fn check_staleness_at(&self, symbol: &Symbol, now_us: Timestamp) -> Result<(), String> {
+    #[inline]
+    fn check_market_staleness_at(&self, symbol: &Symbol, now_us: Timestamp) -> Result<(), String> {
+        if self.last_market_data_time.is_empty() {
+            return Ok(());
+        }
         if let Some(&last_market_us) = self.last_market_data_time.get(symbol) {
             if now_us < last_market_us {
                 let skew_us = last_market_us.saturating_sub(now_us);
@@ -759,7 +761,11 @@ impl<C: RiskClock> DefaultRiskManager<C> {
                 ));
             }
         }
+        Ok(())
+    }
 
+    #[inline]
+    fn check_inference_staleness_at(&self, now_us: Timestamp) -> Result<(), String> {
         if let Some(last_inference_us) = self.last_inference_time {
             if now_us < last_inference_us {
                 let skew_us = last_inference_us.saturating_sub(now_us);
@@ -774,17 +780,25 @@ impl<C: RiskClock> DefaultRiskManager<C> {
                 ));
             }
         }
-
         Ok(())
     }
 
-    /// 检查单笔订单名义价值限额（若已配置）。
-    fn check_order_notional(&self, intent: &OrderIntent) -> Result<(), String> {
+    /// 检查行情与推理数据陈旧度（时钟回拨或超前时间戳按 fail-closed 拒绝）。
+    pub fn check_staleness_at(&self, symbol: &Symbol, now_us: Timestamp) -> Result<(), String> {
+        self.check_market_staleness_at(symbol, now_us)?;
+        self.check_inference_staleness_at(now_us)
+    }
+
+    /// 检查单笔订单名义价值限额（若已配置），复用已计算的 `order_notional`。
+    #[inline]
+    fn check_order_notional_precomputed(
+        &self,
+        order_notional: Option<Decimal>,
+    ) -> Result<(), String> {
         let Some(max_order_notional) = self.config.max_order_notional else {
             return Ok(());
         };
-        if let Some(price) = intent.price {
-            let notional = price.0 * intent.quantity.0;
+        if let Some(notional) = order_notional {
             if notional > max_order_notional {
                 return Err(format!(
                     "单笔订单金额超限: {} > {}",
@@ -803,15 +817,18 @@ impl<C: RiskClock> DefaultRiskManager<C> {
         account: &AccountView,
     ) -> Result<(), String> {
         let overlay = ProjectedPositionOverlay::new(account);
-        self.check_position_limits_overlay(intent, &overlay)
+        let current_pos = overlay.position(&intent.symbol);
+        let order_notional = intent.price.map(|p| p.0 * intent.quantity.0);
+        self.check_position_limits_with_pos(intent, current_pos, &overlay, order_notional)
     }
 
-    fn check_position_limits_overlay(
+    fn check_position_limits_with_pos(
         &self,
         intent: &OrderIntent,
+        current_pos: Option<&Position>,
         overlay: &ProjectedPositionOverlay<'_>,
+        order_notional: Option<Decimal>,
     ) -> Result<(), String> {
-        let current_pos = overlay.position(&intent.symbol);
         let current_position = current_pos.map_or(Quantity::zero(), |p| p.quantity);
 
         let new_position = match intent.side {
@@ -832,21 +849,33 @@ impl<C: RiskClock> DefaultRiskManager<C> {
             return Ok(());
         }
 
-        let reference_price = intent
-            .price
-            .map(|price| price.0)
-            .or_else(|| {
-                current_pos.and_then(|position| {
-                    if position.quantity.0 == Decimal::ZERO {
-                        None
-                    } else {
-                        Some(position.avg_price.0 + position.unrealized_pnl / position.quantity.0)
-                    }
+        let new_sym_notional = if current_position.0.is_zero() {
+            if let Some(notional) = order_notional {
+                notional.abs()
+            } else {
+                return Err("无法计算无价格新敞口的全局名义价值".to_string());
+            }
+        } else {
+            let reference_price = intent
+                .price
+                .map(|price| price.0)
+                .or_else(|| {
+                    current_pos.and_then(|position| {
+                        if position.quantity.0 == Decimal::ZERO {
+                            None
+                        } else {
+                            Some(
+                                position.avg_price.0
+                                    + position.unrealized_pnl / position.quantity.0,
+                            )
+                        }
+                    })
                 })
-            })
-            .ok_or_else(|| "无法计算无价格新敞口的全局名义价值".to_string())?;
-        let other_notional = overlay.other_notional_for(&intent.symbol);
-        let projected_notional = other_notional + reference_price.abs() * new_position.0.abs();
+                .ok_or_else(|| "无法计算无价格新敞口的全局名义价值".to_string())?;
+            reference_price.abs() * new_position.0.abs()
+        };
+        let other_notional = overlay.other_notional_with_pos(current_pos);
+        let projected_notional = other_notional + new_sym_notional;
 
         if projected_notional > self.config.max_global_notional {
             return Err(format!(
@@ -858,17 +887,16 @@ impl<C: RiskClock> DefaultRiskManager<C> {
         Ok(())
     }
 
-    fn check_max_concurrent_positions_overlay(
+    #[inline]
+    fn check_max_concurrent_positions_with_pos(
         &self,
-        intent: &OrderIntent,
+        current_pos: Option<&Position>,
         overlay: &ProjectedPositionOverlay<'_>,
     ) -> Result<(), String> {
         let Some(cap) = self.config.max_concurrent_positions else {
             return Ok(());
         };
-        let has_existing_position = overlay
-            .position(&intent.symbol)
-            .is_some_and(|p| p.quantity.0 != Decimal::ZERO);
+        let has_existing_position = current_pos.is_some_and(|p| p.quantity.0 != Decimal::ZERO);
         if has_existing_position {
             return Ok(());
         }
@@ -881,14 +909,12 @@ impl<C: RiskClock> DefaultRiskManager<C> {
         Ok(())
     }
 
-    fn is_valid_reduce_only_close_overlay(
+    #[inline]
+    fn is_valid_reduce_only_close_with_pos(
         intent: &OrderIntent,
-        overlay: &ProjectedPositionOverlay<'_>,
+        current_pos: Option<&Position>,
     ) -> bool {
-        let current_qty = overlay
-            .position(&intent.symbol)
-            .map(|p| p.quantity.0)
-            .unwrap_or(Decimal::ZERO);
+        let current_qty = current_pos.map_or(Decimal::ZERO, |p| p.quantity.0);
         if current_qty == Decimal::ZERO || intent.quantity.0 <= Decimal::ZERO {
             return false;
         }
@@ -1158,6 +1184,7 @@ impl<C: RiskClock> DefaultRiskManager<C> {
             trading_window_err: self.check_trading_window_at(now_us).err(),
             daily_loss_err: self.check_daily_loss(account).err(),
             drawdown_err: self.check_drawdown(account).err(),
+            inference_staleness_err: self.check_inference_staleness_at(now_us).err(),
         }
     }
 
@@ -1175,11 +1202,14 @@ impl<C: RiskClock> DefaultRiskManager<C> {
         }
         intent.quantity = PrecisionNormalizer::normalize_quantity(intent.quantity, venue.lot_size);
 
-        let venue_check = PrecisionNormalizer::validate_order_minimums(
-            &intent,
+        let order_notional = intent.price.map(|p| p.0 * intent.quantity.0);
+        let venue_check = PrecisionNormalizer::validate_order_minimums_with_notional(
+            intent.quantity,
+            order_notional,
             venue.min_qty,
             venue.min_notional,
         );
+        let current_pos = overlay.position(&intent.symbol);
 
         let mut errors: Vec<String> = Vec::new();
         // D5: Exempt valid reduce_only closing orders (that strictly reduce and do not flip
@@ -1190,7 +1220,7 @@ impl<C: RiskClock> DefaultRiskManager<C> {
             if let Err(err) = venue_check {
                 errors.push(err);
             }
-            if !Self::is_valid_reduce_only_close_overlay(&intent, overlay) {
+            if !Self::is_valid_reduce_only_close_with_pos(&intent, current_pos) {
                 errors.push("reduce_only 订单必须严格缩减现有持仓且不得反向开仓".to_string());
             }
         } else {
@@ -1212,7 +1242,7 @@ impl<C: RiskClock> DefaultRiskManager<C> {
             if let Err(err) = venue_check {
                 errors.push(err);
             }
-            if let Err(err) = self.check_order_notional(&intent) {
+            if let Err(err) = self.check_order_notional_precomputed(order_notional) {
                 errors.push(err);
             }
             if !self.config.aggressive_mode {
@@ -1224,8 +1254,10 @@ impl<C: RiskClock> DefaultRiskManager<C> {
                     errors.push(err);
                 }
             }
-            if let Err(err) = self.check_staleness_at(&intent.symbol, batch.now_us) {
+            if let Err(err) = self.check_market_staleness_at(&intent.symbol, batch.now_us) {
                 errors.push(err);
+            } else if let Some(ref err) = batch.inference_staleness_err {
+                errors.push(err.clone());
             }
             if let Err(err) = self.submit_reject_policy.check_expected_cooldown(
                 intent.target_venue,
@@ -1235,10 +1267,12 @@ impl<C: RiskClock> DefaultRiskManager<C> {
             ) {
                 errors.push(err);
             }
-            if let Err(err) = self.check_max_concurrent_positions_overlay(&intent, overlay) {
+            if let Err(err) = self.check_max_concurrent_positions_with_pos(current_pos, overlay) {
                 errors.push(err);
             }
-            if let Err(err) = self.check_position_limits_overlay(&intent, overlay) {
+            if let Err(err) =
+                self.check_position_limits_with_pos(&intent, current_pos, overlay, order_notional)
+            {
                 errors.push(err);
             }
             if let Some(ref err) = batch.daily_loss_err {
@@ -1856,20 +1890,33 @@ impl PrecisionNormalizer {
     }
 
     /// 验证订单是否满足最小值要求
+    #[inline]
     pub fn validate_order_minimums(
         intent: &OrderIntent,
         min_qty: Quantity,
         min_notional: Decimal,
     ) -> Result<(), String> {
-        if intent.quantity.0 < min_qty.0 {
-            return Err(format!(
-                "数量低于最小值: {} < {}",
-                intent.quantity.0, min_qty.0
-            ));
+        let order_notional = intent.price.map(|p| p.0 * intent.quantity.0);
+        Self::validate_order_minimums_with_notional(
+            intent.quantity,
+            order_notional,
+            min_qty,
+            min_notional,
+        )
+    }
+
+    #[inline]
+    fn validate_order_minimums_with_notional(
+        quantity: Quantity,
+        order_notional: Option<Decimal>,
+        min_qty: Quantity,
+        min_notional: Decimal,
+    ) -> Result<(), String> {
+        if quantity.0 < min_qty.0 {
+            return Err(format!("数量低于最小值: {} < {}", quantity.0, min_qty.0));
         }
 
-        if let Some(price) = &intent.price {
-            let notional = price.0 * intent.quantity.0;
+        if let Some(notional) = order_notional {
             if notional < min_notional {
                 return Err(format!(
                     "名义价值低于最小值: {} < {}",
