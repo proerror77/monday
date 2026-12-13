@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod config;
+pub mod dual_liq_shadow;
 pub mod engine;
 pub mod features;
 pub mod quantize;
@@ -9,6 +10,11 @@ pub mod rolling_quantile;
 pub mod state;
 pub mod strategy;
 
+pub use dual_liq_shadow::{
+    is_long_liquidation, DualLiqShadowConfig, DualLiqShadowSnapshot, DualLiqShadowTracker,
+    LiquidationVenue, RawLiquidationSide, SHADOW_DUAL_LIQ_MARKET_60S_THRESHOLD_USD,
+    SHADOW_DUAL_LIQ_SYMBOL_60S_THRESHOLD_USD, SHADOW_DUAL_LIQ_WINDOW_SECS,
+};
 pub use strategy::{GbdtWickStrategy, GbdtWickStrategyConfig};
 
 use thiserror::Error;
