@@ -25,14 +25,14 @@ pub struct CanonicalL2Probe {
 
 impl CanonicalDepthBook {
     /// Query full reconstructed L2 depth for `(side, limit_price)`, incorporating an optional
-    /// newer `quote_overlay` consistently with [`Self::top_n_with_quote`].
+    /// same-sequence or newer `quote_overlay` consistently with [`Self::top_n_with_quote`].
     pub(crate) fn probe_l2_depth(
         &self,
         side: Side,
         limit_price: Price,
         quote_overlay: Option<&TopOfBook>,
     ) -> CanonicalL2Probe {
-        let active_quote = quote_overlay.filter(|q| q.sequence > self.sequence);
+        let active_quote = quote_overlay.filter(|q| q.sequence >= self.sequence);
         if self.is_synthetic {
             return CanonicalL2Probe {
                 best_bid: None,
@@ -386,6 +386,28 @@ mod tests {
             assert_eq!(p_new_top.same_side_level_qty, Quantity(dec("5.0")));
             let p_below = book.probe_l2_depth(Side::Buy, Price(dec("99.90")), Some(&quote));
             assert_eq!(p_below.same_side_level_qty, Quantity(dec("25.0")));
+
+            // P2-2: Same-sequence quote overlay (sequence == book.sequence) must also apply
+            // consistently with AggregationEngine / top_n_with_quote, while strictly older
+            // quotes (sequence < book.sequence) remain ignored.
+            let mut same_seq_quote = quote.clone();
+            same_seq_quote.sequence = 10;
+            let p_same_seq =
+                book.probe_l2_depth(Side::Buy, Price(dec("99.95")), Some(&same_seq_quote));
+            assert_eq!(
+                p_same_seq.best_bid,
+                Some((Price(dec("99.95")), Quantity(dec("5.0"))))
+            );
+            assert_eq!(p_same_seq.same_side_level_qty, Quantity(dec("5.0")));
+
+            let mut stale_quote = quote;
+            stale_quote.sequence = 9;
+            let p_stale = book.probe_l2_depth(Side::Buy, Price(dec("100.00")), Some(&stale_quote));
+            assert_eq!(
+                p_stale.best_bid,
+                Some((Price(dec("100.00")), Quantity(dec("10.0"))))
+            );
+            assert_eq!(p_stale.same_side_level_qty, Quantity(dec("10.0")));
         }
 
         let synth = CanonicalDepthBook::from_snapshot(

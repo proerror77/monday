@@ -1700,6 +1700,7 @@ strategies: []
         let tt = super::super::execution_registry::parse_trade_through_paper_config(
             venue.execution_config.as_ref(),
         )
+        .expect("valid trade_through YAML config")
         .expect("TradeThroughPaperConfig parsed from execution_config");
         assert_eq!(tt.fill_delay_ms, 250);
         assert_eq!(tt.cancel_delay_ms, 250);

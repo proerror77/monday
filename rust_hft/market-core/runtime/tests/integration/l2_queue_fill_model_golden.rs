@@ -6,7 +6,7 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use engine::aggregation::{MarketView, TopNSnapshot};
+use engine::aggregation::{AggregationEngine, MarketView, TopNSnapshot};
 use hft_core::{
     AccountId, DecimalStep, ExchangeEventTimestamp, InstrumentPrecision, LocalReceiveTimestamp,
     LotQty, MarketDataTimestamps, OrderId, OrderType, Price, Quantity, Side, Symbol, TimeInForce,
@@ -15,12 +15,13 @@ use hft_core::{
 use ports::{
     AccountView, BookLevel, BookUpdate, ExecutionClient, ExecutionEvent, LedgerReadView,
     MarketEvent, MarketSnapshot, OrderIntent, OrderIntentEnvelope, OrderIntentLifecycle,
-    OrderIntentSpec, Strategy, StrategyContext, Trade,
+    OrderIntentSpec, Strategy, StrategyContext, TopOfBook, Trade,
 };
 use runtime::replay::{ReplayConfig, ReplayDriver};
 use runtime::system_builder::{
-    ClockMode, L2QueueConfig, ReplayClockSource, SimulatedExecutionClient,
-    SimulatedExecutionConfig, TradeThroughFillModel, TradeThroughPaperConfig,
+    ClockMode, InstrumentId, L2QueueConfig, ReplayClockSource, SimulatedExecutionClient,
+    SimulatedExecutionConfig, SystemBuilder, SystemConfig, TradeThroughFillModel,
+    TradeThroughPaperConfig, VenueCapabilities, VenueConfig, VenueType,
 };
 use rust_decimal::Decimal;
 use tokio::time::Instant;
@@ -338,36 +339,36 @@ const L2_GOLDEN_LOCKS: [(&str, [L2GoldenClockLock; 2]); 4] = [
                 frame_count: 1_080,
                 event_count: 3_031,
                 order_count: 7,
-                fill_count: 4,
+                fill_count: 5,
                 cancel_count: 2,
                 in_view_anchors: 7,
                 flicker_filtered: 66,
-                passive_book_cross_fills: 0,
+                passive_book_cross_fills: 1,
                 trades_first_dedup: 2,
                 bbo_trace_sha256:
                     "e6da6f76679e2c77be52f7feac268b7c198b85b4968fe0e72ac9c14fde5c90da",
                 execution_events_sha256:
-                    "bc01b4199b096ea1736e03cf23df21706af000b7f23db10934adfc180f718dc8",
+                    "d9155315465af3dc14bb05559a0e7ab222561439c11e93ec57546dd6dc008cc0",
                 ledger_checkpoint_digest:
-                    "f102f7b8d972e1b07969b6addf257f011caf0b465a68e9d65336d6a0bbb0453f",
+                    "5f56c1e124475c6602322ff1ed1ad26479efe5a5ac81a4453d0730fb83ca73a0",
             },
             L2GoldenClockLock {
                 clock: ReplayClockSource::Venue,
                 frame_count: 1_080,
                 event_count: 3_031,
                 order_count: 7,
-                fill_count: 4,
+                fill_count: 5,
                 cancel_count: 2,
                 in_view_anchors: 7,
                 flicker_filtered: 66,
-                passive_book_cross_fills: 0,
+                passive_book_cross_fills: 1,
                 trades_first_dedup: 2,
                 bbo_trace_sha256:
                     "3fe738b99942f9d6f2aa758d403806a6c7371f9e0ef50328c008a15f74730ca4",
                 execution_events_sha256:
-                    "4cd2c089a25e27b80b77713dacecf32f26b372e3b0cc312e9f99847dd4dd9ba9",
+                    "c8975d52b5c042be7c222610c5b437c0b9375a47c429b05ff256dc0bb8b176f9",
                 ledger_checkpoint_digest:
-                    "bcda7806a403cedd0647c4d8b9def7b4b0bf7422f5c1558a9d8c783865b130f0",
+                    "16be4c78292d3142f310e7dd217ba9efaadeb49824fee39dce0d51835de1d221",
             },
         ],
     ),
@@ -382,15 +383,15 @@ const L2_GOLDEN_LOCKS: [(&str, [L2GoldenClockLock; 2]); 4] = [
                 fill_count: 1,
                 cancel_count: 2,
                 in_view_anchors: 5,
-                flicker_filtered: 21,
-                passive_book_cross_fills: 0,
-                trades_first_dedup: 2,
+                flicker_filtered: 24,
+                passive_book_cross_fills: 1,
+                trades_first_dedup: 4,
                 bbo_trace_sha256:
                     "428e88c061d8411c38e5987b4f4a3cf83250883ff115b3a7cfae8b8cc81dc6a2",
                 execution_events_sha256:
-                    "d61b49ade77c837e818a5869fbbcc2c2d4e9267fa76c26ecc7149a89c9aa71a7",
+                    "e3ab8e6dec532009f1364910d3c730e156ff0d954b96da688972e48bdb011802",
                 ledger_checkpoint_digest:
-                    "3ac0557e7c6f53070a7847e7c5591109830ffcc8a9dedba741244467a474bb12",
+                    "6da6b32024f98c84f58dd08c5fe06b012ad0ac031eae090c05eac9503a1cf9ce",
             },
             L2GoldenClockLock {
                 clock: ReplayClockSource::Venue,
@@ -400,15 +401,15 @@ const L2_GOLDEN_LOCKS: [(&str, [L2GoldenClockLock; 2]); 4] = [
                 fill_count: 1,
                 cancel_count: 2,
                 in_view_anchors: 5,
-                flicker_filtered: 21,
-                passive_book_cross_fills: 0,
-                trades_first_dedup: 2,
+                flicker_filtered: 24,
+                passive_book_cross_fills: 1,
+                trades_first_dedup: 4,
                 bbo_trace_sha256:
                     "3945c99aa6e5c388c18a475a4bd2e91beabd236082afae29442ba380cfb024de",
                 execution_events_sha256:
-                    "6949db02aa4ba7ffd3bb081a1b25f5e001fa09f1daccaa3011cd4cad93966ceb",
+                    "f9b29aac81a76eefdfe8be810ea624d7274ef02db74894700c8e8c0682a04403",
                 ledger_checkpoint_digest:
-                    "29d7ac6bc2202beeb04090aa49b0adc1c573a847531332a10b4517a69a310a2f",
+                    "5d5bcda1950381778affeebb5bc2e9d0950728370bd69da68228f4b674d9448c",
             },
         ],
     ),
@@ -420,7 +421,7 @@ const L2_GOLDEN_LOCKS: [(&str, [L2GoldenClockLock; 2]); 4] = [
                 frame_count: 839,
                 event_count: 2_772,
                 order_count: 7,
-                fill_count: 5,
+                fill_count: 6,
                 cancel_count: 2,
                 in_view_anchors: 7,
                 flicker_filtered: 1,
@@ -429,16 +430,16 @@ const L2_GOLDEN_LOCKS: [(&str, [L2GoldenClockLock; 2]); 4] = [
                 bbo_trace_sha256:
                     "3d951d14c3d49e1d9e53421cc7a19fec0c8bb95b7aa49ebc51aaa567b854697e",
                 execution_events_sha256:
-                    "7579a1b61dd4d40dd923fe8703ae41722a3f723728b8531656ab5f10aea75b60",
+                    "bc5161fe7ee39d52da9db4a1bd4bddf7dc577791f9d61282b93f39de0adbb62e",
                 ledger_checkpoint_digest:
-                    "f1f0f14cf31c7a659225be51ac5863eabe2ef54065d9edf6341d49e6f0b14603",
+                    "a43ab76e92f9e97934e5408ec70293b0bfeeaff2ea563c8970742b28c417ddea",
             },
             L2GoldenClockLock {
                 clock: ReplayClockSource::Venue,
                 frame_count: 839,
                 event_count: 2_772,
                 order_count: 7,
-                fill_count: 5,
+                fill_count: 6,
                 cancel_count: 2,
                 in_view_anchors: 7,
                 flicker_filtered: 1,
@@ -447,9 +448,9 @@ const L2_GOLDEN_LOCKS: [(&str, [L2GoldenClockLock; 2]); 4] = [
                 bbo_trace_sha256:
                     "5768796a2e6188d5b62c17abd45b6583daa4c7afe20c474dbc42e7ef1f8b3cb1",
                 execution_events_sha256:
-                    "768f796b79d0319f189eae5df4addabdb194d90167e1b21cbd70c84be2fc12f6",
+                    "dfa6c8765c866f4e6f48ca942e2e98126f4efda32425be67337a366189275d6b",
                 ledger_checkpoint_digest:
-                    "8dd90edf9c66a522c714fe211d2a0a835f1f2a1f741e7659e0bc5db02d25a396",
+                    "54f519d7fb152b1dcd103f14fa51788c8a3b6d090a106d6d1a829d6336620aed",
             },
         ],
     ),
@@ -1610,4 +1611,656 @@ fn r2_p2_2_positive_fill_delta_resting_reduce_only_reject_never_overtakes_fill()
             "[R2-P2-2] DisplayedBook OrderReject overtook Fill: {all_events:?}"
         );
     }
+}
+
+fn make_paper_venue(
+    name: &str,
+    venue_type: VenueType,
+    inst_type: &str,
+    symbol: &str,
+    execution_config_yaml: &str,
+) -> VenueConfig {
+    VenueConfig {
+        name: name.to_string(),
+        account_id: Some(format!("{name}_acct")),
+        venue_type,
+        ws_public: None,
+        ws_private: None,
+        rest: None,
+        api_key: None,
+        secret: None,
+        passphrase: None,
+        secret_ref_api_key: None,
+        secret_ref_secret: None,
+        secret_ref_passphrase: None,
+        execution_mode: Some("Paper".to_string()),
+        capabilities: VenueCapabilities::default(),
+        inst_type: Some(inst_type.to_string()),
+        simulate_execution: true,
+        symbol_catalog: vec![InstrumentId::new(symbol)],
+        data_config: None,
+        execution_config: Some(
+            serde_yaml::from_str(execution_config_yaml).expect("valid outer YAML"),
+        ),
+    }
+}
+
+#[test]
+fn p1_2_invalid_l2_queue_yaml_fails_closed_without_book_budget_fallback() {
+    // Bybit Linear: invalid L2QueueConfig (cancel_exponent < 1.0) and malformed trade_through YAML
+    // must fail closed (zero execution clients registered, NO BookBudget fallback).
+    for bad_yaml in [
+        "trade_through:\n  fill_model:\n    kind: l2_queue\n    cancel_exponent: 0.5\n",
+        "trade_through:\n  fill_model:\n    kind: does_not_exist\n",
+        "trade_through: \"not_a_mapping\"\n",
+    ] {
+        let mut bybit_cfg = SystemConfig::default();
+        bybit_cfg.venues.push(make_paper_venue(
+            "bybit-linear-bad",
+            VenueType::Bybit,
+            "linear",
+            "SOLUSDT@BYBIT_LINEAR",
+            bad_yaml,
+        ));
+        let bybit_err = SystemBuilder::new(bybit_cfg)
+            .auto_register_adapters_strict()
+            .err()
+            .expect("invalid Bybit trade_through YAML must fail closed");
+        assert!(
+            bybit_err
+                .to_string()
+                .contains("configured 1 venues but registered 0 execution clients"),
+            "unexpected Bybit error: {bybit_err}"
+        );
+
+        let binance_yaml = format!("market: usdm\n{bad_yaml}");
+        let mut binance_cfg = SystemConfig::default();
+        binance_cfg.venues.push(make_paper_venue(
+            "binance-usdm-bad",
+            VenueType::Binance,
+            "usdm",
+            "SOLUSDT@BINANCE_FUTURES",
+            &binance_yaml,
+        ));
+        let binance_err = SystemBuilder::new(binance_cfg)
+            .auto_register_adapters_strict()
+            .err()
+            .expect("invalid Binance trade_through YAML must fail closed");
+        assert!(
+            binance_err
+                .to_string()
+                .contains("configured 1 venues but registered 0 execution clients"),
+            "unexpected Binance error: {binance_err}"
+        );
+    }
+
+    // Control: valid L2Queue YAML registers cleanly on both Bybit Linear and Binance USD-M.
+    let mut valid_bybit = SystemConfig::default();
+    valid_bybit.venues.push(make_paper_venue(
+        "bybit-linear-ok",
+        VenueType::Bybit,
+        "linear",
+        "SOLUSDT@BYBIT_LINEAR",
+        "trade_through:\n  fill_model:\n    kind: l2_queue\n",
+    ));
+    assert!(
+        SystemBuilder::new(valid_bybit)
+            .auto_register_adapters_strict()
+            .is_ok(),
+        "valid Bybit L2Queue YAML must succeed"
+    );
+
+    let mut valid_binance = SystemConfig::default();
+    valid_binance.venues.push(make_paper_venue(
+        "binance-usdm-ok",
+        VenueType::Binance,
+        "usdm",
+        "SOLUSDT@BINANCE_FUTURES",
+        "market: usdm\ntrade_through:\n  fill_model:\n    kind: l2_queue\n",
+    ));
+    assert!(
+        SystemBuilder::new(valid_binance)
+            .auto_register_adapters_strict()
+            .is_ok(),
+        "valid Binance L2Queue YAML must succeed"
+    );
+}
+
+#[test]
+fn l2_queue_shared_fifo_budget_conserves_trade_and_exact_lock_volume_virtual() {
+    let venue = VenueId::BYBIT_LINEAR;
+    let sym = "SOLUSDT";
+    let t0: Timestamp = 1_796_429_100_000_000;
+
+    // Part A: Two Buy@100 qty=1 behind public Buy@100 qty=10 receiving Sell 11@100
+    // fill total qty=1 (Order A fills 1, Order B fills 0 with ahead=0).
+    {
+        let tt_cfg = TradeThroughPaperConfig {
+            fill_delay_ms: 5,
+            cancel_delay_ms: 5,
+            modify_delay_ms: Some(5),
+            response_latency_ms: 0,
+            fill_delta_vs_md_ms: 0,
+            clock_mode: ClockMode::VirtualEventTime,
+            replay_clock: ReplayClockSource::Receive,
+            fill_model: TradeThroughFillModel::L2Queue(L2QueueConfig::default()),
+            ..Default::default()
+        };
+        let mut sim =
+            SimulatedExecutionClient::try_with_trade_through_virtual(venue, tt_cfg).unwrap();
+        sim.on_market_event_virtual(
+            &make_snapshot_levels(venue, sym, t0, 1, &[("100", "10")], &[("101", "10")], false),
+            t0,
+        )
+        .unwrap();
+
+        let id_a = sim
+            .place_order_virtual(
+                &make_envelope(
+                    venue,
+                    sym,
+                    Side::Buy,
+                    ("100", "1"),
+                    TimeInForce::PostOnly,
+                    false,
+                    "fifo_a",
+                ),
+                t0 + 1_000,
+            )
+            .unwrap();
+        let id_b = sim
+            .place_order_virtual(
+                &make_envelope(
+                    venue,
+                    sym,
+                    Side::Buy,
+                    ("100", "1"),
+                    TimeInForce::PostOnly,
+                    false,
+                    "fifo_b",
+                ),
+                t0 + 2_000,
+            )
+            .unwrap();
+        sim.advance_virtual_deadlines_up_to(t0 + 10_000).unwrap();
+        let _ = sim.drain_due_events(t0 + 10_000);
+
+        // Same-side Buy aggressor 11@100 must NOT consume Buy@100 queue!
+        sim.on_market_event_virtual(
+            &make_trade(venue, sym, t0 + 15_000, "100", "11", Side::Buy, "same_buy"),
+            t0 + 15_000,
+        )
+        .unwrap();
+        assert!(sim.drain_due_events(t0 + 15_000).is_empty());
+        assert_eq!(
+            sim.simulated_position_virtual(&Symbol::new(sym)),
+            Decimal::ZERO
+        );
+
+        // Opposite-side Sell aggressor 11@100: consumes public 10 + fills Order A qty=1;
+        // Order B sees eff_qty = 11 - 1 = 10 -> reaches ahead=0 with ZERO fill!
+        sim.on_market_event_virtual(
+            &make_trade(venue, sym, t0 + 20_000, "100", "11", Side::Sell, "sell_11"),
+            t0 + 20_000,
+        )
+        .unwrap();
+        let evs1 = sim.drain_due_events(t0 + 20_000);
+        let fills1: Vec<_> = evs1
+            .iter()
+            .filter_map(|e| match e {
+                ExecutionEvent::Fill {
+                    order_id, quantity, ..
+                } => Some((order_id.clone(), quantity.0)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fills1, vec![(id_a.clone(), dec("1"))]);
+        assert_eq!(sim.simulated_position_virtual(&Symbol::new(sym)), dec("1"));
+
+        // Subsequent Sell 1@100 proves Order B is now at ahead == 0 and fills cleanly!
+        sim.on_market_event_virtual(
+            &make_trade(venue, sym, t0 + 25_000, "100", "1", Side::Sell, "sell_1"),
+            t0 + 25_000,
+        )
+        .unwrap();
+        let evs2 = sim.drain_due_events(t0 + 25_000);
+        let fills2: Vec<_> = evs2
+            .iter()
+            .filter_map(|e| match e {
+                ExecutionEvent::Fill {
+                    order_id, quantity, ..
+                } => Some((order_id.clone(), quantity.0)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fills2, vec![(id_b, dec("1"))]);
+        assert_eq!(sim.simulated_position_virtual(&Symbol::new(sym)), dec("2"));
+    }
+
+    // Part B: Exact-lock passive book-cross (best_ask=100 qty=11) also shares FIFO budget
+    // across two Buy@100 qty=1 orders behind public qty=10!
+    {
+        let tt_cfg = TradeThroughPaperConfig {
+            fill_delay_ms: 5,
+            cancel_delay_ms: 5,
+            modify_delay_ms: Some(5),
+            response_latency_ms: 0,
+            fill_delta_vs_md_ms: 0,
+            clock_mode: ClockMode::VirtualEventTime,
+            replay_clock: ReplayClockSource::Receive,
+            fill_model: TradeThroughFillModel::L2Queue(L2QueueConfig::default()),
+            ..Default::default()
+        };
+        let mut sim =
+            SimulatedExecutionClient::try_with_trade_through_virtual(venue, tt_cfg).unwrap();
+        sim.on_market_event_virtual(
+            &make_snapshot_levels(venue, sym, t0, 1, &[("100", "10")], &[("101", "10")], false),
+            t0,
+        )
+        .unwrap();
+
+        let id_a = sim
+            .place_order_virtual(
+                &make_envelope(
+                    venue,
+                    sym,
+                    Side::Buy,
+                    ("100", "1"),
+                    TimeInForce::PostOnly,
+                    false,
+                    "lock_a",
+                ),
+                t0 + 1_000,
+            )
+            .unwrap();
+        let id_b = sim
+            .place_order_virtual(
+                &make_envelope(
+                    venue,
+                    sym,
+                    Side::Buy,
+                    ("100", "1"),
+                    TimeInForce::PostOnly,
+                    false,
+                    "lock_b",
+                ),
+                t0 + 2_000,
+            )
+            .unwrap();
+        sim.advance_virtual_deadlines_up_to(t0 + 10_000).unwrap();
+        let _ = sim.drain_due_events(t0 + 10_000);
+
+        // Book locks at ask=100 qty=11 (bid moved to 99 so book is non-crossed).
+        sim.on_market_event_virtual(
+            &make_snapshot_levels(
+                venue,
+                sym,
+                t0 + 20_000,
+                2,
+                &[("99", "10")],
+                &[("100", "11")],
+                false,
+            ),
+            t0 + 20_000,
+        )
+        .unwrap();
+        let evs1 = sim.drain_due_events(t0 + 20_000);
+        let fills1: Vec<_> = evs1
+            .iter()
+            .filter_map(|e| match e {
+                ExecutionEvent::Fill {
+                    order_id, quantity, ..
+                } => Some((order_id.clone(), quantity.0)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fills1, vec![(id_a, dec("1"))]);
+        assert_eq!(sim.simulated_position_virtual(&Symbol::new(sym)), dec("1"));
+
+        // Lock ask=100 grows 11 -> 12 (+1 delta): fills Order B at ahead=0!
+        sim.on_market_event_virtual(
+            &make_snapshot_levels(
+                venue,
+                sym,
+                t0 + 30_000,
+                3,
+                &[("99", "10")],
+                &[("100", "12")],
+                false,
+            ),
+            t0 + 30_000,
+        )
+        .unwrap();
+        let evs2 = sim.drain_due_events(t0 + 30_000);
+        let fills2: Vec<_> = evs2
+            .iter()
+            .filter_map(|e| match e {
+                ExecutionEvent::Fill {
+                    order_id, quantity, ..
+                } => Some((order_id.clone(), quantity.0)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fills2, vec![(id_b, dec("1"))]);
+        assert_eq!(sim.simulated_position_virtual(&Symbol::new(sym)), dec("2"));
+    }
+}
+
+#[tokio::test]
+async fn l2_queue_wall_clock_shared_fifo_budget_and_modify_latency_regression() {
+    let venue = VenueId::BYBIT_LINEAR;
+    let sym = Symbol::new("SOLUSDT");
+    let cfg = TradeThroughPaperConfig {
+        fill_delay_ms: 50,
+        cancel_delay_ms: 50,
+        fill_model: TradeThroughFillModel::L2Queue(L2QueueConfig::default()),
+        ..Default::default()
+    };
+    let mut client = SimulatedExecutionClient::with_trade_through_paper(venue, cfg);
+
+    let make_view = |bids: &[(&str, &str)], asks: &[(&str, &str)], seq: u64, ts: u64| {
+        let mut book = TopNSnapshot::new(sym.clone(), 20);
+        book.sequence = seq;
+        book.generation = 1;
+        book.local_receive = Some(LocalReceiveTimestamp::new(ts));
+        for (p, q) in bids {
+            book.bid_prices.push(Price(dec(p)));
+            book.bid_quantities.push(Quantity(dec(q)));
+        }
+        for (p, q) in asks {
+            book.ask_prices.push(Price(dec(p)));
+            book.ask_quantities.push(Quantity(dec(q)));
+        }
+        MarketView {
+            orderbooks: [(VenueSymbol::new(venue, sym.clone()), Arc::new(book))]
+                .into_iter()
+                .collect(),
+            arbitrage_opportunities: vec![],
+            timestamp: ts,
+            version: seq,
+        }
+    };
+
+    let now = hft_core::now_micros();
+    let view0 = make_view(&[("100", "10"), ("99", "5")], &[("101", "10")], 1, now);
+    let pub_view = Arc::new(snapshot::ArcSwapPublisher::new(view0.clone()));
+    assert!(client.bind_market_reader(pub_view));
+    client.connect().await.unwrap();
+    let mut stream = client.execution_stream().await.unwrap();
+
+    // 1. P2-1: Modifying an unactivated order must NOT double-count l2_in_view_anchors_count.
+    let oid_unact = client
+        .place_order(make_limit_intent(
+            venue,
+            "SOLUSDT",
+            Side::Buy,
+            Price(dec("100")),
+            dec("1"),
+            TimeInForce::PostOnly,
+            "wall-mod",
+        ))
+        .await
+        .unwrap();
+    client.disconnect().await.unwrap();
+    let mut drain = || {
+        use futures::FutureExt;
+        use futures::StreamExt;
+        let mut out = Vec::new();
+        while let Some(Some(Ok(ev))) = stream.next().now_or_never() {
+            out.push(ev);
+        }
+        out
+    };
+    let _ = drain();
+    client
+        .modify_order(&oid_unact, None, Some(Price(dec("99"))))
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .l2_queue_telemetry_snapshot()
+            .l2_in_view_anchors_count,
+        0,
+        "unactivated modify_order must not anchor L2 queue early"
+    );
+
+    // Activate oid_unact at +60ms -> anchors exactly once at 99 (ahead=5).
+    let t0 = Instant::now();
+    client
+        .tick_at(&view0, t0 + Duration::from_millis(60), now + 60_000)
+        .await
+        .unwrap();
+    let _ = drain();
+    assert_eq!(
+        client
+            .l2_queue_telemetry_snapshot()
+            .l2_in_view_anchors_count,
+        1
+    );
+
+    // 2. P2-1: Modifying an activated order sets eligible_at = now_inst + 50ms.
+    // A crossing trade arriving +5ms later MUST be ignored until modify latency elapses!
+    let mod_inst = Instant::now();
+    client
+        .modify_order(&oid_unact, None, Some(Price(dec("100"))))
+        .await
+        .unwrap();
+    let _ = drain();
+    let early_trade = Trade {
+        symbol: sym.clone(),
+        timestamp: now + 70_000,
+        price: Price(dec("98")),
+        quantity: Quantity(dec("10")),
+        side: Side::Sell,
+        trade_id: "early_mod_cross".into(),
+        source_venue: Some(venue),
+        timestamps: synthetic_ts(now + 70_000),
+        aggregate: None,
+    };
+    client
+        .process_trade_at(
+            &early_trade,
+            &view0,
+            mod_inst + Duration::from_millis(5),
+            now + 70_000,
+        )
+        .await
+        .unwrap();
+    assert!(
+        drain().is_empty(),
+        "WallClock trade before modify_order latency elapsed must NOT fill"
+    );
+
+    // After modify delay (+60ms > 50ms), crossing trade fills oid_unact!
+    client
+        .process_trade_at(
+            &early_trade,
+            &view0,
+            mod_inst + Duration::from_millis(60),
+            now + 130_000,
+        )
+        .await
+        .unwrap();
+    assert!(drain().iter().any(|e| matches!(
+        e,
+        ExecutionEvent::Fill { order_id, quantity, .. } if *order_id == oid_unact && quantity.0 == dec("1")
+    )));
+
+    // 3. Thread PRRT_kwDOPI0ymc7DcEV8: Two Buy@100 qty=1 behind public qty=10 in WallClock
+    // receiving Sell 11@100 fill total qty=1 (Order A fills 1, Order B fills 0 with ahead=0).
+    let mut client2 = SimulatedExecutionClient::with_trade_through_paper(
+        venue,
+        TradeThroughPaperConfig {
+            fill_delay_ms: 50,
+            cancel_delay_ms: 50,
+            fill_model: TradeThroughFillModel::L2Queue(L2QueueConfig::default()),
+            ..Default::default()
+        },
+    );
+    let pub_view2 = Arc::new(snapshot::ArcSwapPublisher::new(view0.clone()));
+    assert!(client2.bind_market_reader(pub_view2));
+    client2.connect().await.unwrap();
+    let mut stream2 = client2.execution_stream().await.unwrap();
+    let oid_a = client2
+        .place_order(make_limit_intent(
+            venue,
+            "SOLUSDT",
+            Side::Buy,
+            Price(dec("100")),
+            dec("1"),
+            TimeInForce::PostOnly,
+            "wall-fifo-a",
+        ))
+        .await
+        .unwrap();
+    let oid_b = client2
+        .place_order(make_limit_intent(
+            venue,
+            "SOLUSDT",
+            Side::Buy,
+            Price(dec("100")),
+            dec("1"),
+            TimeInForce::PostOnly,
+            "wall-fifo-b",
+        ))
+        .await
+        .unwrap();
+    client2.disconnect().await.unwrap();
+    let mut drain2 = || {
+        use futures::FutureExt;
+        use futures::StreamExt;
+        let mut out = Vec::new();
+        while let Some(Some(Ok(ev))) = stream2.next().now_or_never() {
+            out.push(ev);
+        }
+        out
+    };
+    let _ = drain2();
+    let t_act = Instant::now() + Duration::from_millis(60);
+    client2.tick_at(&view0, t_act, now + 200_000).await.unwrap();
+    let _ = drain2();
+
+    let sell_11 = Trade {
+        symbol: sym.clone(),
+        timestamp: now + 210_000,
+        price: Price(dec("100")),
+        quantity: Quantity(dec("11")),
+        side: Side::Sell,
+        trade_id: "wall_sell_11".into(),
+        source_venue: Some(venue),
+        timestamps: synthetic_ts(now + 210_000),
+        aggregate: None,
+    };
+    client2
+        .process_trade_at(
+            &sell_11,
+            &view0,
+            t_act + Duration::from_millis(10),
+            now + 210_000,
+        )
+        .await
+        .unwrap();
+    let fills_1: Vec<_> = drain2()
+        .into_iter()
+        .filter_map(|e| match e {
+            ExecutionEvent::Fill {
+                order_id, quantity, ..
+            } => Some((order_id, quantity.0)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fills_1, vec![(oid_a, dec("1"))]);
+
+    let sell_1 = Trade {
+        symbol: sym,
+        timestamp: now + 220_000,
+        price: Price(dec("100")),
+        quantity: Quantity(dec("1")),
+        side: Side::Sell,
+        trade_id: "wall_sell_1".into(),
+        source_venue: Some(venue),
+        timestamps: synthetic_ts(now + 220_000),
+        aggregate: None,
+    };
+    client2
+        .process_trade_at(
+            &sell_1,
+            &view0,
+            t_act + Duration::from_millis(20),
+            now + 220_000,
+        )
+        .await
+        .unwrap();
+    let fills_2: Vec<_> = drain2()
+        .into_iter()
+        .filter_map(|e| match e {
+            ExecutionEvent::Fill {
+                order_id, quantity, ..
+            } => Some((order_id, quantity.0)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fills_2, vec![(oid_b, dec("1"))]);
+}
+
+#[test]
+fn p2_2_same_sequence_quote_overlay_matches_between_orderbooks_and_probe_l2_depth() {
+    let venue = VenueId::BINANCE_FUTURES;
+    let sym = Symbol::new("SOLUSDT");
+    let key = VenueSymbol::new(venue, sym.clone());
+    let mut agg = AggregationEngine::new();
+    agg.register_instrument_precision(key.clone(), precision_for("0.01", "0.1"));
+
+    let t0: Timestamp = 1_796_429_100_000_000;
+    let mut out = Vec::new();
+    agg.process_market_event_into(
+        make_snapshot_levels(
+            venue,
+            "SOLUSDT",
+            t0,
+            42,
+            &[("100.00", "10.0"), ("99.90", "25.0")],
+            &[("100.10", "8.0"), ("100.20", "12.0")],
+            false,
+        ),
+        &mut out,
+    );
+
+    // Same-sequence Quote overlay (sequence == 42) refines BBO to 99.95 x 100.05.
+    agg.process_market_event_into(
+        MarketEvent::Quote(TopOfBook {
+            symbol: sym.clone(),
+            timestamp: t0 + 100,
+            bid: BookLevel {
+                price: Price(dec("99.95")),
+                quantity: Quantity(dec("5.0")),
+            },
+            ask: BookLevel {
+                price: Price(dec("100.05")),
+                quantity: Quantity(dec("4.0")),
+            },
+            sequence: 42,
+            source_venue: Some(venue),
+            timestamps: synthetic_ts(t0 + 100),
+        }),
+        &mut out,
+    );
+
+    let snap = agg.get_market_view(&sym).expect("orderbook present");
+    let probe = agg
+        .probe_l2_depth(&key, Side::Buy, Price(dec("99.95")))
+        .expect("probe present");
+    assert_eq!(
+        probe.best_bid,
+        Some((snap.bid_prices[0], snap.bid_quantities[0]))
+    );
+    assert_eq!(
+        probe.best_ask,
+        Some((snap.ask_prices[0], snap.ask_quantities[0]))
+    );
+    assert_eq!(
+        probe.best_bid,
+        Some((Price(dec("99.95")), Quantity(dec("5.0"))))
+    );
+    assert_eq!(probe.same_side_level_qty, Quantity(dec("5.0")));
 }

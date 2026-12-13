@@ -239,8 +239,10 @@ impl BookLeadDropRing {
     }
 }
 
-/// Quantize a positive L2 queue partial fill against `qty_step` and `min_notional_usd`,
-/// snapping residual dust to a full fill when the post-fill remainder would be untradeable.
+/// Quantize a positive L2 queue partial fill against `qty_step` and `min_notional_usd`.
+///
+/// Enforces `min_notional_usd` before any dust snap so a tiny print can never fabricate a
+/// full fill, and snaps only genuinely sub-`qty_step` remainders.
 pub(super) fn quantize_l2_fill_qty(
     available_qty: Decimal,
     remaining_qty: Decimal,
@@ -269,16 +271,14 @@ pub(super) fn quantize_l2_fill_qty(
     }
 
     let min_notional = min_notional_usd.max(Decimal::ZERO);
-    let remaining_after = remaining_qty - delta;
-    let snap_to_full = remaining_after > Decimal::ZERO
-        && (step.is_some_and(|s| remaining_after < s)
-            || (min_notional > Decimal::ZERO && remaining_after * limit_px.0 < min_notional));
-    if snap_to_full {
-        delta = remaining_qty;
-    }
-
     if delta < remaining_qty && min_notional > Decimal::ZERO && delta * limit_px.0 < min_notional {
         return Decimal::ZERO;
     }
+
+    let remaining_after = remaining_qty - delta;
+    if remaining_after > Decimal::ZERO && step.is_some_and(|s| remaining_after < s) {
+        delta = remaining_qty;
+    }
+
     delta.normalize()
 }

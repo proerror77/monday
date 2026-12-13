@@ -49,6 +49,7 @@ pub(super) struct L2FillDecision {
     pub fill_qty: Decimal,
     pub touched_while_queued: bool,
     pub passive_book_cross: bool,
+    pub exact_lock_consumed: bool,
 }
 
 /// Per-order clean-room L2 queue state for [`super::types::TradeThroughFillModel::L2Queue`].
@@ -58,6 +59,7 @@ pub(super) struct L2OrderQueueState {
     trade_shown: TradeShownRing,
     recent_book_drops: BookLeadDropRing,
     last_lock_opp_qty: Decimal,
+    pending_fill_qty: Decimal,
     touched_while_queued: bool,
 }
 
@@ -92,6 +94,7 @@ impl L2OrderQueueState {
             trade_shown: TradeShownRing::default(),
             recent_book_drops: BookLeadDropRing::default(),
             last_lock_opp_qty: Decimal::ZERO,
+            pending_fill_qty: Decimal::ZERO,
             touched_while_queued: false,
         }
     }
@@ -99,6 +102,11 @@ impl L2OrderQueueState {
     #[cfg(test)]
     pub(super) fn visibility(&self) -> &QueueVisibility {
         &self.visibility
+    }
+
+    #[inline]
+    pub(super) fn pending_fill_qty(&self) -> Decimal {
+        self.pending_fill_qty
     }
 
     #[inline]
@@ -161,6 +169,7 @@ impl L2OrderQueueState {
         telemetry
             .l2_out_of_view_fallback_anchors_count
             .fetch_add(1, Ordering::Relaxed);
+        self.pending_fill_qty = Decimal::ZERO;
         self.visibility = QueueVisibility::InView {
             ahead_qty: fallback_qty,
             last_level_qty: fallback_qty,
@@ -168,10 +177,37 @@ impl L2OrderQueueState {
         };
     }
 
+    /// Accumulate front-of-queue fill volume at `ahead_qty == 0` across prints and exact-lock
+    /// deltas so sub-`min_notional` or sub-`qty_step` fragments never starve or fabricate fills.
+    fn accumulate_and_quantize_fill(
+        &mut self,
+        available: Decimal,
+        ctx: &L2OrderContext<'_>,
+    ) -> Decimal {
+        let total_avail = (self.pending_fill_qty + available).normalize();
+        let fill_qty = quantize_l2_fill_qty(
+            total_avail,
+            ctx.remaining_qty,
+            ctx.limit_px,
+            ctx.qty_step,
+            ctx.min_notional_usd,
+        );
+        self.pending_fill_qty = if fill_qty >= ctx.remaining_qty {
+            Decimal::ZERO
+        } else {
+            (total_avail - fill_qty).max(Decimal::ZERO).normalize()
+        };
+        fill_qty
+    }
+
     /// Process a real (`is_synthetic == false`, non-crossed) L2 snapshot/update/BBO event.
+    ///
+    /// `exact_lock_claimed` subtracts opposite-side lock volume already claimed by earlier
+    /// same-`(symbol, side, price)` simulated orders in FIFO ordinal order.
     pub(super) fn on_book_update(
         &mut self,
         obs: &L2BookObservation,
+        exact_lock_claimed: Decimal,
         ctx: &L2OrderContext<'_>,
     ) -> L2FillDecision {
         // Hard is_synthetic == true and crossed-book bypass: never mutate queue or fill.
@@ -207,11 +243,13 @@ impl L2OrderQueueState {
                 *last_level_qty = Decimal::ZERO;
             }
             self.last_lock_opp_qty = Decimal::ZERO;
+            self.pending_fill_qty = Decimal::ZERO;
             self.touched_while_queued = true;
             return L2FillDecision {
                 fill_qty: ctx.remaining_qty.normalize(),
                 touched_while_queued: true,
                 passive_book_cross: true,
+                exact_lock_consumed: false,
             };
         }
 
@@ -223,13 +261,17 @@ impl L2OrderQueueState {
                 ctx.telemetry,
             );
             let opp_qty = opp_level.map_or(Decimal::ZERO, |(_, q)| q.0.max(Decimal::ZERO));
-            let delta_opp = (opp_qty - self.last_lock_opp_qty).max(Decimal::ZERO);
+            let raw_delta_opp = (opp_qty - self.last_lock_opp_qty).max(Decimal::ZERO);
             self.last_lock_opp_qty = opp_qty;
+            let delta_opp = (raw_delta_opp - exact_lock_claimed.max(Decimal::ZERO))
+                .max(Decimal::ZERO)
+                .normalize();
             if delta_opp <= Decimal::ZERO {
                 return L2FillDecision {
                     fill_qty: Decimal::ZERO,
                     touched_while_queued: self.touched_while_queued,
                     passive_book_cross: false,
+                    exact_lock_consumed: false,
                 };
             }
             let QueueVisibility::InView { ahead_qty, .. } = &mut self.visibility else {
@@ -242,21 +284,17 @@ impl L2OrderQueueState {
                     fill_qty: Decimal::ZERO,
                     touched_while_queued: true,
                     passive_book_cross: false,
+                    exact_lock_consumed: false,
                 };
             }
             let available = delta_opp - *ahead_qty;
             *ahead_qty = Decimal::ZERO;
-            let fill_qty = quantize_l2_fill_qty(
-                available,
-                ctx.remaining_qty,
-                ctx.limit_px,
-                ctx.qty_step,
-                ctx.min_notional_usd,
-            );
+            let fill_qty = self.accumulate_and_quantize_fill(available, ctx);
             return L2FillDecision {
                 fill_qty,
                 touched_while_queued: true,
                 passive_book_cross: fill_qty > Decimal::ZERO,
+                exact_lock_consumed: true,
             };
         }
 
@@ -271,6 +309,7 @@ impl L2OrderQueueState {
                 ctx.telemetry
                     .l2_in_view_anchors_count
                     .fetch_add(1, Ordering::Relaxed);
+                self.pending_fill_qty = Decimal::ZERO;
                 self.visibility = QueueVisibility::InView {
                     ahead_qty: new_qty,
                     last_level_qty: new_qty,
@@ -341,12 +380,18 @@ impl L2OrderQueueState {
             fill_qty: Decimal::ZERO,
             touched_while_queued: self.touched_while_queued,
             passive_book_cross: false,
+            exact_lock_consumed: false,
         }
     }
 
     /// Process a public trade print against this order's L2 queue position.
+    ///
+    /// At-price prints (`trade_px == limit_px`) require an opposite-side aggressor
+    /// (`trade_side != ctx.side`). Strictly better trade-through clears the queue
+    /// regardless of `trade_side`.
     pub(super) fn on_trade(
         &mut self,
+        trade_side: Side,
         trade_px: Price,
         trade_qty: Quantity,
         top10_same_side_usd: Decimal,
@@ -369,6 +414,9 @@ impl L2OrderQueueState {
         if !strict_better && !at_price {
             return L2FillDecision::default();
         }
+        if at_price && trade_side == ctx.side {
+            return L2FillDecision::default();
+        }
 
         self.anchor_out_of_view_fallback(top10_same_side_usd, ctx.limit_px, ctx.cfg, ctx.telemetry);
 
@@ -376,11 +424,13 @@ impl L2OrderQueueState {
             if let QueueVisibility::InView { ahead_qty, .. } = &mut self.visibility {
                 *ahead_qty = Decimal::ZERO;
             }
+            self.pending_fill_qty = Decimal::ZERO;
             self.touched_while_queued = true;
             return L2FillDecision {
                 fill_qty: ctx.remaining_qty.normalize(),
                 touched_while_queued: true,
                 passive_book_cross: false,
+                exact_lock_consumed: false,
             };
         }
 
@@ -414,22 +464,18 @@ impl L2OrderQueueState {
                 fill_qty: Decimal::ZERO,
                 touched_while_queued: true,
                 passive_book_cross: false,
+                exact_lock_consumed: false,
             };
         }
 
         let available = trade_qty.0 - *ahead_qty;
         *ahead_qty = Decimal::ZERO;
-        let fill_qty = quantize_l2_fill_qty(
-            available,
-            ctx.remaining_qty,
-            ctx.limit_px,
-            ctx.qty_step,
-            ctx.min_notional_usd,
-        );
+        let fill_qty = self.accumulate_and_quantize_fill(available, ctx);
         L2FillDecision {
             fill_qty,
             touched_while_queued: true,
             passive_book_cross: false,
+            exact_lock_consumed: false,
         }
     }
 }

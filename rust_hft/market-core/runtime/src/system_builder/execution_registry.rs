@@ -469,18 +469,29 @@ impl SystemBuilder {
                 .account_id
                 .as_ref()
                 .map(|s| hft_core::AccountId(s.clone()));
-            if let Some(cfg) = parse_trade_through_paper_config(venue.execution_config.as_ref()) {
-                info!(
-                    venue = %simulated_venue,
-                    fill_delay_ms = cfg.fill_delay_ms,
-                    cancel_delay_ms = cfg.cancel_delay_ms,
-                    "Binance simulate_execution enabled with TradeThroughPaperConfig"
-                );
-                return self.register_simulated_trade_through_execution_client(
-                    simulated_venue,
-                    cfg,
-                    account,
-                );
+            match parse_trade_through_paper_config(venue.execution_config.as_ref()) {
+                Ok(Some(cfg)) => {
+                    info!(
+                        venue = %simulated_venue,
+                        fill_delay_ms = cfg.fill_delay_ms,
+                        cancel_delay_ms = cfg.cancel_delay_ms,
+                        "Binance simulate_execution enabled with TradeThroughPaperConfig"
+                    );
+                    return self.register_simulated_trade_through_execution_client(
+                        simulated_venue,
+                        cfg,
+                        account,
+                    );
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    warn!(
+                        venue = %simulated_venue,
+                        %error,
+                        "invalid Binance trade_through execution_config; fail-closed execution client not registered"
+                    );
+                    return self;
+                }
             }
             let client = super::simulated_execution::SimulatedExecutionClient::new(simulated_venue)
                 .with_telemetry(std::sync::Arc::clone(&self.selectivity_telemetry));
@@ -616,20 +627,29 @@ impl SystemBuilder {
             .map(|s| hft_core::AccountId(s.clone()));
 
         if venue.simulate_execution {
-            let trade_through_cfg =
-                parse_trade_through_paper_config(venue.execution_config.as_ref());
-            if let Some(cfg) = trade_through_cfg {
-                info!(
-                    venue = %target_venue,
-                    fill_delay_ms = cfg.fill_delay_ms,
-                    cancel_delay_ms = cfg.cancel_delay_ms,
-                    "Bybit simulate_execution enabled with TradeThroughPaperConfig"
-                );
-                return self.register_simulated_trade_through_execution_client(
-                    target_venue,
-                    cfg,
-                    account,
-                );
+            match parse_trade_through_paper_config(venue.execution_config.as_ref()) {
+                Ok(Some(cfg)) => {
+                    info!(
+                        venue = %target_venue,
+                        fill_delay_ms = cfg.fill_delay_ms,
+                        cancel_delay_ms = cfg.cancel_delay_ms,
+                        "Bybit simulate_execution enabled with TradeThroughPaperConfig"
+                    );
+                    return self.register_simulated_trade_through_execution_client(
+                        target_venue,
+                        cfg,
+                        account,
+                    );
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    warn!(
+                        venue = %target_venue,
+                        %error,
+                        "invalid Bybit trade_through execution_config; fail-closed execution client not registered"
+                    );
+                    return self;
+                }
             }
             info!(
                 venue = %target_venue,
@@ -696,24 +716,29 @@ impl SystemBuilder {
 
 pub(super) fn parse_trade_through_paper_config(
     execution_config: Option<&serde_yaml::Value>,
-) -> Option<super::TradeThroughPaperConfig> {
-    let mapping = execution_config?.as_mapping()?;
+) -> hft_core::HftResult<Option<super::TradeThroughPaperConfig>> {
+    let Some(mapping) = execution_config.and_then(serde_yaml::Value::as_mapping) else {
+        return Ok(None);
+    };
     if let Some(sub) = mapping.get(serde_yaml::Value::String("trade_through".into())) {
-        if let Ok(cfg) = serde_yaml::from_value::<super::TradeThroughPaperConfig>(sub.clone()) {
-            if let Err(err) = cfg.fill_model.validate() {
-                warn!(%err, "invalid trade_through fill_model config; ignoring fail-closed");
-                return None;
-            }
-            return Some(cfg);
-        }
+        let cfg = serde_yaml::from_value::<super::TradeThroughPaperConfig>(sub.clone()).map_err(
+            |err| hft_core::HftError::Config(format!("invalid trade_through YAML config: {err}")),
+        )?;
+        cfg.validate()?;
+        return Ok(Some(cfg));
     }
-    let mode = mapping
+    let Some(mode) = mapping
         .get(serde_yaml::Value::String("simulation_mode".into()))
-        .and_then(serde_yaml::Value::as_str)?;
+        .and_then(serde_yaml::Value::as_str)
+    else {
+        return Ok(None);
+    };
     if mode.eq_ignore_ascii_case("trade_through") {
-        Some(super::TradeThroughPaperConfig::default())
+        let cfg = super::TradeThroughPaperConfig::default();
+        cfg.validate()?;
+        Ok(Some(cfg))
     } else {
-        None
+        Ok(None)
     }
 }
 

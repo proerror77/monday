@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::sync::atomic::Ordering as AtomicOrdering;
 
 use hft_core::{
@@ -107,10 +108,10 @@ impl VirtualSimState {
                 cfg: &l2_cfg,
                 telemetry: &self.l2_telemetry,
             };
-            l2_state.on_book_update(&obs, &ctx)
+            l2_state.on_book_update(&obs, Decimal::ZERO, &ctx)
         };
         if decision.fill_qty > Decimal::ZERO {
-            self.apply_l2_resting_fill_virtual(
+            let _ = self.apply_l2_resting_fill_virtual(
                 id,
                 limit_px,
                 decision.fill_qty,
@@ -157,6 +158,7 @@ impl VirtualSimState {
             .copied()
             .filter(|s| *s > Decimal::ZERO);
         let min_notional = effective_min_notional(&tt_cfg, &l2_cfg);
+        let mut exact_lock_claimed: BTreeMap<(bool, Price), Decimal> = BTreeMap::new();
 
         for (_, id) in order_ids {
             let Some((side, limit_px, remaining_qty)) = self
@@ -172,7 +174,12 @@ impl VirtualSimState {
             if !obs.is_usable() {
                 continue;
             }
-            let decision = {
+            let level_key = (matches!(side, Side::Sell), limit_px);
+            let prior_claimed = exact_lock_claimed
+                .get(&level_key)
+                .copied()
+                .unwrap_or(Decimal::ZERO);
+            let (decision, old_pending, new_pending) = {
                 let Some(entry) = self.orders.get_mut(&id) else {
                     continue;
                 };
@@ -185,6 +192,7 @@ impl VirtualSimState {
                         &self.l2_telemetry,
                     )
                 });
+                let old_pending = l2_state.pending_fill_qty();
                 let ctx = L2OrderContext {
                     side,
                     limit_px,
@@ -195,9 +203,10 @@ impl VirtualSimState {
                     cfg: &l2_cfg,
                     telemetry: &self.l2_telemetry,
                 };
-                l2_state.on_book_update(&obs, &ctx)
+                let decision = l2_state.on_book_update(&obs, prior_claimed, &ctx);
+                (decision, old_pending, l2_state.pending_fill_qty())
             };
-            if decision.fill_qty > Decimal::ZERO {
+            let actual_filled = if decision.fill_qty > Decimal::ZERO {
                 self.apply_l2_resting_fill_virtual(
                     &id,
                     limit_px,
@@ -205,7 +214,21 @@ impl VirtualSimState {
                     decision.passive_book_cross,
                     exchange_now_us,
                     &tt_cfg,
-                )?;
+                )?
+            } else {
+                Decimal::ZERO
+            };
+            if decision.exact_lock_consumed {
+                let final_pending = if self.orders.contains_key(&id) {
+                    new_pending
+                } else {
+                    Decimal::ZERO
+                };
+                let claimed_delta =
+                    (actual_filled + final_pending - old_pending).max(Decimal::ZERO);
+                if claimed_delta > Decimal::ZERO {
+                    *exact_lock_claimed.entry(level_key).or_insert(Decimal::ZERO) += claimed_delta;
+                }
             }
         }
         Ok(())
@@ -245,6 +268,7 @@ impl VirtualSimState {
             .copied()
             .filter(|s| *s > Decimal::ZERO);
         let min_notional = effective_min_notional(tt_cfg, l2_cfg);
+        let mut claimed_at_price: BTreeMap<(bool, Price), Decimal> = BTreeMap::new();
 
         for (_, id) in order_ids {
             let Some((side, limit_px, remaining_qty)) = self
@@ -254,11 +278,25 @@ impl VirtualSimState {
             else {
                 continue;
             };
+            let is_at_price = trade.price.0 == limit_px.0;
+            let level_key = (matches!(side, Side::Sell), limit_px);
+            let eff_qty = if is_at_price {
+                let already_claimed = claimed_at_price
+                    .get(&level_key)
+                    .copied()
+                    .unwrap_or(Decimal::ZERO);
+                (trade.quantity.0 - already_claimed).max(Decimal::ZERO)
+            } else {
+                trade.quantity.0
+            };
+            if eff_qty <= Decimal::ZERO {
+                continue;
+            }
             let top10_usd = self
                 .probe_l2_observation(&trade.symbol, side, limit_px)
                 .filter(L2BookObservation::is_usable)
                 .map_or(Decimal::ZERO, |obs| obs.same_side_top10_usd);
-            let decision = {
+            let (decision, old_pending, new_pending) = {
                 let Some(entry) = self.orders.get_mut(&id) else {
                     continue;
                 };
@@ -271,6 +309,7 @@ impl VirtualSimState {
                         &self.l2_telemetry,
                     )
                 });
+                let old_pending = l2_state.pending_fill_qty();
                 let ctx = L2OrderContext {
                     side,
                     limit_px,
@@ -281,9 +320,11 @@ impl VirtualSimState {
                     cfg: l2_cfg,
                     telemetry: &self.l2_telemetry,
                 };
-                l2_state.on_trade(trade.price, trade.quantity, top10_usd, &ctx)
+                let decision =
+                    l2_state.on_trade(trade.side, trade.price, Quantity(eff_qty), top10_usd, &ctx);
+                (decision, old_pending, l2_state.pending_fill_qty())
             };
-            if decision.fill_qty > Decimal::ZERO {
+            let actual_filled = if decision.fill_qty > Decimal::ZERO {
                 self.apply_l2_resting_fill_virtual(
                     &id,
                     limit_px,
@@ -291,7 +332,22 @@ impl VirtualSimState {
                     false,
                     exchange_now_us,
                     tt_cfg,
-                )?;
+                )?
+            } else {
+                Decimal::ZERO
+            };
+            if is_at_price {
+                let final_pending = if self.orders.contains_key(&id) {
+                    new_pending
+                } else {
+                    Decimal::ZERO
+                };
+                let claimed_delta = (actual_filled + final_pending - old_pending)
+                    .max(Decimal::ZERO)
+                    .min(eff_qty);
+                if claimed_delta > Decimal::ZERO {
+                    *claimed_at_price.entry(level_key).or_insert(Decimal::ZERO) += claimed_delta;
+                }
             }
         }
         Ok(())
@@ -305,9 +361,9 @@ impl VirtualSimState {
         is_passive_book_cross: bool,
         exchange_now_us: Timestamp,
         tt_cfg: &TradeThroughPaperConfig,
-    ) -> HftResult<()> {
+    ) -> HftResult<Decimal> {
         let Some(pending) = self.orders.get(id).cloned() else {
-            return Ok(());
+            return Ok(Decimal::ZERO);
         };
         let fill_visible = self
             .fill_visible_at_us(exchange_now_us)
@@ -334,7 +390,7 @@ impl VirtualSimState {
                         timestamp: visible,
                     },
                 );
-                return Ok(());
+                return Ok(Decimal::ZERO);
             }
             (Quantity(allowed), allowed < desired_qty)
         } else {
@@ -413,7 +469,7 @@ impl VirtualSimState {
                 },
             );
         }
-        Ok(())
+        Ok(qty.0)
     }
 }
 

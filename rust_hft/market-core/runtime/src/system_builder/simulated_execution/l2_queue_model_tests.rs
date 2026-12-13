@@ -159,7 +159,7 @@ fn nonlinear_cancel_ahead_exponent_2_vs_1_and_physical_clamping() {
         cfg: &cfg,
         telemetry: &telemetry,
     };
-    state.on_book_update(&book1, &ctx1);
+    state.on_book_update(&book1, Decimal::ZERO, &ctx1);
 
     // Drop 100 -> 30 (drop=70, does not match join 50): deducted=20 -> ahead=30 == new_qty!
     let book2 = obs(
@@ -173,7 +173,7 @@ fn nonlinear_cancel_ahead_exponent_2_vs_1_and_physical_clamping() {
         event_ts_us: 2_000,
         ..ctx1
     };
-    state.on_book_update(&book2, &ctx2);
+    state.on_book_update(&book2, Decimal::ZERO, &ctx2);
     match state.visibility() {
         QueueVisibility::InView {
             ahead_qty,
@@ -237,7 +237,7 @@ fn recent_joins_ring_flicker_guard_tolerance_and_eviction() {
         dec("120"),
         dec("20000"),
     );
-    state.on_book_update(&book_join, &mk_ctx(1_000));
+    state.on_book_update(&book_join, Decimal::ZERO, &mk_ctx(1_000));
 
     // Flicker cancel -20.1 (within 1% of 20.0 -> 0.5% diff): deducts 0 from ahead!
     let book_flicker = obs(
@@ -247,7 +247,7 @@ fn recent_joins_ring_flicker_guard_tolerance_and_eviction() {
         dec("99.9"),
         dec("20000"),
     );
-    state.on_book_update(&book_flicker, &mk_ctx(2_000));
+    state.on_book_update(&book_flicker, Decimal::ZERO, &mk_ctx(2_000));
     assert_eq!(
         telemetry
             .l2_flicker_cancels_filtered_count
@@ -270,7 +270,7 @@ fn recent_joins_ring_flicker_guard_tolerance_and_eviction() {
         dec("149.9"),
         dec("20000"),
     );
-    state.on_book_update(&book_join2, &mk_ctx(3_000));
+    state.on_book_update(&book_join2, Decimal::ZERO, &mk_ctx(3_000));
     // Non-matching cancel -25 (> 1% off from 50): deducts via (99.9/149.9)^2 * 25 > 0!
     let book_non_match = obs(
         (dec("100"), dec("124.9")),
@@ -279,7 +279,7 @@ fn recent_joins_ring_flicker_guard_tolerance_and_eviction() {
         dec("124.9"),
         dec("20000"),
     );
-    state.on_book_update(&book_non_match, &mk_ctx(4_000));
+    state.on_book_update(&book_non_match, Decimal::ZERO, &mk_ctx(4_000));
     assert_eq!(
         telemetry
             .l2_flicker_cancels_filtered_count
@@ -340,7 +340,7 @@ fn out_of_view_never_zero_anchors_on_entry_and_usd_clamped_fallback_on_sweep() {
         cfg: &cfg,
         telemetry: &telemetry,
     };
-    order_enter.on_book_update(&deeper_book, &ctx);
+    order_enter.on_book_update(&deeper_book, Decimal::ZERO, &ctx);
     match order_enter.visibility() {
         QueueVisibility::InView {
             ahead_qty,
@@ -362,7 +362,13 @@ fn out_of_view_never_zero_anchors_on_entry_and_usd_clamped_fallback_on_sweep() {
         limit_px: Price(dec("100")),
         ..ctx
     };
-    let d_low = o_low.on_trade(Price(dec("100")), Quantity(dec("5")), dec("1000"), &ctx_100);
+    let d_low = o_low.on_trade(
+        Side::Sell,
+        Price(dec("100")),
+        Quantity(dec("5")),
+        dec("1000"),
+        &ctx_100,
+    );
     assert_eq!(d_low.fill_qty, Decimal::ZERO);
     match o_low.visibility() {
         QueueVisibility::InView { ahead_qty, .. } => assert_eq!(*ahead_qty, dec("15")), // 20 - 5
@@ -373,6 +379,7 @@ fn out_of_view_never_zero_anchors_on_entry_and_usd_clamped_fallback_on_sweep() {
     let mut o_mid =
         L2OrderQueueState::new_at_activation(None, Side::Buy, Price(dec("100")), &cfg, &telemetry);
     let d_mid = o_mid.on_trade(
+        Side::Sell,
         Price(dec("100")),
         Quantity(dec("10")),
         dec("20000"),
@@ -388,6 +395,7 @@ fn out_of_view_never_zero_anchors_on_entry_and_usd_clamped_fallback_on_sweep() {
     let mut o_hi =
         L2OrderQueueState::new_at_activation(None, Side::Buy, Price(dec("100")), &cfg, &telemetry);
     let d_hi = o_hi.on_trade(
+        Side::Sell,
         Price(dec("100")),
         Quantity(dec("20")),
         dec("500000"),
@@ -437,6 +445,7 @@ fn trades_first_dedup_prevents_double_deduction_within_window_and_expires_after(
 
     // Trade of 20 at t=1_000_000 -> ahead 100 -> 80.
     state.on_trade(
+        Side::Sell,
         Price(dec("100")),
         Quantity(dec("20")),
         dec("20000"),
@@ -450,7 +459,7 @@ fn trades_first_dedup_prevents_double_deduction_within_window_and_expires_after(
         dec("80"),
         dec("20000"),
     );
-    state.on_book_update(&book1, &mk_ctx(1_500_000));
+    state.on_book_update(&book1, Decimal::ZERO, &mk_ctx(1_500_000));
     assert_eq!(
         telemetry
             .l2_trades_first_dedup_count
@@ -471,6 +480,7 @@ fn trades_first_dedup_prevents_double_deduction_within_window_and_expires_after(
 
     // Second trade of 10 at t=2_000_000 -> ahead 80 -> 70; L2 drop at t=3_000_001 (> 1000ms) expires!
     state.on_trade(
+        Side::Sell,
         Price(dec("100")),
         Quantity(dec("10")),
         dec("20000"),
@@ -483,7 +493,7 @@ fn trades_first_dedup_prevents_double_deduction_within_window_and_expires_after(
         dec("70"),
         dec("20000"),
     );
-    state.on_book_update(&book2, &mk_ctx(3_000_001));
+    state.on_book_update(&book2, Decimal::ZERO, &mk_ctx(3_000_001));
     assert_eq!(
         telemetry
             .l2_trades_first_dedup_count
@@ -539,7 +549,7 @@ fn book_lead_dedup_undoes_prior_cancel_deduction_without_double_counting() {
         dec("100"),
         dec("20000"),
     );
-    state.on_book_update(&book1, &mk_ctx(5_000));
+    state.on_book_update(&book1, Decimal::ZERO, &mk_ctx(5_000));
 
     // Leading book drop 100 -> 80 (drop=20) at t=10_000: (50/100)^2 * 20 = 5 deducted -> ahead=45.
     let book2 = obs(
@@ -549,7 +559,7 @@ fn book_lead_dedup_undoes_prior_cancel_deduction_without_double_counting() {
         dec("80"),
         dec("20000"),
     );
-    state.on_book_update(&book2, &mk_ctx(10_000));
+    state.on_book_update(&book2, Decimal::ZERO, &mk_ctx(10_000));
     match state.visibility() {
         QueueVisibility::InView { ahead_qty, .. } => assert_eq!(*ahead_qty, dec("45")),
         other => panic!("expected InView, got {other:?}"),
@@ -557,6 +567,7 @@ fn book_lead_dedup_undoes_prior_cancel_deduction_without_double_counting() {
 
     // Trade of 20 arrives 15ms later (t=25_000 <= 50_000): undoes 5, consumes 20 -> ahead == 30 exact!
     let d = state.on_trade(
+        Side::Sell,
         Price(dec("100")),
         Quantity(dec("20")),
         dec("20000"),
@@ -611,7 +622,7 @@ fn passive_book_cross_strict_vs_exact_lock_and_synthetic_bypass_and_dirty_prints
         dec("20000"),
     );
     synth.is_synthetic = true;
-    let d_synth = state.on_book_update(&synth, &mk_ctx(1_000));
+    let d_synth = state.on_book_update(&synth, Decimal::ZERO, &mk_ctx(1_000));
     assert_eq!(d_synth.fill_qty, Decimal::ZERO);
     match state.visibility() {
         QueueVisibility::InView { ahead_qty, .. } => assert_eq!(*ahead_qty, dec("50")),
@@ -622,6 +633,7 @@ fn passive_book_cross_strict_vs_exact_lock_and_synthetic_bypass_and_dirty_prints
     assert_eq!(
         state
             .on_trade(
+                Side::Sell,
                 Price(Decimal::ZERO),
                 Quantity(dec("100")),
                 dec("20000"),
@@ -633,6 +645,7 @@ fn passive_book_cross_strict_vs_exact_lock_and_synthetic_bypass_and_dirty_prints
     assert_eq!(
         state
             .on_trade(
+                Side::Sell,
                 Price(dec("99")),
                 Quantity(Decimal::ZERO),
                 dec("20000"),
@@ -654,14 +667,14 @@ fn passive_book_cross_strict_vs_exact_lock_and_synthetic_bypass_and_dirty_prints
         Decimal::ZERO,
         dec("20000"),
     );
-    let d_lock1 = state.on_book_update(&lock_book, &mk_ctx(2_000));
+    let d_lock1 = state.on_book_update(&lock_book, Decimal::ZERO, &mk_ctx(2_000));
     assert_eq!(d_lock1.fill_qty, Decimal::ZERO);
     match state.visibility() {
         QueueVisibility::InView { ahead_qty, .. } => assert_eq!(*ahead_qty, dec("30")),
         other => panic!("expected InView, got {other:?}"),
     }
     // Repeated identical lock snapshot does NOT double-subtract!
-    let d_lock_repeat = state.on_book_update(&lock_book, &mk_ctx(2_500));
+    let d_lock_repeat = state.on_book_update(&lock_book, Decimal::ZERO, &mk_ctx(2_500));
     assert_eq!(d_lock_repeat.fill_qty, Decimal::ZERO);
     match state.visibility() {
         QueueVisibility::InView { ahead_qty, .. } => assert_eq!(*ahead_qty, dec("30")),
@@ -676,7 +689,7 @@ fn passive_book_cross_strict_vs_exact_lock_and_synthetic_bypass_and_dirty_prints
         Decimal::ZERO,
         dec("20000"),
     );
-    let d_cross = state.on_book_update(&cross_book, &mk_ctx(3_000));
+    let d_cross = state.on_book_update(&cross_book, Decimal::ZERO, &mk_ctx(3_000));
     assert_eq!(d_cross.fill_qty, dec("5"));
     assert!(d_cross.passive_book_cross);
 }
@@ -717,7 +730,7 @@ fn in_view_order_drifting_beyond_shallow_window_preserves_ahead_qty() {
         cfg: &cfg,
         telemetry: &telemetry,
     };
-    state.on_book_update(&rallied, &ctx);
+    state.on_book_update(&rallied, Decimal::ZERO, &ctx);
     match state.visibility() {
         QueueVisibility::InView {
             ahead_qty,
@@ -733,4 +746,276 @@ fn in_view_order_drifting_beyond_shallow_window_preserves_ahead_qty() {
         }
         other => panic!("expected InView preserved, got {other:?}"),
     }
+}
+
+#[test]
+fn p1_1_dust_print_never_fabricates_min_notional_fill_and_sub_min_accumulates_without_starvation() {
+    let cfg = L2QueueConfig::default();
+    let telemetry = L2QueueTelemetryAtomic::default();
+    let empty_level = obs(
+        (dec("100"), Decimal::ZERO),
+        (dec("101"), dec("10")),
+        dec("95"),
+        Decimal::ZERO,
+        dec("20000"),
+    );
+
+    // Regression (a): $0.10 print (0.001 @ 100) on $5.00 order (0.05 @ 100, min_notional=$5)
+    // must NOT snap-fabricate a $5.00 full fill!
+    let mut state_small = L2OrderQueueState::new_at_activation(
+        Some(&empty_level),
+        Side::Buy,
+        Price(dec("100")),
+        &cfg,
+        &telemetry,
+    );
+    let ctx_small = L2OrderContext {
+        side: Side::Buy,
+        limit_px: Price(dec("100")),
+        remaining_qty: dec("0.05"),
+        qty_step: Some(dec("0.001")),
+        min_notional_usd: Decimal::from(5),
+        event_ts_us: 1_000,
+        cfg: &cfg,
+        telemetry: &telemetry,
+    };
+    let d_tiny = state_small.on_trade(
+        Side::Sell,
+        Price(dec("100")),
+        Quantity(dec("0.001")),
+        dec("20000"),
+        &ctx_small,
+    );
+    assert_eq!(
+        d_tiny.fill_qty,
+        Decimal::ZERO,
+        "$0.10 print must never fabricate a $5.00 fill"
+    );
+    assert_eq!(state_small.pending_fill_qty(), dec("0.001"));
+
+    // 48 more $0.10 prints reach $4.90 -> still zero fill; 50th print reaches $5.00 -> fills 0.05!
+    for i in 2..50_u64 {
+        let d = state_small.on_trade(
+            Side::Sell,
+            Price(dec("100")),
+            Quantity(dec("0.001")),
+            dec("20000"),
+            &L2OrderContext {
+                event_ts_us: i * 1_000,
+                ..ctx_small
+            },
+        );
+        assert_eq!(d.fill_qty, Decimal::ZERO);
+    }
+    let d_50 = state_small.on_trade(
+        Side::Sell,
+        Price(dec("100")),
+        Quantity(dec("0.001")),
+        dec("20000"),
+        &L2OrderContext {
+            event_ts_us: 50_000,
+            ..ctx_small
+        },
+    );
+    assert_eq!(d_50.fill_qty, dec("0.05"));
+    assert_eq!(state_small.pending_fill_qty(), Decimal::ZERO);
+
+    // Regression (b): 100 x $4 prints ($400 total) at ahead=0 on a 4.0 ($400) order
+    // accumulate via pending_fill_qty and fill 4.0 cleanly without starvation.
+    let mut state_acc = L2OrderQueueState::new_at_activation(
+        Some(&empty_level),
+        Side::Buy,
+        Price(dec("100")),
+        &cfg,
+        &telemetry,
+    );
+    let mut remaining = dec("4");
+    let mut total_filled = Decimal::ZERO;
+    let mut fill_events = 0_u32;
+    for i in 1..=100_u64 {
+        let ctx_acc = L2OrderContext {
+            side: Side::Buy,
+            limit_px: Price(dec("100")),
+            remaining_qty: remaining,
+            qty_step: Some(dec("0.01")),
+            min_notional_usd: Decimal::from(5),
+            event_ts_us: i * 1_000,
+            cfg: &cfg,
+            telemetry: &telemetry,
+        };
+        let d = state_acc.on_trade(
+            Side::Sell,
+            Price(dec("100")),
+            Quantity(dec("0.04")),
+            dec("20000"),
+            &ctx_acc,
+        );
+        if d.fill_qty > Decimal::ZERO {
+            assert!(
+                d.fill_qty * dec("100") >= Decimal::from(5),
+                "each partial fill must meet min_notional=$5"
+            );
+            remaining -= d.fill_qty;
+            total_filled += d.fill_qty;
+            fill_events += 1;
+        }
+    }
+    assert_eq!(total_filled, dec("4"));
+    assert_eq!(remaining, Decimal::ZERO);
+    assert_eq!(fill_events, 50);
+    assert_eq!(state_acc.pending_fill_qty(), Decimal::ZERO);
+
+    // Sub-step remainder snapping still works ONLY when delta meets min_notional and
+    // remaining_after < qty_step (0.05 < 0.1).
+    let mut state_step = L2OrderQueueState::new_at_activation(
+        Some(&empty_level),
+        Side::Buy,
+        Price(dec("100")),
+        &cfg,
+        &telemetry,
+    );
+    let d_snap = state_step.on_trade(
+        Side::Sell,
+        Price(dec("100")),
+        Quantity(dec("1.0")),
+        dec("20000"),
+        &L2OrderContext {
+            side: Side::Buy,
+            limit_px: Price(dec("100")),
+            remaining_qty: dec("1.05"),
+            qty_step: Some(dec("0.1")),
+            min_notional_usd: Decimal::from(5),
+            event_ts_us: 1_000,
+            cfg: &cfg,
+            telemetry: &telemetry,
+        },
+    );
+    assert_eq!(d_snap.fill_qty, dec("1.05"));
+    assert_eq!(state_step.pending_fill_qty(), Decimal::ZERO);
+}
+
+#[test]
+fn at_price_l2_trade_requires_opposite_aggressor_while_strict_trade_through_is_side_agnostic() {
+    let cfg = L2QueueConfig::default();
+    let telemetry = L2QueueTelemetryAtomic::default();
+    let book_buy = obs(
+        (dec("100"), dec("10")),
+        (dec("101"), dec("10")),
+        dec("95"),
+        dec("10"),
+        dec("20000"),
+    );
+    let mut buy_state = L2OrderQueueState::new_at_activation(
+        Some(&book_buy),
+        Side::Buy,
+        Price(dec("100")),
+        &cfg,
+        &telemetry,
+    );
+    let buy_ctx = |ts| L2OrderContext {
+        side: Side::Buy,
+        limit_px: Price(dec("100")),
+        remaining_qty: dec("2"),
+        qty_step: None,
+        min_notional_usd: Decimal::ZERO,
+        event_ts_us: ts,
+        cfg: &cfg,
+        telemetry: &telemetry,
+    };
+
+    // Same-side Buy aggressor at 100 must NOT consume resting Buy@100 queue, fill, or record trade_shown.
+    let d_same = buy_state.on_trade(
+        Side::Buy,
+        Price(dec("100")),
+        Quantity(dec("15")),
+        dec("20000"),
+        &buy_ctx(1_000),
+    );
+    assert_eq!(d_same.fill_qty, Decimal::ZERO);
+    assert!(!buy_state.touched_while_queued());
+    match buy_state.visibility() {
+        QueueVisibility::InView { ahead_qty, .. } => assert_eq!(*ahead_qty, dec("10")),
+        other => panic!("expected InView untouched, got {other:?}"),
+    }
+    // Verify trade_shown was NOT polluted: a subsequent real book drop is NOT deduped!
+    let book_drop = obs(
+        (dec("100"), dec("8")),
+        (dec("101"), dec("10")),
+        dec("95"),
+        dec("8"),
+        dec("20000"),
+    );
+    buy_state.on_book_update(&book_drop, Decimal::ZERO, &buy_ctx(2_000));
+    assert_eq!(
+        telemetry
+            .l2_trades_first_dedup_count
+            .load(Ordering::Relaxed),
+        0
+    );
+
+    // Opposite-side Sell aggressor at 100 DOES consume remaining ahead=8 and fills 1.
+    let d_opp = buy_state.on_trade(
+        Side::Sell,
+        Price(dec("100")),
+        Quantity(dec("9")),
+        dec("20000"),
+        &buy_ctx(3_000),
+    );
+    assert_eq!(d_opp.fill_qty, dec("1"));
+    assert!(buy_state.touched_while_queued());
+
+    // Strictly better trade-through (99.5 < 100) clears remaining resting Buy even if trade.side == Buy.
+    let d_strict = buy_state.on_trade(
+        Side::Buy,
+        Price(dec("99.5")),
+        Quantity(dec("0.1")),
+        dec("20000"),
+        &L2OrderContext {
+            remaining_qty: dec("1"),
+            ..buy_ctx(4_000)
+        },
+    );
+    assert_eq!(d_strict.fill_qty, dec("1"));
+
+    // Mirror check on resting Sell@101: Sell aggressor at 101 ignored; Buy aggressor consumes & fills.
+    let book_sell = obs(
+        (dec("100"), dec("10")),
+        (dec("101"), dec("10")),
+        dec("105"),
+        dec("10"),
+        dec("20000"),
+    );
+    let mut sell_state = L2OrderQueueState::new_at_activation(
+        Some(&book_sell),
+        Side::Sell,
+        Price(dec("101")),
+        &cfg,
+        &telemetry,
+    );
+    let sell_ctx = |ts| L2OrderContext {
+        side: Side::Sell,
+        limit_px: Price(dec("101")),
+        remaining_qty: dec("2"),
+        qty_step: None,
+        min_notional_usd: Decimal::ZERO,
+        event_ts_us: ts,
+        cfg: &cfg,
+        telemetry: &telemetry,
+    };
+    let d_sell_same = sell_state.on_trade(
+        Side::Sell,
+        Price(dec("101")),
+        Quantity(dec("20")),
+        dec("20000"),
+        &sell_ctx(1_000),
+    );
+    assert_eq!(d_sell_same.fill_qty, Decimal::ZERO);
+    let d_sell_opp = sell_state.on_trade(
+        Side::Buy,
+        Price(dec("101")),
+        Quantity(dec("12")),
+        dec("20000"),
+        &sell_ctx(2_000),
+    );
+    assert_eq!(d_sell_opp.fill_qty, dec("2"));
 }

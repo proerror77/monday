@@ -53,7 +53,8 @@ pub use types::{
 use types::{DEFAULT_EVENT_QUEUE_CAPACITY, DEFAULT_FILL_DELAY_MS, MAX_OPEN_ORDERS};
 use virtual_clock::VirtualSimState;
 use wall_l2_queue::{
-    init_wall_l2_queue, match_wall_l2_trade_print, process_wall_l2_book_update, WallL2TradeMatch,
+    init_wall_l2_queue, match_wall_l2_trade_print, process_wall_l2_book_update,
+    WallL2BookUpdateCtx, WallL2TradeMatch,
 };
 
 pub(super) type MarketBinding = Arc<OnceLock<Arc<dyn snapshot::SnapshotReader<MarketView>>>>;
@@ -894,6 +895,7 @@ fn match_trade_through_orders(
         .map(|(id, pending)| (pending.ordinal, id.clone()))
         .collect();
     order_ids.sort_unstable_by_key(|(ordinal, _)| *ordinal);
+    let mut exact_lock_claimed: HashMap<(Symbol, bool, Decimal), Decimal> = HashMap::new();
 
     for (_, id) in order_ids {
         let Some(pending) = state.orders.get(&id).cloned() else {
@@ -933,7 +935,14 @@ fn match_trade_through_orders(
         }
         if pending.activated {
             if let Some(l2_cfg) = cfg.fill_model.l2_queue_config() {
-                process_wall_l2_book_update(state, view, ctx, cfg, l2_cfg, &id, now)?;
+                let book_ctx = WallL2BookUpdateCtx {
+                    view,
+                    ctx,
+                    tt_cfg: cfg,
+                    l2_cfg,
+                    now,
+                };
+                process_wall_l2_book_update(state, &book_ctx, &id, &mut exact_lock_claimed)?;
             }
             continue;
         }
@@ -1114,7 +1123,19 @@ fn match_trade_through_orders(
                 });
                 if let Some(l2_cfg) = cfg.fill_model.l2_queue_config() {
                     if l2_cfg.enable_passive_book_cross && pending.tif == TimeInForce::GTC {
-                        process_wall_l2_book_update(state, view, ctx, cfg, l2_cfg, &id, now)?;
+                        let book_ctx = WallL2BookUpdateCtx {
+                            view,
+                            ctx,
+                            tt_cfg: cfg,
+                            l2_cfg,
+                            now,
+                        };
+                        process_wall_l2_book_update(
+                            state,
+                            &book_ctx,
+                            &id,
+                            &mut exact_lock_claimed,
+                        )?;
                     }
                 }
             }
@@ -1625,24 +1646,28 @@ impl ExecutionClient for SimulatedExecutionClient {
         if let Some(price) = price {
             pending.order.price = Some(price);
         }
-        if price.is_some_and(|p| Some(p) != old_px) || quantity.is_some_and(|q| q.0 > old_qty.0) {
-            if let (Some(l2_cfg), Some(px), Some(reader)) = (
+        if pending.activated
+            && (price.is_some_and(|p| Some(p) != old_px)
+                || quantity.is_some_and(|q| q.0 > old_qty.0))
+        {
+            if let (Some(l2_cfg), Some(px)) = (
                 self.trade_through
                     .as_ref()
                     .and_then(|cfg| cfg.fill_model.l2_queue_config()),
                 pending.order.price,
-                self.market.get(),
             ) {
-                let view = reader.load();
-                pending.l2_queue = Some(init_wall_l2_queue(
-                    &view,
-                    self.venue,
-                    &pending.order.symbol,
-                    pending.order.side,
-                    px,
-                    l2_cfg,
-                    &self.l2_telemetry,
-                ));
+                pending.l2_queue = self.market.get().map(|reader| {
+                    let view = reader.load();
+                    init_wall_l2_queue(
+                        &view,
+                        self.venue,
+                        &pending.order.symbol,
+                        pending.order.side,
+                        px,
+                        l2_cfg,
+                        &self.l2_telemetry,
+                    )
+                });
             }
         }
         pending.order.updated_at = Self::current_timestamp();

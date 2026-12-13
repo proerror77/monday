@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::Ordering;
 
 use engine::aggregation::MarketView;
@@ -43,6 +44,14 @@ pub(super) fn init_wall_l2_queue(
     L2OrderQueueState::new_at_activation(obs.as_ref(), side, limit_px, l2_cfg, l2_telemetry)
 }
 
+pub(super) struct WallL2BookUpdateCtx<'a> {
+    pub view: &'a MarketView,
+    pub ctx: &'a MatchOrderContext<'a>,
+    pub tt_cfg: &'a TradeThroughPaperConfig,
+    pub l2_cfg: &'a L2QueueConfig,
+    pub now: Timestamp,
+}
+
 pub(super) struct WallL2TradeMatch<'a> {
     pub trade: &'a ports::Trade,
     pub view: &'a MarketView,
@@ -63,13 +72,15 @@ struct WallL2FillRequest<'a> {
 
 pub(super) fn process_wall_l2_book_update(
     state: &mut PaperState,
-    view: &MarketView,
-    ctx: &MatchOrderContext<'_>,
-    tt_cfg: &TradeThroughPaperConfig,
-    l2_cfg: &L2QueueConfig,
+    req: &WallL2BookUpdateCtx<'_>,
     id: &OrderId,
-    now: Timestamp,
+    exact_lock_claimed: &mut HashMap<(Symbol, bool, Decimal), Decimal>,
 ) -> HftResult<()> {
+    let view = req.view;
+    let ctx = req.ctx;
+    let tt_cfg = req.tt_cfg;
+    let l2_cfg = req.l2_cfg;
+    let now = req.now;
     let Some((symbol, side, limit_px, remaining_qty)) = state.orders.get(id).and_then(|p| {
         if !p.activated
             || p.order.order_type != OrderType::Limit
@@ -98,13 +109,23 @@ pub(super) fn process_wall_l2_book_update(
         .copied()
         .filter(|s| *s > Decimal::ZERO);
     let min_notional = effective_min_notional(tt_cfg, l2_cfg);
-    let decision = {
+    let level_key = (
+        symbol.clone(),
+        matches!(side, Side::Sell),
+        limit_px.0.normalize(),
+    );
+    let prior_claimed = exact_lock_claimed
+        .get(&level_key)
+        .copied()
+        .unwrap_or(Decimal::ZERO);
+    let (decision, old_pending, new_pending) = {
         let Some(entry) = state.orders.get_mut(id) else {
             return Ok(());
         };
         let l2_state = entry.l2_queue.get_or_insert_with(|| {
             L2OrderQueueState::new_at_activation(None, side, limit_px, l2_cfg, ctx.l2_telemetry)
         });
+        let old_pending = l2_state.pending_fill_qty();
         let order_ctx = L2OrderContext {
             side,
             limit_px,
@@ -115,9 +136,10 @@ pub(super) fn process_wall_l2_book_update(
             cfg: l2_cfg,
             telemetry: ctx.l2_telemetry,
         };
-        l2_state.on_book_update(&obs, &order_ctx)
+        let decision = l2_state.on_book_update(&obs, prior_claimed, &order_ctx);
+        (decision, old_pending, l2_state.pending_fill_qty())
     };
-    if decision.fill_qty > Decimal::ZERO {
+    let actual_filled = if decision.fill_qty > Decimal::ZERO {
         apply_wall_l2_resting_fill(
             state,
             ctx,
@@ -129,7 +151,20 @@ pub(super) fn process_wall_l2_book_update(
                 is_passive_book_cross: decision.passive_book_cross,
                 now,
             },
-        )?;
+        )?
+    } else {
+        Decimal::ZERO
+    };
+    if decision.exact_lock_consumed {
+        let final_pending = if state.orders.contains_key(id) {
+            new_pending
+        } else {
+            Decimal::ZERO
+        };
+        let claimed_delta = (actual_filled + final_pending - old_pending).max(Decimal::ZERO);
+        if claimed_delta > Decimal::ZERO {
+            *exact_lock_claimed.entry(level_key).or_insert(Decimal::ZERO) += claimed_delta;
+        }
     }
     Ok(())
 }
@@ -153,6 +188,7 @@ pub(super) fn match_wall_l2_trade_print(
         .iter()
         .filter(|(_, pending)| {
             pending.activated
+                && pending.eligible_at <= instant
                 && pending.order.symbol == trade.symbol
                 && matches!(pending.tif, TimeInForce::PostOnly | TimeInForce::GTC)
                 && pending.order.order_type == OrderType::Limit
@@ -173,6 +209,7 @@ pub(super) fn match_wall_l2_trade_print(
         .copied()
         .filter(|s| *s > Decimal::ZERO);
     let min_notional = effective_min_notional(tt_cfg, l2_cfg);
+    let mut claimed_at_price: BTreeMap<(bool, Price), Decimal> = BTreeMap::new();
 
     for (_, id) in order_ids {
         let Some((side, limit_px, remaining_qty)) = state
@@ -182,16 +219,31 @@ pub(super) fn match_wall_l2_trade_print(
         else {
             continue;
         };
+        let is_at_price = trade.price.0 == limit_px.0;
+        let level_key = (matches!(side, Side::Sell), limit_px);
+        let eff_qty = if is_at_price {
+            let already_claimed = claimed_at_price
+                .get(&level_key)
+                .copied()
+                .unwrap_or(Decimal::ZERO);
+            (trade.quantity.0 - already_claimed).max(Decimal::ZERO)
+        } else {
+            trade.quantity.0
+        };
+        if eff_qty <= Decimal::ZERO {
+            continue;
+        }
         let top10_usd = probe_wall_l2_observation(view, ctx.venue, &trade.symbol, side, limit_px)
             .filter(L2BookObservation::is_usable)
             .map_or(Decimal::ZERO, |obs| obs.same_side_top10_usd);
-        let decision = {
+        let (decision, old_pending, new_pending) = {
             let Some(entry) = state.orders.get_mut(&id) else {
                 continue;
             };
             let l2_state = entry.l2_queue.get_or_insert_with(|| {
                 L2OrderQueueState::new_at_activation(None, side, limit_px, l2_cfg, ctx.l2_telemetry)
             });
+            let old_pending = l2_state.pending_fill_qty();
             let order_ctx = L2OrderContext {
                 side,
                 limit_px,
@@ -202,9 +254,16 @@ pub(super) fn match_wall_l2_trade_print(
                 cfg: l2_cfg,
                 telemetry: ctx.l2_telemetry,
             };
-            l2_state.on_trade(trade.price, trade.quantity, top10_usd, &order_ctx)
+            let decision = l2_state.on_trade(
+                trade.side,
+                trade.price,
+                Quantity(eff_qty),
+                top10_usd,
+                &order_ctx,
+            );
+            (decision, old_pending, l2_state.pending_fill_qty())
         };
-        if decision.fill_qty > Decimal::ZERO {
+        let actual_filled = if decision.fill_qty > Decimal::ZERO {
             apply_wall_l2_resting_fill(
                 state,
                 ctx,
@@ -216,7 +275,22 @@ pub(super) fn match_wall_l2_trade_print(
                     is_passive_book_cross: false,
                     now,
                 },
-            )?;
+            )?
+        } else {
+            Decimal::ZERO
+        };
+        if is_at_price {
+            let final_pending = if state.orders.contains_key(&id) {
+                new_pending
+            } else {
+                Decimal::ZERO
+            };
+            let claimed_delta = (actual_filled + final_pending - old_pending)
+                .max(Decimal::ZERO)
+                .min(eff_qty);
+            if claimed_delta > Decimal::ZERO {
+                *claimed_at_price.entry(level_key).or_insert(Decimal::ZERO) += claimed_delta;
+            }
         }
     }
     Ok(())
@@ -227,14 +301,14 @@ fn apply_wall_l2_resting_fill(
     ctx: &MatchOrderContext<'_>,
     tt_cfg: &TradeThroughPaperConfig,
     req: &WallL2FillRequest<'_>,
-) -> HftResult<()> {
+) -> HftResult<Decimal> {
     let id = req.id;
     let limit_px = req.limit_px;
     let desired_qty = req.desired_qty;
     let is_passive_book_cross = req.is_passive_book_cross;
     let now = req.now;
     let Some(pending) = state.orders.get(id).cloned() else {
-        return Ok(());
+        return Ok(Decimal::ZERO);
     };
     let (qty, clamped) = if pending.reduce_only {
         let allowed = reduce_only_allowed_qty(
@@ -252,7 +326,7 @@ fn apply_wall_l2_resting_fill(
                     .to_string(),
                 timestamp: now,
             });
-            return Ok(());
+            return Ok(Decimal::ZERO);
         }
         (Quantity(allowed), allowed < desired_qty)
     } else {
@@ -340,5 +414,5 @@ fn apply_wall_l2_resting_fill(
     for (permit, event) in permits.zip(events) {
         permit.send(event);
     }
-    Ok(())
+    Ok(qty.0)
 }
