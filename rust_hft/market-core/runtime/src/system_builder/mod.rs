@@ -37,9 +37,10 @@ pub use config_types::{
 };
 pub use runtime_lifecycle::SystemRuntime;
 pub use simulated_execution::{
-    validate_replay_clock_config, ClockMode, ReplayClockSource, SimulatedExecutionClient,
-    SimulatedExecutionConfig, SimulatedExecutionTelemetry, SimulatedExecutionTelemetrySnapshot,
-    TradeThroughFillModel, TradeThroughPaperConfig,
+    validate_replay_clock_config, ClockMode, L2QueueConfig, L2QueueTelemetryAtomic,
+    L2QueueTelemetrySnapshot, QueueVisibility, RecentJoinsRing, ReplayClockSource,
+    SimulatedExecutionClient, SimulatedExecutionConfig, SimulatedExecutionTelemetry,
+    SimulatedExecutionTelemetrySnapshot, TradeThroughFillModel, TradeThroughPaperConfig,
 };
 
 #[cfg(feature = "adapter-binance-execution")]

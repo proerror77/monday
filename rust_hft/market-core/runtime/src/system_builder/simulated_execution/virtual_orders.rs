@@ -27,6 +27,9 @@ impl VirtualSimState {
         let Some(cfg) = self.config.trade_through.clone() else {
             return Ok(());
         };
+        if let Some(l2_cfg) = cfg.fill_model.l2_queue_config().cloned() {
+            return self.match_trade_print_l2_queue_virtual(trade, exchange_now_us, &cfg, &l2_cfg);
+        }
         let mut order_ids: Vec<_> = self
             .orders
             .iter()
@@ -90,7 +93,9 @@ impl VirtualSimState {
                 );
                 if allowed <= Decimal::ZERO {
                     self.orders.remove(&id);
-                    let visible = self.ack_visible_at_us(exchange_now_us);
+                    let visible = self
+                        .ack_visible_at_us(exchange_now_us)
+                        .max(pending.last_fill_visible_at_us);
                     self.schedule_event(
                         visible,
                         ExecutionEvent::OrderReject {
@@ -317,6 +322,7 @@ impl VirtualSimState {
                 cum_trade_through_notional_usd: Decimal::ZERO,
                 queue_ahead_usd,
                 missed_touch_recorded: false,
+                l2_queue: None,
             },
         );
         if submit_delay_us == 0 {

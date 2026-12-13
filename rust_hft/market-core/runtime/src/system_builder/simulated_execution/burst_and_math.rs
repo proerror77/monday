@@ -206,6 +206,7 @@ pub(super) fn compute_partial_fill_delta_from_input(
 
     let raw_target_cum = match &cfg.fill_model {
         TradeThroughFillModel::Binary => return remaining,
+        TradeThroughFillModel::L2Queue(_) => return Decimal::ZERO,
         TradeThroughFillModel::FifoPartial { .. } => {
             let queue_ahead = input.queue_ahead_usd.max(Decimal::ZERO);
             if input.cum_trade_through_notional_usd <= queue_ahead {

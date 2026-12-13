@@ -1,9 +1,13 @@
 mod book_matching;
 mod burst_and_math;
+mod l2_queue_dedup;
+mod l2_queue_model;
 mod types;
 mod virtual_clock;
+mod virtual_l2_queue;
 mod virtual_matching;
 mod virtual_orders;
+mod wall_l2_queue;
 
 use std::collections::HashMap;
 use std::sync::{
@@ -39,12 +43,19 @@ use burst_and_math::{
     apply_position_fill, compute_fee_usd, compute_partial_fill_delta_from_input,
     instant_to_clock_us, reduce_only_allowed_qty, PartialFillInput, SymbolBurstState,
 };
+use l2_queue_model::L2OrderQueueState;
+pub use l2_queue_model::{QueueVisibility, RecentJoinsRing};
 pub use types::{
-    validate_replay_clock_config, ClockMode, ReplayClockSource, SimulatedExecutionConfig,
-    TradeThroughFillModel, TradeThroughPaperConfig,
+    validate_replay_clock_config, ClockMode, L2QueueConfig, L2QueueTelemetryAtomic,
+    L2QueueTelemetrySnapshot, ReplayClockSource, SimulatedExecutionConfig, TradeThroughFillModel,
+    TradeThroughPaperConfig,
 };
 use types::{DEFAULT_EVENT_QUEUE_CAPACITY, DEFAULT_FILL_DELAY_MS, MAX_OPEN_ORDERS};
 use virtual_clock::VirtualSimState;
+use wall_l2_queue::{
+    init_wall_l2_queue, match_wall_l2_trade_print, process_wall_l2_book_update,
+    WallL2BookUpdateCtx, WallL2TradeMatch,
+};
 
 pub(super) type MarketBinding = Arc<OnceLock<Arc<dyn snapshot::SnapshotReader<MarketView>>>>;
 pub(super) type TradeBinding =
@@ -70,6 +81,7 @@ struct PendingOrder {
     cum_trade_through_notional_usd: Decimal,
     queue_ahead_usd: Decimal,
     missed_touch_recorded: bool,
+    l2_queue: Option<L2OrderQueueState>,
 }
 
 struct PaperState {
@@ -130,6 +142,7 @@ pub struct SimulatedExecutionClient {
     trade_through: Option<TradeThroughPaperConfig>,
     trade_stream_closed_count: Arc<AtomicU64>,
     telemetry: Arc<SimulatedExecutionTelemetry>,
+    l2_telemetry: Arc<L2QueueTelemetryAtomic>,
     virtual_sim: Option<VirtualSimState>,
 }
 
@@ -156,6 +169,7 @@ impl SimulatedExecutionClient {
             trade_through: None,
             trade_stream_closed_count: Arc::new(AtomicU64::new(0)),
             telemetry: Arc::new(SimulatedExecutionTelemetry::default()),
+            l2_telemetry: Arc::new(L2QueueTelemetryAtomic::default()),
             virtual_sim: None,
         }
     }
@@ -183,6 +197,7 @@ impl SimulatedExecutionClient {
             venue,
             config,
             client.telemetry.clone(),
+            client.l2_telemetry.clone(),
         ));
         Ok(client)
     }
@@ -364,6 +379,14 @@ impl SimulatedExecutionClient {
         self.telemetry.snapshot()
     }
 
+    pub fn l2_queue_telemetry(&self) -> Arc<L2QueueTelemetryAtomic> {
+        self.l2_telemetry.clone()
+    }
+
+    pub fn l2_queue_telemetry_snapshot(&self) -> L2QueueTelemetrySnapshot {
+        self.l2_telemetry.snapshot()
+    }
+
     pub async fn burst_extra_delay_ms_at(&self, symbol: &Symbol, instant: Instant) -> u64 {
         let Some(cfg) = &self.trade_through else {
             return 0;
@@ -424,6 +447,7 @@ impl SimulatedExecutionClient {
             dropped: &self.dropped_events,
             counter: &self.id_counter,
             telemetry: &self.telemetry,
+            l2_telemetry: &self.l2_telemetry,
         };
         if let Some(cfg) = &self.trade_through {
             match_trade_through_orders(&mut state, view, &ctx, cfg, instant, now)
@@ -445,6 +469,11 @@ impl SimulatedExecutionClient {
         if trade.source_venue.is_some_and(|v| v != self.venue) {
             return Ok(());
         }
+        if cfg.fill_model.l2_queue_config().is_some()
+            && (trade.price.0 <= Decimal::ZERO || trade.quantity.0 <= Decimal::ZERO)
+        {
+            return Ok(());
+        }
         let mut state = self.state.lock().await;
         state.observe_trade(trade, instant, now);
         let ctx = MatchOrderContext {
@@ -453,9 +482,10 @@ impl SimulatedExecutionClient {
             dropped: &self.dropped_events,
             counter: &self.id_counter,
             telemetry: &self.telemetry,
+            l2_telemetry: &self.l2_telemetry,
         };
         match_trade_through_orders(&mut state, view, &ctx, cfg, instant, now)?;
-        match_trade_print(&mut state, trade, &ctx, cfg, instant, now)
+        match_trade_print(&mut state, trade, view, &ctx, cfg, instant, now)
     }
 
     fn current_timestamp() -> Timestamp {
@@ -494,6 +524,7 @@ impl SimulatedExecutionClient {
         let trade_through = self.trade_through.clone();
         let trade_stream_closed_count = self.trade_stream_closed_count.clone();
         let telemetry = self.telemetry.clone();
+        let l2_telemetry = self.l2_telemetry.clone();
         self.matcher = Some(tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_millis(5));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -529,6 +560,7 @@ impl SimulatedExecutionClient {
                                 dropped: &dropped,
                                 counter: &counter,
                                 telemetry: &telemetry,
+                                l2_telemetry: &l2_telemetry,
                             };
                             if let Err(error) = match_trade_through_orders(
                                 &mut state,
@@ -585,12 +617,19 @@ impl SimulatedExecutionClient {
                                 dropped: &dropped,
                                 counter: &counter,
                                 telemetry: &telemetry,
+                                l2_telemetry: &l2_telemetry,
                             };
                             let now_inst = Instant::now();
                             let now_ts = Self::current_timestamp();
+                            if cfg.fill_model.l2_queue_config().is_some()
+                                && (trade.price.0 <= Decimal::ZERO
+                                    || trade.quantity.0 <= Decimal::ZERO)
+                            {
+                                continue;
+                            }
                             state.observe_trade(&trade, now_inst, now_ts);
                             if let Err(error) = match_trade_through_orders(&mut state, &view, &ctx, cfg, now_inst, now_ts)
-                                .and_then(|()| match_trade_print(&mut state, &trade, &ctx, cfg, now_inst, now_ts))
+                                .and_then(|()| match_trade_print(&mut state, &trade, &view, &ctx, cfg, now_inst, now_ts))
                             {
                                 connected.store(false, Ordering::Release);
                                 tracing::error!(%error, "trade-through paper trade match stopped");
@@ -617,6 +656,7 @@ impl SimulatedExecutionClient {
                             dropped: &dropped,
                             counter: &counter,
                             telemetry: &telemetry,
+                            l2_telemetry: &l2_telemetry,
                         },
                         Instant::now(),
                         Self::current_timestamp(),
@@ -658,6 +698,7 @@ struct MatchOrderContext<'a> {
     dropped: &'a AtomicU64,
     counter: &'a AtomicU64,
     telemetry: &'a SimulatedExecutionTelemetry,
+    l2_telemetry: &'a L2QueueTelemetryAtomic,
 }
 
 fn match_orders(
@@ -854,6 +895,7 @@ fn match_trade_through_orders(
         .map(|(id, pending)| (pending.ordinal, id.clone()))
         .collect();
     order_ids.sort_unstable_by_key(|(ordinal, _)| *ordinal);
+    let mut exact_lock_claimed: HashMap<(Symbol, bool, Decimal), Decimal> = HashMap::new();
 
     for (_, id) in order_ids {
         let Some(pending) = state.orders.get(&id).cloned() else {
@@ -866,7 +908,12 @@ fn match_trade_through_orders(
             .is_some_and(|cancel_at| instant >= cancel_at)
         {
             let mut permits = reserve_events(ctx.sender, ctx.dropped, 1)?;
-            if pending.cum_trade_through_notional_usd > Decimal::ZERO
+            let touched_unfilled = pending.cum_trade_through_notional_usd > Decimal::ZERO
+                || pending
+                    .l2_queue
+                    .as_ref()
+                    .is_some_and(L2OrderQueueState::touched_while_queued);
+            if touched_unfilled
                 && pending.order.filled_quantity.0 == Decimal::ZERO
                 && !pending.missed_touch_recorded
             {
@@ -883,7 +930,20 @@ fn match_trade_through_orders(
         }
 
         // Order is still in placement latency flight.
-        if pending.eligible_at > instant || pending.activated {
+        if pending.eligible_at > instant {
+            continue;
+        }
+        if pending.activated {
+            if let Some(l2_cfg) = cfg.fill_model.l2_queue_config() {
+                let book_ctx = WallL2BookUpdateCtx {
+                    view,
+                    ctx,
+                    tt_cfg: cfg,
+                    l2_cfg,
+                    now,
+                };
+                process_wall_l2_book_update(state, &book_ctx, &id, &mut exact_lock_claimed)?;
+            }
             continue;
         }
 
@@ -919,10 +979,22 @@ fn match_trade_through_orders(
                     });
                 } else {
                     let mut permits = reserve_events(ctx.sender, ctx.dropped, 1)?;
+                    let initial_l2 = cfg.fill_model.l2_queue_config().map(|l2_cfg| {
+                        init_wall_l2_queue(
+                            view,
+                            ctx.venue,
+                            &pending.order.symbol,
+                            pending.order.side,
+                            limit_px,
+                            l2_cfg,
+                            ctx.l2_telemetry,
+                        )
+                    });
                     if let Some(entry) = state.orders.get_mut(&id) {
                         entry.activated = true;
                         entry.order.status = OrderStatus::Accepted;
                         entry.order.updated_at = now;
+                        entry.l2_queue = initial_l2;
                     }
                     permits.next().unwrap().send(ExecutionEvent::OrderAck {
                         order_id: id,
@@ -1027,15 +1099,45 @@ fn match_trade_through_orders(
             }
             _ => {
                 let mut permits = reserve_events(ctx.sender, ctx.dropped, 1)?;
+                let initial_l2 = cfg.fill_model.l2_queue_config().and_then(|l2_cfg| {
+                    let limit_px = pending.order.price?;
+                    Some(init_wall_l2_queue(
+                        view,
+                        ctx.venue,
+                        &pending.order.symbol,
+                        pending.order.side,
+                        limit_px,
+                        l2_cfg,
+                        ctx.l2_telemetry,
+                    ))
+                });
                 if let Some(entry) = state.orders.get_mut(&id) {
                     entry.activated = true;
                     entry.order.status = OrderStatus::Accepted;
                     entry.order.updated_at = now;
+                    entry.l2_queue = initial_l2;
                 }
                 permits.next().unwrap().send(ExecutionEvent::OrderAck {
-                    order_id: id,
+                    order_id: id.clone(),
                     timestamp: now,
                 });
+                if let Some(l2_cfg) = cfg.fill_model.l2_queue_config() {
+                    if l2_cfg.enable_passive_book_cross && pending.tif == TimeInForce::GTC {
+                        let book_ctx = WallL2BookUpdateCtx {
+                            view,
+                            ctx,
+                            tt_cfg: cfg,
+                            l2_cfg,
+                            now,
+                        };
+                        process_wall_l2_book_update(
+                            state,
+                            &book_ctx,
+                            &id,
+                            &mut exact_lock_claimed,
+                        )?;
+                    }
+                }
             }
         }
     }
@@ -1065,11 +1167,26 @@ fn compute_partial_fill_delta(
 fn match_trade_print(
     state: &mut PaperState,
     trade: &ports::Trade,
+    view: &MarketView,
     ctx: &MatchOrderContext<'_>,
     cfg: &TradeThroughPaperConfig,
     instant: Instant,
     now: Timestamp,
 ) -> HftResult<()> {
+    if let Some(l2_cfg) = cfg.fill_model.l2_queue_config() {
+        return match_wall_l2_trade_print(
+            state,
+            &WallL2TradeMatch {
+                trade,
+                view,
+                ctx,
+                tt_cfg: cfg,
+                l2_cfg,
+                instant,
+                now,
+            },
+        );
+    }
     let mut order_ids: Vec<_> = state
         .orders
         .iter()
@@ -1386,6 +1503,7 @@ impl SimulatedExecutionClient {
                     cum_trade_through_notional_usd: Decimal::ZERO,
                     queue_ahead_usd,
                     missed_touch_recorded: false,
+                    l2_queue: None,
                 },
             );
             for (permit, event) in permits.zip(events) {
@@ -1458,7 +1576,12 @@ impl ExecutionClient for SimulatedExecutionClient {
         }
         let mut permits = self.reserve_events(1)?;
         if let Some(removed) = state.orders.remove(id) {
-            if removed.cum_trade_through_notional_usd > Decimal::ZERO
+            let touched_unfilled = removed.cum_trade_through_notional_usd > Decimal::ZERO
+                || removed
+                    .l2_queue
+                    .as_ref()
+                    .is_some_and(L2OrderQueueState::touched_while_queued);
+            if touched_unfilled
                 && removed.order.filled_quantity.0 == Decimal::ZERO
                 && !removed.missed_touch_recorded
             {
@@ -1514,12 +1637,38 @@ impl ExecutionClient for SimulatedExecutionClient {
                 .burst_latency_applied_count
                 .fetch_add(1, Ordering::Relaxed);
         }
+        let old_qty = pending.order.original_quantity;
+        let old_px = pending.order.price;
         if let Some(quantity) = quantity {
             pending.order.original_quantity = quantity;
             pending.order.remaining_quantity.0 = quantity.0 - pending.order.filled_quantity.0;
         }
         if let Some(price) = price {
             pending.order.price = Some(price);
+        }
+        if pending.activated
+            && (price.is_some_and(|p| Some(p) != old_px)
+                || quantity.is_some_and(|q| q.0 > old_qty.0))
+        {
+            if let (Some(l2_cfg), Some(px)) = (
+                self.trade_through
+                    .as_ref()
+                    .and_then(|cfg| cfg.fill_model.l2_queue_config()),
+                pending.order.price,
+            ) {
+                pending.l2_queue = self.market.get().map(|reader| {
+                    let view = reader.load();
+                    init_wall_l2_queue(
+                        &view,
+                        self.venue,
+                        &pending.order.symbol,
+                        pending.order.side,
+                        px,
+                        l2_cfg,
+                        &self.l2_telemetry,
+                    )
+                });
+            }
         }
         pending.order.updated_at = Self::current_timestamp();
         pending.eligible_at =
@@ -1631,6 +1780,7 @@ mod tests {
                 dropped: &client.dropped_events,
                 counter: &client.id_counter,
                 telemetry: &client.telemetry,
+                l2_telemetry: &client.l2_telemetry,
             },
             Instant::now() + Duration::from_secs(60),
             hft_core::now_micros(),

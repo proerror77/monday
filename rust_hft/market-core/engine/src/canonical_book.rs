@@ -24,7 +24,7 @@ use std::collections::BTreeMap;
 const SMALL_BATCH_STAGING_THRESHOLD: usize = 32;
 
 #[derive(Debug)]
-enum BookLevels {
+pub(crate) enum BookLevels {
     TickLot {
         precision: InstrumentPrecision,
         bids: BTreeMap<TickPrice, LotQty>,
@@ -260,7 +260,7 @@ pub(crate) struct CanonicalDepthBook {
     pub(crate) sequence: u64,
     pub(crate) generation: u64,
     pub(crate) is_synthetic: bool,
-    levels: BookLevels,
+    pub(crate) levels: BookLevels,
 }
 
 impl CanonicalDepthBook {

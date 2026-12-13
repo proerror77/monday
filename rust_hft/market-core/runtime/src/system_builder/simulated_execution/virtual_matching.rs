@@ -10,6 +10,7 @@ use ports::{ExecutionEvent, OrderStatus};
 use rust_decimal::Decimal;
 
 use super::burst_and_math::{apply_position_fill, compute_fee_usd, reduce_only_allowed_qty};
+use super::l2_queue_model::L2OrderQueueState;
 use super::virtual_clock::{VirtualPendingOrder, VirtualSimState};
 
 impl VirtualSimState {
@@ -32,7 +33,12 @@ impl VirtualSimState {
 
             if let Some(cancel_at) = pending.cancel_effective_at_us {
                 if cancel_at <= exchange_now_us {
-                    if pending.cum_trade_through_notional_usd > Decimal::ZERO
+                    let touched_unfilled = pending.cum_trade_through_notional_usd > Decimal::ZERO
+                        || pending
+                            .l2_queue
+                            .as_ref()
+                            .is_some_and(L2OrderQueueState::touched_while_queued);
+                    if touched_unfilled
                         && pending.order.filled_quantity.0 == Decimal::ZERO
                         && !pending.missed_touch_recorded
                     {
@@ -60,7 +66,10 @@ impl VirtualSimState {
                     let visible_at = self
                         .ack_visible_at_us(modify.effective_at_us)
                         .max(pending.last_fill_visible_at_us);
+                    let mut reanchor_l2: Option<(hft_core::Symbol, Side, hft_core::Price)> = None;
                     if let Some(entry) = self.orders.get_mut(&id) {
+                        let old_qty = entry.order.original_quantity;
+                        let old_px = entry.order.price;
                         if let Some(qty) = modify.new_quantity {
                             entry.order.original_quantity = qty;
                             entry.order.remaining_quantity.0 =
@@ -69,8 +78,29 @@ impl VirtualSimState {
                         if let Some(px) = modify.new_price {
                             entry.order.price = Some(px);
                         }
+                        let loses_priority = modify.new_price.is_some_and(|p| Some(p) != old_px)
+                            || modify.new_quantity.is_some_and(|q| q.0 > old_qty.0);
+                        if loses_priority && entry.activated {
+                            if let Some(px) = entry.order.price {
+                                reanchor_l2 =
+                                    Some((entry.order.symbol.clone(), entry.order.side, px));
+                            }
+                        }
                         entry.order.updated_at = visible_at;
                         entry.pending_modify = None;
+                    }
+                    if let (Some((sym, side, px)), Some(l2_cfg)) = (
+                        reanchor_l2,
+                        self.config
+                            .trade_through
+                            .as_ref()
+                            .and_then(|tt| tt.fill_model.l2_queue_config())
+                            .cloned(),
+                    ) {
+                        let next_l2 = self.init_order_l2_queue(&sym, side, px, &l2_cfg);
+                        if let Some(entry) = self.orders.get_mut(&id) {
+                            entry.l2_queue = Some(next_l2);
+                        }
                     }
                     self.schedule_event(
                         visible_at,
@@ -165,11 +195,20 @@ impl VirtualSimState {
                         },
                     );
                 } else {
+                    let initial_l2 = cfg.fill_model.l2_queue_config().map(|l2_cfg| {
+                        self.init_order_l2_queue(
+                            &pending.order.symbol,
+                            pending.order.side,
+                            limit_px,
+                            l2_cfg,
+                        )
+                    });
                     if let Some(entry) = self.orders.get_mut(id) {
                         entry.activated = true;
                         entry.ack_visible_at_us = ack_visible;
                         entry.order.status = OrderStatus::Accepted;
                         entry.order.updated_at = ack_visible;
+                        entry.l2_queue = initial_l2;
                     }
                     self.schedule_event(
                         ack_visible,
@@ -270,11 +309,21 @@ impl VirtualSimState {
                 }
             }
             _ => {
+                let initial_l2 = cfg.fill_model.l2_queue_config().and_then(|l2_cfg| {
+                    let limit_px = pending.order.price?;
+                    Some(self.init_order_l2_queue(
+                        &pending.order.symbol,
+                        pending.order.side,
+                        limit_px,
+                        l2_cfg,
+                    ))
+                });
                 if let Some(entry) = self.orders.get_mut(id) {
                     entry.activated = true;
                     entry.ack_visible_at_us = ack_visible;
                     entry.order.status = OrderStatus::Accepted;
                     entry.order.updated_at = ack_visible;
+                    entry.l2_queue = initial_l2;
                 }
                 self.schedule_event(
                     ack_visible,
@@ -283,6 +332,9 @@ impl VirtualSimState {
                         timestamp: ack_visible,
                     },
                 );
+                if cfg.fill_model.l2_queue_config().is_some() {
+                    self.check_l2_passive_cross_on_activation_virtual(id, pending.eligible_at_us)?;
+                }
             }
         }
         Ok(())
@@ -307,7 +359,9 @@ impl VirtualSimState {
             );
             if allowed <= Decimal::ZERO {
                 self.orders.remove(id);
-                let visible = self.ack_visible_at_us(exchange_now_us);
+                let visible = self
+                    .ack_visible_at_us(exchange_now_us)
+                    .max(pending.last_fill_visible_at_us);
                 self.schedule_event(
                     visible,
                     ExecutionEvent::OrderReject {
