@@ -5,6 +5,8 @@
 //! Cold consumers (`/health`, `/readiness`, `/metrics.json`, status-bar logging, and
 //! cold NDJSON writers) read snapshots without ever acquiring `Mutex<Engine>`.
 
+pub use crate::markouts::FillMarkoutSnapshot;
+pub use crate::telemetry_markouts::MarkoutTelemetryAtomic;
 pub use crate::telemetry_ring::{
     create_telemetry_event_ring, TelemetryEventConsumer, TelemetryEventProducer,
     TelemetryEventRecord, DEFAULT_TELEMETRY_EVENT_RING_CAPACITY,
@@ -213,6 +215,8 @@ pub struct ReadinessDetail {
 pub struct EngineTelemetrySnapshot {
     pub counters: HotCountersSnapshot,
     pub selectivity: SelectivityCountersSnapshot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill_markouts_bps: Option<FillMarkoutSnapshot>,
     pub is_running: bool,
     pub risk_halted: bool,
     pub trading_mode: TradingMode,
@@ -231,6 +235,7 @@ pub struct EngineTelemetrySnapshot {
 pub struct EngineTelemetry {
     pub counters: HotAtomicCounters,
     pub selectivity: Arc<SelectivityCountersAtomic>,
+    pub fill_markouts: MarkoutTelemetryAtomic,
     pub is_running: AtomicBool,
     pub risk_halted: AtomicBool,
     pub trading_mode: AtomicU8,
@@ -259,6 +264,7 @@ impl EngineTelemetry {
         Self {
             counters: HotAtomicCounters::default(),
             selectivity,
+            fill_markouts: MarkoutTelemetryAtomic::default(),
             is_running: AtomicBool::new(true),
             risk_halted: AtomicBool::new(false),
             trading_mode: AtomicU8::new(MODE_NORMAL),
@@ -354,6 +360,7 @@ impl EngineTelemetry {
         EngineTelemetrySnapshot {
             counters: self.counters.snapshot(),
             selectivity: self.selectivity.snapshot(),
+            fill_markouts_bps: self.fill_markouts.snapshot(),
             is_running: self.is_running.load(Ordering::Relaxed),
             risk_halted: self.risk_halted.load(Ordering::Relaxed),
             trading_mode: self.trading_mode_value(),
@@ -424,6 +431,7 @@ mod tests {
     fn counters_are_cache_line_aligned() {
         assert_eq!(std::mem::align_of::<HotAtomicCounters>(), 64);
         assert_eq!(std::mem::align_of::<SelectivityCountersAtomic>(), 64);
+        assert_eq!(std::mem::align_of::<MarkoutTelemetryAtomic>(), 64);
     }
 
     #[test]

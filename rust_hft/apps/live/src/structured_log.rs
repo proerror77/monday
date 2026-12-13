@@ -721,6 +721,24 @@ mod tests {
             fill_latency_us: Some(300),
             end_to_end_latency_us: Some(350),
         }));
+        assert!(producer.try_push(TelemetryEventRecord::FillMarkout {
+            timestamp_us: 17_000_400,
+            fill_ts_us: 1_000_400,
+            order_id: "ord-1".to_string(),
+            fill_id: "fill-1".to_string(),
+            venue: "BYBIT_LINEAR".to_string(),
+            symbol: "BTCUSDT".to_string(),
+            side: "Buy".to_string(),
+            fill_price: "65000".to_string(),
+            fill_qty: "0.01".to_string(),
+            fee_bps: "5.5".to_string(),
+            h0s: "-5.5".to_string(),
+            h1s: "4.5".to_string(),
+            h2s: "14.5".to_string(),
+            h4s: "34.5".to_string(),
+            h8s: "-25.5".to_string(),
+            h16s: "44.5".to_string(),
+        }));
 
         drop(producer);
         writer
@@ -748,6 +766,11 @@ mod tests {
         assert!(matches!(
             &records[2],
             TelemetryEventRecord::OrderFill { order_id, fill_id, .. } if order_id == "ord-1" && fill_id == "fill-1"
+        ));
+        assert!(matches!(
+            &records[3],
+            TelemetryEventRecord::FillMarkout { order_id, fill_id, h0s, h16s, .. }
+                if order_id == "ord-1" && fill_id == "fill-1" && h0s == "-5.5" && h16s == "44.5"
         ));
         assert!(records.iter().any(|record| matches!(
             record,

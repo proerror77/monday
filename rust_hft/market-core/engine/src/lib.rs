@@ -13,6 +13,7 @@ mod canonical_book_query;
 pub mod dataflow;
 mod engine_dispatch;
 mod engine_execution;
+mod engine_markouts;
 mod engine_order_lifecycle;
 mod engine_replay;
 mod engine_replay_dispatch;
@@ -27,8 +28,11 @@ pub mod execution_worker;
 pub mod feed_validity;
 mod feed_validity_types;
 pub mod latency_monitor;
+pub mod markouts;
+mod markouts_microprice;
 pub mod rate_budget;
 pub mod telemetry;
+mod telemetry_markouts;
 mod telemetry_ring;
 mod top_n_snapshot;
 
@@ -71,11 +75,17 @@ pub use feed_validity::{
     FeedTransitionOutcome, FeedValidity, FeedValidityConfig, FeedValidityGate, FeedValiditySummary,
     StaleReason,
 };
+pub use markouts::{
+    compute_own_order_excluded_bbo, compute_own_order_excluded_microprice, format_markout_bps,
+    FillMarkoutSnapshot, FillMarkoutTracker, MarkoutFillInput, MaturedFillMarkout,
+    MARKOUT_HORIZONS_US, MARKOUT_HORIZON_COUNT, MARKOUT_TOP_LEVELS, MAX_PENDING_MARKOUT_FILLS,
+    STALE_MARKOUT_EXPIRY_US,
+};
 pub use telemetry::{
     create_telemetry_event_ring, EngineTelemetry, EngineTelemetrySnapshot, HotAtomicCounters,
-    HotCountersSnapshot, ReadinessDetail, SelectivityCountersAtomic, SelectivityCountersSnapshot,
-    TelemetryEventConsumer, TelemetryEventProducer, TelemetryEventRecord,
-    DEFAULT_TELEMETRY_EVENT_RING_CAPACITY,
+    HotCountersSnapshot, MarkoutTelemetryAtomic, ReadinessDetail, SelectivityCountersAtomic,
+    SelectivityCountersSnapshot, TelemetryEventConsumer, TelemetryEventProducer,
+    TelemetryEventRecord, DEFAULT_TELEMETRY_EVENT_RING_CAPACITY,
 };
 
 /// 交易狀態模式（由 Sentinel 控制）
@@ -272,6 +282,10 @@ pub struct Engine {
     replay_intent_seq: u64,
     /// Synchronous cancel sink armed only during deterministic replay steps.
     replay_cancel_sink: Option<(Timestamp, Vec<hft_core::OrderId>)>,
+    /// Deterministic event-time multi-horizon fill markout tracker (zero wall-clock calls).
+    markout_tracker: markouts::FillMarkoutTracker,
+    /// Reusable scratch buffer for newly matured fill markouts.
+    matured_markouts_buf: Vec<markouts::MaturedFillMarkout>,
 }
 
 impl Engine {
@@ -401,6 +415,8 @@ impl Engine {
             intent_max_order_quantity: None,
             replay_intent_seq: 0,
             replay_cancel_sink: None,
+            markout_tracker: markouts::FillMarkoutTracker::new(),
+            matured_markouts_buf: Vec::new(),
         }
     }
 }

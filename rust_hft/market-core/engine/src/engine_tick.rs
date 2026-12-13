@@ -255,6 +255,7 @@ impl Engine {
         // 階段 2: 處理執行事件 (來自执行队列) - 非阻塞批量接收
         let exec_processed = self.drain_execution_reports()?;
         result.execution_events_processed = exec_processed;
+        self.advance_markouts_from_pending_events();
 
         // 階段 3: 檢查是否需要發佈快照
         if should_flip

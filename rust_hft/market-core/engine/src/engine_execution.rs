@@ -263,6 +263,9 @@ impl Engine {
                     }) => {
                         realized_pnl_delta = delta;
                         accepted_or_filled_key = fill_key;
+                        self.observe_fill_for_markouts(
+                            order_id, fill_id, *price, *quantity, *timestamp,
+                        );
                         if was_open && order_state == LedgerOrderState::Filled {
                             if let Some(ord) = self.account_ledger.order_by_id(order_id) {
                                 info!(
@@ -306,6 +309,7 @@ impl Engine {
                     Ok(LedgerTransition::DuplicateIgnored { .. }) => return Ok(()),
                     Ok(LedgerTransition::Committed { .. }) => {
                         realized_pnl_delta = -*amount;
+                        self.observe_fee_for_markouts(order_id, fill_id, *amount);
                     }
                     Err(err) => {
                         self.latch_reconciliation_halt();

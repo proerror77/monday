@@ -1,7 +1,7 @@
 use super::*;
 use chrono::{DateTime, Utc};
 use hft_governance_contracts::cold_telemetry::{
-    ExecutionEnvironment, OmsRejectEscalation, SelectivityCounters,
+    ExecutionEnvironment, FillMarkoutsBps, OmsRejectEscalation, SelectivityCounters,
     EXECUTION_QUALITY_ROLLUP_SCHEMA_VERSION,
 };
 
@@ -48,6 +48,7 @@ fn sample_rollup(anomalous: bool) -> ExecutionQualityRollup {
         notes: Some("Clean cold rollup".to_string()),
         feed_validity_transitions: None,
         oms_reject_escalation: None,
+        fill_markouts_bps: None,
     }
     .finalize()
     .expect("finalize")
@@ -109,6 +110,33 @@ fn projects_trading_perf_strategy_perf_and_conditional_exec_health() {
     assert!(order_anomalies.contains("pending_fill_transitions=1"));
     assert!(order_anomalies.contains("expected_reject_cooldowns=1"));
     assert!(order_anomalies.contains("fatal_reject_halts=1"));
+
+    // FillMarkoutsBps projects cleanly onto PerformanceObservation without mutating clean health.
+    let mut with_markouts = sample_rollup(false);
+    with_markouts.fill_markouts_bps = Some(FillMarkoutsBps {
+        h0s: "-5.5".to_string(),
+        h1s: "4.5".to_string(),
+        h2s: "14.5".to_string(),
+        h4s: "34.5".to_string(),
+        h8s: "-25.5".to_string(),
+        h16s: "44.5".to_string(),
+        sample_count: 5,
+    });
+    let with_markouts = with_markouts.finalize().expect("finalize markouts");
+    let projected_m = project_rollup_to_domain_records(&with_markouts).expect("project markouts");
+    assert!(projected_m.execution_health_observation.is_none());
+    assert_eq!(
+        projected_m.performance_observation["fillMarkoutsBps"]["h16s"],
+        "44.5"
+    );
+    assert_eq!(
+        projected_m.performance_observation["fillMarkoutsBps"]["sample_count"],
+        5
+    );
+    assert!(projected_m.performance_observation["executionQuality"]
+        .as_str()
+        .unwrap_or("")
+        .contains("markout_bps=[0s:-5.5,1s:4.5,2s:14.5,4s:34.5,8s:-25.5,16s:44.5,n=5]"));
 }
 
 #[test]

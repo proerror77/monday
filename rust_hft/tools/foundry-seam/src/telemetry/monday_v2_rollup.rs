@@ -130,8 +130,20 @@ pub fn project_rollup_to_domain_records(
     if let Some(ref table_ref) = rollup.questdb_table_ref {
         exec_quality.push_str(&format!(" questdb={table_ref}"));
     }
+    if let Some(ref markouts) = rollup.fill_markouts_bps {
+        exec_quality.push_str(&format!(
+            " markout_bps=[0s:{},1s:{},2s:{},4s:{},8s:{},16s:{},n={}]",
+            markouts.h0s,
+            markouts.h1s,
+            markouts.h2s,
+            markouts.h4s,
+            markouts.h8s,
+            markouts.h16s,
+            markouts.sample_count,
+        ));
+    }
 
-    let perf_obs_raw = json!({
+    let mut perf_obs_raw = json!({
         "observationId": format!("src:perf-obs:{digest_prefix}"),
         "title": format!(
             "Performance observation {} ({})",
@@ -154,6 +166,14 @@ pub fn project_rollup_to_domain_records(
         "selectivityCounters": rollup.selectivity_counters,
         "payloadDigest": rollup.payload_digest,
     });
+    if let Some(ref markouts) = rollup.fill_markouts_bps {
+        if let Some(obj) = perf_obs_raw.as_object_mut() {
+            obj.insert(
+                "fillMarkoutsBps".to_string(),
+                serde_json::to_value(markouts)?,
+            );
+        }
+    }
     let performance_observation = normalize_pipeline_record(
         DomainName::Strategy,
         "PerformanceObservation",

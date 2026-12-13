@@ -287,6 +287,7 @@ impl ReplayDriver {
             execution_events_sha256: run_state.exec_hasher.finalize_hex(),
             ledger_checkpoint_digest,
             l2_queue_telemetry: simulator.l2_queue_telemetry_snapshot(),
+            fill_markouts_bps: engine.fill_markout_snapshot(),
         })
     }
 }

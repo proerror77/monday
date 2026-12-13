@@ -18,6 +18,7 @@ mod canonical_book;
 mod dispatch;
 mod feed_validity;
 mod lifecycle;
+mod markouts;
 mod recovery;
 mod risk_admission;
 

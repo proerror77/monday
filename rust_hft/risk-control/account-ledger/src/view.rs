@@ -6,7 +6,9 @@ use hft_core::{
     AccountId, LotQty, OrderId, OrderType, Price, Quantity, Side, Symbol, TimeInForce, Timestamp,
     VenueId,
 };
-use ports::{AccountView, LedgerOrderSummary, LedgerReadView, PendingRiskExposure};
+use ports::{
+    AccountView, LedgerOrderSummary, LedgerReadView, PendingRiskExposure, RestingBookOrder,
+};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -396,6 +398,50 @@ impl LedgerReadView for AccountLedger {
                 order.state.is_open() && order.strategy_id == strategy_id && &order.symbol == symbol
             })
         })
+    }
+
+    #[inline]
+    fn for_each_resting_book_order(
+        &self,
+        venue: VenueId,
+        symbol: &Symbol,
+        visitor: &mut dyn FnMut(RestingBookOrder),
+    ) {
+        if self.active_order_clients.is_empty() {
+            return;
+        }
+        for cid in &self.active_order_clients {
+            let Some(order) = self.orders.get(cid) else {
+                continue;
+            };
+            if !matches!(
+                order.state,
+                LedgerOrderState::Accepted
+                    | LedgerOrderState::PartiallyFilled
+                    | LedgerOrderState::CancelPending
+            ) {
+                continue;
+            }
+            if order.order_type != OrderType::Limit
+                || !matches!(order.tif, TimeInForce::GTC | TimeInForce::PostOnly)
+            {
+                continue;
+            }
+            if order.venue.or(self.account.venue) != Some(venue) || &order.symbol != symbol {
+                continue;
+            }
+            if order.remaining_qty.0 <= Decimal::ZERO {
+                continue;
+            }
+            let Some(limit_price) = order.limit_price.filter(|p| p.0 > Decimal::ZERO) else {
+                continue;
+            };
+            visitor(RestingBookOrder {
+                side: order.side,
+                limit_price,
+                remaining_qty: order.remaining_qty,
+            });
+        }
     }
 
     #[inline]
