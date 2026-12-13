@@ -2,11 +2,12 @@
 //!
 //! WebSocket frames are exposed with receive metrics for the market-data path.
 
+use crate::sbe::WS_SPOT_SBE_BASE_URL;
 use crate::BinanceTradeStreams;
 use adapters_common::ws_helpers::constants;
 use bytes::Bytes;
 use hft_core::{HftError, HftResult, Symbol};
-use integration::ws::{WsClient, WsClientConfig};
+use integration::ws::{WsClient, WsClientConfig, WsFrame};
 use tracing::info;
 
 pub const WS_BASE_URL: &str = "wss://data-stream.binance.vision/ws";
@@ -14,12 +15,22 @@ pub const WS_USDM_BASE_URL: &str = "wss://fstream.binance.com/ws";
 const WS_SPOT_CATALOG_URL: &str = "wss://stream.binance.com:9443/ws";
 const WS_SPOT_CATALOG_STREAM_URL: &str = "wss://stream.binance.com:9443/stream";
 
+/// Wire protocol for Binance WebSocket market data streams.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BinanceWireProtocol {
+    #[default]
+    Json,
+    /// Binance Spot Simple Binary Encoding (`stream_1_0.xml` over `stream-sbe.binance.com`).
+    Sbe,
+}
+
 pub(crate) fn is_known_spot_endpoint(url: &str) -> bool {
     matches!(
         url.trim_end_matches('/'),
         WS_BASE_URL
             | WS_SPOT_CATALOG_URL
             | WS_SPOT_CATALOG_STREAM_URL
+            | WS_SPOT_SBE_BASE_URL
             | "wss://stream.binance.com/ws"
             | "wss://stream.binance.com"
     )
@@ -64,6 +75,7 @@ pub struct BinanceWebSocket {
     symbols: Vec<Symbol>,
     ws_base_url: String,
     usdm: bool,
+    wire_protocol: BinanceWireProtocol,
     trade_streams: Option<BinanceTradeStreams>,
     depth_levels: Option<usize>,
     depth_enabled: bool,
@@ -95,6 +107,7 @@ impl BinanceWebSocket {
             symbols: Vec::new(),
             ws_base_url: url_string,
             usdm: false,
+            wire_protocol: BinanceWireProtocol::Json,
             trade_streams: None,
             depth_levels: None,
             depth_enabled: true,
@@ -107,6 +120,41 @@ impl BinanceWebSocket {
         self.ws_base_url = usdm_endpoint_for(&self.ws_base_url);
         self.usdm = true;
         self
+    }
+
+    /// Enables Binance Spot SBE binary market data (`stream_1_0.xml`).
+    /// Fails closed if USD-M mode is active or `api_key` is empty.
+    pub fn with_sbe(mut self, api_key: impl Into<String>) -> HftResult<Self> {
+        if self.usdm {
+            return Err(HftError::Config(
+                "Binance SBE public market data streams are Spot-only and cannot be used with USD-M"
+                    .to_string(),
+            ));
+        }
+        let api_key = api_key.into();
+        if api_key.trim().is_empty() {
+            return Err(HftError::Config(
+                "Binance SBE streams require a non-empty Ed25519 X-MBX-APIKEY".to_string(),
+            ));
+        }
+        if is_known_spot_endpoint(&self.ws_base_url) {
+            self.ws_base_url = WS_SPOT_SBE_BASE_URL.to_string();
+        }
+        self.client
+            .cfg
+            .headers
+            .retain(|(name, _)| !name.eq_ignore_ascii_case("x-mbx-apikey"));
+        self.client
+            .cfg
+            .headers
+            .push(("X-MBX-APIKEY".to_string(), api_key));
+        self.wire_protocol = BinanceWireProtocol::Sbe;
+        Ok(self)
+    }
+
+    #[must_use]
+    pub const fn wire_protocol(&self) -> BinanceWireProtocol {
+        self.wire_protocol
     }
 
     pub fn with_trade_streams(mut self, trade_streams: BinanceTradeStreams) -> Self {
@@ -295,6 +343,55 @@ impl BinanceWebSocket {
             ));
         let trade_streams = self.effective_trade_streams();
 
+        if self.wire_protocol == BinanceWireProtocol::Sbe {
+            if self.usdm {
+                return Err(HftError::Config(
+                    "Binance SBE public market data streams are Spot-only".to_string(),
+                ));
+            }
+            if sub_kline {
+                return Err(HftError::Config(
+                    "Binance SBE stream_1_0 does not expose @kline_1m; use JSON for klines"
+                        .to_string(),
+                ));
+            }
+            if all_book_ticker {
+                return Err(HftError::Config(
+                    "Binance SBE stream_1_0 does not expose !bookTicker".to_string(),
+                ));
+            }
+            if matches!(
+                trade_streams,
+                BinanceTradeStreams::Aggregate | BinanceTradeStreams::Both
+            ) {
+                return Err(HftError::Config(
+                    "Binance SBE stream_1_0 exposes raw @trade only (not @aggTrade)".to_string(),
+                ));
+            }
+            if self.depth_enabled && !l1_book_ticker_only && use_limited && levels != 20 {
+                return Err(HftError::Config(format!(
+                    "Binance SBE partial depth supports @depth20 only (got depth_levels={levels})"
+                )));
+            }
+            for symbol in symbols {
+                let symbol_lower = symbol.as_str().to_ascii_lowercase();
+                if self.depth_enabled && !l1_book_ticker_only {
+                    if use_limited {
+                        streams.push(format!("{symbol_lower}@depth20"));
+                    } else {
+                        streams.push(format!("{symbol_lower}@depth"));
+                    }
+                }
+                if trade_streams == BinanceTradeStreams::Raw {
+                    streams.push(format!("{symbol_lower}@trade"));
+                }
+                if self.book_ticker_enabled && sub_book_ticker {
+                    streams.push(format!("{symbol_lower}@bestBidAsk"));
+                }
+            }
+            return Ok(streams);
+        }
+
         for symbol in symbols {
             let symbol_lower = symbol.to_string().to_lowercase();
 
@@ -338,6 +435,16 @@ impl BinanceWebSocket {
         }
 
         Ok(streams)
+    }
+
+    pub async fn receive_message_frame_with_metrics(
+        &mut self,
+    ) -> HftResult<Option<(WsFrame, integration::WsMessageMetrics)>> {
+        match self.client.receive_message_frame().await {
+            Ok(Some(message)) => Ok(Some(message)),
+            Ok(None) => Ok(None),
+            Err(e) => Err(HftError::Network(format!("接收消息失敗: {}", e))),
+        }
     }
 
     pub async fn receive_message_bytes_with_metrics(

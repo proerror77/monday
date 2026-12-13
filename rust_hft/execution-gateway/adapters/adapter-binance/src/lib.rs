@@ -7,7 +7,7 @@ mod ws_order;
 
 pub use usdm::{
     BinanceUsdMExecutionClient, BinanceUsdMExecutionConfig, BinanceUsdmExecutionClient,
-    BinanceUsdmExecutionConfig,
+    BinanceUsdmExecutionConfig, WS_FAPI_LIVE_URL, WS_FAPI_TESTNET_URL,
 };
 
 use async_trait::async_trait;

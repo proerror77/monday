@@ -36,7 +36,7 @@ use std::time::Duration;
 use tokio::sync::{broadcast, watch};
 use tracing::{info, warn};
 
-use super::ExecutionMode;
+use super::{ws_order::BinanceWsOrderClient, ExecutionMode};
 
 const REST_LISTEN_KEY_PATH: &str = "/fapi/v1/listenKey";
 const REST_ACCOUNT_PATH: &str = "/fapi/v3/account";
@@ -44,6 +44,8 @@ const REST_ORDER_PATH: &str = "/fapi/v1/order";
 const REST_OPEN_ORDERS_PATH: &str = "/fapi/v1/openOrders";
 const REST_OPEN_ALGO_ORDERS_PATH: &str = "/fapi/v1/openAlgoOrders";
 const REST_ALGO_ORDER_PATH: &str = "/fapi/v1/algoOrder";
+pub const WS_FAPI_LIVE_URL: &str = "wss://ws-fapi.binance.com/ws-fapi/v1";
+pub const WS_FAPI_TESTNET_URL: &str = "wss://testnet.binancefuture.com/ws-fapi/v1";
 const USER_STREAM_KEEPALIVE: Duration = Duration::from_secs(30 * 60);
 const PRIVATE_WS_PING_INTERVAL: Duration = Duration::from_secs(15);
 const DEFAULT_RECV_WINDOW: &str = "5000";
@@ -79,6 +81,7 @@ pub struct BinanceUsdMExecutionClient {
     signer: Option<BinanceSigner>,
     rest_base_url: String,
     ws_base_url: String,
+    ws_order_url: String,
     mode: ExecutionMode,
     timeout_ms: u64,
     order_records: std::sync::Mutex<HashMap<String, UsdMOrderRecord>>,
@@ -86,8 +89,18 @@ pub struct BinanceUsdMExecutionClient {
     private_stream_connected: Arc<AtomicBool>,
     last_heartbeat: Arc<AtomicU64>,
     resilience: VenueResilienceBridge,
+    ws_order: Option<BinanceWsOrderClient>,
+    ws_request_seq: AtomicU64,
     shutdown_tx: Option<watch::Sender<bool>>,
     private_event_receiver: std::sync::Mutex<Option<broadcast::Receiver<ExecutionEvent>>>,
+    last_submission_timing: Option<(Option<u64>, Option<u64>, Option<u64>)>,
+}
+
+fn binance_usdm_ws_order_url(mode: ExecutionMode) -> &'static str {
+    match mode {
+        ExecutionMode::Testnet => WS_FAPI_TESTNET_URL,
+        _ => WS_FAPI_LIVE_URL,
+    }
 }
 
 fn uses_exchange_api(mode: ExecutionMode) -> bool {
@@ -1002,6 +1015,171 @@ fn validate_usdm_cancel_algo_response(
     Ok(())
 }
 
+fn build_usdm_order_params(
+    intent: &ports::OrderIntent,
+    client_order_id: &str,
+    reduce_only: bool,
+) -> HashMap<String, String> {
+    let mut params = HashMap::from([
+        ("symbol".to_string(), intent.symbol.as_str().to_string()),
+        (
+            "side".to_string(),
+            match intent.side {
+                Side::Buy => "BUY".to_string(),
+                Side::Sell => "SELL".to_string(),
+            },
+        ),
+        (
+            "type".to_string(),
+            match intent.order_type {
+                hft_core::OrderType::Market => "MARKET".to_string(),
+                hft_core::OrderType::Limit => "LIMIT".to_string(),
+            },
+        ),
+        ("quantity".to_string(), intent.quantity.0.to_string()),
+        ("positionSide".to_string(), "BOTH".to_string()),
+        ("newClientOrderId".to_string(), client_order_id.to_string()),
+        ("recvWindow".to_string(), DEFAULT_RECV_WINDOW.to_string()),
+        ("newOrderRespType".to_string(), "ACK".to_string()),
+    ]);
+    if let Some(price) = intent.price {
+        params.insert("price".to_string(), price.0.to_string());
+        params.insert(
+            "timeInForce".to_string(),
+            match intent.time_in_force {
+                hft_core::TimeInForce::IOC => "IOC",
+                hft_core::TimeInForce::FOK => "FOK",
+                hft_core::TimeInForce::PostOnly => "GTX",
+                hft_core::TimeInForce::GTC => "GTC",
+            }
+            .to_string(),
+        );
+    }
+    if reduce_only {
+        params.insert("reduceOnly".to_string(), "true".to_string());
+    }
+    params
+}
+
+/// Converts signed Binance USD-M WS API parameters into the JSON object required by
+/// `ws-fapi/v1`, encoding integer fields (`timestamp`, `recvWindow`, `orderId`) as JSON
+/// numbers while keeping decimals and identifiers as JSON strings.
+fn signed_usdm_ws_params_object(
+    signer: &BinanceSigner,
+    mut params: HashMap<String, String>,
+) -> serde_json::Map<String, Value> {
+    signer.sign_ws_api_params(&mut params);
+    let mut object = serde_json::Map::with_capacity(params.len());
+    for (key, value) in params {
+        let json_value = if matches!(key.as_str(), "timestamp" | "recvWindow" | "orderId") {
+            match value.parse::<u64>() {
+                Ok(number) => Value::Number(number.into()),
+                Err(_) => Value::String(value),
+            }
+        } else {
+            Value::String(value)
+        };
+        object.insert(key, json_value);
+    }
+    object
+}
+
+fn build_usdm_ws_order_place_request(
+    signer: &BinanceSigner,
+    intent: &ports::OrderIntent,
+    client_order_id: &str,
+    reduce_only: bool,
+) -> Value {
+    let params = build_usdm_order_params(intent, client_order_id, reduce_only);
+    let params_object = signed_usdm_ws_params_object(signer, params);
+    serde_json::json!({
+        "id": client_order_id,
+        "method": "order.place",
+        "params": params_object,
+    })
+}
+
+fn build_usdm_ws_order_cancel_request(
+    signer: &BinanceSigner,
+    request_id: &str,
+    record: &UsdMOrderRecord,
+) -> Value {
+    let mut params = HashMap::from([
+        ("symbol".to_string(), record.symbol.clone()),
+        ("recvWindow".to_string(), DEFAULT_RECV_WINDOW.to_string()),
+    ]);
+    if record.native_id.parse::<u64>().is_ok() {
+        params.insert("orderId".to_string(), record.native_id.clone());
+    } else {
+        params.insert(
+            "origClientOrderId".to_string(),
+            record.client_order_id.clone(),
+        );
+    }
+    let params_object = signed_usdm_ws_params_object(signer, params);
+    serde_json::json!({
+        "id": request_id,
+        "method": "order.cancel",
+        "params": params_object,
+    })
+}
+
+fn classify_usdm_ws_status_error(operation: &str, status: u64, response: &Value) -> HftError {
+    let detail = response.to_string();
+    match status {
+        418 | 429 => HftError::RateLimit(format!("Binance USD-M WS {operation}: {detail}")),
+        401 | 403 => HftError::Authentication(format!("Binance USD-M WS {operation}: {detail}")),
+        400..=499 => HftError::Exchange(format!("Binance USD-M WS {operation}: {detail}")),
+        _ => HftError::Network(format!(
+            "Binance USD-M WS {operation} outcome unknown: {detail}"
+        )),
+    }
+}
+
+fn parse_usdm_ws_place_response(
+    response: Value,
+    expected_symbol: &str,
+    expected_client_order_id: &str,
+) -> HftResult<OrderId> {
+    let status = response.get("status").and_then(Value::as_u64).unwrap_or(0);
+    if status != 200 {
+        return Err(classify_usdm_ws_status_error(
+            "place_order",
+            status,
+            &response,
+        ));
+    }
+    let result = response.get("result").cloned().ok_or_else(|| {
+        HftError::Serialization("Binance USD-M WS place_order response missing result".to_string())
+    })?;
+    let placed: BinanceUsdMPlaceResponse = serde_json::from_value(result).map_err(|error| {
+        HftError::Serialization(format!("Binance USD-M WS place_order: {error}"))
+    })?;
+    parse_usdm_place_response(placed, expected_symbol, expected_client_order_id)
+}
+
+fn parse_usdm_ws_cancel_response(
+    response: Value,
+    requested_order_id: &OrderId,
+    record: &UsdMOrderRecord,
+) -> HftResult<()> {
+    let status = response.get("status").and_then(Value::as_u64).unwrap_or(0);
+    if status != 200 {
+        return Err(classify_usdm_ws_status_error(
+            "cancel_order",
+            status,
+            &response,
+        ));
+    }
+    let result = response.get("result").cloned().ok_or_else(|| {
+        HftError::Serialization("Binance USD-M WS cancel_order response missing result".to_string())
+    })?;
+    let canceled: BinanceUsdMCancelResponse = serde_json::from_value(result).map_err(|error| {
+        HftError::Serialization(format!("Binance USD-M WS cancel_order: {error}"))
+    })?;
+    validate_usdm_cancel_response(&canceled, requested_order_id, record)
+}
+
 #[derive(Debug, Deserialize)]
 struct BinanceUsdMBalance {
     asset: String,
@@ -1152,6 +1330,7 @@ impl BinanceUsdMExecutionClient {
     pub fn new(cfg: BinanceUsdMExecutionConfig) -> Self {
         let signer = has_private_credentials(&cfg.credentials)
             .then(|| BinanceSigner::new(cfg.credentials.clone()));
+        let ws_order_url = binance_usdm_ws_order_url(cfg.mode).to_string();
         Self {
             event_tx: None,
             connected: false,
@@ -1159,6 +1338,7 @@ impl BinanceUsdMExecutionClient {
             signer,
             rest_base_url: cfg.rest_base_url,
             ws_base_url: cfg.ws_base_url,
+            ws_order_url,
             mode: cfg.mode,
             timeout_ms: cfg.timeout_ms,
             order_records: std::sync::Mutex::new(HashMap::new()),
@@ -1166,9 +1346,19 @@ impl BinanceUsdMExecutionClient {
             private_stream_connected: Arc::new(AtomicBool::new(false)),
             last_heartbeat: Arc::new(AtomicU64::new(0)),
             resilience: VenueResilienceBridge::new("binance-usdm"),
+            ws_order: None,
+            ws_request_seq: AtomicU64::new(1),
             shutdown_tx: None,
             private_event_receiver: std::sync::Mutex::new(None),
+            last_submission_timing: None,
         }
+    }
+
+    /// Overrides the Binance USD-M WebSocket API (`ws-fapi/v1`) endpoint used for low-latency
+    /// order placement and standard order cancellation once connected.
+    pub fn with_ws_order_url(mut self, url: impl Into<String>) -> Self {
+        self.ws_order_url = url.into();
+        self
     }
 
     pub fn with_alert_callback<F>(mut self, callback: F) -> Self
@@ -1354,6 +1544,7 @@ impl ExecutionClient for BinanceUsdMExecutionClient {
     }
 
     async fn place_order_envelope(&mut self, envelope: &OrderIntentEnvelope) -> HftResult<OrderId> {
+        self.last_submission_timing = None;
         let intent = &envelope.intent;
         let caps = self.execution_capabilities();
         if !caps.supports_tif(intent.time_in_force) {
@@ -1372,44 +1563,70 @@ impl ExecutionClient for BinanceUsdMExecutionClient {
         let client_order_id = envelope.client_order_id.clone();
         validate_client_order_id(&client_order_id)?;
         let reduce_only = envelope.lifecycle.reduce_only;
-        self.ensure_http()?;
-        let mut params = HashMap::from([
-            ("symbol".to_string(), intent.symbol.as_str().to_string()),
-            (
-                "side".to_string(),
-                match intent.side {
-                    Side::Buy => "BUY".to_string(),
-                    Side::Sell => "SELL".to_string(),
-                },
-            ),
-            (
-                "type".to_string(),
-                match intent.order_type {
-                    hft_core::OrderType::Market => "MARKET".to_string(),
-                    hft_core::OrderType::Limit => "LIMIT".to_string(),
-                },
-            ),
-            ("quantity".to_string(), intent.quantity.0.to_string()),
-            ("positionSide".to_string(), "BOTH".to_string()),
-            ("newClientOrderId".to_string(), client_order_id.clone()),
-            ("recvWindow".to_string(), DEFAULT_RECV_WINDOW.to_string()),
-            ("newOrderRespType".to_string(), "ACK".to_string()),
-        ]);
-        if let Some(price) = intent.price {
-            params.insert("price".to_string(), price.0.to_string());
-            params.insert(
-                "timeInForce".to_string(),
-                match intent.time_in_force {
-                    hft_core::TimeInForce::IOC => "IOC",
-                    hft_core::TimeInForce::FOK => "FOK",
-                    _ => "GTC",
+
+        // When the low-latency WS-FAPI order channel is active, submit exclusively over WS and
+        // never silently replay over REST on timeout/disconnect/5xx; reconciliation owns recovery.
+        if let Some(ws_order) = self.ws_order.clone() {
+            let payload = {
+                let signer = self.signer("place_order")?;
+                build_usdm_ws_order_place_request(signer, intent, &client_order_id, reduce_only)
+            };
+            let receipt = ws_order.submit(client_order_id.clone(), payload).await?;
+            let response = match receipt.outcome {
+                Ok(response) => response,
+                Err(error) => {
+                    self.last_submission_timing = Some((
+                        receipt.write_started_mono_us,
+                        receipt.write_returned_mono_us,
+                        None,
+                    ));
+                    return Err(error);
                 }
-                .to_string(),
-            );
+            };
+            let outcome =
+                parse_usdm_ws_place_response(response, intent.symbol.as_str(), &client_order_id);
+            let response_received_mono_us = (receipt.decoded_response_mono_us.is_some()
+                && matches!(
+                    &outcome,
+                    Ok(_)
+                        | Err(HftError::RateLimit(_))
+                        | Err(HftError::Authentication(_))
+                        | Err(HftError::Exchange(_))
+                ))
+            .then_some(receipt.decoded_response_mono_us)
+            .flatten();
+            self.last_submission_timing = Some((
+                receipt.write_started_mono_us,
+                receipt.write_returned_mono_us,
+                response_received_mono_us,
+            ));
+            let order_id = outcome?;
+            self.remember_order(
+                &order_id,
+                UsdMOrderRecord {
+                    symbol: intent.symbol.as_str().to_string(),
+                    client_order_id,
+                    order_type: match intent.order_type {
+                        hft_core::OrderType::Market => "MARKET",
+                        hft_core::OrderType::Limit => "LIMIT",
+                    }
+                    .to_string(),
+                    native_id: parse_native_standard_order_id(&order_id, intent.symbol.as_str())
+                        .ok_or_else(|| {
+                            HftError::Execution(
+                                "Binance USD-M canonical order identity is malformed".to_string(),
+                            )
+                        })?,
+                    canonical_order_id: order_id.0.clone(),
+                    algo_id: None,
+                    is_algo: false,
+                },
+            )?;
+            return Ok(order_id);
         }
-        if reduce_only {
-            params.insert("reduceOnly".to_string(), "true".to_string());
-        }
+
+        self.ensure_http()?;
+        let params = build_usdm_order_params(intent, &client_order_id, reduce_only);
         let path = format!("{REST_ORDER_PATH}?{}", self.signed_query(params)?);
         let signer = self.signer("place_order")?;
         let http = self.snapshot_http()?;
@@ -1461,9 +1678,18 @@ impl ExecutionClient for BinanceUsdMExecutionClient {
         &mut self,
         envelope: &OrderIntentEnvelope,
     ) -> ExecutionSubmissionAttempt {
-        ExecutionSubmissionAttempt::without_transport_timing(
-            self.place_order_envelope(envelope).await,
-        )
+        let outcome = self.place_order_envelope(envelope).await;
+        let Some((write_started, write_returned, response_received)) =
+            self.last_submission_timing.take()
+        else {
+            return ExecutionSubmissionAttempt::without_transport_timing(outcome);
+        };
+        ExecutionSubmissionAttempt {
+            outcome,
+            userspace_write_started_mono_us: write_started,
+            userspace_write_returned_mono_us: write_returned,
+            response_received_mono_us: response_received,
+        }
     }
 
     async fn cancel_order(&mut self, order_id: &OrderId) -> HftResult<()> {
@@ -1480,6 +1706,27 @@ impl ExecutionClient for BinanceUsdMExecutionClient {
                 order_id.0
             ))
         })?;
+        if !record.is_algo {
+            if let Some(ws_order) = self.ws_order.clone() {
+                let seq = self.ws_request_seq.fetch_add(1, Ordering::Relaxed);
+                let request_id = format!("usdm-cancel-{}-{seq}", record.native_id);
+                let payload = {
+                    let signer = self.signer("cancel_order")?;
+                    build_usdm_ws_order_cancel_request(signer, &request_id, &record)
+                };
+                let receipt = ws_order.submit(request_id, payload).await?;
+                let response = receipt.outcome?;
+                parse_usdm_ws_cancel_response(response, order_id, &record)?;
+                self.forget_order(order_id);
+                if let Some(tx) = &self.event_tx {
+                    let _ = tx.send(ExecutionEvent::OrderCanceled {
+                        order_id: order_id.clone(),
+                        timestamp: hft_core::now_micros(),
+                    });
+                }
+                return Ok(());
+            }
+        }
         self.ensure_http()?;
         let mut params = HashMap::from([
             ("symbol".to_string(), record.symbol.clone()),
@@ -1693,10 +1940,17 @@ impl ExecutionClient for BinanceUsdMExecutionClient {
         self.ensure_http()?;
 
         if uses_exchange_api(self.mode) {
+            let ws_order = BinanceWsOrderClient::connect_with_label(
+                "Binance USD-M",
+                self.ws_order_url.clone(),
+                Duration::from_millis(self.timeout_ms),
+            )
+            .await?;
             let http = self.snapshot_http()?;
             let signer = self.signer("connect")?.clone();
             let (socket, listen_key) =
                 start_private_stream(&http, &signer, &self.ws_base_url).await?;
+            self.ws_order = Some(ws_order);
             self.listen_key = Some(listen_key.clone());
             let stream_health = PrivateStreamHealth {
                 connected: Arc::clone(&self.private_stream_connected),
@@ -1734,6 +1988,8 @@ impl ExecutionClient for BinanceUsdMExecutionClient {
             .store(false, Ordering::Release);
         self.last_heartbeat.store(0, Ordering::Release);
         self.listen_key = None;
+        self.ws_order = None;
+        self.last_submission_timing = None;
         self.event_tx = None;
         self.private_event_receiver
             .lock()
@@ -2691,5 +2947,325 @@ mod tests {
         let _ = task.await;
         server.await.unwrap();
         assert!(!client.health().await.connected);
+    }
+
+    #[test]
+    fn usd_m_ws_order_request_builders_sign_and_encode_wire_types() {
+        let signer = BinanceSigner::new(BinanceCredentials::new(
+            "usdm-key".to_string(),
+            "usdm-secret".to_string(),
+        ));
+        let mut intent = perp_intent();
+        intent.time_in_force = hft_core::TimeInForce::PostOnly;
+
+        let place = build_usdm_ws_order_place_request(&signer, &intent, "usdm-cid-1", true);
+        assert_eq!(place["id"], "usdm-cid-1");
+        assert_eq!(place["method"], "order.place");
+        let params = place["params"].as_object().unwrap();
+        assert_eq!(params["symbol"], "BTCUSDT");
+        assert_eq!(params["side"], "BUY");
+        assert_eq!(params["type"], "LIMIT");
+        assert_eq!(params["timeInForce"], "GTX");
+        assert_eq!(params["positionSide"], "BOTH");
+        assert_eq!(params["reduceOnly"], "true");
+        assert_eq!(params["newClientOrderId"], "usdm-cid-1");
+        assert_eq!(params["newOrderRespType"], "ACK");
+        assert_eq!(params["apiKey"], "usdm-key");
+        assert!(params["recvWindow"].is_u64());
+        assert_eq!(params["recvWindow"].as_u64(), Some(5000));
+        assert!(params["timestamp"].is_u64());
+        let expected_sig = {
+            let mut pairs: Vec<(String, String)> = params
+                .iter()
+                .filter(|(k, _)| k.as_str() != "signature")
+                .map(|(k, v)| {
+                    let s = match v {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    (k.clone(), s)
+                })
+                .collect();
+            pairs.sort_by(|a, b| a.0.cmp(&b.0));
+            let query = pairs
+                .into_iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join("&");
+            signer.sign_query(&query)
+        };
+        assert_eq!(params["signature"], expected_sig);
+
+        let record = UsdMOrderRecord {
+            symbol: "BTCUSDT".to_string(),
+            client_order_id: "usdm-cid-1".to_string(),
+            order_type: "LIMIT".to_string(),
+            native_id: "9001".to_string(),
+            canonical_order_id: "BNUSDM:standard:BTCUSDT:9001".to_string(),
+            algo_id: None,
+            is_algo: false,
+        };
+        let cancel = build_usdm_ws_order_cancel_request(&signer, "cancel-req-1", &record);
+        assert_eq!(cancel["id"], "cancel-req-1");
+        assert_eq!(cancel["method"], "order.cancel");
+        let cancel_params = cancel["params"].as_object().unwrap();
+        assert_eq!(cancel_params["symbol"], "BTCUSDT");
+        assert_eq!(cancel_params["orderId"].as_u64(), Some(9001));
+        assert_eq!(cancel_params["recvWindow"].as_u64(), Some(5000));
+        assert!(cancel_params["timestamp"].is_u64());
+        assert!(cancel_params["signature"].is_string());
+
+        let mut market_intent = perp_intent();
+        market_intent.order_type = hft_core::OrderType::Market;
+        market_intent.price = None;
+        let market_place =
+            build_usdm_ws_order_place_request(&signer, &market_intent, "usdm-mkt-1", false);
+        assert_eq!(market_place["params"]["type"], "MARKET");
+        assert!(market_place["params"].get("price").is_none());
+        assert!(market_place["params"].get("timeInForce").is_none());
+        assert!(market_place["params"].get("reduceOnly").is_none());
+
+        assert_eq!(
+            binance_usdm_ws_order_url(ExecutionMode::Live),
+            WS_FAPI_LIVE_URL
+        );
+        assert_eq!(
+            binance_usdm_ws_order_url(ExecutionMode::Testnet),
+            WS_FAPI_TESTNET_URL
+        );
+    }
+
+    #[tokio::test]
+    async fn usd_m_ws_order_connect_place_traced_and_cancel_roundtrip() {
+        let (rest_url, rest_task) = rest_server(vec![(
+            "200 OK",
+            r#"{"listenKey":"usdm-listen-key"}"#.to_string(),
+        )])
+        .await;
+
+        let private_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let private_addr = private_listener.local_addr().unwrap();
+        let private_server = tokio::spawn(async move {
+            let (stream, _) = private_listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = ws.next().await;
+        });
+
+        let ws_order_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_order_addr = ws_order_listener.local_addr().unwrap();
+        let ws_order_server = tokio::spawn(async move {
+            let (stream, _) = ws_order_listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut received = Vec::new();
+
+            // 1. order.place
+            let place_msg = ws.next().await.unwrap().unwrap();
+            let tokio_tungstenite::tungstenite::Message::Text(text) = place_msg else {
+                panic!("expected text frame for order.place");
+            };
+            let place_req: Value = serde_json::from_str(&text).unwrap();
+            received.push(place_req.clone());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                serde_json::json!({
+                    "id": place_req["id"],
+                    "status": 200,
+                    "result": {
+                        "symbol": "BTCUSDT",
+                        "orderId": 9001,
+                        "clientOrderId": "ws-usdm-1",
+                        "updateTime": 1_700_000_000_123_u64
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            // 2. order.cancel
+            let cancel_msg = ws.next().await.unwrap().unwrap();
+            let tokio_tungstenite::tungstenite::Message::Text(text) = cancel_msg else {
+                panic!("expected text frame for order.cancel");
+            };
+            let cancel_req: Value = serde_json::from_str(&text).unwrap();
+            received.push(cancel_req.clone());
+            ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                serde_json::json!({
+                    "id": cancel_req["id"],
+                    "status": 200,
+                    "result": {
+                        "symbol": "BTCUSDT",
+                        "orderId": 9001,
+                        "clientOrderId": "ws-usdm-1"
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            received
+        });
+
+        let mut cfg = config(ExecutionMode::Testnet);
+        cfg.credentials =
+            BinanceCredentials::new("test-key".to_string(), "test-secret".to_string());
+        cfg.rest_base_url = rest_url;
+        cfg.ws_base_url = format!("ws://{private_addr}/ws");
+        let mut client = BinanceUsdMExecutionClient::new(cfg)
+            .with_ws_order_url(format!("ws://{ws_order_addr}/ws-fapi/v1"));
+
+        client.connect().await.unwrap();
+        let mut events = client.execution_stream().await.unwrap();
+
+        let mut intent = perp_intent();
+        intent.time_in_force = hft_core::TimeInForce::PostOnly;
+        let mut envelope = cex_bounded_envelope(intent).with_client_order_id("ws-usdm-1");
+        envelope.lifecycle.reduce_only = true;
+
+        let attempt = client.place_order_envelope_traced(&envelope).await;
+        let order_id = attempt.outcome.unwrap();
+        assert_eq!(
+            order_id,
+            OrderId("BNUSDM:standard:BTCUSDT:9001".to_string())
+        );
+        let write_started = attempt.userspace_write_started_mono_us.unwrap();
+        let write_returned = attempt.userspace_write_returned_mono_us.unwrap();
+        let response_received = attempt.response_received_mono_us.unwrap();
+        assert!(write_started <= write_returned);
+        assert!(write_returned < response_received);
+
+        client.cancel_order(&order_id).await.unwrap();
+        let cancel_event = events.next().await.unwrap().unwrap();
+        assert!(matches!(
+            cancel_event,
+            ExecutionEvent::OrderCanceled { order_id: oid, .. } if oid == order_id
+        ));
+
+        client.disconnect().await.unwrap();
+        assert!(client.ws_order.is_none());
+
+        // REST server should only have received the initial listenKey request (no REST orders!).
+        let rest_requests = rest_task.await.unwrap();
+        assert_eq!(rest_requests.len(), 1);
+        assert!(rest_requests[0].starts_with("POST /fapi/v1/listenKey"));
+
+        let ws_requests = ws_order_server.await.unwrap();
+        assert_eq!(ws_requests.len(), 2);
+        assert_eq!(ws_requests[0]["method"], "order.place");
+        assert_eq!(ws_requests[0]["params"]["timeInForce"], "GTX");
+        assert_eq!(ws_requests[0]["params"]["reduceOnly"], "true");
+        assert_eq!(ws_requests[1]["method"], "order.cancel");
+        assert_eq!(ws_requests[1]["params"]["orderId"].as_u64(), Some(9001));
+        private_server.abort();
+    }
+
+    #[tokio::test]
+    async fn usd_m_ws_order_errors_classify_4xx_and_fail_closed_on_5xx_or_disconnect_without_rest_fallback(
+    ) {
+        let ws_order_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_order_addr = ws_order_listener.local_addr().unwrap();
+        let ws_server = tokio::spawn(async move {
+            // Connection 1: 400 definite reject, 429 rate limit, 500 ambiguous, then drop.
+            let (stream, _) = ws_order_listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            for (status, body) in [
+                (
+                    400_u64,
+                    serde_json::json!({"code": -2010, "msg": "rejected"}),
+                ),
+                (
+                    429_u64,
+                    serde_json::json!({"code": -1003, "msg": "rate limit"}),
+                ),
+                (
+                    500_u64,
+                    serde_json::json!({"code": -1000, "msg": "internal"}),
+                ),
+            ] {
+                let msg = ws.next().await.unwrap().unwrap();
+                let tokio_tungstenite::tungstenite::Message::Text(text) = msg else {
+                    panic!("expected text frame");
+                };
+                let req: Value = serde_json::from_str(&text).unwrap();
+                ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                    serde_json::json!({
+                        "id": req["id"],
+                        "status": status,
+                        "error": body
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            }
+            // Connection 2 (after 500 or reconnect): receive request and close socket immediately.
+            let msg = ws.next().await.unwrap().unwrap();
+            assert!(matches!(
+                msg,
+                tokio_tungstenite::tungstenite::Message::Text(_)
+            ));
+            let _ = ws.close(None).await;
+        });
+
+        let mut cfg = config(ExecutionMode::Testnet);
+        cfg.credentials =
+            BinanceCredentials::new("test-key".to_string(), "test-secret".to_string());
+        // Unreachable REST URL proves no silent REST fallback can occur.
+        cfg.rest_base_url = "http://127.0.0.1:1".to_string();
+        let mut client = BinanceUsdMExecutionClient::new(cfg);
+        client.ws_order = Some(
+            BinanceWsOrderClient::connect_with_label(
+                "Binance USD-M",
+                format!("ws://{ws_order_addr}/ws-fapi/v1"),
+                Duration::from_millis(500),
+            )
+            .await
+            .unwrap(),
+        );
+
+        let e400 = client
+            .place_order_envelope_traced(
+                &cex_bounded_envelope(perp_intent()).with_client_order_id("cid-400"),
+            )
+            .await;
+        assert!(matches!(e400.outcome, Err(HftError::Exchange(_))));
+        assert!(e400.response_received_mono_us.is_some());
+
+        let e429 = client
+            .place_order_envelope_traced(
+                &cex_bounded_envelope(perp_intent()).with_client_order_id("cid-429"),
+            )
+            .await;
+        assert!(matches!(e429.outcome, Err(HftError::RateLimit(_))));
+        assert!(e429.response_received_mono_us.is_some());
+
+        let e500 = client
+            .place_order_envelope_traced(
+                &cex_bounded_envelope(perp_intent()).with_client_order_id("cid-500"),
+            )
+            .await;
+        assert!(
+            matches!(e500.outcome, Err(HftError::Network(ref m)) if m.contains("outcome unknown"))
+        );
+        assert!(
+            e500.response_received_mono_us.is_none(),
+            "ambiguous 5xx must not report a validated response boundary"
+        );
+
+        let e_drop = client
+            .place_order_envelope_traced(
+                &cex_bounded_envelope(perp_intent()).with_client_order_id("cid-drop"),
+            )
+            .await;
+        assert!(
+            matches!(e_drop.outcome, Err(HftError::Network(ref m)) if m.contains("outcome unknown"))
+        );
+        assert!(e_drop.response_received_mono_us.is_none());
+
+        ws_server.await.unwrap();
     }
 }

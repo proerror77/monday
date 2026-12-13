@@ -14,9 +14,17 @@ pub struct BinanceWsOrderClient {
 
 impl BinanceWsOrderClient {
     pub async fn connect(url: String, timeout: Duration) -> HftResult<Self> {
+        Self::connect_with_label("Binance", url, timeout).await
+    }
+
+    pub async fn connect_with_label(
+        venue_label: &'static str,
+        url: String,
+        timeout: Duration,
+    ) -> HftResult<Self> {
         let transport = WsOrderTransport::connect(
             WsOrderTransportConfig {
-                venue_label: "Binance",
+                venue_label,
                 correlation_field: "id",
                 url,
                 timeout,

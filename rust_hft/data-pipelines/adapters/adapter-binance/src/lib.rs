@@ -12,6 +12,7 @@ pub use hft_core::{
     InstrumentSpec, LatencyStage, LatencyTracker, LocalReceiveTimestamp, MarketDataTimestamps,
     Price, ProductType, Quantity, Side, Symbol, VenueId,
 };
+use integration::ws::WsFrame;
 use integration::WsMessageMetrics;
 pub use ports::{
     AggregateTradeMetadata, BookLevel, BookUpdate, BoxStream, ConnectionHealth, MarketEvent,
@@ -29,6 +30,7 @@ mod fast_wire;
 mod message_types;
 pub mod reference;
 mod rest;
+pub mod sbe;
 mod websocket;
 mod wire_decoder;
 
@@ -53,7 +55,13 @@ pub use rest::{
     BinanceRestClient, BinanceSymbolPrecision, BINANCE_SPOT_REST_KLINE_MAX_LIMIT,
     BINANCE_USDM_REST_KLINE_MAX_LIMIT,
 };
-pub use websocket::BinanceWebSocket;
+pub use sbe::{
+    decode_sbe_frame, decode_sbe_frame_into, parse_sbe_header, sbe_decimal, SbeMessageHeader,
+    SBE_MESSAGE_HEADER_LEN, SBE_STREAM_SCHEMA_ID, SBE_STREAM_SCHEMA_VERSION,
+    TEMPLATE_BEST_BID_ASK_STREAM_EVENT, TEMPLATE_DEPTH_DIFF_STREAM_EVENT,
+    TEMPLATE_DEPTH_SNAPSHOT_STREAM_EVENT, TEMPLATE_TRADES_STREAM_EVENT, WS_SPOT_SBE_BASE_URL,
+};
+pub use websocket::{BinanceWebSocket, BinanceWireProtocol};
 pub use wire_decoder::{parse_binance_ws_frame_with_recv_ts, BinanceWireDecoder};
 
 const DEFAULT_EVENT_QUEUE_CAPACITY: usize = 4096;
@@ -378,6 +386,8 @@ pub struct BinanceMarketStream {
     last_heartbeat: Arc<AtomicU64>,
     ws_base_url: String,
     usdm: bool,
+    wire_protocol: BinanceWireProtocol,
+    sbe_api_key: Option<String>,
     source_venue: hft_core::VenueId,
     trade_streams: Option<BinanceTradeStreams>,
     depth_levels: Option<usize>,
@@ -402,6 +412,8 @@ impl BinanceMarketStream {
             last_heartbeat: Arc::new(AtomicU64::new(0)),
             ws_base_url: websocket::WS_BASE_URL.to_string(),
             usdm: false,
+            wire_protocol: BinanceWireProtocol::Json,
+            sbe_api_key: None,
             source_venue: hft_core::VenueId::BINANCE,
             trade_streams: None,
             depth_levels: None,
@@ -420,6 +432,8 @@ impl BinanceMarketStream {
             last_heartbeat: Arc::new(AtomicU64::new(0)),
             ws_base_url: websocket::WS_BASE_URL.to_string(),
             usdm: false,
+            wire_protocol: BinanceWireProtocol::Json,
+            sbe_api_key: None,
             source_venue: hft_core::VenueId::BINANCE,
             trade_streams: None,
             depth_levels: None,
@@ -450,8 +464,39 @@ impl BinanceMarketStream {
         self.rest_client = self.rest_client.with_usdm();
         self.ws_base_url = websocket::usdm_endpoint_for(&self.ws_base_url);
         self.usdm = true;
+        self.wire_protocol = BinanceWireProtocol::Json;
+        self.sbe_api_key = None;
         self.source_venue = hft_core::VenueId::BINANCE_FUTURES;
         self
+    }
+
+    /// Enables Binance Spot SBE binary market data streams (`stream_1_0.xml`,
+    /// `wss://stream-sbe.binance.com:9443/stream`) authenticated with an Ed25519
+    /// `X-MBX-APIKEY` upgrade header. Fails closed on USD-M or empty key.
+    pub fn with_sbe(mut self, api_key: impl Into<String>) -> HftResult<Self> {
+        if self.usdm {
+            return Err(HftError::Config(
+                "Binance SBE public market data streams are Spot-only and cannot be used with USD-M"
+                    .to_string(),
+            ));
+        }
+        let api_key = api_key.into();
+        if api_key.trim().is_empty() {
+            return Err(HftError::Config(
+                "Binance SBE streams require a non-empty Ed25519 X-MBX-APIKEY".to_string(),
+            ));
+        }
+        if websocket::is_known_spot_endpoint(&self.ws_base_url) {
+            self.ws_base_url = WS_SPOT_SBE_BASE_URL.to_string();
+        }
+        self.wire_protocol = BinanceWireProtocol::Sbe;
+        self.sbe_api_key = Some(api_key);
+        Ok(self)
+    }
+
+    #[must_use]
+    pub const fn wire_protocol(&self) -> BinanceWireProtocol {
+        self.wire_protocol
     }
 
     /// Select raw, aggregate, both, or no trade channels for this subscription.
@@ -621,15 +666,21 @@ impl BinanceMarketStream {
         loop {
             tokio::select! {
                 () = &mut wait => return Ok(()),
-                message = ws_client.receive_message_bytes_with_metrics() => {
-                    let (bytes, metrics) = message?.ok_or_else(|| {
+                message = ws_client.receive_message_frame_with_metrics() => {
+                    let (frame, metrics) = message?.ok_or_else(|| {
                         HftError::Network(
                             "Binance WebSocket closed while REST snapshot budget cooled down"
                                 .to_string(),
                         )
                     })?;
                     // Keep the socket drained, but do not publish an unsynchronized generation.
-                    let _ = Self::parse_tracked_socket_event(bytes, metrics, source_venue)?;
+                    let _ = Self::parse_tracked_socket_frame_with_mode(
+                        frame,
+                        metrics,
+                        source_venue,
+                        ws_client.wire_protocol(),
+                        false,
+                    )?;
                 }
             }
         }
@@ -668,12 +719,123 @@ impl BinanceMarketStream {
         Ok(snapshots)
     }
 
+    #[cfg(test)]
     fn parse_tracked_socket_event(
         bytes: bytes::Bytes,
         metrics: WsMessageMetrics,
         source_venue: hft_core::VenueId,
     ) -> HftResult<Option<ParsedTrackedMarketEvent>> {
         Self::parse_tracked_socket_event_with_mode(bytes, metrics, source_venue, false)
+    }
+
+    fn build_tracked_event(
+        mut event: MarketEvent,
+        metrics: &WsMessageMetrics,
+        l1_book_ticker_as_snapshot: bool,
+        previous_update_id: Option<u64>,
+    ) -> ParsedTrackedMarketEvent {
+        let mut tracker =
+            LatencyTracker::from_userspace_websocket_message_delivery(metrics.received_at_us);
+        tracker.record_stage_with_offset(LatencyStage::WsReceive, 0);
+        tracker.record_stage_with_offset(
+            LatencyStage::Parsing,
+            metrics.parsed_at_us.saturating_sub(metrics.received_at_us),
+        );
+        stamp_received_event(&mut event, metrics.received_at_unix_us);
+
+        // In L1-only (`depth_levels = 1`) mode without a depth stream, promote `@bookTicker` /
+        // SBE `@bestBidAsk` into a canonical 1-level `MarketSnapshot` so `AggregationEngine`
+        // populates `MarketView.orderbooks` identically to Bybit `orderbook.1`.
+        if l1_book_ticker_as_snapshot {
+            if let MarketEvent::Quote(quote) = event {
+                event = MarketEvent::Snapshot(MarketSnapshot {
+                    symbol: quote.symbol,
+                    timestamp: quote.timestamp,
+                    bids: vec![quote.bid],
+                    asks: vec![quote.ask],
+                    sequence: quote.sequence,
+                    source_venue: quote.source_venue,
+                    timestamps: quote.timestamps,
+                    provider_identity: None,
+                    is_synthetic: false,
+                });
+            }
+        }
+
+        ParsedTrackedMarketEvent {
+            event,
+            tracker,
+            previous_update_id,
+        }
+    }
+
+    fn parse_tracked_socket_frame_with_mode(
+        frame: WsFrame,
+        mut metrics: WsMessageMetrics,
+        source_venue: hft_core::VenueId,
+        wire_protocol: BinanceWireProtocol,
+        l1_book_ticker_as_snapshot: bool,
+    ) -> HftResult<Vec<ParsedTrackedMarketEvent>> {
+        match (wire_protocol, frame) {
+            (BinanceWireProtocol::Sbe, WsFrame::Binary(bytes)) => {
+                let mut events = Vec::with_capacity(1);
+                sbe::decode_sbe_frame_into(
+                    &bytes,
+                    source_venue,
+                    metrics.received_at_unix_us,
+                    &mut events,
+                )?;
+                metrics.mark_parsed();
+                Ok(events
+                    .into_iter()
+                    .map(|event| {
+                        Self::build_tracked_event(event, &metrics, l1_book_ticker_as_snapshot, None)
+                    })
+                    .collect())
+            }
+            (BinanceWireProtocol::Sbe, WsFrame::Text(bytes)) => {
+                let text = std::str::from_utf8(&bytes).map_err(|e| {
+                    HftError::Parse(format!("Binance SBE text control frame invalid UTF-8: {e}"))
+                })?;
+                let control: serde_json::Value = serde_json::from_str(text).map_err(|e| {
+                    HftError::Parse(format!("Binance SBE text control frame invalid JSON: {e}"))
+                })?;
+                if control.get("error").is_some()
+                    || control.get("code").is_some()
+                    || control
+                        .get("status")
+                        .and_then(|v| v.as_u64())
+                        .is_some_and(|s| s >= 400)
+                {
+                    return Err(HftError::Network(format!(
+                        "Binance SBE stream reported error control frame: {text}"
+                    )));
+                }
+                if control.get("e").and_then(|v| v.as_str()) == Some("serverShutdown")
+                    || control.get("stream").and_then(|v| v.as_str()) == Some("!serverShutdown")
+                    || control
+                        .get("data")
+                        .and_then(|d| d.get("e"))
+                        .and_then(|v| v.as_str())
+                        == Some("serverShutdown")
+                {
+                    return Err(HftError::Network(
+                        "Binance SBE announced WebSocket server shutdown; reconnect immediately"
+                            .to_string(),
+                    ));
+                }
+                Ok(Vec::new())
+            }
+            (BinanceWireProtocol::Json, frame) => {
+                let parsed = Self::parse_tracked_socket_event_with_mode(
+                    frame.into_bytes(),
+                    metrics,
+                    source_venue,
+                    l1_book_ticker_as_snapshot,
+                )?;
+                Ok(parsed.into_iter().collect())
+            }
+        }
     }
 
     fn parse_tracked_socket_event_with_mode(
@@ -693,40 +855,12 @@ impl BinanceMarketStream {
         )?;
         metrics.mark_parsed();
         Ok(parsed.map(|parsed| {
-            let mut event = parsed.event;
-            let mut tracker =
-                LatencyTracker::from_userspace_websocket_message_delivery(metrics.received_at_us);
-            tracker.record_stage_with_offset(LatencyStage::WsReceive, 0);
-            tracker.record_stage_with_offset(
-                LatencyStage::Parsing,
-                metrics.parsed_at_us.saturating_sub(metrics.received_at_us),
-            );
-            stamp_received_event(&mut event, metrics.received_at_unix_us);
-
-            // In L1-only (`depth_levels = 1`) mode without a depth stream, promote `@bookTicker`
-            // into a canonical 1-level `MarketSnapshot` so `AggregationEngine` populates
-            // `MarketView.orderbooks` identically to Bybit `orderbook.1`.
-            if l1_book_ticker_as_snapshot {
-                if let MarketEvent::Quote(quote) = event {
-                    event = MarketEvent::Snapshot(MarketSnapshot {
-                        symbol: quote.symbol,
-                        timestamp: quote.timestamp,
-                        bids: vec![quote.bid],
-                        asks: vec![quote.ask],
-                        sequence: quote.sequence,
-                        source_venue: quote.source_venue,
-                        timestamps: quote.timestamps,
-                        provider_identity: None,
-                        is_synthetic: false,
-                    });
-                }
-            }
-
-            ParsedTrackedMarketEvent {
-                event,
-                tracker,
-                previous_update_id: parsed.previous_update_id,
-            }
+            Self::build_tracked_event(
+                parsed.event,
+                &metrics,
+                l1_book_ticker_as_snapshot,
+                parsed.previous_update_id,
+            )
         }))
     }
 
@@ -751,13 +885,17 @@ impl BinanceMarketStream {
                 snapshots = &mut snapshot_future => {
                     return snapshots.map(|snapshots| (snapshots, buffered_events));
                 }
-                message = ws_client.receive_message_bytes_with_metrics() => {
-                    let (bytes, metrics) = message?.ok_or_else(|| {
+                message = ws_client.receive_message_frame_with_metrics() => {
+                    let (frame, metrics) = message?.ok_or_else(|| {
                         HftError::Network("Binance WebSocket closed during snapshot sync".to_string())
                     })?;
-                    if let Some(event) =
-                        Self::parse_tracked_socket_event(bytes, metrics, source_venue)?
-                    {
+                    for event in Self::parse_tracked_socket_frame_with_mode(
+                        frame,
+                        metrics,
+                        source_venue,
+                        ws_client.wire_protocol(),
+                        false,
+                    )? {
                         if !matches!(&event.event, MarketEvent::Update(_)) {
                             continue;
                         }
@@ -838,6 +976,16 @@ impl MarketStream for BinanceMarketStream {
         ws_client = ws_client.with_optional_kline_1m(self.subscribe_kline_1m);
         if self.usdm {
             ws_client = ws_client.with_usdm();
+        }
+        if self.wire_protocol == BinanceWireProtocol::Sbe {
+            let api_key = self.sbe_api_key.clone().ok_or_else(|| {
+                HftError::Config("Binance SBE mode requires an API key".to_string())
+            })?;
+            ws_client = ws_client.with_sbe(api_key)?;
+        }
+        // Validate SBE stream configuration up front before spawning the background reader task.
+        if self.wire_protocol == BinanceWireProtocol::Sbe {
+            ws_client.build_stream_names(&symbols)?;
         }
         let rest_client = self.rest_client.clone();
         let snapshot_enabled =
@@ -1088,8 +1236,8 @@ impl MarketStream for BinanceMarketStream {
                                     last_heartbeat.store(now_micros(), Ordering::Release);
                                     let live_since = tokio::time::Instant::now();
                                     loop {
-                                        match ws_client.receive_message_bytes_with_metrics().await {
-                                            Ok(Some((bytes, metrics))) => {
+                                        match ws_client.receive_message_frame_with_metrics().await {
+                                            Ok(Some((frame, metrics))) => {
                                                 if live_since.elapsed()
                                                     >= std::time::Duration::from_secs(30)
                                                 {
@@ -1097,58 +1245,69 @@ impl MarketStream for BinanceMarketStream {
                                                 }
                                                 last_heartbeat
                                                     .store(now_micros(), Ordering::Release);
-                                                match BinanceMarketStream::parse_tracked_socket_event_with_mode(
-                                                    bytes,
+                                                match BinanceMarketStream::parse_tracked_socket_frame_with_mode(
+                                                    frame,
                                                     metrics,
                                                     source_venue,
+                                                    ws_client.wire_protocol(),
                                                     l1_book_ticker_only,
                                                 ) {
-                                                    Ok(Some(mut event)) => {
-                                                        if let MarketEvent::Bar(bar) = event.event {
-                                                            let Some(bar) = filter_dedup_kline_bar(
-                                                                &mut last_emitted_kline_open_us,
-                                                                bar,
-                                                            ) else {
-                                                                continue;
-                                                            };
-                                                            event.event = MarketEvent::Bar(bar);
-                                                        }
-                                                        match book_validator.validate_and_advance(
-                                                            &event.event,
-                                                            event.previous_update_id,
-                                                        ) {
-                                                            Ok(true) => {
-                                                                match mux.try_queue_current(
-                                                                    event.into_tracked(),
+                                                    Ok(events) => {
+                                                        for mut event in events {
+                                                            if let MarketEvent::Bar(bar) =
+                                                                event.event
+                                                            {
+                                                                let Some(bar) =
+                                                                    filter_dedup_kline_bar(
+                                                                        &mut last_emitted_kline_open_us,
+                                                                        bar,
+                                                                    )
+                                                                else {
+                                                                    continue;
+                                                                };
+                                                                event.event =
+                                                                    MarketEvent::Bar(bar);
+                                                            }
+                                                            match book_validator
+                                                                .validate_and_advance(
+                                                                    &event.event,
+                                                                    event.previous_update_id,
                                                                 ) {
-                                                                    Ok(()) => {}
-                                                                    Err(StreamQueueError::Closed) => {
-                                                                        return
-                                                                    }
-                                                                    Err(StreamQueueError::Full) => {
-                                                                        invalidation_reason = format!(
-                                                                            "Binance event queue exceeded {event_queue_capacity} events; rebuilding from snapshot"
-                                                                        );
-                                                                        invalidation_error =
-                                                                            Some(HftError::Network(
-                                                                                invalidation_reason
-                                                                                    .clone(),
-                                                                            ));
-                                                                        break 'generation;
+                                                                Ok(true) => {
+                                                                    match mux.try_queue_current(
+                                                                        event.into_tracked(),
+                                                                    ) {
+                                                                        Ok(()) => {}
+                                                                        Err(
+                                                                            StreamQueueError::Closed,
+                                                                        ) => return,
+                                                                        Err(
+                                                                            StreamQueueError::Full,
+                                                                        ) => {
+                                                                            invalidation_reason = format!(
+                                                                                "Binance event queue exceeded {event_queue_capacity} events; rebuilding from snapshot"
+                                                                            );
+                                                                            invalidation_error =
+                                                                                Some(HftError::Network(
+                                                                                    invalidation_reason
+                                                                                        .clone(),
+                                                                                ));
+                                                                            break 'generation;
+                                                                        }
                                                                     }
                                                                 }
-                                                            }
-                                                            Ok(false) => {}
-                                                            Err(error) => {
-                                                                invalidation_reason =
-                                                                    "Binance live depth book rejected"
-                                                                        .to_string();
-                                                                invalidation_error = Some(error);
-                                                                break 'generation;
+                                                                Ok(false) => {}
+                                                                Err(error) => {
+                                                                    invalidation_reason =
+                                                                        "Binance live depth book rejected"
+                                                                            .to_string();
+                                                                    invalidation_error =
+                                                                        Some(error);
+                                                                    break 'generation;
+                                                                }
                                                             }
                                                         }
                                                     }
-                                                    Ok(None) => {}
                                                     Err(error) => {
                                                         invalidation_reason =
                                                             "Binance market frame rejected"
@@ -2261,14 +2420,14 @@ mod tests {
             out
         }
 
-        pub(super) fn accept(stream: &mut TcpStream) {
+        pub(super) fn accept_capturing_request(stream: &mut TcpStream) -> String {
             let mut buf = Vec::new();
             let mut byte = [0u8; 1];
             while !buf.ends_with(b"\r\n\r\n") {
                 stream.read_exact(&mut byte).expect("read handshake");
                 buf.push(byte[0]);
             }
-            let req = String::from_utf8_lossy(&buf);
+            let req = String::from_utf8_lossy(&buf).into_owned();
             let key = req
                 .lines()
                 .find_map(|line| {
@@ -2284,12 +2443,16 @@ mod tests {
             );
             stream.write_all(resp.as_bytes()).expect("write 101");
             stream.flush().expect("flush 101");
+            req
         }
 
-        pub(super) fn write_text_frame(stream: &mut TcpStream, text: &str) {
-            let payload = text.as_bytes();
+        pub(super) fn accept(stream: &mut TcpStream) {
+            let _ = accept_capturing_request(stream);
+        }
+
+        fn write_frame(stream: &mut TcpStream, opcode: u8, payload: &[u8]) {
             let mut frame = Vec::with_capacity(payload.len() + 10);
-            frame.push(0x81);
+            frame.push(opcode);
             if payload.len() < 126 {
                 frame.push(payload.len() as u8);
             } else {
@@ -2297,8 +2460,16 @@ mod tests {
                 frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
             }
             frame.extend_from_slice(payload);
-            stream.write_all(&frame).expect("write ws text");
-            stream.flush().expect("flush ws text");
+            stream.write_all(&frame).expect("write ws frame");
+            stream.flush().expect("flush ws frame");
+        }
+
+        pub(super) fn write_text_frame(stream: &mut TcpStream, text: &str) {
+            write_frame(stream, 0x81, text.as_bytes());
+        }
+
+        pub(super) fn write_binary_frame(stream: &mut TcpStream, payload: &[u8]) {
+            write_frame(stream, 0x82, payload);
         }
     }
 
@@ -2490,5 +2661,190 @@ mod tests {
         assert_eq!(snap.asks.len(), 1);
         assert_eq!(snap.asks[0].price, Price(Decimal::from(102)));
         assert_eq!(snap.asks[0].quantity, Quantity(Decimal::from(4)));
+    }
+
+    #[tokio::test]
+    async fn live_binance_sbe_stream_sends_api_key_decodes_binary_and_fails_closed_on_error_text() {
+        // Fail-closed configuration guards
+        assert!(BinanceMarketStream::new()
+            .with_usdm()
+            .with_sbe("key")
+            .is_err());
+        assert!(BinanceMarketStream::new().with_sbe("   ").is_err());
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock sbe ws");
+        let address = listener.local_addr().expect("local addr");
+        let (meta_tx, meta_rx) = tokio::sync::oneshot::channel::<String>();
+        let (send_err_tx, send_err_rx) = std::sync::mpsc::channel::<()>();
+
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("accept sbe client");
+            let req = mock_ws::accept_capturing_request(&mut socket);
+            let _ = meta_tx.send(req);
+
+            // 1. Benign text control ack
+            mock_ws::write_text_frame(&mut socket, "{\"result\":null,\"id\":1}");
+            // 2. SBE DepthSnapshotStreamEvent (template 10002)
+            let snap_frame = sbe::wire_codec::encode_depth_snapshot(
+                1_721_810_005_100_000,
+                100,
+                -2,
+                -3,
+                &[(6_718_810, 500)],
+                &[(6_718_820, 600)],
+                "BTCUSDT",
+            );
+            mock_ws::write_binary_frame(&mut socket, &snap_frame);
+            // 3. SBE BestBidAskStreamEvent (template 10001)
+            let bba_frame =
+                sbe::wire_codec::encode_best_bid_ask(&sbe::wire_codec::BestBidAskSbeFrame {
+                    event_time_us: 1_721_810_005_200_000,
+                    book_update_id: 101,
+                    price_exp: -2,
+                    qty_exp: -3,
+                    bid_price_m: 6_718_810,
+                    bid_qty_m: 750,
+                    ask_price_m: 6_718_820,
+                    ask_qty_m: 850,
+                    symbol: "BTCUSDT",
+                });
+            mock_ws::write_binary_frame(&mut socket, &bba_frame);
+            // 4. SBE batched TradesStreamEvent (template 10000) with 2 prints
+            let trades_frame = sbe::wire_codec::encode_trades(
+                1_721_810_005_300_100,
+                1_721_810_005_300_000,
+                -2,
+                -3,
+                &[(9001, 6_718_820, 125, false), (9002, 6_718_810, 250, true)],
+                "BTCUSDT",
+            );
+            mock_ws::write_binary_frame(&mut socket, &trades_frame);
+            // Wait until consumer observes the valid SBE events before triggering invalidation
+            // (because generation invalidation intentionally preempts queued older-gen events).
+            send_err_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("consumer observed valid SBE events");
+            // 5. Error control text frame must fail closed and emit Disconnect
+            mock_ws::write_text_frame(
+                &mut socket,
+                "{\"error\":{\"code\":3,\"msg\":\"invalid stream\"}}",
+            );
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        });
+
+        let caps = capabilities::BinanceCapabilities {
+            auto_reconnect: false,
+            ..Default::default()
+        };
+        let stream_client = BinanceMarketStream::with_capabilities(caps)
+            .with_ws_base_url(format!("ws://{address}/stream"))
+            .with_depth_levels(20)
+            .unwrap()
+            .with_kline_1m(false)
+            .with_sbe("ed25519-test-api-key")
+            .unwrap();
+
+        let mut stream = stream_client
+            .subscribe_tracked(vec![Symbol::new("BTCUSDT")])
+            .await
+            .unwrap();
+
+        let req = meta_rx.await.unwrap();
+        let req_lower = req.to_ascii_lowercase();
+        assert!(
+            req_lower.contains("x-mbx-apikey: ed25519-test-api-key"),
+            "missing X-MBX-APIKEY header in handshake: {req}"
+        );
+        assert!(
+            req.contains("btcusdt@depth20")
+                && req.contains("btcusdt@trade")
+                && req.contains("btcusdt@bestBidAsk"),
+            "unexpected SBE URI in handshake: {req}"
+        );
+
+        let ev1 = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(ev1.event, MarketEvent::Snapshot(s) if s.sequence == 100));
+
+        let ev2 = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(ev2.event, MarketEvent::Quote(q) if q.sequence == 101));
+
+        let ev3 = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(ev3.event, MarketEvent::Trade(t) if t.trade_id == "9001"));
+
+        let ev4 = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(ev4.event, MarketEvent::Trade(t) if t.trade_id == "9002"));
+
+        send_err_tx.send(()).unwrap();
+
+        let ev5 = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(ev5.event, MarketEvent::Disconnect { .. }));
+
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn sbe_server_shutdown_text_frame_triggers_immediate_reconnect() {
+        let sbe_shutdown =
+            bytes::Bytes::from_static(br#"{"e":"serverShutdown","E":1721810006000}"#);
+        let Err(err) = BinanceMarketStream::parse_tracked_socket_frame_with_mode(
+            WsFrame::Text(sbe_shutdown),
+            WsMessageMetrics::new(100, 100),
+            VenueId::BINANCE,
+            BinanceWireProtocol::Sbe,
+            false,
+        ) else {
+            panic!("expected immediate reconnect Network error for top-level SBE serverShutdown");
+        };
+        assert!(
+            matches!(err, HftError::Network(ref msg) if msg.contains("server shutdown")),
+            "expected immediate reconnect Network error for top-level SBE serverShutdown, got {err:?}"
+        );
+
+        let wrapped_shutdown = bytes::Bytes::from_static(
+            br#"{"stream":"!serverShutdown","data":{"e":"serverShutdown","E":1721810006000}}"#,
+        );
+        let Err(wrapped_err) = BinanceMarketStream::parse_tracked_socket_frame_with_mode(
+            WsFrame::Text(wrapped_shutdown),
+            WsMessageMetrics::new(100, 100),
+            VenueId::BINANCE,
+            BinanceWireProtocol::Sbe,
+            false,
+        ) else {
+            panic!("expected immediate reconnect Network error for wrapped SBE serverShutdown");
+        };
+        assert!(
+            matches!(wrapped_err, HftError::Network(ref msg) if msg.contains("server shutdown"))
+        );
+
+        let ack = bytes::Bytes::from_static(br#"{"result":null,"id":1}"#);
+        let parsed = BinanceMarketStream::parse_tracked_socket_frame_with_mode(
+            WsFrame::Text(ack),
+            WsMessageMetrics::new(100, 100),
+            VenueId::BINANCE,
+            BinanceWireProtocol::Sbe,
+            false,
+        )
+        .unwrap();
+        assert!(parsed.is_empty());
     }
 }

@@ -72,4 +72,23 @@ impl BinanceWireDecoder {
         }
         Ok(Some(parsed.event))
     }
+
+    /// Decode and validate a single raw Binance Spot SBE binary frame (`stream_1_0.xml`)
+    /// at `recv_ts_us`, enforcing `LiveDepthBookValidator` across every emitted event.
+    pub fn decode_sbe_frame(
+        &mut self,
+        bytes: &[u8],
+        recv_ts_us: Timestamp,
+    ) -> HftResult<Vec<MarketEvent>> {
+        let mut decoded = Vec::with_capacity(1);
+        crate::sbe::decode_sbe_frame_into(bytes, self.venue_id, Some(recv_ts_us), &mut decoded)?;
+        let mut accepted = Vec::with_capacity(decoded.len());
+        for mut event in decoded {
+            stamp_received_event(&mut event, Some(recv_ts_us));
+            if self.validator.validate_and_advance(&event, None)? {
+                accepted.push(event);
+            }
+        }
+        Ok(accepted)
+    }
 }

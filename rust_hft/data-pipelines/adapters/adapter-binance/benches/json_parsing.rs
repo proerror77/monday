@@ -170,12 +170,109 @@ fn bench_parse_realtime_book_ticker(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_parse_sbe_streams(c: &mut Criterion) {
+    use data_adapter_binance::sbe::{decode_sbe_frame_into, wire_codec};
+
+    let bba_frame = wire_codec::encode_best_bid_ask(&wire_codec::BestBidAskSbeFrame {
+        event_time_us: 1_721_810_005_331_000,
+        book_update_id: 400_900_217,
+        price_exp: -2,
+        qty_exp: -8,
+        bid_price_m: 6_718_810,
+        bid_qty_m: 3_121_000_000,
+        ask_price_m: 6_718_820,
+        ask_qty_m: 4_066_000_000,
+        symbol: "BTCUSDT",
+    });
+    let depth_diff_frame = wire_codec::encode_depth_diff(&wire_codec::DepthDiffSbeFrame {
+        event_time_us: 1_721_810_005_123_000,
+        first_update_id: 1_000_000,
+        last_update_id: 1_000_001,
+        price_exp: -2,
+        qty_exp: -5,
+        bids: &[
+            (6_718_810, 12_345),
+            (6_718_750, 23_456),
+            (6_718_700, 34_567),
+            (6_718_650, 45_678),
+            (6_718_600, 56_789),
+        ],
+        asks: &[
+            (6_718_950, 25_000),
+            (6_719_000, 35_000),
+            (6_719_050, 45_000),
+            (6_719_100, 55_000),
+            (6_719_150, 65_000),
+        ],
+        symbol: "BTCUSDT",
+    });
+    let trade_frame = wire_codec::encode_trades(
+        1_721_810_005_321_000,
+        1_721_810_005_345_000,
+        -2,
+        -5,
+        &[(12_345_678, 6_718_840, 2_134, false)],
+        "BTCUSDT",
+    );
+
+    let mut group = c.benchmark_group("parse_sbe_binary");
+    let mut out = Vec::with_capacity(4);
+
+    group.throughput(Throughput::Bytes(bba_frame.len() as u64));
+    group.bench_function("best_bid_ask", |b| {
+        b.iter(|| {
+            out.clear();
+            let res = decode_sbe_frame_into(
+                black_box(&bba_frame),
+                SPOT_VENUE,
+                Some(1_721_810_005_331_050),
+                &mut out,
+            );
+            let _ = black_box(res);
+            black_box(out.len());
+        })
+    });
+
+    group.throughput(Throughput::Bytes(depth_diff_frame.len() as u64));
+    group.bench_function("depth_diff_5x5", |b| {
+        b.iter(|| {
+            out.clear();
+            let res = decode_sbe_frame_into(
+                black_box(&depth_diff_frame),
+                SPOT_VENUE,
+                Some(1_721_810_005_123_050),
+                &mut out,
+            );
+            let _ = black_box(res);
+            black_box(out.len());
+        })
+    });
+
+    group.throughput(Throughput::Bytes(trade_frame.len() as u64));
+    group.bench_function("trade_single", |b| {
+        b.iter(|| {
+            out.clear();
+            let res = decode_sbe_frame_into(
+                black_box(&trade_frame),
+                SPOT_VENUE,
+                Some(1_721_810_005_345_050),
+                &mut out,
+            );
+            let _ = black_box(res);
+            black_box(out.len());
+        })
+    });
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_parse_depth_update,
     bench_parse_trade_event,
     bench_parse_kline_event,
     bench_parse_mixed_batch,
-    bench_parse_realtime_book_ticker
+    bench_parse_realtime_book_ticker,
+    bench_parse_sbe_streams
 );
 criterion_main!(benches);
