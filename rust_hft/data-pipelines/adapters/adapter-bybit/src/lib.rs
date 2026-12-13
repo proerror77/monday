@@ -46,15 +46,9 @@ struct QueuedMarketEvent {
 }
 
 fn stamp_local_receive(event: &mut MarketEvent, received_at_unix_us: Option<u64>) {
-    let timestamps = match event {
-        MarketEvent::Snapshot(value) => &mut value.timestamps,
-        MarketEvent::Update(value) => &mut value.timestamps,
-        MarketEvent::Quote(value) => &mut value.timestamps,
-        MarketEvent::Trade(value) => &mut value.timestamps,
-        MarketEvent::Bar(value) => &mut value.timestamps,
-        _ => return,
-    };
-    timestamps.local_receive = received_at_unix_us.map(hft_core::LocalReceiveTimestamp::new);
+    if let Some(timestamps) = event.timestamps_mut() {
+        timestamps.local_receive = received_at_unix_us.map(hft_core::LocalReceiveTimestamp::new);
+    }
 }
 
 /// Per-topic Bybit L2 orderbook sequence tracking state.
@@ -432,17 +426,29 @@ struct BybitRestKlineResult {
     list: Vec<Vec<String>>,
 }
 
+#[derive(Debug, Deserialize)]
+struct AllLiquidationData {
+    #[serde(rename = "T", default)]
+    timestamp: u64,
+    s: String,
+    #[serde(rename = "S")]
+    side: String,
+    v: String,
+    p: String,
+}
+
 pub fn build_subscribe_chunks(
     symbols: &[Symbol],
     depth_levels: usize,
     subscribe_kline_1m: bool,
+    subscribe_liquidations: bool,
     max_subscription_args: usize,
 ) -> Vec<Vec<String>> {
     let fast_bbo_enabled = depth_levels != 1;
     let args: Vec<String> = symbols
         .iter()
         .flat_map(|s| {
-            let mut topics = Vec::with_capacity(4);
+            let mut topics = Vec::with_capacity(5);
             if fast_bbo_enabled {
                 topics.push(format!("orderbook.1.{}", s.as_str()));
             }
@@ -450,6 +456,9 @@ pub fn build_subscribe_chunks(
             topics.push(format!("publicTrade.{}", s.as_str()));
             if subscribe_kline_1m {
                 topics.push(format!("kline.1.{}", s.as_str()));
+            }
+            if subscribe_liquidations {
+                topics.push(format!("allLiquidation.{}", s.as_str()));
             }
             topics
         })
@@ -913,6 +922,68 @@ fn convert_message_with_options_and_fallback(
             }));
         }
         Ok(events)
+    } else if topic.starts_with("allLiquidation.") {
+        let items: Vec<AllLiquidationData> = serde_json::from_value(data)
+            .map_err(|error| HftError::Serialization(error.to_string()))?;
+        let exchange_publish = message
+            .ts
+            .map(|ms| ExchangeEventTimestamp::new(ms.saturating_mul(1000)));
+        let mut events = Vec::with_capacity(items.len());
+        for item in items {
+            if item.s.trim().is_empty() {
+                warn!("dropping Bybit liquidation with empty symbol");
+                continue;
+            }
+            let price = parse_decimal_field("liquidation price", &item.p)?;
+            let quantity = parse_decimal_field("liquidation volume", &item.v)?;
+            if price <= Decimal::ZERO || quantity <= Decimal::ZERO {
+                warn!(
+                    symbol = %item.s,
+                    price = %price,
+                    quantity = %quantity,
+                    "dropping dirty Bybit liquidation print"
+                );
+                continue;
+            }
+            let raw_side = if item.side.eq_ignore_ascii_case("Buy") {
+                hft_core::Side::Buy
+            } else if item.side.eq_ignore_ascii_case("Sell") {
+                hft_core::Side::Sell
+            } else {
+                warn!(
+                    symbol = %item.s,
+                    side = %item.side,
+                    "dropping Bybit liquidation with unknown side"
+                );
+                continue;
+            };
+            // Bybit V5 `allLiquidation`: `S == "Buy"` indicates a LONG position was liquidated
+            // (downward forced-sell cascade pressure).
+            let is_long_liquidation = raw_side == hft_core::Side::Buy;
+            let event_ms = if item.timestamp > 0 {
+                Some(item.timestamp)
+            } else {
+                message.ts
+            };
+            let event_us = event_ms.map(|ms| ms.saturating_mul(1000));
+            events.push(MarketEvent::Liquidation(ports::LiquidationEvent {
+                symbol: Symbol::from(item.s),
+                timestamp: event_us.or(fallback_ts_us).unwrap_or(0),
+                price: Price(price),
+                quantity: Quantity(quantity),
+                raw_side,
+                is_long_liquidation,
+                source_venue: Some(venue_id),
+                timestamps: MarketDataTimestamps {
+                    exchange_event: event_us.map(ExchangeEventTimestamp::new),
+                    exchange_trade: (item.timestamp > 0)
+                        .then(|| ExchangeTradeTimestamp::new(item.timestamp.saturating_mul(1000))),
+                    exchange_publish,
+                    local_receive: None,
+                },
+            }));
+        }
+        Ok(events)
     } else if let Some(rest) = topic.strip_prefix("kline.") {
         let symbol_name = rest
             .split_once('.')
@@ -993,6 +1064,7 @@ pub struct BybitMarketStream {
     rest_url: Option<String>,
     depth_levels: usize,
     subscribe_kline_1m: bool,
+    subscribe_liquidations: bool,
     warmup_kline_1m_bars: usize,
     connected: Arc<AtomicBool>,
     last_heartbeat: Arc<AtomicU64>,
@@ -1015,6 +1087,7 @@ impl BybitMarketStream {
                 .and_then(|value| value.parse().ok())
                 .unwrap_or(50),
             subscribe_kline_1m: false,
+            subscribe_liquidations: false,
             warmup_kline_1m_bars: 0,
             connected: Arc::new(AtomicBool::new(false)),
             last_heartbeat: Arc::new(AtomicU64::new(0)),
@@ -1048,6 +1121,11 @@ impl BybitMarketStream {
 
     pub fn with_kline_1m(mut self, enabled: bool) -> Self {
         self.subscribe_kline_1m = enabled;
+        self
+    }
+
+    pub fn with_liquidations(mut self, enabled: bool) -> Self {
+        self.subscribe_liquidations = enabled;
         self
     }
 
@@ -1100,6 +1178,12 @@ impl MarketStream for BybitMarketStream {
         let max_subscription_args = category.max_subscription_args();
         let levels = self.depth_levels;
         let subscribe_kline_1m = self.subscribe_kline_1m;
+        if self.subscribe_liquidations && !matches!(category, BybitCategory::Linear) {
+            return Err(HftError::Config(
+                "Bybit allLiquidation stream requires BybitCategory::Linear".to_string(),
+            ));
+        }
+        let subscribe_liquidations = self.subscribe_liquidations;
         let warmup_kline_1m_bars = self.warmup_kline_1m_bars;
         if !matches!(levels, 1 | 50 | 200 | 1000) {
             return Err(HftError::Config(format!(
@@ -1183,6 +1267,7 @@ impl MarketStream for BybitMarketStream {
                             &symbols,
                             levels,
                             subscribe_kline_1m,
+                            subscribe_liquidations,
                             max_subscription_args,
                         );
                         let mut subscribe_error = None;
@@ -2182,6 +2267,7 @@ mod tests {
             &symbols,
             1,
             true,
+            false,
             BybitCategory::Linear.max_subscription_args(),
         );
         assert_eq!(chunks.len(), 11);
@@ -2204,6 +2290,59 @@ mod tests {
             .iter()
             .flatten()
             .any(|arg| arg == "publicTrade.SYM0USDT"));
+        assert!(chunks
+            .iter()
+            .flatten()
+            .all(|arg| !arg.starts_with("allLiquidation.")));
+    }
+
+    #[test]
+    fn all_liquidation_ws_normalizes_bybit_side_inversion_and_chunks() {
+        let mut last_update_ids = HashMap::new();
+        let mut raw_long = br#"{"topic":"allLiquidation.XPLUSDT","type":"snapshot","ts":1797192274662,"data":[{"T":1797192274549,"s":"XPLUSDT","S":"Buy","v":"181596","p":"0.02627"}]}"#.to_vec();
+        let long_events = parse_received_ws_frame(
+            &mut raw_long,
+            &mut last_update_ids,
+            false,
+            VenueId::BYBIT_LINEAR,
+            Some(1_797_192_274_666_000),
+        )
+        .unwrap();
+        assert_eq!(long_events.len(), 1);
+        let MarketEvent::Liquidation(long_liq) = &long_events[0] else {
+            panic!("expected MarketEvent::Liquidation");
+        };
+        assert_eq!(long_liq.symbol.as_str(), "XPLUSDT");
+        assert_eq!(long_liq.raw_side, hft_core::Side::Buy);
+        assert!(long_liq.is_long_liquidation);
+        assert_eq!(long_liq.source_venue, Some(VenueId::BYBIT_LINEAR));
+        assert_eq!(long_liq.timestamp, 1_797_192_274_549_000);
+        assert_eq!(
+            long_liq.timestamps.local_receive.map(|t| t.as_micros()),
+            Some(1_797_192_274_666_000)
+        );
+
+        let mut raw_short = br#"{"topic":"allLiquidation.XPLUSDT","type":"snapshot","ts":1797192166662,"data":[{"T":1797192166319,"s":"XPLUSDT","S":"Sell","v":"88740","p":"0.02694"}]}"#.to_vec();
+        let short_events = parse_received_ws_frame(
+            &mut raw_short,
+            &mut last_update_ids,
+            false,
+            VenueId::BYBIT_LINEAR,
+            Some(1_797_192_166_666_000),
+        )
+        .unwrap();
+        assert_eq!(short_events.len(), 1);
+        let MarketEvent::Liquidation(short_liq) = &short_events[0] else {
+            panic!("expected MarketEvent::Liquidation");
+        };
+        assert_eq!(short_liq.raw_side, hft_core::Side::Sell);
+        assert!(!short_liq.is_long_liquidation);
+
+        let chunks = build_subscribe_chunks(&[Symbol::new("BTCUSDT")], 1, true, true, 10);
+        assert!(chunks
+            .iter()
+            .flatten()
+            .any(|arg| arg == "allLiquidation.BTCUSDT"));
     }
 
     #[test]

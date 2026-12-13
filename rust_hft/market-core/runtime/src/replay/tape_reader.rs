@@ -9,8 +9,8 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Cursor};
 use std::path::Path;
 
-use adapter_binance_data::BinanceWireDecoder;
-use adapter_bybit_data::BybitWireDecoder;
+use adapter_binance_data::{parse_binance_ws_frame_with_recv_ts, BinanceWireDecoder};
+use adapter_bybit_data::{parse_bybit_ws_message_with_recv_ts, BybitWireDecoder};
 use flate2::read::GzDecoder;
 use hft_core::{HftError, HftResult, Symbol, Timestamp, VenueId, VenueSymbol};
 use ports::MarketEvent;
@@ -92,10 +92,18 @@ pub fn load_wire_tape_from_bytes(
         Box::new(BufReader::new(Cursor::new(raw_bytes)))
     };
 
+    let bybit_venue = match venue {
+        VenueId::BYBIT | VenueId::BYBIT_LINEAR => venue,
+        _ => VenueId::BYBIT_LINEAR,
+    };
+    let binance_venue = match venue {
+        VenueId::BINANCE | VenueId::BINANCE_FUTURES => venue,
+        _ => VenueId::BINANCE_FUTURES,
+    };
     let mut decode_state = WireDecodeState {
         venue,
-        bybit: BybitWireDecoder::new(venue),
-        binance: BinanceWireDecoder::new(venue),
+        bybit: BybitWireDecoder::new(bybit_venue),
+        binance: BinanceWireDecoder::new(binance_venue),
         stats: TapeLoadStats::default(),
     };
     let mut per_symbol_last_ts: HashMap<VenueSymbol, Timestamp> = HashMap::new();
@@ -218,6 +226,37 @@ impl WireDecodeState {
                     }
                 }
                 Ok(events)
+            }
+            "bybit_liquidations" => {
+                // `allLiquidation.<SYM>` is linear-perpetual only and carries no L2 sequence state.
+                let mut empty_seq = HashMap::new();
+                parse_bybit_ws_message_with_recv_ts(
+                    payload_bytes,
+                    &mut empty_seq,
+                    false,
+                    VenueId::BYBIT_LINEAR,
+                    recv_ts_us,
+                )
+                .map_err(|err| {
+                    HftError::Parse(format!(
+                        "Bybit decode failed for stream {stream} at line {line_no}: {err}"
+                    ))
+                })
+            }
+            "binance_liquidations" => {
+                // `!forceOrder@arr` is USD-M Futures only; always stamp `BINANCE_FUTURES` so
+                // cross-venue replay tapes bound to Bybit preserve Binance side conventions.
+                match parse_binance_ws_frame_with_recv_ts(
+                    payload_bytes,
+                    VenueId::BINANCE_FUTURES,
+                    recv_ts_us,
+                ) {
+                    Ok(Some(event)) => Ok(vec![event]),
+                    Ok(None) => Ok(Vec::new()),
+                    Err(err) => Err(HftError::Parse(format!(
+                        "Binance decode failed for stream {stream} at line {line_no}: {err}"
+                    ))),
+                }
             }
             "binance_depth20" | "binance_depth" | "binance_bookticker" | "binance_aggtrade"
             | "binance_trade" => match self.binance.decode_frame(payload_bytes, recv_ts_us) {
@@ -355,6 +394,7 @@ fn event_symbol(event: &MarketEvent) -> Option<&Symbol> {
         MarketEvent::Quote(q) => Some(&q.symbol),
         MarketEvent::Trade(t) => Some(&t.symbol),
         MarketEvent::Bar(b) => Some(&b.symbol),
+        MarketEvent::Liquidation(l) => Some(&l.symbol),
         MarketEvent::Disconnect { symbol, .. } => symbol.as_ref(),
         _ => None,
     }
@@ -367,6 +407,7 @@ fn event_venue(event: &MarketEvent) -> Option<VenueId> {
         MarketEvent::Quote(q) => q.source_venue,
         MarketEvent::Trade(t) => t.source_venue,
         MarketEvent::Bar(b) => b.source_venue,
+        MarketEvent::Liquidation(l) => l.source_venue,
         MarketEvent::Disconnect { source_venue, .. } => *source_venue,
         _ => None,
     }

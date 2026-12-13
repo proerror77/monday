@@ -79,7 +79,7 @@ impl Engine {
                 MarketEvent::Trade(t) => t.source_venue,
                 MarketEvent::Bar(b) => b.source_venue,
                 MarketEvent::Disconnect { source_venue, .. } => *source_venue,
-                MarketEvent::Arbitrage(_) => None,
+                MarketEvent::Liquidation(_) | MarketEvent::Arbitrage(_) => None,
             };
 
             let ledger: &dyn ports::LedgerReadView = &self.account_ledger;

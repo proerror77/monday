@@ -81,6 +81,7 @@ pub struct BinanceWebSocket {
     depth_enabled: bool,
     book_ticker_enabled: bool,
     subscribe_kline_1m: Option<bool>,
+    subscribe_liquidations: Option<bool>,
 }
 
 impl Default for BinanceWebSocket {
@@ -113,6 +114,7 @@ impl BinanceWebSocket {
             depth_enabled: true,
             book_ticker_enabled: true,
             subscribe_kline_1m: None,
+            subscribe_liquidations: None,
         }
     }
 
@@ -184,6 +186,18 @@ impl BinanceWebSocket {
 
     pub(crate) const fn with_optional_kline_1m(mut self, enabled: Option<bool>) -> Self {
         self.subscribe_kline_1m = enabled;
+        self
+    }
+
+    /// Enable or disable market-wide USD-M `!forceOrder@arr` liquidation notifications.
+    #[must_use]
+    pub const fn with_liquidations(mut self, enabled: bool) -> Self {
+        self.subscribe_liquidations = Some(enabled);
+        self
+    }
+
+    pub(crate) const fn with_optional_liquidations(mut self, enabled: Option<bool>) -> Self {
+        self.subscribe_liquidations = enabled;
         self
     }
 
@@ -327,6 +341,7 @@ impl BinanceWebSocket {
                 .map(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
                 .unwrap_or(false)
         });
+        let sub_liquidations = self.subscribe_liquidations.unwrap_or(false);
         let all_book_ticker = !l1_book_ticker_only
             && (matches!(
                 std::env::var("COLLECTOR_ALL_BOOK_TICKER")
@@ -352,6 +367,12 @@ impl BinanceWebSocket {
             if sub_kline {
                 return Err(HftError::Config(
                     "Binance SBE stream_1_0 does not expose @kline_1m; use JSON for klines"
+                        .to_string(),
+                ));
+            }
+            if sub_liquidations {
+                return Err(HftError::Config(
+                    "Binance SBE stream_1_0 does not expose !forceOrder@arr; use USD-M JSON for liquidations"
                         .to_string(),
                 ));
             }
@@ -432,6 +453,17 @@ impl BinanceWebSocket {
         // 全市場最優買賣（可選）：!bookTicker（獨立連線在 adapter 中處理）
         if self.book_ticker_enabled && all_book_ticker {
             streams.push("!bookTicker".to_string());
+        }
+
+        // USD-M 全市場強平流（可選、純觀測）：!forceOrder@arr
+        if sub_liquidations {
+            if !self.usdm {
+                return Err(HftError::Config(
+                    "Binance !forceOrder@arr liquidations require USD-M Futures (usdm=true)"
+                        .to_string(),
+                ));
+            }
+            streams.push("!forceOrder@arr".to_string());
         }
 
         Ok(streams)
@@ -637,5 +669,22 @@ mod tests {
                 "btcusdt@bookTicker".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn usdm_opt_in_liquidations_subscribes_force_order_and_rejects_spot_or_sbe() {
+        let ws = BinanceWebSocket::new()
+            .with_usdm()
+            .with_depth_levels(Some(1))
+            .with_liquidations(true);
+        let streams = ws.build_stream_names(&[Symbol::new("BTCUSDT")]).unwrap();
+        assert!(streams.contains(&"!forceOrder@arr".to_string()));
+
+        let spot_err = BinanceWebSocket::new()
+            .with_depth_levels(Some(1))
+            .with_liquidations(true)
+            .build_stream_names(&[Symbol::new("BTCUSDT")])
+            .expect_err("spot liquidations must fail closed");
+        assert!(matches!(spot_err, HftError::Config(_)));
     }
 }

@@ -261,6 +261,104 @@ impl MessageConverter {
         })
     }
 
+    /// Convert Binance USD-M `!forceOrder@arr` / `<symbol>@forceOrder` forced liquidation events.
+    ///
+    /// Returns `Ok(None)` for dirty zero/negative prints or unrecognized sides so shadow
+    /// observers never ingest malformed rows. Uses `ap` (average fill price) when positive,
+    /// falling back to `p` (limit price).
+    pub fn convert_force_order_event_with_fallback(
+        event: ForceOrderEvent,
+        source_venue: VenueId,
+        fallback_ts_us: Option<Timestamp>,
+    ) -> HftResult<Option<LiquidationEvent>> {
+        if !event.event_type.eq_ignore_ascii_case("forceOrder") {
+            return Err(HftError::Parse(
+                "Binance forceOrder has the wrong event type".to_string(),
+            ));
+        }
+        if event.order.symbol.trim().is_empty() {
+            return Err(HftError::Parse(
+                "Binance forceOrder symbol is empty".to_string(),
+            ));
+        }
+        let price = match event
+            .order
+            .average_price
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(ap_str) => {
+                let ap = Self::parse_price(ap_str)?;
+                if ap > Price::zero() {
+                    ap
+                } else {
+                    Self::parse_price(&event.order.price)?
+                }
+            }
+            None => Self::parse_price(&event.order.price)?,
+        };
+        let quantity = Self::parse_quantity(&event.order.quantity)?;
+        if price <= Price::zero() || quantity <= Quantity::zero() {
+            warn!(
+                symbol = %event.order.symbol,
+                price = %price,
+                quantity = %quantity,
+                "dropping dirty Binance forceOrder liquidation print"
+            );
+            return Ok(None);
+        }
+        let raw_side = if event.order.side.eq_ignore_ascii_case("SELL") {
+            Side::Sell
+        } else if event.order.side.eq_ignore_ascii_case("BUY") {
+            Side::Buy
+        } else {
+            warn!(
+                symbol = %event.order.symbol,
+                side = %event.order.side,
+                "dropping Binance forceOrder with unknown side"
+            );
+            return Ok(None);
+        };
+        // Binance USD-M `forceOrder`: `S == "SELL"` indicates a LONG position was forcibly
+        // liquidated via a forced sell order.
+        let is_long_liquidation = raw_side == Side::Sell;
+        let exchange_publish = event
+            .event_time
+            .map(|ms| Self::millis_to_micros(ms, "E"))
+            .transpose()?
+            .map(ExchangeEventTimestamp::new);
+        let exchange_trade = event
+            .order
+            .trade_time
+            .map(|ms| Self::millis_to_micros(ms, "T"))
+            .transpose()?
+            .map(ExchangeTradeTimestamp::new);
+        let exchange_event = exchange_trade
+            .map(|t| ExchangeEventTimestamp::new(t.as_micros()))
+            .or(exchange_publish);
+        let timestamp = exchange_event
+            .map(ExchangeEventTimestamp::as_micros)
+            .or(fallback_ts_us)
+            .unwrap_or_else(now_micros);
+
+        Ok(Some(LiquidationEvent {
+            symbol: Symbol::from(event.order.symbol),
+            timestamp,
+            price,
+            quantity,
+            raw_side,
+            is_long_liquidation,
+            source_venue: Some(source_venue),
+            timestamps: MarketDataTimestamps {
+                exchange_event,
+                exchange_trade,
+                exchange_publish,
+                local_receive: None,
+            },
+        }))
+    }
+
     /// 轉換價格檔位數組
     fn convert_price_levels(levels: &[[String; 2]]) -> HftResult<Vec<BookLevel>> {
         let mut result = Vec::with_capacity(levels.len());
@@ -496,6 +594,14 @@ impl MessageConverter {
         } else if stream.contains("@kline") {
             let kline = Self::parse_value::<KlineEvent>(data.clone())?;
             return Ok(Self::convert_kline_event(kline, source_venue)?.map(MarketEvent::Bar));
+        } else if stream == "!forceOrder@arr" || stream.contains("@forceOrder") {
+            let force_order = Self::parse_value::<ForceOrderEvent>(data.clone())?;
+            return Self::convert_force_order_event_with_fallback(
+                force_order,
+                source_venue,
+                fallback_ts_us,
+            )
+            .map(|opt| opt.map(MarketEvent::Liquidation));
         }
 
         warn!("未知的流類型: {}", stream);
@@ -548,6 +654,18 @@ impl MessageConverter {
         // 嘗試解析為 K 線事件
         if let Ok(kline) = Self::parse_json::<KlineEvent>(text) {
             return Ok(Self::convert_kline_event(kline, source_venue)?.map(MarketEvent::Bar));
+        }
+
+        // 嘗試解析為 USD-M 強平事件
+        if let Ok(force_order) = Self::parse_json::<ForceOrderEvent>(text) {
+            if force_order.event_type.eq_ignore_ascii_case("forceOrder") {
+                return Self::convert_force_order_event_with_fallback(
+                    force_order,
+                    source_venue,
+                    None,
+                )
+                .map(|opt| opt.map(MarketEvent::Liquidation));
+            }
         }
 
         // 如果都無法解析，返回 None
@@ -1116,5 +1234,52 @@ mod tests {
             asks: vec![["100.0".to_string(), "-0.5".to_string()]],
         };
         assert!(MessageConverter::convert_depth_update(neg_qty, SPOT_VENUE).is_err());
+    }
+
+    #[test]
+    fn force_order_ws_normalizes_long_and_short_liquidations_with_ap_fallback() {
+        // Real GCS `!forceOrder@arr` schema: BUY = short liquidated; SELL = long liquidated.
+        let short_msg = r#"{"stream":"!forceOrder@arr","data":{"e":"forceOrder","E":1797192003759,"o":{"s":"1000000MOGUSDT","S":"BUY","o":"LIMIT","f":"IOC","q":"414.0","p":"0.0617100","ap":"0.0610477","X":"FILLED","l":"321.3","z":"414.0","T":1797192002205,"ps":"1000000MOGUSDT","st":1}}}"#;
+        let parsed_short =
+            MessageConverter::parse_stream_message(short_msg, VenueId::BINANCE_FUTURES)
+                .expect("short forceOrder should parse")
+                .expect("liquidation event expected");
+        let MarketEvent::Liquidation(short_liq) = parsed_short else {
+            panic!("expected MarketEvent::Liquidation");
+        };
+        assert_eq!(short_liq.symbol.as_str(), "1000000MOGUSDT");
+        assert_eq!(short_liq.raw_side, Side::Buy);
+        assert!(!short_liq.is_long_liquidation);
+        assert_eq!(short_liq.price.0, Decimal::from_str("0.0610477").unwrap());
+        assert_eq!(short_liq.quantity.0, Decimal::from_str("414.0").unwrap());
+        assert_eq!(short_liq.timestamp, 1_797_192_002_205_000);
+        assert_eq!(
+            short_liq.timestamps.exchange_publish.map(|t| t.as_micros()),
+            Some(1_797_192_003_759_000)
+        );
+        assert_eq!(short_liq.source_venue, Some(VenueId::BINANCE_FUTURES));
+
+        // SELL = long liquidated; zero `ap` falls back cleanly to `p`.
+        let mut long_bytes = br#"{"stream":"!forceOrder@arr","data":{"e":"forceOrder","E":1797192010500,"o":{"s":"BTCUSDT","S":"SELL","o":"LIMIT","f":"IOC","q":"10.5","p":"95000.0","ap":"0","X":"FILLED","l":"10.5","z":"10.5","T":1797192010100}}}"#.to_vec();
+        let parsed_long =
+            MessageConverter::parse_stream_message_bytes(&mut long_bytes, VenueId::BINANCE_FUTURES)
+                .expect("long forceOrder bytes should parse")
+                .expect("liquidation event expected");
+        let MarketEvent::Liquidation(long_liq) = parsed_long else {
+            panic!("expected MarketEvent::Liquidation");
+        };
+        assert_eq!(long_liq.symbol.as_str(), "BTCUSDT");
+        assert_eq!(long_liq.raw_side, Side::Sell);
+        assert!(long_liq.is_long_liquidation);
+        assert_eq!(long_liq.price.0, Decimal::from_str("95000.0").unwrap());
+        assert_eq!(long_liq.quantity.0, Decimal::from_str("10.5").unwrap());
+
+        // Dirty zero-qty liquidation drops cleanly as Ok(None).
+        let dirty_msg = r#"{"stream":"!forceOrder@arr","data":{"e":"forceOrder","E":1797192010500,"o":{"s":"BTCUSDT","S":"SELL","q":"0","p":"95000.0","ap":"95000.0","T":1797192010100}}}"#;
+        assert!(
+            MessageConverter::parse_stream_message(dirty_msg, VenueId::BINANCE_FUTURES)
+                .expect("dirty forceOrder drops cleanly")
+                .is_none()
+        );
     }
 }

@@ -239,6 +239,9 @@ impl<'de> Deserialize<'de> for BybitFastEnvelope<'de> {
                                 let parsed: Option<Vec<FastKlineWsEntry<'de>>> =
                                     map.next_value()?;
                                 data = parsed.map(FastBybitData::Klines);
+                            } else if topic_str.starts_with("allLiquidation.") {
+                                let _: IgnoredAny = map.next_value()?;
+                                data = Some(FastBybitData::NeedsFallback);
                             } else {
                                 let _: IgnoredAny = map.next_value()?;
                                 data = Some(FastBybitData::Ignored);

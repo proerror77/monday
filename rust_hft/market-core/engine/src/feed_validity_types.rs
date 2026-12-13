@@ -98,7 +98,10 @@ pub(crate) fn event_exchange_us(event: &MarketEvent) -> Option<Timestamp> {
         MarketEvent::Update(u) => (u.timestamps.exchange_event, u.timestamp),
         MarketEvent::Quote(q) => (q.timestamps.exchange_event, q.timestamp),
         MarketEvent::Trade(t) => (t.timestamps.exchange_event, 0),
-        MarketEvent::Bar(_) | MarketEvent::Arbitrage(_) | MarketEvent::Disconnect { .. } => {
+        MarketEvent::Bar(_)
+        | MarketEvent::Liquidation(_)
+        | MarketEvent::Arbitrage(_)
+        | MarketEvent::Disconnect { .. } => {
             return None;
         }
     };
@@ -115,7 +118,9 @@ pub(crate) fn market_event_key(event: &MarketEvent) -> Option<VenueSymbol> {
         MarketEvent::Quote(q) => (q.source_venue?, &q.symbol),
         MarketEvent::Trade(t) => (t.source_venue?, &t.symbol),
         MarketEvent::Bar(b) => (b.source_venue?, &b.symbol),
-        MarketEvent::Arbitrage(_) | MarketEvent::Disconnect { .. } => return None,
+        MarketEvent::Liquidation(_)
+        | MarketEvent::Arbitrage(_)
+        | MarketEvent::Disconnect { .. } => return None,
     };
     Some(VenueSymbol::new(venue, sym.clone()))
 }
