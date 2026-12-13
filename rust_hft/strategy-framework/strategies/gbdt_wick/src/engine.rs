@@ -1,6 +1,9 @@
 use hft_model_runtime::gbdt::{EnsembleScoreV1, PreparedLightGbmEnsemble};
 
 use crate::config::{GbdtWickConfig, SymbolPrecision, EXPECTED_SYMBOL_COUNT, FEATURE_COUNT};
+use crate::dual_liq_shadow::{
+    DualLiqShadowSnapshot, DualLiqShadowTracker, LiquidationVenue, RawLiquidationSide,
+};
 use crate::features::{compute_features_and_breaker, CircuitBreakerSnapshot};
 use crate::quantize::{ceil_to_tick, quantize_entry_bid, quantize_ioc_sell_limit_px};
 use crate::ring_buffer::MultiSymbolBarRing;
@@ -210,6 +213,8 @@ pub struct GbdtWickCore {
     daily_kill_halted: bool,
     emergency_max_dd_halted: bool,
     last_cb_snapshot: Option<CircuitBreakerSnapshot>,
+    dual_liq_shadow: DualLiqShadowTracker,
+    last_shadow_dual_liq: Option<DualLiqShadowSnapshot>,
     next_order_seq: u64,
     state_dirty: bool,
 }
@@ -279,6 +284,8 @@ impl GbdtWickCore {
             canceling_bids: vec![Vec::new(); n],
             open_positions: vec![None; n],
             last_cb_snapshot: None,
+            dual_liq_shadow: DualLiqShadowTracker::default(),
+            last_shadow_dual_liq: None,
             next_order_seq: 1,
             state_dirty: false,
         })
@@ -322,6 +329,32 @@ impl GbdtWickCore {
 
     pub fn last_cb_snapshot(&self) -> Option<CircuitBreakerSnapshot> {
         self.last_cb_snapshot
+    }
+
+    pub fn last_shadow_dual_liq_snapshot(&self) -> Option<DualLiqShadowSnapshot> {
+        self.last_shadow_dual_liq
+    }
+
+    pub fn shadow_dual_liq_snapshot(&self, now_ms: i64) -> DualLiqShadowSnapshot {
+        self.dual_liq_shadow.snapshot(now_ms)
+    }
+
+    pub fn shadow_symbol_would_suppress(&self, sym_idx: usize, now_ms: i64) -> bool {
+        self.dual_liq_shadow.symbol_would_suppress(sym_idx, now_ms)
+    }
+
+    /// Record a raw venue liquidation event into the shadow-only dual-venue long-liquidation
+    /// observer. Strictly observational: never alters quotes, orders, CB cooldowns, or persisted state.
+    pub fn on_liquidation_event(
+        &mut self,
+        sym_idx: Option<usize>,
+        venue: LiquidationVenue,
+        raw_side: RawLiquidationSide,
+        notional_usd: f64,
+        ts_ms: i64,
+    ) -> bool {
+        self.dual_liq_shadow
+            .record_liquidation(sym_idx, venue, raw_side, notional_usd, ts_ms)
     }
 
     pub fn open_position_count(&self) -> usize {
@@ -414,6 +447,12 @@ impl GbdtWickCore {
         };
 
         self.last_cb_snapshot = Some(cb_snap);
+        let shadow_snap = self.dual_liq_shadow.evaluate_minute_close(
+            bar_close_ms,
+            self.config.cb_cooldown_ms,
+            cb_snap.triggered,
+        );
+        self.last_shadow_dual_liq = Some(shadow_snap);
         if cb_snap.triggered {
             let next_until = bar_close_ms + self.config.cb_cooldown_ms;
             if next_until > self.cb_blocked_until_ms {
@@ -2713,5 +2752,71 @@ mod tests {
         let before_canceling = core.canceling_bid_count();
         core.on_order_canceled(2, &bid2_id, t0 + 1_750);
         assert_eq!(core.canceling_bid_count(), before_canceling - 1);
+    }
+
+    #[test]
+    fn dual_liq_shadow_observer_never_alters_live_actions_or_cb_state() {
+        let t0 = 1_765_152_000_000;
+        let cfg = GbdtWickConfig::strategy_b_v2_default(test_precisions(), 1000.0);
+        let mut baseline =
+            GbdtWickCore::new(cfg.clone(), test_ensemble(2.0), t0, None).expect("baseline core");
+        let mut shadowed =
+            GbdtWickCore::new(cfg, test_ensemble(2.0), t0, None).expect("shadowed core");
+        warm_up_core(&mut baseline, t0);
+        warm_up_core(&mut shadowed, t0);
+
+        // Inject massive aligned dual-venue long-liquidation cascade ($50M across Binance SELL + Bybit Buy)
+        // plus non-long liquidations that must be ignored.
+        assert!(shadowed.on_liquidation_event(
+            Some(0),
+            LiquidationVenue::BinanceUsdm,
+            RawLiquidationSide::Sell,
+            30_000_000.0,
+            t0 - 15_000
+        ));
+        assert!(shadowed.on_liquidation_event(
+            Some(1),
+            LiquidationVenue::BybitLinear,
+            RawLiquidationSide::Buy,
+            20_000_000.0,
+            t0 - 5_000
+        ));
+        assert!(!shadowed.on_liquidation_event(
+            Some(2),
+            LiquidationVenue::BybitLinear,
+            RawLiquidationSide::Sell,
+            99_000_000.0,
+            t0 - 2_000
+        ));
+
+        let base_actions = baseline.on_minute_close(t0, t0 + 100).expect("baseline");
+        let shad_actions = shadowed.on_minute_close(t0, t0 + 100).expect("shadowed");
+
+        // Strict zero-behavioral-change invariance across orders, CB state, and persisted state.
+        assert_eq!(base_actions, shad_actions);
+        assert!(!base_actions.is_empty());
+        assert_eq!(
+            baseline.cb_blocked_until_ms(),
+            shadowed.cb_blocked_until_ms()
+        );
+        assert_eq!(baseline.armed_bid_count(), shadowed.armed_bid_count());
+        assert_eq!(baseline.persisted_state(), shadowed.persisted_state());
+        assert_eq!(baseline.state_dirty(), shadowed.state_dirty());
+
+        // Meanwhile, shadow telemetry accurately records the $50M cascade and lead over native CB.
+        let snap = shadowed
+            .last_shadow_dual_liq_snapshot()
+            .expect("shadow snapshot populated on minute close");
+        assert!((snap.market_long_liq_60s_usd - 50_000_000.0).abs() < 1e-6);
+        assert!(snap.cond_dual_liq_60s);
+        assert!(snap.shadow_would_block);
+        assert!(!snap.native_cb_triggered);
+        assert!(snap.shadow_led_native_cb);
+        assert_eq!(snap.suppressed_symbol_count, 2);
+        assert_eq!(snap.shadow_lead_count, 1);
+        assert_eq!(snap.ignored_non_long_events, 1);
+        assert!(shadowed.shadow_symbol_would_suppress(0, t0));
+        assert!(shadowed.shadow_symbol_would_suppress(1, t0));
+        assert!(!shadowed.shadow_symbol_would_suppress(2, t0));
     }
 }

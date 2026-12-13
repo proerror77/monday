@@ -14,7 +14,7 @@ use ports::{
 };
 use rust_decimal::prelude::FromPrimitive;
 use rust_decimal::Decimal;
-use tracing::{error, warn};
+use tracing::{error, info, warn};
 
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0100_0000_01b3;
@@ -97,6 +97,7 @@ impl SymbolDecimalSteps {
 }
 
 use crate::config::GbdtWickConfig;
+use crate::dual_liq_shadow::{DualLiqShadowSnapshot, LiquidationVenue, RawLiquidationSide};
 use crate::engine::{GbdtWickCore, WickAction};
 use crate::ring_buffer::{OhlcvBar, MINUTE_MS};
 use crate::state::StrategyBV2PersistedState;
@@ -330,6 +331,25 @@ impl GbdtWickStrategy {
 
     pub fn core_mut(&mut self) -> &mut GbdtWickCore {
         &mut self.core
+    }
+
+    /// Record a raw venue liquidation event into the shadow-only dual-venue long-liquidation
+    /// observer. Symbols outside the 36-symbol universe still contribute to the market-wide total.
+    pub fn on_liquidation_event(
+        &mut self,
+        symbol: &str,
+        venue: LiquidationVenue,
+        raw_side: RawLiquidationSide,
+        notional_usd: f64,
+        ts_ms: i64,
+    ) -> bool {
+        let sym_idx = self.symbol_lookup.get(symbol);
+        self.core
+            .on_liquidation_event(sym_idx, venue, raw_side, notional_usd, ts_ms)
+    }
+
+    pub fn last_shadow_dual_liq_snapshot(&self) -> Option<DualLiqShadowSnapshot> {
+        self.core.last_shadow_dual_liq_snapshot()
     }
 
     #[cfg(test)]
@@ -861,12 +881,31 @@ impl GbdtWickStrategy {
                                         .max(self.last_known_now_ms);
                                     self.advance_clock_ms(now_ms);
                                     match self.core.on_minute_close(committed_close_ms, now_ms) {
-                                        Ok(actions) => self.translate_actions(
-                                            actions,
-                                            &mut emitted,
-                                            ledger,
-                                            Some(account),
-                                        ),
+                                        Ok(actions) => {
+                                            if let Some(shadow) =
+                                                self.core.last_shadow_dual_liq_snapshot()
+                                            {
+                                                if shadow.cond_dual_liq_60s {
+                                                    info!(
+                                                        strategy = %self.name,
+                                                        bar_close_ms = committed_close_ms,
+                                                        market_long_liq_60s_usd = shadow.market_long_liq_60s_usd,
+                                                        max_symbol_long_liq_60s_usd = shadow.max_symbol_long_liq_60s_usd,
+                                                        suppressed_symbol_count = shadow.suppressed_symbol_count,
+                                                        native_cb_triggered = shadow.native_cb_triggered,
+                                                        shadow_led_native_cb = shadow.shadow_led_native_cb,
+                                                        shadow_lead_count = shadow.shadow_lead_count,
+                                                        "shadow dual-venue long-liquidation CB condition active (observational only; zero order impact)"
+                                                    );
+                                                }
+                                            }
+                                            self.translate_actions(
+                                                actions,
+                                                &mut emitted,
+                                                ledger,
+                                                Some(account),
+                                            );
+                                        }
                                         Err(err) => {
                                             error!(strategy = %self.name, error = %err, "on_minute_close failed");
                                         }
