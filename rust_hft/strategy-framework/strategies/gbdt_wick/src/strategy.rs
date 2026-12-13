@@ -868,15 +868,16 @@ impl GbdtWickStrategy {
                 let notional_usd = decimal_to_f64_fast(liq.price.0)
                     .zip(decimal_to_f64_fast(liq.quantity.0))
                     .map_or(0.0, |(px, qty)| px * qty);
-                // PIT availability timestamp: use `max(exchange_publish, timestamp)` so delayed
-                // Binance `!forceOrder@arr` publishes (`E` up to ~1.5s after `o.T`) cannot sneak
-                // ahead of a minute close during grace-flush replay.
+                // PIT availability timestamp: take `max(exchange_publish, timestamp, local_receive)`
+                // so neither exchange publish throttle lag (`E > bar_close`) nor network receive
+                // delay across the minute close (`local_receive > bar_close` during grace flush)
+                // can leak future observations into a closed minute's shadow snapshot.
                 let pit_ts_us = liq
                     .timestamps
                     .exchange_publish
                     .map(|ts| ts.as_micros())
                     .max((liq.timestamp > 0).then_some(liq.timestamp))
-                    .or_else(|| liq.timestamps.local_receive.map(|ts| ts.as_micros()))
+                    .max(liq.timestamps.local_receive.map(|ts| ts.as_micros()))
                     .unwrap_or(0);
                 if pit_ts_us > 0 {
                     let ts_ms = (pit_ts_us / 1_000) as i64;
@@ -3279,6 +3280,34 @@ mod tests {
             .on_market_event_with_context(&delayed_publish, &ledger.context())
             .is_empty());
 
+        // 6. PIT receive-time guard: published 100ms BEFORE `live_close_ms`, but received over
+        //    the network 250ms AFTER `live_close_ms` (during grace window). Must NOT leak into
+        //    the `live_close_ms` shadow snapshot.
+        let delayed_receive = MarketEvent::Liquidation(ports::LiquidationEvent {
+            symbol: Symbol::new("ETHUSDT"),
+            timestamp: ((live_close_ms - 200) as u64) * 1_000,
+            price: Price(Decimal::from(5_000)),
+            quantity: Quantity(Decimal::from(1_000)),
+            raw_side: Side::Buy,
+            is_long_liquidation: true,
+            source_venue: Some(VenueId::BYBIT_LINEAR),
+            timestamps: hft_core::MarketDataTimestamps {
+                exchange_event: Some(hft_core::ExchangeEventTimestamp::new(
+                    ((live_close_ms - 200) as u64) * 1_000,
+                )),
+                exchange_trade: None,
+                exchange_publish: Some(hft_core::ExchangeEventTimestamp::new(
+                    ((live_close_ms - 100) as u64) * 1_000,
+                )),
+                local_receive: Some(hft_core::LocalReceiveTimestamp::new(
+                    ((live_close_ms + 250) as u64) * 1_000,
+                )),
+            },
+        });
+        assert!(with_liq
+            .on_market_event_with_context(&delayed_receive, &ledger.context())
+            .is_empty());
+
         // Cross-venue liquidations must never advance strategy clock.
         assert_eq!(with_liq.last_known_now_ms, clock_before);
 
@@ -3317,5 +3346,20 @@ mod tests {
         assert!(!snap.native_cb_active);
         assert!(snap.shadow_led_native_cb);
         assert_eq!(snap.shadow_lead_count, 1);
+
+        // Both cross-close delayed events (`$9.0M` publish-lag + `$5.0M` receive-lag) belong to
+        // the following minute's 60s window and must appear cleanly on the next minute close.
+        let next_open_ms = live_open_ms + MINUTE_MS;
+        let next_close_ms = next_open_ms + MINUTE_MS;
+        for sym in ESTABLISHED_ALL_36 {
+            let bar = make_bar(sym, next_open_ms, Some(next_close_ms + 500));
+            let _ = with_liq.on_market_event_with_context(&bar, &ledger.context());
+        }
+        let next_snap = with_liq
+            .last_shadow_dual_liq_snapshot()
+            .expect("next minute shadow snapshot should be populated");
+        assert!((next_snap.market_long_liq_60s_usd - 14_000_000.0).abs() < 1e-6);
+        assert!((next_snap.max_symbol_long_liq_60s_usd - 9_000_000.0).abs() < 1e-6);
+        assert!(next_snap.cond_dual_liq_60s);
     }
 }
