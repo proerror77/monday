@@ -42,6 +42,89 @@ pub(crate) struct ObserveExternalOrderParams {
 }
 
 impl AccountLedger {
+    /// Zero-clone-envelope equivalent of `LedgerAction::SubmitOrder`, avoiding cloning
+    /// unused lifecycle/price-reference metadata when callers retain ownership of `envelope`.
+    pub fn submit_order_ref(
+        &mut self,
+        envelope: &OrderIntentEnvelope,
+        strip_market_price: bool,
+        timestamp_us: Timestamp,
+    ) -> Result<LedgerTransition, LedgerError> {
+        let next_seq = self
+            .ledger_sequence
+            .checked_add(1)
+            .ok_or(LedgerError::SequenceOverflow)?;
+        let reservation =
+            LedgerReservation::from_envelope_with_options(envelope, strip_market_price)?;
+        self.validate_submit_scope(envelope)?;
+        if self.orders.contains_key(&envelope.client_order_id) {
+            return Err(LedgerError::DuplicateClientOrderId(
+                envelope.client_order_id.clone(),
+            ));
+        }
+        if envelope.lifecycle.reduce_only {
+            validate_reduce_only(
+                ReduceOnlyCheck {
+                    symbol: &envelope.intent.symbol,
+                    side: envelope.intent.side,
+                    requested_qty: envelope.intent.quantity.0,
+                    incoming_tif: envelope.intent.time_in_force,
+                    exclude_client_order_id: None,
+                },
+                &self.positions,
+                &self.orders,
+                &self.active_order_clients,
+            )?;
+        }
+
+        let client_order_id = envelope.client_order_id.clone();
+        let limit_price = if strip_market_price && envelope.intent.order_type == OrderType::Market {
+            None
+        } else {
+            envelope.intent.price
+        };
+        let order = LedgerOrder {
+            client_order_id: client_order_id.clone(),
+            order_id: None,
+            venue_order_id: None,
+            venue_order_history: Vec::new(),
+            strategy_id: envelope.intent.strategy_id.clone(),
+            account_id: envelope.account_id.clone(),
+            venue: envelope.intent.target_venue,
+            symbol: envelope.intent.symbol.clone(),
+            asset_class: envelope.intent.asset_class,
+            product_type: envelope.intent.product_type,
+            side: envelope.intent.side,
+            order_type: envelope.intent.order_type,
+            tif: envelope.intent.time_in_force,
+            reduce_only: envelope.lifecycle.reduce_only,
+            limit_price,
+            original_qty: envelope.intent.quantity,
+            filled_qty: Quantity::zero(),
+            remaining_qty: envelope.intent.quantity,
+            avg_fill_price: None,
+            state: LedgerOrderState::PendingNew,
+            revision: 0,
+            state_changed_at_us: timestamp_us,
+            rejection_reason: None,
+            reservation,
+            has_approved_reservation: true,
+            external_client_id_absent: false,
+            pending_fill_since_us: None,
+            pending_fill_timeout_flagged: false,
+        };
+
+        let pending_exposure = crate::view_builder::order_to_pending_exposure(&order);
+        self.orders.insert(client_order_id.clone(), order);
+        self.active_order_clients.insert(client_order_id.clone());
+        self.ledger_sequence = next_seq;
+        self.invalidate_view_after_submit(pending_exposure);
+        Ok(LedgerTransition::Committed {
+            sequence: self.ledger_sequence,
+            kind: LedgerTransitionKind::OrderSubmitted { client_order_id },
+        })
+    }
+
     pub(crate) fn apply_submit_order(
         &mut self,
         envelope: OrderIntentEnvelope,

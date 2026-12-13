@@ -1,15 +1,11 @@
-use crate::aggregation::MarketView;
 use crate::dataflow::EventConsumer;
 use crate::engine_markouts::{capture_markout_book_sample, MarkoutCaptureInputs};
 use crate::engine_order_lifecycle::{
     observe_aggregated_feed_event, AggregatedEventObservation, FeedCancelRequest,
 };
-use crate::{
-    Engine, EngineTickResult, LedgerAction, PendingMarketEvent, PendingStrategyInput, TradingMode,
-};
-use hft_core::{now_micros, HftError, HftResult, LatencyStage, Price, Symbol, VenueId};
+use crate::{Engine, EngineTickResult, PendingMarketEvent, PendingStrategyInput, TradingMode};
+use hft_core::{now_micros, HftError, HftResult, LatencyStage, Symbol};
 use ports::ExecutionEvent;
-use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tracing::{debug, error, info, trace, warn};
@@ -168,15 +164,16 @@ impl Engine {
                                     risk_manager.update_market_data_timestamp(sym, risk_ts_us);
                                 }
                             }
-                            let canonical_book = if canonical_l2 {
-                                key.as_ref().and_then(|key| {
-                                    self.aggregation_engine
-                                        .canonical_top_n(key)
-                                        .map(|snapshot| (key.venue, snapshot))
-                                })
-                            } else {
-                                None
-                            };
+                            let canonical_book =
+                                if canonical_l2 && self.strategy_clock_quantum_us.is_some() {
+                                    key.as_ref().and_then(|key| {
+                                        self.aggregation_engine
+                                            .canonical_top_n(key)
+                                            .map(|snapshot| (key.venue, snapshot))
+                                    })
+                                } else {
+                                    None
+                                };
                             let markout_sample = capture_markout_book_sample(
                                 &mut self.markout_tracker,
                                 MarkoutCaptureInputs {
@@ -399,37 +396,47 @@ impl Engine {
             return Ok(()); // 没有变化，跳过发布
         }
 
-        let market_view = self.aggregation_engine.build_market_view();
-
         // The ledger is symbol-keyed for mark-to-market. Refuse to choose one venue's price
         // when the same symbol is simultaneously present on multiple venues; updating the ledger
         // in that state would silently mix Spot and USD-M mark-to-market values.
-        let market_prices = if self.ledger_configured || !self.account_ledger.positions().is_empty()
-        {
-            match Self::portfolio_market_prices(&market_view) {
-                Ok(prices) => prices,
-                Err(error) => {
-                    self.stats.snapshot_publish_failed =
-                        self.stats.snapshot_publish_failed.saturating_add(1);
-                    self.telemetry
-                        .counters
-                        .snapshot_publish_failed
-                        .fetch_add(1, Ordering::Relaxed);
-                    self.set_trading_mode(TradingMode::Paused);
-                    return Err(error);
-                }
-            }
-        } else {
-            HashMap::new()
-        };
-        if !market_prices.is_empty() {
-            if let Err(error) = self.account_ledger.apply(LedgerAction::MarkPrices {
-                prices: market_prices,
-                timestamp_us: market_view.timestamp,
-            }) {
-                warn!(%error, "account ledger rejected mark-to-market price update");
+        let mut mark_prices = std::mem::take(&mut self.mark_prices_buf);
+        mark_prices.clear();
+        let should_mark_ledger =
+            self.ledger_configured || !self.account_ledger.positions().is_empty();
+        if should_mark_ledger {
+            if let Err(error) = self.aggregation_engine.collect_changed_mark_prices_into(
+                self.mark_prices_full_sync_needed,
+                &mut mark_prices,
+            ) {
+                mark_prices.clear();
+                self.mark_prices_buf = mark_prices;
+                self.stats.snapshot_publish_failed =
+                    self.stats.snapshot_publish_failed.saturating_add(1);
+                self.telemetry
+                    .counters
+                    .snapshot_publish_failed
+                    .fetch_add(1, Ordering::Relaxed);
+                self.set_trading_mode(TradingMode::Paused);
+                return Err(error);
             }
         }
+
+        let market_view = self.aggregation_engine.build_market_view();
+        if should_mark_ledger {
+            if mark_prices.is_empty() {
+                self.mark_prices_full_sync_needed = false;
+            } else if let Err(error) = self
+                .account_ledger
+                .apply_mark_prices_slice(&mark_prices, market_view.timestamp)
+            {
+                self.mark_prices_full_sync_needed = true;
+                warn!(%error, "account ledger rejected mark-to-market price update");
+            } else {
+                self.mark_prices_full_sync_needed = false;
+            }
+        }
+        mark_prices.clear();
+        self.mark_prices_buf = mark_prices;
 
         // 發佈快照
         self.market_snapshots.store(Arc::new(market_view));
@@ -452,42 +459,6 @@ impl Engine {
             result.snapshot_sequence, self.aggregation_engine.snapshot_version
         );
         Ok(())
-    }
-
-    pub(crate) fn portfolio_market_prices(
-        market_view: &MarketView,
-    ) -> HftResult<HashMap<Symbol, Price>> {
-        if market_view.orderbooks.is_empty() {
-            return Ok(HashMap::new());
-        }
-        if market_view.orderbooks.len() == 1 {
-            let mut market_prices = HashMap::with_capacity(1);
-            if let Some(venue_symbol) = market_view.orderbooks.keys().next() {
-                if let Some(mid_price) = market_view.get_mid_price_for_venue(venue_symbol) {
-                    market_prices.insert(venue_symbol.symbol.clone(), mid_price);
-                }
-            }
-            return Ok(market_prices);
-        }
-        let mut venues_by_symbol =
-            HashMap::<Symbol, VenueId>::with_capacity(market_view.orderbooks.len());
-        let mut market_prices = HashMap::with_capacity(market_view.orderbooks.len());
-        for venue_symbol in market_view.orderbooks.keys() {
-            if let Some(previous_venue) =
-                venues_by_symbol.insert(venue_symbol.symbol.clone(), venue_symbol.venue)
-            {
-                if previous_venue != venue_symbol.venue {
-                    return Err(HftError::Execution(format!(
-                        "portfolio mark-to-market collision for {} across venues {} and {}",
-                        venue_symbol.symbol, previous_venue, venue_symbol.venue
-                    )));
-                }
-            }
-            if let Some(mid_price) = market_view.get_mid_price_for_venue(venue_symbol) {
-                market_prices.insert(venue_symbol.symbol.clone(), mid_price);
-            }
-        }
-        Ok(market_prices)
     }
 
     /// 發佈帳戶與帳本快照（僅在 dirty 時更新）

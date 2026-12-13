@@ -1,19 +1,100 @@
 use std::any::Any;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::path::PathBuf;
 
 use hft_core::{
-    AssetClass, ComplianceContext, OrderId, OrderType, Price, ProductType, Quantity, Side, Symbol,
-    TimeInForce, Timestamp, VenueId,
+    decimal_to_f64_fast, AssetClass, ComplianceContext, DecimalStep, OrderId, OrderType, Price,
+    ProductType, Quantity, Side, Symbol, TimeInForce, Timestamp, VenueId,
 };
 use hft_model_runtime::gbdt::LightGbmEnsembleV1;
 use ports::{
     AccountView, ExecutionEvent, IntentSubmissionResult, LedgerReadView, MarketEvent, OrderIntent,
     Strategy, StrategyContext, VenueScope,
 };
-use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
+use rust_decimal::prelude::FromPrimitive;
 use rust_decimal::Decimal;
 use tracing::{error, warn};
+
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0100_0000_01b3;
+
+#[derive(Clone, Copy)]
+struct StrategyFnvHasher(u64);
+
+impl Default for StrategyFnvHasher {
+    #[inline]
+    fn default() -> Self {
+        Self(FNV_OFFSET_BASIS)
+    }
+}
+
+impl Hasher for StrategyFnvHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(FNV_PRIME);
+        }
+        self.0 = h;
+    }
+}
+
+type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<StrategyFnvHasher>>;
+type FastHashSet<T> = HashSet<T, BuildHasherDefault<StrategyFnvHasher>>;
+
+#[derive(Clone, Copy)]
+struct SymbolDecimalSteps {
+    tick_step: Option<DecimalStep>,
+    tick_f64: f64,
+    inv_tick: f64,
+    lot_step: Option<DecimalStep>,
+    lot_f64: f64,
+    inv_lot: f64,
+}
+
+impl SymbolDecimalSteps {
+    fn from_precision(tick_f64: f64, lot_f64: f64) -> Self {
+        let tick_step =
+            Decimal::from_f64(tick_f64).and_then(|d| DecimalStep::from_decimal(d.normalize()).ok());
+        let lot_step =
+            Decimal::from_f64(lot_f64).and_then(|d| DecimalStep::from_decimal(d.normalize()).ok());
+        Self {
+            tick_step,
+            tick_f64,
+            inv_tick: if tick_f64 > 0.0 { 1.0 / tick_f64 } else { 0.0 },
+            lot_step,
+            lot_f64,
+            inv_lot: if lot_f64 > 0.0 { 1.0 / lot_f64 } else { 0.0 },
+        }
+    }
+
+    #[inline]
+    fn fast_quantized_decimal(
+        step: Option<DecimalStep>,
+        step_f64: f64,
+        inv_step: f64,
+        val: f64,
+    ) -> Option<Decimal> {
+        let step = step?;
+        let steps_f = (val * inv_step).round();
+        if steps_f <= 0.0 || steps_f >= (i64::MAX as f64) {
+            return None;
+        }
+        if (steps_f * step_f64 - val).abs() > val.abs() * 1e-11 {
+            return None;
+        }
+        step.steps_to_decimal(steps_f as i64)
+            .ok()
+            .filter(|d| *d > Decimal::ZERO)
+    }
+}
 
 use crate::config::GbdtWickConfig;
 use crate::engine::{GbdtWickCore, WickAction};
@@ -156,16 +237,19 @@ pub struct GbdtWickStrategy {
     clock_interval_micros: u64,
     core: GbdtWickCore,
     symbol_lookup: FastSymbolLookup,
+    symbol_steps: Vec<SymbolDecimalSteps>,
     state_path: Option<PathBuf>,
     buffered_intents: VecDeque<PendingEmittedIntent>,
     current_batch_meta: Vec<BatchIntentMeta>,
     /// Strategy-private order classification `(sym_idx, EntryBid|TpSell|IocSell)` keyed by
     /// `client_order_id` (~36 active orders max). Authoritative order IDs, order metadata,
     /// terminal retention, and exact `Decimal` positions live exclusively in `AccountLedger`.
-    strategy_order_kind: HashMap<String, (usize, TrackedOrderKind)>,
+    strategy_order_kind: FastHashMap<String, (usize, TrackedOrderKind)>,
     /// Strategy-local pre-ack cancel intents requested before the venue binds an `OrderId`.
-    pending_cancels_by_client: HashSet<String>,
+    pending_cancels_by_client: FastHashSet<String>,
     pending_cancel_order_ids: Vec<OrderId>,
+    /// Last `LedgerReadView::ledger_sequence()` already swept by `sweep_stale_order_kinds`.
+    last_swept_ledger_seq: Option<u64>,
     /// Signed account-vs-strategy realized equity baseline offset (`realized_ledger_eq - core_eq`)
     /// captured on the first non-zero ledger observation (including early `BalanceUpdate`).
     /// Keeping this offset signed preserves both sub-allocated strategy budgets (`ledger > core`)
@@ -191,6 +275,19 @@ impl GbdtWickStrategy {
             None => None,
         };
         let symbol_lookup = FastSymbolLookup::new(&config.core_config.symbols);
+        let mut symbol_steps = Vec::with_capacity(config.core_config.symbols.len());
+        for sym in &config.core_config.symbols {
+            let steps = config
+                .core_config
+                .precisions
+                .iter()
+                .find(|p| &p.symbol == sym)
+                .map_or_else(
+                    || SymbolDecimalSteps::from_precision(0.0, 0.0),
+                    |p| SymbolDecimalSteps::from_precision(p.tick_size, p.qty_step),
+                );
+            symbol_steps.push(steps);
+        }
         let core = GbdtWickCore::new(
             config.core_config,
             ensemble,
@@ -203,12 +300,14 @@ impl GbdtWickStrategy {
             clock_interval_micros: config.clock_interval_micros.max(100_000),
             core,
             symbol_lookup,
+            symbol_steps,
             state_path: config.state_path,
             buffered_intents: VecDeque::new(),
             current_batch_meta: Vec::with_capacity(36),
-            strategy_order_kind: HashMap::new(),
-            pending_cancels_by_client: HashSet::new(),
+            strategy_order_kind: FastHashMap::default(),
+            pending_cancels_by_client: FastHashSet::default(),
             pending_cancel_order_ids: Vec::new(),
+            last_swept_ledger_seq: None,
             ledger_equity_offset: None,
             last_known_now_ms: config.init_timestamp_ms,
             in_warmup: false,
@@ -280,7 +379,7 @@ impl GbdtWickStrategy {
         if let Some(offset) = self.ledger_equity_offset {
             let adjusted = ledger.account().cash_balance - offset;
             if adjusted > Decimal::ZERO {
-                if let Some(eq_f64) = adjusted.to_f64() {
+                if let Some(eq_f64) = decimal_to_f64_fast(adjusted) {
                     self.core.sync_equity_usd(eq_f64, now_ms);
                 }
             }
@@ -291,8 +390,16 @@ impl GbdtWickStrategy {
     /// ledger (e.g., cleared out-of-band by `ReconcileSnapshot`) while preserving deferred
     /// intents still waiting in `buffered_intents`.
     fn sweep_stale_order_kinds(&mut self, ledger: &dyn LedgerReadView) {
+        let seq = ledger.ledger_sequence();
         if self.strategy_order_kind.is_empty() {
+            self.last_swept_ledger_seq = seq;
             return;
+        }
+        if let Some(current_seq) = seq {
+            if self.last_swept_ledger_seq == Some(current_seq) {
+                return;
+            }
+            self.last_swept_ledger_seq = Some(current_seq);
         }
         let buffered = &self.buffered_intents;
         let pending_cancels = &mut self.pending_cancels_by_client;
@@ -324,6 +431,40 @@ impl GbdtWickStrategy {
         }
     }
 
+    fn f64_to_price_for(&self, sym_idx: usize, val: f64) -> Option<Price> {
+        if !val.is_finite() || val <= 0.0 {
+            return None;
+        }
+        if let Some(steps) = self.symbol_steps.get(sym_idx) {
+            if let Some(d) = SymbolDecimalSteps::fast_quantized_decimal(
+                steps.tick_step,
+                steps.tick_f64,
+                steps.inv_tick,
+                val,
+            ) {
+                return Some(Price(d));
+            }
+        }
+        Self::f64_to_price(val)
+    }
+
+    fn f64_to_qty_for(&self, sym_idx: usize, val: f64) -> Option<Quantity> {
+        if !val.is_finite() || val <= 0.0 {
+            return None;
+        }
+        if let Some(steps) = self.symbol_steps.get(sym_idx) {
+            if let Some(d) = SymbolDecimalSteps::fast_quantized_decimal(
+                steps.lot_step,
+                steps.lot_f64,
+                steps.inv_lot,
+                val,
+            ) {
+                return Some(Quantity(d));
+            }
+        }
+        Self::f64_to_qty(val)
+    }
+
     fn f64_to_price(val: f64) -> Option<Price> {
         if !val.is_finite() || val <= 0.0 {
             return None;
@@ -351,7 +492,7 @@ impl GbdtWickStrategy {
     ) -> Option<Quantity> {
         let sym = self.symbol_lookup.symbol_ref(sym_idx);
         let snap_to_exact = |exact: Decimal| -> Quantity {
-            let requested = Self::f64_to_qty(core_qty).map(|q| q.0);
+            let requested = self.f64_to_qty_for(sym_idx, core_qty).map(|q| q.0);
             let snapped = match requested {
                 // Keep deliberate partial-exit sizing capped by exact; snap full-position exits
                 // (within floating-point noise or slightly above due to f64 drift) directly to exact.
@@ -376,7 +517,7 @@ impl GbdtWickStrategy {
                 if exact > Decimal::ZERO {
                     Some(snap_to_exact(exact))
                 } else {
-                    Self::f64_to_qty(core_qty)
+                    self.f64_to_qty_for(sym_idx, core_qty)
                 }
             }
         }
@@ -452,9 +593,10 @@ impl GbdtWickStrategy {
                     qty,
                     ..
                 } => {
-                    let (Some(price_dec), Some(qty_dec)) =
-                        (Self::f64_to_price(price), Self::f64_to_qty(qty))
-                    else {
+                    let (Some(price_dec), Some(qty_dec)) = (
+                        self.f64_to_price_for(sym_idx, price),
+                        self.f64_to_qty_for(sym_idx, qty),
+                    ) else {
                         continue;
                     };
                     let meta = SubmittedOrderMeta {
@@ -464,6 +606,7 @@ impl GbdtWickStrategy {
                     };
                     self.strategy_order_kind
                         .insert(client_order_id, (sym_idx, TrackedOrderKind::EntryBid));
+                    self.last_swept_ledger_seq = None;
                     out.push(PendingEmittedIntent {
                         intent: OrderIntent {
                             symbol: self.symbol_lookup.symbol(sym_idx),
@@ -489,7 +632,7 @@ impl GbdtWickStrategy {
                     ..
                 } => {
                     let (Some(price_dec), Some(qty_dec)) = (
-                        Self::f64_to_price(price),
+                        self.f64_to_price_for(sym_idx, price),
                         self.resolve_exit_qty(sym_idx, qty, ledger, account),
                     ) else {
                         continue;
@@ -501,6 +644,7 @@ impl GbdtWickStrategy {
                     };
                     self.strategy_order_kind
                         .insert(client_order_id, (sym_idx, TrackedOrderKind::TpSell));
+                    self.last_swept_ledger_seq = None;
                     out.push(PendingEmittedIntent {
                         intent: OrderIntent {
                             symbol: self.symbol_lookup.symbol(sym_idx),
@@ -526,7 +670,7 @@ impl GbdtWickStrategy {
                     ..
                 } => {
                     let (Some(price_dec), Some(qty_dec)) = (
-                        Self::f64_to_price(price),
+                        self.f64_to_price_for(sym_idx, price),
                         self.resolve_exit_qty(sym_idx, qty, ledger, account),
                     ) else {
                         continue;
@@ -538,6 +682,7 @@ impl GbdtWickStrategy {
                     };
                     self.strategy_order_kind
                         .insert(client_order_id, (sym_idx, TrackedOrderKind::IocSell));
+                    self.last_swept_ledger_seq = None;
                     out.push(PendingEmittedIntent {
                         intent: OrderIntent {
                             symbol: self.symbol_lookup.symbol(sym_idx),
@@ -642,14 +787,16 @@ impl GbdtWickStrategy {
             MarketEvent::Bar(bar) => {
                 if bar.interval_ms == 60_000 {
                     if let Some(sym_idx) = self.symbol_lookup.get(bar.symbol.as_str()) {
-                        let open = bar.open.0.to_f64().unwrap_or(f64::NAN);
-                        let high = bar.high.0.to_f64().unwrap_or(f64::NAN);
-                        let low = bar.low.0.to_f64().unwrap_or(f64::NAN);
-                        let close = bar.close.0.to_f64().unwrap_or(f64::NAN);
+                        let open = decimal_to_f64_fast(bar.open.0).unwrap_or(f64::NAN);
+                        let high = decimal_to_f64_fast(bar.high.0).unwrap_or(f64::NAN);
+                        let low = decimal_to_f64_fast(bar.low.0).unwrap_or(f64::NAN);
+                        let close = decimal_to_f64_fast(bar.close.0).unwrap_or(f64::NAN);
                         let turnover = bar
                             .quote_volume
-                            .and_then(|q| q.to_f64())
-                            .unwrap_or_else(|| bar.volume.0.to_f64().unwrap_or(0.0) * close);
+                            .and_then(decimal_to_f64_fast)
+                            .unwrap_or_else(|| {
+                                decimal_to_f64_fast(bar.volume.0).unwrap_or(0.0) * close
+                            });
                         let bar_open_ms = (bar.open_time / 1000) as i64;
                         let bar_close_ms = (bar.close_time / 1000) as i64;
                         if let Some(recv) = bar.timestamps.local_receive {
@@ -741,8 +888,8 @@ impl GbdtWickStrategy {
             }
             MarketEvent::Quote(quote) => {
                 if let Some(sym_idx) = self.symbol_lookup.get(quote.symbol.as_str()) {
-                    let bid1 = quote.bid.price.0.to_f64().unwrap_or(f64::NAN);
-                    let ask1 = quote.ask.price.0.to_f64().unwrap_or(f64::NAN);
+                    let bid1 = decimal_to_f64_fast(quote.bid.price.0).unwrap_or(f64::NAN);
+                    let ask1 = decimal_to_f64_fast(quote.ask.price.0).unwrap_or(f64::NAN);
                     self.core.on_quote(sym_idx, bid1, ask1);
                 }
             }
@@ -754,7 +901,7 @@ impl GbdtWickStrategy {
                         .filter(|l| l.quantity.0 > Decimal::ZERO)
                         .map(|l| l.price.0)
                         .max()
-                        .and_then(|p| p.to_f64())
+                        .and_then(decimal_to_f64_fast)
                         .unwrap_or(f64::NAN);
                     let ask1 = snap
                         .asks
@@ -762,7 +909,7 @@ impl GbdtWickStrategy {
                         .filter(|l| l.quantity.0 > Decimal::ZERO)
                         .map(|l| l.price.0)
                         .min()
-                        .and_then(|p| p.to_f64())
+                        .and_then(decimal_to_f64_fast)
                         .unwrap_or(f64::NAN);
                     self.core.on_quote(sym_idx, bid1, ask1);
                 }
@@ -775,7 +922,7 @@ impl GbdtWickStrategy {
                         .filter(|l| l.quantity.0 > Decimal::ZERO)
                         .map(|l| l.price.0)
                         .max()
-                        .and_then(|p| p.to_f64())
+                        .and_then(decimal_to_f64_fast)
                         .unwrap_or(f64::NAN);
                     let ask1 = upd
                         .asks
@@ -783,14 +930,14 @@ impl GbdtWickStrategy {
                         .filter(|l| l.quantity.0 > Decimal::ZERO)
                         .map(|l| l.price.0)
                         .min()
-                        .and_then(|p| p.to_f64())
+                        .and_then(decimal_to_f64_fast)
                         .unwrap_or(f64::NAN);
                     self.core.on_quote(sym_idx, bid1, ask1);
                 }
             }
             MarketEvent::Trade(trade) => {
                 if let Some(sym_idx) = self.symbol_lookup.get(trade.symbol.as_str()) {
-                    let px = trade.price.0.to_f64().unwrap_or(f64::NAN);
+                    let px = decimal_to_f64_fast(trade.price.0).unwrap_or(f64::NAN);
                     let now_ms = (trade.timestamp / 1000) as i64;
                     self.advance_clock_ms(now_ms);
                     let actions = self.core.on_trade(sym_idx, px, now_ms);
@@ -1128,8 +1275,8 @@ impl Strategy for GbdtWickStrategy {
                 else {
                     return;
                 };
-                let fill_px = price.0.to_f64().unwrap_or(f64::NAN);
-                let fill_qty = quantity.0.to_f64().unwrap_or(f64::NAN);
+                let fill_px = decimal_to_f64_fast(price.0).unwrap_or(f64::NAN);
+                let fill_qty = decimal_to_f64_fast(quantity.0).unwrap_or(f64::NAN);
                 let now_ms = (*timestamp / 1000) as i64;
                 self.advance_clock_ms(now_ms);
                 match kind {
@@ -1142,7 +1289,7 @@ impl Strategy for GbdtWickStrategy {
                                 let exact =
                                     ledger.position_qty(self.symbol_lookup.symbol_ref(sym_idx));
                                 if exact > Decimal::ZERO {
-                                    if let Some(exact_f64) = exact.to_f64() {
+                                    if let Some(exact_f64) = decimal_to_f64_fast(exact) {
                                         self.core
                                             .sync_open_position_remaining_qty(sym_idx, exact_f64);
                                     }
@@ -1182,7 +1329,7 @@ impl Strategy for GbdtWickStrategy {
                                 if closed.is_some() {
                                     self.sync_equity_from_ledger_when_flat(ledger, now_ms);
                                 } else if exact_after > Decimal::ZERO {
-                                    if let Some(exact_f64) = exact_after.to_f64() {
+                                    if let Some(exact_f64) = decimal_to_f64_fast(exact_after) {
                                         self.core
                                             .sync_open_position_remaining_qty(sym_idx, exact_f64);
                                     }
@@ -1319,6 +1466,7 @@ mod tests {
     use crate::ring_buffer::WARMUP_BARS_REQUIRED;
     use hft_model_runtime::gbdt::LIGHTGBM_ENSEMBLE_SCHEMA_V1;
     use ports::{AggregatedBar, BookLevel, LedgerOrderSummary, Position, TopOfBook};
+    use rust_decimal::prelude::ToPrimitive;
 
     struct TestOrder {
         client_order_id: String,

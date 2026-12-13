@@ -25,6 +25,7 @@ use tracing::{error, info, warn};
 
 mod book;
 mod converter;
+mod fast_wire;
 mod message_types;
 pub mod reference;
 mod rest;

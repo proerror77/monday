@@ -4,16 +4,16 @@
 //! - 默認使用 serde_json（穩定、成熟）
 //! - 啟用 json-simd feature 時使用 simd-json（2-4x 性能提升）
 
+use crate::fast_wire;
 use crate::message_types::*;
 use hft_core::{
-    now_micros, ExchangeEventTimestamp, ExchangeTradeTimestamp, HftError, HftResult,
-    MarketDataTimestamps, Price, Quantity, Side, Symbol, Timestamp, VenueId,
+    now_micros, parse_decimal_fast, ExchangeEventTimestamp, ExchangeTradeTimestamp, HftError,
+    HftResult, MarketDataTimestamps, Price, Quantity, Side, Symbol, Timestamp, VenueId,
 };
 use integration::json::Value;
 use ports::events::*;
 use rust_decimal::Decimal;
-use serde::{de::DeserializeOwned, Deserialize};
-use std::str::FromStr;
+use serde::de::DeserializeOwned;
 use tracing::{debug, warn};
 
 /// Binance 消息轉換器
@@ -22,11 +22,6 @@ pub struct MessageConverter;
 pub(crate) struct ParsedMarketEvent {
     pub event: MarketEvent,
     pub previous_update_id: Option<u64>,
-}
-
-#[derive(Deserialize)]
-struct BookTickerStreamMessage {
-    data: BookTickerEvent,
 }
 
 impl MessageConverter {
@@ -292,22 +287,25 @@ impl MessageConverter {
     }
 
     /// 解析價格字符串
+    #[inline]
     fn parse_price(price_str: &str) -> HftResult<Price> {
-        Decimal::from_str(price_str)
+        parse_decimal_fast(price_str)
             .map_err(|e| HftError::Parse(format!("解析價格失敗 '{}': {}", price_str, e)))
             .map(Price)
     }
 
     /// 解析數量字符串
+    #[inline]
     fn parse_quantity(qty_str: &str) -> HftResult<Quantity> {
-        Decimal::from_str(qty_str)
+        parse_decimal_fast(qty_str)
             .map_err(|e| HftError::Parse(format!("解析數量失敗 '{}': {}", qty_str, e)))
             .map(Quantity)
     }
 
     /// 解析非負十進制數值（如成交額 `q`）
+    #[inline]
     pub(crate) fn parse_non_negative_decimal(field: &str, value: &str) -> HftResult<Decimal> {
-        let parsed = Decimal::from_str(value)
+        let parsed = parse_decimal_fast(value)
             .map_err(|e| HftError::Parse(format!("Binance {field} '{value}': {e}")))?;
         if parsed < Decimal::ZERO {
             return Err(HftError::Parse(format!(
@@ -318,7 +316,7 @@ impl MessageConverter {
     }
 
     /// 解析間隔字符串為毫秒
-    fn parse_interval_ms(interval: &str) -> HftResult<u64> {
+    pub(crate) fn parse_interval_ms(interval: &str) -> HftResult<u64> {
         match interval {
             "1m" => Ok(60 * 1000),
             "3m" => Ok(3 * 60 * 1000),
@@ -344,12 +342,17 @@ impl MessageConverter {
         text: &str,
         source_venue: VenueId,
     ) -> HftResult<Option<MarketEvent>> {
-        // 首先嘗試解析為流消息
+        let bytes = text.as_bytes();
+        if let Some(res) = fast_wire::try_parse_combined_bytes(bytes, source_venue, None) {
+            return res.map(|opt| opt.map(|p| p.event));
+        }
+        if let Some(res) = fast_wire::try_parse_direct_str(text, source_venue) {
+            return res;
+        }
+        // Fallback for unusual/reordered frames
         if let Ok(stream_msg) = Self::parse_json::<StreamMessage>(text) {
             return Self::process_stream_data(&stream_msg.stream, &stream_msg.data, source_venue);
         }
-
-        // 然後嘗試直接解析為各種事件類型
         Self::parse_direct_message(text, source_venue)
     }
 
@@ -374,24 +377,9 @@ impl MessageConverter {
         source_venue: VenueId,
         fallback_ts_us: Option<Timestamp>,
     ) -> HftResult<Option<ParsedMarketEvent>> {
-        const BOOK_TICKER_MARKER: &[u8] = b"@bookTicker";
-        if bytes
-            .windows(BOOK_TICKER_MARKER.len())
-            .any(|window| window == BOOK_TICKER_MARKER)
+        if let Some(res) = fast_wire::try_parse_combined_bytes(bytes, source_venue, fallback_ts_us)
         {
-            let envelope: BookTickerStreamMessage = serde_json::from_slice(bytes)
-                .map_err(|error| HftError::Serialization(error.to_string()))?;
-            return Self::convert_book_ticker_event_with_fallback(
-                envelope.data,
-                source_venue,
-                fallback_ts_us,
-            )
-            .map(MarketEvent::Quote)
-            .map(|event| ParsedMarketEvent {
-                event,
-                previous_update_id: None,
-            })
-            .map(Some);
+            return res;
         }
         let stream_msg = Self::parse_bytes::<StreamMessage>(bytes)?;
         if stream_msg.stream.contains("@depth") {
@@ -676,6 +664,7 @@ impl MessageConverter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::str::FromStr;
 
     const SPOT_VENUE: VenueId = VenueId::BINANCE;
 

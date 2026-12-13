@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod fast_wire;
 mod precision;
 mod wire_decoder;
 
@@ -13,8 +14,9 @@ use async_trait::async_trait;
 use bytes::BytesMut;
 use futures::StreamExt;
 use hft_core::{
-    ExchangeEventTimestamp, ExchangeTradeTimestamp, HftError, HftResult, LatencyStage,
-    LatencyTracker, MarketDataTimestamps, Price, Quantity, Symbol, Timestamp, VenueId,
+    parse_decimal_fast, ExchangeEventTimestamp, ExchangeTradeTimestamp, HftError, HftResult,
+    LatencyStage, LatencyTracker, MarketDataTimestamps, Price, Quantity, Symbol, Timestamp,
+    VenueId,
 };
 use integration::ws::{WsClient, WsClientConfig};
 use ports::{
@@ -25,7 +27,6 @@ pub use precision::parse_linear_instruments_info_precisions;
 use rust_decimal::Decimal;
 use serde::{de::DeserializeOwned, Deserialize};
 use std::collections::{HashMap, VecDeque};
-use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::{mpsc, watch, Semaphore};
@@ -105,6 +106,15 @@ fn parse_received_ws_frame_with_ack(
     venue_id: VenueId,
     received_at_unix_us: Option<u64>,
 ) -> HftResult<ParsedWsFrame> {
+    if let Some(result) = fast_wire::try_parse_ws_frame_fast(
+        bytes,
+        last_update_ids,
+        fast_bbo_enabled,
+        venue_id,
+        received_at_unix_us,
+    ) {
+        return result;
+    }
     let message = parse_bytes::<BybitWsMsg>(bytes)?;
     let control_ack = message.success.map(|success| BybitControlAck {
         op: message.op.clone(),
@@ -449,7 +459,7 @@ pub fn build_subscribe_chunks(
 }
 
 fn parse_decimal_field(field: &str, value: &str) -> HftResult<Decimal> {
-    Decimal::from_str(value)
+    parse_decimal_fast(value)
         .map_err(|error| HftError::Parse(format!("Bybit {field} {value}: {error}")))
 }
 
@@ -691,7 +701,7 @@ fn convert_levels(levels: Vec<[String; 2]>) -> HftResult<Vec<BookLevel>> {
                 price: Price::from_str(&price)
                     .map_err(|error| HftError::Parse(format!("Bybit price {price}: {error}")))?,
                 quantity: {
-                    let value = rust_decimal::Decimal::from_str(&quantity).map_err(|error| {
+                    let value = parse_decimal_fast(&quantity).map_err(|error| {
                         HftError::Parse(format!("Bybit quantity {quantity}: {error}"))
                     })?;
                     if value < rust_decimal::Decimal::ZERO {
@@ -1593,6 +1603,7 @@ mod tests {
     use super::*;
     use futures::StreamExt;
     use ports::MarketStream;
+    use std::str::FromStr;
     use std::sync::{Mutex, OnceLock};
 
     static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();

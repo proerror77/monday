@@ -9,15 +9,61 @@ use ports::{BookLevel, BookUpdate, MarketSnapshot};
 use rust_decimal::Decimal;
 use smallvec::SmallVec;
 
-pub(crate) const INLINE_BOOK_LEVELS: usize = 16;
+pub(crate) const INLINE_BOOK_LEVELS: usize = 20;
 
 #[inline]
 pub(crate) fn normalize_decimal(value: Decimal) -> Decimal {
-    if value.scale() == 0 {
-        value
-    } else {
-        value.normalize()
+    let mut scale = value.scale();
+    if scale == 0 {
+        return value;
     }
+    let m = value.mantissa();
+    if m == 0 {
+        return Decimal::ZERO;
+    }
+    let abs = m.unsigned_abs();
+    if abs <= u64::MAX as u128 {
+        let mut mag = abs as u64;
+        if !mag.is_multiple_of(10) {
+            return value;
+        }
+        while scale >= 4 && mag.is_multiple_of(10_000) {
+            mag /= 10_000;
+            scale -= 4;
+        }
+        while scale > 0 && mag.is_multiple_of(10) {
+            mag /= 10;
+            scale -= 1;
+        }
+        let signed = if m < 0 { -(mag as i128) } else { mag as i128 };
+        return Decimal::from_i128_with_scale(signed, scale);
+    }
+    value.normalize()
+}
+
+/// Exact division by 2 without 128-bit `Decimal::checked_div(Decimal::TWO)`.
+#[inline]
+pub(crate) fn exact_half_decimal(sum: Decimal) -> Option<Decimal> {
+    let m = sum.mantissa();
+    if m == 0 {
+        return Some(Decimal::ZERO);
+    }
+    let scale = sum.scale();
+    if (m & 1) == 0 {
+        return Some(normalize_decimal(Decimal::from_i128_with_scale(
+            m >> 1,
+            scale,
+        )));
+    }
+    if scale < 28 {
+        if let Some(scaled) = m.checked_mul(5) {
+            if let Ok(d) = Decimal::try_from_i128_with_scale(scaled, scale + 1) {
+                // Odd `m` implies `5 * m` ends in digit `5` (never trailing zero).
+                return Some(d);
+            }
+        }
+    }
+    sum.checked_div(Decimal::TWO).map(normalize_decimal)
 }
 
 #[inline]
@@ -192,8 +238,7 @@ impl TopNSnapshot {
             return None;
         }
         let sum = self.bid_prices[0].0.checked_add(self.ask_prices[0].0)?;
-        let mid = sum.checked_div(Decimal::TWO)?;
-        Some(Price(normalize_decimal(mid)))
+        exact_half_decimal(sum).map(Price)
     }
 
     /// Legacy 6-dp fixed-point midpoint accessor for benchmark compatibility.
@@ -213,7 +258,7 @@ impl TopNSnapshot {
         if best_bid <= Decimal::ZERO {
             return None;
         }
-        let mid = best_bid.checked_add(best_ask)?.checked_div(Decimal::TWO)?;
+        let mid = exact_half_decimal(best_bid.checked_add(best_ask)?)?;
         if mid <= Decimal::ZERO {
             return None;
         }
@@ -228,5 +273,53 @@ impl TopNSnapshot {
     #[inline]
     pub fn get_spread_bps_fast(&self) -> Option<FixedBps> {
         self.get_spread_bps().map(FixedBps::from)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{exact_half_decimal, normalize_decimal};
+    use rust_decimal::Decimal;
+
+    #[test]
+    fn fast_normalize_and_half_match_std_bit_for_bit() {
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        for scale in 0..=14u32 {
+            let zero = Decimal::from_i128_with_scale(0, scale);
+            assert_eq!(
+                normalize_decimal(zero).serialize(),
+                zero.normalize().serialize()
+            );
+            assert_eq!(
+                exact_half_decimal(zero).map(|d| d.serialize()),
+                zero.checked_div(Decimal::TWO)
+                    .map(|d| d.normalize().serialize())
+            );
+        }
+
+        for _ in 0..2_000 {
+            let mag = (next_u64() % 100_000_000_000_000) as i128;
+            let signed = if (next_u64() & 1) == 0 { mag } else { -mag };
+            let scale = (next_u64() % 12) as u32;
+            let d = Decimal::from_i128_with_scale(signed, scale);
+            assert_eq!(
+                normalize_decimal(d).serialize(),
+                d.normalize().serialize(),
+                "normalize mismatch for {d}"
+            );
+            assert_eq!(
+                exact_half_decimal(d).map(|x| x.serialize()),
+                d.checked_div(Decimal::TWO)
+                    .map(|x| x.normalize().serialize()),
+                "half mismatch for {d}"
+            );
+        }
     }
 }

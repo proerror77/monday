@@ -376,10 +376,63 @@ impl DecimalStep {
     /// Converts an exact integer step count back into a normalized `Decimal`.
     #[inline]
     pub fn steps_to_decimal(self, steps: i64) -> Result<Decimal, PrecisionError> {
-        Decimal::from(steps)
-            .checked_mul(self.exact)
-            .map(|value| value.normalize())
-            .ok_or(PrecisionError::Overflow)
+        if steps == 0 {
+            return Ok(Decimal::ZERO);
+        }
+        let mut scale = self.scale;
+        if self.mantissa == 1 {
+            let mut mag = steps.unsigned_abs();
+            if scale > 0 && mag.is_multiple_of(10) {
+                while scale >= 4 && mag.is_multiple_of(10_000) {
+                    mag /= 10_000;
+                    scale -= 4;
+                }
+                while scale > 0 && mag.is_multiple_of(10) {
+                    mag /= 10;
+                    scale -= 1;
+                }
+            }
+            let signed = if steps < 0 {
+                -(mag as i128)
+            } else {
+                mag as i128
+            };
+            return Ok(Decimal::from_i128_with_scale(signed, scale));
+        }
+
+        const MAX_DECIMAL_MANTISSA: u128 = 79_228_162_514_264_337_593_543_950_335;
+        let raw = i128::from(steps) * i128::from(self.mantissa);
+        let abs = raw.unsigned_abs();
+        if abs <= u64::MAX as u128 {
+            let mut mag = abs as u64;
+            if scale > 0 && mag.is_multiple_of(10) {
+                while scale >= 4 && mag.is_multiple_of(10_000) {
+                    mag /= 10_000;
+                    scale -= 4;
+                }
+                while scale > 0 && mag.is_multiple_of(10) {
+                    mag /= 10;
+                    scale -= 1;
+                }
+            }
+            let signed = if raw < 0 { -(mag as i128) } else { mag as i128 };
+            return Ok(Decimal::from_i128_with_scale(signed, scale));
+        }
+
+        let mut raw_mut = raw;
+        while scale >= 4 && raw_mut % 10_000 == 0 {
+            raw_mut /= 10_000;
+            scale -= 4;
+        }
+        while scale > 0 && raw_mut % 10 == 0 {
+            raw_mut /= 10;
+            scale -= 1;
+        }
+        if raw_mut.unsigned_abs() <= MAX_DECIMAL_MANTISSA {
+            Ok(Decimal::from_i128_with_scale(raw_mut, scale))
+        } else {
+            Err(PrecisionError::Overflow)
+        }
     }
 }
 
@@ -666,6 +719,39 @@ fn exact_decimal_mul(lhs: Decimal, rhs: Decimal) -> Result<Decimal, PrecisionErr
     Ok(product.normalize())
 }
 
+const POW10_U128: [u128; 29] = [
+    1,
+    10,
+    100,
+    1_000,
+    10_000,
+    100_000,
+    1_000_000,
+    10_000_000,
+    100_000_000,
+    1_000_000_000,
+    10_000_000_000,
+    100_000_000_000,
+    1_000_000_000_000,
+    10_000_000_000_000,
+    100_000_000_000_000,
+    1_000_000_000_000_000,
+    10_000_000_000_000_000,
+    100_000_000_000_000_000,
+    1_000_000_000_000_000_000,
+    10_000_000_000_000_000_000,
+    100_000_000_000_000_000_000,
+    1_000_000_000_000_000_000_000,
+    10_000_000_000_000_000_000_000,
+    100_000_000_000_000_000_000_000,
+    1_000_000_000_000_000_000_000_000,
+    10_000_000_000_000_000_000_000_000,
+    100_000_000_000_000_000_000_000_000,
+    1_000_000_000_000_000_000_000_000_000,
+    10_000_000_000_000_000_000_000_000_000,
+];
+
+#[inline]
 fn quantize_decimal_to_steps(
     value: Decimal,
     step: DecimalStep,
@@ -682,21 +768,62 @@ fn quantize_decimal_to_steps(
     let s_m = step.mantissa() as u128;
     let s_s = step.scale();
 
+    // Fast path for power-of-10 steps (`mantissa == 1`, e.g. 0.01, 0.001, 0.0001) when
+    // `value` has no finer decimal places than `step`: exact multiply, zero 128-bit division.
+    if s_m == 1 && d_s <= s_s {
+        let shift = (s_s - d_s) as usize;
+        let q = if shift == 0 {
+            d_m
+        } else {
+            d_m.checked_mul(POW10_U128[shift])
+                .ok_or(PrecisionError::Overflow)?
+        };
+        return if !is_neg {
+            i64::try_from(q).map_err(|_| PrecisionError::Overflow)
+        } else if q <= i64::MAX as u128 {
+            Ok(-(q as i64))
+        } else if q == I64_MIN_MAGNITUDE {
+            Ok(i64::MIN)
+        } else {
+            Err(PrecisionError::Overflow)
+        };
+    }
+
     let (q_abs, has_rem, rem_cmp_half) = if d_s <= s_s {
-        let shift = s_s - d_s;
-        let pow10 = 10_u128.pow(shift);
-        let num = d_m.checked_mul(pow10).ok_or(PrecisionError::Overflow)?;
-        let q = num / s_m;
-        let rem = num % s_m;
-        (q, rem != 0, (rem * 2).cmp(&s_m))
+        let shift = (s_s - d_s) as usize;
+        let num = if shift == 0 {
+            d_m
+        } else {
+            d_m.checked_mul(POW10_U128[shift])
+                .ok_or(PrecisionError::Overflow)?
+        };
+        if num <= u64::MAX as u128 && s_m <= u64::MAX as u128 {
+            let n64 = num as u64;
+            let s64 = s_m as u64;
+            let q = u128::from(n64 / s64);
+            let rem = u128::from(n64 % s64);
+            (q, rem != 0, (rem * 2).cmp(&s_m))
+        } else {
+            let q = num / s_m;
+            let rem = num % s_m;
+            (q, rem != 0, (rem * 2).cmp(&s_m))
+        }
     } else {
-        let shift = d_s - s_s;
-        let pow10 = 10_u128.pow(shift);
+        let shift = (d_s - s_s) as usize;
+        let pow10 = POW10_U128[shift];
         match s_m.checked_mul(pow10) {
             Some(den) => {
-                let q = d_m / den;
-                let rem = d_m % den;
-                (q, rem != 0, (rem * 2).cmp(&den))
+                if d_m <= u64::MAX as u128 && den <= u64::MAX as u128 {
+                    let n64 = d_m as u64;
+                    let d64 = den as u64;
+                    let q = u128::from(n64 / d64);
+                    let rem = u128::from(n64 % d64);
+                    (q, rem != 0, (rem * 2).cmp(&den))
+                } else {
+                    let q = d_m / den;
+                    let rem = d_m % den;
+                    (q, rem != 0, (rem * 2).cmp(&den))
+                }
             }
             None => {
                 // den >= 2^128 > 2^97 > 2 * d_m, so 0 < value / step < 1/2.

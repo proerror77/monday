@@ -551,6 +551,12 @@ pub trait LedgerReadView {
     /// Zero-copy borrow of the canonical [`AccountView`].
     fn account(&self) -> &AccountView;
 
+    /// Monotonic committed ledger sequence number (`None` when unavailable).
+    #[inline]
+    fn ledger_sequence(&self) -> Option<u64> {
+        None
+    }
+
     /// Authoritative signed open position quantity for `symbol` (`Decimal::ZERO` when flat).
     fn position_qty(&self, symbol: &Symbol) -> rust_decimal::Decimal {
         self.account()

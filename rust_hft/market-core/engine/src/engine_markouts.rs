@@ -13,7 +13,7 @@ use crate::markouts::{
     compute_own_order_excluded_microprice_from_levels, format_markout_bps, FillMarkoutSnapshot,
     FillMarkoutTracker, MarkoutFillInput, STALE_MARKOUT_EXPIRY_US,
 };
-use crate::markouts_microprice::microprice_from_bbo;
+use crate::markouts_state::LazyMicroprice;
 use crate::telemetry::TelemetryEventRecord;
 use crate::{AccountLedger, Engine, PendingMarkoutSample, PendingStrategyInput};
 use hft_core::{OrderId, Price, Quantity, Symbol, Timestamp, VenueId, VenueSymbol};
@@ -48,52 +48,54 @@ pub(crate) fn capture_markout_book_sample(
     if inputs.feed_validity.is_faulted(key) || inputs.aggregation.is_canonical_book_crossed(key) {
         let ts_us = inputs
             .aggregation
-            .markout_top16(key)
+            .markout_bbo(key)
             .map(|b| b.timestamp)
             .or_else(|| event.ordering_timestamp_us())?;
-        tracker.record_book_microprice(key, ts_us, None);
+        tracker.record_book_microprice_lazy(key, ts_us, LazyMicroprice::Unavailable);
         return Some(PendingMarkoutSample {
             ts_us,
-            microprice: None,
+            microprice: LazyMicroprice::Unavailable,
             is_synthetic: false,
         });
     }
     if !inputs.ledger.has_resting_book_orders() {
         let bbo_view = inputs.aggregation.markout_bbo(key)?;
         if bbo_view.is_synthetic {
-            tracker.record_book_microprice(key, bbo_view.timestamp, None);
+            tracker.record_book_microprice_lazy(
+                key,
+                bbo_view.timestamp,
+                LazyMicroprice::Unavailable,
+            );
             return Some(PendingMarkoutSample {
                 ts_us: bbo_view.timestamp,
-                microprice: None,
+                microprice: LazyMicroprice::Unavailable,
                 is_synthetic: true,
             });
         }
-        let micro = bbo_view
-            .bbo
-            .and_then(|(bp, bq, ap, aq)| microprice_from_bbo(bp, bq, ap, aq));
-        tracker.record_book_microprice(key, bbo_view.timestamp, micro);
+        let lazy_micro = LazyMicroprice::from_bbo(bbo_view.bbo);
+        tracker.record_book_microprice_lazy(key, bbo_view.timestamp, lazy_micro);
         return Some(PendingMarkoutSample {
             ts_us: bbo_view.timestamp,
-            microprice: micro,
+            microprice: lazy_micro,
             is_synthetic: false,
         });
     }
     let top16 = inputs.aggregation.markout_top16(key)?;
     if top16.is_synthetic {
-        tracker.record_book_microprice(key, top16.timestamp, None);
+        tracker.record_book_microprice_lazy(key, top16.timestamp, LazyMicroprice::Unavailable);
         return Some(PendingMarkoutSample {
             ts_us: top16.timestamp,
-            microprice: None,
+            microprice: LazyMicroprice::Unavailable,
             is_synthetic: true,
         });
     }
-    let micro = compute_own_order_excluded_microprice_from_levels(
+    let micro = LazyMicroprice::from_option(compute_own_order_excluded_microprice_from_levels(
         key.venue,
         &key.symbol,
         &top16,
         inputs.ledger,
-    );
-    tracker.record_book_microprice(key, top16.timestamp, micro);
+    ));
+    tracker.record_book_microprice_lazy(key, top16.timestamp, micro);
     Some(PendingMarkoutSample {
         ts_us: top16.timestamp,
         microprice: micro,
@@ -153,6 +155,28 @@ impl Engine {
         let Some(key) = key else {
             return;
         };
+        if self.feed_validity.is_faulted(key)
+            || self.aggregation_engine.is_canonical_book_crossed(key)
+        {
+            self.markout_tracker.record_book_microprice_lazy(
+                key,
+                packet_ts_us,
+                LazyMicroprice::Unavailable,
+            );
+            return;
+        }
+        if !self.account_ledger.has_resting_book_orders() {
+            let lazy = self
+                .aggregation_engine
+                .markout_bbo(key)
+                .filter(|bbo_view| !bbo_view.is_synthetic)
+                .map_or(LazyMicroprice::Unavailable, |bbo_view| {
+                    LazyMicroprice::from_bbo(bbo_view.bbo)
+                });
+            self.markout_tracker
+                .record_book_microprice_lazy(key, packet_ts_us, lazy);
+            return;
+        }
         let micro = self
             .live_top16_microprice(key)
             .and_then(|(_, micro_opt)| micro_opt);
@@ -181,9 +205,9 @@ impl Engine {
             return;
         };
         let key = VenueSymbol::new(venue, symbol.clone());
-        let latest = self.markout_tracker.latest_book_sample(&key);
+        let latest_ts = self.markout_tracker.latest_book_sample_ts(&key);
 
-        let h0_microprice = if latest.is_some_and(|sample| sample.ts_us > fill_ts_us) {
+        let h0_microprice = if latest_ts.is_some_and(|ts_us| ts_us > fill_ts_us) {
             // Canonical book already advanced strictly past `fill_ts_us`: recover the freshest
             // historical sample with `ts_us <= fill_ts_us` (within 60s), or fail closed.
             self.markout_tracker
@@ -197,7 +221,7 @@ impl Engine {
             self.aggregation_engine
                 .markout_top16(&key)
                 .and_then(|top16| {
-                    let effective_ts = latest.map_or(top16.timestamp, |sample| sample.ts_us);
+                    let effective_ts = latest_ts.unwrap_or(top16.timestamp);
                     if top16.is_synthetic
                         || effective_ts > fill_ts_us
                         || fill_ts_us.saturating_sub(effective_ts) > STALE_MARKOUT_EXPIRY_US
@@ -287,12 +311,13 @@ impl Engine {
                 max_event_ts_us =
                     Some(max_event_ts_us.map_or(sample.ts_us, |prev| prev.max(sample.ts_us)));
 
+                let sample_micro = sample.microprice.resolve();
                 let is_latest_for_key = exec_processed > 0
-                    && sample.microprice.is_some()
+                    && sample_micro.is_some()
                     && self
                         .markout_tracker
-                        .latest_book_sample(&key)
-                        .is_some_and(|latest| latest.ts_us == sample.ts_us);
+                        .latest_book_sample_ts(&key)
+                        .is_some_and(|latest_ts| latest_ts == sample.ts_us);
                 let micro_opt = if is_latest_for_key {
                     let refreshed = self
                         .live_top16_microprice(&key)
@@ -301,7 +326,7 @@ impl Engine {
                         .record_book_microprice(&key, sample.ts_us, refreshed);
                     refreshed
                 } else {
-                    sample.microprice
+                    sample_micro
                 };
 
                 if micro_opt.is_some() {

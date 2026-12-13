@@ -207,6 +207,15 @@ pub struct LedgerReservation {
 impl LedgerReservation {
     /// Derives and validates a fail-closed admission reservation from an [`OrderIntentEnvelope`].
     pub fn from_envelope(envelope: &OrderIntentEnvelope) -> Result<Self, LedgerError> {
+        Self::from_envelope_with_options(envelope, false)
+    }
+
+    /// Like [`Self::from_envelope`], optionally ignoring `intent.price` on `OrderType::Market`
+    /// envelopes so callers can reserve without cloning the envelope just to clear `intent.price`.
+    pub fn from_envelope_with_options(
+        envelope: &OrderIntentEnvelope,
+        strip_market_price: bool,
+    ) -> Result<Self, LedgerError> {
         let intent = &envelope.intent;
         if envelope.client_order_id.trim().is_empty() {
             return Err(LedgerError::InvalidOrderIntent(
@@ -241,7 +250,7 @@ impl LedgerReservation {
                     (price, price)
                 }
                 OrderType::Market => {
-                    if intent.price.is_some() {
+                    if !strip_market_price && intent.price.is_some() {
                         return Err(LedgerError::InvalidOrderIntent(
                             "market order must not specify a limit price",
                         ));

@@ -7,20 +7,7 @@ use hft_core::{
 };
 use rust_decimal::Decimal;
 use rustc_hash::FxHashMap;
-use std::borrow::Cow;
 use tracing::warn;
-
-fn reservation_envelope<'a>(
-    envelope: &'a ports::OrderIntentEnvelope,
-) -> Cow<'a, ports::OrderIntentEnvelope> {
-    if envelope.intent.order_type == OrderType::Market && envelope.intent.price.is_some() {
-        let mut normalized = envelope.clone();
-        normalized.intent.price = None;
-        Cow::Owned(normalized)
-    } else {
-        Cow::Borrowed(envelope)
-    }
-}
 
 impl Engine {
     /// 提交訂單意圖到執行隊列（用於 dry-run 測試）
@@ -120,14 +107,13 @@ impl Engine {
         // Market execution keeps its actual arrival reference; risk reviews the admitted
         // worst-case price instead. Never value a market reservation from a later quote.
         for mut envelope in envelopes {
-            let reservation =
-                match LedgerReservation::from_envelope(&reservation_envelope(&envelope)) {
-                    Ok(reservation) => reservation,
-                    Err(error) => {
-                        warn!(%error, "unpriceable pending order risk rejected");
-                        continue;
-                    }
-                };
+            let reservation = match LedgerReservation::from_envelope_with_options(&envelope, true) {
+                Ok(reservation) => reservation,
+                Err(error) => {
+                    warn!(%error, "unpriceable pending order risk rejected");
+                    continue;
+                }
+            };
             if envelope.intent.order_type == OrderType::Market {
                 let bound = reservation.unit_price;
                 let tick = envelope
@@ -192,7 +178,7 @@ impl Engine {
                 }
                 envelope.intent.price = price;
             }
-            LedgerReservation::from_envelope(&reservation_envelope(&envelope))
+            LedgerReservation::from_envelope_with_options(&envelope, true)
                 .map_err(|error| HftError::Risk(error.to_string()))?;
             accepted.push(envelope);
         }
@@ -214,10 +200,7 @@ impl Engine {
         }
         let client_id = envelope.client_order_id.clone();
         self.account_ledger
-            .apply(LedgerAction::SubmitOrder {
-                envelope: reservation_envelope(&envelope).into_owned(),
-                timestamp_us: now,
-            })
+            .submit_order_ref(&envelope, true, now)
             .map_err(|error| HftError::Risk(error.to_string()))?;
         let result = self
             .execution_queues

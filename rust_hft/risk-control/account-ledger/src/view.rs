@@ -349,6 +349,11 @@ impl LedgerReadView for AccountLedger {
     }
 
     #[inline]
+    fn ledger_sequence(&self) -> Option<u64> {
+        Some(self.ledger_sequence)
+    }
+
+    #[inline]
     fn position_qty(&self, symbol: &Symbol) -> Decimal {
         self.positions
             .get(symbol)
