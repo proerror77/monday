@@ -1,7 +1,11 @@
 //! 多交易所 API 签名实现
+use base64::prelude::*;
+use ed25519_dalek::{Signer as _, SigningKey};
+use hft_core::{HftError, HftResult};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use std::collections::HashMap;
+use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 type HmacSha256 = Hmac<Sha256>;
@@ -83,7 +87,6 @@ impl BitgetSigner {
         let result = mac.finalize();
 
         // 返回 base64 編碼的簽名
-        use base64::prelude::*;
         BASE64_STANDARD.encode(result.into_bytes())
     }
 }
@@ -96,7 +99,6 @@ pub fn sign_request(secret: &str, payload: &str) -> String {
     mac.update(payload.as_bytes());
     let result = mac.finalize();
 
-    use base64::prelude::*;
     BASE64_STANDARD.encode(result.into_bytes())
 }
 
@@ -174,6 +176,35 @@ impl BinanceSigner {
         format!("{}&signature={}", query, signature)
     }
 
+    /// Returns the configured Binance API key (public identifier).
+    #[inline]
+    pub fn api_key(&self) -> &str {
+        &self.credentials.api_key
+    }
+
+    /// Streams already alphabetically sorted `(key, value)` pairs directly into HMAC-SHA256
+    /// without allocating an intermediate `k1=v1&k2=v2` query string.
+    pub fn sign_sorted_pairs(&self, sorted_pairs: &[(&str, &str)]) -> [u8; 64] {
+        const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+        let mut mac = HmacSha256::new_from_slice(self.credentials.secret_key.as_bytes())
+            .expect("HMAC can take key of any size");
+        for (idx, (key, value)) in sorted_pairs.iter().enumerate() {
+            if idx > 0 {
+                mac.update(b"&");
+            }
+            mac.update(key.as_bytes());
+            mac.update(b"=");
+            mac.update(value.as_bytes());
+        }
+        let digest = mac.finalize().into_bytes();
+        let mut out = [0u8; 64];
+        for (i, &byte) in digest.iter().enumerate() {
+            out[i * 2] = HEX_LOWER[(byte >> 4) as usize];
+            out[i * 2 + 1] = HEX_LOWER[(byte & 0x0f) as usize];
+        }
+        out
+    }
+
     /// Add the authentication fields required by Binance Spot WebSocket API SIGNED requests.
     pub fn sign_ws_api_params(&self, params: &mut HashMap<String, String>) {
         params.insert("apiKey".to_string(), self.credentials.api_key.clone());
@@ -197,6 +228,124 @@ impl BinanceSigner {
         headers.insert("X-MBX-APIKEY".to_string(), self.credentials.api_key.clone());
         headers.insert("Content-Type".to_string(), "application/json".to_string());
         headers
+    }
+}
+
+/// Ed25519 signer for Binance WebSocket API `session.logon` connection-level authentication
+/// (`ws-api/v3` Spot and `ws-fapi/v1` USD-M). Once logged on, subsequent `order.place` and
+/// `order.cancel` requests on the same connection omit per-order `apiKey` and `signature`.
+#[derive(Clone)]
+pub struct BinanceEd25519Signer {
+    api_key: String,
+    signing_key: SigningKey,
+}
+
+impl fmt::Debug for BinanceEd25519Signer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BinanceEd25519Signer")
+            .field("api_key_len", &self.api_key.len())
+            .field("signing_key", &"<redacted>")
+            .finish()
+    }
+}
+
+impl BinanceEd25519Signer {
+    /// RFC 8410 Ed25519 PKCS#8 DER prefix (16 bytes) preceding the 32-byte raw seed.
+    const PKCS8_ED25519_PREFIX: [u8; 16] = [
+        0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04,
+        0x20,
+    ];
+
+    pub fn from_seed_bytes(api_key: String, seed: [u8; 32]) -> HftResult<Self> {
+        if api_key.trim().is_empty() {
+            return Err(HftError::Config(
+                "Binance Ed25519 session signer requires a non-empty api_key".to_string(),
+            ));
+        }
+        Ok(Self {
+            api_key,
+            signing_key: SigningKey::from_bytes(&seed),
+        })
+    }
+
+    /// Parses an Ed25519 private key from PKCS#8 PEM (`-----BEGIN PRIVATE KEY-----`),
+    /// 64-character hex seed, or Base64-encoded 32-byte seed / 48-byte PKCS#8 DER.
+    pub fn from_private_key_str(api_key: String, raw_key: &str) -> HftResult<Self> {
+        let trimmed = raw_key.trim();
+        if trimmed.is_empty() {
+            return Err(HftError::Config(
+                "Binance Ed25519 private key cannot be empty".to_string(),
+            ));
+        }
+        let seed = if trimmed.contains("-----BEGIN") {
+            let body: String = trimmed
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.starts_with("-----") && !line.is_empty())
+                .collect();
+            let der = BASE64_STANDARD.decode(body.as_bytes()).map_err(|e| {
+                HftError::Config(format!("invalid Binance Ed25519 PEM base64: {e}"))
+            })?;
+            Self::extract_seed_from_pkcs8_der(&der)?
+        } else if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let decoded = hex::decode(trimmed)
+                .map_err(|e| HftError::Config(format!("invalid Binance Ed25519 hex seed: {e}")))?;
+            let mut seed = [0u8; 32];
+            seed.copy_from_slice(&decoded);
+            seed
+        } else {
+            let decoded = BASE64_STANDARD.decode(trimmed.as_bytes()).map_err(|e| {
+                HftError::Config(format!(
+                    "Binance Ed25519 private key must be PKCS#8 PEM, 64-char hex, or Base64: {e}"
+                ))
+            })?;
+            if decoded.len() == 32 {
+                let mut seed = [0u8; 32];
+                seed.copy_from_slice(&decoded);
+                seed
+            } else {
+                Self::extract_seed_from_pkcs8_der(&decoded)?
+            }
+        };
+        Self::from_seed_bytes(api_key, seed)
+    }
+
+    fn extract_seed_from_pkcs8_der(der: &[u8]) -> HftResult<[u8; 32]> {
+        if der.len() == 48 && der[..16] == Self::PKCS8_ED25519_PREFIX {
+            let mut seed = [0u8; 32];
+            seed.copy_from_slice(&der[16..48]);
+            return Ok(seed);
+        }
+        Err(HftError::Config(format!(
+            "unsupported Binance Ed25519 PKCS#8 DER format (len={})",
+            der.len()
+        )))
+    }
+
+    #[inline]
+    pub fn api_key(&self) -> &str {
+        &self.api_key
+    }
+
+    pub fn sign_base64(&self, payload: &[u8]) -> String {
+        let sig = self.signing_key.sign(payload);
+        BASE64_STANDARD.encode(sig.to_bytes())
+    }
+
+    /// Builds a Binance WS API `session.logon` JSON frame signing `apiKey=<key>&timestamp=<ts>`.
+    pub fn build_session_logon_json(&self, request_id: &str, timestamp_ms: u64) -> String {
+        let payload = format!("apiKey={}&timestamp={timestamp_ms}", self.api_key);
+        let signature = self.sign_base64(payload.as_bytes());
+        serde_json::json!({
+            "id": request_id,
+            "method": "session.logon",
+            "params": {
+                "apiKey": self.api_key,
+                "timestamp": timestamp_ms,
+                "signature": signature,
+            }
+        })
+        .to_string()
     }
 }
 
@@ -338,6 +487,79 @@ mod tests {
         assert_eq!(params.get("apiKey").map(String::as_str), Some("test_key"));
         assert!(params.contains_key("timestamp"));
         assert_eq!(params.get("signature").map(String::len), Some(64));
+    }
+
+    #[test]
+    fn binance_streaming_sorted_hmac_matches_sign_query_exactly() {
+        let signer = BinanceSigner::new(BinanceCredentials::new(
+            "my-key".to_string(),
+            "my-secret".to_string(),
+        ));
+        let pairs = [
+            ("apiKey", "my-key"),
+            ("newClientOrderId", "cid-1"),
+            ("quantity", "0.5"),
+            ("recvWindow", "5000"),
+            ("side", "BUY"),
+            ("symbol", "BTCUSDT"),
+            ("timestamp", "1700000000000"),
+            ("type", "MARKET"),
+        ];
+        let streamed = signer.sign_sorted_pairs(&pairs);
+        let streamed_str = std::str::from_utf8(&streamed).unwrap();
+        let expected = signer.sign_query(
+            "apiKey=my-key&newClientOrderId=cid-1&quantity=0.5&recvWindow=5000&side=BUY&symbol=BTCUSDT&timestamp=1700000000000&type=MARKET",
+        );
+        assert_eq!(streamed_str, expected);
+    }
+
+    #[test]
+    fn binance_ed25519_session_logon_parses_pem_hex_base64_and_verifies_signature() {
+        use ed25519_dalek::Signature;
+
+        let seed = [7u8; 32];
+        let hex_seed = hex::encode(seed);
+        let b64_seed = BASE64_STANDARD.encode(seed);
+        let mut pkcs8_der = Vec::with_capacity(48);
+        pkcs8_der.extend_from_slice(&BinanceEd25519Signer::PKCS8_ED25519_PREFIX);
+        pkcs8_der.extend_from_slice(&seed);
+        let pem = format!(
+            "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+            BASE64_STANDARD.encode(&pkcs8_der)
+        );
+
+        let s_hex = BinanceEd25519Signer::from_private_key_str("ed-key".into(), &hex_seed).unwrap();
+        let s_b64 = BinanceEd25519Signer::from_private_key_str("ed-key".into(), &b64_seed).unwrap();
+        let s_pem = BinanceEd25519Signer::from_private_key_str("ed-key".into(), &pem).unwrap();
+
+        let debug_str = format!("{s_pem:?}");
+        assert!(debug_str.contains("<redacted>"));
+        assert!(!debug_str.contains(&hex_seed));
+
+        let ts = 1_770_736_694_138_u64;
+        let frame_hex = s_hex.build_session_logon_json("logon-1", ts);
+        let frame_b64 = s_b64.build_session_logon_json("logon-1", ts);
+        let frame_pem = s_pem.build_session_logon_json("logon-1", ts);
+        assert_eq!(frame_hex, frame_b64);
+        assert_eq!(frame_hex, frame_pem);
+
+        let parsed: serde_json::Value = serde_json::from_str(&frame_pem).unwrap();
+        assert_eq!(parsed["id"], "logon-1");
+        assert_eq!(parsed["method"], "session.logon");
+        assert_eq!(parsed["params"]["apiKey"], "ed-key");
+        assert_eq!(parsed["params"]["timestamp"].as_u64(), Some(ts));
+
+        let sig_bytes = BASE64_STANDARD
+            .decode(parsed["params"]["signature"].as_str().unwrap())
+            .unwrap();
+        let sig = Signature::from_slice(&sig_bytes).unwrap();
+        let vk = SigningKey::from_bytes(&seed).verifying_key();
+        vk.verify_strict(format!("apiKey=ed-key&timestamp={ts}").as_bytes(), &sig)
+            .unwrap();
+
+        // Reject malformed keys fail-closed.
+        assert!(BinanceEd25519Signer::from_private_key_str("".into(), &hex_seed).is_err());
+        assert!(BinanceEd25519Signer::from_private_key_str("k".into(), "not-a-key!").is_err());
     }
 
     #[test]

@@ -113,11 +113,65 @@ pub(super) fn binance_data_market(venue: &VenueConfig) -> Result<BinanceMarketId
     Ok(data_market)
 }
 
+/// Validates optional `data_config.wire_protocol` (`"json"` | `"sbe"`).
+/// Returns `Ok(Some(api_key))` when Binance Spot SBE streaming is selected and properly
+/// configured, `Ok(None)` for default JSON, or `Err` fail-closed on invalid protocol, USD-M,
+/// or missing Ed25519 API key.
+pub(super) fn parse_binance_sbe_api_key(venue: &VenueConfig) -> Result<Option<String>, String> {
+    if venue.venue_type != VenueType::Binance {
+        return Ok(None);
+    }
+    let Some(mapping) = venue
+        .data_config
+        .as_ref()
+        .and_then(serde_yaml::Value::as_mapping)
+    else {
+        return Ok(None);
+    };
+    let Some(protocol_val) = mapping.get(serde_yaml::Value::String("wire_protocol".to_string()))
+    else {
+        return Ok(None);
+    };
+    let protocol = protocol_val
+        .as_str()
+        .ok_or_else(|| "Binance data_config.wire_protocol must be a string".to_string())?;
+    match protocol.trim().to_ascii_lowercase().as_str() {
+        "" | "json" => Ok(None),
+        "sbe" => {
+            if binance_data_market(venue)? == BinanceMarketIdentity::Usdm {
+                return Err(
+                    "Binance data_config.wire_protocol=sbe is Spot-only and cannot be used with USD-M"
+                        .to_string(),
+                );
+            }
+            let explicit_key = mapping
+                .get(serde_yaml::Value::String("sbe_api_key".to_string()))
+                .and_then(serde_yaml::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let fallback_key = venue
+                .api_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let api_key = explicit_key.or(fallback_key).ok_or_else(|| {
+                "Binance data_config.wire_protocol=sbe requires data_config.sbe_api_key or venue api_key"
+                    .to_string()
+            })?;
+            Ok(Some(api_key.to_string()))
+        }
+        other => Err(format!(
+            "unsupported Binance data_config.wire_protocol '{other}'; expected json or sbe"
+        )),
+    }
+}
+
 pub(super) fn validate_binance_market_config(venue: &VenueConfig) -> Result<(), String> {
     if venue.venue_type != VenueType::Binance {
         return Ok(());
     }
     let market = binance_data_market(venue)?;
+    let _ = parse_binance_sbe_api_key(venue)?;
     let expected_venue = match market {
         BinanceMarketIdentity::Spot => VenueId::BINANCE,
         BinanceMarketIdentity::Usdm => VenueId::BINANCE_FUTURES,

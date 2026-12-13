@@ -21,7 +21,7 @@ use futures::{stream, SinkExt, StreamExt};
 use hft_core::{AccountCapability, AssetClass, HftResult, OrderId, Price, ProductType, Quantity};
 use integration::{
     http::{HttpClient, HttpClientConfig},
-    signing::{BinanceCredentials, BinanceSigner},
+    signing::{BinanceCredentials, BinanceEd25519Signer, BinanceSigner},
 };
 use ports::{
     AccountBalance, BoxStream, ExecutionClient, ExecutionEvent, ExecutionSubmissionAttempt,
@@ -35,7 +35,7 @@ use std::sync::{
 };
 use tokio::sync::{broadcast, watch};
 use tracing::{info, warn};
-use ws_order::BinanceWsOrderClient;
+use ws_order::{format_binance_ws_rpc, BinanceWsOrderClient, RawWsParam, StackFmtBuf};
 
 #[derive(Debug, Clone)]
 pub struct BinanceExecutionConfig {
@@ -54,6 +54,7 @@ pub struct BinanceExecutionClient {
     signer: Option<BinanceSigner>,
     rest_base_url: String,
     ws_base_url: String,
+    ws_order_url: String,
     mode: ExecutionMode,
     account_capability: AccountCapability,
     timeout_ms: u64,
@@ -66,6 +67,8 @@ pub struct BinanceExecutionClient {
     // 韌性執行器 + 告警橋接
     resilience: VenueResilienceBridge,
     ws_order: Option<BinanceWsOrderClient>,
+    ed25519_signer: Option<BinanceEd25519Signer>,
+    ws_request_seq: AtomicU64,
     shutdown_tx: Option<watch::Sender<bool>>,
     last_submission_timing: Option<(Option<u64>, Option<u64>, Option<u64>)>,
 }
@@ -81,54 +84,181 @@ fn binance_ws_order_url(mode: ExecutionMode) -> &'static str {
     }
 }
 
+fn build_binance_ws_order_request_raw(
+    hmac_signer: Option<&BinanceSigner>,
+    intent: &ports::OrderIntent,
+    client_order_id: &str,
+) -> String {
+    let mut qty_buf = StackFmtBuf::new();
+    let qty_str = qty_buf.format_display(intent.quantity.0);
+    let mut price_buf = StackFmtBuf::new();
+    let price_str = intent.price.map(|p| price_buf.format_display(p.0));
+
+    let side_str = match intent.side {
+        hft_core::Side::Buy => "BUY",
+        hft_core::Side::Sell => "SELL",
+    };
+    let type_str = match intent.order_type {
+        hft_core::OrderType::Market => "MARKET",
+        hft_core::OrderType::Limit => "LIMIT",
+    };
+
+    let mut params = [RawWsParam {
+        key: "",
+        value: "",
+        is_number: false,
+    }; 10];
+    let mut n = 0usize;
+    let mut push = |key: &'static str, value: &'static str, is_number: bool| {
+        params[n] = RawWsParam {
+            key,
+            value,
+            is_number,
+        };
+        n += 1;
+    };
+    push("newOrderRespType", "ACK", false);
+    push("recvWindow", "5000", true);
+    push("side", side_str, false);
+    push("type", type_str, false);
+    if matches!(intent.order_type, hft_core::OrderType::Limit) {
+        let tif = match intent.time_in_force {
+            hft_core::TimeInForce::IOC => "IOC",
+            hft_core::TimeInForce::FOK => "FOK",
+            _ => "GTC",
+        };
+        push("timeInForce", tif, false);
+    }
+    params[n] = RawWsParam {
+        key: "symbol",
+        value: intent.symbol.as_str(),
+        is_number: false,
+    };
+    n += 1;
+    params[n] = RawWsParam {
+        key: "quantity",
+        value: qty_str,
+        is_number: false,
+    };
+    n += 1;
+    params[n] = RawWsParam {
+        key: "newClientOrderId",
+        value: client_order_id,
+        is_number: false,
+    };
+    n += 1;
+    if let Some(p) = price_str {
+        params[n] = RawWsParam {
+            key: "price",
+            value: p,
+            is_number: false,
+        };
+        n += 1;
+    }
+
+    format_binance_ws_rpc(
+        client_order_id,
+        "order.place",
+        hmac_signer,
+        BinanceSigner::current_timestamp(),
+        &params[..n],
+    )
+}
+
+#[cfg(test)]
 fn build_binance_ws_order_request(
     signer: &BinanceSigner,
     intent: &ports::OrderIntent,
     client_order_id: &str,
 ) -> serde_json::Value {
-    let mut params = HashMap::from([
-        ("symbol".to_string(), intent.symbol.as_str().to_string()),
-        (
-            "side".to_string(),
-            match intent.side {
-                hft_core::Side::Buy => "BUY",
-                hft_core::Side::Sell => "SELL",
+    let raw = build_binance_ws_order_request_raw(Some(signer), intent, client_order_id);
+    serde_json::from_str(&raw).expect("valid Binance Spot WS order.place JSON")
+}
+
+fn build_binance_ws_cancel_request_raw(
+    hmac_signer: Option<&BinanceSigner>,
+    request_id: &str,
+    symbol: &str,
+    order_id: &str,
+) -> String {
+    let is_numeric_id = order_id.parse::<u64>().is_ok();
+    let params = [
+        RawWsParam {
+            key: if is_numeric_id {
+                "orderId"
+            } else {
+                "origClientOrderId"
+            },
+            value: order_id,
+            is_number: is_numeric_id,
+        },
+        RawWsParam {
+            key: "recvWindow",
+            value: "5000",
+            is_number: true,
+        },
+        RawWsParam {
+            key: "symbol",
+            value: symbol,
+            is_number: false,
+        },
+    ];
+    format_binance_ws_rpc(
+        request_id,
+        "order.cancel",
+        hmac_signer,
+        BinanceSigner::current_timestamp(),
+        &params,
+    )
+}
+
+fn parse_binance_ws_cancel_response(
+    response: serde_json::Value,
+    expected_symbol: &str,
+    requested_order_id: &str,
+) -> HftResult<()> {
+    let status = response
+        .get("status")
+        .and_then(|value| value.as_u64())
+        .unwrap_or(0);
+    if status != 200 {
+        let detail = response.to_string();
+        return Err(match status {
+            418 | 429 => hft_core::HftError::RateLimit(detail),
+            401 | 403 => hft_core::HftError::Authentication(detail),
+            400..=499 => hft_core::HftError::Exchange(detail),
+            _ => {
+                hft_core::HftError::Network(format!("Binance WS cancel outcome unknown: {detail}"))
             }
-            .to_string(),
-        ),
-        (
-            "type".to_string(),
-            match intent.order_type {
-                hft_core::OrderType::Market => "MARKET",
-                hft_core::OrderType::Limit => "LIMIT",
-            }
-            .to_string(),
-        ),
-        ("quantity".to_string(), intent.quantity.0.to_string()),
-        ("newClientOrderId".to_string(), client_order_id.to_string()),
-        ("recvWindow".to_string(), "5000".to_string()),
-        ("newOrderRespType".to_string(), "ACK".to_string()),
-    ]);
-    if let Some(price) = intent.price {
-        params.insert("price".to_string(), price.0.to_string());
+        });
     }
-    if matches!(intent.order_type, hft_core::OrderType::Limit) {
-        params.insert(
-            "timeInForce".to_string(),
-            match intent.time_in_force {
-                hft_core::TimeInForce::IOC => "IOC",
-                hft_core::TimeInForce::FOK => "FOK",
-                _ => "GTC",
-            }
-            .to_string(),
-        );
+    let result = response.get("result").ok_or_else(|| {
+        hft_core::HftError::Execution("Binance WS cancel response missing result".to_string())
+    })?;
+    let symbol = result
+        .get("symbol")
+        .and_then(|value| value.as_str())
+        .unwrap_or_default();
+    let returned_order_id = result
+        .get("orderId")
+        .and_then(|value| value.as_u64())
+        .unwrap_or(0);
+    let returned_client_id = result
+        .get("origClientOrderId")
+        .or_else(|| result.get("clientOrderId"))
+        .and_then(|value| value.as_str())
+        .unwrap_or_default();
+    let id_matches = if requested_order_id.parse::<u64>().is_ok() {
+        returned_order_id.to_string() == requested_order_id
+    } else {
+        returned_client_id == requested_order_id
+    };
+    if symbol != expected_symbol || !id_matches {
+        return Err(hft_core::HftError::Execution(
+            "Binance WS cancel response did not match the requested order".to_string(),
+        ));
     }
-    signer.sign_ws_api_params(&mut params);
-    serde_json::json!({
-        "id": client_order_id,
-        "method": "order.place",
-        "params": params,
-    })
+    Ok(())
 }
 
 fn parse_binance_ws_order_response(
@@ -739,6 +869,7 @@ impl BinanceExecutionClient {
                 None
             };
 
+        let ws_order_url = binance_ws_order_url(cfg.mode).to_string();
         Self {
             event_tx: None,
             connected: false,
@@ -746,6 +877,7 @@ impl BinanceExecutionClient {
             signer,
             rest_base_url: cfg.rest_base_url,
             ws_base_url: cfg.ws_base_url,
+            ws_order_url,
             mode: cfg.mode,
             account_capability: cfg.account_capability,
             timeout_ms: cfg.timeout_ms,
@@ -755,9 +887,24 @@ impl BinanceExecutionClient {
             last_heartbeat: Arc::new(AtomicU64::new(0)),
             resilience: VenueResilienceBridge::new("binance"),
             ws_order: None,
+            ed25519_signer: None,
+            ws_request_seq: AtomicU64::new(1),
             shutdown_tx: None,
             last_submission_timing: None,
         }
+    }
+
+    /// Overrides the Binance Spot WebSocket API (`ws-api/v3`) order entry URL.
+    pub fn with_ws_order_url(mut self, url: impl Into<String>) -> Self {
+        self.ws_order_url = url.into();
+        self
+    }
+
+    /// Configures Ed25519 `session.logon` connection-level authentication on the Spot WS order
+    /// channel so subsequent `order.place` and `order.cancel` requests skip per-order signing.
+    pub fn with_ed25519_session_auth(mut self, signer: BinanceEd25519Signer) -> Self {
+        self.ed25519_signer = Some(signer);
+        self
     }
 
     /// 設置告警回調
@@ -905,12 +1052,16 @@ impl ExecutionClient for BinanceExecutionClient {
         if uses_exchange_api(self.mode) {
             self.order_symbol
                 .insert(client_order_id.clone(), intent.symbol.as_str().to_string());
-            let signer = self.get_signer()?;
-            let payload = build_binance_ws_order_request(signer, intent, &client_order_id);
-            let ws_order = self.ws_order.as_ref().ok_or_else(|| {
+            let ws_order = self.ws_order.clone().ok_or_else(|| {
                 hft_core::HftError::Network("Binance WS order channel is not connected".to_string())
             })?;
-            let receipt = ws_order.submit(client_order_id.clone(), payload).await?;
+            let hmac_signer = (!ws_order.is_session_authenticated())
+                .then(|| self.get_signer())
+                .transpose()?;
+            let payload = build_binance_ws_order_request_raw(hmac_signer, intent, &client_order_id);
+            let receipt = ws_order
+                .submit_raw(client_order_id.clone(), payload)
+                .await?;
             let response = match receipt.outcome {
                 Ok(response) => response,
                 Err(error) => {
@@ -1014,6 +1165,30 @@ impl ExecutionClient for BinanceExecutionClient {
                     order_id.0
                 ))
             })?;
+            if let Some(ws_order) = self.ws_order.clone() {
+                let seq = self.ws_request_seq.fetch_add(1, Ordering::Relaxed);
+                let request_id = format!("bn-cancel-{seq}");
+                let hmac_signer = (!ws_order.is_session_authenticated())
+                    .then(|| self.get_signer())
+                    .transpose()?;
+                let payload = build_binance_ws_cancel_request_raw(
+                    hmac_signer,
+                    &request_id,
+                    &symbol,
+                    &order_id.0,
+                );
+                let receipt = ws_order.submit_raw(request_id, payload).await?;
+                let response = receipt.outcome?;
+                parse_binance_ws_cancel_response(response, &symbol, &order_id.0)?;
+                self.order_symbol.remove(&order_id.0);
+                if let Some(ref tx) = self.event_tx {
+                    let _ = tx.send(ExecutionEvent::OrderCanceled {
+                        order_id: order_id.clone(),
+                        timestamp: hft_core::now_micros(),
+                    });
+                }
+                return Ok(());
+            }
             if self.http_client.is_none() {
                 self.ensure_http()?;
             }
@@ -1252,17 +1427,23 @@ impl ExecutionClient for BinanceExecutionClient {
 
         // 啟動私有 WS（Live/Testnet）
         if uses_exchange_api(self.mode) {
-            self.ws_order = Some(
-                BinanceWsOrderClient::connect(
-                    binance_ws_order_url(self.mode).to_string(),
-                    std::time::Duration::from_millis(self.timeout_ms),
+            let timeout = std::time::Duration::from_millis(self.timeout_ms);
+            let ws_order = if let Some(ref ed25519) = self.ed25519_signer {
+                BinanceWsOrderClient::connect_with_session_logon(
+                    "Binance",
+                    self.ws_order_url.clone(),
+                    ed25519.clone(),
+                    timeout,
                 )
-                .await?,
-            );
+                .await?
+            } else {
+                BinanceWsOrderClient::connect(self.ws_order_url.clone(), timeout).await?
+            };
             let http = self.get_http()?.clone();
             let signer = self.get_signer()?.clone();
             let (ws, listen_key) =
                 connect_binance_private_ws(&http, &signer, &self.ws_base_url).await?;
+            self.ws_order = Some(ws_order);
             self.listen_key = Some(listen_key.clone());
             let stream_health = PrivateStreamHealth {
                 connected: Arc::clone(&self.private_stream_connected),
@@ -2435,5 +2616,184 @@ mod tests {
         let _ = task.await;
         server.await.unwrap();
         assert!(!client.health().await.connected);
+    }
+
+    #[tokio::test]
+    async fn spot_ws_session_logon_places_and_cancels_without_per_order_signature_or_rest() {
+        use futures::{SinkExt, StreamExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            let mut seen = Vec::new();
+
+            // 1. session.logon
+            let Message::Text(t) = ws.next().await.unwrap().unwrap() else {
+                panic!("expected session.logon");
+            };
+            let logon: serde_json::Value = serde_json::from_str(&t).unwrap();
+            seen.push(logon.clone());
+            ws.send(Message::Text(
+                serde_json::json!({
+                    "id": logon["id"],
+                    "status": 200,
+                    "result": {"apiKey": "ed-spot-key", "authorizedSince": 1_770_736_694_138_u64}
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            // 2. order.place (must omit apiKey & signature!)
+            let Message::Text(t) = ws.next().await.unwrap().unwrap() else {
+                panic!("expected order.place");
+            };
+            let place: serde_json::Value = serde_json::from_str(&t).unwrap();
+            seen.push(place.clone());
+            ws.send(Message::Text(
+                serde_json::json!({
+                    "id": place["id"],
+                    "status": 200,
+                    "result": {"symbol": "BTCUSDT", "orderId": 4242, "clientOrderId": "spot-cid-1"}
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            // 3. order.cancel over WS (must omit apiKey & signature!)
+            let Message::Text(t) = ws.next().await.unwrap().unwrap() else {
+                panic!("expected order.cancel");
+            };
+            let cancel: serde_json::Value = serde_json::from_str(&t).unwrap();
+            seen.push(cancel.clone());
+            ws.send(Message::Text(
+                serde_json::json!({
+                    "id": cancel["id"],
+                    "status": 200,
+                    "result": {"symbol": "BTCUSDT", "orderId": 4242, "origClientOrderId": "spot-cid-1"}
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            // 4. order.cancel 500 -> fail closed without REST fallback
+            let Message::Text(t) = ws.next().await.unwrap().unwrap() else {
+                panic!("expected failing order.cancel");
+            };
+            let cancel_err: serde_json::Value = serde_json::from_str(&t).unwrap();
+            ws.send(Message::Text(
+                serde_json::json!({
+                    "id": cancel_err["id"],
+                    "status": 500,
+                    "error": {"code": -1000, "msg": "internal"}
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            seen
+        });
+
+        let ed_signer =
+            BinanceEd25519Signer::from_seed_bytes("ed-spot-key".into(), [11u8; 32]).unwrap();
+        let cfg = BinanceExecutionConfig {
+            credentials: BinanceCredentials::new("ed-spot-key".into(), "unused-hmac".into()),
+            rest_base_url: "http://127.0.0.1:1".to_string(),
+            ws_base_url: "ws://127.0.0.1:1".to_string(),
+            timeout_ms: 500,
+            mode: ExecutionMode::Testnet,
+            account_capability: AccountCapability::default(),
+        };
+        let mut client = BinanceExecutionClient::new(cfg)
+            .with_ws_order_url(format!("ws://{addr}"))
+            .with_ed25519_session_auth(ed_signer.clone());
+        client.ws_order = Some(
+            BinanceWsOrderClient::connect_with_session_logon(
+                "Binance",
+                format!("ws://{addr}"),
+                ed_signer,
+                std::time::Duration::from_millis(500),
+            )
+            .await
+            .unwrap(),
+        );
+        let (tx, mut rx) = broadcast::channel(16);
+        client.event_tx = Some(tx);
+
+        let intent = ports::OrderIntent {
+            symbol: hft_core::Symbol::new("BTCUSDT"),
+            asset_class: AssetClass::Crypto,
+            product_type: ProductType::Spot,
+            compliance_context: Default::default(),
+            side: hft_core::Side::Buy,
+            order_type: hft_core::OrderType::Limit,
+            quantity: Quantity::from_f64(0.01).unwrap(),
+            price: Some(Price::from_f64(50_000.0).unwrap()),
+            time_in_force: hft_core::TimeInForce::GTC,
+            strategy_id: "test".to_string(),
+            target_venue: Some(hft_core::VenueId::BINANCE),
+        };
+        let now = hft_core::now_micros();
+        let mut envelope = OrderIntentEnvelope::new(
+            intent.clone(),
+            ports::OrderIntentLifecycle {
+                created_ts: now,
+                max_slippage_bps: Some(25),
+                max_order_notional: Some(Decimal::from(1_000_000)),
+                max_order_quantity: Some(Decimal::from(10)),
+                max_latency_us: Some(60_000_000),
+                ..Default::default()
+            },
+        )
+        .with_client_order_id("spot-cid-1");
+        envelope.price_reference = Some(ports::ExecutionPriceReference {
+            venue: hft_core::VenueId::BINANCE,
+            symbol: intent.symbol.clone(),
+            side: intent.side,
+            price: intent.price.unwrap(),
+            book_sequence: 1,
+            received_at: hft_core::LocalReceiveTimestamp::new(now),
+        });
+
+        let oid = client.place_order_envelope(&envelope).await.unwrap();
+        assert_eq!(oid, OrderId("spot-cid-1".to_string()));
+
+        client.cancel_order(&oid).await.unwrap();
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            ExecutionEvent::OrderCanceled { order_id, .. } if order_id == oid
+        ));
+
+        // Re-seed symbol and verify 500 cancel fails closed as outcome unknown without REST.
+        client
+            .order_symbol
+            .insert("4242".to_string(), "BTCUSDT".to_string());
+        let err = client
+            .cancel_order(&OrderId("4242".to_string()))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, hft_core::HftError::Network(ref m) if m.contains("outcome unknown")));
+
+        let seen = server.await.unwrap();
+        assert_eq!(seen[0]["method"], "session.logon");
+        assert_eq!(seen[1]["method"], "order.place");
+        assert!(seen[1]["params"].get("apiKey").is_none());
+        assert!(seen[1]["params"].get("signature").is_none());
+        assert!(seen[1]["params"]["timestamp"].is_u64());
+        assert_eq!(seen[2]["method"], "order.cancel");
+        assert!(seen[2]["params"].get("apiKey").is_none());
+        assert!(seen[2]["params"].get("signature").is_none());
+        assert_eq!(seen[2]["params"]["origClientOrderId"], "spot-cid-1");
     }
 }

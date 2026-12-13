@@ -23,6 +23,7 @@ use ports::{
 };
 use rust_decimal::Decimal;
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
@@ -51,6 +52,9 @@ pub struct BybitExecutionClient {
     // 韌性執行器 + 告警橋接
     resilience: VenueResilienceBridge,
     ws_order: Option<BybitWsOrderClient>,
+    ws_order_url_override: Option<String>,
+    order_symbol: HashMap<String, String>,
+    ws_request_seq: AtomicU64,
     shutdown_tx: Option<watch::Sender<bool>>,
 }
 
@@ -334,40 +338,142 @@ fn bybit_ws_order_url(private_url: &str) -> String {
     private_url.replace("/v5/private", "/v5/trade")
 }
 
+fn push_bybit_json_quoted(out: &mut String, s: &str) {
+    out.push('"');
+    if s.bytes().all(|b| b >= 0x20 && b != b'"' && b != b'\\') {
+        out.push_str(s);
+    } else {
+        for ch in s.chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 => {
+                    let _ = write!(out, "\\u{:04x}", c as u32);
+                }
+                c => out.push(c),
+            }
+        }
+    }
+    out.push('"');
+}
+
+fn build_bybit_ws_order_request_raw(intent: &ports::OrderIntent, client_order_id: &str) -> String {
+    let ts = BybitSigner::current_timestamp();
+    let side = match intent.side {
+        hft_core::Side::Buy => "Buy",
+        hft_core::Side::Sell => "Sell",
+    };
+    let order_type = match intent.order_type {
+        hft_core::OrderType::Market => "Market",
+        hft_core::OrderType::Limit => "Limit",
+    };
+
+    let mut out = String::with_capacity(288);
+    out.push_str("{\"reqId\":");
+    push_bybit_json_quoted(&mut out, client_order_id);
+    let _ = write!(
+        out,
+        ",\"header\":{{\"X-BAPI-TIMESTAMP\":\"{ts}\",\"X-BAPI-RECV-WINDOW\":\"5000\"}},\"op\":\"order.create\",\"args\":[{{\"category\":\"spot\",\"symbol\":"
+    );
+    push_bybit_json_quoted(&mut out, intent.symbol.as_str());
+    out.push_str(",\"side\":\"");
+    out.push_str(side);
+    out.push_str("\",\"orderType\":\"");
+    out.push_str(order_type);
+    let _ = write!(out, "\",\"qty\":\"{}\",\"orderLinkId\":", intent.quantity.0);
+    push_bybit_json_quoted(&mut out, client_order_id);
+    if matches!(intent.order_type, hft_core::OrderType::Limit) {
+        if let Some(price) = intent.price {
+            let _ = write!(out, ",\"price\":\"{}\"", price.0);
+        }
+        let tif = match intent.time_in_force {
+            hft_core::TimeInForce::IOC => "IOC",
+            hft_core::TimeInForce::FOK => "FOK",
+            hft_core::TimeInForce::PostOnly => "PostOnly",
+            hft_core::TimeInForce::GTC => "GTC",
+        };
+        out.push_str(",\"timeInForce\":\"");
+        out.push_str(tif);
+        out.push('"');
+    }
+    out.push_str("}]}");
+    out
+}
+
+#[cfg(test)]
 fn build_bybit_ws_order_request(
     intent: &ports::OrderIntent,
     client_order_id: &str,
 ) -> serde_json::Value {
-    let mut order = serde_json::json!({
-        "category": "spot",
-        "symbol": intent.symbol.as_str(),
-        "side": match intent.side { hft_core::Side::Buy => "Buy", hft_core::Side::Sell => "Sell" },
-        "orderType": match intent.order_type { hft_core::OrderType::Market => "Market", hft_core::OrderType::Limit => "Limit" },
-        "qty": intent.quantity.0.to_string(),
-        "orderLinkId": client_order_id,
-    });
-    if matches!(intent.order_type, hft_core::OrderType::Limit) {
-        if let Some(price) = intent.price {
-            order["price"] = serde_json::Value::String(price.0.to_string());
-        }
-        order["timeInForce"] = serde_json::Value::String(
-            match intent.time_in_force {
-                hft_core::TimeInForce::IOC => "IOC",
-                hft_core::TimeInForce::FOK => "FOK",
-                _ => "GTC",
-            }
-            .to_string(),
-        );
+    let raw = build_bybit_ws_order_request_raw(intent, client_order_id);
+    serde_json::from_str(&raw).expect("valid Bybit WS order.create JSON")
+}
+
+fn build_bybit_ws_cancel_request_raw(
+    req_id: &str,
+    symbol: &str,
+    identifier: &str,
+    is_exchange_order_id: bool,
+) -> String {
+    let ts = BybitSigner::current_timestamp();
+    let mut out = String::with_capacity(224);
+    out.push_str("{\"reqId\":");
+    push_bybit_json_quoted(&mut out, req_id);
+    let _ = write!(
+        out,
+        ",\"header\":{{\"X-BAPI-TIMESTAMP\":\"{ts}\",\"X-BAPI-RECV-WINDOW\":\"5000\"}},\"op\":\"order.cancel\",\"args\":[{{\"category\":\"spot\",\"symbol\":"
+    );
+    push_bybit_json_quoted(&mut out, symbol);
+    if is_exchange_order_id {
+        out.push_str(",\"orderId\":");
+    } else {
+        out.push_str(",\"orderLinkId\":");
     }
-    serde_json::json!({
-        "reqId": client_order_id,
-        "header": {
-            "X-BAPI-TIMESTAMP": BybitSigner::current_timestamp().to_string(),
-            "X-BAPI-RECV-WINDOW": "5000",
-        },
-        "op": "order.create",
-        "args": [order],
-    })
+    push_bybit_json_quoted(&mut out, identifier);
+    out.push_str("}]}");
+    out
+}
+
+fn parse_bybit_ws_cancel_response(
+    response: serde_json::Value,
+    expected_identifier: &str,
+) -> HftResult<()> {
+    let code = response
+        .get("retCode")
+        .and_then(|value| value.as_i64())
+        .unwrap_or(-1);
+    if code != 0 {
+        let message = response
+            .get("retMsg")
+            .and_then(|value| value.as_str())
+            .unwrap_or("unknown WS cancel error");
+        return Err(classify_bybit_response_error(
+            "WS order cancel",
+            code,
+            message,
+        ));
+    }
+    let returned_link_id = response
+        .pointer("/data/orderLinkId")
+        .and_then(|value| value.as_str())
+        .unwrap_or_default();
+    let returned_order_id = response
+        .pointer("/data/orderId")
+        .and_then(|value| value.as_str())
+        .unwrap_or_default();
+    let any_id_present = !returned_link_id.is_empty() || !returned_order_id.is_empty();
+    if any_id_present
+        && returned_link_id != expected_identifier
+        && returned_order_id != expected_identifier
+    {
+        return Err(HftError::Execution(format!(
+            "Bybit WS cancel returned mismatched order identity (orderId={returned_order_id}, orderLinkId={returned_link_id})"
+        )));
+    }
+    Ok(())
 }
 
 fn parse_bybit_ws_order_response(
@@ -413,8 +519,18 @@ impl BybitExecutionClient {
             connected: false,
             resilience: VenueResilienceBridge::new("bybit"),
             ws_order: None,
+            ws_order_url_override: None,
+            order_symbol: HashMap::new(),
+            ws_request_seq: AtomicU64::new(1),
             shutdown_tx: None,
         })
+    }
+
+    /// Overrides the Bybit v5 WebSocket Trade (`/v5/trade`) endpoint used for order entry and
+    /// cancellation once connected.
+    pub fn with_ws_order_url(mut self, url: impl Into<String>) -> Self {
+        self.ws_order_url_override = Some(url.into());
+        self
     }
 
     /// 設置告警回調
@@ -1271,11 +1387,15 @@ impl ExecutionClient for BybitExecutionClient {
             self.config.mode,
             ExecutionMode::Live | ExecutionMode::Testnet
         ) {
-            let payload = build_bybit_ws_order_request(intent, &client_order_id);
+            self.order_symbol
+                .insert(client_order_id.clone(), intent.symbol.as_str().to_string());
+            let payload = build_bybit_ws_order_request_raw(intent, &client_order_id);
             let ws_order = self.ws_order.as_ref().ok_or_else(|| {
                 HftError::Network("Bybit WS order channel is not connected".to_string())
             })?;
-            let response = ws_order.submit(client_order_id.clone(), payload).await?;
+            let response = ws_order
+                .submit_raw(client_order_id.clone(), payload)
+                .await?;
             return parse_bybit_ws_order_response(response, &client_order_id);
         }
         // Paper
@@ -1304,6 +1424,43 @@ impl ExecutionClient for BybitExecutionClient {
             ExecutionMode::Live | ExecutionMode::Testnet
         ) {
             self.require_private_access("cancel_order")?;
+            if let Some(ws_order) = self.ws_order.clone() {
+                let (symbol, cancel_id, is_exchange_id) =
+                    if let Some(symbol) = self.order_symbol.get(&order_id.0).cloned() {
+                        (symbol, order_id.0.clone(), false)
+                    } else {
+                        let remote_order = self
+                            .list_open_orders()
+                            .await?
+                            .into_iter()
+                            .find(|order| bybit_order_matches(order, order_id))
+                            .ok_or_else(|| {
+                                HftError::OrderNotFound(format!(
+                                    "Bybit venue snapshot has no open order for {}",
+                                    order_id.0
+                                ))
+                            })?;
+                        (
+                            remote_order.symbol.as_str().to_string(),
+                            remote_order.order_id.0,
+                            true,
+                        )
+                    };
+                let seq = self.ws_request_seq.fetch_add(1, Ordering::Relaxed);
+                let req_id = format!("bb-cancel-{seq}");
+                let payload =
+                    build_bybit_ws_cancel_request_raw(&req_id, &symbol, &cancel_id, is_exchange_id);
+                let response = ws_order.submit_raw(req_id, payload).await?;
+                parse_bybit_ws_cancel_response(response, &cancel_id)?;
+                self.order_symbol.remove(&order_id.0);
+                if let Some(ref tx) = self.event_tx {
+                    let _ = tx.send(ExecutionEvent::OrderCanceled {
+                        order_id: order_id.clone(),
+                        timestamp: hft_core::now_micros(),
+                    });
+                }
+                return Ok(());
+            }
             let mut mutation_events = self.mutation_event_receiver()?;
             let remote_order = self
                 .list_open_orders()
@@ -1618,9 +1775,13 @@ impl ExecutionClient for BybitExecutionClient {
                 ));
             }
 
+            let ws_order_url = self
+                .ws_order_url_override
+                .clone()
+                .unwrap_or_else(|| bybit_ws_order_url(&self.config.ws_private_url));
             self.ws_order = Some(
                 BybitWsOrderClient::connect(
-                    bybit_ws_order_url(&self.config.ws_private_url),
+                    ws_order_url,
                     self.config.credentials.clone(),
                     std::time::Duration::from_millis(self.config.timeout_ms),
                 )
@@ -3488,6 +3649,171 @@ mod tests {
         let _ = task.await;
         server.await.unwrap();
         assert!(!client.health().await.connected);
+    }
+
+    #[tokio::test]
+    async fn bybit_ws_order_place_and_cancel_roundtrip_without_rest_calls() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut seen = Vec::new();
+
+            // 1. auth
+            let tokio_tungstenite::tungstenite::Message::Text(t) =
+                ws.next().await.unwrap().unwrap()
+            else {
+                panic!("expected auth frame");
+            };
+            let auth: serde_json::Value = serde_json::from_str(&t).unwrap();
+            assert_eq!(auth["op"], "auth");
+            ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                r#"{"op":"auth","retCode":0,"retMsg":"OK"}"#.into(),
+            ))
+            .await
+            .unwrap();
+
+            // 2. order.create
+            let tokio_tungstenite::tungstenite::Message::Text(t) =
+                ws.next().await.unwrap().unwrap()
+            else {
+                panic!("expected order.create");
+            };
+            let create: serde_json::Value = serde_json::from_str(&t).unwrap();
+            seen.push(create.clone());
+            ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                serde_json::json!({
+                    "reqId": create["reqId"],
+                    "retCode": 0,
+                    "retMsg": "OK",
+                    "data": {"orderId": "8801", "orderLinkId": "bb-cid-1"}
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            // 3. order.cancel over WS
+            let tokio_tungstenite::tungstenite::Message::Text(t) =
+                ws.next().await.unwrap().unwrap()
+            else {
+                panic!("expected order.cancel");
+            };
+            let cancel: serde_json::Value = serde_json::from_str(&t).unwrap();
+            seen.push(cancel.clone());
+            ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                serde_json::json!({
+                    "reqId": cancel["reqId"],
+                    "retCode": 0,
+                    "retMsg": "OK",
+                    "data": {"orderId": "8801", "orderLinkId": "bb-cid-1"}
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            // 4. order.cancel 10000 (timeout / ambiguous) fails closed without REST fallback
+            let tokio_tungstenite::tungstenite::Message::Text(t) =
+                ws.next().await.unwrap().unwrap()
+            else {
+                panic!("expected failing order.cancel");
+            };
+            let cancel_err: serde_json::Value = serde_json::from_str(&t).unwrap();
+            ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                serde_json::json!({
+                    "reqId": cancel_err["reqId"],
+                    "retCode": 10000,
+                    "retMsg": "Server Timeout"
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            seen
+        });
+
+        let mut cfg = make_test_config(ExecutionMode::Testnet);
+        // Unreachable REST URL proves WS place & cancel make zero REST requests.
+        cfg.rest_base_url = "http://127.0.0.1:1".to_string();
+        let mut client = BybitExecutionClient::new(cfg)
+            .unwrap()
+            .with_ws_order_url(format!("ws://{addr}"));
+        client.ws_order = Some(
+            BybitWsOrderClient::connect(
+                format!("ws://{addr}"),
+                client.config.credentials.clone(),
+                std::time::Duration::from_millis(500),
+            )
+            .await
+            .unwrap(),
+        );
+        let (tx, mut rx) = broadcast::channel(16);
+        client.event_tx = Some(tx);
+
+        let intent = ports::OrderIntent {
+            symbol: hft_core::Symbol::new("BTCUSDT"),
+            asset_class: hft_core::AssetClass::Crypto,
+            product_type: ProductType::Spot,
+            compliance_context: Default::default(),
+            side: hft_core::Side::Buy,
+            order_type: hft_core::OrderType::Limit,
+            quantity: Quantity::from_f64(0.01).unwrap(),
+            price: Some(Price::from_f64(50_000.0).unwrap()),
+            time_in_force: hft_core::TimeInForce::PostOnly,
+            strategy_id: "test".to_string(),
+            target_venue: Some(hft_core::VenueId::BYBIT),
+        };
+        let now = hft_core::now_micros();
+        let mut envelope = OrderIntentEnvelope::new(
+            intent.clone(),
+            ports::OrderIntentLifecycle {
+                created_ts: now,
+                max_slippage_bps: Some(25),
+                max_order_notional: Some(Decimal::from(1_000_000)),
+                max_order_quantity: Some(Decimal::from(10)),
+                max_latency_us: Some(60_000_000),
+                ..Default::default()
+            },
+        )
+        .with_client_order_id("bb-cid-1");
+        envelope.price_reference = Some(ports::ExecutionPriceReference {
+            venue: hft_core::VenueId::BYBIT,
+            symbol: intent.symbol.clone(),
+            side: intent.side,
+            price: intent.price.unwrap(),
+            book_sequence: 1,
+            received_at: hft_core::LocalReceiveTimestamp::new(now),
+        });
+
+        let oid = client.place_order_envelope(&envelope).await.unwrap();
+        assert_eq!(oid, OrderId("bb-cid-1".to_string()));
+        client.cancel_order(&oid).await.unwrap();
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            ExecutionEvent::OrderCanceled { order_id, .. } if order_id == oid
+        ));
+
+        client
+            .order_symbol
+            .insert("bb-cid-err".to_string(), "BTCUSDT".to_string());
+        let err = client
+            .cancel_order(&OrderId("bb-cid-err".to_string()))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, HftError::Network(_)));
+
+        let seen = server.await.unwrap();
+        assert_eq!(seen[0]["op"], "order.create");
+        assert_eq!(seen[0]["args"][0]["timeInForce"], "PostOnly");
+        assert_eq!(seen[1]["op"], "order.cancel");
+        assert_eq!(seen[1]["args"][0]["symbol"], "BTCUSDT");
+        assert_eq!(seen[1]["args"][0]["orderLinkId"], "bb-cid-1");
     }
 }
 #[test]

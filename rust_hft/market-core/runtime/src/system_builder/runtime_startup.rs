@@ -4,16 +4,21 @@ use super::venue_validation::bybit_is_linear;
 use super::venue_validation::parse_binance_prediction_market_config;
 #[cfg(feature = "adapter-binance-data")]
 use super::venue_validation::{
-    binance_data_market, parse_binance_capabilities, BinanceMarketIdentity,
+    binance_data_market, parse_binance_capabilities, parse_binance_sbe_api_key,
+    BinanceMarketIdentity,
 };
 use super::venue_validation::{
     bind_execution_account_environments, quotes_only_enabled, venue_config_to_execution_venue_id,
 };
+#[cfg(feature = "adapter-binance-data")]
+use super::VenueConfig;
 use super::{SystemRuntime, VenueType};
 use engine::{create_execution_queues, ExecutionQueueConfig, ExecutionWorkerConfig};
 #[cfg(any(feature = "adapter-binance-data", feature = "adapter-bybit-data"))]
 use hft_core::ProductType;
 use hft_core::{HftError, Symbol, VenueId};
+#[cfg(feature = "adapter-binance-data")]
+use hft_core::{HftResult, InstrumentSpec};
 use std::sync::Arc;
 use tracing::{info, warn};
 
@@ -88,74 +93,8 @@ impl SystemRuntime {
                 VenueType::Binance => {
                     #[cfg(feature = "adapter-binance-data")]
                     {
-                        let caps = venue_cfg
-                            .as_ref()
-                            .map(parse_binance_capabilities)
-                            .unwrap_or_else(|| {
-                                adapter_binance_data::capabilities::BinanceCapabilities::default()
-                            });
-                        let mut stream =
-                            adapter_binance_data::BinanceMarketStream::with_capabilities(caps);
-                        let use_usdm = if let Some(cfg) = &venue_cfg {
-                            binance_data_market(cfg)
-                                .map(|market| market == BinanceMarketIdentity::Usdm)
-                                .map_err(HftError::Config)?
-                        } else {
-                            instruments.iter().any(|instrument| {
-                                instrument.venue == VenueId::BINANCE_FUTURES
-                                    && instrument.product_type == ProductType::Perp
-                            })
-                        };
-                        let use_tokenized_source = !use_usdm
-                            && !instruments.is_empty()
-                            && instruments.iter().all(|instrument| {
-                                instrument.venue == VenueId::BINANCE_TOKENIZED_SECURITIES
-                                    && instrument.product_type == ProductType::TokenizedSecuritySpot
-                            });
-                        if let Some(cfg) = &venue_cfg {
-                            if let Some(ws_url) = &cfg.ws_public {
-                                stream = stream.with_ws_base_url(ws_url.clone());
-                            }
-                            if let Some(rest_url) = &cfg.rest {
-                                stream = stream.with_rest_base_url(rest_url.clone());
-                            }
-                            if let Some(mapping) = cfg
-                                .data_config
-                                .as_ref()
-                                .and_then(serde_yaml::Value::as_mapping)
-                            {
-                                if let Some(depth) = mapping
-                                    .get(serde_yaml::Value::String("depth_levels".into()))
-                                    .and_then(serde_yaml::Value::as_u64)
-                                {
-                                    stream = stream.with_depth_levels(depth as usize)?;
-                                }
-                                if let Some(kline) = mapping
-                                    .get(serde_yaml::Value::String("subscribe_kline_1m".into()))
-                                    .and_then(serde_yaml::Value::as_bool)
-                                {
-                                    stream = stream.with_kline_1m(kline);
-                                }
-                                if let Some(liquidations) = mapping
-                                    .get(serde_yaml::Value::String("subscribe_liquidations".into()))
-                                    .and_then(serde_yaml::Value::as_bool)
-                                {
-                                    stream = stream.with_liquidations(liquidations);
-                                }
-                                if let Some(warmup) = mapping
-                                    .get(serde_yaml::Value::String("warmup_kline_1m_bars".into()))
-                                    .and_then(serde_yaml::Value::as_u64)
-                                {
-                                    stream = stream.with_warmup_kline_1m_bars(warmup as usize);
-                                }
-                            }
-                        }
-                        if use_usdm {
-                            stream = stream.with_usdm();
-                        } else if use_tokenized_source {
-                            stream =
-                                stream.with_source_venue(VenueId::BINANCE_TOKENIZED_SECURITIES);
-                        }
+                        let stream =
+                            configure_binance_market_stream(venue_cfg.as_ref(), &instruments)?;
                         let consumer = bridge.bridge_instrument_stream(stream, instruments).await?;
                         self.engine.lock().await.register_event_consumer(consumer);
                     }
@@ -538,5 +477,155 @@ impl SystemRuntime {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(feature = "adapter-binance-data")]
+pub(super) fn configure_binance_market_stream(
+    venue_cfg: Option<&VenueConfig>,
+    instruments: &[InstrumentSpec],
+) -> HftResult<adapter_binance_data::BinanceMarketStream> {
+    let caps = venue_cfg
+        .map(parse_binance_capabilities)
+        .unwrap_or_default();
+    let mut stream = adapter_binance_data::BinanceMarketStream::with_capabilities(caps);
+    let use_usdm = if let Some(cfg) = venue_cfg {
+        binance_data_market(cfg)
+            .map(|market| market == BinanceMarketIdentity::Usdm)
+            .map_err(HftError::Config)?
+    } else {
+        instruments.iter().any(|instrument| {
+            instrument.venue == VenueId::BINANCE_FUTURES
+                && instrument.product_type == ProductType::Perp
+        })
+    };
+    let use_tokenized_source = !use_usdm
+        && !instruments.is_empty()
+        && instruments.iter().all(|instrument| {
+            instrument.venue == VenueId::BINANCE_TOKENIZED_SECURITIES
+                && instrument.product_type == ProductType::TokenizedSecuritySpot
+        });
+    let mut sbe_api_key = None;
+    if let Some(cfg) = venue_cfg {
+        if let Some(ws_url) = &cfg.ws_public {
+            stream = stream.with_ws_base_url(ws_url.clone());
+        }
+        if let Some(rest_url) = &cfg.rest {
+            stream = stream.with_rest_base_url(rest_url.clone());
+        }
+        if let Some(mapping) = cfg
+            .data_config
+            .as_ref()
+            .and_then(serde_yaml::Value::as_mapping)
+        {
+            if let Some(depth) = mapping
+                .get(serde_yaml::Value::String("depth_levels".into()))
+                .and_then(serde_yaml::Value::as_u64)
+            {
+                stream = stream.with_depth_levels(depth as usize)?;
+            }
+            if let Some(kline) = mapping
+                .get(serde_yaml::Value::String("subscribe_kline_1m".into()))
+                .and_then(serde_yaml::Value::as_bool)
+            {
+                stream = stream.with_kline_1m(kline);
+            }
+            if let Some(liquidations) = mapping
+                .get(serde_yaml::Value::String("subscribe_liquidations".into()))
+                .and_then(serde_yaml::Value::as_bool)
+            {
+                stream = stream.with_liquidations(liquidations);
+            }
+            if let Some(warmup) = mapping
+                .get(serde_yaml::Value::String("warmup_kline_1m_bars".into()))
+                .and_then(serde_yaml::Value::as_u64)
+            {
+                stream = stream.with_warmup_kline_1m_bars(warmup as usize);
+            }
+        }
+        sbe_api_key = parse_binance_sbe_api_key(cfg).map_err(HftError::Config)?;
+    }
+    if use_usdm {
+        stream = stream.with_usdm();
+    } else if use_tokenized_source {
+        stream = stream.with_source_venue(VenueId::BINANCE_TOKENIZED_SECURITIES);
+    }
+    if let Some(api_key) = sbe_api_key {
+        stream = stream.with_sbe(api_key)?;
+    }
+    Ok(stream)
+}
+
+#[cfg(all(test, feature = "adapter-binance-data"))]
+mod binance_sbe_runtime_tests {
+    use super::*;
+    use crate::system_builder::VenueCapabilities;
+
+    fn base_binance_venue() -> VenueConfig {
+        VenueConfig {
+            name: "binance-spot".to_string(),
+            account_id: Some("spot-1".to_string()),
+            venue_type: VenueType::Binance,
+            ws_public: None,
+            ws_private: None,
+            rest: None,
+            api_key: Some("ed25519-venue-key".to_string()),
+            secret: None,
+            passphrase: None,
+            secret_ref_api_key: None,
+            secret_ref_secret: None,
+            secret_ref_passphrase: None,
+            execution_mode: Some("Paper".to_string()),
+            capabilities: VenueCapabilities::default(),
+            inst_type: None,
+            simulate_execution: true,
+            symbol_catalog: Vec::new(),
+            data_config: None,
+            execution_config: None,
+        }
+    }
+
+    #[test]
+    fn runtime_config_enables_binance_spot_sbe_via_data_config() {
+        let mut venue = base_binance_venue();
+        venue.data_config = Some(
+            serde_yaml::from_str(
+                "wire_protocol: sbe\ndepth_levels: 20\nsubscribe_kline_1m: false\n",
+            )
+            .unwrap(),
+        );
+        let stream = configure_binance_market_stream(Some(&venue), &[]).unwrap();
+        assert_eq!(
+            stream.wire_protocol(),
+            adapter_binance_data::BinanceWireProtocol::Sbe
+        );
+
+        // Explicit sbe_api_key works even when venue.api_key is unset.
+        let mut explicit = base_binance_venue();
+        explicit.api_key = None;
+        explicit.data_config =
+            Some(serde_yaml::from_str("wire_protocol: sbe\nsbe_api_key: dedicated-key\n").unwrap());
+        let stream2 = configure_binance_market_stream(Some(&explicit), &[]).unwrap();
+        assert_eq!(
+            stream2.wire_protocol(),
+            adapter_binance_data::BinanceWireProtocol::Sbe
+        );
+    }
+
+    #[test]
+    fn runtime_config_rejects_sbe_on_usdm_missing_key_or_unknown_protocol() {
+        let mut usdm = base_binance_venue();
+        usdm.inst_type = Some("usdm".to_string());
+        usdm.data_config = Some(serde_yaml::from_str("wire_protocol: sbe\n").unwrap());
+        assert!(configure_binance_market_stream(Some(&usdm), &[]).is_err());
+
+        let mut no_key = base_binance_venue();
+        no_key.api_key = None;
+        no_key.data_config = Some(serde_yaml::from_str("wire_protocol: sbe\n").unwrap());
+        assert!(configure_binance_market_stream(Some(&no_key), &[]).is_err());
+
+        let mut bad_proto = base_binance_venue();
+        bad_proto.data_config = Some(serde_yaml::from_str("wire_protocol: fix\n").unwrap());
+        assert!(configure_binance_market_stream(Some(&bad_proto), &[]).is_err());
     }
 }

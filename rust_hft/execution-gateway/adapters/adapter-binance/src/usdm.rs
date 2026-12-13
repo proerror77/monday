@@ -17,7 +17,7 @@ use hft_core::{
 };
 use integration::{
     http::{HttpClient, HttpClientConfig},
-    signing::{BinanceCredentials, BinanceSigner},
+    signing::{BinanceCredentials, BinanceEd25519Signer, BinanceSigner},
 };
 use ports::{
     AccountBalance, AssetInventoryCapability, BoxStream, CancellableOrderRef, ExecutionClient,
@@ -36,7 +36,10 @@ use std::time::Duration;
 use tokio::sync::{broadcast, watch};
 use tracing::{info, warn};
 
-use super::{ws_order::BinanceWsOrderClient, ExecutionMode};
+use super::{
+    ws_order::{format_binance_ws_rpc, BinanceWsOrderClient, RawWsParam, StackFmtBuf},
+    ExecutionMode,
+};
 
 const REST_LISTEN_KEY_PATH: &str = "/fapi/v1/listenKey";
 const REST_ACCOUNT_PATH: &str = "/fapi/v3/account";
@@ -90,6 +93,7 @@ pub struct BinanceUsdMExecutionClient {
     last_heartbeat: Arc<AtomicU64>,
     resilience: VenueResilienceBridge,
     ws_order: Option<BinanceWsOrderClient>,
+    ed25519_signer: Option<BinanceEd25519Signer>,
     ws_request_seq: AtomicU64,
     shutdown_tx: Option<watch::Sender<bool>>,
     private_event_receiver: std::sync::Mutex<Option<broadcast::Receiver<ExecutionEvent>>>,
@@ -1061,67 +1065,156 @@ fn build_usdm_order_params(
     params
 }
 
-/// Converts signed Binance USD-M WS API parameters into the JSON object required by
-/// `ws-fapi/v1`, encoding integer fields (`timestamp`, `recvWindow`, `orderId`) as JSON
-/// numbers while keeping decimals and identifiers as JSON strings.
-fn signed_usdm_ws_params_object(
-    signer: &BinanceSigner,
-    mut params: HashMap<String, String>,
-) -> serde_json::Map<String, Value> {
-    signer.sign_ws_api_params(&mut params);
-    let mut object = serde_json::Map::with_capacity(params.len());
-    for (key, value) in params {
-        let json_value = if matches!(key.as_str(), "timestamp" | "recvWindow" | "orderId") {
-            match value.parse::<u64>() {
-                Ok(number) => Value::Number(number.into()),
-                Err(_) => Value::String(value),
-            }
-        } else {
-            Value::String(value)
+fn build_usdm_ws_order_place_request_raw(
+    hmac_signer: Option<&BinanceSigner>,
+    intent: &ports::OrderIntent,
+    client_order_id: &str,
+    reduce_only: bool,
+) -> String {
+    let mut qty_buf = StackFmtBuf::new();
+    let qty_str = qty_buf.format_display(intent.quantity.0);
+    let mut price_buf = StackFmtBuf::new();
+    let price_str = intent.price.map(|p| price_buf.format_display(p.0));
+
+    let side_str = match intent.side {
+        Side::Buy => "BUY",
+        Side::Sell => "SELL",
+    };
+    let type_str = match intent.order_type {
+        hft_core::OrderType::Market => "MARKET",
+        hft_core::OrderType::Limit => "LIMIT",
+    };
+
+    let mut params = [RawWsParam {
+        key: "",
+        value: "",
+        is_number: false,
+    }; 12];
+    let mut n = 0usize;
+    let mut push = |key: &'static str, value: &'static str, is_number: bool| {
+        params[n] = RawWsParam {
+            key,
+            value,
+            is_number,
         };
-        object.insert(key, json_value);
+        n += 1;
+    };
+    push("newOrderRespType", "ACK", false);
+    push("positionSide", "BOTH", false);
+    push("recvWindow", DEFAULT_RECV_WINDOW, true);
+    push("side", side_str, false);
+    push("type", type_str, false);
+    if reduce_only {
+        push("reduceOnly", "true", false);
     }
-    object
+    params[n] = RawWsParam {
+        key: "symbol",
+        value: intent.symbol.as_str(),
+        is_number: false,
+    };
+    n += 1;
+    params[n] = RawWsParam {
+        key: "quantity",
+        value: qty_str,
+        is_number: false,
+    };
+    n += 1;
+    params[n] = RawWsParam {
+        key: "newClientOrderId",
+        value: client_order_id,
+        is_number: false,
+    };
+    n += 1;
+    if let Some(p) = price_str {
+        params[n] = RawWsParam {
+            key: "price",
+            value: p,
+            is_number: false,
+        };
+        n += 1;
+        let tif = match intent.time_in_force {
+            hft_core::TimeInForce::IOC => "IOC",
+            hft_core::TimeInForce::FOK => "FOK",
+            hft_core::TimeInForce::PostOnly => "GTX",
+            hft_core::TimeInForce::GTC => "GTC",
+        };
+        params[n] = RawWsParam {
+            key: "timeInForce",
+            value: tif,
+            is_number: false,
+        };
+        n += 1;
+    }
+
+    format_binance_ws_rpc(
+        client_order_id,
+        "order.place",
+        hmac_signer,
+        BinanceSigner::current_timestamp(),
+        &params[..n],
+    )
 }
 
+#[cfg(test)]
 fn build_usdm_ws_order_place_request(
     signer: &BinanceSigner,
     intent: &ports::OrderIntent,
     client_order_id: &str,
     reduce_only: bool,
 ) -> Value {
-    let params = build_usdm_order_params(intent, client_order_id, reduce_only);
-    let params_object = signed_usdm_ws_params_object(signer, params);
-    serde_json::json!({
-        "id": client_order_id,
-        "method": "order.place",
-        "params": params_object,
-    })
+    let raw =
+        build_usdm_ws_order_place_request_raw(Some(signer), intent, client_order_id, reduce_only);
+    serde_json::from_str(&raw).expect("valid Binance USD-M WS order.place JSON")
 }
 
+fn build_usdm_ws_order_cancel_request_raw(
+    hmac_signer: Option<&BinanceSigner>,
+    request_id: &str,
+    record: &UsdMOrderRecord,
+) -> String {
+    let is_numeric = record.native_id.parse::<u64>().is_ok();
+    let params = [
+        RawWsParam {
+            key: if is_numeric {
+                "orderId"
+            } else {
+                "origClientOrderId"
+            },
+            value: if is_numeric {
+                record.native_id.as_str()
+            } else {
+                record.client_order_id.as_str()
+            },
+            is_number: is_numeric,
+        },
+        RawWsParam {
+            key: "recvWindow",
+            value: DEFAULT_RECV_WINDOW,
+            is_number: true,
+        },
+        RawWsParam {
+            key: "symbol",
+            value: record.symbol.as_str(),
+            is_number: false,
+        },
+    ];
+    format_binance_ws_rpc(
+        request_id,
+        "order.cancel",
+        hmac_signer,
+        BinanceSigner::current_timestamp(),
+        &params,
+    )
+}
+
+#[cfg(test)]
 fn build_usdm_ws_order_cancel_request(
     signer: &BinanceSigner,
     request_id: &str,
     record: &UsdMOrderRecord,
 ) -> Value {
-    let mut params = HashMap::from([
-        ("symbol".to_string(), record.symbol.clone()),
-        ("recvWindow".to_string(), DEFAULT_RECV_WINDOW.to_string()),
-    ]);
-    if record.native_id.parse::<u64>().is_ok() {
-        params.insert("orderId".to_string(), record.native_id.clone());
-    } else {
-        params.insert(
-            "origClientOrderId".to_string(),
-            record.client_order_id.clone(),
-        );
-    }
-    let params_object = signed_usdm_ws_params_object(signer, params);
-    serde_json::json!({
-        "id": request_id,
-        "method": "order.cancel",
-        "params": params_object,
-    })
+    let raw = build_usdm_ws_order_cancel_request_raw(Some(signer), request_id, record);
+    serde_json::from_str(&raw).expect("valid Binance USD-M WS order.cancel JSON")
 }
 
 fn classify_usdm_ws_status_error(operation: &str, status: u64, response: &Value) -> HftError {
@@ -1347,6 +1440,7 @@ impl BinanceUsdMExecutionClient {
             last_heartbeat: Arc::new(AtomicU64::new(0)),
             resilience: VenueResilienceBridge::new("binance-usdm"),
             ws_order: None,
+            ed25519_signer: None,
             ws_request_seq: AtomicU64::new(1),
             shutdown_tx: None,
             private_event_receiver: std::sync::Mutex::new(None),
@@ -1358,6 +1452,13 @@ impl BinanceUsdMExecutionClient {
     /// order placement and standard order cancellation once connected.
     pub fn with_ws_order_url(mut self, url: impl Into<String>) -> Self {
         self.ws_order_url = url.into();
+        self
+    }
+
+    /// Configures Ed25519 `session.logon` connection-level authentication on the USD-M WS-FAPI
+    /// order channel so subsequent `order.place` and `order.cancel` requests skip per-order signing.
+    pub fn with_ed25519_session_auth(mut self, signer: BinanceEd25519Signer) -> Self {
+        self.ed25519_signer = Some(signer);
         self
     }
 
@@ -1568,10 +1669,19 @@ impl ExecutionClient for BinanceUsdMExecutionClient {
         // never silently replay over REST on timeout/disconnect/5xx; reconciliation owns recovery.
         if let Some(ws_order) = self.ws_order.clone() {
             let payload = {
-                let signer = self.signer("place_order")?;
-                build_usdm_ws_order_place_request(signer, intent, &client_order_id, reduce_only)
+                let hmac_signer = (!ws_order.is_session_authenticated())
+                    .then(|| self.signer("place_order"))
+                    .transpose()?;
+                build_usdm_ws_order_place_request_raw(
+                    hmac_signer,
+                    intent,
+                    &client_order_id,
+                    reduce_only,
+                )
             };
-            let receipt = ws_order.submit(client_order_id.clone(), payload).await?;
+            let receipt = ws_order
+                .submit_raw(client_order_id.clone(), payload)
+                .await?;
             let response = match receipt.outcome {
                 Ok(response) => response,
                 Err(error) => {
@@ -1711,10 +1821,12 @@ impl ExecutionClient for BinanceUsdMExecutionClient {
                 let seq = self.ws_request_seq.fetch_add(1, Ordering::Relaxed);
                 let request_id = format!("usdm-cancel-{}-{seq}", record.native_id);
                 let payload = {
-                    let signer = self.signer("cancel_order")?;
-                    build_usdm_ws_order_cancel_request(signer, &request_id, &record)
+                    let hmac_signer = (!ws_order.is_session_authenticated())
+                        .then(|| self.signer("cancel_order"))
+                        .transpose()?;
+                    build_usdm_ws_order_cancel_request_raw(hmac_signer, &request_id, &record)
                 };
-                let receipt = ws_order.submit(request_id, payload).await?;
+                let receipt = ws_order.submit_raw(request_id, payload).await?;
                 let response = receipt.outcome?;
                 parse_usdm_ws_cancel_response(response, order_id, &record)?;
                 self.forget_order(order_id);
@@ -1940,12 +2052,23 @@ impl ExecutionClient for BinanceUsdMExecutionClient {
         self.ensure_http()?;
 
         if uses_exchange_api(self.mode) {
-            let ws_order = BinanceWsOrderClient::connect_with_label(
-                "Binance USD-M",
-                self.ws_order_url.clone(),
-                Duration::from_millis(self.timeout_ms),
-            )
-            .await?;
+            let timeout = Duration::from_millis(self.timeout_ms);
+            let ws_order = if let Some(ref ed25519) = self.ed25519_signer {
+                BinanceWsOrderClient::connect_with_session_logon(
+                    "Binance USD-M",
+                    self.ws_order_url.clone(),
+                    ed25519.clone(),
+                    timeout,
+                )
+                .await?
+            } else {
+                BinanceWsOrderClient::connect_with_label(
+                    "Binance USD-M",
+                    self.ws_order_url.clone(),
+                    timeout,
+                )
+                .await?
+            };
             let http = self.snapshot_http()?;
             let signer = self.signer("connect")?.clone();
             let (socket, listen_key) =
