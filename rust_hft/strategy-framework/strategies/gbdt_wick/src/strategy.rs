@@ -792,6 +792,46 @@ impl GbdtWickStrategy {
         self.flush_state_if_dirty();
         intents
     }
+    fn run_minute_close(
+        &mut self,
+        committed_close_ms: i64,
+        now_ms: i64,
+        trigger_source: &'static str,
+        emitted: &mut Vec<PendingEmittedIntent>,
+        ledger: Option<&dyn LedgerReadView>,
+        account: Option<&AccountView>,
+    ) {
+        match self.core.on_minute_close(committed_close_ms, now_ms) {
+            Ok(actions) => {
+                if let Some(shadow) = self.core.last_shadow_dual_liq_snapshot() {
+                    if shadow.cond_dual_liq_60s {
+                        info!(
+                            strategy = %self.name,
+                            trigger_source,
+                            bar_close_ms = committed_close_ms,
+                            market_long_liq_60s_usd = shadow.market_long_liq_60s_usd,
+                            max_symbol_long_liq_60s_usd = shadow.max_symbol_long_liq_60s_usd,
+                            suppressed_symbol_count = shadow.suppressed_symbol_count,
+                            native_cb_active = shadow.native_cb_active,
+                            shadow_led_native_cb = shadow.shadow_led_native_cb,
+                            shadow_lead_count = shadow.shadow_lead_count,
+                            "shadow dual-venue long-liquidation CB condition active (observational only; zero order impact)"
+                        );
+                    }
+                }
+                self.translate_actions(actions, emitted, ledger, account);
+            }
+            Err(err) => {
+                error!(
+                    strategy = %self.name,
+                    trigger_source,
+                    error = %err,
+                    "on_minute_close failed"
+                );
+            }
+        }
+    }
+
     fn handle_market_event(
         &mut self,
         event: &MarketEvent,
@@ -880,36 +920,14 @@ impl GbdtWickStrategy {
                                         .max(committed_close_ms)
                                         .max(self.last_known_now_ms);
                                     self.advance_clock_ms(now_ms);
-                                    match self.core.on_minute_close(committed_close_ms, now_ms) {
-                                        Ok(actions) => {
-                                            if let Some(shadow) =
-                                                self.core.last_shadow_dual_liq_snapshot()
-                                            {
-                                                if shadow.cond_dual_liq_60s {
-                                                    info!(
-                                                        strategy = %self.name,
-                                                        bar_close_ms = committed_close_ms,
-                                                        market_long_liq_60s_usd = shadow.market_long_liq_60s_usd,
-                                                        max_symbol_long_liq_60s_usd = shadow.max_symbol_long_liq_60s_usd,
-                                                        suppressed_symbol_count = shadow.suppressed_symbol_count,
-                                                        native_cb_active = shadow.native_cb_active,
-                                                        shadow_led_native_cb = shadow.shadow_led_native_cb,
-                                                        shadow_lead_count = shadow.shadow_lead_count,
-                                                        "shadow dual-venue long-liquidation CB condition active (observational only; zero order impact)"
-                                                    );
-                                                }
-                                            }
-                                            self.translate_actions(
-                                                actions,
-                                                &mut emitted,
-                                                ledger,
-                                                Some(account),
-                                            );
-                                        }
-                                        Err(err) => {
-                                            error!(strategy = %self.name, error = %err, "on_minute_close failed");
-                                        }
-                                    }
+                                    self.run_minute_close(
+                                        committed_close_ms,
+                                        now_ms,
+                                        "bar_close",
+                                        &mut emitted,
+                                        ledger,
+                                        Some(account),
+                                    );
                                 }
                                 Ok(_) => {}
                                 Err(err) => {
@@ -1094,14 +1112,14 @@ impl GbdtWickStrategy {
         if !self.in_warmup {
             if let Some(committed_close_ms) = self.core.ring_mut().flush_if_grace_elapsed(now_ms) {
                 if self.core.ring().is_ready() {
-                    match self.core.on_minute_close(committed_close_ms, now_ms) {
-                        Ok(actions) => {
-                            self.translate_actions(actions, &mut emitted, ledger, Some(account))
-                        }
-                        Err(err) => {
-                            error!(strategy = %self.name, error = %err, "on_minute_close (grace flush) failed");
-                        }
-                    }
+                    self.run_minute_close(
+                        committed_close_ms,
+                        now_ms,
+                        "grace_flush",
+                        &mut emitted,
+                        ledger,
+                        Some(account),
+                    );
                 }
             }
         }

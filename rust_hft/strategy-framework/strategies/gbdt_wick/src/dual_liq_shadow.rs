@@ -209,16 +209,17 @@ impl DualLiqShadowTracker {
         true
     }
 
-    /// Returns inclusive second bounds `[lo, hi]` strictly covering completed seconds
-    /// `< cutoff_ms` (half-open `[cutoff_sec - 60, cutoff_sec)` for whole-second boundaries).
+    /// Returns inclusive second bounds `[lo, hi]` strictly covering the 60 completed 1-second
+    /// buckets prior to `floor(cutoff_ms / 1_000)` (`[cutoff_sec - 60, cutoff_sec - 1]`).
     ///
-    /// Using `(cutoff_ms - 1).div_euclid(1_000)` guarantees strict point-in-time isolation:
-    /// any post-close liquidation with `ts_ms >= bar_close_ms` (including same-second events
-    /// like `bar_close_ms + 500`) lands in `sec >= cutoff_sec` and is excluded from the window.
+    /// Using `cutoff_ms.div_euclid(1_000) - 1` guarantees strict point-in-time isolation for
+    /// BOTH whole-second minute closes and arbitrary sub-second queries: no event inside the
+    /// still-open second `floor(cutoff_ms / 1_000)` (e.g. `ts_ms = 60_900` queried at `60_500`)
+    /// or after `bar_close_ms` can ever leak into the snapshot.
     #[inline]
     fn active_sec_bounds(&self, cutoff_ms: i64) -> Option<(i64, i64)> {
         let latest = self.latest_sec?;
-        let end_sec = cutoff_ms.saturating_sub(1).div_euclid(1_000);
+        let end_sec = cutoff_ms.div_euclid(1_000).saturating_sub(1);
         let win_span = (SHADOW_DUAL_LIQ_WINDOW_SECS as i64) - 1;
         let ring_oldest = latest.saturating_sub((SHADOW_RING_SLOTS as i64) - 1);
         let lo = ring_oldest.max(end_sec.saturating_sub(win_span));
@@ -230,7 +231,8 @@ impl DualLiqShadowTracker {
         }
     }
 
-    /// Exact trailing 60-second long-liquidation USD for one symbol strictly prior to `now_ms`.
+    /// Exact trailing 60-second long-liquidation USD for one symbol over completed seconds
+    /// `< floor(now_ms / 1_000) * 1_000`.
     pub fn symbol_long_liq_60s_usd(&self, sym_idx: usize, now_ms: i64) -> f64 {
         if sym_idx >= EXPECTED_SYMBOL_COUNT {
             return 0.0;
@@ -253,7 +255,8 @@ impl DualLiqShadowTracker {
         self.symbol_long_liq_60s_usd(sym_idx, now_ms) >= self.config.symbol_60s_threshold_usd
     }
 
-    /// Non-mutating point-in-time shadow snapshot evaluated strictly on seconds `< now_ms`.
+    /// Non-mutating point-in-time shadow snapshot evaluated strictly over completed 1-second
+    /// buckets `< floor(now_ms / 1_000) * 1_000`.
     pub fn snapshot(&self, now_ms: i64) -> DualLiqShadowSnapshot {
         let mut market_sum = 0.0;
         let mut max_sym_usd = 0.0;
@@ -535,6 +538,33 @@ mod tests {
         assert!(next_snap.cond_dual_liq_60s);
         assert!(next_snap.shadow_led_native_cb);
         assert_eq!(next_snap.shadow_lead_count, 1);
+    }
+
+    #[test]
+    fn subsecond_snapshot_excludes_in_progress_second_to_prevent_lookahead() {
+        let mut tracker = DualLiqShadowTracker::default();
+        let sec_60_ms = 60_000_i64;
+
+        // Future event inside second 60 (`60_900`) recorded before sub-second query at `60_500`.
+        assert!(tracker.record_liquidation(
+            Some(0),
+            LiquidationVenue::BinanceUsdm,
+            RawLiquidationSide::Sell,
+            3_500_000.0,
+            sec_60_ms + 900
+        ));
+
+        // Sub-second query at `60_500` MUST NOT see `60_900` (only completed seconds `0..=59`).
+        let snap_mid = tracker.snapshot(sec_60_ms + 500);
+        assert_eq!(snap_mid.market_long_liq_60s_usd, 0.0);
+        assert!(!snap_mid.cond_dual_liq_60s);
+        assert!(!tracker.symbol_would_suppress(0, sec_60_ms + 500));
+
+        // Once second 60 completes (`61_000`), the $3.5M event becomes strictly PIT-visible.
+        let snap_done = tracker.snapshot(sec_60_ms + 1_000);
+        assert!((snap_done.market_long_liq_60s_usd - 3_500_000.0).abs() < 1e-6);
+        assert!(snap_done.cond_dual_liq_60s);
+        assert!(tracker.symbol_would_suppress(0, sec_60_ms + 1_000));
     }
 
     #[test]
