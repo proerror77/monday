@@ -12,6 +12,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::system_builder::L2QueueTelemetrySnapshot;
+
 /// Complete, bit-exact audit summary emitted by [`super::ReplayDriver`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplaySummary {
@@ -30,6 +32,8 @@ pub struct ReplaySummary {
     pub bbo_trace_sha256: String,
     pub execution_events_sha256: String,
     pub ledger_checkpoint_digest: String,
+    #[serde(default)]
+    pub l2_queue_telemetry: L2QueueTelemetrySnapshot,
 }
 
 /// Deterministic incremental SHA-256 hasher over post-frame BBO snapshots.

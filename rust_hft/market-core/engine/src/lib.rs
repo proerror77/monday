@@ -9,6 +9,7 @@
 pub mod adapter_bridge;
 pub mod aggregation;
 mod canonical_book;
+mod canonical_book_query;
 pub mod dataflow;
 mod engine_dispatch;
 mod engine_execution;
@@ -56,6 +57,7 @@ pub use account_ledger::{
     LedgerView, RejectionOrigin,
 };
 pub use adapter_bridge::{AdapterBridge, AdapterBridgeConfig};
+pub use canonical_book_query::CanonicalL2Probe;
 pub use dataflow::{BackpressurePolicy, BackpressureStatus, FlipPolicy};
 pub use engine_replay::DeterministicPacketOutput;
 pub use execution_control::{ExecutionControlHandle, RuntimeReconciliationReport};

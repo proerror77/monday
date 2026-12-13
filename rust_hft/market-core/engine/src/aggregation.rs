@@ -715,6 +715,18 @@ impl AggregationEngine {
             .is_some_and(CanonicalDepthBook::is_crossed)
     }
 
+    /// Read-only full-depth canonical L2 probe incorporating any newer quote overlay.
+    pub fn probe_l2_depth(
+        &self,
+        key: &VenueSymbol,
+        side: Side,
+        limit_price: Price,
+    ) -> Option<crate::CanonicalL2Probe> {
+        let book = self.canonical_books.get(key)?;
+        let quote = self.quote_overlays.get(key);
+        Some(book.probe_l2_depth(side, limit_price, quote))
+    }
+
     #[inline]
     fn is_stale_for_cleanup(
         &self,

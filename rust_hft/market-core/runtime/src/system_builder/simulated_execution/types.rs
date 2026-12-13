@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use hft_core::{HftError, HftResult, Symbol};
 use rust_decimal::Decimal;
@@ -57,6 +58,139 @@ pub enum TradeThroughFillModel {
         #[serde(default = "default_power_prob_exponent")]
         power: u32,
     },
+    /// Opt-in depth-adaptive L2 queue-position fill model calibrated to Q-1 `P0-0` defaults.
+    L2Queue(#[serde(default)] L2QueueConfig),
+}
+
+/// Q-1 `P0-0` calibrated configuration for [`TradeThroughFillModel::L2Queue`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct L2QueueConfig {
+    /// Nonlinear cancel-ahead exponent `k >= 1.0` in `(ahead / prev_level_qty)^k`.
+    pub cancel_exponent: f64,
+    /// Bounded ring capacity remembering recent quantity joins behind our order.
+    pub joins_behind_slots: usize,
+    /// Relative tolerance in `[0.0, 1.0]` for filtering flickering cancels behind our order.
+    pub joins_behind_rel_tol: f64,
+    /// Microsecond dedup window when L2 book drops lead public trades (`0` for Bybit/Binance).
+    pub book_lead_us: u64,
+    /// Millisecond trades-first dedup window preventing double-deduction on subsequent L2 drops.
+    pub trade_shown_window_ms: u64,
+    /// Fraction of same-side Top-10 notional USD used when anchoring a swept `OutOfView` order.
+    pub out_of_view_fallback_top10_frac: f64,
+    /// Lower USD clamp on `OutOfView` fallback queue depth.
+    pub out_of_view_fallback_min_usd: f64,
+    /// Upper USD clamp on `OutOfView` fallback queue depth.
+    pub out_of_view_fallback_max_usd: f64,
+    /// Fill resting limit orders when the opposite side locks/crosses without waiting for a print.
+    pub enable_passive_book_cross: bool,
+    /// Minimum incremental partial-fill notional in USD (`0` disables slicing floor).
+    pub min_partial_notional_usd: Decimal,
+}
+
+impl Default for L2QueueConfig {
+    fn default() -> Self {
+        Self {
+            cancel_exponent: 2.0,
+            joins_behind_slots: 8,
+            joins_behind_rel_tol: 0.01,
+            book_lead_us: 0,
+            trade_shown_window_ms: 1_000,
+            out_of_view_fallback_top10_frac: 0.5,
+            out_of_view_fallback_min_usd: 2_000.0,
+            out_of_view_fallback_max_usd: 50_000.0,
+            enable_passive_book_cross: true,
+            min_partial_notional_usd: Decimal::from(5),
+        }
+    }
+}
+
+impl L2QueueConfig {
+    /// Fail-closed validation of all Q-1 `P0-0` invariants and physical bounds.
+    pub fn validate(&self) -> HftResult<()> {
+        if !self.cancel_exponent.is_finite() || self.cancel_exponent < 1.0 {
+            return Err(HftError::Config(format!(
+                "invalid L2QueueConfig.cancel_exponent ({}): must be finite and >= 1.0",
+                self.cancel_exponent
+            )));
+        }
+        if !self.joins_behind_rel_tol.is_finite()
+            || !(0.0..=1.0).contains(&self.joins_behind_rel_tol)
+        {
+            return Err(HftError::Config(format!(
+                "invalid L2QueueConfig.joins_behind_rel_tol ({}): must be finite in [0.0, 1.0]",
+                self.joins_behind_rel_tol
+            )));
+        }
+        if !self.out_of_view_fallback_top10_frac.is_finite()
+            || self.out_of_view_fallback_top10_frac <= 0.0
+        {
+            return Err(HftError::Config(format!(
+                "invalid L2QueueConfig.out_of_view_fallback_top10_frac ({}): must be finite and > 0.0",
+                self.out_of_view_fallback_top10_frac
+            )));
+        }
+        if !self.out_of_view_fallback_min_usd.is_finite()
+            || self.out_of_view_fallback_min_usd <= 0.0
+            || !self.out_of_view_fallback_max_usd.is_finite()
+            || self.out_of_view_fallback_max_usd <= 0.0
+            || self.out_of_view_fallback_min_usd > self.out_of_view_fallback_max_usd
+        {
+            return Err(HftError::Config(format!(
+                "invalid L2QueueConfig fallback USD bounds [{}, {}]: must be finite, > 0.0, and min <= max",
+                self.out_of_view_fallback_min_usd, self.out_of_view_fallback_max_usd
+            )));
+        }
+        if self.min_partial_notional_usd < Decimal::ZERO {
+            return Err(HftError::Config(format!(
+                "invalid L2QueueConfig.min_partial_notional_usd ({}): must be >= 0",
+                self.min_partial_notional_usd
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Lock-free atomic telemetry counters specific to [`TradeThroughFillModel::L2Queue`].
+#[derive(Debug, Default)]
+pub struct L2QueueTelemetryAtomic {
+    pub l2_flicker_cancels_filtered_count: AtomicU64,
+    pub l2_in_view_anchors_count: AtomicU64,
+    pub l2_out_of_view_fallback_anchors_count: AtomicU64,
+    pub l2_passive_book_cross_fills_count: AtomicU64,
+    pub l2_trades_first_dedup_count: AtomicU64,
+    pub l2_book_lead_dedup_count: AtomicU64,
+}
+
+/// Point-in-time snapshot of [`L2QueueTelemetryAtomic`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct L2QueueTelemetrySnapshot {
+    pub l2_flicker_cancels_filtered_count: u64,
+    pub l2_in_view_anchors_count: u64,
+    pub l2_out_of_view_fallback_anchors_count: u64,
+    pub l2_passive_book_cross_fills_count: u64,
+    pub l2_trades_first_dedup_count: u64,
+    pub l2_book_lead_dedup_count: u64,
+}
+
+impl L2QueueTelemetryAtomic {
+    #[inline]
+    pub fn snapshot(&self) -> L2QueueTelemetrySnapshot {
+        L2QueueTelemetrySnapshot {
+            l2_flicker_cancels_filtered_count: self
+                .l2_flicker_cancels_filtered_count
+                .load(Ordering::Relaxed),
+            l2_in_view_anchors_count: self.l2_in_view_anchors_count.load(Ordering::Relaxed),
+            l2_out_of_view_fallback_anchors_count: self
+                .l2_out_of_view_fallback_anchors_count
+                .load(Ordering::Relaxed),
+            l2_passive_book_cross_fills_count: self
+                .l2_passive_book_cross_fills_count
+                .load(Ordering::Relaxed),
+            l2_trades_first_dedup_count: self.l2_trades_first_dedup_count.load(Ordering::Relaxed),
+            l2_book_lead_dedup_count: self.l2_book_lead_dedup_count.load(Ordering::Relaxed),
+        }
+    }
 }
 
 fn default_queue_ahead_usd() -> Decimal {
@@ -91,9 +225,35 @@ impl TradeThroughFillModel {
         }
     }
 
+    /// Q-1 `P0-0` calibrated L2 queue-position fill model with default parameters.
+    pub fn l2_queue_default() -> Self {
+        Self::L2Queue(L2QueueConfig::default())
+    }
+
+    /// Opt-in L2 queue-position fill model with explicit configuration.
+    pub fn l2_queue(config: L2QueueConfig) -> Self {
+        Self::L2Queue(config)
+    }
+
+    /// Validate fill-model invariants fail-closed.
+    pub fn validate(&self) -> HftResult<()> {
+        match self {
+            Self::Binary | Self::FifoPartial { .. } | Self::PowerProbPartial { .. } => Ok(()),
+            Self::L2Queue(cfg) => cfg.validate(),
+        }
+    }
+
+    #[inline]
+    pub fn l2_queue_config(&self) -> Option<&L2QueueConfig> {
+        match self {
+            Self::L2Queue(cfg) => Some(cfg),
+            _ => None,
+        }
+    }
+
     pub(super) fn default_queue_ahead_usd(&self) -> Decimal {
         match self {
-            Self::Binary => Decimal::ZERO,
+            Self::Binary | Self::L2Queue(_) => Decimal::ZERO,
             Self::FifoPartial { queue_ahead_usd }
             | Self::PowerProbPartial {
                 queue_ahead_usd, ..
@@ -218,6 +378,11 @@ impl TradeThroughPaperConfig {
         }
     }
 
+    pub fn validate(&self) -> HftResult<()> {
+        self.validate_replay_clock()?;
+        self.fill_model.validate()
+    }
+
     pub fn validate_replay_clock(&self) -> HftResult<()> {
         validate_replay_clock_config(
             self.replay_clock,
@@ -293,7 +458,7 @@ impl SimulatedExecutionConfig {
             self.fill_delta_vs_md_ms,
         )?;
         if let Some(tt) = &self.trade_through {
-            tt.validate_replay_clock()?;
+            tt.validate()?;
         }
         Ok(())
     }

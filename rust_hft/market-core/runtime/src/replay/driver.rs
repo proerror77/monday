@@ -286,6 +286,7 @@ impl ReplayDriver {
             bbo_trace_sha256: run_state.bbo_hasher.finalize_hex(),
             execution_events_sha256: run_state.exec_hasher.finalize_hex(),
             ledger_checkpoint_digest,
+            l2_queue_telemetry: simulator.l2_queue_telemetry_snapshot(),
         })
     }
 }

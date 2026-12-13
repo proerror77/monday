@@ -700,6 +700,10 @@ pub(super) fn parse_trade_through_paper_config(
     let mapping = execution_config?.as_mapping()?;
     if let Some(sub) = mapping.get(serde_yaml::Value::String("trade_through".into())) {
         if let Ok(cfg) = serde_yaml::from_value::<super::TradeThroughPaperConfig>(sub.clone()) {
+            if let Err(err) = cfg.fill_model.validate() {
+                warn!(%err, "invalid trade_through fill_model config; ignoring fail-closed");
+                return None;
+            }
             return Some(cfg);
         }
     }
