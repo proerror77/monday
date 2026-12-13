@@ -179,4 +179,98 @@ mod tests {
             assert!(result.is_err(), "应该拒绝无效数量: {}", invalid_qty);
         }
     }
+
+    #[test]
+    fn fast_decimal_helpers_match_std_bit_for_bit() {
+        use rust_decimal::prelude::ToPrimitive;
+        use rust_decimal::Decimal;
+        use std::str::FromStr;
+
+        let samples = [
+            "0",
+            "0.0",
+            "0.00000001",
+            "1",
+            "67188.10",
+            "67188.123456789012345",
+            "0.123456789012345678",
+            "999999999999999999",
+            "1000000000000000000",
+            "-42.50",
+            "1e-7",
+            ".5",
+            "123.",
+            "",
+            ".",
+            "abc",
+            "12.34.56",
+        ];
+        for s in samples {
+            let fast = parse_decimal_fast(s);
+            let std = Decimal::from_str(s);
+            assert_eq!(fast.is_ok(), std.is_ok(), "ok mismatch for {s:?}");
+            if let (Ok(f), Ok(d)) = (fast, std) {
+                assert_eq!(f, d, "value mismatch for {s:?}");
+                assert_eq!(f.scale(), d.scale(), "scale mismatch for {s:?}");
+                assert_eq!(
+                    decimal_to_f64_fast(f).map(f64::to_bits),
+                    d.to_f64().map(f64::to_bits),
+                    "f64 bits mismatch for {s:?}"
+                );
+            }
+        }
+
+        // Sweep mantissas & scales for decimal_to_f64_fast (must match exact IEEE-754 f64::from_str bit-for-bit)
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        for _ in 0..5_000 {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let m = ((x >> 11) as i128) - ((1i128 << 52) / 2);
+            let scale = (x % 23) as u32;
+            let d = Decimal::from_i128_with_scale(m, scale);
+            let exact_ieee = d.to_string().parse::<f64>().ok();
+            assert_eq!(
+                decimal_to_f64_fast(d).map(f64::to_bits),
+                exact_ieee.map(f64::to_bits),
+                "IEEE-754 f64 bits mismatch for m={m} scale={scale}"
+            );
+        }
+
+        for step_str in [
+            "0.0000001",
+            "0.0001",
+            "0.001",
+            "0.01",
+            "0.05",
+            "0.25",
+            "1",
+            "10",
+        ] {
+            let step = DecimalStep::from_str_exact(step_str).unwrap();
+            for ticks in [
+                -10_000_000i64,
+                -100,
+                -1,
+                0,
+                1,
+                10,
+                100,
+                10_000,
+                5_000_100,
+                i64::MAX / 100,
+            ] {
+                let fast = step.steps_to_decimal(ticks);
+                let ref_dec = Decimal::from(ticks)
+                    .checked_mul(step.exact())
+                    .map(|v| v.normalize());
+                assert_eq!(fast.ok(), ref_dec, "step={step_str} ticks={ticks}");
+                if let (Ok(f), Some(r)) = (step.steps_to_decimal(ticks), ref_dec) {
+                    assert_eq!(
+                        f.scale(),
+                        r.scale(),
+                        "scale mismatch step={step_str} ticks={ticks}"
+                    );
+                }
+            }
+        }
+    }
 }

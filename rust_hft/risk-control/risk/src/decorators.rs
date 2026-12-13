@@ -5,16 +5,17 @@
 
 use std::collections::{HashMap, HashSet};
 
-use hft_core::{AssetClass, Price, ProductType, Quantity, Side, TimeInForce, VenueId};
+use hft_core::{AssetClass, ProductType, Quantity, Side, TimeInForce, VenueId};
 use ports::{
     intent_has_required_tokenized_compliance, AccountView, OrderIntent, OrderIntentEnvelope,
-    Position, RiskManager, RiskReviewContext, VenueSpec,
+    RiskManager, RiskReviewContext, VenueSpec,
 };
 use rust_decimal::Decimal;
 use tracing::{debug, info, warn};
 
 use crate::default_risk_manager::{RiskClock, SystemClock};
 use crate::exposure_projection::ExposureProjector;
+use crate::fast_hash::{FnvHashMap, FnvHashSet};
 
 /// Code-owned attestation source identity for tokenized securities.
 pub const BINANCE_BSTOCKS_EVIDENCE_SOURCE: &str = "licensed-reference-feed";
@@ -41,25 +42,13 @@ pub(crate) fn resolve_venue_spec<'a>(
     }
 }
 
-pub(crate) fn record_projected_fill_position(account: &mut AccountView, approved: &OrderIntent) {
-    let signed_quantity = match approved.side {
-        Side::Buy => approved.quantity.0,
-        Side::Sell => -approved.quantity.0,
-    };
-    let position = account
-        .positions
-        .entry(approved.symbol.clone())
-        .or_insert_with(|| Position {
-            symbol: approved.symbol.clone(),
-            quantity: Quantity::zero(),
-            avg_price: approved.price.unwrap_or_else(Price::zero),
-            unrealized_pnl: Decimal::ZERO,
-            realized_pnl: Decimal::ZERO,
-        });
-    position.quantity.0 += signed_quantity;
-    if let Some(price) = approved.price {
-        position.avg_price = price;
-    }
+#[derive(Default)]
+struct ProjectionScratch {
+    projector: ExposureProjector,
+    non_passive_projector: ExposureProjector,
+    filled_symbols: FnvHashSet<hft_core::Symbol>,
+    active_non_passive_symbols: FnvHashSet<hft_core::Symbol>,
+    active_passive_symbol_qty: FnvHashMap<hft_core::Symbol, Decimal>,
 }
 
 /// Enforces batch exposure on `venue + product + symbol` identities before account views can
@@ -71,6 +60,7 @@ pub struct ProjectedExposureRiskManager {
     max_global_notional: Decimal,
     max_concurrent_positions: Option<usize>,
     max_pending_order_notional: Option<Decimal>,
+    scratch: ProjectionScratch,
 }
 
 impl ProjectedExposureRiskManager {
@@ -85,6 +75,7 @@ impl ProjectedExposureRiskManager {
             max_global_notional,
             max_concurrent_positions: None,
             max_pending_order_notional: None,
+            scratch: ProjectionScratch::default(),
         }
     }
 
@@ -109,9 +100,17 @@ impl ProjectedExposureRiskManager {
         envelopes: Vec<OrderIntentEnvelope>,
         exposure_account: &AccountView,
     ) -> Vec<OrderIntentEnvelope> {
-        self.filter_envelopes_with_context(envelopes, exposure_account, exposure_account, &[])
+        let mut scratch = ProjectionScratch::default();
+        self.filter_envelopes_with_scratch(
+            envelopes,
+            exposure_account,
+            exposure_account,
+            &[],
+            &mut scratch,
+        )
     }
 
+    #[cfg(test)]
     fn filter_envelopes_with_context(
         &self,
         envelopes: Vec<OrderIntentEnvelope>,
@@ -119,36 +118,61 @@ impl ProjectedExposureRiskManager {
         real_account: &AccountView,
         pending_exposure: &[ports::PendingRiskExposure],
     ) -> Vec<OrderIntentEnvelope> {
+        let mut scratch = ProjectionScratch::default();
+        self.filter_envelopes_with_scratch(
+            envelopes,
+            exposure_account,
+            real_account,
+            pending_exposure,
+            &mut scratch,
+        )
+    }
+
+    fn filter_envelopes_with_scratch(
+        &self,
+        envelopes: Vec<OrderIntentEnvelope>,
+        exposure_account: &AccountView,
+        real_account: &AccountView,
+        pending_exposure: &[ports::PendingRiskExposure],
+        scratch: &mut ProjectionScratch,
+    ) -> Vec<OrderIntentEnvelope> {
         if envelopes.is_empty() {
             return Vec::new();
         }
-        let mut projector =
-            if pending_exposure.is_empty() && !std::ptr::eq(exposure_account, real_account) {
-                ExposureProjector::new(exposure_account)
-            } else {
-                ExposureProjector::new(real_account)
-            };
-        let filled_symbols: HashSet<hft_core::Symbol> = real_account
-            .positions
-            .iter()
-            .filter(|(_, pos)| pos.quantity.0 != Decimal::ZERO)
-            .map(|(sym, _)| sym.clone())
-            .collect();
-        let mut active_non_passive_symbols: HashSet<hft_core::Symbol> = filled_symbols.clone();
-        let mut non_passive_projector = self
-            .max_pending_order_notional
-            .map(|_| ExposureProjector::new(real_account));
+        if pending_exposure.is_empty() && !std::ptr::eq(exposure_account, real_account) {
+            scratch.projector.reset_from_account(exposure_account);
+        } else {
+            scratch.projector.reset_from_account(real_account);
+        }
+        let track_concurrency = self.max_concurrent_positions.is_some();
+        scratch.filled_symbols.clear();
+        scratch.active_non_passive_symbols.clear();
+        if track_concurrency {
+            for (sym, pos) in &real_account.positions {
+                if pos.quantity.0 != Decimal::ZERO {
+                    scratch.filled_symbols.insert(sym.clone());
+                    scratch.active_non_passive_symbols.insert(sym.clone());
+                }
+            }
+        }
+        let track_passive_cap = self.max_pending_order_notional.is_some();
+        if track_passive_cap {
+            scratch
+                .non_passive_projector
+                .reset_from_account(real_account);
+        }
         let mut active_passive_pending_notional = Decimal::ZERO;
-        let mut active_passive_symbol_qty: HashMap<hft_core::Symbol, Decimal> = HashMap::new();
+        scratch.active_passive_symbol_qty.clear();
         let mut pending_accounting_valid = true;
 
         if pending_exposure.is_empty() {
-            if self.max_pending_order_notional.is_none()
+            if track_concurrency
+                && !track_passive_cap
                 && !std::ptr::eq(exposure_account, real_account)
             {
                 for (sym, pos) in &exposure_account.positions {
                     if pos.quantity.0 != Decimal::ZERO {
-                        active_non_passive_symbols.insert(sym.clone());
+                        scratch.active_non_passive_symbols.insert(sym.clone());
                     }
                 }
             }
@@ -159,12 +183,12 @@ impl ProjectedExposureRiskManager {
                 if pending.reduce_only {
                     continue;
                 }
-                if projector.reserve_pending(pending).is_err() {
+                if scratch.projector.reserve_pending(pending).is_err() {
                     pending_accounting_valid = false;
                     break;
                 }
                 if pending.is_passive_post_only {
-                    if !pending.cancel_requested {
+                    if !pending.cancel_requested && track_passive_cap {
                         if pending.notional <= Decimal::ZERO || pending.quantity.0 <= Decimal::ZERO
                         {
                             pending_accounting_valid = false;
@@ -177,24 +201,34 @@ impl ProjectedExposureRiskManager {
                             break;
                         };
                         active_passive_pending_notional = next_notional;
-                        let entry = active_passive_symbol_qty
-                            .entry(pending.symbol.clone())
-                            .or_insert(Decimal::ZERO);
-                        let Some(next_qty) = entry.checked_add(pending.quantity.0) else {
-                            pending_accounting_valid = false;
-                            break;
-                        };
-                        *entry = next_qty;
+                        if let Some(entry) =
+                            scratch.active_passive_symbol_qty.get_mut(&pending.symbol)
+                        {
+                            let Some(next_qty) = entry.checked_add(pending.quantity.0) else {
+                                pending_accounting_valid = false;
+                                break;
+                            };
+                            *entry = next_qty;
+                        } else {
+                            scratch
+                                .active_passive_symbol_qty
+                                .insert(pending.symbol.clone(), pending.quantity.0);
+                        }
                     }
                 } else {
-                    if pending.quantity.0 != Decimal::ZERO {
-                        active_non_passive_symbols.insert(pending.symbol.clone());
+                    if track_concurrency && pending.quantity.0 != Decimal::ZERO {
+                        scratch
+                            .active_non_passive_symbols
+                            .insert(pending.symbol.clone());
                     }
-                    if let Some(ref mut np_proj) = non_passive_projector {
-                        if np_proj.reserve_pending(pending).is_err() {
-                            pending_accounting_valid = false;
-                            break;
-                        }
+                    if track_passive_cap
+                        && scratch
+                            .non_passive_projector
+                            .reserve_pending(pending)
+                            .is_err()
+                    {
+                        pending_accounting_valid = false;
+                        break;
                     }
                 }
             }
@@ -232,9 +266,9 @@ impl ProjectedExposureRiskManager {
             let is_passive_post_only = envelope.intent.time_in_force == TimeInForce::PostOnly;
             if let Some(cap) = self.max_concurrent_positions {
                 let symbol_set = if is_passive_post_only {
-                    &filled_symbols
+                    &scratch.filled_symbols
                 } else {
-                    &active_non_passive_symbols
+                    &scratch.active_non_passive_symbols
                 };
                 if !symbol_set.contains(&envelope.intent.symbol) && symbol_set.len() >= cap {
                     warn!(
@@ -287,15 +321,14 @@ impl ProjectedExposureRiskManager {
                         );
                         continue;
                     }
-                    let Ok(projected_filled) = non_passive_projector
-                        .as_ref()
-                        .expect("initialized when max_pending_order_notional is set")
-                        .peek_project(&envelope.intent)
+                    let Ok(projected_filled) =
+                        scratch.non_passive_projector.peek_project(&envelope.intent)
                     else {
                         warn!(symbol = %envelope.intent.symbol, "被动挂单无法投影至持仓敞口，拒绝订单意图");
                         continue;
                     };
-                    let existing_passive_qty = active_passive_symbol_qty
+                    let existing_passive_qty = scratch
+                        .active_passive_symbol_qty
                         .get(&envelope.intent.symbol)
                         .copied()
                         .unwrap_or(Decimal::ZERO);
@@ -317,9 +350,16 @@ impl ProjectedExposureRiskManager {
                         continue;
                     }
                     active_passive_pending_notional = next_passive_notional;
-                    *active_passive_symbol_qty
-                        .entry(envelope.intent.symbol.clone())
-                        .or_insert(Decimal::ZERO) += order_qty;
+                    if let Some(entry) = scratch
+                        .active_passive_symbol_qty
+                        .get_mut(&envelope.intent.symbol)
+                    {
+                        *entry += order_qty;
+                    } else {
+                        scratch
+                            .active_passive_symbol_qty
+                            .insert(envelope.intent.symbol.clone(), order_qty);
+                    }
                     approved.push(envelope);
                     continue;
                 }
@@ -332,21 +372,29 @@ impl ProjectedExposureRiskManager {
                 );
                 continue;
             }
-            let Ok(projected) = projector.peek_project(&envelope.intent) else {
-                warn!(symbol = %envelope.intent.symbol, "全局敞口无法投影，拒绝订单意图");
-                continue;
-            };
-            if projected.symbol_gross_quantity > self.max_position_per_symbol
-                || projected.gross_notional > self.max_global_notional
-            {
-                warn!(symbol = %envelope.intent.symbol, "跨 venue projected exposure 超过全局限额");
-                continue;
+            match scratch.projector.try_project_within_limits(
+                &envelope.intent,
+                self.max_position_per_symbol,
+                self.max_global_notional,
+            ) {
+                Err(_) => {
+                    warn!(symbol = %envelope.intent.symbol, "全局敞口无法投影，拒绝订单意图");
+                    continue;
+                }
+                Ok(false) => {
+                    warn!(symbol = %envelope.intent.symbol, "跨 venue projected exposure 超过全局限额");
+                    continue;
+                }
+                Ok(true) => {}
             }
-            let _ = projector.project(&envelope.intent);
             if !is_passive_post_only {
-                active_non_passive_symbols.insert(envelope.intent.symbol.clone());
-                if let Some(ref mut np_proj) = non_passive_projector {
-                    let _ = np_proj.project(&envelope.intent);
+                if track_concurrency {
+                    scratch
+                        .active_non_passive_symbols
+                        .insert(envelope.intent.symbol.clone());
+                }
+                if track_passive_cap {
+                    let _ = scratch.non_passive_projector.project(&envelope.intent);
                 }
             }
             approved.push(envelope);
@@ -362,12 +410,15 @@ impl RiskManager for ProjectedExposureRiskManager {
         context: RiskReviewContext<'_>,
         venue_specs: &HashMap<VenueId, VenueSpec>,
     ) -> Vec<OrderIntentEnvelope> {
-        let filtered = self.filter_envelopes_with_context(
+        let mut scratch = std::mem::take(&mut self.scratch);
+        let filtered = self.filter_envelopes_with_scratch(
             envelopes,
             context.exposure,
             context.account,
             context.pending_exposure,
+            &mut scratch,
         );
+        self.scratch = scratch;
         // Only the exposure gate consumes the gross projection. Equity and loss controls
         // must use the real Portfolio, even while unresolved orders reserve the whole budget.
         self.base_risk_manager
@@ -1279,8 +1330,8 @@ impl RiskManager for PortfolioBudgetRiskManager {
 mod tests {
     use super::*;
     use crate::default_risk_manager::{DefaultRiskManager, PreTradeRiskConfig};
-    use hft_core::{OrderType, Symbol};
-    use ports::{OrderIntentLifecycle, OrderIntentSpec, PendingRiskExposure};
+    use hft_core::{OrderType, Price, Symbol};
+    use ports::{OrderIntentLifecycle, OrderIntentSpec, PendingRiskExposure, Position};
 
     fn make_envelope(
         symbol: &str,

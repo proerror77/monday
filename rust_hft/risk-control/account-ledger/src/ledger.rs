@@ -523,6 +523,17 @@ impl AccountLedger {
         self.dirty = true;
     }
 
+    #[inline]
+    pub(crate) fn invalidate_view_after_mark_prices(&mut self, account_changed: bool) {
+        let _ = self.cached_view.take();
+        // Mark prices never change pending order reservations; preserve `cached_pending_exposures`.
+        self.dirty = true;
+        if account_changed {
+            let _ = self.cached_account.take();
+            self.account_dirty = true;
+        }
+    }
+
     pub(crate) fn track_terminal(&mut self, client_order_id: String) {
         self.journal.terminal_order_queue.push_back(client_order_id);
         self.terminal_order_count = self.terminal_order_count.saturating_add(1);

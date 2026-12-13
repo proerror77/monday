@@ -185,6 +185,70 @@ impl From<String> for BaseSymbol {
 // 並由 crate root 透過 `pub use unified_timestamp::UnifiedTimestamp` 導出。
 // 請使用 `hft_core::UnifiedTimestamp`。
 
+const POW10_F64: [f64; 23] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+    1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+];
+
+/// Fast exact ASCII decimal parser for exchange wire prices/quantities.
+///
+/// Preserves exact `Decimal` scale and falls back to `Decimal::from_str` for
+/// signed values, scientific notation, >18 significant digits, or malformed inputs.
+#[inline]
+pub fn parse_decimal_fast(s: &str) -> Result<Decimal, rust_decimal::Error> {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    if len == 0 || len > 19 || bytes[0] == b'.' || bytes[len - 1] == b'.' {
+        return Decimal::from_str(s);
+    }
+    let mut mantissa: u64 = 0;
+    let mut scale: u32 = 0;
+    let mut seen_dot = false;
+    let mut digits: u32 = 0;
+    for &b in bytes {
+        let d = b.wrapping_sub(b'0');
+        if d < 10 {
+            digits += 1;
+            if digits > 18 {
+                return Decimal::from_str(s);
+            }
+            mantissa = mantissa * 10 + u64::from(d);
+            if seen_dot {
+                scale += 1;
+            }
+        } else if b == b'.' && !seen_dot {
+            seen_dot = true;
+        } else {
+            return Decimal::from_str(s);
+        }
+    }
+    if digits == 0 {
+        return Decimal::from_str(s);
+    }
+    Ok(Decimal::from_i128_with_scale(i128::from(mantissa), scale))
+}
+
+/// Fast IEEE-754 correctly-rounded `Decimal -> f64` conversion.
+///
+/// When `|mantissa| <= 2^53` and `scale <= 22`, both numerator and `10^scale` are
+/// exact in `f64`, so a single hardware division is IEEE-754 bit-identical to
+/// `Decimal::to_f64()` without intermediate string formatting.
+#[inline]
+pub fn decimal_to_f64_fast(value: Decimal) -> Option<f64> {
+    let mantissa = value.mantissa();
+    let scale = value.scale() as usize;
+    if mantissa.unsigned_abs() <= (1u128 << 53) && scale < POW10_F64.len() {
+        let num = mantissa as f64;
+        if scale == 0 {
+            Some(num)
+        } else {
+            Some(num / POW10_F64[scale])
+        }
+    } else {
+        value.to_f64()
+    }
+}
+
 // 價格/數量新型別（精確定點數學）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Price(pub Decimal);
@@ -194,8 +258,9 @@ impl Price {
         Ok(Price(Decimal::try_from(v)?))
     }
 
+    #[inline]
     pub fn from_str(s: &str) -> Result<Self, rust_decimal::Error> {
-        let value = Decimal::from_str(s)?;
+        let value = parse_decimal_fast(s)?;
         if value <= Decimal::ZERO {
             return Err(rust_decimal::Error::ConversionTo("Price".into()));
         }
@@ -206,8 +271,9 @@ impl Price {
         Price(Decimal::ZERO)
     }
 
+    #[inline]
     pub fn to_f64(&self) -> Option<f64> {
-        self.0.to_f64()
+        decimal_to_f64_fast(self.0)
     }
 }
 
@@ -225,8 +291,9 @@ impl Quantity {
         Ok(Quantity(Decimal::try_from(v)?))
     }
 
+    #[inline]
     pub fn from_str(s: &str) -> Result<Self, rust_decimal::Error> {
-        let value = Decimal::from_str(s)?;
+        let value = parse_decimal_fast(s)?;
         if value <= Decimal::ZERO {
             return Err(rust_decimal::Error::ConversionTo("Quantity".into()));
         }
@@ -237,8 +304,9 @@ impl Quantity {
         Quantity(Decimal::ZERO)
     }
 
+    #[inline]
     pub fn to_f64(&self) -> Option<f64> {
-        self.0.to_f64()
+        decimal_to_f64_fast(self.0)
     }
 }
 

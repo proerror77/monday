@@ -169,7 +169,7 @@ enum PendingStrategyInput {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PendingMarkoutSample {
     pub(crate) ts_us: Timestamp,
-    pub(crate) microprice: Option<rust_decimal::Decimal>,
+    pub(crate) microprice: markouts_state::LazyMicroprice,
     pub(crate) is_synthetic: bool,
 }
 
@@ -298,6 +298,10 @@ pub struct Engine {
     markout_tracker: markouts::FillMarkoutTracker,
     /// Reusable scratch buffer for newly matured fill markouts.
     matured_markouts_buf: Vec<markouts::MaturedFillMarkout>,
+    /// Reusable scratch buffer for incremental ledger mark-to-market price updates.
+    mark_prices_buf: Vec<(Symbol, hft_core::Price)>,
+    /// True after `set_account_ledger` until the next snapshot syncs all active book marks.
+    mark_prices_full_sync_needed: bool,
 }
 
 impl Engine {
@@ -429,6 +433,8 @@ impl Engine {
             replay_cancel_sink: None,
             markout_tracker: markouts::FillMarkoutTracker::new(),
             matured_markouts_buf: Vec::new(),
+            mark_prices_buf: Vec::new(),
+            mark_prices_full_sync_needed: true,
         }
     }
 }

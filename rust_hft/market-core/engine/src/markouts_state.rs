@@ -8,8 +8,8 @@
 #![forbid(unsafe_code)]
 
 use crate::markouts_microprice::{
-    compute_fee_bps, compute_gross_markout_bps, format_markout_bps, normalize_nonzero,
-    MARKOUT_HORIZONS_US, MARKOUT_HORIZON_COUNT, STALE_MARKOUT_EXPIRY_US,
+    compute_fee_bps, compute_gross_markout_bps, format_markout_bps, microprice_from_bbo,
+    normalize_nonzero, MARKOUT_HORIZONS_US, MARKOUT_HORIZON_COUNT, STALE_MARKOUT_EXPIRY_US,
 };
 use hft_core::{OrderId, Price, Quantity, Side, Symbol, Timestamp, VenueId, VenueSymbol};
 use rust_decimal::Decimal;
@@ -210,6 +210,58 @@ impl MarkoutAccumulator {
     }
 }
 
+/// Deferred microprice representation so the hot market-data path avoids 128-bit
+/// `Decimal` division until a confirmed fill or due markout horizon actually reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum LazyMicroprice {
+    #[default]
+    Unavailable,
+    Bbo {
+        bid_price: Price,
+        bid_qty: Quantity,
+        ask_price: Price,
+        ask_qty: Quantity,
+    },
+    Resolved(Decimal),
+}
+
+impl LazyMicroprice {
+    #[inline]
+    pub(crate) fn from_option(value: Option<Decimal>) -> Self {
+        match value {
+            Some(v) => Self::Resolved(v),
+            None => Self::Unavailable,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn from_bbo(bbo: Option<(Price, Quantity, Price, Quantity)>) -> Self {
+        match bbo {
+            Some((bid_price, bid_qty, ask_price, ask_qty)) => Self::Bbo {
+                bid_price,
+                bid_qty,
+                ask_price,
+                ask_qty,
+            },
+            None => Self::Unavailable,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn resolve(self) -> Option<Decimal> {
+        match self {
+            Self::Unavailable => None,
+            Self::Bbo {
+                bid_price,
+                bid_qty,
+                ask_price,
+                ask_qty,
+            } => microprice_from_bbo(bid_price, bid_qty, ask_price, ask_qty),
+            Self::Resolved(val) => Some(val),
+        }
+    }
+}
+
 /// One timestamped own-order-excluded Top-16 microprice sample recorded on a real book event.
 /// `microprice == None` records an invalid/crossed/synthetic/exhausted state at `ts_us`
 /// so historical lookups fail closed rather than falling back to an older pre-fault sample.
@@ -219,9 +271,25 @@ pub struct MarkoutBookSample {
     pub microprice: Option<Decimal>,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct LazyBookEntry {
+    ts_us: Timestamp,
+    microprice: LazyMicroprice,
+}
+
+impl LazyBookEntry {
+    #[inline]
+    fn to_sample(self) -> MarkoutBookSample {
+        MarkoutBookSample {
+            ts_us: self.ts_us,
+            microprice: self.microprice.resolve(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct SymbolBookHistory {
-    entries: [MarkoutBookSample; MARKOUT_BOOK_HISTORY_CAP],
+    entries: [LazyBookEntry; MARKOUT_BOOK_HISTORY_CAP],
     len: usize,
     next_write: usize,
 }
@@ -229,7 +297,7 @@ struct SymbolBookHistory {
 impl Default for SymbolBookHistory {
     fn default() -> Self {
         Self {
-            entries: [MarkoutBookSample::default(); MARKOUT_BOOK_HISTORY_CAP],
+            entries: [LazyBookEntry::default(); MARKOUT_BOOK_HISTORY_CAP],
             len: 0,
             next_write: 0,
         }
@@ -243,11 +311,20 @@ impl SymbolBookHistory {
             return None;
         }
         let idx = (self.next_write + MARKOUT_BOOK_HISTORY_CAP - 1) % MARKOUT_BOOK_HISTORY_CAP;
-        Some(self.entries[idx])
+        Some(self.entries[idx].to_sample())
     }
 
     #[inline]
-    fn push(&mut self, ts_us: Timestamp, microprice: Option<Decimal>) {
+    fn latest_ts_us(&self) -> Option<Timestamp> {
+        if self.len == 0 {
+            return None;
+        }
+        let idx = (self.next_write + MARKOUT_BOOK_HISTORY_CAP - 1) % MARKOUT_BOOK_HISTORY_CAP;
+        Some(self.entries[idx].ts_us)
+    }
+
+    #[inline]
+    fn push(&mut self, ts_us: Timestamp, microprice: LazyMicroprice) {
         if self.len > 0 {
             let last_idx =
                 (self.next_write + MARKOUT_BOOK_HISTORY_CAP - 1) % MARKOUT_BOOK_HISTORY_CAP;
@@ -256,7 +333,7 @@ impl SymbolBookHistory {
                 return;
             }
         }
-        self.entries[self.next_write] = MarkoutBookSample { ts_us, microprice };
+        self.entries[self.next_write] = LazyBookEntry { ts_us, microprice };
         self.next_write = (self.next_write + 1) % MARKOUT_BOOK_HISTORY_CAP;
         if self.len < MARKOUT_BOOK_HISTORY_CAP {
             self.len += 1;
@@ -270,7 +347,7 @@ impl SymbolBookHistory {
         if self.len == 0 {
             return None;
         }
-        let mut best: Option<MarkoutBookSample> = None;
+        let mut best: Option<LazyBookEntry> = None;
         let mut idx = (self.next_write + MARKOUT_BOOK_HISTORY_CAP - 1) % MARKOUT_BOOK_HISTORY_CAP;
         for _ in 0..self.len {
             let entry = self.entries[idx];
@@ -286,6 +363,7 @@ impl SymbolBookHistory {
             idx = (idx + MARKOUT_BOOK_HISTORY_CAP - 1) % MARKOUT_BOOK_HISTORY_CAP;
         }
         best.filter(|sample| fill_ts_us.saturating_sub(sample.ts_us) <= STALE_MARKOUT_EXPIRY_US)
+            .map(LazyBookEntry::to_sample)
     }
 }
 
@@ -301,7 +379,7 @@ impl MarkoutMicropriceHistory {
         &mut self,
         key: &VenueSymbol,
         ts_us: Timestamp,
-        microprice: Option<Decimal>,
+        microprice: LazyMicroprice,
     ) {
         if let Some(ring) = self.by_symbol.get_mut(key) {
             ring.push(ts_us, microprice);
@@ -315,6 +393,13 @@ impl MarkoutMicropriceHistory {
     #[inline]
     pub(crate) fn latest(&self, key: &VenueSymbol) -> Option<MarkoutBookSample> {
         self.by_symbol.get(key).and_then(SymbolBookHistory::latest)
+    }
+
+    #[inline]
+    pub(crate) fn latest_ts_us(&self, key: &VenueSymbol) -> Option<Timestamp> {
+        self.by_symbol
+            .get(key)
+            .and_then(SymbolBookHistory::latest_ts_us)
     }
 
     #[inline]

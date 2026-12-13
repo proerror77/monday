@@ -4,7 +4,7 @@ use hft_core::{
 };
 #[cfg(test)]
 use ports::AccountView;
-use std::collections::HashSet;
+use rustc_hash::FxHashSet;
 use std::sync::atomic::Ordering;
 use tracing::{debug, warn};
 
@@ -301,98 +301,120 @@ impl Engine {
             self.latency_monitor
                 .record_latency(LatencyStage::Strategy, strategy_latency);
 
-            if !intents_work_buf.is_empty() {
-                intents_work_buf.retain(|envelope| {
-                    !self.feed_validity.should_suppress_intent(&envelope.intent)
-                });
+            if intents_work_buf.is_empty() {
+                self.intents_work_buf = intents_work_buf;
+                event_tracker.record_stage(LatencyStage::Execution);
+                event_tracker.record_stage(LatencyStage::EndToEnd);
+                if capture_boundary.is_receive_latency_cohort() {
+                    let end_to_end_latency = now_micros().saturating_sub(received_at);
+                    self.latency_monitor
+                        .record_latency(LatencyStage::EndToEnd, end_to_end_latency);
+                }
+                continue;
             }
+
+            intents_work_buf
+                .retain(|envelope| !self.feed_validity.should_suppress_intent(&envelope.intent));
 
             // Risk must see an executable reference price for every market intent. Arrival-cost
             // evidence also covers IOC orders without replacing their protection limit.
-            let current_market = self.market_snapshots.load();
-            for envelope in &mut intents_work_buf {
-                envelope.lifecycle.created_ts = received_at;
-                self.apply_intent_execution_limits(&mut envelope.lifecycle);
-                if envelope.lifecycle.max_slippage_bps.is_some() {
-                    if envelope.intent.target_venue.is_none() {
-                        Self::capture_arrival_price(&mut envelope.intent, l2_book);
+            if !intents_work_buf.is_empty() {
+                let current_market = self.market_snapshots.load();
+                for envelope in &mut intents_work_buf {
+                    envelope.lifecycle.created_ts = received_at;
+                    self.apply_intent_execution_limits(&mut envelope.lifecycle);
+                    if envelope.lifecycle.max_slippage_bps.is_some() {
+                        if envelope.intent.target_venue.is_none() {
+                            Self::capture_arrival_price(&mut envelope.intent, l2_book);
+                        }
+                        envelope.price_reference =
+                            current_market.execution_price_reference(&envelope.intent);
                     }
-                    envelope.price_reference =
-                        current_market.execution_price_reference(&envelope.intent);
                 }
-            }
-            if intents_work_buf
-                .iter()
-                .any(|envelope| Self::requires_arrival_quote(&envelope.intent))
-            {
-                let before_pricing = intents_work_buf.len();
-                intents_work_buf.retain_mut(|envelope| {
-                    if !Self::requires_arrival_quote(&envelope.intent) {
-                        return true;
+                if intents_work_buf
+                    .iter()
+                    .any(|envelope| Self::requires_arrival_quote(&envelope.intent))
+                {
+                    let before_pricing = intents_work_buf.len();
+                    let arrival_now = now_micros();
+                    intents_work_buf.retain_mut(|envelope| {
+                        if !Self::requires_arrival_quote(&envelope.intent) {
+                            return true;
+                        }
+                        let arrival_price = if envelope.intent.asset_class
+                            == hft_core::AssetClass::PredictionMarket
+                            && envelope.intent.product_type
+                                == hft_core::ProductType::PredictionMarket
+                            && envelope.intent.time_in_force == hft_core::TimeInForce::IOC
+                            && l2_book.is_some_and(|book| book.symbol != &envelope.intent.symbol)
+                        {
+                            Self::capture_prediction_arrival_price(
+                                &envelope.intent,
+                                &current_market,
+                                arrival_now,
+                                self.config.intent_max_latency_us,
+                            )
+                        } else {
+                            Self::capture_arrival_price(&mut envelope.intent, l2_book).or_else(
+                                || {
+                                    (envelope.intent.order_type == OrderType::Limit
+                                        && envelope.intent.time_in_force
+                                            == hft_core::TimeInForce::IOC
+                                        && envelope.intent.target_venue.is_some())
+                                    .then(|| {
+                                        Self::capture_market_view_arrival_price(
+                                            &envelope.intent,
+                                            &current_market,
+                                            arrival_now,
+                                            self.config.intent_max_latency_us,
+                                            envelope.lifecycle.max_slippage_bps.is_some(),
+                                        )
+                                    })
+                                    .flatten()
+                                },
+                            )
+                        };
+                        envelope.lifecycle.arrival_price = arrival_price;
+                        if matches!(envelope.intent.order_type, OrderType::Market) {
+                            envelope.intent.price = arrival_price;
+                        }
+                        arrival_price.is_some()
+                    });
+                    let rejected = before_pricing.saturating_sub(intents_work_buf.len());
+                    if rejected > 0 {
+                        warn!(
+                            rejected,
+                            "market or IOC intents rejected because no current executable quote was available"
+                        );
                     }
-                    let arrival_price = if envelope.intent.asset_class
-                        == hft_core::AssetClass::PredictionMarket
-                        && envelope.intent.product_type == hft_core::ProductType::PredictionMarket
-                        && envelope.intent.time_in_force == hft_core::TimeInForce::IOC
-                        && l2_book.is_some_and(|book| book.symbol != &envelope.intent.symbol)
-                    {
-                        Self::capture_prediction_arrival_price(
-                            &envelope.intent,
-                            &current_market,
-                            now_micros(),
-                            self.config.intent_max_latency_us,
-                        )
-                    } else {
-                        Self::capture_arrival_price(&mut envelope.intent, l2_book).or_else(|| {
-                            (envelope.intent.order_type == OrderType::Limit
-                                && envelope.intent.time_in_force == hft_core::TimeInForce::IOC
-                                && envelope.intent.target_venue.is_some())
-                            .then(|| {
-                                Self::capture_market_view_arrival_price(
-                                    &envelope.intent,
-                                    &current_market,
-                                    now_micros(),
-                                    self.config.intent_max_latency_us,
-                                    envelope.lifecycle.max_slippage_bps.is_some(),
-                                )
-                            })
-                            .flatten()
-                        })
-                    };
-                    envelope.lifecycle.arrival_price = arrival_price;
-                    if matches!(envelope.intent.order_type, OrderType::Market) {
-                        envelope.intent.price = arrival_price;
-                    }
-                    arrival_price.is_some()
-                });
-                let rejected = before_pricing.saturating_sub(intents_work_buf.len());
-                if rejected > 0 {
-                    warn!(
-                        rejected,
-                        "market or IOC intents rejected because no current executable quote was available"
-                    );
                 }
-            }
 
-            // 通過風控審核（如果有配置風控管理器）
-            intents_work_buf.retain(|envelope| {
-                let now = now_micros();
-                let validation = envelope.validate_pre_risk(now, None).and_then(|()| {
-                    if self.price_protection_for(&envelope.intent)
-                        == ports::ExecutionPriceProtection::CanonicalBook
-                    {
-                        envelope.validate_slippage_reference(now, envelope.price_reference.as_ref())
+                // 通過風控審核（如果有配置風控管理器）
+                let pre_risk_now = now_micros();
+                intents_work_buf.retain(|envelope| {
+                    let validation =
+                        envelope
+                            .validate_pre_risk(pre_risk_now, None)
+                            .and_then(|()| {
+                                if self.price_protection_for(&envelope.intent)
+                                    == ports::ExecutionPriceProtection::CanonicalBook
+                                {
+                                    envelope.validate_slippage_reference(
+                                        pre_risk_now,
+                                        envelope.price_reference.as_ref(),
+                                    )
+                                } else {
+                                    Ok(())
+                                }
+                            });
+                    if let Err(reason) = validation {
+                        warn!(?reason, "execution envelope rejected before risk review");
+                        false
                     } else {
-                        Ok(())
+                        true
                     }
                 });
-                if let Err(reason) = validation {
-                    warn!(?reason, "execution envelope rejected before risk review");
-                    false
-                } else {
-                    true
-                }
-            });
+            }
             let intents_total_before_risk = intents_work_buf.len();
             let (mut intents_to_send, risk_completed_mono_us) =
                 if !intents_work_buf.is_empty() && self.risk_manager.is_some() {
@@ -452,70 +474,80 @@ impl Engine {
 
             // 發送通過風控的意圖到执行队列
             let execution_start = now_micros();
-            let latest_book_seq = l2_book.and_then(|book| {
-                self.aggregation_engine
-                    .orderbooks
-                    .get(&VenueSymbol::new(book.venue, book.symbol.clone()))
-                    .map(|snapshot| snapshot.sequence)
-            });
-            // A risk implementation may tighten limits. Preserve that restriction when
-            // reapplying the signed runtime ceiling; the hot path must not overwrite it.
-            for envelope in &mut intents_to_send {
-                self.apply_intent_execution_limits(&mut envelope.lifecycle);
-            }
-            let mut enqueued_ids = HashSet::new();
-            if self.execution_queues.is_some() {
-                let mut dropped = 0usize;
-                for mut envelope in intents_to_send.drain(..) {
-                    envelope.lifecycle.source_feature_ts = exchange_timestamp;
-                    envelope.lifecycle.source_book_seq =
-                        l2_book.map(|book| book.sequence).or(match event {
-                            Some(ports::MarketEvent::Snapshot(snapshot)) => Some(snapshot.sequence),
-                            Some(ports::MarketEvent::Update(update)) => Some(update.sequence),
-                            Some(ports::MarketEvent::Quote(quote)) => Some(quote.sequence),
-                            _ => None,
-                        });
-                    envelope.source_book_identity = l2_book
-                        .map(|book| VenueSymbol::new(book.venue, book.symbol.clone()))
-                        .or_else(|| match event {
-                            Some(ports::MarketEvent::Snapshot(book)) => book
-                                .source_venue
-                                .map(|venue| VenueSymbol::new(venue, book.symbol.clone())),
-                            Some(ports::MarketEvent::Update(book)) => book
-                                .source_venue
-                                .map(|venue| VenueSymbol::new(venue, book.symbol.clone())),
-                            Some(ports::MarketEvent::Quote(book)) => book
-                                .source_venue
-                                .map(|venue| VenueSymbol::new(venue, book.symbol.clone())),
-                            _ => None,
-                        });
-                    envelope.lifecycle.timing.risk_completed_mono_us = risk_completed_mono_us;
-                    envelope.lifecycle.timing.source_market_receive_wall_us = capture_boundary
-                        .is_receive_latency_cohort()
-                        .then_some(received_at);
-                    envelope.lifecycle.timing.source_market_capture_boundary = capture_boundary;
-                    let client_order_id = envelope.client_order_id.clone();
-                    if let Err(error) =
-                        self.enqueue_reserved_intent(envelope, now_micros(), latest_book_seq)
-                    {
-                        warn!(%error, "reviewed intent rejected before execution queue admission");
-                        dropped += 1;
-                    } else {
-                        enqueued_ids.insert(client_order_id);
+            let track_enqueued = !delivery_feedback.is_empty();
+            let mut enqueued_ids = FxHashSet::default();
+            if !intents_to_send.is_empty() {
+                let latest_book_seq = l2_book.and_then(|book| {
+                    self.aggregation_engine
+                        .orderbooks
+                        .get(&VenueSymbol::new(book.venue, book.symbol.clone()))
+                        .map(|snapshot| snapshot.sequence)
+                });
+                // A risk implementation may tighten limits. Preserve that restriction when
+                // reapplying the signed runtime ceiling; the hot path must not overwrite it.
+                for envelope in &mut intents_to_send {
+                    self.apply_intent_execution_limits(&mut envelope.lifecycle);
+                }
+                if self.execution_queues.is_some() {
+                    let mut dropped = 0usize;
+                    let enqueue_now = now_micros();
+                    for mut envelope in intents_to_send.drain(..) {
+                        envelope.lifecycle.source_feature_ts = exchange_timestamp;
+                        envelope.lifecycle.source_book_seq =
+                            l2_book.map(|book| book.sequence).or(match event {
+                                Some(ports::MarketEvent::Snapshot(snapshot)) => {
+                                    Some(snapshot.sequence)
+                                }
+                                Some(ports::MarketEvent::Update(update)) => Some(update.sequence),
+                                Some(ports::MarketEvent::Quote(quote)) => Some(quote.sequence),
+                                _ => None,
+                            });
+                        envelope.source_book_identity = l2_book
+                            .map(|book| VenueSymbol::new(book.venue, book.symbol.clone()))
+                            .or_else(|| match event {
+                                Some(ports::MarketEvent::Snapshot(book)) => book
+                                    .source_venue
+                                    .map(|venue| VenueSymbol::new(venue, book.symbol.clone())),
+                                Some(ports::MarketEvent::Update(book)) => book
+                                    .source_venue
+                                    .map(|venue| VenueSymbol::new(venue, book.symbol.clone())),
+                                Some(ports::MarketEvent::Quote(book)) => book
+                                    .source_venue
+                                    .map(|venue| VenueSymbol::new(venue, book.symbol.clone())),
+                                _ => None,
+                            });
+                        envelope.lifecycle.timing.risk_completed_mono_us = risk_completed_mono_us;
+                        envelope.lifecycle.timing.source_market_receive_wall_us = capture_boundary
+                            .is_receive_latency_cohort()
+                            .then_some(received_at);
+                        envelope.lifecycle.timing.source_market_capture_boundary = capture_boundary;
+                        let client_order_id = if track_enqueued {
+                            Some(envelope.client_order_id.clone())
+                        } else {
+                            None
+                        };
+                        if let Err(error) =
+                            self.enqueue_reserved_intent(envelope, enqueue_now, latest_book_seq)
+                        {
+                            warn!(%error, "reviewed intent rejected before execution queue admission");
+                            dropped += 1;
+                        } else if let Some(cid) = client_order_id {
+                            enqueued_ids.insert(cid);
+                        }
                     }
+                    if dropped > 0 {
+                        warn!("{}个意图因队列满载被丢弃", dropped);
+                        // P3: 更新引擎統計與指標
+                        self.stats.intents_dropped =
+                            self.stats.intents_dropped.saturating_add(dropped as u64);
+                        self.telemetry
+                            .counters
+                            .intents_dropped
+                            .fetch_add(dropped as u64, Ordering::Relaxed);
+                    }
+                } else {
+                    intents_to_send.clear();
                 }
-                if dropped > 0 {
-                    warn!("{}个意图因队列满载被丢弃", dropped);
-                    // P3: 更新引擎統計與指標
-                    self.stats.intents_dropped =
-                        self.stats.intents_dropped.saturating_add(dropped as u64);
-                    self.telemetry
-                        .counters
-                        .intents_dropped
-                        .fetch_add(dropped as u64, Ordering::Relaxed);
-                }
-            } else {
-                intents_to_send.clear();
             }
             // Every captured proposal has one actual outcome across pricing,
             // lifecycle, shared Risk, trading mode and queue admission. Only a

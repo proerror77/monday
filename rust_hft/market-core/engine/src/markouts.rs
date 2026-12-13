@@ -10,7 +10,8 @@
 use crate::aggregation::TopNSnapshot;
 use crate::markouts_microprice::{compute_fee_bps, compute_gross_markout_bps};
 use crate::markouts_state::{
-    MarkoutAccumulator, MarkoutMicropriceHistory, MaturedFillFeeRing, PendingMarkoutFill,
+    LazyMicroprice, MarkoutAccumulator, MarkoutMicropriceHistory, MaturedFillFeeRing,
+    PendingMarkoutFill,
 };
 use hft_core::{OrderId, Symbol, Timestamp, VenueId, VenueSymbol};
 use ports::LedgerReadView;
@@ -119,6 +120,18 @@ impl FillMarkoutTracker {
         ts_us: Timestamp,
         microprice: Option<Decimal>,
     ) {
+        self.book_history
+            .record(key, ts_us, LazyMicroprice::from_option(microprice));
+    }
+
+    /// Records a deferred BBO sample without running 128-bit `Decimal` division until read.
+    #[inline]
+    pub(crate) fn record_book_microprice_lazy(
+        &mut self,
+        key: &VenueSymbol,
+        ts_us: Timestamp,
+        microprice: LazyMicroprice,
+    ) {
         self.book_history.record(key, ts_us, microprice);
     }
 
@@ -126,6 +139,12 @@ impl FillMarkoutTracker {
     #[inline]
     pub fn latest_book_sample(&self, key: &VenueSymbol) -> Option<MarkoutBookSample> {
         self.book_history.latest(key)
+    }
+
+    /// Returns the timestamp of the most recently recorded book sample without computing microprice.
+    #[inline]
+    pub(crate) fn latest_book_sample_ts(&self, key: &VenueSymbol) -> Option<Timestamp> {
+        self.book_history.latest_ts_us(key)
     }
 
     /// Looks up the freshest recorded book sample with `ts_us <= fill_ts_us` within 60s.

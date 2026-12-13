@@ -10,15 +10,16 @@
 //! boundaries. Duration calculations use `saturating_sub` and fail closed on
 //! backward clock jumps so NTP steps never panic or bypass guards.
 
+use crate::fast_hash::FnvHashMap;
 use crate::reject_policy::SubmitRejectPolicy;
 use chrono::{DateTime, Datelike, Timelike, Utc, Weekday};
 use hft_core::{HftError, Price, Quantity, Side, Symbol, Timestamp, VenueId};
 use ports::{
-    AccountView, ExecutionEvent, OrderIntent, RejectEscalationOutcome, RiskConfigSnapshot,
-    RiskConfigUpdate, RiskManager, RiskMetrics, SubmitRejectContext, VenueSpec,
+    AccountView, ExecutionEvent, OrderIntent, Position, RejectEscalationOutcome,
+    RiskConfigSnapshot, RiskConfigUpdate, RiskManager, RiskMetrics, SubmitRejectContext, VenueSpec,
 };
 use rust_decimal::prelude::ToPrimitive;
-use rust_decimal::Decimal;
+use rust_decimal::{Decimal, RoundingStrategy};
 use std::collections::HashMap;
 use tracing::{debug, error, info, warn};
 
@@ -222,23 +223,155 @@ struct AccountMetricsSummary {
 
 impl AccountMetricsSummary {
     #[inline]
-    fn from_account(account: &AccountView) -> Self {
+    fn from_account_with_equity(account: &AccountView, equity: Decimal) -> Self {
         Self {
             realized_pnl: account.realized_pnl,
             unrealized_pnl: account.unrealized_pnl,
             total_pnl: account.total_pnl(),
-            equity: account.equity(),
+            equity,
             drawdown_pct: account.drawdown_pct,
             max_drawdown_pct: account.max_drawdown_pct,
         }
     }
 }
 
+#[inline]
+fn position_abs_notional(position: &Position) -> Decimal {
+    (position.avg_price.0 * position.quantity.0 + position.unrealized_pnl).abs()
+}
+
+/// Zero-`AccountView`-clone overlay tracking intra-batch projected fills and O(1)
+/// aggregate notional and active-symbol counts.
+struct ProjectedPositionOverlay<'a> {
+    base: &'a AccountView,
+    overrides: FnvHashMap<Symbol, Position>,
+    base_equity: Decimal,
+    total_position_notional: Decimal,
+    active_position_count: usize,
+}
+
+impl<'a> ProjectedPositionOverlay<'a> {
+    fn with_scratch(account: &'a AccountView, mut overrides: FnvHashMap<Symbol, Position>) -> Self {
+        overrides.clear();
+        let mut equity_positions = Decimal::ZERO;
+        let mut total_position_notional = Decimal::ZERO;
+        let mut active_position_count = 0usize;
+        for position in account.positions.values() {
+            let signed_val = position.avg_price.0 * position.quantity.0 + position.unrealized_pnl;
+            equity_positions += signed_val;
+            total_position_notional += signed_val.abs();
+            if position.quantity.0 != Decimal::ZERO {
+                active_position_count += 1;
+            }
+        }
+        Self {
+            base: account,
+            overrides,
+            base_equity: account.cash_balance + equity_positions,
+            total_position_notional,
+            active_position_count,
+        }
+    }
+
+    #[cfg(test)]
+    fn new(account: &'a AccountView) -> Self {
+        Self::with_scratch(account, FnvHashMap::default())
+    }
+
+    #[inline]
+    fn into_scratch(mut self) -> FnvHashMap<Symbol, Position> {
+        self.overrides.clear();
+        self.overrides
+    }
+
+    #[inline]
+    fn position(&self, symbol: &Symbol) -> Option<&Position> {
+        if self.overrides.is_empty() {
+            self.base.positions.get(symbol)
+        } else {
+            self.overrides
+                .get(symbol)
+                .or_else(|| self.base.positions.get(symbol))
+        }
+    }
+
+    #[inline]
+    fn other_notional_for(&self, symbol: &Symbol) -> Decimal {
+        let sym_notional = self
+            .position(symbol)
+            .map_or(Decimal::ZERO, position_abs_notional);
+        self.total_position_notional - sym_notional
+    }
+
+    fn record_fill(&mut self, approved: &OrderIntent) {
+        let signed_quantity = match approved.side {
+            Side::Buy => approved.quantity.0,
+            Side::Sell => -approved.quantity.0,
+        };
+        if let Some(pos) = self.overrides.get_mut(&approved.symbol) {
+            let old_abs = position_abs_notional(pos);
+            let was_active = pos.quantity.0 != Decimal::ZERO;
+            pos.quantity.0 += signed_quantity;
+            if let Some(price) = approved.price {
+                pos.avg_price = price;
+            }
+            let new_abs = position_abs_notional(pos);
+            let is_active = pos.quantity.0 != Decimal::ZERO;
+            self.total_position_notional = self.total_position_notional - old_abs + new_abs;
+            if !was_active && is_active {
+                self.active_position_count += 1;
+            } else if was_active && !is_active {
+                self.active_position_count = self.active_position_count.saturating_sub(1);
+            }
+            return;
+        }
+        let mut pos = self
+            .base
+            .positions
+            .get(&approved.symbol)
+            .cloned()
+            .unwrap_or_else(|| Position {
+                symbol: approved.symbol.clone(),
+                quantity: Quantity::zero(),
+                avg_price: approved.price.unwrap_or_else(Price::zero),
+                unrealized_pnl: Decimal::ZERO,
+                realized_pnl: Decimal::ZERO,
+            });
+        let old_abs = position_abs_notional(&pos);
+        let was_active = pos.quantity.0 != Decimal::ZERO;
+        pos.quantity.0 += signed_quantity;
+        if let Some(price) = approved.price {
+            pos.avg_price = price;
+        }
+        let new_abs = position_abs_notional(&pos);
+        let is_active = pos.quantity.0 != Decimal::ZERO;
+        self.total_position_notional = self.total_position_notional - old_abs + new_abs;
+        if !was_active && is_active {
+            self.active_position_count += 1;
+        } else if was_active && !is_active {
+            self.active_position_count = self.active_position_count.saturating_sub(1);
+        }
+        self.overrides.insert(approved.symbol.clone(), pos);
+    }
+}
+
+/// Precomputed batch-invariant checks shared across all intents reviewed at the same
+/// `(real_account, now_us)` without altering error wording or side effects.
+struct BatchRiskContext {
+    now_us: Timestamp,
+    now_second: u64,
+    base_equity: Decimal,
+    cb_ok: Option<bool>,
+    trading_window_err: Option<String>,
+    daily_loss_err: Option<String>,
+    drawdown_err: Option<String>,
+}
+
 /// Single canonical pre-trade risk manager parameterized by a zero-sized monomorphized clock.
 pub struct DefaultRiskManager<C: RiskClock = SystemClock> {
     config: PreTradeRiskConfig,
     clock: C,
-    symbol_states: HashMap<Symbol, SymbolRiskState>,
+    symbol_states: FnvHashMap<Symbol, SymbolRiskState>,
     orders_this_second: u32,
     orders_this_minute: u32,
     orders_this_hour: u32,
@@ -256,13 +389,15 @@ pub struct DefaultRiskManager<C: RiskClock = SystemClock> {
     peak_balance: Decimal,
     consecutive_losses: u32,
     last_loss_time_us: Option<Timestamp>,
-    last_market_data_time: HashMap<Symbol, Timestamp>,
+    last_market_data_time: FnvHashMap<Symbol, Timestamp>,
     last_inference_time: Option<Timestamp>,
     circuit_breaker: CircuitBreakerState,
     total_orders_today: u64,
     total_rejected_today: u64,
-    rejection_reasons: HashMap<String, u64>,
+    rejection_reasons: FnvHashMap<String, u64>,
     submit_reject_policy: SubmitRejectPolicy,
+    /// Reused intra-batch projected position overlay table (zero heap alloc after warmup).
+    overlay_scratch: FnvHashMap<Symbol, Position>,
 }
 
 impl DefaultRiskManager<SystemClock> {
@@ -290,7 +425,7 @@ impl<C: RiskClock> DefaultRiskManager<C> {
         Self {
             config,
             clock,
-            symbol_states: HashMap::new(),
+            symbol_states: FnvHashMap::default(),
             orders_this_second: 0,
             orders_this_minute: 0,
             orders_this_hour: 0,
@@ -308,13 +443,14 @@ impl<C: RiskClock> DefaultRiskManager<C> {
             peak_balance: starting_balance,
             consecutive_losses: 0,
             last_loss_time_us: None,
-            last_market_data_time: HashMap::new(),
+            last_market_data_time: FnvHashMap::default(),
             last_inference_time: None,
             circuit_breaker: CircuitBreakerState::default(),
             total_orders_today: 0,
             total_rejected_today: 0,
-            rejection_reasons: HashMap::new(),
+            rejection_reasons: FnvHashMap::default(),
             submit_reject_policy: SubmitRejectPolicy::default(),
+            overlay_scratch: FnvHashMap::default(),
         }
     }
 
@@ -344,8 +480,8 @@ impl<C: RiskClock> DefaultRiskManager<C> {
             })
     }
 
-    /// Forward-only window rollover: a backward clock step must never reset rate counters.
-    fn advance_rate_buckets(&mut self, symbol: &Symbol, now_us: Timestamp) {
+    #[inline]
+    fn advance_global_buckets(&mut self, now_us: Timestamp) -> u64 {
         let now_second = now_us / 1_000_000;
         let now_minute = now_second / 60;
         let now_hour = now_minute / 60;
@@ -362,18 +498,38 @@ impl<C: RiskClock> DefaultRiskManager<C> {
             self.current_hour = Some(now_hour);
             self.orders_this_hour = 0;
         }
+        now_second
+    }
 
-        let state = self.symbol_states.entry(symbol.clone()).or_default();
+    #[inline]
+    fn advance_symbol_bucket(&mut self, symbol: &Symbol, now_second: u64) -> &mut SymbolRiskState {
+        if !self.symbol_states.contains_key(symbol) {
+            self.symbol_states
+                .insert(symbol.clone(), SymbolRiskState::default());
+        }
+        let state = self
+            .symbol_states
+            .get_mut(symbol)
+            .expect("symbol inserted above");
         if state.current_second.is_none_or(|prev| now_second > prev) {
             state.current_second = Some(now_second);
             state.orders_this_second = 0;
         }
+        state
     }
 
     /// 检查熔断器状态（显式时间戳，绝不读取墙钟）。
     pub fn check_circuit_breaker_at(
         &mut self,
         account: &AccountView,
+        now_us: Timestamp,
+    ) -> Result<(), String> {
+        self.check_circuit_breaker_with_equity(account.equity(), now_us)
+    }
+
+    fn check_circuit_breaker_with_equity(
+        &mut self,
+        current_balance: Decimal,
         now_us: Timestamp,
     ) -> Result<(), String> {
         if let Some(recovery_time) = self.circuit_breaker.recovery_time {
@@ -394,7 +550,6 @@ impl<C: RiskClock> DefaultRiskManager<C> {
             return Ok(());
         };
 
-        let current_balance = account.equity();
         if !self.balance_initialized && current_balance > Decimal::ZERO {
             self.starting_balance = current_balance;
             self.peak_balance = current_balance;
@@ -402,10 +557,13 @@ impl<C: RiskClock> DefaultRiskManager<C> {
         }
         let (daily_loss, drawdown_pct) = if self.balance_initialized {
             let daily_loss = self.starting_balance - current_balance;
-            let drawdown_pct = if self.peak_balance > Decimal::ZERO {
-                ((self.peak_balance - current_balance) / self.peak_balance * Decimal::from(100))
-                    .to_f64()
-                    .unwrap_or(0.0)
+            let drawdown_pct = if self.peak_balance > Decimal::ZERO
+                && current_balance < self.peak_balance
+            {
+                hft_core::decimal_to_f64_fast(
+                    (self.peak_balance - current_balance) / self.peak_balance * Decimal::from(100),
+                )
+                .unwrap_or(0.0)
             } else {
                 0.0
             };
@@ -494,12 +652,20 @@ impl<C: RiskClock> DefaultRiskManager<C> {
         symbol: &Symbol,
         now_us: Timestamp,
     ) -> Result<(), String> {
-        self.advance_rate_buckets(symbol, now_us);
+        let now_second = self.advance_global_buckets(now_us);
+        self.check_rate_limit_with_second(symbol, now_us, now_second)
+    }
 
-        let symbol_orders_this_second = self
-            .symbol_states
-            .get(symbol)
-            .map_or(0, |state| state.orders_this_second);
+    fn check_rate_limit_with_second(
+        &mut self,
+        symbol: &Symbol,
+        now_us: Timestamp,
+        now_second: u64,
+    ) -> Result<(), String> {
+        let (symbol_orders_this_second, last_order_time_us) = {
+            let state = self.advance_symbol_bucket(symbol, now_second);
+            (state.orders_this_second, state.last_order_time_us)
+        };
 
         if symbol_orders_this_second >= self.config.max_orders_per_second {
             return Err(format!(
@@ -559,11 +725,7 @@ impl<C: RiskClock> DefaultRiskManager<C> {
         }
 
         if self.config.order_cooldown_ms > 0 {
-            if let Some(last_order_us) = self
-                .symbol_states
-                .get(symbol)
-                .and_then(|state| state.last_order_time_us)
-            {
+            if let Some(last_order_us) = last_order_time_us {
                 let cooldown_us = self.config.order_cooldown_ms.saturating_mul(1_000);
                 let elapsed_us = now_us.saturating_sub(last_order_us);
                 if elapsed_us < cooldown_us {
@@ -633,17 +795,24 @@ impl<C: RiskClock> DefaultRiskManager<C> {
         Ok(())
     }
 
-    /// 检查持仓限额
+    /// 检查持仓限额（O(1) 增量叠加视图）
+    #[cfg(test)]
     fn check_position_limits(
         &self,
         intent: &OrderIntent,
         account: &AccountView,
     ) -> Result<(), String> {
-        let current_position = account
-            .positions
-            .get(&intent.symbol)
-            .map(|p| p.quantity)
-            .unwrap_or(Quantity::zero());
+        let overlay = ProjectedPositionOverlay::new(account);
+        self.check_position_limits_overlay(intent, &overlay)
+    }
+
+    fn check_position_limits_overlay(
+        &self,
+        intent: &OrderIntent,
+        overlay: &ProjectedPositionOverlay<'_>,
+    ) -> Result<(), String> {
+        let current_pos = overlay.position(&intent.symbol);
+        let current_position = current_pos.map_or(Quantity::zero(), |p| p.quantity);
 
         let new_position = match intent.side {
             hft_core::Side::Buy => Quantity(current_position.0 + intent.quantity.0),
@@ -667,7 +836,7 @@ impl<C: RiskClock> DefaultRiskManager<C> {
             .price
             .map(|price| price.0)
             .or_else(|| {
-                account.positions.get(&intent.symbol).and_then(|position| {
+                current_pos.and_then(|position| {
                     if position.quantity.0 == Decimal::ZERO {
                         None
                     } else {
@@ -676,14 +845,7 @@ impl<C: RiskClock> DefaultRiskManager<C> {
                 })
             })
             .ok_or_else(|| "无法计算无价格新敞口的全局名义价值".to_string())?;
-        let other_notional = account
-            .positions
-            .iter()
-            .filter(|(symbol, _)| *symbol != &intent.symbol)
-            .map(|(_, position)| {
-                (position.avg_price.0 * position.quantity.0 + position.unrealized_pnl).abs()
-            })
-            .sum::<Decimal>();
+        let other_notional = overlay.other_notional_for(&intent.symbol);
         let projected_notional = other_notional + reference_price.abs() * new_position.0.abs();
 
         if projected_notional > self.config.max_global_notional {
@@ -696,39 +858,35 @@ impl<C: RiskClock> DefaultRiskManager<C> {
         Ok(())
     }
 
-    fn check_max_concurrent_positions(
+    fn check_max_concurrent_positions_overlay(
         &self,
         intent: &OrderIntent,
-        account: &AccountView,
+        overlay: &ProjectedPositionOverlay<'_>,
     ) -> Result<(), String> {
         let Some(cap) = self.config.max_concurrent_positions else {
             return Ok(());
         };
-        let has_existing_position = account
-            .positions
-            .get(&intent.symbol)
+        let has_existing_position = overlay
+            .position(&intent.symbol)
             .is_some_and(|p| p.quantity.0 != Decimal::ZERO);
         if has_existing_position {
             return Ok(());
         }
-        let active_symbols = account
-            .positions
-            .values()
-            .filter(|p| p.quantity.0 != Decimal::ZERO)
-            .count();
-        if active_symbols >= cap {
+        if overlay.active_position_count >= cap {
             return Err(format!(
                 "超过最大并发持仓品种数: {} >= {}",
-                active_symbols, cap
+                overlay.active_position_count, cap
             ));
         }
         Ok(())
     }
 
-    fn is_valid_reduce_only_close(intent: &OrderIntent, account: &AccountView) -> bool {
-        let current_qty = account
-            .positions
-            .get(&intent.symbol)
+    fn is_valid_reduce_only_close_overlay(
+        intent: &OrderIntent,
+        overlay: &ProjectedPositionOverlay<'_>,
+    ) -> bool {
+        let current_qty = overlay
+            .position(&intent.symbol)
             .map(|p| p.quantity.0)
             .unwrap_or(Decimal::ZERO);
         if current_qty == Decimal::ZERO || intent.quantity.0 <= Decimal::ZERO {
@@ -775,9 +933,13 @@ impl<C: RiskClock> DefaultRiskManager<C> {
 
     /// 更新风控状态（显式时间戳）。
     pub fn update_state_at(&mut self, symbol: &Symbol, now_us: Timestamp) {
-        self.advance_rate_buckets(symbol, now_us);
+        let now_second = self.advance_global_buckets(now_us);
+        self.update_state_with_second(symbol, now_us, now_second);
+    }
 
-        let state = self.symbol_states.entry(symbol.clone()).or_default();
+    #[inline]
+    fn update_state_with_second(&mut self, symbol: &Symbol, now_us: Timestamp, now_second: u64) {
+        let state = self.advance_symbol_bucket(symbol, now_second);
         state.last_order_time_us = Some(
             state
                 .last_order_time_us
@@ -937,7 +1099,11 @@ impl<C: RiskClock> DefaultRiskManager<C> {
             } else {
                 0.0
             },
-            rejection_reasons: self.rejection_reasons.clone(),
+            rejection_reasons: self
+                .rejection_reasons
+                .iter()
+                .map(|(k, &v)| (k.clone(), v))
+                .collect(),
             daily_pnl: self.daily_realized_pnl,
             consecutive_losses: self.consecutive_losses,
             circuit_breaker_triggers_today: self.circuit_breaker.trigger_count_today,
@@ -977,14 +1143,31 @@ impl<C: RiskClock> DefaultRiskManager<C> {
         )
     }
 
+    fn build_batch_context(
+        &mut self,
+        account: &AccountView,
+        base_equity: Decimal,
+        now_us: Timestamp,
+    ) -> BatchRiskContext {
+        let now_second = self.advance_global_buckets(now_us);
+        BatchRiskContext {
+            now_us,
+            now_second,
+            base_equity,
+            cb_ok: None,
+            trading_window_err: self.check_trading_window_at(now_us).err(),
+            daily_loss_err: self.check_daily_loss(account).err(),
+            drawdown_err: self.check_drawdown(account).err(),
+        }
+    }
+
     fn review_single_intent_at(
         &mut self,
         mut intent: OrderIntent,
         reduce_only_requested: bool,
-        real_account: &AccountView,
-        projected_account: &mut Option<AccountView>,
+        overlay: &ProjectedPositionOverlay<'_>,
+        batch: &mut BatchRiskContext,
         venue: &VenueSpec,
-        now_us: Timestamp,
     ) -> Option<OrderIntent> {
         // 第一步：精度标准化
         if let Some(price) = intent.price {
@@ -998,57 +1181,73 @@ impl<C: RiskClock> DefaultRiskManager<C> {
             venue.min_notional,
         );
 
-        let proj_view = projected_account.as_ref().unwrap_or(real_account);
-
+        let mut errors: Vec<String> = Vec::new();
         // D5: Exempt valid reduce_only closing orders (that strictly reduce and do not flip
         // an open position) from entry-side halts (circuit_breaker, max_daily_loss,
         // max_drawdown_pct, max_concurrent_positions) while preserving precision normalization
         // and venue minimums (max_slippage_bps remains enforced at Engine/ExecutionWorker).
-        let errors: Vec<String> = if reduce_only_requested {
-            let mut errs = Vec::new();
+        if reduce_only_requested {
             if let Err(err) = venue_check {
-                errs.push(err);
+                errors.push(err);
             }
-            if !Self::is_valid_reduce_only_close(&intent, proj_view) {
-                errs.push("reduce_only 订单必须严格缩减现有持仓且不得反向开仓".to_string());
+            if !Self::is_valid_reduce_only_close_overlay(&intent, overlay) {
+                errors.push("reduce_only 订单必须严格缩减现有持仓且不得反向开仓".to_string());
             }
-            errs
         } else {
-            let circuit_breaker_check = self.check_circuit_breaker_at(real_account, now_us);
-            let trading_window_check = self.check_trading_window_at(now_us);
-            let order_notional_check = self.check_order_notional(&intent);
-            let rate_check = if self.config.aggressive_mode {
-                Ok(())
-            } else {
-                self.check_rate_limit_at(&intent.symbol, now_us)
+            let cb_res = match batch.cb_ok {
+                Some(true) => Ok(()),
+                _ => {
+                    let res =
+                        self.check_circuit_breaker_with_equity(batch.base_equity, batch.now_us);
+                    batch.cb_ok = Some(res.is_ok());
+                    res
+                }
             };
-            let staleness_check = self.check_staleness_at(&intent.symbol, now_us);
-            let reject_cooldown_check = self.submit_reject_policy.check_expected_cooldown(
+            if let Err(err) = cb_res {
+                errors.push(err);
+            }
+            if let Some(ref err) = batch.trading_window_err {
+                errors.push(err.clone());
+            }
+            if let Err(err) = venue_check {
+                errors.push(err);
+            }
+            if let Err(err) = self.check_order_notional(&intent) {
+                errors.push(err);
+            }
+            if !self.config.aggressive_mode {
+                if let Err(err) = self.check_rate_limit_with_second(
+                    &intent.symbol,
+                    batch.now_us,
+                    batch.now_second,
+                ) {
+                    errors.push(err);
+                }
+            }
+            if let Err(err) = self.check_staleness_at(&intent.symbol, batch.now_us) {
+                errors.push(err);
+            }
+            if let Err(err) = self.submit_reject_policy.check_expected_cooldown(
                 intent.target_venue,
                 &intent.symbol,
                 intent.side,
-                now_us,
-            );
-            let proj_view = projected_account.as_ref().unwrap_or(real_account);
-            let concurrent_check = self.check_max_concurrent_positions(&intent, proj_view);
-
-            [
-                circuit_breaker_check,
-                trading_window_check,
-                venue_check,
-                order_notional_check,
-                rate_check,
-                staleness_check,
-                reject_cooldown_check,
-                concurrent_check,
-                self.check_position_limits(&intent, proj_view),
-                self.check_daily_loss(real_account),
-                self.check_drawdown(real_account),
-            ]
-            .into_iter()
-            .filter_map(Result::err)
-            .collect()
-        };
+                batch.now_us,
+            ) {
+                errors.push(err);
+            }
+            if let Err(err) = self.check_max_concurrent_positions_overlay(&intent, overlay) {
+                errors.push(err);
+            }
+            if let Err(err) = self.check_position_limits_overlay(&intent, overlay) {
+                errors.push(err);
+            }
+            if let Some(ref err) = batch.daily_loss_err {
+                errors.push(err.clone());
+            }
+            if let Some(ref err) = batch.drawdown_err {
+                errors.push(err.clone());
+            }
+        }
 
         if errors.is_empty() {
             debug!(
@@ -1062,7 +1261,7 @@ impl<C: RiskClock> DefaultRiskManager<C> {
                 intent.price.as_ref().map(|p| p.0)
             );
 
-            self.update_state_at(&intent.symbol, now_us);
+            self.update_state_with_second(&intent.symbol, batch.now_us, batch.now_second);
             Some(intent)
         } else if self.config.dry_run_mode {
             warn!(
@@ -1105,33 +1304,35 @@ impl<C: RiskClock> DefaultRiskManager<C> {
         venue: &VenueSpec,
         now_us: Timestamp,
     ) -> Vec<OrderIntent> {
-        self.last_account_metrics = Some(AccountMetricsSummary::from_account(account));
+        let scratch = std::mem::take(&mut self.overlay_scratch);
+        let mut overlay = ProjectedPositionOverlay::with_scratch(account, scratch);
+        self.last_account_metrics = Some(AccountMetricsSummary::from_account_with_equity(
+            account,
+            overlay.base_equity,
+        ));
         self.last_account_update_us = now_us;
         let total = intents.len();
         let mut approved_intents = Vec::with_capacity(total);
-        let mut projected_account: Option<AccountView> = None;
+        let mut batch = self.build_batch_context(account, overlay.base_equity, now_us);
 
         for (idx, (intent, reduce_only_requested)) in intents.into_iter().enumerate() {
             if let Some(approved) = self.review_single_intent_at(
                 intent,
                 reduce_only_requested,
-                account,
-                &mut projected_account,
+                &overlay,
+                &mut batch,
                 venue,
-                now_us,
             ) {
                 let defer_passive_projection = self.config.max_pending_order_notional.is_some()
                     && approved.time_in_force == hft_core::TimeInForce::PostOnly
                     && !reduce_only_requested;
                 if !defer_passive_projection && idx + 1 < total {
-                    crate::decorators::record_projected_fill_position(
-                        projected_account.get_or_insert_with(|| account.clone()),
-                        &approved,
-                    );
+                    overlay.record_fill(&approved);
                 }
                 approved_intents.push(approved);
             }
         }
+        self.overlay_scratch = overlay.into_scratch();
 
         if self.total_orders_today.is_multiple_of(100) && self.total_orders_today > 0 {
             let total_attempts = self
@@ -1168,8 +1369,12 @@ impl<C: RiskClock> DefaultRiskManager<C> {
         now_us: Timestamp,
     ) -> Vec<ports::OrderIntentEnvelope> {
         let total = envelopes.len();
+        if total == 0 {
+            return Vec::new();
+        }
         let mut approved_envelopes = Vec::with_capacity(total);
-        let mut projected_account: Option<AccountView> = None;
+        let mut overlay: Option<ProjectedPositionOverlay<'_>> = None;
+        let mut batch: Option<BatchRiskContext> = None;
         let mut batch_passive_notional = Decimal::ZERO;
         let mut reviewed_any = false;
 
@@ -1191,8 +1396,15 @@ impl<C: RiskClock> DefaultRiskManager<C> {
                 continue;
             };
             if !reviewed_any {
-                self.last_account_metrics = Some(AccountMetricsSummary::from_account(account));
+                let scratch = std::mem::take(&mut self.overlay_scratch);
+                let ov = ProjectedPositionOverlay::with_scratch(account, scratch);
+                self.last_account_metrics = Some(AccountMetricsSummary::from_account_with_equity(
+                    account,
+                    ov.base_equity,
+                ));
                 self.last_account_update_us = now_us;
+                batch = Some(self.build_batch_context(account, ov.base_equity, now_us));
+                overlay = Some(ov);
                 reviewed_any = true;
             }
             let is_passive_opening = self.config.max_pending_order_notional.is_some()
@@ -1201,10 +1413,9 @@ impl<C: RiskClock> DefaultRiskManager<C> {
             let Some(approved) = self.review_single_intent_at(
                 intent,
                 lifecycle.reduce_only,
-                account,
-                &mut projected_account,
+                overlay.as_ref().expect("initialized"),
+                batch.as_mut().expect("initialized"),
                 spec,
-                now_us,
             ) else {
                 continue;
             };
@@ -1233,10 +1444,10 @@ impl<C: RiskClock> DefaultRiskManager<C> {
                     batch_passive_notional = next_passive;
                 }
             } else if idx + 1 < total {
-                crate::decorators::record_projected_fill_position(
-                    projected_account.get_or_insert_with(|| account.clone()),
-                    &approved,
-                );
+                overlay
+                    .as_mut()
+                    .expect("initialized")
+                    .record_fill(&approved);
             }
             approved_envelopes.push(ports::OrderIntentEnvelope {
                 intent: approved,
@@ -1248,6 +1459,9 @@ impl<C: RiskClock> DefaultRiskManager<C> {
             });
         }
 
+        if let Some(ov) = overlay {
+            self.overlay_scratch = ov.into_scratch();
+        }
         if reviewed_any
             && self.total_orders_today.is_multiple_of(100)
             && self.total_orders_today > 0
@@ -1353,14 +1567,21 @@ impl<C: RiskClock> RiskManager for DefaultRiskManager<C> {
     ) {
         let equity = account.equity();
         self.rollover_utc_day_if_needed(equity, timestamp);
-        self.last_account_metrics = Some(AccountMetricsSummary::from_account(account));
+        self.last_account_metrics = Some(AccountMetricsSummary::from_account_with_equity(
+            account, equity,
+        ));
         self.last_account_update_us = timestamp;
         self.update_account_balance_at(equity, realized_pnl_delta, timestamp);
-        let _ = self.check_circuit_breaker_at(account, timestamp);
+        let _ = self.check_circuit_breaker_with_equity(equity, timestamp);
     }
 
     fn update_market_data_timestamp(&mut self, symbol: &Symbol, timestamp_us: Timestamp) {
-        DefaultRiskManager::update_market_data_timestamp(self, symbol.clone(), timestamp_us);
+        if let Some(slot) = self.last_market_data_time.get_mut(symbol) {
+            *slot = timestamp_us;
+        } else {
+            self.last_market_data_time
+                .insert(symbol.clone(), timestamp_us);
+        }
     }
 
     fn emergency_stop(&mut self) -> Result<(), HftError> {
@@ -1557,9 +1778,38 @@ pub struct PrecisionNormalizer;
 
 impl PrecisionNormalizer {
     /// 标准化价格到交易所tick精度
+    #[inline]
     pub fn normalize_price(price: Price, tick_size: Price) -> Price {
         if tick_size.0 == Decimal::ZERO {
             return price;
+        }
+        if tick_size.0.mantissa() == 1 {
+            if price.0.is_zero() {
+                return Price(Decimal::ZERO);
+            }
+            let s = tick_size.0.scale();
+            let p_scale = price.0.scale();
+            if p_scale == s {
+                return price;
+            }
+            if p_scale < s {
+                if let Some(pow10) = 10i128.checked_pow(s - p_scale) {
+                    if let Some(scaled) = price.0.mantissa().checked_mul(pow10) {
+                        if let Ok(d) = Decimal::try_from_i128_with_scale(scaled, s) {
+                            return Price(d);
+                        }
+                    }
+                }
+            } else {
+                let rounded = price
+                    .0
+                    .round_dp_with_strategy(s, RoundingStrategy::MidpointNearestEven);
+                return Price(if rounded.is_zero() {
+                    Decimal::ZERO
+                } else {
+                    rounded
+                });
+            }
         }
 
         let ticks = (price.0 / tick_size.0).round();
@@ -1567,9 +1817,38 @@ impl PrecisionNormalizer {
     }
 
     /// 标准化数量到交易所lot精度
+    #[inline]
     pub fn normalize_quantity(quantity: Quantity, lot_size: Quantity) -> Quantity {
         if lot_size.0 == Decimal::ZERO {
             return quantity;
+        }
+        if lot_size.0.mantissa() == 1 {
+            if quantity.0.is_zero() {
+                return Quantity(Decimal::ZERO);
+            }
+            let s = lot_size.0.scale();
+            let q_scale = quantity.0.scale();
+            if q_scale == s {
+                return quantity;
+            }
+            if q_scale < s {
+                if let Some(pow10) = 10i128.checked_pow(s - q_scale) {
+                    if let Some(scaled) = quantity.0.mantissa().checked_mul(pow10) {
+                        if let Ok(d) = Decimal::try_from_i128_with_scale(scaled, s) {
+                            return Quantity(d);
+                        }
+                    }
+                }
+            } else {
+                let floored = quantity
+                    .0
+                    .round_dp_with_strategy(s, RoundingStrategy::ToNegativeInfinity);
+                return Quantity(if floored.is_zero() {
+                    Decimal::ZERO
+                } else {
+                    floored
+                });
+            }
         }
 
         let lots = (quantity.0 / lot_size.0).floor();
@@ -2659,5 +2938,61 @@ mod tests {
         assert!(mgr
             .review_account_envelopes_at(vec![flip_exit], &account, &specs, now + 4_000)
             .is_empty());
+    }
+
+    #[test]
+    fn precision_normalizer_fast_paths_match_decimal_division_bit_for_bit() {
+        let steps = [
+            Decimal::from_i128_with_scale(1, 0),
+            Decimal::from_i128_with_scale(1, 1),
+            Decimal::from_i128_with_scale(1, 2),
+            Decimal::from_i128_with_scale(1, 3),
+            Decimal::from_i128_with_scale(1, 4),
+            Decimal::from_i128_with_scale(1, 6),
+            Decimal::from_i128_with_scale(1, 8),
+            Decimal::from_i128_with_scale(5, 2),
+        ];
+        let mut seed: u64 = 0xD1B5_4A32_D192_ED03;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        for &step in &steps {
+            for _ in 0..625 {
+                let mag = (next_u64() % 100_000_000_000) as i128;
+                let signed = if (next_u64() & 7) == 0 { -mag } else { mag };
+                let scale = (next_u64() % 10) as u32;
+                let value = Decimal::from_i128_with_scale(signed, scale);
+
+                let expected_price = (value / step).round() * step;
+                let actual_price =
+                    PrecisionNormalizer::normalize_price(Price(value), Price(step)).0;
+                assert_eq!(
+                    actual_price, expected_price,
+                    "price mismatch value={value} step={step}"
+                );
+                assert_eq!(
+                    actual_price.serialize(),
+                    expected_price.serialize(),
+                    "price scale mismatch value={value} step={step}"
+                );
+
+                let expected_qty = (value / step).floor() * step;
+                let actual_qty =
+                    PrecisionNormalizer::normalize_quantity(Quantity(value), Quantity(step)).0;
+                assert_eq!(
+                    actual_qty, expected_qty,
+                    "qty mismatch value={value} step={step}"
+                );
+                assert_eq!(
+                    actual_qty.serialize(),
+                    expected_qty.serialize(),
+                    "qty scale mismatch value={value} step={step}"
+                );
+            }
+        }
     }
 }

@@ -425,33 +425,43 @@ impl Engine {
         if !self.aggregation_engine.should_publish_snapshot() {
             return Ok(());
         }
-        let market_view = self.aggregation_engine.build_market_view();
-        let market_prices = if self.ledger_configured || !self.account_ledger.positions().is_empty()
-        {
-            match Self::portfolio_market_prices(&market_view) {
-                Ok(prices) => prices,
-                Err(error) => {
-                    self.stats.snapshot_publish_failed =
-                        self.stats.snapshot_publish_failed.saturating_add(1);
-                    self.telemetry
-                        .counters
-                        .snapshot_publish_failed
-                        .fetch_add(1, Ordering::Relaxed);
-                    self.set_trading_mode(TradingMode::Paused);
-                    return Err(error);
-                }
-            }
-        } else {
-            std::collections::HashMap::new()
-        };
-        if !market_prices.is_empty() {
-            if let Err(error) = self.account_ledger.apply(LedgerAction::MarkPrices {
-                prices: market_prices,
-                timestamp_us: packet_ts_us,
-            }) {
-                warn!(%error, "account ledger rejected deterministic mark-to-market price update");
+        let mut mark_prices = std::mem::take(&mut self.mark_prices_buf);
+        mark_prices.clear();
+        let should_mark_ledger =
+            self.ledger_configured || !self.account_ledger.positions().is_empty();
+        if should_mark_ledger {
+            if let Err(error) = self.aggregation_engine.collect_changed_mark_prices_into(
+                self.mark_prices_full_sync_needed,
+                &mut mark_prices,
+            ) {
+                mark_prices.clear();
+                self.mark_prices_buf = mark_prices;
+                self.stats.snapshot_publish_failed =
+                    self.stats.snapshot_publish_failed.saturating_add(1);
+                self.telemetry
+                    .counters
+                    .snapshot_publish_failed
+                    .fetch_add(1, Ordering::Relaxed);
+                self.set_trading_mode(TradingMode::Paused);
+                return Err(error);
             }
         }
+        let market_view = self.aggregation_engine.build_market_view();
+        if should_mark_ledger {
+            if mark_prices.is_empty() {
+                self.mark_prices_full_sync_needed = false;
+            } else if let Err(error) = self
+                .account_ledger
+                .apply_mark_prices_slice(&mark_prices, packet_ts_us)
+            {
+                self.mark_prices_full_sync_needed = true;
+                warn!(%error, "account ledger rejected deterministic mark-to-market price update");
+            } else {
+                self.mark_prices_full_sync_needed = false;
+            }
+        }
+        mark_prices.clear();
+        self.mark_prices_buf = mark_prices;
         self.market_snapshots.store(Arc::new(market_view));
         self.telemetry
             .counters

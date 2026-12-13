@@ -215,6 +215,7 @@ impl Engine {
             self.pause_trading();
         }
         self.ledger_configured = true;
+        self.mark_prices_full_sync_needed = true;
         self.sync_account_snapshot_now();
     }
 

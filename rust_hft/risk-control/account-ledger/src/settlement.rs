@@ -246,12 +246,16 @@ impl AccountLedger {
             }
         }
         let updated_symbols = prices.len();
-        if self.positions.is_empty() {
+        let affects_positions = !self.positions.is_empty()
+            && prices
+                .keys()
+                .any(|symbol| self.positions.contains_key(symbol));
+        if !affects_positions {
             for (symbol, price) in prices {
                 self.market_prices.insert(symbol, price);
             }
             self.ledger_sequence = next_seq;
-            self.invalidate_view(false);
+            self.invalidate_view_after_mark_prices(false);
             return Ok(LedgerTransition::Committed {
                 sequence: self.ledger_sequence,
                 kind: LedgerTransitionKind::PricesMarked { updated_symbols },
@@ -276,7 +280,83 @@ impl AccountLedger {
         apply_planned_mark_to_market(&mut self.account, &mut self.positions, planned_mtm);
 
         self.ledger_sequence = next_seq;
-        self.invalidate_view(true);
+        self.invalidate_view_after_mark_prices(true);
+        Ok(LedgerTransition::Committed {
+            sequence: self.ledger_sequence,
+            kind: LedgerTransitionKind::PricesMarked { updated_symbols },
+        })
+    }
+
+    /// Zero-map-allocation hot-path equivalent of `LedgerAction::MarkPrices` for borrowed
+    /// `(Symbol, Price)` slices. Preserves `cached_pending_exposures` and skips `AccountView`
+    /// invalidation and MTM recomputation when no updated symbol has an open position.
+    pub fn apply_mark_prices_slice(
+        &mut self,
+        prices: &[(Symbol, Price)],
+        timestamp_us: Timestamp,
+    ) -> Result<LedgerTransition, LedgerError> {
+        let next_seq = self
+            .ledger_sequence
+            .checked_add(1)
+            .ok_or(LedgerError::SequenceOverflow)?;
+        let mut affects_positions = false;
+        for (symbol, price) in prices {
+            if price.0 <= Decimal::ZERO {
+                return Err(LedgerError::InvalidMarkPrice {
+                    symbol: symbol.clone(),
+                    price: price.0,
+                });
+            }
+            if !affects_positions && self.positions.contains_key(symbol) {
+                affects_positions = true;
+            }
+        }
+        let updated_symbols = prices.len();
+        if !affects_positions {
+            for (symbol, price) in prices {
+                if let Some(slot) = self.market_prices.get_mut(symbol) {
+                    *slot = *price;
+                } else {
+                    self.market_prices.insert(symbol.clone(), *price);
+                }
+            }
+            self.ledger_sequence = next_seq;
+            self.invalidate_view_after_mark_prices(false);
+            return Ok(LedgerTransition::Committed {
+                sequence: self.ledger_sequence,
+                kind: LedgerTransitionKind::PricesMarked { updated_symbols },
+            });
+        }
+
+        let mut pos_overrides = HashMap::with_capacity(self.positions.len());
+        for (symbol, price) in prices {
+            if self.positions.contains_key(symbol) {
+                pos_overrides.insert(symbol.clone(), *price);
+            }
+        }
+        let planned_mtm = plan_mark_to_market(
+            &self.account,
+            &self.positions,
+            &self.market_prices,
+            MarkToMarketOverrides {
+                prices: Some(&pos_overrides),
+                ..MarkToMarketOverrides::default()
+            },
+        )?;
+        for (symbol, price) in prices {
+            if let Some(slot) = self.market_prices.get_mut(symbol) {
+                *slot = *price;
+            } else {
+                self.market_prices.insert(symbol.clone(), *price);
+            }
+            if let Some(pos) = self.positions.get_mut(symbol) {
+                pos.updated_at_us = timestamp_us;
+            }
+        }
+        apply_planned_mark_to_market(&mut self.account, &mut self.positions, planned_mtm);
+
+        self.ledger_sequence = next_seq;
+        self.invalidate_view_after_mark_prices(true);
         Ok(LedgerTransition::Committed {
             sequence: self.ledger_sequence,
             kind: LedgerTransitionKind::PricesMarked { updated_symbols },

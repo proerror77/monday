@@ -120,11 +120,13 @@ impl BarBuilder {
     }
 }
 
+const DEFAULT_ARB_MIN_SPREAD_BPS: Decimal = Decimal::from_parts(5, 0, 0, false, 0);
+
 /// 多交易所深度 Joiner - 合併來自不同交易所的同一品種
 #[derive(Debug)]
 pub struct CrossExchangeJoiner {
     pub symbol: Symbol,
-    pub exchanges: FxHashMap<VenueId, TopNSnapshot>,
+    pub exchanges: FxHashMap<VenueId, Arc<TopNSnapshot>>,
     pub last_update: Timestamp,
 }
 
@@ -137,7 +139,8 @@ impl CrossExchangeJoiner {
         }
     }
 
-    pub fn update_exchange(&mut self, exchange: VenueId, snapshot: TopNSnapshot) {
+    #[inline]
+    pub fn update_exchange(&mut self, exchange: VenueId, snapshot: Arc<TopNSnapshot>) {
         self.last_update = std::cmp::max(self.last_update, snapshot.timestamp);
         self.exchanges.insert(exchange, snapshot);
     }
@@ -353,6 +356,7 @@ impl AggregationEngine {
                 let source_venue = snapshot.source_venue;
 
                 // 替换为新的 Arc（需要 source_venue 才能寫入 per-venue 訂單簿）
+                let mut arbitrage_opportunity = None;
                 if let Some(venue) = source_venue {
                     let key = VenueSymbol::new(venue, symbol.clone());
                     let generation = if let Some(book) = self.canonical_books.get(&key) {
@@ -395,30 +399,23 @@ impl AggregationEngine {
                     if quote.is_some_and(|quote| quote.sequence <= canonical.sequence) {
                         self.quote_overlays.remove(&key);
                     }
+                    let top_n_arc = Arc::new(top_n);
                     self.canonical_books.insert(key.clone(), canonical);
-                    self.orderbooks.insert(key, Arc::new(top_n));
+                    self.orderbooks.insert(key, Arc::clone(&top_n_arc));
+
+                    let joiner = self
+                        .joiners
+                        .entry(symbol.clone())
+                        .or_insert_with(|| CrossExchangeJoiner::new(symbol.clone()));
+                    joiner.update_exchange(venue, top_n_arc);
+                    if joiner.exchanges.len() >= 2 {
+                        arbitrage_opportunity =
+                            joiner.check_arbitrage_opportunity(DEFAULT_ARB_MIN_SPREAD_BPS);
+                    }
                 }
 
                 // 标记该 symbol 已变更
-                self.changed_symbols.insert(symbol.clone());
-
-                // 更新 Joiner：改用 source_venue（不再依賴 symbol 前綴）
-                let mut arbitrage_opportunity = None;
-                if let Some(venue_id) = source_venue {
-                    let base_symbol = symbol.clone(); // 當前事件使用純 base symbol
-                    let joiner = self
-                        .joiners
-                        .entry(base_symbol.clone())
-                        .or_insert_with(|| CrossExchangeJoiner::new(base_symbol));
-                    if let Some(topn_arc) = self
-                        .orderbooks
-                        .get(&VenueSymbol::new(venue_id, symbol.clone()))
-                    {
-                        joiner.update_exchange(venue_id, (**topn_arc).clone());
-                        arbitrage_opportunity =
-                            joiner.check_arbitrage_opportunity_fast(FixedBps::from_f64(5.0));
-                    }
-                }
+                self.changed_symbols.insert(symbol);
 
                 // 將原始快照事件透傳給策略（允許策略基於 LOB 做決策，如 OBI）。
                 // 保留所有權移動，避免克隆整個 L2 snapshot。
@@ -523,16 +520,20 @@ impl AggregationEngine {
                 if quote.is_some_and(|quote| quote.sequence <= update.sequence) {
                     self.quote_overlays.remove(&key);
                 }
-                self.orderbooks.insert(key, Arc::new(next.clone()));
+                let next_arc = Arc::new(next);
+                self.orderbooks.insert(key, Arc::clone(&next_arc));
                 self.changed_symbols.insert(symbol.clone());
 
                 let joiner = self
                     .joiners
                     .entry(symbol.clone())
                     .or_insert_with(|| CrossExchangeJoiner::new(symbol));
-                joiner.update_exchange(venue, next);
-                let arbitrage_opportunity =
-                    joiner.check_arbitrage_opportunity_fast(FixedBps::from_f64(5.0));
+                joiner.update_exchange(venue, next_arc);
+                let arbitrage_opportunity = if joiner.exchanges.len() >= 2 {
+                    joiner.check_arbitrage_opportunity(DEFAULT_ARB_MIN_SPREAD_BPS)
+                } else {
+                    None
+                };
                 output_events.push(MarketEvent::Update(update));
                 if let Some(opportunity) = arbitrage_opportunity {
                     output_events.push(MarketEvent::Arbitrage(opportunity));
@@ -591,17 +592,20 @@ impl AggregationEngine {
                     output_events.push(MarketEvent::Quote(quote));
                     return;
                 };
-                let next = canonical.top_n_with_quote(self.top_n, &quote);
-                self.orderbooks.insert(key, Arc::new(next.clone()));
+                let next_arc = Arc::new(canonical.top_n_with_quote(self.top_n, &quote));
+                self.orderbooks.insert(key, Arc::clone(&next_arc));
                 self.changed_symbols.insert(symbol.clone());
 
                 let joiner = self
                     .joiners
                     .entry(symbol.clone())
                     .or_insert_with(|| CrossExchangeJoiner::new(symbol));
-                joiner.update_exchange(venue, next);
-                let arbitrage_opportunity =
-                    joiner.check_arbitrage_opportunity_fast(FixedBps::from_f64(5.0));
+                joiner.update_exchange(venue, next_arc);
+                let arbitrage_opportunity = if joiner.exchanges.len() >= 2 {
+                    joiner.check_arbitrage_opportunity(DEFAULT_ARB_MIN_SPREAD_BPS)
+                } else {
+                    None
+                };
                 output_events.push(MarketEvent::Quote(quote));
                 if let Some(opportunity) = arbitrage_opportunity {
                     output_events.push(MarketEvent::Arbitrage(opportunity));
@@ -701,11 +705,60 @@ impl AggregationEngine {
     }
 
     pub(crate) fn canonical_top_n(&self, key: &VenueSymbol) -> Option<Arc<TopNSnapshot>> {
-        // ponytail: rebuild only for L2 strategy events; cache a second Top-N map if profiling
-        // shows this one-symbol Paper/Shadow copy matters.
-        self.canonical_books
-            .get(key)
-            .map(|book| Arc::new(book.top_n(self.top_n)))
+        let book = self.canonical_books.get(key)?;
+        if !self.quote_overlays.contains_key(key) {
+            if let Some(snap) = self.orderbooks.get(key) {
+                if snap.sequence == book.sequence && snap.generation == book.generation {
+                    return Some(Arc::clone(snap));
+                }
+            }
+        }
+        Some(Arc::new(book.top_n(self.top_n)))
+    }
+
+    /// Validates that no symbol is active across multiple venues simultaneously, then
+    /// collects mid-prices strictly for `changed_symbols` (or all active symbols when
+    /// `full_sync` is requested) into `out` without map allocations.
+    pub(crate) fn collect_changed_mark_prices_into(
+        &self,
+        full_sync: bool,
+        out: &mut Vec<(Symbol, Price)>,
+    ) -> HftResult<()> {
+        out.clear();
+        if self.orderbooks.is_empty() {
+            return Ok(());
+        }
+        for (symbol, joiner) in &self.joiners {
+            if joiner.exchanges.len() > 1 {
+                let mut venues = joiner.exchanges.keys().copied();
+                let first = venues.next().expect("len > 1");
+                let second = venues.next().expect("len > 1");
+                return Err(HftError::Execution(format!(
+                    "portfolio mark-to-market collision for {} across venues {} and {}",
+                    symbol, first, second
+                )));
+            }
+        }
+        if full_sync {
+            for (symbol, joiner) in &self.joiners {
+                if let Some(snap) = joiner.exchanges.values().next() {
+                    if let Some(mid_price) = snap.get_mid_price() {
+                        out.push((symbol.clone(), mid_price));
+                    }
+                }
+            }
+        } else {
+            for symbol in &self.changed_symbols {
+                if let Some(joiner) = self.joiners.get(symbol) {
+                    if let Some(snap) = joiner.exchanges.values().next() {
+                        if let Some(mid_price) = snap.get_mid_price() {
+                            out.push((symbol.clone(), mid_price));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     #[inline]
@@ -939,11 +992,12 @@ impl AggregationEngine {
 
     /// 獲取所有套利機會
     fn get_all_arbitrage_opportunities(&self) -> Vec<ArbitrageOpportunity> {
-        let mut opportunities = Vec::with_capacity(self.joiners.len());
-        let min_spread_bps = FixedBps::from_f64(5.0);
+        let mut opportunities = Vec::new();
         for joiner in self.joiners.values() {
-            if let Some(opp) = joiner.check_arbitrage_opportunity_fast(min_spread_bps) {
-                opportunities.push(opp);
+            if joiner.exchanges.len() >= 2 {
+                if let Some(opp) = joiner.check_arbitrage_opportunity(DEFAULT_ARB_MIN_SPREAD_BPS) {
+                    opportunities.push(opp);
+                }
             }
         }
         opportunities

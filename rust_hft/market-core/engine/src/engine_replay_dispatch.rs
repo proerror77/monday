@@ -3,10 +3,10 @@
 
 #![forbid(unsafe_code)]
 
-use crate::{Engine, LedgerAction, TradingMode};
+use crate::{Engine, TradingMode};
 use hft_core::{HftResult, LocalReceiveTimestamp, OrderId, OrderType, Timestamp, VenueSymbol};
 use ports::{MarketEvent, OrderIntentEnvelope, OrderIntentLifecycle, VenueScope};
-use std::collections::HashSet;
+use rustc_hash::FxHashSet;
 
 impl Engine {
     pub(crate) fn dispatch_frame_events_deterministic(
@@ -31,16 +31,17 @@ impl Engine {
                     .cloned()
                     .map(|snap| (k.venue, snap))
             });
-            let canonical_post_book =
-                if matches!(event, MarketEvent::Snapshot(_) | MarketEvent::Update(_)) {
-                    key.as_ref().and_then(|k| {
-                        self.aggregation_engine
-                            .canonical_top_n(k)
-                            .map(|snap| (k.venue, snap))
-                    })
-                } else {
-                    None
-                };
+            let canonical_post_book = if self.strategy_clock_quantum_us.is_some()
+                && matches!(event, MarketEvent::Snapshot(_) | MarketEvent::Update(_))
+            {
+                key.as_ref().and_then(|k| {
+                    self.aggregation_engine
+                        .canonical_top_n(k)
+                        .map(|snap| (k.venue, snap))
+                })
+            } else {
+                None
+            };
             let l2_book = post_book.as_ref().map(|(venue, book)| ports::L2BookView {
                 symbol: &book.symbol,
                 venue: *venue,
@@ -263,7 +264,8 @@ impl Engine {
                     .get(&VenueSymbol::new(book.venue, book.symbol.clone()))
                     .map(|snap| snap.sequence)
             });
-            let mut admitted_ids = HashSet::new();
+            let track_admitted = !delivery_feedback.is_empty();
+            let mut admitted_ids = FxHashSet::default();
             for mut envelope in intents_to_send {
                 self.apply_intent_execution_limits(&mut envelope.lifecycle);
                 envelope.lifecycle.source_feature_ts = self.extract_event_timestamp(event);
@@ -286,19 +288,14 @@ impl Engine {
                 {
                     continue;
                 }
-                let mut ledger_env = envelope.clone();
-                if ledger_env.intent.order_type == OrderType::Market {
-                    ledger_env.intent.price = None;
-                }
                 if self
                     .account_ledger
-                    .apply(LedgerAction::SubmitOrder {
-                        envelope: ledger_env,
-                        timestamp_us: packet_ts_us,
-                    })
+                    .submit_order_ref(&envelope, true, packet_ts_us)
                     .is_ok()
                 {
-                    admitted_ids.insert(envelope.client_order_id.clone());
+                    if track_admitted {
+                        admitted_ids.insert(envelope.client_order_id.clone());
+                    }
                     submitted_out.push(envelope);
                 }
             }
