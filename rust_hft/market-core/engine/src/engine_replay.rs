@@ -284,6 +284,7 @@ impl Engine {
                 if outcome.entered_stale {
                     any_stale_in_frame = true;
                 }
+                self.record_markout_book_sample_at(&event, key.as_ref(), packet_ts_us);
                 frame_events.push(event);
             }
         }
@@ -316,6 +317,7 @@ impl Engine {
             output.execution_events_applied =
                 self.apply_execution_reports_inner(&due_reports, packet_ts_us)?;
         }
+        self.advance_markouts_from_frame_events(&frame_events, packet_ts_us);
 
         // Phase C: Publish consistent post-frame TopNSnapshot + mark ledger at packet_ts_us
         self.publish_market_snapshot_deterministic(packet_ts_us)?;

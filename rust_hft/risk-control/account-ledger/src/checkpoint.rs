@@ -347,6 +347,7 @@ impl AccountLedger {
     fn apply_validated_checkpoint(&mut self, checkpoint: LedgerCheckpoint) {
         let mut order_id_to_client = HashMap::with_capacity(checkpoint.orders.len());
         let mut active_order_clients = HashSet::new();
+        let mut resting_book_clients = HashSet::new();
         let mut terminal_order_count = 0usize;
         let mut pending_fill_count = 0usize;
         for (cid, order) in &checkpoint.orders {
@@ -355,6 +356,9 @@ impl AccountLedger {
             }
             if order.has_active_reservation() {
                 active_order_clients.insert(cid.clone());
+            }
+            if Self::is_resting_book_order(order) {
+                resting_book_clients.insert(cid.clone());
             }
             if order.state == crate::types::LedgerOrderState::PendingFill {
                 pending_fill_count = pending_fill_count.saturating_add(1);
@@ -370,6 +374,7 @@ impl AccountLedger {
         self.orders = checkpoint.orders;
         self.order_id_to_client = order_id_to_client;
         self.active_order_clients = active_order_clients;
+        self.resting_book_clients = resting_book_clients;
         self.market_prices = checkpoint.market_prices;
         self.journal = checkpoint.journal;
         self.journal.rebuild_entry_index();

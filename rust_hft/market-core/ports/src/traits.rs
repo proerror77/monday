@@ -533,6 +533,14 @@ pub struct LedgerOrderSummary<'a> {
     pub locally_admitted: bool,
 }
 
+/// Zero-allocation summary of an own resting limit order sitting on a venue orderbook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestingBookOrder {
+    pub side: Side,
+    pub limit_price: Price,
+    pub remaining_qty: Quantity,
+}
+
 /// Zero-copy borrowed read-only view of the canonical account ledger exposed to strategies.
 ///
 /// Implemented canonically by `AccountLedger` (covering both active open orders and
@@ -570,6 +578,17 @@ pub trait LedgerReadView {
 
     /// Returns `true` if at least one active non-terminal order exists for `(strategy_id, symbol)`.
     fn has_open_order_for_strategy_symbol(&self, strategy_id: &str, symbol: &Symbol) -> bool;
+
+    /// Visits active resting GTC/PostOnly limit orders sitting on `(venue, symbol)`'s book
+    /// (`Accepted | PartiallyFilled | CancelPending` with positive `limit_price` and
+    /// `remaining_qty`) without heap allocation.
+    fn for_each_resting_book_order(
+        &self,
+        _venue: VenueId,
+        _symbol: &Symbol,
+        _visitor: &mut dyn FnMut(RestingBookOrder),
+    ) {
+    }
 
     /// Exact account equity (`cash_balance + sum(vwap * qty + unrealized_pnl)`).
     fn equity(&self) -> rust_decimal::Decimal {

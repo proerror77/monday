@@ -13,8 +13,8 @@ use hft_foundry_seam::telemetry::{
 };
 use hft_foundry_seam::SeamError;
 use hft_governance_contracts::cold_telemetry::{
-    ExecutionEnvironment, ExecutionQualityRollup, FeedValidityTransitions, SelectivityCounters,
-    EXECUTION_QUALITY_ROLLUP_SCHEMA_VERSION,
+    ExecutionEnvironment, ExecutionQualityRollup, FeedValidityTransitions, FillMarkoutsBps,
+    SelectivityCounters, EXECUTION_QUALITY_ROLLUP_SCHEMA_VERSION,
 };
 use serde_json::json;
 use std::collections::HashMap;
@@ -174,6 +174,7 @@ fn sample_rollup(anomalous: bool, window_to: &str) -> ExecutionQualityRollup {
             None
         },
         oms_reject_escalation: None,
+        fill_markouts_bps: None,
     }
     .finalize()
     .expect("finalize rollup")
@@ -241,7 +242,17 @@ async fn questdb_ilp_sink_flushes_chunked_batches_over_http_and_fails_closed_on_
     )
     .expect("construct QuestDbIlpSink");
 
-    let rollup = sample_rollup(true, "2026-12-09T04:00:00Z");
+    let mut rollup = sample_rollup(true, "2026-12-09T04:00:00Z");
+    rollup.fill_markouts_bps = Some(FillMarkoutsBps {
+        h0s: "-5.5".to_string(),
+        h1s: "4.5".to_string(),
+        h2s: "14.5".to_string(),
+        h4s: "34.5".to_string(),
+        h8s: "-25.5".to_string(),
+        h16s: "44.5".to_string(),
+        sample_count: 9,
+    });
+    let rollup = rollup.finalize().expect("finalize rollup with markouts");
     let records = vec![
         ColdTelemetryRecord::tick(sample_tick()),
         ColdTelemetryRecord::order(sample_order()),
@@ -282,6 +293,9 @@ async fn questdb_ilp_sink_flushes_chunked_batches_over_http_and_fails_closed_on_
     assert!(combined.contains("feed_crossed_transitions=1i"));
     assert!(combined.contains("feed_gapped_transitions=3i"));
     assert!(combined.contains("feed_stale_transitions=2i"));
+    assert!(combined.contains("markout_h0s_bps=-5.5"));
+    assert!(combined.contains("markout_h16s_bps=44.5"));
+    assert!(combined.contains("markout_sample_count=9i"));
     assert!(combined.contains(" 1765252800100000000\n"));
 
     // Non-2xx HTTP status fails closed and redacts response body secrets.
@@ -602,6 +616,7 @@ async fn monday_v2_rollup_sink_emits_minimal_full_and_zero_trade_rollups() {
         notes: None,
         feed_validity_transitions: None,
         oms_reject_escalation: None,
+        fill_markouts_bps: None,
     }
     .finalize()
     .expect("finalize minimal");
@@ -622,7 +637,16 @@ async fn monday_v2_rollup_sink_emits_minimal_full_and_zero_trade_rollups() {
             fatal_reject_halts: 0,
         },
     );
-    let full = full.finalize().expect("finalize full 29-field rollup");
+    full.fill_markouts_bps = Some(FillMarkoutsBps {
+        h0s: "-5.5".to_string(),
+        h1s: "0".to_string(),
+        h2s: "14.5".to_string(),
+        h4s: "34.5".to_string(),
+        h8s: "-25.5".to_string(),
+        h16s: "44.5".to_string(),
+        sample_count: 14,
+    });
+    let full = full.finalize().expect("finalize full 30-field rollup");
 
     let zero_trade = ExecutionQualityRollup {
         schema_version: EXECUTION_QUALITY_ROLLUP_SCHEMA_VERSION.to_string(),
@@ -654,6 +678,7 @@ async fn monday_v2_rollup_sink_emits_minimal_full_and_zero_trade_rollups() {
         notes: None,
         feed_validity_transitions: None,
         oms_reject_escalation: None,
+        fill_markouts_bps: None,
     }
     .finalize()
     .expect("finalize zero_trade");

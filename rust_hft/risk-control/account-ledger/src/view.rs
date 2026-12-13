@@ -6,7 +6,9 @@ use hft_core::{
     AccountId, LotQty, OrderId, OrderType, Price, Quantity, Side, Symbol, TimeInForce, Timestamp,
     VenueId,
 };
-use ports::{AccountView, LedgerOrderSummary, LedgerReadView, PendingRiskExposure};
+use ports::{
+    AccountView, LedgerOrderSummary, LedgerReadView, PendingRiskExposure, RestingBookOrder,
+};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -396,6 +398,37 @@ impl LedgerReadView for AccountLedger {
                 order.state.is_open() && order.strategy_id == strategy_id && &order.symbol == symbol
             })
         })
+    }
+
+    #[inline]
+    fn for_each_resting_book_order(
+        &self,
+        venue: VenueId,
+        symbol: &Symbol,
+        visitor: &mut dyn FnMut(RestingBookOrder),
+    ) {
+        if self.resting_book_clients.is_empty() {
+            return;
+        }
+        for cid in &self.resting_book_clients {
+            let Some(order) = self.orders.get(cid) else {
+                continue;
+            };
+            if !Self::is_resting_book_order(order) {
+                continue;
+            }
+            if order.venue.or(self.account.venue) != Some(venue) || &order.symbol != symbol {
+                continue;
+            }
+            let Some(limit_price) = order.limit_price else {
+                continue;
+            };
+            visitor(RestingBookOrder {
+                side: order.side,
+                limit_price,
+                remaining_qty: order.remaining_qty,
+            });
+        }
     }
 
     #[inline]

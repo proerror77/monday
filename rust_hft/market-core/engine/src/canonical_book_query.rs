@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 use crate::canonical_book::{BookLevels, CanonicalDepthBook};
+use crate::markouts_microprice::{MarkoutBbo, MarkoutTop16Book, MARKOUT_TOP_LEVELS};
 use crate::top_n_snapshot::normalize_decimal;
 use hft_core::{Price, Quantity, RoundingMode, Side};
 use ports::TopOfBook;
@@ -285,6 +286,157 @@ impl CanonicalDepthBook {
             },
         }
         total
+    }
+
+    /// Fast-path O(1) BBO reader used when `AccountLedger` has zero resting GTC/PostOnly orders,
+    /// avoiding 16-level stack array initialization while remaining bit-identical to
+    /// [`Self::top16_for_markout`].
+    #[inline]
+    pub(crate) fn best_bbo_for_markout(&self, quote_overlay: Option<&TopOfBook>) -> MarkoutBbo {
+        let active_quote = quote_overlay.filter(|q| q.sequence >= self.sequence);
+        let timestamp = active_quote.map_or(self.timestamp, |q| q.timestamp);
+        if self.is_synthetic {
+            return MarkoutBbo {
+                timestamp,
+                is_synthetic: true,
+                bbo: None,
+            };
+        }
+        let (best_bid, best_ask) = if let Some(quote) = active_quote {
+            let q_bid_px = Price(normalize_decimal(quote.bid.price.0));
+            let q_bid_qty = Quantity(normalize_decimal(quote.bid.quantity.0));
+            let q_ask_px = Price(normalize_decimal(quote.ask.price.0));
+            let q_ask_qty = Quantity(normalize_decimal(quote.ask.quantity.0));
+            let bid = if q_bid_px.0 > Decimal::ZERO && q_bid_qty.0 > Decimal::ZERO {
+                Some((q_bid_px, q_bid_qty))
+            } else {
+                self.best_level(Side::Buy)
+            };
+            let ask = if q_ask_px.0 > Decimal::ZERO && q_ask_qty.0 > Decimal::ZERO {
+                Some((q_ask_px, q_ask_qty))
+            } else {
+                self.best_level(Side::Sell)
+            };
+            (bid, ask)
+        } else {
+            (self.best_level(Side::Buy), self.best_level(Side::Sell))
+        };
+        let bbo = match (best_bid, best_ask) {
+            (Some((bp, bq)), Some((ap, aq)))
+                if bp.0 > Decimal::ZERO
+                    && bq.0 > Decimal::ZERO
+                    && ap.0 > Decimal::ZERO
+                    && aq.0 > Decimal::ZERO
+                    && bp < ap =>
+            {
+                Some((bp, bq, ap, aq))
+            }
+            _ => None,
+        };
+        MarkoutBbo {
+            timestamp,
+            is_synthetic: false,
+            bbo,
+        }
+    }
+
+    /// Zero-allocation stack-only Top-16 L2 depth snapshot for own-order-excluded fill markouts,
+    /// incorporating any same-sequence or newer `quote_overlay` consistently with
+    /// [`Self::probe_l2_depth`] and [`Self::top_n_with_quote`].
+    pub(crate) fn top16_for_markout(&self, quote_overlay: Option<&TopOfBook>) -> MarkoutTop16Book {
+        let active_quote = quote_overlay.filter(|q| q.sequence >= self.sequence);
+        let timestamp = active_quote.map_or(self.timestamp, |q| q.timestamp);
+        if self.is_synthetic {
+            return MarkoutTop16Book::empty(timestamp, true);
+        }
+
+        let mut out = MarkoutTop16Book::empty(timestamp, false);
+        let mut bid_upper_bound: Option<Price> = None;
+        let mut ask_lower_bound: Option<Price> = None;
+
+        if let Some(quote) = active_quote {
+            let q_bid_px = Price(normalize_decimal(quote.bid.price.0));
+            let q_bid_qty = Quantity(normalize_decimal(quote.bid.quantity.0));
+            let q_ask_px = Price(normalize_decimal(quote.ask.price.0));
+            let q_ask_qty = Quantity(normalize_decimal(quote.ask.quantity.0));
+            if q_bid_px.0 > Decimal::ZERO && q_bid_qty.0 > Decimal::ZERO {
+                out.push_bid(q_bid_px, q_bid_qty);
+                bid_upper_bound = Some(q_bid_px);
+            }
+            if q_ask_px.0 > Decimal::ZERO && q_ask_qty.0 > Decimal::ZERO {
+                out.push_ask(q_ask_px, q_ask_qty);
+                ask_lower_bound = Some(q_ask_px);
+            }
+        }
+
+        match &self.levels {
+            BookLevels::TickLot {
+                precision,
+                bids,
+                asks,
+            } => {
+                for (&tp, &lq) in bids.iter().rev() {
+                    if out.bid_len >= MARKOUT_TOP_LEVELS {
+                        break;
+                    }
+                    let (Ok(p), Ok(q)) =
+                        (precision.price_to_decimal(tp), precision.qty_to_decimal(lq))
+                    else {
+                        continue;
+                    };
+                    let price = Price(p);
+                    if bid_upper_bound.is_some_and(|bound| price >= bound) {
+                        continue;
+                    }
+                    if p > Decimal::ZERO && q > Decimal::ZERO {
+                        out.push_bid(price, Quantity(q));
+                    }
+                }
+                for (&tp, &lq) in asks {
+                    if out.ask_len >= MARKOUT_TOP_LEVELS {
+                        break;
+                    }
+                    let (Ok(p), Ok(q)) =
+                        (precision.price_to_decimal(tp), precision.qty_to_decimal(lq))
+                    else {
+                        continue;
+                    };
+                    let price = Price(p);
+                    if ask_lower_bound.is_some_and(|bound| price <= bound) {
+                        continue;
+                    }
+                    if p > Decimal::ZERO && q > Decimal::ZERO {
+                        out.push_ask(price, Quantity(q));
+                    }
+                }
+            }
+            BookLevels::ExactDecimal { bids, asks } => {
+                for (&price, &qty) in bids.iter().rev() {
+                    if out.bid_len >= MARKOUT_TOP_LEVELS {
+                        break;
+                    }
+                    if bid_upper_bound.is_some_and(|bound| price >= bound) {
+                        continue;
+                    }
+                    if price.0 > Decimal::ZERO && qty.0 > Decimal::ZERO {
+                        out.push_bid(price, qty);
+                    }
+                }
+                for (&price, &qty) in asks {
+                    if out.ask_len >= MARKOUT_TOP_LEVELS {
+                        break;
+                    }
+                    if ask_lower_bound.is_some_and(|bound| price <= bound) {
+                        continue;
+                    }
+                    if price.0 > Decimal::ZERO && qty.0 > Decimal::ZERO {
+                        out.push_ask(price, qty);
+                    }
+                }
+            }
+        }
+
+        out
     }
 }
 

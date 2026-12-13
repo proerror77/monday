@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use engine::latency_monitor::LatencyMonitor;
 use engine::telemetry::{
-    EngineTelemetry, HotCountersSnapshot, ReadinessDetail, SelectivityCountersAtomic,
-    SelectivityCountersSnapshot,
+    EngineTelemetry, FillMarkoutSnapshot, HotCountersSnapshot, ReadinessDetail,
+    SelectivityCountersAtomic, SelectivityCountersSnapshot,
 };
 use engine::{RuntimeTruthStatus, TradingMode};
 use hft_core::{now_micros, LatencyStage};
@@ -167,6 +167,8 @@ pub struct RuntimeMetricsSection {
 pub struct MetricsJsonResponse {
     pub counters: HotCountersSnapshot,
     pub selectivity_counters: SelectivityCountersSnapshot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill_markouts_bps: Option<FillMarkoutSnapshot>,
     pub latency_us: LatencyMetricsSection,
     pub runtime: RuntimeMetricsSection,
 }
@@ -403,6 +405,7 @@ fn build_metrics_response(state: &TelemetryHttpState) -> HttpResponse {
     let payload = MetricsJsonResponse {
         counters: snap.counters,
         selectivity_counters: state.aggregate_selectivity(),
+        fill_markouts_bps: snap.fill_markouts_bps,
         latency_us: LatencyMetricsSection {
             ingestion: stage_latency(monitor, LatencyStage::Ingestion),
             aggregation: stage_latency(monitor, LatencyStage::Aggregation),
@@ -517,265 +520,5 @@ async fn handle_connection(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use engine::{Engine, EngineConfig};
-    use snapshot::SnapshotContainer;
-    use std::sync::atomic::Ordering;
-    use std::time::Instant;
-    use tokio::sync::Mutex;
-
-    async fn send_raw_http(addr: SocketAddr, request: &str) -> (u16, String, String) {
-        let mut stream = TcpStream::connect(addr).await.expect("connect loopback");
-        stream
-            .write_all(request.as_bytes())
-            .await
-            .expect("write HTTP request");
-        stream.flush().await.expect("flush request");
-
-        let mut buf = Vec::new();
-        stream
-            .read_to_end(&mut buf)
-            .await
-            .expect("read HTTP response");
-        let text = String::from_utf8(buf).expect("utf-8 response");
-        let (head, body) = text
-            .split_once("\r\n\r\n")
-            .expect("HTTP response header/body split");
-        let status_line = head.lines().next().expect("status line");
-        let status: u16 = status_line
-            .split_whitespace()
-            .nth(1)
-            .expect("status code")
-            .parse()
-            .expect("numeric status");
-        (status, head.to_string(), body.to_string())
-    }
-
-    #[test]
-    fn default_telemetry_http_config_binds_loopback_9090() {
-        let config = TelemetryHttpConfig::default();
-        assert_eq!(config.bind_address, "127.0.0.1");
-        assert_eq!(config.port, 9090);
-        assert_eq!(config.readiness_max_idle_secs, 5);
-        assert!((config.readiness_max_utilization - 0.9).abs() < 1e-9);
-    }
-
-    #[tokio::test]
-    async fn all_endpoints_respond_lock_free_under_100ms_while_engine_mutex_is_held() {
-        let engine = Engine::new(EngineConfig::default());
-        let telemetry = engine.telemetry();
-        let latency_monitor = engine.latency_monitor_arc();
-        let truth_container = SnapshotContainer::new(RuntimeTruthStatus {
-            reconciliation_complete: true,
-            reconciliation_healthy: true,
-            observed_at_us: now_micros(),
-            account_id: None,
-        });
-        let runtime_truth_reader = truth_container.reader();
-
-        // Populate counters, selectivity, and latency samples before locking Engine.
-        telemetry.note_activity(now_micros());
-        telemetry
-            .counters
-            .orders_submitted
-            .fetch_add(7, Ordering::Relaxed);
-        telemetry
-            .counters
-            .feed_stale_transitions
-            .fetch_add(2, Ordering::Relaxed);
-        telemetry
-            .counters
-            .feed_crossed_transitions
-            .fetch_add(3, Ordering::Relaxed);
-        telemetry
-            .counters
-            .feed_gapped_transitions
-            .fetch_add(4, Ordering::Relaxed);
-        telemetry
-            .counters
-            .feed_cancel_all_triggers
-            .fetch_add(5, Ordering::Relaxed);
-        telemetry
-            .counters
-            .cancel_rejected_count
-            .fetch_add(6, Ordering::Relaxed);
-        telemetry
-            .counters
-            .pending_fill_transitions
-            .fetch_add(2, Ordering::Relaxed);
-        telemetry
-            .counters
-            .expected_reject_cooldowns
-            .fetch_add(3, Ordering::Relaxed);
-        telemetry
-            .counters
-            .fatal_reject_halts
-            .fetch_add(1, Ordering::Relaxed);
-        telemetry
-            .selectivity
-            .post_only_reject_count
-            .fetch_add(3, Ordering::Relaxed);
-        telemetry
-            .selectivity
-            .cancel_race_fill_count
-            .fetch_add(1, Ordering::Relaxed);
-        telemetry
-            .selectivity
-            .partial_fill_count
-            .fetch_add(4, Ordering::Relaxed);
-        telemetry
-            .selectivity
-            .burst_latency_applied_count
-            .fetch_add(2, Ordering::Relaxed);
-        telemetry
-            .selectivity
-            .missed_touch_queue_count
-            .fetch_add(5, Ordering::Relaxed);
-        latency_monitor.record_latency(LatencyStage::EndToEnd, 120);
-        latency_monitor.record_latency(LatencyStage::EndToEnd, 240);
-
-        let engine_arc = Arc::new(Mutex::new(engine));
-        let server = BoundTelemetryHttpServer::bind(
-            TelemetryHttpConfig::loopback(0),
-            TelemetryHttpState::new(
-                Arc::clone(&telemetry),
-                Arc::clone(&latency_monitor),
-                Arc::clone(&runtime_truth_reader),
-            ),
-        )
-        .await
-        .expect("bind ephemeral loopback server");
-        let addr = server.local_addr();
-        let (shutdown_tx, shutdown_rx) = oneshot::channel();
-        let server_handle = tokio::spawn(server.serve_with_shutdown(shutdown_rx));
-
-        // Hold Mutex<Engine> across ALL concurrent HTTP probes!
-        let _guard = engine_arc.lock().await;
-        let started = Instant::now();
-        let (r_health, r_healthz, r_ready, r_metrics) = tokio::join!(
-            send_raw_http(addr, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n"),
-            send_raw_http(addr, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n"),
-            send_raw_http(addr, "GET /readiness HTTP/1.1\r\nHost: localhost\r\n\r\n"),
-            send_raw_http(
-                addr,
-                "GET /metrics.json HTTP/1.1\r\nHost: localhost\r\n\r\n"
-            ),
-        );
-        let elapsed = started.elapsed();
-        drop(_guard);
-
-        assert!(
-            elapsed < Duration::from_millis(100),
-            "lock-free HTTP endpoints took {elapsed:?} while Mutex<Engine> was held"
-        );
-
-        assert_eq!(r_health.0, 200);
-        let health_json: serde_json::Value = serde_json::from_str(&r_health.2).unwrap();
-        assert_eq!(health_json["status"], "healthy");
-        assert_eq!(health_json["service"], "hft-live");
-
-        assert_eq!(r_healthz.0, 200);
-        let healthz_json: serde_json::Value = serde_json::from_str(&r_healthz.2).unwrap();
-        assert_eq!(healthz_json["status"], "healthy");
-
-        assert_eq!(r_ready.0, 200);
-        let ready_json: serde_json::Value = serde_json::from_str(&r_ready.2).unwrap();
-        assert_eq!(ready_json["status"], "ready");
-
-        assert_eq!(r_metrics.0, 200);
-        let metrics_json: MetricsJsonResponse = serde_json::from_str(&r_metrics.2).unwrap();
-        assert_eq!(metrics_json.counters.orders_submitted, 7);
-        assert_eq!(metrics_json.counters.feed_stale_transitions, 2);
-        assert_eq!(metrics_json.counters.feed_crossed_transitions, 3);
-        assert_eq!(metrics_json.counters.feed_gapped_transitions, 4);
-        assert_eq!(metrics_json.counters.feed_cancel_all_triggers, 5);
-        assert_eq!(metrics_json.counters.cancel_rejected_count, 6);
-        assert_eq!(metrics_json.counters.pending_fill_transitions, 2);
-        assert_eq!(metrics_json.counters.expected_reject_cooldowns, 3);
-        assert_eq!(metrics_json.counters.fatal_reject_halts, 1);
-        assert_eq!(metrics_json.selectivity_counters.post_only_reject_count, 3);
-        assert_eq!(metrics_json.selectivity_counters.cancel_race_fill_count, 1);
-        assert_eq!(metrics_json.selectivity_counters.partial_fill_count, 4);
-        assert_eq!(
-            metrics_json
-                .selectivity_counters
-                .burst_latency_applied_count,
-            2
-        );
-        assert_eq!(
-            metrics_json.selectivity_counters.missed_touch_queue_count,
-            5
-        );
-        assert_eq!(
-            metrics_json.latency_us.end_to_end.as_ref().unwrap().count,
-            2
-        );
-
-        let _ = shutdown_tx.send(());
-        server_handle.await.unwrap().unwrap();
-    }
-
-    #[tokio::test]
-    async fn server_enforces_fail_closed_readiness_and_readonly_http_guards() {
-        let engine = Engine::new(EngineConfig::default());
-        let telemetry = engine.telemetry();
-        let latency_monitor = engine.latency_monitor_arc();
-        let runtime_truth_reader = engine.runtime_truth_reader();
-
-        // Default RuntimeTruthStatus has observed_at_us = 0 -> fail-closed 503 on /readiness,
-        // while /health remains 200 OK.
-        telemetry.set_trading_mode(TradingMode::Paused);
-        telemetry
-            .counters
-            .data_integrity_gaps
-            .fetch_add(1, Ordering::Relaxed);
-
-        let server = BoundTelemetryHttpServer::bind(
-            TelemetryHttpConfig::loopback(0),
-            TelemetryHttpState::new(telemetry, latency_monitor, runtime_truth_reader),
-        )
-        .await
-        .expect("bind server");
-        let addr = server.local_addr();
-        let (shutdown_tx, shutdown_rx) = oneshot::channel();
-        let server_handle = tokio::spawn(server.serve_with_shutdown(shutdown_rx));
-
-        let (health_status, _, _) =
-            send_raw_http(addr, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
-        assert_eq!(health_status, 200);
-
-        let (head_status, head_headers, head_body) =
-            send_raw_http(addr, "HEAD /health HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
-        assert_eq!(head_status, 200);
-        assert!(head_headers.contains("Content-Length:"));
-        assert!(head_body.is_empty());
-
-        let (ready_status, _, ready_body) =
-            send_raw_http(addr, "GET /readiness HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
-        assert_eq!(ready_status, 503);
-        let ready_json: ReadinessResponse = serde_json::from_str(&ready_body).unwrap();
-        assert_eq!(ready_json.status, "not_ready");
-        assert!(ready_json.detail.risk_halted);
-        assert_eq!(ready_json.detail.data_integrity_gaps, 1);
-
-        let (post_status, post_headers, _) =
-            send_raw_http(addr, "POST /health HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
-        assert_eq!(post_status, 405);
-        assert!(post_headers.contains("Allow: GET, HEAD"));
-
-        let (not_found_status, _, _) =
-            send_raw_http(addr, "GET /nope HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
-        assert_eq!(not_found_status, 404);
-
-        let oversized = format!(
-            "GET /health HTTP/1.1\r\nX-Pad: {}\r\n\r\n",
-            "a".repeat(MAX_HEADER_BYTES + 64)
-        );
-        let (too_large_status, _, _) = send_raw_http(addr, &oversized).await;
-        assert_eq!(too_large_status, 431);
-
-        let _ = shutdown_tx.send(());
-        server_handle.await.unwrap().unwrap();
-    }
-}
+#[path = "telemetry_http_tests.rs"]
+mod tests;

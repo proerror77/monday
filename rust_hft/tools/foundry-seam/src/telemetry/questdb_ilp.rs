@@ -482,6 +482,27 @@ fn encode_rollup_ilp(rollup: &ExecutionQualityRollup, table: &str) -> Result<Str
             u64_to_ilp_int("fatal_reject_halts", oms.fatal_reject_halts)?,
         ));
     }
+    if let Some(ref markouts) = rollup.fill_markouts_bps {
+        for (field_name, raw_value) in [
+            ("markout_h0s_bps", markouts.h0s.as_str()),
+            ("markout_h1s_bps", markouts.h1s.as_str()),
+            ("markout_h2s_bps", markouts.h2s.as_str()),
+            ("markout_h4s_bps", markouts.h4s.as_str()),
+            ("markout_h8s_bps", markouts.h8s.as_str()),
+            ("markout_h16s_bps", markouts.h16s.as_str()),
+        ] {
+            let parsed = raw_value.parse::<f64>().map_err(|_| {
+                SeamError::Validation(format!(
+                    "ILP markout field '{field_name}' could not parse '{raw_value}' as finite f64"
+                ))
+            })?;
+            fields.push((field_name, IlpFieldValue::Float(parsed)));
+        }
+        fields.push((
+            "markout_sample_count",
+            u64_to_ilp_int("markout_sample_count", markouts.sample_count)?,
+        ));
+    }
     encode_ilp_line(table, &tags, &fields, ts_ns)
 }
 
@@ -992,6 +1013,15 @@ mod tests {
                     fatal_reject_halts: 0,
                 },
             ),
+            fill_markouts_bps: Some(hft_governance_contracts::cold_telemetry::FillMarkoutsBps {
+                h0s: "-5.5".to_string(),
+                h1s: "4.5".to_string(),
+                h2s: "14.5".to_string(),
+                h4s: "34.5".to_string(),
+                h8s: "-25.5".to_string(),
+                h16s: "44.5".to_string(),
+                sample_count: 12,
+            }),
         }
         .finalize()
         .expect("finalize");
@@ -1003,6 +1033,13 @@ mod tests {
         assert!(rollup_line.contains("pending_fill_transitions=1i"));
         assert!(rollup_line.contains("expected_reject_cooldowns=2i"));
         assert!(rollup_line.contains("fatal_reject_halts=0i"));
+        assert!(rollup_line.contains("markout_h0s_bps=-5.5"));
+        assert!(rollup_line.contains("markout_h1s_bps=4.5"));
+        assert!(rollup_line.contains("markout_h2s_bps=14.5"));
+        assert!(rollup_line.contains("markout_h4s_bps=34.5"));
+        assert!(rollup_line.contains("markout_h8s_bps=-25.5"));
+        assert!(rollup_line.contains("markout_h16s_bps=44.5"));
+        assert!(rollup_line.contains("markout_sample_count=12i"));
         assert!(rollup_line.contains(&format!("payload_digest=\"{}\"", rollup.payload_digest)));
     }
 

@@ -7,6 +7,19 @@ use std::collections::HashSet;
 use tracing::{error, info, warn};
 
 impl Engine {
+    pub(crate) fn current_max_queue_utilization(&self) -> f64 {
+        let mut max_util = 0.0_f64;
+        for consumer in &self.event_consumers {
+            max_util = max_util.max(consumer.utilization());
+        }
+        if let Some(exec_queues) = &self.execution_queues {
+            max_util = max_util
+                .max(exec_queues.intent_queue_utilization())
+                .max(exec_queues.event_queue_utilization());
+        }
+        max_util
+    }
+
     /// Exports a SHA-256-sealed canonical [`LedgerCheckpoint`] unifying orders, reservations,
     /// positions, balances, fill/fee idempotency journal, and reconciliation exceptions.
     pub fn export_ledger_checkpoint(&self) -> LedgerCheckpoint {

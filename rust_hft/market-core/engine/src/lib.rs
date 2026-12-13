@@ -13,6 +13,7 @@ mod canonical_book_query;
 pub mod dataflow;
 mod engine_dispatch;
 mod engine_execution;
+mod engine_markouts;
 mod engine_order_lifecycle;
 mod engine_replay;
 mod engine_replay_dispatch;
@@ -27,8 +28,12 @@ pub mod execution_worker;
 pub mod feed_validity;
 mod feed_validity_types;
 pub mod latency_monitor;
+pub mod markouts;
+mod markouts_microprice;
+mod markouts_state;
 pub mod rate_budget;
 pub mod telemetry;
+mod telemetry_markouts;
 mod telemetry_ring;
 mod top_n_snapshot;
 
@@ -71,11 +76,19 @@ pub use feed_validity::{
     FeedTransitionOutcome, FeedValidity, FeedValidityConfig, FeedValidityGate, FeedValiditySummary,
     StaleReason,
 };
+pub use markouts::{
+    compute_own_order_excluded_bbo, compute_own_order_excluded_bbo_from_levels,
+    compute_own_order_excluded_microprice, compute_own_order_excluded_microprice_from_levels,
+    format_markout_bps, FillMarkoutSnapshot, FillMarkoutTracker, MarkoutBookSample,
+    MarkoutFillInput, MarkoutTop16Book, MaturedFillMarkout, MARKOUT_BOOK_HISTORY_CAP,
+    MARKOUT_HORIZONS_US, MARKOUT_HORIZON_COUNT, MARKOUT_TOP_LEVELS, MAX_MATURED_MARKOUT_RECORDS,
+    MAX_PENDING_MARKOUT_FILLS, STALE_MARKOUT_EXPIRY_US,
+};
 pub use telemetry::{
     create_telemetry_event_ring, EngineTelemetry, EngineTelemetrySnapshot, HotAtomicCounters,
-    HotCountersSnapshot, ReadinessDetail, SelectivityCountersAtomic, SelectivityCountersSnapshot,
-    TelemetryEventConsumer, TelemetryEventProducer, TelemetryEventRecord,
-    DEFAULT_TELEMETRY_EVENT_RING_CAPACITY,
+    HotCountersSnapshot, MarkoutTelemetryAtomic, ReadinessDetail, SelectivityCountersAtomic,
+    SelectivityCountersSnapshot, TelemetryEventConsumer, TelemetryEventProducer,
+    TelemetryEventRecord, DEFAULT_TELEMETRY_EVENT_RING_CAPACITY,
 };
 
 /// 交易狀態模式（由 Sentinel 控制）
@@ -153,6 +166,13 @@ enum PendingStrategyInput {
     Clock(Timestamp),
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PendingMarkoutSample {
+    pub(crate) ts_us: Timestamp,
+    pub(crate) microprice: Option<rust_decimal::Decimal>,
+    pub(crate) is_synthetic: bool,
+}
+
 struct PendingMarketEvent {
     input: PendingStrategyInput,
     /// Local adapter-boundary timestamp used for latency and order lifecycle validation.
@@ -162,6 +182,8 @@ struct PendingMarketEvent {
     book: Option<(VenueId, Arc<TopNSnapshot>)>,
     /// Canonical L2 before BBO overlays, used only by bucketed research-contract strategies.
     canonical_book: Option<(VenueId, Arc<TopNSnapshot>)>,
+    /// Event-time own-order-excluded Top-16 microprice captured immediately after Phase 1 apply.
+    markout_sample: Option<PendingMarkoutSample>,
 }
 
 fn gcd(mut left: u64, mut right: u64) -> u64 {
@@ -272,6 +294,10 @@ pub struct Engine {
     replay_intent_seq: u64,
     /// Synchronous cancel sink armed only during deterministic replay steps.
     replay_cancel_sink: Option<(Timestamp, Vec<hft_core::OrderId>)>,
+    /// Deterministic event-time multi-horizon fill markout tracker (zero wall-clock calls).
+    markout_tracker: markouts::FillMarkoutTracker,
+    /// Reusable scratch buffer for newly matured fill markouts.
+    matured_markouts_buf: Vec<markouts::MaturedFillMarkout>,
 }
 
 impl Engine {
@@ -401,6 +427,8 @@ impl Engine {
             intent_max_order_quantity: None,
             replay_intent_seq: 0,
             replay_cancel_sink: None,
+            markout_tracker: markouts::FillMarkoutTracker::new(),
+            matured_markouts_buf: Vec::new(),
         }
     }
 }

@@ -52,6 +52,24 @@ pub enum TelemetryEventRecord {
         timestamp_us: u64,
         counters: SelectivityCountersSnapshot,
     },
+    FillMarkout {
+        timestamp_us: u64,
+        fill_ts_us: u64,
+        order_id: String,
+        fill_id: String,
+        venue: String,
+        symbol: String,
+        side: String,
+        fill_price: String,
+        fill_qty: String,
+        fee_bps: String,
+        h0s: String,
+        h1s: String,
+        h2s: String,
+        h4s: String,
+        h8s: String,
+        h16s: String,
+    },
 }
 
 /// Wait-free SPSC producer end for cold structured telemetry records.

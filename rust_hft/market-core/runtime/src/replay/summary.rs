@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use engine::aggregation::TopNSnapshot;
+use engine::FillMarkoutSnapshot;
 use hft_core::{Timestamp, VenueSymbol};
 use ports::ExecutionEvent;
 use std::collections::HashMap;
@@ -34,6 +35,8 @@ pub struct ReplaySummary {
     pub ledger_checkpoint_digest: String,
     #[serde(default)]
     pub l2_queue_telemetry: L2QueueTelemetrySnapshot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill_markouts_bps: Option<FillMarkoutSnapshot>,
 }
 
 /// Deterministic incremental SHA-256 hasher over post-frame BBO snapshots.

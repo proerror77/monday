@@ -1633,3 +1633,157 @@ fn p2_2_wallclock_builder_and_p2_3_single_order_completed_and_p2_5_deterministic
     let monitor = LatencyMonitor::new_at(LatencyMonitorConfig::default(), t0);
     assert!(monitor.get_all_stats().is_empty());
 }
+
+#[test]
+fn deterministic_replay_observes_matured_fill_markouts_bps_bit_exact() {
+    let venue = VenueId::BYBIT;
+    let sym = "BTCUSDT";
+    let t0 = 1_765_000_000_000_000_u64;
+
+    let frames = vec![
+        ReplayTapeFrame {
+            stream: "orderbook.50.BTCUSDT".to_string(),
+            recv_ts_us: t0,
+            replay_ts_us: t0,
+            events: vec![snap(venue, sym, t0, 1, ("99.95", "100.05", "10"), false)],
+        },
+        ReplayTapeFrame {
+            stream: "publicTrade.BTCUSDT".to_string(),
+            recv_ts_us: t0 + 10_000,
+            replay_ts_us: t0 + 10_000,
+            events: vec![trd(venue, sym, t0 + 10_000, "99.90", "2", Side::Sell, "t1")],
+        },
+        ReplayTapeFrame {
+            stream: "orderbook.50.BTCUSDT".to_string(),
+            recv_ts_us: t0 + 1_100_000,
+            replay_ts_us: t0 + 1_100_000,
+            events: vec![snap(
+                venue,
+                sym,
+                t0 + 1_100_000,
+                2,
+                ("100.05", "100.15", "10"),
+                false,
+            )],
+        },
+        ReplayTapeFrame {
+            stream: "orderbook.50.BTCUSDT".to_string(),
+            recv_ts_us: t0 + 2_100_000,
+            replay_ts_us: t0 + 2_100_000,
+            events: vec![snap(
+                venue,
+                sym,
+                t0 + 2_100_000,
+                3,
+                ("100.15", "100.25", "10"),
+                false,
+            )],
+        },
+        ReplayTapeFrame {
+            stream: "orderbook.50.BTCUSDT".to_string(),
+            recv_ts_us: t0 + 4_100_000,
+            replay_ts_us: t0 + 4_100_000,
+            events: vec![snap(
+                venue,
+                sym,
+                t0 + 4_100_000,
+                4,
+                ("100.35", "100.45", "10"),
+                false,
+            )],
+        },
+        ReplayTapeFrame {
+            stream: "orderbook.50.BTCUSDT".to_string(),
+            recv_ts_us: t0 + 8_100_000,
+            replay_ts_us: t0 + 8_100_000,
+            events: vec![snap(
+                venue,
+                sym,
+                t0 + 8_100_000,
+                5,
+                ("99.75", "99.85", "10"),
+                false,
+            )],
+        },
+        ReplayTapeFrame {
+            stream: "orderbook.50.BTCUSDT".to_string(),
+            recv_ts_us: t0 + 16_100_000,
+            replay_ts_us: t0 + 16_100_000,
+            events: vec![snap(
+                venue,
+                sym,
+                t0 + 16_100_000,
+                6,
+                ("100.45", "100.55", "10"),
+                false,
+            )],
+        },
+    ];
+
+    let run_once = || {
+        let mut engine_cfg = EngineConfig::default();
+        engine_cfg.feed_validity.silence_limit_us = u64::MAX;
+        engine_cfg.feed_validity.stale_age_us = u64::MAX;
+        let sim_cfg = SimulatedExecutionConfig::from_trade_through(TradeThroughPaperConfig {
+            clock_mode: ClockMode::VirtualEventTime,
+            replay_clock: ReplayClockSource::Receive,
+            fill_model: TradeThroughFillModel::Binary,
+            fill_delay_ms: 1,
+            response_latency_ms: 1,
+            maker_fee_bps: Decimal::ZERO,
+            taker_fee_bps: dec("5.5"),
+            ..Default::default()
+        });
+        let mut cfg =
+            ReplayConfig::new(venue, ReplayClockSource::Receive).with_simulator_config(sim_cfg);
+        cfg.engine_config = engine_cfg;
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut sent = false;
+        let strat = Box::new(ScriptedStrategy::new(
+            "replay_markouts",
+            Arc::clone(&log),
+            move |ev, _| {
+                if !sent && matches!(ev, MarketEvent::Snapshot(_)) {
+                    sent = true;
+                    return vec![limit_intent(
+                        venue,
+                        sym,
+                        Side::Buy,
+                        "100.0",
+                        "1",
+                        TimeInForce::GTC,
+                        "replay_markouts",
+                    )];
+                }
+                Vec::new()
+            },
+            |_, _| {},
+        ));
+        ReplayDriver::run_frames(
+            cfg,
+            "markouts_replay".into(),
+            &frames,
+            TapeLoadStats::default(),
+            strat,
+        )
+        .expect("replay succeeds")
+    };
+
+    let run1 = run_once();
+    let run2 = run_once();
+    assert_eq!(
+        run1, run2,
+        "replay summary including markouts must be bit-exact"
+    );
+    assert_eq!(run1.fill_count, 1);
+    let markouts = run1
+        .fill_markouts_bps
+        .expect("ReplaySummary must expose matured fill_markouts_bps");
+    assert_eq!(markouts.sample_count, 1);
+    assert_eq!(markouts.h0s, "0");
+    assert_eq!(markouts.h1s, "10");
+    assert_eq!(markouts.h2s, "20");
+    assert_eq!(markouts.h4s, "40");
+    assert_eq!(markouts.h8s, "-20");
+    assert_eq!(markouts.h16s, "50");
+}

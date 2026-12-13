@@ -221,6 +221,7 @@ impl AccountLedger {
         order.state = next_state;
         order.state_changed_at_us = params.timestamp_us;
 
+        self.sync_resting_book_client(&target_client_id);
         self.ledger_sequence = next_seq;
         self.invalidate_view(false);
         Ok(LedgerTransition::Committed {
@@ -346,7 +347,8 @@ impl AccountLedger {
         self.orders.insert(key.clone(), order);
         self.order_id_to_client
             .insert(params.order_id.clone(), key.clone());
-        self.active_order_clients.insert(key);
+        self.active_order_clients.insert(key.clone());
+        self.sync_resting_book_client(&key);
         self.reconciliation.recovery_required = true;
         self.ledger_sequence = next_seq;
         self.invalidate_view(false);
@@ -390,6 +392,7 @@ impl AccountLedger {
         let order_mut = self.orders.get_mut(&client_id).expect("checked");
         order_mut.state = LedgerOrderState::Accepted;
         order_mut.state_changed_at_us = timestamp_us;
+        self.sync_resting_book_client(&client_id);
         self.ledger_sequence = next_seq;
         self.invalidate_view(false);
         Ok(LedgerTransition::Committed {

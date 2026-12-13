@@ -118,6 +118,7 @@ impl AccountLedger {
         if !still_active {
             self.active_order_clients.remove(&client_id);
         }
+        self.sync_resting_book_client(&client_id);
         if planned.became_terminal {
             self.track_terminal(client_id);
         }
