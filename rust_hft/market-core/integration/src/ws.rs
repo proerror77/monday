@@ -3,17 +3,40 @@
 use crate::latency::WsMessageMetrics;
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
+use std::fmt;
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio_tungstenite::{
     connect_async_with_config,
-    tungstenite::{protocol::WebSocketConfig, Message},
+    tungstenite::{
+        client::IntoClientRequest,
+        http::header::{HeaderName, HeaderValue},
+        protocol::WebSocketConfig,
+        Message,
+    },
     MaybeTlsStream, WebSocketStream,
 };
 use tracing::{debug, error, info, trace, warn};
 
-#[derive(Clone, Debug)]
+/// Zero-copy WebSocket frame preserving Text vs Binary distinction (required for
+/// binary wire protocols such as Binance SBE where text frames carry JSON control/errors).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WsFrame {
+    Text(Bytes),
+    Binary(Bytes),
+}
+
+impl WsFrame {
+    #[inline]
+    pub fn into_bytes(self) -> Bytes {
+        match self {
+            Self::Text(bytes) | Self::Binary(bytes) => bytes,
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct WsClientConfig {
     pub url: String,
     pub heartbeat_interval: Duration,
@@ -29,6 +52,26 @@ pub struct WsClientConfig {
     pub max_frame_size: usize,
     /// Optional text heartbeat payload for exchanges that require application-level ping.
     pub heartbeat_text: Option<String>,
+    /// Optional HTTP upgrade headers (e.g. `X-MBX-APIKEY` for Binance SBE streams).
+    /// Header values are redacted in `Debug` output so API keys never leak to logs.
+    pub headers: Vec<(String, String)>,
+}
+
+impl fmt::Debug for WsClientConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WsClientConfig")
+            .field("url", &self.url)
+            .field("heartbeat_interval", &self.heartbeat_interval)
+            .field("reconnect_interval", &self.reconnect_interval)
+            .field("max_reconnect_attempts", &self.max_reconnect_attempts)
+            .field("tcp_nodelay", &self.tcp_nodelay)
+            .field("disable_compression", &self.disable_compression)
+            .field("max_message_size", &self.max_message_size)
+            .field("max_frame_size", &self.max_frame_size)
+            .field("heartbeat_text", &self.heartbeat_text)
+            .field("headers_count", &self.headers.len())
+            .finish()
+    }
 }
 
 impl Default for WsClientConfig {
@@ -45,6 +88,7 @@ impl Default for WsClientConfig {
             max_message_size: 512 * 1024, // 512KB 訊息上限
             max_frame_size: 256 * 1024,   // 256KB 幀上限
             heartbeat_text: None,
+            headers: Vec::new(),
         }
     }
 }
@@ -108,7 +152,14 @@ impl WsClient {
         ws_config.accept_unmasked_frames = false;
         let ws_config = Some(ws_config);
 
-        match connect_async_with_config(&self.cfg.url, ws_config, self.cfg.tcp_nodelay).await {
+        let mut request = self.cfg.url.as_str().into_client_request()?;
+        for (name, value) in &self.cfg.headers {
+            let header_name = HeaderName::from_bytes(name.as_bytes())?;
+            let header_value = HeaderValue::from_str(value)?;
+            request.headers_mut().insert(header_name, header_value);
+        }
+
+        match connect_async_with_config(request, ws_config, self.cfg.tcp_nodelay).await {
             Ok((ws_stream, response)) => {
                 info!("WebSocket 連接成功，狀態碼: {}", response.status());
 
@@ -212,18 +263,10 @@ impl WsClient {
         }
     }
 
-    /// 零拷貝消息接收接口 - 返回 Bytes 而非 String
-    ///
-    /// 相比 receive_message()，此接口避免了 String 分配和 UTF-8 驗證開銷。
-    /// 適合需要直接在原始字節上進行 JSON 解析的高性能場景。
-    ///
-    /// # 性能特性
-    /// - 零數據拷貝：直接返回 WebSocket message 的底層緩衝區
-    /// - 延遲 UTF-8 驗證：由調用方決定何時進行字符串轉換
-    /// - SIMD JSON 友好：可直接傳遞給 simd-json 進行解析
-    pub async fn receive_message_bytes(
+    /// Zero-copy receive interface preserving `WsFrame::Text` vs `WsFrame::Binary`.
+    pub async fn receive_message_frame(
         &mut self,
-    ) -> Result<Option<(Bytes, WsMessageMetrics)>, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<Option<(WsFrame, WsMessageMetrics)>, Box<dyn std::error::Error + Send + Sync>> {
         loop {
             if let Some(conn) = &mut self.connection {
                 if let Some(msg) = conn.next().await {
@@ -238,13 +281,12 @@ impl WsClient {
                             self.metrics.messages_received += 1;
                             trace!("接收到文本消息 (零拷貝)");
                             // Utf8Bytes and Bytes share the same backing storage in tungstenite.
-                            return Ok(Some((Bytes::from(text), metrics)));
+                            return Ok(Some((WsFrame::Text(Bytes::from(text)), metrics)));
                         }
                         Message::Binary(data) => {
                             self.metrics.messages_received += 1;
                             trace!("接收到二進制消息 (零拷貝)");
-                            // 直接包裝為 Bytes（零拷貝）
-                            return Ok(Some((data, metrics)));
+                            return Ok(Some((WsFrame::Binary(data), metrics)));
                         }
                         Message::Ping(payload) => {
                             // 自動回應 Ping
@@ -272,6 +314,24 @@ impl WsClient {
                 return Err("WebSocket 未連接".into());
             }
         }
+    }
+
+    /// 零拷貝消息接收接口 - 返回 Bytes 而非 String
+    ///
+    /// 相比 receive_message()，此接口避免了 String 分配和 UTF-8 驗證開銷。
+    /// 適合需要直接在原始字節上進行 JSON 解析的高性能場景。
+    ///
+    /// # 性能特性
+    /// - 零數據拷貝：直接返回 WebSocket message 的底層緩衝區
+    /// - 延遲 UTF-8 驗證：由調用方決定何時進行字符串轉換
+    /// - SIMD JSON 友好：可直接傳遞給 simd-json 進行解析
+    pub async fn receive_message_bytes(
+        &mut self,
+    ) -> Result<Option<(Bytes, WsMessageMetrics)>, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(self
+            .receive_message_frame()
+            .await?
+            .map(|(frame, metrics)| (frame.into_bytes(), metrics)))
     }
 
     pub fn is_connected(&self) -> bool {
@@ -560,5 +620,76 @@ mod tests {
             MaybeTlsStream::Plain(stream) => assert!(stream.nodelay().unwrap()),
             _ => unreachable!(),
         }
+    }
+
+    #[tokio::test]
+    async fn custom_headers_are_redacted_in_debug_and_sent_on_upgrade_with_binary_frame_distinction(
+    ) {
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (hdr_tx, hdr_rx) = tokio::sync::oneshot::channel::<Option<String>>();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut tx = Some(hdr_tx);
+            #[allow(clippy::result_large_err)]
+            let mut socket = tokio_tungstenite::accept_hdr_async(
+                stream,
+                move |req: &Request, response: Response| {
+                    let key = req
+                        .headers()
+                        .get("x-mbx-apikey")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    if let Some(sender) = tx.take() {
+                        let _ = sender.send(key);
+                    }
+                    Ok(response)
+                },
+            )
+            .await
+            .unwrap();
+            socket
+                .send(Message::Binary(vec![1, 2, 3, 4].into()))
+                .await
+                .unwrap();
+            socket
+                .send(Message::Text("{\"result\":null,\"id\":1}".into()))
+                .await
+                .unwrap();
+        });
+
+        let cfg = WsClientConfig {
+            url: format!("ws://{address}"),
+            headers: vec![(
+                "X-MBX-APIKEY".to_string(),
+                "super-secret-ed25519-key".to_string(),
+            )],
+            ..Default::default()
+        };
+        let debug_repr = format!("{cfg:?}");
+        assert!(
+            !debug_repr.contains("super-secret-ed25519-key"),
+            "WsClientConfig Debug must redact header values: {debug_repr}"
+        );
+        assert!(debug_repr.contains("headers_count: 1"));
+
+        let mut client = WsClient::new(cfg);
+        client.connect().await.unwrap();
+        assert_eq!(
+            hdr_rx.await.unwrap().as_deref(),
+            Some("super-secret-ed25519-key")
+        );
+
+        let (frame1, _) = client.receive_message_frame().await.unwrap().unwrap();
+        assert_eq!(frame1, WsFrame::Binary(Bytes::from_static(&[1, 2, 3, 4])));
+        let (frame2, _) = client.receive_message_frame().await.unwrap().unwrap();
+        assert_eq!(
+            frame2,
+            WsFrame::Text(Bytes::from_static(b"{\"result\":null,\"id\":1}"))
+        );
+        server.await.unwrap();
     }
 }
