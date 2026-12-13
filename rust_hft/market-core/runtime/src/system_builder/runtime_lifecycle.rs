@@ -3,7 +3,10 @@ use super::venue_validation::{
     requires_authoritative_balance_reconciliation, validate_market_data_plans,
     validate_shared_portfolio_market_scope,
 };
-use super::{InitialTradingMode, SystemConfig, VenueType};
+use super::{
+    BundlePrecisionExpectation, InitialTradingMode, StartupMetadataGateReport,
+    StartupPrecisionProvider, StrategyExecutionRequirements, SystemConfig, VenueType,
+};
 use crate::portfolio_manager::PortfolioManager;
 use engine::Engine;
 use hft_core::{HftError, InstrumentSpec, VenueId};
@@ -44,6 +47,11 @@ pub struct SystemRuntime {
     // Runtime-owned external account proofs; only this map reaches the worker admission gate.
     pub(super) execution_account_admissions:
         HashMap<hft_core::AccountId, AccountExecutionAdmission>,
+    pub(super) instrument_catalog: Option<shared_instrument::InstrumentCatalog>,
+    pub(super) startup_precision_provider: Option<Arc<dyn StartupPrecisionProvider>>,
+    pub(super) bundle_precision_expectations: Vec<BundlePrecisionExpectation>,
+    pub(super) strategy_execution_requirements: Vec<StrategyExecutionRequirements>,
+    pub(super) startup_metadata_report: Option<StartupMetadataGateReport>,
     pub(super) portfolio_manager: Option<PortfolioManager>,
     // 🔥 修復資源洩漏：保存 AdapterBridge 以便優雅關閉
     pub(super) adapter_bridge: Option<engine::AdapterBridge>,
@@ -87,6 +95,11 @@ impl SystemRuntime {
         &self.simulated_execution_telemetries
     }
 
+    /// Startup metadata/precision/capabilities report captured before feeds opened.
+    pub fn startup_metadata_report(&self) -> Option<&StartupMetadataGateReport> {
+        self.startup_metadata_report.as_ref()
+    }
+
     /// 啟動系統
     pub async fn start(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         info!("啟動系統運行時...");
@@ -96,6 +109,9 @@ impl SystemRuntime {
             return Err(HftError::Config(error.clone()).into());
         }
         validate_market_data_plans(&self.market_plans)?;
+        self.run_startup_metadata_gate()
+            .await
+            .map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) })?;
         let require_authoritative_balances =
             requires_authoritative_balance_reconciliation(&self.config);
         let operator_control_only = self.config.strategies.is_empty();

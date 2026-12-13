@@ -20,6 +20,8 @@ mod runtime_lifecycle;
 mod runtime_management;
 mod runtime_startup;
 mod simulated_execution;
+mod startup_metadata_gate;
+mod startup_precision_provider;
 mod strategy_factory;
 mod venue_registry;
 mod venue_validation;
@@ -41,6 +43,15 @@ pub use simulated_execution::{
     L2QueueTelemetrySnapshot, QueueVisibility, RecentJoinsRing, ReplayClockSource,
     SimulatedExecutionClient, SimulatedExecutionConfig, SimulatedExecutionTelemetry,
     SimulatedExecutionTelemetrySnapshot, TradeThroughFillModel, TradeThroughPaperConfig,
+};
+pub use startup_metadata_gate::{
+    derive_strategy_execution_requirements, validate_precision_for_canonical_book,
+    validate_strategy_execution_capabilities, StartupMetadataGateReport,
+    StrategyExecutionRequirements,
+};
+pub use startup_precision_provider::{
+    parse_binance_spot_exchange_info_precisions, BundlePrecisionExpectation,
+    LiveExchangeInfoPrecisionProvider, StartupPrecisionProvider,
 };
 
 #[cfg(feature = "adapter-binance-execution")]
@@ -120,6 +131,10 @@ pub struct SystemBuilder {
     execution_rate_budget: RateBudget,
     execution_account_egress: HashMap<AccountId, String>,
     initial_trading_mode: InitialTradingMode,
+    instrument_catalog: Option<shared_instrument::InstrumentCatalog>,
+    startup_precision_provider: Option<Arc<dyn StartupPrecisionProvider>>,
+    bundle_precision_expectations: Vec<BundlePrecisionExpectation>,
+    strategy_execution_requirements: Vec<StrategyExecutionRequirements>,
 }
 
 impl SystemBuilder {
@@ -144,7 +159,48 @@ impl SystemBuilder {
             execution_rate_budget: RateBudget::default(),
             execution_account_egress: HashMap::new(),
             initial_trading_mode: InitialTradingMode::Normal,
+            instrument_catalog: None,
+            startup_precision_provider: None,
+            bundle_precision_expectations: Vec::new(),
+            strategy_execution_requirements: Vec::new(),
         }
+    }
+
+    /// Attaches an exact `InstrumentCatalog` checked fail-closed during `SystemRuntime::start()`.
+    pub fn with_instrument_catalog(
+        mut self,
+        catalog: shared_instrument::InstrumentCatalog,
+    ) -> Self {
+        self.instrument_catalog = Some(catalog);
+        self
+    }
+
+    /// Attaches an authoritative `StartupPrecisionProvider` consulted before feeds open.
+    pub fn with_startup_precision_provider(
+        mut self,
+        provider: Arc<dyn StartupPrecisionProvider>,
+    ) -> Self {
+        self.startup_precision_provider = Some(provider);
+        self
+    }
+
+    /// Attaches signed bundle precision expectations cross-checked against exchange/catalog truth.
+    pub fn with_bundle_precision_expectations(
+        mut self,
+        expectations: Vec<BundlePrecisionExpectation>,
+    ) -> Self {
+        self.bundle_precision_expectations = expectations;
+        self
+    }
+
+    /// Attaches explicit strategy execution capability requirements checked against
+    /// `VenueExecutionCapabilities::for_venue` before feeds open.
+    pub fn with_strategy_execution_requirements(
+        mut self,
+        requirements: Vec<StrategyExecutionRequirements>,
+    ) -> Self {
+        self.strategy_execution_requirements = requirements;
+        self
     }
 
     /// Sets the initial trading mode applied after startup reconciliation.

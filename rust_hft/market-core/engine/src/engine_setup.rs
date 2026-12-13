@@ -48,6 +48,55 @@ impl Engine {
             .register_instrument_precision(key, precision);
     }
 
+    /// Registers validated startup instrument metadata and exact fixed-point precision into
+    /// BOTH `AggregationEngine` (`CanonicalDepthBook`) and `AccountLedger` before feeds open.
+    pub fn register_startup_instrument_precision(
+        &mut self,
+        mut instrument: crate::LedgerInstrument,
+        precision: hft_core::InstrumentPrecision,
+    ) {
+        let key = VenueSymbol::new(instrument.venue, instrument.symbol.clone());
+        self.aggregation_engine
+            .register_instrument_precision(key, precision.clone());
+        instrument.precision = Some(precision);
+        self.account_ledger.register_instrument(instrument);
+    }
+
+    /// Returns the registered canonical-book `InstrumentPrecision` for `(venue, symbol)`, if any.
+    #[inline]
+    pub fn canonical_book_precision(
+        &self,
+        key: &VenueSymbol,
+    ) -> Option<&hft_core::InstrumentPrecision> {
+        self.aggregation_engine.instrument_precision(key)
+    }
+
+    /// Returns the registered `AccountLedger` instrument metadata for `symbol`, if any.
+    #[inline]
+    pub fn ledger_instrument(&self, symbol: &Symbol) -> Option<&crate::LedgerInstrument> {
+        self.account_ledger.instrument(symbol)
+    }
+
+    /// Trips `FeedValidityGate` into `Gapped` for `(venue, symbol)` and triggers synchronous
+    /// protective cancel-all for open orders (used by external/on-chain fault escalations such
+    /// as reorg resync, bloom verification timeout, and window state drift).
+    pub fn trigger_external_feed_fault(
+        &mut self,
+        venue: VenueId,
+        symbol: Option<&Symbol>,
+        now_us: Timestamp,
+        reason: &str,
+    ) -> FeedTransitionOutcome {
+        let outcome = self
+            .feed_validity
+            .on_disconnect(Some(venue), symbol, now_us);
+        self.markout_tracker
+            .invalidate_book_scope(Some(venue), symbol, Some(now_us));
+        self.record_feed_transition_outcome(outcome, Some(venue), symbol, reason);
+        self.sync_feed_validity_telemetry();
+        outcome
+    }
+
     /// Evaluate feed silence timeouts at an explicit timestamp, canceling open orders for
     /// newly silent symbols and evicting stale aggregation state.
     pub fn evaluate_feed_silence(&mut self, now_us: Timestamp) -> usize {

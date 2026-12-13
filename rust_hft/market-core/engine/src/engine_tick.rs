@@ -95,6 +95,8 @@ impl Engine {
 
                 // 處理事件 -> 聚合引擎
                 let aggregation_start = now_micros();
+                let raw_key = Self::event_venue_symbol(&tracked_event.event);
+                let raw_ts_us = tracked_event.event.ordering_timestamp_us();
                 let crossed_quote_key = match &tracked_event.event {
                     ports::MarketEvent::Quote(quote) if quote.bid.price >= quote.ask.price => quote
                         .source_venue
@@ -181,6 +183,8 @@ impl Engine {
                                     aggregation: &self.aggregation_engine,
                                     feed_validity: &self.feed_validity,
                                     ledger: &self.account_ledger,
+                                    raw_key: raw_key.as_ref(),
+                                    raw_ts_us,
                                 },
                                 &event,
                                 key.as_ref(),

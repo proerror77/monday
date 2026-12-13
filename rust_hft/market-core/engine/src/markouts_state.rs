@@ -11,9 +11,8 @@ use crate::markouts_microprice::{
     compute_fee_bps, compute_gross_markout_bps, format_markout_bps, microprice_from_bbo,
     normalize_nonzero, MARKOUT_HORIZONS_US, MARKOUT_HORIZON_COUNT, STALE_MARKOUT_EXPIRY_US,
 };
-use hft_core::{OrderId, Price, Quantity, Side, Symbol, Timestamp, VenueId, VenueSymbol};
+use hft_core::{OrderId, Price, Quantity, Side, Symbol, Timestamp, VenueId};
 use rust_decimal::Decimal;
-use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
@@ -99,6 +98,54 @@ pub(crate) struct PendingMarkoutFill {
 }
 
 impl PendingMarkoutFill {
+    /// Validates notional, `h0` microprice, orphan fees, and `fee_bps`, returning `None`
+    /// fail-closed if the fill cannot be measured without fabricating zeros.
+    pub(crate) fn from_admitted(
+        input: MarkoutFillInput,
+        h0_microprice: Option<Decimal>,
+        orphan_fees: &mut VecDeque<(OrderId, String, Decimal)>,
+    ) -> Option<Self> {
+        let notional = (input.fill_price.0 > Decimal::ZERO && input.fill_qty.0 > Decimal::ZERO)
+            .then(|| input.fill_price.0.checked_mul(input.fill_qty.0))
+            .flatten()
+            .filter(|n| *n > Decimal::ZERO)?;
+        let h0_gross = h0_microprice.and_then(|mark_px| {
+            compute_gross_markout_bps(input.side, input.fill_price.0, mark_px)
+        })?;
+        let mut fee_quote = input.fee_quote;
+        if !orphan_fees.is_empty() && !input.fill_id.is_empty() {
+            let mut idx = 0;
+            while idx < orphan_fees.len() {
+                if orphan_fees[idx].0 == input.order_id && orphan_fees[idx].1 == input.fill_id {
+                    let (_, _, orphan_fee) = orphan_fees.remove(idx).expect("checked index");
+                    if let Some(sum) = fee_quote.checked_add(orphan_fee) {
+                        fee_quote = sum;
+                    }
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+        let fee_bps = compute_fee_bps(fee_quote, notional)?;
+        let mut gross_bps = [Decimal::ZERO; MARKOUT_HORIZON_COUNT];
+        gross_bps[0] = h0_gross;
+        Some(Self {
+            order_id: input.order_id,
+            fill_id: input.fill_id,
+            venue: input.venue,
+            symbol: input.symbol,
+            side: input.side,
+            fill_price: input.fill_price,
+            fill_qty: input.fill_qty,
+            notional,
+            fee_quote,
+            fee_bps,
+            fill_ts_us: input.fill_ts_us,
+            gross_bps,
+            next_horizon_idx: 1,
+        })
+    }
+
     #[inline]
     pub(crate) fn next_due_ts_us(&self) -> Timestamp {
         if self.next_horizon_idx < MARKOUT_HORIZON_COUNT {
@@ -269,149 +316,6 @@ impl LazyMicroprice {
 pub struct MarkoutBookSample {
     pub ts_us: Timestamp,
     pub microprice: Option<Decimal>,
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-struct LazyBookEntry {
-    ts_us: Timestamp,
-    microprice: LazyMicroprice,
-}
-
-impl LazyBookEntry {
-    #[inline]
-    fn to_sample(self) -> MarkoutBookSample {
-        MarkoutBookSample {
-            ts_us: self.ts_us,
-            microprice: self.microprice.resolve(),
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-struct SymbolBookHistory {
-    entries: [LazyBookEntry; MARKOUT_BOOK_HISTORY_CAP],
-    len: usize,
-    next_write: usize,
-}
-
-impl Default for SymbolBookHistory {
-    fn default() -> Self {
-        Self {
-            entries: [LazyBookEntry::default(); MARKOUT_BOOK_HISTORY_CAP],
-            len: 0,
-            next_write: 0,
-        }
-    }
-}
-
-impl SymbolBookHistory {
-    #[inline]
-    fn latest(&self) -> Option<MarkoutBookSample> {
-        if self.len == 0 {
-            return None;
-        }
-        let idx = (self.next_write + MARKOUT_BOOK_HISTORY_CAP - 1) % MARKOUT_BOOK_HISTORY_CAP;
-        Some(self.entries[idx].to_sample())
-    }
-
-    #[inline]
-    fn latest_ts_us(&self) -> Option<Timestamp> {
-        if self.len == 0 {
-            return None;
-        }
-        let idx = (self.next_write + MARKOUT_BOOK_HISTORY_CAP - 1) % MARKOUT_BOOK_HISTORY_CAP;
-        Some(self.entries[idx].ts_us)
-    }
-
-    #[inline]
-    fn push(&mut self, ts_us: Timestamp, microprice: LazyMicroprice) {
-        if self.len > 0 {
-            let last_idx =
-                (self.next_write + MARKOUT_BOOK_HISTORY_CAP - 1) % MARKOUT_BOOK_HISTORY_CAP;
-            if self.entries[last_idx].ts_us == ts_us {
-                self.entries[last_idx].microprice = microprice;
-                return;
-            }
-        }
-        self.entries[self.next_write] = LazyBookEntry { ts_us, microprice };
-        self.next_write = (self.next_write + 1) % MARKOUT_BOOK_HISTORY_CAP;
-        if self.len < MARKOUT_BOOK_HISTORY_CAP {
-            self.len += 1;
-        }
-    }
-
-    /// Finds the freshest recorded sample with `sample.ts_us <= fill_ts_us` within the
-    /// 60s staleness window (`STALE_MARKOUT_EXPIRY_US`). Never returns a future sample.
-    #[inline]
-    fn lookup_at_or_before(&self, fill_ts_us: Timestamp) -> Option<MarkoutBookSample> {
-        if self.len == 0 {
-            return None;
-        }
-        let mut best: Option<LazyBookEntry> = None;
-        let mut idx = (self.next_write + MARKOUT_BOOK_HISTORY_CAP - 1) % MARKOUT_BOOK_HISTORY_CAP;
-        for _ in 0..self.len {
-            let entry = self.entries[idx];
-            if entry.ts_us <= fill_ts_us {
-                let replace = match best {
-                    None => true,
-                    Some(prev) => entry.ts_us > prev.ts_us,
-                };
-                if replace {
-                    best = Some(entry);
-                }
-            }
-            idx = (idx + MARKOUT_BOOK_HISTORY_CAP - 1) % MARKOUT_BOOK_HISTORY_CAP;
-        }
-        best.filter(|sample| fill_ts_us.saturating_sub(sample.ts_us) <= STALE_MARKOUT_EXPIRY_US)
-            .map(LazyBookEntry::to_sample)
-    }
-}
-
-/// Zero-allocation-after-warmup per-symbol event-time microprice ring table.
-#[derive(Debug, Default)]
-pub(crate) struct MarkoutMicropriceHistory {
-    by_symbol: FxHashMap<VenueSymbol, SymbolBookHistory>,
-}
-
-impl MarkoutMicropriceHistory {
-    #[inline]
-    pub(crate) fn record(
-        &mut self,
-        key: &VenueSymbol,
-        ts_us: Timestamp,
-        microprice: LazyMicroprice,
-    ) {
-        if let Some(ring) = self.by_symbol.get_mut(key) {
-            ring.push(ts_us, microprice);
-            return;
-        }
-        let mut ring = SymbolBookHistory::default();
-        ring.push(ts_us, microprice);
-        self.by_symbol.insert(key.clone(), ring);
-    }
-
-    #[inline]
-    pub(crate) fn latest(&self, key: &VenueSymbol) -> Option<MarkoutBookSample> {
-        self.by_symbol.get(key).and_then(SymbolBookHistory::latest)
-    }
-
-    #[inline]
-    pub(crate) fn latest_ts_us(&self, key: &VenueSymbol) -> Option<Timestamp> {
-        self.by_symbol
-            .get(key)
-            .and_then(SymbolBookHistory::latest_ts_us)
-    }
-
-    #[inline]
-    pub(crate) fn lookup_at_or_before(
-        &self,
-        key: &VenueSymbol,
-        fill_ts_us: Timestamp,
-    ) -> Option<MarkoutBookSample> {
-        self.by_symbol
-            .get(key)
-            .and_then(|ring| ring.lookup_at_or_before(fill_ts_us))
-    }
 }
 
 /// Correlation record retained for an already-matured fill so late `FeeCharged` events

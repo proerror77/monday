@@ -8,10 +8,11 @@
 #![forbid(unsafe_code)]
 
 use crate::aggregation::TopNSnapshot;
-use crate::markouts_microprice::{compute_fee_bps, compute_gross_markout_bps};
+use crate::markouts_history::{
+    backfill_late_fill_horizons, BackfillOutcome, MarkoutMicropriceHistory,
+};
 use crate::markouts_state::{
-    LazyMicroprice, MarkoutAccumulator, MarkoutMicropriceHistory, MaturedFillFeeRing,
-    PendingMarkoutFill,
+    LazyMicroprice, MarkoutAccumulator, MaturedFillFeeRing, PendingMarkoutFill,
 };
 use hft_core::{OrderId, Symbol, Timestamp, VenueId, VenueSymbol};
 use ports::LedgerReadView;
@@ -157,6 +158,23 @@ impl FillMarkoutTracker {
         self.book_history.lookup_at_or_before(key, fill_ts_us)
     }
 
+    /// Records a `None` invalidation tombstone for `key` on disconnect / gap / crossed quote.
+    #[inline]
+    pub fn invalidate_book_key(&mut self, key: &VenueSymbol, ts_us: Option<Timestamp>) {
+        self.book_history.invalidate_key(key, ts_us);
+    }
+
+    /// Records a `None` invalidation tombstone for tracked symbols matching `(venue, symbol)`.
+    #[inline]
+    pub fn invalidate_book_scope(
+        &mut self,
+        venue: Option<VenueId>,
+        symbol: Option<&Symbol>,
+        ts_us: Option<Timestamp>,
+    ) {
+        self.book_history.invalidate_scope(venue, symbol, ts_us);
+    }
+
     /// Admits a confirmed fill at `input.fill_ts_us` using a precomputed own-order-excluded
     /// Top-16 microprice (`None` fails closed without fabricating `0`).
     pub fn on_fill_with_microprice(
@@ -164,62 +182,63 @@ impl FillMarkoutTracker {
         input: MarkoutFillInput,
         h0_microprice: Option<Decimal>,
     ) -> bool {
-        let Some(notional) = (input.fill_price.0 > Decimal::ZERO
-            && input.fill_qty.0 > Decimal::ZERO)
-            .then(|| input.fill_price.0.checked_mul(input.fill_qty.0))
-            .flatten()
-            .filter(|n| *n > Decimal::ZERO)
+        let mut ignored = Vec::new();
+        self.admit_fill_inner(input, h0_microprice, false, None, &mut ignored)
+            .0
+    }
+
+    /// Like [`Self::on_fill_with_microprice`], also backfilling already-due historical horizons
+    /// (`h1..=h5`) from `book_history` strictly before `defer_ts_us` (failing closed on any
+    /// invalidated gap). Returns `(admitted, matured_immediately)`.
+    pub(crate) fn on_fill_with_backfill(
+        &mut self,
+        input: MarkoutFillInput,
+        h0_microprice: Option<Decimal>,
+        defer_ts_us: Option<Timestamp>,
+        matured_out: &mut Vec<MaturedFillMarkout>,
+    ) -> (bool, bool) {
+        self.admit_fill_inner(input, h0_microprice, true, defer_ts_us, matured_out)
+    }
+
+    fn admit_fill_inner(
+        &mut self,
+        input: MarkoutFillInput,
+        h0_microprice: Option<Decimal>,
+        backfill: bool,
+        defer_ts_us: Option<Timestamp>,
+        matured_out: &mut Vec<MaturedFillMarkout>,
+    ) -> (bool, bool) {
+        let Some(mut record) =
+            PendingMarkoutFill::from_admitted(input, h0_microprice, &mut self.orphan_fees)
         else {
             self.unmeasurable_h0_count = self.unmeasurable_h0_count.saturating_add(1);
-            return false;
-        };
-        let Some(h0_gross) = h0_microprice
-            .and_then(|mark_px| compute_gross_markout_bps(input.side, input.fill_price.0, mark_px))
-        else {
-            self.unmeasurable_h0_count = self.unmeasurable_h0_count.saturating_add(1);
-            return false;
+            return (false, false);
         };
 
-        let mut fee_quote = input.fee_quote;
-        if !self.orphan_fees.is_empty() && !input.fill_id.is_empty() {
-            let mut idx = 0;
-            while idx < self.orphan_fees.len() {
-                if self.orphan_fees[idx].0 == input.order_id
-                    && self.orphan_fees[idx].1 == input.fill_id
-                {
-                    let (_, _, orphan_fee) = self.orphan_fees.remove(idx).expect("checked index");
-                    if let Some(sum) = fee_quote.checked_add(orphan_fee) {
-                        fee_quote = sum;
-                    }
-                } else {
-                    idx += 1;
+        if backfill {
+            match backfill_late_fill_horizons(&mut record, &self.book_history, defer_ts_us) {
+                BackfillOutcome::Pending => {}
+                BackfillOutcome::FailedClosed => {
+                    self.unmeasurable_h0_count = self.unmeasurable_h0_count.saturating_add(1);
+                    return (false, false);
+                }
+                BackfillOutcome::Matured(matured_ts_us) => {
+                    let matured = record.finalize_matured(matured_ts_us);
+                    self.cumulative.record(&matured.net_bps);
+                    self.window.record(&matured.net_bps);
+                    self.matured_fees.record_matured(
+                        record.order_id,
+                        record.fill_id,
+                        record.notional,
+                        record.fee_quote,
+                        record.fee_bps,
+                    );
+                    matured_out.push(matured);
+                    return (true, true);
                 }
             }
         }
 
-        let Some(fee_bps) = compute_fee_bps(fee_quote, notional) else {
-            self.unmeasurable_h0_count = self.unmeasurable_h0_count.saturating_add(1);
-            return false;
-        };
-
-        let mut gross_bps = [Decimal::ZERO; MARKOUT_HORIZON_COUNT];
-        gross_bps[0] = h0_gross;
-
-        let record = PendingMarkoutFill {
-            order_id: input.order_id,
-            fill_id: input.fill_id,
-            venue: input.venue,
-            symbol: input.symbol,
-            side: input.side,
-            fill_price: input.fill_price,
-            fill_qty: input.fill_qty,
-            notional,
-            fee_quote,
-            fee_bps,
-            fill_ts_us: input.fill_ts_us,
-            gross_bps,
-            next_horizon_idx: 1,
-        };
         let due_ts = record.next_due_ts_us();
         let stale_ts = record.stale_at_ts_us();
 
@@ -237,7 +256,7 @@ impl FillMarkoutTracker {
             self.earliest_due_ts_us = self.earliest_due_ts_us.min(due_ts);
             self.earliest_stale_ts_us = self.earliest_stale_ts_us.min(stale_ts);
         }
-        true
+        (true, false)
     }
 
     /// Admits a confirmed fill at `input.fill_ts_us`, evaluating `h0s` immediately from

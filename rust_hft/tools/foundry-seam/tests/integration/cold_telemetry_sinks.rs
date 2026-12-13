@@ -175,6 +175,7 @@ fn sample_rollup(anomalous: bool, window_to: &str) -> ExecutionQualityRollup {
         },
         oms_reject_escalation: None,
         fill_markouts_bps: None,
+        onchain_state_checks: None,
     }
     .finalize()
     .expect("finalize rollup")
@@ -617,6 +618,7 @@ async fn monday_v2_rollup_sink_emits_minimal_full_and_zero_trade_rollups() {
         feed_validity_transitions: None,
         oms_reject_escalation: None,
         fill_markouts_bps: None,
+        onchain_state_checks: None,
     }
     .finalize()
     .expect("finalize minimal");
@@ -646,7 +648,31 @@ async fn monday_v2_rollup_sink_emits_minimal_full_and_zero_trade_rollups() {
         h16s: "44.5".to_string(),
         sample_count: 14,
     });
-    let full = full.finalize().expect("finalize full 30-field rollup");
+    full.onchain_state_checks = Some(vec![
+        hft_governance_contracts::cold_telemetry::OnchainStateCheck {
+            chain_id: 137,
+            venue: "polymarket:polygon".to_string(),
+            reorg_resync_count: 1,
+            window_drift_count: 0,
+            bloom_retry_timeouts: 2,
+            last_verified_block: 65_123_456,
+        },
+        hft_governance_contracts::cold_telemetry::OnchainStateCheck {
+            chain_id: 1,
+            venue: "univ3:ethereum".to_string(),
+            reorg_resync_count: 0,
+            window_drift_count: 1,
+            bloom_retry_timeouts: 0,
+            last_verified_block: 21_000_042,
+        },
+    ]);
+    let full = full.finalize().expect("finalize full 31-field rollup");
+
+    let mut empty_onchain = sample_rollup(false, "2026-12-09T05:30:00Z");
+    empty_onchain.onchain_state_checks = Some(Vec::new());
+    let empty_onchain = empty_onchain
+        .finalize()
+        .expect("finalize empty onchain_state_checks rollup");
 
     let zero_trade = ExecutionQualityRollup {
         schema_version: EXECUTION_QUALITY_ROLLUP_SCHEMA_VERSION.to_string(),
@@ -679,6 +705,7 @@ async fn monday_v2_rollup_sink_emits_minimal_full_and_zero_trade_rollups() {
         feed_validity_transitions: None,
         oms_reject_escalation: None,
         fill_markouts_bps: None,
+        onchain_state_checks: None,
     }
     .finalize()
     .expect("finalize zero_trade");
@@ -695,6 +722,13 @@ async fn monday_v2_rollup_sink_emits_minimal_full_and_zero_trade_rollups() {
             .contains("feed_cancel_all_triggers=4"),
         "expected feed_cancel_all_triggers=4 in {full_health}"
     );
+    assert!(
+        full_health["orderAnomalies"]
+            .as_str()
+            .unwrap_or("")
+            .contains("onchain_reorg_resync_count=1"),
+        "expected onchain_reorg_resync_count=1 in {full_health}"
+    );
 
     let sink =
         MondayV2RollupSink::new(MondayV2RollupConfig::new(&root)).expect("construct rollup sink");
@@ -702,12 +736,13 @@ async fn monday_v2_rollup_sink_emits_minimal_full_and_zero_trade_rollups() {
         .emit_batch(&[
             ColdTelemetryRecord::rollup(minimal),
             ColdTelemetryRecord::rollup(full),
+            ColdTelemetryRecord::rollup(empty_onchain),
             ColdTelemetryRecord::rollup(zero_trade),
         ])
         .await
-        .expect("emit 3 schema rollups");
-    assert_eq!(receipt.accepted_records, 3);
-    assert_eq!(receipt.artifact_paths.len(), 3);
+        .expect("emit 4 schema rollups");
+    assert_eq!(receipt.accepted_records, 4);
+    assert_eq!(receipt.artifact_paths.len(), 4);
 
     let bundle_dir = root.join("bundle");
     let cfg = ExportConfig {
@@ -727,6 +762,6 @@ async fn monday_v2_rollup_sink_emits_minimal_full_and_zero_trade_rollups() {
     let verified = verify_manifest_bundle(&bundle_dir).expect("verify bundle");
     assert!(verified.domains["Trading"].complete);
     assert!(verified.domains["Strategy"].complete);
-    assert_eq!(verified.domains["Trading"].record_count, 5);
-    assert_eq!(verified.domains["Strategy"].record_count, 3);
+    assert_eq!(verified.domains["Trading"].record_count, 6);
+    assert_eq!(verified.domains["Strategy"].record_count, 4);
 }

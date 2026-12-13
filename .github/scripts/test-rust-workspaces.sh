@@ -131,6 +131,21 @@ fi
 if grep -Eq '^name = "(hft-backtest|hft-cex-research-input|hft-research-manifest|hft-data|parquet|arrow-[a-z0-9-]+)"$' "$root/rust_hft/Cargo.lock"; then
   echo 'retired backtest/research/data crates or parquet/arrow must not appear in rust_hft/Cargo.lock (W3-PR5)' >&2; exit 1
 fi
+# RUSTSEC-2026-0387 hard security lock: never admit alloy-provider/consensus/contract/network/rpc-client
+# or vulnerable k256 0.13 / crypto-bigint 0.5 into rust_hft/Cargo.lock (P2-2).
+if grep -Eq '^name = "(alloy-provider|alloy-consensus|alloy-contract|alloy-network|alloy-rpc-client)"$' "$root/rust_hft/Cargo.lock"; then
+  echo 'forbidden alloy-provider/consensus/contract/network/rpc-client package must not appear in rust_hft/Cargo.lock (RUSTSEC-2026-0387)' >&2; exit 1
+fi
+if awk '
+  /^\[\[package\]\]/ { pkg=""; ver="" }
+  /^name = "/ { pkg=$0; gsub(/^name = "|"$/, "", pkg) }
+  /^version = "/ { ver=$0; gsub(/^version = "|"$/, "", ver) }
+  pkg == "k256" && ver ~ /^0\.13\./ { found=1 }
+  pkg == "crypto-bigint" && ver ~ /^0\.5\./ { found=1 }
+  END { exit(found ? 0 : 1) }
+' "$root/rust_hft/Cargo.lock"; then
+  echo 'vulnerable k256 0.13.x or crypto-bigint 0.5.x must not appear in rust_hft/Cargo.lock (RUSTSEC-2026-0387)' >&2; exit 1
+fi
 MONDAY_CARGO_DRY_RUN=1 "$root/rust_hft/scripts/cargo-scoped.sh" check \
   -p hft-collector -p hft-governance-contracts -p hft-live --locked >"$work/plan.jsonl"
 jq -se 'length==1 and all(.[]; index("--locked")!=null) and
@@ -166,11 +181,21 @@ for features in formula-strategy,binance full; do
     echo 'live imports research manifest, foundry seam, control, duckdb, sqlx, evaluation or training' >&2; exit 1
   fi
 done
-# Production Dockerfile.trading profile and default hft-runtime must stay free of research manifest, foundry seam, external DB clients, and Bybit private execution.
+# Production Dockerfile.trading profile and default hft-runtime must stay free of research manifest, foundry seam, external DB clients, EVM chain feed, and Bybit private execution.
+cargo tree --manifest-path "$manifest" -p hft-live \
+  --locked --edges normal --prefix none >"$work/live-default.tree"
+if grep -E '^(hft-(foundry-seam|evm-chain-feed|research-manifest|execution-adapter-bybit) |alloy-primitives |clickhouse |redis |duckdb |libduckdb-sys |sqlx-|prometheus |parquet |arrow-[a-z0-9-]+ )' "$work/live-default.tree"; then
+  echo 'default CEX hft-live profile imports foundry seam, evm-chain-feed, alloy, external DB, prometheus, or parquet crates' >&2; exit 1
+fi
 cargo tree --manifest-path "$manifest" -p hft-live \
   --features grpc,polymarket,bybit-data,gbdt-wick-strategy --locked --edges normal --prefix none >"$work/live-prod.tree"
-if grep -E '^(hft-(foundry-seam|research-manifest|execution-adapter-bybit) |clickhouse |redis |duckdb |libduckdb-sys |sqlx-|alpha-(domain|engine|store|onnx-evaluator|harness) |burn(-[a-z-]+)? |hft-(collector|research-platform|research-ml) )' "$work/live-prod.tree"; then
-  echo 'production hft-live profile imports foundry seam, research manifest, Bybit execution adapter, ClickHouse, Redis, DuckDB, SQLx, or research stacks' >&2; exit 1
+if grep -E '^(hft-(foundry-seam|evm-chain-feed|research-manifest|execution-adapter-bybit) |clickhouse |redis |duckdb |libduckdb-sys |sqlx-|alpha-(domain|engine|store|onnx-evaluator|harness) |burn(-[a-z-]+)? |hft-(collector|research-platform|research-ml) )' "$work/live-prod.tree"; then
+  echo 'production hft-live profile imports foundry seam, evm-chain-feed, research manifest, Bybit execution adapter, ClickHouse, Redis, DuckDB, SQLx, or research stacks' >&2; exit 1
+fi
+cargo tree --manifest-path "$manifest" -p hft-evm-chain-feed \
+  --locked --edges normal --prefix none >"$work/evm-chain-feed.tree"
+if grep -E '^(alloy-(provider|consensus|contract|network|rpc-client) |hft-(foundry-seam|live|execution-adapter-[a-z-]+) |clickhouse |redis |duckdb |libduckdb-sys |sqlx-|prometheus |parquet |arrow-[a-z0-9-]+ )' "$work/evm-chain-feed.tree"; then
+  echo 'hft-evm-chain-feed imports forbidden alloy-provider/consensus/contract/network, foundry seam, live, execution adapter, DB, prometheus, or parquet crates' >&2; exit 1
 fi
 cargo tree --manifest-path "$manifest" -p hft-live \
   --no-default-features --features grpc,polymarket,bybit-data,gbdt-wick-strategy --locked --edges normal --prefix none >"$work/live-prod-nodefault.tree"

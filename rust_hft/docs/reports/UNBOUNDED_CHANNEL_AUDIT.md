@@ -52,6 +52,7 @@ Classification:
 | `data-pipelines/adapters/adapter-grvt/src/lib.rs` | adapter stream channel wrapped as stream | must-fix before live MD path | Same adapter output risk; bounded stream conversion needed before production use. |
 | `data-pipelines/adapters/adapter-predict-fun/src/lib.rs` | delayed-response regression test synchronization | test/demo | The `#[cfg(test)]` server sends one unit notification when its first orderbook request starts. Production market-event output uses a bounded channel with backpressure. |
 | `data-pipelines/adapters/adapter-replay/src/lib.rs` | replay adapter channel | test/demo | Replay is offline and not a live latency authority path. Keep deterministic and avoid using as live queue. |
+| `data-pipelines/evm-chain-feed/tests/evm_chain_feed_e2e.rs` | protective cancel-all control channel in EVM chain-feed E2E test | test/demo | Captures low-rate `ControlCommand::CancelOrders` emitted by `Engine` when on-chain reorg or window-drift faults trip `FeedValidityGate`. Production EVM WS streams use bounded `tokio::sync::mpsc::channel`. |
 
 ## Current Safe Boundary
 

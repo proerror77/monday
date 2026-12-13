@@ -29,6 +29,7 @@ pub mod feed_validity;
 mod feed_validity_types;
 pub mod latency_monitor;
 pub mod markouts;
+mod markouts_history;
 mod markouts_microprice;
 mod markouts_state;
 pub mod rate_budget;
@@ -297,6 +298,7 @@ pub struct Engine {
     replay_intent_seq: u64,
     /// Synchronous cancel sink armed only during deterministic replay steps.
     replay_cancel_sink: Option<(Timestamp, Vec<hft_core::OrderId>)>,
+    replay_book_frame_ts_us: Option<Timestamp>,
     /// Deterministic event-time multi-horizon fill markout tracker (zero wall-clock calls).
     markout_tracker: markouts::FillMarkoutTracker,
     /// Reusable scratch buffer for newly matured fill markouts.
@@ -441,6 +443,7 @@ impl Engine {
             intent_max_order_quantity: None,
             replay_intent_seq: 0,
             replay_cancel_sink: None,
+            replay_book_frame_ts_us: None,
             markout_tracker: markouts::FillMarkoutTracker::new(),
             matured_markouts_buf: Vec::new(),
             mark_prices_buf: Vec::new(),
