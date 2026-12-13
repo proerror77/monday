@@ -811,7 +811,14 @@ impl BinanceMarketStream {
                         "Binance SBE stream reported error control frame: {text}"
                     )));
                 }
-                if control.get("stream").and_then(|v| v.as_str()) == Some("!serverShutdown") {
+                if control.get("e").and_then(|v| v.as_str()) == Some("serverShutdown")
+                    || control.get("stream").and_then(|v| v.as_str()) == Some("!serverShutdown")
+                    || control
+                        .get("data")
+                        .and_then(|d| d.get("e"))
+                        .and_then(|v| v.as_str())
+                        == Some("serverShutdown")
+                {
                     return Err(HftError::Network(
                         "Binance SBE announced WebSocket server shutdown; reconnect immediately"
                             .to_string(),
@@ -2793,5 +2800,51 @@ mod tests {
         assert!(matches!(ev5.event, MarketEvent::Disconnect { .. }));
 
         server.join().unwrap();
+    }
+
+    #[test]
+    fn sbe_server_shutdown_text_frame_triggers_immediate_reconnect() {
+        let sbe_shutdown =
+            bytes::Bytes::from_static(br#"{"e":"serverShutdown","E":1721810006000}"#);
+        let Err(err) = BinanceMarketStream::parse_tracked_socket_frame_with_mode(
+            WsFrame::Text(sbe_shutdown),
+            WsMessageMetrics::new(100, 100),
+            VenueId::BINANCE,
+            BinanceWireProtocol::Sbe,
+            false,
+        ) else {
+            panic!("expected immediate reconnect Network error for top-level SBE serverShutdown");
+        };
+        assert!(
+            matches!(err, HftError::Network(ref msg) if msg.contains("server shutdown")),
+            "expected immediate reconnect Network error for top-level SBE serverShutdown, got {err:?}"
+        );
+
+        let wrapped_shutdown = bytes::Bytes::from_static(
+            br#"{"stream":"!serverShutdown","data":{"e":"serverShutdown","E":1721810006000}}"#,
+        );
+        let Err(wrapped_err) = BinanceMarketStream::parse_tracked_socket_frame_with_mode(
+            WsFrame::Text(wrapped_shutdown),
+            WsMessageMetrics::new(100, 100),
+            VenueId::BINANCE,
+            BinanceWireProtocol::Sbe,
+            false,
+        ) else {
+            panic!("expected immediate reconnect Network error for wrapped SBE serverShutdown");
+        };
+        assert!(
+            matches!(wrapped_err, HftError::Network(ref msg) if msg.contains("server shutdown"))
+        );
+
+        let ack = bytes::Bytes::from_static(br#"{"result":null,"id":1}"#);
+        let parsed = BinanceMarketStream::parse_tracked_socket_frame_with_mode(
+            WsFrame::Text(ack),
+            WsMessageMetrics::new(100, 100),
+            VenueId::BINANCE,
+            BinanceWireProtocol::Sbe,
+            false,
+        )
+        .unwrap();
+        assert!(parsed.is_empty());
     }
 }
