@@ -5,6 +5,12 @@ use crate::config::EXPECTED_SYMBOL_COUNT;
 /// Rolling observation window in seconds for the dual-venue forced long-liquidation shadow observer.
 pub const SHADOW_DUAL_LIQ_WINDOW_SECS: usize = 60;
 
+/// Power-of-two ring capacity (>= `SHADOW_DUAL_LIQ_WINDOW_SECS` + 4s grace headroom) so
+/// post-close liquidations arriving during the 1.5s bar grace window never overwrite the
+/// oldest in-window second (`bar_close_sec - 60`) before `evaluate_minute_close` runs.
+const SHADOW_RING_SLOTS: usize = 64;
+const SHADOW_RING_MASK: i64 = (SHADOW_RING_SLOTS as i64) - 1;
+
 /// Market-wide 60s aligned long-liquidation threshold (USD) for shadow `cond_dual_liq_60s`
 /// (Track A candidate `A2a`: `$3.0M / 60s`).
 pub const SHADOW_DUAL_LIQ_MARKET_60S_THRESHOLD_USD: f64 = 3_000_000.0;
@@ -75,7 +81,7 @@ pub struct DualLiqShadowSnapshot {
     pub suppressed_symbol_count: usize,
     pub shadow_blocked_until_ms: i64,
     pub shadow_would_block: bool,
-    pub native_cb_triggered: bool,
+    pub native_cb_active: bool,
     pub shadow_led_native_cb: bool,
     pub long_events_recorded: u64,
     pub ignored_non_long_events: u64,
@@ -87,13 +93,13 @@ pub struct DualLiqShadowSnapshot {
 /// Zero-allocation, L1-resident 60-second rolling bucket tracker for aligned dual-venue
 /// forced long liquidations.
 ///
-/// Memory footprint is fixed (~17.8 KiB) with zero heap allocations on hot-path updates.
+/// Memory footprint is fixed (~19.0 KiB) with zero heap allocations on hot-path updates.
 #[derive(Debug, Clone)]
 pub struct DualLiqShadowTracker {
     config: DualLiqShadowConfig,
     latest_sec: Option<i64>,
-    market_buckets: [f64; SHADOW_DUAL_LIQ_WINDOW_SECS],
-    symbol_buckets: [[f64; SHADOW_DUAL_LIQ_WINDOW_SECS]; EXPECTED_SYMBOL_COUNT],
+    market_buckets: [f64; SHADOW_RING_SLOTS],
+    symbol_buckets: [[f64; SHADOW_RING_SLOTS]; EXPECTED_SYMBOL_COUNT],
     shadow_blocked_until_ms: i64,
     long_events_recorded: u64,
     ignored_non_long_events: u64,
@@ -113,8 +119,8 @@ impl DualLiqShadowTracker {
         Self {
             config,
             latest_sec: None,
-            market_buckets: [0.0; SHADOW_DUAL_LIQ_WINDOW_SECS],
-            symbol_buckets: [[0.0; SHADOW_DUAL_LIQ_WINDOW_SECS]; EXPECTED_SYMBOL_COUNT],
+            market_buckets: [0.0; SHADOW_RING_SLOTS],
+            symbol_buckets: [[0.0; SHADOW_RING_SLOTS]; EXPECTED_SYMBOL_COUNT],
             shadow_blocked_until_ms: 0,
             long_events_recorded: 0,
             ignored_non_long_events: 0,
@@ -143,14 +149,14 @@ impl DualLiqShadowTracker {
             return;
         }
         let delta = target_sec.saturating_sub(prev);
-        if delta >= SHADOW_DUAL_LIQ_WINDOW_SECS as i64 {
+        if delta >= SHADOW_RING_SLOTS as i64 {
             self.market_buckets.fill(0.0);
             for sym_row in &mut self.symbol_buckets {
                 sym_row.fill(0.0);
             }
         } else {
             for step in 1..=delta {
-                let slot = (prev + step).rem_euclid(SHADOW_DUAL_LIQ_WINDOW_SECS as i64) as usize;
+                let slot = (prev.wrapping_add(step) & SHADOW_RING_MASK) as usize;
                 self.market_buckets[slot] = 0.0;
                 for sym_row in &mut self.symbol_buckets {
                     sym_row[slot] = 0.0;
@@ -184,7 +190,7 @@ impl DualLiqShadowTracker {
         if let Some(latest) = self.latest_sec {
             if sec > latest {
                 self.advance_to_sec(sec);
-            } else if latest.saturating_sub(sec) >= SHADOW_DUAL_LIQ_WINDOW_SECS as i64 {
+            } else if latest.saturating_sub(sec) >= SHADOW_RING_SLOTS as i64 {
                 self.ignored_stale_events = self.ignored_stale_events.saturating_add(1);
                 return false;
             }
@@ -192,7 +198,7 @@ impl DualLiqShadowTracker {
             self.latest_sec = Some(sec);
         }
 
-        let slot = sec.rem_euclid(SHADOW_DUAL_LIQ_WINDOW_SECS as i64) as usize;
+        let slot = (sec & SHADOW_RING_MASK) as usize;
         self.market_buckets[slot] += notional_usd;
         if let Some(idx) = sym_idx {
             if idx < EXPECTED_SYMBOL_COUNT {
@@ -203,15 +209,20 @@ impl DualLiqShadowTracker {
         true
     }
 
+    /// Returns inclusive second bounds `[lo, hi]` strictly covering completed seconds
+    /// `< cutoff_ms` (half-open `[cutoff_sec - 60, cutoff_sec)` for whole-second boundaries).
+    ///
+    /// Using `(cutoff_ms - 1).div_euclid(1_000)` guarantees strict point-in-time isolation:
+    /// any post-close liquidation with `ts_ms >= bar_close_ms` (including same-second events
+    /// like `bar_close_ms + 500`) lands in `sec >= cutoff_sec` and is excluded from the window.
     #[inline]
-    fn active_sec_bounds(&self, now_ms: i64) -> Option<(i64, i64)> {
+    fn active_sec_bounds(&self, cutoff_ms: i64) -> Option<(i64, i64)> {
         let latest = self.latest_sec?;
-        let now_sec = now_ms.div_euclid(1_000);
+        let end_sec = cutoff_ms.saturating_sub(1).div_euclid(1_000);
         let win_span = (SHADOW_DUAL_LIQ_WINDOW_SECS as i64) - 1;
-        let lo = latest
-            .saturating_sub(win_span)
-            .max(now_sec.saturating_sub(win_span));
-        let hi = latest.min(now_sec);
+        let ring_oldest = latest.saturating_sub((SHADOW_RING_SLOTS as i64) - 1);
+        let lo = ring_oldest.max(end_sec.saturating_sub(win_span));
+        let hi = latest.min(end_sec);
         if lo <= hi {
             Some((lo, hi))
         } else {
@@ -219,7 +230,7 @@ impl DualLiqShadowTracker {
         }
     }
 
-    /// Exact trailing 60-second long-liquidation USD for one symbol at `now_ms`.
+    /// Exact trailing 60-second long-liquidation USD for one symbol strictly prior to `now_ms`.
     pub fn symbol_long_liq_60s_usd(&self, sym_idx: usize, now_ms: i64) -> f64 {
         if sym_idx >= EXPECTED_SYMBOL_COUNT {
             return 0.0;
@@ -230,7 +241,7 @@ impl DualLiqShadowTracker {
         let row = &self.symbol_buckets[sym_idx];
         let mut sum = 0.0;
         for sec in lo..=hi {
-            let slot = sec.rem_euclid(SHADOW_DUAL_LIQ_WINDOW_SECS as i64) as usize;
+            let slot = (sec & SHADOW_RING_MASK) as usize;
             sum += row[slot];
         }
         sum
@@ -242,7 +253,7 @@ impl DualLiqShadowTracker {
         self.symbol_long_liq_60s_usd(sym_idx, now_ms) >= self.config.symbol_60s_threshold_usd
     }
 
-    /// Non-mutating point-in-time shadow snapshot evaluated at `now_ms`.
+    /// Non-mutating point-in-time shadow snapshot evaluated strictly on seconds `< now_ms`.
     pub fn snapshot(&self, now_ms: i64) -> DualLiqShadowSnapshot {
         let mut market_sum = 0.0;
         let mut max_sym_usd = 0.0;
@@ -251,13 +262,13 @@ impl DualLiqShadowTracker {
 
         if let Some((lo, hi)) = self.active_sec_bounds(now_ms) {
             for sec in lo..=hi {
-                let slot = sec.rem_euclid(SHADOW_DUAL_LIQ_WINDOW_SECS as i64) as usize;
+                let slot = (sec & SHADOW_RING_MASK) as usize;
                 market_sum += self.market_buckets[slot];
             }
             for (sym_idx, row) in self.symbol_buckets.iter().enumerate() {
                 let mut sym_sum = 0.0;
                 for sec in lo..=hi {
-                    let slot = sec.rem_euclid(SHADOW_DUAL_LIQ_WINDOW_SECS as i64) as usize;
+                    let slot = (sec & SHADOW_RING_MASK) as usize;
                     sym_sum += row[slot];
                 }
                 if sym_sum > max_sym_usd {
@@ -282,7 +293,7 @@ impl DualLiqShadowTracker {
             suppressed_symbol_count: suppressed_count,
             shadow_blocked_until_ms: self.shadow_blocked_until_ms,
             shadow_would_block,
-            native_cb_triggered: false,
+            native_cb_active: false,
             shadow_led_native_cb: false,
             long_events_recorded: self.long_events_recorded,
             ignored_non_long_events: self.ignored_non_long_events,
@@ -292,12 +303,17 @@ impl DualLiqShadowTracker {
         }
     }
 
-    /// Evaluate the shadow observer on minute close and update shadow-only cooldown & lead counters.
+    /// Evaluate the shadow observer on minute close (`bar_close_ms`) strictly over completed
+    /// seconds `< bar_close_ms` and update shadow-only cooldown & lead counters.
+    ///
+    /// `native_cb_active` must reflect the effective native 4-way circuit breaker state
+    /// (both a fresh trigger at `bar_close_ms` and any active native CB cooldown window)
+    /// so post-CB liquidation spikes are never miscounted as shadow leads.
     pub fn evaluate_minute_close(
         &mut self,
         bar_close_ms: i64,
         cb_cooldown_ms: i64,
-        native_cb_triggered: bool,
+        native_cb_active: bool,
     ) -> DualLiqShadowSnapshot {
         let mut snap = self.snapshot(bar_close_ms);
         if snap.cond_dual_liq_60s {
@@ -309,8 +325,8 @@ impl DualLiqShadowTracker {
         snap.shadow_blocked_until_ms = self.shadow_blocked_until_ms;
         snap.shadow_would_block =
             snap.cond_dual_liq_60s || bar_close_ms < self.shadow_blocked_until_ms;
-        snap.native_cb_triggered = native_cb_triggered;
-        snap.shadow_led_native_cb = snap.cond_dual_liq_60s && !native_cb_triggered;
+        snap.native_cb_active = native_cb_active;
+        snap.shadow_led_native_cb = snap.cond_dual_liq_60s && !native_cb_active;
         if snap.shadow_led_native_cb {
             self.shadow_lead_count = self.shadow_lead_count.saturating_add(1);
         }
@@ -420,23 +436,27 @@ mod tests {
         assert!(tracker.symbol_would_suppress(1, base_ms + 40_000));
         assert!(!tracker.symbol_would_suppress(2, base_ms + 40_000));
 
-        // First event expires strictly after 60s (`base_ms + 60_000`), leaving 1.30M.
-        let snap_after_expiry = tracker.snapshot(base_ms + 60_000);
+        // At exact minute close (`base_ms + 60_000`, window `[base_sec..=base_sec+59]`),
+        // the `base_ms` event is still in window; one second later (`base_ms + 61_000`) it expires.
+        let snap_at_close = tracker.snapshot(base_ms + 60_000);
+        assert!((snap_at_close.market_long_liq_60s_usd - 3_400_000.0).abs() < 1e-6);
+
+        let snap_after_expiry = tracker.snapshot(base_ms + 61_000);
         assert!((snap_after_expiry.market_long_liq_60s_usd - 1_300_000.0).abs() < 1e-6);
         assert!(!snap_after_expiry.cond_dual_liq_60s);
-        assert!(!tracker.symbol_would_suppress(0, base_ms + 60_000));
-        assert!(tracker.symbol_would_suppress(1, base_ms + 60_000));
+        assert!(!tracker.symbol_would_suppress(0, base_ms + 61_000));
+        assert!(tracker.symbol_would_suppress(1, base_ms + 61_000));
 
-        // Stale event >= 60s behind latest_sec is ignored.
+        // Stale event >= 64s behind latest_sec is ignored.
         assert!(!tracker.record_liquidation(
             Some(2),
             LiquidationVenue::BinanceUsdm,
             RawLiquidationSide::Sell,
             500_000.0,
-            base_ms - 60_000
+            base_ms - 65_000
         ));
 
-        // Large forward jump (>60s) clears all stale buckets.
+        // Large forward jump (>64s) clears all stale buckets.
         assert!(tracker.record_liquidation(
             Some(3),
             LiquidationVenue::BybitLinear,
@@ -444,12 +464,77 @@ mod tests {
             120_000.0,
             base_ms + 500_000
         ));
-        let snap_jumped = tracker.snapshot(base_ms + 500_000);
+        let snap_jumped = tracker.snapshot(base_ms + 501_000);
         assert!((snap_jumped.market_long_liq_60s_usd - 120_000.0).abs() < 1e-6);
         assert_eq!(snap_jumped.long_events_recorded, 4);
         assert_eq!(snap_jumped.ignored_non_long_events, 2);
         assert_eq!(snap_jumped.ignored_stale_events, 1);
         assert_eq!(snap_jumped.ignored_invalid_events, 3);
+    }
+
+    #[test]
+    fn minute_close_excludes_post_close_same_second_and_grace_window_events() {
+        let mut tracker = DualLiqShadowTracker::default();
+        let bar_close_ms = 1_765_152_060_000_i64;
+        let cooldown_ms = 3_600_000_i64;
+
+        // Event right at start of the closing minute (`bar_close_ms - 60_000`, sec = close_sec - 60).
+        assert!(tracker.record_liquidation(
+            Some(0),
+            LiquidationVenue::BinanceUsdm,
+            RawLiquidationSide::Sell,
+            1_000_000.0,
+            bar_close_ms - 60_000
+        ));
+        // Event at the very last millisecond inside the closing minute (`bar_close_ms - 1`).
+        assert!(tracker.record_liquidation(
+            Some(1),
+            LiquidationVenue::BybitLinear,
+            RawLiquidationSide::Buy,
+            500_000.0,
+            bar_close_ms - 1
+        ));
+        // Post-close events arrive BEFORE the late minute bar commits (within 1.5s grace window):
+        // - exact boundary `bar_close_ms`
+        // - same-second post-close `bar_close_ms + 500`
+        // - next-second grace-window `bar_close_ms + 1_400`
+        assert!(tracker.record_liquidation(
+            Some(0),
+            LiquidationVenue::BinanceUsdm,
+            RawLiquidationSide::Sell,
+            3_500_000.0,
+            bar_close_ms
+        ));
+        assert!(tracker.record_liquidation(
+            Some(0),
+            LiquidationVenue::BinanceUsdm,
+            RawLiquidationSide::Sell,
+            3_500_000.0,
+            bar_close_ms + 500
+        ));
+        assert!(tracker.record_liquidation(
+            Some(0),
+            LiquidationVenue::BybitLinear,
+            RawLiquidationSide::Buy,
+            3_500_000.0,
+            bar_close_ms + 1_400
+        ));
+
+        // Minute-close evaluation at `bar_close_ms` MUST see ONLY the $1.5M pre-close events
+        // (preserving sec = close_sec - 60 and strictly excluding all >= bar_close_ms events).
+        let snap = tracker.evaluate_minute_close(bar_close_ms, cooldown_ms, false);
+        assert!((snap.market_long_liq_60s_usd - 1_500_000.0).abs() < 1e-6);
+        assert!(!snap.cond_dual_liq_60s);
+        assert!(!snap.shadow_would_block);
+        assert!(!snap.shadow_led_native_cb);
+        assert_eq!(snap.shadow_lead_count, 0);
+
+        // Next minute close (`bar_close_ms + 60_000`) cleanly captures the $10.5M events from [bar_close_ms, bar_close_ms + 60_000).
+        let next_snap = tracker.evaluate_minute_close(bar_close_ms + 60_000, cooldown_ms, false);
+        assert!((next_snap.market_long_liq_60s_usd - 10_500_000.0).abs() < 1e-6);
+        assert!(next_snap.cond_dual_liq_60s);
+        assert!(next_snap.shadow_led_native_cb);
+        assert_eq!(next_snap.shadow_lead_count, 1);
     }
 
     #[test]
@@ -466,23 +551,39 @@ mod tests {
             bar_close_ms - 10_000
         ));
 
-        // Fires while native 4-way CB has not yet tripped -> records shadow lead.
-        let s1 = tracker.evaluate_minute_close(bar_close_ms, cooldown_ms, false);
+        // If native CB is already active (fresh or in cooldown), shadow MUST NOT claim lead.
+        let s_during_native = tracker.evaluate_minute_close(bar_close_ms, cooldown_ms, true);
+        assert!(s_during_native.cond_dual_liq_60s);
+        assert!(s_during_native.native_cb_active);
+        assert!(!s_during_native.shadow_led_native_cb);
+        assert_eq!(s_during_native.shadow_lead_count, 0);
+
+        // Fresh cascade later when native CB is inactive -> records shadow lead.
+        let later_close_ms = bar_close_ms + cooldown_ms + 60_000;
+        assert!(tracker.record_liquidation(
+            Some(0),
+            LiquidationVenue::BinanceUsdm,
+            RawLiquidationSide::Sell,
+            3_420_000.0,
+            later_close_ms - 10_000
+        ));
+        let s1 = tracker.evaluate_minute_close(later_close_ms, cooldown_ms, false);
         assert!(s1.cond_dual_liq_60s);
         assert!(s1.shadow_would_block);
+        assert!(!s1.native_cb_active);
         assert!(s1.shadow_led_native_cb);
         assert_eq!(s1.shadow_lead_count, 1);
-        assert_eq!(s1.shadow_blocked_until_ms, bar_close_ms + cooldown_ms);
+        assert_eq!(s1.shadow_blocked_until_ms, later_close_ms + cooldown_ms);
 
         // 20 minutes later, rolling 60s liquidations are $0, yet shadow cooldown remains active.
-        let s2 = tracker.evaluate_minute_close(bar_close_ms + 1_200_000, cooldown_ms, false);
+        let s2 = tracker.evaluate_minute_close(later_close_ms + 1_200_000, cooldown_ms, false);
         assert!(!s2.cond_dual_liq_60s);
         assert!(s2.shadow_would_block);
         assert!(!s2.shadow_led_native_cb);
         assert_eq!(s2.shadow_lead_count, 1);
 
         // After 60-minute cooldown expires, shadow_would_block clears.
-        let s3 = tracker.evaluate_minute_close(bar_close_ms + cooldown_ms, cooldown_ms, false);
+        let s3 = tracker.evaluate_minute_close(later_close_ms + cooldown_ms, cooldown_ms, false);
         assert!(!s3.shadow_would_block);
     }
 }

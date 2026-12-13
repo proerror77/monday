@@ -447,12 +447,6 @@ impl GbdtWickCore {
         };
 
         self.last_cb_snapshot = Some(cb_snap);
-        let shadow_snap = self.dual_liq_shadow.evaluate_minute_close(
-            bar_close_ms,
-            self.config.cb_cooldown_ms,
-            cb_snap.triggered,
-        );
-        self.last_shadow_dual_liq = Some(shadow_snap);
         if cb_snap.triggered {
             let next_until = bar_close_ms + self.config.cb_cooldown_ms;
             if next_until > self.cb_blocked_until_ms {
@@ -460,6 +454,15 @@ impl GbdtWickCore {
                 self.state_dirty = true;
             }
         }
+        let native_cb_active = cb_snap.triggered
+            || bar_close_ms < self.cb_blocked_until_ms
+            || now_ms < self.cb_blocked_until_ms;
+        let shadow_snap = self.dual_liq_shadow.evaluate_minute_close(
+            bar_close_ms,
+            self.config.cb_cooldown_ms,
+            native_cb_active,
+        );
+        self.last_shadow_dual_liq = Some(shadow_snap);
 
         if self.daily_kill_halted || self.emergency_max_dd_halted {
             self.cancel_all_armed_bids(CancelReason::RiskHalt, &mut actions);
@@ -2810,7 +2813,7 @@ mod tests {
         assert!((snap.market_long_liq_60s_usd - 50_000_000.0).abs() < 1e-6);
         assert!(snap.cond_dual_liq_60s);
         assert!(snap.shadow_would_block);
-        assert!(!snap.native_cb_triggered);
+        assert!(!snap.native_cb_active);
         assert!(snap.shadow_led_native_cb);
         assert_eq!(snap.suppressed_symbol_count, 2);
         assert_eq!(snap.shadow_lead_count, 1);
@@ -2818,5 +2821,40 @@ mod tests {
         assert!(shadowed.shadow_symbol_would_suppress(0, t0));
         assert!(shadowed.shadow_symbol_would_suppress(1, t0));
         assert!(!shadowed.shadow_symbol_would_suppress(2, t0));
+    }
+
+    #[test]
+    fn dual_liq_shadow_does_not_claim_lead_during_existing_native_cb_cooldown() {
+        let t0 = 1_765_152_000_000;
+        let cfg = GbdtWickConfig::strategy_b_v2_default(test_precisions(), 1000.0);
+        let mut persisted = StrategyBV2PersistedState::initial(
+            test_ensemble(2.0).model_sha256(),
+            test_ensemble(2.0).rolling_seed_scores(),
+            t0,
+            1000.0,
+        )
+        .expect("persisted");
+        // Native CB already active from a prior minute (cooldown expires 59m in the future).
+        persisted.cb_blocked_until_ms = t0 + 3_540_000;
+        let mut core =
+            GbdtWickCore::new(cfg, test_ensemble(2.0), t0, Some(persisted)).expect("core");
+        warm_up_core(&mut core, t0);
+
+        assert!(core.on_liquidation_event(
+            Some(0),
+            LiquidationVenue::BinanceUsdm,
+            RawLiquidationSide::Sell,
+            5_000_000.0,
+            t0 - 5_000
+        ));
+        let actions = core.on_minute_close(t0, t0 + 100).expect("minute close");
+        assert!(actions.is_empty());
+        let cb = core.last_cb_snapshot().expect("cb");
+        assert!(!cb.triggered);
+        let snap = core.last_shadow_dual_liq_snapshot().expect("shadow");
+        assert!(snap.cond_dual_liq_60s);
+        assert!(snap.native_cb_active);
+        assert!(!snap.shadow_led_native_cb);
+        assert_eq!(snap.shadow_lead_count, 0);
     }
 }

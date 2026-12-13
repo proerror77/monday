@@ -892,7 +892,7 @@ impl GbdtWickStrategy {
                                                         market_long_liq_60s_usd = shadow.market_long_liq_60s_usd,
                                                         max_symbol_long_liq_60s_usd = shadow.max_symbol_long_liq_60s_usd,
                                                         suppressed_symbol_count = shadow.suppressed_symbol_count,
-                                                        native_cb_triggered = shadow.native_cb_triggered,
+                                                        native_cb_active = shadow.native_cb_active,
                                                         shadow_led_native_cb = shadow.shadow_led_native_cb,
                                                         shadow_lead_count = shadow.shadow_lead_count,
                                                         "shadow dual-venue long-liquidation CB condition active (observational only; zero order impact)"
