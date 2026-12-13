@@ -17,16 +17,12 @@ use crate::types::{
 };
 use alloy_primitives::{Address, Bytes, B256};
 use async_trait::async_trait;
-use futures_util::{SinkExt, StreamExt};
 use reqwest::redirect::Policy;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::sync::mpsc;
-use tokio_tungstenite::tungstenite::Message;
-use tracing::warn;
 
 /// Default RPC HTTP request timeout (10 seconds).
 pub const DEFAULT_RPC_TIMEOUT_MS: u64 = 10_000;
@@ -171,7 +167,7 @@ impl HttpEvmRpcClient {
         &self.config
     }
 
-    fn next_request_id(&self) -> u64 {
+    pub(crate) fn next_request_id(&self) -> u64 {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
@@ -201,61 +197,6 @@ impl HttpEvmRpcClient {
             .await
             .map_err(|err| EvmFeedError::RpcProtocol(format!("{method} JSON parse: {err}")))?;
         extract_rpc_result(envelope, id, method)
-    }
-
-    /// Subscribes to standard Ethereum `eth_subscribe("newHeads")` over WebSocket and
-    /// streams parsed [`EvmBlockHeader`] values into the returned bounded channel.
-    pub async fn subscribe_new_heads(
-        &self,
-        channel_capacity: usize,
-    ) -> Result<(mpsc::Receiver<EvmBlockHeader>, tokio::task::JoinHandle<()>), EvmFeedError> {
-        let ws_url = self.config.ws_url.as_deref().ok_or_else(|| {
-            EvmFeedError::InvalidConfig("ws_url is required for newHeads subscription".to_string())
-        })?;
-        let (mut ws_stream, _) = tokio_tungstenite::connect_async(ws_url)
-            .await
-            .map_err(|err| EvmFeedError::RpcTransport(format!("WS connect failed: {err}")))?;
-        let sub_id = self.next_request_id();
-        let subscribe_msg = json!({
-            "jsonrpc": "2.0",
-            "id": sub_id,
-            "method": "eth_subscribe",
-            "params": ["newHeads"],
-        })
-        .to_string();
-        ws_stream
-            .send(Message::Text(subscribe_msg.into()))
-            .await
-            .map_err(|err| {
-                EvmFeedError::RpcTransport(format!("WS subscribe send failed: {err}"))
-            })?;
-
-        let (tx, rx) = mpsc::channel(channel_capacity.max(1));
-        let handle = tokio::spawn(async move {
-            while let Some(frame) = ws_stream.next().await {
-                let Ok(msg) = frame else {
-                    warn!("EVM newHeads WS stream error; closing");
-                    break;
-                };
-                match msg {
-                    Message::Text(text) => {
-                        if let Ok(Some(header)) = parse_ws_new_head_frame(text.as_str()) {
-                            if tx.send(header).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                    Message::Ping(payload) => {
-                        if ws_stream.send(Message::Pong(payload)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Message::Close(_) => break,
-                    _ => {}
-                }
-            }
-        });
-        Ok((rx, handle))
     }
 }
 
@@ -459,10 +400,31 @@ impl EvmRpcTransport for HttpEvmRpcClient {
             .json()
             .await
             .map_err(|err| EvmFeedError::RpcProtocol(format!("batch RPC JSON parse: {err}")))?;
+        if envelopes.len() != queries.len() {
+            return Err(EvmFeedError::RpcProtocol(format!(
+                "batch RPC response count mismatch: expected {}, got {}",
+                queries.len(),
+                envelopes.len()
+            )));
+        }
+        let expected_ids: HashSet<u64> = ids.iter().copied().collect();
         let mut by_id: HashMap<u64, JsonRpcResponse> = HashMap::with_capacity(envelopes.len());
         for env in envelopes {
-            if let Some(id) = env.id.as_u64() {
-                by_id.insert(id, env);
+            let id = env.id.as_u64().ok_or_else(|| {
+                EvmFeedError::RpcProtocol(format!(
+                    "batch RPC response has invalid non-u64 id: {}",
+                    env.id
+                ))
+            })?;
+            if !expected_ids.contains(&id) {
+                return Err(EvmFeedError::RpcProtocol(format!(
+                    "batch RPC response returned unexpected id {id}"
+                )));
+            }
+            if by_id.insert(id, env).is_some() {
+                return Err(EvmFeedError::RpcProtocol(format!(
+                    "batch RPC duplicate response id {id}"
+                )));
             }
         }
         let mut results = Vec::with_capacity(queries.len());

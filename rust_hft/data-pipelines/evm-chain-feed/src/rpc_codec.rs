@@ -7,11 +7,18 @@ use alloy_primitives::{Address, Bloom, Bytes, B256};
 use serde::Deserialize;
 use serde_json::Value;
 
+fn deserialize_present_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Deserialize)]
 pub(crate) struct JsonRpcResponse {
     #[serde(default)]
     pub(crate) id: Value,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_present_value")]
     pub(crate) result: Option<Value>,
     #[serde(default)]
     pub(crate) error: Option<JsonRpcError>,
@@ -47,15 +54,71 @@ pub(crate) fn extract_rpc_result(
 
 /// Parses a standard JSON-RPC `eth_subscription` `newHeads` WebSocket text frame.
 pub fn parse_ws_new_head_frame(raw: &str) -> Result<Option<EvmBlockHeader>, EvmFeedError> {
+    parse_ws_subscription_frame(raw, None)
+}
+
+/// Parses an `eth_subscription` `newHeads` frame, enforcing subscription ID match when supplied
+/// and surfacing malformed `eth_subscription` payloads as errors rather than discarding them.
+pub(crate) fn parse_ws_subscription_frame(
+    raw: &str,
+    expected_subscription: Option<&str>,
+) -> Result<Option<EvmBlockHeader>, EvmFeedError> {
     let val: Value = serde_json::from_str(raw)
         .map_err(|err| EvmFeedError::RpcProtocol(format!("WS JSON parse: {err}")))?;
     if val.get("method").and_then(Value::as_str) != Some("eth_subscription") {
         return Ok(None);
     }
-    let Some(result) = val.get("params").and_then(|params| params.get("result")) else {
-        return Ok(None);
-    };
+    let params = val
+        .get("params")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            EvmFeedError::RpcProtocol("WS eth_subscription missing params object".into())
+        })?;
+    if let Some(expected_sub) = expected_subscription {
+        let actual_sub = params
+            .get("subscription")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                EvmFeedError::RpcProtocol("WS eth_subscription missing subscription id".into())
+            })?;
+        if actual_sub != expected_sub {
+            return Ok(None);
+        }
+    }
+    let result = params.get("result").ok_or_else(|| {
+        EvmFeedError::RpcProtocol("WS eth_subscription missing params.result".into())
+    })?;
     parse_block_header_value(result).map(Some)
+}
+
+/// Parses the initial JSON-RPC response acknowledging `eth_subscribe("newHeads")`.
+/// Returns `Ok(None)` for unrelated non-matching notifications while waiting for the ack,
+/// `Ok(Some(subscription_id))` on valid subscription ack, and `Err(...)` on RPC error or
+/// malformed response matching `expected_id`.
+pub(crate) fn parse_ws_subscribe_ack(
+    raw: &str,
+    expected_id: u64,
+) -> Result<Option<String>, EvmFeedError> {
+    let val: Value = serde_json::from_str(raw)
+        .map_err(|err| EvmFeedError::RpcProtocol(format!("WS subscribe ack JSON parse: {err}")))?;
+    if val.get("method").is_some() && val.get("id").is_none() {
+        return Ok(None);
+    }
+    let envelope: JsonRpcResponse = serde_json::from_value(val)
+        .map_err(|err| EvmFeedError::RpcProtocol(format!("WS subscribe ack envelope: {err}")))?;
+    if envelope.id.as_u64() != Some(expected_id) {
+        return Ok(None);
+    }
+    let result = extract_rpc_result(envelope, expected_id, "eth_subscribe")?;
+    let sub_id = result
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            EvmFeedError::RpcProtocol(
+                "eth_subscribe response expected non-empty subscription id string".into(),
+            )
+        })?;
+    Ok(Some(sub_id.to_string()))
 }
 
 pub(crate) fn parse_block_header_value(val: &Value) -> Result<EvmBlockHeader, EvmFeedError> {
@@ -64,12 +127,36 @@ pub(crate) fn parse_block_header_value(val: &Value) -> Result<EvmBlockHeader, Ev
     let parent_hash = parse_b256_str(require_str(val, "parentHash")?, "block.parentHash")?;
     let timestamp = parse_hex_u64(require_str(val, "timestamp")?)?;
     let logs_bloom = parse_bloom_str(require_str(val, "logsBloom")?)?;
+    let transactions = match val.get("transactions") {
+        None => None,
+        Some(raw_txs) => {
+            let arr = raw_txs.as_array().ok_or_else(|| {
+                EvmFeedError::RpcProtocol("block.transactions expected array".into())
+            })?;
+            let mut hashes = Vec::with_capacity(arr.len());
+            for entry in arr {
+                let hash_str = if let Some(raw) = entry.as_str() {
+                    raw
+                } else if let Some(raw) = entry.get("hash").and_then(Value::as_str) {
+                    raw
+                } else {
+                    return Err(EvmFeedError::RpcProtocol(
+                        "block.transactions entry must be tx hash string or object with hash"
+                            .into(),
+                    ));
+                };
+                hashes.push(parse_b256_str(hash_str, "block.transactions[]")?);
+            }
+            Some(hashes)
+        }
+    };
     Ok(EvmBlockHeader {
         number,
         hash,
         parent_hash,
         timestamp,
         logs_bloom,
+        transactions,
     })
 }
 

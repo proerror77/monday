@@ -9,9 +9,11 @@ use crate::profile::{BlockTag, ChainFinalityProfile};
 use crate::reorg::{ReorgCheckOutcome, ReorgRingBuffer, TrackedBlockEntry};
 use crate::rpc::EvmRpcTransport;
 use crate::types::{
-    combine_receipt_blooms, compute_receipts_log_digest, ChainFeedEvent, EvmBlockHeader,
-    EvmFeedError, EvmTransactionReceipt, OnchainFeedMetricsAtomic,
+    combine_receipt_blooms, compute_logs_bloom, compute_receipts_log_digest, ChainFeedEvent,
+    EvmBlockHeader, EvmFeedError, EvmTransactionReceipt, OnchainFeedMetricsAtomic,
 };
+use alloy_primitives::B256;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -60,9 +62,9 @@ impl<T: EvmRpcTransport> SpeculativeHeadProcessor<T> {
     /// 3. Emits `SpeculativeBlock` only when receipts and `logsBloom` verify cleanly.
     pub async fn process_new_head(
         &mut self,
-        header: EvmBlockHeader,
+        mut header: EvmBlockHeader,
     ) -> Result<Vec<ChainFeedEvent>, EvmFeedError> {
-        let Some(receipts) = self.fetch_bloom_verified_receipts(&header).await? else {
+        let Some(receipts) = self.fetch_bloom_verified_receipts(&mut header).await? else {
             self.metrics.record_bloom_retry_timeout();
             return Ok(vec![ChainFeedEvent::BloomVerificationTimeout {
                 chain_id: self.profile.chain_id,
@@ -116,6 +118,21 @@ impl<T: EvmRpcTransport> SpeculativeHeadProcessor<T> {
                     });
                 }
             }
+            ReorgCheckOutcome::HistoryEvicted {
+                canonical_hash,
+                old_tip_hash,
+                requires_resync,
+                ..
+            } => {
+                self.metrics.record_reorg_resync();
+                events.push(ChainFeedEvent::ReorgDetected {
+                    chain_id: self.profile.chain_id,
+                    common_ancestor_block: None,
+                    old_tip_hash,
+                    new_tip_hash: canonical_hash,
+                    requires_resync,
+                });
+            }
         }
         Ok(events)
     }
@@ -124,7 +141,7 @@ impl<T: EvmRpcTransport> SpeculativeHeadProcessor<T> {
     /// receipts and `logsBloom`, and cross-checks both block hash and log digest against
     /// speculative emissions in [`ReorgRingBuffer`].
     pub async fn verify_canonical_head(&mut self) -> Result<Vec<ChainFeedEvent>, EvmFeedError> {
-        let canonical_header = match self
+        let mut canonical_header = match self
             .transport
             .eth_get_block_by_number(self.profile.canonical_tag)
             .await
@@ -147,7 +164,7 @@ impl<T: EvmRpcTransport> SpeculativeHeadProcessor<T> {
         };
 
         let Some(receipts) = self
-            .fetch_bloom_verified_receipts(&canonical_header)
+            .fetch_bloom_verified_receipts(&mut canonical_header)
             .await?
         else {
             self.metrics.record_bloom_retry_timeout();
@@ -184,23 +201,60 @@ impl<T: EvmRpcTransport> SpeculativeHeadProcessor<T> {
                     requires_resync,
                 }])
             }
+            Err(ReorgCheckOutcome::HistoryEvicted {
+                canonical_hash,
+                old_tip_hash,
+                requires_resync,
+                ..
+            }) => {
+                self.metrics.record_reorg_resync();
+                Ok(vec![ChainFeedEvent::ReorgDetected {
+                    chain_id: self.profile.chain_id,
+                    common_ancestor_block: None,
+                    old_tip_hash,
+                    new_tip_hash: canonical_hash,
+                    requires_resync,
+                }])
+            }
             Err(_) => Ok(Vec::new()),
         }
     }
 
     async fn fetch_bloom_verified_receipts(
         &self,
-        header: &EvmBlockHeader,
+        header: &mut EvmBlockHeader,
     ) -> Result<Option<Vec<EvmTransactionReceipt>>, EvmFeedError> {
         let max_attempts = self.profile.bloom_retry_max_attempts.max(1);
         for attempt in 0..max_attempts {
-            match self.transport.eth_get_block_receipts(header.hash).await {
-                Ok(Some(receipts)) if receipts_match_header(header, &receipts) => {
-                    return Ok(Some(receipts));
+            if header.transactions.is_none() {
+                match self
+                    .transport
+                    .eth_get_block_by_number(BlockTag::Number(header.number))
+                    .await
+                {
+                    Ok(Some(fetched))
+                        if fetched.number == header.number
+                            && fetched.hash == header.hash
+                            && fetched.parent_hash == header.parent_hash
+                            && fetched.logs_bloom == header.logs_bloom
+                            && fetched.transactions.is_some() =>
+                    {
+                        header.transactions = fetched.transactions;
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.is_state_lag() => {}
+                    Err(err) => return Err(err),
                 }
-                Ok(_) => {}
-                Err(err) if err.is_state_lag() => {}
-                Err(err) => return Err(err),
+            }
+            if header.transactions.is_some() {
+                match self.transport.eth_get_block_receipts(header.hash).await {
+                    Ok(Some(receipts)) if receipts_match_header(header, &receipts) => {
+                        return Ok(Some(receipts));
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.is_state_lag() => {}
+                    Err(err) => return Err(err),
+                }
             }
             if attempt + 1 < max_attempts && self.profile.bloom_retry_interval_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(self.profile.bloom_retry_interval_ms))
@@ -211,13 +265,60 @@ impl<T: EvmRpcTransport> SpeculativeHeadProcessor<T> {
     }
 }
 
-/// Validates receipt hash/number binding and bitwise-OR `logsBloom` equality against `header`.
+/// Strictly validates receipt completeness, transaction hash/index binding, per-log integrity,
+/// per-receipt log-to-bloom recomputation, and bitwise-OR `logsBloom` equality against `header`.
 pub fn receipts_match_header(header: &EvmBlockHeader, receipts: &[EvmTransactionReceipt]) -> bool {
-    if !receipts
-        .iter()
-        .all(|receipt| receipt.block_hash == header.hash && receipt.block_number == header.number)
-    {
+    if let Some(expected_txs) = header.transactions.as_deref() {
+        if receipts.len() != expected_txs.len() {
+            return false;
+        }
+    }
+
+    let mut seen_indices = vec![false; receipts.len()];
+    let mut seen_tx_hashes: HashSet<B256> = HashSet::with_capacity(receipts.len());
+    let mut seen_log_indices: HashSet<u64> = HashSet::new();
+
+    for receipt in receipts {
+        if receipt.block_hash != header.hash || receipt.block_number != header.number {
+            return false;
+        }
+        let Ok(tx_idx) = usize::try_from(receipt.transaction_index) else {
+            return false;
+        };
+        if tx_idx >= receipts.len() || seen_indices[tx_idx] {
+            return false;
+        }
+        seen_indices[tx_idx] = true;
+
+        if !seen_tx_hashes.insert(receipt.transaction_hash) {
+            return false;
+        }
+        if let Some(expected_txs) = header.transactions.as_deref() {
+            if expected_txs[tx_idx] != receipt.transaction_hash {
+                return false;
+            }
+        }
+
+        for log in &receipt.logs {
+            if log.removed
+                || log.block_hash != header.hash
+                || log.block_number != header.number
+                || log.transaction_hash != receipt.transaction_hash
+                || log.transaction_index != receipt.transaction_index
+                || !seen_log_indices.insert(log.log_index)
+            {
+                return false;
+            }
+        }
+
+        if compute_logs_bloom(&receipt.logs) != receipt.logs_bloom {
+            return false;
+        }
+    }
+
+    if !seen_indices.into_iter().all(|seen| seen) {
         return false;
     }
+
     combine_receipt_blooms(receipts) == header.logs_bloom
 }

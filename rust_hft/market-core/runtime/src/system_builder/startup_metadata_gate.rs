@@ -6,19 +6,17 @@
 
 pub use super::startup_precision_provider::validate_precision_for_canonical_book;
 use super::startup_precision_provider::{
-    build_ledger_instrument, finite_positive_f64_to_decimal, verify_precision_match,
-    BundlePrecisionExpectation, LabeledPrecision, LiveExchangeInfoPrecisionProvider,
-    StartupPrecisionProvider,
+    build_ledger_instrument, catalog_precision_for, find_venue_rest_url,
+    finite_positive_f64_to_decimal, verify_precision_match, BundlePrecisionExpectation,
+    LabeledPrecision, LiveExchangeInfoPrecisionProvider, StartupPrecisionProvider,
 };
 use super::venue_validation::{
     requires_authoritative_balance_reconciliation, venue_config_to_execution_venue_id,
-    venue_config_to_market_venue_id,
 };
-use super::{RuntimeStrategyConfig, StrategyParams, SystemConfig, SystemRuntime, VenueConfig};
+use super::{RuntimeStrategyConfig, StrategyParams, SystemConfig, SystemRuntime};
 use account_ledger::LedgerInstrument;
 use hft_core::{HftError, HftResult, InstrumentPrecision, Symbol, TimeInForce, VenueId};
 use ports::VenueExecutionCapabilities;
-use shared_instrument::{InstrumentCatalog, InstrumentId, InstrumentMeta};
 use std::collections::{BTreeMap, BTreeSet};
 use tracing::info;
 
@@ -99,13 +97,14 @@ pub fn validate_strategy_execution_capabilities(
     Ok(())
 }
 
-/// Derives baseline `StrategyExecutionRequirements` from configured runtime strategies.
+/// Derives baseline `StrategyExecutionRequirements` from configured runtime strategies,
+/// resolving per-instance routing (`name:symbol` for Formula/FrozenModel, `name` otherwise)
+/// across `StrategyMap`, `SameVenue`, `RoundRobin`, and strategy-account bindings.
 pub fn derive_strategy_execution_requirements(
     config: &SystemConfig,
 ) -> HftResult<Vec<StrategyExecutionRequirements>> {
     let mut out = Vec::with_capacity(config.strategies.len());
     for strategy in &config.strategies {
-        let venue = resolve_strategy_venue(config, strategy)?;
         let (required_tifs, requires_cancel_by_client_id, max_client_order_id_len) =
             match &strategy.params {
                 StrategyParams::GbdtWick { .. } => {
@@ -134,27 +133,62 @@ pub fn derive_strategy_execution_requirements(
                     ..
                 } => (vec![TimeInForce::IOC], false, 36),
             };
-        out.push(StrategyExecutionRequirements {
-            strategy_name: strategy.name.clone(),
-            venue,
-            required_tifs,
-            requires_native_modify: false,
-            requires_batch_orders: false,
-            requires_cancel_all: true,
-            requires_cancel_by_client_id,
-            max_client_order_id_len,
-        });
+        for (instance_id, _) in strategy_instances(strategy) {
+            for venue in resolve_strategy_instance_venues(config, strategy, &instance_id)? {
+                out.push(StrategyExecutionRequirements {
+                    strategy_name: instance_id.clone(),
+                    venue,
+                    required_tifs: required_tifs.clone(),
+                    requires_native_modify: false,
+                    requires_batch_orders: false,
+                    requires_cancel_all: true,
+                    requires_cancel_by_client_id,
+                    max_client_order_id_len,
+                });
+            }
+        }
     }
     Ok(out)
 }
 
-fn resolve_strategy_venue(
+fn strategy_instances(strategy: &RuntimeStrategyConfig) -> Vec<(String, Vec<Symbol>)> {
+    match strategy.strategy_type {
+        super::StrategyType::Formula | super::StrategyType::FrozenModel
+            if !strategy.symbols.is_empty() =>
+        {
+            strategy
+                .symbols
+                .iter()
+                .map(|sym| {
+                    (
+                        format!("{}:{}", strategy.name, sym.as_str()),
+                        vec![sym.clone()],
+                    )
+                })
+                .collect()
+        }
+        _ => vec![(strategy.name.clone(), strategy.symbols.clone())],
+    }
+}
+
+fn parse_router_venue_id(raw: &str) -> HftResult<VenueId> {
+    VenueId::from_str(raw)
+        .or_else(|| VenueId::from_str(&raw.to_uppercase()))
+        .ok_or_else(|| {
+            HftError::Config(format!(
+                "startup metadata gate: unknown router venue '{raw}'"
+            ))
+        })
+}
+
+fn resolve_strategy_instance_venues(
     config: &SystemConfig,
     strategy: &RuntimeStrategyConfig,
-) -> HftResult<VenueId> {
+    instance_id: &str,
+) -> HftResult<Vec<VenueId>> {
     match &strategy.params {
-        StrategyParams::GbdtWick { target_venue, .. } => Ok(*target_venue),
-        StrategyParams::ProbabilityReversal { .. } => Ok(VenueId::POLYMARKET),
+        StrategyParams::GbdtWick { target_venue, .. } => Ok(vec![*target_venue]),
+        StrategyParams::ProbabilityReversal { .. } => Ok(vec![VenueId::POLYMARKET]),
         StrategyParams::Formula {
             execution_contract: Some(contract),
             ..
@@ -162,57 +196,62 @@ fn resolve_strategy_venue(
         | StrategyParams::FrozenModel {
             execution_contract: contract,
             ..
-        } => Ok(contract.venue),
+        } => Ok(vec![contract.venue]),
         StrategyParams::Formula {
             execution_contract: None,
             ..
         } => {
-            if let Some(ports::RouterConfig::StrategyMap {
-                strategy_venues, ..
-            }) = &config.router
+            if let Some(account) = config
+                .strategy_accounts
+                .get(instance_id)
+                .or_else(|| config.strategy_accounts.get(&strategy.name))
             {
-                if let Some(raw) = strategy_venues.get(&strategy.name) {
-                    if let Some(venue) = VenueId::from_str(&raw.to_uppercase()) {
-                        return Ok(venue);
-                    }
+                let matched: Vec<VenueId> = config
+                    .venues
+                    .iter()
+                    .filter(|v| v.account_id.as_deref() == Some(account.as_str()))
+                    .map(|v| venue_config_to_execution_venue_id(v).map_err(HftError::Config))
+                    .collect::<HftResult<_>>()?;
+                if !matched.is_empty() {
+                    return Ok(matched);
                 }
             }
-            if let Some(venue) = config.venues.first() {
-                return venue_config_to_execution_venue_id(venue).map_err(HftError::Config);
+            match &config.router {
+                Some(ports::RouterConfig::StrategyMap {
+                    strategy_venues,
+                    default_venue,
+                }) => {
+                    let target = strategy_venues
+                        .get(instance_id)
+                        .or_else(|| strategy_venues.get(&strategy.name))
+                        .unwrap_or(default_venue);
+                    Ok(vec![parse_router_venue_id(target)?])
+                }
+                Some(ports::RouterConfig::SameVenue { default_venue }) => {
+                    Ok(vec![parse_router_venue_id(default_venue)?])
+                }
+                Some(ports::RouterConfig::RoundRobin { venues }) => {
+                    if venues.is_empty() {
+                        return Err(HftError::Config(
+                            "startup metadata gate rejects empty RoundRobin router venues"
+                                .to_string(),
+                        ));
+                    }
+                    venues
+                        .iter()
+                        .map(|raw| parse_router_venue_id(raw))
+                        .collect()
+                }
+                None => {
+                    if let Some(venue) = config.venues.first() {
+                        return Ok(vec![
+                            venue_config_to_execution_venue_id(venue).map_err(HftError::Config)?
+                        ]);
+                    }
+                    Ok(vec![VenueId::MOCK])
+                }
             }
-            Ok(VenueId::MOCK)
         }
-    }
-}
-
-fn find_venue_rest_url(venues: &[VenueConfig], target: VenueId) -> Option<&str> {
-    venues.iter().find_map(|venue| {
-        let exec_venue = venue_config_to_execution_venue_id(venue).ok();
-        let market_venue = venue_config_to_market_venue_id(venue).ok();
-        if exec_venue == Some(target) || market_venue == Some(target) {
-            venue.rest.as_deref()
-        } else {
-            None
-        }
-    })
-}
-
-fn catalog_precision_for<'a>(
-    catalog: &'a InstrumentCatalog,
-    venue: VenueId,
-    symbol: &Symbol,
-) -> HftResult<Option<(InstrumentPrecision, &'a InstrumentMeta)>> {
-    let id = InstrumentId::new(format!("{}@{}", symbol.as_str(), venue.as_str()));
-    match catalog.instrument(&id) {
-        Ok(meta) => {
-            let prec = meta.precision().map_err(|error| {
-                HftError::Config(format!(
-                    "startup catalog InstrumentMeta {venue}:{symbol} invalid precision: {error}"
-                ))
-            })?;
-            Ok(Some((prec, meta)))
-        }
-        Err(_) => Ok(None),
     }
 }
 
@@ -224,6 +263,36 @@ struct CollectedStrategyBundles {
     all_targets: BTreeSet<TargetKey>,
 }
 
+fn insert_or_verify_bundle_expectation(
+    bundle_expectations: &mut BTreeMap<TargetKey, BundlePrecisionExpectation>,
+    rhs_label: &str,
+    exp: BundlePrecisionExpectation,
+) -> HftResult<TargetKey> {
+    let exp_prec = exp.to_instrument_precision()?;
+    validate_precision_for_canonical_book(exp.venue, &exp.symbol, &exp_prec)?;
+    let key = (exp.venue, exp.symbol.as_str().to_string());
+    if let Some(existing) = bundle_expectations.get(&key) {
+        let existing_prec = existing.to_instrument_precision()?;
+        verify_precision_match(
+            exp.venue,
+            &exp.symbol,
+            LabeledPrecision {
+                label: "strategy_bundle",
+                precision: &existing_prec,
+            },
+            LabeledPrecision {
+                label: rhs_label,
+                precision: &exp_prec,
+            },
+            existing.min_order_qty.is_some() && exp.min_order_qty.is_some(),
+            existing.min_notional.is_some() && exp.min_notional.is_some(),
+        )?;
+    } else {
+        bundle_expectations.insert(key.clone(), exp);
+    }
+    Ok(key)
+}
+
 fn collect_strategy_bundles(
     config: &SystemConfig,
     explicit: &[BundlePrecisionExpectation],
@@ -233,11 +302,14 @@ fn collect_strategy_bundles(
     let mut all_targets: BTreeSet<TargetKey> = BTreeSet::new();
 
     for strategy in &config.strategies {
-        let venue = resolve_strategy_venue(config, strategy)?;
-        for symbol in &strategy.symbols {
-            let key = (venue, symbol.as_str().to_string());
-            strategy_targets.insert(key.clone());
-            all_targets.insert(key);
+        for (instance_id, symbols) in strategy_instances(strategy) {
+            for venue in resolve_strategy_instance_venues(config, strategy, &instance_id)? {
+                for symbol in &symbols {
+                    let key = (venue, symbol.as_str().to_string());
+                    strategy_targets.insert(key.clone());
+                    all_targets.insert(key);
+                }
+            }
         }
         match &strategy.params {
             StrategyParams::GbdtWick {
@@ -249,7 +321,7 @@ fn collect_strategy_bundles(
                     let sym = Symbol::new(&p.symbol);
                     let exp = BundlePrecisionExpectation {
                         venue: *target_venue,
-                        symbol: sym.clone(),
+                        symbol: sym,
                         tick_size: finite_positive_f64_to_decimal(
                             "gbdt_wick.tick_size",
                             p.tick_size,
@@ -264,9 +336,11 @@ fn collect_strategy_bundles(
                             p.min_notional_value,
                         )?),
                     };
-                    let _ = exp.to_instrument_precision()?;
-                    let key = (*target_venue, sym.as_str().to_string());
-                    bundle_expectations.insert(key.clone(), exp);
+                    let key = insert_or_verify_bundle_expectation(
+                        &mut bundle_expectations,
+                        "strategy_bundle",
+                        exp,
+                    )?;
                     all_targets.insert(key);
                 }
             }
@@ -287,8 +361,12 @@ fn collect_strategy_bundles(
                         min_order_qty: Some(contract.venue_spec.min_qty.0),
                         min_notional: Some(contract.venue_spec.min_notional),
                     };
-                    let _ = exp.to_instrument_precision()?;
-                    bundle_expectations.insert((contract.venue, sym.as_str().to_string()), exp);
+                    let key = insert_or_verify_bundle_expectation(
+                        &mut bundle_expectations,
+                        "strategy_bundle",
+                        exp,
+                    )?;
+                    all_targets.insert(key);
                 }
             }
             _ => {}
@@ -296,28 +374,11 @@ fn collect_strategy_bundles(
     }
 
     for exp in explicit {
-        let exp_prec = exp.to_instrument_precision()?;
-        validate_precision_for_canonical_book(exp.venue, &exp.symbol, &exp_prec)?;
-        let key = (exp.venue, exp.symbol.as_str().to_string());
-        if let Some(existing) = bundle_expectations.get(&key) {
-            let existing_prec = existing.to_instrument_precision()?;
-            verify_precision_match(
-                exp.venue,
-                &exp.symbol,
-                LabeledPrecision {
-                    label: "strategy_bundle",
-                    precision: &existing_prec,
-                },
-                LabeledPrecision {
-                    label: "explicit_bundle",
-                    precision: &exp_prec,
-                },
-                existing.min_order_qty.is_some() && exp.min_order_qty.is_some(),
-                existing.min_notional.is_some() && exp.min_notional.is_some(),
-            )?;
-        } else {
-            bundle_expectations.insert(key.clone(), exp.clone());
-        }
+        let key = insert_or_verify_bundle_expectation(
+            &mut bundle_expectations,
+            "explicit_bundle",
+            exp.clone(),
+        )?;
         all_targets.insert(key);
     }
 

@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use crate::profile::BlockTag;
-use alloy_primitives::{keccak256, Address, Bloom, Bytes, B256};
+use alloy_primitives::{keccak256, Address, Bloom, BloomInput, Bytes, B256};
 use hft_governance_contracts::cold_telemetry::OnchainStateCheck;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -118,6 +118,9 @@ pub struct EvmBlockHeader {
     pub parent_hash: B256,
     pub timestamp: u64,
     pub logs_bloom: Bloom,
+    /// Ordered transaction hashes from `eth_getBlockByNumber(tag, false)`; `None` on raw WS `newHeads`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transactions: Option<Vec<B256>>,
 }
 
 /// Single EVM event log emitted by a transaction receipt or `eth_getLogs`.
@@ -343,14 +346,18 @@ impl OnchainFeedMetricsAtomic {
     }
 
     /// Captures a frozen `#/$defs/onchainStateCheck` snapshot for cold rollup emission.
+    ///
+    /// Loads `last_verified_block` (`Acquire`) before fault counters so any counter updates
+    /// preceding `record_verified_block` (`Release`) are observed consistently.
     pub fn snapshot(&self, chain_id: u64, venue: impl Into<String>) -> OnchainStateCheck {
+        let last_verified_block = self.last_verified_block();
         OnchainStateCheck {
             chain_id,
             venue: venue.into(),
             reorg_resync_count: self.reorg_resync_count(),
             window_drift_count: self.window_drift_count(),
             bloom_retry_timeouts: self.bloom_retry_timeouts(),
-            last_verified_block: self.last_verified_block(),
+            last_verified_block,
         }
     }
 }
@@ -368,13 +375,25 @@ pub fn parse_hex_u64(raw: &str) -> Result<u64, EvmFeedError> {
         .ok_or_else(|| {
             EvmFeedError::RpcProtocol(format!("expected 0x hex quantity, got '{raw}'"))
         })?;
-    if trimmed.is_empty() {
-        return Err(EvmFeedError::RpcProtocol(
-            "empty 0x hex quantity".to_string(),
-        ));
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(EvmFeedError::RpcProtocol(format!(
+            "invalid hex quantity '{raw}'"
+        )));
     }
     u64::from_str_radix(trimmed, 16)
         .map_err(|err| EvmFeedError::RpcProtocol(format!("invalid hex quantity '{raw}': {err}")))
+}
+
+/// Recomputes an Ethereum EIP-1 / yellow-paper `logsBloom` directly from `logs`.
+pub fn compute_logs_bloom(logs: &[EvmLog]) -> Bloom {
+    let mut bloom = Bloom::ZERO;
+    for log in logs {
+        bloom.accrue(BloomInput::Raw(log.address.as_slice()));
+        for topic in &log.topics {
+            bloom.accrue(BloomInput::Raw(topic.as_slice()));
+        }
+    }
+    bloom
 }
 
 /// Computes the exact bitwise-OR of all transaction receipt `logs_bloom` filters.

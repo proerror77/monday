@@ -6,6 +6,10 @@
 
 #![forbid(unsafe_code)]
 
+use super::venue_validation::{
+    venue_config_to_execution_venue_id, venue_config_to_market_venue_id,
+};
+use super::VenueConfig;
 use account_ledger::LedgerInstrument;
 use async_trait::async_trait;
 use hft_core::{
@@ -14,7 +18,7 @@ use hft_core::{
 };
 use rust_decimal::Decimal;
 use serde::Deserialize;
-use shared_instrument::InstrumentMeta;
+use shared_instrument::{InstrumentCatalog, InstrumentId, InstrumentMeta};
 use std::collections::BTreeMap;
 use std::str::FromStr;
 
@@ -256,7 +260,7 @@ pub fn parse_binance_spot_exchange_info_precisions(
     body: &str,
     symbols: &[Symbol],
 ) -> HftResult<Vec<(Symbol, InstrumentPrecision)>> {
-    let parsed: BinanceSpotExchangeInfoResponse = serde_yaml::from_str(body).map_err(|error| {
+    let parsed: BinanceSpotExchangeInfoResponse = serde_json::from_str(body).map_err(|error| {
         HftError::Serialization(format!("Binance Spot exchangeInfo parse: {error}"))
     })?;
     let entries = parsed.symbols.ok_or_else(|| {
@@ -502,6 +506,37 @@ pub(super) fn verify_precision_match(
         )));
     }
     Ok(())
+}
+
+pub(super) fn find_venue_rest_url(venues: &[VenueConfig], target: VenueId) -> Option<&str> {
+    venues.iter().find_map(|venue| {
+        let exec_venue = venue_config_to_execution_venue_id(venue).ok();
+        let market_venue = venue_config_to_market_venue_id(venue).ok();
+        if exec_venue == Some(target) || market_venue == Some(target) {
+            venue.rest.as_deref()
+        } else {
+            None
+        }
+    })
+}
+
+pub(super) fn catalog_precision_for<'a>(
+    catalog: &'a InstrumentCatalog,
+    venue: VenueId,
+    symbol: &Symbol,
+) -> HftResult<Option<(InstrumentPrecision, &'a InstrumentMeta)>> {
+    let id = InstrumentId::new(format!("{}@{}", symbol.as_str(), venue.as_str()));
+    match catalog.instrument(&id) {
+        Ok(meta) => {
+            let prec = meta.precision().map_err(|error| {
+                HftError::Config(format!(
+                    "startup catalog InstrumentMeta {venue}:{symbol} invalid precision: {error}"
+                ))
+            })?;
+            Ok(Some((prec, meta)))
+        }
+        Err(_) => Ok(None),
+    }
 }
 
 pub(super) fn build_ledger_instrument(

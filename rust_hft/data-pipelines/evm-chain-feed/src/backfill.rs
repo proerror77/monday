@@ -13,13 +13,18 @@ use crate::types::{
     compute_receipts_log_digest, EvmBlockHeader, EvmFeedError, EvmTransactionReceipt,
 };
 use alloy_primitives::B256;
-use hft_fs_safety::{ensure_real_directory, write_atomic_replace, WritePolicy};
+use hft_fs_safety::{
+    ensure_real_directory, read_bound_regular, sha256_bytes, write_atomic_noclobber, WritePolicy,
+};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// Default maximum blocks fetched and promoted per atomic backfill chunk.
 pub const DEFAULT_MAX_BACKFILL_CHUNK_BLOCKS: u64 = 64;
+
+/// Hard upper bound on a single atomic backfill chunk to prevent unbounded staging allocations.
+pub const MAX_BACKFILL_CHUNK_BLOCKS: u64 = 10_000;
 
 /// Single verified block inside a promoted [`BackfillBatch`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,9 +108,28 @@ impl AtomicFileBackfillSink {
         &self.output_dir
     }
 
-    /// Deterministic filename for one promoted block batch.
-    pub fn batch_filename(chain_id: u64, from_block: u64, to_block: u64) -> String {
-        format!("chain_{chain_id}_blocks_{from_block}_{to_block}.json")
+    /// Deterministic content-addressed filename for one promoted block batch.
+    pub fn batch_filename(
+        chain_id: u64,
+        from_block: u64,
+        to_block: u64,
+        sha256_prefix: &str,
+    ) -> String {
+        format!("chain_{chain_id}_blocks_{from_block}_{to_block}_{sha256_prefix}.json")
+    }
+
+    /// Serializes `batch` canonically and derives its content-addressed filename and SHA-256 hex.
+    pub fn serialize_batch(
+        batch: &BackfillBatch,
+    ) -> Result<(String, Vec<u8>, String), EvmFeedError> {
+        let mut bytes = serde_json::to_vec_pretty(batch)
+            .map_err(|err| EvmFeedError::Io(format!("serialize backfill batch failed: {err}")))?;
+        bytes.push(b'\n');
+        let digest = sha256_bytes(&bytes);
+        let prefix = &digest[..12];
+        let filename =
+            Self::batch_filename(batch.chain_id, batch.from_block, batch.to_block, prefix);
+        Ok((filename, bytes, digest))
     }
 }
 
@@ -113,18 +137,35 @@ impl BackfillCommitSink for AtomicFileBackfillSink {
     fn promote(&self, batch: BackfillBatch) -> Result<(), EvmFeedError> {
         ensure_real_directory(&self.output_dir)
             .map_err(|err| EvmFeedError::Io(format!("ensure backfill dir failed: {err}")))?;
-        let filename = Self::batch_filename(batch.chain_id, batch.from_block, batch.to_block);
+        let (filename, bytes, _) = Self::serialize_batch(&batch)?;
         let target = self.output_dir.join(filename);
-        let mut bytes = serde_json::to_vec_pretty(&batch)
-            .map_err(|err| EvmFeedError::Io(format!("serialize backfill batch failed: {err}")))?;
-        bytes.push(b'\n');
         let policy = WritePolicy::default()
             .with_mode(0o644)
             .with_create_parent(true)
             .with_sync_parent(true);
-        write_atomic_replace(&target, &bytes, policy)
-            .map_err(|err| EvmFeedError::Io(format!("atomic backfill promote failed: {err}")))?;
-        Ok(())
+        match write_atomic_noclobber(&target, &bytes, policy) {
+            Ok(()) => Ok(()),
+            Err(err) if err.is_already_exists() => {
+                let max_bytes = (bytes.len() as u64).saturating_add(1);
+                let existing = read_bound_regular(&target, max_bytes).map_err(|read_err| {
+                    EvmFeedError::Io(format!(
+                        "existing backfill artifact {} unreadable for no-clobber check: {read_err}",
+                        target.display()
+                    ))
+                })?;
+                if existing == bytes {
+                    Ok(())
+                } else {
+                    Err(EvmFeedError::Io(format!(
+                        "refusing to clobber existing backfill artifact {}: content mismatch",
+                        target.display()
+                    )))
+                }
+            }
+            Err(err) => Err(EvmFeedError::Io(format!(
+                "atomic backfill promote failed: {err}"
+            ))),
+        }
     }
 }
 
@@ -142,10 +183,10 @@ impl<T: EvmRpcTransport> BlockBackfillCoordinator<T> {
         max_chunk_blocks: u64,
     ) -> Result<Self, EvmFeedError> {
         profile.validate()?;
-        if max_chunk_blocks == 0 {
-            return Err(EvmFeedError::InvalidConfig(
-                "max_chunk_blocks must be >= 1".to_string(),
-            ));
+        if max_chunk_blocks == 0 || max_chunk_blocks > MAX_BACKFILL_CHUNK_BLOCKS {
+            return Err(EvmFeedError::InvalidConfig(format!(
+                "max_chunk_blocks must be in 1..={MAX_BACKFILL_CHUNK_BLOCKS}, got {max_chunk_blocks}"
+            )));
         }
         Ok(Self {
             profile,
@@ -213,9 +254,7 @@ impl<T: EvmRpcTransport> BlockBackfillCoordinator<T> {
         from_block: u64,
         to_block: u64,
     ) -> Result<Vec<VerifiedBackfillBlock>, EvmFeedError> {
-        let count = usize::try_from(to_block - from_block + 1).map_err(|_| {
-            EvmFeedError::InvalidConfig("backfill chunk size exceeds usize".to_string())
-        })?;
+        let count = checked_block_span(from_block, to_block)?;
         let mut staged = Vec::with_capacity(count);
         for block_num in from_block..=to_block {
             let header = retry_on_state_lag(&self.profile.state_lag_backoff_ms, || async {
@@ -252,13 +291,27 @@ impl<T: EvmRpcTransport> BlockBackfillCoordinator<T> {
     }
 }
 
+/// Computes the inclusive block count `to_block - from_block + 1` using checked arithmetic.
+pub fn checked_block_span(from_block: u64, to_block: u64) -> Result<usize, EvmFeedError> {
+    let diff = to_block.checked_sub(from_block).ok_or_else(|| {
+        EvmFeedError::InvalidConfig(format!(
+            "backfill from_block ({from_block}) > to_block ({to_block})"
+        ))
+    })?;
+    let span = diff.checked_add(1).ok_or_else(|| {
+        EvmFeedError::InvalidConfig("backfill chunk span overflows u64".to_string())
+    })?;
+    usize::try_from(span)
+        .map_err(|_| EvmFeedError::InvalidConfig("backfill chunk size exceeds usize".to_string()))
+}
+
 fn verify_staged_chunk(
     from_block: u64,
     to_block: u64,
     expected_anchor_parent_hash: Option<B256>,
     staged: &[VerifiedBackfillBlock],
 ) -> Result<(), EvmFeedError> {
-    let expected_len = (to_block - from_block + 1) as usize;
+    let expected_len = checked_block_span(from_block, to_block)?;
     if staged.len() != expected_len {
         return Err(EvmFeedError::BackfillIntegrity {
             block_number: from_block,
@@ -272,7 +325,13 @@ fn verify_staged_chunk(
 
     let mut prev_hash = expected_anchor_parent_hash;
     for (idx, block) in staged.iter().enumerate() {
-        let expected_num = from_block + idx as u64;
+        let expected_num =
+            from_block
+                .checked_add(idx as u64)
+                .ok_or_else(|| EvmFeedError::BackfillIntegrity {
+                    block_number: from_block,
+                    reason: "block number overflow during backfill verification".to_string(),
+                })?;
         if block.header.number != expected_num {
             return Err(EvmFeedError::BackfillIntegrity {
                 block_number: expected_num,
@@ -292,6 +351,15 @@ fn verify_staged_chunk(
                     ),
                 });
             }
+        }
+        if block.header.transactions.is_none() {
+            return Err(EvmFeedError::BackfillIntegrity {
+                block_number: expected_num,
+                reason: format!(
+                    "block header missing transactions list at block {expected_num} ({})",
+                    block.header.hash
+                ),
+            });
         }
         if !receipts_match_header(&block.header, &block.receipts) {
             return Err(EvmFeedError::BackfillIntegrity {

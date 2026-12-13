@@ -1,6 +1,8 @@
 use async_trait::async_trait;
+#[cfg(feature = "adapter-binance-data")]
+use hft_core::HftError;
 use hft_core::{
-    AssetClass, HftError, HftResult, InstrumentPrecision, LotQty, ProductType, RegulatoryProfile,
+    AssetClass, HftResult, InstrumentPrecision, LotQty, ProductType, RegulatoryProfile,
     RoundingMode, Symbol, TickPrice, TimeInForce, VenueId, VenueSymbol,
 };
 use ports::{BookLevel, MarketEvent, MarketSnapshot};
@@ -16,7 +18,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 struct StaticFixturePrecisionProvider {
+    #[cfg_attr(not(feature = "adapter-bybit-data"), allow(dead_code))]
     bybit_linear_json: Option<String>,
+    #[cfg_attr(not(feature = "adapter-binance-data"), allow(dead_code))]
     binance_usdm_json: Option<String>,
     binance_spot_json: Option<String>,
     direct: HashMap<(VenueId, String), InstrumentPrecision>,
@@ -562,4 +566,107 @@ async fn startup_gate_parses_bybit_linear_and_binance_usdm_exchange_info_fixture
         assert_eq!(btc.tick_size.exact(), Decimal::new(1, 1));
     }
     rt.stop().await.expect("stops cleanly");
+}
+
+#[tokio::test]
+async fn p2_1_p2_4_p2_6_strategy_map_instance_routing_conflict_rejection_and_json_parser() {
+    // [P2-1] StrategyMap with instance-ID key ("factor:BTCUSDT" => "BITGET") and default_venue
+    // resolves VenueId::BITGET (NOT venues[0] = BINANCE), matching venue_registry.rs!
+    let mut cfg = SystemConfig::default();
+    cfg.engine.reconcile_interval_ms = 0;
+    cfg.quotes_only = true;
+    cfg.venues.push(VenueConfig {
+        name: "binance".to_string(),
+        account_id: None,
+        venue_type: VenueType::Binance,
+        ws_public: None,
+        ws_private: None,
+        rest: None,
+        api_key: None,
+        secret: None,
+        passphrase: None,
+        secret_ref_api_key: None,
+        secret_ref_secret: None,
+        secret_ref_passphrase: None,
+        execution_mode: Some("Paper".to_string()),
+        capabilities: VenueCapabilities::default(),
+        inst_type: None,
+        simulate_execution: true,
+        symbol_catalog: Vec::new(),
+        data_config: None,
+        execution_config: None,
+    });
+    cfg.router = Some(ports::RouterConfig::StrategyMap {
+        strategy_venues: HashMap::from([("factor:BTCUSDT".to_string(), "BITGET".to_string())]),
+        default_venue: "BITGET".to_string(),
+    });
+    cfg.strategies.push(RuntimeStrategyConfig {
+        name: "factor".to_string(),
+        strategy_type: StrategyType::Formula,
+        symbols: vec![Symbol::new("BTCUSDT"), Symbol::new("ETHUSDT")],
+        params: StrategyParams::Formula {
+            ast: runtime::FactorAst::Terminal(runtime::FactorTerminal::Constant("0.0".to_string())),
+            max_order_notional: Decimal::from(50),
+            signal_threshold: 0.1,
+            target_position: false,
+            evaluation_interval_millis: None,
+            execution_contract: None,
+        },
+        risk_limits: StrategyRiskLimits::default(),
+    });
+    let reqs = runtime::derive_strategy_execution_requirements(&cfg).expect("derive reqs");
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].strategy_name, "factor:BTCUSDT");
+    assert_eq!(reqs[0].venue, VenueId::BITGET);
+    assert_eq!(reqs[1].strategy_name, "factor:ETHUSDT");
+    assert_eq!(reqs[1].venue, VenueId::BITGET);
+
+    // SameVenue & RoundRobin router resolution.
+    cfg.router = Some(ports::RouterConfig::SameVenue {
+        default_venue: "BYBIT_LINEAR".to_string(),
+    });
+    let same_reqs = runtime::derive_strategy_execution_requirements(&cfg).expect("SameVenue");
+    assert!(same_reqs.iter().all(|r| r.venue == VenueId::BYBIT_LINEAR));
+
+    cfg.router = Some(ports::RouterConfig::RoundRobin {
+        venues: vec!["BITGET".to_string(), "BYBIT_LINEAR".to_string()],
+    });
+    let rr_reqs = runtime::derive_strategy_execution_requirements(&cfg).expect("RoundRobin");
+    assert_eq!(rr_reqs.len(), 4);
+
+    // [P2-4] Conflicting bundle precisions across two strategies for the same (venue, symbol)
+    // must fail closed at startup!
+    let mut conflict_cfg = paper_formula_config(
+        VenueType::Bybit,
+        Some("linear"),
+        "BTCUSDT",
+        VenueId::BYBIT_LINEAR,
+        Decimal::new(1, 1),
+        Decimal::new(1, 3),
+    );
+    let mut second_strategy = conflict_cfg.strategies[0].clone();
+    second_strategy.name = "formula-startup-conflict".to_string();
+    if let StrategyParams::Formula {
+        execution_contract: Some(ref mut contract),
+        ..
+    } = second_strategy.params
+    {
+        contract.venue_spec.tick_size = hft_core::Price(Decimal::new(5, 1));
+    }
+    conflict_cfg.strategies.push(second_strategy);
+    let mut conflict_rt = SystemBuilder::new(conflict_cfg).build();
+    let err = conflict_rt
+        .start()
+        .await
+        .expect_err("conflicting multi-strategy bundle precision must fail closed");
+    assert!(
+        err.to_string().contains("startup precision mismatch"),
+        "unexpected error: {err}"
+    );
+
+    // [P2-6] Binance Spot parser uses strict serde_json (rejects YAML-only non-JSON syntax).
+    let yaml_only = "symbols:\n  - symbol: BTCUSDT\n    status: TRADING\n";
+    assert!(
+        parse_binance_spot_exchange_info_precisions(yaml_only, &[Symbol::new("BTCUSDT")]).is_err()
+    );
 }

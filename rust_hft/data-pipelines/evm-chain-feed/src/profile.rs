@@ -103,7 +103,8 @@ impl ChainFinalityProfile {
         }
     }
 
-    /// Arbitrum One L2 (`chain_id = 42161`, sequencer `Latest` -> `Safe`/`Finalized`, 128-block ring).
+    /// Arbitrum One L2 (`chain_id = 42161`, sequencer `Latest` -> `Safe`/`Finalized`, 4096-block ring
+    /// covering ~17 min of 250ms L2 blocks to span L1 finality lag).
     pub fn arbitrum_l2() -> Self {
         Self {
             chain_id: CHAIN_ID_ARBITRUM_L2,
@@ -112,7 +113,7 @@ impl ChainFinalityProfile {
             canonical_tag: BlockTag::Safe,
             optional_secondary_canonical_tag: Some(BlockTag::Finalized),
             slot_duration_ms: 250,
-            reorg_ring_capacity: 128,
+            reorg_ring_capacity: 4_096,
             bloom_retry_interval_ms: DEFAULT_BLOOM_RETRY_INTERVAL_MS,
             bloom_retry_max_attempts: DEFAULT_BLOOM_RETRY_MAX_ATTEMPTS,
             confirmations_fallback: 0,
@@ -120,7 +121,8 @@ impl ChainFinalityProfile {
         }
     }
 
-    /// Base L2 (`chain_id = 8453`, sequencer `Latest` -> `Safe`/`Finalized`, 128-block ring).
+    /// Base L2 (`chain_id = 8453`, sequencer `Latest` -> `Safe`/`Finalized`, 512-block ring
+    /// covering ~17 min of 2s L2 blocks to span L1 finality lag).
     pub fn base_l2() -> Self {
         Self {
             chain_id: CHAIN_ID_BASE_L2,
@@ -129,7 +131,7 @@ impl ChainFinalityProfile {
             canonical_tag: BlockTag::Safe,
             optional_secondary_canonical_tag: Some(BlockTag::Finalized),
             slot_duration_ms: 2_000,
-            reorg_ring_capacity: 128,
+            reorg_ring_capacity: 512,
             bloom_retry_interval_ms: DEFAULT_BLOOM_RETRY_INTERVAL_MS,
             bloom_retry_max_attempts: DEFAULT_BLOOM_RETRY_MAX_ATTEMPTS,
             confirmations_fallback: 0,

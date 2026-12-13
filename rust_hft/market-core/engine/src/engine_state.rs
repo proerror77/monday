@@ -374,4 +374,40 @@ impl Engine {
             self.latch_reconciliation_halt();
         }
     }
+
+    pub(crate) fn event_symbol(event: &ports::MarketEvent) -> Option<&hft_core::Symbol> {
+        match event {
+            ports::MarketEvent::Snapshot(snapshot) => Some(&snapshot.symbol),
+            ports::MarketEvent::Update(update) => Some(&update.symbol),
+            ports::MarketEvent::Quote(quote) => Some(&quote.symbol),
+            ports::MarketEvent::Trade(trade) => Some(&trade.symbol),
+            ports::MarketEvent::Bar(bar) => Some(&bar.symbol),
+            ports::MarketEvent::Liquidation(_)
+            | ports::MarketEvent::Arbitrage(_)
+            | ports::MarketEvent::Disconnect { .. } => None,
+        }
+    }
+
+    pub(crate) fn event_venue_symbol(event: &ports::MarketEvent) -> Option<hft_core::VenueSymbol> {
+        match event {
+            ports::MarketEvent::Snapshot(snapshot) => snapshot
+                .source_venue
+                .map(|venue| hft_core::VenueSymbol::new(venue, snapshot.symbol.clone())),
+            ports::MarketEvent::Update(update) => update
+                .source_venue
+                .map(|venue| hft_core::VenueSymbol::new(venue, update.symbol.clone())),
+            ports::MarketEvent::Quote(quote) => quote
+                .source_venue
+                .map(|venue| hft_core::VenueSymbol::new(venue, quote.symbol.clone())),
+            ports::MarketEvent::Trade(trade) => trade
+                .source_venue
+                .map(|venue| hft_core::VenueSymbol::new(venue, trade.symbol.clone())),
+            ports::MarketEvent::Bar(bar) => bar
+                .source_venue
+                .map(|venue| hft_core::VenueSymbol::new(venue, bar.symbol.clone())),
+            ports::MarketEvent::Liquidation(_)
+            | ports::MarketEvent::Arbitrage(_)
+            | ports::MarketEvent::Disconnect { .. } => None,
+        }
+    }
 }

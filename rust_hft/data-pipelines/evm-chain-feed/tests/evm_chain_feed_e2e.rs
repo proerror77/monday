@@ -14,7 +14,7 @@ use hft_core::{
     Side, Symbol, TimeInForce, VenueId, VenueSymbol,
 };
 use hft_evm_chain_feed::{
-    apply_onchain_fault_to_engine, apply_onchain_fault_to_feed_validity,
+    apply_onchain_fault_to_engine, apply_onchain_fault_to_feed_validity, compute_logs_bloom,
     encode_erc20_decimals_call, encode_erc20_symbol_call, eth_get_logs_chunked,
     rpc::parse_ws_new_head_frame, verify_evm_contract_startup, AtomicFileBackfillSink,
     BatchRpcRequest, BatchRpcResponse, BlockBackfillCoordinator, BlockTag, ChainFeedEvent,
@@ -247,17 +247,33 @@ fn make_block_with_receipt(
     number: u64,
     hash_seed: u8,
     parent_hash: B256,
-    bloom: Bloom,
+    _unused_bloom: Bloom,
     log_payload: &[u8],
 ) -> (EvmBlockHeader, Vec<EvmTransactionReceipt>) {
     let hash = keccak256([hash_seed, (number & 0xff) as u8]);
     let tx_hash = keccak256([hash_seed.wrapping_add(1), (number & 0xff) as u8]);
+    let logs = vec![EvmLog {
+        address: address!("1111111111111111111111111111111111111111"),
+        topics: vec![
+            keccak256(b"Swap(address,address,int256,int256)"),
+            keccak256([hash_seed, (number & 0xff) as u8, 0xaa]),
+        ],
+        data: Bytes::copy_from_slice(log_payload),
+        block_number: number,
+        block_hash: hash,
+        transaction_hash: tx_hash,
+        transaction_index: 0,
+        log_index: 0,
+        removed: false,
+    }];
+    let bloom = compute_logs_bloom(&logs);
     let header = EvmBlockHeader {
         number,
         hash,
         parent_hash,
         timestamp: 1_765_000_000 + number * 2,
         logs_bloom: bloom,
+        transactions: Some(vec![tx_hash]),
     };
     let receipt = EvmTransactionReceipt {
         transaction_hash: tx_hash,
@@ -266,17 +282,7 @@ fn make_block_with_receipt(
         block_number: number,
         status: true,
         logs_bloom: bloom,
-        logs: vec![EvmLog {
-            address: address!("1111111111111111111111111111111111111111"),
-            topics: vec![keccak256(b"Swap(address,address,int256,int256)")],
-            data: Bytes::copy_from_slice(log_payload),
-            block_number: number,
-            block_hash: hash,
-            transaction_hash: tx_hash,
-            transaction_index: 0,
-            log_index: 0,
-            removed: false,
-        }],
+        logs,
     };
     (header, vec![receipt])
 }
@@ -381,11 +387,12 @@ fn chain_finality_profiles_are_generic_eip155_and_fail_closed_on_invalid_config(
     let arb = ChainFinalityPreset::ArbitrumL2.into_profile();
     assert_eq!(arb.chain_id, 42_161);
     assert_eq!(arb.canonical_tag, BlockTag::Safe);
-    assert_eq!(arb.reorg_ring_capacity, 128);
+    assert_eq!(arb.reorg_ring_capacity, 4_096);
 
     let base = ChainFinalityPreset::BaseL2.into_profile();
     assert_eq!(base.chain_id, 8_453);
     assert_eq!(base.canonical_tag, BlockTag::Safe);
+    assert_eq!(base.reorg_ring_capacity, 512);
 
     let poly = ChainFinalityPreset::PolygonPos.into_profile();
     assert_eq!(poly.chain_id, 137);
@@ -656,13 +663,13 @@ async fn atomic_staging_verify_promote_backfill_commits_clean_and_rolls_back_cor
     assert_eq!(batches.len(), 1);
     assert_eq!(mem_sink.committed_block_count(), 5);
 
-    coordinator
+    let file_batches = coordinator
         .backfill_range(1000, 1004, Some(anchor), &file_sink, |_| Ok(()))
         .await
         .expect("file sink promotes atomically");
-    let expected_file = dir
-        .path()
-        .join(AtomicFileBackfillSink::batch_filename(8453, 1000, 1004));
+    let (expected_name, _, _) =
+        AtomicFileBackfillSink::serialize_batch(&file_batches[0]).expect("serialize batch");
+    let expected_file = dir.path().join(expected_name);
     assert!(expected_file.is_file());
 
     // Corrupt block #3 (1002) parent_hash -> rollback cleanly with ZERO partial commits!

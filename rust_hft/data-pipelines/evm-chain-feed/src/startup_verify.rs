@@ -76,6 +76,11 @@ pub fn decode_erc20_decimals(raw: &[u8]) -> Result<u8, EvmFeedError> {
     let decoded = decimalsCall::abi_decode_returns(raw).map_err(|err| {
         EvmFeedError::AbiDecode(format!("ERC-20 decimals() decode failed: {err}"))
     })?;
+    if decoded > MAX_ERC20_DECIMALS {
+        return Err(EvmFeedError::AbiDecode(format!(
+            "ERC-20 decimals() value {decoded} exceeds MAX_ERC20_DECIMALS ({MAX_ERC20_DECIMALS})"
+        )));
+    }
     Ok(decoded)
 }
 

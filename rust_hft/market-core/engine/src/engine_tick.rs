@@ -4,7 +4,7 @@ use crate::engine_order_lifecycle::{
     observe_aggregated_feed_event, AggregatedEventObservation, FeedCancelRequest,
 };
 use crate::{Engine, EngineTickResult, PendingMarketEvent, PendingStrategyInput, TradingMode};
-use hft_core::{now_micros, HftError, HftResult, LatencyStage, Symbol};
+use hft_core::{now_micros, HftError, HftResult, LatencyStage};
 use ports::ExecutionEvent;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -576,41 +576,5 @@ impl Engine {
         // 確保喚醒 run() / spin-wait 內的等待者，讓其能夠立即退出
         self.wakeup_flag.store(true, Ordering::Release);
         self.wakeup_notify.notify_waiters();
-    }
-
-    pub(crate) fn event_symbol(event: &ports::MarketEvent) -> Option<&Symbol> {
-        match event {
-            ports::MarketEvent::Snapshot(snapshot) => Some(&snapshot.symbol),
-            ports::MarketEvent::Update(update) => Some(&update.symbol),
-            ports::MarketEvent::Quote(quote) => Some(&quote.symbol),
-            ports::MarketEvent::Trade(trade) => Some(&trade.symbol),
-            ports::MarketEvent::Bar(bar) => Some(&bar.symbol),
-            ports::MarketEvent::Liquidation(_)
-            | ports::MarketEvent::Arbitrage(_)
-            | ports::MarketEvent::Disconnect { .. } => None,
-        }
-    }
-
-    pub(crate) fn event_venue_symbol(event: &ports::MarketEvent) -> Option<hft_core::VenueSymbol> {
-        match event {
-            ports::MarketEvent::Snapshot(snapshot) => snapshot
-                .source_venue
-                .map(|venue| hft_core::VenueSymbol::new(venue, snapshot.symbol.clone())),
-            ports::MarketEvent::Update(update) => update
-                .source_venue
-                .map(|venue| hft_core::VenueSymbol::new(venue, update.symbol.clone())),
-            ports::MarketEvent::Quote(quote) => quote
-                .source_venue
-                .map(|venue| hft_core::VenueSymbol::new(venue, quote.symbol.clone())),
-            ports::MarketEvent::Trade(trade) => trade
-                .source_venue
-                .map(|venue| hft_core::VenueSymbol::new(venue, trade.symbol.clone())),
-            ports::MarketEvent::Bar(bar) => bar
-                .source_venue
-                .map(|venue| hft_core::VenueSymbol::new(venue, bar.symbol.clone())),
-            ports::MarketEvent::Liquidation(_)
-            | ports::MarketEvent::Arbitrage(_)
-            | ports::MarketEvent::Disconnect { .. } => None,
-        }
     }
 }

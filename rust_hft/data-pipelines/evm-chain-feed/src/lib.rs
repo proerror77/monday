@@ -12,6 +12,7 @@ pub mod profile;
 pub mod reorg;
 pub mod rpc;
 mod rpc_codec;
+mod rpc_ws;
 pub mod self_check;
 pub mod speculative;
 pub mod startup_verify;
@@ -40,7 +41,8 @@ pub use startup_verify::{
     ExpectedErc20Spec, VerifiedEvmContract, MAX_ERC20_DECIMALS,
 };
 pub use types::{
-    combine_receipt_blooms, compute_logs_digest, compute_receipts_log_digest, format_hex_u64,
-    parse_hex_u64, BatchRpcRequest, BatchRpcResponse, ChainFeedEvent, EvmBlockHeader, EvmFeedError,
-    EvmLog, EvmTransactionReceipt, LogFilter, OnchainFeedFault, OnchainFeedMetricsAtomic,
+    combine_receipt_blooms, compute_logs_bloom, compute_logs_digest, compute_receipts_log_digest,
+    format_hex_u64, parse_hex_u64, BatchRpcRequest, BatchRpcResponse, ChainFeedEvent,
+    EvmBlockHeader, EvmFeedError, EvmLog, EvmTransactionReceipt, LogFilter, OnchainFeedFault,
+    OnchainFeedMetricsAtomic,
 };

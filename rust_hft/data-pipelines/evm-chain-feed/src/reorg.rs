@@ -17,7 +17,7 @@ pub struct TrackedBlockEntry {
     pub finalized: bool,
 }
 
-/// Result of admitting a newly verified speculative head into [`ReorgRingBuffer`].
+/// Result of admitting a newly verified speculative head or checking canonical finality.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReorgCheckOutcome {
     Appended,
@@ -29,6 +29,16 @@ pub enum ReorgCheckOutcome {
         unwound_blocks: Vec<TrackedBlockEntry>,
         requires_resync: bool,
     },
+    /// Canonical block could not be verified against speculative history (evicted unverified
+    /// block or empty/untracked ring); fails closed and requires resync.
+    HistoryEvicted {
+        block_number: u64,
+        canonical_hash: B256,
+        old_tip_hash: B256,
+        lowest_tracked_block: Option<u64>,
+        highest_evicted_unverified_block: Option<u64>,
+        requires_resync: bool,
+    },
 }
 
 /// Bounded canonical-candidate block ring detecting forks, rollbacks, and skipped gaps.
@@ -36,6 +46,8 @@ pub enum ReorgCheckOutcome {
 pub struct ReorgRingBuffer {
     capacity: usize,
     entries: VecDeque<TrackedBlockEntry>,
+    highest_evicted_unverified_block: Option<u64>,
+    last_verified_canonical: Option<(u64, B256)>,
 }
 
 impl ReorgRingBuffer {
@@ -48,6 +60,8 @@ impl ReorgRingBuffer {
         Ok(Self {
             capacity,
             entries: VecDeque::with_capacity(capacity),
+            highest_evicted_unverified_block: None,
+            last_verified_canonical: None,
         })
     }
 
@@ -71,6 +85,21 @@ impl ReorgRingBuffer {
         self.entries.back()
     }
 
+    #[inline]
+    pub fn lowest_tracked_block(&self) -> Option<u64> {
+        self.entries.front().map(|entry| entry.number)
+    }
+
+    #[inline]
+    pub fn highest_evicted_unverified_block(&self) -> Option<u64> {
+        self.highest_evicted_unverified_block
+    }
+
+    #[inline]
+    pub fn last_verified_canonical_block(&self) -> Option<u64> {
+        self.last_verified_canonical.map(|(num, _)| num)
+    }
+
     pub fn get_by_number(&self, block_number: u64) -> Option<&TrackedBlockEntry> {
         self.entries
             .iter()
@@ -80,6 +109,8 @@ impl ReorgRingBuffer {
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.highest_evicted_unverified_block = None;
+        self.last_verified_canonical = None;
     }
 
     /// Admits a bloom-verified speculative block into the ring, detecting parent-hash forks,
@@ -150,7 +181,8 @@ impl ReorgRingBuffer {
     }
 
     /// Compares a newly finalized/canonical block hash and log digest against our speculative
-    /// ring history. Any hash or log-digest divergence forces a full resync fail-closed.
+    /// ring history. Any hash/digest divergence OR inability to verify against tracked history
+    /// (evicted unverified block or empty/untracked ring) fails closed and requires resync.
     pub fn verify_canonical(
         &mut self,
         canonical_header: &EvmBlockHeader,
@@ -161,7 +193,31 @@ impl ReorgRingBuffer {
             .iter()
             .rposition(|entry| entry.number == canonical_header.number)
         else {
-            return Ok(());
+            if let Some((last_num, last_hash)) = self.last_verified_canonical {
+                if last_num == canonical_header.number {
+                    if last_hash == canonical_header.hash {
+                        return Ok(());
+                    }
+                    let old_tip_hash = self.entries.back().map_or(last_hash, |tip| tip.hash);
+                    let unwound: Vec<TrackedBlockEntry> = self.entries.drain(..).collect();
+                    return Err(ReorgCheckOutcome::Reorg {
+                        common_ancestor_block: None,
+                        old_tip_hash,
+                        new_tip_hash: canonical_header.hash,
+                        unwound_blocks: unwound,
+                        requires_resync: true,
+                    });
+                }
+            }
+            let old_tip_hash = self.entries.back().map_or(B256::ZERO, |tip| tip.hash);
+            return Err(ReorgCheckOutcome::HistoryEvicted {
+                block_number: canonical_header.number,
+                canonical_hash: canonical_header.hash,
+                old_tip_hash,
+                lowest_tracked_block: self.lowest_tracked_block(),
+                highest_evicted_unverified_block: self.highest_evicted_unverified_block,
+                requires_resync: true,
+            });
         };
 
         let tracked = &self.entries[pos];
@@ -181,12 +237,26 @@ impl ReorgRingBuffer {
         for idx in 0..=pos {
             self.entries[idx].finalized = true;
         }
+        self.last_verified_canonical = Some((canonical_header.number, canonical_header.hash));
+        if self
+            .highest_evicted_unverified_block
+            .is_some_and(|evicted| evicted <= canonical_header.number)
+        {
+            self.highest_evicted_unverified_block = None;
+        }
         Ok(())
     }
 
     fn push_bounded(&mut self, entry: TrackedBlockEntry) {
         if self.entries.len() >= self.capacity {
-            self.entries.pop_front();
+            if let Some(evicted) = self.entries.pop_front() {
+                if !evicted.finalized {
+                    self.highest_evicted_unverified_block = Some(
+                        self.highest_evicted_unverified_block
+                            .map_or(evicted.number, |prev| prev.max(evicted.number)),
+                    );
+                }
+            }
         }
         self.entries.push_back(entry);
     }
