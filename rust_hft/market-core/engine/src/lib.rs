@@ -30,6 +30,7 @@ mod feed_validity_types;
 pub mod latency_monitor;
 pub mod markouts;
 mod markouts_microprice;
+mod markouts_state;
 pub mod rate_budget;
 pub mod telemetry;
 mod telemetry_markouts;
@@ -76,10 +77,12 @@ pub use feed_validity::{
     StaleReason,
 };
 pub use markouts::{
-    compute_own_order_excluded_bbo, compute_own_order_excluded_microprice, format_markout_bps,
-    FillMarkoutSnapshot, FillMarkoutTracker, MarkoutFillInput, MaturedFillMarkout,
-    MARKOUT_HORIZONS_US, MARKOUT_HORIZON_COUNT, MARKOUT_TOP_LEVELS, MAX_PENDING_MARKOUT_FILLS,
-    STALE_MARKOUT_EXPIRY_US,
+    compute_own_order_excluded_bbo, compute_own_order_excluded_bbo_from_levels,
+    compute_own_order_excluded_microprice, compute_own_order_excluded_microprice_from_levels,
+    format_markout_bps, FillMarkoutSnapshot, FillMarkoutTracker, MarkoutBookSample,
+    MarkoutFillInput, MarkoutTop16Book, MaturedFillMarkout, MARKOUT_BOOK_HISTORY_CAP,
+    MARKOUT_HORIZONS_US, MARKOUT_HORIZON_COUNT, MARKOUT_TOP_LEVELS, MAX_MATURED_MARKOUT_RECORDS,
+    MAX_PENDING_MARKOUT_FILLS, STALE_MARKOUT_EXPIRY_US,
 };
 pub use telemetry::{
     create_telemetry_event_ring, EngineTelemetry, EngineTelemetrySnapshot, HotAtomicCounters,
@@ -163,6 +166,13 @@ enum PendingStrategyInput {
     Clock(Timestamp),
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PendingMarkoutSample {
+    pub(crate) ts_us: Timestamp,
+    pub(crate) microprice: Option<rust_decimal::Decimal>,
+    pub(crate) is_synthetic: bool,
+}
+
 struct PendingMarketEvent {
     input: PendingStrategyInput,
     /// Local adapter-boundary timestamp used for latency and order lifecycle validation.
@@ -172,6 +182,8 @@ struct PendingMarketEvent {
     book: Option<(VenueId, Arc<TopNSnapshot>)>,
     /// Canonical L2 before BBO overlays, used only by bucketed research-contract strategies.
     canonical_book: Option<(VenueId, Arc<TopNSnapshot>)>,
+    /// Event-time own-order-excluded Top-16 microprice captured immediately after Phase 1 apply.
+    markout_sample: Option<PendingMarkoutSample>,
 }
 
 fn gcd(mut left: u64, mut right: u64) -> u64 {

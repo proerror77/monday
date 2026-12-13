@@ -113,6 +113,7 @@ impl AccountLedger {
             }
             if let Some(removed) = self.orders.remove(&client_id) {
                 self.active_order_clients.remove(&client_id);
+                self.resting_book_clients.remove(&client_id);
                 let terminal_at_us = removed.state_changed_at_us;
                 if let Some(oid) = removed.order_id {
                     self.order_id_to_client.remove(&oid);

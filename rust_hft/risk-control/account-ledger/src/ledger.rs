@@ -28,6 +28,7 @@ pub struct AccountLedger {
     pub(crate) orders: HashMap<String, LedgerOrder>,
     pub(crate) order_id_to_client: HashMap<OrderId, String>,
     pub(crate) active_order_clients: HashSet<String>,
+    pub(crate) resting_book_clients: HashSet<String>,
     pub(crate) market_prices: HashMap<Symbol, Price>,
     pub(crate) journal: LedgerFillJournal,
     pub(crate) reconciliation: LedgerReconciliation,
@@ -60,6 +61,7 @@ impl AccountLedger {
             orders: HashMap::new(),
             order_id_to_client: HashMap::new(),
             active_order_clients: HashSet::new(),
+            resting_book_clients: HashSet::new(),
             market_prices: HashMap::new(),
             journal: LedgerFillJournal::default(),
             reconciliation: LedgerReconciliation::default(),
@@ -524,6 +526,41 @@ impl AccountLedger {
     pub(crate) fn track_terminal(&mut self, client_order_id: String) {
         self.journal.terminal_order_queue.push_back(client_order_id);
         self.terminal_order_count = self.terminal_order_count.saturating_add(1);
+    }
+
+    /// O(1) check whether any resting GTC/PostOnly limit orders currently sit on venue books.
+    #[inline]
+    pub fn has_resting_book_orders(&self) -> bool {
+        !self.resting_book_clients.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn is_resting_book_order(order: &LedgerOrder) -> bool {
+        matches!(
+            order.state,
+            crate::types::LedgerOrderState::Accepted
+                | crate::types::LedgerOrderState::PartiallyFilled
+                | crate::types::LedgerOrderState::CancelPending
+        ) && order.order_type == hft_core::OrderType::Limit
+            && matches!(
+                order.tif,
+                hft_core::TimeInForce::GTC | hft_core::TimeInForce::PostOnly
+            )
+            && order.remaining_qty.0 > Decimal::ZERO
+            && order.limit_price.is_some_and(|px| px.0 > Decimal::ZERO)
+    }
+
+    #[inline]
+    pub(crate) fn sync_resting_book_client(&mut self, client_id: &str) {
+        if self
+            .orders
+            .get(client_id)
+            .is_some_and(Self::is_resting_book_order)
+        {
+            self.resting_book_clients.insert(client_id.to_string());
+        } else {
+            self.resting_book_clients.remove(client_id);
+        }
     }
 
     pub(crate) fn fail_reconciliation(

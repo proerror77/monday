@@ -82,7 +82,7 @@ impl MarkoutTelemetryAtomic {
         slot.sample_count.store(sample_count, Ordering::Relaxed);
         slot.seq.store(even_seq, Ordering::Release);
         self.latest_sample_count
-            .store(sample_count, Ordering::Relaxed);
+            .store(sample_count, Ordering::Release);
         self.latest_version.store(ver, Ordering::Release);
     }
 

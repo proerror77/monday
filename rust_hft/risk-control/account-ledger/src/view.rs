@@ -407,33 +407,20 @@ impl LedgerReadView for AccountLedger {
         symbol: &Symbol,
         visitor: &mut dyn FnMut(RestingBookOrder),
     ) {
-        if self.active_order_clients.is_empty() {
+        if self.resting_book_clients.is_empty() {
             return;
         }
-        for cid in &self.active_order_clients {
+        for cid in &self.resting_book_clients {
             let Some(order) = self.orders.get(cid) else {
                 continue;
             };
-            if !matches!(
-                order.state,
-                LedgerOrderState::Accepted
-                    | LedgerOrderState::PartiallyFilled
-                    | LedgerOrderState::CancelPending
-            ) {
-                continue;
-            }
-            if order.order_type != OrderType::Limit
-                || !matches!(order.tif, TimeInForce::GTC | TimeInForce::PostOnly)
-            {
+            if !Self::is_resting_book_order(order) {
                 continue;
             }
             if order.venue.or(self.account.venue) != Some(venue) || &order.symbol != symbol {
                 continue;
             }
-            if order.remaining_qty.0 <= Decimal::ZERO {
-                continue;
-            }
-            let Some(limit_price) = order.limit_price.filter(|p| p.0 > Decimal::ZERO) else {
+            let Some(limit_price) = order.limit_price else {
                 continue;
             };
             visitor(RestingBookOrder {

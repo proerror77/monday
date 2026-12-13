@@ -727,6 +727,72 @@ impl AggregationEngine {
         Some(book.probe_l2_depth(side, limit_price, quote))
     }
 
+    /// Fast-path O(1) BBO reader for markout capture when no own resting book orders exist.
+    #[inline]
+    pub(crate) fn markout_bbo(
+        &self,
+        key: &VenueSymbol,
+    ) -> Option<crate::markouts_microprice::MarkoutBbo> {
+        if let Some(book) = self.canonical_books.get(key) {
+            return Some(book.best_bbo_for_markout(self.quote_overlays.get(key)));
+        }
+        let quote = self.quote_overlays.get(key)?;
+        let bp = Price(crate::top_n_snapshot::normalize_decimal(quote.bid.price.0));
+        let bq = Quantity(crate::top_n_snapshot::normalize_decimal(
+            quote.bid.quantity.0,
+        ));
+        let ap = Price(crate::top_n_snapshot::normalize_decimal(quote.ask.price.0));
+        let aq = Quantity(crate::top_n_snapshot::normalize_decimal(
+            quote.ask.quantity.0,
+        ));
+        let bbo = (bp.0 > Decimal::ZERO
+            && bq.0 > Decimal::ZERO
+            && ap.0 > Decimal::ZERO
+            && aq.0 > Decimal::ZERO
+            && bp < ap)
+            .then_some((bp, bq, ap, aq));
+        Some(crate::markouts_microprice::MarkoutBbo {
+            timestamp: quote.timestamp,
+            is_synthetic: false,
+            bbo,
+        })
+    }
+
+    /// Zero-allocation stack-only Top-16 depth view for own-order-excluded fill markouts.
+    /// Reads directly from `canonical_books` (+ same-sequence or newer `quote_overlays`),
+    /// independent of `self.top_n`, with quote-only fallback when no L2 book exists yet.
+    pub(crate) fn markout_top16(
+        &self,
+        key: &VenueSymbol,
+    ) -> Option<crate::markouts::MarkoutTop16Book> {
+        if let Some(book) = self.canonical_books.get(key) {
+            return Some(book.top16_for_markout(self.quote_overlays.get(key)));
+        }
+        let quote = self.quote_overlays.get(key)?;
+        Some(crate::markouts::MarkoutTop16Book::from_top_of_book(quote))
+    }
+
+    /// Resolves a unique active venue for `symbol` across canonical books, quote overlays, and
+    /// published orderbooks (returns `None` when zero or multiple venues trade `symbol`).
+    pub(crate) fn unique_venue_for_symbol(&self, symbol: &Symbol) -> Option<VenueId> {
+        let mut unique_venue: Option<VenueId> = None;
+        for key in self
+            .canonical_books
+            .keys()
+            .chain(self.quote_overlays.keys())
+            .chain(self.orderbooks.keys())
+        {
+            if &key.symbol == symbol {
+                match unique_venue {
+                    None => unique_venue = Some(key.venue),
+                    Some(prev) if prev != key.venue => return None,
+                    Some(_) => {}
+                }
+            }
+        }
+        unique_venue
+    }
+
     #[inline]
     fn is_stale_for_cleanup(
         &self,

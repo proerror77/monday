@@ -51,6 +51,7 @@ fn strategy_hot_path_preserves_risk_tightened_quantity_limit() {
         capture_boundary: LatencyCaptureBoundary::AdapterPublish,
         book: None,
         canonical_book: None,
+        markout_sample: None,
     });
     engine
         .run_strategies_sync(&mut EngineTickResult::default())

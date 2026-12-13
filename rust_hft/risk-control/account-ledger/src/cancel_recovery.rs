@@ -60,6 +60,7 @@ impl AccountLedger {
                 order_mut.pending_fill_timeout_flagged = false;
                 order_mut.state_changed_at_us = timestamp_us;
                 self.pending_fill_count = self.pending_fill_count.saturating_add(1);
+                self.resting_book_clients.remove(&client_id);
                 self.active_order_clients.insert(client_id);
                 self.ledger_sequence = next_seq;
                 self.invalidate_view(false);
@@ -94,6 +95,7 @@ impl AccountLedger {
                 order_mut.pending_fill_since_us = None;
                 order_mut.pending_fill_timeout_flagged = false;
                 order_mut.state_changed_at_us = timestamp_us;
+                self.sync_resting_book_client(&client_id);
                 self.ledger_sequence = next_seq;
                 self.invalidate_view(false);
                 Ok(LedgerTransition::Committed {

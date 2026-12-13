@@ -1,5 +1,6 @@
 use crate::aggregation::MarketView;
 use crate::dataflow::EventConsumer;
+use crate::engine_markouts::{capture_markout_book_sample, MarkoutCaptureInputs};
 use crate::engine_order_lifecycle::{
     observe_aggregated_feed_event, AggregatedEventObservation, FeedCancelRequest,
 };
@@ -14,19 +15,6 @@ use std::sync::Arc;
 use tracing::{debug, error, info, trace, warn};
 
 impl Engine {
-    pub(crate) fn current_max_queue_utilization(&self) -> f64 {
-        let mut max_util = 0.0_f64;
-        for consumer in &self.event_consumers {
-            max_util = max_util.max(consumer.utilization());
-        }
-        if let Some(exec_queues) = &self.execution_queues {
-            max_util = max_util
-                .max(exec_queues.intent_queue_utilization())
-                .max(exec_queues.event_queue_utilization());
-        }
-        max_util
-    }
-
     /// 單次事件循環
     pub fn tick(&mut self) -> Result<EngineTickResult, HftError> {
         self.stats.cycle_count += 1;
@@ -189,12 +177,23 @@ impl Engine {
                             } else {
                                 None
                             };
+                            let markout_sample = capture_markout_book_sample(
+                                &mut self.markout_tracker,
+                                MarkoutCaptureInputs {
+                                    aggregation: &self.aggregation_engine,
+                                    feed_validity: &self.feed_validity,
+                                    ledger: &self.account_ledger,
+                                },
+                                &event,
+                                key.as_ref(),
+                            );
                             self.pending_market_events.push(PendingMarketEvent {
                                 input: PendingStrategyInput::Market(event),
                                 received_at,
                                 capture_boundary,
                                 book,
                                 canonical_book,
+                                markout_sample,
                             });
                         }
                         self.aggregation_events_buf = aggregation_events;
@@ -255,7 +254,7 @@ impl Engine {
         // 階段 2: 處理執行事件 (來自执行队列) - 非阻塞批量接收
         let exec_processed = self.drain_execution_reports()?;
         result.execution_events_processed = exec_processed;
-        self.advance_markouts_from_pending_events();
+        self.advance_markouts_from_pending_events(exec_processed);
 
         // 階段 3: 檢查是否需要發佈快照
         if should_flip

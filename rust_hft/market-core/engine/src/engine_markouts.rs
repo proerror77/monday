@@ -1,38 +1,168 @@
 //! Engine wiring for own-order-excluded multi-horizon fill markouts.
 //!
-//! Connects confirmed `AccountLedger` fills/fees, live `Engine::tick` book/clock events,
-//! deterministic `Engine::step_wire_packet_deterministic` frames, lock-free
+//! Connects confirmed `AccountLedger` fills/fees, full Top-16 `CanonicalDepthBook` +
+//! `quote_overlays` reads, event-time `h0` microprice history rings, live `Engine::tick`
+//! book events, deterministic `Engine::step_wire_packet_deterministic` frames, lock-free
 //! `EngineTelemetry`, and wait-free `TelemetryEventProducer` structured logging.
 
 #![forbid(unsafe_code)]
 
-use crate::markouts::{format_markout_bps, FillMarkoutSnapshot, MarkoutFillInput};
+use crate::aggregation::AggregationEngine;
+use crate::feed_validity::FeedValidityGate;
+use crate::markouts::{
+    compute_own_order_excluded_microprice_from_levels, format_markout_bps, FillMarkoutSnapshot,
+    FillMarkoutTracker, MarkoutFillInput, STALE_MARKOUT_EXPIRY_US,
+};
+use crate::markouts_microprice::microprice_from_bbo;
 use crate::telemetry::TelemetryEventRecord;
-use crate::{Engine, PendingStrategyInput};
+use crate::{AccountLedger, Engine, PendingMarkoutSample, PendingStrategyInput};
 use hft_core::{OrderId, Price, Quantity, Symbol, Timestamp, VenueId, VenueSymbol};
 use ports::MarketEvent;
 use rust_decimal::Decimal;
+
+/// Disjoint field borrows for capturing a Phase 1 book microprice sample inside
+/// `Engine::tick`'s consumer closure (where `self.event_consumers` is borrowed).
+pub(crate) struct MarkoutCaptureInputs<'a> {
+    pub(crate) aggregation: &'a AggregationEngine,
+    pub(crate) feed_validity: &'a FeedValidityGate,
+    pub(crate) ledger: &'a AccountLedger,
+}
+
+/// Captures and records the point-in-time Top-16 own-order-excluded microprice during
+/// `Engine::tick` Phase 1 immediately after `AggregationEngine` applies a book event.
+/// Zero-cost immediate return for non-book events (`Bar`, `Trade`, `Disconnect`).
+#[inline]
+pub(crate) fn capture_markout_book_sample(
+    tracker: &mut FillMarkoutTracker,
+    inputs: MarkoutCaptureInputs<'_>,
+    event: &MarketEvent,
+    key: Option<&VenueSymbol>,
+) -> Option<PendingMarkoutSample> {
+    if !matches!(
+        event,
+        MarketEvent::Snapshot(_) | MarketEvent::Update(_) | MarketEvent::Quote(_)
+    ) {
+        return None;
+    }
+    let key = key?;
+    if inputs.feed_validity.is_faulted(key) || inputs.aggregation.is_canonical_book_crossed(key) {
+        let ts_us = inputs
+            .aggregation
+            .markout_top16(key)
+            .map(|b| b.timestamp)
+            .or_else(|| event.ordering_timestamp_us())?;
+        tracker.record_book_microprice(key, ts_us, None);
+        return Some(PendingMarkoutSample {
+            ts_us,
+            microprice: None,
+            is_synthetic: false,
+        });
+    }
+    if !inputs.ledger.has_resting_book_orders() {
+        let bbo_view = inputs.aggregation.markout_bbo(key)?;
+        if bbo_view.is_synthetic {
+            tracker.record_book_microprice(key, bbo_view.timestamp, None);
+            return Some(PendingMarkoutSample {
+                ts_us: bbo_view.timestamp,
+                microprice: None,
+                is_synthetic: true,
+            });
+        }
+        let micro = bbo_view
+            .bbo
+            .and_then(|(bp, bq, ap, aq)| microprice_from_bbo(bp, bq, ap, aq));
+        tracker.record_book_microprice(key, bbo_view.timestamp, micro);
+        return Some(PendingMarkoutSample {
+            ts_us: bbo_view.timestamp,
+            microprice: micro,
+            is_synthetic: false,
+        });
+    }
+    let top16 = inputs.aggregation.markout_top16(key)?;
+    if top16.is_synthetic {
+        tracker.record_book_microprice(key, top16.timestamp, None);
+        return Some(PendingMarkoutSample {
+            ts_us: top16.timestamp,
+            microprice: None,
+            is_synthetic: true,
+        });
+    }
+    let micro = compute_own_order_excluded_microprice_from_levels(
+        key.venue,
+        &key.symbol,
+        &top16,
+        inputs.ledger,
+    );
+    tracker.record_book_microprice(key, top16.timestamp, micro);
+    Some(PendingMarkoutSample {
+        ts_us: top16.timestamp,
+        microprice: micro,
+        is_synthetic: false,
+    })
+}
 
 impl Engine {
     fn resolve_fill_venue(&self, order_venue: Option<VenueId>, symbol: &Symbol) -> Option<VenueId> {
         if let Some(venue) = order_venue.or(self.account_ledger.account().venue) {
             return Some(venue);
         }
-        let mut unique_venue: Option<VenueId> = None;
-        for key in self.aggregation_engine.orderbooks.keys() {
-            if &key.symbol == symbol {
-                match unique_venue {
-                    None => unique_venue = Some(key.venue),
-                    Some(prev) if prev != key.venue => return None,
-                    Some(_) => {}
-                }
-            }
-        }
-        unique_venue
+        self.aggregation_engine.unique_venue_for_symbol(symbol)
     }
 
-    /// Admits a newly committed fill into [`crate::markouts::FillMarkoutTracker`] using the
-    /// current non-synthetic, non-faulted own-order-excluded Top-16 microprice at `fill_ts_us`.
+    /// Computes own-order-excluded Top-16 microprice directly from `canonical_books`
+    /// (+ newer `quote_overlays`), returning `None` if faulted, crossed, synthetic, or exhausted.
+    #[inline]
+    fn live_top16_microprice(&self, key: &VenueSymbol) -> Option<(Timestamp, Option<Decimal>)> {
+        if self.feed_validity.is_faulted(key)
+            || self.aggregation_engine.is_canonical_book_crossed(key)
+        {
+            let ts_us = self
+                .aggregation_engine
+                .markout_top16(key)
+                .map(|b| b.timestamp)?;
+            return Some((ts_us, None));
+        }
+        let top16 = self.aggregation_engine.markout_top16(key)?;
+        if top16.is_synthetic {
+            return Some((top16.timestamp, None));
+        }
+        let micro = compute_own_order_excluded_microprice_from_levels(
+            key.venue,
+            &key.symbol,
+            &top16,
+            &self.account_ledger,
+        );
+        Some((top16.timestamp, micro))
+    }
+
+    /// Captures and records the point-in-time Top-16 own-order-excluded microprice at the
+    /// deterministic virtual-clock timestamp `packet_ts_us` during replay Phase A.
+    #[inline]
+    pub(crate) fn record_markout_book_sample_at(
+        &mut self,
+        event: &MarketEvent,
+        key: Option<&VenueSymbol>,
+        packet_ts_us: Timestamp,
+    ) {
+        if !matches!(
+            event,
+            MarketEvent::Snapshot(_) | MarketEvent::Update(_) | MarketEvent::Quote(_)
+        ) {
+            return;
+        }
+        let Some(key) = key else {
+            return;
+        };
+        let micro = self
+            .live_top16_microprice(key)
+            .and_then(|(_, micro_opt)| micro_opt);
+        self.markout_tracker
+            .record_book_microprice(key, packet_ts_us, micro);
+    }
+
+    /// Admits a newly committed fill into [`crate::markouts::FillMarkoutTracker`] using an
+    /// own-order-excluded Top-16 microprice strictly at or before `fill_ts_us` (never a future
+    /// book from a batched `Engine::tick` Phase 1 advance).
     pub(crate) fn observe_fill_for_markouts(
         &mut self,
         order_id: &OrderId,
@@ -51,16 +181,38 @@ impl Engine {
             return;
         };
         let key = VenueSymbol::new(venue, symbol.clone());
-        let book = if self.feed_validity.is_faulted(&key)
+        let latest = self.markout_tracker.latest_book_sample(&key);
+
+        let h0_microprice = if latest.is_some_and(|sample| sample.ts_us > fill_ts_us) {
+            // Canonical book already advanced strictly past `fill_ts_us`: recover the freshest
+            // historical sample with `ts_us <= fill_ts_us` (within 60s), or fail closed.
+            self.markout_tracker
+                .lookup_historical_microprice(&key, fill_ts_us)
+                .and_then(|sample| sample.microprice)
+        } else if self.feed_validity.is_faulted(&key)
             || self.aggregation_engine.is_canonical_book_crossed(&key)
         {
             None
         } else {
             self.aggregation_engine
-                .orderbooks
-                .get(&key)
-                .map(|snap| snap.as_ref())
+                .markout_top16(&key)
+                .and_then(|top16| {
+                    let effective_ts = latest.map_or(top16.timestamp, |sample| sample.ts_us);
+                    if top16.is_synthetic
+                        || effective_ts > fill_ts_us
+                        || fill_ts_us.saturating_sub(effective_ts) > STALE_MARKOUT_EXPIRY_US
+                    {
+                        return None;
+                    }
+                    compute_own_order_excluded_microprice_from_levels(
+                        venue,
+                        &symbol,
+                        &top16,
+                        &self.account_ledger,
+                    )
+                })
         };
+
         let input = MarkoutFillInput {
             order_id: order_id.clone(),
             fill_id: fill_id.to_string(),
@@ -73,14 +225,15 @@ impl Engine {
             fill_ts_us,
         };
         self.markout_tracker
-            .on_fill(input, book, &self.account_ledger);
+            .on_fill_with_microprice(input, h0_microprice);
         self.telemetry.fill_markouts.set_diagnostics(
             self.markout_tracker.overflow_evicted_count(),
             self.markout_tracker.dropped_stale_count(),
         );
     }
 
-    /// Attaches a newly committed quote-currency fee to its matching pending fill markout record.
+    /// Attaches a newly committed quote-currency fee to its matching pending or matured fill
+    /// markout record, republishing `MarkoutTelemetryAtomic` immediately on late adjustment.
     #[inline]
     pub(crate) fn observe_fee_for_markouts(
         &mut self,
@@ -88,78 +241,91 @@ impl Engine {
         fill_id: &str,
         amount: Decimal,
     ) {
-        self.markout_tracker
-            .on_fee_charged(order_id, fill_id, amount);
+        let (_, matured_adjusted) = self
+            .markout_tracker
+            .on_fee_charged_detailed(order_id, fill_id, amount);
+        if matured_adjusted {
+            if let Some((means, sample_count)) = self.markout_tracker.cumulative_mean_decimals() {
+                self.telemetry.fill_markouts.publish(means, sample_count);
+            }
+        }
     }
 
-    /// Advances due fill markout horizons from events collected during `Engine::tick`.
-    /// O(1) immediate return when no pending fills exist.
+    /// Advances due fill markout horizons from event-domain book updates collected during
+    /// `Engine::tick`. Ignores raw local wall-clock `PendingStrategyInput::Clock(now_micros())`
+    /// to prevent clock-domain mixing and expires silent symbols via `max_event_ts_us`.
     #[inline]
-    pub(crate) fn advance_markouts_from_pending_events(&mut self) {
+    pub(crate) fn advance_markouts_from_pending_events(&mut self, exec_processed: u32) {
         if self.markout_tracker.is_empty() || self.pending_market_events.is_empty() {
             return;
         }
         self.matured_markouts_buf.clear();
         let mut matured_any = 0usize;
         let dropped_before = self.markout_tracker.dropped_stale_count();
+        let mut max_event_ts_us: Option<Timestamp> = None;
 
         for pending in &self.pending_market_events {
-            match &pending.input {
-                PendingStrategyInput::Market(event) => {
-                    let is_book_event = matches!(
-                        event,
-                        MarketEvent::Snapshot(_) | MarketEvent::Update(_) | MarketEvent::Quote(_)
-                    );
-                    if !is_book_event {
-                        continue;
-                    }
-                    if let Some((venue, book)) = &pending.book {
-                        let event_ts_us = book.timestamp;
-                        let key = VenueSymbol::new(*venue, book.symbol.clone());
-                        if !self.feed_validity.is_faulted(&key)
-                            && !self.aggregation_engine.is_canonical_book_crossed(&key)
-                        {
-                            matured_any += self.markout_tracker.on_book_update(
-                                *venue,
-                                book.as_ref(),
-                                &self.account_ledger,
-                                event_ts_us,
-                                &mut self.matured_markouts_buf,
-                            );
-                        } else {
-                            self.markout_tracker.expire_stale_for(
-                                *venue,
-                                &book.symbol,
-                                event_ts_us,
-                            );
-                        }
-                    } else if let (Some(key), Some(event_ts_us)) = (
-                        Self::event_venue_symbol(event),
-                        event.ordering_timestamp_us(),
-                    ) {
-                        self.markout_tracker
-                            .expire_stale_for(key.venue, &key.symbol, event_ts_us);
-                    }
+            let PendingStrategyInput::Market(event) = &pending.input else {
+                // Never advance exchange-timestamped markouts with local wall-clock ticks.
+                continue;
+            };
+            let is_book_event = matches!(
+                event,
+                MarketEvent::Snapshot(_) | MarketEvent::Update(_) | MarketEvent::Quote(_)
+            );
+            if !is_book_event {
+                continue;
+            }
+            let Some(key) = Self::event_venue_symbol(event) else {
+                continue;
+            };
+
+            if let Some(sample) = pending.markout_sample {
+                if sample.is_synthetic {
+                    continue;
                 }
-                PendingStrategyInput::Clock(clock_ts_us) => {
-                    let orderbooks = &self.aggregation_engine.orderbooks;
-                    let feed_validity = &self.feed_validity;
-                    let agg = &self.aggregation_engine;
-                    matured_any += self.markout_tracker.on_clock_step(
-                        *clock_ts_us,
-                        |venue, symbol| {
-                            let key = VenueSymbol::new(venue, symbol.clone());
-                            if feed_validity.is_faulted(&key) || agg.is_canonical_book_crossed(&key)
-                            {
-                                return None;
-                            }
-                            orderbooks.get(&key).map(|snap| snap.as_ref())
-                        },
-                        &self.account_ledger,
+                max_event_ts_us =
+                    Some(max_event_ts_us.map_or(sample.ts_us, |prev| prev.max(sample.ts_us)));
+
+                let is_latest_for_key = exec_processed > 0
+                    && sample.microprice.is_some()
+                    && self
+                        .markout_tracker
+                        .latest_book_sample(&key)
+                        .is_some_and(|latest| latest.ts_us == sample.ts_us);
+                let micro_opt = if is_latest_for_key {
+                    let refreshed = self
+                        .live_top16_microprice(&key)
+                        .and_then(|(_, micro)| micro);
+                    self.markout_tracker
+                        .record_book_microprice(&key, sample.ts_us, refreshed);
+                    refreshed
+                } else {
+                    sample.microprice
+                };
+
+                if micro_opt.is_some() {
+                    matured_any += self.markout_tracker.on_book_microprice(
+                        key.venue,
+                        &key.symbol,
+                        sample.ts_us,
+                        || micro_opt,
                         &mut self.matured_markouts_buf,
                     );
+                } else {
+                    self.markout_tracker
+                        .expire_stale_for(key.venue, &key.symbol, sample.ts_us);
                 }
+            } else if let Some(event_ts_us) = event.ordering_timestamp_us() {
+                max_event_ts_us =
+                    Some(max_event_ts_us.map_or(event_ts_us, |prev| prev.max(event_ts_us)));
+                self.markout_tracker
+                    .expire_stale_for(key.venue, &key.symbol, event_ts_us);
             }
+        }
+
+        if let Some(max_ts) = max_event_ts_us {
+            self.markout_tracker.expire_stale_all(max_ts);
         }
 
         if matured_any > 0 || self.markout_tracker.dropped_stale_count() != dropped_before {
@@ -168,7 +334,7 @@ impl Engine {
     }
 
     /// Advances due fill markout horizons during `Engine::step_wire_packet_deterministic`.
-    /// O(1) immediate return when no pending fills exist.
+    /// Reads full Top-16 depth directly from `canonical_books` (+ `quote_overlays`).
     #[inline]
     pub(crate) fn advance_markouts_from_frame_events(
         &mut self,
@@ -196,15 +362,24 @@ impl Engine {
             if !self.feed_validity.is_faulted(&key)
                 && !self.aggregation_engine.is_canonical_book_crossed(&key)
             {
-                if let Some(book) = self.aggregation_engine.orderbooks.get(&key) {
-                    matured_any += self.markout_tracker.on_book_update(
-                        key.venue,
-                        book.as_ref(),
-                        &self.account_ledger,
-                        packet_ts_us,
-                        &mut self.matured_markouts_buf,
-                    );
-                }
+                let agg = &self.aggregation_engine;
+                let ledger = &self.account_ledger;
+                matured_any += self.markout_tracker.on_book_microprice(
+                    key.venue,
+                    &key.symbol,
+                    packet_ts_us,
+                    || {
+                        agg.markout_top16(&key).and_then(|top16| {
+                            compute_own_order_excluded_microprice_from_levels(
+                                key.venue,
+                                &key.symbol,
+                                &top16,
+                                ledger,
+                            )
+                        })
+                    },
+                    &mut self.matured_markouts_buf,
+                );
             } else {
                 self.markout_tracker
                     .expire_stale_for(key.venue, &key.symbol, packet_ts_us);
@@ -217,26 +392,28 @@ impl Engine {
         }
     }
 
-    /// Deterministic event-time heartbeat/clock step for advancing due or stale fill markouts.
+    /// Deterministic event-time heartbeat/clock step for advancing due or stale fill markouts
+    /// using full Top-16 `CanonicalDepthBook` + `quote_overlays`.
     pub fn advance_markout_clock(&mut self, now_us: Timestamp) {
         if self.markout_tracker.is_empty() {
             return;
         }
         self.matured_markouts_buf.clear();
         let dropped_before = self.markout_tracker.dropped_stale_count();
-        let orderbooks = &self.aggregation_engine.orderbooks;
         let feed_validity = &self.feed_validity;
         let agg = &self.aggregation_engine;
-        let matured = self.markout_tracker.on_clock_step(
+        let ledger = &self.account_ledger;
+        let matured = self.markout_tracker.on_clock_step_microprices(
             now_us,
             |venue, symbol| {
                 let key = VenueSymbol::new(venue, symbol.clone());
                 if feed_validity.is_faulted(&key) || agg.is_canonical_book_crossed(&key) {
                     return None;
                 }
-                orderbooks.get(&key).map(|snap| snap.as_ref())
+                agg.markout_top16(&key).and_then(|top16| {
+                    compute_own_order_excluded_microprice_from_levels(venue, symbol, &top16, ledger)
+                })
             },
-            &self.account_ledger,
             &mut self.matured_markouts_buf,
         );
         if matured > 0 || self.markout_tracker.dropped_stale_count() != dropped_before {
@@ -304,5 +481,11 @@ impl Engine {
     #[inline]
     pub fn markout_dropped_stale_count(&self) -> u64 {
         self.markout_tracker.dropped_stale_count()
+    }
+
+    /// Count of fills rejected at `h0` due to missing, future-only, crossed, or exhausted books.
+    #[inline]
+    pub fn markout_unmeasurable_h0_count(&self) -> u64 {
+        self.markout_tracker.unmeasurable_h0_count()
     }
 }

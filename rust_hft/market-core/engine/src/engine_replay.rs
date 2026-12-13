@@ -284,6 +284,7 @@ impl Engine {
                 if outcome.entered_stale {
                     any_stale_in_frame = true;
                 }
+                self.record_markout_book_sample_at(&event, key.as_ref(), packet_ts_us);
                 frame_events.push(event);
             }
         }

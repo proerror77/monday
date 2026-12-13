@@ -162,7 +162,10 @@ impl AccountLedger {
                 self.pending_fill_count = self.pending_fill_count.saturating_sub(1);
             }
             self.active_order_clients.remove(&client_id);
+            self.resting_book_clients.remove(&client_id);
             self.track_terminal(client_id);
+        } else {
+            self.sync_resting_book_client(&client_id);
         }
 
         self.reconciliation.recovery_required = true;
@@ -210,6 +213,7 @@ impl AccountLedger {
         order_mut.state = LedgerOrderState::CancelPending;
         order_mut.state_changed_at_us = timestamp_us;
 
+        self.sync_resting_book_client(&client_id);
         self.ledger_sequence = next_seq;
         self.invalidate_view(false);
         Ok(LedgerTransition::Committed {
@@ -261,6 +265,7 @@ impl AccountLedger {
         if !awaiting_final_readback {
             self.active_order_clients.remove(&client_id);
         }
+        self.resting_book_clients.remove(&client_id);
         if was_open {
             self.track_terminal(client_id);
         }
@@ -310,6 +315,7 @@ impl AccountLedger {
                 order_mut.state_changed_at_us = timestamp_us;
                 order_mut.reservation.awaiting_final_readback = false;
                 self.active_order_clients.remove(&client_id);
+                self.resting_book_clients.remove(&client_id);
                 self.track_terminal(client_id);
 
                 self.ledger_sequence = next_seq;
@@ -358,6 +364,7 @@ impl AccountLedger {
                 if !awaiting_final_readback {
                     self.active_order_clients.remove(&client_id);
                 }
+                self.resting_book_clients.remove(&client_id);
                 if was_open {
                     self.track_terminal(client_id);
                 }
@@ -515,7 +522,10 @@ impl AccountLedger {
                 self.pending_fill_count = self.pending_fill_count.saturating_sub(1);
             }
             self.active_order_clients.remove(&client_id);
+            self.resting_book_clients.remove(&client_id);
             self.track_terminal(client_id);
+        } else {
+            self.sync_resting_book_client(&client_id);
         }
 
         self.ledger_sequence = next_seq;

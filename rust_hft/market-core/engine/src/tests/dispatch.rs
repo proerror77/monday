@@ -384,6 +384,7 @@ fn strategy_handoffs_are_distinct_but_quote_age_stays_at_market_receive() {
         capture_boundary: LatencyCaptureBoundary::AdapterPublish,
         book: None,
         canonical_book: None,
+        markout_sample: None,
     });
 
     engine
@@ -449,6 +450,7 @@ fn duplicate_strategy_ids_keep_each_intent_emission_boundary() {
         capture_boundary: LatencyCaptureBoundary::AdapterPublish,
         book: None,
         canonical_book: None,
+        markout_sample: None,
     });
 
     engine
@@ -589,6 +591,7 @@ fn strategy_cancel_requests_route_to_execution_control_worker() {
         capture_boundary: LatencyCaptureBoundary::AdapterPublish,
         book: None,
         canonical_book: None,
+        markout_sample: None,
     });
     engine
         .run_strategies_sync(&mut EngineTickResult::default())

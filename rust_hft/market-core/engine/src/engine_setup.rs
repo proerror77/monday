@@ -394,6 +394,7 @@ impl Engine {
                 capture_boundary: hft_core::LatencyCaptureBoundary::Unspecified,
                 book: None,
                 canonical_book: None,
+                markout_sample: None,
             },
         );
     }
