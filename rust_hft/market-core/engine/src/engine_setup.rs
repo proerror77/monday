@@ -50,16 +50,38 @@ impl Engine {
 
     /// Registers validated startup instrument metadata and exact fixed-point precision into
     /// BOTH `AggregationEngine` (`CanonicalDepthBook`) and `AccountLedger` before feeds open.
+    ///
+    /// Fails closed if the symbol-keyed `AccountLedger` already holds a different
+    /// `InstrumentPrecision` for `instrument.symbol` (e.g. conflicting cross-venue lot/tick
+    /// precision for the same symbol), leaving both `AggregationEngine` and `AccountLedger`
+    /// unmodified on error. Identical precision registrations are idempotent.
     pub fn register_startup_instrument_precision(
         &mut self,
         mut instrument: crate::LedgerInstrument,
         precision: hft_core::InstrumentPrecision,
-    ) {
+    ) -> HftResult<()> {
+        if let Some(existing) = self.account_ledger.instrument(&instrument.symbol) {
+            if let Some(existing_prec) = existing.precision.as_ref() {
+                if existing_prec != &precision {
+                    return Err(HftError::Config(format!(
+                        "conflicting AccountLedger InstrumentPrecision for symbol {} (existing venue {}: {:?} vs incoming venue {}: {:?})",
+                        instrument.symbol, existing.venue, existing_prec, instrument.venue, precision
+                    )));
+                }
+            }
+        }
         let key = VenueSymbol::new(instrument.venue, instrument.symbol.clone());
         self.aggregation_engine
             .register_instrument_precision(key, precision.clone());
-        instrument.precision = Some(precision);
-        self.account_ledger.register_instrument(instrument);
+        let needs_ledger_insert = self
+            .account_ledger
+            .instrument(&instrument.symbol)
+            .is_none_or(|existing| existing.precision.is_none());
+        if needs_ledger_insert {
+            instrument.precision = Some(precision);
+            self.account_ledger.register_instrument(instrument);
+        }
+        Ok(())
     }
 
     /// Returns the registered canonical-book `InstrumentPrecision` for `(venue, symbol)`, if any.
@@ -77,9 +99,10 @@ impl Engine {
         self.account_ledger.instrument(symbol)
     }
 
-    /// Trips `FeedValidityGate` into `Gapped` for `(venue, symbol)` and triggers synchronous
-    /// protective cancel-all for open orders (used by external/on-chain fault escalations such
-    /// as reorg resync, bloom verification timeout, and window state drift).
+    /// Latches an external/on-chain fault into `FeedValidityGate` (`Gapped` + protective
+    /// cancel-all) for `(venue, symbol)`. Unlike ordinary disconnects, normal market snapshots
+    /// cannot auto-clear this fault until [`Self::clear_external_feed_fault`] is called after
+    /// resync and state verification succeed.
     pub fn trigger_external_feed_fault(
         &mut self,
         venue: VenueId,
@@ -89,12 +112,27 @@ impl Engine {
     ) -> FeedTransitionOutcome {
         let outcome = self
             .feed_validity
-            .on_disconnect(Some(venue), symbol, now_us);
+            .trip_external_fault(Some(venue), symbol, now_us);
         self.markout_tracker
             .invalidate_book_scope(Some(venue), symbol, Some(now_us));
         self.record_feed_transition_outcome(outcome, Some(venue), symbol, reason);
         self.sync_feed_validity_telemetry();
         outcome
+    }
+
+    /// Clears a latched external/on-chain fault after resync and state verification succeed,
+    /// re-enabling normal post-resync market seed recovery.
+    pub fn clear_external_feed_fault(
+        &mut self,
+        venue: VenueId,
+        symbol: Option<&Symbol>,
+        now_us: Timestamp,
+    ) -> usize {
+        let cleared = self
+            .feed_validity
+            .clear_external_fault(Some(venue), symbol, now_us);
+        self.sync_feed_validity_telemetry();
+        cleared
     }
 
     /// Evaluate feed silence timeouts at an explicit timestamp, canceling open orders for

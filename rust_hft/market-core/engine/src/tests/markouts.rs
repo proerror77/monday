@@ -2447,3 +2447,251 @@ fn phase1_exhausted_book_refreshes_after_phase2_own_order_cancel() {
     assert_eq!(snap.h16s, "50");
     assert_eq!(snap.sample_count, 1);
 }
+
+#[test]
+fn p2_r2_late_fill_deferred_current_frame_unavailable_refreshes_in_phase3_while_historical_tombstone_fails_closed(
+) {
+    let t0 = 1_765_000_000_000_000_u64;
+    let mut cfg = EngineConfig::default();
+    cfg.ingestion.stale_threshold_us = u64::MAX;
+    cfg.feed_validity.stale_age_us = u64::MAX;
+    cfg.feed_validity.silence_limit_us = u64::MAX;
+
+    // Part 1: Late Fill(t0) arrives at t0+16s in the SAME tick where Phase 1's book was
+    // exhausted solely by resting order oid-rest-1 (so Phase 1 recorded Unavailable at defer_ts_us
+    // = t0+16s), and Phase 2 cancels oid-rest-1. Backfill must defer h16s to Phase 3 rather than
+    // treating the current-frame Unavailable as a historical gap, maturing all 5 horizons cleanly!
+    let mut engine = Engine::new(cfg.clone());
+    engine.set_account_ledger(AccountLedger::with_cash_balance(dec("100000")));
+    let ingester = engine.create_event_ingester_pair();
+    let (eq, mut wq) = create_execution_queues(ExecutionQueueConfig::default());
+    engine.set_execution_queues(eq);
+
+    let env_late = make_limit_envelope(
+        "cid-late-defer-1",
+        VenueId::BYBIT,
+        "BTCUSDT",
+        Side::Buy,
+        "100.0",
+        "1.0",
+        TimeInForce::PostOnly,
+    );
+    engine
+        .account_ledger
+        .apply(LedgerAction::SubmitOrder {
+            envelope: env_late,
+            timestamp_us: t0,
+        })
+        .unwrap();
+    let env_rest = make_limit_envelope(
+        "cid-rest-defer-2",
+        VenueId::BYBIT,
+        "BTCUSDT",
+        Side::Buy,
+        "100.45",
+        "10.0",
+        TimeInForce::PostOnly,
+    );
+    engine
+        .account_ledger
+        .apply(LedgerAction::SubmitOrder {
+            envelope: env_rest,
+            timestamp_us: t0 + 500_000,
+        })
+        .unwrap();
+    wq.send_event(ExecutionEvent::OrderNew {
+        order_id: OrderId("oid-rest-defer-2".into()),
+        client_order_id: Some("cid-rest-defer-2".into()),
+        account_id: Some(AccountId("acct-defer".into())),
+        symbol: sym("BTCUSDT"),
+        side: Side::Buy,
+        quantity: Quantity(dec("10.0")),
+        requested_price: Some(Price(dec("100.45"))),
+        arrival_price: None,
+        timestamp: t0 + 500_000,
+        venue: Some(VenueId::BYBIT),
+        strategy_id: "markout_test".to_string(),
+    })
+    .unwrap();
+
+    for (seq, offset, bid, ask) in [
+        (1_u64, 0_u64, "99.95", "100.05"),
+        (2, 1_000_000, "100.05", "100.15"),
+        (3, 2_000_000, "100.15", "100.25"),
+        (4, 4_000_000, "100.25", "100.35"),
+        (5, 8_000_000, "100.35", "100.45"),
+    ] {
+        ingester
+            .lock()
+            .unwrap()
+            .ingest(make_market_snapshot(
+                "BTCUSDT",
+                VenueId::BYBIT,
+                t0 + offset,
+                seq,
+                &[(bid, "10")],
+                &[(ask, "10")],
+            ))
+            .unwrap();
+        engine.tick().unwrap();
+    }
+
+    // At t0+16s (defer_ts_us == due_ts for h16s):
+    // Phase 1 sees bid 100.45 x 10 exhausted by oid-rest-defer-2 -> records Unavailable at t0+16s.
+    // Phase 2 cancels oid-rest-defer-2 AND admits late Fill(t0).
+    // Phase 3 refreshes t0+16s microprice -> 100.50 (+50 bps) and matures the fill!
+    ingester
+        .lock()
+        .unwrap()
+        .ingest(make_market_snapshot(
+            "BTCUSDT",
+            VenueId::BYBIT,
+            t0 + 16_000_000,
+            6,
+            &[("100.45", "10")],
+            &[("100.55", "10")],
+        ))
+        .unwrap();
+    wq.send_event(ExecutionEvent::OrderCanceled {
+        order_id: OrderId("oid-rest-defer-2".into()),
+        timestamp: t0 + 16_000_000,
+    })
+    .unwrap();
+    wq.send_event(ExecutionEvent::OrderNew {
+        order_id: OrderId("oid-late-defer-1".into()),
+        client_order_id: Some("cid-late-defer-1".into()),
+        account_id: Some(AccountId("acct-defer".into())),
+        symbol: sym("BTCUSDT"),
+        side: Side::Buy,
+        quantity: Quantity(dec("1.0")),
+        requested_price: Some(Price(dec("100.0"))),
+        arrival_price: None,
+        timestamp: t0,
+        venue: Some(VenueId::BYBIT),
+        strategy_id: "markout_test".to_string(),
+    })
+    .unwrap();
+    wq.send_event(ExecutionEvent::Fill {
+        order_id: OrderId("oid-late-defer-1".into()),
+        price: Price(dec("100.0")),
+        quantity: Quantity(dec("1.0")),
+        timestamp: t0,
+        fill_id: "fill-late-defer-1".to_string(),
+    })
+    .unwrap();
+    engine.tick().unwrap();
+
+    assert_eq!(engine.pending_fill_markout_count(), 0);
+    assert_eq!(engine.markout_unmeasurable_h0_count(), 0);
+    assert_eq!(
+        engine.fill_markout_snapshot(),
+        Some(FillMarkoutSnapshot {
+            h0s: "0".to_string(),
+            h1s: "10".to_string(),
+            h2s: "20".to_string(),
+            h4s: "30".to_string(),
+            h8s: "40".to_string(),
+            h16s: "50".to_string(),
+            sample_count: 1,
+        })
+    );
+
+    // Part 2: A historical Disconnect tombstone strictly BEFORE defer_ts_us (at t0+7s < t0+16s)
+    // spanning h8s MUST still fail closed even when Phase 2 frees the resting order at t0+16s.
+    let mut engine_gap = Engine::new(cfg);
+    engine_gap.set_account_ledger(AccountLedger::with_cash_balance(dec("100000")));
+    let ing_gap = engine_gap.create_event_ingester_pair();
+    let (eq_gap, mut wq_gap) = create_execution_queues(ExecutionQueueConfig::default());
+    engine_gap.set_execution_queues(eq_gap);
+
+    let env_gap = make_limit_envelope(
+        "cid-late-hist-gap",
+        VenueId::BYBIT,
+        "BTCUSDT",
+        Side::Buy,
+        "100.0",
+        "1.0",
+        TimeInForce::PostOnly,
+    );
+    engine_gap
+        .account_ledger
+        .apply(LedgerAction::SubmitOrder {
+            envelope: env_gap,
+            timestamp_us: t0,
+        })
+        .unwrap();
+    for (seq, offset, bid, ask) in [
+        (1_u64, 0_u64, "99.95", "100.05"),
+        (2, 1_000_000, "100.05", "100.15"),
+        (3, 2_000_000, "100.15", "100.25"),
+        (4, 4_000_000, "100.25", "100.35"),
+    ] {
+        ing_gap
+            .lock()
+            .unwrap()
+            .ingest(make_market_snapshot(
+                "BTCUSDT",
+                VenueId::BYBIT,
+                t0 + offset,
+                seq,
+                &[(bid, "10")],
+                &[(ask, "10")],
+            ))
+            .unwrap();
+        engine_gap.tick().unwrap();
+    }
+    // Historical disconnect strictly before defer_ts_us (covers h8s = t0+8s).
+    ing_gap
+        .lock()
+        .unwrap()
+        .ingest(MarketEvent::Disconnect {
+            reason: "historical disconnect before h8s".to_string(),
+            source_venue: Some(VenueId::BYBIT),
+            symbol: None,
+            connection_started_at: None,
+        })
+        .unwrap();
+    engine_gap.tick().unwrap();
+
+    ing_gap
+        .lock()
+        .unwrap()
+        .ingest(make_market_snapshot(
+            "BTCUSDT",
+            VenueId::BYBIT,
+            t0 + 16_000_000,
+            5,
+            &[("100.45", "10")],
+            &[("100.55", "10")],
+        ))
+        .unwrap();
+    wq_gap
+        .send_event(ExecutionEvent::OrderNew {
+            order_id: OrderId("oid-late-hist-gap".into()),
+            client_order_id: Some("cid-late-hist-gap".into()),
+            account_id: Some(AccountId("acct-gap".into())),
+            symbol: sym("BTCUSDT"),
+            side: Side::Buy,
+            quantity: Quantity(dec("1.0")),
+            requested_price: Some(Price(dec("100.0"))),
+            arrival_price: None,
+            timestamp: t0,
+            venue: Some(VenueId::BYBIT),
+            strategy_id: "markout_test".to_string(),
+        })
+        .unwrap();
+    wq_gap
+        .send_event(ExecutionEvent::Fill {
+            order_id: OrderId("oid-late-hist-gap".into()),
+            price: Price(dec("100.0")),
+            quantity: Quantity(dec("1.0")),
+            timestamp: t0,
+            fill_id: "fill-late-hist-gap".to_string(),
+        })
+        .unwrap();
+    engine_gap.tick().unwrap();
+
+    assert_eq!(engine_gap.pending_fill_markout_count(), 0);
+    assert_eq!(engine_gap.markout_unmeasurable_h0_count(), 1);
+    assert_eq!(engine_gap.fill_markout_snapshot(), None);
+}

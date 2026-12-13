@@ -20,6 +20,7 @@ mod runtime_lifecycle;
 mod runtime_management;
 mod runtime_startup;
 mod simulated_execution;
+mod startup_exchange_fetch;
 mod startup_metadata_gate;
 mod startup_precision_provider;
 mod strategy_factory;

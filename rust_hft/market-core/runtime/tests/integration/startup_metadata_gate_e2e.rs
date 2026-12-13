@@ -670,3 +670,376 @@ async fn p2_1_p2_4_p2_6_strategy_map_instance_routing_conflict_rejection_and_jso
         parse_binance_spot_exchange_info_precisions(yaml_only, &[Symbol::new("BTCUSDT")]).is_err()
     );
 }
+
+#[tokio::test]
+async fn p2_r2_cross_venue_same_symbol_precision_conflict_fails_closed_and_identical_succeeds() {
+    let prec_001 = InstrumentPrecision::new(
+        hft_core::TickSize::from_decimal(Decimal::new(1, 1)).expect("tick"),
+        hft_core::LotSize::from_decimal(Decimal::new(1, 3)).expect("lot"),
+        LotQty::from_lots(1),
+        None,
+        Decimal::from(5),
+        None,
+    )
+    .expect("0.001 lot precision");
+    let prec_01 = InstrumentPrecision::new(
+        hft_core::TickSize::from_decimal(Decimal::new(1, 1)).expect("tick"),
+        hft_core::LotSize::from_decimal(Decimal::new(1, 2)).expect("lot"),
+        LotQty::from_lots(1),
+        None,
+        Decimal::from(5),
+        None,
+    )
+    .expect("0.01 lot precision");
+
+    let make_two_venue_cfg = || {
+        let mut cfg = SystemConfig {
+            quotes_only: true,
+            ..Default::default()
+        };
+        cfg.engine.reconcile_interval_ms = 0;
+        cfg.venues.push(VenueConfig {
+            name: "bybit-linear".to_string(),
+            account_id: None,
+            venue_type: VenueType::Bybit,
+            ws_public: None,
+            ws_private: None,
+            rest: None,
+            api_key: None,
+            secret: None,
+            passphrase: None,
+            secret_ref_api_key: None,
+            secret_ref_secret: None,
+            secret_ref_passphrase: None,
+            execution_mode: Some("Paper".to_string()),
+            capabilities: VenueCapabilities::default(),
+            inst_type: Some("linear".to_string()),
+            simulate_execution: true,
+            symbol_catalog: Vec::new(),
+            data_config: None,
+            execution_config: None,
+        });
+        cfg.venues.push(VenueConfig {
+            name: "binance-spot".to_string(),
+            account_id: None,
+            venue_type: VenueType::Binance,
+            ws_public: None,
+            ws_private: None,
+            rest: None,
+            api_key: None,
+            secret: None,
+            passphrase: None,
+            secret_ref_api_key: None,
+            secret_ref_secret: None,
+            secret_ref_passphrase: None,
+            execution_mode: Some("Paper".to_string()),
+            capabilities: VenueCapabilities::default(),
+            inst_type: None,
+            simulate_execution: true,
+            symbol_catalog: Vec::new(),
+            data_config: None,
+            execution_config: None,
+        });
+        cfg
+    };
+
+    // 1. Identical precision for BTCUSDT across BYBIT_LINEAR and BINANCE succeeds cleanly.
+    let mut direct_same = HashMap::new();
+    direct_same.insert(
+        (VenueId::BYBIT_LINEAR, "BTCUSDT".to_string()),
+        prec_001.clone(),
+    );
+    direct_same.insert((VenueId::BINANCE, "BTCUSDT".to_string()), prec_001.clone());
+    let same_provider: Arc<dyn StartupPrecisionProvider> =
+        Arc::new(StaticFixturePrecisionProvider {
+            bybit_linear_json: None,
+            binance_usdm_json: None,
+            binance_spot_json: None,
+            direct: direct_same,
+        });
+    let mut rt_ok = SystemBuilder::new(make_two_venue_cfg())
+        .with_startup_precision_provider(same_provider)
+        .with_bundle_precision_expectations(vec![
+            BundlePrecisionExpectation {
+                venue: VenueId::BYBIT_LINEAR,
+                symbol: Symbol::new("BTCUSDT"),
+                tick_size: Decimal::new(1, 1),
+                lot_size: Decimal::new(1, 3),
+                min_order_qty: Some(Decimal::new(1, 3)),
+                min_notional: Some(Decimal::from(5)),
+            },
+            BundlePrecisionExpectation {
+                venue: VenueId::BINANCE,
+                symbol: Symbol::new("BTCUSDT"),
+                tick_size: Decimal::new(1, 1),
+                lot_size: Decimal::new(1, 3),
+                min_order_qty: Some(Decimal::new(1, 3)),
+                min_notional: Some(Decimal::from(5)),
+            },
+        ])
+        .build();
+    rt_ok
+        .start()
+        .await
+        .expect("identical cross-venue precision for same symbol must succeed");
+    {
+        let engine = rt_ok.engine.lock().await;
+        assert_eq!(
+            engine
+                .canonical_book_precision(&VenueSymbol::new(
+                    VenueId::BYBIT_LINEAR,
+                    Symbol::new("BTCUSDT")
+                ))
+                .expect("bybit prec")
+                .lot_size
+                .exact(),
+            Decimal::new(1, 3)
+        );
+        assert_eq!(
+            engine
+                .canonical_book_precision(&VenueSymbol::new(
+                    VenueId::BINANCE,
+                    Symbol::new("BTCUSDT")
+                ))
+                .expect("binance prec")
+                .lot_size
+                .exact(),
+            Decimal::new(1, 3)
+        );
+        assert_eq!(
+            engine
+                .ledger_instrument(&Symbol::new("BTCUSDT"))
+                .and_then(|i| i.precision.as_ref())
+                .expect("ledger prec")
+                .lot_size
+                .exact(),
+            Decimal::new(1, 3)
+        );
+    }
+    rt_ok.stop().await.expect("stop");
+
+    // 2. Conflicting lot_size (0.001 vs 0.01) for BTCUSDT across BYBIT_LINEAR and BINANCE fails closed
+    //    AND leaves ZERO partial registrations on Engine!
+    let mut direct_conflict = HashMap::new();
+    direct_conflict.insert(
+        (VenueId::BYBIT_LINEAR, "BTCUSDT".to_string()),
+        prec_001.clone(),
+    );
+    direct_conflict.insert((VenueId::BINANCE, "BTCUSDT".to_string()), prec_01.clone());
+    let conflict_provider: Arc<dyn StartupPrecisionProvider> =
+        Arc::new(StaticFixturePrecisionProvider {
+            bybit_linear_json: None,
+            binance_usdm_json: None,
+            binance_spot_json: None,
+            direct: direct_conflict,
+        });
+    let mut rt_bad = SystemBuilder::new(make_two_venue_cfg())
+        .with_startup_precision_provider(conflict_provider)
+        .with_bundle_precision_expectations(vec![
+            BundlePrecisionExpectation {
+                venue: VenueId::BYBIT_LINEAR,
+                symbol: Symbol::new("BTCUSDT"),
+                tick_size: Decimal::new(1, 1),
+                lot_size: Decimal::new(1, 3),
+                min_order_qty: Some(Decimal::new(1, 3)),
+                min_notional: Some(Decimal::from(5)),
+            },
+            BundlePrecisionExpectation {
+                venue: VenueId::BINANCE,
+                symbol: Symbol::new("BTCUSDT"),
+                tick_size: Decimal::new(1, 1),
+                lot_size: Decimal::new(1, 2),
+                min_order_qty: Some(Decimal::new(1, 2)),
+                min_notional: Some(Decimal::from(5)),
+            },
+        ])
+        .build();
+    let err = rt_bad
+        .start()
+        .await
+        .expect_err("conflicting cross-venue lot_size for same symbol must fail closed");
+    assert!(
+        err.to_string()
+            .contains("conflicting cross-venue AccountLedger precision"),
+        "unexpected error: {err}"
+    );
+    {
+        let engine = rt_bad.engine.lock().await;
+        assert!(engine.ledger_instrument(&Symbol::new("BTCUSDT")).is_none());
+        assert!(engine
+            .canonical_book_precision(&VenueSymbol::new(
+                VenueId::BYBIT_LINEAR,
+                Symbol::new("BTCUSDT")
+            ))
+            .is_none());
+    }
+
+    // 3. Direct Engine::register_startup_instrument_precision rejects conflicting symbol registration.
+    let mut direct_engine = engine::Engine::new(engine::EngineConfig::default());
+    let inst_bybit = engine::LedgerInstrument {
+        symbol: Symbol::new("BTCUSDT"),
+        venue_symbol: "BTCUSDT".to_string(),
+        venue: VenueId::BYBIT_LINEAR,
+        asset_class: AssetClass::Crypto,
+        product_type: ProductType::Perp,
+        precision: None,
+    };
+    let inst_binance = engine::LedgerInstrument {
+        symbol: Symbol::new("BTCUSDT"),
+        venue_symbol: "BTCUSDT".to_string(),
+        venue: VenueId::BINANCE,
+        asset_class: AssetClass::Crypto,
+        product_type: ProductType::Spot,
+        precision: None,
+    };
+    direct_engine
+        .register_startup_instrument_precision(inst_bybit, prec_001.clone())
+        .expect("first registration succeeds");
+    direct_engine
+        .register_startup_instrument_precision(inst_binance.clone(), prec_001)
+        .expect("identical cross-venue registration is idempotent");
+    let conflict_err = direct_engine
+        .register_startup_instrument_precision(inst_binance, prec_01)
+        .expect_err("conflicting precision for existing symbol must fail closed");
+    assert!(conflict_err
+        .to_string()
+        .contains("conflicting AccountLedger InstrumentPrecision"));
+}
+
+#[cfg(feature = "adapter-bybit-data")]
+#[tokio::test]
+async fn p2_r2_bybit_linear_pagination_follows_next_page_cursor_and_rejects_cursor_loop() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn spawn_mock_bybit_server<F>(
+        max_requests: usize,
+        handler: F,
+    ) -> (String, Arc<AtomicUsize>, std::thread::JoinHandle<()>)
+    where
+        F: Fn(&str, usize) -> String + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local tcp");
+        let addr = listener.local_addr().expect("local addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let handle = std::thread::spawn(move || {
+            for _ in 0..max_requests {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let req_line = req.lines().next().unwrap_or("");
+                let hit = hits_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                let body = handler(req_line, hit);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://{addr}"), hits, handle)
+    }
+
+    // 1. Two-page pagination: BTCUSDT on page 1, ETHUSDT on page 2 with special chars in cursor.
+    let (base_url, hits, srv) = spawn_mock_bybit_server(2, |req_line, hit| {
+        if hit == 1 {
+            assert!(
+                req_line.contains("/v5/market/instruments-info?category=linear&limit=1000"),
+                "unexpected page 1 request: {req_line}"
+            );
+            assert!(!req_line.contains("cursor="));
+            r#"{
+                "retCode": 0,
+                "retMsg": "OK",
+                "result": {
+                    "category": "linear",
+                    "nextPageCursor": "page2+token/1==",
+                    "list": [{
+                        "symbol": "BTCUSDT",
+                        "contractType": "LinearPerpetual",
+                        "status": "Trading",
+                        "priceFilter": {"tickSize": "0.10"},
+                        "lotSizeFilter": {"qtyStep": "0.001", "minOrderQty": "0.001", "minNotionalValue": "5"}
+                    }]
+                }
+            }"#
+            .to_string()
+        } else {
+            assert!(
+                req_line.contains("cursor=page2%2Btoken%2F1%3D%3D"),
+                "expected RFC-3986 encoded cursor on page 2, got: {req_line}"
+            );
+            r#"{
+                "retCode": 0,
+                "retMsg": "OK",
+                "result": {
+                    "category": "linear",
+                    "nextPageCursor": "",
+                    "list": [{
+                        "symbol": "ETHUSDT",
+                        "contractType": "LinearPerpetual",
+                        "status": "Trading",
+                        "priceFilter": {"tickSize": "0.01"},
+                        "lotSizeFilter": {"qtyStep": "0.01", "minOrderQty": "0.01", "minNotionalValue": "5"}
+                    }]
+                }
+            }"#
+            .to_string()
+        }
+    });
+
+    let provider = runtime::LiveExchangeInfoPrecisionProvider;
+    let symbols = vec![Symbol::new("ETHUSDT"), Symbol::new("BTCUSDT")];
+    let resolved = provider
+        .fetch_precisions(VenueId::BYBIT_LINEAR, Some(&base_url), &symbols)
+        .await
+        .expect("page-2 symbol ETHUSDT must resolve via nextPageCursor");
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert_eq!(resolved.len(), 2);
+    assert_eq!(resolved[0].0, Symbol::new("ETHUSDT"));
+    assert_eq!(resolved[0].1.tick_size.exact(), Decimal::new(1, 2));
+    assert_eq!(resolved[1].0, Symbol::new("BTCUSDT"));
+    assert_eq!(resolved[1].1.tick_size.exact(), Decimal::new(1, 1));
+    let _ = srv.join();
+
+    // 2. Repeating nextPageCursor without progress fails closed immediately.
+    let (loop_url, loop_hits, loop_srv) = spawn_mock_bybit_server(2, |_req_line, _hit| {
+        r#"{
+            "retCode": 0,
+            "retMsg": "OK",
+            "result": {
+                "category": "linear",
+                "nextPageCursor": "stuck-cursor-token",
+                "list": [{
+                    "symbol": "BTCUSDT",
+                    "contractType": "LinearPerpetual",
+                    "status": "Trading",
+                    "priceFilter": {"tickSize": "0.10"},
+                    "lotSizeFilter": {"qtyStep": "0.001", "minOrderQty": "0.001", "minNotionalValue": "5"}
+                }]
+            }
+        }"#
+        .to_string()
+    });
+    let loop_err = provider
+        .fetch_precisions(
+            VenueId::BYBIT_LINEAR,
+            Some(&loop_url),
+            &[Symbol::new("SOLUSDT")],
+        )
+        .await
+        .expect_err("repeating nextPageCursor must fail closed");
+    assert!(
+        loop_err.to_string().contains("repeated cursor"),
+        "unexpected error: {loop_err}"
+    );
+    assert_eq!(loop_hits.load(Ordering::SeqCst), 2);
+    let _ = loop_srv.join();
+}

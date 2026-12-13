@@ -32,7 +32,10 @@ pub use rpc::{
     HttpEvmRpcClientConfig,
 };
 #[cfg(feature = "engine-bridge")]
-pub use self_check::{apply_onchain_fault_to_engine, apply_onchain_fault_to_feed_validity};
+pub use self_check::{
+    apply_onchain_fault_to_engine, apply_onchain_fault_to_feed_validity,
+    clear_onchain_fault_on_engine, clear_onchain_fault_on_feed_validity,
+};
 pub use self_check::{ExpectedOnchainState, StateCheckOutcome, WindowStateVerifier};
 pub use speculative::SpeculativeHeadProcessor;
 pub use startup_verify::{

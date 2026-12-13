@@ -23,7 +23,10 @@ use ports::{
     AggregatedBar, BookLevel, BookUpdate, BoxStream, ConnectionHealth, MarketEvent, MarketSnapshot,
     MarketStream, TopOfBook, TrackedMarketEvent, Trade, TradeStreamMode,
 };
-pub use precision::parse_linear_instruments_info_precisions;
+pub use precision::{
+    parse_linear_instruments_info_page, parse_linear_instruments_info_precisions,
+    BybitLinearInstrumentsPage,
+};
 use rust_decimal::Decimal;
 use serde::{de::DeserializeOwned, Deserialize};
 use std::collections::{HashMap, VecDeque};

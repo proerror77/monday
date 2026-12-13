@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+use super::startup_exchange_fetch::register_startup_precisions_atomic;
 pub use super::startup_precision_provider::validate_precision_for_canonical_book;
 use super::startup_precision_provider::{
     build_ledger_instrument, catalog_precision_for, find_venue_rest_url,
@@ -566,9 +567,7 @@ impl SystemRuntime {
 
         if !to_register.is_empty() {
             let mut engine = self.engine.lock().await;
-            for (ledger_inst, precision) in to_register {
-                engine.register_startup_instrument_precision(ledger_inst, precision);
-            }
+            register_startup_precisions_atomic(&mut engine, to_register)?;
         }
 
         info!(

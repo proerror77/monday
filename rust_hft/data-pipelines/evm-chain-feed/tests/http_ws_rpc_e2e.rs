@@ -3,19 +3,22 @@
 #![forbid(unsafe_code)]
 
 use alloy_primitives::{address, keccak256, Bloom, Bytes, B256};
-use engine::{FeedValidityConfig, FeedValidityGate};
+use engine::{Engine, EngineConfig, FeedValidityConfig, FeedValidityGate};
 use futures_util::{SinkExt, StreamExt};
-use hft_core::VenueId;
+use hft_core::{Price, Quantity, Symbol, VenueId, VenueSymbol};
 use hft_evm_chain_feed::speculative::receipts_match_header;
 use hft_evm_chain_feed::{
-    apply_onchain_fault_to_feed_validity, compute_logs_bloom, compute_receipts_log_digest,
-    decode_erc20_decimals, format_hex_u64, parse_hex_u64, AtomicFileBackfillSink, BackfillBatch,
-    BackfillCommitSink, BatchRpcRequest, BatchRpcResponse, BlockBackfillCoordinator, BlockTag,
-    ChainFeedEvent, ChainFinalityProfile, EvmBlockHeader, EvmFeedError, EvmLog, EvmRpcTransport,
-    EvmTransactionReceipt, HttpEvmRpcClient, HttpEvmRpcClientConfig, OnchainFeedFault,
-    OnchainFeedMetricsAtomic, ReorgCheckOutcome, ReorgRingBuffer, SpeculativeHeadProcessor,
-    TrackedBlockEntry, VerifiedBackfillBlock,
+    apply_onchain_fault_to_engine, apply_onchain_fault_to_feed_validity,
+    clear_onchain_fault_on_engine, clear_onchain_fault_on_feed_validity, compute_logs_bloom,
+    compute_receipts_log_digest, decode_erc20_decimals, format_hex_u64, parse_hex_u64,
+    AtomicFileBackfillSink, BackfillBatch, BackfillCommitSink, BatchRpcRequest, BatchRpcResponse,
+    BlockBackfillCoordinator, BlockTag, ChainFeedEvent, ChainFinalityProfile, EvmBlockHeader,
+    EvmFeedError, EvmLog, EvmRpcTransport, EvmTransactionReceipt, HttpEvmRpcClient,
+    HttpEvmRpcClientConfig, OnchainFeedFault, OnchainFeedMetricsAtomic, ReorgCheckOutcome,
+    ReorgRingBuffer, SpeculativeHeadProcessor, TrackedBlockEntry, VerifiedBackfillBlock,
 };
+use ports::{BookLevel, MarketEvent, MarketSnapshot, TopOfBook};
+use rust_decimal::Decimal;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -843,4 +846,231 @@ async fn p2_3_p2_5_p2_6_decoder_hex_checked_backfill_and_metrics_hardening() {
     assert_eq!(snap.reorg_resync_count, 1);
     assert_eq!(snap.window_drift_count, 1);
     assert_eq!(snap.bloom_retry_timeouts, 1);
+}
+
+/// [P1 — Fix Round 2] Proves that on-chain faults (`WindowStateDrift`, `ReorgResyncRequired`,
+/// `BloomVerificationTimeout`) latch `FeedValidityGate` fail-closed so normal `Snapshot`/`Quote`
+/// traffic past `gap_hold_us` CANNOT auto-recover the symbol until explicit post-resync clear
+/// (`clear_onchain_fault_on_feed_validity` / `clear_onchain_fault_on_engine`) + fresh valid seed.
+#[test]
+fn p1_r2_onchain_fault_latches_feed_validity_until_explicit_resync_clear() {
+    let make_snap = |venue: VenueId, sym: &str, ts_us: u64, seq: u64| {
+        MarketEvent::Snapshot(MarketSnapshot {
+            symbol: Symbol::new(sym),
+            timestamp: ts_us,
+            bids: vec![BookLevel {
+                price: Price(Decimal::from(100)),
+                quantity: Quantity(Decimal::from(5)),
+            }],
+            asks: vec![BookLevel {
+                price: Price(Decimal::from(101)),
+                quantity: Quantity(Decimal::from(5)),
+            }],
+            sequence: seq,
+            source_venue: Some(venue),
+            provider_identity: None,
+            timestamps: Default::default(),
+            is_synthetic: false,
+        })
+    };
+    let make_quote = |venue: VenueId, sym: &str, ts_us: u64, seq: u64| {
+        MarketEvent::Quote(TopOfBook {
+            symbol: Symbol::new(sym),
+            timestamp: ts_us,
+            bid: BookLevel {
+                price: Price(Decimal::from(50)),
+                quantity: Quantity(Decimal::from(10)),
+            },
+            ask: BookLevel {
+                price: Price(Decimal::from(51)),
+                quantity: Quantity(Decimal::from(10)),
+            },
+            sequence: seq,
+            source_venue: Some(venue),
+            timestamps: Default::default(),
+        })
+    };
+
+    let cfg = FeedValidityConfig {
+        gap_hold_us: 10_000_000,
+        stale_age_us: 30_000_000,
+        fresh_age_us: 2_000_000,
+        silence_limit_us: 60_000_000,
+        ..Default::default()
+    };
+
+    // 1. Test all 3 on-chain faults across L2 Snapshot and quote-only symbols.
+    let faults = [
+        OnchainFeedFault::WindowStateDrift {
+            chain_id: 137,
+            block_number: 50_000,
+            reason: "collateral mismatch".to_string(),
+        },
+        OnchainFeedFault::ReorgResyncRequired {
+            chain_id: 1,
+            common_ancestor_block: Some(99),
+            old_tip_hash: B256::repeat_byte(0x11),
+            new_tip_hash: B256::repeat_byte(0xAA),
+        },
+        OnchainFeedFault::BloomVerificationTimeout {
+            chain_id: 42161,
+            block_number: 200,
+            block_hash: B256::repeat_byte(0x22),
+        },
+    ];
+
+    for (idx, fault) in faults.iter().enumerate() {
+        let mut gate = FeedValidityGate::new(cfg);
+        let sym_l2 = Symbol::new("BTCUSDT");
+        let sym_q = Symbol::new("TOKEN-YES");
+        let key_l2 = VenueSymbol::new(VenueId::POLYMARKET, sym_l2.clone());
+        let key_q = VenueSymbol::new(VenueId::POLYMARKET, sym_q.clone());
+
+        let t0 = 1_000_000_000_u64;
+        gate.on_market_event(&make_snap(VenueId::POLYMARKET, "BTCUSDT", t0, 1), t0, false);
+        gate.on_market_event(
+            &make_quote(VenueId::POLYMARKET, "TOKEN-YES", t0, 1),
+            t0,
+            false,
+        );
+        assert!(gate.is_valid(&key_l2));
+        assert!(gate.is_valid(&key_q));
+
+        // Venue-wide fault for idx == 0, symbol-scoped for idx > 0.
+        let target_sym = if idx == 0 { None } else { Some(&sym_l2) };
+        let fault_ts = t0 + 1_000_000;
+        let out = apply_onchain_fault_to_feed_validity(
+            &mut gate,
+            fault,
+            VenueId::POLYMARKET,
+            target_sym,
+            fault_ts,
+        );
+        assert!(out.entered_gapped);
+        assert!(out.should_cancel_open_orders);
+        assert!(gate.is_faulted(&key_l2));
+        assert!(gate.is_external_fault_latched(&key_l2));
+
+        // Feed valid Snapshot & Quote STRICTLY AFTER gap_hold_us (fault_ts + 20s) without clearing!
+        let post_hold_ts = fault_ts + 20_000_000;
+        let blocked_out = gate.on_market_event(
+            &make_snap(VenueId::POLYMARKET, "BTCUSDT", post_hold_ts, 2),
+            post_hold_ts,
+            false,
+        );
+        assert!(
+            !blocked_out.recovered_valid,
+            "fault #{idx}: normal Snapshot past gap_hold_us must NOT auto-clear latched fault"
+        );
+        assert!(!gate.is_valid(&key_l2));
+        assert!(gate.is_faulted(&key_l2));
+        assert!(gate.is_external_fault_latched(&key_l2));
+
+        let mut newly_stale = Vec::new();
+        gate.evaluate_silence(post_hold_ts + 1_000_000, &mut newly_stale);
+        assert!(
+            !gate.is_valid(&key_l2),
+            "fault #{idx}: evaluate_silence must NOT auto-recover latched fault"
+        );
+
+        if idx == 0 {
+            let blocked_q = gate.on_market_event(
+                &make_quote(VenueId::POLYMARKET, "TOKEN-YES", post_hold_ts, 2),
+                post_hold_ts,
+                false,
+            );
+            assert!(!blocked_q.recovered_valid);
+            assert!(!gate.is_valid(&key_q));
+            assert!(gate.is_external_fault_latched(&key_q));
+        }
+
+        // Explicit clear after resync: clears latch, but symbol stays Gapped until post-resync seed!
+        let clear_ts = post_hold_ts + 2_000_000;
+        let cleared = clear_onchain_fault_on_feed_validity(
+            &mut gate,
+            VenueId::POLYMARKET,
+            target_sym,
+            clear_ts,
+        );
+        assert!(cleared >= 1);
+        assert!(!gate.is_external_fault_latched(&key_l2));
+        assert!(
+            !gate.is_valid(&key_l2),
+            "fault #{idx}: pre-clear snapshot must not satisfy post-resync reseed requirement"
+        );
+
+        // Fresh valid post-resync Snapshot recovers cleanly to Valid!
+        let resync_ts = clear_ts + 1_000_000;
+        let recovered = gate.on_market_event(
+            &make_snap(VenueId::POLYMARKET, "BTCUSDT", resync_ts, 3),
+            resync_ts,
+            false,
+        );
+        assert!(recovered.recovered_valid);
+        assert!(gate.is_valid(&key_l2));
+        if idx == 0 {
+            let recovered_q = gate.on_market_event(
+                &make_quote(VenueId::POLYMARKET, "TOKEN-YES", resync_ts, 3),
+                resync_ts,
+                false,
+            );
+            assert!(recovered_q.recovered_valid);
+            assert!(gate.is_valid(&key_q));
+        }
+    }
+
+    // 2. End-to-end Engine bridge: apply_onchain_fault_to_engine latches and clear_onchain_fault_on_engine unlocks.
+    let eng_cfg = EngineConfig {
+        feed_validity: cfg,
+        ..Default::default()
+    };
+    let mut engine = Engine::new(eng_cfg);
+    let sym = Symbol::new("BTCUSDT");
+    let key = VenueSymbol::new(VenueId::POLYMARKET, sym.clone());
+    let t0 = 2_000_000_000_u64;
+    engine.feed_validity_mut().on_market_event(
+        &make_snap(VenueId::POLYMARKET, "BTCUSDT", t0, 1),
+        t0,
+        false,
+    );
+    assert!(engine.feed_validity().is_valid(&key));
+
+    let fault_out = apply_onchain_fault_to_engine(
+        &mut engine,
+        &faults[0],
+        VenueId::POLYMARKET,
+        Some(&sym),
+        t0 + 1_000_000,
+    );
+    assert!(fault_out.should_cancel_open_orders);
+    assert!(engine.feed_validity().is_external_fault_latched(&key));
+
+    let t_after_hold = t0 + 25_000_000;
+    engine.feed_validity_mut().on_market_event(
+        &make_snap(VenueId::POLYMARKET, "BTCUSDT", t_after_hold, 2),
+        t_after_hold,
+        false,
+    );
+    assert!(
+        !engine.feed_validity().is_valid(&key),
+        "Engine latched fault must remain blocked after Snapshot past gap_hold_us"
+    );
+
+    assert_eq!(
+        clear_onchain_fault_on_engine(
+            &mut engine,
+            VenueId::POLYMARKET,
+            Some(&sym),
+            t_after_hold + 1_000_000
+        ),
+        1
+    );
+    assert!(!engine.feed_validity().is_valid(&key));
+    let t_resync = t_after_hold + 2_000_000;
+    engine.feed_validity_mut().on_market_event(
+        &make_snap(VenueId::POLYMARKET, "BTCUSDT", t_resync, 3),
+        t_resync,
+        false,
+    );
+    assert!(engine.feed_validity().is_valid(&key));
 }

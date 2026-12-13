@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub use super::startup_exchange_fetch::LiveExchangeInfoPrecisionProvider;
 use super::venue_validation::{
     venue_config_to_execution_venue_id, venue_config_to_market_venue_id,
 };
@@ -22,11 +23,6 @@ use shared_instrument::{InstrumentCatalog, InstrumentId, InstrumentMeta};
 use std::collections::BTreeMap;
 use std::str::FromStr;
 
-#[cfg(feature = "adapter-bybit-data")]
-const DEFAULT_BYBIT_REST_URL: &str = "https://api.bybit.com";
-const DEFAULT_BINANCE_SPOT_REST_URL: &str = "https://api.binance.com";
-const DEFAULT_REST_TIMEOUT_MS: u64 = 10_000;
-
 /// Authoritative exchange-info precision fetcher consulted at runtime startup.
 #[async_trait]
 pub trait StartupPrecisionProvider: Send + Sync {
@@ -36,129 +32,6 @@ pub trait StartupPrecisionProvider: Send + Sync {
         rest_base_url: Option<&str>,
         symbols: &[Symbol],
     ) -> HftResult<Vec<(Symbol, InstrumentPrecision)>>;
-}
-
-/// Live REST precision provider backed by Monday's CEX exchange-info parsers.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct LiveExchangeInfoPrecisionProvider;
-
-impl LiveExchangeInfoPrecisionProvider {
-    pub fn supports_venue(venue: VenueId) -> bool {
-        matches!(
-            venue,
-            VenueId::BINANCE | VenueId::BINANCE_SPOT | VenueId::BINANCE_TOKENIZED_SECURITIES
-        ) || (cfg!(feature = "adapter-bybit-data") && venue == VenueId::BYBIT_LINEAR)
-            || (cfg!(feature = "adapter-binance-data") && venue == VenueId::BINANCE_FUTURES)
-    }
-}
-
-#[async_trait]
-impl StartupPrecisionProvider for LiveExchangeInfoPrecisionProvider {
-    async fn fetch_precisions(
-        &self,
-        venue: VenueId,
-        rest_base_url: Option<&str>,
-        symbols: &[Symbol],
-    ) -> HftResult<Vec<(Symbol, InstrumentPrecision)>> {
-        if symbols.is_empty() {
-            return Ok(Vec::new());
-        }
-        match venue {
-            #[cfg(feature = "adapter-bybit-data")]
-            VenueId::BYBIT_LINEAR => {
-                let base_url = rest_base_url
-                    .unwrap_or(DEFAULT_BYBIT_REST_URL)
-                    .trim_end_matches('/')
-                    .to_string();
-                let client =
-                    integration::http::HttpClient::new(integration::http::HttpClientConfig {
-                        base_url,
-                        timeout_ms: DEFAULT_REST_TIMEOUT_MS,
-                        user_agent: "monday-startup-metadata-gate/1.0".to_string(),
-                    })
-                    .map_err(|error| {
-                        HftError::Network(format!("Bybit startup precision HTTP init: {error}"))
-                    })?;
-                let response = client
-                    .get(
-                        "/v5/market/instruments-info?category=linear&limit=1000",
-                        None,
-                    )
-                    .await
-                    .map_err(|error| {
-                        HftError::Network(format!("Bybit linear instruments-info request: {error}"))
-                    })?;
-                if !response.status().is_success() {
-                    return Err(HftError::Network(format!(
-                        "Bybit linear instruments-info HTTP {}",
-                        response.status()
-                    )));
-                }
-                let body = response.text().await.map_err(|error| {
-                    HftError::Network(format!("Bybit linear instruments-info body read: {error}"))
-                })?;
-                adapter_bybit_data::parse_linear_instruments_info_precisions(&body, symbols)
-            }
-            #[cfg(feature = "adapter-binance-data")]
-            VenueId::BINANCE_FUTURES => {
-                let client = match rest_base_url {
-                    Some(url) => {
-                        adapter_binance_data::BinanceRestClient::with_base_url(url).with_usdm()
-                    }
-                    None => adapter_binance_data::BinanceRestClient::new().with_usdm(),
-                };
-                let parsed = client.get_usdm_symbol_precisions(symbols).await?;
-                parsed
-                    .into_iter()
-                    .map(|entry| {
-                        let sym = Symbol::new(&entry.symbol);
-                        let prec = entry.to_instrument_precision().map_err(|error| {
-                            HftError::Parse(format!(
-                                "Binance USD-M startup precision conversion for {sym}: {error}"
-                            ))
-                        })?;
-                        Ok((sym, prec))
-                    })
-                    .collect()
-            }
-            VenueId::BINANCE | VenueId::BINANCE_SPOT | VenueId::BINANCE_TOKENIZED_SECURITIES => {
-                let base_url = rest_base_url
-                    .unwrap_or(DEFAULT_BINANCE_SPOT_REST_URL)
-                    .trim_end_matches('/')
-                    .to_string();
-                let client =
-                    integration::http::HttpClient::new(integration::http::HttpClientConfig {
-                        base_url,
-                        timeout_ms: DEFAULT_REST_TIMEOUT_MS,
-                        user_agent: "monday-startup-metadata-gate/1.0".to_string(),
-                    })
-                    .map_err(|error| {
-                        HftError::Network(format!(
-                            "Binance Spot startup precision HTTP init: {error}"
-                        ))
-                    })?;
-                let response = client
-                    .get("/api/v3/exchangeInfo", None)
-                    .await
-                    .map_err(|error| {
-                        HftError::Network(format!("Binance Spot exchangeInfo request: {error}"))
-                    })?;
-                if !response.status().is_success() {
-                    return Err(HftError::Network(format!(
-                        "Binance Spot exchangeInfo HTTP {}",
-                        response.status()
-                    )));
-                }
-                let body = response.text().await.map_err(|error| {
-                    HftError::Network(format!("Binance Spot exchangeInfo body read: {error}"))
-                })?;
-                parse_binance_spot_exchange_info_precisions(&body, symbols)
-            }
-            other => Err(HftError::Config(format!(
-                "no live exchange-info precision fetcher available for venue {other}"
-            ))),
-        }
-    }
 }
 
 /// Precision contract expected by a signed `RuntimeBundle` / `SignedDeploymentEnvelope`.

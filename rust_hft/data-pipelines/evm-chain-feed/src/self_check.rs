@@ -124,8 +124,9 @@ impl<T: EvmRpcTransport> WindowStateVerifier<T> {
 }
 
 /// Bridges an on-chain fault (`ReorgResyncRequired`, `BloomVerificationTimeout`, or
-/// `WindowStateDrift`) directly into `P0-1` [`engine::FeedValidityGate`], entering `Gapped`
-/// and requesting synchronous protective cancel-all with zero silent drift.
+/// `WindowStateDrift`) directly into `P0-1` [`engine::FeedValidityGate`], latching an external
+/// fault (`Gapped` + synchronous protective cancel-all) that cannot auto-clear on ordinary
+/// market snapshots until [`clear_onchain_fault_on_feed_validity`] is invoked post-resync.
 #[cfg(feature = "engine-bridge")]
 pub fn apply_onchain_fault_to_feed_validity(
     gate: &mut engine::FeedValidityGate,
@@ -134,10 +135,22 @@ pub fn apply_onchain_fault_to_feed_validity(
     symbol: Option<&hft_core::Symbol>,
     now_us: hft_core::Timestamp,
 ) -> engine::FeedTransitionOutcome {
-    gate.on_disconnect(Some(venue), symbol, now_us)
+    gate.trip_external_fault(Some(venue), symbol, now_us)
 }
 
-/// Bridges an on-chain fault directly into [`engine::Engine`], tripping `FeedValidityGate` into
+/// Clears a latched on-chain fault on [`engine::FeedValidityGate`] after backfill resync and
+/// state verification succeed. Recovery still requires a fresh post-resync market seed.
+#[cfg(feature = "engine-bridge")]
+pub fn clear_onchain_fault_on_feed_validity(
+    gate: &mut engine::FeedValidityGate,
+    venue: hft_core::VenueId,
+    symbol: Option<&hft_core::Symbol>,
+    now_us: hft_core::Timestamp,
+) -> usize {
+    gate.clear_external_fault(Some(venue), symbol, now_us)
+}
+
+/// Bridges an on-chain fault directly into [`engine::Engine`], latching `FeedValidityGate` into
 /// `Gapped`, updating atomic transition counters, and dispatching synchronous protective
 /// cancel-all for all affected open orders.
 #[cfg(feature = "engine-bridge")]
@@ -149,4 +162,16 @@ pub fn apply_onchain_fault_to_engine(
     now_us: hft_core::Timestamp,
 ) -> engine::FeedTransitionOutcome {
     engine.trigger_external_feed_fault(venue, symbol, now_us, fault.reason_label())
+}
+
+/// Clears a latched on-chain fault on [`engine::Engine`] after resync and state verification
+/// succeed, re-enabling normal post-resync market seed recovery.
+#[cfg(feature = "engine-bridge")]
+pub fn clear_onchain_fault_on_engine(
+    engine: &mut engine::Engine,
+    venue: hft_core::VenueId,
+    symbol: Option<&hft_core::Symbol>,
+    now_us: hft_core::Timestamp,
+) -> usize {
+    engine.clear_external_feed_fault(venue, symbol, now_us)
 }

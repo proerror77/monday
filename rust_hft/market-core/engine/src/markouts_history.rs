@@ -270,14 +270,17 @@ pub(crate) fn backfill_late_fill_horizons(
         if due_ts > latest.ts_us {
             break;
         }
-        let state_at_due = samples.iter().rev().find(|s| s.ts_us <= due_ts).copied();
-        if state_at_due.is_some_and(|s| matches!(s.microprice, LazyMicroprice::Unavailable)) {
-            return BackfillOutcome::FailedClosed;
-        }
         let Some(sample) = samples.iter().find(|s| s.ts_us >= due_ts).copied() else {
             break;
         };
         if sample.ts_us > stale_at {
+            return BackfillOutcome::FailedClosed;
+        }
+        let state_at_due = samples.iter().rev().find(|s| s.ts_us <= due_ts).copied();
+        if state_at_due.is_some_and(|s| {
+            matches!(s.microprice, LazyMicroprice::Unavailable)
+                && defer_ts_us.is_none_or(|defer_ts| s.ts_us < defer_ts)
+        }) {
             return BackfillOutcome::FailedClosed;
         }
         if defer_ts_us.is_some_and(|defer_ts| sample.ts_us >= defer_ts) {
