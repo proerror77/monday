@@ -421,13 +421,13 @@ impl Engine {
             }
         }
 
-        let market_view = self.aggregation_engine.build_market_view();
+        let (next_view, view_timestamp) = self.prepare_next_market_view();
         if should_mark_ledger {
             if mark_prices.is_empty() {
                 self.mark_prices_full_sync_needed = false;
             } else if let Err(error) = self
                 .account_ledger
-                .apply_mark_prices_slice(&mark_prices, market_view.timestamp)
+                .apply_mark_prices_slice(&mark_prices, view_timestamp)
             {
                 self.mark_prices_full_sync_needed = true;
                 warn!(%error, "account ledger rejected mark-to-market price update");
@@ -438,8 +438,8 @@ impl Engine {
         mark_prices.clear();
         self.mark_prices_buf = mark_prices;
 
-        // 發佈快照
-        self.market_snapshots.store(Arc::new(market_view));
+        // 發佈快照（雙緩衝回收上一次 MarketView，零 FxHashMap 克隆）
+        self.commit_market_view(next_view);
         result.snapshot_published = true;
         result.snapshot_sequence += 1;
         self.telemetry
@@ -459,6 +459,49 @@ impl Engine {
             result.snapshot_sequence, self.aggregation_engine.snapshot_version
         );
         Ok(())
+    }
+
+    /// Prepares the next immutable `MarketView` by reusing `standby_market_view` in place
+    /// whenever no external reader holds it and its version lags `snapshot_version` by 2.
+    pub(crate) fn prepare_next_market_view(
+        &mut self,
+    ) -> (Arc<crate::aggregation::MarketView>, hft_core::Timestamp) {
+        let target_version = self.aggregation_engine.snapshot_version;
+        let expected_standby = target_version.checked_sub(2);
+        let next_view = match self.standby_market_view.take() {
+            Some(mut standby)
+                if expected_standby.is_some()
+                    && self.standby_market_view_version == expected_standby =>
+            {
+                if let Some(view) = Arc::get_mut(&mut standby) {
+                    self.aggregation_engine
+                        .sync_market_view_into(view, &self.last_published_orderbook_keys);
+                    standby
+                } else {
+                    Arc::new(self.aggregation_engine.build_market_view())
+                }
+            }
+            _ => Arc::new(self.aggregation_engine.build_market_view()),
+        };
+        let ts = next_view.timestamp;
+        (next_view, ts)
+    }
+
+    /// Publishes `next_view` atomically and retains the displaced view as the next ping-pong standby.
+    pub(crate) fn commit_market_view(&mut self, next_view: Arc<crate::aggregation::MarketView>) {
+        let target_version = self.aggregation_engine.snapshot_version;
+        self.aggregation_engine
+            .copy_changed_orderbook_keys_into(&mut self.last_published_orderbook_keys);
+        let prev_published = self.market_snapshots.swap(next_view);
+        if let Some(expected_prev) = target_version.checked_sub(1) {
+            if prev_published.version == expected_prev {
+                self.standby_market_view_version = Some(prev_published.version);
+                self.standby_market_view = Some(prev_published);
+                return;
+            }
+        }
+        self.standby_market_view = None;
+        self.standby_market_view_version = None;
     }
 
     /// 發佈帳戶與帳本快照（僅在 dirty 時更新）

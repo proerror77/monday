@@ -302,6 +302,12 @@ pub struct Engine {
     mark_prices_buf: Vec<(Symbol, hft_core::Price)>,
     /// True after `set_account_ledger` until the next snapshot syncs all active book marks.
     mark_prices_full_sync_needed: bool,
+    /// Standby `MarketView` recycled from `ArcSwap::swap` for O(dirty) zero-clone publishes.
+    standby_market_view: Option<Arc<MarketView>>,
+    /// Exact `snapshot_version` held by `standby_market_view` when guaranteed synchronized.
+    standby_market_view_version: Option<u64>,
+    /// Orderbook keys modified on the most recently published `MarketView` (diff for standby).
+    last_published_orderbook_keys: Vec<hft_core::VenueSymbol>,
 }
 
 impl Engine {
@@ -435,6 +441,9 @@ impl Engine {
             matured_markouts_buf: Vec::new(),
             mark_prices_buf: Vec::new(),
             mark_prices_full_sync_needed: true,
+            standby_market_view: None,
+            standby_market_view_version: None,
+            last_published_orderbook_keys: Vec::new(),
         }
     }
 }

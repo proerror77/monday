@@ -446,7 +446,7 @@ impl Engine {
                 return Err(error);
             }
         }
-        let market_view = self.aggregation_engine.build_market_view();
+        let (next_view, _) = self.prepare_next_market_view();
         if should_mark_ledger {
             if mark_prices.is_empty() {
                 self.mark_prices_full_sync_needed = false;
@@ -462,7 +462,7 @@ impl Engine {
         }
         mark_prices.clear();
         self.mark_prices_buf = mark_prices;
-        self.market_snapshots.store(Arc::new(market_view));
+        self.commit_market_view(next_view);
         self.telemetry
             .counters
             .snapshot_flips

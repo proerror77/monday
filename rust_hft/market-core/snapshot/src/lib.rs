@@ -44,6 +44,15 @@ impl<T> ArcSwapPublisher<T> {
             updated: AtomicBool::new(false),
         }
     }
+
+    /// Atomically replaces the stored snapshot and returns the previous `Arc<T>`,
+    /// allowing single-writer ping-pong reuse when `Arc::strong_count == 1`.
+    #[inline]
+    pub fn swap(&self, snapshot: Arc<T>) -> Arc<T> {
+        let prev = self.inner.swap(snapshot);
+        self.updated.store(true, Ordering::Release);
+        prev
+    }
 }
 
 impl<T: Send + Sync> SnapshotPublisher<T> for ArcSwapPublisher<T> {
@@ -105,6 +114,12 @@ where
     /// 直接存儲
     pub fn store(&self, snapshot: Arc<T>) {
         self.publisher.store(snapshot);
+    }
+
+    /// 原子替換快照並返回前一個 `Arc<T>`，供單寫者雙緩衝複用。
+    #[inline]
+    pub fn swap(&self, snapshot: Arc<T>) -> Arc<T> {
+        self.publisher.swap(snapshot)
     }
 
     /// 直接加載

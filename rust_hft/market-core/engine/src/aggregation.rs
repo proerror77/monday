@@ -245,6 +245,11 @@ pub struct AggregationEngine {
     pub stale_threshold_us: u64,
     /// 变更追踪：记录哪些 symbol 的订单簿发生了变化
     pub changed_symbols: FxHashSet<Symbol>,
+    /// Per-venue orderbook keys modified since the last `mark_snapshot_published()`,
+    /// stored inline for 1–8 dirty keys per tick without extra hash-set overhead.
+    changed_orderbook_keys: smallvec::SmallVec<[VenueSymbol; 8]>,
+    /// True only if at least one symbol has ever been joined across >=2 venues.
+    has_multi_venue_joiner: bool,
     /// 快照版本号，用于追踪变化
     pub snapshot_version: u64,
     trade_bar_mode: TradeBarMode,
@@ -270,6 +275,8 @@ impl AggregationEngine {
             joiners: FxHashMap::with_capacity_and_hasher(32, Default::default()),
             stale_threshold_us: 3000, // 預設 3ms
             changed_symbols: FxHashSet::with_capacity_and_hasher(64, Default::default()),
+            changed_orderbook_keys: smallvec::SmallVec::new(),
+            has_multi_venue_joiner: false,
             snapshot_version: 0,
             trade_bar_mode: TradeBarMode::Raw,
             enable_trade_bar_synthesis: true,
@@ -288,6 +295,8 @@ impl AggregationEngine {
             joiners: FxHashMap::with_capacity_and_hasher(32, Default::default()),
             stale_threshold_us,
             changed_symbols: FxHashSet::with_capacity_and_hasher(64, Default::default()),
+            changed_orderbook_keys: smallvec::SmallVec::new(),
+            has_multi_venue_joiner: false,
             snapshot_version: 0,
             trade_bar_mode: TradeBarMode::Raw,
             enable_trade_bar_synthesis: true,
@@ -380,28 +389,36 @@ impl AggregationEngine {
                     if sequence_reset {
                         self.quote_overlays.remove(&key);
                     }
-                    let canonical = CanonicalDepthBook::from_snapshot(
+                    let mut canonical = CanonicalDepthBook::from_snapshot(
                         &snapshot,
                         generation,
                         self.instrument_precisions.get(&key),
                     );
-                    let quote = self.quote_overlays.get(&key).cloned();
-                    let top_n = quote.as_ref().map_or_else(
-                        || canonical.top_n(self.top_n),
-                        |quote| {
-                            if quote.sequence > canonical.sequence {
-                                canonical.top_n_with_quote(self.top_n, quote)
-                            } else {
-                                canonical.top_n(self.top_n)
-                            }
-                        },
-                    );
-                    if quote.is_some_and(|quote| quote.sequence <= canonical.sequence) {
+                    let drop_stale_quote;
+                    let top_n_arc = match self.quote_overlays.get(&key) {
+                        Some(quote) if quote.sequence > canonical.sequence => {
+                            drop_stale_quote = false;
+                            canonical.top_n_with_quote_arc(self.top_n, quote)
+                        }
+                        Some(_) => {
+                            drop_stale_quote = true;
+                            canonical.top_n_arc(self.top_n)
+                        }
+                        None => {
+                            drop_stale_quote = false;
+                            canonical.top_n_arc(self.top_n)
+                        }
+                    };
+                    if drop_stale_quote {
                         self.quote_overlays.remove(&key);
                     }
-                    let top_n_arc = Arc::new(top_n);
                     self.canonical_books.insert(key.clone(), canonical);
-                    self.orderbooks.insert(key, Arc::clone(&top_n_arc));
+                    self.record_changed_orderbook_key(&key);
+                    if let Some(slot) = self.orderbooks.get_mut(&key) {
+                        *slot = Arc::clone(&top_n_arc);
+                    } else {
+                        self.orderbooks.insert(key, Arc::clone(&top_n_arc));
+                    }
 
                     let joiner = self
                         .joiners
@@ -409,6 +426,7 @@ impl AggregationEngine {
                         .or_insert_with(|| CrossExchangeJoiner::new(symbol.clone()));
                     joiner.update_exchange(venue, top_n_arc);
                     if joiner.exchanges.len() >= 2 {
+                        self.has_multi_venue_joiner = true;
                         arbitrage_opportunity =
                             joiner.check_arbitrage_opportunity(DEFAULT_ARB_MIN_SPREAD_BPS);
                     }
@@ -454,7 +472,7 @@ impl AggregationEngine {
                     return;
                 }
 
-                let Some(existing) = self.canonical_books.get(&key) else {
+                let Some(canonical) = self.canonical_books.get_mut(&key) else {
                     output_events.push(MarketEvent::Disconnect {
                         reason: format!(
                             "delta arrived before snapshot for {}:{}",
@@ -468,7 +486,7 @@ impl AggregationEngine {
                     return;
                 };
 
-                let expected = existing.sequence.saturating_add(1);
+                let expected = canonical.sequence.saturating_add(1);
                 if update.sequence < expected {
                     return;
                 }
@@ -479,6 +497,7 @@ impl AggregationEngine {
                     self.canonical_books.remove(&key);
                     self.quote_overlays.remove(&key);
                     self.orderbooks.remove(&key);
+                    self.record_changed_orderbook_key(&key);
                     if let Some(joiner) = self.joiners.get_mut(&symbol) {
                         joiner.exchanges.remove(&venue);
                     }
@@ -499,41 +518,74 @@ impl AggregationEngine {
                     return;
                 }
 
-                let quote = self.quote_overlays.get(&key).cloned();
-                let next = {
-                    let canonical = self
-                        .canonical_books
-                        .get_mut(&key)
-                        .expect("canonical book was checked above");
-                    canonical.apply_update(&update);
-                    quote.as_ref().map_or_else(
-                        || canonical.top_n(self.top_n),
-                        |quote| {
-                            if quote.sequence > canonical.sequence {
-                                canonical.top_n_with_quote(self.top_n, quote)
-                            } else {
-                                canonical.top_n(self.top_n)
-                            }
-                        },
-                    )
-                };
-                if quote.is_some_and(|quote| quote.sequence <= update.sequence) {
-                    self.quote_overlays.remove(&key);
-                }
-                let next_arc = Arc::new(next);
-                self.orderbooks.insert(key, Arc::clone(&next_arc));
-                self.changed_symbols.insert(symbol.clone());
-
+                // Single joiner lookup: temporarily drop joiner's Arc clone so `orderbooks`
+                // can patch `TopNSnapshot` directly in place whenever no reader holds it.
                 let joiner = self
                     .joiners
                     .entry(symbol.clone())
-                    .or_insert_with(|| CrossExchangeJoiner::new(symbol));
+                    .or_insert_with(|| CrossExchangeJoiner::new(symbol.clone()));
+                joiner.exchanges.remove(&venue);
+
+                let drop_stale_quote;
+                let quote_for_overlay = match self.quote_overlays.get(&key) {
+                    Some(quote) if quote.sequence > update.sequence => {
+                        drop_stale_quote = false;
+                        Some(quote)
+                    }
+                    Some(_) => {
+                        drop_stale_quote = true;
+                        None
+                    }
+                    None => {
+                        drop_stale_quote = false;
+                        None
+                    }
+                };
+                let next_arc = if let Some(slot) = self.orderbooks.get_mut(&key) {
+                    if let Some(in_place) = Arc::get_mut(slot) {
+                        match quote_for_overlay {
+                            Some(quote) => {
+                                canonical.apply_update(&update);
+                                canonical.fill_top_n_with_quote_into(self.top_n, quote, in_place);
+                            }
+                            None => {
+                                canonical.apply_update_with_in_place_top_n(
+                                    &update,
+                                    Some((self.top_n, in_place)),
+                                );
+                            }
+                        }
+                        Arc::clone(slot)
+                    } else {
+                        canonical.apply_update(&update);
+                        let fresh = match quote_for_overlay {
+                            Some(quote) => canonical.top_n_with_quote_arc(self.top_n, quote),
+                            None => canonical.top_n_arc(self.top_n),
+                        };
+                        *slot = Arc::clone(&fresh);
+                        fresh
+                    }
+                } else {
+                    canonical.apply_update(&update);
+                    let fresh = match quote_for_overlay {
+                        Some(quote) => canonical.top_n_with_quote_arc(self.top_n, quote),
+                        None => canonical.top_n_arc(self.top_n),
+                    };
+                    self.orderbooks.insert(key.clone(), Arc::clone(&fresh));
+                    fresh
+                };
+                if drop_stale_quote {
+                    self.quote_overlays.remove(&key);
+                }
                 joiner.update_exchange(venue, next_arc);
                 let arbitrage_opportunity = if joiner.exchanges.len() >= 2 {
+                    self.has_multi_venue_joiner = true;
                     joiner.check_arbitrage_opportunity(DEFAULT_ARB_MIN_SPREAD_BPS)
                 } else {
                     None
                 };
+                self.record_changed_orderbook_key(&key);
+                self.changed_symbols.insert(symbol);
                 output_events.push(MarketEvent::Update(update));
                 if let Some(opportunity) = arbitrage_opportunity {
                     output_events.push(MarketEvent::Arbitrage(opportunity));
@@ -562,6 +614,7 @@ impl AggregationEngine {
                     self.canonical_books.remove(&key);
                     self.quote_overlays.remove(&key);
                     self.orderbooks.remove(&key);
+                    self.record_changed_orderbook_key(&key);
                     if let Some(joiner) = self.joiners.get_mut(&symbol) {
                         joiner.exchanges.remove(&venue);
                     }
@@ -575,37 +628,60 @@ impl AggregationEngine {
                     return;
                 }
 
-                if self
-                    .quote_overlays
-                    .get(&key)
-                    .is_some_and(|existing| existing.sequence >= quote.sequence)
-                    || self
+                if let Some(existing) = self.quote_overlays.get_mut(&key) {
+                    if existing.sequence >= quote.sequence {
+                        return;
+                    }
+                    if self
                         .canonical_books
                         .get(&key)
                         .is_some_and(|book| book.sequence > quote.sequence)
-                {
-                    return;
+                    {
+                        return;
+                    }
+                    *existing = quote.clone();
+                } else {
+                    if self
+                        .canonical_books
+                        .get(&key)
+                        .is_some_and(|book| book.sequence > quote.sequence)
+                    {
+                        return;
+                    }
+                    self.quote_overlays.insert(key.clone(), quote.clone());
                 }
-
-                self.quote_overlays.insert(key.clone(), quote.clone());
-                let Some(canonical) = self.canonical_books.get(&key) else {
+                let Some(canonical) = self.canonical_books.get_mut(&key) else {
                     output_events.push(MarketEvent::Quote(quote));
                     return;
                 };
-                let next_arc = Arc::new(canonical.top_n_with_quote(self.top_n, &quote));
-                self.orderbooks.insert(key, Arc::clone(&next_arc));
-                self.changed_symbols.insert(symbol.clone());
-
                 let joiner = self
                     .joiners
                     .entry(symbol.clone())
-                    .or_insert_with(|| CrossExchangeJoiner::new(symbol));
+                    .or_insert_with(|| CrossExchangeJoiner::new(symbol.clone()));
+                joiner.exchanges.remove(&venue);
+                let next_arc = if let Some(slot) = self.orderbooks.get_mut(&key) {
+                    if let Some(in_place) = Arc::get_mut(slot) {
+                        canonical.fill_top_n_with_quote_into(self.top_n, &quote, in_place);
+                        Arc::clone(slot)
+                    } else {
+                        let fresh = canonical.top_n_with_quote_arc(self.top_n, &quote);
+                        *slot = Arc::clone(&fresh);
+                        fresh
+                    }
+                } else {
+                    let fresh = canonical.top_n_with_quote_arc(self.top_n, &quote);
+                    self.orderbooks.insert(key.clone(), Arc::clone(&fresh));
+                    fresh
+                };
                 joiner.update_exchange(venue, next_arc);
                 let arbitrage_opportunity = if joiner.exchanges.len() >= 2 {
+                    self.has_multi_venue_joiner = true;
                     joiner.check_arbitrage_opportunity(DEFAULT_ARB_MIN_SPREAD_BPS)
                 } else {
                     None
                 };
+                self.record_changed_orderbook_key(&key);
+                self.changed_symbols.insert(symbol);
                 output_events.push(MarketEvent::Quote(quote));
                 if let Some(opportunity) = arbitrage_opportunity {
                     output_events.push(MarketEvent::Arbitrage(opportunity));
@@ -671,7 +747,8 @@ impl AggregationEngine {
                     if let Some(joiner) = self.joiners.get_mut(&key.symbol) {
                         joiner.exchanges.remove(&key.venue);
                     }
-                    self.changed_symbols.insert(key.symbol);
+                    self.changed_symbols.insert(key.symbol.clone());
+                    self.record_changed_orderbook_key(&key);
                 }
                 self.canonical_books
                     .retain(|key, _| !matches_disconnect(key));
@@ -706,6 +783,9 @@ impl AggregationEngine {
 
     pub(crate) fn canonical_top_n(&self, key: &VenueSymbol) -> Option<Arc<TopNSnapshot>> {
         let book = self.canonical_books.get(key)?;
+        if let Some(cached) = book.cached_top_n_arc(self.top_n) {
+            return Some(cached);
+        }
         if !self.quote_overlays.contains_key(key) {
             if let Some(snap) = self.orderbooks.get(key) {
                 if snap.sequence == book.sequence && snap.generation == book.generation {
@@ -882,7 +962,8 @@ impl AggregationEngine {
             if let Some(joiner) = self.joiners.get_mut(&key.symbol) {
                 joiner.exchanges.remove(&key.venue);
             }
-            self.changed_symbols.insert(key.symbol);
+            self.changed_symbols.insert(key.symbol.clone());
+            self.record_changed_orderbook_key(&key);
         }
         self.joiners
             .retain(|_, joiner| !joiner.exchanges.is_empty());
@@ -977,7 +1058,51 @@ impl AggregationEngine {
     /// 标记快照已发布，清除变更标记并增加版本号
     pub fn mark_snapshot_published(&mut self) {
         self.changed_symbols.clear();
+        self.changed_orderbook_keys.clear();
         self.snapshot_version += 1;
+    }
+
+    #[inline]
+    fn record_changed_orderbook_key(&mut self, key: &VenueSymbol) {
+        if !self.changed_orderbook_keys.contains(key) {
+            self.changed_orderbook_keys.push(key.clone());
+        }
+    }
+
+    /// Copies the currently dirty per-venue orderbook keys into `out`.
+    pub(crate) fn copy_changed_orderbook_keys_into(&self, out: &mut Vec<VenueSymbol>) {
+        out.clear();
+        out.extend(self.changed_orderbook_keys.iter().cloned());
+    }
+
+    /// Incrementally updates a recycled `MarketView` in place for `prior_dirty_keys` and
+    /// `self.changed_orderbook_keys`, eliminating full `FxHashMap` clones on steady-state ticks.
+    pub(crate) fn sync_market_view_into(
+        &self,
+        target: &mut MarketView,
+        prior_dirty_keys: &[VenueSymbol],
+    ) {
+        for key in prior_dirty_keys
+            .iter()
+            .chain(self.changed_orderbook_keys.iter())
+        {
+            match self.orderbooks.get(key) {
+                Some(snap) => {
+                    target.orderbooks.insert(key.clone(), Arc::clone(snap));
+                }
+                None => {
+                    target.orderbooks.remove(key);
+                }
+            }
+        }
+        target.arbitrage_opportunities.clear();
+        if self.has_multi_venue_joiner {
+            target
+                .arbitrage_opportunities
+                .extend(self.get_all_arbitrage_opportunities());
+        }
+        target.timestamp = self.get_latest_timestamp();
+        target.version = self.snapshot_version;
     }
 
     /// 构建市场视图快照 (零拷贝：只拷贝 Arc 指针)
@@ -992,6 +1117,9 @@ impl AggregationEngine {
 
     /// 獲取所有套利機會
     fn get_all_arbitrage_opportunities(&self) -> Vec<ArbitrageOpportunity> {
+        if !self.has_multi_venue_joiner {
+            return Vec::new();
+        }
         let mut opportunities = Vec::new();
         for joiner in self.joiners.values() {
             if joiner.exchanges.len() >= 2 {

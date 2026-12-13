@@ -321,10 +321,12 @@ impl std::fmt::Display for Quantity {
 pub struct Symbol(Arc<str>);
 
 impl Symbol {
+    #[inline]
     pub fn new<S: AsRef<str>>(symbol: S) -> Self {
         Symbol(Arc::<str>::from(symbol.as_ref()))
     }
 
+    #[inline]
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -343,18 +345,21 @@ impl std::fmt::Display for Symbol {
 }
 
 impl From<&str> for Symbol {
+    #[inline]
     fn from(value: &str) -> Self {
         Symbol::new(value)
     }
 }
 
 impl From<String> for Symbol {
+    #[inline]
     fn from(value: String) -> Self {
-        Symbol::new(value)
+        Symbol(Arc::<str>::from(value))
     }
 }
 
 impl From<Arc<str>> for Symbol {
+    #[inline]
     fn from(value: Arc<str>) -> Self {
         Symbol(value)
     }
@@ -363,6 +368,7 @@ impl From<Arc<str>> for Symbol {
 impl std::ops::Deref for Symbol {
     type Target = str;
 
+    #[inline]
     fn deref(&self) -> &Self::Target {
         self.as_str()
     }
