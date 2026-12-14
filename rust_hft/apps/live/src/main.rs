@@ -6,6 +6,10 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(all(feature = "mimalloc", target_os = "linux"))]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod helpers;
 mod startup;
 
