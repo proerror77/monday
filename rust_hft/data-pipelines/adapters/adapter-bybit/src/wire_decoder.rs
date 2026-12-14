@@ -3,7 +3,8 @@
 
 #![forbid(unsafe_code)]
 
-use crate::{parse_received_ws_frame, BybitL2TopicSequence};
+use crate::fast_wire::BybitSymbolCache;
+use crate::{parse_received_ws_frame, parse_received_ws_frame_cached, BybitL2TopicSequence};
 use hft_core::{HftResult, Timestamp, VenueId};
 use ports::MarketEvent;
 use std::collections::HashMap;
@@ -27,12 +28,13 @@ pub fn parse_bybit_ws_message_with_recv_ts(
 }
 
 /// Stateful Bybit wire-frame decoder preserving per-topic `u == prev + 1`
-/// sequence tracking across frames without network or wall-clock access.
+/// sequence tracking and symbol interning across frames without network or wall-clock access.
 #[derive(Debug, Clone)]
 pub struct BybitWireDecoder {
     venue_id: VenueId,
     fast_bbo_enabled: bool,
     last_update_ids: HashMap<String, BybitL2TopicSequence>,
+    symbol_cache: BybitSymbolCache,
 }
 
 impl BybitWireDecoder {
@@ -41,6 +43,7 @@ impl BybitWireDecoder {
             venue_id,
             fast_bbo_enabled: false,
             last_update_ids: HashMap::new(),
+            symbol_cache: BybitSymbolCache::default(),
         }
     }
 
@@ -56,12 +59,13 @@ impl BybitWireDecoder {
         bytes: &mut [u8],
         recv_ts_us: Timestamp,
     ) -> HftResult<Vec<MarketEvent>> {
-        parse_bybit_ws_message_with_recv_ts(
+        parse_received_ws_frame_cached(
             bytes,
             &mut self.last_update_ids,
+            &mut self.symbol_cache,
             self.fast_bbo_enabled,
             self.venue_id,
-            recv_ts_us,
+            Some(recv_ts_us),
         )
     }
 
