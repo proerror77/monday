@@ -226,18 +226,24 @@ impl ClmmPoolState {
         let canonical = get_tick_at_sqrt_ratio(price)?;
         let spacing = self.spec.spacing();
         let boundary = canonical % spacing == 0 && get_sqrt_ratio_at_tick(canonical)? == price;
-        // Moving right always lands on the canonical tick. Moving left can also
-        // reach the lower edge of an empty bitmap word without crossing liquidity.
+        // Only the far edge of a bitmap search can trigger a crossing without
+        // an initialized tick: bit 0 going left, bit 255 going right.
+        let can_cross = |edge| {
+            boundary
+                && ((canonical / spacing).rem_euclid(256) == edge
+                    || self.ticks.contains_key(&canonical))
+        };
         let valid = match price.cmp(&self.sqrt_price_x96) {
             std::cmp::Ordering::Greater => tick == canonical,
-            std::cmp::Ordering::Less if boundary && self.ticks.contains_key(&canonical) => {
-                tick == canonical - 1
+            std::cmp::Ordering::Less => tick == canonical - i32::from(can_cross(0)),
+            // new() also uses this path to validate the initial snapshot.
+            std::cmp::Ordering::Equal if tick == self.current_tick => {
+                tick == canonical || (boundary && tick == canonical - 1)
             }
-            std::cmp::Ordering::Less => {
-                tick == canonical
-                    || (boundary && canonical / spacing % 256 == 0 && tick == canonical - 1)
+            std::cmp::Ordering::Equal => {
+                (self.current_tick == canonical && tick == canonical - 1 && can_cross(0))
+                    || (self.current_tick == canonical - 1 && tick == canonical && can_cross(255))
             }
-            std::cmp::Ordering::Equal => tick == canonical || (boundary && tick == canonical - 1),
         };
         if !valid {
             return Err(ClmmError::InvalidTick);

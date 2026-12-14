@@ -473,6 +473,90 @@ fn uninitialized_boundary_respects_swap_direction_and_word_edges() {
         .unwrap();
 }
 
+#[test]
+fn leftward_word_lower_edge_requires_previous_tick() {
+    let mut p = ClmmPoolState::initialized_at(spec(false), Q96, 0, 7, 4).unwrap();
+    p.apply_mint(-3000, 20, 100).unwrap();
+    let swap = |tick| PoolUpdate::Swap {
+        sqrt_price_x96: get_sqrt_ratio_at_tick(-2560).unwrap(),
+        liquidity: 100,
+        tick,
+    };
+    let before = p.clone();
+    assert_eq!(p.apply_log(8, 1, swap(-2560)), Err(ClmmError::InvalidTick));
+    assert_eq!(p, before);
+    assert_eq!(
+        (p.last_block_number(), p.last_log_index()),
+        (Some(7), Some(4))
+    );
+    p.apply_log(8, 1, swap(-2561)).unwrap();
+    p.apply_mint(-2560, 20, 70).unwrap();
+    assert_eq!(p.active_liquidity(), 100);
+}
+
+#[test]
+fn unchanged_price_rejects_uninitialized_interior_crossing() {
+    let mut p = ClmmPoolState::new(spec(false), Q96, 0).unwrap();
+    p.apply_mint(-20, 20, 100).unwrap();
+    let swap = |tick| PoolUpdate::Swap {
+        sqrt_price_x96: get_sqrt_ratio_at_tick(10).unwrap(),
+        liquidity: 100,
+        tick,
+    };
+    p.apply_log(7, 4, swap(10)).unwrap();
+    let before = p.clone();
+    assert_eq!(p.apply_log(8, 1, swap(9)), Err(ClmmError::InvalidTick));
+    assert_eq!(p, before);
+    assert_eq!(
+        (p.last_block_number(), p.last_log_index()),
+        (Some(7), Some(4))
+    );
+    p.apply_mint(10, 20, 70).unwrap();
+    assert_eq!(p.active_liquidity(), 170);
+}
+
+#[test]
+fn unchanged_price_crosses_initialized_tick_in_both_directions() {
+    let mut p = ClmmPoolState::new(spec(false), Q96, 0).unwrap();
+    p.apply_mint(-20, 20, 100).unwrap();
+    p.apply_mint(10, 20, 70).unwrap();
+    let price = get_sqrt_ratio_at_tick(10).unwrap();
+    p.apply_swap(price, 170, 10).unwrap();
+    for (tick, liquidity) in [(9, 100), (10, 170)] {
+        let before = p.clone();
+        assert_eq!(
+            p.apply_swap(price, p.active_liquidity(), tick),
+            Err(ClmmError::Liquidity)
+        );
+        assert_eq!(p, before);
+        p.apply_swap(price, liquidity, tick).unwrap();
+        assert_eq!((p.current_tick(), p.active_liquidity()), (tick, liquidity));
+    }
+}
+
+#[test]
+fn unchanged_price_word_edges_allow_only_the_search_direction() {
+    for (canonical, old, new) in [
+        (-2560, -2560, -2561),
+        (0, 0, -1),
+        (2560, 2560, 2559),
+        (-10, -11, -10),
+        (2550, 2549, 2550),
+    ] {
+        let price = get_sqrt_ratio_at_tick(canonical).unwrap();
+        let mut p = ClmmPoolState::new(spec(false), price, old).unwrap();
+        p.apply_swap(price, 0, new).unwrap();
+        p.apply_swap(price, 0, new).unwrap();
+        let before = p.clone();
+        assert_eq!(p.apply_swap(price, 0, old), Err(ClmmError::InvalidTick));
+        assert_eq!(p, before);
+    }
+    assert_eq!(
+        ClmmPoolState::new(spec(false), Q96, 2),
+        Err(ClmmError::InvalidTick)
+    );
+}
+
 fn extreme_pool(lower: i32, price: U256) -> ClmmPoolState {
     let PoolSpec::V3(mut s) = spec(false) else {
         unreachable!()
