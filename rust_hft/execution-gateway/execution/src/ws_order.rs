@@ -158,15 +158,20 @@ async fn next_in_flight_deadline(in_flight: &HashMap<String, InFlightRequest>) {
     }
 }
 
-fn expire_due_in_flight(in_flight: &mut HashMap<String, InFlightRequest>, venue: &'static str) {
+fn expire_due_in_flight(
+    in_flight: &mut HashMap<String, InFlightRequest>,
+    venue: &'static str,
+) -> usize {
     let now = Instant::now();
     let expired_ids: Vec<String> = in_flight
         .iter()
         .filter(|(_, req)| req.deadline <= now)
         .map(|(id, _)| id.clone())
         .collect();
+    let mut expired_count = 0usize;
     for id in expired_ids {
         if let Some(pending) = in_flight.remove(&id) {
+            expired_count += 1;
             let _ = pending.reply.send(Ok(WsOrderAttempt {
                 outcome: Err(HftError::Timeout(format!(
                     "{venue} WS order outcome unknown"
@@ -177,7 +182,10 @@ fn expire_due_in_flight(in_flight: &mut HashMap<String, InFlightRequest>, venue:
             }));
         }
     }
+    expired_count
 }
+
+const MAX_CONSECUTIVE_TIMEOUTS_BEFORE_RECONNECT: u32 = 2;
 
 async fn run<H: WsOrderHandshake>(
     config: WsOrderTransportConfig,
@@ -187,6 +195,7 @@ async fn run<H: WsOrderHandshake>(
 ) {
     let mut socket = Some(initial);
     let mut in_flight: HashMap<String, InFlightRequest> = HashMap::with_capacity(64);
+    let mut consecutive_timeouts: u32 = 0;
     let mut backoff = Duration::from_millis(100);
     let mut heartbeat = config.heartbeat.as_ref().map(|(interval, payload)| {
         let mut ticker = tokio::time::interval(*interval);
@@ -206,6 +215,7 @@ async fn run<H: WsOrderHandshake>(
             match connect_socket(&config, &handshake).await {
                 Ok(connected) => {
                     socket = Some(connected);
+                    consecutive_timeouts = 0;
                     backoff = Duration::from_millis(100);
                 }
                 Err(error) => {
@@ -289,7 +299,22 @@ async fn run<H: WsOrderHandshake>(
                 }
             }
             () = next_in_flight_deadline(&in_flight) => {
-                expire_due_in_flight(&mut in_flight, venue);
+                let expired = expire_due_in_flight(&mut in_flight, venue);
+                if expired > 0 {
+                    consecutive_timeouts = consecutive_timeouts.saturating_add(expired as u32);
+                    // Reconnect silently unresponsive / half-open sockets once no healthy
+                    // concurrent requests remain in flight or back-to-back timeouts accumulate
+                    // with zero intervening peer frames.
+                    if in_flight.is_empty()
+                        || consecutive_timeouts >= MAX_CONSECUTIVE_TIMEOUTS_BEFORE_RECONNECT
+                    {
+                        disconnect_reason = Some(Box::new(move || {
+                            HftError::Timeout(format!(
+                                "{venue} WS order connection unresponsive; reconnecting with outcome unknown"
+                            ))
+                        }));
+                    }
+                }
             }
             payload = next_heartbeat(&mut heartbeat) => {
                 if let Err(error) = ws.send(Message::Text(payload.into())).await {
@@ -304,6 +329,7 @@ async fn run<H: WsOrderHandshake>(
             message = ws.next() => {
                 match message {
                     Some(Ok(Message::Text(text))) => {
+                        consecutive_timeouts = 0;
                         match serde_json::from_str::<Value>(&text) {
                             Ok(value) => {
                                 if let Some(id) = value.get(correlation_field).and_then(Value::as_str) {
@@ -327,6 +353,7 @@ async fn run<H: WsOrderHandshake>(
                         }
                     }
                     Some(Ok(Message::Ping(payload))) => {
+                        consecutive_timeouts = 0;
                         if let Err(error) = ws.send(Message::Pong(payload)).await {
                             let err_msg = error.to_string();
                             disconnect_reason = Some(Box::new(move || {
@@ -335,6 +362,9 @@ async fn run<H: WsOrderHandshake>(
                                 ))
                             }));
                         }
+                    }
+                    Some(Ok(Message::Pong(_))) => {
+                        consecutive_timeouts = 0;
                     }
                     Some(Ok(Message::Close(_))) | None => {
                         disconnect_reason = Some(Box::new(move || {
@@ -358,6 +388,7 @@ async fn run<H: WsOrderHandshake>(
 
         if let Some(make_error) = disconnect_reason {
             fail_all_in_flight(&mut in_flight, make_error);
+            consecutive_timeouts = 0;
             socket = None;
         }
     }
@@ -568,6 +599,60 @@ mod tests {
             assert!(attempt.write_returned_mono_us.is_some());
             assert!(attempt.decoded_response_mono_us.is_none());
         }
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unresponsive_socket_reconnects_after_timeout_and_recovers_on_fresh_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // Connection 1: accepts write but stays silent without closing (half-open black hole).
+            let (stream1, _) = listener.accept().await.unwrap();
+            let mut ws1 = accept_async(stream1).await.unwrap();
+            let _ = ws1.next().await.unwrap().unwrap();
+
+            // Connection 2: transport must reconnect and succeed on the fresh socket.
+            let (stream2, _) = listener.accept().await.unwrap();
+            let mut ws2 = accept_async(stream2).await.unwrap();
+            let Message::Text(text) = ws2.next().await.unwrap().unwrap() else {
+                panic!("expected text frame on fresh connection");
+            };
+            let req: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(req["id"], "recovered-2");
+            ws2.send(Message::Text(r#"{"id":"recovered-2","status":200}"#.into()))
+                .await
+                .unwrap();
+            drop(ws1);
+        });
+
+        let transport = WsOrderTransport::connect(
+            WsOrderTransportConfig {
+                venue_label: "Test",
+                correlation_field: "id",
+                url: format!("ws://{address}"),
+                timeout: Duration::from_millis(80),
+                heartbeat: None,
+            },
+            NoopWsOrderHandshake,
+        )
+        .await
+        .unwrap();
+
+        let stalled = transport
+            .submit_raw("stalled-1".to_string(), r#"{"id":"stalled-1"}"#.to_string())
+            .await
+            .unwrap();
+        assert!(matches!(stalled.outcome, Err(HftError::Timeout(_))));
+
+        let recovered = transport
+            .submit_raw(
+                "recovered-2".to_string(),
+                r#"{"id":"recovered-2"}"#.to_string(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(recovered.outcome.unwrap()["status"], 200);
         server.await.unwrap();
     }
 }
