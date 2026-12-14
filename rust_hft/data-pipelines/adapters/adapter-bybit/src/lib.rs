@@ -11,7 +11,7 @@ pub use adapters_common::kline_warmup::{
     plan_tail_catchup_bars, MINUTE_MS,
 };
 use async_trait::async_trait;
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
 use hft_core::{
     parse_decimal_fast, ExchangeEventTimestamp, ExchangeTradeTimestamp, HftError, HftResult,
@@ -82,33 +82,52 @@ fn convert_received_message(
     Ok(events)
 }
 
+use fast_wire::{BybitSymbolCache, ParsedEvents, ParsedWsFrame};
+
 struct BybitControlAck {
     op: Option<String>,
     req_id: Option<String>,
     success: bool,
 }
 
-struct ParsedWsFrame {
-    events: Vec<MarketEvent>,
-    control_ack: Option<BybitControlAck>,
-}
-
-fn parse_received_ws_frame_with_ack(
-    bytes: &mut [u8],
+fn parse_received_ws_bytes_with_ack(
+    bytes: Bytes,
     last_update_ids: &mut HashMap<String, BybitL2TopicSequence>,
+    symbol_cache: &mut BybitSymbolCache,
     fast_bbo_enabled: bool,
     venue_id: VenueId,
     received_at_unix_us: Option<u64>,
 ) -> HftResult<ParsedWsFrame> {
     if let Some(result) = fast_wire::try_parse_ws_frame_fast(
-        bytes,
+        bytes.as_ref(),
         last_update_ids,
+        symbol_cache,
         fast_bbo_enabled,
         venue_id,
         received_at_unix_us,
     ) {
         return result;
     }
+    let mut mutable = match bytes.try_into_mut() {
+        Ok(buf) => buf,
+        Err(shared) => BytesMut::from(shared.as_ref()),
+    };
+    parse_received_ws_frame_fallback_with_ack(
+        &mut mutable,
+        last_update_ids,
+        fast_bbo_enabled,
+        venue_id,
+        received_at_unix_us,
+    )
+}
+
+fn parse_received_ws_frame_fallback_with_ack(
+    bytes: &mut [u8],
+    last_update_ids: &mut HashMap<String, BybitL2TopicSequence>,
+    fast_bbo_enabled: bool,
+    venue_id: VenueId,
+    received_at_unix_us: Option<u64>,
+) -> HftResult<ParsedWsFrame> {
     let message = parse_bytes::<BybitWsMsg>(bytes)?;
     let control_ack = message.success.map(|success| BybitControlAck {
         op: message.op.clone(),
@@ -123,9 +142,37 @@ fn parse_received_ws_frame_with_ack(
         received_at_unix_us,
     )?;
     Ok(ParsedWsFrame {
-        events,
+        events: ParsedEvents::from_vec(events),
         control_ack,
     })
+}
+
+pub(crate) fn parse_received_ws_frame_cached(
+    bytes: &mut [u8],
+    last_update_ids: &mut HashMap<String, BybitL2TopicSequence>,
+    symbol_cache: &mut BybitSymbolCache,
+    fast_bbo_enabled: bool,
+    venue_id: VenueId,
+    received_at_unix_us: Option<u64>,
+) -> HftResult<Vec<MarketEvent>> {
+    if let Some(result) = fast_wire::try_parse_ws_frame_fast(
+        bytes,
+        last_update_ids,
+        symbol_cache,
+        fast_bbo_enabled,
+        venue_id,
+        received_at_unix_us,
+    ) {
+        return result.map(|parsed| parsed.events.into_vec());
+    }
+    parse_received_ws_frame_fallback_with_ack(
+        bytes,
+        last_update_ids,
+        fast_bbo_enabled,
+        venue_id,
+        received_at_unix_us,
+    )
+    .map(|parsed| parsed.events.into_vec())
 }
 
 /// Parses a raw Bybit WebSocket JSON frame and stamps `local_receive` onto emitted events.
@@ -136,14 +183,15 @@ pub fn parse_received_ws_frame(
     venue_id: VenueId,
     received_at_unix_us: Option<u64>,
 ) -> HftResult<Vec<MarketEvent>> {
-    parse_received_ws_frame_with_ack(
+    let mut symbol_cache = BybitSymbolCache::default();
+    parse_received_ws_frame_cached(
         bytes,
         last_update_ids,
+        &mut symbol_cache,
         fast_bbo_enabled,
         venue_id,
         received_at_unix_us,
     )
-    .map(|parsed| parsed.events)
 }
 
 /// Bounded queue delivery error returned by [`BybitGenerationStream`].
@@ -1347,6 +1395,7 @@ impl MarketStream for BybitMarketStream {
                             last_heartbeat.store(hft_core::now_micros(), Ordering::Release);
                             let live_since = tokio::time::Instant::now();
                             let mut last_update_ids = HashMap::new();
+                            let mut symbol_cache = BybitSymbolCache::with_symbols(&symbols);
                             let mut initial_stream_established = false;
                             let mut gap_resubscribe_in_flight = false;
                             let mut next_resub_req_seq: u64 = 1;
@@ -1357,16 +1406,30 @@ impl MarketStream for BybitMarketStream {
                             )> = VecDeque::new();
                             let mut next_ping =
                                 tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+                            let mut active_deadline = next_ping;
+                            let mut deadline_armed = true;
+                            let deadline_sleep = tokio::time::sleep_until(active_deadline);
+                            tokio::pin!(deadline_sleep);
                             'socket: loop {
-                                let now_inst = tokio::time::Instant::now();
-                                let next_deadline = pending_gap_unsub
+                                let desired_deadline = pending_gap_unsub
                                     .front()
                                     .map_or(next_ping, |(_, _, deadline)| {
                                         (*deadline).min(next_ping)
                                     });
-                                let wait = next_deadline.saturating_duration_since(now_inst);
-                                match tokio::time::timeout(wait, ws.receive_message_bytes()).await {
-                                    Err(_) => {
+                                if !deadline_armed || desired_deadline != active_deadline {
+                                    active_deadline = desired_deadline;
+                                    deadline_sleep.as_mut().reset(active_deadline);
+                                    deadline_armed = true;
+                                }
+                                let frame = tokio::select! {
+                                    msg = ws.receive_message_bytes() => Some(msg),
+                                    () = &mut deadline_sleep => {
+                                        deadline_armed = false;
+                                        None
+                                    }
+                                };
+                                match frame {
+                                    None => {
                                         let timed_out_unsub = pending_gap_unsub
                                             .front()
                                             .is_some_and(|(_, _, deadline)| {
@@ -1400,16 +1463,17 @@ impl MarketStream for BybitMarketStream {
                                         next_ping = tokio::time::Instant::now()
                                             + std::time::Duration::from_secs(20);
                                     }
-                                    Ok(Ok(Some((bytes, mut metrics)))) => {
-                                        last_heartbeat
-                                            .store(hft_core::now_micros(), Ordering::Release);
-                                        let mut bytes = match bytes.try_into_mut() {
-                                            Ok(bytes) => bytes,
-                                            Err(bytes) => BytesMut::from(bytes.as_ref()),
-                                        };
-                                        match parse_received_ws_frame_with_ack(
-                                            &mut bytes,
+                                    Some(Ok(Some((bytes, mut metrics)))) => {
+                                        last_heartbeat.store(
+                                            metrics
+                                                .received_at_unix_us
+                                                .unwrap_or_else(hft_core::now_micros),
+                                            Ordering::Release,
+                                        );
+                                        match parse_received_ws_bytes_with_ack(
+                                            bytes,
                                             &mut last_update_ids,
+                                            &mut symbol_cache,
                                             fast_bbo_enabled,
                                             venue_id,
                                             metrics.received_at_unix_us,
@@ -1477,22 +1541,27 @@ impl MarketStream for BybitMarketStream {
                                                         gap_resubscribe_in_flight = false;
                                                     }
                                                 }
-                                                if !parsed.events.is_empty()
+                                                if attempts != 0
+                                                    && !parsed.events.is_empty()
                                                     && live_since.elapsed()
                                                         >= std::time::Duration::from_secs(30)
                                                 {
                                                     attempts = 0;
                                                 }
                                                 for event in parsed.events {
-                                                    if let MarketEvent::Snapshot(snap) = &event {
-                                                        let snap_topic = format!(
-                                                            "orderbook.{levels}.{}",
-                                                            snap.symbol.as_str()
-                                                        );
-                                                        pending_gap_unsub
-                                                            .retain(|(_, t, _)| t != &snap_topic);
-                                                        if pending_gap_unsub.is_empty() {
-                                                            gap_resubscribe_in_flight = false;
+                                                    if !pending_gap_unsub.is_empty() {
+                                                        if let MarketEvent::Snapshot(snap) = &event
+                                                        {
+                                                            let snap_topic = format!(
+                                                                "orderbook.{levels}.{}",
+                                                                snap.symbol.as_str()
+                                                            );
+                                                            pending_gap_unsub.retain(
+                                                                |(_, t, _)| t != &snap_topic,
+                                                            );
+                                                            if pending_gap_unsub.is_empty() {
+                                                                gap_resubscribe_in_flight = false;
+                                                            }
                                                         }
                                                     }
                                                     let gap_resubscribe_topic = match &event {
@@ -1627,11 +1696,11 @@ impl MarketStream for BybitMarketStream {
                                             }
                                         }
                                     }
-                                    Ok(Ok(None)) => {
+                                    Some(Ok(None)) => {
                                         warn!("Bybit WS disconnected");
                                         break;
                                     }
-                                    Ok(Err(error)) => {
+                                    Some(Err(error)) => {
                                         error!("Bybit WS error: {}", error);
                                         invalidation_error =
                                             Some(HftError::Network(error.to_string()));

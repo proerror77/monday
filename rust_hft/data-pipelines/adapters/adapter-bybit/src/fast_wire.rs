@@ -1,75 +1,238 @@
 //! Zero-DOM single-pass JSON wire decoder for Bybit v5 WebSocket frames.
 //!
-//! Avoids building intermediate `serde_json::Value` trees and `Vec<[String; 2]>` heap
-//! allocations on the hot path while preserving exact `HftError`, `u == prev + 1`
-//! sequence validation, control-ack, and timestamp semantics.
+//! Avoids building intermediate `serde_json::Value` trees, `Vec<[String; 2]>` heap
+//! allocations, per-tick `Arc<str>` symbol allocations, and empty-side / single-event `Vec`
+//! allocations on the hot path while preserving exact `HftError`, `u == prev + 1` sequence
+//! validation, control-ack, and timestamp semantics.
 
-use crate::{parse_kline_interval_ms, BybitControlAck, BybitL2TopicSequence, ParsedWsFrame};
+use crate::{parse_kline_interval_ms, BybitControlAck, BybitL2TopicSequence};
 use hft_core::{
     parse_decimal_fast, ExchangeEventTimestamp, ExchangeTradeTimestamp, HftError, HftResult,
     LocalReceiveTimestamp, MarketDataTimestamps, Price, Quantity, Side, Symbol, Timestamp, VenueId,
 };
-use ports::{AggregatedBar, BookLevel, BookUpdate, MarketEvent, MarketSnapshot, TopOfBook, Trade};
+use ports::{
+    AggregatedBar, BookLevel, BookUpdate, LiquidationEvent, MarketEvent, MarketSnapshot, TopOfBook,
+    Trade,
+};
 use rust_decimal::Decimal;
-use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
+use std::hash::{BuildHasher, Hasher};
 use tracing::warn;
 
-struct DirectBookLevels(Result<Vec<BookLevel>, HftError>);
+const MAX_INTERNED_SYMBOLS: usize = 4096;
 
-impl<'de> Deserialize<'de> for DirectBookLevels {
+/// Fast non-cryptographic FNV-1a hasher for bounded exchange symbol interning.
+#[derive(Debug, Default, Clone, Copy)]
+struct FastStrBuildHasher;
+
+struct Fnv1aHasher(u64);
+
+impl Hasher for Fnv1aHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        self.0 = h;
+    }
+}
+
+impl BuildHasher for FastStrBuildHasher {
+    type Hasher = Fnv1aHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        Fnv1aHasher(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+/// Bounded per-stream symbol interner turning repeated `Symbol::from(&str)` heap allocations
+/// into O(1) `Arc::clone` refcount bumps.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct BybitSymbolCache {
+    entries: HashMap<Box<str>, Symbol, FastStrBuildHasher>,
+}
+
+impl BybitSymbolCache {
+    pub(crate) fn with_symbols(symbols: &[Symbol]) -> Self {
+        let mut cache = Self {
+            entries: HashMap::with_capacity_and_hasher(
+                symbols.len().min(MAX_INTERNED_SYMBOLS),
+                FastStrBuildHasher,
+            ),
+        };
+        for symbol in symbols {
+            if cache.entries.len() < MAX_INTERNED_SYMBOLS
+                && !cache.entries.contains_key(symbol.as_str())
+            {
+                cache.entries.insert(symbol.as_str().into(), symbol.clone());
+            }
+        }
+        cache
+    }
+
+    #[inline]
+    pub(crate) fn intern(&mut self, raw: &str) -> Symbol {
+        if let Some(symbol) = self.entries.get(raw) {
+            return symbol.clone();
+        }
+        let symbol = Symbol::from(raw);
+        if self.entries.len() < MAX_INTERNED_SYMBOLS {
+            self.entries.insert(raw.into(), symbol.clone());
+        }
+        symbol
+    }
+}
+
+/// Zero-allocation container for 0 or 1 decoded `MarketEvent`, spilling to `Vec` only on
+/// multi-event frames (e.g., multi-trade or multi-liquidation batches).
+pub(crate) struct ParsedEvents {
+    first: Option<MarketEvent>,
+    rest: Vec<MarketEvent>,
+}
+
+impl ParsedEvents {
+    #[inline]
+    pub(crate) const fn empty() -> Self {
+        Self {
+            first: None,
+            rest: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn one(event: MarketEvent) -> Self {
+        Self {
+            first: Some(event),
+            rest: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn from_vec(events: Vec<MarketEvent>) -> Self {
+        let mut iter = events.into_iter();
+        let first = iter.next();
+        let rest = if first.is_some() {
+            iter.collect()
+        } else {
+            Vec::new()
+        };
+        Self { first, rest }
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, event: MarketEvent) {
+        if self.first.is_none() {
+            self.first = Some(event);
+        } else {
+            self.rest.push(event);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn reserve_additional(&mut self, total_expected: usize) {
+        if total_expected > 1 {
+            self.rest.reserve(total_expected - 1);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.first.is_none()
+    }
+
+    #[inline]
+    pub(crate) fn into_vec(self) -> Vec<MarketEvent> {
+        let Some(first) = self.first else {
+            return Vec::new();
+        };
+        if self.rest.is_empty() {
+            return vec![first];
+        }
+        let mut out = Vec::with_capacity(1 + self.rest.len());
+        out.push(first);
+        out.extend(self.rest);
+        out
+    }
+}
+
+impl IntoIterator for ParsedEvents {
+    type Item = MarketEvent;
+    type IntoIter =
+        std::iter::Chain<std::option::IntoIter<MarketEvent>, std::vec::IntoIter<MarketEvent>>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.first.into_iter().chain(self.rest)
+    }
+}
+
+pub(crate) struct ParsedWsFrame {
+    pub(crate) events: ParsedEvents,
+    pub(crate) control_ack: Option<BybitControlAck>,
+}
+
+#[inline]
+fn parse_level_pair(pair: &BorrowedLevelPair<'_>) -> Result<BookLevel, HftError> {
+    let price = Price::from_str(&pair.price)
+        .map_err(|error| HftError::Parse(format!("Bybit price {}: {}", pair.price, error)))?;
+    let qty_val = parse_decimal_fast(&pair.qty)
+        .map_err(|error| HftError::Parse(format!("Bybit quantity {}: {}", pair.qty, error)))?;
+    if qty_val < Decimal::ZERO {
+        return Err(HftError::Parse(format!(
+            "Bybit quantity cannot be negative: {}",
+            pair.qty
+        )));
+    }
+    Ok(BookLevel {
+        price,
+        quantity: Quantity(qty_val),
+    })
+}
+
+struct DirectBookLevels<const INITIAL_CAP: usize>(Result<Vec<BookLevel>, HftError>);
+
+impl<'de, const INITIAL_CAP: usize> Deserialize<'de> for DirectBookLevels<INITIAL_CAP> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct LevelsVisitor;
+        struct LevelsVisitor<const INITIAL_CAP: usize>;
 
-        impl<'de> Visitor<'de> for LevelsVisitor {
-            type Value = DirectBookLevels;
+        impl<'de, const INITIAL_CAP: usize> Visitor<'de> for LevelsVisitor<INITIAL_CAP> {
+            type Value = DirectBookLevels<INITIAL_CAP>;
 
             fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
                 formatter.write_str("a sequence of [price, quantity] string pairs")
             }
 
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(16));
+                let mut out = Vec::new();
                 let mut parse_err: Option<HftError> = None;
 
                 while let Some(pair) = seq.next_element::<BorrowedLevelPair<'de>>()? {
                     if parse_err.is_some() {
                         continue;
                     }
-                    let price = match Price::from_str(&pair.price) {
-                        Ok(p) => p,
-                        Err(error) => {
-                            parse_err = Some(HftError::Parse(format!(
-                                "Bybit price {}: {}",
-                                pair.price, error
-                            )));
-                            continue;
+                    match parse_level_pair(&pair) {
+                        Ok(level) => {
+                            if out.is_empty() {
+                                out.reserve(seq.size_hint().unwrap_or(INITIAL_CAP));
+                            }
+                            out.push(level);
                         }
-                    };
-                    let qty_val = match parse_decimal_fast(&pair.qty) {
-                        Ok(v) => v,
                         Err(error) => {
-                            parse_err = Some(HftError::Parse(format!(
-                                "Bybit quantity {}: {}",
-                                pair.qty, error
-                            )));
-                            continue;
+                            parse_err = Some(error);
                         }
-                    };
-                    if qty_val < Decimal::ZERO {
-                        parse_err = Some(HftError::Parse(format!(
-                            "Bybit quantity cannot be negative: {}",
-                            pair.qty
-                        )));
-                        continue;
                     }
-                    out.push(BookLevel {
-                        price,
-                        quantity: Quantity(qty_val),
-                    });
                 }
 
                 match parse_err {
@@ -79,7 +242,54 @@ impl<'de> Deserialize<'de> for DirectBookLevels {
             }
         }
 
-        deserializer.deserialize_seq(LevelsVisitor)
+        deserializer.deserialize_seq(LevelsVisitor::<INITIAL_CAP>)
+    }
+}
+
+/// Stack-only top-of-book level deserializer for `orderbook.1.*` fast BBO quotes.
+/// Validates every pair in the JSON array (preserving exact error semantics) while allocating
+/// zero heap `Vec`s.
+struct DirectTopBookLevel(Result<Option<BookLevel>, HftError>);
+
+impl<'de> Deserialize<'de> for DirectTopBookLevel {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct TopLevelVisitor;
+
+        impl<'de> Visitor<'de> for TopLevelVisitor {
+            type Value = DirectTopBookLevel;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a sequence of [price, quantity] string pairs")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut first: Option<BookLevel> = None;
+                let mut parse_err: Option<HftError> = None;
+
+                while let Some(pair) = seq.next_element::<BorrowedLevelPair<'de>>()? {
+                    if parse_err.is_some() {
+                        continue;
+                    }
+                    match parse_level_pair(&pair) {
+                        Ok(level) => {
+                            if first.is_none() {
+                                first = Some(level);
+                            }
+                        }
+                        Err(error) => {
+                            parse_err = Some(error);
+                        }
+                    }
+                }
+
+                match parse_err {
+                    Some(err) => Ok(DirectTopBookLevel(Err(err))),
+                    None => Ok(DirectTopBookLevel(Ok(first))),
+                }
+            }
+        }
+
+        deserializer.deserialize_seq(TopLevelVisitor)
     }
 }
 
@@ -118,11 +328,24 @@ impl<'de> Deserialize<'de> for BorrowedLevelPair<'de> {
 }
 
 #[derive(Deserialize)]
-struct FastOrderBookData<'a> {
+struct FastOrderBookData<'a, const INITIAL_CAP: usize = 4> {
     #[serde(borrow)]
     s: Cow<'a, str>,
-    b: DirectBookLevels,
-    a: DirectBookLevels,
+    b: DirectBookLevels<INITIAL_CAP>,
+    a: DirectBookLevels<INITIAL_CAP>,
+    u: u64,
+    #[serde(default)]
+    seq: Option<u64>,
+    #[serde(default)]
+    cts: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct FastL1OrderBookData<'a> {
+    #[serde(borrow)]
+    s: Cow<'a, str>,
+    b: DirectTopBookLevel,
+    a: DirectTopBookLevel,
     u: u64,
     #[serde(default)]
     seq: Option<u64>,
@@ -143,6 +366,20 @@ struct FastPublicTradeData<'a> {
     #[serde(borrow)]
     p: Cow<'a, str>,
     i: String,
+}
+
+#[derive(Deserialize)]
+struct FastAllLiquidationData<'a> {
+    #[serde(rename = "T", default)]
+    timestamp: u64,
+    #[serde(borrow)]
+    s: Cow<'a, str>,
+    #[serde(rename = "S", borrow)]
+    side: Cow<'a, str>,
+    #[serde(borrow)]
+    v: Cow<'a, str>,
+    #[serde(borrow)]
+    p: Cow<'a, str>,
 }
 
 #[derive(Deserialize)]
@@ -171,11 +408,59 @@ struct FastKlineWsEntry<'a> {
 }
 
 enum FastBybitData<'a> {
-    OrderBook(FastOrderBookData<'a>),
+    OrderBookL1(FastL1OrderBookData<'a>),
+    OrderBookL1Depth(FastOrderBookData<'a, 1>),
+    OrderBook(FastOrderBookData<'a, 4>),
     PublicTrades(Vec<FastPublicTradeData<'a>>),
+    Liquidations(Vec<FastAllLiquidationData<'a>>),
     Klines(Vec<FastKlineWsEntry<'a>>),
     Ignored,
     NeedsFallback,
+}
+
+enum EnvelopeKey {
+    Topic,
+    Type,
+    Ts,
+    Cts,
+    Data,
+    Success,
+    RetMsg,
+    Op,
+    ReqId,
+    Ignore,
+}
+
+impl<'de> Deserialize<'de> for EnvelopeKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct KeyVisitor;
+
+        impl Visitor<'_> for KeyVisitor {
+            type Value = EnvelopeKey;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a Bybit envelope key")
+            }
+
+            #[inline]
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(match v {
+                    "topic" => EnvelopeKey::Topic,
+                    "type" => EnvelopeKey::Type,
+                    "ts" => EnvelopeKey::Ts,
+                    "cts" => EnvelopeKey::Cts,
+                    "data" => EnvelopeKey::Data,
+                    "success" => EnvelopeKey::Success,
+                    "ret_msg" => EnvelopeKey::RetMsg,
+                    "op" => EnvelopeKey::Op,
+                    "req_id" => EnvelopeKey::ReqId,
+                    _ => EnvelopeKey::Ignore,
+                })
+            }
+        }
+
+        deserializer.deserialize_identifier(KeyVisitor)
+    }
 }
 
 struct BybitFastEnvelope<'a> {
@@ -190,9 +475,17 @@ struct BybitFastEnvelope<'a> {
     req_id: Option<Cow<'a, str>>,
 }
 
-impl<'de> Deserialize<'de> for BybitFastEnvelope<'de> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct EnvelopeVisitor;
+struct BybitFastEnvelopeSeed {
+    fast_bbo_enabled: bool,
+}
+
+impl<'de> DeserializeSeed<'de> for BybitFastEnvelopeSeed {
+    type Value = BybitFastEnvelope<'de>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct EnvelopeVisitor {
+            fast_bbo_enabled: bool,
+        }
 
         impl<'de> Visitor<'de> for EnvelopeVisitor {
             type Value = BybitFastEnvelope<'de>;
@@ -212,42 +505,55 @@ impl<'de> Deserialize<'de> for BybitFastEnvelope<'de> {
                 let mut op: Option<Cow<'de, str>> = None;
                 let mut req_id: Option<Cow<'de, str>> = None;
 
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
-                    match key.as_ref() {
-                        "topic" => topic = map.next_value()?,
-                        "type" => ty = map.next_value()?,
-                        "ts" => ts = map.next_value()?,
-                        "cts" => cts = map.next_value()?,
-                        "success" => success = map.next_value()?,
-                        "ret_msg" => ret_msg = map.next_value()?,
-                        "op" => op = map.next_value()?,
-                        "req_id" => req_id = map.next_value()?,
-                        "data" => {
+                while let Some(key) = map.next_key::<EnvelopeKey>()? {
+                    match key {
+                        EnvelopeKey::Topic => topic = map.next_value()?,
+                        EnvelopeKey::Type => ty = map.next_value()?,
+                        EnvelopeKey::Ts => ts = map.next_value()?,
+                        EnvelopeKey::Cts => cts = map.next_value()?,
+                        EnvelopeKey::Success => success = map.next_value()?,
+                        EnvelopeKey::RetMsg => ret_msg = map.next_value()?,
+                        EnvelopeKey::Op => op = map.next_value()?,
+                        EnvelopeKey::ReqId => req_id = map.next_value()?,
+                        EnvelopeKey::Data => {
                             let Some(ref topic_str) = topic else {
                                 let _: IgnoredAny = map.next_value()?;
                                 data = Some(FastBybitData::NeedsFallback);
                                 continue;
                             };
                             if topic_str.starts_with("orderbook.") {
-                                let parsed: Option<FastOrderBookData<'de>> = map.next_value()?;
-                                data = parsed.map(FastBybitData::OrderBook);
+                                let is_l1 = topic_str.starts_with("orderbook.1.");
+                                if self.fast_bbo_enabled && is_l1 {
+                                    let parsed: Option<FastL1OrderBookData<'de>> =
+                                        map.next_value()?;
+                                    data = parsed.map(FastBybitData::OrderBookL1);
+                                } else if is_l1 {
+                                    let parsed: Option<FastOrderBookData<'de, 1>> =
+                                        map.next_value()?;
+                                    data = parsed.map(FastBybitData::OrderBookL1Depth);
+                                } else {
+                                    let parsed: Option<FastOrderBookData<'de, 4>> =
+                                        map.next_value()?;
+                                    data = parsed.map(FastBybitData::OrderBook);
+                                }
                             } else if topic_str.starts_with("publicTrade.") {
                                 let parsed: Option<Vec<FastPublicTradeData<'de>>> =
                                     map.next_value()?;
                                 data = parsed.map(FastBybitData::PublicTrades);
+                            } else if topic_str.starts_with("allLiquidation.") {
+                                let parsed: Option<Vec<FastAllLiquidationData<'de>>> =
+                                    map.next_value()?;
+                                data = parsed.map(FastBybitData::Liquidations);
                             } else if topic_str.starts_with("kline.") {
                                 let parsed: Option<Vec<FastKlineWsEntry<'de>>> =
                                     map.next_value()?;
                                 data = parsed.map(FastBybitData::Klines);
-                            } else if topic_str.starts_with("allLiquidation.") {
-                                let _: IgnoredAny = map.next_value()?;
-                                data = Some(FastBybitData::NeedsFallback);
                             } else {
                                 let _: IgnoredAny = map.next_value()?;
                                 data = Some(FastBybitData::Ignored);
                             }
                         }
-                        _ => {
+                        EnvelopeKey::Ignore => {
                             let _: IgnoredAny = map.next_value()?;
                         }
                     }
@@ -267,7 +573,9 @@ impl<'de> Deserialize<'de> for BybitFastEnvelope<'de> {
             }
         }
 
-        deserializer.deserialize_map(EnvelopeVisitor)
+        deserializer.deserialize_map(EnvelopeVisitor {
+            fast_bbo_enabled: self.fast_bbo_enabled,
+        })
     }
 }
 
@@ -284,11 +592,16 @@ fn parse_decimal_field_fast(field: &str, value: &str) -> HftResult<Decimal> {
 pub(crate) fn try_parse_ws_frame_fast(
     bytes: &[u8],
     last_update_ids: &mut HashMap<String, BybitL2TopicSequence>,
+    symbol_cache: &mut BybitSymbolCache,
     fast_bbo_enabled: bool,
     venue_id: VenueId,
     received_at_unix_us: Option<Timestamp>,
 ) -> Option<HftResult<ParsedWsFrame>> {
-    let envelope: BybitFastEnvelope<'_> = serde_json::from_slice(bytes).ok()?;
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let envelope = BybitFastEnvelopeSeed { fast_bbo_enabled }
+        .deserialize(&mut de)
+        .ok()?;
+    de.end().ok()?;
     if matches!(envelope.data, Some(FastBybitData::NeedsFallback)) {
         return None;
     }
@@ -309,30 +622,66 @@ pub(crate) fn try_parse_ws_frame_fast(
 
     let (Some(topic), Some(data)) = (envelope.topic, envelope.data) else {
         return Some(Ok(ParsedWsFrame {
-            events: Vec::new(),
+            events: ParsedEvents::empty(),
             control_ack,
         }));
     };
 
     let local_receive = received_at_unix_us.map(LocalReceiveTimestamp::new);
     let events_res = match data {
-        FastBybitData::OrderBook(ob) => convert_orderbook_fast(
+        FastBybitData::OrderBookL1(ob) => convert_orderbook_l1_fast(
             OrderBookFrameContext {
                 topic,
                 ty: envelope.ty.as_deref(),
                 ts: envelope.ts,
                 cts: envelope.cts,
-                fast_bbo_enabled,
+                venue_id,
+                received_at_unix_us,
+                local_receive,
+            },
+            ob,
+            symbol_cache,
+        ),
+        FastBybitData::OrderBookL1Depth(ob) => convert_orderbook_fast(
+            OrderBookFrameContext {
+                topic,
+                ty: envelope.ty.as_deref(),
+                ts: envelope.ts,
+                cts: envelope.cts,
                 venue_id,
                 received_at_unix_us,
                 local_receive,
             },
             ob,
             last_update_ids,
+            symbol_cache,
+        ),
+        FastBybitData::OrderBook(ob) => convert_orderbook_fast(
+            OrderBookFrameContext {
+                topic,
+                ty: envelope.ty.as_deref(),
+                ts: envelope.ts,
+                cts: envelope.cts,
+                venue_id,
+                received_at_unix_us,
+                local_receive,
+            },
+            ob,
+            last_update_ids,
+            symbol_cache,
         ),
         FastBybitData::PublicTrades(trades) => convert_trades_fast(
             envelope.ts,
             trades,
+            symbol_cache,
+            venue_id,
+            received_at_unix_us,
+            local_receive,
+        ),
+        FastBybitData::Liquidations(items) => convert_liquidations_fast(
+            envelope.ts,
+            items,
+            symbol_cache,
             venue_id,
             received_at_unix_us,
             local_receive,
@@ -341,10 +690,11 @@ pub(crate) fn try_parse_ws_frame_fast(
             topic.as_ref(),
             envelope.ts,
             entries,
+            symbol_cache,
             venue_id,
             local_receive,
         ),
-        FastBybitData::Ignored => Ok(Vec::new()),
+        FastBybitData::Ignored => Ok(ParsedEvents::empty()),
         FastBybitData::NeedsFallback => return None,
     };
 
@@ -359,18 +709,17 @@ struct OrderBookFrameContext<'a> {
     ty: Option<&'a str>,
     ts: Option<u64>,
     cts: Option<u64>,
-    fast_bbo_enabled: bool,
     venue_id: VenueId,
     received_at_unix_us: Option<Timestamp>,
     local_receive: Option<LocalReceiveTimestamp>,
 }
 
-fn convert_orderbook_fast<'a>(
+fn convert_orderbook_l1_fast<'a>(
     ctx: OrderBookFrameContext<'a>,
-    data: FastOrderBookData<'a>,
-    last_update_ids: &mut HashMap<String, BybitL2TopicSequence>,
-) -> HftResult<Vec<MarketEvent>> {
-    let symbol = Symbol::from(data.s.as_ref());
+    data: FastL1OrderBookData<'a>,
+    symbol_cache: &mut BybitSymbolCache,
+) -> HftResult<ParsedEvents> {
+    let symbol = symbol_cache.intern(data.s.as_ref());
     let raw_exchange_ms = ctx.cts.or(data.cts).or(ctx.ts);
     let timestamp = raw_exchange_ms
         .map(|ms| ms.saturating_mul(1000))
@@ -388,51 +737,71 @@ fn convert_orderbook_fast<'a>(
         local_receive: ctx.local_receive,
     };
     let cross_sequence = data.seq.unwrap_or(data.u);
-    if ctx.fast_bbo_enabled && ctx.topic.starts_with("orderbook.1.") {
-        let bid = data
-            .b
-            .0?
-            .into_iter()
-            .next()
-            .ok_or_else(|| HftError::Parse("Bybit L1 quote missing bid".to_string()))?;
-        let ask = data
-            .a
-            .0?
-            .into_iter()
-            .next()
-            .ok_or_else(|| HftError::Parse("Bybit L1 quote missing ask".to_string()))?;
-        if bid.quantity <= Quantity::zero()
-            || ask.quantity <= Quantity::zero()
-            || bid.price >= ask.price
-        {
-            return Err(HftError::Parse(format!(
-                "invalid Bybit L1 quote for {}",
-                symbol.as_str()
-            )));
-        }
-        return Ok(vec![MarketEvent::Quote(TopOfBook {
-            symbol,
-            timestamp,
-            sequence: cross_sequence,
-            bid,
-            ask,
-            source_venue: Some(ctx.venue_id),
-            timestamps,
-        })]);
+    let bid = data
+        .b
+        .0?
+        .ok_or_else(|| HftError::Parse("Bybit L1 quote missing bid".to_string()))?;
+    let ask = data
+        .a
+        .0?
+        .ok_or_else(|| HftError::Parse("Bybit L1 quote missing ask".to_string()))?;
+    if bid.quantity <= Quantity::zero()
+        || ask.quantity <= Quantity::zero()
+        || bid.price >= ask.price
+    {
+        return Err(HftError::Parse(format!(
+            "invalid Bybit L1 quote for {}",
+            symbol.as_str()
+        )));
     }
+    Ok(ParsedEvents::one(MarketEvent::Quote(TopOfBook {
+        symbol,
+        timestamp,
+        sequence: cross_sequence,
+        bid,
+        ask,
+        source_venue: Some(ctx.venue_id),
+        timestamps,
+    })))
+}
+
+fn convert_orderbook_fast<'a, const INITIAL_CAP: usize>(
+    ctx: OrderBookFrameContext<'a>,
+    data: FastOrderBookData<'a, INITIAL_CAP>,
+    last_update_ids: &mut HashMap<String, BybitL2TopicSequence>,
+    symbol_cache: &mut BybitSymbolCache,
+) -> HftResult<ParsedEvents> {
+    let symbol = symbol_cache.intern(data.s.as_ref());
+    let raw_exchange_ms = ctx.cts.or(data.cts).or(ctx.ts);
+    let timestamp = raw_exchange_ms
+        .map(|ms| ms.saturating_mul(1000))
+        .or(ctx.received_at_unix_us)
+        .unwrap_or_else(hft_core::now_micros);
+    let exchange_event =
+        raw_exchange_ms.map(|ms| ExchangeEventTimestamp::new(ms.saturating_mul(1000)));
+    let exchange_publish = ctx
+        .ts
+        .map(|ms| ExchangeEventTimestamp::new(ms.saturating_mul(1000)));
+    let timestamps = MarketDataTimestamps {
+        exchange_event,
+        exchange_trade: None,
+        exchange_publish,
+        local_receive: ctx.local_receive,
+    };
+    let cross_sequence = data.seq.unwrap_or(data.u);
 
     let is_snapshot = ctx.ty == Some("snapshot") || data.u == 1;
     let (first_sequence, emitted_sequence) = if !is_snapshot {
         let Some(previous) = last_update_ids.get(ctx.topic.as_ref()).copied() else {
-            return Ok(Vec::new());
+            return Ok(ParsedEvents::empty());
         };
         if data.u <= previous.update_id {
-            return Ok(Vec::new());
+            return Ok(ParsedEvents::empty());
         }
         if previous.update_id.checked_add(1) != Some(data.u) {
             let expected = previous.update_id.saturating_add(1);
             last_update_ids.remove(ctx.topic.as_ref());
-            return Ok(vec![MarketEvent::Disconnect {
+            return Ok(ParsedEvents::one(MarketEvent::Disconnect {
                 reason: format!(
                     "Bybit L2 sequence gap for {} ({}): expected u={}, received u={}",
                     symbol.as_str(),
@@ -443,7 +812,7 @@ fn convert_orderbook_fast<'a>(
                 source_venue: Some(ctx.venue_id),
                 symbol: Some(symbol),
                 connection_started_at: None,
-            }]);
+            }));
         }
         let first_seq = previous.cross_sequence.saturating_add(1);
         (Some(first_seq), cross_sequence.max(first_seq))
@@ -464,7 +833,7 @@ fn convert_orderbook_fast<'a>(
     let bids = data.b.0?;
     let asks = data.a.0?;
     if is_snapshot {
-        Ok(vec![MarketEvent::Snapshot(MarketSnapshot {
+        Ok(ParsedEvents::one(MarketEvent::Snapshot(MarketSnapshot {
             symbol,
             timestamp,
             bids,
@@ -474,9 +843,9 @@ fn convert_orderbook_fast<'a>(
             timestamps,
             provider_identity: None,
             is_synthetic: false,
-        })])
+        })))
     } else {
-        Ok(vec![MarketEvent::Update(BookUpdate {
+        Ok(ParsedEvents::one(MarketEvent::Update(BookUpdate {
             symbol,
             timestamp,
             bids,
@@ -487,19 +856,22 @@ fn convert_orderbook_fast<'a>(
             source_venue: Some(ctx.venue_id),
             timestamps,
             is_synthetic: false,
-        })])
+        })))
     }
 }
 
 fn convert_trades_fast(
     msg_ts: Option<u64>,
     trades: Vec<FastPublicTradeData<'_>>,
+    symbol_cache: &mut BybitSymbolCache,
     venue_id: VenueId,
     fallback_ts_us: Option<Timestamp>,
     local_receive: Option<LocalReceiveTimestamp>,
-) -> HftResult<Vec<MarketEvent>> {
+) -> HftResult<ParsedEvents> {
     let exchange_publish = msg_ts.map(|ms| ExchangeEventTimestamp::new(ms.saturating_mul(1000)));
-    let mut events = Vec::with_capacity(trades.len());
+    let mut events = ParsedEvents::empty();
+    events.reserve_additional(trades.len());
+    let mut last_symbol: Option<Symbol> = None;
     for trade in trades {
         let price = parse_decimal_field_fast("trade price", &trade.p)?;
         let quantity = parse_decimal_field_fast("trade volume", &trade.v)?;
@@ -513,6 +885,14 @@ fn convert_trades_fast(
             );
             continue;
         }
+        let symbol = match &last_symbol {
+            Some(prev) if prev.as_str() == trade.s.as_ref() => prev.clone(),
+            _ => {
+                let sym = symbol_cache.intern(trade.s.as_ref());
+                last_symbol = Some(sym.clone());
+                sym
+            }
+        };
         let trade_event_ms = if trade.timestamp > 0 {
             Some(trade.timestamp)
         } else {
@@ -521,7 +901,7 @@ fn convert_trades_fast(
         let trade_event_us = trade_event_ms.map(|ms| ms.saturating_mul(1000));
         let trade_ts_us = (trade.timestamp > 0).then(|| trade.timestamp.saturating_mul(1000));
         events.push(MarketEvent::Trade(Trade {
-            symbol: Symbol::from(trade.s.as_ref()),
+            symbol,
             timestamp: trade_event_us.or(fallback_ts_us).unwrap_or(0),
             price: Price(price),
             quantity: Quantity(quantity),
@@ -544,13 +924,91 @@ fn convert_trades_fast(
     Ok(events)
 }
 
+fn convert_liquidations_fast(
+    msg_ts: Option<u64>,
+    items: Vec<FastAllLiquidationData<'_>>,
+    symbol_cache: &mut BybitSymbolCache,
+    venue_id: VenueId,
+    fallback_ts_us: Option<Timestamp>,
+    local_receive: Option<LocalReceiveTimestamp>,
+) -> HftResult<ParsedEvents> {
+    let exchange_publish = msg_ts.map(|ms| ExchangeEventTimestamp::new(ms.saturating_mul(1000)));
+    let mut events = ParsedEvents::empty();
+    events.reserve_additional(items.len());
+    let mut last_symbol: Option<Symbol> = None;
+    for item in items {
+        if item.s.trim().is_empty() {
+            warn!("dropping Bybit liquidation with empty symbol");
+            continue;
+        }
+        let price = parse_decimal_field_fast("liquidation price", &item.p)?;
+        let quantity = parse_decimal_field_fast("liquidation volume", &item.v)?;
+        if price <= Decimal::ZERO || quantity <= Decimal::ZERO {
+            warn!(
+                symbol = %item.s,
+                price = %price,
+                quantity = %quantity,
+                "dropping dirty Bybit liquidation print"
+            );
+            continue;
+        }
+        let raw_side = if item.side.eq_ignore_ascii_case("Buy") {
+            Side::Buy
+        } else if item.side.eq_ignore_ascii_case("Sell") {
+            Side::Sell
+        } else {
+            warn!(
+                symbol = %item.s,
+                side = %item.side,
+                "dropping Bybit liquidation with unknown side"
+            );
+            continue;
+        };
+        let symbol = match &last_symbol {
+            Some(prev) if prev.as_str() == item.s.as_ref() => prev.clone(),
+            _ => {
+                let sym = symbol_cache.intern(item.s.as_ref());
+                last_symbol = Some(sym.clone());
+                sym
+            }
+        };
+        // Bybit V5 `allLiquidation`: `S == "Buy"` indicates a LONG position was liquidated
+        // (downward forced-sell cascade pressure).
+        let is_long_liquidation = raw_side == Side::Buy;
+        let event_ms = if item.timestamp > 0 {
+            Some(item.timestamp)
+        } else {
+            msg_ts
+        };
+        let event_us = event_ms.map(|ms| ms.saturating_mul(1000));
+        events.push(MarketEvent::Liquidation(LiquidationEvent {
+            symbol,
+            timestamp: event_us.or(fallback_ts_us).unwrap_or(0),
+            price: Price(price),
+            quantity: Quantity(quantity),
+            raw_side,
+            is_long_liquidation,
+            source_venue: Some(venue_id),
+            timestamps: MarketDataTimestamps {
+                exchange_event: event_us.map(ExchangeEventTimestamp::new),
+                exchange_trade: (item.timestamp > 0)
+                    .then(|| ExchangeTradeTimestamp::new(item.timestamp.saturating_mul(1000))),
+                exchange_publish,
+                local_receive,
+            },
+        }));
+    }
+    Ok(events)
+}
+
 fn convert_klines_fast(
     topic: &str,
     msg_ts: Option<u64>,
     entries: Vec<FastKlineWsEntry<'_>>,
+    symbol_cache: &mut BybitSymbolCache,
     venue_id: VenueId,
     local_receive: Option<LocalReceiveTimestamp>,
-) -> HftResult<Vec<MarketEvent>> {
+) -> HftResult<ParsedEvents> {
     let rest = topic
         .strip_prefix("kline.")
         .ok_or_else(|| HftError::Parse(format!("invalid Bybit kline topic '{topic}'")))?;
@@ -560,12 +1018,21 @@ fn convert_klines_fast(
         .filter(|sym| !sym.is_empty())
         .ok_or_else(|| HftError::Parse(format!("invalid Bybit kline topic '{topic}'")))?;
 
-    let mut events = Vec::new();
+    let mut events = ParsedEvents::empty();
+    let mut cached_symbol: Option<Symbol> = None;
     let exchange_publish = msg_ts.map(|ms| ExchangeEventTimestamp::new(ms.saturating_mul(1000)));
     for entry in entries {
         if !entry.confirm {
             continue;
         }
+        let symbol = match &cached_symbol {
+            Some(sym) => sym.clone(),
+            None => {
+                let sym = symbol_cache.intern(symbol_name);
+                cached_symbol = Some(sym.clone());
+                sym
+            }
+        };
         let interval_ms = parse_kline_interval_ms(entry.interval.as_deref());
         let open_time = entry.start.saturating_mul(1000);
         let close_time = entry.start.saturating_add(interval_ms).saturating_mul(1000);
@@ -582,7 +1049,7 @@ fn convert_klines_fast(
         let volume = Quantity(parse_decimal_field_fast("kline volume", &entry.volume)?);
         let turnover = parse_decimal_field_fast("kline turnover", &entry.turnover)?;
         events.push(MarketEvent::Bar(AggregatedBar {
-            symbol: Symbol::from(symbol_name),
+            symbol,
             interval_ms,
             open_time,
             close_time,
@@ -652,5 +1119,84 @@ mod tests {
         )
         .expect("unconfirmed kline should skip cleanly");
         assert!(evs.is_empty());
+    }
+
+    #[test]
+    fn fast_wire_decodes_all_liquidation_l1_bbo_and_reuses_interned_symbols() {
+        let mut seqs = HashMap::new();
+        let seeded = Symbol::new("BTCUSDT");
+        let mut cache = BybitSymbolCache::with_symbols(std::slice::from_ref(&seeded));
+
+        // 1. L1 fast BBO decodes directly on stack without Vec allocation and reuses Arc<str>.
+        let l1 = br#"{"topic":"orderbook.1.BTCUSDT","type":"snapshot","ts":1700000000100,"cts":1700000000095,"data":{"s":"BTCUSDT","b":[["50000.5","1.2"]],"a":[["50001.0","0.8"]],"u":1,"seq":55}}"#;
+        let parsed = try_parse_ws_frame_fast(
+            l1,
+            &mut seqs,
+            &mut cache,
+            true,
+            VenueId::BYBIT_LINEAR,
+            Some(1_700_000_000_110_000),
+        )
+        .expect("L1 fast path must hit")
+        .expect("L1 fast path must parse cleanly");
+        let evs = parsed.events.into_vec();
+        assert_eq!(evs.len(), 1);
+        let MarketEvent::Quote(q) = &evs[0] else {
+            panic!("expected TopOfBook quote");
+        };
+        assert!(std::ptr::eq(
+            q.symbol.as_str().as_ptr(),
+            seeded.as_str().as_ptr()
+        ));
+        assert_eq!(q.sequence, 55);
+
+        // 2. allLiquidation hits fast path directly (no NeedsFallback) with exact semantics.
+        let liq = br#"{"topic":"allLiquidation.BTCUSDT","type":"snapshot","ts":1700000000200,"data":[{"T":1700000000190,"s":"BTCUSDT","S":"Buy","v":"2.5","p":"49800.0"},{"T":1700000000191,"s":"BTCUSDT","S":"Sell","v":"1.0","p":"50200.0"},{"T":1700000000192,"s":"BTCUSDT","S":"Buy","v":"0","p":"50000.0"},{"T":1700000000193,"s":" ","S":"Buy","v":"1.0","p":"50000.0"}]}"#;
+        let parsed = try_parse_ws_frame_fast(
+            liq,
+            &mut seqs,
+            &mut cache,
+            true,
+            VenueId::BYBIT_LINEAR,
+            Some(1_700_000_000_210_000),
+        )
+        .expect("allLiquidation must stay on zero-DOM fast path")
+        .expect("allLiquidation must parse cleanly");
+        let evs = parsed.events.into_vec();
+        assert_eq!(evs.len(), 2);
+        let MarketEvent::Liquidation(long_liq) = &evs[0] else {
+            panic!("expected first liquidation");
+        };
+        assert!(long_liq.is_long_liquidation);
+        assert_eq!(long_liq.raw_side, Side::Buy);
+        assert!(std::ptr::eq(
+            long_liq.symbol.as_str().as_ptr(),
+            seeded.as_str().as_ptr()
+        ));
+        assert_eq!(long_liq.timestamp, 1_700_000_000_190_000);
+        let MarketEvent::Liquidation(short_liq) = &evs[1] else {
+            panic!("expected second liquidation");
+        };
+        assert!(!short_liq.is_long_liquidation);
+        assert_eq!(short_liq.raw_side, Side::Sell);
+        assert!(std::ptr::eq(
+            short_liq.symbol.as_str().as_ptr(),
+            seeded.as_str().as_ptr()
+        ));
+
+        // 3. L1 invalid second level still fails closed identically to DirectBookLevels.
+        let bad_l1 = br#"{"topic":"orderbook.1.BTCUSDT","type":"snapshot","ts":1700000000100,"data":{"s":"BTCUSDT","b":[["50000.5","1.2"],["50000.0","-0.1"]],"a":[["50001.0","0.8"]],"u":2,"seq":56}}"#;
+        let err = try_parse_ws_frame_fast(
+            bad_l1,
+            &mut seqs,
+            &mut cache,
+            true,
+            VenueId::BYBIT_LINEAR,
+            None,
+        )
+        .expect("fast path must hit")
+        .err()
+        .expect("negative L1 second level must fail closed");
+        assert!(matches!(err, HftError::Parse(_)));
     }
 }
