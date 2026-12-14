@@ -561,6 +561,55 @@ impl BybitActiveOrderCache {
             }
         }
     }
+
+    /// Fail-closed invalidation after an ambiguous/failed mutation submission or confirmation.
+    /// Evicts the order from the active cache, advances `cache_epoch` so pre-ambiguity in-flight
+    /// create ACKs or REST snapshots cannot re-seed stale quantities, and marks the order
+    /// `Terminal` in `seen_private` so subsequent mutations must reconcile via REST readback.
+    fn invalidate_for_reconciliation(&mut self, venue_id: Option<&str>, client_id: Option<&str>) {
+        self.cache_epoch = self.cache_epoch.saturating_add(1).max(1);
+        self.remove_by_venue_or_client(venue_id, client_id);
+        self.record_seen_private(venue_id, client_id, ObservedPrivateState::Terminal);
+    }
+}
+
+/// RAII guard armed immediately before submitting a live/testnet order mutation (`cancel` or
+/// `amend`). Unless explicitly disarmed after authoritative venue confirmation succeeds, dropping
+/// this guard on error, timeout, disconnect, or future cancellation invalidates the cached order
+/// and advances `cache_epoch` so subsequent calls fail closed to REST reconciliation.
+struct OrderReconciliationGuard {
+    active_orders: Arc<std::sync::Mutex<BybitActiveOrderCache>>,
+    venue_id: String,
+    client_id: Option<String>,
+    armed: bool,
+}
+
+impl OrderReconciliationGuard {
+    fn new(active_orders: Arc<std::sync::Mutex<BybitActiveOrderCache>>, order: &OpenOrder) -> Self {
+        Self {
+            active_orders,
+            venue_id: order.order_id.0.clone(),
+            client_id: order.client_order_id.clone(),
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for OrderReconciliationGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Ok(mut cache) = self.active_orders.lock() {
+                cache.invalidate_for_reconciliation(
+                    Some(self.venue_id.as_str()),
+                    self.client_id.as_deref(),
+                );
+            }
+        }
+    }
 }
 
 pub struct BybitExecutionClient {
@@ -2661,6 +2710,8 @@ impl ExecutionClient for BybitExecutionClient {
             let remote_order = self.resolve_open_order_for_mutation(order_id).await?;
             self.require_continuous_mutation_stream(&mut mutation_events)?;
             let gen_before_submit = self.current_private_generation();
+            let mut reconciliation_guard =
+                OrderReconciliationGuard::new(Arc::clone(&self.active_orders), &remote_order);
             // Bybit WS `order.cancel` retCode=0 only acknowledges request submission, just like
             // `POST /v5/order/cancel`. Keep private-stream terminal confirmation on both
             // transports, and enforce post-cancel REST absence readback in StrictRestReadback.
@@ -2735,6 +2786,10 @@ impl ExecutionClient for BybitExecutionClient {
                 }
                 Err(error) => Err(error),
             };
+            if result.is_ok() {
+                reconciliation_guard.disarm();
+            }
+            drop(reconciliation_guard);
 
             // 如果熔斷器開啟，發送告警
             if let Err(ref e) = result {
@@ -2838,6 +2893,8 @@ impl ExecutionClient for BybitExecutionClient {
             }
             let expected_qty = new_quantity.unwrap_or(remote_order.original_quantity);
             let expected_price = new_price.or(remote_order.price);
+            let mut reconciliation_guard =
+                OrderReconciliationGuard::new(Arc::clone(&self.active_orders), &remote_order);
             // Bybit WS `order.amend` retCode=0 only acknowledges submission, just like
             // `POST /v5/order/amend`. Confirm matching-engine state from private-stream receipts
             // (AuthoritativePrivateStream) or REST readback (StrictRestReadback).
@@ -2926,6 +2983,8 @@ impl ExecutionClient for BybitExecutionClient {
                     }
                 }
             }
+            reconciliation_guard.disarm();
+            drop(reconciliation_guard);
             if self.is_private_stream_connected()
                 && self.current_private_generation() == gen_before_submit
             {
@@ -6523,6 +6582,143 @@ mod tests {
         ws_server.await.unwrap();
         let rest_requests = rest_server.await.unwrap();
         assert_eq!(rest_requests.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn authoritative_private_stream_amend_timeout_invalidates_cache_and_blocks_subsequent_qty_increase(
+    ) {
+        // After an ambiguous/timed-out amend (1 -> 0.5), the venue actually reduced qty to 0.5.
+        // The next modify_order(0.75) MUST hit REST readback (cache invalidated + epoch bumped),
+        // observe qty=0.5, and fail closed with Risk("cannot increase quantity").
+        let (rest_url, rest_server) =
+            bybit_rest_server(vec![spot_open_orders_response_with_values(
+                "8301",
+                "timeout-cid-1",
+                "0.5",
+                "50000",
+            )])
+            .await;
+        let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = ws_listener.local_addr().unwrap();
+
+        let mut cfg = make_test_config(ExecutionMode::Testnet);
+        cfg.rest_base_url = rest_url;
+        cfg.timeout_ms = 120;
+        let mut client = BybitExecutionClient::new(cfg)
+            .unwrap()
+            .with_mutation_verification_mode(
+                BybitMutationVerificationMode::AuthoritativePrivateStream,
+            )
+            .with_ws_order_url(format!("ws://{ws_addr}"));
+        let (_events, _receipts, _health) = attach_authoritative_stream(&mut client);
+        let (gen, epoch_before) = client.current_cache_fence();
+        let initial_order = OpenOrder {
+            order_id: OrderId("8301".to_string()),
+            client_order_id: Some("timeout-cid-1".to_string()),
+            symbol: hft_core::Symbol::new("BTCUSDT"),
+            side: hft_core::Side::Buy,
+            order_type: hft_core::OrderType::Limit,
+            original_quantity: Quantity::from_f64(1.0).unwrap(),
+            remaining_quantity: Quantity::from_f64(1.0).unwrap(),
+            filled_quantity: Quantity(Decimal::ZERO),
+            price: Some(Price::from_f64(50_000.0).unwrap()),
+            status: ports::OrderStatus::New,
+            created_at: 1,
+            updated_at: 1,
+        };
+        client.active_orders.lock().unwrap().insert_placed_order(
+            gen,
+            epoch_before,
+            initial_order.clone(),
+        );
+
+        let ws_server = tokio::spawn(async move {
+            let (stream, _) = ws_listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = ws.next().await; // auth
+            ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                r#"{"op":"auth","retCode":0,"retMsg":"OK"}"#.into(),
+            ))
+            .await
+            .unwrap();
+
+            // Accept order.amend (1 -> 0.5) but omit private receipt so confirmation times out.
+            let tokio_tungstenite::tungstenite::Message::Text(t) =
+                ws.next().await.unwrap().unwrap()
+            else {
+                panic!("expected order.amend");
+            };
+            let amend: serde_json::Value = serde_json::from_str(&t).unwrap();
+            assert_eq!(amend["op"], "order.amend");
+            ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                serde_json::json!({
+                    "reqId": amend["reqId"],
+                    "retCode": 0,
+                    "retMsg": "OK",
+                    "data": {"orderId": "8301", "orderLinkId": "timeout-cid-1"}
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            // Keep socket open briefly so client hits amend confirmation timeout cleanly.
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        });
+
+        client.ws_order = Some(
+            BybitWsOrderClient::connect(
+                format!("ws://{ws_addr}"),
+                client.config.credentials.clone(),
+                std::time::Duration::from_millis(500),
+            )
+            .await
+            .unwrap(),
+        );
+
+        let err = client
+            .modify_order(
+                &OrderId("timeout-cid-1".to_string()),
+                Some(Quantity::from_f64(0.5).unwrap()),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, HftError::Timeout(_)));
+
+        // Cache entry MUST be invalidated, cache_epoch advanced, and pre-timeout snapshot blocked:
+        let (_, epoch_after) = client.current_cache_fence();
+        assert!(epoch_after > epoch_before);
+        assert!(client
+            .cached_open_order(&OrderId("timeout-cid-1".to_string()))
+            .is_none());
+        client.active_orders.lock().unwrap().upsert_snapshot_order(
+            gen,
+            epoch_before,
+            initial_order,
+        );
+        assert!(client
+            .cached_open_order(&OrderId("timeout-cid-1".to_string()))
+            .is_none());
+
+        // Subsequent modify_order(0.75) MUST query REST (seeing qty=0.5) and reject qty increase!
+        let rejected = client
+            .modify_order(
+                &OrderId("timeout-cid-1".to_string()),
+                Some(Quantity::from_f64(0.75).unwrap()),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            rejected,
+            HftError::Risk(ref msg) if msg.contains("cannot increase quantity")
+        ));
+
+        ws_server.await.unwrap();
+        let rest_requests = rest_server.await.unwrap();
+        assert_eq!(rest_requests.len(), 1);
+        assert!(rest_requests[0].starts_with("GET /v5/order/realtime"));
     }
 }
 #[test]
