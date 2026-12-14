@@ -1,17 +1,29 @@
 use async_trait::async_trait;
 use execution::ws_order::{
-    WsOrderHandshake, WsOrderSocket, WsOrderTransport, WsOrderTransportConfig,
+    WsOrderHandshake, WsOrderRawAttempt, WsOrderSocket, WsOrderTransport, WsOrderTransportConfig,
 };
 use futures::{SinkExt, StreamExt};
 use hft_core::{HftError, HftResult};
 use hmac::{Hmac, Mac};
 use integration::signing::{BybitCredentials, BybitSigner};
-use serde_json::Value;
+use serde::Deserialize;
 use sha2::Sha256;
+use std::borrow::Cow;
+use std::fmt::Write as _;
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::Message;
 
 type HmacSha256 = Hmac<Sha256>;
+
+const BYBIT_WS_PING_PAYLOAD: &str = r#"{"op":"ping"}"#;
+
+#[derive(Deserialize)]
+struct BybitWsAuthAck<'a> {
+    #[serde(default, borrow)]
+    op: Option<Cow<'a, str>>,
+    #[serde(rename = "retCode", default)]
+    ret_code: Option<i64>,
+}
 
 struct BybitAuthHandshake {
     credentials: BybitCredentials,
@@ -21,20 +33,18 @@ struct BybitAuthHandshake {
 impl WsOrderHandshake for BybitAuthHandshake {
     async fn on_connect(&self, socket: &mut WsOrderSocket) -> HftResult<()> {
         socket
-            .send(Message::Text(
-                auth_payload(&self.credentials).to_string().into(),
-            ))
+            .send(Message::Text(auth_payload_raw(&self.credentials).into()))
             .await
             .map_err(|error| HftError::Network(format!("Bybit WS order auth send: {error}")))?;
-        let value =
+        let (ret_code, raw_text) =
             tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
                     match socket.next().await {
                         Some(Ok(Message::Text(text))) => {
-                            let value: Value = serde_json::from_str(&text)
+                            let ack: BybitWsAuthAck<'_> = serde_json::from_str(&text)
                                 .map_err(|error| HftError::Serialization(error.to_string()))?;
-                            if value.get("op").and_then(Value::as_str) == Some("auth") {
-                                return Ok(value);
+                            if ack.op.as_deref() == Some("auth") {
+                                return Ok((ack.ret_code, text.to_string()));
                             }
                         }
                         Some(Ok(Message::Ping(payload))) => socket
@@ -53,9 +63,9 @@ impl WsOrderHandshake for BybitAuthHandshake {
             })
             .await
             .map_err(|_| HftError::Timeout("Bybit WS order auth timed out".to_string()))??;
-        if value.get("retCode").and_then(Value::as_i64) != Some(0) {
+        if ret_code != Some(0) {
             return Err(HftError::Authentication(format!(
-                "Bybit WS order auth rejected: {value}"
+                "Bybit WS order auth rejected: {raw_text}"
             )));
         }
         Ok(())
@@ -79,10 +89,7 @@ impl BybitWsOrderClient {
                 correlation_field: "reqId",
                 url,
                 timeout,
-                heartbeat: Some((
-                    Duration::from_secs(20),
-                    serde_json::json!({"op": "ping"}).to_string(),
-                )),
+                heartbeat: Some((Duration::from_secs(20), BYBIT_WS_PING_PAYLOAD.to_string())),
             },
             BybitAuthHandshake { credentials },
         )
@@ -90,19 +97,26 @@ impl BybitWsOrderClient {
         Ok(Self { transport })
     }
 
-    pub async fn submit_raw(&self, id: String, raw_payload: String) -> HftResult<Value> {
-        self.transport.submit_raw(id, raw_payload).await?.outcome
+    pub async fn submit_raw_traced(
+        &self,
+        id: String,
+        raw_payload: String,
+    ) -> HftResult<WsOrderRawAttempt> {
+        self.transport.submit_raw_text(id, raw_payload).await
     }
 }
 
-fn auth_payload(credentials: &BybitCredentials) -> Value {
+fn auth_payload_raw(credentials: &BybitCredentials) -> String {
     let expires = BybitSigner::current_timestamp().saturating_add(1_000);
     let mut mac = HmacSha256::new_from_slice(credentials.secret_key.as_bytes())
         .expect("HMAC accepts any key length");
-    mac.update(format!("GET/realtime{expires}").as_bytes());
+    let mut sign_buf = String::with_capacity(32);
+    let _ = write!(sign_buf, "GET/realtime{expires}");
+    mac.update(sign_buf.as_bytes());
     let signature = hex::encode(mac.finalize().into_bytes());
-    serde_json::json!({
-        "op": "auth",
-        "args": [credentials.api_key, expires, signature],
-    })
+    let mut out = String::with_capacity(credentials.api_key.len() + signature.len() + 64);
+    out.push_str("{\"op\":\"auth\",\"args\":[");
+    crate::push_bybit_json_quoted(&mut out, &credentials.api_key);
+    let _ = write!(out, ",{expires},\"{signature}\"]}}");
+    out
 }

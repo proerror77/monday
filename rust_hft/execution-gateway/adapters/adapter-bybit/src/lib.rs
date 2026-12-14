@@ -19,11 +19,14 @@ use integration::{
 };
 use ports::{
     AccountBalance, AccountFill, AssetInventoryCapability, AssetInventoryRecord, BoxStream,
-    ExecutionClient, ExecutionEvent, OpenOrder, OrderIntentEnvelope,
+    ExecutionClient, ExecutionEvent, ExecutionSubmissionAttempt, OpenOrder, OrderIntentEnvelope,
 };
 use rust_decimal::Decimal;
+use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
+use serde::Deserialize;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
@@ -54,6 +57,7 @@ pub struct BybitExecutionClient {
     ws_order: Option<BybitWsOrderClient>,
     ws_order_url_override: Option<String>,
     ws_request_seq: AtomicU64,
+    last_submission_timing: Option<(Option<u64>, Option<u64>, Option<u64>)>,
     shutdown_tx: Option<watch::Sender<bool>>,
 }
 
@@ -337,7 +341,7 @@ fn bybit_ws_order_url(private_url: &str) -> String {
     private_url.replace("/v5/private", "/v5/trade")
 }
 
-fn push_bybit_json_quoted(out: &mut String, s: &str) {
+pub(crate) fn push_bybit_json_quoted(out: &mut String, s: &str) {
     out.push('"');
     if s.bytes().all(|b| b >= 0x20 && b != b'"' && b != b'\\') {
         out.push_str(s);
@@ -427,56 +431,110 @@ fn build_bybit_ws_cancel_request_raw(req_id: &str, symbol: &str, order_id: &str)
     out
 }
 
-fn parse_bybit_ws_cancel_response(
-    response: serde_json::Value,
+fn build_bybit_ws_amend_request_raw(
+    req_id: &str,
+    symbol: &str,
+    order_id: &str,
+    new_quantity: Option<Quantity>,
+    new_price: Option<Price>,
+) -> String {
+    let ts = BybitSigner::current_timestamp();
+    let mut out = String::with_capacity(256);
+    out.push_str("{\"reqId\":");
+    push_bybit_json_quoted(&mut out, req_id);
+    let _ = write!(
+        out,
+        ",\"header\":{{\"X-BAPI-TIMESTAMP\":\"{ts}\",\"X-BAPI-RECV-WINDOW\":\"5000\"}},\"op\":\"order.amend\",\"args\":[{{\"category\":\"spot\",\"symbol\":"
+    );
+    push_bybit_json_quoted(&mut out, symbol);
+    out.push_str(",\"orderId\":");
+    push_bybit_json_quoted(&mut out, order_id);
+    if let Some(quantity) = new_quantity {
+        let _ = write!(out, ",\"qty\":\"{}\"", quantity.0);
+    }
+    if let Some(price) = new_price {
+        let _ = write!(out, ",\"price\":\"{}\"", price.0);
+    }
+    out.push_str("}]}");
+    out
+}
+
+#[derive(Deserialize)]
+struct BybitWsOrderDataRef<'a> {
+    #[serde(rename = "orderId", default, borrow)]
+    order_id: Option<Cow<'a, str>>,
+    #[serde(rename = "orderLinkId", default, borrow)]
+    order_link_id: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct BybitWsOrderResponseRef<'a> {
+    #[serde(rename = "retCode", default)]
+    ret_code: Option<i64>,
+    #[serde(rename = "retMsg", default, borrow)]
+    ret_msg: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    data: Option<BybitWsOrderDataRef<'a>>,
+}
+
+fn parse_bybit_ws_mutation_response_raw(
+    raw: &str,
+    operation: &str,
+    classify_label: &str,
     expected_order_id: &str,
 ) -> HftResult<()> {
-    let code = response
-        .get("retCode")
-        .and_then(|value| value.as_i64())
-        .unwrap_or(-1);
+    let response: BybitWsOrderResponseRef<'_> =
+        serde_json::from_str(raw).map_err(|error| HftError::Serialization(error.to_string()))?;
+    let code = response.ret_code.unwrap_or(-1);
     if code != 0 {
         let message = response
-            .get("retMsg")
-            .and_then(|value| value.as_str())
-            .unwrap_or("unknown WS cancel error");
+            .ret_msg
+            .as_deref()
+            .unwrap_or("unknown WS order mutation error");
         return Err(if matches!(code, 10000 | 10016 | 170007 | 170146) {
             bybit_ambiguous_mutation_error(
-                "order cancel",
+                operation,
                 expected_order_id,
                 &format!("{code} {message}"),
             )
         } else {
-            classify_bybit_response_error("WS order cancel", code, message)
+            classify_bybit_response_error(classify_label, code, message)
         });
     }
     let returned_order_id = response
-        .pointer("/data/orderId")
-        .and_then(|value| value.as_str())
+        .data
+        .as_ref()
+        .and_then(|data| data.order_id.as_deref())
         .filter(|value| !value.is_empty())
         .ok_or_else(|| {
-            HftError::Parse("Bybit WS order cancel response missing data.orderId".to_string())
+            HftError::Parse(format!(
+                "Bybit {classify_label} response missing data.orderId"
+            ))
         })?;
     if returned_order_id != expected_order_id {
         return Err(HftError::Execution(format!(
-            "Bybit WS order cancel response returned mismatched orderId: {returned_order_id}"
+            "Bybit {classify_label} response returned mismatched orderId: {returned_order_id}"
         )));
     }
     Ok(())
 }
 
-fn parse_bybit_ws_order_response(
-    response: serde_json::Value,
-    client_order_id: &str,
-) -> HftResult<OrderId> {
-    let code = response
-        .get("retCode")
-        .and_then(|value| value.as_i64())
-        .unwrap_or(-1);
+fn parse_bybit_ws_cancel_response_raw(raw: &str, expected_order_id: &str) -> HftResult<()> {
+    parse_bybit_ws_mutation_response_raw(raw, "order cancel", "WS order cancel", expected_order_id)
+}
+
+fn parse_bybit_ws_amend_response_raw(raw: &str, expected_order_id: &str) -> HftResult<()> {
+    parse_bybit_ws_mutation_response_raw(raw, "order amend", "WS order amend", expected_order_id)
+}
+
+fn parse_bybit_ws_order_response_raw(raw: &str, client_order_id: &str) -> HftResult<OrderId> {
+    let response: BybitWsOrderResponseRef<'_> =
+        serde_json::from_str(raw).map_err(|error| HftError::Serialization(error.to_string()))?;
+    let code = response.ret_code.unwrap_or(-1);
     if code != 0 {
         let message = response
-            .get("retMsg")
-            .and_then(|value| value.as_str())
+            .ret_msg
+            .as_deref()
             .unwrap_or("unknown WS order error");
         return Err(classify_bybit_response_error(
             "WS order create",
@@ -485,8 +543,9 @@ fn parse_bybit_ws_order_response(
         ));
     }
     let returned = response
-        .pointer("/data/orderLinkId")
-        .and_then(|value| value.as_str())
+        .data
+        .as_ref()
+        .and_then(|data| data.order_link_id.as_deref())
         .unwrap_or_default();
     if !returned.is_empty() && returned != client_order_id {
         return Err(HftError::Execution(format!(
@@ -510,6 +569,7 @@ impl BybitExecutionClient {
             ws_order: None,
             ws_order_url_override: None,
             ws_request_seq: AtomicU64::new(1),
+            last_submission_timing: None,
             shutdown_tx: None,
         })
     }
@@ -1115,9 +1175,7 @@ async fn connect_bybit_private_ws(
     .map_err(|error| HftError::Network(error.to_string()))?;
     await_private_ws_control(&mut ws, "auth").await?;
     ws.send(tokio_tungstenite::tungstenite::Message::Text(
-        serde_json::json!({"op": "subscribe", "args": ["order.spot", "execution.spot"]})
-            .to_string()
-            .into(),
+        r#"{"op":"subscribe","args":["order.spot","execution.spot"]}"#.into(),
     ))
     .await
     .map_err(|error| HftError::Network(error.to_string()))?;
@@ -1171,25 +1229,27 @@ async fn run_bybit_private_ws(
                 }
                 _ = heartbeat.tick() => {
                     if ws.send(tokio_tungstenite::tungstenite::Message::Text(
-                        serde_json::json!({"op": "ping"}).to_string().into(),
+                        r#"{"op":"ping"}"#.into(),
                     )).await.is_err() {
                         break true;
                     }
                 }
                 message = ws.next() => match message {
                     Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) => {
-                        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                        integration::ws::rearm_ws_quickack(ws.get_ref());
+                        if publish_private_ws_text_event(&event_tx, &text) {
                             health.mark_heartbeat();
-                            publish_private_ws_event(&event_tx, &value);
                         }
                     }
                     Some(Ok(tokio_tungstenite::tungstenite::Message::Ping(payload))) => {
+                        integration::ws::rearm_ws_quickack(ws.get_ref());
                         if ws.send(tokio_tungstenite::tungstenite::Message::Pong(payload)).await.is_err() {
                             break true;
                         }
                         health.mark_heartbeat();
                     }
                     Some(Ok(tokio_tungstenite::tungstenite::Message::Pong(_))) => {
+                        integration::ws::rearm_ws_quickack(ws.get_ref());
                         health.mark_heartbeat();
                     }
                     Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))) | None => break true,
@@ -1229,6 +1289,230 @@ async fn run_bybit_private_ws(
                     tokio::time::sleep(backoff).await;
                     backoff = (backoff * 2).min(std::time::Duration::from_secs(5));
                 }
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct FastPrivateOrderEntry<'a> {
+    #[serde(default, borrow)]
+    category: Option<Cow<'a, str>>,
+    #[serde(rename = "orderLinkId", default, borrow)]
+    order_link_id: Option<Cow<'a, str>>,
+    #[serde(rename = "orderId", default, borrow)]
+    order_id: Option<Cow<'a, str>>,
+    #[serde(rename = "updatedTime", default, borrow)]
+    updated_time: Option<Cow<'a, str>>,
+    #[serde(rename = "orderStatus", default, borrow)]
+    order_status: Option<Cow<'a, str>>,
+    #[serde(rename = "rejectReason", default, borrow)]
+    reject_reason: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct FastPrivateExecEntry<'a> {
+    #[serde(default, borrow)]
+    category: Option<Cow<'a, str>>,
+    #[serde(rename = "orderLinkId", default, borrow)]
+    order_link_id: Option<Cow<'a, str>>,
+    #[serde(rename = "orderId", default, borrow)]
+    order_id: Option<Cow<'a, str>>,
+    #[serde(rename = "execPrice", default, borrow)]
+    exec_price: Option<Cow<'a, str>>,
+    #[serde(rename = "execQty", default, borrow)]
+    exec_qty: Option<Cow<'a, str>>,
+    #[serde(rename = "execTime", default, borrow)]
+    exec_time: Option<Cow<'a, str>>,
+    #[serde(rename = "execId", default, borrow)]
+    exec_id: Option<Cow<'a, str>>,
+}
+
+enum FastPrivateWsData<'a> {
+    Orders(Vec<FastPrivateOrderEntry<'a>>),
+    Executions(Vec<FastPrivateExecEntry<'a>>),
+    Ignored,
+    NeedsFallback,
+}
+
+struct FastPrivateWsEnvelope<'a> {
+    data: FastPrivateWsData<'a>,
+}
+
+impl<'de> Deserialize<'de> for FastPrivateWsEnvelope<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PrivateEnvelopeVisitor;
+
+        impl<'de> Visitor<'de> for PrivateEnvelopeVisitor {
+            type Value = FastPrivateWsEnvelope<'de>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a Bybit v5 private WebSocket JSON object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut topic: Option<Cow<'de, str>> = None;
+                let mut data = FastPrivateWsData::Ignored;
+
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "topic" => topic = map.next_value()?,
+                        "data" => match topic.as_deref() {
+                            Some("order.spot") => {
+                                let entries: Option<Vec<FastPrivateOrderEntry<'de>>> =
+                                    map.next_value()?;
+                                if let Some(entries) = entries {
+                                    data = FastPrivateWsData::Orders(entries);
+                                }
+                            }
+                            Some("execution.spot") => {
+                                let entries: Option<Vec<FastPrivateExecEntry<'de>>> =
+                                    map.next_value()?;
+                                if let Some(entries) = entries {
+                                    data = FastPrivateWsData::Executions(entries);
+                                }
+                            }
+                            None => {
+                                let _: IgnoredAny = map.next_value()?;
+                                data = FastPrivateWsData::NeedsFallback;
+                            }
+                            Some(_) => {
+                                let _: IgnoredAny = map.next_value()?;
+                            }
+                        },
+                        _ => {
+                            let _: IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+
+                Ok(FastPrivateWsEnvelope { data })
+            }
+        }
+
+        deserializer.deserialize_map(PrivateEnvelopeVisitor)
+    }
+}
+
+/// Zero-DOM single-pass Bybit private WS parser (`order.spot` / `execution.spot`).
+///
+/// Returns `true` when `text` is valid JSON (and heartbeat should be marked), falling back to the
+/// DOM path only if `"data"` precedes `"topic"` or an unexpected field shape requires it.
+fn publish_private_ws_text_event(tx: &broadcast::Sender<ExecutionEvent>, text: &str) -> bool {
+    match serde_json::from_str::<FastPrivateWsEnvelope<'_>>(text) {
+        Ok(FastPrivateWsEnvelope {
+            data: FastPrivateWsData::Orders(entries),
+        }) => {
+            for entry in entries {
+                if entry.category.as_deref() != Some("spot") {
+                    continue;
+                }
+                let order_id = entry
+                    .order_link_id
+                    .as_deref()
+                    .filter(|value| !value.is_empty())
+                    .or_else(|| entry.order_id.as_deref().filter(|value| !value.is_empty()))
+                    .map(|value| OrderId(value.to_string()));
+                let Some(order_id) = order_id else {
+                    continue;
+                };
+                let timestamp = entry
+                    .updated_time
+                    .as_deref()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or_else(|| hft_core::now_micros() / 1000)
+                    * 1000;
+                match entry.order_status.as_deref().unwrap_or("") {
+                    "New" | "Created" => {
+                        let _ = tx.send(ExecutionEvent::OrderAck {
+                            order_id,
+                            timestamp,
+                        });
+                    }
+                    "Cancelled" | "PartiallyFilledCanceled" | "Deactivated" => {
+                        let _ = tx.send(ExecutionEvent::OrderCanceled {
+                            order_id,
+                            timestamp,
+                        });
+                    }
+                    "Rejected" => {
+                        let reason = entry
+                            .reject_reason
+                            .as_deref()
+                            .filter(|value| !value.is_empty())
+                            .unwrap_or("Exchange rejected")
+                            .to_string();
+                        let _ = tx.send(ExecutionEvent::OrderReject {
+                            order_id,
+                            reason,
+                            timestamp,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            true
+        }
+        Ok(FastPrivateWsEnvelope {
+            data: FastPrivateWsData::Executions(entries),
+        }) => {
+            for entry in entries {
+                if entry.category.as_deref() != Some("spot") {
+                    continue;
+                }
+                let order_id = entry
+                    .order_link_id
+                    .as_deref()
+                    .filter(|value| !value.is_empty())
+                    .or_else(|| entry.order_id.as_deref().filter(|value| !value.is_empty()))
+                    .map(|value| OrderId(value.to_string()));
+                let Some(order_id) = order_id else {
+                    continue;
+                };
+                let price = entry
+                    .exec_price
+                    .as_deref()
+                    .and_then(|value| Price::from_str(value).ok());
+                let quantity = entry
+                    .exec_qty
+                    .as_deref()
+                    .and_then(|value| Quantity::from_str(value).ok());
+                let timestamp = entry
+                    .exec_time
+                    .as_deref()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or_else(|| hft_core::now_micros() / 1000)
+                    * 1000;
+                if let (Some(price), Some(quantity)) = (price, quantity) {
+                    let fill_id = entry
+                        .exec_id
+                        .as_deref()
+                        .filter(|value| !value.is_empty())
+                        .map(|value| value.to_string())
+                        .unwrap_or_else(|| format!("BYBIT-{timestamp}"));
+                    let _ = tx.send(ExecutionEvent::Fill {
+                        order_id,
+                        price,
+                        quantity,
+                        timestamp,
+                        fill_id,
+                    });
+                }
+            }
+            true
+        }
+        Ok(FastPrivateWsEnvelope {
+            data: FastPrivateWsData::Ignored,
+        }) => true,
+        Ok(FastPrivateWsEnvelope {
+            data: FastPrivateWsData::NeedsFallback,
+        })
+        | Err(_) => {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
+                publish_private_ws_event(tx, &value);
+                true
+            } else {
+                false
             }
         }
     }
@@ -1351,6 +1635,7 @@ impl ExecutionClient for BybitExecutionClient {
     }
 
     async fn place_order_envelope(&mut self, envelope: &OrderIntentEnvelope) -> HftResult<OrderId> {
+        self.last_submission_timing = None;
         let intent = &envelope.intent;
         let caps = self.execution_capabilities();
         if !caps.supports_tif(intent.time_in_force) {
@@ -1379,10 +1664,16 @@ impl ExecutionClient for BybitExecutionClient {
             let ws_order = self.ws_order.as_ref().ok_or_else(|| {
                 HftError::Network("Bybit WS order channel is not connected".to_string())
             })?;
-            let response = ws_order
-                .submit_raw(client_order_id.clone(), payload)
+            let attempt = ws_order
+                .submit_raw_traced(client_order_id.clone(), payload)
                 .await?;
-            return parse_bybit_ws_order_response(response, &client_order_id);
+            self.last_submission_timing = Some((
+                attempt.write_started_mono_us,
+                attempt.write_returned_mono_us,
+                attempt.decoded_response_mono_us,
+            ));
+            let raw = attempt.outcome?;
+            return parse_bybit_ws_order_response_raw(&raw, &client_order_id);
         }
         // Paper
         let oid = OrderId(client_order_id);
@@ -1402,6 +1693,24 @@ impl ExecutionClient for BybitExecutionClient {
             }
         }
         Ok(oid)
+    }
+
+    async fn place_order_envelope_traced(
+        &mut self,
+        envelope: &OrderIntentEnvelope,
+    ) -> ExecutionSubmissionAttempt {
+        let outcome = self.place_order_envelope(envelope).await;
+        let Some((write_started, write_returned, response_received)) =
+            self.last_submission_timing.take()
+        else {
+            return ExecutionSubmissionAttempt::without_transport_timing(outcome);
+        };
+        ExecutionSubmissionAttempt {
+            outcome,
+            userspace_write_started_mono_us: write_started,
+            userspace_write_returned_mono_us: write_returned,
+            response_received_mono_us: response_received,
+        }
     }
 
     async fn cancel_order(&mut self, order_id: &OrderId) -> HftResult<()> {
@@ -1434,10 +1743,17 @@ impl ExecutionClient for BybitExecutionClient {
                     remote_order.symbol.as_str(),
                     &remote_order.order_id.0,
                 );
-                match ws_order.submit_raw(req_id, payload).await {
-                    Ok(response) => {
-                        parse_bybit_ws_cancel_response(response, &remote_order.order_id.0)
-                    }
+                match ws_order.submit_raw_traced(req_id, payload).await {
+                    Ok(attempt) => match attempt.outcome {
+                        Ok(raw) => {
+                            parse_bybit_ws_cancel_response_raw(&raw, &remote_order.order_id.0)
+                        }
+                        Err(error) => Err(bybit_ambiguous_mutation_error(
+                            "order cancel",
+                            &remote_order.order_id.0,
+                            &error.to_string(),
+                        )),
+                    },
                     Err(error) => Err(bybit_ambiguous_mutation_error(
                         "order cancel",
                         &remote_order.order_id.0,
@@ -1547,25 +1863,61 @@ impl ExecutionClient for BybitExecutionClient {
                     "Bybit amend price must be positive".to_string(),
                 ));
             }
-            let mut request = serde_json::json!({
-                "category": "spot",
-                "symbol": remote_order.symbol.as_str(),
-                "orderId": remote_order.order_id.0.clone(),
-            });
-            if let Some(quantity) = new_quantity {
-                request["qty"] = serde_json::Value::String(quantity.0.to_string());
-            }
-            if let Some(price) = new_price {
-                request["price"] = serde_json::Value::String(price.0.to_string());
-            }
             self.require_continuous_mutation_stream(&mut mutation_events)?;
-            self.submit_order_mutation(
-                "/v5/order/amend",
-                "order amend",
-                request.to_string(),
-                &remote_order.order_id.0,
-            )
-            .await?;
+            // Bybit WS `order.amend` retCode=0 only acknowledges submission, just like
+            // `POST /v5/order/amend`. Keep private-stream confirmation and open-order readback
+            // intact on both transports.
+            if let Some(ws_order) = self.ws_order.clone() {
+                let seq = self.ws_request_seq.fetch_add(1, Ordering::Relaxed);
+                let req_id = format!("bb-amend-{seq}");
+                let payload = build_bybit_ws_amend_request_raw(
+                    &req_id,
+                    remote_order.symbol.as_str(),
+                    &remote_order.order_id.0,
+                    new_quantity,
+                    new_price,
+                );
+                match ws_order.submit_raw_traced(req_id, payload).await {
+                    Ok(attempt) => match attempt.outcome {
+                        Ok(raw) => {
+                            parse_bybit_ws_amend_response_raw(&raw, &remote_order.order_id.0)?
+                        }
+                        Err(error) => {
+                            return Err(bybit_ambiguous_mutation_error(
+                                "order amend",
+                                &remote_order.order_id.0,
+                                &error.to_string(),
+                            ));
+                        }
+                    },
+                    Err(error) => {
+                        return Err(bybit_ambiguous_mutation_error(
+                            "order amend",
+                            &remote_order.order_id.0,
+                            &error.to_string(),
+                        ));
+                    }
+                }
+            } else {
+                let mut request = serde_json::json!({
+                    "category": "spot",
+                    "symbol": remote_order.symbol.as_str(),
+                    "orderId": remote_order.order_id.0.clone(),
+                });
+                if let Some(quantity) = new_quantity {
+                    request["qty"] = serde_json::Value::String(quantity.0.to_string());
+                }
+                if let Some(price) = new_price {
+                    request["price"] = serde_json::Value::String(price.0.to_string());
+                }
+                self.submit_order_mutation(
+                    "/v5/order/amend",
+                    "order amend",
+                    request.to_string(),
+                    &remote_order.order_id.0,
+                )
+                .await?;
+            }
             self.wait_for_amend(&mut mutation_events, &remote_order)
                 .await?;
             self.confirm_order_amended(&remote_order, new_quantity, new_price)
@@ -1750,18 +2102,15 @@ impl ExecutionClient for BybitExecutionClient {
                 .ws_order_url_override
                 .clone()
                 .unwrap_or_else(|| bybit_ws_order_url(&self.config.ws_private_url));
-            self.ws_order = Some(
+            let (ws_order, ws) = tokio::try_join!(
                 BybitWsOrderClient::connect(
                     ws_order_url,
                     self.config.credentials.clone(),
                     std::time::Duration::from_millis(self.config.timeout_ms),
-                )
-                .await?,
-            );
-
-            let ws =
-                connect_bybit_private_ws(&self.config.ws_private_url, &self.config.credentials)
-                    .await?;
+                ),
+                connect_bybit_private_ws(&self.config.ws_private_url, &self.config.credentials),
+            )?;
+            self.ws_order = Some(ws_order);
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
             let private_stream_connected = Arc::new(AtomicBool::new(true));
             let stream_health = PrivateStreamHealth {
@@ -3548,12 +3897,8 @@ mod tests {
         assert!(market_request["args"][0].get("price").is_none());
         assert!(market_request["args"][0].get("timeInForce").is_none());
         assert_eq!(
-            parse_bybit_ws_order_response(
-                serde_json::json!({
-                    "retCode": 0,
-                    "retMsg": "OK",
-                    "data": {"orderId": "7", "orderLinkId": "client-42"}
-                }),
+            parse_bybit_ws_order_response_raw(
+                r#"{"retCode":0,"retMsg":"OK","data":{"orderId":"7","orderLinkId":"client-42"}}"#,
                 "client-42"
             )
             .unwrap(),
@@ -3866,6 +4211,314 @@ mod tests {
         assert_eq!(seen[1]["op"], "order.cancel");
         assert_eq!(seen[1]["args"][0]["symbol"], "BTCUSDT");
         assert_eq!(seen[1]["args"][0]["orderId"], "8801");
+    }
+
+    #[tokio::test]
+    async fn bybit_ws_order_amend_and_traced_timing_preserve_confirmation_and_readback() {
+        let (base_url, _request_signal, rest_server) = bybit_rest_server_with_request_signal(vec![
+            // Amend 1: open snapshot -> amended snapshot after private-stream confirmation.
+            spot_open_orders_response("9901", "bb-amend-cid-1"),
+            spot_open_orders_response_with_values("9901", "bb-amend-cid-1", "0.5", "49500"),
+            // Amend 2: open snapshot -> WS returns ambiguous 10000 -> fail closed without readback.
+            spot_open_orders_response("9902", "bb-amend-cid-2"),
+            // Amend 3: open snapshot -> WS returns explicit rejection 110001 -> non-ambiguous Exchange error.
+            spot_open_orders_response("9903", "bb-amend-cid-3"),
+        ])
+        .await;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let mut cfg = make_test_config(ExecutionMode::Testnet);
+        cfg.rest_base_url = base_url;
+        let mut client = BybitExecutionClient::new(cfg)
+            .unwrap()
+            .with_ws_order_url(format!("ws://{addr}"));
+        let events = attach_mutation_events(&mut client);
+        let events_for_server = events.clone();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut seen = Vec::new();
+
+            // 1. auth
+            let tokio_tungstenite::tungstenite::Message::Text(t) =
+                ws.next().await.unwrap().unwrap()
+            else {
+                panic!("expected auth");
+            };
+            let auth: serde_json::Value = serde_json::from_str(&t).unwrap();
+            assert_eq!(auth["op"], "auth");
+            ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                r#"{"op":"auth","retCode":0,"retMsg":"OK"}"#.into(),
+            ))
+            .await
+            .unwrap();
+
+            // 2. traced order.create
+            let tokio_tungstenite::tungstenite::Message::Text(t) =
+                ws.next().await.unwrap().unwrap()
+            else {
+                panic!("expected order.create");
+            };
+            let create: serde_json::Value = serde_json::from_str(&t).unwrap();
+            seen.push(create.clone());
+            ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                serde_json::json!({
+                    "reqId": create["reqId"],
+                    "retCode": 0,
+                    "retMsg": "OK",
+                    "data": {"orderId": "9901", "orderLinkId": "bb-amend-cid-1"}
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            // 3. order.amend #1 -> WS ACK + zero-DOM private stream OrderAck
+            let tokio_tungstenite::tungstenite::Message::Text(t) =
+                ws.next().await.unwrap().unwrap()
+            else {
+                panic!("expected order.amend #1");
+            };
+            let amend1: serde_json::Value = serde_json::from_str(&t).unwrap();
+            seen.push(amend1.clone());
+            ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                serde_json::json!({
+                    "reqId": amend1["reqId"],
+                    "retCode": 0,
+                    "retMsg": "OK",
+                    "data": {"orderId": "9901", "orderLinkId": "bb-amend-cid-1"}
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            assert!(publish_private_ws_text_event(
+                &events_for_server,
+                r#"{"topic":"order.spot","data":[{"category":"spot","orderId":"9901","orderLinkId":"bb-amend-cid-1","updatedTime":"5","orderStatus":"New"}]}"#,
+            ));
+
+            // 4. order.amend #2 -> ambiguous 10000
+            let tokio_tungstenite::tungstenite::Message::Text(t) =
+                ws.next().await.unwrap().unwrap()
+            else {
+                panic!("expected order.amend #2");
+            };
+            let amend2: serde_json::Value = serde_json::from_str(&t).unwrap();
+            ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                serde_json::json!({
+                    "reqId": amend2["reqId"],
+                    "retCode": 10000,
+                    "retMsg": "Server Timeout"
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            // 5. order.amend #3 -> explicit exchange rejection
+            let tokio_tungstenite::tungstenite::Message::Text(t) =
+                ws.next().await.unwrap().unwrap()
+            else {
+                panic!("expected order.amend #3");
+            };
+            let amend3: serde_json::Value = serde_json::from_str(&t).unwrap();
+            ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                serde_json::json!({
+                    "reqId": amend3["reqId"],
+                    "retCode": 110001,
+                    "retMsg": "order not exists"
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            seen
+        });
+
+        client.ws_order = Some(
+            BybitWsOrderClient::connect(
+                format!("ws://{addr}"),
+                client.config.credentials.clone(),
+                std::time::Duration::from_millis(500),
+            )
+            .await
+            .unwrap(),
+        );
+
+        let intent = ports::OrderIntent {
+            symbol: hft_core::Symbol::new("BTCUSDT"),
+            asset_class: hft_core::AssetClass::Crypto,
+            product_type: ProductType::Spot,
+            compliance_context: Default::default(),
+            side: hft_core::Side::Buy,
+            order_type: hft_core::OrderType::Limit,
+            quantity: Quantity::from_f64(1.0).unwrap(),
+            price: Some(Price::from_f64(50_000.0).unwrap()),
+            time_in_force: hft_core::TimeInForce::PostOnly,
+            strategy_id: "test".to_string(),
+            target_venue: Some(hft_core::VenueId::BYBIT),
+        };
+        let now = hft_core::now_micros();
+        let mut envelope = OrderIntentEnvelope::new(
+            intent.clone(),
+            ports::OrderIntentLifecycle {
+                created_ts: now,
+                max_slippage_bps: Some(25),
+                max_order_notional: Some(Decimal::from(1_000_000)),
+                max_order_quantity: Some(Decimal::from(10)),
+                max_latency_us: Some(60_000_000),
+                ..Default::default()
+            },
+        )
+        .with_client_order_id("bb-amend-cid-1");
+        envelope.price_reference = Some(ports::ExecutionPriceReference {
+            venue: hft_core::VenueId::BYBIT,
+            symbol: intent.symbol.clone(),
+            side: intent.side,
+            price: intent.price.unwrap(),
+            book_sequence: 1,
+            received_at: hft_core::LocalReceiveTimestamp::new(now),
+        });
+
+        let traced = client.place_order_envelope_traced(&envelope).await;
+        assert_eq!(
+            traced.outcome.unwrap(),
+            OrderId("bb-amend-cid-1".to_string())
+        );
+        assert!(traced.userspace_write_started_mono_us.is_some());
+        assert!(traced.userspace_write_returned_mono_us.is_some());
+        assert!(traced.response_received_mono_us.is_some());
+        assert!(
+            traced.userspace_write_started_mono_us.unwrap()
+                <= traced.userspace_write_returned_mono_us.unwrap()
+        );
+        assert!(
+            traced.userspace_write_returned_mono_us.unwrap()
+                <= traced.response_received_mono_us.unwrap()
+        );
+
+        let mut rx = events.subscribe();
+        let amended_id = client
+            .modify_order(
+                &OrderId("bb-amend-cid-1".to_string()),
+                Some(Quantity::from_f64(0.5).unwrap()),
+                Some(Price::from_f64(49_500.0).unwrap()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(amended_id, OrderId("bb-amend-cid-1".to_string()));
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            ExecutionEvent::OrderAck { order_id, .. } if order_id == OrderId("bb-amend-cid-1".to_string())
+        ));
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            ExecutionEvent::OrderModified {
+                order_id,
+                new_quantity: Some(qty),
+                new_price: Some(px),
+                ..
+            } if order_id == OrderId("bb-amend-cid-1".to_string())
+                && qty == Quantity::from_f64(0.5).unwrap()
+                && px == Price::from_f64(49_500.0).unwrap()
+        ));
+
+        let ambiguous = client
+            .modify_order(
+                &OrderId("bb-amend-cid-2".to_string()),
+                Some(Quantity::from_f64(0.5).unwrap()),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            ambiguous,
+            HftError::Execution(ref message) if message.contains("ambiguous")
+        ));
+
+        let rejected = client
+            .modify_order(
+                &OrderId("bb-amend-cid-3".to_string()),
+                Some(Quantity::from_f64(0.5).unwrap()),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            rejected,
+            HftError::Exchange(ref message) if message.contains("110001")
+        ));
+
+        let seen = server.await.unwrap();
+        let rest_requests = rest_server.await.unwrap();
+        assert!(
+            rest_requests
+                .iter()
+                .all(|req| req.starts_with("GET /v5/order/realtime")),
+            "WS place & amend must never issue REST POST /v5/order/amend: {rest_requests:?}"
+        );
+        assert_eq!(seen[1]["op"], "order.amend");
+        assert_eq!(seen[1]["args"][0]["orderId"], "9901");
+        assert_eq!(seen[1]["args"][0]["qty"], "0.5");
+        assert_eq!(seen[1]["args"][0]["price"], "49500");
+    }
+
+    #[test]
+    fn zero_dom_private_ws_parser_handles_orders_fills_pongs_and_reordered_keys() {
+        let (tx, mut rx) = broadcast::channel(16);
+
+        // Heartbeat pong: valid JSON, zero events emitted.
+        assert!(publish_private_ws_text_event(
+            &tx,
+            r#"{"success":true,"ret_msg":"pong","op":"pong"}"#
+        ));
+        assert!(rx.try_recv().is_err());
+
+        // Malformed JSON: returns false.
+        assert!(!publish_private_ws_text_event(
+            &tx,
+            r#"{"topic":"order.spot""#
+        ));
+
+        // Execution fill (fast path):
+        assert!(publish_private_ws_text_event(
+            &tx,
+            r#"{"topic":"execution.spot","data":[{"category":"spot","orderId":"v1","orderLinkId":"c1","execPrice":"50123.5","execQty":"0.25","execTime":"1700000000123","execId":"fill-1"}]}"#,
+        ));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ExecutionEvent::Fill {
+                order_id,
+                price,
+                quantity,
+                timestamp: 1_700_000_000_123_000,
+                fill_id,
+            } if order_id == OrderId("c1".to_string())
+                && price == Price::from_str("50123.5").unwrap()
+                && quantity == Quantity::from_str("0.25").unwrap()
+                && fill_id == "fill-1"
+        ));
+
+        // Reordered keys ("data" precedes "topic") -> fallback still emits cleanly:
+        assert!(publish_private_ws_text_event(
+            &tx,
+            r#"{"data":[{"category":"spot","orderId":"v2","orderLinkId":"c2","updatedTime":"42","orderStatus":"Cancelled"}],"topic":"order.spot"}"#,
+        ));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ExecutionEvent::OrderCanceled {
+                order_id,
+                timestamp: 42_000,
+            } if order_id == OrderId("c2".to_string())
+        ));
     }
 }
 #[test]

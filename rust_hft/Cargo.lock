@@ -2563,6 +2563,7 @@ dependencies = [
  "hft-core",
  "hft-integration",
  "hft-ports",
+ "serde",
  "serde_json",
  "tokio",
  "tokio-tungstenite 0.26.2",
