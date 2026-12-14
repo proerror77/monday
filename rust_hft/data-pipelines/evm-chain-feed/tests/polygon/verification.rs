@@ -307,6 +307,7 @@ async fn drift_cancels_and_only_finalized_recheck_then_fresh_snapshot_recovers()
             .unwrap();
         assert!(engine.feed_validity().is_external_fault_latched(&key));
         batch(&rpc, 10_000_001, 42, 1, 0);
+        batch(&rpc, 10_000_001, 42, 1, 0);
         monitor
             .resync(&mut engine, &expected(), NOW + 28_000_000)
             .await
@@ -508,6 +509,7 @@ async fn fork_latches_and_sidecar_retains_both_histories() {
     let key = VenueSymbol::new(VenueId::POLYMARKET, Symbol::new("YES"));
     assert!(engine.feed_validity().is_external_fault_latched(&key));
     assert_eq!(monitor.snapshot().reorg_resync_count, 1);
+    batch(&rpc, 10_000_001, 42, 1, 0);
     batch(&rpc, 10_000_001, 42, 1, 0);
     let (second, new_check) = monitor
         .resync(&mut engine, &expected(), NOW + 2)

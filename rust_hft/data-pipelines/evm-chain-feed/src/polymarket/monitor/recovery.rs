@@ -3,6 +3,8 @@
 
 use super::*;
 
+const MAX_RECOVERY_CATCHUP_ROUNDS: usize = 4;
+
 impl<T: EvmRpcTransport> PolygonMonitor<T> {
     /// Re-seed the receipt ring from a fresh finalized block and recheck without grace.
     /// The engine still needs a fresh market snapshot after the latch clears.
@@ -32,7 +34,9 @@ impl<T: EvmRpcTransport> PolygonMonitor<T> {
             ));
         }
         let header = self
-            .finalized()
+            .startup
+            .transport
+            .eth_get_block_by_number(BlockTag::Finalized)
             .await?
             .filter(|h| h.number >= floor && h.number >= self.highest_known_finalized_block)
             .ok_or_else(|| EvmFeedError::RpcProtocol("finalized tip has not caught up".into()))?;
@@ -45,87 +49,109 @@ impl<T: EvmRpcTransport> PolygonMonitor<T> {
         if !fresh.verify_canonical_block(&header).await? {
             return Err(integrity(header.number, "invalid finalized anchor"));
         }
-        let mut window = self.check(block.number, block.hash, expected, None).await?;
+        let mut finalized = header.number;
+        let window = self
+            .check(
+                block.number,
+                block.hash,
+                expected,
+                WindowMode::Recovery(&mut finalized),
+            )
+            .await?;
         if let Some(fault) = window.outcome().into_fault() {
             self.latch(engine, block.number, fault, now);
             return Ok((block, window));
         }
 
-        let head = self
-            .startup
-            .transport
-            .eth_get_block_by_number(BlockTag::Latest)
-            .await?
-            .ok_or_else(|| EvmFeedError::RpcProtocol("missing latest Polygon block".into()))?;
-        let minimum = self
-            .heads
-            .reorg_ring()
-            .tip()
-            .map_or(block.number, |tip| tip.number.max(block.number));
-        if head.number < minimum
-            || head.number - block.number >= fresh.reorg_ring().capacity() as u64
-        {
-            return Err(integrity(
+        let head = self.catch_up(&mut fresh, block).await?;
+        let mut window = self
+            .check(
                 head.number,
-                "stale head or Polygon catch-up exceeds ring capacity",
-            ));
-        }
-        if head.number > block.number {
-            self.catch_up(&mut fresh, &block, &head).await?;
-            window = self.check(block.number, block.hash, expected, None).await?;
-            let current = self
-                .startup
-                .transport
-                .eth_get_block_by_number(BlockTag::Number(head.number))
-                .await?;
-            if !current.is_some_and(|h| h.number == head.number && h.hash == head.hash) {
-                return Err(integrity(
-                    head.number,
-                    "Polygon head changed during state recheck",
-                ));
-            }
-        } else if head.hash != block.hash {
-            return Err(integrity(
-                head.number,
-                "latest conflicts with finalized anchor",
-            ));
-        }
+                head.hash,
+                expected,
+                WindowMode::Recovery(&mut finalized),
+            )
+            .await?;
         if let Some(fault) = window.outcome().into_fault() {
-            self.latch(engine, block.number, fault, now);
+            // A speculative fault must not require the head itself to finalize before retry.
+            self.latch(engine, header.number, fault, now);
         } else {
+            // No fallible work or suspension between publication and release.
             self.heads = fresh;
+            self.highest_known_finalized_block = finalized;
+            self.verifier.metrics().record_verified_block(head.number);
+            window.metrics = self.snapshot();
             self.recovery_floor = None;
             clear_onchain_fault_on_engine(engine, VenueId::POLYMARKET, None, now);
         }
-        Ok((block, window))
+        Ok((head, window))
+    }
+
+    async fn latest(&self) -> Result<EvmBlockHeader, EvmFeedError> {
+        self.startup
+            .transport
+            .eth_get_block_by_number(BlockTag::Latest)
+            .await?
+            .ok_or_else(|| EvmFeedError::RpcProtocol("missing latest Polygon block".into()))
     }
 
     async fn catch_up(
         &self,
         fresh: &mut SpeculativeHeadProcessor<T>,
-        anchor: &PolygonBlock,
-        head: &EvmBlockHeader,
-    ) -> Result<(), EvmFeedError> {
-        let mut parent = anchor.hash;
-        for number in anchor.number + 1..=head.number {
-            let header = self
-                .startup
-                .transport
-                .eth_get_block_by_number(BlockTag::Number(number))
-                .await?
-                .filter(|h| h.number == number && h.parent_hash == parent)
-                .ok_or_else(|| {
-                    integrity(number, "missing or discontinuous Polygon catch-up block")
-                })?;
-            parent = ingest(fresh, header).await?.hash;
+        mut tip: PolygonBlock,
+    ) -> Result<PolygonBlock, EvmFeedError> {
+        let anchor = tip.number;
+        let capacity = fresh.reorg_ring().capacity() as u64;
+        let mut target = self.latest().await?;
+        if self
+            .heads
+            .reorg_ring()
+            .tip()
+            .is_some_and(|old| target.number < old.number)
+        {
+            return Err(integrity(target.number, "stale Polygon head"));
         }
-        if parent != head.hash {
-            return Err(integrity(
-                head.number,
-                "Polygon head changed during catch-up",
-            ));
+        for _ in 0..MAX_RECOVERY_CATCHUP_ROUNDS {
+            if target.number < tip.number || target.number - anchor >= capacity {
+                return Err(integrity(
+                    target.number,
+                    "Polygon rollback or catch-up exceeds ring capacity",
+                ));
+            }
+            while tip.number < target.number {
+                let number = tip.number + 1;
+                let header = self
+                    .startup
+                    .transport
+                    .eth_get_block_by_number(BlockTag::Number(number))
+                    .await?
+                    .filter(|h| h.number == number && h.parent_hash == tip.hash)
+                    .ok_or_else(|| {
+                        integrity(number, "missing or discontinuous Polygon catch-up block")
+                    })?;
+                tip = ingest(fresh, header).await?;
+            }
+            if tip.hash != target.hash {
+                return Err(integrity(
+                    tip.number,
+                    "Polygon head changed during catch-up",
+                ));
+            }
+            target = self.latest().await?;
+            if target.number == tip.number && target.hash == tip.hash {
+                return Ok(tip);
+            }
+            if target.number <= tip.number {
+                return Err(integrity(
+                    target.number,
+                    "Polygon head replaced during catch-up",
+                ));
+            }
         }
-        Ok(())
+        Err(integrity(
+            target.number,
+            "Polygon catch-up round limit exceeded",
+        ))
     }
 }
 

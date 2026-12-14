@@ -2,7 +2,7 @@
 //! Public market updates alone do not prove a wallet trade.
 #![forbid(unsafe_code)]
 
-use super::{PolygonBlock, PolygonEvent, PolygonWindow, POLYGON};
+use super::{abi::OrderFilled, PolygonBlock, PolygonEvent, PolygonLog, PolygonWindow, POLYGON};
 use crate::EvmFeedError;
 use alloy_primitives::{Address, B256, U256};
 use hft_fs_safety::{
@@ -185,6 +185,108 @@ fn parse_tape(raw: &[u8]) -> Result<TapeMarkets, EvmFeedError> {
     Ok(markets)
 }
 
+type OrderLog<'a> = (&'a PolygonLog, &'a OrderFilled);
+
+impl ClobFill {
+    fn exact(&self) -> bool {
+        self.taker.is_some() && self.fee.is_some()
+    }
+
+    fn compatible(&self, event: &OrderFilled) -> bool {
+        let assets = if self.maker_sells_token {
+            (self.token_id, U256::ZERO)
+        } else {
+            (U256::ZERO, self.token_id)
+        };
+        (event.maker_asset_id, event.taker_asset_id) == assets
+            && event.maker_amount_filled == self.maker_amount
+            && event.taker_amount_filled == self.taker_amount
+            && self.taker.is_none_or(|taker| taker == event.taker)
+            && self.fee.is_none_or(|fee| fee == event.fee)
+    }
+
+    fn matched(&self, tx: B256, log_index: u64) -> FillStatus {
+        if self.exact() {
+            return FillStatus::Matched { tx, log_index };
+        }
+        let mut omitted_fields = Vec::new();
+        if self.taker.is_none() {
+            omitted_fields.push("taker");
+        }
+        if self.fee.is_none() {
+            omitted_fields.push("fee");
+        }
+        FillStatus::PartiallyVerified {
+            tx,
+            log_index,
+            omitted_fields,
+        }
+    }
+}
+
+// Iterative Kuhn search. Only rewrite the path once it reaches an unused log.
+fn augment<'a>(mut fill: &'a ClobFill, logs: &[OrderLog<'_>], owners: &mut [Option<&'a ClobFill>]) {
+    let mut seen = vec![false; logs.len()];
+    let mut path = Vec::new();
+    let mut start = 0;
+    loop {
+        let Some(index) = (start..logs.len()).find(|&i| {
+            !seen[i] && !owners[i].is_some_and(ClobFill::exact) && fill.compatible(logs[i].1)
+        }) else {
+            let Some((previous, index)) = path.pop() else {
+                return;
+            };
+            fill = previous;
+            start = index + 1;
+            continue;
+        };
+        seen[index] = true;
+        path.push((fill, index));
+        if let Some(displaced) = owners[index] {
+            fill = displaced;
+            start = 0;
+        } else {
+            for (owner, index) in path {
+                owners[index] = Some(owner);
+            }
+            return;
+        }
+    }
+}
+
+fn match_order(fills: &[&ClobFill], logs: &mut [OrderLog<'_>], result: &mut Reconciliation) {
+    logs.sort_by_key(|(log, _)| (log.transaction_hash, log.log_index));
+    let mut owners = vec![None; logs.len()];
+    // Exact siblings have identical compatible sets or disjoint ones. Reserve them first.
+    for &fill in fills.iter().filter(|f| f.exact()) {
+        if let Some(i) =
+            (0..logs.len()).find(|&i| owners[i].is_none() && fill.compatible(logs[i].1))
+        {
+            owners[i] = Some(fill);
+        }
+    }
+    for &fill in fills.iter().filter(|f| !f.exact()) {
+        augment(fill, logs, &mut owners);
+    }
+    if owners.iter().any(Option::is_none) {
+        for fill in fills {
+            result
+                .fills
+                .insert(fill.fill_id.clone(), FillStatus::Drifted);
+        }
+    }
+    for ((log, _), owner) in logs.iter().zip(owners) {
+        let id = (log.transaction_hash, log.log_index);
+        if let Some(fill) = owner {
+            result
+                .fills
+                .insert(fill.fill_id.clone(), fill.matched(id.0, id.1));
+        } else {
+            result.orphaned.push(id);
+        }
+    }
+}
+
 /// One maker fill consumes at most one log, even for repeated partial fills of an order.
 fn reconcile(
     blocks: &[PolygonBlock],
@@ -252,7 +354,7 @@ fn reconcile(
             result.missing_resolution.insert(market.clone());
         }
     }
-    let mut consumed = BTreeSet::new();
+    let mut by_order = BTreeMap::<_, Vec<_>>::new();
     for fill in fills {
         if fill.fill_id.trim().is_empty()
             || result.fills.contains_key(&fill.fill_id)
@@ -263,62 +365,29 @@ fn reconcile(
         {
             return Err(invalid("invalid or duplicate maker fill"));
         }
-        let assets = if fill.maker_sells_token {
-            (fill.token_id, U256::ZERO)
-        } else {
-            (U256::ZERO, fill.token_id)
-        };
-        let candidates = orders.get(&fill.order_hash);
-        let status = if !markets
+        let status = if markets
             .tokens
             .get(&fill.market_id)
             .is_some_and(|ids| ids.contains(&fill.token_id))
         {
-            FillStatus::Drifted
-        } else if let Some((log, _)) = candidates.into_iter().flatten().find(|(log, event)| {
-            !consumed.contains(&(log.transaction_hash, log.log_index))
-                && (event.maker_asset_id, event.taker_asset_id) == assets
-                && event.maker_amount_filled == fill.maker_amount
-                && event.taker_amount_filled == fill.taker_amount
-                && fill.taker.is_none_or(|taker| taker == event.taker)
-                && fill.fee.is_none_or(|fee| fee == event.fee)
-        }) {
-            consumed.insert((log.transaction_hash, log.log_index));
-            let tx = log.transaction_hash;
-            let log_index = log.log_index;
-            match (fill.taker, fill.fee) {
-                (Some(_), Some(_)) => FillStatus::Matched { tx, log_index },
-                _ => {
-                    let mut omitted_fields = Vec::new();
-                    if fill.taker.is_none() {
-                        omitted_fields.push("taker");
-                    }
-                    if fill.fee.is_none() {
-                        omitted_fields.push("fee");
-                    }
-                    FillStatus::PartiallyVerified {
-                        tx,
-                        log_index,
-                        omitted_fields,
-                    }
-                }
-            }
-        } else if candidates.is_some_and(|c| {
-            c.iter()
-                .any(|(log, _)| !consumed.contains(&(log.transaction_hash, log.log_index)))
-        }) {
-            FillStatus::Drifted
-        } else {
+            by_order.entry(fill.order_hash).or_default().push(fill);
             FillStatus::Unconfirmed
+        } else {
+            FillStatus::Drifted
         };
         result.fills.insert(fill.fill_id.clone(), status);
     }
-    result.orphaned = orders
-        .values()
-        .flatten()
-        .map(|(log, _)| (log.transaction_hash, log.log_index))
-        .filter(|id| !consumed.contains(id))
-        .collect();
+    let mut identities = BTreeSet::new();
+    for (order, mut logs) in orders {
+        if logs
+            .iter()
+            .any(|(log, _)| !identities.insert((log.transaction_hash, log.log_index)))
+        {
+            return Err(invalid("duplicate maker log identity"));
+        }
+        let fills = by_order.get(&order).map_or(&[][..], Vec::as_slice);
+        match_order(fills, &mut logs, &mut result);
+    }
     Ok(result)
 }
 
@@ -356,7 +425,7 @@ impl PolymarketPolygonTapeVerifier {
         }
         let markets = parse_tape(raw_tape)?;
         let mut fills = fills.to_vec();
-        // Reserve exact matches before less constrained partial fills can consume them.
+        // The unique fill ID breaks ties for both matching and sidecar serialization.
         fn key(fill: &ClobFill) -> (u8, Option<Address>, Option<U256>, &str) {
             let missing = u8::from(fill.taker.is_none()) + u8::from(fill.fee.is_none());
             (missing, fill.taker, fill.fee, &fill.fill_id)

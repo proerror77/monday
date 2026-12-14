@@ -90,7 +90,11 @@ impl<T: EvmRpcTransport> WindowStateVerifier<T> {
         expected: &E,
     ) -> Result<StateCheckOutcome, EvmFeedError> {
         let responses = self.query_at(block_number, expected, None).await?;
-        Ok(self.evaluate(block_number, expected, &responses))
+        let outcome = self.evaluate_unpublished(block_number, expected, &responses);
+        if matches!(outcome, StateCheckOutcome::Verified { .. }) {
+            self.metrics.record_verified_block(block_number);
+        }
+        Ok(outcome)
     }
 
     /// Bind the number-pinned batch to a previously verified header before advancing metrics.
@@ -129,21 +133,18 @@ impl<T: EvmRpcTransport> WindowStateVerifier<T> {
         Ok(responses)
     }
 
-    /// Commit metrics only after the caller has applied any post-batch finality constraints.
-    pub(crate) fn evaluate<E: ExpectedOnchainState + ?Sized>(
+    /// Count drift immediately. The caller publishes a successful watermark at commit.
+    pub(crate) fn evaluate_unpublished<E: ExpectedOnchainState + ?Sized>(
         &self,
         block_number: u64,
         expected: &E,
         responses: &[BatchRpcResponse],
     ) -> StateCheckOutcome {
         match expected.verify(block_number, responses) {
-            Ok(()) => {
-                self.metrics.record_verified_block(block_number);
-                StateCheckOutcome::Verified {
-                    chain_id: self.profile.chain_id,
-                    block_number,
-                }
-            }
+            Ok(()) => StateCheckOutcome::Verified {
+                chain_id: self.profile.chain_id,
+                block_number,
+            },
             Err(reason) => {
                 self.metrics.record_window_drift();
                 StateCheckOutcome::DriftDetected {

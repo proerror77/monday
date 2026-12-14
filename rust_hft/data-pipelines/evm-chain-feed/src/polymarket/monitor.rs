@@ -59,6 +59,11 @@ impl PolygonWindow {
     }
 }
 
+enum WindowMode<'a> {
+    Live(Option<&'a PendingSettlement>),
+    Recovery(&'a mut u64),
+}
+
 pub struct PolygonMonitor<T: EvmRpcTransport> {
     startup: PolygonStartup<T>,
     heads: SpeculativeHeadProcessor<T>,
@@ -210,15 +215,21 @@ impl<T: EvmRpcTransport> PolygonMonitor<T> {
         self.neg_risk_adapter_required |= expected.neg_risk_adapter_enabled;
     }
 
-    async fn finalized(&mut self) -> Result<Option<EvmBlockHeader>, EvmFeedError> {
+    async fn finalized(
+        &mut self,
+        mode: &mut WindowMode<'_>,
+    ) -> Result<Option<EvmBlockHeader>, EvmFeedError> {
         let header = self
             .startup
             .transport
             .eth_get_block_by_number(BlockTag::Finalized)
             .await?;
         if let Some(header) = &header {
-            self.highest_known_finalized_block =
-                self.highest_known_finalized_block.max(header.number);
+            let highest = match mode {
+                WindowMode::Live(_) => &mut self.highest_known_finalized_block,
+                WindowMode::Recovery(staged) => *staged,
+            };
+            *highest = (*highest).max(header.number);
         }
         Ok(header)
     }
@@ -242,7 +253,7 @@ impl<T: EvmRpcTransport> PolygonMonitor<T> {
         };
         let (height, hash) = (tip.number, tip.hash);
         let checked = self
-            .check(height, hash, expected, pending)
+            .check(height, hash, expected, WindowMode::Live(pending))
             .await
             .map_err(|e| {
                 if matches!(e, EvmFeedError::BackfillIntegrity { .. }) {
@@ -261,7 +272,7 @@ impl<T: EvmRpcTransport> PolygonMonitor<T> {
         height: u64,
         hash: B256,
         expected: &PolymarketExpectedState,
-        pending: Option<&PendingSettlement>,
+        mut mode: WindowMode<'_>,
     ) -> Result<PolygonWindow, EvmFeedError> {
         if expected.wallet != self.startup.wallet || height < self.snapshot().last_verified_block {
             return Err(EvmFeedError::InvalidConfig(
@@ -287,14 +298,15 @@ impl<T: EvmRpcTransport> PolygonMonitor<T> {
         }
         let mut expected = expected.clone();
         expected.neg_risk_adapter_enabled |= self.neg_risk_adapter_required;
-        let pre = self.finalized().await?;
+        expected.alternate = None;
+        let pre = self.finalized(&mut mode).await?;
         let responses = self
             .verifier
             .query_at(height, &expected, Some(hash))
             .await?;
-        let post = self.finalized().await?;
+        let post = self.finalized(&mut mode).await?;
         // Both observations must exist. Never grant grace once the submission itself finalized.
-        if let Some(pending) = pending {
+        if let WindowMode::Live(Some(pending)) = mode {
             let start = pending.submitted_at_block;
             if height >= start
                 && height - start < u64::from(pending.grace_blocks)
@@ -305,9 +317,16 @@ impl<T: EvmRpcTransport> PolygonMonitor<T> {
                 expected.alternate = Some(pending.before.clone());
             }
         }
-        let outcome = self.verifier.evaluate(height, &expected, &responses);
+        let outcome = self
+            .verifier
+            .evaluate_unpublished(height, &expected, &responses);
         let drift = match outcome {
-            StateCheckOutcome::Verified { .. } => None,
+            StateCheckOutcome::Verified { .. } => {
+                if matches!(mode, WindowMode::Live(_)) {
+                    self.verifier.metrics().record_verified_block(height);
+                }
+                None
+            }
             StateCheckOutcome::DriftDetected { reason, .. } => Some(reason),
         };
         Ok(PolygonWindow {

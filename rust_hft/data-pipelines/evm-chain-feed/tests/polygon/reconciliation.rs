@@ -59,11 +59,21 @@ fn mapping() -> BTreeMap<String, MarketCondition> {
 }
 
 async fn evidence(payouts: [u64; 2]) -> (PolygonBlock, PolygonWindow) {
+    fill_evidence(payouts, false).await
+}
+
+async fn fill_evidence(payouts: [u64; 2], same_order: bool) -> (PolygonBlock, PolygonWindow) {
     let rpc = mock();
     let mut monitor = monitor(&rpc).await;
     let (mut engine, _commands) =
         build_seeded_engine_with_resting_order(VenueId::POLYMARKET, "YES");
     let (mut h, mut receipts) = block(1);
+    if same_order {
+        let logs = &mut receipts[0].logs;
+        logs[1].address = logs[0].address;
+        logs[1].topics[1] = ORDER;
+        logs[1].topics[3] = OWNER.into_word();
+    }
     let log = &mut receipts[0].logs[3];
     let event = ConditionResolution {
         condition_id: CONDITION,
@@ -236,4 +246,80 @@ async fn fills_verify_taker_and_fee_or_report_omissions() {
             "partially_verified"
         );
     }
+}
+
+#[tokio::test]
+async fn crossed_partial_fills_reassign_logs_deterministically() {
+    let dir = TempDir::new().unwrap();
+    let writer = PolymarketPolygonTapeVerifier::new(dir.path());
+    let (block, window) = fill_evidence([1, 0], true).await;
+    let record = |fills: &[ClobFill]| {
+        writer
+            .record(
+                tape(true).as_bytes(),
+                fills,
+                &mapping(),
+                std::slice::from_ref(&block),
+                &window,
+            )
+            .unwrap()
+    };
+    let a = ClobFill {
+        fill_id: "a".into(),
+        market_id: "market".into(),
+        order_hash: ORDER,
+        maker: OWNER,
+        taker: None,
+        fee: Some(U256::ONE),
+        token_id: ID,
+        maker_sells_token: true,
+        maker_amount: U256::from(42),
+        taker_amount: U256::from(1234567),
+    };
+    let b = ClobFill {
+        fill_id: "b".into(),
+        taker: Some(Address::ZERO),
+        fee: None,
+        ..a.clone()
+    };
+    let forward = record(&[a.clone(), b.clone()]);
+    let reverse = record(&[b.clone(), a.clone()]);
+    let tx = block.logs()[0].transaction_hash;
+    assert_eq!(
+        forward.result.fills,
+        BTreeMap::from([
+            (
+                "a".into(),
+                FillStatus::PartiallyVerified {
+                    tx,
+                    log_index: 1,
+                    omitted_fields: vec!["taker"]
+                }
+            ),
+            (
+                "b".into(),
+                FillStatus::PartiallyVerified {
+                    tx,
+                    log_index: 0,
+                    omitted_fields: vec!["fee"]
+                }
+            )
+        ])
+    );
+    assert!(forward.result.orphaned.is_empty());
+    assert_eq!(forward.path, reverse.path);
+    assert_eq!(read_sidecar(&forward), read_sidecar(&reverse));
+
+    let exact = ClobFill {
+        fill_id: "z".into(),
+        taker: Some(Address::ZERO),
+        ..a.clone()
+    };
+    let reserved = record(&[a, b, exact]);
+    assert_eq!(
+        reserved.result.fills["z"],
+        FillStatus::Matched { tx, log_index: 0 }
+    );
+    assert_eq!(reserved.result.fills["b"], FillStatus::Unconfirmed);
+    assert!(reserved.result.orphaned.is_empty());
 }

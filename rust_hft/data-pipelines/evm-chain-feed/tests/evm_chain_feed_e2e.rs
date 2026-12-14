@@ -39,6 +39,10 @@ struct MockRpcState {
     chain_id: u64,
     block_number: u64,
     finalized_after_batch: Option<EvmBlockHeader>,
+    latest_reads: VecDeque<EvmBlockHeader>,
+    batch_heights: Vec<u64>,
+    revoked_at: Option<u64>,
+    replacement_after_batch: Option<EvmBlockHeader>,
     blocks_by_tag: HashMap<String, EvmBlockHeader>,
     receipts_queue: HashMap<B256, VecDeque<ReceiptAttempt>>,
     receipts_default: HashMap<B256, Vec<EvmTransactionReceipt>>,
@@ -114,13 +118,13 @@ impl EvmRpcTransport for MockEvmRpcTransport {
         &self,
         block: BlockTag,
     ) -> Result<Option<EvmBlockHeader>, EvmFeedError> {
-        Ok(self
-            .state
-            .lock()
-            .unwrap()
-            .blocks_by_tag
-            .get(&block.to_rpc_param())
-            .cloned())
+        let mut state = self.state.lock().unwrap();
+        if block == BlockTag::Latest {
+            if let Some(header) = state.latest_reads.pop_front() {
+                return Ok(Some(header));
+            }
+        }
+        Ok(state.blocks_by_tag.get(&block.to_rpc_param()).cloned())
     }
 
     async fn eth_get_block_receipts(
@@ -219,7 +223,27 @@ impl EvmRpcTransport for MockEvmRpcTransport {
                     .blocks_by_tag
                     .insert(BlockTag::Finalized.to_rpc_param(), header);
             }
-            if let Some(next) = state.batch_queue.pop_front() {
+            if let Some(mut next) = state.batch_queue.pop_front() {
+                if let Some(BatchRpcRequest::EthCall {
+                    block: BlockTag::Number(height),
+                    ..
+                }) = queries.first()
+                {
+                    state.batch_heights.push(*height);
+                    if state.revoked_at == Some(*height) {
+                        next.as_mut().unwrap()[2] = BatchRpcResponse::Bytes(vec![0; 32].into());
+                    }
+                    if state
+                        .replacement_after_batch
+                        .as_ref()
+                        .is_some_and(|h| h.number == *height)
+                    {
+                        let header = state.replacement_after_batch.take().unwrap();
+                        state
+                            .blocks_by_tag
+                            .insert(BlockTag::Number(*height).to_rpc_param(), header);
+                    }
+                }
                 return next;
             }
         }

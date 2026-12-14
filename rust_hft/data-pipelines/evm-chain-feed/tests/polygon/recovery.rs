@@ -92,6 +92,7 @@ async fn failed_resync_retains_union_strict_tolerance_and_adapter() {
     ));
     assert!(latched(&engine));
     extended_batch(&rpc, 6, 1, 1);
+    extended_batch(&rpc, 6, 1, 1);
     monitor
         .resync(&mut engine, &full, NOW + 27_000_000)
         .await
@@ -217,6 +218,7 @@ async fn unrelated_erc1155_is_receipt_bound_but_ignored_on_head_and_recovery() {
         .unwrap();
     assert!(latched(&engine));
     batch(&rpc, 10_000_001, 42, 1, 0);
+    batch(&rpc, 10_000_001, 42, 1, 0);
     let (recovered, _) = monitor.resync(&mut engine, &expected(), NOW).await.unwrap();
     assert_eq!(recovered.logs().len(), 6);
     assert!(!latched(&engine));
@@ -285,7 +287,7 @@ async fn resync_catches_up_to_latest_before_accepting_next_head() {
         batch(&rpc, 10_000_001, 42, 1, 0);
         batch(&rpc, cash, 42, 1, 0);
         let (block, check) = monitor.resync(&mut engine, &expected(), NOW).await.unwrap();
-        assert_eq!(block.number(), 100);
+        assert_eq!(block.number(), 102);
         assert_eq!(
             matches!(check.outcome(), StateCheckOutcome::DriftDetected { .. }),
             cash == 0
@@ -304,4 +306,220 @@ async fn resync_catches_up_to_latest_before_accepting_next_head() {
     );
     assert!(!latched(&engine));
     assert_eq!(monitor.snapshot().reorg_resync_count, 0);
+}
+
+async fn fault_at_99(
+    rpc: &Arc<MockEvmRpcTransport>,
+    engine: &mut Engine,
+) -> (
+    PolygonMonitor<MockEvmRpcTransport>,
+    EvmBlockHeader,
+    EvmBlockHeader,
+) {
+    let mut monitor = monitor(rpc).await;
+    let (old, receipts) = make_block_with_receipt(99, 1, B256::ZERO, Bloom::ZERO, &[]);
+    rpc.insert_block(old.clone(), receipts);
+    rpc.set_tag_block(BlockTag::Finalized, old.clone());
+    monitor
+        .process_head(old.clone(), engine, NOW)
+        .await
+        .unwrap();
+    batch(rpc, 0, 42, 1, 0);
+    monitor
+        .check_window(engine, &expected(), None, NOW)
+        .await
+        .unwrap();
+    assert!(latched(engine));
+    rpc.state.lock().unwrap().batch_heights.clear();
+    let anchor = child(rpc, &old);
+    rpc.set_tag_block(BlockTag::Finalized, anchor.clone());
+    let latest = child(rpc, &child(rpc, &anchor));
+    (monitor, old, latest)
+}
+
+async fn assert_uncommitted(
+    monitor: &mut PolygonMonitor<MockEvmRpcTransport>,
+    engine: &mut Engine,
+    old: &EvmBlockHeader,
+) {
+    assert!(latched(engine));
+    assert_eq!(monitor.snapshot().last_verified_block, 0);
+    assert!(matches!(
+        monitor
+            .process_head(old.clone(), engine, NOW)
+            .await
+            .unwrap(),
+        PolygonHead::NoChange
+    ));
+}
+
+#[tokio::test]
+async fn resync_requires_approval_at_caught_up_head() {
+    let rpc = mock();
+    let (mut engine, _commands) =
+        build_seeded_engine_with_resting_order(VenueId::POLYMARKET, "YES");
+    let (mut monitor, old, latest) = fault_at_99(&rpc, &mut engine).await;
+    for revoked in [Some(102), None] {
+        rpc.state.lock().unwrap().revoked_at = revoked;
+        batch(&rpc, 10_000_001, 42, 1, 0);
+        batch(&rpc, 10_000_001, 42, 1, 0);
+        let (head, check) = monitor.resync(&mut engine, &expected(), NOW).await.unwrap();
+        assert_eq!(head.hash(), latest.hash);
+        assert_eq!(check.metrics().window_drift_count, 2);
+        if revoked.is_some() {
+            assert!(
+                matches!(check.outcome(), StateCheckOutcome::DriftDetected { block_number:102, reason, .. } if reason.contains("approval."))
+            );
+            assert_uncommitted(&mut monitor, &mut engine, &old).await;
+        } else {
+            assert!(matches!(
+                check.outcome(),
+                StateCheckOutcome::Verified {
+                    block_number: 102,
+                    ..
+                }
+            ));
+            assert_eq!(check.metrics().last_verified_block, 102);
+            assert!(!latched(&engine));
+        }
+    }
+    assert_eq!(
+        rpc.state.lock().unwrap().batch_heights,
+        [100, 102, 100, 102]
+    );
+}
+
+#[tokio::test]
+async fn resync_broken_parent_preserves_ring_finality_and_watermark() {
+    let rpc = mock();
+    let (mut engine, _commands) =
+        build_seeded_engine_with_resting_order(VenueId::POLYMARKET, "YES");
+    let (mut monitor, old, mut latest) = fault_at_99(&rpc, &mut engine).await;
+    latest.parent_hash = B256::ZERO;
+    rpc.set_tag_block(BlockTag::Number(102), latest);
+    batch(&rpc, 10_000_001, 42, 1, 0);
+    assert!(matches!(
+        monitor.resync(&mut engine, &expected(), NOW).await,
+        Err(EvmFeedError::BackfillIntegrity {
+            block_number: 102,
+            ..
+        })
+    ));
+    assert_uncommitted(&mut monitor, &mut engine, &old).await;
+    // The failed attempt must not raise the live finality floor to 100.
+    rpc.set_tag_block(BlockTag::Finalized, old.clone());
+    rpc.set_tag_block(BlockTag::Latest, old);
+    batch(&rpc, 10_000_001, 42, 1, 0);
+    batch(&rpc, 10_000_001, 42, 1, 0);
+    let (_, check) = monitor.resync(&mut engine, &expected(), NOW).await.unwrap();
+    assert_eq!(check.metrics().last_verified_block, 99);
+}
+
+#[tokio::test]
+async fn resync_tracks_moving_latest_then_accepts_next_live_head() {
+    let rpc = mock();
+    let (mut engine, _commands) =
+        build_seeded_engine_with_resting_order(VenueId::POLYMARKET, "YES");
+    let (mut monitor, _, latest) = fault_at_99(&rpc, &mut engine).await;
+    let tip = child(&rpc, &latest);
+    rpc.state.lock().unwrap().latest_reads.push_back(latest);
+    batch(&rpc, 10_000_001, 42, 1, 0);
+    batch(&rpc, 10_000_001, 42, 1, 0);
+    let (head, check) = monitor.resync(&mut engine, &expected(), NOW).await.unwrap();
+    assert_eq!(head.hash(), tip.hash);
+    assert_eq!(rpc.state.lock().unwrap().batch_heights, [100, 103]);
+    assert_eq!(check.metrics().last_verified_block, 103);
+    assert!(!latched(&engine));
+    assert!(
+        matches!(monitor.process_head(child(&rpc, &tip), &mut engine, NOW).await.unwrap(), PolygonHead::Block(b) if b.number() == 104)
+    );
+    assert_eq!(monitor.snapshot().reorg_resync_count, 0);
+}
+
+#[tokio::test]
+async fn resync_rejects_unstable_latest_and_mid_batch_replacement() {
+    for scenario in ["racing", "rollback", "fork", "mid-batch"] {
+        let rpc = mock();
+        let (mut engine, _commands) =
+            build_seeded_engine_with_resting_order(VenueId::POLYMARKET, "YES");
+        let (mut monitor, old, latest) = fault_at_99(&rpc, &mut engine).await;
+        let mut changed = latest.clone();
+        changed.hash = B256::repeat_byte(8);
+        rpc.state
+            .lock()
+            .unwrap()
+            .latest_reads
+            .push_back(latest.clone());
+        match scenario {
+            "racing" => {
+                let mut tip = latest;
+                for _ in 0..4 {
+                    tip = child(&rpc, &tip);
+                    rpc.state
+                        .lock()
+                        .unwrap()
+                        .latest_reads
+                        .push_back(tip.clone());
+                }
+            }
+            "rollback" => {
+                changed.number -= 1;
+                rpc.set_tag_block(BlockTag::Latest, changed);
+            }
+            "fork" => rpc.set_tag_block(BlockTag::Latest, changed),
+            _ => rpc.state.lock().unwrap().replacement_after_batch = Some(changed),
+        }
+        batch(&rpc, 10_000_001, 42, 1, 0);
+        batch(&rpc, 10_000_001, 42, 1, 0);
+        assert!(
+            matches!(
+                monitor.resync(&mut engine, &expected(), NOW).await,
+                Err(EvmFeedError::BackfillIntegrity { .. })
+            ),
+            "{scenario}"
+        );
+        assert_uncommitted(&mut monitor, &mut engine, &old).await;
+        let heights = rpc.state.lock().unwrap().batch_heights.clone();
+        if scenario == "mid-batch" {
+            assert_eq!(heights, [100, 102]);
+        } else {
+            assert_eq!(heights, [100]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn resync_publishes_highest_observed_finality_only_on_success() {
+    let rpc = mock();
+    let (mut engine, _commands) =
+        build_seeded_engine_with_resting_order(VenueId::POLYMARKET, "YES");
+    let (mut monitor, old, latest) = fault_at_99(&rpc, &mut engine).await;
+    rpc.state.lock().unwrap().finalized_after_batch = Some(latest);
+    batch(&rpc, 10_000_001, 42, 1, 0);
+    batch(&rpc, 10_000_001, 42, 1, 0);
+    monitor.resync(&mut engine, &expected(), NOW).await.unwrap();
+    assert!(!latched(&engine));
+    // A later RPC regression cannot restore grace for the now-finalized submission.
+    rpc.set_tag_block(BlockTag::Finalized, old);
+    let pending = PendingSettlement {
+        submitted_at_block: 102,
+        grace_blocks: 2,
+        before: WalletBalances {
+            usdc_e: U256::from(12),
+            tokens: BTreeMap::from([(ID, U256::from(22))]),
+        },
+    };
+    batch(&rpc, 12, 22, 1, 0);
+    let check = monitor
+        .check_window(&mut engine, &expected(), Some(&pending), NOW)
+        .await
+        .unwrap();
+    assert!(matches!(
+        check.outcome(),
+        StateCheckOutcome::DriftDetected {
+            block_number: 102,
+            ..
+        }
+    ));
+    assert!(latched(&engine));
 }
