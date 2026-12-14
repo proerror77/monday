@@ -38,6 +38,7 @@ type ReceiptAttempt = Result<Option<Vec<EvmTransactionReceipt>>, String>;
 struct MockRpcState {
     chain_id: u64,
     block_number: u64,
+    finalized_after_batch: Option<EvmBlockHeader>,
     blocks_by_tag: HashMap<String, EvmBlockHeader>,
     receipts_queue: HashMap<B256, VecDeque<ReceiptAttempt>>,
     receipts_default: HashMap<B256, Vec<EvmTransactionReceipt>>,
@@ -211,8 +212,16 @@ impl EvmRpcTransport for MockEvmRpcTransport {
         &self,
         queries: &[BatchRpcRequest],
     ) -> Result<Vec<BatchRpcResponse>, EvmFeedError> {
-        if let Some(next) = self.state.lock().unwrap().batch_queue.pop_front() {
-            return next;
+        {
+            let mut state = self.state.lock().unwrap();
+            if let Some(header) = state.finalized_after_batch.take() {
+                state
+                    .blocks_by_tag
+                    .insert(BlockTag::Finalized.to_rpc_param(), header);
+            }
+            if let Some(next) = state.batch_queue.pop_front() {
+                return next;
+            }
         }
         let mut out = Vec::with_capacity(queries.len());
         for query in queries {

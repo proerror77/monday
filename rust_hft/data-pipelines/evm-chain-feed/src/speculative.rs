@@ -196,7 +196,7 @@ impl<T: EvmRpcTransport> SpeculativeHeadProcessor<T> {
         }])
     }
 
-    async fn verify_canonical_block(
+    pub(crate) async fn verify_canonical_block(
         &mut self,
         header: &EvmBlockHeader,
     ) -> Result<bool, EvmFeedError> {

@@ -19,7 +19,7 @@ pub struct WalletBalances {
 
 #[cfg(feature = "engine-bridge")]
 impl WalletBalances {
-    /// Project only explicitly mapped outcome positions. Reject fractional base units.
+    /// Require a mapping for every open position. Reject fractional base units.
     pub fn from_ledger(
         ledger: &engine::AccountLedger,
         symbols: &BTreeMap<U256, hft_core::Symbol>,
@@ -54,6 +54,14 @@ impl WalletBalances {
                 .map_or(Decimal::ZERO, |p| p.quantity);
             tokens.insert(id, units(quantity)?);
         }
+        for (symbol, position) in ledger.positions() {
+            if !position.quantity.is_zero() && !seen.contains(symbol) {
+                return Err(crate::EvmFeedError::UnmappedPolymarketPosition {
+                    symbol: symbol.clone(),
+                    qty: position.quantity,
+                });
+            }
+        }
         Ok(Self {
             usdc_e: units(ledger.account().cash_balance)?,
             tokens,
@@ -68,6 +76,8 @@ pub struct PolymarketExpectedState {
     /// True means locally resolved. Both exchanges always require approval.
     pub resolved: BTreeMap<B256, bool>,
     pub tolerance: U256,
+    /// The monitor also enforces the startup requirement and any retained fault requirement.
+    pub neg_risk_adapter_enabled: bool,
     pub(super) alternate: Option<WalletBalances>,
 }
 
@@ -85,6 +95,7 @@ impl PolymarketExpectedState {
             balances,
             resolved,
             tolerance: U256::ZERO,
+            neg_risk_adapter_enabled: false,
             alternate: None,
         }
     }
@@ -134,7 +145,7 @@ impl ExpectedOnchainState for PolymarketExpectedState {
         }
         batch.extend(
             contracts
-                .operators()
+                .operators(self.neg_risk_adapter_enabled)
                 .map(|operator| call(ctf, approval(owner, operator), block)),
         );
         batch.extend(self.resolved.keys().map(|&condition| {
@@ -184,7 +195,9 @@ impl ExpectedOnchainState for PolymarketExpectedState {
                 differences.clear();
             }
         }
-        for operator in PolymarketPolygonContracts::default().operators() {
+        for operator in
+            PolymarketPolygonContracts::default().operators(self.neg_risk_adapter_enabled)
+        {
             let approved = word(next()?)?;
             if approved != U256::ONE {
                 differences.push(Discrepancy {

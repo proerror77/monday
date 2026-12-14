@@ -1,6 +1,8 @@
 //! Venue-wide protective bridge. Ordinary matches never release a fault.
 #![forbid(unsafe_code)]
 
+mod recovery;
+
 use super::{
     decode_polygon_head, PolygonBlock, PolygonStartup, PolymarketExpectedState, WalletBalances,
     POLYGON,
@@ -61,7 +63,9 @@ pub struct PolygonMonitor<T: EvmRpcTransport> {
     startup: PolygonStartup<T>,
     heads: SpeculativeHeadProcessor<T>,
     verifier: WindowStateVerifier<T>,
+    highest_known_finalized_block: u64,
     recovery_floor: Option<u64>,
+    neg_risk_adapter_required: bool,
     // A later window cannot silently drop faulted assets or loosen the recovery threshold.
     tokens: BTreeSet<U256>,
     conditions: BTreeSet<B256>,
@@ -79,6 +83,8 @@ impl<T: EvmRpcTransport> PolygonMonitor<T> {
                 metrics.clone(),
             )?,
             verifier: WindowStateVerifier::new(profile, startup.transport.clone(), metrics)?,
+            highest_known_finalized_block: 0,
+            neg_risk_adapter_required: startup.neg_risk_adapter_enabled(),
             startup,
             recovery_floor: None,
             tokens: BTreeSet::new(),
@@ -153,11 +159,11 @@ impl<T: EvmRpcTransport> PolygonMonitor<T> {
         now: Timestamp,
     ) -> Result<PolygonHead, EvmFeedError> {
         let height = self.heads.reorg_ring().tip().map_or(0, |b| b.number);
-        let events = self
-            .heads
-            .verify_canonical_head()
-            .await
-            .map_err(|e| self.fail(engine, height, e, now))?;
+        let result = self.heads.verify_canonical_head().await;
+        if let Some(number) = self.heads.reorg_ring().last_verified_canonical_block() {
+            self.highest_known_finalized_block = self.highest_known_finalized_block.max(number);
+        }
+        let events = result.map_err(|e| self.fail(engine, height, e, now))?;
         self.handle_events(events, engine, height, now)
     }
 
@@ -191,6 +197,32 @@ impl<T: EvmRpcTransport> PolygonMonitor<T> {
             .map_err(|e| self.fail(engine, height, e, now))
     }
 
+    fn retain_scope(&mut self, expected: &PolymarketExpectedState) {
+        if self.recovery_floor.is_none() {
+            self.neg_risk_adapter_required = self.startup.neg_risk_adapter_enabled();
+            self.tokens.clear();
+            self.conditions.clear();
+            self.tolerance = expected.tolerance;
+        }
+        self.tokens.extend(expected.balances.tokens.keys().copied());
+        self.conditions.extend(expected.resolved.keys().copied());
+        self.tolerance = self.tolerance.min(expected.tolerance);
+        self.neg_risk_adapter_required |= expected.neg_risk_adapter_enabled;
+    }
+
+    async fn finalized(&mut self) -> Result<Option<EvmBlockHeader>, EvmFeedError> {
+        let header = self
+            .startup
+            .transport
+            .eth_get_block_by_number(BlockTag::Finalized)
+            .await?;
+        if let Some(header) = &header {
+            self.highest_known_finalized_block =
+                self.highest_known_finalized_block.max(header.number);
+        }
+        Ok(header)
+    }
+
     /// Check the tracked tip. A pre-settlement projection expires on finality or at its deadline.
     pub async fn check_window(
         &mut self,
@@ -199,14 +231,7 @@ impl<T: EvmRpcTransport> PolygonMonitor<T> {
         pending: Option<&PendingSettlement>,
         now: Timestamp,
     ) -> Result<PolygonWindow, EvmFeedError> {
-        if self.recovery_floor.is_none() {
-            self.tokens.clear();
-            self.conditions.clear();
-            self.tolerance = expected.tolerance;
-        }
-        self.tokens.extend(expected.balances.tokens.keys().copied());
-        self.conditions.extend(expected.resolved.keys().copied());
-        self.tolerance = self.tolerance.min(expected.tolerance);
+        self.retain_scope(expected);
         let Some(tip) = self.heads.reorg_ring().tip() else {
             return Err(self.fail(
                 engine,
@@ -232,7 +257,7 @@ impl<T: EvmRpcTransport> PolygonMonitor<T> {
     }
 
     async fn check(
-        &self,
+        &mut self,
         height: u64,
         hash: B256,
         expected: &PolymarketExpectedState,
@@ -261,22 +286,26 @@ impl<T: EvmRpcTransport> PolygonMonitor<T> {
             });
         }
         let mut expected = expected.clone();
+        expected.neg_risk_adapter_enabled |= self.neg_risk_adapter_required;
+        let pre = self.finalized().await?;
+        let responses = self
+            .verifier
+            .query_at(height, &expected, Some(hash))
+            .await?;
+        let post = self.finalized().await?;
+        // Both observations must exist. Never grant grace once the submission itself finalized.
         if let Some(pending) = pending {
             let start = pending.submitted_at_block;
             if height >= start
                 && height - start < u64::from(pending.grace_blocks)
-                && rpc
-                    .eth_get_block_by_number(BlockTag::Finalized)
-                    .await?
-                    .is_some_and(|b| b.number < start)
+                && pre.is_some()
+                && post.is_some()
+                && self.highest_known_finalized_block < start
             {
                 expected.alternate = Some(pending.before.clone());
             }
         }
-        let (outcome, responses) = self
-            .verifier
-            .verify_at(height, &expected, Some(hash))
-            .await?;
+        let outcome = self.verifier.evaluate(height, &expected, &responses);
         let drift = match outcome {
             StateCheckOutcome::Verified { .. } => None,
             StateCheckOutcome::DriftDetected { reason, .. } => Some(reason),
@@ -297,60 +326,6 @@ impl<T: EvmRpcTransport> PolygonMonitor<T> {
             drift,
             metrics: self.snapshot(),
         })
-    }
-
-    /// Re-seed the receipt ring from a fresh finalized block and recheck without grace.
-    /// The engine still needs a fresh market snapshot after the latch clears.
-    pub async fn resync(
-        &mut self,
-        engine: &mut Engine,
-        expected: &PolymarketExpectedState,
-        now: Timestamp,
-    ) -> Result<(PolygonBlock, PolygonWindow), EvmFeedError> {
-        let floor = self
-            .recovery_floor
-            .ok_or_else(|| EvmFeedError::InvalidConfig("no outstanding Polygon fault".into()))?;
-        if !self
-            .tokens
-            .iter()
-            .all(|id| expected.balances.tokens.contains_key(id))
-            || !self
-                .conditions
-                .iter()
-                .all(|id| expected.resolved.contains_key(id))
-            || expected.tolerance > self.tolerance
-        {
-            return Err(EvmFeedError::InvalidConfig(
-                "incomplete or weaker recovery check".into(),
-            ));
-        }
-        let header = self
-            .startup
-            .transport
-            .eth_get_block_by_number(BlockTag::Finalized)
-            .await?
-            .filter(|h| h.number >= floor)
-            .ok_or_else(|| EvmFeedError::RpcProtocol("finalized tip has not caught up".into()))?;
-        let mut fresh = SpeculativeHeadProcessor::new(
-            ChainFinalityProfile::polygon_pos(),
-            self.startup.transport.clone(),
-            self.verifier.metrics().clone(),
-        )?;
-        let events = fresh.process_new_head(header).await?;
-        let block = decode_polygon_head(
-            events
-                .first()
-                .ok_or_else(|| EvmFeedError::RpcProtocol("missing resync block".into()))?,
-        )?;
-        let window = self.check(block.number, block.hash, expected, None).await?;
-        if let Some(fault) = window.outcome().into_fault() {
-            self.latch(engine, block.number, fault, now);
-        } else {
-            self.heads = fresh;
-            self.recovery_floor = None;
-            clear_onchain_fault_on_engine(engine, VenueId::POLYMARKET, None, now);
-        }
-        Ok((block, window))
     }
 }
 

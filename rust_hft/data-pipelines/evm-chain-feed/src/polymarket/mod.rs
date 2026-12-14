@@ -2,7 +2,7 @@
 //! Keep the attested wallet, RPC client and metrics together for the session.
 //!
 //! Call `verify_polymarket_polygon_startup` with a read-only transport. Both exchanges
-//! require allowance and operator approval. The adapter allowance is configurable.
+//! require allowance and operator approval. An enabled adapter requires both checks too.
 //! With `engine-bridge`, create one `PolygonMonitor` per venue gate and wallet.
 //! Feed each head to `process_head` and periodically call `verify_canonical`.
 //! At each boundary, project the ledger with `WalletBalances::from_ledger` and pass
@@ -83,7 +83,13 @@ impl PolymarketPolygonContracts {
             self.neg_risk_adapter,
         ]
     }
-    fn operators(&self) -> [Address; 2] {
+    fn operators(&self, adapter: bool) -> impl Iterator<Item = Address> {
+        self.exchanges()
+            .into_iter()
+            .chain(adapter.then_some(self.neg_risk_adapter.address))
+    }
+
+    fn exchanges(&self) -> [Address; 2] {
         [
             self.ctf_exchange.address,
             self.neg_risk_ctf_exchange.address,
@@ -121,6 +127,7 @@ pub struct WalletRequirements {
 pub struct PolygonStartup<T> {
     transport: Arc<T>,
     wallet: Address,
+    neg_risk_adapter_enabled: bool,
     contracts: Vec<VerifiedEvmContract>,
 }
 
@@ -130,6 +137,9 @@ impl<T> PolygonStartup<T> {
     }
     pub fn wallet(&self) -> Address {
         self.wallet
+    }
+    pub fn neg_risk_adapter_enabled(&self) -> bool {
+        self.neg_risk_adapter_enabled
     }
     pub fn transport(&self) -> &Arc<T> {
         &self.transport
@@ -178,10 +188,9 @@ pub async fn verify_polymarket_polygon_startup<T: EvmRpcTransport>(
     }
 
     let tag = BlockTag::Number(transport.eth_block_number().await?);
-    let mut spenders = manifest.operators().to_vec();
-    if requirements.neg_risk_adapter_enabled {
-        spenders.push(manifest.neg_risk_adapter.address);
-    }
+    let spenders: Vec<_> = manifest
+        .operators(requirements.neg_risk_adapter_enabled)
+        .collect();
     let queries: Vec<_> = spenders
         .iter()
         .map(|&spender| {
@@ -191,7 +200,7 @@ pub async fn verify_polymarket_polygon_startup<T: EvmRpcTransport>(
                 tag,
             )
         })
-        .chain(manifest.operators().map(|operator| {
+        .chain(spenders.iter().map(|&operator| {
             call(
                 manifest.conditional_tokens.address,
                 approval(owner, operator),
@@ -216,13 +225,14 @@ pub async fn verify_polymarket_polygon_startup<T: EvmRpcTransport>(
         } else if value != U256::ONE {
             return Err(EvmFeedError::InvalidConfig(format!(
                 "missing approval for {}",
-                manifest.operators()[i - spenders.len()]
+                spenders[i - spenders.len()]
             )));
         }
     }
     Ok(PolygonStartup {
         transport,
         wallet: owner,
+        neg_risk_adapter_enabled: requirements.neg_risk_adapter_enabled,
         contracts,
     })
 }

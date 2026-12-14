@@ -66,6 +66,13 @@ fn decode_log(log: &EvmLog) -> Result<Option<PolygonEvent>, EvmFeedError> {
         return Ok(None);
     };
     let manifest = PolymarketPolygonContracts::default();
+    if !manifest
+        .roles()
+        .iter()
+        .any(|role| role.address == log.address)
+    {
+        return Ok(None);
+    }
     let exchange = matches!(
         topic,
         OrderFilled::SIGNATURE_HASH | OrdersMatched::SIGNATURE_HASH
@@ -80,10 +87,13 @@ fn decode_log(log: &EvmLog) -> Result<Option<PolygonEvent>, EvmFeedError> {
     if !exchange && !ctf {
         return Ok(None);
     }
-    if (exchange && !manifest.operators().contains(&log.address))
+    if (exchange && !manifest.exchanges().contains(&log.address))
         || (ctf && log.address != manifest.conditional_tokens.address)
     {
-        return Err(EvmFeedError::ContractNotAllowlisted(log.address));
+        return Err(EvmFeedError::AbiDecode(format!(
+            "Polymarket contract role mismatch for {} and {topic}",
+            log.address
+        )));
     }
     Ok(Some(match topic {
         OrderFilled::SIGNATURE_HASH => PolygonEvent::OrderFilled(decode(log)?),

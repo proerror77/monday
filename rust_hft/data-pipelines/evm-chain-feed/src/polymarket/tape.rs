@@ -21,6 +21,8 @@ pub struct ClobFill {
     pub market_id: String,
     pub order_hash: B256,
     pub maker: Address,
+    pub taker: Option<Address>,
+    pub fee: Option<U256>,
     pub token_id: U256,
     pub maker_sells_token: bool,
     pub maker_amount: U256,
@@ -30,18 +32,60 @@ pub struct ClobFill {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum FillStatus {
-    Matched { tx: B256, log_index: u64 },
+    Matched {
+        tx: B256,
+        log_index: u64,
+    },
+    PartiallyVerified {
+        tx: B256,
+        log_index: u64,
+        omitted_fields: Vec<&'static str>,
+    },
     Drifted,
     Unconfirmed,
 }
 
-#[derive(Debug, Serialize)]
+/// Explicit zero-based CTF payout slots. The token ID ordering does not imply direction.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MarketCondition {
+    pub condition_id: B256,
+    pub up_outcome_index: usize,
+    pub down_outcome_index: usize,
+}
+
+impl MarketCondition {
+    fn winner(&self, payouts: &[U256]) -> Option<bool> {
+        let up = self.up_outcome_index;
+        let down = self.down_outcome_index;
+        if up == down || up >= payouts.len() || down >= payouts.len() {
+            return None;
+        }
+        // A split payout or a winner outside the mapped slots proves neither direction.
+        let mut nonzero = payouts
+            .iter()
+            .enumerate()
+            .filter(|(_, value)| !value.is_zero());
+        let (index, _) = nonzero.next()?;
+        if nonzero.next().is_some() || (index != up && index != down) {
+            return None;
+        }
+        Some(index == up)
+    }
+}
+
+#[derive(Debug, Serialize, Default)]
 pub struct Reconciliation {
     pub fills: BTreeMap<String, FillStatus>,
     pub orphaned: Vec<(B256, u64)>,
     pub resolved: BTreeSet<B256>,
     pub unexpected_resolution: BTreeSet<String>,
     pub missing_resolution: BTreeSet<String>,
+    pub tape_resolved_up_won: BTreeMap<String, Option<bool>>,
+    /// A present entry with no winner denotes an ambiguous or invalid payout.
+    pub onchain_resolved_up_won: BTreeMap<String, Option<bool>>,
+    pub resolution_outcome_mismatches: BTreeSet<String>,
+    pub unmapped_tape_markets: BTreeSet<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -77,7 +121,7 @@ enum Update {
 #[derive(Default)]
 struct TapeMarkets {
     tokens: BTreeMap<String, [U256; 2]>,
-    resolved: BTreeSet<String>,
+    resolved: BTreeMap<String, Option<bool>>,
 }
 
 fn invalid(message: &str) -> EvmFeedError {
@@ -110,7 +154,6 @@ fn parse_tape(raw: &[u8]) -> Result<TapeMarkets, EvmFeedError> {
                 ];
                 if ids[0] == ids[1]
                     || ids.contains(&U256::ZERO)
-                    || event_id.trim().is_empty()
                     || markets
                         .tokens
                         .insert(event_id.clone(), ids)
@@ -126,8 +169,14 @@ fn parse_tape(raw: &[u8]) -> Result<TapeMarkets, EvmFeedError> {
             } => (event_id, resolved_up_won),
             Update::Other => continue,
         };
-        if winner.is_some() {
-            markets.resolved.insert(id);
+        if id.trim().is_empty() {
+            return Err(invalid("empty market id"));
+        }
+        let recorded = markets.resolved.entry(id).or_default();
+        if let Some(winner) = winner {
+            if recorded.replace(winner).is_some_and(|old| old != winner) {
+                return Err(invalid("conflicting tape resolution"));
+            }
         }
     }
     if previous.is_none() {
@@ -141,44 +190,66 @@ fn reconcile(
     blocks: &[PolygonBlock],
     wallet: Address,
     markets: &TapeMarkets,
-    conditions: &BTreeMap<String, B256>,
+    conditions: &BTreeMap<String, MarketCondition>,
     fills: &[ClobFill],
 ) -> Result<Reconciliation, EvmFeedError> {
     let mut orders = BTreeMap::<_, Vec<_>>::new();
-    let mut resolved = BTreeSet::new();
+    let mut payouts = BTreeMap::<B256, &[U256]>::new();
     for log in blocks.iter().flat_map(PolygonBlock::logs) {
         match &log.event {
             PolygonEvent::OrderFilled(fill) if fill.maker == wallet => {
                 orders.entry(fill.order_hash).or_default().push((log, fill));
             }
             PolygonEvent::ConditionResolution(event) => {
-                resolved.insert(event.condition_id);
+                let values = event.payout_numerators.as_slice();
+                payouts
+                    .entry(event.condition_id)
+                    .and_modify(|previous| {
+                        if *previous != values {
+                            *previous = &[];
+                        }
+                    })
+                    .or_insert(values);
             }
             _ => {}
         }
     }
     let mut result = Reconciliation {
-        fills: BTreeMap::new(),
-        orphaned: Vec::new(),
-        resolved,
-        unexpected_resolution: BTreeSet::new(),
-        missing_resolution: BTreeSet::new(),
+        resolved: payouts.keys().copied().collect(),
+        tape_resolved_up_won: markets.resolved.clone(),
+        ..Default::default()
     };
-    for (market, condition) in conditions {
-        if !markets.tokens.contains_key(market) && !markets.resolved.contains(market) {
-            return Err(invalid("condition has no tape market"));
+    if conditions
+        .keys()
+        .any(|market| !markets.resolved.contains_key(market))
+    {
+        return Err(invalid("condition has no tape market"));
+    }
+    for (market, &expected) in &markets.resolved {
+        let Some(mapping) = conditions.get(market) else {
+            result.unmapped_tape_markets.insert(market.clone());
+            continue;
+        };
+        let values = payouts.get(&mapping.condition_id);
+        if mapping.up_outcome_index == mapping.down_outcome_index
+            || mapping.up_outcome_index >= 256
+            || mapping.down_outcome_index >= 256
+        {
+            return Err(invalid("invalid outcome slot mapping"));
         }
-        match (
-            markets.resolved.contains(market),
-            result.resolved.contains(condition),
-        ) {
-            (true, false) => {
-                result.missing_resolution.insert(market.clone());
-            }
-            (false, true) => {
+        if let Some(values) = values {
+            let actual = mapping.winner(values);
+            result
+                .onchain_resolved_up_won
+                .insert(market.clone(), actual);
+            if expected.is_none() {
                 result.unexpected_resolution.insert(market.clone());
             }
-            _ => {}
+            if actual.is_none() || (expected.is_some() && actual != expected) {
+                result.resolution_outcome_mismatches.insert(market.clone());
+            }
+        } else if expected.is_some() {
+            result.missing_resolution.insert(market.clone());
         }
     }
     let mut consumed = BTreeSet::new();
@@ -209,11 +280,28 @@ fn reconcile(
                 && (event.maker_asset_id, event.taker_asset_id) == assets
                 && event.maker_amount_filled == fill.maker_amount
                 && event.taker_amount_filled == fill.taker_amount
+                && fill.taker.is_none_or(|taker| taker == event.taker)
+                && fill.fee.is_none_or(|fee| fee == event.fee)
         }) {
             consumed.insert((log.transaction_hash, log.log_index));
-            FillStatus::Matched {
-                tx: log.transaction_hash,
-                log_index: log.log_index,
+            let tx = log.transaction_hash;
+            let log_index = log.log_index;
+            match (fill.taker, fill.fee) {
+                (Some(_), Some(_)) => FillStatus::Matched { tx, log_index },
+                _ => {
+                    let mut omitted_fields = Vec::new();
+                    if fill.taker.is_none() {
+                        omitted_fields.push("taker");
+                    }
+                    if fill.fee.is_none() {
+                        omitted_fields.push("fee");
+                    }
+                    FillStatus::PartiallyVerified {
+                        tx,
+                        log_index,
+                        omitted_fields,
+                    }
+                }
             }
         } else if candidates.is_some_and(|c| {
             c.iter()
@@ -251,7 +339,7 @@ impl PolymarketPolygonTapeVerifier {
         &self,
         raw_tape: &[u8],
         fills: &[ClobFill],
-        conditions: &BTreeMap<String, B256>,
+        conditions: &BTreeMap<String, MarketCondition>,
         blocks: &[PolygonBlock],
         window: &PolygonWindow,
     ) -> Result<SidecarCommit, EvmFeedError> {
@@ -268,7 +356,12 @@ impl PolymarketPolygonTapeVerifier {
         }
         let markets = parse_tape(raw_tape)?;
         let mut fills = fills.to_vec();
-        fills.sort_by(|a, b| a.fill_id.cmp(&b.fill_id));
+        // Reserve exact matches before less constrained partial fills can consume them.
+        fn key(fill: &ClobFill) -> (u8, Option<Address>, Option<U256>, &str) {
+            let missing = u8::from(fill.taker.is_none()) + u8::from(fill.fee.is_none());
+            (missing, fill.taker, fill.fee, &fill.fill_id)
+        }
+        fills.sort_by(|a, b| key(a).cmp(&key(b)));
         let result = reconcile(blocks, window.expected.wallet, &markets, conditions, &fills)?;
         let tape_digest = sha256_bytes(raw_tape);
         let cross_check = sha256_bytes(

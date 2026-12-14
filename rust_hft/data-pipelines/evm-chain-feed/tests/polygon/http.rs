@@ -37,14 +37,15 @@ async fn startup_and_window_pin_exact_calldata_and_reorder_http_results() {
                 );
                 reply(&rows[i], result)
             };
-            assert_eq!(rows.len(), 5);
-            let operators = [c.ctf_exchange.address, c.neg_risk_ctf_exchange.address];
+            assert_eq!(rows.len(), 6);
+            let operators = [
+                c.ctf_exchange.address,
+                c.neg_risk_ctf_exchange.address,
+                c.neg_risk_adapter.address,
+            ];
             let mut results = vec![];
             if batch == 0 {
-                for (i, spender) in [operators[0], operators[1], c.neg_risk_adapter.address]
-                    .into_iter()
-                    .enumerate()
-                {
+                for (i, spender) in operators.into_iter().enumerate() {
                     results.push(check(
                         i,
                         c.usdc_e.address,
@@ -80,7 +81,7 @@ async fn startup_and_window_pin_exact_calldata_and_reorder_http_results() {
             }
             if batch != 0 {
                 results.push(check(
-                    4,
+                    5,
                     c.conditional_tokens.address,
                     ConditionalTokens::payoutDenominatorCall { condition }.abi_encode(),
                     word(0),

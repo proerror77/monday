@@ -65,7 +65,7 @@ fn mock() -> Arc<MockEvmRpcTransport> {
     );
     state
         .batch_queue
-        .push_back(Ok([50, 51, 52, 1, 1].map(amount).to_vec()));
+        .push_back(Ok([50, 51, 52, 1, 1, 1].map(amount).to_vec()));
     drop(state);
     rpc
 }
@@ -213,6 +213,7 @@ fn seed(rpc: &MockEvmRpcTransport, seed: u8) -> EvmBlockHeader {
     let (header, receipts) = block(seed);
     rpc.insert_block(header.clone(), receipts);
     rpc.set_tag_block(BlockTag::Finalized, header.clone());
+    rpc.set_tag_block(BlockTag::Latest, header.clone());
     header
 }
 
@@ -221,6 +222,7 @@ fn batch(rpc: &MockEvmRpcTransport, cash: u64, token: u64, approved: u64, denomi
         amount(cash),
         BatchRpcResponse::Bytes(vec![U256::from(token)].abi_encode().into()),
         amount(approved),
+        amount(1),
         amount(1),
         amount(denominator),
     ]));
@@ -325,7 +327,7 @@ fn backfill_rejects_unbound_removed_wrong_role_and_noncanonical_abi() {
         let log = &mut receipts[0].logs[0];
         match change {
             0 => log.removed = true,
-            1 => log.address = OWNER,
+            1 => log.address = PolymarketPolygonContracts::default().usdc_e.address,
             2 => log.transaction_hash = B256::ZERO,
             3 => header.transactions = None,
             4 => {
@@ -431,6 +433,8 @@ async fn fork_latches_and_sidecar_retains_both_histories() {
         market_id: "market".into(),
         order_hash: ORDER,
         maker: OWNER,
+        taker: Some(Address::ZERO),
+        fee: Some(U256::ONE),
         token_id: ID,
         maker_sells_token: true,
         maker_amount: U256::from(42),
@@ -454,7 +458,14 @@ async fn fork_latches_and_sidecar_retains_both_histories() {
             ..fill
         },
     ];
-    let conditions = BTreeMap::from([("market".to_string(), CONDITION)]);
+    let conditions = BTreeMap::from([(
+        "market".to_string(),
+        MarketCondition {
+            condition_id: CONDITION,
+            up_outcome_index: 0,
+            down_outcome_index: 1,
+        },
+    )]);
     let record = |block: &PolygonBlock, check: &PolygonWindow| {
         writer.record(
             raw.as_bytes(),
@@ -611,3 +622,8 @@ async fn polygon_rollup_with_counters() {
     );
     println!("POLYGON_ROLLUP={}", serde_json::to_string(&rollup).unwrap());
 }
+
+#[path = "reconciliation.rs"]
+mod reconciliation;
+#[path = "recovery.rs"]
+mod recovery;

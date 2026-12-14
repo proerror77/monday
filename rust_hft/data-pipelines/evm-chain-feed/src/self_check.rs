@@ -89,18 +89,17 @@ impl<T: EvmRpcTransport> WindowStateVerifier<T> {
         block_number: u64,
         expected: &E,
     ) -> Result<StateCheckOutcome, EvmFeedError> {
-        self.verify_at(block_number, expected, None)
-            .await
-            .map(|(outcome, _)| outcome)
+        let responses = self.query_at(block_number, expected, None).await?;
+        Ok(self.evaluate(block_number, expected, &responses))
     }
 
     /// Bind the number-pinned batch to a previously verified header before advancing metrics.
-    pub(crate) async fn verify_at<E: ExpectedOnchainState + ?Sized>(
+    pub(crate) async fn query_at<E: ExpectedOnchainState + ?Sized>(
         &self,
         block_number: u64,
         expected: &E,
         expected_hash: Option<alloy_primitives::B256>,
-    ) -> Result<(StateCheckOutcome, Vec<BatchRpcResponse>), EvmFeedError> {
+    ) -> Result<Vec<BatchRpcResponse>, EvmFeedError> {
         let queries = expected.queries(BlockTag::Number(block_number));
         let responses = retry_on_state_lag(&self.profile.state_lag_backoff_ms, || async {
             self.transport.batch_state_queries(&queries).await
@@ -127,7 +126,17 @@ impl<T: EvmRpcTransport> WindowStateVerifier<T> {
                 });
             }
         }
-        let outcome = match expected.verify(block_number, &responses) {
+        Ok(responses)
+    }
+
+    /// Commit metrics only after the caller has applied any post-batch finality constraints.
+    pub(crate) fn evaluate<E: ExpectedOnchainState + ?Sized>(
+        &self,
+        block_number: u64,
+        expected: &E,
+        responses: &[BatchRpcResponse],
+    ) -> StateCheckOutcome {
+        match expected.verify(block_number, responses) {
             Ok(()) => {
                 self.metrics.record_verified_block(block_number);
                 StateCheckOutcome::Verified {
@@ -143,8 +152,7 @@ impl<T: EvmRpcTransport> WindowStateVerifier<T> {
                     reason,
                 }
             }
-        };
-        Ok((outcome, responses))
+        }
     }
 }
 
