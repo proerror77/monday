@@ -224,12 +224,15 @@ impl ClmmPoolState {
             return Err(ClmmError::InvalidTick);
         }
         let canonical = get_tick_at_sqrt_ratio(price)?;
-        // A leftward crossing records the tick immediately below the exact boundary.
-        if tick != canonical
-            && !(tick + 1 == canonical
-                && canonical % self.spec.spacing() == 0
-                && get_sqrt_ratio_at_tick(canonical)? == price)
-        {
+        let boundary =
+            canonical % self.spec.spacing() == 0 && get_sqrt_ratio_at_tick(canonical)? == price;
+        // At an initialized price, the direction fixes which side owns liquidity.
+        if boundary && price != self.sqrt_price_x96 && self.ticks.contains_key(&canonical) {
+            let crossed_tick = canonical - i32::from(price < self.sqrt_price_x96);
+            if tick != crossed_tick {
+                return Err(ClmmError::InvalidTick);
+            }
+        } else if tick != canonical && !(boundary && tick + 1 == canonical) {
             return Err(ClmmError::InvalidTick);
         }
         // The event must conserve all liquidity across the crossed boundaries.
@@ -274,26 +277,40 @@ impl ClmmPoolState {
 
     /// Search at or below the current tick when moving left, strictly above when moving right.
     pub fn next_initialized_tick(&self, tick: i32, down: bool) -> Option<i32> {
-        let compressed = tick.div_euclid(self.spec.spacing());
-        let word = compressed.div_euclid(256);
-        let bit = compressed.rem_euclid(256) as usize;
-        let mask = U256::MAX >> (255 - bit);
-        let here = self.words.get(&word).copied().unwrap_or_default();
-        let nearby = here & if down { mask } else { !mask };
-        let (w, bits) = if !nearby.is_zero() {
-            (word, nearby)
-        } else if down {
-            let (&w, &bits) = self.words.range(..word).next_back()?;
-            (w, bits)
+        if down {
+            self.ticks.range(..=tick).next_back().map(|(&t, _)| t)
         } else {
-            let (&w, &bits) = self.words.range(word + 1..).next()?;
-            (w, bits)
+            use std::ops::Bound::{Excluded, Unbounded};
+            self.ticks
+                .range((Excluded(tick), Unbounded))
+                .next()
+                .map(|(&t, _)| t)
+        }
+    }
+
+    /// Return the closest initialized tick or the far edge of this bitmap word.
+    /// Rightward searches start at the next compressed tick, including bit zero.
+    pub(crate) fn next_initialized_tick_within_one_word(
+        &self,
+        tick: i32,
+        down: bool,
+    ) -> (i32, bool) {
+        let spacing = self.spec.spacing();
+        let start = tick.div_euclid(spacing) + i32::from(!down);
+        let word = start.div_euclid(256);
+        let bit = start.rem_euclid(256) as usize;
+        let mask = if down {
+            U256::MAX >> (255 - bit)
+        } else {
+            U256::MAX << bit
         };
+        let bits = self.words.get(&word).copied().unwrap_or_default() & mask;
+        let initialized = !bits.is_zero();
         let offset = if down {
-            255 - bits.leading_zeros()
+            255usize.saturating_sub(bits.leading_zeros())
         } else {
-            bits.trailing_zeros()
+            bits.trailing_zeros().min(255)
         };
-        Some((w * 256 + offset as i32) * self.spec.spacing())
+        ((word * 256 + offset as i32) * spacing, initialized)
     }
 }

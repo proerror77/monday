@@ -12,7 +12,7 @@ use rust_decimal::Decimal;
 #[derive(Debug, Clone, Copy)]
 pub struct Depth {
     pub levels: usize,
-    /// Optional exact-input cap per step, in raw base units for bids and quote units for asks.
+    /// Optional exact-input cap per level, in raw base units for bids and quote units for asks.
     pub bid_input: Option<U256>,
     pub ask_input: Option<U256>,
 }
@@ -88,7 +88,7 @@ pub fn mid_price(pool: &ClmmPoolState) -> Result<Price, ClmmError> {
 }
 
 pub fn project_l2_book(pool: &ClmmPoolState, depth: Depth) -> Result<ProjectedBook, ClmmError> {
-    if pool.active_liquidity == 0 || depth.levels == 0 {
+    if pool.ticks.is_empty() || depth.levels == 0 {
         return Ok(ProjectedBook::default());
     }
     let mid = mid_price(pool)?;
@@ -119,27 +119,35 @@ fn walk(
     let mut previous = mid;
     let mut totals = RawTotals::default();
     let mut result = Vec::new();
-    while result.len() < levels {
-        let Some(boundary) = pool.next_initialized_tick(tick, down) else {
-            break;
-        };
+    let limit = cap.unwrap_or(U256::MAX);
+    let (mut gross, mut output) = (U256::ZERO, U256::ZERO);
+    while result.len() < levels && pool.next_initialized_tick(tick, down).is_some() {
+        let (boundary, initialized) = pool.next_initialized_tick_within_one_word(tick, down);
         let target = get_sqrt_ratio_at_tick(boundary)?;
-        let step = compute_swap_step(
-            price,
-            target,
-            liquidity,
-            cap.unwrap_or(U256::MAX),
-            pool.swap_fee(down),
-        )?;
-        if !step.amount_out.is_zero() {
-            let gross = step
-                .amount_in
-                .checked_add(step.fee_amount)
-                .ok_or(ClmmError::Arithmetic)?;
+        let step = compute_swap_step(price, target, liquidity, limit - gross, pool.swap_fee(down))?;
+        gross = gross
+            .checked_add(step.amount_in)
+            .and_then(|v| v.checked_add(step.fee_amount))
+            .filter(|v| *v <= limit)
+            .ok_or(ClmmError::Arithmetic)?;
+        output = output
+            .checked_add(step.amount_out)
+            .ok_or(ClmmError::Arithmetic)?;
+        price = step.sqrt_price_next;
+        if price == target {
+            tick = boundary - i32::from(down);
+            if initialized {
+                liquidity = pool.ticks[&boundary].cross(liquidity, down)?;
+            } else if gross < limit {
+                // Round each word separately, but keep one budget and L2 level.
+                continue;
+            }
+        }
+        if !output.is_zero() {
             let (base, quote) = if bid {
-                (gross, step.amount_out)
+                (gross, output)
             } else {
-                (step.amount_out, gross)
+                (output, gross)
             };
             let n = U512::from(quote)
                 .checked_mul(base_unit)
@@ -162,13 +170,9 @@ fn walk(
                 .quote
                 .checked_add(quote)
                 .ok_or(ClmmError::Arithmetic)?;
-        } else if liquidity != 0 && target != price {
+            (gross, output) = (U256::ZERO, U256::ZERO);
+        } else if gross == limit || price != target {
             break;
-        }
-        price = step.sqrt_price_next;
-        if price == target {
-            liquidity = pool.ticks[&boundary].cross(liquidity, down)?;
-            tick = if down { boundary - 1 } else { boundary };
         }
     }
     Ok((result, totals))
@@ -193,8 +197,11 @@ impl ProjectedBook {
                 let lots = precision
                     .quantize_qty(level.quantity.0, RoundingMode::Floor)
                     .map_err(|_| ClmmError::Precision)?;
-                if price <= TickPrice::ZERO || !lots.is_positive() {
+                if price <= TickPrice::ZERO || level.quantity.0 <= Decimal::ZERO {
                     return Err(ClmmError::Precision);
+                }
+                if lots == LotQty::ZERO {
+                    continue;
                 }
                 if let Some((_, qty)) = result.last_mut().filter(|(tick, _)| *tick == price) {
                     *qty = qty.checked_add(lots).ok_or(ClmmError::Arithmetic)?;

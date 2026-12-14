@@ -139,10 +139,19 @@ pub fn compute_swap_step(
         target
     } else if down {
         let scaled = U256::from(l) << 96usize;
-        let denom = U512::from(scaled)
-            .checked_add(available.widening_mul(current))
-            .ok_or(Arithmetic)?;
-        quotient(scaled.widening_mul(current), denom, true)?
+        // SqrtPriceMath switches formulas on either uint256 overflow. The
+        // intermediate floor in the fallback is part of the on-chain result.
+        match available
+            .checked_mul(current)
+            .and_then(|product| scaled.checked_add(product))
+        {
+            Some(denom) => mul_div_rounding_up(scaled, current, denom)?,
+            None => scaled.div_ceil(
+                (scaled / current)
+                    .checked_add(available)
+                    .ok_or(Arithmetic)?,
+            ),
+        }
     } else {
         current
             .checked_add(mul_div(available, Q96, U256::from(l))?)

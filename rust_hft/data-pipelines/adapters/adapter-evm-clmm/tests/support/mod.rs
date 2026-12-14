@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-use adapter_evm_clmm::{
+use super::{
     abi::{v3, v4},
     Startup,
 };
@@ -84,6 +84,10 @@ pub enum Fault {
     Bloom,
     Hash,
     Malformed,
+    Parent,
+    CatchupBloom,
+    CatchupLiquidity,
+    PostBatchHash,
 }
 #[derive(Default)]
 pub struct Control {
@@ -91,6 +95,10 @@ pub struct Control {
     pub calls: usize,
     pub batches: usize,
     pub finalized: u64,
+    pub finality_reads: std::collections::VecDeque<(u64, B256)>,
+    pub latest_reads: std::collections::VecDeque<u64>,
+    pub latest: Option<u64>,
+    pub window_heights: Vec<u64>,
 }
 
 fn logs(spec: PoolSpec, height: u64, fault: Fault) -> Vec<EvmLog> {
@@ -140,7 +148,7 @@ fn logs(spec: PoolSpec, height: u64, fault: Fault) -> Vec<EvmLog> {
                         amount0: I256::MINUS_ONE,
                         amount1: I256::ONE,
                         sqrtPriceX96: price(1),
-                        liquidity: L,
+                        liquidity: L + u128::from(matches!(fault, Fault::CatchupLiquidity)),
                         tick: tick(1),
                     }
                     .encode_log_data(),
@@ -186,7 +194,7 @@ fn logs(spec: PoolSpec, height: u64, fault: Fault) -> Vec<EvmLog> {
                         amount0: 1,
                         amount1: -1,
                         sqrtPriceX96: price(1),
-                        liquidity: L,
+                        liquidity: L + u128::from(matches!(fault, Fault::CatchupLiquidity)),
                         tick: tick(1),
                         fee: U24::from(500),
                     }
@@ -218,7 +226,7 @@ fn logs(spec: PoolSpec, height: u64, fault: Fault) -> Vec<EvmLog> {
         })
         .collect()
 }
-fn hash(h: u64) -> B256 {
+pub fn hash(h: u64) -> B256 {
     B256::repeat_byte(h as u8)
 }
 pub fn header(spec: PoolSpec, h: u64, fault: Fault) -> EvmBlockHeader {
@@ -275,7 +283,8 @@ fn batch(spec: PoolSpec, rows: &[Value], control: &mut Control) -> Value {
             pairs[i].2 = 19u32.abi_encode();
         }
     } else {
-        let t = i32::from(tag == "0x65");
+        control.window_heights.push(parse_hex_u64(tag).unwrap());
+        let t = i32::from(tag != "0x64");
         let px = price(t + i32::from(matches!(fault, Fault::Price)));
         let index = tick(t + i32::from(matches!(fault, Fault::Tick)));
         let active = L + u128::from(matches!(fault, Fault::Active));
@@ -365,7 +374,7 @@ fn answer(spec: PoolSpec, r: &Value, c: &mut Control) -> Value {
         "eth_chainId" => json!(format_hex_u64(
             spec.chain_id() + u64::from(matches!(fault, Fault::Chain))
         )),
-        "eth_blockNumber" => json!("0x65"),
+        "eth_blockNumber" => json!(format_hex_u64(c.latest.unwrap_or(c.finalized))),
         "eth_getCode" => {
             if matches!(fault, Fault::Code) {
                 json!("0x")
@@ -375,25 +384,43 @@ fn answer(spec: PoolSpec, r: &Value, c: &mut Control) -> Value {
         }
         "eth_getBlockByNumber" => {
             let tag = r["params"][0].as_str().unwrap();
-            let h = if tag == "finalized" {
-                c.finalized
-            } else {
-                parse_hex_u64(tag).unwrap()
+            let (h, mut hash) = match tag {
+                "finalized" => c
+                    .finality_reads
+                    .pop_front()
+                    .unwrap_or((c.finalized, hash(c.finalized))),
+                "latest" => {
+                    let h = c
+                        .latest_reads
+                        .pop_front()
+                        .or(c.latest)
+                        .unwrap_or(c.finalized);
+                    (h, hash(h))
+                }
+                _ => {
+                    let h = parse_hex_u64(tag).unwrap();
+                    (h, hash(h))
+                }
             };
-            let b = header(spec, h, fault);
-            let hash = if matches!(fault, Fault::Hash) {
-                B256::ZERO
-            } else {
-                b.hash
-            };
+            let mut b = header(spec, h, fault);
+            if matches!(fault, Fault::Parent) && h == 101 {
+                b.parent_hash = B256::ZERO;
+            }
+            if matches!(fault, Fault::Hash)
+                || (matches!(fault, Fault::PostBatchHash) && c.window_heights.last() == Some(&h))
+            {
+                hash = B256::ZERO;
+            }
             json!({"number":format_hex_u64(h),"hash":hash,"parentHash":b.parent_hash,"timestamp":"0x1","transactions":b.transactions,"logsBloom":b.logs_bloom})
         }
         "eth_getBlockReceipts" => {
-            let h = (100..=102)
+            let h = (100..=105)
                 .find(|i| r["params"][0] == json!(hash(*i)))
                 .unwrap();
             let events = logs(spec, h, fault);
-            let bloom = if matches!(fault, Fault::Bloom) {
+            let bloom = if matches!(fault, Fault::Bloom)
+                || (h == 101 && matches!(fault, Fault::CatchupBloom))
+            {
                 Default::default()
             } else {
                 compute_logs_bloom(&events)

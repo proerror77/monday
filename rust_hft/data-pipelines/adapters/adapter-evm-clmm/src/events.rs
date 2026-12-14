@@ -7,6 +7,7 @@ use alloy_primitives::{aliases::I24, U256};
 use alloy_sol_types::SolEvent;
 use hft_clmm_book::{ClmmError, ClmmPoolState, PoolSpec, PoolUpdate};
 use hft_evm_chain_feed::{EvmLog, EvmTransactionReceipt};
+use std::cmp::Ordering;
 
 fn event<E: SolEvent>(log: &EvmLog) -> Result<E, Error> {
     let value = E::decode_raw_log_validate(log.topics.iter().copied(), &log.data)
@@ -113,7 +114,23 @@ fn apply(spec: PoolSpec, pool: &mut Option<ClmmPoolState>, log: &EvmLog) -> Resu
                 v4::Swap::SIGNATURE_HASH => {
                     let e = event::<v4::Swap>(log)?;
                     let state = pool.as_ref().ok_or(Error::Invalid("missing initialize"))?;
-                    if e.fee.to::<u32>() != state.swap_fee(e.amount0 < 0) {
+                    // v4 reports the caller's balance delta. Either nonzero
+                    // token identifies direction, even when the other rounds to zero.
+                    let direction = match (e.amount0, e.amount1) {
+                        (0, 0) => U256::from(e.sqrtPriceX96).cmp(&state.sqrt_price_x96()),
+                        (a, b) if a <= 0 && b >= 0 => Ordering::Less,
+                        (a, b) if a >= 0 && b <= 0 => Ordering::Greater,
+                        _ => return Err(Error::Invalid("inconsistent swap amounts")),
+                    };
+                    let fee = e.fee.to::<u32>();
+                    let valid = match direction {
+                        Ordering::Less => fee == state.swap_fee(true),
+                        Ordering::Greater => fee == state.swap_fee(false),
+                        Ordering::Equal => {
+                            fee == state.swap_fee(true) || fee == state.swap_fee(false)
+                        }
+                    };
+                    if !valid {
                         return Err(Error::Invalid("swap fee mismatch"));
                     }
                     PoolUpdate::Swap {
@@ -171,4 +188,75 @@ pub(super) fn replay(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::support::config;
+    use alloy_primitives::{
+        aliases::{U160, U24},
+        Address, B256,
+    };
+    use hft_clmm_book::{get_sqrt_ratio_at_tick, Q96};
+
+    #[test]
+    fn v4_zero_amount_swaps_use_price_direction_or_either_fee_at_rest() {
+        let spec = config(true, 1).spec;
+        let PoolSpec::V4 { key, .. } = spec else {
+            unreachable!()
+        };
+        let mut initial = ClmmPoolState::initialized_at(spec, Q96, 0, 100, 0).unwrap();
+        initial
+            .apply_log(100, 1, PoolUpdate::ProtocolFee(1000 | (500 << 12)))
+            .unwrap();
+        let left = initial.swap_fee(true);
+        let right = initial.swap_fee(false);
+        assert_ne!(left, right);
+        for (tick, amount0, amount1, fee, accepted) in [
+            (-1, 0, 0, left, true),
+            (-1, 0, 0, right, false),
+            (1, 0, 0, right, true),
+            (1, 0, 0, left, false),
+            (0, 0, 0, left, true),
+            (0, 0, 0, right, true),
+            (0, 0, 0, 0, false),
+            (0, 0, 1, left, true),
+            (0, 0, 1, right, false),
+            (0, 0, -1, right, true),
+            (0, -1, 0, left, true),
+        ] {
+            let e = v4::Swap {
+                id: key.pool_id().unwrap(),
+                sender: Address::repeat_byte(1),
+                amount0,
+                amount1,
+                sqrtPriceX96: U160::from(get_sqrt_ratio_at_tick(tick).unwrap()),
+                tick: I24::try_from(tick).unwrap(),
+                liquidity: 0,
+                fee: U24::from(fee),
+            }
+            .encode_log_data();
+            let log = EvmLog {
+                address: spec.emitter(),
+                topics: e.topics().to_vec(),
+                data: e.data,
+                block_number: 101,
+                block_hash: B256::ZERO,
+                transaction_hash: B256::ZERO,
+                transaction_index: 0,
+                log_index: 0,
+                removed: false,
+            };
+            let mut pool = Some(initial.clone());
+            let result = apply(spec, &mut pool, &log);
+            if accepted {
+                result.unwrap();
+                assert_eq!(pool.unwrap().current_tick(), tick);
+            } else {
+                assert!(matches!(result, Err(Error::Invalid("swap fee mismatch"))));
+                assert_eq!(pool.as_ref(), Some(&initial));
+            }
+        }
+    }
 }

@@ -11,21 +11,23 @@ use hft_governance_contracts::cold_telemetry::{
 use ports::{MarketSnapshot, ProviderBookIdentity};
 use std::sync::Arc;
 
-struct Discard;
-impl BackfillCommitSink for Discard {
-    fn promote(&self, _: BackfillBatch) -> Result<(), EvmFeedError> {
-        Ok(())
-    }
+mod recovery;
+
+type BlockId = (u64, B256);
+
+struct ReplayState<T: EvmRpcTransport> {
+    processor: SpeculativeHeadProcessor<T>,
+    pool: Option<ClmmPoolState>,
+    tip: Option<BlockId>,
+    finalized: Option<BlockId>,
 }
 
 pub struct ClmmMonitor<T: EvmRpcTransport> {
     rpc: Arc<T>,
     config: Startup,
     profile: ChainFinalityProfile,
-    processor: SpeculativeHeadProcessor<T>,
     metrics: Arc<OnchainFeedMetricsAtomic>,
-    state: Option<ClmmPoolState>,
-    tip: Option<(u64, B256)>,
+    live: ReplayState<T>,
     latched: bool,
 }
 
@@ -42,10 +44,8 @@ impl<T: EvmRpcTransport> ClmmMonitor<T> {
             rpc,
             config,
             profile,
-            processor,
             metrics,
-            state: None,
-            tip: None,
+            live: ReplayState::new(processor),
             latched: false,
         })
     }
@@ -54,7 +54,7 @@ impl<T: EvmRpcTransport> ClmmMonitor<T> {
         if self.latched {
             None
         } else {
-            self.state.as_ref()
+            self.live.pool.as_ref()
         }
     }
 
@@ -79,7 +79,7 @@ impl<T: EvmRpcTransport> ClmmMonitor<T> {
 
     pub fn snapshot(&self, depth: Depth, now: Timestamp) -> Result<MarketSnapshot, Error> {
         let pool = self.state().ok_or(Error::Invalid("resync required"))?;
-        let (sequence, hash) = self.tip.ok_or(Error::Invalid("no verified tip"))?;
+        let (sequence, hash) = self.live.tip.ok_or(Error::Invalid("no verified tip"))?;
         let book = project_l2_book(pool, depth)?;
         let key = &self.config.instrument;
         let spec = self.config.spec;
@@ -112,7 +112,7 @@ impl<T: EvmRpcTransport> ClmmMonitor<T> {
             Error::Fault(f) => f.clone(),
             _ => OnchainFeedFault::WindowStateDrift {
                 chain_id: self.profile.chain_id,
-                block_number: self.tip.map_or(0, |t| t.0),
+                block_number: self.live.tip.map_or(0, |t| t.0),
                 reason: error.to_string(),
             },
         };
@@ -120,7 +120,7 @@ impl<T: EvmRpcTransport> ClmmMonitor<T> {
     }
 
     /// Replay all verified receipts from the configured initialization block. Never accept
-    /// caller-supplied tick maps as recovery evidence. Publish only after a finalized check.
+    /// caller-supplied tick maps as recovery evidence. Verify the caught-up tip before publication.
     pub async fn resync(&mut self, engine: &mut Engine, now: Timestamp) -> Result<(), Error> {
         if let Err(error) = self.rebuild().await {
             self.trip(engine, now, &error);
@@ -134,59 +134,6 @@ impl<T: EvmRpcTransport> ClmmMonitor<T> {
         Ok(())
     }
 
-    async fn rebuild(&mut self) -> Result<(), Error> {
-        if self.rpc.eth_chain_id().await? != self.profile.chain_id {
-            return Err(Error::Invalid("wrong recovery chain"));
-        }
-        let finalized = self
-            .rpc
-            .eth_get_block_by_number(BlockTag::Finalized)
-            .await?
-            .ok_or(Error::Invalid("missing finalized header"))?;
-        if self.tip.is_some_and(|(n, _)| n > finalized.number) {
-            return Err(Error::Invalid("finality behind local tip"));
-        }
-        let backfill = BlockBackfillCoordinator::new(self.profile.clone(), self.rpc.clone(), 64)?;
-        let mut staged = None;
-        let mut tip = None;
-        backfill
-            .backfill_range(
-                self.config.initialize_block,
-                finalized.number,
-                None,
-                &Discard,
-                |blocks| {
-                    for block in blocks {
-                        if block.header.transactions.is_none() {
-                            return Err("missing transaction list".into());
-                        }
-                        replay(self.config.spec, &mut staged, &block.receipts)
-                            .map_err(|e| e.to_string())?;
-                        if staged.is_none() {
-                            return Err("missing initialization at configured height".into());
-                        }
-                        tip = Some((block.header.number, block.header.hash));
-                    }
-                    Ok(())
-                },
-            )
-            .await?;
-        let anchor = (finalized.number, finalized.hash);
-        if tip != Some(anchor) {
-            return Err(Error::Invalid("finalized history changed"));
-        }
-        let pool = staged.ok_or(Error::Invalid("uninitialized pool"))?;
-        self.verify(&pool, anchor).await?;
-        self.processor = SpeculativeHeadProcessor::new(
-            self.profile.clone(),
-            self.rpc.clone(),
-            self.metrics.clone(),
-        )?;
-        self.state = Some(pool);
-        self.tip = tip;
-        Ok(())
-    }
-
     pub async fn process_head(
         &mut self,
         header: EvmBlockHeader,
@@ -196,15 +143,82 @@ impl<T: EvmRpcTransport> ClmmMonitor<T> {
         if self.state().is_none() {
             return Err(Error::Invalid("resync required"));
         }
-        if let Err(error) = self.advance(header).await {
+        if let Err(error) = self.live.advance(self.config.spec, header).await {
             self.trip(engine, now, &error);
             return Err(error);
         }
         Ok(())
     }
 
-    async fn advance(&mut self, header: EvmBlockHeader) -> Result<(), Error> {
-        let (number, hash) = self.tip.ok_or(Error::Invalid("missing anchor"))?;
+    pub async fn check_window(&mut self, engine: &mut Engine, now: Timestamp) -> Result<(), Error> {
+        let pool = self.state().ok_or(Error::Invalid("resync required"))?;
+        let tip = self.live.tip.ok_or(Error::Invalid("missing anchor"))?;
+        if let Err(error) = self.verify(pool, tip).await {
+            self.trip(engine, now, &error);
+            return Err(error);
+        }
+        self.metrics.record_verified_block(tip.0);
+        Ok(())
+    }
+
+    async fn verify(&self, pool: &ClmmPoolState, (number, hash): (u64, B256)) -> Result<(), Error> {
+        let expected = ClmmExpectedState::new(pool, number)?;
+        let block = BlockTag::Number(number);
+        let queries = expected.queries(block);
+        self.check_hash((number, hash)).await?;
+        let responses = retry_on_state_lag(&self.profile.state_lag_backoff_ms, || {
+            self.rpc.batch_state_queries(&queries)
+        })
+        .await?;
+        self.check_hash((number, hash)).await?;
+        if let Err(reason) = expected.verify(number, &responses) {
+            self.metrics.record_window_drift();
+            return Err(Error::Drift(reason));
+        }
+        Ok(())
+    }
+
+    async fn check_hash(&self, (number, hash): BlockId) -> Result<(), Error> {
+        let header = self
+            .rpc
+            .eth_get_block_by_number(BlockTag::Number(number))
+            .await?;
+        if !header.is_some_and(|h| h.number == number && h.hash == hash) {
+            self.metrics.record_reorg_resync();
+            return Err(Error::Invalid("window hash changed"));
+        }
+        Ok(())
+    }
+}
+
+impl<T: EvmRpcTransport> ReplayState<T> {
+    fn new(processor: SpeculativeHeadProcessor<T>) -> Self {
+        Self {
+            processor,
+            pool: None,
+            tip: None,
+            finalized: None,
+        }
+    }
+
+    fn apply_block(
+        &mut self,
+        spec: PoolSpec,
+        header: &EvmBlockHeader,
+        receipts: &[EvmTransactionReceipt],
+    ) -> Result<(), Error> {
+        // An invalid live block stays behind the fault latch until a full replay.
+        replay(spec, &mut self.pool, receipts)?;
+        if self.pool.is_none() {
+            return Err(Error::Invalid(
+                "missing initialization at configured height",
+            ));
+        }
+        self.tip = Some((header.number, header.hash));
+        Ok(())
+    }
+
+    async fn advance(&mut self, spec: PoolSpec, header: EvmBlockHeader) -> Result<(), Error> {
         let events = self.processor.process_new_head(header).await?;
         for event in events {
             if let Some(f) = OnchainFeedFault::from_feed_event(&event) {
@@ -214,55 +228,27 @@ impl<T: EvmRpcTransport> ClmmMonitor<T> {
                 ChainFeedEvent::SpeculativeBlock {
                     header, receipts, ..
                 } => {
-                    if Some(header.number) != number.checked_add(1) || header.parent_hash != hash {
-                        self.metrics.record_reorg_resync();
-                        return Err(Error::Fault(OnchainFeedFault::ReorgResyncRequired {
-                            chain_id: self.profile.chain_id,
-                            common_ancestor_block: None,
-                            old_tip_hash: hash,
-                            new_tip_hash: header.hash,
-                        }));
+                    if let Some((number, hash)) = self.tip {
+                        if Some(header.number) != number.checked_add(1)
+                            || header.parent_hash != hash
+                        {
+                            self.processor.metrics().record_reorg_resync();
+                            return Err(Error::Fault(OnchainFeedFault::ReorgResyncRequired {
+                                chain_id: self.processor.profile().chain_id,
+                                common_ancestor_block: None,
+                                old_tip_hash: hash,
+                                new_tip_hash: header.hash,
+                            }));
+                        }
                     }
-                    // On any error the latch discards this state until a full replay.
-                    let mut staged = self.state.take();
-                    replay(self.config.spec, &mut staged, &receipts)?;
-                    self.state = staged;
-                    self.tip = Some((header.number, header.hash));
+                    self.apply_block(spec, &header, &receipts)?;
                 }
                 _ => return Err(Error::Invalid("unexpected feed event")),
             }
         }
         Ok(())
     }
-
-    pub async fn check_window(&mut self, engine: &mut Engine, now: Timestamp) -> Result<(), Error> {
-        let pool = self.state().ok_or(Error::Invalid("resync required"))?;
-        let tip = self.tip.ok_or(Error::Invalid("missing anchor"))?;
-        if let Err(error) = self.verify(pool, tip).await {
-            self.trip(engine, now, &error);
-            return Err(error);
-        }
-        Ok(())
-    }
-
-    async fn verify(&self, pool: &ClmmPoolState, (number, hash): (u64, B256)) -> Result<(), Error> {
-        let expected = ClmmExpectedState::new(pool, number)?;
-        let block = BlockTag::Number(number);
-        let queries = expected.queries(block);
-        let responses = retry_on_state_lag(&self.profile.state_lag_backoff_ms, || {
-            self.rpc.batch_state_queries(&queries)
-        })
-        .await?;
-        let header = self.rpc.eth_get_block_by_number(block).await?;
-        if !header.is_some_and(|h| h.number == number && h.hash == hash) {
-            self.metrics.record_reorg_resync();
-            return Err(Error::Invalid("window hash changed"));
-        }
-        if let Err(reason) = expected.verify(number, &responses) {
-            self.metrics.record_window_drift();
-            return Err(Error::Drift(reason));
-        }
-        self.metrics.record_verified_block(number);
-        Ok(())
-    }
 }
+
+#[cfg(test)]
+mod tests;

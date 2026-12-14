@@ -5,6 +5,9 @@
 pub mod abi;
 mod events;
 mod monitor;
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+pub mod support;
 mod window;
 use abi::{v3, v4};
 use alloy_primitives::{

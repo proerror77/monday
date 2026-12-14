@@ -302,3 +302,151 @@ fn overflow_at_second_boundary_does_not_commit_the_first() {
     assert_eq!(p.apply_mint(-200, 100, 2), Err(ClmmError::Liquidity));
     assert_eq!(p, saved);
 }
+
+#[test]
+fn word_rounding_precedes_level_aggregation() {
+    for (liquidity, fee, expected) in [(1_000, 3_000, (28, 35)), (1_000_000, 500, (29_551, 30_471))]
+    {
+        let PoolSpec::V3(mut s) = spec(false) else {
+            unreachable!()
+        };
+        s.tick_spacing = 1;
+        s.fee_pips = fee;
+        let mut pool = ClmmPoolState::new(PoolSpec::V3(s), Q96, 0).unwrap();
+        pool.apply_mint(-600, 600, liquidity).unwrap();
+        let b = project_l2_book(&pool, Depth::levels(1)).unwrap();
+        assert_eq!(b.asks.len(), 1);
+        assert_eq!(
+            b.ask_totals,
+            RawTotals {
+                base: U256::from(expected.0),
+                quote: U256::from(expected.1)
+            }
+        );
+        for (ticks, totals) in [
+            ([255, 511, 600], b.ask_totals),
+            ([-256, -512, -600], b.bid_totals),
+        ] {
+            let mut price = Q96;
+            let mut sums = [U256::ZERO; 3];
+            for (i, t) in ticks.into_iter().enumerate() {
+                let target = get_sqrt_ratio_at_tick(t).unwrap();
+                let step = compute_swap_step(price, target, liquidity, U256::MAX, fee).unwrap();
+                if fee == 3_000 && t > 0 {
+                    let (out, gross) = [(12, 14), (12, 15), (4, 6)][i];
+                    assert_eq!(
+                        (step.amount_out, step.amount_in + step.fee_amount),
+                        (U256::from(out), U256::from(gross))
+                    );
+                }
+                sums[0] += step.amount_in;
+                sums[1] += step.amount_out;
+                sums[2] += step.fee_amount;
+                price = target;
+            }
+            if fee == 500 && ticks[0] > 0 {
+                assert_eq!(sums, [30_454, 29_551, 17].map(U256::from));
+            }
+            let (gross, out) = if ticks[0] > 0 {
+                (totals.quote, totals.base)
+            } else {
+                (totals.base, totals.quote)
+            };
+            assert_eq!((gross, out), (sums[0] + sums[2], sums[1]));
+        }
+        if fee == 500 {
+            let capped = project_l2_book(
+                &pool,
+                Depth {
+                    ask_input: Some(U256::from(20_000)),
+                    ..Depth::levels(1)
+                },
+            )
+            .unwrap();
+            assert_eq!(capped.ask_totals.quote, U256::from(20_000));
+        }
+    }
+}
+
+#[test]
+fn zero_liquidity_gap_has_reachable_depth_on_both_sides() {
+    let mut p = ClmmPoolState::new(spec(false), Q96, 0).unwrap();
+    assert_eq!(
+        project_l2_book(&p, Depth::levels(1)).unwrap(),
+        ProjectedBook::default()
+    );
+    p.apply_mint(30, 50, 10u128.pow(20)).unwrap();
+    let one = project_l2_book(&p, Depth::levels(1)).unwrap();
+    assert!(one.bids.is_empty());
+    assert_eq!(one.ask_totals.base, n("99795224325957071"));
+    p.apply_mint(-50, -30, 10u128.pow(20)).unwrap();
+    assert_eq!(p.active_liquidity(), 0);
+    let both = project_l2_book(&p, Depth::levels(2)).unwrap();
+    assert_eq!((both.bids.len(), both.asks.len()), (1, 1));
+    assert_eq!(both.bid_totals.quote, n("99795224325957071"));
+    assert_eq!(both.ask_totals, one.ask_totals);
+}
+
+#[test]
+fn initialized_boundary_requires_directional_tick_and_liquidity() {
+    let mut p = ClmmPoolState::new(spec(false), Q96, 0).unwrap();
+    p.apply_mint(-20, 20, 100).unwrap();
+    p.apply_mint(-10, 10, 70).unwrap();
+    for (boundary, wrong, correct) in [(10, 9, 10), (-10, -10, -11)] {
+        let price = get_sqrt_ratio_at_tick(boundary).unwrap();
+        let before = p.clone();
+        assert_eq!(p.apply_swap(price, 170, wrong), Err(ClmmError::InvalidTick));
+        assert_eq!(p.apply_swap(price, 170, correct), Err(ClmmError::Liquidity));
+        assert_eq!(p, before);
+        p.apply_swap(price, 100, correct).unwrap();
+        p.apply_swap(get_sqrt_ratio_at_tick(30).unwrap(), 0, 30)
+            .unwrap();
+    }
+}
+
+#[test]
+fn tick_lot_omits_only_positive_sub_lot_dust() {
+    use hft_core::tick_lot::{Decimal, DecimalStep, InstrumentPrecision, LotQty, TickPrice};
+    let mut grid = InstrumentPrecision::new(
+        DecimalStep::new(1, 2).unwrap(),
+        DecimalStep::new(1, 1).unwrap(),
+        LotQty::ZERO,
+        None,
+        Decimal::ZERO,
+        None,
+    )
+    .unwrap();
+    let mut b = ProjectedBook::default();
+    for (price, qty) in [("1.021", "1.39"), ("1.019", "1.29"), ("1.01", "0.09")] {
+        b.bids.push(ports::BookLevel {
+            price: Price::from_str(price).unwrap(),
+            quantity: Quantity::from_str(qty).unwrap(),
+        });
+    }
+    assert_eq!(
+        b.tick_lot(&grid).unwrap().bids,
+        [(TickPrice(102), LotQty(13)), (TickPrice(101), LotQty(12))]
+    );
+    grid.tick_size = DecimalStep::new(5, 2).unwrap();
+    assert_eq!(
+        b.tick_lot(&grid).unwrap().bids,
+        [(TickPrice(20), LotQty(25))]
+    );
+    b.bids[2].price = Price(Decimal::ZERO);
+    assert_eq!(b.tick_lot(&grid), Err(ClmmError::Precision));
+    assert!(DecimalStep::new(0, 1).is_err());
+    assert!(DecimalStep::new(-1, 1).is_err());
+}
+
+#[test]
+fn amount0_overflow_uses_evm_intermediate_floor() {
+    let step = compute_swap_step(
+        MAX_SQRT_RATIO - U256::ONE,
+        Q96,
+        10u128.pow(31),
+        U256::ONE << 97usize,
+        0,
+    )
+    .unwrap();
+    assert_eq!(step.sqrt_price_next, n("4999999999999999982893662875042"));
+}

@@ -215,10 +215,15 @@ async fn reorg_and_replaced_window_hash_block_publication() {
 
 #[tokio::test]
 async fn drift_dispatches_protective_cancel_to_offline_engine_queue() {
-    use engine::{execution_worker::ControlCommand, AccountLedger, LedgerAction};
+    use engine::{
+        create_execution_queues,
+        execution_worker::{ControlCommand, ExecutionWorkerBuilder},
+        AccountLedger, ExecutionQueueConfig, LedgerAction,
+    };
     use hft_core::{
         tick_lot::Decimal, AccountId, OrderId, OrderType, Price, Quantity, Side, TimeInForce,
     };
+    use ports::ExecutionEvent;
     use ports::{OrderIntent, OrderIntentEnvelope, OrderIntentLifecycle};
     let c = config(false, 1);
     let (rpc, ctl) = mock(c.spec).await;
@@ -254,6 +259,16 @@ async fn drift_dispatches_protective_cancel_to_offline_engine_queue() {
         price_reference: None,
         source_book_identity: None,
     };
+    // Exercise the engine's own control path. Observe its bounded report ring
+    // with no execution clients, so no order can leave this test.
+    let (mut reports, queues) = create_execution_queues(ExecutionQueueConfig {
+        intent_queue_capacity: 64,
+        event_queue_capacity: 64,
+        ..Default::default()
+    });
+    let mut probe = envelope.clone();
+    probe.client_order_id = "paused-probe".into();
+    reports.send_envelope(probe).unwrap();
     let mut ledger = AccountLedger::with_cash_balance(Decimal::from(100));
     ledger
         .apply(LedgerAction::SubmitOrder {
@@ -277,25 +292,124 @@ async fn drift_dispatches_protective_cancel_to_offline_engine_queue() {
         })
         .unwrap();
     e.set_account_ledger(ledger);
-    let (sender, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    e.set_execution_control_sender(sender);
-    assert!(matches!(
-        rx.try_recv().unwrap(),
-        ControlCommand::SetIntake { enabled: false, .. }
-    ));
+    let (worker, sender) = ExecutionWorkerBuilder::new(Default::default(), queues, vec![]).spawn();
+    e.set_execution_control_sender(sender.clone());
     ctl.lock().unwrap().fault = Fault::Net;
     assert!(matches!(
         m.check_window(&mut e, 1_000_002).await,
         Err(Error::Drift(_))
     ));
-    assert!(matches!(
-        rx.try_recv().unwrap(),
-        ControlCommand::CancelOrders { targets,.. } if targets.len()==1 && targets[0].order_id.0=="fixture"
-    ));
+    // A FIFO barrier makes both the intake pause and the scoped cancel observable.
+    let (reply, done) = tokio::sync::oneshot::channel();
+    sender
+        .send(ControlCommand::Reconcile {
+            include_balances: false,
+            include_positions: false,
+            include_recent_fills: false,
+            reply,
+        })
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), done)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut events = Vec::new();
+    reports.receive_events_into(&mut events);
+    worker.abort();
+    assert!(worker.await.unwrap_err().is_cancelled());
+    assert!(
+        matches!(events.as_slice(), [
+        ExecutionEvent::OrderReject { order_id: probe_id, reason, .. },
+        ExecutionEvent::CancelRejected { order_id, .. }
+    ] if probe_id.0 == "paused-probe" && reason.contains("intake disabled by control")
+        && order_id.0 == "fixture"),
+        "{events:?}"
+    );
     assert_eq!(
         e.telemetry().snapshot().counters.feed_cancel_all_triggers,
         1
     );
     assert!(m.resync(&mut e, 1_000_003).await.is_err());
     assert!(e.feed_validity().is_external_fault_latched(&instrument()));
+}
+
+#[tokio::test]
+async fn recovery_checks_live_head_then_admits_its_successor() {
+    for v4 in [false, true] {
+        let c = config(v4, 1);
+        let spec = c.spec;
+        let (rpc, ctl) = mock(spec).await;
+        ctl.lock().unwrap().latest = Some(101);
+        let mut m = verify_clmm_pool_startup(rpc, c).await.unwrap();
+        let mut e = engine();
+        m.resync(&mut e, 1_000_000).await.unwrap();
+        assert_eq!(ctl.lock().unwrap().window_heights, [101]);
+        assert_eq!(m.metrics().last_verified_block, 101);
+        assert_eq!(m.state().unwrap().current_tick(), 1);
+        assert_eq!(
+            m.snapshot(Depth::levels(1), 1_000_001).unwrap().sequence,
+            101
+        );
+        m.process_head(header(spec, 102, Fault::None), &mut e, 1_000_002)
+            .await
+            .unwrap();
+        assert_eq!(
+            m.snapshot(Depth::levels(1), 1_000_003).unwrap().sequence,
+            102
+        );
+        assert_eq!(m.metrics().reorg_resync_count, 0);
+        assert!(!e.feed_validity().is_external_fault_latched(&instrument()));
+    }
+}
+
+#[tokio::test]
+async fn failed_catch_up_preserves_latch_and_verified_height() {
+    let c = config(false, 1);
+    let (rpc, ctl) = mock(c.spec).await;
+    let mut m = verify_clmm_pool_startup(rpc, c).await.unwrap();
+    let mut e = engine();
+    m.resync(&mut e, 1_000_000).await.unwrap();
+    for (fault, latest) in [
+        (Fault::Parent, vec![101]),
+        (Fault::CatchupBloom, vec![101]),
+        (Fault::CatchupLiquidity, vec![101]),
+        (Fault::PostBatchHash, vec![101]),
+        (Fault::Price, vec![101]),
+        (Fault::Net, vec![101]),
+        (Fault::Active, vec![101]),
+        (Fault::None, vec![99]),
+        (Fault::None, vec![164]),
+        (Fault::None, vec![101, 100]),
+        (Fault::None, vec![101, 101, 102]),
+        (Fault::None, vec![101, 102, 103, 104, 105]),
+    ] {
+        {
+            let mut c = ctl.lock().unwrap();
+            c.fault = fault;
+            c.latest = Some(101);
+            c.latest_reads = latest.clone().into();
+            c.window_heights.clear();
+        }
+        let err = m.resync(&mut e, 2_000_000).await.unwrap_err();
+        match fault {
+            Fault::Price | Fault::Net | Fault::Active => assert!(matches!(err, Error::Drift(_))),
+            Fault::CatchupBloom => assert!(matches!(
+                err,
+                Error::Fault(OnchainFeedFault::BloomVerificationTimeout { .. })
+            )),
+            Fault::CatchupLiquidity => assert!(matches!(err, Error::Pool(ClmmError::Liquidity))),
+            Fault::Parent => assert!(matches!(
+                err,
+                Error::Fault(OnchainFeedFault::ReorgResyncRequired { .. })
+            )),
+            Fault::PostBatchHash => assert!(matches!(err, Error::Invalid("window hash changed"))),
+            _ => assert!(matches!(err, Error::Invalid(_)), "{err:?} {latest:?}"),
+        }
+        assert!(e.feed_validity().is_external_fault_latched(&instrument()));
+        assert!(m.snapshot(Depth::levels(1), 2_000_001).is_err());
+        assert_eq!(m.metrics().last_verified_block, 100);
+    }
+    m.resync(&mut e, 3_000_000).await.unwrap();
+    assert_eq!(m.metrics().last_verified_block, 101);
+    assert!(!e.feed_validity().is_external_fault_latched(&instrument()));
 }
