@@ -2017,6 +2017,220 @@ impl BinanceUsdMExecutionClient {
             .await
             .map_err(|error| HftError::Serialization(format!("Binance USD-M {operation}: {error}")))
     }
+
+    async fn place_order_envelope_ws_traced_shared(
+        &self,
+        envelope: &OrderIntentEnvelope,
+    ) -> ExecutionSubmissionAttempt {
+        let intent = &envelope.intent;
+        let caps = self.execution_capabilities();
+        if !caps.supports_tif(intent.time_in_force) {
+            return ExecutionSubmissionAttempt::without_transport_timing(Err(
+                HftError::InvalidOrder(format!(
+                    "Binance USD-M does not support time_in_force {:?}",
+                    intent.time_in_force
+                )),
+            ));
+        }
+        if let Err(err) = self.validate_intent(intent) {
+            return ExecutionSubmissionAttempt::without_transport_timing(Err(err));
+        }
+        if let Err(reason) = envelope.validate_cex_pre_execution(hft_core::now_micros(), None) {
+            return ExecutionSubmissionAttempt::without_transport_timing(Err(HftError::Execution(
+                format!("execution envelope rejected: {reason:?}"),
+            )));
+        }
+        if let Err(err) = self.require_private_access("place_order") {
+            return ExecutionSubmissionAttempt::without_transport_timing(Err(err));
+        }
+        let client_order_id = envelope.client_order_id.clone();
+        if let Err(err) = validate_client_order_id(&client_order_id) {
+            return ExecutionSubmissionAttempt::without_transport_timing(Err(err));
+        }
+        let reduce_only = envelope.lifecycle.reduce_only;
+        let Some(ws_order) = self.ws_order.clone() else {
+            return ExecutionSubmissionAttempt::without_transport_timing(Err(HftError::Network(
+                "Binance USD-M WS order channel is not connected".to_string(),
+            )));
+        };
+        let payload = {
+            let hmac_signer = match (!ws_order.is_session_authenticated())
+                .then(|| self.signer("place_order"))
+                .transpose()
+            {
+                Ok(signer) => signer,
+                Err(err) => return ExecutionSubmissionAttempt::without_transport_timing(Err(err)),
+            };
+            build_usdm_ws_order_place_request_raw(
+                hmac_signer,
+                intent,
+                &client_order_id,
+                reduce_only,
+            )
+        };
+        let receipt = match ws_order
+            .submit_raw_text(client_order_id.clone(), payload)
+            .await
+        {
+            Ok(receipt) => receipt,
+            Err(err) => return ExecutionSubmissionAttempt::without_transport_timing(Err(err)),
+        };
+        let response = match receipt.outcome {
+            Ok(response) => response,
+            Err(error) => {
+                return ExecutionSubmissionAttempt {
+                    outcome: Err(error),
+                    userspace_write_started_mono_us: receipt.write_started_mono_us,
+                    userspace_write_returned_mono_us: receipt.write_returned_mono_us,
+                    response_received_mono_us: None,
+                };
+            }
+        };
+        let outcome =
+            parse_usdm_ws_place_response_raw(&response, intent.symbol.as_str(), &client_order_id);
+        let response_received_mono_us = (receipt.decoded_response_mono_us.is_some()
+            && matches!(
+                &outcome,
+                Ok(_)
+                    | Err(HftError::RateLimit(_))
+                    | Err(HftError::Authentication(_))
+                    | Err(HftError::Exchange(_))
+            ))
+        .then_some(receipt.decoded_response_mono_us)
+        .flatten();
+        let outcome = match outcome {
+            Ok(order_id) => {
+                let Some(native_id) =
+                    parse_native_standard_order_id(&order_id, intent.symbol.as_str())
+                else {
+                    return ExecutionSubmissionAttempt {
+                        outcome: Err(HftError::Execution(
+                            "Binance USD-M canonical order identity is malformed".to_string(),
+                        )),
+                        userspace_write_started_mono_us: receipt.write_started_mono_us,
+                        userspace_write_returned_mono_us: receipt.write_returned_mono_us,
+                        response_received_mono_us,
+                    };
+                };
+                match self.remember_order(
+                    &order_id,
+                    UsdMOrderRecord {
+                        symbol: intent.symbol.as_str().to_string(),
+                        client_order_id,
+                        order_type: match intent.order_type {
+                            hft_core::OrderType::Market => "MARKET",
+                            hft_core::OrderType::Limit => "LIMIT",
+                        }
+                        .to_string(),
+                        native_id,
+                        canonical_order_id: order_id.0.clone(),
+                        algo_id: None,
+                        is_algo: false,
+                    },
+                ) {
+                    Ok(()) => Ok(order_id),
+                    Err(err) => Err(err),
+                }
+            }
+            Err(err) => Err(err),
+        };
+        ExecutionSubmissionAttempt {
+            outcome,
+            userspace_write_started_mono_us: receipt.write_started_mono_us,
+            userspace_write_returned_mono_us: receipt.write_returned_mono_us,
+            response_received_mono_us,
+        }
+    }
+
+    async fn cancel_order_shared(&self, order_id: &OrderId) -> HftResult<()> {
+        if !uses_exchange_api(self.mode) {
+            return Err(HftError::Config(format!(
+                "Binance USD-M cancel_order is not available in {} mode; use the canonical simulated execution client",
+                mode_label(self.mode)
+            )));
+        }
+        self.require_private_access("cancel_order")?;
+        let record = self.order_record(order_id).ok_or_else(|| {
+            HftError::OrderNotFound(format!(
+                "Binance USD-M cancel requires known symbol metadata for order {}",
+                order_id.0
+            ))
+        })?;
+        if !record.is_algo {
+            if let Some(ws_order) = self.ws_order.clone() {
+                let seq = self.ws_request_seq.fetch_add(1, Ordering::Relaxed);
+                let request_id = format!("usdm-cancel-{}-{seq}", record.native_id);
+                let payload = {
+                    let hmac_signer = (!ws_order.is_session_authenticated())
+                        .then(|| self.signer("cancel_order"))
+                        .transpose()?;
+                    build_usdm_ws_order_cancel_request_raw(hmac_signer, &request_id, &record)
+                };
+                let receipt = ws_order.submit_raw_text(request_id, payload).await?;
+                let response = receipt.outcome?;
+                parse_usdm_ws_cancel_response_raw(&response, order_id, &record)?;
+                self.forget_order(order_id);
+                if let Some(tx) = &self.event_tx {
+                    let _ = tx.send(ExecutionEvent::OrderCanceled {
+                        order_id: order_id.clone(),
+                        timestamp: hft_core::now_micros(),
+                    });
+                }
+                return Ok(());
+            }
+        }
+        let mut params = HashMap::from([
+            ("symbol".to_string(), record.symbol.clone()),
+            ("recvWindow".to_string(), DEFAULT_RECV_WINDOW.to_string()),
+        ]);
+        let path_prefix = if record.is_algo {
+            if let Some(algo_id) = record.algo_id {
+                params.insert("algoId".to_string(), algo_id.to_string());
+            } else {
+                params.insert("clientAlgoId".to_string(), record.client_order_id.clone());
+            }
+            REST_ALGO_ORDER_PATH
+        } else {
+            params.insert("orderId".to_string(), record.native_id.clone());
+            REST_ORDER_PATH
+        };
+        let path = format!("{path_prefix}?{}", self.signed_query(params)?);
+        let signer = self.signer("cancel_order")?;
+        let http = self.snapshot_http()?;
+        let response = http
+            .signed_request(
+                reqwest::Method::DELETE,
+                &path,
+                Some(signer.generate_headers()),
+                None,
+            )
+            .await
+            .map_err(|error| classify_transport_error("cancel_order", error))?;
+        if !response.status().is_success() {
+            return Err(response_error(response, "cancel_order").await);
+        }
+        if record.is_algo {
+            let canceled: BinanceUsdMCancelAlgoResponse =
+                HttpClient::parse_json(response).await.map_err(|error| {
+                    HftError::Serialization(format!("Binance USD-M algo cancel_order: {error}"))
+                })?;
+            validate_usdm_cancel_algo_response(&canceled, order_id, &record)?;
+        } else {
+            let canceled: BinanceUsdMCancelResponse =
+                HttpClient::parse_json(response).await.map_err(|error| {
+                    HftError::Serialization(format!("Binance USD-M cancel_order: {error}"))
+                })?;
+            validate_usdm_cancel_response(&canceled, order_id, &record)?;
+        }
+        self.forget_order(order_id);
+        if let Some(tx) = &self.event_tx {
+            let _ = tx.send(ExecutionEvent::OrderCanceled {
+                order_id: order_id.clone(),
+                timestamp: hft_core::now_micros(),
+            });
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -2032,6 +2246,20 @@ impl ExecutionClient for BinanceUsdMExecutionClient {
 
     async fn place_order_envelope(&mut self, envelope: &OrderIntentEnvelope) -> HftResult<OrderId> {
         self.last_submission_timing = None;
+        if self.ws_order.is_some() {
+            let attempt = self.place_order_envelope_ws_traced_shared(envelope).await;
+            if attempt.userspace_write_started_mono_us.is_some()
+                || attempt.userspace_write_returned_mono_us.is_some()
+                || attempt.response_received_mono_us.is_some()
+            {
+                self.last_submission_timing = Some((
+                    attempt.userspace_write_started_mono_us,
+                    attempt.userspace_write_returned_mono_us,
+                    attempt.response_received_mono_us,
+                ));
+            }
+            return attempt.outcome;
+        }
         let intent = &envelope.intent;
         let caps = self.execution_capabilities();
         if !caps.supports_tif(intent.time_in_force) {
@@ -2050,79 +2278,6 @@ impl ExecutionClient for BinanceUsdMExecutionClient {
         let client_order_id = envelope.client_order_id.clone();
         validate_client_order_id(&client_order_id)?;
         let reduce_only = envelope.lifecycle.reduce_only;
-
-        // When the low-latency WS-FAPI order channel is active, submit exclusively over WS and
-        // never silently replay over REST on timeout/disconnect/5xx; reconciliation owns recovery.
-        if let Some(ws_order) = self.ws_order.clone() {
-            let payload = {
-                let hmac_signer = (!ws_order.is_session_authenticated())
-                    .then(|| self.signer("place_order"))
-                    .transpose()?;
-                build_usdm_ws_order_place_request_raw(
-                    hmac_signer,
-                    intent,
-                    &client_order_id,
-                    reduce_only,
-                )
-            };
-            let receipt = ws_order
-                .submit_raw_text(client_order_id.clone(), payload)
-                .await?;
-            let response = match receipt.outcome {
-                Ok(response) => response,
-                Err(error) => {
-                    self.last_submission_timing = Some((
-                        receipt.write_started_mono_us,
-                        receipt.write_returned_mono_us,
-                        None,
-                    ));
-                    return Err(error);
-                }
-            };
-            let outcome = parse_usdm_ws_place_response_raw(
-                &response,
-                intent.symbol.as_str(),
-                &client_order_id,
-            );
-            let response_received_mono_us = (receipt.decoded_response_mono_us.is_some()
-                && matches!(
-                    &outcome,
-                    Ok(_)
-                        | Err(HftError::RateLimit(_))
-                        | Err(HftError::Authentication(_))
-                        | Err(HftError::Exchange(_))
-                ))
-            .then_some(receipt.decoded_response_mono_us)
-            .flatten();
-            self.last_submission_timing = Some((
-                receipt.write_started_mono_us,
-                receipt.write_returned_mono_us,
-                response_received_mono_us,
-            ));
-            let order_id = outcome?;
-            self.remember_order(
-                &order_id,
-                UsdMOrderRecord {
-                    symbol: intent.symbol.as_str().to_string(),
-                    client_order_id,
-                    order_type: match intent.order_type {
-                        hft_core::OrderType::Market => "MARKET",
-                        hft_core::OrderType::Limit => "LIMIT",
-                    }
-                    .to_string(),
-                    native_id: parse_native_standard_order_id(&order_id, intent.symbol.as_str())
-                        .ok_or_else(|| {
-                            HftError::Execution(
-                                "Binance USD-M canonical order identity is malformed".to_string(),
-                            )
-                        })?,
-                    canonical_order_id: order_id.0.clone(),
-                    algo_id: None,
-                    is_algo: false,
-                },
-            )?;
-            return Ok(order_id);
-        }
 
         self.ensure_http()?;
         let params = build_usdm_order_params(intent, &client_order_id, reduce_only);
@@ -2177,109 +2332,40 @@ impl ExecutionClient for BinanceUsdMExecutionClient {
         &mut self,
         envelope: &OrderIntentEnvelope,
     ) -> ExecutionSubmissionAttempt {
-        let outcome = self.place_order_envelope(envelope).await;
-        let Some((write_started, write_returned, response_received)) =
-            self.last_submission_timing.take()
-        else {
-            return ExecutionSubmissionAttempt::without_transport_timing(outcome);
-        };
-        ExecutionSubmissionAttempt {
-            outcome,
-            userspace_write_started_mono_us: write_started,
-            userspace_write_returned_mono_us: write_returned,
-            response_received_mono_us: response_received,
+        self.last_submission_timing = None;
+        if self.ws_order.is_some() {
+            return self.place_order_envelope_ws_traced_shared(envelope).await;
         }
+        ExecutionSubmissionAttempt::without_transport_timing(
+            self.place_order_envelope(envelope).await,
+        )
+    }
+
+    fn supports_concurrent_dispatch(&self) -> bool {
+        uses_exchange_api(self.mode) && self.ws_order.is_some()
+    }
+
+    async fn place_order_envelope_traced_concurrent(
+        &self,
+        envelope: &OrderIntentEnvelope,
+    ) -> ExecutionSubmissionAttempt {
+        self.place_order_envelope_ws_traced_shared(envelope).await
+    }
+
+    async fn cancel_order_concurrent(&self, order_id: &OrderId) -> HftResult<()> {
+        self.cancel_order_shared(order_id).await
     }
 
     async fn cancel_order(&mut self, order_id: &OrderId) -> HftResult<()> {
-        if !uses_exchange_api(self.mode) {
-            return Err(HftError::Config(format!(
-                "Binance USD-M cancel_order is not available in {} mode; use the canonical simulated execution client",
-                mode_label(self.mode)
-            )));
+        if uses_exchange_api(self.mode)
+            && (self.ws_order.is_none()
+                || self
+                    .order_record(order_id)
+                    .is_some_and(|record| record.is_algo))
+        {
+            self.ensure_http()?;
         }
-        self.require_private_access("cancel_order")?;
-        let record = self.order_record(order_id).ok_or_else(|| {
-            HftError::OrderNotFound(format!(
-                "Binance USD-M cancel requires known symbol metadata for order {}",
-                order_id.0
-            ))
-        })?;
-        if !record.is_algo {
-            if let Some(ws_order) = self.ws_order.clone() {
-                let seq = self.ws_request_seq.fetch_add(1, Ordering::Relaxed);
-                let request_id = format!("usdm-cancel-{}-{seq}", record.native_id);
-                let payload = {
-                    let hmac_signer = (!ws_order.is_session_authenticated())
-                        .then(|| self.signer("cancel_order"))
-                        .transpose()?;
-                    build_usdm_ws_order_cancel_request_raw(hmac_signer, &request_id, &record)
-                };
-                let receipt = ws_order.submit_raw_text(request_id, payload).await?;
-                let response = receipt.outcome?;
-                parse_usdm_ws_cancel_response_raw(&response, order_id, &record)?;
-                self.forget_order(order_id);
-                if let Some(tx) = &self.event_tx {
-                    let _ = tx.send(ExecutionEvent::OrderCanceled {
-                        order_id: order_id.clone(),
-                        timestamp: hft_core::now_micros(),
-                    });
-                }
-                return Ok(());
-            }
-        }
-        self.ensure_http()?;
-        let mut params = HashMap::from([
-            ("symbol".to_string(), record.symbol.clone()),
-            ("recvWindow".to_string(), DEFAULT_RECV_WINDOW.to_string()),
-        ]);
-        let path_prefix = if record.is_algo {
-            if let Some(algo_id) = record.algo_id {
-                params.insert("algoId".to_string(), algo_id.to_string());
-            } else {
-                params.insert("clientAlgoId".to_string(), record.client_order_id.clone());
-            }
-            REST_ALGO_ORDER_PATH
-        } else {
-            params.insert("orderId".to_string(), record.native_id.clone());
-            REST_ORDER_PATH
-        };
-        let path = format!("{path_prefix}?{}", self.signed_query(params)?);
-        let signer = self.signer("cancel_order")?;
-        let http = self.snapshot_http()?;
-        let response = http
-            .signed_request(
-                reqwest::Method::DELETE,
-                &path,
-                Some(signer.generate_headers()),
-                None,
-            )
-            .await
-            .map_err(|error| classify_transport_error("cancel_order", error))?;
-        if !response.status().is_success() {
-            return Err(response_error(response, "cancel_order").await);
-        }
-        if record.is_algo {
-            let canceled: BinanceUsdMCancelAlgoResponse =
-                HttpClient::parse_json(response).await.map_err(|error| {
-                    HftError::Serialization(format!("Binance USD-M algo cancel_order: {error}"))
-                })?;
-            validate_usdm_cancel_algo_response(&canceled, order_id, &record)?;
-        } else {
-            let canceled: BinanceUsdMCancelResponse =
-                HttpClient::parse_json(response).await.map_err(|error| {
-                    HftError::Serialization(format!("Binance USD-M cancel_order: {error}"))
-                })?;
-            validate_usdm_cancel_response(&canceled, order_id, &record)?;
-        }
-        self.forget_order(order_id);
-        if let Some(tx) = &self.event_tx {
-            let _ = tx.send(ExecutionEvent::OrderCanceled {
-                order_id: order_id.clone(),
-                timestamp: hft_core::now_micros(),
-            });
-        }
-        Ok(())
+        self.cancel_order_shared(order_id).await
     }
 
     async fn modify_order(

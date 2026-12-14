@@ -849,3 +849,331 @@ fn terminal_fill_removes_worker_order_tracking() {
     assert!(!worker.tracked_orders.contains_key(&order_id));
     assert!(!worker.order_to_client.contains_key(&order_id));
 }
+
+struct ConcurrentMockClient {
+    delay_ms: u64,
+    ambiguous_place_ids: HashSet<String>,
+    ambiguous_cancel_ids: HashSet<String>,
+    in_flight: Arc<std::sync::atomic::AtomicUsize>,
+    max_in_flight: Arc<std::sync::atomic::AtomicUsize>,
+    placed: Arc<StdMutex<Vec<String>>>,
+    canceled: Arc<StdMutex<Vec<OrderId>>>,
+}
+
+impl ConcurrentMockClient {
+    fn new(delay_ms: u64) -> Self {
+        Self {
+            delay_ms,
+            ambiguous_place_ids: HashSet::new(),
+            ambiguous_cancel_ids: HashSet::new(),
+            in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            max_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            placed: Arc::new(StdMutex::new(Vec::new())),
+            canceled: Arc::new(StdMutex::new(Vec::new())),
+        }
+    }
+
+    fn record_in_flight_enter(&self) {
+        use std::sync::atomic::Ordering;
+        let current = self.in_flight.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut prev = self.max_in_flight.load(Ordering::Acquire);
+        while current > prev {
+            match self.max_in_flight.compare_exchange_weak(
+                prev,
+                current,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => prev = actual,
+            }
+        }
+    }
+
+    fn record_in_flight_exit(&self) {
+        self.in_flight
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+#[async_trait::async_trait]
+impl ExecutionClient for ConcurrentMockClient {
+    fn is_simulated_execution(&self) -> bool {
+        true
+    }
+
+    fn supports_concurrent_dispatch(&self) -> bool {
+        true
+    }
+
+    async fn place_order(&mut self, _intent: OrderIntent) -> HftResult<OrderId> {
+        Ok(OrderId("unused".to_string()))
+    }
+
+    async fn place_order_envelope_traced_concurrent(
+        &self,
+        envelope: &OrderIntentEnvelope,
+    ) -> ports::ExecutionSubmissionAttempt {
+        self.record_in_flight_enter();
+        let write_start = hft_core::monotonic_micros();
+        tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
+        let resp_time = hft_core::monotonic_micros();
+        self.placed
+            .lock()
+            .unwrap()
+            .push(envelope.client_order_id.clone());
+        self.record_in_flight_exit();
+
+        let outcome = if self.ambiguous_place_ids.contains(&envelope.client_order_id) {
+            Err(HftError::Network("ambiguous ws placement timeout".into()))
+        } else {
+            Ok(OrderId(envelope.client_order_id.clone()))
+        };
+        ports::ExecutionSubmissionAttempt {
+            outcome,
+            userspace_write_started_mono_us: Some(write_start),
+            userspace_write_returned_mono_us: Some(write_start + 5),
+            response_received_mono_us: Some(resp_time),
+        }
+    }
+
+    async fn place_order_envelope_traced(
+        &mut self,
+        envelope: &OrderIntentEnvelope,
+    ) -> ports::ExecutionSubmissionAttempt {
+        self.place_order_envelope_traced_concurrent(envelope).await
+    }
+
+    async fn cancel_order(&mut self, order_id: &OrderId) -> HftResult<()> {
+        self.cancel_order_concurrent(order_id).await
+    }
+
+    async fn cancel_order_concurrent(&self, order_id: &OrderId) -> HftResult<()> {
+        self.record_in_flight_enter();
+        tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
+        self.canceled.lock().unwrap().push(order_id.clone());
+        self.record_in_flight_exit();
+        if self.ambiguous_cancel_ids.contains(&order_id.0) {
+            Err(HftError::Network("ambiguous ws cancel timeout".into()))
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn modify_order(
+        &mut self,
+        order_id: &OrderId,
+        _new_quantity: Option<Quantity>,
+        _new_price: Option<Price>,
+    ) -> HftResult<OrderId> {
+        Ok(order_id.clone())
+    }
+
+    async fn execution_stream(&self) -> HftResult<BoxStream<ExecutionEvent>> {
+        Ok(Box::pin(futures::stream::pending()))
+    }
+
+    async fn list_open_orders(&self) -> HftResult<Vec<OpenOrder>> {
+        Ok(Vec::new())
+    }
+
+    async fn connect(&mut self) -> HftResult<()> {
+        Ok(())
+    }
+
+    async fn disconnect(&mut self) -> HftResult<()> {
+        Ok(())
+    }
+
+    async fn health(&self) -> ConnectionHealth {
+        ConnectionHealth {
+            connected: true,
+            latency_ms: Some(1.0),
+            last_heartbeat: now_micros(),
+        }
+    }
+}
+
+#[tokio::test]
+async fn concurrent_placement_batch_dispatches_in_parallel_and_preserves_order() {
+    let client = ConcurrentMockClient::new(40);
+    let max_in_flight = Arc::clone(&client.max_in_flight);
+    let (mut engine_queues, worker_queues) =
+        crate::create_execution_queues(crate::ExecutionQueueConfig::default());
+    let (_control_tx, control_rx) = mpsc::unbounded_channel();
+    let mut worker = ExecutionWorker::new(
+        ExecutionWorkerConfig::default(),
+        worker_queues,
+        vec![Box::new(client)],
+        control_rx,
+    );
+    worker.venue_to_client.insert(VenueId::MOCK, 0);
+
+    let mut intents: Vec<OrderIntentEnvelope> = (0..4)
+        .map(|i| pause_readback_intent(&format!("conc-place-{i}")))
+        .collect();
+    let started = Instant::now();
+    worker.process_order_intents(&mut intents).await;
+    let elapsed = started.elapsed();
+
+    assert_eq!(
+        max_in_flight.load(std::sync::atomic::Ordering::Acquire),
+        4,
+        "all 4 intents must be in flight simultaneously"
+    );
+    assert!(
+        elapsed < Duration::from_millis(130),
+        "expected ~1xRTT (<130ms) for 4x40ms concurrent placements, got {elapsed:?}"
+    );
+    assert_eq!(worker.stats.orders_placed, 4);
+    assert_eq!(worker.tracked_orders.len(), 4);
+
+    let mut events = Vec::new();
+    engine_queues.receive_events_into(&mut events);
+    let emitted_ids: Vec<String> = events
+        .into_iter()
+        .filter_map(|event| match event {
+            ExecutionEvent::OrderNew { order_id, .. } => Some(order_id.0),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        emitted_ids,
+        vec![
+            "conc-place-0",
+            "conc-place-1",
+            "conc-place-2",
+            "conc-place-3"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn concurrent_placement_partial_ambiguity_latches_and_cancels_all_batch_siblings() {
+    let mut client = ConcurrentMockClient::new(15);
+    client
+        .ambiguous_place_ids
+        .insert("conc-ambig-1".to_string());
+    let canceled = Arc::clone(&client.canceled);
+    let (mut engine_queues, worker_queues) =
+        crate::create_execution_queues(crate::ExecutionQueueConfig::default());
+    let (_control_tx, control_rx) = mpsc::unbounded_channel();
+    let mut worker = ExecutionWorker::new(
+        ExecutionWorkerConfig::default(),
+        worker_queues,
+        vec![Box::new(client)],
+        control_rx,
+    );
+    worker.venue_to_client.insert(VenueId::MOCK, 0);
+
+    let mut intents: Vec<OrderIntentEnvelope> = (0..4)
+        .map(|i| pause_readback_intent(&format!("conc-ambig-{i}")))
+        .collect();
+    worker.process_order_intents(&mut intents).await;
+
+    assert!(worker.emergency_latched);
+    assert!(!worker.accepting_intents);
+    assert_eq!(worker.tracked_orders.len(), 4);
+
+    let canceled_ids: HashSet<String> = canceled
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|oid| oid.0.clone())
+        .collect();
+    for expected in [
+        "conc-ambig-0",
+        "conc-ambig-1",
+        "conc-ambig-2",
+        "conc-ambig-3",
+    ] {
+        assert!(
+            canceled_ids.contains(expected),
+            "stream-uncertainty cancel must cover sibling order {expected}, got {canceled_ids:?}"
+        );
+    }
+
+    let mut events = Vec::new();
+    engine_queues.receive_events_into(&mut events);
+    let order_new_count = events
+        .iter()
+        .filter(|event| matches!(event, ExecutionEvent::OrderNew { .. }))
+        .count();
+    assert_eq!(order_new_count, 4);
+}
+
+#[tokio::test]
+async fn concurrent_placement_flushes_before_duplicate_client_order_id_in_same_batch() {
+    let client = ConcurrentMockClient::new(10);
+    let placed = Arc::clone(&client.placed);
+    let (_engine_queues, worker_queues) =
+        crate::create_execution_queues(crate::ExecutionQueueConfig::default());
+    let (_control_tx, control_rx) = mpsc::unbounded_channel();
+    let mut worker = ExecutionWorker::new(
+        ExecutionWorkerConfig::default(),
+        worker_queues,
+        vec![Box::new(client)],
+        control_rx,
+    );
+    worker.venue_to_client.insert(VenueId::MOCK, 0);
+
+    let mut intents = vec![
+        pause_readback_intent("dup-batch-cid"),
+        pause_readback_intent("dup-batch-cid"),
+    ];
+    worker.process_order_intents(&mut intents).await;
+
+    // Duplicate client_order_id must flush first, then latch fail-closed on the second occurrence.
+    assert!(worker.emergency_latched);
+    assert!(!worker.accepting_intents);
+    assert_eq!(worker.stats.orders_placed, 2);
+    assert_eq!(worker.stats.orders_failed, 1);
+    assert_eq!(placed.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn concurrent_cancel_batch_dispatches_in_parallel_and_preserves_deterministic_report() {
+    let client = ConcurrentMockClient::new(40);
+    let max_in_flight = Arc::clone(&client.max_in_flight);
+    let (_engine_queues, worker_queues) =
+        crate::create_execution_queues(crate::ExecutionQueueConfig::default());
+    let (_control_tx, control_rx) = mpsc::unbounded_channel();
+    let mut worker = ExecutionWorker::new(
+        ExecutionWorkerConfig::default(),
+        worker_queues,
+        vec![Box::new(client)],
+        control_rx,
+    );
+
+    let targets: Vec<CancelTarget> = (0..4)
+        .map(|i| CancelTarget {
+            order_id: OrderId(format!("conc-cancel-{i}")),
+            symbol: Symbol::new("BTCUSDT"),
+            venue: Some(VenueId::MOCK),
+            account_id: None,
+        })
+        .collect();
+    let started = Instant::now();
+    let report = worker.dispatch_cancellations(targets).await;
+    let elapsed = started.elapsed();
+
+    assert_eq!(
+        max_in_flight.load(std::sync::atomic::Ordering::Acquire),
+        4,
+        "all 4 cancels must run concurrently"
+    );
+    assert!(
+        elapsed < Duration::from_millis(130),
+        "expected ~1xRTT (<130ms) for 4x40ms concurrent cancels, got {elapsed:?}"
+    );
+    assert!(report.is_complete());
+    assert_eq!(
+        report.submitted,
+        vec![
+            OrderId("conc-cancel-0".to_string()),
+            OrderId("conc-cancel-1".to_string()),
+            OrderId("conc-cancel-2".to_string()),
+            OrderId("conc-cancel-3".to_string()),
+        ]
+    );
+}

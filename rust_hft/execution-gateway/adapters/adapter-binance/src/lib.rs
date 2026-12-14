@@ -58,8 +58,8 @@ pub struct BinanceExecutionClient {
     mode: ExecutionMode,
     account_capability: AccountCapability,
     timeout_ms: u64,
-    // order_id -> symbol 快取，撤單時需要
-    order_symbol: HashMap<String, String>,
+    // order_id -> symbol 快取，撤單時需要（Mutex 允許併發 &self 下單/撤單安全更新）
+    order_symbol: std::sync::Mutex<HashMap<String, String>>,
     // listenKey 維護
     listen_key: Option<String>,
     private_stream_connected: Arc<AtomicBool>,
@@ -1077,7 +1077,7 @@ impl BinanceExecutionClient {
             mode: cfg.mode,
             account_capability: cfg.account_capability,
             timeout_ms: cfg.timeout_ms,
-            order_symbol: HashMap::new(),
+            order_symbol: std::sync::Mutex::new(HashMap::new()),
             listen_key: None,
             private_stream_connected: Arc::new(AtomicBool::new(false)),
             last_heartbeat: Arc::new(AtomicU64::new(0)),
@@ -1211,65 +1211,97 @@ impl BinanceExecutionClient {
             )),
         }
     }
-}
 
-#[async_trait]
-impl ExecutionClient for BinanceExecutionClient {
-    fn execution_capabilities(&self) -> ports::VenueExecutionCapabilities {
-        ports::VenueExecutionCapabilities::for_venue(hft_core::VenueId::BINANCE)
+    fn remember_order_symbol(&self, order_id: String, symbol: String) {
+        self.order_symbol
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(order_id, symbol);
     }
 
-    async fn place_order(&mut self, intent: ports::OrderIntent) -> HftResult<OrderId> {
-        self.place_order_envelope(&OrderIntentEnvelope::new(intent, Default::default()))
-            .await
+    fn lookup_order_symbol(&self, order_id: &str) -> Option<String> {
+        self.order_symbol
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(order_id)
+            .cloned()
     }
 
-    async fn place_order_envelope(&mut self, envelope: &OrderIntentEnvelope) -> HftResult<OrderId> {
-        self.last_submission_timing = None;
+    fn remove_order_symbol(&self, order_id: &str) {
+        self.order_symbol
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(order_id);
+    }
+
+    async fn place_order_envelope_traced_shared(
+        &self,
+        envelope: &OrderIntentEnvelope,
+    ) -> ExecutionSubmissionAttempt {
         let intent = &envelope.intent;
         let caps = self.execution_capabilities();
         if !caps.supports_tif(intent.time_in_force) {
-            return Err(hft_core::HftError::InvalidOrder(format!(
-                "Binance does not support time_in_force {:?}",
-                intent.time_in_force
-            )));
+            return ExecutionSubmissionAttempt::without_transport_timing(Err(
+                hft_core::HftError::InvalidOrder(format!(
+                    "Binance does not support time_in_force {:?}",
+                    intent.time_in_force
+                )),
+            ));
         }
-        self.validate_product_gate(intent)?;
-        let client_order_id = validate_cex_envelope_order_id(
+        if let Err(err) = self.validate_product_gate(intent) {
+            return ExecutionSubmissionAttempt::without_transport_timing(Err(err));
+        }
+        let client_order_id = match validate_cex_envelope_order_id(
             envelope,
             b"-_.:/",
             "Binance client order id must be 1-36 ASCII characters [A-Za-z0-9-_.:/]",
-        )?;
+        ) {
+            Ok(id) => id,
+            Err(err) => return ExecutionSubmissionAttempt::without_transport_timing(Err(err)),
+        };
 
         // Live/Testnet 模式都必須有 signer，不能靜默退回 Paper。
         if uses_exchange_api(self.mode) && self.signer.is_none() {
-            return Err(hft_core::HftError::Authentication(
-                "Binance live/testnet order requires API credentials".to_string(),
+            return ExecutionSubmissionAttempt::without_transport_timing(Err(
+                hft_core::HftError::Authentication(
+                    "Binance live/testnet order requires API credentials".to_string(),
+                ),
             ));
         }
 
         if uses_exchange_api(self.mode) {
-            self.order_symbol
-                .insert(client_order_id.clone(), intent.symbol.as_str().to_string());
-            let ws_order = self.ws_order.clone().ok_or_else(|| {
-                hft_core::HftError::Network("Binance WS order channel is not connected".to_string())
-            })?;
-            let hmac_signer = (!ws_order.is_session_authenticated())
+            self.remember_order_symbol(client_order_id.clone(), intent.symbol.as_str().to_string());
+            let Some(ws_order) = self.ws_order.clone() else {
+                return ExecutionSubmissionAttempt::without_transport_timing(Err(
+                    hft_core::HftError::Network(
+                        "Binance WS order channel is not connected".to_string(),
+                    ),
+                ));
+            };
+            let hmac_signer = match (!ws_order.is_session_authenticated())
                 .then(|| self.get_signer())
-                .transpose()?;
+                .transpose()
+            {
+                Ok(signer) => signer,
+                Err(err) => return ExecutionSubmissionAttempt::without_transport_timing(Err(err)),
+            };
             let payload = build_binance_ws_order_request_raw(hmac_signer, intent, &client_order_id);
-            let receipt = ws_order
+            let receipt = match ws_order
                 .submit_raw_text(client_order_id.clone(), payload)
-                .await?;
+                .await
+            {
+                Ok(receipt) => receipt,
+                Err(err) => return ExecutionSubmissionAttempt::without_transport_timing(Err(err)),
+            };
             let response = match receipt.outcome {
                 Ok(response) => response,
                 Err(error) => {
-                    self.last_submission_timing = Some((
-                        receipt.write_started_mono_us,
-                        receipt.write_returned_mono_us,
-                        None,
-                    ));
-                    return Err(error);
+                    return ExecutionSubmissionAttempt {
+                        outcome: Err(error),
+                        userspace_write_started_mono_us: receipt.write_started_mono_us,
+                        userspace_write_returned_mono_us: receipt.write_returned_mono_us,
+                        response_received_mono_us: None,
+                    };
                 }
             };
             let outcome = parse_binance_ws_order_response_raw(&response, &client_order_id);
@@ -1284,12 +1316,12 @@ impl ExecutionClient for BinanceExecutionClient {
                 ))
             .then_some(receipt.decoded_response_mono_us)
             .flatten();
-            self.last_submission_timing = Some((
-                receipt.write_started_mono_us,
-                receipt.write_returned_mono_us,
+            return ExecutionSubmissionAttempt {
+                outcome,
+                userspace_write_started_mono_us: receipt.write_started_mono_us,
+                userspace_write_returned_mono_us: receipt.write_returned_mono_us,
                 response_received_mono_us,
-            ));
-            return outcome;
+            };
         }
 
         // Paper: 立即回傳訂單ID並廣播 ACK/Fill
@@ -1330,25 +1362,98 @@ impl ExecutionClient for BinanceExecutionClient {
             });
         }
 
-        Ok(order_id)
+        ExecutionSubmissionAttempt::without_transport_timing(Ok(order_id))
+    }
+
+    async fn cancel_order_ws_shared(&self, order_id: &OrderId, symbol: &str) -> HftResult<()> {
+        let ws_order = self.ws_order.clone().ok_or_else(|| {
+            hft_core::HftError::Network("Binance WS order channel is not connected".to_string())
+        })?;
+        let seq = self.ws_request_seq.fetch_add(1, Ordering::Relaxed);
+        let request_id = format!("bn-cancel-{seq}");
+        let hmac_signer = (!ws_order.is_session_authenticated())
+            .then(|| self.get_signer())
+            .transpose()?;
+        let payload =
+            build_binance_ws_cancel_request_raw(hmac_signer, &request_id, symbol, &order_id.0);
+        let receipt = ws_order.submit_raw_text(request_id, payload).await?;
+        let response = receipt.outcome?;
+        parse_binance_ws_cancel_response_raw(&response, symbol, &order_id.0)?;
+        self.remove_order_symbol(&order_id.0);
+        if let Some(ref tx) = self.event_tx {
+            let _ = tx.send(ExecutionEvent::OrderCanceled {
+                order_id: order_id.clone(),
+                timestamp: hft_core::now_micros(),
+            });
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl ExecutionClient for BinanceExecutionClient {
+    fn execution_capabilities(&self) -> ports::VenueExecutionCapabilities {
+        ports::VenueExecutionCapabilities::for_venue(hft_core::VenueId::BINANCE)
+    }
+
+    async fn place_order(&mut self, intent: ports::OrderIntent) -> HftResult<OrderId> {
+        self.place_order_envelope(&OrderIntentEnvelope::new(intent, Default::default()))
+            .await
+    }
+
+    async fn place_order_envelope(&mut self, envelope: &OrderIntentEnvelope) -> HftResult<OrderId> {
+        self.last_submission_timing = None;
+        let attempt = self.place_order_envelope_traced_shared(envelope).await;
+        if attempt.userspace_write_started_mono_us.is_some()
+            || attempt.userspace_write_returned_mono_us.is_some()
+            || attempt.response_received_mono_us.is_some()
+        {
+            self.last_submission_timing = Some((
+                attempt.userspace_write_started_mono_us,
+                attempt.userspace_write_returned_mono_us,
+                attempt.response_received_mono_us,
+            ));
+        }
+        attempt.outcome
     }
 
     async fn place_order_envelope_traced(
         &mut self,
         envelope: &OrderIntentEnvelope,
     ) -> ExecutionSubmissionAttempt {
-        let outcome = self.place_order_envelope(envelope).await;
-        let Some((write_started, write_returned, response_received)) =
-            self.last_submission_timing.take()
-        else {
-            return ExecutionSubmissionAttempt::without_transport_timing(outcome);
-        };
-        ExecutionSubmissionAttempt {
-            outcome,
-            userspace_write_started_mono_us: write_started,
-            userspace_write_returned_mono_us: write_returned,
-            response_received_mono_us: response_received,
+        self.last_submission_timing = None;
+        self.place_order_envelope_traced_shared(envelope).await
+    }
+
+    fn supports_concurrent_dispatch(&self) -> bool {
+        uses_exchange_api(self.mode) && self.ws_order.is_some()
+    }
+
+    async fn place_order_envelope_traced_concurrent(
+        &self,
+        envelope: &OrderIntentEnvelope,
+    ) -> ExecutionSubmissionAttempt {
+        self.place_order_envelope_traced_shared(envelope).await
+    }
+
+    async fn cancel_order_concurrent(&self, order_id: &OrderId) -> HftResult<()> {
+        if !uses_exchange_api(self.mode) {
+            return Err(hft_core::HftError::Config(
+                "Binance concurrent cancel requires live/testnet WS transport".to_string(),
+            ));
         }
+        if self.signer.is_none() {
+            return Err(hft_core::HftError::Authentication(
+                "Binance live/testnet cancel requires API credentials".to_string(),
+            ));
+        }
+        let symbol = self.lookup_order_symbol(&order_id.0).ok_or_else(|| {
+            hft_core::HftError::OrderNotFound(format!(
+                "Binance cancel requires known symbol metadata for order {}",
+                order_id.0
+            ))
+        })?;
+        self.cancel_order_ws_shared(order_id, &symbol).await
     }
 
     async fn cancel_order(&mut self, order_id: &OrderId) -> HftResult<()> {
@@ -1358,35 +1463,14 @@ impl ExecutionClient for BinanceExecutionClient {
                     "Binance live/testnet cancel requires API credentials".to_string(),
                 ));
             }
-            let symbol = self.order_symbol.get(&order_id.0).cloned().ok_or_else(|| {
+            let symbol = self.lookup_order_symbol(&order_id.0).ok_or_else(|| {
                 hft_core::HftError::OrderNotFound(format!(
                     "Binance cancel requires known symbol metadata for order {}",
                     order_id.0
                 ))
             })?;
-            if let Some(ws_order) = self.ws_order.clone() {
-                let seq = self.ws_request_seq.fetch_add(1, Ordering::Relaxed);
-                let request_id = format!("bn-cancel-{seq}");
-                let hmac_signer = (!ws_order.is_session_authenticated())
-                    .then(|| self.get_signer())
-                    .transpose()?;
-                let payload = build_binance_ws_cancel_request_raw(
-                    hmac_signer,
-                    &request_id,
-                    &symbol,
-                    &order_id.0,
-                );
-                let receipt = ws_order.submit_raw_text(request_id, payload).await?;
-                let response = receipt.outcome?;
-                parse_binance_ws_cancel_response_raw(&response, &symbol, &order_id.0)?;
-                self.order_symbol.remove(&order_id.0);
-                if let Some(ref tx) = self.event_tx {
-                    let _ = tx.send(ExecutionEvent::OrderCanceled {
-                        order_id: order_id.clone(),
-                        timestamp: hft_core::now_micros(),
-                    });
-                }
-                return Ok(());
+            if self.ws_order.is_some() {
+                return self.cancel_order_ws_shared(order_id, &symbol).await;
             }
             if self.http_client.is_none() {
                 self.ensure_http()?;
@@ -1478,7 +1562,7 @@ impl ExecutionClient for BinanceExecutionClient {
             }
 
             if result.is_ok() {
-                self.order_symbol.remove(&order_id.0);
+                self.remove_order_symbol(&order_id.0);
                 if let Some(ref tx) = self.event_tx {
                     let _ = tx.send(ExecutionEvent::OrderCanceled {
                         order_id: order_id.clone(),
@@ -2984,9 +3068,7 @@ mod tests {
         ));
 
         // Re-seed symbol and verify 500 cancel fails closed as outcome unknown without REST.
-        client
-            .order_symbol
-            .insert("4242".to_string(), "BTCUSDT".to_string());
+        client.remember_order_symbol("4242".to_string(), "BTCUSDT".to_string());
         let err = client
             .cancel_order(&OrderId("4242".to_string()))
             .await
@@ -3068,5 +3150,149 @@ mod tests {
             ),
             Ok(())
         ));
+    }
+
+    #[tokio::test]
+    async fn binance_ws_adapter_supports_concurrent_place_and_cancel_out_of_order() {
+        use futures::{SinkExt, StreamExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+
+            // Receive two concurrent order.place frames, then reply in reverse order.
+            let mut places = Vec::new();
+            for _ in 0..2 {
+                let Message::Text(t) = ws.next().await.unwrap().unwrap() else {
+                    panic!("expected order.place");
+                };
+                places.push(serde_json::from_str::<serde_json::Value>(&t).unwrap());
+            }
+            for (idx, req) in places.into_iter().rev().enumerate() {
+                let cid = req["params"]["newClientOrderId"].as_str().unwrap();
+                ws.send(Message::Text(
+                    serde_json::json!({
+                        "id": req["id"],
+                        "status": 200,
+                        "result": {"symbol": "BTCUSDT", "orderId": 7000 + idx, "clientOrderId": cid}
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            }
+
+            // Receive two concurrent order.cancel frames, then reply in reverse order.
+            let mut cancels = Vec::new();
+            for _ in 0..2 {
+                let Message::Text(t) = ws.next().await.unwrap().unwrap() else {
+                    panic!("expected order.cancel");
+                };
+                cancels.push(serde_json::from_str::<serde_json::Value>(&t).unwrap());
+            }
+            for (idx, req) in cancels.into_iter().rev().enumerate() {
+                let cid = req["params"]["origClientOrderId"].as_str().unwrap();
+                ws.send(Message::Text(
+                    serde_json::json!({
+                        "id": req["id"],
+                        "status": 200,
+                        "result": {"symbol": "BTCUSDT", "orderId": 7000 + idx, "origClientOrderId": cid}
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            }
+        });
+
+        let mut client = BinanceExecutionClient::new(BinanceExecutionConfig {
+            credentials: BinanceCredentials {
+                api_key: "test-key".to_string(),
+                secret_key: "test-secret".to_string(),
+            },
+            rest_base_url: "http://127.0.0.1:1".to_string(),
+            ws_base_url: "ws://127.0.0.1:1".to_string(),
+            timeout_ms: 2_000,
+            mode: ExecutionMode::Testnet,
+            account_capability: AccountCapability::default(),
+        });
+        assert!(!client.supports_concurrent_dispatch());
+
+        let ws_order = BinanceWsOrderClient::connect(
+            format!("ws://{addr}"),
+            std::time::Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        client.ws_order = Some(ws_order);
+        assert!(client.supports_concurrent_dispatch());
+
+        let make_env = |cid: &str| {
+            let now = hft_core::now_micros();
+            let intent = ports::OrderIntent {
+                symbol: Symbol::new("BTCUSDT"),
+                side: hft_core::Side::Buy,
+                quantity: Quantity::from_f64(0.01).unwrap(),
+                order_type: hft_core::OrderType::Limit,
+                price: Some(Price::from_f64(50000.0).unwrap()),
+                time_in_force: hft_core::TimeInForce::GTC,
+                strategy_id: "conc".to_string(),
+                target_venue: Some(hft_core::VenueId::BINANCE),
+                product_type: ProductType::Spot,
+                asset_class: hft_core::AssetClass::Crypto,
+                compliance_context: Default::default(),
+            };
+            let mut env = OrderIntentEnvelope::new(
+                intent.clone(),
+                ports::OrderIntentLifecycle {
+                    created_ts: now,
+                    max_slippage_bps: Some(25),
+                    max_order_notional: Some(Decimal::from(1_000_000)),
+                    max_order_quantity: Some(Decimal::from(10)),
+                    max_latency_us: Some(60_000_000),
+                    ..Default::default()
+                },
+            )
+            .with_client_order_id(cid);
+            env.price_reference = Some(ports::ExecutionPriceReference {
+                venue: hft_core::VenueId::BINANCE,
+                symbol: intent.symbol,
+                side: intent.side,
+                price: intent.price.unwrap(),
+                book_sequence: 1,
+                received_at: hft_core::LocalReceiveTimestamp::new(now),
+            });
+            env
+        };
+
+        let env_a = make_env("bn-conc-a");
+        let env_b = make_env("bn-conc-b");
+        let (res_a, res_b) = futures::future::join(
+            client.place_order_envelope_traced_concurrent(&env_a),
+            client.place_order_envelope_traced_concurrent(&env_b),
+        )
+        .await;
+        let oid_a = res_a.outcome.unwrap();
+        let oid_b = res_b.outcome.unwrap();
+        assert_eq!(oid_a, OrderId("bn-conc-a".to_string()));
+        assert_eq!(oid_b, OrderId("bn-conc-b".to_string()));
+        assert!(res_a.userspace_write_started_mono_us.is_some());
+        assert!(res_b.userspace_write_started_mono_us.is_some());
+
+        let (cancel_a, cancel_b) = futures::future::join(
+            client.cancel_order_concurrent(&oid_a),
+            client.cancel_order_concurrent(&oid_b),
+        )
+        .await;
+        cancel_a.unwrap();
+        cancel_b.unwrap();
+
+        server.await.unwrap();
     }
 }
