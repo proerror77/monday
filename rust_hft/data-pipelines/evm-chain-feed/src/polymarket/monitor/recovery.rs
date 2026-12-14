@@ -49,13 +49,13 @@ impl<T: EvmRpcTransport> PolygonMonitor<T> {
         if !fresh.verify_canonical_block(&header).await? {
             return Err(integrity(header.number, "invalid finalized anchor"));
         }
-        let mut finalized = header.number;
+        let mut observed = vec![(header.number, header.hash)];
         let window = self
             .check(
                 block.number,
                 block.hash,
                 expected,
-                WindowMode::Recovery(&mut finalized),
+                WindowMode::Recovery(&mut observed),
             )
             .await?;
         if let Some(fault) = window.outcome().into_fault() {
@@ -69,13 +69,30 @@ impl<T: EvmRpcTransport> PolygonMonitor<T> {
                 head.number,
                 head.hash,
                 expected,
-                WindowMode::Recovery(&mut finalized),
+                WindowMode::Recovery(&mut observed),
             )
             .await?;
         if let Some(fault) = window.outcome().into_fault() {
             // A speculative fault must not require the head itself to finalize before retry.
             self.latch(engine, header.number, fault, now);
         } else {
+            // A later matching read cannot erase an earlier fork or rollback.
+            let mut finalized = header.number;
+            for (number, hash) in observed {
+                if !(header.number..=head.number).contains(&number) {
+                    return Err(integrity(
+                        number,
+                        "finalized Polygon block outside recovery range",
+                    ));
+                }
+                if fresh.reorg_ring().get_by_number(number).map(|b| b.hash) != Some(hash) {
+                    return Err(integrity(
+                        number,
+                        "finalized Polygon hash conflicts with recovery ring",
+                    ));
+                }
+                finalized = finalized.max(number);
+            }
             // No fallible work or suspension between publication and release.
             self.heads = fresh;
             self.highest_known_finalized_block = finalized;

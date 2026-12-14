@@ -38,7 +38,7 @@ type ReceiptAttempt = Result<Option<Vec<EvmTransactionReceipt>>, String>;
 struct MockRpcState {
     chain_id: u64,
     block_number: u64,
-    finalized_after_batch: Option<EvmBlockHeader>,
+    finalized_after_batch: HashMap<u64, EvmBlockHeader>,
     latest_reads: VecDeque<EvmBlockHeader>,
     batch_heights: Vec<u64>,
     revoked_at: Option<u64>,
@@ -218,11 +218,6 @@ impl EvmRpcTransport for MockEvmRpcTransport {
     ) -> Result<Vec<BatchRpcResponse>, EvmFeedError> {
         {
             let mut state = self.state.lock().unwrap();
-            if let Some(header) = state.finalized_after_batch.take() {
-                state
-                    .blocks_by_tag
-                    .insert(BlockTag::Finalized.to_rpc_param(), header);
-            }
             if let Some(mut next) = state.batch_queue.pop_front() {
                 if let Some(BatchRpcRequest::EthCall {
                     block: BlockTag::Number(height),
@@ -230,6 +225,11 @@ impl EvmRpcTransport for MockEvmRpcTransport {
                 }) = queries.first()
                 {
                     state.batch_heights.push(*height);
+                    if let Some(header) = state.finalized_after_batch.remove(height) {
+                        state
+                            .blocks_by_tag
+                            .insert(BlockTag::Finalized.to_rpc_param(), header);
+                    }
                     if state.revoked_at == Some(*height) {
                         next.as_mut().unwrap()[2] = BatchRpcResponse::Bytes(vec![0; 32].into());
                     }

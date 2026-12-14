@@ -121,7 +121,7 @@ async fn grace_rejects_regressed_and_mid_batch_finality() {
                 }
             ));
         } else {
-            rpc.state.lock().unwrap().finalized_after_batch = Some(header);
+            finalize_after(&rpc, 100, header);
         }
         let earlier = make_block_with_receipt(99, 1, B256::ZERO, Bloom::ZERO, &[]).0;
         let pending = PendingSettlement {
@@ -406,13 +406,7 @@ async fn resync_broken_parent_preserves_ring_finality_and_watermark() {
         })
     ));
     assert_uncommitted(&mut monitor, &mut engine, &old).await;
-    // The failed attempt must not raise the live finality floor to 100.
-    rpc.set_tag_block(BlockTag::Finalized, old.clone());
-    rpc.set_tag_block(BlockTag::Latest, old);
-    batch(&rpc, 10_000_001, 42, 1, 0);
-    batch(&rpc, 10_000_001, 42, 1, 0);
-    let (_, check) = monitor.resync(&mut engine, &expected(), NOW).await.unwrap();
-    assert_eq!(check.metrics().last_verified_block, 99);
+    assert_retry_at_99(&rpc, &mut monitor, &mut engine, old).await;
 }
 
 #[tokio::test]
@@ -494,11 +488,20 @@ async fn resync_publishes_highest_observed_finality_only_on_success() {
     let (mut engine, _commands) =
         build_seeded_engine_with_resting_order(VenueId::POLYMARKET, "YES");
     let (mut monitor, old, latest) = fault_at_99(&rpc, &mut engine).await;
-    rpc.state.lock().unwrap().finalized_after_batch = Some(latest);
+    finalize_after(&rpc, 100, latest);
     batch(&rpc, 10_000_001, 42, 1, 0);
     batch(&rpc, 10_000_001, 42, 1, 0);
     monitor.resync(&mut engine, &expected(), NOW).await.unwrap();
     assert!(!latched(&engine));
+    assert_finalized_102(&rpc, &mut monitor, &mut engine, old).await;
+}
+
+async fn assert_finalized_102(
+    rpc: &MockEvmRpcTransport,
+    monitor: &mut PolygonMonitor<MockEvmRpcTransport>,
+    engine: &mut Engine,
+    old: EvmBlockHeader,
+) {
     // A later RPC regression cannot restore grace for the now-finalized submission.
     rpc.set_tag_block(BlockTag::Finalized, old);
     let pending = PendingSettlement {
@@ -509,9 +512,9 @@ async fn resync_publishes_highest_observed_finality_only_on_success() {
             tokens: BTreeMap::from([(ID, U256::from(22))]),
         },
     };
-    batch(&rpc, 12, 22, 1, 0);
+    batch(rpc, 12, 22, 1, 0);
     let check = monitor
-        .check_window(&mut engine, &expected(), Some(&pending), NOW)
+        .check_window(engine, &expected(), Some(&pending), NOW)
         .await
         .unwrap();
     assert!(matches!(
@@ -521,5 +524,129 @@ async fn resync_publishes_highest_observed_finality_only_on_success() {
             ..
         }
     ));
-    assert!(latched(&engine));
+    assert!(latched(engine));
+}
+
+fn finalize_after(rpc: &MockEvmRpcTransport, height: u64, header: EvmBlockHeader) {
+    rpc.state
+        .lock()
+        .unwrap()
+        .finalized_after_batch
+        .insert(height, header);
+}
+
+async fn assert_rejected_finality(
+    rpc: &MockEvmRpcTransport,
+    monitor: &mut PolygonMonitor<MockEvmRpcTransport>,
+    engine: &mut Engine,
+    old: EvmBlockHeader,
+    invalid_height: u64,
+) {
+    batch(rpc, 10_000_001, 42, 1, 0);
+    batch(rpc, 10_000_001, 42, 1, 0);
+    assert!(matches!(
+        monitor.resync(engine, &expected(), NOW).await,
+        Err(EvmFeedError::BackfillIntegrity { block_number, .. }) if block_number == invalid_height
+    ));
+    assert_eq!(rpc.state.lock().unwrap().batch_heights, [100, 102]);
+    assert_uncommitted(monitor, engine, &old).await;
+    assert_retry_at_99(rpc, monitor, engine, old).await;
+}
+
+async fn assert_retry_at_99(
+    rpc: &MockEvmRpcTransport,
+    monitor: &mut PolygonMonitor<MockEvmRpcTransport>,
+    engine: &mut Engine,
+    old: EvmBlockHeader,
+) {
+    // A retry at 99 also proves that no staged finality floor escaped.
+    rpc.set_tag_block(BlockTag::Finalized, old.clone());
+    rpc.set_tag_block(BlockTag::Latest, old);
+    batch(rpc, 10_000_001, 42, 1, 0);
+    batch(rpc, 10_000_001, 42, 1, 0);
+    let (_, check) = monitor.resync(engine, &expected(), NOW).await.unwrap();
+    assert_eq!(check.metrics().last_verified_block, 99);
+    assert!(!latched(engine));
+}
+
+#[tokio::test]
+async fn resync_finality_ahead_of_checked_head_keeps_fault() {
+    let rpc = mock();
+    let (mut engine, _commands) =
+        build_seeded_engine_with_resting_order(VenueId::POLYMARKET, "YES");
+    let (mut monitor, old, latest) = fault_at_99(&rpc, &mut engine).await;
+    let (next, receipts) = make_block_with_receipt(103, 4, latest.hash, Bloom::ZERO, &[]);
+    rpc.insert_block(next.clone(), receipts);
+    rpc.state.lock().unwrap().revoked_at = Some(103);
+    finalize_after(&rpc, 102, next);
+    assert_rejected_finality(&rpc, &mut monitor, &mut engine, old, 103).await;
+}
+
+#[tokio::test]
+async fn resync_finality_fork_at_checked_head_keeps_fault() {
+    let rpc = mock();
+    let (mut engine, _commands) =
+        build_seeded_engine_with_resting_order(VenueId::POLYMARKET, "YES");
+    let (mut monitor, old, mut latest) = fault_at_99(&rpc, &mut engine).await;
+    latest.hash = B256::repeat_byte(8);
+    finalize_after(&rpc, 102, latest);
+    assert_rejected_finality(&rpc, &mut monitor, &mut engine, old, 102).await;
+}
+
+#[tokio::test]
+async fn resync_finality_rejects_earlier_conflicts_even_if_last_read_matches() {
+    for number in 99..=102 {
+        let rpc = mock();
+        let (mut engine, _commands) =
+            build_seeded_engine_with_resting_order(VenueId::POLYMARKET, "YES");
+        let (mut monitor, old, latest) = fault_at_99(&rpc, &mut engine).await;
+        let mut earlier = rpc
+            .eth_get_block_by_number(BlockTag::Number(number))
+            .await
+            .unwrap()
+            .unwrap();
+        if number != old.number {
+            earlier.hash = B256::repeat_byte(8);
+        }
+        finalize_after(&rpc, 100, earlier);
+        finalize_after(&rpc, 102, latest);
+        assert_rejected_finality(&rpc, &mut monitor, &mut engine, old, number).await;
+    }
+}
+
+#[tokio::test]
+async fn resync_finality_matching_checked_head_publishes_both_watermarks() {
+    let rpc = mock();
+    let (mut engine, _commands) =
+        build_seeded_engine_with_resting_order(VenueId::POLYMARKET, "YES");
+    let (mut monitor, old, latest) = fault_at_99(&rpc, &mut engine).await;
+    finalize_after(&rpc, 102, latest.clone());
+    batch(&rpc, 10_000_001, 42, 1, 0);
+    batch(&rpc, 10_000_001, 42, 1, 0);
+    let (head, check) = monitor.resync(&mut engine, &expected(), NOW).await.unwrap();
+    assert_eq!(rpc.state.lock().unwrap().batch_heights, [100, 102]);
+    assert_eq!(head.hash(), latest.hash);
+    assert!(matches!(
+        check.outcome(),
+        StateCheckOutcome::Verified {
+            block_number: 102,
+            ..
+        }
+    ));
+    assert_eq!(check.metrics().last_verified_block, 102);
+    assert!(!latched(&engine));
+    assert!(matches!(
+        monitor
+            .process_head(latest.clone(), &mut engine, NOW)
+            .await
+            .unwrap(),
+        PolygonHead::NoChange
+    ));
+    assert_finalized_102(&rpc, &mut monitor, &mut engine, old).await;
+    // The floor also cannot exceed 102. A retry at that exact anchor must succeed.
+    rpc.set_tag_block(BlockTag::Finalized, latest);
+    batch(&rpc, 10_000_001, 42, 1, 0);
+    batch(&rpc, 10_000_001, 42, 1, 0);
+    monitor.resync(&mut engine, &expected(), NOW).await.unwrap();
+    assert!(!latched(&engine));
 }

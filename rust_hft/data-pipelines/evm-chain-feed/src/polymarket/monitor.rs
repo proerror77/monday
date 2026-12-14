@@ -61,7 +61,7 @@ impl PolygonWindow {
 
 enum WindowMode<'a> {
     Live(Option<&'a PendingSettlement>),
-    Recovery(&'a mut u64),
+    Recovery(&'a mut Vec<(u64, B256)>),
 }
 
 pub struct PolygonMonitor<T: EvmRpcTransport> {
@@ -225,11 +225,13 @@ impl<T: EvmRpcTransport> PolygonMonitor<T> {
             .eth_get_block_by_number(BlockTag::Finalized)
             .await?;
         if let Some(header) = &header {
-            let highest = match mode {
-                WindowMode::Live(_) => &mut self.highest_known_finalized_block,
-                WindowMode::Recovery(staged) => *staged,
-            };
-            *highest = (*highest).max(header.number);
+            match mode {
+                WindowMode::Live(_) => {
+                    self.highest_known_finalized_block =
+                        self.highest_known_finalized_block.max(header.number);
+                }
+                WindowMode::Recovery(observed) => observed.push((header.number, header.hash)),
+            }
         }
         Ok(header)
     }
