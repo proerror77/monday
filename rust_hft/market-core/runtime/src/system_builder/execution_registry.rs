@@ -135,6 +135,48 @@ fn configured_binance_usdm_endpoint(
     unreachable!("configured Binance USD-M endpoint branch must return")
 }
 
+#[cfg(feature = "adapter-binance-execution")]
+fn parse_binance_ws_order_ed25519_signer(
+    venue: &VenueConfig,
+) -> Result<Option<integration::signing::BinanceEd25519Signer>, String> {
+    let Some(auth) = execution_config_value(venue.execution_config.as_ref(), "ws_order_auth")
+    else {
+        return Ok(None);
+    };
+    match auth.trim().to_ascii_lowercase().as_str() {
+        "" | "hmac" => Ok(None),
+        "ed25519" => {
+            let api_key = venue
+                .api_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "Binance execution_config.ws_order_auth=ed25519 requires venue api_key"
+                        .to_string()
+                })?;
+            let secret = venue
+                .secret
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "Binance execution_config.ws_order_auth=ed25519 requires Ed25519 private key in venue secret"
+                        .to_string()
+                })?;
+            integration::signing::BinanceEd25519Signer::from_private_key_str(
+                api_key.to_string(),
+                secret,
+            )
+            .map(Some)
+            .map_err(|error| error.to_string())
+        }
+        other => Err(format!(
+            "unsupported Binance execution_config.ws_order_auth '{other}'; expected hmac or ed25519"
+        )),
+    }
+}
+
 #[cfg(any(
     feature = "adapter-binance-data",
     feature = "adapter-binance-execution"
@@ -516,6 +558,13 @@ impl SystemBuilder {
                 "Testnet" => binance_exec::ExecutionMode::Testnet,
                 _ => binance_exec::ExecutionMode::Paper,
             };
+            let ed25519_signer = match parse_binance_ws_order_ed25519_signer(venue) {
+                Ok(signer) => signer,
+                Err(error) => {
+                    warn!(%error, "Binance execution_config.ws_order_auth is invalid; execution client not registered");
+                    return self;
+                }
+            };
             if market == BinanceMarketIdentity::Usdm {
                 if let Err(error) =
                     validate_binance_usdm_execution_config(venue.execution_config.as_ref())
@@ -557,7 +606,10 @@ impl SystemBuilder {
                     mode: exec_mode,
                     account_capability: hft_core::AccountCapability::default(),
                 };
-                let execution_client = binance_exec::BinanceUsdMExecutionClient::new(cfg);
+                let mut execution_client = binance_exec::BinanceUsdMExecutionClient::new(cfg);
+                if let Some(signer) = ed25519_signer {
+                    execution_client = execution_client.with_ed25519_session_auth(signer);
+                }
                 let account = venue
                     .account_id
                     .as_ref()
@@ -582,7 +634,10 @@ impl SystemBuilder {
                 mode: exec_mode,
                 account_capability: hft_core::AccountCapability::default(),
             };
-            let execution_client = binance_exec::BinanceExecutionClient::new(cfg);
+            let mut execution_client = binance_exec::BinanceExecutionClient::new(cfg);
+            if let Some(signer) = ed25519_signer {
+                execution_client = execution_client.with_ed25519_session_auth(signer);
+            }
             let account = venue
                 .account_id
                 .as_ref()
@@ -1056,5 +1111,54 @@ funding_source: CEX
             builder.execution_client_venues,
             vec![hft_core::VenueId::BINANCE_PREDICTION]
         );
+    }
+
+    #[cfg(feature = "adapter-binance-execution")]
+    #[test]
+    fn binance_ws_order_ed25519_auth_accepts_valid_key_and_fails_closed_on_invalid() {
+        let valid_hex_seed = "07".repeat(32);
+        let valid_venue = VenueConfig {
+            name: "binance-usdm".to_string(),
+            account_id: Some("usdm-ed".to_string()),
+            venue_type: VenueType::Binance,
+            ws_public: None,
+            ws_private: None,
+            rest: None,
+            api_key: Some("ed-api-key".to_string()),
+            secret: Some(valid_hex_seed),
+            passphrase: None,
+            secret_ref_api_key: None,
+            secret_ref_secret: None,
+            secret_ref_passphrase: None,
+            execution_mode: Some("Testnet".to_string()),
+            capabilities: VenueCapabilities::default(),
+            inst_type: Some("usdm".to_string()),
+            simulate_execution: false,
+            symbol_catalog: Vec::<InstrumentId>::new(),
+            data_config: None,
+            execution_config: Some(
+                serde_yaml::from_str("market: usdm\nws_order_auth: ed25519\n").unwrap(),
+            ),
+        };
+        let mut ok_cfg = SystemConfig::default();
+        ok_cfg.venues.push(valid_venue.clone());
+        let ok_builder = SystemBuilder::new(ok_cfg).register_execution_clients_from_config();
+        assert_eq!(ok_builder.execution_clients.len(), 1);
+
+        let mut bad_key = valid_venue.clone();
+        bad_key.secret = Some("not-a-valid-ed25519-key".to_string());
+        let mut bad_cfg = SystemConfig::default();
+        bad_cfg.venues.push(bad_key);
+        let bad_builder = SystemBuilder::new(bad_cfg).register_execution_clients_from_config();
+        assert!(bad_builder.execution_clients.is_empty());
+
+        let mut bad_auth = valid_venue;
+        bad_auth.execution_config =
+            Some(serde_yaml::from_str("market: usdm\nws_order_auth: rsa\n").unwrap());
+        let mut bad_auth_cfg = SystemConfig::default();
+        bad_auth_cfg.venues.push(bad_auth);
+        let bad_auth_builder =
+            SystemBuilder::new(bad_auth_cfg).register_execution_clients_from_config();
+        assert!(bad_auth_builder.execution_clients.is_empty());
     }
 }

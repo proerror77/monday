@@ -26,32 +26,33 @@ impl WsOrderHandshake for BybitAuthHandshake {
             ))
             .await
             .map_err(|error| HftError::Network(format!("Bybit WS order auth send: {error}")))?;
-        let value = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                match socket.next().await {
-                    Some(Ok(Message::Text(text))) => {
-                        let value: Value = serde_json::from_str(&text)
-                            .map_err(|error| HftError::Serialization(error.to_string()))?;
-                        if value.get("op").and_then(Value::as_str) == Some("auth") {
-                            return Ok(value);
+        let value =
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    match socket.next().await {
+                        Some(Ok(Message::Text(text))) => {
+                            let value: Value = serde_json::from_str(&text)
+                                .map_err(|error| HftError::Serialization(error.to_string()))?;
+                            if value.get("op").and_then(Value::as_str) == Some("auth") {
+                                return Ok(value);
+                            }
                         }
+                        Some(Ok(Message::Ping(payload))) => socket
+                            .send(Message::Pong(payload))
+                            .await
+                            .map_err(|error| HftError::Network(error.to_string()))?,
+                        Some(Ok(Message::Close(_))) | None => {
+                            return Err(HftError::Network(
+                                "Bybit WS order closed during auth".to_string(),
+                            ));
+                        }
+                        Some(Err(error)) => return Err(HftError::Network(error.to_string())),
+                        _ => {}
                     }
-                    Some(Ok(Message::Ping(payload))) => socket
-                        .send(Message::Pong(payload))
-                        .await
-                        .map_err(|error| HftError::Network(error.to_string()))?,
-                    Some(Ok(Message::Close(_))) | None => {
-                        return Err(HftError::Network(
-                            "Bybit WS order closed during auth".to_string(),
-                        ));
-                    }
-                    Some(Err(error)) => return Err(HftError::Network(error.to_string())),
-                    _ => {}
                 }
-            }
-        })
-        .await
-        .map_err(|_| HftError::Timeout("Bybit WS order auth timed out".to_string()))??;
+            })
+            .await
+            .map_err(|_| HftError::Timeout("Bybit WS order auth timed out".to_string()))??;
         if value.get("retCode").and_then(Value::as_i64) != Some(0) {
             return Err(HftError::Authentication(format!(
                 "Bybit WS order auth rejected: {value}"
@@ -89,8 +90,8 @@ impl BybitWsOrderClient {
         Ok(Self { transport })
     }
 
-    pub async fn submit(&self, id: String, payload: Value) -> HftResult<Value> {
-        self.transport.submit(id, payload).await?.outcome
+    pub async fn submit_raw(&self, id: String, raw_payload: String) -> HftResult<Value> {
+        self.transport.submit_raw(id, raw_payload).await?.outcome
     }
 }
 

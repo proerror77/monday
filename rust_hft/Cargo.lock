@@ -2770,6 +2770,7 @@ dependencies = [
  "base64 0.21.7",
  "bytes",
  "chrono",
+ "ed25519-dalek 3.0.0",
  "futures-util",
  "hex",
  "hft-core",
