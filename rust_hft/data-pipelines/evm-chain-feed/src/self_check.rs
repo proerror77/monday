@@ -89,6 +89,21 @@ impl<T: EvmRpcTransport> WindowStateVerifier<T> {
         block_number: u64,
         expected: &E,
     ) -> Result<StateCheckOutcome, EvmFeedError> {
+        let responses = self.query_at(block_number, expected, None).await?;
+        let outcome = self.evaluate_unpublished(block_number, expected, &responses);
+        if matches!(outcome, StateCheckOutcome::Verified { .. }) {
+            self.metrics.record_verified_block(block_number);
+        }
+        Ok(outcome)
+    }
+
+    /// Bind the number-pinned batch to a previously verified header before advancing metrics.
+    pub(crate) async fn query_at<E: ExpectedOnchainState + ?Sized>(
+        &self,
+        block_number: u64,
+        expected: &E,
+        expected_hash: Option<alloy_primitives::B256>,
+    ) -> Result<Vec<BatchRpcResponse>, EvmFeedError> {
         let queries = expected.queries(BlockTag::Number(block_number));
         let responses = retry_on_state_lag(&self.profile.state_lag_backoff_ms, || async {
             self.transport.batch_state_queries(&queries).await
@@ -103,21 +118,40 @@ impl<T: EvmRpcTransport> WindowStateVerifier<T> {
             )));
         }
 
-        match expected.verify(block_number, &responses) {
-            Ok(()) => {
-                self.metrics.record_verified_block(block_number);
-                Ok(StateCheckOutcome::Verified {
-                    chain_id: self.profile.chain_id,
+        if let Some(hash) = expected_hash {
+            let header = self
+                .transport
+                .eth_get_block_by_number(BlockTag::Number(block_number))
+                .await?;
+            if !header.is_some_and(|h| h.number == block_number && h.hash == hash) {
+                return Err(EvmFeedError::BackfillIntegrity {
                     block_number,
-                })
+                    reason: "window block changed during state check".into(),
+                });
             }
+        }
+        Ok(responses)
+    }
+
+    /// Count drift immediately. The caller publishes a successful watermark at commit.
+    pub(crate) fn evaluate_unpublished<E: ExpectedOnchainState + ?Sized>(
+        &self,
+        block_number: u64,
+        expected: &E,
+        responses: &[BatchRpcResponse],
+    ) -> StateCheckOutcome {
+        match expected.verify(block_number, responses) {
+            Ok(()) => StateCheckOutcome::Verified {
+                chain_id: self.profile.chain_id,
+                block_number,
+            },
             Err(reason) => {
                 self.metrics.record_window_drift();
-                Ok(StateCheckOutcome::DriftDetected {
+                StateCheckOutcome::DriftDetected {
                     chain_id: self.profile.chain_id,
                     block_number,
                     reason,
-                })
+                }
             }
         }
     }

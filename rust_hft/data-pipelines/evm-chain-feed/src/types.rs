@@ -15,6 +15,11 @@ use thiserror::Error;
 pub enum EvmFeedError {
     #[error("invalid EVM feed configuration: {0}")]
     InvalidConfig(String),
+    #[error("unmapped Polymarket position {symbol} with quantity {qty}")]
+    UnmappedPolymarketPosition {
+        symbol: hft_core::Symbol,
+        qty: hft_core::tick_lot::Decimal,
+    },
     #[error("EVM RPC transport error: {0}")]
     RpcTransport(String),
     #[error("EVM RPC protocol error: {0}")]

@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod backfill;
+pub mod polymarket;
 pub mod profile;
 pub mod reorg;
 pub mod rpc;
