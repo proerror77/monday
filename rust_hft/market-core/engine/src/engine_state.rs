@@ -410,4 +410,38 @@ impl Engine {
             | ports::MarketEvent::Disconnect { .. } => None,
         }
     }
+
+    /// Cumulative session snapshot of fully matured fill markouts (`None` when `sample_count == 0`).
+    pub fn fill_markout_snapshot(&self) -> Option<crate::markouts::FillMarkoutSnapshot> {
+        self.markout_tracker.cumulative_snapshot()
+    }
+
+    /// Captures and resets the rolling cold-rollup markout window (`None` when `sample_count == 0`).
+    pub fn drain_fill_markout_window(&mut self) -> Option<crate::markouts::FillMarkoutSnapshot> {
+        self.markout_tracker.drain_window_snapshot()
+    }
+
+    /// Count of fills currently awaiting remaining horizons (`1s..16s`).
+    #[inline]
+    pub fn pending_fill_markout_count(&self) -> usize {
+        self.markout_tracker.pending_len()
+    }
+
+    /// Count of oldest pending fills evicted due to `MAX_PENDING_MARKOUT_FILLS` overflow.
+    #[inline]
+    pub fn markout_overflow_evicted_count(&self) -> u64 {
+        self.markout_tracker.overflow_evicted_count()
+    }
+
+    /// Count of incomplete pending fills expired past the 60s stale grace window.
+    #[inline]
+    pub fn markout_dropped_stale_count(&self) -> u64 {
+        self.markout_tracker.dropped_stale_count()
+    }
+
+    /// Count of fills rejected at `h0` due to missing, future-only, crossed, or exhausted books.
+    #[inline]
+    pub fn markout_unmeasurable_h0_count(&self) -> u64 {
+        self.markout_tracker.unmeasurable_h0_count()
+    }
 }

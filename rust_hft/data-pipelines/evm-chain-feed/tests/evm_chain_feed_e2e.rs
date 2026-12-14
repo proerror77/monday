@@ -653,22 +653,32 @@ async fn atomic_staging_verify_promote_backfill_commits_clean_and_rolls_back_cor
     let dir = TempDir::new().expect("tempdir");
     let file_sink = AtomicFileBackfillSink::new(dir.path()).expect("file sink");
 
-    let batches = coordinator
+    let summaries = coordinator
         .backfill_range(1000, 1004, Some(anchor), &mem_sink, |blocks| {
             assert_eq!(blocks.len(), 5);
             Ok(())
         })
         .await
         .expect("clean 5-block batch commits atomically");
-    assert_eq!(batches.len(), 1);
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].from_block, 1000);
+    assert_eq!(summaries[0].to_block, 1004);
+    assert_eq!(summaries[0].block_count, 5);
     assert_eq!(mem_sink.committed_block_count(), 5);
+    let committed_mem = mem_sink.committed_batches();
+    assert_eq!(committed_mem.len(), 1);
+    assert_eq!(
+        summaries[0].tip_hash,
+        committed_mem[0].blocks[4].header.hash
+    );
 
-    let file_batches = coordinator
+    let file_summaries = coordinator
         .backfill_range(1000, 1004, Some(anchor), &file_sink, |_| Ok(()))
         .await
         .expect("file sink promotes atomically");
+    assert_eq!(file_summaries, summaries);
     let (expected_name, _, _) =
-        AtomicFileBackfillSink::serialize_batch(&file_batches[0]).expect("serialize batch");
+        AtomicFileBackfillSink::serialize_batch(&committed_mem[0]).expect("serialize batch");
     let expected_file = dir.path().join(expected_name);
     assert!(expected_file.is_file());
 

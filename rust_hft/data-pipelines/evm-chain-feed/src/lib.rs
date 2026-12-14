@@ -20,7 +20,7 @@ pub mod types;
 
 pub use backfill::{
     AtomicFileBackfillSink, BackfillBatch, BackfillCommitSink, BlockBackfillCoordinator,
-    InMemoryBackfillSink, VerifiedBackfillBlock,
+    InMemoryBackfillSink, PromotedBatchSummary, VerifiedBackfillBlock,
 };
 pub use profile::{
     BlockTag, ChainFinalityPreset, ChainFinalityProfile, DEFAULT_BLOOM_RETRY_INTERVAL_MS,

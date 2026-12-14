@@ -5,7 +5,10 @@
 use alloy_primitives::{address, keccak256, Bloom, Bytes, B256};
 use engine::{Engine, EngineConfig, FeedValidityConfig, FeedValidityGate};
 use futures_util::{SinkExt, StreamExt};
-use hft_core::{Price, Quantity, Symbol, VenueId, VenueSymbol};
+use hft_core::{
+    AssetClass, ComplianceContext, OrderType, Price, ProductType, Quantity, Side, Symbol,
+    TimeInForce, VenueId, VenueSymbol,
+};
 use hft_evm_chain_feed::speculative::receipts_match_header;
 use hft_evm_chain_feed::{
     apply_onchain_fault_to_engine, apply_onchain_fault_to_feed_validity,
@@ -14,10 +17,11 @@ use hft_evm_chain_feed::{
     AtomicFileBackfillSink, BackfillBatch, BackfillCommitSink, BatchRpcRequest, BatchRpcResponse,
     BlockBackfillCoordinator, BlockTag, ChainFeedEvent, ChainFinalityProfile, EvmBlockHeader,
     EvmFeedError, EvmLog, EvmRpcTransport, EvmTransactionReceipt, HttpEvmRpcClient,
-    HttpEvmRpcClientConfig, OnchainFeedFault, OnchainFeedMetricsAtomic, ReorgCheckOutcome,
-    ReorgRingBuffer, SpeculativeHeadProcessor, TrackedBlockEntry, VerifiedBackfillBlock,
+    HttpEvmRpcClientConfig, InMemoryBackfillSink, OnchainFeedFault, OnchainFeedMetricsAtomic,
+    PromotedBatchSummary, ReorgCheckOutcome, ReorgRingBuffer, SpeculativeHeadProcessor,
+    TrackedBlockEntry, VerifiedBackfillBlock,
 };
-use ports::{BookLevel, MarketEvent, MarketSnapshot, TopOfBook};
+use ports::{BookLevel, MarketEvent, MarketSnapshot, OrderIntent, TopOfBook};
 use rust_decimal::Decimal;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1073,4 +1077,306 @@ fn p1_r2_onchain_fault_latches_feed_validity_until_explicit_resync_clear() {
         false,
     );
     assert!(engine.feed_validity().is_valid(&key));
+}
+
+/// [P1 — Fix Round 3] Proves a venue-wide on-chain external fault latch blocks untracked symbols
+/// even when those symbols subsequently enter via `on_crossed_quote`, symbol-level `on_disconnect`,
+/// or `register_symbol`, and blocks recovery + order admission until venue-wide `clear_external_fault`.
+#[test]
+fn p1_r3_venue_wide_external_fault_blocks_untracked_crossed_quote_and_symbol_gap_bypass() {
+    let make_quote = |venue: VenueId, sym: &str, ts_us: u64, seq: u64| {
+        MarketEvent::Quote(TopOfBook {
+            symbol: Symbol::new(sym),
+            timestamp: ts_us,
+            bid: BookLevel {
+                price: Price(Decimal::from(50)),
+                quantity: Quantity(Decimal::from(10)),
+            },
+            ask: BookLevel {
+                price: Price(Decimal::from(51)),
+                quantity: Quantity(Decimal::from(10)),
+            },
+            sequence: seq,
+            source_venue: Some(venue),
+            timestamps: Default::default(),
+        })
+    };
+    let make_snap = |venue: VenueId, sym: &str, ts_us: u64, seq: u64| {
+        MarketEvent::Snapshot(MarketSnapshot {
+            symbol: Symbol::new(sym),
+            timestamp: ts_us,
+            bids: vec![BookLevel {
+                price: Price(Decimal::from(100)),
+                quantity: Quantity(Decimal::from(5)),
+            }],
+            asks: vec![BookLevel {
+                price: Price(Decimal::from(101)),
+                quantity: Quantity(Decimal::from(5)),
+            }],
+            sequence: seq,
+            source_venue: Some(venue),
+            provider_identity: None,
+            timestamps: Default::default(),
+            is_synthetic: false,
+        })
+    };
+    let make_intent = |venue: VenueId, sym: &str| OrderIntent {
+        symbol: Symbol::new(sym),
+        asset_class: AssetClass::PredictionMarket,
+        product_type: ProductType::PredictionMarket,
+        compliance_context: ComplianceContext::default(),
+        side: Side::Buy,
+        quantity: Quantity(Decimal::from(1)),
+        order_type: OrderType::Limit,
+        price: Some(Price(Decimal::from(50))),
+        time_in_force: TimeInForce::GTC,
+        strategy_id: "strat-p1-r3".to_string(),
+        target_venue: Some(venue),
+    };
+
+    let mut gate = FeedValidityGate::new(FeedValidityConfig {
+        gap_hold_us: 10_000_000,
+        stale_age_us: 30_000_000,
+        fresh_age_us: 2_000_000,
+        silence_limit_us: 60_000_000,
+        ..Default::default()
+    });
+    let fault = OnchainFeedFault::WindowStateDrift {
+        chain_id: 137,
+        block_number: 99_999,
+        reason: "venue-wide collateral drift".to_string(),
+    };
+    let t0 = 5_000_000_000_u64;
+    let out =
+        apply_onchain_fault_to_feed_validity(&mut gate, &fault, VenueId::POLYMARKET, None, t0);
+    assert!(out.entered_gapped);
+    assert!(out.should_cancel_open_orders);
+
+    // Three brand-new untracked symbols enter via on_crossed_quote, symbol-level on_disconnect,
+    // and register_symbol BEFORE any market data arrives!
+    let sym_cross = Symbol::new("NEW-CROSS");
+    let sym_gap = Symbol::new("NEW-GAP");
+    let sym_reg = Symbol::new("NEW-REG");
+    let key_cross = VenueSymbol::new(VenueId::POLYMARKET, sym_cross.clone());
+    let key_gap = VenueSymbol::new(VenueId::POLYMARKET, sym_gap.clone());
+    let key_reg = VenueSymbol::new(VenueId::POLYMARKET, sym_reg.clone());
+
+    gate.on_crossed_quote(key_cross.clone(), t0 + 1_000_000);
+    gate.on_disconnect(Some(VenueId::POLYMARKET), Some(&sym_gap), t0 + 1_000_000);
+    gate.register_symbol(key_reg.clone());
+
+    for (key, sym) in [
+        (&key_cross, &sym_cross),
+        (&key_gap, &sym_gap),
+        (&key_reg, &sym_reg),
+    ] {
+        assert!(gate.is_external_fault_latched(key));
+        assert!(gate.is_faulted(key));
+        assert!(!gate.is_valid(key));
+        assert!(gate.is_faulted_for_order(Some(VenueId::POLYMARKET), sym));
+        assert!(gate.should_suppress_intent(&make_intent(VenueId::POLYMARKET, sym.as_str())));
+    }
+
+    // Valid Quote & Snapshot strictly past gap_hold_us MUST NOT recover any of the 3 symbols!
+    let t_after_hold = t0 + 25_000_000;
+    let q_out = gate.on_market_event(
+        &make_quote(VenueId::POLYMARKET, "NEW-CROSS", t_after_hold, 2),
+        t_after_hold,
+        false,
+    );
+    assert!(!q_out.recovered_valid);
+    let g_out = gate.on_market_event(
+        &make_snap(VenueId::POLYMARKET, "NEW-GAP", t_after_hold, 2),
+        t_after_hold,
+        false,
+    );
+    assert!(!g_out.recovered_valid);
+    let r_out = gate.on_market_event(
+        &make_snap(VenueId::POLYMARKET, "NEW-REG", t_after_hold, 2),
+        t_after_hold,
+        false,
+    );
+    assert!(!r_out.recovered_valid);
+    for (key, sym) in [
+        (&key_cross, &sym_cross),
+        (&key_gap, &sym_gap),
+        (&key_reg, &sym_reg),
+    ] {
+        assert!(
+            !gate.is_valid(key),
+            "untracked symbol {} bypassed venue latch",
+            sym.as_str()
+        );
+        assert!(gate.should_suppress_intent(&make_intent(VenueId::POLYMARKET, sym.as_str())));
+    }
+
+    // Symbol-only clear while venue-wide latch is still active MUST STILL keep orders blocked!
+    clear_onchain_fault_on_feed_validity(
+        &mut gate,
+        VenueId::POLYMARKET,
+        Some(&sym_cross),
+        t_after_hold + 1_000_000,
+    );
+    gate.on_market_event(
+        &make_quote(
+            VenueId::POLYMARKET,
+            "NEW-CROSS",
+            t_after_hold + 2_000_000,
+            3,
+        ),
+        t_after_hold + 2_000_000,
+        false,
+    );
+    assert!(!gate.is_valid(&key_cross));
+    assert!(gate.is_external_fault_latched(&key_cross));
+    assert!(gate.should_suppress_intent(&make_intent(VenueId::POLYMARKET, "NEW-CROSS")));
+
+    // Explicit venue-wide clear unlocks recovery ONLY upon fresh post-resync valid seed!
+    let cleared = clear_onchain_fault_on_feed_validity(
+        &mut gate,
+        VenueId::POLYMARKET,
+        None,
+        t_after_hold + 3_000_000,
+    );
+    assert!(cleared >= 1);
+    assert!(!gate.is_valid(&key_cross));
+    assert!(!gate.is_valid(&key_gap));
+    assert!(!gate.is_valid(&key_reg));
+
+    let t_resync = t_after_hold + 4_000_000;
+    assert!(
+        gate.on_market_event(
+            &make_quote(VenueId::POLYMARKET, "NEW-CROSS", t_resync, 4),
+            t_resync,
+            false
+        )
+        .recovered_valid
+    );
+    assert!(
+        gate.on_market_event(
+            &make_snap(VenueId::POLYMARKET, "NEW-GAP", t_resync, 4),
+            t_resync,
+            false
+        )
+        .recovered_valid
+    );
+    assert!(
+        gate.on_market_event(
+            &make_snap(VenueId::POLYMARKET, "NEW-REG", t_resync, 4),
+            t_resync,
+            false
+        )
+        .recovered_valid
+    );
+    for (key, sym) in [
+        (&key_cross, &sym_cross),
+        (&key_gap, &sym_gap),
+        (&key_reg, &sym_reg),
+    ] {
+        assert!(gate.is_valid(key));
+        assert!(!gate.should_suppress_intent(&make_intent(VenueId::POLYMARKET, sym.as_str())));
+    }
+}
+
+/// [P2 — Fix Round 3] Proves `BlockBackfillCoordinator::backfill_range` drops promoted batch
+/// payloads immediately after `sink.promote(batch)` and returns lightweight `PromotedBatchSummary`
+/// values across multi-chunk ranges for both `AtomicFileBackfillSink` and `InMemoryBackfillSink`.
+#[tokio::test]
+async fn p2_r3_backfill_range_returns_lightweight_summaries_across_multi_chunk_file_and_memory_sinks(
+) {
+    let anchor = keccak256(b"p2-r3-anchor");
+    let mut blocks = Vec::new();
+    let mut parent = anchor;
+    for idx in 0..5_u64 {
+        let num = 200 + idx;
+        let (hdr, rcp) = make_real_block_and_receipts(num, (idx + 1) as u8, parent, 1);
+        parent = hdr.hash;
+        blocks.push((hdr, rcp));
+    }
+    let blocks_arc = Arc::new(blocks);
+    let blocks_srv = Arc::clone(&blocks_arc);
+    let (url, _, server) = spawn_http_json_rpc_mock(move |body, _| {
+        let req: Value = serde_json::from_str(body).expect("req");
+        let id = req["id"].as_u64().unwrap();
+        match req["method"].as_str().unwrap_or("") {
+            "eth_getBlockByNumber" => {
+                let tag = req["params"][0].as_str().unwrap_or("");
+                let num = parse_hex_u64(tag).expect("hex num");
+                let (hdr, _) = blocks_srv
+                    .iter()
+                    .find(|(h, _)| h.number == num)
+                    .expect("block exists");
+                json!({"jsonrpc": "2.0", "id": id, "result": header_to_rpc_json(hdr, true)})
+                    .to_string()
+            }
+            "eth_getBlockReceipts" => {
+                let hash_hex = req["params"][0].as_str().unwrap_or("");
+                let (_, rcp) = blocks_srv
+                    .iter()
+                    .find(|(h, _)| format!("{:#x}", h.hash) == hash_hex)
+                    .expect("receipts exist");
+                json!({"jsonrpc": "2.0", "id": id, "result": receipts_to_rpc_json(rcp)}).to_string()
+            }
+            other => panic!("unexpected rpc method {other}"),
+        }
+    })
+    .await;
+
+    let client = Arc::new(HttpEvmRpcClient::new(HttpEvmRpcClientConfig::new(url)).expect("client"));
+    let coordinator = BlockBackfillCoordinator::new(ChainFinalityProfile::base_l2(), client, 2)
+        .expect("coordinator with max_chunk_blocks=2");
+
+    let dir = TempDir::new().expect("tempdir");
+    let file_sink = AtomicFileBackfillSink::new(dir.path()).expect("file sink");
+    let file_summaries: Vec<PromotedBatchSummary> = coordinator
+        .backfill_range(200, 204, Some(anchor), &file_sink, |_| Ok(()))
+        .await
+        .expect("multi-chunk file backfill succeeds");
+
+    assert_eq!(file_summaries.len(), 3);
+    assert_eq!(
+        (
+            file_summaries[0].from_block,
+            file_summaries[0].to_block,
+            file_summaries[0].block_count
+        ),
+        (200, 201, 2)
+    );
+    assert_eq!(
+        (
+            file_summaries[1].from_block,
+            file_summaries[1].to_block,
+            file_summaries[1].block_count
+        ),
+        (202, 203, 2)
+    );
+    assert_eq!(
+        (
+            file_summaries[2].from_block,
+            file_summaries[2].to_block,
+            file_summaries[2].block_count
+        ),
+        (204, 204, 1)
+    );
+    assert_eq!(file_summaries[0].tip_hash, blocks_arc[1].0.hash);
+    assert_eq!(file_summaries[1].tip_hash, blocks_arc[3].0.hash);
+    assert_eq!(file_summaries[2].tip_hash, blocks_arc[4].0.hash);
+    assert_ne!(file_summaries[0].events_digest, B256::ZERO);
+    assert_ne!(
+        file_summaries[0].events_digest,
+        file_summaries[1].events_digest
+    );
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+
+    // InMemoryBackfillSink receives all 3 full owned BackfillBatch payloads while backfill_range
+    // returns identical lightweight PromotedBatchSummary metadata.
+    let mem_sink = InMemoryBackfillSink::new();
+    let mem_summaries = coordinator
+        .backfill_range(200, 204, Some(anchor), &mem_sink, |_| Ok(()))
+        .await
+        .expect("multi-chunk in-memory backfill succeeds");
+    assert_eq!(mem_summaries, file_summaries);
+    assert_eq!(mem_sink.committed_batches().len(), 3);
+    assert_eq!(mem_sink.committed_block_count(), 5);
+    server.abort();
 }

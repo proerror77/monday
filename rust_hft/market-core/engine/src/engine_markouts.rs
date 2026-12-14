@@ -10,8 +10,8 @@
 use crate::aggregation::AggregationEngine;
 use crate::feed_validity::FeedValidityGate;
 use crate::markouts::{
-    compute_own_order_excluded_microprice_from_levels, format_markout_bps, FillMarkoutSnapshot,
-    FillMarkoutTracker, MarkoutFillInput, STALE_MARKOUT_EXPIRY_US,
+    compute_own_order_excluded_microprice_from_levels, format_markout_bps, FillMarkoutTracker,
+    MarkoutFillInput, STALE_MARKOUT_EXPIRY_US,
 };
 use crate::markouts_state::LazyMicroprice;
 use crate::telemetry::TelemetryEventRecord;
@@ -423,14 +423,37 @@ impl Engine {
         }
     }
 
-    /// Advances due fill markout horizons during `Engine::step_wire_packet_deterministic`.
-    /// Reads full Top-16 depth directly from `canonical_books` (+ `quote_overlays`).
+    /// Refreshes current-frame `book_history` after Phase B execution reports and advances due
+    /// fill markout horizons during `Engine::step_wire_packet_deterministic`.
     #[inline]
     pub(crate) fn advance_markouts_from_frame_events(
         &mut self,
         frame_events: &[MarketEvent],
         packet_ts_us: Timestamp,
+        exec_applied: u32,
     ) {
+        if exec_applied > 0 {
+            for event in frame_events {
+                if !matches!(
+                    event,
+                    MarketEvent::Snapshot(_) | MarketEvent::Update(_) | MarketEvent::Quote(_)
+                ) {
+                    continue;
+                }
+                let Some(key) = Self::event_venue_symbol(event) else {
+                    continue;
+                };
+                if !self.feed_validity.is_faulted(&key)
+                    && !self.aggregation_engine.is_canonical_book_crossed(&key)
+                {
+                    let refreshed = self
+                        .live_top16_microprice(&key)
+                        .and_then(|(_, micro)| micro);
+                    self.markout_tracker
+                        .record_book_microprice(&key, packet_ts_us, refreshed);
+                }
+            }
+        }
         if self.markout_tracker.is_empty() {
             return;
         }
@@ -543,39 +566,5 @@ impl Engine {
         } else {
             self.matured_markouts_buf.clear();
         }
-    }
-
-    /// Cumulative session snapshot of fully matured fill markouts (`None` when `sample_count == 0`).
-    pub fn fill_markout_snapshot(&self) -> Option<FillMarkoutSnapshot> {
-        self.markout_tracker.cumulative_snapshot()
-    }
-
-    /// Captures and resets the rolling cold-rollup markout window (`None` when `sample_count == 0`).
-    pub fn drain_fill_markout_window(&mut self) -> Option<FillMarkoutSnapshot> {
-        self.markout_tracker.drain_window_snapshot()
-    }
-
-    /// Count of fills currently awaiting remaining horizons (`1s..16s`).
-    #[inline]
-    pub fn pending_fill_markout_count(&self) -> usize {
-        self.markout_tracker.pending_len()
-    }
-
-    /// Count of oldest pending fills evicted due to `MAX_PENDING_MARKOUT_FILLS` overflow.
-    #[inline]
-    pub fn markout_overflow_evicted_count(&self) -> u64 {
-        self.markout_tracker.overflow_evicted_count()
-    }
-
-    /// Count of incomplete pending fills expired past the 60s stale grace window.
-    #[inline]
-    pub fn markout_dropped_stale_count(&self) -> u64 {
-        self.markout_tracker.dropped_stale_count()
-    }
-
-    /// Count of fills rejected at `h0` due to missing, future-only, crossed, or exhausted books.
-    #[inline]
-    pub fn markout_unmeasurable_h0_count(&self) -> u64 {
-        self.markout_tracker.unmeasurable_h0_count()
     }
 }

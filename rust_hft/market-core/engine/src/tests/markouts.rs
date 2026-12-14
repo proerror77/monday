@@ -2695,3 +2695,293 @@ fn p2_r2_late_fill_deferred_current_frame_unavailable_refreshes_in_phase3_while_
     assert_eq!(engine_gap.markout_unmeasurable_h0_count(), 1);
     assert_eq!(engine_gap.fill_markout_snapshot(), None);
 }
+
+#[test]
+fn p2_r3_deterministic_replay_refreshes_book_history_after_phase_b_exec_reports_for_late_fills() {
+    let t0 = 1_765_000_000_000_000_u64;
+    let mut cfg = EngineConfig::default();
+    cfg.ingestion.stale_threshold_us = u64::MAX;
+    cfg.feed_validity.stale_age_us = u64::MAX;
+    cfg.feed_validity.silence_limit_us = u64::MAX;
+
+    // Part 1: Frame t0+1s has Phase A book exhausted by resting oid-replay-rest (while
+    // markout_tracker is empty because Fill(t0) has not arrived yet!). Phase B cancels
+    // oid-replay-rest. Post-Phase-B book_history refresh must overwrite t0+1s so late Fill(t0)
+    // arriving at t0+3s backfills h1s = +10 bps cleanly instead of failing closed!
+    let mut replay = Engine::new_deterministic(cfg.clone(), t0);
+    replay.set_account_ledger(AccountLedger::with_cash_balance(dec("100000")));
+
+    for (cid, px, qty, ts) in [
+        ("cid-replay-late", "100.0", "1.0", t0),
+        ("cid-replay-rest", "100.05", "10.0", t0),
+    ] {
+        let env = make_limit_envelope(
+            cid,
+            VenueId::BYBIT,
+            "BTCUSDT",
+            Side::Buy,
+            px,
+            qty,
+            TimeInForce::PostOnly,
+        );
+        replay
+            .account_ledger
+            .apply(LedgerAction::SubmitOrder {
+                envelope: env,
+                timestamp_us: ts,
+            })
+            .unwrap();
+    }
+
+    // Frame t0: valid snapshot (99.95/100.05 -> micro=100.00) + resting order acknowledged.
+    replay
+        .step_wire_packet_deterministic(
+            t0,
+            vec![make_market_snapshot(
+                "BTCUSDT",
+                VenueId::BYBIT,
+                t0,
+                1,
+                &[("99.95", "10")],
+                &[("100.05", "10")],
+            )],
+            |_| {
+                vec![ExecutionEvent::OrderNew {
+                    order_id: OrderId("oid-replay-rest".into()),
+                    client_order_id: Some("cid-replay-rest".into()),
+                    account_id: Some(AccountId("acct-replay-r3".into())),
+                    symbol: sym("BTCUSDT"),
+                    side: Side::Buy,
+                    quantity: Quantity(dec("10.0")),
+                    requested_price: Some(Price(dec("100.05"))),
+                    arrival_price: None,
+                    timestamp: t0,
+                    venue: Some(VenueId::BYBIT),
+                    strategy_id: "markout_test".to_string(),
+                }]
+            },
+        )
+        .unwrap();
+
+    // Frame t0+1s: Phase A sees bid 100.05 x 10 exhausted by oid-replay-rest -> Unavailable;
+    // Phase B cancels oid-replay-rest. Post-Phase-B refresh must update book_history[t0+1s] -> 100.10!
+    replay
+        .step_wire_packet_deterministic(
+            t0 + 1_000_000,
+            vec![make_market_snapshot(
+                "BTCUSDT",
+                VenueId::BYBIT,
+                t0 + 1_000_000,
+                2,
+                &[("100.05", "10")],
+                &[("100.15", "10")],
+            )],
+            |_| {
+                vec![ExecutionEvent::OrderCanceled {
+                    order_id: OrderId("oid-replay-rest".into()),
+                    timestamp: t0 + 1_000_000,
+                }]
+            },
+        )
+        .unwrap();
+
+    // Frame t0+2s: 100.15 / 100.25 (+20 bps).
+    replay
+        .step_wire_packet_deterministic(
+            t0 + 2_000_000,
+            vec![make_market_snapshot(
+                "BTCUSDT",
+                VenueId::BYBIT,
+                t0 + 2_000_000,
+                3,
+                &[("100.15", "10")],
+                &[("100.25", "10")],
+            )],
+            |_| Vec::new(),
+        )
+        .unwrap();
+
+    // Frame t0+3s: late Fill(t0) arrives in Phase B -> must backfill h1s (+10 bps) & h2s (+20 bps)!
+    replay
+        .step_wire_packet_deterministic(
+            t0 + 3_000_000,
+            vec![make_market_snapshot(
+                "BTCUSDT",
+                VenueId::BYBIT,
+                t0 + 3_000_000,
+                4,
+                &[("100.25", "10")],
+                &[("100.35", "10")],
+            )],
+            |_| {
+                vec![
+                    ExecutionEvent::OrderNew {
+                        order_id: OrderId("oid-replay-late".into()),
+                        client_order_id: Some("cid-replay-late".into()),
+                        account_id: Some(AccountId("acct-replay-r3".into())),
+                        symbol: sym("BTCUSDT"),
+                        side: Side::Buy,
+                        quantity: Quantity(dec("1.0")),
+                        requested_price: Some(Price(dec("100.0"))),
+                        arrival_price: None,
+                        timestamp: t0,
+                        venue: Some(VenueId::BYBIT),
+                        strategy_id: "markout_test".to_string(),
+                    },
+                    ExecutionEvent::Fill {
+                        order_id: OrderId("oid-replay-late".into()),
+                        price: Price(dec("100.0")),
+                        quantity: Quantity(dec("1.0")),
+                        timestamp: t0,
+                        fill_id: "fill-replay-late-r3".to_string(),
+                    },
+                ]
+            },
+        )
+        .unwrap();
+    assert_eq!(replay.pending_fill_markout_count(), 1);
+    assert_eq!(replay.markout_unmeasurable_h0_count(), 0);
+
+    for (seq, offset, bid, ask) in [
+        (5_u64, 4_000_000_u64, "100.35", "100.45"),
+        (6, 8_000_000, "100.75", "100.85"),
+        (7, 16_000_000, "101.55", "101.65"),
+    ] {
+        replay
+            .step_wire_packet_deterministic(
+                t0 + offset,
+                vec![make_market_snapshot(
+                    "BTCUSDT",
+                    VenueId::BYBIT,
+                    t0 + offset,
+                    seq,
+                    &[(bid, "10")],
+                    &[(ask, "10")],
+                )],
+                |_| Vec::new(),
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        replay.fill_markout_snapshot(),
+        Some(FillMarkoutSnapshot {
+            h0s: "0".to_string(),
+            h1s: "10".to_string(),
+            h2s: "20".to_string(),
+            h4s: "40".to_string(),
+            h8s: "80".to_string(),
+            h16s: "160".to_string(),
+            sample_count: 1,
+        })
+    );
+
+    // Part 2: A real Disconnect tombstone at t0+1s MUST stay intact even if Phase B applies
+    // OrderCanceled in the same frame, so late Fill(t0) at t0+3s still fails closed!
+    let mut replay_disc = Engine::new_deterministic(cfg, t0);
+    replay_disc.set_account_ledger(AccountLedger::with_cash_balance(dec("100000")));
+    for (cid, px, qty) in [
+        ("cid-rd-late", "100.0", "1.0"),
+        ("cid-rd-rest", "100.05", "10.0"),
+    ] {
+        replay_disc
+            .account_ledger
+            .apply(LedgerAction::SubmitOrder {
+                envelope: make_limit_envelope(
+                    cid,
+                    VenueId::BYBIT,
+                    "BTCUSDT",
+                    Side::Buy,
+                    px,
+                    qty,
+                    TimeInForce::PostOnly,
+                ),
+                timestamp_us: t0,
+            })
+            .unwrap();
+    }
+    replay_disc
+        .step_wire_packet_deterministic(
+            t0,
+            vec![make_market_snapshot(
+                "BTCUSDT",
+                VenueId::BYBIT,
+                t0,
+                1,
+                &[("99.95", "10")],
+                &[("100.05", "10")],
+            )],
+            |_| {
+                vec![ExecutionEvent::OrderNew {
+                    order_id: OrderId("oid-rd-rest".into()),
+                    client_order_id: Some("cid-rd-rest".into()),
+                    account_id: Some(AccountId("acct-rd".into())),
+                    symbol: sym("BTCUSDT"),
+                    side: Side::Buy,
+                    quantity: Quantity(dec("10.0")),
+                    requested_price: Some(Price(dec("100.05"))),
+                    arrival_price: None,
+                    timestamp: t0,
+                    venue: Some(VenueId::BYBIT),
+                    strategy_id: "markout_test".to_string(),
+                }]
+            },
+        )
+        .unwrap();
+    replay_disc
+        .step_wire_packet_deterministic(
+            t0 + 1_000_000,
+            vec![MarketEvent::Disconnect {
+                reason: "ws dropped at t0+1s".to_string(),
+                source_venue: Some(VenueId::BYBIT),
+                symbol: None,
+                connection_started_at: None,
+            }],
+            |_| {
+                vec![ExecutionEvent::OrderCanceled {
+                    order_id: OrderId("oid-rd-rest".into()),
+                    timestamp: t0 + 1_000_000,
+                }]
+            },
+        )
+        .unwrap();
+    replay_disc
+        .step_wire_packet_deterministic(
+            t0 + 3_000_000,
+            vec![make_market_snapshot(
+                "BTCUSDT",
+                VenueId::BYBIT,
+                t0 + 3_000_000,
+                2,
+                &[("100.25", "10")],
+                &[("100.35", "10")],
+            )],
+            |_| {
+                vec![
+                    ExecutionEvent::OrderNew {
+                        order_id: OrderId("oid-rd-late".into()),
+                        client_order_id: Some("cid-rd-late".into()),
+                        account_id: Some(AccountId("acct-rd".into())),
+                        symbol: sym("BTCUSDT"),
+                        side: Side::Buy,
+                        quantity: Quantity(dec("1.0")),
+                        requested_price: Some(Price(dec("100.0"))),
+                        arrival_price: None,
+                        timestamp: t0,
+                        venue: Some(VenueId::BYBIT),
+                        strategy_id: "markout_test".to_string(),
+                    },
+                    ExecutionEvent::Fill {
+                        order_id: OrderId("oid-rd-late".into()),
+                        price: Price(dec("100.0")),
+                        quantity: Quantity(dec("1.0")),
+                        timestamp: t0,
+                        fill_id: "fill-rd-late".to_string(),
+                    },
+                ]
+            },
+        )
+        .unwrap();
+    assert_eq!(replay_disc.pending_fill_markout_count(), 0);
+    assert_eq!(replay_disc.markout_unmeasurable_h0_count(), 1);
+    assert_eq!(replay_disc.fill_markout_snapshot(), None);
+}

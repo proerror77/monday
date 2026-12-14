@@ -141,6 +141,21 @@ pub(crate) struct VenueGapState {
     pub(crate) external_fault_latched: bool,
 }
 
+impl VenueGapState {
+    #[inline]
+    pub(crate) fn merge(a: Option<Self>, b: Option<Self>) -> Option<Self> {
+        match (a, b) {
+            (Some(x), Some(y)) => Some(Self {
+                started_us: x.started_us.min(y.started_us),
+                until_us: x.until_us.max(y.until_us),
+                external_fault_latched: x.external_fault_latched || y.external_fault_latched,
+            }),
+            (Some(x), None) | (None, Some(x)) => Some(x),
+            (None, None) => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct SymbolFeedSlot {
     pub(crate) state: FeedValidity,
@@ -164,6 +179,20 @@ impl SymbolFeedSlot {
             requires_book_seed,
             ..Self::default()
         }
+    }
+
+    #[inline]
+    pub(crate) fn new_with_gap(requires_book_seed: bool, gap: Option<VenueGapState>) -> Self {
+        let mut slot = Self::not_seeded(requires_book_seed);
+        if let Some(gap) = gap {
+            slot.state = FeedValidity::Gapped {
+                until_us: gap.until_us,
+            };
+            slot.fault_started_us = Some(gap.started_us);
+            slot.external_fault_latched = gap.external_fault_latched;
+            slot.requires_book_seed = true;
+        }
+        slot
     }
 
     #[inline]
@@ -243,8 +272,8 @@ impl SymbolFeedSlot {
     }
 
     #[inline]
-    pub(crate) fn recover_valid(&mut self, out: &mut FeedTransitionOutcome) {
-        if self.external_fault_latched {
+    pub(crate) fn recover_valid(&mut self, venue_latched: bool, out: &mut FeedTransitionOutcome) {
+        if self.external_fault_latched || venue_latched {
             return;
         }
         let was_valid = self.state.is_valid();
@@ -274,5 +303,154 @@ impl SymbolFeedSlot {
             }
             _ => Timestamp::MAX,
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MarketEventSignals {
+    pub(crate) recv: Timestamp,
+    pub(crate) crossed: bool,
+    pub(crate) is_snapshot: bool,
+    pub(crate) is_l2: bool,
+    pub(crate) is_seed: bool,
+    pub(crate) is_book: bool,
+    pub(crate) is_live_bar: bool,
+    pub(crate) is_warmup: bool,
+    pub(crate) lag_us: Option<u64>,
+    pub(crate) venue_latched: bool,
+}
+
+impl SymbolFeedSlot {
+    #[inline]
+    pub(crate) fn apply_market_event(
+        &mut self,
+        cfg: FeedValidityConfig,
+        sig: MarketEventSignals,
+        out: &mut FeedTransitionOutcome,
+    ) {
+        let lag_stale = sig.lag_us.is_some_and(|l| l > cfg.stale_age_us);
+        let latched = self.external_fault_latched || sig.venue_latched;
+        if sig.is_book {
+            self.requires_book_seed = true;
+        }
+        if sig.is_l2 {
+            self.saw_l2_depth = true;
+        }
+        if !sig.is_warmup {
+            self.last_event_recv_us = sig.recv;
+        }
+        let qualifies_seed = if self.saw_l2_depth {
+            sig.is_snapshot
+        } else {
+            sig.is_seed
+        };
+        let fresh_lag_ok = !lag_stale && self.lag_meets_freshness(sig.lag_us, cfg.fresh_age_us);
+        if qualifies_seed && !sig.crossed && !lag_stale && !latched {
+            self.has_book_seed = true;
+        }
+        let seed_ready = !self.requires_book_seed || self.has_book_seed;
+        let lag_fault = FeedValidity::Stale {
+            since_us: sig.recv,
+            reason: StaleReason::ArrivalLag,
+        };
+
+        if sig.is_book && sig.crossed {
+            self.reseeded_since_gap = false;
+            if lag_stale {
+                self.fresh_recovery_reason = Some(StaleReason::ArrivalLag);
+            }
+            self.enter_fault(FeedValidity::Crossed { since_us: sig.recv }, sig.recv, out);
+            return;
+        }
+        match self.state {
+            FeedValidity::NotSeeded | FeedValidity::Valid if lag_stale => {
+                self.enter_fault(lag_fault, sig.recv, out);
+            }
+            FeedValidity::NotSeeded
+                if !latched
+                    && (qualifies_seed || (sig.is_live_bar && !self.requires_book_seed)) =>
+            {
+                self.recover_valid(sig.venue_latched, out);
+            }
+            FeedValidity::Stale { .. } if !latched && !sig.is_warmup && fresh_lag_ok => {
+                if seed_ready && (sig.is_book || !self.requires_book_seed) {
+                    self.recover_valid(sig.venue_latched, out);
+                }
+            }
+            FeedValidity::Crossed { .. } if sig.is_book && !sig.crossed => {
+                if lag_stale || !fresh_lag_ok {
+                    let reason = if lag_stale {
+                        StaleReason::ArrivalLag
+                    } else {
+                        self.fresh_recovery_reason
+                            .unwrap_or(StaleReason::ArrivalLag)
+                    };
+                    self.enter_fault(
+                        FeedValidity::Stale {
+                            since_us: sig.recv,
+                            reason,
+                        },
+                        sig.recv,
+                        out,
+                    );
+                } else if !latched && seed_ready {
+                    self.recover_valid(sig.venue_latched, out);
+                }
+            }
+            FeedValidity::Gapped { until_us } => {
+                if latched || lag_stale {
+                    self.reseeded_since_gap = false;
+                    if lag_stale {
+                        self.fresh_recovery_reason = Some(StaleReason::ArrivalLag);
+                    }
+                } else if !self.lag_meets_freshness(sig.lag_us, cfg.fresh_age_us) {
+                    if sig.is_book {
+                        self.reseeded_since_gap = false;
+                    }
+                } else if qualifies_seed && !sig.crossed {
+                    self.reseeded_since_gap = true;
+                    self.fresh_recovery_reason = None;
+                }
+                if !latched && self.reseeded_since_gap && sig.recv >= until_us && fresh_lag_ok {
+                    self.recover_valid(sig.venue_latched, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[inline]
+    pub(crate) fn evaluate_silence(
+        &mut self,
+        now: Timestamp,
+        limit: u64,
+        venue_latched: bool,
+    ) -> bool {
+        let silent =
+            self.last_event_recv_us > 0 && now.saturating_sub(self.last_event_recv_us) > limit;
+        let silence_fault = FeedValidity::Stale {
+            since_us: now,
+            reason: StaleReason::Silence,
+        };
+        let mut out = FeedTransitionOutcome::default();
+        match self.state {
+            FeedValidity::Valid if silent => self.enter_fault(silence_fault, now, &mut out),
+            FeedValidity::Gapped { until_us }
+                if !self.external_fault_latched
+                    && !venue_latched
+                    && self.reseeded_since_gap
+                    && now >= until_us =>
+            {
+                if silent {
+                    self.enter_fault(silence_fault, now, &mut out);
+                } else if self.fresh_recovery_reason.is_none()
+                    && (!self.requires_book_seed || self.has_book_seed)
+                {
+                    self.recover_valid(venue_latched, &mut out);
+                }
+            }
+            _ => {}
+        }
+        out.entered_stale
     }
 }

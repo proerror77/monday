@@ -7,7 +7,9 @@
 #![forbid(unsafe_code)]
 
 pub(crate) use crate::feed_validity_types::market_event_key;
-use crate::feed_validity_types::{event_exchange_us, SymbolFeedSlot, VenueGapState};
+use crate::feed_validity_types::{
+    event_exchange_us, MarketEventSignals, SymbolFeedSlot, VenueGapState,
+};
 pub use crate::feed_validity_types::{
     FeedTransitionOutcome, FeedValidity, FeedValidityConfig, FeedValiditySummary, StaleReason,
     DEFAULT_FEED_FRESH_AGE_US, DEFAULT_FEED_GAP_HOLD_US, DEFAULT_FEED_SILENCE_LIMIT_US,
@@ -24,6 +26,7 @@ pub struct FeedValidityGate {
     config: FeedValidityConfig,
     slots: FxHashMap<VenueSymbol, SymbolFeedSlot>,
     venue_gaps: FxHashMap<VenueId, VenueGapState>,
+    global_external_fault: Option<VenueGapState>,
     active_fault_count: usize,
     not_seeded_count: usize,
     next_silence_deadline_us: Timestamp,
@@ -41,6 +44,7 @@ impl FeedValidityGate {
             config,
             slots: FxHashMap::with_capacity_and_hasher(64, Default::default()),
             venue_gaps: FxHashMap::with_capacity_and_hasher(8, Default::default()),
+            global_external_fault: None,
             active_fault_count: 0,
             not_seeded_count: 0,
             next_silence_deadline_us: Timestamp::MAX,
@@ -74,49 +78,96 @@ impl FeedValidityGate {
         }
     }
 
+    #[inline]
+    fn effective_venue_gap(&self, venue: VenueId) -> Option<VenueGapState> {
+        VenueGapState::merge(
+            self.venue_gaps.get(&venue).copied(),
+            self.global_external_fault,
+        )
+    }
+
+    #[inline]
+    fn is_venue_externally_latched(&self, venue: VenueId) -> bool {
+        self.global_external_fault
+            .is_some_and(|g| g.external_fault_latched)
+            || self
+                .venue_gaps
+                .get(&venue)
+                .is_some_and(|g| g.external_fault_latched)
+    }
+
+    #[inline]
+    fn any_venue_externally_latched(&self) -> bool {
+        self.global_external_fault
+            .is_some_and(|g| g.external_fault_latched)
+            || self.venue_gaps.values().any(|g| g.external_fault_latched)
+    }
+
+    #[inline]
+    fn slot_for_key_mut(
+        &mut self,
+        key: VenueSymbol,
+        requires_book_seed: bool,
+    ) -> (Option<FeedValidity>, &mut SymbolFeedSlot) {
+        if self.slots.contains_key(&key) {
+            let slot = self.slots.get_mut(&key).expect("slot exists");
+            (Some(slot.state), slot)
+        } else {
+            let init = SymbolFeedSlot::new_with_gap(
+                requires_book_seed,
+                self.effective_venue_gap(key.venue),
+            );
+            (None, self.slots.entry(key).or_insert(init))
+        }
+    }
+
     pub fn register_symbol(&mut self, key: VenueSymbol) {
-        if let std::collections::hash_map::Entry::Vacant(e) = self.slots.entry(key) {
-            e.insert(SymbolFeedSlot::not_seeded(true));
-            self.not_seeded_count += 1;
+        if !self.slots.contains_key(&key) {
+            let init = SymbolFeedSlot::new_with_gap(true, self.effective_venue_gap(key.venue));
+            let state = init.state;
+            self.slots.insert(key, init);
+            self.record_delta(None, state);
         }
     }
 
     #[inline]
     pub fn state(&self, key: &VenueSymbol) -> FeedValidity {
-        self.slots
-            .get(key)
-            .map(|s| s.state)
-            .or_else(|| {
-                self.venue_gaps
-                    .get(&key.venue)
-                    .map(|gap| FeedValidity::Gapped {
-                        until_us: gap.until_us,
-                    })
-            })
-            .unwrap_or(FeedValidity::NotSeeded)
+        let gap = self.effective_venue_gap(key.venue);
+        match self.slots.get(key) {
+            Some(s) => {
+                if let Some(g) = gap.filter(|g| g.external_fault_latched) {
+                    if !s.state.is_faulted() {
+                        return FeedValidity::Gapped {
+                            until_us: g.until_us,
+                        };
+                    }
+                }
+                s.state
+            }
+            None => gap.map_or(FeedValidity::NotSeeded, |g| FeedValidity::Gapped {
+                until_us: g.until_us,
+            }),
+        }
     }
 
     #[inline]
     pub fn is_valid(&self, key: &VenueSymbol) -> bool {
-        self.state(key).is_valid()
+        !self.is_external_fault_latched(key) && self.state(key).is_valid()
     }
 
     #[inline]
     pub fn is_faulted(&self, key: &VenueSymbol) -> bool {
-        self.state(key).is_faulted()
+        self.is_external_fault_latched(key) || self.state(key).is_faulted()
     }
 
-    /// Returns true if an external/on-chain fault latch currently blocks auto-recovery for `key`.
+    /// Returns true if a slot, venue-wide, or global external fault latch is active for `key`.
     #[inline]
     pub fn is_external_fault_latched(&self, key: &VenueSymbol) -> bool {
-        self.slots.get(key).map_or_else(
-            || {
-                self.venue_gaps
-                    .get(&key.venue)
-                    .is_some_and(|gap| gap.external_fault_latched)
-            },
-            |slot| slot.external_fault_latched,
-        )
+        self.is_venue_externally_latched(key.venue)
+            || self
+                .slots
+                .get(key)
+                .is_some_and(|s| s.external_fault_latched)
     }
 
     #[inline]
@@ -140,20 +191,34 @@ impl FeedValidityGate {
 
     #[inline]
     pub fn is_faulted_for_order(&self, venue: Option<VenueId>, symbol: &Symbol) -> bool {
-        if self.active_fault_count == 0 && self.venue_gaps.is_empty() {
+        if self.active_fault_count == 0
+            && self.venue_gaps.is_empty()
+            && self.global_external_fault.is_none()
+        {
             return false;
+        }
+        if self
+            .global_external_fault
+            .is_some_and(|g| g.external_fault_latched)
+        {
+            return true;
         }
         match venue {
             Some(v) => self.is_faulted(&VenueSymbol::new(v, symbol.clone())),
-            None => self
-                .slots
-                .iter()
-                .any(|(k, s)| &k.symbol == symbol && s.state.is_faulted()),
+            None => {
+                self.any_venue_externally_latched()
+                    || self.slots.iter().any(|(k, s)| {
+                        &k.symbol == symbol && (s.state.is_faulted() || s.external_fault_latched)
+                    })
+            }
         }
     }
 
     pub fn active_fault_snapshot(&self) -> (usize, Option<Timestamp>) {
-        if self.active_fault_count == 0 && self.venue_gaps.is_empty() {
+        if self.active_fault_count == 0
+            && self.venue_gaps.is_empty()
+            && self.global_external_fault.is_none()
+        {
             return (0, None);
         }
         let mut count = 0usize;
@@ -174,6 +239,12 @@ impl FeedValidityGate {
             }
             oldest = Some(oldest.map_or(gap.started_us, |prev| prev.min(gap.started_us)));
         }
+        if let Some(global) = self.global_external_fault {
+            if count == 0 {
+                count = 1;
+            }
+            oldest = Some(oldest.map_or(global.started_us, |prev| prev.min(global.started_us)));
+        }
         (count, oldest)
     }
 
@@ -187,7 +258,10 @@ impl FeedValidityGate {
 
     #[inline]
     pub fn should_suppress_dispatch(&self, event: &MarketEvent) -> bool {
-        if self.active_fault_count == 0 && self.not_seeded_count == 0 && self.venue_gaps.is_empty()
+        if self.active_fault_count == 0
+            && self.not_seeded_count == 0
+            && self.venue_gaps.is_empty()
+            && self.global_external_fault.is_none()
         {
             return false;
         }
@@ -198,28 +272,41 @@ impl FeedValidityGate {
             MarketEvent::Bar(bar) if bar.timestamps.local_receive.is_none() => bar
                 .source_venue
                 .is_some_and(|v| self.is_faulted(&VenueSymbol::new(v, bar.symbol.clone()))),
-            _ => market_event_key(event).is_some_and(|key| match self.slots.get(&key) {
-                Some(s) if s.state.is_faulted() => true,
-                Some(s) if !s.state.is_valid() && s.requires_book_seed => true,
-                None if self.venue_gaps.contains_key(&key.venue) => true,
-                _ => false,
+            _ => market_event_key(event).is_some_and(|key| {
+                self.is_external_fault_latched(&key)
+                    || match self.slots.get(&key) {
+                        Some(s) if s.state.is_faulted() => true,
+                        Some(s) if !s.state.is_valid() && s.requires_book_seed => true,
+                        None if self.venue_gaps.contains_key(&key.venue) => true,
+                        _ => false,
+                    }
             }),
         }
     }
 
     pub fn should_suppress_intent(&self, intent: &OrderIntent) -> bool {
+        if self
+            .global_external_fault
+            .is_some_and(|g| g.external_fault_latched)
+        {
+            return true;
+        }
         let Some(venue) = intent.target_venue else {
             return (self.active_fault_count > 0 || !self.venue_gaps.is_empty())
-                && self
-                    .slots
-                    .iter()
-                    .any(|(k, s)| k.symbol == intent.symbol && s.state.is_faulted());
+                && (self.any_venue_externally_latched()
+                    || self.slots.iter().any(|(k, s)| {
+                        k.symbol == intent.symbol
+                            && (s.state.is_faulted() || s.external_fault_latched)
+                    }));
         };
+        if self.is_venue_externally_latched(venue) {
+            return true;
+        }
         match self
             .slots
             .get(&VenueSymbol::new(venue, intent.symbol.clone()))
         {
-            Some(slot) => !slot.state.is_valid(),
+            Some(slot) => !slot.state.is_valid() || slot.external_fault_latched,
             None => {
                 self.venue_gaps.contains_key(&venue) || self.slots.keys().any(|k| k.venue == venue)
             }
@@ -238,14 +325,13 @@ impl FeedValidityGate {
 
     pub fn on_crossed_quote(&mut self, key: VenueSymbol, recv: Timestamp) -> FeedTransitionOutcome {
         let mut out = FeedTransitionOutcome::default();
-        let before = self.slots.get(&key).map(|s| s.state);
-        let after = {
-            let slot = self.slots.entry(key).or_default();
+        let (before, after) = {
+            let (before, slot) = self.slot_for_key_mut(key, true);
             slot.requires_book_seed = true;
             slot.last_event_recv_us = recv;
             slot.reseeded_since_gap = false;
             slot.enter_fault(FeedValidity::Crossed { since_us: recv }, recv, &mut out);
-            slot.state
+            (before, slot.state)
         };
         self.record_delta(before, after);
         out
@@ -287,16 +373,15 @@ impl FeedValidityGate {
         let scoped_symbol = symbol.filter(|s| !s.as_str().is_empty());
         if let (Some(venue), Some(sym)) = (source_venue, scoped_symbol) {
             let key = VenueSymbol::new(venue, sym.clone());
-            let before = self.slots.get(&key).map(|s| s.state);
-            let after = {
-                let slot = self.slots.entry(key).or_default();
+            let (before, after) = {
+                let (before, slot) = self.slot_for_key_mut(key, true);
                 slot.requires_book_seed = true;
                 if latch_external {
                     slot.enter_external_fault(now, until, &mut out);
                 } else {
                     slot.enter_gap(now, until, &mut out);
                 }
-                slot.state
+                (before, slot.state)
             };
             self.record_delta(before, after);
             return out;
@@ -320,6 +405,16 @@ impl FeedValidityGate {
                         external_fault_latched: latch_external,
                     }
                 });
+        } else if latch_external && scoped_symbol.is_none() {
+            newly_latched_venue = self.global_external_fault.is_none();
+            self.global_external_fault = VenueGapState::merge(
+                self.global_external_fault,
+                Some(VenueGapState {
+                    started_us: now,
+                    until_us: until,
+                    external_fault_latched: true,
+                }),
+            );
         }
         let mut matched = false;
         for (key, slot) in &mut self.slots {
@@ -363,6 +458,12 @@ impl FeedValidityGate {
             }
             self.refresh_slot_counters();
             return cleared;
+        }
+        if source_venue.is_none()
+            && scoped_symbol.is_none()
+            && self.global_external_fault.take().is_some()
+        {
+            cleared += 1;
         }
         for (&venue, gap) in &mut self.venue_gaps {
             if source_venue.is_none_or(|v| venue == v) && gap.external_fault_latched {
@@ -412,118 +513,22 @@ impl FeedValidityGate {
                     || (b.close_time > 0 && recv.saturating_sub(b.close_time) <= cfg.stale_age_us)
         );
         let is_warmup = matches!(event, MarketEvent::Bar(_)) && !is_live_bar;
-        let lag_us = self.comparable_arrival_lag_us(event, recv);
-        let lag_stale = lag_us.is_some_and(|l| l > cfg.stale_age_us);
-        let v_gap = self.venue_gaps.get(&key.venue).copied();
+        let sig = MarketEventSignals {
+            recv,
+            crossed,
+            is_snapshot,
+            is_l2,
+            is_seed,
+            is_book,
+            is_live_bar,
+            is_warmup,
+            lag_us: self.comparable_arrival_lag_us(event, recv),
+            venue_latched: self.is_venue_externally_latched(key.venue),
+        };
 
         let (before, after, deadline) = {
-            let (before, slot) = if let Some(existing) = self.slots.get_mut(&key) {
-                (Some(existing.state), existing)
-            } else {
-                let mut init = SymbolFeedSlot::not_seeded(is_book);
-                if let Some(gap) = v_gap {
-                    init.state = FeedValidity::Gapped {
-                        until_us: gap.until_us,
-                    };
-                    init.fault_started_us = Some(gap.started_us);
-                    init.external_fault_latched = gap.external_fault_latched;
-                    init.requires_book_seed = true;
-                }
-                (None, self.slots.entry(key.clone()).or_insert(init))
-            };
-            if is_book {
-                slot.requires_book_seed = true;
-            }
-            if is_l2 {
-                slot.saw_l2_depth = true;
-            }
-            if !is_warmup {
-                slot.last_event_recv_us = recv;
-            }
-            let qualifies_seed = if slot.saw_l2_depth {
-                is_snapshot
-            } else {
-                is_seed
-            };
-            let fresh_lag_ok = !lag_stale && slot.lag_meets_freshness(lag_us, cfg.fresh_age_us);
-            if qualifies_seed && !crossed && !lag_stale {
-                slot.has_book_seed = true;
-            }
-            let seed_ready = !slot.requires_book_seed || slot.has_book_seed;
-            let lag_fault = FeedValidity::Stale {
-                since_us: recv,
-                reason: StaleReason::ArrivalLag,
-            };
-
-            if is_book && crossed {
-                slot.reseeded_since_gap = false;
-                if lag_stale {
-                    slot.fresh_recovery_reason = Some(StaleReason::ArrivalLag);
-                }
-                slot.enter_fault(FeedValidity::Crossed { since_us: recv }, recv, &mut out);
-            } else {
-                match slot.state {
-                    FeedValidity::NotSeeded | FeedValidity::Valid if lag_stale => {
-                        slot.enter_fault(lag_fault, recv, &mut out);
-                    }
-                    FeedValidity::NotSeeded
-                        if qualifies_seed || (is_live_bar && !slot.requires_book_seed) =>
-                    {
-                        slot.recover_valid(&mut out);
-                    }
-                    FeedValidity::Stale { .. } if !is_warmup && fresh_lag_ok => {
-                        if seed_ready && (is_book || !slot.requires_book_seed) {
-                            slot.recover_valid(&mut out);
-                        }
-                    }
-                    FeedValidity::Crossed { .. } if is_book && !crossed => {
-                        if lag_stale || !fresh_lag_ok {
-                            let reason = if lag_stale {
-                                StaleReason::ArrivalLag
-                            } else {
-                                slot.fresh_recovery_reason
-                                    .unwrap_or(StaleReason::ArrivalLag)
-                            };
-                            slot.enter_fault(
-                                FeedValidity::Stale {
-                                    since_us: recv,
-                                    reason,
-                                },
-                                recv,
-                                &mut out,
-                            );
-                        } else if seed_ready {
-                            slot.recover_valid(&mut out);
-                        }
-                    }
-                    FeedValidity::Gapped { until_us } => {
-                        if slot.external_fault_latched {
-                            slot.reseeded_since_gap = false;
-                            if lag_stale {
-                                slot.fresh_recovery_reason = Some(StaleReason::ArrivalLag);
-                            }
-                        } else if lag_stale {
-                            slot.reseeded_since_gap = false;
-                            slot.fresh_recovery_reason = Some(StaleReason::ArrivalLag);
-                        } else if !slot.lag_meets_freshness(lag_us, cfg.fresh_age_us) {
-                            if is_book {
-                                slot.reseeded_since_gap = false;
-                            }
-                        } else if qualifies_seed && !crossed {
-                            slot.reseeded_since_gap = true;
-                            slot.fresh_recovery_reason = None;
-                        }
-                        if !slot.external_fault_latched
-                            && slot.reseeded_since_gap
-                            && recv >= until_us
-                            && fresh_lag_ok
-                        {
-                            slot.recover_valid(&mut out);
-                        }
-                    }
-                    _ => {}
-                }
-            }
+            let (before, slot) = self.slot_for_key_mut(key.clone(), is_book);
+            slot.apply_market_event(cfg, sig, &mut out);
             (before, slot.state, slot.deadline_us(cfg.silence_limit_us))
         };
 
@@ -546,32 +551,16 @@ impl FeedValidityGate {
             return;
         }
         let limit = self.config.silence_limit_us;
-        let silence_fault = FeedValidity::Stale {
-            since_us: now,
-            reason: StaleReason::Silence,
-        };
+        let global_latched = self
+            .global_external_fault
+            .is_some_and(|g| g.external_fault_latched);
         for (key, slot) in &mut self.slots {
-            let silent =
-                slot.last_event_recv_us > 0 && now.saturating_sub(slot.last_event_recv_us) > limit;
-            let mut out = FeedTransitionOutcome::default();
-            match slot.state {
-                FeedValidity::Valid if silent => slot.enter_fault(silence_fault, now, &mut out),
-                FeedValidity::Gapped { until_us }
-                    if !slot.external_fault_latched
-                        && slot.reseeded_since_gap
-                        && now >= until_us =>
-                {
-                    if silent {
-                        slot.enter_fault(silence_fault, now, &mut out);
-                    } else if slot.fresh_recovery_reason.is_none()
-                        && (!slot.requires_book_seed || slot.has_book_seed)
-                    {
-                        slot.recover_valid(&mut out);
-                    }
-                }
-                _ => {}
-            }
-            if out.entered_stale {
+            let venue_latched = global_latched
+                || self
+                    .venue_gaps
+                    .get(&key.venue)
+                    .is_some_and(|g| g.external_fault_latched);
+            if slot.evaluate_silence(now, limit, venue_latched) {
                 newly_stale.push(key.clone());
             }
         }

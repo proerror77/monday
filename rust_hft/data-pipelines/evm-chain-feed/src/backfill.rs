@@ -12,7 +12,7 @@ use crate::speculative::receipts_match_header;
 use crate::types::{
     compute_receipts_log_digest, EvmBlockHeader, EvmFeedError, EvmTransactionReceipt,
 };
-use alloy_primitives::B256;
+use alloy_primitives::{keccak256, B256};
 use hft_fs_safety::{
     ensure_real_directory, read_bound_regular, sha256_bytes, write_atomic_noclobber, WritePolicy,
 };
@@ -41,6 +41,42 @@ pub struct BackfillBatch {
     pub from_block: u64,
     pub to_block: u64,
     pub blocks: Vec<VerifiedBackfillBlock>,
+}
+
+/// Lightweight summary of one promoted [`BackfillBatch`] returned by
+/// [`BlockBackfillCoordinator::backfill_range`] after transferring full batch ownership to
+/// [`BackfillCommitSink::promote`] so coordinator memory stays bounded by `max_chunk_blocks`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromotedBatchSummary {
+    pub chain_id: u64,
+    pub from_block: u64,
+    pub to_block: u64,
+    pub block_count: usize,
+    pub tip_hash: B256,
+    pub events_digest: B256,
+}
+
+fn summarize_staged_batch(
+    chain_id: u64,
+    from_block: u64,
+    to_block: u64,
+    staged: &[VerifiedBackfillBlock],
+) -> PromotedBatchSummary {
+    let mut preimage = Vec::with_capacity(staged.len() * 72);
+    for block in staged {
+        preimage.extend_from_slice(&block.header.number.to_be_bytes());
+        preimage.extend_from_slice(block.header.hash.as_slice());
+        preimage.extend_from_slice(block.events_digest.as_slice());
+    }
+    let tip_hash = staged.last().map_or(B256::ZERO, |block| block.header.hash);
+    PromotedBatchSummary {
+        chain_id,
+        from_block,
+        to_block,
+        block_count: staged.len(),
+        tip_hash,
+        events_digest: keccak256(&preimage),
+    }
 }
 
 /// Destination sink receiving ONLY fully verified [`BackfillBatch`] promotions.
@@ -196,8 +232,9 @@ impl<T: EvmRpcTransport> BlockBackfillCoordinator<T> {
     }
 
     /// Fetches, stages, verifies, and atomically promotes `[from_block, to_block]` in bounded
-    /// chunks. Any missing block, broken `parent_hash` link, receipt `logsBloom` mismatch, or
-    /// boundary callback failure rolls back staging with zero partial writes to `sink`.
+    /// chunks. Passes each owned [`BackfillBatch`] directly to `sink.promote(batch)` and retains
+    /// only lightweight [`PromotedBatchSummary`] metadata so memory stays bounded by
+    /// `max_chunk_blocks` rather than the total requested range.
     pub async fn backfill_range<S, V>(
         &self,
         from_block: u64,
@@ -205,7 +242,7 @@ impl<T: EvmRpcTransport> BlockBackfillCoordinator<T> {
         expected_anchor_parent_hash: Option<B256>,
         sink: &S,
         mut boundary_verifier: V,
-    ) -> Result<Vec<BackfillBatch>, EvmFeedError>
+    ) -> Result<Vec<PromotedBatchSummary>, EvmFeedError>
     where
         S: BackfillCommitSink + ?Sized,
         V: FnMut(&[VerifiedBackfillBlock]) -> Result<(), String>,
@@ -233,14 +270,15 @@ impl<T: EvmRpcTransport> BlockBackfillCoordinator<T> {
                 });
             }
             anchor_parent = staged.last().map(|block| block.header.hash);
+            let summary = summarize_staged_batch(self.profile.chain_id, cursor, chunk_end, &staged);
             let batch = BackfillBatch {
                 chain_id: self.profile.chain_id,
                 from_block: cursor,
                 to_block: chunk_end,
                 blocks: staged,
             };
-            sink.promote(batch.clone())?;
-            promoted.push(batch);
+            sink.promote(batch)?;
+            promoted.push(summary);
             if chunk_end == u64::MAX {
                 break;
             }
