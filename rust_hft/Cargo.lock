@@ -3,6 +3,23 @@
 version = 4
 
 [[package]]
+name = "adapter-evm-clmm"
+version = "0.1.0"
+dependencies = [
+ "alloy-primitives",
+ "alloy-sol-types",
+ "hft-clmm-book",
+ "hft-core",
+ "hft-engine",
+ "hft-evm-chain-feed",
+ "hft-governance-contracts",
+ "hft-ports",
+ "serde_json",
+ "thiserror 2.0.18",
+ "tokio",
+]
+
+[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2339,6 +2356,18 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 2.0.18",
  "tracing",
+]
+
+[[package]]
+name = "hft-clmm-book"
+version = "0.1.0"
+dependencies = [
+ "alloy-primitives",
+ "alloy-sol-types",
+ "hft-core",
+ "hft-ports",
+ "rust_decimal",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
