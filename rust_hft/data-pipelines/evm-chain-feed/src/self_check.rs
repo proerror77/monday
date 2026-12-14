@@ -89,6 +89,18 @@ impl<T: EvmRpcTransport> WindowStateVerifier<T> {
         block_number: u64,
         expected: &E,
     ) -> Result<StateCheckOutcome, EvmFeedError> {
+        self.verify_at(block_number, expected, None)
+            .await
+            .map(|(outcome, _)| outcome)
+    }
+
+    /// Bind the number-pinned batch to a previously verified header before advancing metrics.
+    pub(crate) async fn verify_at<E: ExpectedOnchainState + ?Sized>(
+        &self,
+        block_number: u64,
+        expected: &E,
+        expected_hash: Option<alloy_primitives::B256>,
+    ) -> Result<(StateCheckOutcome, Vec<BatchRpcResponse>), EvmFeedError> {
         let queries = expected.queries(BlockTag::Number(block_number));
         let responses = retry_on_state_lag(&self.profile.state_lag_backoff_ms, || async {
             self.transport.batch_state_queries(&queries).await
@@ -103,23 +115,36 @@ impl<T: EvmRpcTransport> WindowStateVerifier<T> {
             )));
         }
 
-        match expected.verify(block_number, &responses) {
+        if let Some(hash) = expected_hash {
+            let header = self
+                .transport
+                .eth_get_block_by_number(BlockTag::Number(block_number))
+                .await?;
+            if !header.is_some_and(|h| h.number == block_number && h.hash == hash) {
+                return Err(EvmFeedError::BackfillIntegrity {
+                    block_number,
+                    reason: "window block changed during state check".into(),
+                });
+            }
+        }
+        let outcome = match expected.verify(block_number, &responses) {
             Ok(()) => {
                 self.metrics.record_verified_block(block_number);
-                Ok(StateCheckOutcome::Verified {
+                StateCheckOutcome::Verified {
                     chain_id: self.profile.chain_id,
                     block_number,
-                })
+                }
             }
             Err(reason) => {
                 self.metrics.record_window_drift();
-                Ok(StateCheckOutcome::DriftDetected {
+                StateCheckOutcome::DriftDetected {
                     chain_id: self.profile.chain_id,
                     block_number,
                     reason,
-                })
+                }
             }
-        }
+        };
+        Ok((outcome, responses))
     }
 }
 

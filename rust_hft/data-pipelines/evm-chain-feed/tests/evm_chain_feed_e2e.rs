@@ -1122,3 +1122,6 @@ async fn verify_evm_contract_startup_enforces_chain_allowlist_code_hash_decimals
     assert_eq!(parsed_head.number, 100);
     assert_eq!(parsed_head.hash, keccak256(b"blk100"));
 }
+
+#[path = "polygon/verification.rs"]
+mod polygon;

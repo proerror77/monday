@@ -1921,3 +1921,6 @@ async fn canonical_jump_stops_on_wrong_height_rpc_error_or_bad_target_receipts()
         check_canonical_jump(case).await;
     }
 }
+
+#[path = "polygon/http.rs"]
+mod polygon_http;
