@@ -2863,6 +2863,7 @@ dependencies = [
  "hft-snapshot",
  "mimalloc",
  "rust_decimal",
+ "rustls",
  "serde",
  "serde_json",
  "serde_yaml",
