@@ -212,44 +212,88 @@ fn build_binance_ws_cancel_request_raw(
     )
 }
 
-fn parse_binance_ws_cancel_response(
-    response: serde_json::Value,
+#[derive(serde::Deserialize)]
+struct BinanceWsStatusOnly {
+    #[serde(default)]
+    status: Option<u64>,
+}
+
+#[derive(serde::Deserialize)]
+struct BinanceWsCancelResultRef<'a> {
+    #[serde(default, borrow)]
+    symbol: Option<std::borrow::Cow<'a, str>>,
+    #[serde(rename = "orderId", default)]
+    order_id: Option<u64>,
+    #[serde(rename = "origClientOrderId", default, borrow)]
+    orig_client_order_id: Option<std::borrow::Cow<'a, str>>,
+    #[serde(rename = "clientOrderId", default, borrow)]
+    client_order_id: Option<std::borrow::Cow<'a, str>>,
+}
+
+#[derive(serde::Deserialize)]
+struct BinanceWsCancelEnvelopeRef<'a> {
+    #[serde(default)]
+    status: Option<u64>,
+    #[serde(default, borrow)]
+    result: Option<BinanceWsCancelResultRef<'a>>,
+}
+
+#[derive(serde::Deserialize)]
+struct BinanceWsOrderResultRef<'a> {
+    #[serde(rename = "clientOrderId", default, borrow)]
+    client_order_id: Option<std::borrow::Cow<'a, str>>,
+}
+
+#[derive(serde::Deserialize)]
+struct BinanceWsOrderEnvelopeRef<'a> {
+    #[serde(default)]
+    status: Option<u64>,
+    #[serde(default, borrow)]
+    result: Option<BinanceWsOrderResultRef<'a>>,
+}
+
+fn classify_binance_ws_status_error(operation: &str, status: u64, raw: &str) -> hft_core::HftError {
+    match status {
+        418 | 429 => hft_core::HftError::RateLimit(raw.to_string()),
+        401 | 403 => hft_core::HftError::Authentication(raw.to_string()),
+        400..=499 => hft_core::HftError::Exchange(raw.to_string()),
+        _ => hft_core::HftError::Network(format!("Binance WS {operation} outcome unknown: {raw}")),
+    }
+}
+
+fn parse_binance_ws_cancel_response_raw(
+    raw: &str,
     expected_symbol: &str,
     requested_order_id: &str,
 ) -> HftResult<()> {
-    let status = response
-        .get("status")
-        .and_then(|value| value.as_u64())
-        .unwrap_or(0);
-    if status != 200 {
-        let detail = response.to_string();
-        return Err(match status {
-            418 | 429 => hft_core::HftError::RateLimit(detail),
-            401 | 403 => hft_core::HftError::Authentication(detail),
-            400..=499 => hft_core::HftError::Exchange(detail),
-            _ => {
-                hft_core::HftError::Network(format!("Binance WS cancel outcome unknown: {detail}"))
+    let envelope: BinanceWsCancelEnvelopeRef<'_> = match serde_json::from_str(raw) {
+        Ok(env) => env,
+        Err(error) => {
+            if let Ok(hdr) = serde_json::from_str::<BinanceWsStatusOnly>(raw) {
+                let status = hdr.status.unwrap_or(0);
+                if status != 200 {
+                    return Err(classify_binance_ws_status_error("cancel", status, raw));
+                }
             }
-        });
+            return Err(hft_core::HftError::Serialization(error.to_string()));
+        }
+    };
+    let status = envelope.status.unwrap_or(0);
+    if status != 200 {
+        return Err(classify_binance_ws_status_error("cancel", status, raw));
     }
-    let result = response.get("result").ok_or_else(|| {
+    let result = envelope.result.ok_or_else(|| {
         hft_core::HftError::Execution("Binance WS cancel response missing result".to_string())
     })?;
-    let symbol = result
-        .get("symbol")
-        .and_then(|value| value.as_str())
-        .unwrap_or_default();
-    let returned_order_id = result
-        .get("orderId")
-        .and_then(|value| value.as_u64())
-        .unwrap_or(0);
+    let symbol = result.symbol.as_deref().unwrap_or_default();
+    let returned_order_id = result.order_id.unwrap_or(0);
     let returned_client_id = result
-        .get("origClientOrderId")
-        .or_else(|| result.get("clientOrderId"))
-        .and_then(|value| value.as_str())
+        .orig_client_order_id
+        .as_deref()
+        .or(result.client_order_id.as_deref())
         .unwrap_or_default();
-    let id_matches = if requested_order_id.parse::<u64>().is_ok() {
-        returned_order_id.to_string() == requested_order_id
+    let id_matches = if let Ok(requested_numeric) = requested_order_id.parse::<u64>() {
+        returned_order_id == requested_numeric
     } else {
         returned_client_id == requested_order_id
     };
@@ -261,26 +305,27 @@ fn parse_binance_ws_cancel_response(
     Ok(())
 }
 
-fn parse_binance_ws_order_response(
-    response: serde_json::Value,
-    client_order_id: &str,
-) -> HftResult<OrderId> {
-    let status = response
-        .get("status")
-        .and_then(|value| value.as_u64())
-        .unwrap_or(0);
+fn parse_binance_ws_order_response_raw(raw: &str, client_order_id: &str) -> HftResult<OrderId> {
+    let envelope: BinanceWsOrderEnvelopeRef<'_> = match serde_json::from_str(raw) {
+        Ok(env) => env,
+        Err(error) => {
+            if let Ok(hdr) = serde_json::from_str::<BinanceWsStatusOnly>(raw) {
+                let status = hdr.status.unwrap_or(0);
+                if status != 200 {
+                    return Err(classify_binance_ws_status_error("order", status, raw));
+                }
+            }
+            return Err(hft_core::HftError::Serialization(error.to_string()));
+        }
+    };
+    let status = envelope.status.unwrap_or(0);
     if status != 200 {
-        let detail = response.to_string();
-        return Err(match status {
-            418 | 429 => hft_core::HftError::RateLimit(detail),
-            401 | 403 => hft_core::HftError::Authentication(detail),
-            400..=499 => hft_core::HftError::Exchange(detail),
-            _ => hft_core::HftError::Network(format!("Binance WS order outcome unknown: {detail}")),
-        });
+        return Err(classify_binance_ws_status_error("order", status, raw));
     }
-    let returned_client_id = response
-        .pointer("/result/clientOrderId")
-        .and_then(|value| value.as_str())
+    let returned_client_id = envelope
+        .result
+        .as_ref()
+        .and_then(|res| res.client_order_id.as_deref())
         .unwrap_or_default();
     if returned_client_id != client_order_id {
         return Err(hft_core::HftError::Execution(format!(
@@ -288,6 +333,14 @@ fn parse_binance_ws_order_response(
         )));
     }
     Ok(OrderId(client_order_id.to_string()))
+}
+
+#[cfg(test)]
+fn parse_binance_ws_order_response(
+    response: serde_json::Value,
+    client_order_id: &str,
+) -> HftResult<OrderId> {
+    parse_binance_ws_order_response_raw(&response.to_string(), client_order_id)
 }
 
 type BinancePrivateSocket =
@@ -427,18 +480,20 @@ async fn run_binance_private_ws(
                 message = ws.next() => match message {
                     Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) => {
                         let received_mono_us = hft_core::monotonic_micros();
-                        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                        integration::ws::rearm_ws_quickack(ws.get_ref());
+                        if publish_binance_execution_report_text(&ctx.event_tx, &text, received_mono_us) {
                             ctx.health.mark_heartbeat();
-                            publish_binance_execution_report(&ctx.event_tx, &value, received_mono_us);
                         }
                     }
                     Some(Ok(tokio_tungstenite::tungstenite::Message::Ping(payload))) => {
+                        integration::ws::rearm_ws_quickack(ws.get_ref());
                         if ws.send(tokio_tungstenite::tungstenite::Message::Pong(payload)).await.is_err() {
                             break;
                         }
                         ctx.health.mark_heartbeat();
                     }
                     Some(Ok(tokio_tungstenite::tungstenite::Message::Pong(_))) => {
+                        integration::ws::rearm_ws_quickack(ws.get_ref());
                         ctx.health.mark_heartbeat();
                     }
                     Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))) | None => break,
@@ -500,6 +555,147 @@ fn classify_binance_http_error(
         400..=499 => hft_core::HftError::Exchange(detail),
         _ => hft_core::HftError::Network(detail),
     }
+}
+
+#[derive(serde::Deserialize)]
+struct FastBinanceSpotExecReport<'a> {
+    #[serde(default, borrow)]
+    e: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    c: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default)]
+    i: Option<i64>,
+    #[serde(rename = "E", default)]
+    event_time: Option<u64>,
+    #[serde(rename = "X", default, borrow)]
+    status: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    x: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    r: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    l: Option<std::borrow::Cow<'a, str>>,
+    #[serde(rename = "L", default, borrow)]
+    last_price: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default)]
+    t: Option<i64>,
+    #[serde(rename = "I", default)]
+    execution_id: Option<i64>,
+}
+
+/// Zero-DOM single-pass Binance Spot private user-data stream parser.
+///
+/// Returns `true` when `text` is valid JSON, falling back to the DOM path only on unexpected
+/// field shapes so heartbeat tracking and report handling stay 100% equivalent.
+fn publish_binance_execution_report_text(
+    tx: &broadcast::Sender<ExecutionEvent>,
+    text: &str,
+    received_mono_us: u64,
+) -> bool {
+    let report: FastBinanceSpotExecReport<'_> = match serde_json::from_str(text) {
+        Ok(report) => report,
+        Err(_) => {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
+                publish_binance_execution_report(tx, &value, received_mono_us);
+                return true;
+            }
+            return false;
+        }
+    };
+    if report.e.as_deref() != Some("executionReport") {
+        return true;
+    }
+    let order_id = report
+        .c
+        .as_deref()
+        .filter(|client_order_id| !client_order_id.is_empty())
+        .map(|client_order_id| OrderId(client_order_id.to_string()))
+        .or_else(|| {
+            report
+                .i
+                .filter(|order_id| *order_id > 0)
+                .map(|order_id| OrderId(order_id.to_string()))
+        });
+    let Some(order_id) = order_id else {
+        return true;
+    };
+    let timestamp = report
+        .event_time
+        .unwrap_or_else(|| hft_core::now_micros() / 1000)
+        .saturating_mul(1000);
+    let status = report.status.as_deref().unwrap_or("");
+    let execution_type = report.x.as_deref().unwrap_or("");
+    let publish_timing = |kind| {
+        let _ = tx.send(ExecutionEvent::PrivateOrderTiming {
+            order_id: order_id.clone(),
+            kind,
+            received_mono_us,
+        });
+    };
+
+    match (execution_type, status) {
+        ("NEW", "NEW") => {
+            publish_timing(PrivateOrderEventKind::Ack);
+            let _ = tx.send(ExecutionEvent::OrderAck {
+                order_id: order_id.clone(),
+                timestamp,
+            });
+        }
+        ("CANCELED", "CANCELED")
+        | ("EXPIRED", "EXPIRED")
+        | ("TRADE_PREVENTION", "EXPIRED_IN_MATCH") => {
+            publish_timing(PrivateOrderEventKind::Report);
+            let _ = tx.send(ExecutionEvent::OrderCanceled {
+                order_id: order_id.clone(),
+                timestamp,
+            });
+        }
+        ("REJECTED", "REJECTED") => {
+            let reason = report
+                .r
+                .as_deref()
+                .filter(|reason| !reason.is_empty() && *reason != "NONE")
+                .unwrap_or("Exchange rejected")
+                .to_string();
+            publish_timing(PrivateOrderEventKind::Report);
+            let _ = tx.send(ExecutionEvent::OrderReject {
+                order_id: order_id.clone(),
+                reason,
+                timestamp,
+            });
+        }
+        ("TRADE", "PARTIALLY_FILLED" | "FILLED") => {
+            let quantity = report
+                .l
+                .as_deref()
+                .and_then(|value| Quantity::from_str(value).ok())
+                .filter(|quantity| *quantity > Quantity::zero());
+            let price = report
+                .last_price
+                .as_deref()
+                .and_then(|value| Price::from_str(value).ok())
+                .filter(|price| *price > Price::zero());
+            let execution_id = report
+                .t
+                .filter(|trade_id| *trade_id >= 0)
+                .map(|trade_id| trade_id.to_string())
+                .or_else(|| report.execution_id.map(|id| id.to_string()));
+            if let (Some(quantity), Some(price), Some(execution_id)) =
+                (quantity, price, execution_id)
+            {
+                publish_timing(PrivateOrderEventKind::Report);
+                let _ = tx.send(ExecutionEvent::Fill {
+                    fill_id: format!("BNFILL-{}-{execution_id}", order_id.0),
+                    order_id,
+                    price,
+                    quantity,
+                    timestamp,
+                });
+            }
+        }
+        _ => {}
+    }
+    true
 }
 
 fn publish_binance_execution_report(
@@ -1063,7 +1259,7 @@ impl ExecutionClient for BinanceExecutionClient {
                 .transpose()?;
             let payload = build_binance_ws_order_request_raw(hmac_signer, intent, &client_order_id);
             let receipt = ws_order
-                .submit_raw(client_order_id.clone(), payload)
+                .submit_raw_text(client_order_id.clone(), payload)
                 .await?;
             let response = match receipt.outcome {
                 Ok(response) => response,
@@ -1076,7 +1272,7 @@ impl ExecutionClient for BinanceExecutionClient {
                     return Err(error);
                 }
             };
-            let outcome = parse_binance_ws_order_response(response, &client_order_id);
+            let outcome = parse_binance_ws_order_response_raw(&response, &client_order_id);
             // Preserve the decoded-message boundary, but expose it only after semantic validation.
             let response_received_mono_us = (receipt.decoded_response_mono_us.is_some()
                 && matches!(
@@ -1180,9 +1376,9 @@ impl ExecutionClient for BinanceExecutionClient {
                     &symbol,
                     &order_id.0,
                 );
-                let receipt = ws_order.submit_raw(request_id, payload).await?;
+                let receipt = ws_order.submit_raw_text(request_id, payload).await?;
                 let response = receipt.outcome?;
-                parse_binance_ws_cancel_response(response, &symbol, &order_id.0)?;
+                parse_binance_ws_cancel_response_raw(&response, &symbol, &order_id.0)?;
                 self.order_symbol.remove(&order_id.0);
                 if let Some(ref tx) = self.event_tx {
                     let _ = tx.send(ExecutionEvent::OrderCanceled {
@@ -2807,5 +3003,70 @@ mod tests {
         assert!(seen[2]["params"].get("apiKey").is_none());
         assert!(seen[2]["params"].get("signature").is_none());
         assert_eq!(seen[2]["params"]["origClientOrderId"], "spot-cid-1");
+    }
+
+    #[test]
+    fn spot_zero_dom_private_and_ws_parsers_match_dom_semantics() {
+        let (tx, mut rx) = broadcast::channel(16);
+
+        // Non-execution event returns true (valid JSON heartbeat) without emitting events.
+        assert!(publish_binance_execution_report_text(
+            &tx,
+            r#"{"e":"outboundAccountPosition","E":1700000000100,"B":[]}"#,
+            10
+        ));
+        assert!(rx.try_recv().is_err());
+
+        // Malformed JSON returns false.
+        assert!(!publish_binance_execution_report_text(
+            &tx,
+            r#"{"e":"executionReport""#,
+            10
+        ));
+
+        // Fill report (fast zero-DOM path):
+        assert!(publish_binance_execution_report_text(
+            &tx,
+            r#"{"e":"executionReport","E":1700000000200,"s":"BTCUSDT","c":"cid-9","i":42,"x":"TRADE","X":"FILLED","l":"0.25","L":"65000.5","t":777}"#,
+            55
+        ));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ExecutionEvent::PrivateOrderTiming {
+                order_id,
+                kind: PrivateOrderEventKind::Report,
+                received_mono_us: 55
+            } if order_id == OrderId("cid-9".to_string())
+        ));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ExecutionEvent::Fill {
+                order_id,
+                price,
+                quantity,
+                timestamp: 1_700_000_000_200_000,
+                fill_id,
+            } if order_id == OrderId("cid-9".to_string())
+                && price == Price::from_str("65000.5").unwrap()
+                && quantity == Quantity::from_str("0.25").unwrap()
+                && fill_id == "BNFILL-cid-9-777"
+        ));
+
+        // Non-200 WS error classification without Value DOM:
+        assert!(matches!(
+            parse_binance_ws_order_response_raw(
+                r#"{"id":"1","status":429,"error":{"code":-1003,"msg":"rate limit"}}"#,
+                "cid-9"
+            ),
+            Err(hft_core::HftError::RateLimit(_))
+        ));
+        assert!(matches!(
+            parse_binance_ws_cancel_response_raw(
+                r#"{"id":"2","status":200,"result":{"symbol":"BTCUSDT","orderId":42,"origClientOrderId":"cid-9"}}"#,
+                "BTCUSDT",
+                "cid-9"
+            ),
+            Ok(())
+        ));
     }
 }

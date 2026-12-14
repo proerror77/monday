@@ -1,17 +1,39 @@
 use async_trait::async_trait;
+#[cfg(test)]
+use execution::ws_order::WsOrderAttempt;
 use execution::ws_order::{
-    NoopWsOrderHandshake, WsOrderAttempt, WsOrderHandshake, WsOrderSocket, WsOrderTransport,
+    NoopWsOrderHandshake, WsOrderHandshake, WsOrderRawAttempt, WsOrderSocket, WsOrderTransport,
     WsOrderTransportConfig,
 };
 use futures::{SinkExt, StreamExt};
 use hft_core::{HftError, HftResult};
 use integration::signing::{BinanceEd25519Signer, BinanceSigner};
+use serde::Deserialize;
+#[cfg(test)]
 use serde_json::Value;
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::Message;
 
+#[cfg(test)]
 pub type BinanceWsOrderAttempt = WsOrderAttempt;
+
+#[derive(Deserialize)]
+struct BinanceSessionLogonResult {
+    #[serde(rename = "authorizedSince", default)]
+    authorized_since: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct BinanceSessionLogonAck<'a> {
+    #[serde(default, borrow)]
+    id: Option<Cow<'a, str>>,
+    #[serde(default)]
+    status: Option<u64>,
+    #[serde(default)]
+    result: Option<BinanceSessionLogonResult>,
+}
 
 /// Post-connect handshake that executes Binance WS API `session.logon` using an Ed25519 key
 /// (`ws-api/v3` Spot and `ws-fapi/v1` USD-M). Once authenticated, subsequent `order.place` and
@@ -37,15 +59,19 @@ impl WsOrderHandshake for BinanceSessionLogonHandshake {
                     self.venue_label
                 ))
             })?;
-        let response =
+        let (status, authorized_since, raw_text) =
             tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
                     match socket.next().await {
                         Some(Ok(Message::Text(text))) => {
-                            let value: Value = serde_json::from_str(&text)
+                            let ack: BinanceSessionLogonAck<'_> = serde_json::from_str(&text)
                                 .map_err(|error| HftError::Serialization(error.to_string()))?;
-                            if value.get("id").and_then(Value::as_str) == Some(LOGON_ID) {
-                                return Ok(value);
+                            if ack.id.as_deref() == Some(LOGON_ID) {
+                                return Ok((
+                                    ack.status.unwrap_or(0),
+                                    ack.result.and_then(|r| r.authorized_since),
+                                    text.to_string(),
+                                ));
                             }
                         }
                         Some(Ok(Message::Ping(payload))) => socket
@@ -68,13 +94,9 @@ impl WsOrderHandshake for BinanceSessionLogonHandshake {
                 HftError::Timeout(format!("{} WS session.logon timed out", self.venue_label))
             })??;
 
-        let status = response.get("status").and_then(Value::as_u64).unwrap_or(0);
-        let authorized_since = response
-            .pointer("/result/authorizedSince")
-            .and_then(Value::as_u64);
         if status != 200 || authorized_since.is_none() {
             return Err(HftError::Authentication(format!(
-                "{} WS session.logon rejected: {response}",
+                "{} WS session.logon rejected: {raw_text}",
                 self.venue_label
             )));
         }
@@ -151,12 +173,14 @@ impl BinanceWsOrderClient {
         self.transport.submit(id, payload).await
     }
 
-    pub async fn submit_raw(
+    /// Submits a pre-serialized WS JSON-RPC frame and returns the raw response JSON text without
+    /// constructing an intermediate `serde_json::Value` DOM tree.
+    pub async fn submit_raw_text(
         &self,
         id: String,
         raw_payload: String,
-    ) -> HftResult<BinanceWsOrderAttempt> {
-        self.transport.submit_raw(id, raw_payload).await
+    ) -> HftResult<WsOrderRawAttempt> {
+        self.transport.submit_raw_text(id, raw_payload).await
     }
 }
 

@@ -295,6 +295,361 @@ fn parse_order_identity(order: &serde_json::Map<String, Value>) -> Option<OrderI
         .map(|order_id| canonical_standard_order_id(symbol, order_id))
 }
 
+#[derive(Deserialize)]
+struct FastUsdMOrderPayload<'a> {
+    #[serde(default, borrow)]
+    s: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default)]
+    i: Option<u64>,
+    #[serde(rename = "T", default)]
+    trade_time: Option<u64>,
+    #[serde(rename = "X", default, borrow)]
+    status: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    x: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    r: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    l: Option<std::borrow::Cow<'a, str>>,
+    #[serde(rename = "L", default, borrow)]
+    last_price: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default)]
+    t: Option<i64>,
+    #[serde(default, borrow)]
+    n: Option<std::borrow::Cow<'a, str>>,
+    #[serde(rename = "N", default, borrow)]
+    commission_asset: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    z: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    ap: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    q: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    p: Option<std::borrow::Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct FastUsdMBalanceEntry<'a> {
+    #[serde(default, borrow)]
+    a: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    wb: Option<std::borrow::Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct FastUsdMAccountPayload<'a> {
+    #[serde(rename = "B", default, borrow)]
+    balances: Option<Vec<FastUsdMBalanceEntry<'a>>>,
+}
+
+#[derive(Deserialize)]
+struct FastUsdMPrivateEnvelope<'a> {
+    #[serde(default, borrow)]
+    e: Option<std::borrow::Cow<'a, str>>,
+    #[serde(rename = "E", default)]
+    event_time: Option<u64>,
+    #[serde(rename = "T", default)]
+    transaction_time: Option<u64>,
+    #[serde(default, borrow)]
+    o: Option<FastUsdMOrderPayload<'a>>,
+    #[serde(default, borrow)]
+    a: Option<FastUsdMAccountPayload<'a>>,
+}
+
+fn parse_usdm_order_report_fast(
+    event_time: Option<u64>,
+    order: FastUsdMOrderPayload<'_>,
+    received_mono_us: u64,
+) -> HftResult<Vec<ExecutionEvent>> {
+    let symbol = order
+        .s
+        .as_deref()
+        .filter(|symbol| !symbol.is_empty() && symbol.trim() == *symbol)
+        .ok_or_else(|| {
+            HftError::Parse("Binance USD-M order event omitted order identity".to_string())
+        })?;
+    let native_id = order.i.filter(|id| *id > 0).ok_or_else(|| {
+        HftError::Parse("Binance USD-M order event omitted order identity".to_string())
+    })?;
+    let order_id = canonical_standard_order_id(symbol, native_id);
+    let event_ms = event_time.or(order.trade_time).ok_or_else(|| {
+        HftError::Parse("Binance USD-M order event omitted event time".to_string())
+    })?;
+    if event_ms == 0 {
+        return Err(HftError::Parse(
+            "Binance USD-M order event has a zero event time".to_string(),
+        ));
+    }
+    let timestamp = timestamp_us(event_ms, "order event")?;
+    let status = order.status.as_deref().unwrap_or_default();
+    let execution_type = order.x.as_deref().unwrap_or_default();
+    let timing_kind = if execution_type == "NEW" {
+        PrivateOrderEventKind::Ack
+    } else {
+        PrivateOrderEventKind::Report
+    };
+    let mut events = Vec::with_capacity(4);
+    events.push(ExecutionEvent::PrivateOrderTiming {
+        order_id: order_id.clone(),
+        kind: timing_kind,
+        received_mono_us,
+    });
+    match (execution_type, status) {
+        ("NEW", "NEW") => events.push(ExecutionEvent::OrderAck {
+            order_id,
+            timestamp,
+        }),
+        (_, "CANCELED" | "EXPIRED" | "EXPIRED_IN_MATCH") => {
+            events.push(ExecutionEvent::OrderCanceled {
+                order_id,
+                timestamp,
+            })
+        }
+        (_, "REJECTED") => {
+            let reason = order
+                .r
+                .as_deref()
+                .filter(|reason| !reason.is_empty() && *reason != "NONE")
+                .unwrap_or("Exchange rejected")
+                .to_string();
+            events.push(ExecutionEvent::OrderReject {
+                order_id,
+                reason,
+                timestamp,
+            });
+        }
+        ("TRADE", "PARTIALLY_FILLED" | "FILLED") => {
+            let quantity = order
+                .l
+                .as_deref()
+                .ok_or_else(|| {
+                    HftError::Parse("Binance USD-M fill omitted last quantity".to_string())
+                })
+                .and_then(|value| parse_decimal(value, "fill last quantity"))?;
+            let price = order
+                .last_price
+                .as_deref()
+                .ok_or_else(|| HftError::Parse("Binance USD-M fill omitted last price".to_string()))
+                .and_then(|value| parse_decimal(value, "fill last price"))?;
+            let trade_id = order.t.filter(|id| *id >= 0).ok_or_else(|| {
+                HftError::Parse("Binance USD-M fill omitted trade id".to_string())
+            })?;
+            if quantity <= Decimal::ZERO || price <= Decimal::ZERO {
+                return Err(HftError::Parse(
+                    "Binance USD-M fill has non-positive price or quantity".to_string(),
+                ));
+            }
+            let fill_id = format!("BNUSDMFILL-{}-{trade_id}", order_id.0);
+            events.push(ExecutionEvent::Fill {
+                order_id: order_id.clone(),
+                price: Price(price),
+                quantity: Quantity(quantity),
+                timestamp,
+                fill_id: fill_id.clone(),
+            });
+            if let Some(commission) = order.n.as_deref() {
+                let commission = parse_decimal(commission, "fill commission")?;
+                let commission_asset = order.commission_asset.as_deref().unwrap_or_default();
+                if commission < Decimal::ZERO {
+                    return Err(HftError::Parse(
+                        "Binance USD-M fill commission is negative".to_string(),
+                    ));
+                }
+                if commission > Decimal::ZERO
+                    && matches!(commission_asset, "USDT" | "USDC" | "BUSD" | "FDUSD")
+                {
+                    events.push(ExecutionEvent::FeeCharged {
+                        order_id: order_id.clone(),
+                        amount: commission,
+                        timestamp,
+                        fill_id: fill_id.clone(),
+                    });
+                }
+            }
+            if status == "FILLED" {
+                let total_filled = order
+                    .z
+                    .as_deref()
+                    .ok_or_else(|| {
+                        HftError::Parse(
+                            "Binance USD-M filled order omitted cumulative quantity".to_string(),
+                        )
+                    })
+                    .and_then(|value| parse_decimal(value, "filled cumulative quantity"))?;
+                let final_price = match order.ap.as_deref() {
+                    Some(value) => parse_decimal(value, "average fill price")?,
+                    None => price,
+                };
+                if total_filled <= Decimal::ZERO || final_price <= Decimal::ZERO {
+                    return Err(HftError::Parse(
+                        "Binance USD-M filled order has invalid terminal quantities".to_string(),
+                    ));
+                }
+                events.push(ExecutionEvent::OrderCompleted {
+                    order_id,
+                    final_price: Price(final_price),
+                    total_filled: Quantity(total_filled),
+                    timestamp,
+                });
+            }
+        }
+        ("AMENDMENT", "NEW" | "PARTIALLY_FILLED") => {
+            let new_quantity = order
+                .q
+                .as_deref()
+                .ok_or_else(|| {
+                    HftError::Parse("Binance USD-M amendment omitted quantity".to_string())
+                })
+                .and_then(|value| parse_decimal(value, "amended quantity"))?;
+            if new_quantity <= Decimal::ZERO {
+                return Err(HftError::Parse(
+                    "Binance USD-M amendment has non-positive quantity".to_string(),
+                ));
+            }
+            let new_price = order
+                .p
+                .as_deref()
+                .and_then(|value| parse_decimal(value, "amended price").ok())
+                .filter(|value| *value > Decimal::ZERO)
+                .map(Price);
+            events.push(ExecutionEvent::OrderModified {
+                order_id,
+                new_quantity: Some(Quantity(new_quantity)),
+                new_price,
+                timestamp,
+            });
+        }
+        (_, "NEW") if execution_type == "CALCULATED" => {
+            events.push(ExecutionEvent::ReconciliationRequired {
+                reason: "Binance USD-M liquidation or ADL report requires account reconciliation"
+                    .to_string(),
+                timestamp,
+            });
+        }
+        _ => {
+            return Err(HftError::Parse(format!(
+                "Binance USD-M order event has unsupported execution/status pair {execution_type}/{status}"
+            )))
+        }
+    }
+    Ok(events)
+}
+
+fn parse_usdm_account_update_fast(
+    event_time: Option<u64>,
+    transaction_time: Option<u64>,
+    account: FastUsdMAccountPayload<'_>,
+) -> HftResult<Vec<ExecutionEvent>> {
+    let event_ms = event_time.or(transaction_time).ok_or_else(|| {
+        HftError::Parse("Binance USD-M account event omitted event time".to_string())
+    })?;
+    if event_ms == 0 {
+        return Err(HftError::Parse(
+            "Binance USD-M account event has a zero event time".to_string(),
+        ));
+    }
+    let timestamp = timestamp_us(event_ms, "account event")?;
+    let balances = account.balances.ok_or_else(|| {
+        HftError::Parse("Binance USD-M account event omitted B balances".to_string())
+    })?;
+    let mut seen_assets = HashSet::with_capacity(balances.len());
+    let mut events = Vec::with_capacity(balances.len());
+    for balance in balances {
+        let asset = balance
+            .a
+            .as_deref()
+            .filter(|asset| !asset.is_empty() && asset.trim() == *asset)
+            .ok_or_else(|| {
+                HftError::Parse("Binance USD-M account event has invalid asset".to_string())
+            })?;
+        if !seen_assets.insert(asset.to_string()) {
+            return Err(HftError::Parse(format!(
+                "Binance USD-M account event repeated asset {asset}"
+            )));
+        }
+        let wallet_balance = balance
+            .wb
+            .as_deref()
+            .ok_or_else(|| HftError::Parse(format!("Binance USD-M {asset} update omitted wb")))
+            .and_then(|value| parse_decimal(value, &format!("{asset} wallet balance")))?;
+        if wallet_balance < Decimal::ZERO {
+            return Err(HftError::Parse(format!(
+                "Binance USD-M {asset} wallet balance is negative"
+            )));
+        }
+        events.push(ExecutionEvent::BalanceUpdate {
+            asset: asset.to_string(),
+            balance: Quantity(wallet_balance),
+            timestamp,
+        });
+    }
+    Ok(events)
+}
+
+/// Zero-DOM single-pass Binance USD-M private WS frame parser.
+///
+/// Falls back to the exact `serde_json::Value` parser only if an unexpected field shape causes
+/// typed deserialization to fail (preserving exact invalid-JSON vs semantic-error semantics).
+fn parse_usdm_private_text_frame(
+    text: &str,
+    received_mono_us: u64,
+) -> Result<Vec<ExecutionEvent>, String> {
+    if let Ok(env) = serde_json::from_str::<FastUsdMPrivateEnvelope<'_>>(text) {
+        let event_type = env.e.as_deref().unwrap_or_default();
+        let parsed = match event_type {
+            "ORDER_TRADE_UPDATE" => match env.o {
+                Some(order) => {
+                    parse_usdm_order_report_fast(env.event_time, order, received_mono_us)
+                }
+                None => Err(HftError::Parse(
+                    "Binance USD-M order event omitted o payload".to_string(),
+                )),
+            },
+            "ACCOUNT_UPDATE" => match env.a {
+                Some(account) => {
+                    parse_usdm_account_update_fast(env.event_time, env.transaction_time, account)
+                }
+                None => Err(HftError::Parse(
+                    "Binance USD-M account event omitted a payload".to_string(),
+                )),
+            },
+            "listenKeyExpired" => Err(HftError::Execution(
+                "Binance USD-M private listenKey expired".to_string(),
+            )),
+            "MARGIN_CALL"
+            | "ACCOUNT_CONFIG_UPDATE"
+            | "ALGO_UPDATE"
+            | "CONDITIONAL_ORDER_TRIGGER_REJECT" => Err(HftError::Execution(format!(
+                "Binance USD-M private event {event_type} requires reconciliation"
+            ))),
+            _ => Ok(Vec::new()),
+        };
+        return parsed.map_err(|error| {
+            format!("Binance USD-M private event requires reconciliation: {error}")
+        });
+    }
+
+    let value = serde_json::from_str::<Value>(text)
+        .map_err(|error| format!("Binance USD-M private event JSON invalid: {error}"))?;
+    let event_type = value.get("e").and_then(Value::as_str).unwrap_or_default();
+    let parsed = match event_type {
+        "ORDER_TRADE_UPDATE" => parse_order_report_events(&value, received_mono_us),
+        "ACCOUNT_UPDATE" => parse_account_update_events(&value),
+        "listenKeyExpired" => Err(HftError::Execution(
+            "Binance USD-M private listenKey expired".to_string(),
+        )),
+        "MARGIN_CALL"
+        | "ACCOUNT_CONFIG_UPDATE"
+        | "ALGO_UPDATE"
+        | "CONDITIONAL_ORDER_TRIGGER_REJECT" => Err(HftError::Execution(format!(
+            "Binance USD-M private event {event_type} requires reconciliation"
+        ))),
+        _ => Ok(Vec::new()),
+    };
+    parsed.map_err(|error| format!("Binance USD-M private event requires reconciliation: {error}"))
+}
+
 fn parse_order_report_events(
     value: &Value,
     received_mono_us: u64,
@@ -597,48 +952,29 @@ async fn run_private_stream(
                 message = socket.next() => match message {
                     Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) => {
                         let received_mono_us = hft_core::monotonic_micros();
-                        let value = match serde_json::from_str::<Value>(&text) {
-                            Ok(value) => value,
-                            Err(error) => {
-                                emit_reconciliation(&ctx.event_tx, format!("Binance USD-M private event JSON invalid: {error}"));
-                                break;
-                            }
-                        };
-                        let event_type = value.get("e").and_then(Value::as_str).unwrap_or_default();
-                        let parsed = match event_type {
-                            "ORDER_TRADE_UPDATE" => parse_order_report_events(&value, received_mono_us),
-                            "ACCOUNT_UPDATE" => parse_account_update_events(&value),
-                            "listenKeyExpired" => Err(HftError::Execution(
-                                "Binance USD-M private listenKey expired".to_string(),
-                            )),
-                            "MARGIN_CALL"
-                            | "ACCOUNT_CONFIG_UPDATE"
-                            | "ALGO_UPDATE"
-                            | "CONDITIONAL_ORDER_TRIGGER_REJECT" => Err(HftError::Execution(
-                                format!("Binance USD-M private event {event_type} requires reconciliation"),
-                            )),
-                            _ => Ok(Vec::new()),
-                        };
-                        match parsed {
+                        integration::ws::rearm_ws_quickack(socket.get_ref());
+                        match parse_usdm_private_text_frame(&text, received_mono_us) {
                             Ok(events) => {
                                 ctx.health.mark_heartbeat();
                                 for event in events {
                                     let _ = ctx.event_tx.send(event);
                                 }
                             }
-                            Err(error) => {
-                                emit_reconciliation(&ctx.event_tx, format!("Binance USD-M private event requires reconciliation: {error}"));
+                            Err(reason) => {
+                                emit_reconciliation(&ctx.event_tx, reason);
                                 break;
                             }
                         }
                     }
                     Some(Ok(tokio_tungstenite::tungstenite::Message::Ping(payload))) => {
+                        integration::ws::rearm_ws_quickack(socket.get_ref());
                         if socket.send(tokio_tungstenite::tungstenite::Message::Pong(payload)).await.is_err() {
                             break;
                         }
                         ctx.health.mark_heartbeat();
                     }
                     Some(Ok(tokio_tungstenite::tungstenite::Message::Pong(_))) => {
+                        integration::ws::rearm_ws_quickack(socket.get_ref());
                         ctx.health.mark_heartbeat();
                     }
                     Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))) | None => {
@@ -1217,58 +1553,105 @@ fn build_usdm_ws_order_cancel_request(
     serde_json::from_str(&raw).expect("valid Binance USD-M WS order.cancel JSON")
 }
 
-fn classify_usdm_ws_status_error(operation: &str, status: u64, response: &Value) -> HftError {
-    let detail = response.to_string();
+#[derive(Deserialize)]
+struct UsdMWsStatusOnly {
+    #[serde(default)]
+    status: Option<u64>,
+}
+
+fn option_none<T>() -> Option<T> {
+    None
+}
+
+#[derive(Deserialize)]
+struct UsdMWsEnvelope<T> {
+    #[serde(default)]
+    status: Option<u64>,
+    #[serde(default = "option_none")]
+    result: Option<T>,
+}
+
+fn classify_usdm_ws_status_error_raw(operation: &str, status: u64, raw: &str) -> HftError {
     match status {
-        418 | 429 => HftError::RateLimit(format!("Binance USD-M WS {operation}: {detail}")),
-        401 | 403 => HftError::Authentication(format!("Binance USD-M WS {operation}: {detail}")),
-        400..=499 => HftError::Exchange(format!("Binance USD-M WS {operation}: {detail}")),
+        418 | 429 => HftError::RateLimit(format!("Binance USD-M WS {operation}: {raw}")),
+        401 | 403 => HftError::Authentication(format!("Binance USD-M WS {operation}: {raw}")),
+        400..=499 => HftError::Exchange(format!("Binance USD-M WS {operation}: {raw}")),
         _ => HftError::Network(format!(
-            "Binance USD-M WS {operation} outcome unknown: {detail}"
+            "Binance USD-M WS {operation} outcome unknown: {raw}"
         )),
     }
 }
 
-fn parse_usdm_ws_place_response(
-    response: Value,
+fn parse_usdm_ws_place_response_raw(
+    raw: &str,
     expected_symbol: &str,
     expected_client_order_id: &str,
 ) -> HftResult<OrderId> {
-    let status = response.get("status").and_then(Value::as_u64).unwrap_or(0);
+    let envelope: UsdMWsEnvelope<BinanceUsdMPlaceResponse> = match serde_json::from_str(raw) {
+        Ok(env) => env,
+        Err(error) => {
+            if let Ok(hdr) = serde_json::from_str::<UsdMWsStatusOnly>(raw) {
+                let status = hdr.status.unwrap_or(0);
+                if status != 200 {
+                    return Err(classify_usdm_ws_status_error_raw(
+                        "place_order",
+                        status,
+                        raw,
+                    ));
+                }
+            }
+            return Err(HftError::Serialization(format!(
+                "Binance USD-M WS place_order: {error}"
+            )));
+        }
+    };
+    let status = envelope.status.unwrap_or(0);
     if status != 200 {
-        return Err(classify_usdm_ws_status_error(
+        return Err(classify_usdm_ws_status_error_raw(
             "place_order",
             status,
-            &response,
+            raw,
         ));
     }
-    let result = response.get("result").cloned().ok_or_else(|| {
+    let placed = envelope.result.ok_or_else(|| {
         HftError::Serialization("Binance USD-M WS place_order response missing result".to_string())
-    })?;
-    let placed: BinanceUsdMPlaceResponse = serde_json::from_value(result).map_err(|error| {
-        HftError::Serialization(format!("Binance USD-M WS place_order: {error}"))
     })?;
     parse_usdm_place_response(placed, expected_symbol, expected_client_order_id)
 }
 
-fn parse_usdm_ws_cancel_response(
-    response: Value,
+fn parse_usdm_ws_cancel_response_raw(
+    raw: &str,
     requested_order_id: &OrderId,
     record: &UsdMOrderRecord,
 ) -> HftResult<()> {
-    let status = response.get("status").and_then(Value::as_u64).unwrap_or(0);
+    let envelope: UsdMWsEnvelope<BinanceUsdMCancelResponse> = match serde_json::from_str(raw) {
+        Ok(env) => env,
+        Err(error) => {
+            if let Ok(hdr) = serde_json::from_str::<UsdMWsStatusOnly>(raw) {
+                let status = hdr.status.unwrap_or(0);
+                if status != 200 {
+                    return Err(classify_usdm_ws_status_error_raw(
+                        "cancel_order",
+                        status,
+                        raw,
+                    ));
+                }
+            }
+            return Err(HftError::Serialization(format!(
+                "Binance USD-M WS cancel_order: {error}"
+            )));
+        }
+    };
+    let status = envelope.status.unwrap_or(0);
     if status != 200 {
-        return Err(classify_usdm_ws_status_error(
+        return Err(classify_usdm_ws_status_error_raw(
             "cancel_order",
             status,
-            &response,
+            raw,
         ));
     }
-    let result = response.get("result").cloned().ok_or_else(|| {
+    let canceled = envelope.result.ok_or_else(|| {
         HftError::Serialization("Binance USD-M WS cancel_order response missing result".to_string())
-    })?;
-    let canceled: BinanceUsdMCancelResponse = serde_json::from_value(result).map_err(|error| {
-        HftError::Serialization(format!("Binance USD-M WS cancel_order: {error}"))
     })?;
     validate_usdm_cancel_response(&canceled, requested_order_id, record)
 }
@@ -1683,7 +2066,7 @@ impl ExecutionClient for BinanceUsdMExecutionClient {
                 )
             };
             let receipt = ws_order
-                .submit_raw(client_order_id.clone(), payload)
+                .submit_raw_text(client_order_id.clone(), payload)
                 .await?;
             let response = match receipt.outcome {
                 Ok(response) => response,
@@ -1696,8 +2079,11 @@ impl ExecutionClient for BinanceUsdMExecutionClient {
                     return Err(error);
                 }
             };
-            let outcome =
-                parse_usdm_ws_place_response(response, intent.symbol.as_str(), &client_order_id);
+            let outcome = parse_usdm_ws_place_response_raw(
+                &response,
+                intent.symbol.as_str(),
+                &client_order_id,
+            );
             let response_received_mono_us = (receipt.decoded_response_mono_us.is_some()
                 && matches!(
                     &outcome,
@@ -1829,9 +2215,9 @@ impl ExecutionClient for BinanceUsdMExecutionClient {
                         .transpose()?;
                     build_usdm_ws_order_cancel_request_raw(hmac_signer, &request_id, &record)
                 };
-                let receipt = ws_order.submit_raw(request_id, payload).await?;
+                let receipt = ws_order.submit_raw_text(request_id, payload).await?;
                 let response = receipt.outcome?;
-                parse_usdm_ws_cancel_response(response, order_id, &record)?;
+                parse_usdm_ws_cancel_response_raw(&response, order_id, &record)?;
                 self.forget_order(order_id);
                 if let Some(tx) = &self.event_tx {
                     let _ = tx.send(ExecutionEvent::OrderCanceled {
@@ -3418,5 +3804,53 @@ mod tests {
         assert!(!encoded_sig.contains('+'));
         assert!(!encoded_sig.contains('/'));
         assert!(!encoded_sig.contains('='));
+    }
+
+    #[test]
+    fn usd_m_zero_dom_private_and_ws_parsers_preserve_strict_contracts() {
+        let filled_payload = r#"{"e":"ORDER_TRADE_UPDATE","E":1700000000500,"o":{"s":"BTCUSDT","i":9001,"x":"TRADE","X":"FILLED","l":"0.5","L":"95000.0","t":88,"n":"1.25","N":"USDT","z":"0.5","ap":"95000.0"}}"#;
+        let filled = parse_usdm_private_text_frame(filled_payload, 77).unwrap();
+        let dom_filled =
+            parse_order_report_events(&serde_json::from_str::<Value>(filled_payload).unwrap(), 77)
+                .unwrap();
+        assert_eq!(filled.len(), dom_filled.len());
+        assert_eq!(filled.len(), 4);
+        assert!(matches!(
+            &filled[0],
+            ExecutionEvent::PrivateOrderTiming {
+                order_id,
+                kind: PrivateOrderEventKind::Report,
+                received_mono_us: 77
+            } if order_id == &OrderId("BNUSDM:standard:BTCUSDT:9001".to_string())
+        ));
+        assert!(matches!(
+            &filled[1],
+            ExecutionEvent::Fill { fill_id, .. }
+                if fill_id == "BNUSDMFILL-BNUSDM:standard:BTCUSDT:9001-88"
+        ));
+        assert!(matches!(&filled[2], ExecutionEvent::FeeCharged { .. }));
+        assert!(matches!(&filled[3], ExecutionEvent::OrderCompleted { .. }));
+
+        let acct_payload =
+            r#"{"e":"ACCOUNT_UPDATE","E":1700000000600,"a":{"B":[{"a":"USDT","wb":"1234.5"}]}}"#;
+        let acct = parse_usdm_private_text_frame(acct_payload, 80).unwrap();
+        let dom_acct =
+            parse_account_update_events(&serde_json::from_str::<Value>(acct_payload).unwrap())
+                .unwrap();
+        assert_eq!(acct.len(), dom_acct.len());
+        assert_eq!(acct.len(), 1);
+        assert!(matches!(&acct[0], ExecutionEvent::BalanceUpdate { asset, .. } if asset == "USDT"));
+
+        // Strict fail-closed on listenKeyExpired and malformed JSON:
+        assert!(
+            parse_usdm_private_text_frame(r#"{"e":"listenKeyExpired","E":1}"#, 1)
+                .unwrap_err()
+                .contains("listenKey expired")
+        );
+        assert!(
+            parse_usdm_private_text_frame(r#"{"e":"ORDER_TRADE_UPDATE""#, 1)
+                .unwrap_err()
+                .contains("JSON invalid")
+        );
     }
 }
