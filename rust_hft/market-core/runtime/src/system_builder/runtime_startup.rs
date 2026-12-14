@@ -36,12 +36,13 @@ impl SystemRuntime {
         };
 
         let mut bridge = engine::AdapterBridge::new(bridge_cfg);
-        // 在橋接前取得引擎的 Notify，讓攝取成功入隊即可喚醒引擎
-        let engine_notify = {
+        // 在橋接前取得引擎的 Notify 與無鎖喚醒標誌，讓攝取成功入隊即可喚醒引擎
+        let (engine_notify, wakeup_flag) = {
             let eng = self.engine.lock().await;
-            eng.get_wakeup_notify()
+            (eng.get_wakeup_notify(), eng.get_wakeup_flag())
         };
         bridge.set_engine_notify(engine_notify);
+        bridge.set_wakeup_flag(wakeup_flag);
         bridge.set_telemetry(Arc::clone(&self.telemetry));
         // 橋接每個登記的市場數據流
         #[allow(unused_variables)]
@@ -218,9 +219,17 @@ impl SystemRuntime {
             let (engine_queues, mut worker_queues) = create_execution_queues(queue_config);
 
             // 获取执行客户端从引擎移出，设置队列
-            let (execution_clients, engine_notify, market_reader, rate_budget, account_egress) = {
+            let (
+                execution_clients,
+                engine_notify,
+                wakeup_flag,
+                market_reader,
+                rate_budget,
+                account_egress,
+            ) = {
                 let mut eng = self.engine.lock().await;
                 let notify = eng.get_wakeup_notify();
+                let flag = eng.get_wakeup_flag();
                 eng.set_execution_queues(engine_queues);
                 let clients = eng.take_execution_clients();
                 let mut price_protection = std::collections::HashMap::new();
@@ -267,14 +276,16 @@ impl SystemRuntime {
                 (
                     clients,
                     notify,
+                    flag,
                     eng.market_reader(),
                     rate_budget,
                     account_egress,
                 )
             };
 
-            // 为执行队列设置引擎唤醒通知器
+            // 为执行队列设置引擎唤醒通知器与无锁唤醒标志
             worker_queues.set_engine_notify(engine_notify);
+            worker_queues.set_wakeup_flag(wakeup_flag);
             worker_queues.set_market_reader(market_reader);
 
             // 🔥 Phase 1.5: 启动执行 worker - 支持路由器配置

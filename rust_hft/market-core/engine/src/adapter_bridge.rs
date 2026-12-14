@@ -8,6 +8,7 @@ use crate::telemetry::EngineTelemetry;
 use futures::StreamExt;
 use hft_core::{HftError, InstrumentSpec, Symbol};
 use ports::MarketStream;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use tokio::sync::Notify;
 use tracing::{debug, info, trace, warn};
@@ -36,6 +37,7 @@ pub struct AdapterBridge {
     is_running: bool,
     /// 可選：引擎喚醒通知器，用於入隊後立即喚醒引擎
     engine_notify: Option<Arc<Notify>>,
+    wakeup_flag: Option<Arc<AtomicBool>>,
     telemetry: Option<Arc<EngineTelemetry>>,
 }
 
@@ -46,6 +48,7 @@ impl AdapterBridge {
             shutdown_notify: Arc::new(Notify::new()),
             is_running: false,
             engine_notify: None,
+            wakeup_flag: None,
             telemetry: None,
         }
     }
@@ -53,6 +56,11 @@ impl AdapterBridge {
     /// 設置引擎喚醒通知器，使攝取成功入隊時能立即喚醒引擎
     pub fn set_engine_notify(&mut self, notify: Arc<Notify>) {
         self.engine_notify = Some(notify);
+    }
+
+    /// Attaches the lock-free wakeup flag forwarded to every spawned `EventIngester`.
+    pub fn set_wakeup_flag(&mut self, flag: Arc<AtomicBool>) {
+        self.wakeup_flag = Some(flag);
     }
 
     /// Attach lock-free engine telemetry to every `EventIngester` spawned by this bridge.
@@ -79,6 +87,9 @@ impl AdapterBridge {
         // 若有引擎 Notify，掛載到 ingester 以實現真正事件驅動
         if let Some(n) = &self.engine_notify {
             ingester.set_engine_notify(n.clone());
+        }
+        if let Some(flag) = &self.wakeup_flag {
+            ingester.set_wakeup_flag(Arc::clone(flag));
         }
         if let Some(t) = &self.telemetry {
             ingester.set_telemetry(Arc::clone(t));
@@ -118,6 +129,9 @@ impl AdapterBridge {
         let (mut ingester, mut consumer) = EventIngester::new(self.config.ingestion.clone());
         if let Some(n) = &self.engine_notify {
             ingester.set_engine_notify(n.clone());
+        }
+        if let Some(flag) = &self.wakeup_flag {
+            ingester.set_wakeup_flag(Arc::clone(flag));
         }
         if let Some(t) = &self.telemetry {
             ingester.set_telemetry(Arc::clone(t));

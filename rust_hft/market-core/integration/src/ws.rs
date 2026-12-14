@@ -3,6 +3,7 @@
 use crate::latency::WsMessageMetrics;
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
+use socket2::{SockRef, TcpKeepalive};
 use std::fmt;
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
@@ -103,19 +104,115 @@ pub struct WsMetrics {
 
 pub type WsConnection = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-/// Apply TCP_NODELAY through the TLS wrapper instead of only handling plain WebSockets.
-pub fn set_ws_tcp_nodelay(
+/// Safe kernel socket tuning parameters applied to HFT WebSocket connections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WsSocketTuning {
+    /// Disable Nagle's algorithm (`TCP_NODELAY`).
+    pub tcp_nodelay: bool,
+    /// Optional Linux `SO_BUSY_POLL` window in microseconds (best-effort; requires `CAP_NET_ADMIN`).
+    pub busy_poll_us: Option<u32>,
+    /// Enable Linux `TCP_QUICKACK` immediately after connect/upgrade.
+    pub tcp_quickack: bool,
+    /// Optional kernel `SO_RCVBUF` size in bytes (reduces drops/window stalls on L2 depth bursts).
+    pub recv_buffer_bytes: Option<usize>,
+    /// Optional kernel `SO_SNDBUF` size in bytes.
+    pub send_buffer_bytes: Option<usize>,
+    /// Optional TCP keepalive idle + probe interval in seconds.
+    pub keepalive_secs: Option<u64>,
+}
+
+impl Default for WsSocketTuning {
+    fn default() -> Self {
+        Self {
+            tcp_nodelay: true,
+            busy_poll_us: None,
+            tcp_quickack: true,
+            recv_buffer_bytes: Some(2 * 1024 * 1024),
+            send_buffer_bytes: Some(512 * 1024),
+            keepalive_secs: Some(15),
+        }
+    }
+}
+
+impl WsSocketTuning {
+    /// Builds default HFT socket tuning, optionally activating Linux `SO_BUSY_POLL` from
+    /// `HFT_WS_BUSY_POLL_US` when set to a positive integer.
+    pub fn from_env_with_nodelay(tcp_nodelay: bool) -> Self {
+        let busy_poll_us = std::env::var("HFT_WS_BUSY_POLL_US")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|&us| us > 0);
+        Self {
+            tcp_nodelay,
+            busy_poll_us,
+            ..Self::default()
+        }
+    }
+}
+
+/// Applies low-latency socket tuning (`TCP_NODELAY`, RX/TX buffer sizes, fast TCP keepalive,
+/// and best-effort Linux `TCP_QUICKACK` / `SO_BUSY_POLL`) directly on a `TcpStream`.
+pub fn apply_tcp_socket_tuning(tcp: &TcpStream, tuning: WsSocketTuning) -> std::io::Result<()> {
+    tcp.set_nodelay(tuning.tcp_nodelay)?;
+    let sock = SockRef::from(tcp);
+    if let Some(bytes) = tuning.recv_buffer_bytes {
+        if let Err(error) = sock.set_recv_buffer_size(bytes) {
+            debug!(bytes, %error, "best-effort SO_RCVBUF tuning skipped");
+        }
+    }
+    if let Some(bytes) = tuning.send_buffer_bytes {
+        if let Err(error) = sock.set_send_buffer_size(bytes) {
+            debug!(bytes, %error, "best-effort SO_SNDBUF tuning skipped");
+        }
+    }
+    if let Some(secs) = tuning.keepalive_secs.filter(|&s| s > 0) {
+        let dur = Duration::from_secs(secs);
+        let ka = TcpKeepalive::new().with_time(dur).with_interval(dur);
+        if let Err(error) = sock.set_tcp_keepalive(&ka) {
+            debug!(secs, %error, "best-effort TCP keepalive tuning skipped");
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if tuning.tcp_quickack {
+            if let Err(error) = sock.set_tcp_quickack(true) {
+                debug!(%error, "best-effort TCP_QUICKACK tuning skipped");
+            }
+        }
+        if let Some(busy_poll_us) = tuning.busy_poll_us.filter(|&us| us > 0) {
+            if let Err(error) = sock.set_busy_poll(busy_poll_us) {
+                debug!(
+                    busy_poll_us,
+                    %error,
+                    "best-effort SO_BUSY_POLL tuning skipped (requires CAP_NET_ADMIN)"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Applies low-latency socket tuning through the TLS wrapper.
+pub fn apply_ws_socket_tuning(
     stream: &MaybeTlsStream<TcpStream>,
-    enabled: bool,
+    tuning: WsSocketTuning,
 ) -> std::io::Result<()> {
     match stream {
-        MaybeTlsStream::Plain(stream) => stream.set_nodelay(enabled),
-        MaybeTlsStream::Rustls(stream) => stream.get_ref().0.set_nodelay(enabled),
+        MaybeTlsStream::Plain(tcp) => apply_tcp_socket_tuning(tcp, tuning),
+        MaybeTlsStream::Rustls(tls) => apply_tcp_socket_tuning(tls.get_ref().0, tuning),
         _ => Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "unsupported WebSocket TLS transport",
         )),
     }
+}
+
+/// Apply TCP_NODELAY and default low-latency socket tuning through the TLS wrapper.
+pub fn set_ws_tcp_nodelay(
+    stream: &MaybeTlsStream<TcpStream>,
+    enabled: bool,
+) -> std::io::Result<()> {
+    apply_ws_socket_tuning(stream, WsSocketTuning::from_env_with_nodelay(enabled))
 }
 
 #[derive(Debug)]
@@ -691,5 +788,32 @@ mod tests {
             WsFrame::Text(Bytes::from_static(b"{\"result\":null,\"id\":1}"))
         );
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn socket_tuning_applies_nodelay_buffers_and_keepalive_safely() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let tuning = WsSocketTuning {
+            tcp_nodelay: true,
+            busy_poll_us: Some(50),
+            tcp_quickack: true,
+            recv_buffer_bytes: Some(256 * 1024),
+            send_buffer_bytes: Some(256 * 1024),
+            keepalive_secs: Some(15),
+        };
+        apply_tcp_socket_tuning(&stream, tuning).unwrap();
+        assert!(stream.nodelay().unwrap());
+        let sock = SockRef::from(&stream);
+        assert!(sock.recv_buffer_size().unwrap() >= 64 * 1024);
+        assert!(sock.send_buffer_size().unwrap() >= 64 * 1024);
+        assert!(sock.keepalive().unwrap());
+        accept.await.unwrap();
     }
 }

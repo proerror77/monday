@@ -9,7 +9,7 @@ use crate::{gcd, AccountLedger, Engine, PendingMarketEvent, PendingStrategyInput
 use hft_core::{AccountId, HftError, HftResult, Symbol, Timestamp, VenueId, VenueSymbol};
 use ports::{ExecutionClient, Strategy, VenueSpec};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::Notify;
 use tracing::warn;
@@ -266,8 +266,14 @@ impl Engine {
         self.wakeup_notify.clone()
     }
 
+    /// Returns the lock-free atomic wakeup flag paired with [`Self::get_wakeup_notify`].
+    pub fn get_wakeup_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.wakeup_flag)
+    }
+
     /// 唤醒引擎（触发新的 tick 周期）
     pub fn wake_engine(&self) {
+        self.wakeup_flag.store(true, Ordering::Release);
         self.wakeup_notify.notify_one();
     }
 
@@ -290,6 +296,7 @@ impl Engine {
     pub fn register_event_consumer(&mut self, mut consumer: EventConsumer) {
         // 为消费者设置引擎唤醒通知器
         consumer.set_engine_notify(self.wakeup_notify.clone());
+        consumer.set_wakeup_flag(Arc::clone(&self.wakeup_flag));
         self.event_consumers.push(consumer);
         self.telemetry
             .consumers_count
@@ -308,9 +315,12 @@ impl Engine {
 
         // 將引擎喚醒通知器掛載到攝取器與消費者
         let notify = self.wakeup_notify.clone();
+        let flag = Arc::clone(&self.wakeup_flag);
         ingester.set_engine_notify(notify.clone());
+        ingester.set_wakeup_flag(Arc::clone(&flag));
         ingester.set_telemetry(Arc::clone(&self.telemetry));
         consumer.set_engine_notify(notify);
+        consumer.set_wakeup_flag(flag);
 
         // 註冊消費者到引擎
         self.event_consumers.push(consumer);

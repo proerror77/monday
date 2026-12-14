@@ -12,7 +12,7 @@ use hdrhistogram::Histogram;
 use hft_core::{now_micros, HftError, LatencyStage, LatencyTracker};
 use ports::{MarketEvent, TrackedMarketEvent, TradeStreamMode};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::Notify;
 use tracing::{debug, error, trace};
@@ -209,6 +209,8 @@ pub struct EventIngester {
     metrics: IngestionMetrics,
     /// 引擎喚醒通知器（可選）：成功入隊時喚醒引擎
     engine_notify: Option<Arc<Notify>>,
+    /// Lock-free wakeup flag paired with `engine_notify` for zero-futex pinned spin-wait loops.
+    wakeup_flag: Option<Arc<AtomicBool>>,
     queue_space_notify: Arc<Notify>,
     telemetry: Option<Arc<EngineTelemetry>>,
 }
@@ -223,6 +225,7 @@ impl EventIngester {
             config: config.clone(),
             metrics: IngestionMetrics::default(),
             engine_notify: None,
+            wakeup_flag: None,
             queue_space_notify: Arc::clone(&queue_space_notify),
             telemetry: None,
         };
@@ -235,6 +238,21 @@ impl EventIngester {
     /// 設置引擎喚醒通知器（成功入隊時喚醒）
     pub fn set_engine_notify(&mut self, notify: Arc<Notify>) {
         self.engine_notify = Some(notify);
+    }
+
+    /// Attaches the lock-free wakeup flag signaled before `engine_notify`.
+    pub fn set_wakeup_flag(&mut self, flag: Arc<AtomicBool>) {
+        self.wakeup_flag = Some(flag);
+    }
+
+    #[inline]
+    fn signal_engine_wakeup(&self) {
+        if let Some(flag) = &self.wakeup_flag {
+            flag.store(true, Ordering::Release);
+        }
+        if let Some(notify) = &self.engine_notify {
+            notify.notify_one();
+        }
     }
 
     /// Attach lock-free engine telemetry counters for hot-path ingestion increments.
@@ -329,9 +347,7 @@ impl EventIngester {
                 }
 
                 // 成功入隊，喚醒引擎處理
-                if let Some(notify) = &self.engine_notify {
-                    notify.notify_one();
-                }
+                self.signal_engine_wakeup();
 
                 Ok(())
             }
@@ -486,9 +502,7 @@ impl EventIngester {
                     let utilization = self.producer.utilization();
                     self.metrics.ring_utilization_max =
                         self.metrics.ring_utilization_max.max(utilization);
-                    if let Some(notify) = &self.engine_notify {
-                        notify.notify_one();
-                    }
+                    self.signal_engine_wakeup();
                     return Ok(());
                 }
                 Err(rejected) => {
@@ -563,6 +577,7 @@ pub struct EventConsumer {
     flip_metrics: FlipMetrics,
     /// 引擎唤醒通知器（可选）
     engine_notify: Option<Arc<Notify>>,
+    wakeup_flag: Option<Arc<AtomicBool>>,
     queue_space_notify: Arc<Notify>,
     trade_stream_mode: TradeStreamMode,
 }
@@ -585,6 +600,7 @@ impl EventConsumer {
             config,
             flip_metrics: FlipMetrics::default(),
             engine_notify: None,
+            wakeup_flag: None,
             queue_space_notify,
             trade_stream_mode: TradeStreamMode::Raw,
         }
@@ -602,6 +618,11 @@ impl EventConsumer {
     /// 设置引擎唤醒通知器
     pub fn set_engine_notify(&mut self, notify: Arc<Notify>) {
         self.engine_notify = Some(notify);
+    }
+
+    /// Attaches the lock-free wakeup flag signaled before `engine_notify`.
+    pub fn set_wakeup_flag(&mut self, flag: Arc<AtomicBool>) {
+        self.wakeup_flag = Some(flag);
     }
 
     /// 消費事件，返回是否應該觸發快照發佈
@@ -654,6 +675,9 @@ impl EventConsumer {
         // 如果处理了事件，唤醒引擎进行下一轮处理
         if events_processed > 0 {
             self.queue_space_notify.notify_one();
+            if let Some(flag) = &self.wakeup_flag {
+                flag.store(true, Ordering::Release);
+            }
             if let Some(notify) = &self.engine_notify {
                 notify.notify_one();
             }

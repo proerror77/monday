@@ -344,10 +344,15 @@ async fn engine_event_loop_renotifies_on_try_lock_contention_and_drains_full_bat
     let market_reader = eng.market_reader();
     let engine_arc = Arc::new(tokio::sync::Mutex::new(eng));
     let notify = Arc::new(tokio::sync::Notify::new());
-    let loop_task = tokio::spawn(super::super::runtime_lifecycle::engine_event_loop(
-        Arc::clone(&engine_arc),
-        Arc::clone(&notify),
-    ));
+    let wakeup_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let loop_task = tokio::spawn(
+        super::super::runtime_lifecycle::engine_event_loop_with_spin(
+            Arc::clone(&engine_arc),
+            Arc::clone(&notify),
+            Arc::clone(&wakeup_flag),
+            0,
+        ),
+    );
 
     // Hold the engine mutex, push 5 market events (> max_events_per_cycle = 2), and notify
     // while locked so the loop hits `try_lock() -> Err(_)` and must re-notify instead of
