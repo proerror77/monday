@@ -393,6 +393,7 @@ impl SystemBuilder {
             initial_trading_mode: self.initial_trading_mode,
             tasks: Vec::new(),
             execution_worker_tasks: Vec::new(),
+            execution_worker_shutdown_txs: Vec::new(),
             exec_control_tx: None,
             market_plans: self.market_stream_plans,
             market_data_planning_error: self.market_data_planning_error,

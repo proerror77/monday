@@ -59,6 +59,7 @@ pub struct EngineQueues {
     config: ExecutionQueueConfig,
     stats: QueueStats,
     intent_notify: Arc<Notify>,
+    intent_wakeup_flag: Arc<AtomicBool>,
     event_space_notify: Arc<Notify>,
     applied_stream_tx: mpsc::UnboundedSender<u64>,
     applied_stream_notify: Arc<Notify>,
@@ -76,6 +77,7 @@ pub struct WorkerQueues {
     engine_notify: Option<Arc<Notify>>,
     wakeup_flag: Option<Arc<AtomicBool>>,
     intent_notify: Arc<Notify>,
+    intent_wakeup_flag: Arc<AtomicBool>,
     event_space_notify: Arc<Notify>,
     applied_stream_rx: mpsc::UnboundedReceiver<u64>,
     applied_stream_notify: Arc<Notify>,
@@ -117,6 +119,7 @@ pub fn create_execution_queues(config: ExecutionQueueConfig) -> (EngineQueues, W
     let (intent_producer, intent_consumer) = spsc_ring_buffer(config.intent_queue_capacity);
     let (event_producer, event_consumer) = spsc_ring_buffer(config.event_queue_capacity);
     let intent_notify = Arc::new(Notify::new());
+    let intent_wakeup_flag = Arc::new(AtomicBool::new(false));
     let event_space_notify = Arc::new(Notify::new());
     let applied_stream_notify = Arc::new(Notify::new());
     let (applied_stream_tx, applied_stream_rx) = mpsc::unbounded_channel();
@@ -127,6 +130,7 @@ pub fn create_execution_queues(config: ExecutionQueueConfig) -> (EngineQueues, W
         config: config.clone(),
         stats: QueueStats::default(),
         intent_notify: Arc::clone(&intent_notify),
+        intent_wakeup_flag: Arc::clone(&intent_wakeup_flag),
         event_space_notify: Arc::clone(&event_space_notify),
         applied_stream_tx,
         applied_stream_notify: Arc::clone(&applied_stream_notify),
@@ -140,6 +144,7 @@ pub fn create_execution_queues(config: ExecutionQueueConfig) -> (EngineQueues, W
         engine_notify: None,
         wakeup_flag: None,
         intent_notify,
+        intent_wakeup_flag,
         event_space_notify,
         applied_stream_rx,
         applied_stream_notify,
@@ -199,6 +204,7 @@ impl EngineQueues {
         match self.intent_producer.send(envelope) {
             Ok(()) => {
                 self.stats.intents_sent += 1;
+                self.intent_wakeup_flag.store(true, Ordering::Release);
                 self.intent_notify.notify_one();
                 Ok(())
             }
@@ -436,6 +442,10 @@ impl WorkerQueues {
     /// Attaches the lock-free wakeup flag signaled before `engine_notify`.
     pub fn set_wakeup_flag(&mut self, flag: Arc<AtomicBool>) {
         self.wakeup_flag = Some(flag);
+    }
+
+    pub(crate) fn intent_wakeup_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.intent_wakeup_flag)
     }
 
     /// Receive lifecycle-qualified order intents (non-blocking batch).

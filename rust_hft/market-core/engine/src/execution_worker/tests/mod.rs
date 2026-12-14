@@ -509,3 +509,44 @@ pub(super) async fn drive_pause_readback_worker(
         }
     }
 }
+
+#[test]
+fn worker_spin_wait_wakes_on_intent_flag_queued_intent_and_control_command() {
+    use std::sync::atomic::Ordering;
+
+    let (mut engine_queues, worker_queues) =
+        crate::create_execution_queues(crate::ExecutionQueueConfig::default());
+    let (control_tx, control_rx) = mpsc::unbounded_channel();
+    let config = ExecutionWorkerConfig {
+        spin_wait_us: 200,
+        ..Default::default()
+    };
+    let mut worker = ExecutionWorker::new(config, worker_queues, Vec::new(), control_rx);
+    let wakeup_flag = worker.queues.intent_wakeup_flag();
+
+    // 1. Pre-signaled wakeup flag clears and wakes immediately without waiting for budget.
+    wakeup_flag.store(true, Ordering::Release);
+    assert!(worker.spin_wait_for_intent_or_control(&wakeup_flag));
+    assert!(!wakeup_flag.load(Ordering::Acquire));
+
+    // 2. Queued intent via EngineQueues sets wakeup_flag and wakes immediately.
+    let intent = create_test_intent("BTCUSDT");
+    engine_queues
+        .send_intent(AccountId("acct-spin".to_string()), intent)
+        .expect("queue intent");
+    assert!(wakeup_flag.load(Ordering::Acquire));
+    assert!(worker.spin_wait_for_intent_or_control(&wakeup_flag));
+    assert!(worker.queues.has_pending_intents());
+    let drained = worker.queues.receive_envelopes();
+    assert_eq!(drained.len(), 1);
+
+    // 3. Pending control command wakes immediately even when no intent is queued.
+    let (reply_tx, _reply_rx) = oneshot::channel();
+    control_tx
+        .send(ControlCommand::SetIntake {
+            enabled: true,
+            reply: reply_tx,
+        })
+        .expect("send control");
+    assert!(worker.spin_wait_for_intent_or_control(&wakeup_flag));
+}

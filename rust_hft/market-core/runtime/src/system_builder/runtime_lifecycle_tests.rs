@@ -5,9 +5,15 @@ use crate::system_builder::CpuAffinityConfig;
 fn cpu_affinity_effective_spin_wait_defaults_when_pinned_and_honors_override() {
     assert_eq!(CpuAffinityConfig::default().effective_spin_wait_us(), 0);
     assert_eq!(
+        CpuAffinityConfig::default().effective_execution_spin_wait_us(),
+        0
+    );
+    assert_eq!(
         CpuAffinityConfig {
             engine_core: Some(2),
+            execution_core: None,
             spin_wait_us: None,
+            execution_spin_wait_us: None,
         }
         .effective_spin_wait_us(),
         100
@@ -15,7 +21,9 @@ fn cpu_affinity_effective_spin_wait_defaults_when_pinned_and_honors_override() {
     assert_eq!(
         CpuAffinityConfig {
             engine_core: Some(2),
+            execution_core: None,
             spin_wait_us: Some(0),
+            execution_spin_wait_us: None,
         }
         .effective_spin_wait_us(),
         0
@@ -23,10 +31,52 @@ fn cpu_affinity_effective_spin_wait_defaults_when_pinned_and_honors_override() {
     assert_eq!(
         CpuAffinityConfig {
             engine_core: None,
+            execution_core: None,
             spin_wait_us: Some(250),
+            execution_spin_wait_us: None,
         }
         .effective_spin_wait_us(),
         250
+    );
+    assert_eq!(
+        CpuAffinityConfig {
+            engine_core: Some(2),
+            execution_core: Some(3),
+            spin_wait_us: None,
+            execution_spin_wait_us: None,
+        }
+        .effective_execution_spin_wait_us(),
+        100
+    );
+    assert_eq!(
+        CpuAffinityConfig {
+            engine_core: Some(2),
+            execution_core: Some(3),
+            spin_wait_us: Some(75),
+            execution_spin_wait_us: None,
+        }
+        .effective_execution_spin_wait_us(),
+        75
+    );
+    assert_eq!(
+        CpuAffinityConfig {
+            engine_core: None,
+            execution_core: Some(3),
+            spin_wait_us: Some(75),
+            execution_spin_wait_us: Some(0),
+        }
+        .effective_execution_spin_wait_us(),
+        0
+    );
+    assert_eq!(
+        CpuAffinityConfig {
+            engine_core: None,
+            execution_core: None,
+            spin_wait_us: None,
+            execution_spin_wait_us: Some(150),
+        }
+        .effective_execution_spin_wait_us(),
+        150
     );
 }
 

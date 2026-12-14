@@ -289,10 +289,17 @@ impl SystemRuntime {
             worker_queues.set_market_reader(market_reader);
 
             // 🔥 Phase 1.5: 启动执行 worker - 支持路由器配置
+            let execution_spin_wait_us = self
+                .config
+                .engine
+                .cpu_affinity
+                .effective_execution_spin_wait_us();
+            let execution_core = self.config.engine.cpu_affinity.execution_core;
             let worker_config = ExecutionWorkerConfig {
                 name: "main_execution_worker".to_string(),
                 batch_size: queue_settings.worker_batch_size,
                 idle_sleep_ms: queue_settings.worker_idle_sleep_ms,
+                spin_wait_us: execution_spin_wait_us,
                 ack_timeout_ms: self.config.engine.ack_timeout_ms,
                 // Runtime owns OMS-aware reconciliation; the worker only supplies snapshots.
                 reconcile_interval_ms: 0,
@@ -413,7 +420,29 @@ impl SystemRuntime {
             } else {
                 info!("未配置路由器，使用預設執行客戶端選擇邏輯");
             }
-            let (worker_handle, control_tx) = worker_builder.spawn();
+            let (worker_handle, control_tx) = if let Some(core_index) = execution_core {
+                let (worker, control_tx, has_router) = worker_builder.build();
+                let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+                self.execution_worker_shutdown_txs.push(shutdown_tx);
+                let handle = tokio::runtime::Handle::current();
+                let worker_handle = tokio::task::spawn_blocking(move || {
+                    super::runtime_lifecycle::set_thread_affinity(core_index, "ExecutionWorker");
+                    handle.block_on(async move {
+                        if has_router {
+                            info!("执行 Worker main_execution_worker 任务启动 (带路由器)");
+                        } else {
+                            info!("执行 Worker main_execution_worker 任务启动");
+                        }
+                        tokio::select! {
+                            result = worker.run() => result,
+                            _ = shutdown_rx => Ok(()),
+                        }
+                    })
+                });
+                (worker_handle, control_tx)
+            } else {
+                worker_builder.spawn()
+            };
             self.execution_worker_tasks.push(worker_handle);
             self.engine
                 .lock()

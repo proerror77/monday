@@ -326,6 +326,9 @@ impl WsClient {
         loop {
             if let Some(conn) = &mut self.connection {
                 if let Some(msg) = conn.next().await {
+                    if self.cfg.tcp_nodelay {
+                        rearm_ws_quickack(conn.get_ref());
+                    }
                     let message = msg?;
                     let metrics = WsMessageMetrics::record_receive();
                     match message {
@@ -386,6 +389,9 @@ impl WsClient {
         loop {
             if let Some(conn) = &mut self.connection {
                 if let Some(msg) = conn.next().await {
+                    if self.cfg.tcp_nodelay {
+                        rearm_ws_quickack(conn.get_ref());
+                    }
                     let message = msg?;
                     let metrics = WsMessageMetrics::record_receive();
                     match message {
