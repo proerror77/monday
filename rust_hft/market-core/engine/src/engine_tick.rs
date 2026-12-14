@@ -43,6 +43,12 @@ impl Engine {
                 total_events += 1;
                 result.events_processed += 1;
 
+                if self
+                    .feed_validity
+                    .should_drop_pre_recovery_event(&event.event, event.tracker.origin_time)
+                {
+                    return false;
+                }
                 let capture_boundary = event.tracker.capture_boundary;
                 if capture_boundary.is_receive_latency_cohort() {
                     let ingestion_latency = now_micros().saturating_sub(event.tracker.origin_time);

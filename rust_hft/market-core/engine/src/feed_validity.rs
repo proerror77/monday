@@ -8,7 +8,7 @@
 
 pub(crate) use crate::feed_validity_types::market_event_key;
 use crate::feed_validity_types::{
-    event_exchange_us, MarketEventSignals, SymbolFeedSlot, VenueGapState,
+    event_exchange_us, MarketEventSignals, RecoveryWatermarks, SymbolFeedSlot, VenueGapState,
 };
 pub use crate::feed_validity_types::{
     FeedTransitionOutcome, FeedValidity, FeedValidityConfig, FeedValiditySummary, StaleReason,
@@ -27,9 +27,7 @@ pub struct FeedValidityGate {
     slots: FxHashMap<VenueSymbol, SymbolFeedSlot>,
     venue_gaps: FxHashMap<VenueId, VenueGapState>,
     global_external_fault: Option<VenueGapState>,
-    // Persist recovery boundaries for slots first observed after a scope has recovered.
-    venue_recovery: FxHashMap<VenueId, VenueGapState>,
-    global_recovery: Option<VenueGapState>,
+    recovery: RecoveryWatermarks,
     active_fault_count: usize,
     not_seeded_count: usize,
     next_silence_deadline_us: Timestamp,
@@ -48,8 +46,7 @@ impl FeedValidityGate {
             slots: FxHashMap::with_capacity_and_hasher(64, Default::default()),
             venue_gaps: FxHashMap::with_capacity_and_hasher(8, Default::default()),
             global_external_fault: None,
-            venue_recovery: FxHashMap::default(),
-            global_recovery: None,
+            recovery: RecoveryWatermarks::default(),
             active_fault_count: 0,
             not_seeded_count: 0,
             next_silence_deadline_us: Timestamp::MAX,
@@ -125,10 +122,7 @@ impl FeedValidityGate {
                     self.venue_gaps.get(venue).copied(),
                     self.global_external_fault,
                 );
-                let recovery = VenueGapState::merge(
-                    self.venue_recovery.get(venue).copied(),
-                    self.global_recovery,
-                );
+                let recovery = self.recovery.inherited(*venue);
                 let slot = SymbolFeedSlot::new_with_gap(
                     requires_book_seed,
                     VenueGapState::merge(gap, recovery),
@@ -163,8 +157,8 @@ impl FeedValidityGate {
                 s.state
             }
             None => gap
-                .or(self.global_recovery)
-                .or_else(|| self.venue_recovery.get(&key.venue).copied())
+                .or(self.recovery.global)
+                .or_else(|| self.recovery.venues.get(&key.venue).copied())
                 .map_or(FeedValidity::NotSeeded, |g| FeedValidity::Gapped {
                     until_us: g.until_us,
                 }),
@@ -215,8 +209,7 @@ impl FeedValidityGate {
         if self.active_fault_count == 0
             && self.venue_gaps.is_empty()
             && self.global_external_fault.is_none()
-            && self.global_recovery.is_none()
-            && self.venue_recovery.is_empty()
+            && !self.recovery.has_parent()
         {
             return false;
         }
@@ -277,13 +270,17 @@ impl FeedValidityGate {
     }
 
     #[inline]
+    pub(crate) fn should_drop_pre_recovery_event(&self, event: &MarketEvent, recv: u64) -> bool {
+        self.recovery.should_drop(event, recv, &self.slots)
+    }
+
+    #[inline]
     pub fn should_suppress_dispatch(&self, event: &MarketEvent) -> bool {
         if self.active_fault_count == 0
             && self.not_seeded_count == 0
             && self.venue_gaps.is_empty()
             && self.global_external_fault.is_none()
-            && self.global_recovery.is_none()
-            && self.venue_recovery.is_empty()
+            && !self.recovery.has_parent()
         {
             return false;
         }
@@ -327,9 +324,9 @@ impl FeedValidityGate {
         {
             Some(slot) => !slot.state.is_valid() || slot.external_fault_latched,
             None => {
-                self.global_recovery.is_some()
+                self.recovery.global.is_some()
                     || self.venue_gaps.contains_key(&venue)
-                    || self.venue_recovery.contains_key(&venue)
+                    || self.recovery.venues.contains_key(&venue)
                     || self.slots.keys().any(|k| k.venue == venue)
             }
         }
@@ -494,7 +491,7 @@ impl FeedValidityGate {
                 if let Some(mut gap) = self.global_external_fault.take() {
                     gap.external_fault_latched = false;
                     gap.external_fault_cleared_at_us = now;
-                    self.global_recovery = Some(gap);
+                    self.recovery.global = Some(gap);
                     cleared += 1;
                 }
             }
@@ -502,10 +499,13 @@ impl FeedValidityGate {
                 if source_venue.is_none_or(|v| venue == v) && gap.external_fault_latched {
                     gap.external_fault_latched = false;
                     gap.external_fault_cleared_at_us = now;
-                    self.venue_recovery.insert(venue, *gap);
+                    self.recovery.venues.insert(venue, *gap);
                     cleared += 1;
                 }
             }
+        }
+        if cleared != 0 {
+            self.recovery.latest_clear_us = self.recovery.latest_clear_us.max(now);
         }
         self.refresh_slot_counters();
         cleared

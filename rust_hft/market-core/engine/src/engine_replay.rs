@@ -225,6 +225,12 @@ impl Engine {
         // Phase A: Apply Wire Frame into AggregationEngine + FeedValidityGate
         let mut aggregation_events = std::mem::take(&mut self.aggregation_events_buf);
         for raw_event in wire_events {
+            if self
+                .feed_validity
+                .should_drop_pre_recovery_event(&raw_event, packet_ts_us)
+            {
+                continue;
+            }
             output.events_applied += 1;
             let raw_key = Self::event_venue_symbol(&raw_event);
             let crossed_quote_key = match &raw_event {

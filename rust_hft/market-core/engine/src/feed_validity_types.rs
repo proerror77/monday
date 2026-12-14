@@ -2,8 +2,9 @@
 
 #![forbid(unsafe_code)]
 
-use hft_core::{Timestamp, VenueSymbol};
+use hft_core::{Timestamp, VenueId, VenueSymbol};
 use ports::MarketEvent;
+use rustc_hash::FxHashMap;
 
 pub const DEFAULT_FEED_STALE_AGE_US: u64 = 30_000_000;
 pub const DEFAULT_FEED_FRESH_AGE_US: u64 = 2_000_000;
@@ -157,6 +158,61 @@ impl VenueGapState {
             (Some(x), None) | (None, Some(x)) => Some(x),
             (None, None) => None,
         }
+    }
+}
+
+// Preserve parent boundaries for slots first seen after a clear.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RecoveryWatermarks {
+    pub(crate) latest_clear_us: Timestamp,
+    pub(crate) venues: FxHashMap<VenueId, VenueGapState>,
+    pub(crate) global: Option<VenueGapState>,
+}
+
+impl RecoveryWatermarks {
+    #[inline]
+    pub(crate) fn has_parent(&self) -> bool {
+        self.global.is_some() || !self.venues.is_empty()
+    }
+
+    pub(crate) fn inherited(&self, venue: VenueId) -> Option<VenueGapState> {
+        VenueGapState::merge(self.venues.get(&venue).copied(), self.global)
+    }
+
+    #[inline]
+    pub(crate) fn should_drop(
+        &self,
+        event: &MarketEvent,
+        recv: Timestamp,
+        slots: &FxHashMap<VenueSymbol, SymbolFeedSlot>,
+    ) -> bool {
+        if self.latest_clear_us == 0
+            || !matches!(
+                event,
+                MarketEvent::Snapshot(_) | MarketEvent::Update(_) | MarketEvent::Quote(_)
+            )
+        {
+            return false;
+        }
+        // Only events older than some clear need a scope lookup.
+        let time = MarketEventSignals::book_time(event, recv);
+        if time >= self.latest_clear_us {
+            return false;
+        }
+        if self
+            .global
+            .is_some_and(|g| time < g.external_fault_cleared_at_us)
+        {
+            return true;
+        }
+        market_event_key(event).is_some_and(|key| {
+            self.venues
+                .get(&key.venue)
+                .is_some_and(|g| time < g.external_fault_cleared_at_us)
+                || slots
+                    .get(&key)
+                    .is_some_and(|s| time < s.external_fault_cleared_at_us)
+        })
     }
 }
 
@@ -371,14 +427,18 @@ impl MarketEventSignals {
 
     #[inline]
     pub(crate) fn predates_recovery(&self, event: &MarketEvent, boundary: Timestamp) -> bool {
-        boundary != 0
-            && (self.recv < boundary
-                || (self.is_seed
-                    && (event_exchange_us(event).is_some_and(|ts| ts < boundary)
-                        || event
-                            .timestamps()
-                            .and_then(|ts| ts.local_receive)
-                            .is_some_and(|ts| ts.as_micros() < boundary))))
+        self.recv < boundary
+            || (boundary != 0 && self.is_book && Self::book_time(event, self.recv) < boundary)
+    }
+
+    // Neither a later dequeue nor an ahead-of-local exchange clock can refresh queued data.
+    #[inline]
+    pub(crate) fn book_time(event: &MarketEvent, recv: Timestamp) -> Timestamp {
+        let local = event
+            .timestamps()
+            .and_then(|ts| ts.local_receive)
+            .map_or(recv, |ts| ts.as_micros().min(recv));
+        event_exchange_us(event).map_or(local, |ts| ts.min(local))
     }
 }
 

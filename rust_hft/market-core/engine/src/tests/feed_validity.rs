@@ -1482,3 +1482,160 @@ fn p2_1_strategy_cancel_requests_skip_already_cancel_pending_orders() {
         "strategy cancel request for already CancelPending order must not dispatch duplicate CancelOrders"
     );
 }
+
+#[derive(Default, Clone)]
+struct OrderOnOldSnapshot(Arc<Mutex<Vec<u64>>>);
+
+impl Strategy for OrderOnOldSnapshot {
+    fn on_market_event(
+        &mut self,
+        event: &MarketEvent,
+        _account: &ports::AccountView,
+    ) -> Vec<OrderIntent> {
+        if let MarketEvent::Snapshot(snapshot) = event {
+            self.0.lock().unwrap().push(snapshot.sequence);
+            if snapshot.sequence == 1 {
+                return vec![OrderIntent {
+                    time_in_force: hft_core::TimeInForce::IOC,
+                    ..test_intent()
+                }];
+            }
+        }
+        Vec::new()
+    }
+
+    fn on_execution_event(
+        &mut self,
+        _event: &ExecutionEvent,
+        _account: &ports::AccountView,
+    ) -> Vec<OrderIntent> {
+        Vec::new()
+    }
+
+    fn name(&self) -> &str {
+        "test"
+    }
+}
+
+#[test]
+fn mixed_inputs_drop_pre_clear_snapshot_before_book_and_dispatch() {
+    let key = VenueSymbol::new(VenueId::MOCK, Symbol::new("BTCUSDT"));
+    for (venue, symbol) in [
+        (Some(key.venue), Some(&key.symbol)),
+        (Some(key.venue), None),
+        (None, None),
+    ] {
+        for fresh_first in [true, false] {
+            let mut config = EngineConfig::default();
+            config.ingestion.stale_threshold_us = 1_000_000;
+            config.intent_max_latency_us = 1_000_000;
+            let mut engine = Engine::new(config);
+            let (queues, mut worker) = create_execution_queues(ExecutionQueueConfig::default());
+            engine.set_execution_queues(queues);
+            engine
+                .set_intent_execution_limits(
+                    Some(100),
+                    Some(Decimal::from(1_000_000)),
+                    Some(Decimal::from(10)),
+                )
+                .unwrap();
+            let updates = Arc::new(Mutex::new(Vec::new()));
+            engine.register_risk_manager(TimestampRecordingRisk {
+                updates: updates.clone(),
+            });
+            let strategy = OrderOnOldSnapshot::default();
+            engine.register_strategy(strategy.clone());
+            let first = engine.create_event_ingester_pair();
+            let second = engine.create_event_ingester_pair();
+            let (fresh, old) = if fresh_first {
+                (first, second)
+            } else {
+                (second, first)
+            };
+            let clear = now_micros();
+            let gate = &mut engine.feed_validity;
+            gate.trip_external_fault(venue, symbol, clear - gate.config().gap_hold_us);
+            let snapshot =
+                |seq, recv| snapshot_with_ts(key.venue, "BTCUSDT", seq, 99.0, 100.0, clear, recv);
+            // The exchange clock alone cannot distinguish these two inputs.
+            old.lock().unwrap().ingest(snapshot(1, clear - 1)).unwrap();
+            assert!(gate.clear_external_fault(venue, symbol, clear) > 0);
+            assert!(gate.is_faulted(&key));
+            fresh.lock().unwrap().ingest(snapshot(2, clear)).unwrap();
+
+            let tick = engine.tick().unwrap();
+            let orders = worker.receive_envelopes();
+            let seen = strategy.0.lock().unwrap();
+            let book = engine.aggregation_engine.canonical_top_n(&key).unwrap();
+            let context = format!(
+                "{venue:?} {symbol:?} fresh_first={fresh_first} seen={seen:?} orders={} book={}",
+                orders.len(),
+                book.sequence
+            );
+            assert_eq!(tick.events_total, 2, "{context}");
+            assert_eq!(seen.as_slice(), [2], "{context}");
+            assert!(orders.is_empty(), "{context}");
+            assert_eq!(updates.lock().unwrap().len(), 1, "{context}");
+            assert_eq!(book.sequence, 2, "{context}");
+            assert_eq!(
+                engine.aggregation_engine.orderbooks[&key].sequence, 2,
+                "{context}"
+            );
+            assert_eq!(
+                engine.feed_validity.state(&key),
+                FeedValidity::Valid,
+                "{context}"
+            );
+        }
+    }
+}
+
+#[test]
+fn replay_filters_pre_clear_books_before_aggregation_and_keeps_non_book_events() {
+    let mut engine = Engine::new(EngineConfig::default());
+    let key = VenueSymbol::new(VenueId::MOCK, Symbol::new("BTCUSDT"));
+    let clear = 120_000_000;
+    engine
+        .feed_validity
+        .trip_external_fault(None, None, clear - 10_000_000);
+    engine.feed_validity.clear_external_fault(None, None, clear);
+    let events = vec![
+        snapshot_with_ts(key.venue, "BTCUSDT", 2, 99.0, 100.0, clear, clear),
+        snapshot_with_ts(key.venue, "BTCUSDT", 1, 98.0, 100.0, clear, clear - 1),
+        update_with_ts(key.venue, "BTCUSDT", 3, 98.0, 100.0, clear - 1, clear),
+        quote_with_ts(key.venue, "BTCUSDT", 4, 101.0, 100.0, clear, clear - 1),
+        MarketEvent::Liquidation(ports::LiquidationEvent {
+            symbol: key.symbol.clone(),
+            timestamp: clear - 1,
+            price: Price(Decimal::from(100)),
+            quantity: Quantity(Decimal::ONE),
+            raw_side: Side::Sell,
+            is_long_liquidation: true,
+            source_venue: Some(key.venue),
+            timestamps: MarketDataTimestamps::local_only(LocalReceiveTimestamp::new(clear - 1)),
+        }),
+    ];
+    let output = engine
+        .step_wire_packet_deterministic(clear, events, |_| vec![])
+        .unwrap();
+    assert_eq!(output.events_applied, 2);
+    assert_eq!(output.entered_crossed, 0);
+    assert_eq!(
+        engine
+            .aggregation_engine
+            .canonical_top_n(&key)
+            .unwrap()
+            .sequence,
+        2
+    );
+    assert_eq!(engine.feed_validity.state(&key), FeedValidity::Valid);
+    let disconnect = MarketEvent::Disconnect {
+        reason: "feed lost".to_string(),
+        source_venue: Some(key.venue),
+        symbol: Some(key.symbol),
+        connection_started_at: None,
+    };
+    assert!(!engine
+        .feed_validity
+        .should_drop_pre_recovery_event(&disconnect, clear - 1));
+}
