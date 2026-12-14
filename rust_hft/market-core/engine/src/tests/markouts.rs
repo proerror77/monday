@@ -2514,6 +2514,11 @@ fn p2_r2_late_fill_deferred_current_frame_unavailable_refreshes_in_phase3_while_
     })
     .unwrap();
 
+    wq.send_event(ExecutionEvent::OrderAck {
+        order_id: OrderId("oid-rest-defer-2".into()),
+        timestamp: t0 + 500_000,
+    })
+    .unwrap();
     for (seq, offset, bid, ask) in [
         (1_u64, 0_u64, "99.95", "100.05"),
         (2, 1_000_000, "100.05", "100.15"),
@@ -2536,6 +2541,7 @@ fn p2_r2_late_fill_deferred_current_frame_unavailable_refreshes_in_phase3_while_
         engine.tick().unwrap();
     }
 
+    assert!(engine.account_ledger.has_resting_book_orders());
     // At t0+16s (defer_ts_us == due_ts for h16s):
     // Phase 1 sees bid 100.45 x 10 exhausted by oid-rest-defer-2 -> records Unavailable at t0+16s.
     // Phase 2 cancels oid-rest-defer-2 AND admits late Fill(t0).
@@ -2746,22 +2752,29 @@ fn p2_r3_deterministic_replay_refreshes_book_history_after_phase_b_exec_reports_
                 &[("100.05", "10")],
             )],
             |_| {
-                vec![ExecutionEvent::OrderNew {
-                    order_id: OrderId("oid-replay-rest".into()),
-                    client_order_id: Some("cid-replay-rest".into()),
-                    account_id: Some(AccountId("acct-replay-r3".into())),
-                    symbol: sym("BTCUSDT"),
-                    side: Side::Buy,
-                    quantity: Quantity(dec("10.0")),
-                    requested_price: Some(Price(dec("100.05"))),
-                    arrival_price: None,
-                    timestamp: t0,
-                    venue: Some(VenueId::BYBIT),
-                    strategy_id: "markout_test".to_string(),
-                }]
+                vec![
+                    ExecutionEvent::OrderNew {
+                        order_id: OrderId("oid-replay-rest".into()),
+                        client_order_id: Some("cid-replay-rest".into()),
+                        account_id: Some(AccountId("acct-replay-r3".into())),
+                        symbol: sym("BTCUSDT"),
+                        side: Side::Buy,
+                        quantity: Quantity(dec("10.0")),
+                        requested_price: Some(Price(dec("100.05"))),
+                        arrival_price: None,
+                        timestamp: t0,
+                        venue: Some(VenueId::BYBIT),
+                        strategy_id: "markout_test".to_string(),
+                    },
+                    ExecutionEvent::OrderAck {
+                        order_id: OrderId("oid-replay-rest".into()),
+                        timestamp: t0,
+                    },
+                ]
             },
         )
         .unwrap();
+    assert!(replay.account_ledger.has_resting_book_orders());
 
     // Frame t0+1s: Phase A sees bid 100.05 x 10 exhausted by oid-replay-rest -> Unavailable;
     // Phase B cancels oid-replay-rest. Post-Phase-B refresh must update book_history[t0+1s] -> 100.10!
@@ -2911,22 +2924,29 @@ fn p2_r3_deterministic_replay_refreshes_book_history_after_phase_b_exec_reports_
                 &[("100.05", "10")],
             )],
             |_| {
-                vec![ExecutionEvent::OrderNew {
-                    order_id: OrderId("oid-rd-rest".into()),
-                    client_order_id: Some("cid-rd-rest".into()),
-                    account_id: Some(AccountId("acct-rd".into())),
-                    symbol: sym("BTCUSDT"),
-                    side: Side::Buy,
-                    quantity: Quantity(dec("10.0")),
-                    requested_price: Some(Price(dec("100.05"))),
-                    arrival_price: None,
-                    timestamp: t0,
-                    venue: Some(VenueId::BYBIT),
-                    strategy_id: "markout_test".to_string(),
-                }]
+                vec![
+                    ExecutionEvent::OrderNew {
+                        order_id: OrderId("oid-rd-rest".into()),
+                        client_order_id: Some("cid-rd-rest".into()),
+                        account_id: Some(AccountId("acct-rd".into())),
+                        symbol: sym("BTCUSDT"),
+                        side: Side::Buy,
+                        quantity: Quantity(dec("10.0")),
+                        requested_price: Some(Price(dec("100.05"))),
+                        arrival_price: None,
+                        timestamp: t0,
+                        venue: Some(VenueId::BYBIT),
+                        strategy_id: "markout_test".to_string(),
+                    },
+                    ExecutionEvent::OrderAck {
+                        order_id: OrderId("oid-rd-rest".into()),
+                        timestamp: t0,
+                    },
+                ]
             },
         )
         .unwrap();
+    assert!(replay_disc.account_ledger.has_resting_book_orders());
     replay_disc
         .step_wire_packet_deterministic(
             t0 + 1_000_000,
@@ -2984,4 +3004,116 @@ fn p2_r3_deterministic_replay_refreshes_book_history_after_phase_b_exec_reports_
     assert_eq!(replay_disc.pending_fill_markout_count(), 0);
     assert_eq!(replay_disc.markout_unmeasurable_h0_count(), 1);
     assert_eq!(replay_disc.fill_markout_snapshot(), None);
+}
+
+#[test]
+fn p2_r4_live_cancel_refreshes_empty_tracker_history_for_late_fill() {
+    let t0 = 1_765_000_000_000_000_u64;
+    let mut cfg = EngineConfig::default();
+    cfg.ingestion.stale_threshold_us = u64::MAX;
+    cfg.feed_validity.stale_age_us = u64::MAX;
+    cfg.feed_validity.silence_limit_us = u64::MAX;
+    let mut engine = Engine::new(cfg);
+    engine.set_account_ledger(AccountLedger::with_cash_balance(dec("100000")));
+    let ingester = engine.create_event_ingester_pair();
+    let (eq, mut wq) = create_execution_queues(ExecutionQueueConfig::default());
+    engine.set_execution_queues(eq);
+    let mut orders = Vec::new();
+    for (cid, px, qty) in [("rest", "100.05", "10"), ("late", "100", "1")] {
+        engine
+            .account_ledger
+            .apply(LedgerAction::SubmitOrder {
+                envelope: make_limit_envelope(
+                    cid,
+                    VenueId::BYBIT,
+                    "BTCUSDT",
+                    Side::Buy,
+                    px,
+                    qty,
+                    TimeInForce::PostOnly,
+                ),
+                timestamp_us: t0,
+            })
+            .unwrap();
+        orders.push(ExecutionEvent::OrderNew {
+            order_id: OrderId(cid.into()),
+            client_order_id: Some(cid.into()),
+            account_id: Some(AccountId("acct-r4".into())),
+            symbol: sym("BTCUSDT"),
+            side: Side::Buy,
+            quantity: Quantity(dec(qty)),
+            requested_price: Some(Price(dec(px))),
+            arrival_price: None,
+            timestamp: t0,
+            venue: Some(VenueId::BYBIT),
+            strategy_id: "markout_test".into(),
+        });
+    }
+    let mut orders = orders.into_iter();
+    for (seq, (second, bid, ask)) in [
+        (0, "99.95", "100.05"),
+        (1, "100.05", "100.15"),
+        (2, "100.15", "100.25"),
+        (3, "100.25", "100.35"),
+        (4, "100.35", "100.45"),
+        (8, "100.75", "100.85"),
+        (16, "101.55", "101.65"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ts = t0 + second * 1_000_000;
+        ingester
+            .lock()
+            .unwrap()
+            .ingest(make_market_snapshot(
+                "BTCUSDT",
+                VenueId::BYBIT,
+                ts,
+                seq as u64 + 1,
+                &[(bid, "10")],
+                &[(ask, "10")],
+            ))
+            .unwrap();
+        match second {
+            0 => {
+                wq.send_event(orders.next().unwrap()).unwrap();
+                wq.send_event(ExecutionEvent::OrderAck {
+                    order_id: OrderId("rest".into()),
+                    timestamp: t0,
+                })
+                .unwrap();
+            }
+            1 => {
+                assert!(engine.account_ledger.has_resting_book_orders());
+                assert_eq!(engine.pending_fill_markout_count(), 0);
+                wq.send_event(ExecutionEvent::OrderCanceled {
+                    order_id: OrderId("rest".into()),
+                    timestamp: ts,
+                })
+                .unwrap();
+            }
+            3 => {
+                wq.send_event(orders.next().unwrap()).unwrap();
+                wq.send_event(ExecutionEvent::Fill {
+                    order_id: OrderId("late".into()),
+                    price: Price(dec("100")),
+                    quantity: Quantity(dec("1")),
+                    timestamp: t0,
+                    fill_id: "r4-late".into(),
+                })
+                .unwrap();
+            }
+            _ => {}
+        }
+        engine.tick().unwrap();
+        if second == 3 {
+            assert_eq!(engine.pending_fill_markout_count(), 1);
+            assert_eq!(engine.markout_unmeasurable_h0_count(), 0);
+        }
+    }
+    let snapshot = engine.fill_markout_snapshot().unwrap();
+    assert_eq!(snapshot.sample_count, 1);
+    assert_eq!(snapshot.h1s, "10");
+    assert_eq!(engine.markout_unmeasurable_h0_count(), 0);
 }

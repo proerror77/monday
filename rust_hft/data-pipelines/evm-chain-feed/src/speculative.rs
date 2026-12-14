@@ -274,9 +274,9 @@ pub fn receipts_match_header(header: &EvmBlockHeader, receipts: &[EvmTransaction
         }
     }
 
-    let mut seen_indices = vec![false; receipts.len()];
+    let mut ordered = vec![None; receipts.len()];
     let mut seen_tx_hashes: HashSet<B256> = HashSet::with_capacity(receipts.len());
-    let mut seen_log_indices: HashSet<u64> = HashSet::new();
+    let mut expected_log_index = 0u64;
 
     for receipt in receipts {
         if receipt.block_hash != header.hash || receipt.block_number != header.number {
@@ -285,10 +285,9 @@ pub fn receipts_match_header(header: &EvmBlockHeader, receipts: &[EvmTransaction
         let Ok(tx_idx) = usize::try_from(receipt.transaction_index) else {
             return false;
         };
-        if tx_idx >= receipts.len() || seen_indices[tx_idx] {
+        if tx_idx >= receipts.len() || ordered[tx_idx].replace(receipt).is_some() {
             return false;
         }
-        seen_indices[tx_idx] = true;
 
         if !seen_tx_hashes.insert(receipt.transaction_hash) {
             return false;
@@ -298,26 +297,26 @@ pub fn receipts_match_header(header: &EvmBlockHeader, receipts: &[EvmTransaction
                 return false;
             }
         }
+    }
 
+    // One unique in-range index per receipt fills every position, even for shuffled RPC replies.
+    for receipt in ordered.into_iter().flatten() {
         for log in &receipt.logs {
             if log.removed
                 || log.block_hash != header.hash
                 || log.block_number != header.number
                 || log.transaction_hash != receipt.transaction_hash
                 || log.transaction_index != receipt.transaction_index
-                || !seen_log_indices.insert(log.log_index)
+                || log.log_index != expected_log_index
             {
                 return false;
             }
+            expected_log_index += 1;
         }
 
         if compute_logs_bloom(&receipt.logs) != receipt.logs_bloom {
             return false;
         }
-    }
-
-    if !seen_indices.into_iter().all(|seen| seen) {
-        return false;
     }
 
     combine_receipt_blooms(receipts) == header.logs_bloom

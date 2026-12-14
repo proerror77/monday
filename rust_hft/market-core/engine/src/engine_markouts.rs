@@ -347,7 +347,8 @@ impl Engine {
     /// to prevent clock-domain mixing and expires silent symbols via `max_event_ts_us`.
     #[inline]
     pub(crate) fn advance_markouts_from_pending_events(&mut self, exec_processed: u32) {
-        if self.markout_tracker.is_empty() || self.pending_market_events.is_empty() {
+        let has_pending = !self.markout_tracker.is_empty();
+        if self.pending_market_events.is_empty() || (!has_pending && exec_processed == 0) {
             return;
         }
         self.matured_markouts_buf.clear();
@@ -383,17 +384,26 @@ impl Engine {
                         .markout_tracker
                         .latest_book_sample_ts(&key)
                         .is_some_and(|latest_ts| latest_ts == sample.ts_us);
-                let micro_opt = if is_latest_for_key {
+                // A later fill can depend on this sample even when no fill is pending yet.
+                let micro_opt = if is_latest_for_key
+                    && !self.feed_validity.is_faulted(&key)
+                    && !self.aggregation_engine.is_canonical_book_crossed(&key)
+                {
                     let refreshed = self
                         .live_top16_microprice(&key)
                         .and_then(|(_, micro)| micro);
                     self.markout_tracker
                         .record_book_microprice(&key, sample.ts_us, refreshed);
                     refreshed
-                } else {
+                } else if has_pending {
                     sample.microprice.resolve()
+                } else {
+                    continue;
                 };
 
+                if !has_pending {
+                    continue;
+                }
                 if micro_opt.is_some() {
                     matured_any += self.markout_tracker.on_book_microprice(
                         key.venue,

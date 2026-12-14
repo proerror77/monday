@@ -214,7 +214,15 @@ pub(crate) fn parse_log_value(val: &Value) -> Result<EvmLog, EvmFeedError> {
         parse_b256_str(require_str(val, "transactionHash")?, "log.transactionHash")?;
     let transaction_index = parse_hex_u64(require_str(val, "transactionIndex")?)?;
     let log_index = parse_hex_u64(require_str(val, "logIndex")?)?;
-    let removed = val.get("removed").and_then(Value::as_bool).unwrap_or(false);
+    let removed = match val.get("removed") {
+        None => false,
+        Some(Value::Bool(removed)) => *removed,
+        Some(_) => {
+            return Err(EvmFeedError::RpcProtocol(
+                "log.removed must be boolean".into(),
+            ))
+        }
+    };
     Ok(EvmLog {
         address,
         topics,

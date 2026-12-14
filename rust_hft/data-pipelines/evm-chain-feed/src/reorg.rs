@@ -41,13 +41,20 @@ pub enum ReorgCheckOutcome {
     },
 }
 
+#[derive(Debug, Clone, Copy)]
+struct VerifiedCanonicalAnchor {
+    number: u64,
+    hash: B256,
+    events_digest: B256,
+}
+
 /// Bounded canonical-candidate block ring detecting forks, rollbacks, and skipped gaps.
 #[derive(Debug, Clone)]
 pub struct ReorgRingBuffer {
     capacity: usize,
     entries: VecDeque<TrackedBlockEntry>,
     highest_evicted_unverified_block: Option<u64>,
-    last_verified_canonical: Option<(u64, B256)>,
+    last_verified_canonical: Option<VerifiedCanonicalAnchor>,
 }
 
 impl ReorgRingBuffer {
@@ -97,7 +104,7 @@ impl ReorgRingBuffer {
 
     #[inline]
     pub fn last_verified_canonical_block(&self) -> Option<u64> {
-        self.last_verified_canonical.map(|(num, _)| num)
+        self.last_verified_canonical.map(|anchor| anchor.number)
     }
 
     pub fn get_by_number(&self, block_number: u64) -> Option<&TrackedBlockEntry> {
@@ -149,6 +156,7 @@ impl ReorgRingBuffer {
                 let crossed_finalized = unwound.iter().any(|block| block.finalized);
                 if crossed_finalized {
                     self.entries.clear();
+                    self.last_verified_canonical = None;
                     return ReorgCheckOutcome::Reorg {
                         common_ancestor_block: None,
                         old_tip_hash: prev_tip.hash,
@@ -168,6 +176,7 @@ impl ReorgRingBuffer {
                 }
             }
             None => {
+                self.last_verified_canonical = None;
                 let unwound: Vec<TrackedBlockEntry> = self.entries.drain(..).collect();
                 ReorgCheckOutcome::Reorg {
                     common_ancestor_block: None,
@@ -193,12 +202,15 @@ impl ReorgRingBuffer {
             .iter()
             .rposition(|entry| entry.number == canonical_header.number)
         else {
-            if let Some((last_num, last_hash)) = self.last_verified_canonical {
-                if last_num == canonical_header.number {
-                    if last_hash == canonical_header.hash {
+            if let Some(anchor) = self.last_verified_canonical {
+                if anchor.number == canonical_header.number {
+                    if anchor.hash == canonical_header.hash
+                        && anchor.events_digest == canonical_events_digest
+                    {
                         return Ok(());
                     }
-                    let old_tip_hash = self.entries.back().map_or(last_hash, |tip| tip.hash);
+                    let old_tip_hash = self.entries.back().map_or(anchor.hash, |tip| tip.hash);
+                    self.last_verified_canonical = None;
                     let unwound: Vec<TrackedBlockEntry> = self.entries.drain(..).collect();
                     return Err(ReorgCheckOutcome::Reorg {
                         common_ancestor_block: None,
@@ -224,6 +236,7 @@ impl ReorgRingBuffer {
         if tracked.hash != canonical_header.hash || tracked.events_digest != canonical_events_digest
         {
             let old_tip_hash = self.entries.back().map_or(tracked.hash, |tip| tip.hash);
+            self.last_verified_canonical = None;
             let unwound: Vec<TrackedBlockEntry> = self.entries.drain(..).collect();
             return Err(ReorgCheckOutcome::Reorg {
                 common_ancestor_block: None,
@@ -237,7 +250,11 @@ impl ReorgRingBuffer {
         for idx in 0..=pos {
             self.entries[idx].finalized = true;
         }
-        self.last_verified_canonical = Some((canonical_header.number, canonical_header.hash));
+        self.last_verified_canonical = Some(VerifiedCanonicalAnchor {
+            number: canonical_header.number,
+            hash: canonical_header.hash,
+            events_digest: canonical_events_digest,
+        });
         if self
             .highest_evicted_unverified_block
             .is_some_and(|evicted| evicted <= canonical_header.number)

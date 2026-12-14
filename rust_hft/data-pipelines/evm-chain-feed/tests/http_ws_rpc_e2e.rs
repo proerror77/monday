@@ -1084,56 +1084,6 @@ fn p1_r2_onchain_fault_latches_feed_validity_until_explicit_resync_clear() {
 /// or `register_symbol`, and blocks recovery + order admission until venue-wide `clear_external_fault`.
 #[test]
 fn p1_r3_venue_wide_external_fault_blocks_untracked_crossed_quote_and_symbol_gap_bypass() {
-    let make_quote = |venue: VenueId, sym: &str, ts_us: u64, seq: u64| {
-        MarketEvent::Quote(TopOfBook {
-            symbol: Symbol::new(sym),
-            timestamp: ts_us,
-            bid: BookLevel {
-                price: Price(Decimal::from(50)),
-                quantity: Quantity(Decimal::from(10)),
-            },
-            ask: BookLevel {
-                price: Price(Decimal::from(51)),
-                quantity: Quantity(Decimal::from(10)),
-            },
-            sequence: seq,
-            source_venue: Some(venue),
-            timestamps: Default::default(),
-        })
-    };
-    let make_snap = |venue: VenueId, sym: &str, ts_us: u64, seq: u64| {
-        MarketEvent::Snapshot(MarketSnapshot {
-            symbol: Symbol::new(sym),
-            timestamp: ts_us,
-            bids: vec![BookLevel {
-                price: Price(Decimal::from(100)),
-                quantity: Quantity(Decimal::from(5)),
-            }],
-            asks: vec![BookLevel {
-                price: Price(Decimal::from(101)),
-                quantity: Quantity(Decimal::from(5)),
-            }],
-            sequence: seq,
-            source_venue: Some(venue),
-            provider_identity: None,
-            timestamps: Default::default(),
-            is_synthetic: false,
-        })
-    };
-    let make_intent = |venue: VenueId, sym: &str| OrderIntent {
-        symbol: Symbol::new(sym),
-        asset_class: AssetClass::PredictionMarket,
-        product_type: ProductType::PredictionMarket,
-        compliance_context: ComplianceContext::default(),
-        side: Side::Buy,
-        quantity: Quantity(Decimal::from(1)),
-        order_type: OrderType::Limit,
-        price: Some(Price(Decimal::from(50))),
-        time_in_force: TimeInForce::GTC,
-        strategy_id: "strat-p1-r3".to_string(),
-        target_venue: Some(venue),
-    };
-
     let mut gate = FeedValidityGate::new(FeedValidityConfig {
         gap_hold_us: 10_000_000,
         stale_age_us: 30_000_000,
@@ -1378,5 +1328,265 @@ async fn p2_r3_backfill_range_returns_lightweight_summaries_across_multi_chunk_f
     assert_eq!(mem_summaries, file_summaries);
     assert_eq!(mem_sink.committed_batches().len(), 3);
     assert_eq!(mem_sink.committed_block_count(), 5);
+    server.abort();
+}
+
+fn make_quote(venue: VenueId, sym: &str, ts_us: u64, seq: u64) -> MarketEvent {
+    MarketEvent::Quote(TopOfBook {
+        symbol: Symbol::new(sym),
+        timestamp: ts_us,
+        bid: BookLevel {
+            price: Price(Decimal::from(50)),
+            quantity: Quantity(Decimal::from(10)),
+        },
+        ask: BookLevel {
+            price: Price(Decimal::from(51)),
+            quantity: Quantity(Decimal::from(10)),
+        },
+        sequence: seq,
+        source_venue: Some(venue),
+        timestamps: Default::default(),
+    })
+}
+
+fn make_snap(venue: VenueId, sym: &str, ts_us: u64, seq: u64) -> MarketEvent {
+    MarketEvent::Snapshot(MarketSnapshot {
+        symbol: Symbol::new(sym),
+        timestamp: ts_us,
+        bids: vec![BookLevel {
+            price: Price(Decimal::from(100)),
+            quantity: Quantity(Decimal::from(5)),
+        }],
+        asks: vec![BookLevel {
+            price: Price(Decimal::from(101)),
+            quantity: Quantity(Decimal::from(5)),
+        }],
+        sequence: seq,
+        source_venue: Some(venue),
+        provider_identity: None,
+        timestamps: Default::default(),
+        is_synthetic: false,
+    })
+}
+
+fn make_intent(venue: VenueId, sym: &str) -> OrderIntent {
+    OrderIntent {
+        symbol: Symbol::new(sym),
+        asset_class: AssetClass::PredictionMarket,
+        product_type: ProductType::PredictionMarket,
+        compliance_context: ComplianceContext::default(),
+        side: Side::Buy,
+        quantity: Quantity(Decimal::from(1)),
+        order_type: OrderType::Limit,
+        price: Some(Price(Decimal::from(50))),
+        time_in_force: TimeInForce::GTC,
+        strategy_id: "strat-p1-r3".to_string(),
+        target_venue: Some(venue),
+    }
+}
+
+#[test]
+fn p1_r4_queued_pre_clear_seed_cannot_reopen_slot_venue_or_global() {
+    let v = VenueId::BINANCE;
+    let b = Symbol::new("B");
+    let key = VenueSymbol::new(v, b.clone());
+    let clear = 120_000_000;
+    let mut cold = FeedValidityGate::default();
+    cold.trip_external_fault(None, None, 100_000_000);
+    cold.clear_external_fault(None, None, clear);
+    assert!(cold.should_suppress_intent(&make_intent(v, "B")));
+    assert!(cold.is_faulted_for_order(Some(v), &b));
+    for (venue, symbol) in [(Some(v), Some(&b)), (Some(v), None), (None, None)] {
+        let mut gate = FeedValidityGate::default();
+        gate.register_symbol(key.clone());
+        gate.trip_external_fault(venue, symbol, 100_000_000);
+        let queued = make_snap(v, "B", 119_999_900, 1);
+        assert!(gate.clear_external_fault(venue, symbol, clear) > 0);
+        for recv in [119_999_900, clear + 1] {
+            assert!(!gate.on_market_event(&queued, recv, false).recovered_valid);
+            gate.evaluate_silence(clear + 1, &mut Vec::new());
+            assert!(!gate.is_valid(&key));
+            assert!(gate.should_suppress_dispatch(&queued));
+            assert!(gate.should_suppress_intent(&make_intent(v, "B")));
+        }
+        assert!(
+            gate.on_market_event(&make_snap(v, "B", clear, 2), clear, false)
+                .recovered_valid
+        );
+        assert!(gate.is_valid(&key));
+        assert!(!gate.should_suppress_intent(&make_intent(v, "B")));
+        if symbol.is_none() {
+            // Recovery of B must not discard the boundary for a newly discovered C.
+            let c = VenueSymbol::new(v, Symbol::new("C"));
+            assert!(gate.is_faulted_for_order(Some(v), &c.symbol));
+            assert!(gate.should_suppress_intent(&make_intent(v, "C")));
+            gate.on_market_event(&make_quote(v, "C", clear - 1, 1), clear - 1, false);
+            assert!(!gate.is_valid(&c));
+            assert!(
+                gate.on_market_event(&make_quote(v, "C", clear, 2), clear, false)
+                    .recovered_valid
+            );
+        }
+    }
+}
+
+#[test]
+fn p1_r4_symbol_clear_preserves_parent_latches_and_other_venues() {
+    let mut gate = FeedValidityGate::default();
+    let v = VenueId::BINANCE;
+    let w = VenueId::BYBIT;
+    let a = Symbol::new("A");
+    let b = Symbol::new("B");
+    let key = VenueSymbol::new(v, b.clone());
+    let clear = 120_000_000;
+    gate.trip_external_fault(Some(v), None, 100_000_000);
+    assert!(gate.is_faulted_for_order(Some(v), &b));
+    assert_eq!(gate.clear_external_fault(None, Some(&a), clear), 0);
+    gate.on_market_event(&make_quote(v, "B", clear, 1), clear, false);
+    assert!(gate.is_external_fault_latched(&key));
+    assert!(gate.should_suppress_intent(&make_intent(v, "B")));
+    assert!(
+        gate.on_market_event(&make_quote(w, "B", clear, 1), clear, false)
+            .recovered_valid
+    );
+    gate.trip_external_fault(Some(w), None, clear);
+    gate.clear_external_fault(Some(v), Some(&b), clear + 1);
+    gate.clear_external_fault(None, Some(&b), clear + 2);
+    for venue in [v, w] {
+        gate.on_market_event(&make_quote(venue, "B", clear + 3, 2), clear + 3, false);
+        assert!(gate.is_faulted_for_order(Some(venue), &b));
+        assert!(gate.should_suppress_intent(&make_intent(venue, "C")));
+    }
+    gate.clear_external_fault(Some(v), None, clear + 4);
+    gate.on_market_event(&make_quote(v, "B", clear + 3, 3), clear + 3, false);
+    assert!(!gate.is_valid(&key));
+    assert!(
+        gate.on_market_event(&make_quote(v, "B", clear + 4, 4), clear + 4, false)
+            .recovered_valid
+    );
+    assert!(gate.is_faulted_for_order(Some(w), &b));
+    gate.trip_external_fault(None, None, clear + 5);
+    gate.clear_external_fault(Some(w), None, clear + 6);
+    assert!(gate.is_faulted_for_order(Some(w), &a));
+    assert!(gate.is_faulted_for_order(Some(v), &b));
+    gate.clear_external_fault(None, None, clear + 7);
+    gate.on_market_event(&make_quote(v, "B", clear + 8, 5), clear + 8, false);
+    assert!(!gate.is_valid(&key));
+    assert!(
+        gate.on_market_event(
+            &make_quote(v, "B", clear + 10_000_005, 6),
+            clear + 10_000_005,
+            false
+        )
+        .recovered_valid
+    );
+}
+
+#[test]
+fn p1_r4_receipts_reject_missing_middle_log_with_unchanged_blooms() {
+    let (header, mut receipts) = make_real_block_and_receipts(100, 1, B256::ZERO, 2);
+    let mut extra = receipts[0].logs[0].clone();
+    extra.log_index = 1;
+    extra.data = Bytes::from_static(b"other data");
+    receipts[0].logs.push(extra);
+    receipts[1].logs[0].log_index = 2;
+    assert!(receipts_match_header(&header, &receipts));
+    receipts.reverse();
+    assert!(receipts_match_header(&header, &receipts));
+    receipts[1].logs.pop();
+    assert_eq!(
+        compute_logs_bloom(&receipts[1].logs),
+        receipts[1].logs_bloom
+    );
+    assert!(!receipts_match_header(&header, &receipts));
+}
+
+#[tokio::test]
+async fn p1_r4_evicted_verified_anchor_rejects_changed_digest_over_http() {
+    let (h0, r0) = make_real_block_and_receipts(100, 1, B256::ZERO, 1);
+    let (h1, r1) = make_real_block_and_receipts(101, 2, h0.hash, 1);
+    let (h2, r2) = make_real_block_and_receipts(102, 3, h1.hash, 1);
+    let header = header_to_rpc_json(&h0, true);
+    let replies = [r0, r1, r2];
+    let calls = AtomicUsize::new(0);
+    let (url, _, server) = spawn_http_json_rpc_mock(move |body, _| {
+        let req: Value = serde_json::from_str(body).unwrap();
+        let result = if req["method"] == "eth_getBlockByNumber" {
+            header.clone()
+        } else {
+            let mut r = replies
+                .iter()
+                .find(|r| req["params"][0] == format!("{:#x}", r[0].block_hash))
+                .unwrap()
+                .clone();
+            if r[0].block_number == 100 && calls.fetch_add(1, Ordering::SeqCst) == 3 {
+                r[0].logs[0].data = Bytes::from_static(b"changed");
+            }
+            receipts_to_rpc_json(&r)
+        };
+        json!({"jsonrpc":"2.0","id":req["id"],"result":result}).to_string()
+    })
+    .await;
+    let client = Arc::new(HttpEvmRpcClient::new(HttpEvmRpcClientConfig::new(url)).unwrap());
+    let profile = ChainFinalityProfile::eth_l1().with_reorg_ring_capacity(2);
+    let mut proc =
+        SpeculativeHeadProcessor::new(profile, client, Arc::new(OnchainFeedMetricsAtomic::new()))
+            .unwrap();
+    proc.process_new_head(h0).await.unwrap();
+    for more in [vec![], vec![h1, h2]] {
+        for h in more {
+            proc.process_new_head(h).await.unwrap();
+        }
+        assert!(matches!(
+            proc.verify_canonical_head().await.unwrap().as_slice(),
+            [ChainFeedEvent::CanonicalBlockVerified {
+                block_number: 100,
+                ..
+            }]
+        ));
+    }
+    assert_eq!(proc.reorg_ring().lowest_tracked_block(), Some(101));
+    assert!(matches!(
+        proc.verify_canonical_head().await.unwrap().as_slice(),
+        [ChainFeedEvent::ReorgDetected {
+            requires_resync: true,
+            ..
+        }]
+    ));
+    assert_eq!(proc.metrics().reorg_resync_count(), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn p2_r4_http_rejects_non_boolean_removed_but_allows_omission() {
+    let (h, r) = make_real_block_and_receipts(100, 1, B256::ZERO, 1);
+    let (url, _, server) = spawn_http_json_rpc_mock(move |body, hit| {
+        let req: Value = serde_json::from_str(body).unwrap();
+        let mut result = receipts_to_rpc_json(&r);
+        let log = &mut result[0]["logs"][0];
+        if hit <= 3 {
+            log["removed"] = [json!("true"), json!(1), Value::Null][hit - 1].clone();
+        } else {
+            log.as_object_mut().unwrap().remove("removed");
+        }
+        json!({"jsonrpc":"2.0","id":req["id"],"result":result}).to_string()
+    })
+    .await;
+    let client = HttpEvmRpcClient::new(HttpEvmRpcClientConfig::new(url)).unwrap();
+    for _ in 0..3 {
+        assert!(matches!(
+            client.eth_get_block_receipts(h.hash).await,
+            Err(EvmFeedError::RpcProtocol(_))
+        ));
+    }
+    assert!(
+        !client
+            .eth_get_block_receipts(h.hash)
+            .await
+            .unwrap()
+            .unwrap()[0]
+            .logs[0]
+            .removed
+    );
     server.abort();
 }

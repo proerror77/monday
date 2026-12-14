@@ -222,10 +222,7 @@ fn resolve_strategy_instance_venues(
                     strategy_venues,
                     default_venue,
                 }) => {
-                    let target = strategy_venues
-                        .get(instance_id)
-                        .or_else(|| strategy_venues.get(&strategy.name))
-                        .unwrap_or(default_venue);
+                    let target = strategy_venues.get(instance_id).unwrap_or(default_venue);
                     Ok(vec![parse_router_venue_id(target)?])
                 }
                 Some(ports::RouterConfig::SameVenue { default_venue }) => {

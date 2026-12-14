@@ -139,6 +139,7 @@ pub(crate) struct VenueGapState {
     pub(crate) started_us: Timestamp,
     pub(crate) until_us: Timestamp,
     pub(crate) external_fault_latched: bool,
+    pub(crate) external_fault_cleared_at_us: Timestamp,
 }
 
 impl VenueGapState {
@@ -146,6 +147,9 @@ impl VenueGapState {
     pub(crate) fn merge(a: Option<Self>, b: Option<Self>) -> Option<Self> {
         match (a, b) {
             (Some(x), Some(y)) => Some(Self {
+                external_fault_cleared_at_us: x
+                    .external_fault_cleared_at_us
+                    .max(y.external_fault_cleared_at_us),
                 started_us: x.started_us.min(y.started_us),
                 until_us: x.until_us.max(y.until_us),
                 external_fault_latched: x.external_fault_latched || y.external_fault_latched,
@@ -166,8 +170,10 @@ pub(crate) struct SymbolFeedSlot {
     pub(crate) requote_due: bool,
     pub(crate) reseeded_since_gap: bool,
     pub(crate) external_fault_latched: bool,
+    pub(crate) external_fault_cleared_at_us: Timestamp,
     pub(crate) requires_book_seed: bool,
     pub(crate) has_book_seed: bool,
+    external_hold_until_us: Timestamp,
     pub(crate) saw_l2_depth: bool,
     pub(crate) fresh_recovery_reason: Option<StaleReason>,
 }
@@ -190,6 +196,10 @@ impl SymbolFeedSlot {
             };
             slot.fault_started_us = Some(gap.started_us);
             slot.external_fault_latched = gap.external_fault_latched;
+            slot.external_fault_cleared_at_us = gap.external_fault_cleared_at_us;
+            if gap.external_fault_latched || gap.external_fault_cleared_at_us != 0 {
+                slot.external_hold_until_us = gap.until_us;
+            }
             slot.requires_book_seed = true;
         }
         slot
@@ -254,6 +264,7 @@ impl SymbolFeedSlot {
     ) {
         let was_latched = self.external_fault_latched;
         self.external_fault_latched = true;
+        self.external_hold_until_us = self.external_hold_until_us.max(until);
         self.enter_gap(now, until, out);
         if !was_latched {
             out.should_cancel_open_orders = true;
@@ -261,14 +272,16 @@ impl SymbolFeedSlot {
     }
 
     #[inline]
-    pub(crate) fn clear_external_fault(&mut self) -> bool {
-        if !self.external_fault_latched {
+    pub(crate) fn clear_external_fault(&mut self, now: Timestamp, parent_cleared: bool) -> bool {
+        let was_latched = self.external_fault_latched;
+        if !was_latched && !parent_cleared {
             return false;
         }
         self.external_fault_latched = false;
+        self.external_fault_cleared_at_us = self.external_fault_cleared_at_us.max(now);
         self.reseeded_since_gap = false;
         self.has_book_seed = false;
-        true
+        was_latched
     }
 
     #[inline]
@@ -278,6 +291,7 @@ impl SymbolFeedSlot {
         }
         let was_valid = self.state.is_valid();
         self.state = FeedValidity::Valid;
+        self.external_hold_until_us = 0;
         self.fault_started_us = None;
         self.seen_valid = true;
         self.invalid_since_seen_valid = false;
@@ -320,6 +334,54 @@ pub(crate) struct MarketEventSignals {
     pub(crate) venue_latched: bool,
 }
 
+impl MarketEventSignals {
+    #[inline]
+    pub(crate) fn new(
+        event: &MarketEvent,
+        recv: Timestamp,
+        crossed: bool,
+        cfg: FeedValidityConfig,
+        lag_us: Option<u64>,
+        venue_latched: bool,
+    ) -> Self {
+        let is_snapshot = matches!(event, MarketEvent::Snapshot(_));
+        let is_l2 = is_snapshot || matches!(event, MarketEvent::Update(_));
+        let is_seed = is_snapshot || matches!(event, MarketEvent::Quote(_));
+        let is_book = is_l2 || matches!(event, MarketEvent::Quote(_));
+        let is_live_bar = matches!(
+            event,
+            MarketEvent::Bar(b)
+                if b.timestamps.local_receive.is_some()
+                    || (b.close_time > 0 && recv.saturating_sub(b.close_time) <= cfg.stale_age_us)
+        );
+        let is_warmup = matches!(event, MarketEvent::Bar(_)) && !is_live_bar;
+        Self {
+            recv,
+            crossed,
+            is_snapshot,
+            is_l2,
+            is_seed,
+            is_book,
+            is_live_bar,
+            is_warmup,
+            lag_us,
+            venue_latched,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn predates_recovery(&self, event: &MarketEvent, boundary: Timestamp) -> bool {
+        boundary != 0
+            && (self.recv < boundary
+                || (self.is_seed
+                    && (event_exchange_us(event).is_some_and(|ts| ts < boundary)
+                        || event
+                            .timestamps()
+                            .and_then(|ts| ts.local_receive)
+                            .is_some_and(|ts| ts.as_micros() < boundary))))
+    }
+}
+
 impl SymbolFeedSlot {
     #[inline]
     pub(crate) fn apply_market_event(
@@ -354,6 +416,14 @@ impl SymbolFeedSlot {
             reason: StaleReason::ArrivalLag,
         };
 
+        // A crossed quote must not shorten an external gap's minimum hold.
+        if sig.recv < self.external_hold_until_us
+            && !matches!(self.state, FeedValidity::Gapped { .. })
+        {
+            self.state = FeedValidity::Gapped {
+                until_us: self.external_hold_until_us,
+            };
+        }
         if sig.is_book && sig.crossed {
             self.reseeded_since_gap = false;
             if lag_stale {

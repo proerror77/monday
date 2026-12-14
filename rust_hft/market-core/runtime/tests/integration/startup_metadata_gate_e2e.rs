@@ -621,6 +621,19 @@ async fn p2_1_p2_4_p2_6_strategy_map_instance_routing_conflict_rejection_and_jso
     assert_eq!(reqs[1].strategy_name, "factor:ETHUSDT");
     assert_eq!(reqs[1].venue, VenueId::BITGET);
 
+    // The router consults the exact instance ID, even when a group mapping exists.
+    cfg.router = Some(ports::RouterConfig::StrategyMap {
+        strategy_venues: HashMap::from([
+            ("factor".into(), "BITGET".into()),
+            ("factor:ETHUSDT".into(), "BITGET".into()),
+        ]),
+        default_venue: "BINANCE".into(),
+    });
+    let reqs = runtime::derive_strategy_execution_requirements(&cfg).unwrap();
+    assert_eq!(reqs[0].strategy_name, "factor:BTCUSDT");
+    assert_eq!(reqs[0].venue, VenueId::BINANCE);
+    assert_eq!(reqs[1].venue, VenueId::BITGET);
+
     // SameVenue & RoundRobin router resolution.
     cfg.router = Some(ports::RouterConfig::SameVenue {
         default_venue: "BYBIT_LINEAR".to_string(),
