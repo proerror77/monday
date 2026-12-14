@@ -525,6 +525,12 @@ async fn send_command_burst(
     let mut fed: Vec<FedCommand> = Vec::with_capacity(batch.len());
     let mut pending_iter = batch.into_iter();
     while let Some(command) = pending_iter.next() {
+        if command.deadline <= Instant::now() {
+            command.reply.send_pre_send_err(HftError::Timeout(format!(
+                "{venue} WS order expired before send"
+            )));
+            continue;
+        }
         let write_started_mono_us = hft_core::monotonic_micros();
         if let Err(error) = ws.feed(Message::Text(command.raw_payload.into())).await {
             let err_msg = error.to_string();
@@ -559,6 +565,10 @@ async fn send_command_burst(
             write_started_mono_us,
             reply: command.reply,
         });
+    }
+
+    if fed.is_empty() {
+        return None;
     }
 
     match ws.flush().await {
