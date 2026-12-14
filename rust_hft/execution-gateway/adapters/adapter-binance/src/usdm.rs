@@ -1456,8 +1456,11 @@ impl BinanceUsdMExecutionClient {
     }
 
     /// Configures Ed25519 `session.logon` connection-level authentication on the USD-M WS-FAPI
-    /// order channel so subsequent `order.place` and `order.cancel` requests skip per-order signing.
+    /// order channel so subsequent `order.place` and `order.cancel` requests skip per-order signing,
+    /// and switches REST reconciliation signing (`account`, `openOrders`, etc.) to the same
+    /// Ed25519 key instead of HMAC-SHA256.
     pub fn with_ed25519_session_auth(mut self, signer: BinanceEd25519Signer) -> Self {
+        self.signer = Some(BinanceSigner::from_ed25519(&signer));
         self.ed25519_signer = Some(signer);
         self
     }
@@ -3390,5 +3393,30 @@ mod tests {
         assert!(e_drop.response_received_mono_us.is_none());
 
         ws_server.await.unwrap();
+    }
+
+    #[test]
+    fn usd_m_with_ed25519_session_auth_switches_rest_signer_to_ed25519() {
+        let mut cfg = config(ExecutionMode::Testnet);
+        cfg.credentials = BinanceCredentials::new("ed-usdm-key".into(), "raw-pem-or-hex".into());
+        let ed = BinanceEd25519Signer::from_seed_bytes("ed-usdm-key".into(), [23u8; 32]).unwrap();
+        let client = BinanceUsdMExecutionClient::new(cfg).with_ed25519_session_auth(ed);
+
+        let signed = client
+            .signed_query(HashMap::from([(
+                "symbol".to_string(),
+                "BTCUSDT".to_string(),
+            )]))
+            .unwrap();
+        let (_, encoded_sig) = signed
+            .split_once("&signature=")
+            .expect("USD-M signed REST query must contain signature");
+        assert!(
+            encoded_sig.len() > 64,
+            "Ed25519 REST signature must be percent-encoded Base64, not 64-char HMAC hex"
+        );
+        assert!(!encoded_sig.contains('+'));
+        assert!(!encoded_sig.contains('/'));
+        assert!(!encoded_sig.contains('='));
     }
 }

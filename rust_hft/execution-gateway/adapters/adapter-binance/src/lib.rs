@@ -901,8 +901,11 @@ impl BinanceExecutionClient {
     }
 
     /// Configures Ed25519 `session.logon` connection-level authentication on the Spot WS order
-    /// channel so subsequent `order.place` and `order.cancel` requests skip per-order signing.
+    /// channel so subsequent `order.place` and `order.cancel` requests skip per-order signing,
+    /// and switches REST reconciliation signing (`account`, `openOrders`, etc.) to the same
+    /// Ed25519 key instead of HMAC-SHA256.
     pub fn with_ed25519_session_auth(mut self, signer: BinanceEd25519Signer) -> Self {
+        self.signer = Some(BinanceSigner::from_ed25519(&signer));
         self.ed25519_signer = Some(signer);
         self
     }
@@ -2718,6 +2721,15 @@ mod tests {
         let mut client = BinanceExecutionClient::new(cfg)
             .with_ws_order_url(format!("ws://{addr}"))
             .with_ed25519_session_auth(ed_signer.clone());
+        // Verify REST signer switched to Ed25519 (percent-encoded Base64, not 64-char HMAC hex).
+        let rest_sig = client
+            .get_signer()
+            .unwrap()
+            .sign_query("timestamp=1700000000000");
+        assert!(rest_sig.len() > 64);
+        assert!(!rest_sig.contains('+'));
+        assert!(!rest_sig.contains('/'));
+        assert!(!rest_sig.contains('='));
         client.ws_order = Some(
             BinanceWsOrderClient::connect_with_session_logon(
                 "Binance",

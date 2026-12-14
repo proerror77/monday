@@ -119,15 +119,62 @@ impl BinanceCredentials {
     }
 }
 
-/// Binance API 签名生成器
+#[derive(Clone)]
+enum BinanceSigningKey {
+    Hmac(String),
+    Ed25519(SigningKey),
+}
+
+/// Stack-allocated signature buffer for zero-allocation Binance WS API requests:
+/// 64 lowercase hex bytes for HMAC-SHA256 or 88 Base64 bytes for Ed25519.
+#[derive(Clone, Copy)]
+pub struct BinanceWsSignature {
+    buf: [u8; 88],
+    len: usize,
+}
+
+impl BinanceWsSignature {
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[..self.len]).unwrap_or_default()
+    }
+}
+
+fn percent_encode_base64(b64: &str) -> String {
+    let mut out = String::with_capacity(b64.len() + 12);
+    for ch in b64.chars() {
+        match ch {
+            '+' => out.push_str("%2B"),
+            '/' => out.push_str("%2F"),
+            '=' => out.push_str("%3D"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Binance API 签名生成器（支持 HMAC-SHA256 与 Ed25519 REST/WS 签名）
 #[derive(Clone)]
 pub struct BinanceSigner {
-    credentials: BinanceCredentials,
+    api_key: String,
+    key: BinanceSigningKey,
 }
 
 impl BinanceSigner {
     pub fn new(credentials: BinanceCredentials) -> Self {
-        Self { credentials }
+        Self {
+            api_key: credentials.api_key,
+            key: BinanceSigningKey::Hmac(credentials.secret_key),
+        }
+    }
+
+    /// Creates a REST/WS `BinanceSigner` backed by an Ed25519 private key so REST reconciliation
+    /// endpoints (`account`, `openOrders`, etc.) sign with RFC 8032 Ed25519 instead of HMAC.
+    pub fn from_ed25519(signer: &BinanceEd25519Signer) -> Self {
+        Self {
+            api_key: signer.api_key.clone(),
+            key: BinanceSigningKey::Ed25519(signer.signing_key.clone()),
+        }
     }
 
     /// 生成当前时间戳（毫秒）
@@ -142,15 +189,32 @@ impl BinanceSigner {
             .as_millis() as u64
     }
 
-    /// 生成签名（用于查询参数）
+    /// 生成签名（用于 REST 查询参数：HMAC 返回 64 字符十六进制，Ed25519 返回 URL 编码的 Base64）
     pub fn sign_query(&self, query: &str) -> String {
-        let mut mac = HmacSha256::new_from_slice(self.credentials.secret_key.as_bytes())
-            .expect("HMAC can take key of any size");
+        match &self.key {
+            BinanceSigningKey::Hmac(secret) => {
+                let mut mac = HmacSha256::new_from_slice(secret.as_bytes())
+                    .expect("HMAC can take key of any size");
+                mac.update(query.as_bytes());
+                let result = mac.finalize();
+                hex::encode(result.into_bytes())
+            }
+            BinanceSigningKey::Ed25519(signing_key) => {
+                let sig = signing_key.sign(query.as_bytes());
+                let b64 = BASE64_STANDARD.encode(sig.to_bytes());
+                percent_encode_base64(&b64)
+            }
+        }
+    }
 
-        mac.update(query.as_bytes());
-        let result = mac.finalize();
-
-        hex::encode(result.into_bytes())
+    fn sign_ws_query(&self, query: &str) -> String {
+        match &self.key {
+            BinanceSigningKey::Hmac(_) => self.sign_query(query),
+            BinanceSigningKey::Ed25519(signing_key) => {
+                let sig = signing_key.sign(query.as_bytes());
+                BASE64_STANDARD.encode(sig.to_bytes())
+            }
+        }
     }
 
     /// 生成带签名的查询参数
@@ -179,35 +243,78 @@ impl BinanceSigner {
     /// Returns the configured Binance API key (public identifier).
     #[inline]
     pub fn api_key(&self) -> &str {
-        &self.credentials.api_key
+        &self.api_key
     }
 
     /// Streams already alphabetically sorted `(key, value)` pairs directly into HMAC-SHA256
-    /// without allocating an intermediate `k1=v1&k2=v2` query string.
-    pub fn sign_sorted_pairs(&self, sorted_pairs: &[(&str, &str)]) -> [u8; 64] {
-        const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
-        let mut mac = HmacSha256::new_from_slice(self.credentials.secret_key.as_bytes())
-            .expect("HMAC can take key of any size");
-        for (idx, (key, value)) in sorted_pairs.iter().enumerate() {
-            if idx > 0 {
-                mac.update(b"&");
+    /// (64 hex chars) or Ed25519 (88 raw Base64 chars) on the stack for WS API JSON payloads.
+    pub fn sign_sorted_pairs(&self, sorted_pairs: &[(&str, &str)]) -> BinanceWsSignature {
+        match &self.key {
+            BinanceSigningKey::Hmac(secret) => {
+                const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+                let mut mac = HmacSha256::new_from_slice(secret.as_bytes())
+                    .expect("HMAC can take key of any size");
+                for (idx, (key, value)) in sorted_pairs.iter().enumerate() {
+                    if idx > 0 {
+                        mac.update(b"&");
+                    }
+                    mac.update(key.as_bytes());
+                    mac.update(b"=");
+                    mac.update(value.as_bytes());
+                }
+                let digest = mac.finalize().into_bytes();
+                let mut buf = [0u8; 88];
+                for (i, &byte) in digest.iter().enumerate() {
+                    buf[i * 2] = HEX_LOWER[(byte >> 4) as usize];
+                    buf[i * 2 + 1] = HEX_LOWER[(byte & 0x0f) as usize];
+                }
+                BinanceWsSignature { buf, len: 64 }
             }
-            mac.update(key.as_bytes());
-            mac.update(b"=");
-            mac.update(value.as_bytes());
+            BinanceSigningKey::Ed25519(signing_key) => {
+                let mut stack_payload = [0u8; 1024];
+                let mut total_len = 0usize;
+                for (idx, (k, v)) in sorted_pairs.iter().enumerate() {
+                    total_len += usize::from(idx > 0) + k.len() + 1 + v.len();
+                }
+                let sig = if total_len <= stack_payload.len() {
+                    let mut pos = 0usize;
+                    for (idx, (k, v)) in sorted_pairs.iter().enumerate() {
+                        if idx > 0 {
+                            stack_payload[pos] = b'&';
+                            pos += 1;
+                        }
+                        stack_payload[pos..pos + k.len()].copy_from_slice(k.as_bytes());
+                        pos += k.len();
+                        stack_payload[pos] = b'=';
+                        pos += 1;
+                        stack_payload[pos..pos + v.len()].copy_from_slice(v.as_bytes());
+                        pos += v.len();
+                    }
+                    signing_key.sign(&stack_payload[..pos])
+                } else {
+                    let mut payload = Vec::with_capacity(total_len);
+                    for (idx, (k, v)) in sorted_pairs.iter().enumerate() {
+                        if idx > 0 {
+                            payload.push(b'&');
+                        }
+                        payload.extend_from_slice(k.as_bytes());
+                        payload.push(b'=');
+                        payload.extend_from_slice(v.as_bytes());
+                    }
+                    signing_key.sign(&payload)
+                };
+                let mut buf = [0u8; 88];
+                let len = BASE64_STANDARD
+                    .encode_slice(sig.to_bytes(), &mut buf)
+                    .expect("88-byte buffer holds Base64 of 64-byte Ed25519 signature");
+                BinanceWsSignature { buf, len }
+            }
         }
-        let digest = mac.finalize().into_bytes();
-        let mut out = [0u8; 64];
-        for (i, &byte) in digest.iter().enumerate() {
-            out[i * 2] = HEX_LOWER[(byte >> 4) as usize];
-            out[i * 2 + 1] = HEX_LOWER[(byte & 0x0f) as usize];
-        }
-        out
     }
 
     /// Add the authentication fields required by Binance Spot WebSocket API SIGNED requests.
     pub fn sign_ws_api_params(&self, params: &mut HashMap<String, String>) {
-        params.insert("apiKey".to_string(), self.credentials.api_key.clone());
+        params.insert("apiKey".to_string(), self.api_key.clone());
         params.insert(
             "timestamp".to_string(),
             Self::current_timestamp().to_string(),
@@ -219,13 +326,13 @@ impl BinanceSigner {
             .map(|(key, value)| format!("{key}={value}"))
             .collect::<Vec<_>>()
             .join("&");
-        params.insert("signature".to_string(), self.sign_query(&query));
+        params.insert("signature".to_string(), self.sign_ws_query(&query));
     }
 
     /// 生成请求头
     pub fn generate_headers(&self) -> HashMap<String, String> {
         let mut headers = HashMap::new();
-        headers.insert("X-MBX-APIKEY".to_string(), self.credentials.api_key.clone());
+        headers.insert("X-MBX-APIKEY".to_string(), self.api_key.clone());
         headers.insert("Content-Type".to_string(), "application/json".to_string());
         headers
     }
@@ -506,11 +613,59 @@ mod tests {
             ("type", "MARKET"),
         ];
         let streamed = signer.sign_sorted_pairs(&pairs);
-        let streamed_str = std::str::from_utf8(&streamed).unwrap();
         let expected = signer.sign_query(
             "apiKey=my-key&newClientOrderId=cid-1&quantity=0.5&recvWindow=5000&side=BUY&symbol=BTCUSDT&timestamp=1700000000000&type=MARKET",
         );
-        assert_eq!(streamed_str, expected);
+        assert_eq!(streamed.as_str(), expected);
+    }
+
+    #[test]
+    fn binance_signer_from_ed25519_signs_rest_query_and_ws_params() {
+        use ed25519_dalek::Signature;
+
+        let seed = [19u8; 32];
+        let ed = BinanceEd25519Signer::from_seed_bytes("ed-rest-key".into(), seed).unwrap();
+        let signer = BinanceSigner::from_ed25519(&ed);
+        let vk = SigningKey::from_bytes(&seed).verifying_key();
+
+        assert_eq!(signer.api_key(), "ed-rest-key");
+        assert_eq!(
+            signer
+                .generate_headers()
+                .get("X-MBX-APIKEY")
+                .map(String::as_str),
+            Some("ed-rest-key")
+        );
+
+        let mut params = HashMap::from([("symbol".to_string(), "BTCUSDT".to_string())]);
+        let signed = signer.sign_request(&mut params);
+        let (query_prefix, encoded_sig) = signed
+            .split_once("&signature=")
+            .expect("signed REST query must include &signature=");
+        assert!(!encoded_sig.contains('+'));
+        assert!(!encoded_sig.contains('/'));
+        assert!(!encoded_sig.contains('='));
+        let raw_b64 = encoded_sig
+            .replace("%2B", "+")
+            .replace("%2F", "/")
+            .replace("%3D", "=");
+        let sig_bytes = BASE64_STANDARD.decode(&raw_b64).unwrap();
+        let sig = Signature::from_slice(&sig_bytes).unwrap();
+        vk.verify_strict(query_prefix.as_bytes(), &sig).unwrap();
+
+        let pairs = [
+            ("apiKey", "ed-rest-key"),
+            ("symbol", "BTCUSDT"),
+            ("timestamp", "1700000000000"),
+        ];
+        let ws_sig = signer.sign_sorted_pairs(&pairs);
+        let ws_sig_bytes = BASE64_STANDARD.decode(ws_sig.as_str()).unwrap();
+        let ws_sig_parsed = Signature::from_slice(&ws_sig_bytes).unwrap();
+        vk.verify_strict(
+            b"apiKey=ed-rest-key&symbol=BTCUSDT&timestamp=1700000000000",
+            &ws_sig_parsed,
+        )
+        .unwrap();
     }
 
     #[test]

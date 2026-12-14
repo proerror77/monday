@@ -53,7 +53,6 @@ pub struct BybitExecutionClient {
     resilience: VenueResilienceBridge,
     ws_order: Option<BybitWsOrderClient>,
     ws_order_url_override: Option<String>,
-    order_symbol: HashMap<String, String>,
     ws_request_seq: AtomicU64,
     shutdown_tx: Option<watch::Sender<bool>>,
 }
@@ -412,12 +411,7 @@ fn build_bybit_ws_order_request(
     serde_json::from_str(&raw).expect("valid Bybit WS order.create JSON")
 }
 
-fn build_bybit_ws_cancel_request_raw(
-    req_id: &str,
-    symbol: &str,
-    identifier: &str,
-    is_exchange_order_id: bool,
-) -> String {
+fn build_bybit_ws_cancel_request_raw(req_id: &str, symbol: &str, order_id: &str) -> String {
     let ts = BybitSigner::current_timestamp();
     let mut out = String::with_capacity(224);
     out.push_str("{\"reqId\":");
@@ -427,19 +421,15 @@ fn build_bybit_ws_cancel_request_raw(
         ",\"header\":{{\"X-BAPI-TIMESTAMP\":\"{ts}\",\"X-BAPI-RECV-WINDOW\":\"5000\"}},\"op\":\"order.cancel\",\"args\":[{{\"category\":\"spot\",\"symbol\":"
     );
     push_bybit_json_quoted(&mut out, symbol);
-    if is_exchange_order_id {
-        out.push_str(",\"orderId\":");
-    } else {
-        out.push_str(",\"orderLinkId\":");
-    }
-    push_bybit_json_quoted(&mut out, identifier);
+    out.push_str(",\"orderId\":");
+    push_bybit_json_quoted(&mut out, order_id);
     out.push_str("}]}");
     out
 }
 
 fn parse_bybit_ws_cancel_response(
     response: serde_json::Value,
-    expected_identifier: &str,
+    expected_order_id: &str,
 ) -> HftResult<()> {
     let code = response
         .get("retCode")
@@ -450,27 +440,26 @@ fn parse_bybit_ws_cancel_response(
             .get("retMsg")
             .and_then(|value| value.as_str())
             .unwrap_or("unknown WS cancel error");
-        return Err(classify_bybit_response_error(
-            "WS order cancel",
-            code,
-            message,
-        ));
+        return Err(if matches!(code, 10000 | 10016 | 170007 | 170146) {
+            bybit_ambiguous_mutation_error(
+                "order cancel",
+                expected_order_id,
+                &format!("{code} {message}"),
+            )
+        } else {
+            classify_bybit_response_error("WS order cancel", code, message)
+        });
     }
-    let returned_link_id = response
-        .pointer("/data/orderLinkId")
-        .and_then(|value| value.as_str())
-        .unwrap_or_default();
     let returned_order_id = response
         .pointer("/data/orderId")
         .and_then(|value| value.as_str())
-        .unwrap_or_default();
-    let any_id_present = !returned_link_id.is_empty() || !returned_order_id.is_empty();
-    if any_id_present
-        && returned_link_id != expected_identifier
-        && returned_order_id != expected_identifier
-    {
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            HftError::Parse("Bybit WS order cancel response missing data.orderId".to_string())
+        })?;
+    if returned_order_id != expected_order_id {
         return Err(HftError::Execution(format!(
-            "Bybit WS cancel returned mismatched order identity (orderId={returned_order_id}, orderLinkId={returned_link_id})"
+            "Bybit WS order cancel response returned mismatched orderId: {returned_order_id}"
         )));
     }
     Ok(())
@@ -520,7 +509,6 @@ impl BybitExecutionClient {
             resilience: VenueResilienceBridge::new("bybit"),
             ws_order: None,
             ws_order_url_override: None,
-            order_symbol: HashMap::new(),
             ws_request_seq: AtomicU64::new(1),
             shutdown_tx: None,
         })
@@ -1387,8 +1375,6 @@ impl ExecutionClient for BybitExecutionClient {
             self.config.mode,
             ExecutionMode::Live | ExecutionMode::Testnet
         ) {
-            self.order_symbol
-                .insert(client_order_id.clone(), intent.symbol.as_str().to_string());
             let payload = build_bybit_ws_order_request_raw(intent, &client_order_id);
             let ws_order = self.ws_order.as_ref().ok_or_else(|| {
                 HftError::Network("Bybit WS order channel is not connected".to_string())
@@ -1424,43 +1410,6 @@ impl ExecutionClient for BybitExecutionClient {
             ExecutionMode::Live | ExecutionMode::Testnet
         ) {
             self.require_private_access("cancel_order")?;
-            if let Some(ws_order) = self.ws_order.clone() {
-                let (symbol, cancel_id, is_exchange_id) =
-                    if let Some(symbol) = self.order_symbol.get(&order_id.0).cloned() {
-                        (symbol, order_id.0.clone(), false)
-                    } else {
-                        let remote_order = self
-                            .list_open_orders()
-                            .await?
-                            .into_iter()
-                            .find(|order| bybit_order_matches(order, order_id))
-                            .ok_or_else(|| {
-                                HftError::OrderNotFound(format!(
-                                    "Bybit venue snapshot has no open order for {}",
-                                    order_id.0
-                                ))
-                            })?;
-                        (
-                            remote_order.symbol.as_str().to_string(),
-                            remote_order.order_id.0,
-                            true,
-                        )
-                    };
-                let seq = self.ws_request_seq.fetch_add(1, Ordering::Relaxed);
-                let req_id = format!("bb-cancel-{seq}");
-                let payload =
-                    build_bybit_ws_cancel_request_raw(&req_id, &symbol, &cancel_id, is_exchange_id);
-                let response = ws_order.submit_raw(req_id, payload).await?;
-                parse_bybit_ws_cancel_response(response, &cancel_id)?;
-                self.order_symbol.remove(&order_id.0);
-                if let Some(ref tx) = self.event_tx {
-                    let _ = tx.send(ExecutionEvent::OrderCanceled {
-                        order_id: order_id.clone(),
-                        timestamp: hft_core::now_micros(),
-                    });
-                }
-                return Ok(());
-            }
             let mut mutation_events = self.mutation_event_receiver()?;
             let remote_order = self
                 .list_open_orders()
@@ -1473,22 +1422,44 @@ impl ExecutionClient for BybitExecutionClient {
                         order_id.0
                     ))
                 })?;
-            let body = serde_json::json!({
-                "category": "spot",
-                "symbol": remote_order.symbol.as_str(),
-                "orderId": remote_order.order_id.0.clone(),
-            })
-            .to_string();
             self.require_continuous_mutation_stream(&mut mutation_events)?;
-            let result = match self
-                .submit_order_mutation(
+            // Bybit WS `order.cancel` retCode=0 only acknowledges request submission, just like
+            // `POST /v5/order/cancel`. Keep private-stream terminal confirmation and venue
+            // open-order absence readback intact on both transports.
+            let submit_result = if let Some(ws_order) = self.ws_order.clone() {
+                let seq = self.ws_request_seq.fetch_add(1, Ordering::Relaxed);
+                let req_id = format!("bb-cancel-{seq}");
+                let payload = build_bybit_ws_cancel_request_raw(
+                    &req_id,
+                    remote_order.symbol.as_str(),
+                    &remote_order.order_id.0,
+                );
+                match ws_order.submit_raw(req_id, payload).await {
+                    Ok(response) => {
+                        parse_bybit_ws_cancel_response(response, &remote_order.order_id.0)
+                    }
+                    Err(error) => Err(bybit_ambiguous_mutation_error(
+                        "order cancel",
+                        &remote_order.order_id.0,
+                        &error.to_string(),
+                    )),
+                }
+            } else {
+                let body = serde_json::json!({
+                    "category": "spot",
+                    "symbol": remote_order.symbol.as_str(),
+                    "orderId": remote_order.order_id.0.clone(),
+                })
+                .to_string();
+                self.submit_order_mutation(
                     "/v5/order/cancel",
                     "order cancel",
                     body,
                     &remote_order.order_id.0,
                 )
                 .await
-            {
+            };
+            let result = match submit_result {
                 Ok(()) => {
                     self.wait_for_cancellation(&mut mutation_events, &remote_order)
                         .await?;
@@ -3652,9 +3623,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bybit_ws_order_place_and_cancel_roundtrip_without_rest_calls() {
+    async fn bybit_ws_order_place_and_ws_cancel_requires_private_stream_and_absent_readback() {
+        let (base_url, _request_signal, rest_server) = bybit_rest_server_with_request_signal(vec![
+            // Cancel 1: open snapshot -> absent snapshot after private-stream confirmation.
+            spot_open_orders_response("8801", "bb-cid-1"),
+            r#"{"retCode":0,"retMsg":"OK","result":{"list":[],"nextPageCursor":""}}"#.to_string(),
+            // Cancel 2: open snapshot -> still open after WS ACK + private event -> fail closed.
+            spot_open_orders_response("8802", "bb-cid-2"),
+            spot_open_orders_response("8802", "bb-cid-2"),
+            // Cancel 3: open snapshot -> WS returns ambiguous 10000 -> fail closed without readback.
+            spot_open_orders_response("8803", "bb-cid-3"),
+        ])
+        .await;
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+
+        let mut cfg = make_test_config(ExecutionMode::Testnet);
+        cfg.rest_base_url = base_url;
+        let mut client = BybitExecutionClient::new(cfg)
+            .unwrap()
+            .with_ws_order_url(format!("ws://{addr}"));
+        let events = attach_mutation_events(&mut client);
+        let events_for_server = events.clone();
+
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
@@ -3695,17 +3687,17 @@ mod tests {
             .await
             .unwrap();
 
-            // 3. order.cancel over WS
+            // 3. order.cancel #1 over WS -> ACK + private-stream terminal Cancelled
             let tokio_tungstenite::tungstenite::Message::Text(t) =
                 ws.next().await.unwrap().unwrap()
             else {
-                panic!("expected order.cancel");
+                panic!("expected order.cancel #1");
             };
-            let cancel: serde_json::Value = serde_json::from_str(&t).unwrap();
-            seen.push(cancel.clone());
+            let cancel1: serde_json::Value = serde_json::from_str(&t).unwrap();
+            seen.push(cancel1.clone());
             ws.send(tokio_tungstenite::tungstenite::Message::Text(
                 serde_json::json!({
-                    "reqId": cancel["reqId"],
+                    "reqId": cancel1["reqId"],
                     "retCode": 0,
                     "retMsg": "OK",
                     "data": {"orderId": "8801", "orderLinkId": "bb-cid-1"}
@@ -3715,12 +3707,59 @@ mod tests {
             ))
             .await
             .unwrap();
+            publish_private_ws_event(
+                &events_for_server,
+                &serde_json::json!({
+                    "topic": "order.spot",
+                    "data": [{
+                        "category": "spot",
+                        "orderId": "8801",
+                        "orderLinkId": "bb-cid-1",
+                        "updatedTime": "2",
+                        "orderStatus": "Cancelled"
+                    }]
+                }),
+            );
 
-            // 4. order.cancel 10000 (timeout / ambiguous) fails closed without REST fallback
+            // 4. order.cancel #2 over WS -> ACK + private-stream Cancelled, but REST still open
             let tokio_tungstenite::tungstenite::Message::Text(t) =
                 ws.next().await.unwrap().unwrap()
             else {
-                panic!("expected failing order.cancel");
+                panic!("expected order.cancel #2");
+            };
+            let cancel2: serde_json::Value = serde_json::from_str(&t).unwrap();
+            seen.push(cancel2.clone());
+            ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                serde_json::json!({
+                    "reqId": cancel2["reqId"],
+                    "retCode": 0,
+                    "retMsg": "OK",
+                    "data": {"orderId": "8802", "orderLinkId": "bb-cid-2"}
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            publish_private_ws_event(
+                &events_for_server,
+                &serde_json::json!({
+                    "topic": "order.spot",
+                    "data": [{
+                        "category": "spot",
+                        "orderId": "8802",
+                        "orderLinkId": "bb-cid-2",
+                        "updatedTime": "3",
+                        "orderStatus": "Cancelled"
+                    }]
+                }),
+            );
+
+            // 5. order.cancel #3 -> ambiguous 10000 fails closed without REST cancel fallback
+            let tokio_tungstenite::tungstenite::Message::Text(t) =
+                ws.next().await.unwrap().unwrap()
+            else {
+                panic!("expected failing order.cancel #3");
             };
             let cancel_err: serde_json::Value = serde_json::from_str(&t).unwrap();
             ws.send(tokio_tungstenite::tungstenite::Message::Text(
@@ -3738,12 +3777,6 @@ mod tests {
             seen
         });
 
-        let mut cfg = make_test_config(ExecutionMode::Testnet);
-        // Unreachable REST URL proves WS place & cancel make zero REST requests.
-        cfg.rest_base_url = "http://127.0.0.1:1".to_string();
-        let mut client = BybitExecutionClient::new(cfg)
-            .unwrap()
-            .with_ws_order_url(format!("ws://{addr}"));
         client.ws_order = Some(
             BybitWsOrderClient::connect(
                 format!("ws://{addr}"),
@@ -3753,8 +3786,6 @@ mod tests {
             .await
             .unwrap(),
         );
-        let (tx, mut rx) = broadcast::channel(16);
-        client.event_tx = Some(tx);
 
         let intent = ports::OrderIntent {
             symbol: hft_core::Symbol::new("BTCUSDT"),
@@ -3793,27 +3824,48 @@ mod tests {
 
         let oid = client.place_order_envelope(&envelope).await.unwrap();
         assert_eq!(oid, OrderId("bb-cid-1".to_string()));
+
+        // Cancel 1: WS cancel + private stream terminal confirmation + absent REST readback.
+        let mut rx = events.subscribe();
         client.cancel_order(&oid).await.unwrap();
         assert!(matches!(
             rx.recv().await.unwrap(),
             ExecutionEvent::OrderCanceled { order_id, .. } if order_id == oid
         ));
 
-        client
-            .order_symbol
-            .insert("bb-cid-err".to_string(), "BTCUSDT".to_string());
-        let err = client
-            .cancel_order(&OrderId("bb-cid-err".to_string()))
+        // Cancel 2: venue still reports order open -> fail closed.
+        let still_open_err = client
+            .cancel_order(&OrderId("bb-cid-2".to_string()))
             .await
             .unwrap_err();
-        assert!(matches!(err, HftError::Network(_)));
+        assert!(matches!(
+            still_open_err,
+            HftError::Execution(ref message) if message.contains("remains open")
+        ));
+
+        // Cancel 3: WS returns 10000 (Server Timeout) -> ambiguous fail-closed error.
+        let err = client
+            .cancel_order(&OrderId("bb-cid-3".to_string()))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            HftError::Execution(ref message) if message.contains("ambiguous")
+        ));
 
         let seen = server.await.unwrap();
+        let rest_requests = rest_server.await.unwrap();
+        assert!(
+            rest_requests
+                .iter()
+                .all(|req| req.starts_with("GET /v5/order/realtime")),
+            "WS place & cancel must never issue REST POST /v5/order/cancel: {rest_requests:?}"
+        );
         assert_eq!(seen[0]["op"], "order.create");
         assert_eq!(seen[0]["args"][0]["timeInForce"], "PostOnly");
         assert_eq!(seen[1]["op"], "order.cancel");
         assert_eq!(seen[1]["args"][0]["symbol"], "BTCUSDT");
-        assert_eq!(seen[1]["args"][0]["orderLinkId"], "bb-cid-1");
+        assert_eq!(seen[1]["args"][0]["orderId"], "8801");
     }
 }
 #[test]

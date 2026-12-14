@@ -289,7 +289,7 @@ pub(crate) fn format_binance_ws_rpc(
         }
     }
 
-    let sig_hex = hmac_signer.map(|signer| {
+    let sig = hmac_signer.map(|signer| {
         let mut pairs = [("", ""); MAX_PARAMS];
         for i in 0..count {
             pairs[i] = (entries[i].key, entries[i].value);
@@ -297,7 +297,7 @@ pub(crate) fn format_binance_ws_rpc(
         signer.sign_sorted_pairs(&pairs[..count])
     });
 
-    let mut out = String::with_capacity(if sig_hex.is_some() { 384 } else { 256 });
+    let mut out = String::with_capacity(if sig.is_some() { 384 } else { 256 });
     out.push_str("{\"id\":");
     push_json_quoted(&mut out, id);
     out.push_str(",\"method\":");
@@ -316,14 +316,12 @@ pub(crate) fn format_binance_ws_rpc(
             push_json_quoted(&mut out, param.value);
         }
     }
-    if let Some(ref hex_bytes) = sig_hex {
+    if let Some(ref sig_val) = sig {
         if count > 0 {
             out.push(',');
         }
         out.push_str("\"signature\":\"");
-        if let Ok(sig_str) = std::str::from_utf8(hex_bytes) {
-            out.push_str(sig_str);
-        }
+        out.push_str(sig_val.as_str());
         out.push('"');
     }
     out.push_str("}}");
