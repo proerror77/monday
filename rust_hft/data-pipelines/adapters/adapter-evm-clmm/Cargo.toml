@@ -1,0 +1,33 @@
+[package]
+workspace = "../../.."
+name = "adapter-evm-clmm"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+publish = false
+
+[features]
+default = []
+evm-clmm = [
+  "dep:alloy-primitives", "dep:alloy-sol-types", "dep:hft-clmm-book",
+  "dep:hft-evm-chain-feed", "dep:engine", "dep:hft-core", "dep:ports",
+  "dep:hft-governance-contracts", "dep:thiserror",
+]
+
+[dependencies]
+alloy-primitives = { version = "1.7.3", default-features = false, features = ["std"], optional = true }
+alloy-sol-types = { version = "1.6.0", default-features = false, optional = true }
+hft-clmm-book = { path = "../../../market-core/clmm-book", optional = true }
+hft-evm-chain-feed = { path = "../../evm-chain-feed", optional = true }
+engine = { package = "hft-engine", path = "../../../market-core/engine", optional = true }
+hft-core = { path = "../../../market-core/core", optional = true }
+ports = { package = "hft-ports", path = "../../../market-core/ports", optional = true }
+hft-governance-contracts = { path = "../../../governance-contracts", optional = true }
+thiserror = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util"] }
+
+[lints]
+workspace = true
