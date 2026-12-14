@@ -59,11 +59,16 @@ pub use startup_precision_provider::{
 use venue_validation::binance_execution_market;
 #[cfg(any(
     feature = "adapter-binance-data",
+    feature = "adapter-binance-execution",
+    feature = "adapter-bybit-execution"
+))]
+use venue_validation::execution_config_value;
+#[cfg(any(
+    feature = "adapter-binance-data",
     feature = "adapter-binance-execution"
 ))]
 use venue_validation::{
-    binance_data_market, execution_config_value, validate_binance_market_config,
-    BinanceMarketIdentity,
+    binance_data_market, validate_binance_market_config, BinanceMarketIdentity,
 };
 use venue_validation::{
     bybit_is_linear, quotes_only_enabled, venue_config_to_market_venue_id, venue_type_to_venue_id,

@@ -44,12 +44,584 @@ pub struct BybitExecutionConfig {
     pub timeout_ms: u64,
 }
 
+/// How live/testnet Bybit cancellations and amendments resolve pre-mutation order metadata
+/// and confirm post-mutation venue state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BybitMutationVerificationMode {
+    /// Default fail-closed audit mode: performs REST `GET /v5/order/realtime` before
+    /// submission and again after private-stream confirmation.
+    #[default]
+    StrictRestReadback,
+    /// Low-latency OMS mode: uses the generation-fenced, stream-synchronized active-order cache
+    /// for pre-mutation lookup (falling back to REST on cache miss or stream reset) and confirms
+    /// cancellations and amendments from matching-engine-authoritative private WS `order.spot`
+    /// receipts (falling back to REST readback if any required field is omitted).
+    AuthoritativePrivateStream,
+}
+
+const MAX_TRACKED_ACTIVE_ORDERS: usize = 4096;
+const MAX_TRACKED_EXEC_IDS_PER_ORDER: usize = 256;
+
+#[derive(Debug, Clone)]
+struct BybitPrivateOrderReceipt {
+    stream_generation: u64,
+    order_id: Option<String>,
+    order_link_id: Option<String>,
+    status: String,
+    qty: Option<Decimal>,
+    price: Option<Decimal>,
+    cum_exec_qty: Option<Decimal>,
+    reject_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AmendExpectation {
+    qty: Quantity,
+    price: Price,
+    stream_generation: u64,
+}
+
+/// Monotonic, idempotent fill progress combining authoritative `order.spot` `cumExecQty`
+/// snapshots with deduplicated `execution.spot` fills so neither channel double-counts
+/// the same fill and delayed `New` receipts never erase earlier fills.
+#[derive(Debug, Clone, Default)]
+struct FillProgress {
+    order_cum_exec_qty: Decimal,
+    exec_fills: HashMap<String, Decimal>,
+    unkeyed_exec_qty: Decimal,
+}
+
+impl FillProgress {
+    fn effective_filled(&self) -> Decimal {
+        let deduped_exec: Decimal =
+            self.exec_fills.values().copied().sum::<Decimal>() + self.unkeyed_exec_qty;
+        self.order_cum_exec_qty.max(deduped_exec)
+    }
+
+    fn merge_order_cum(&mut self, cum: Decimal) {
+        if cum > self.order_cum_exec_qty {
+            self.order_cum_exec_qty = cum;
+        }
+    }
+
+    /// Returns `false` if tracking capacity for per-order `execId`s was exceeded (caller should
+    /// evict from the local cache and fail closed to REST reconciliation).
+    fn record_execution(&mut self, exec_id: Option<&str>, exec_qty: Decimal) -> bool {
+        if exec_qty <= Decimal::ZERO {
+            return true;
+        }
+        if let Some(id) = exec_id.filter(|s| !s.is_empty()) {
+            if self.exec_fills.contains_key(id) {
+                return true;
+            }
+            if self.exec_fills.len() >= MAX_TRACKED_EXEC_IDS_PER_ORDER {
+                return false;
+            }
+            self.exec_fills.insert(id.to_string(), exec_qty);
+        } else {
+            self.unkeyed_exec_qty += exec_qty;
+        }
+        true
+    }
+
+    fn merge_from(&mut self, other: &Self) -> bool {
+        self.merge_order_cum(other.order_cum_exec_qty);
+        if other.unkeyed_exec_qty > self.unkeyed_exec_qty {
+            self.unkeyed_exec_qty = other.unkeyed_exec_qty;
+        }
+        for (id, qty) in &other.exec_fills {
+            if !self.exec_fills.contains_key(id) {
+                if self.exec_fills.len() >= MAX_TRACKED_EXEC_IDS_PER_ORDER {
+                    return false;
+                }
+                self.exec_fills.insert(id.clone(), *qty);
+            }
+        }
+        true
+    }
+}
+
+#[derive(Debug, Clone)]
+struct TrackedBybitOrder {
+    stream_generation: u64,
+    order: OpenOrder,
+    fills: FillProgress,
+}
+
+#[derive(Debug, Clone)]
+enum ObservedPrivateState {
+    Terminal,
+    Active {
+        fills: FillProgress,
+        qty: Option<Decimal>,
+        price: Option<Decimal>,
+    },
+}
+
+/// Bounded, generation-fenced local OMS shadow table synchronized with Bybit private WS
+/// (`order.spot` / `execution.spot`), WS `order.create` receipts, and REST snapshots.
+///
+/// Any private WS disconnect or reconnect bumps `private_stream_generation` and clears this
+/// table atomically so stale pre-disconnect state can never bypass REST reconciliation.
+#[derive(Debug)]
+struct BybitActiveOrderCache {
+    generation: u64,
+    /// Monotonic epoch bumped on every disconnect/reset AND every `seen_private` capacity
+    /// overflow so in-flight `/v5/trade` create ACKs and REST snapshots can never populate the
+    /// active-order cache after their race guard was cleared.
+    cache_epoch: u64,
+    by_venue_id: HashMap<String, TrackedBybitOrder>,
+    client_to_venue: HashMap<String, String>,
+    /// Tracks private WS events observed in the current stream generation to prevent a late
+    /// `/v5/trade` `order.create` response from overwriting an earlier `/v5/private` fill or
+    /// terminal status with `filled_quantity = 0`.
+    seen_private_by_venue: HashMap<String, ObservedPrivateState>,
+    seen_private_by_client: HashMap<String, ObservedPrivateState>,
+}
+
+impl Default for BybitActiveOrderCache {
+    fn default() -> Self {
+        Self::new(1)
+    }
+}
+
+impl BybitActiveOrderCache {
+    fn new(generation: u64) -> Self {
+        Self {
+            generation,
+            cache_epoch: 1,
+            by_venue_id: HashMap::new(),
+            client_to_venue: HashMap::new(),
+            seen_private_by_venue: HashMap::new(),
+            seen_private_by_client: HashMap::new(),
+        }
+    }
+
+    fn reset_for_generation(&mut self, generation: u64) {
+        self.generation = generation;
+        self.cache_epoch = self.cache_epoch.saturating_add(1).max(1);
+        self.by_venue_id.clear();
+        self.client_to_venue.clear();
+        self.seen_private_by_venue.clear();
+        self.seen_private_by_client.clear();
+    }
+
+    fn ensure_generation(&mut self, generation: u64) {
+        if self.generation != generation {
+            self.reset_for_generation(generation);
+        }
+    }
+
+    fn get_for_generation(&self, query: &OrderId, generation: u64) -> Option<OpenOrder> {
+        if self.generation != generation {
+            return None;
+        }
+        let entry = self.by_venue_id.get(&query.0).or_else(|| {
+            self.client_to_venue
+                .get(&query.0)
+                .and_then(|vid| self.by_venue_id.get(vid))
+        })?;
+        (entry.stream_generation == generation).then(|| entry.order.clone())
+    }
+
+    fn merged_seen_private(
+        &self,
+        venue_id: Option<&str>,
+        client_id: Option<&str>,
+    ) -> Option<ObservedPrivateState> {
+        let by_venue = venue_id
+            .filter(|v| !v.is_empty())
+            .and_then(|v| self.seen_private_by_venue.get(v));
+        let by_client = client_id
+            .filter(|c| !c.is_empty())
+            .and_then(|c| self.seen_private_by_client.get(c));
+        match (by_venue, by_client) {
+            (Some(ObservedPrivateState::Terminal), _)
+            | (_, Some(ObservedPrivateState::Terminal)) => Some(ObservedPrivateState::Terminal),
+            (
+                Some(ObservedPrivateState::Active {
+                    fills: vf,
+                    qty: vq,
+                    price: vp,
+                }),
+                Some(ObservedPrivateState::Active {
+                    fills: cf,
+                    qty: cq,
+                    price: cp,
+                }),
+            ) => {
+                let mut fills = vf.clone();
+                if !fills.merge_from(cf) {
+                    return Some(ObservedPrivateState::Terminal);
+                }
+                Some(ObservedPrivateState::Active {
+                    fills,
+                    qty: (*vq).or(*cq),
+                    price: (*vp).or(*cp),
+                })
+            }
+            (Some(state), None) | (None, Some(state)) => Some(state.clone()),
+            (None, None) => None,
+        }
+    }
+
+    fn insert_placed_order(&mut self, generation: u64, expected_epoch: u64, mut order: OpenOrder) {
+        self.ensure_generation(generation);
+        if self.cache_epoch != expected_epoch {
+            return;
+        }
+        let venue_id = order.order_id.0.clone();
+        let client_id = order.client_order_id.clone();
+        let mut fills = FillProgress::default();
+        fills.merge_order_cum(order.filled_quantity.0);
+
+        // Reconcile against any `/v5/private` event that raced ahead of `/v5/trade` ACK.
+        if let Some(state) = self.merged_seen_private(Some(&venue_id), client_id.as_deref()) {
+            match state {
+                ObservedPrivateState::Terminal => return,
+                ObservedPrivateState::Active {
+                    fills: prior_fills,
+                    qty,
+                    price,
+                } => {
+                    if let Some(q) = qty {
+                        order.original_quantity = Quantity(q);
+                    }
+                    if let Some(p) = price {
+                        order.price = Some(Price(p));
+                    }
+                    if !fills.merge_from(&prior_fills) {
+                        return;
+                    }
+                    let filled = fills.effective_filled();
+                    if filled > order.filled_quantity.0 {
+                        order.filled_quantity = Quantity(filled);
+                    }
+                    order.remaining_quantity = Quantity(
+                        (order.original_quantity.0 - order.filled_quantity.0).max(Decimal::ZERO),
+                    );
+                    if order.remaining_quantity.0 <= Decimal::ZERO {
+                        return;
+                    }
+                }
+            }
+        }
+
+        if !self.by_venue_id.contains_key(&venue_id)
+            && self.by_venue_id.len() >= MAX_TRACKED_ACTIVE_ORDERS
+        {
+            return;
+        }
+        if let Some(cid) = client_id.as_ref().filter(|cid| !cid.is_empty()) {
+            self.client_to_venue.insert(cid.clone(), venue_id.clone());
+        }
+        self.by_venue_id.insert(
+            venue_id,
+            TrackedBybitOrder {
+                stream_generation: generation,
+                order,
+                fills,
+            },
+        );
+    }
+
+    fn upsert_snapshot_order(&mut self, generation: u64, expected_epoch: u64, order: OpenOrder) {
+        self.ensure_generation(generation);
+        if self.cache_epoch != expected_epoch || self.by_venue_id.contains_key(&order.order_id.0) {
+            return;
+        }
+        // Reuse the same race guard as `insert_placed_order` so an older in-flight REST snapshot
+        // can never resurrect an order already marked terminal or filled by `/v5/private`.
+        self.insert_placed_order(generation, expected_epoch, order);
+    }
+
+    fn remove_by_venue_or_client(&mut self, venue_id: Option<&str>, client_id: Option<&str>) {
+        let resolved_venue = venue_id
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                client_id
+                    .filter(|c| !c.is_empty())
+                    .and_then(|c| self.client_to_venue.get(c).cloned())
+            });
+        if let Some(vid) = resolved_venue {
+            if let Some(removed) = self.by_venue_id.remove(&vid) {
+                if let Some(cid) = removed.order.client_order_id {
+                    self.client_to_venue.remove(&cid);
+                }
+            }
+        }
+        if let Some(cid) = client_id.filter(|c| !c.is_empty()) {
+            self.client_to_venue.remove(cid);
+        }
+    }
+
+    fn record_seen_private(
+        &mut self,
+        venue_id: Option<&str>,
+        client_id: Option<&str>,
+        state: ObservedPrivateState,
+    ) {
+        let needs_new_venue = venue_id
+            .filter(|v| !v.is_empty())
+            .is_some_and(|v| !self.seen_private_by_venue.contains_key(v));
+        let needs_new_client = client_id
+            .filter(|c| !c.is_empty())
+            .is_some_and(|c| !self.seen_private_by_client.contains_key(c));
+        if (needs_new_venue && self.seen_private_by_venue.len() >= MAX_TRACKED_ACTIVE_ORDERS)
+            || (needs_new_client && self.seen_private_by_client.len() >= MAX_TRACKED_ACTIVE_ORDERS)
+        {
+            // Fail closed on race-guard capacity overflow: advance `cache_epoch` so all in-flight
+            // `place_order` ACKs and `list_open_orders` snapshots cannot populate stale state, and
+            // clear active entries so subsequent mutations fall back to REST reconciliation.
+            self.cache_epoch = self.cache_epoch.saturating_add(1).max(1);
+            self.by_venue_id.clear();
+            self.client_to_venue.clear();
+            self.seen_private_by_venue.clear();
+            self.seen_private_by_client.clear();
+        }
+        if let Some(vid) = venue_id.filter(|v| !v.is_empty()) {
+            self.seen_private_by_venue
+                .insert(vid.to_string(), state.clone());
+        }
+        if let Some(cid) = client_id.filter(|c| !c.is_empty()) {
+            self.seen_private_by_client.insert(cid.to_string(), state);
+        }
+    }
+
+    fn apply_order_receipt(&mut self, generation: u64, receipt: &BybitPrivateOrderReceipt) {
+        self.ensure_generation(generation);
+        let venue_id = receipt.order_id.as_deref().filter(|v| !v.is_empty());
+        let client_id = receipt.order_link_id.as_deref().filter(|v| !v.is_empty());
+        let status = receipt.status.as_str();
+        let is_terminal = matches!(
+            status,
+            "Cancelled" | "PartiallyFilledCanceled" | "Deactivated" | "Filled" | "Rejected"
+        );
+        // Fail closed: if `PartiallyFilled` omits `cumExecQty` or status is unrecognized, evict
+        // from the local cache so subsequent mutations fall back to REST readback.
+        let incomplete_or_unknown = (status == "PartiallyFilled" && receipt.cum_exec_qty.is_none())
+            || !matches!(status, "New" | "Created" | "PartiallyFilled");
+        if is_terminal || incomplete_or_unknown {
+            self.remove_by_venue_or_client(venue_id, client_id);
+            self.record_seen_private(venue_id, client_id, ObservedPrivateState::Terminal);
+            return;
+        }
+
+        // Preserve any prior terminal state or earlier fill progress even before `/v5/trade` ACK
+        // populates `by_venue_id` (prevents a delayed `New` receipt from erasing an early fill).
+        let (mut merged_fills, mut merged_qty, mut merged_price) =
+            match self.merged_seen_private(venue_id, client_id) {
+                Some(ObservedPrivateState::Terminal) => {
+                    self.remove_by_venue_or_client(venue_id, client_id);
+                    self.record_seen_private(venue_id, client_id, ObservedPrivateState::Terminal);
+                    return;
+                }
+                Some(ObservedPrivateState::Active { fills, qty, price }) => (fills, qty, price),
+                None => (FillProgress::default(), None, None),
+            };
+        if let Some(q) = receipt.qty {
+            merged_qty = Some(q);
+        }
+        if let Some(p) = receipt.price {
+            merged_price = Some(p);
+        }
+        if let Some(cum) = receipt.cum_exec_qty {
+            merged_fills.merge_order_cum(cum);
+        }
+
+        let target_vid = venue_id
+            .map(str::to_owned)
+            .or_else(|| client_id.and_then(|c| self.client_to_venue.get(c).cloned()));
+        let mut overflowed = false;
+        if let Some(vid) = target_vid.as_deref() {
+            if let Some(entry) = self.by_venue_id.get_mut(vid) {
+                if let Some(q) = receipt.qty {
+                    entry.order.original_quantity = Quantity(q);
+                }
+                if let Some(p) = receipt.price {
+                    entry.order.price = Some(Price(p));
+                }
+                if !entry.fills.merge_from(&merged_fills) {
+                    overflowed = true;
+                } else {
+                    let effective = entry.fills.effective_filled();
+                    entry.order.filled_quantity = Quantity(effective);
+                    entry.order.remaining_quantity = Quantity(
+                        (entry.order.original_quantity.0 - entry.order.filled_quantity.0)
+                            .max(Decimal::ZERO),
+                    );
+                    if let Ok(parsed_status) = parse_bybit_status(status) {
+                        entry.order.status = parsed_status;
+                    }
+                    merged_fills = entry.fills.clone();
+                }
+            }
+        }
+        if overflowed {
+            self.remove_by_venue_or_client(venue_id, client_id);
+            self.record_seen_private(venue_id, client_id, ObservedPrivateState::Terminal);
+            return;
+        }
+        self.record_seen_private(
+            venue_id,
+            client_id,
+            ObservedPrivateState::Active {
+                fills: merged_fills,
+                qty: merged_qty,
+                price: merged_price,
+            },
+        );
+    }
+
+    fn apply_execution_fill(
+        &mut self,
+        generation: u64,
+        venue_id: Option<&str>,
+        client_id: Option<&str>,
+        exec_id: Option<&str>,
+        exec_qty: Decimal,
+    ) {
+        self.ensure_generation(generation);
+        if exec_qty <= Decimal::ZERO {
+            return;
+        }
+        let (mut merged_fills, merged_qty, merged_price) =
+            match self.merged_seen_private(venue_id, client_id) {
+                Some(ObservedPrivateState::Terminal) => return,
+                Some(ObservedPrivateState::Active { fills, qty, price }) => (fills, qty, price),
+                None => (FillProgress::default(), None, None),
+            };
+        if !merged_fills.record_execution(exec_id, exec_qty) {
+            self.remove_by_venue_or_client(venue_id, client_id);
+            self.record_seen_private(venue_id, client_id, ObservedPrivateState::Terminal);
+            return;
+        }
+
+        let target_vid = venue_id
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                client_id
+                    .filter(|c| !c.is_empty())
+                    .and_then(|c| self.client_to_venue.get(c).cloned())
+            });
+        let mut became_filled = false;
+        let mut overflowed = false;
+        if let Some(vid) = target_vid.as_deref() {
+            if let Some(entry) = self.by_venue_id.get_mut(vid) {
+                if !entry.fills.merge_from(&merged_fills) {
+                    overflowed = true;
+                } else {
+                    let effective = entry.fills.effective_filled();
+                    entry.order.filled_quantity = Quantity(effective);
+                    entry.order.remaining_quantity = Quantity(
+                        (entry.order.original_quantity.0 - entry.order.filled_quantity.0)
+                            .max(Decimal::ZERO),
+                    );
+                    became_filled = entry.order.remaining_quantity.0 <= Decimal::ZERO;
+                    merged_fills = entry.fills.clone();
+                }
+            }
+        }
+        if overflowed || became_filled {
+            self.remove_by_venue_or_client(venue_id, client_id);
+            self.record_seen_private(venue_id, client_id, ObservedPrivateState::Terminal);
+        } else {
+            self.record_seen_private(
+                venue_id,
+                client_id,
+                ObservedPrivateState::Active {
+                    fills: merged_fills,
+                    qty: merged_qty,
+                    price: merged_price,
+                },
+            );
+        }
+    }
+
+    fn apply_confirmed_amend(
+        &mut self,
+        generation: u64,
+        venue_id: &str,
+        new_quantity: Option<Quantity>,
+        new_price: Option<Price>,
+    ) {
+        if self.generation != generation {
+            return;
+        }
+        if let Some(entry) = self.by_venue_id.get_mut(venue_id) {
+            if let Some(q) = new_quantity {
+                entry.order.original_quantity = q;
+                entry.order.remaining_quantity =
+                    Quantity((q.0 - entry.order.filled_quantity.0).max(Decimal::ZERO));
+            }
+            if let Some(p) = new_price {
+                entry.order.price = Some(p);
+            }
+        }
+    }
+
+    /// Fail-closed invalidation after an ambiguous/failed mutation submission or confirmation.
+    /// Evicts the order from the active cache, advances `cache_epoch` so pre-ambiguity in-flight
+    /// create ACKs or REST snapshots cannot re-seed stale quantities, and marks the order
+    /// `Terminal` in `seen_private` so subsequent mutations must reconcile via REST readback.
+    fn invalidate_for_reconciliation(&mut self, venue_id: Option<&str>, client_id: Option<&str>) {
+        self.cache_epoch = self.cache_epoch.saturating_add(1).max(1);
+        self.remove_by_venue_or_client(venue_id, client_id);
+        self.record_seen_private(venue_id, client_id, ObservedPrivateState::Terminal);
+    }
+}
+
+/// RAII guard armed immediately before submitting a live/testnet order mutation (`cancel` or
+/// `amend`). Unless explicitly disarmed after authoritative venue confirmation succeeds, dropping
+/// this guard on error, timeout, disconnect, or future cancellation invalidates the cached order
+/// and advances `cache_epoch` so subsequent calls fail closed to REST reconciliation.
+struct OrderReconciliationGuard {
+    active_orders: Arc<std::sync::Mutex<BybitActiveOrderCache>>,
+    venue_id: String,
+    client_id: Option<String>,
+    armed: bool,
+}
+
+impl OrderReconciliationGuard {
+    fn new(active_orders: Arc<std::sync::Mutex<BybitActiveOrderCache>>, order: &OpenOrder) -> Self {
+        Self {
+            active_orders,
+            venue_id: order.order_id.0.clone(),
+            client_id: order.client_order_id.clone(),
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for OrderReconciliationGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Ok(mut cache) = self.active_orders.lock() {
+                cache.invalidate_for_reconciliation(
+                    Some(self.venue_id.as_str()),
+                    self.client_id.as_deref(),
+                );
+            }
+        }
+    }
+}
+
 pub struct BybitExecutionClient {
     config: BybitExecutionConfig,
     http: Option<HttpClient>,
     signer: BybitSigner,
     event_tx: Option<broadcast::Sender<ExecutionEvent>>,
+    receipt_tx: Option<broadcast::Sender<BybitPrivateOrderReceipt>>,
     private_stream_connected: Option<Arc<AtomicBool>>,
+    private_stream_generation: Arc<AtomicU64>,
+    active_orders: Arc<std::sync::Mutex<BybitActiveOrderCache>>,
+    mutation_verification_mode: BybitMutationVerificationMode,
     last_heartbeat: Arc<AtomicU64>,
     connected: bool,
     // 韌性執行器 + 告警橋接
@@ -527,7 +1099,10 @@ fn parse_bybit_ws_amend_response_raw(raw: &str, expected_order_id: &str) -> HftR
     parse_bybit_ws_mutation_response_raw(raw, "order amend", "WS order amend", expected_order_id)
 }
 
-fn parse_bybit_ws_order_response_raw(raw: &str, client_order_id: &str) -> HftResult<OrderId> {
+fn parse_bybit_ws_order_response_with_venue_id_raw(
+    raw: &str,
+    client_order_id: &str,
+) -> HftResult<(OrderId, Option<String>)> {
     let response: BybitWsOrderResponseRef<'_> =
         serde_json::from_str(raw).map_err(|error| HftError::Serialization(error.to_string()))?;
     let code = response.ret_code.unwrap_or(-1);
@@ -552,7 +1127,18 @@ fn parse_bybit_ws_order_response_raw(raw: &str, client_order_id: &str) -> HftRes
             "Bybit WS order returned mismatched orderLinkId: {returned}"
         )));
     }
-    Ok(OrderId(client_order_id.to_string()))
+    let venue_order_id = response
+        .data
+        .as_ref()
+        .and_then(|data| data.order_id.as_deref())
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    Ok((OrderId(client_order_id.to_string()), venue_order_id))
+}
+
+#[cfg(test)]
+fn parse_bybit_ws_order_response_raw(raw: &str, client_order_id: &str) -> HftResult<OrderId> {
+    parse_bybit_ws_order_response_with_venue_id_raw(raw, client_order_id).map(|(oid, _)| oid)
 }
 
 impl BybitExecutionClient {
@@ -562,7 +1148,11 @@ impl BybitExecutionClient {
             signer: BybitSigner::new(config.credentials.clone()),
             config,
             event_tx: None,
+            receipt_tx: None,
             private_stream_connected: None,
+            private_stream_generation: Arc::new(AtomicU64::new(1)),
+            active_orders: Arc::new(std::sync::Mutex::new(BybitActiveOrderCache::new(1))),
+            mutation_verification_mode: BybitMutationVerificationMode::StrictRestReadback,
             last_heartbeat: Arc::new(AtomicU64::new(0)),
             connected: false,
             resilience: VenueResilienceBridge::new("bybit"),
@@ -572,6 +1162,16 @@ impl BybitExecutionClient {
             last_submission_timing: None,
             shutdown_tx: None,
         })
+    }
+
+    /// Selects how cancellations and amendments verify venue order truth.
+    pub fn with_mutation_verification_mode(mut self, mode: BybitMutationVerificationMode) -> Self {
+        self.mutation_verification_mode = mode;
+        self
+    }
+
+    pub fn mutation_verification_mode(&self) -> BybitMutationVerificationMode {
+        self.mutation_verification_mode
     }
 
     /// Overrides the Bybit v5 WebSocket Trade (`/v5/trade`) endpoint used for order entry and
@@ -745,12 +1345,81 @@ impl BybitExecutionClient {
         Ok(receiver)
     }
 
-    fn require_mutation_stream_connected(&self) -> HftResult<()> {
-        if self
-            .private_stream_connected
+    fn is_private_stream_connected(&self) -> bool {
+        self.private_stream_connected
             .as_ref()
             .is_some_and(|connected| connected.load(Ordering::Acquire))
+    }
+
+    fn current_private_generation(&self) -> u64 {
+        self.private_stream_generation.load(Ordering::Acquire)
+    }
+
+    fn current_cache_fence(&self) -> (u64, u64) {
+        let generation = self.current_private_generation();
+        let epoch = self
+            .active_orders
+            .lock()
+            .map(|cache| cache.cache_epoch)
+            .unwrap_or(0);
+        (generation, epoch)
+    }
+
+    fn receipt_receiver(&self) -> HftResult<broadcast::Receiver<BybitPrivateOrderReceipt>> {
+        let receiver = self
+            .receipt_tx
+            .as_ref()
+            .map(|sender| sender.subscribe())
+            .ok_or_else(|| {
+                HftError::Config(
+                    "Bybit private execution receipt stream is not connected for mutation confirmation"
+                        .to_string(),
+                )
+            })?;
+        self.require_mutation_stream_connected()?;
+        Ok(receiver)
+    }
+
+    fn cached_open_order(&self, order_id: &OrderId) -> Option<OpenOrder> {
+        if !self.is_private_stream_connected() {
+            return None;
+        }
+        let gen_before = self.current_private_generation();
+        let found = self
+            .active_orders
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get_for_generation(order_id, gen_before));
+        let gen_after = self.current_private_generation();
+        if gen_before == gen_after && self.is_private_stream_connected() {
+            found
+        } else {
+            None
+        }
+    }
+
+    async fn resolve_open_order_for_mutation(&self, order_id: &OrderId) -> HftResult<OpenOrder> {
+        if self.mutation_verification_mode
+            == BybitMutationVerificationMode::AuthoritativePrivateStream
         {
+            if let Some(cached) = self.cached_open_order(order_id) {
+                return Ok(cached);
+            }
+        }
+        self.list_open_orders()
+            .await?
+            .into_iter()
+            .find(|order| bybit_order_matches(order, order_id))
+            .ok_or_else(|| {
+                HftError::OrderNotFound(format!(
+                    "Bybit venue snapshot has no open order for {}",
+                    order_id.0
+                ))
+            })
+    }
+
+    fn require_mutation_stream_connected(&self) -> HftResult<()> {
+        if self.is_private_stream_connected() {
             Ok(())
         } else {
             Err(HftError::Execution(
@@ -888,6 +1557,132 @@ impl BybitExecutionClient {
                             ));
                         }
                         _ => {}
+                    }
+                }
+            },
+        )
+        .await
+        .map_err(|_| {
+            HftError::Timeout(format!(
+                "Bybit amend confirmation timed out after {}ms; outcome unknown and reconciliation required",
+                self.config.timeout_ms
+            ))
+        })?
+    }
+
+    async fn wait_for_amend_authoritative(
+        &self,
+        events: &mut broadcast::Receiver<ExecutionEvent>,
+        receipts: &mut broadcast::Receiver<BybitPrivateOrderReceipt>,
+        order: &OpenOrder,
+        expected: AmendExpectation,
+    ) -> HftResult<bool> {
+        let matches_receipt = |receipt: &BybitPrivateOrderReceipt| {
+            receipt.order_id.as_deref() == Some(order.order_id.0.as_str())
+                || (order.client_order_id.is_some()
+                    && receipt.order_link_id.as_deref() == order.client_order_id.as_deref())
+        };
+        let verify_continuity = |events: &mut broadcast::Receiver<ExecutionEvent>,
+                                 receipt_gen: u64|
+         -> HftResult<()> {
+            if receipt_gen != expected.stream_generation
+                || self.current_private_generation() != expected.stream_generation
+            {
+                return Err(HftError::Execution(
+                    "Bybit private amend confirmation stream generation changed; reconciliation required"
+                        .to_string(),
+                ));
+            }
+            self.require_continuous_mutation_stream(events)
+                .map_err(|error| {
+                    HftError::Execution(format!(
+                        "Bybit private amend confirmation stream continuity failed; reconciliation required: {error}"
+                    ))
+                })?;
+            if self.current_private_generation() != expected.stream_generation {
+                return Err(HftError::Execution(
+                    "Bybit private amend confirmation stream generation changed; reconciliation required"
+                        .to_string(),
+                ));
+            }
+            Ok(())
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_millis(self.config.timeout_ms),
+            async {
+                loop {
+                    tokio::select! {
+                        biased;
+                        event = events.recv() => match event {
+                            Ok(ExecutionEvent::ConnectionStatus { connected: false, .. }) => {
+                                return Err(HftError::Execution(
+                                    "Bybit private amend confirmation stream disconnected; reconciliation required".to_string(),
+                                ));
+                            }
+                            Err(error) => {
+                                return Err(HftError::Execution(format!(
+                                    "Bybit private amend confirmation stream failed; reconciliation required: {error}"
+                                )));
+                            }
+                            Ok(_) => {}
+                        },
+                        receipt = receipts.recv() => match receipt {
+                            Ok(receipt) if matches_receipt(&receipt) => {
+                                verify_continuity(events, receipt.stream_generation)?;
+                                match receipt.status.as_str() {
+                                    "Rejected" => {
+                                        let reason = receipt
+                                            .reject_reason
+                                            .as_deref()
+                                            .unwrap_or("Exchange rejected");
+                                        return Err(HftError::Exchange(format!(
+                                            "Bybit amend was rejected for {}: {reason}",
+                                            order.order_id.0
+                                        )));
+                                    }
+                                    "Cancelled"
+                                    | "PartiallyFilledCanceled"
+                                    | "Deactivated"
+                                    | "Filled" => {
+                                        return Err(HftError::Exchange(format!(
+                                            "Bybit amend did not leave {} open",
+                                            order.order_id.0
+                                        )));
+                                    }
+                                    "PartiallyFilled" => {
+                                        return Err(HftError::Execution(format!(
+                                            "Bybit amend receipt shows partial fill for {}; reconciliation required",
+                                            order.order_id.0
+                                        )));
+                                    }
+                                    "New" => {
+                                        let (Some(qty), Some(price), Some(cum_exec_qty)) =
+                                            (receipt.qty, receipt.price, receipt.cum_exec_qty)
+                                        else {
+                                            // Required proof fields omitted; trigger fail-closed REST readback.
+                                            return Ok(false);
+                                        };
+                                        if cum_exec_qty != Decimal::ZERO {
+                                            return Err(HftError::Execution(format!(
+                                                "Bybit amend receipt has non-zero cumExecQty for {}; reconciliation required",
+                                                order.order_id.0
+                                            )));
+                                        }
+                                        if qty == expected.qty.0 && price == expected.price.0 {
+                                            return Ok(true);
+                                        }
+                                        // Ignore stale pre-amend "New" receipts with old price/qty.
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            Err(error) => {
+                                return Err(HftError::Execution(format!(
+                                    "Bybit private amend receipt stream failed; reconciliation required: {error}"
+                                )));
+                            }
+                            Ok(_) => {}
+                        },
                     }
                 }
             },
@@ -1186,14 +1981,24 @@ async fn connect_bybit_private_ws(
 #[derive(Clone)]
 struct PrivateStreamHealth {
     connected: Arc<AtomicBool>,
+    generation: Arc<AtomicU64>,
+    active_orders: Arc<std::sync::Mutex<BybitActiveOrderCache>>,
     last_heartbeat: Arc<AtomicU64>,
 }
 
 impl PrivateStreamHealth {
-    fn mark_connected(&self) {
+    fn mark_connected(&self) -> u64 {
+        let next_gen = self
+            .generation
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1);
+        if let Ok(mut cache) = self.active_orders.lock() {
+            cache.reset_for_generation(next_gen);
+        }
         self.last_heartbeat
             .store(hft_core::now_micros(), Ordering::Release);
         self.connected.store(true, Ordering::Release);
+        next_gen
     }
 
     fn mark_heartbeat(&self) {
@@ -1203,6 +2008,17 @@ impl PrivateStreamHealth {
 
     fn mark_disconnected(&self) {
         self.connected.store(false, Ordering::Release);
+        let next_gen = self
+            .generation
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1);
+        if let Ok(mut cache) = self.active_orders.lock() {
+            cache.reset_for_generation(next_gen);
+        }
+    }
+
+    fn current_generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
     }
 }
 
@@ -1210,6 +2026,7 @@ async fn run_bybit_private_ws(
     url: String,
     credentials: BybitCredentials,
     event_tx: broadcast::Sender<ExecutionEvent>,
+    receipt_tx: broadcast::Sender<BybitPrivateOrderReceipt>,
     health: PrivateStreamHealth,
     mut shutdown: watch::Receiver<bool>,
     initial: BybitPrivateSocket,
@@ -1237,7 +2054,13 @@ async fn run_bybit_private_ws(
                 message = ws.next() => match message {
                     Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) => {
                         integration::ws::rearm_ws_quickack(ws.get_ref());
-                        if publish_private_ws_text_event(&event_tx, &text) {
+                        if publish_private_ws_text_event_with_state(
+                            &event_tx,
+                            Some(&receipt_tx),
+                            Some(&health.active_orders),
+                            health.current_generation(),
+                            &text,
+                        ) {
                             health.mark_heartbeat();
                         }
                     }
@@ -1308,6 +2131,12 @@ struct FastPrivateOrderEntry<'a> {
     order_status: Option<Cow<'a, str>>,
     #[serde(rename = "rejectReason", default, borrow)]
     reject_reason: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    qty: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    price: Option<Cow<'a, str>>,
+    #[serde(rename = "cumExecQty", default, borrow)]
+    cum_exec_qty: Option<Cow<'a, str>>,
 }
 
 #[derive(Deserialize)]
@@ -1396,9 +2225,15 @@ impl<'de> Deserialize<'de> for FastPrivateWsEnvelope<'de> {
 
 /// Zero-DOM single-pass Bybit private WS parser (`order.spot` / `execution.spot`).
 ///
-/// Returns `true` when `text` is valid JSON (and heartbeat should be marked), falling back to the
-/// DOM path only if `"data"` precedes `"topic"` or an unexpected field shape requires it.
-fn publish_private_ws_text_event(tx: &broadcast::Sender<ExecutionEvent>, text: &str) -> bool {
+/// Updates the optional generation-fenced active-order cache and authoritative receipt channel
+/// alongside the public `ExecutionEvent` broadcast. Returns `true` when `text` is valid JSON.
+fn publish_private_ws_text_event_with_state(
+    tx: &broadcast::Sender<ExecutionEvent>,
+    receipt_tx: Option<&broadcast::Sender<BybitPrivateOrderReceipt>>,
+    active_orders: Option<&Arc<std::sync::Mutex<BybitActiveOrderCache>>>,
+    generation: u64,
+    text: &str,
+) -> bool {
     match serde_json::from_str::<FastPrivateWsEnvelope<'_>>(text) {
         Ok(FastPrivateWsEnvelope {
             data: FastPrivateWsData::Orders(entries),
@@ -1407,22 +2242,64 @@ fn publish_private_ws_text_event(tx: &broadcast::Sender<ExecutionEvent>, text: &
                 if entry.category.as_deref() != Some("spot") {
                     continue;
                 }
-                let order_id = entry
+                let venue_order_id = entry.order_id.as_deref().filter(|value| !value.is_empty());
+                let client_order_id = entry
                     .order_link_id
                     .as_deref()
-                    .filter(|value| !value.is_empty())
-                    .or_else(|| entry.order_id.as_deref().filter(|value| !value.is_empty()))
+                    .filter(|value| !value.is_empty());
+                let order_id = client_order_id
+                    .or(venue_order_id)
                     .map(|value| OrderId(value.to_string()));
                 let Some(order_id) = order_id else {
                     continue;
                 };
+                let status = entry.order_status.as_deref().unwrap_or("");
+                let parsed_qty = entry
+                    .qty
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .and_then(|s| hft_core::parse_decimal_fast(s).ok());
+                let parsed_price = entry
+                    .price
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .and_then(|s| hft_core::parse_decimal_fast(s).ok());
+                let parsed_cum_exec = entry
+                    .cum_exec_qty
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .and_then(|s| hft_core::parse_decimal_fast(s).ok());
+
+                let receipt = BybitPrivateOrderReceipt {
+                    stream_generation: generation,
+                    order_id: venue_order_id.map(str::to_owned),
+                    order_link_id: client_order_id.map(str::to_owned),
+                    status: status.to_string(),
+                    qty: parsed_qty,
+                    price: parsed_price,
+                    cum_exec_qty: parsed_cum_exec,
+                    reject_reason: entry
+                        .reject_reason
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                };
+                if let Some(cache_lock) = active_orders {
+                    if let Ok(mut cache) = cache_lock.lock() {
+                        cache.apply_order_receipt(generation, &receipt);
+                    }
+                }
+                if let Some(rtx) = receipt_tx {
+                    let _ = rtx.send(receipt);
+                }
+
                 let timestamp = entry
                     .updated_time
                     .as_deref()
                     .and_then(|value| value.parse::<u64>().ok())
                     .unwrap_or_else(|| hft_core::now_micros() / 1000)
                     * 1000;
-                match entry.order_status.as_deref().unwrap_or("") {
+                match status {
                     "New" | "Created" => {
                         let _ = tx.send(ExecutionEvent::OrderAck {
                             order_id,
@@ -1460,11 +2337,13 @@ fn publish_private_ws_text_event(tx: &broadcast::Sender<ExecutionEvent>, text: &
                 if entry.category.as_deref() != Some("spot") {
                     continue;
                 }
-                let order_id = entry
+                let venue_order_id = entry.order_id.as_deref().filter(|value| !value.is_empty());
+                let client_order_id = entry
                     .order_link_id
                     .as_deref()
-                    .filter(|value| !value.is_empty())
-                    .or_else(|| entry.order_id.as_deref().filter(|value| !value.is_empty()))
+                    .filter(|value| !value.is_empty());
+                let order_id = client_order_id
+                    .or(venue_order_id)
                     .map(|value| OrderId(value.to_string()));
                 let Some(order_id) = order_id else {
                     continue;
@@ -1484,10 +2363,19 @@ fn publish_private_ws_text_event(tx: &broadcast::Sender<ExecutionEvent>, text: &
                     .unwrap_or_else(|| hft_core::now_micros() / 1000)
                     * 1000;
                 if let (Some(price), Some(quantity)) = (price, quantity) {
-                    let fill_id = entry
-                        .exec_id
-                        .as_deref()
-                        .filter(|value| !value.is_empty())
+                    let raw_exec_id = entry.exec_id.as_deref().filter(|value| !value.is_empty());
+                    if let Some(cache_lock) = active_orders {
+                        if let Ok(mut cache) = cache_lock.lock() {
+                            cache.apply_execution_fill(
+                                generation,
+                                venue_order_id,
+                                client_order_id,
+                                raw_exec_id,
+                                quantity.0,
+                            );
+                        }
+                    }
+                    let fill_id = raw_exec_id
                         .map(|value| value.to_string())
                         .unwrap_or_else(|| format!("BYBIT-{timestamp}"));
                     let _ = tx.send(ExecutionEvent::Fill {
@@ -1509,7 +2397,13 @@ fn publish_private_ws_text_event(tx: &broadcast::Sender<ExecutionEvent>, text: &
         })
         | Err(_) => {
             if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
-                publish_private_ws_event(tx, &value);
+                publish_private_ws_event_with_state(
+                    tx,
+                    receipt_tx,
+                    active_orders,
+                    generation,
+                    &value,
+                );
                 true
             } else {
                 false
@@ -1518,7 +2412,23 @@ fn publish_private_ws_text_event(tx: &broadcast::Sender<ExecutionEvent>, text: &
     }
 }
 
+#[cfg(test)]
+fn publish_private_ws_text_event(tx: &broadcast::Sender<ExecutionEvent>, text: &str) -> bool {
+    publish_private_ws_text_event_with_state(tx, None, None, 1, text)
+}
+
+#[cfg(test)]
 fn publish_private_ws_event(tx: &broadcast::Sender<ExecutionEvent>, value: &serde_json::Value) {
+    publish_private_ws_event_with_state(tx, None, None, 1, value);
+}
+
+fn publish_private_ws_event_with_state(
+    tx: &broadcast::Sender<ExecutionEvent>,
+    receipt_tx: Option<&broadcast::Sender<BybitPrivateOrderReceipt>>,
+    active_orders: Option<&Arc<std::sync::Mutex<BybitActiveOrderCache>>>,
+    generation: u64,
+    value: &serde_json::Value,
+) {
     let topic = value
         .get("topic")
         .and_then(|entry| entry.as_str())
@@ -1534,34 +2444,70 @@ fn publish_private_ws_event(tx: &broadcast::Sender<ExecutionEvent>, value: &serd
         if entry.get("category").and_then(|value| value.as_str()) != Some("spot") {
             continue;
         }
-        let order_id = entry
+        let venue_order_id = entry
+            .get("orderId")
+            .and_then(|value| value.as_str())
+            .filter(|value| !value.is_empty());
+        let client_order_id = entry
             .get("orderLinkId")
             .and_then(|value| value.as_str())
-            .filter(|value| !value.is_empty())
-            .map(|value| OrderId(value.to_string()))
-            .or_else(|| {
-                entry
-                    .get("orderId")
-                    .and_then(|value| value.as_str())
-                    .filter(|value| !value.is_empty())
-                    .map(|value| OrderId(value.to_string()))
-            });
+            .filter(|value| !value.is_empty());
+        let order_id = client_order_id
+            .or(venue_order_id)
+            .map(|value| OrderId(value.to_string()));
         let Some(order_id) = order_id else {
             continue;
         };
 
         if topic.starts_with("order") {
+            let status = entry
+                .get("orderStatus")
+                .and_then(|value| value.as_str())
+                .unwrap_or("");
+            let parsed_qty = entry
+                .get("qty")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .and_then(|s| hft_core::parse_decimal_fast(s).ok());
+            let parsed_price = entry
+                .get("price")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .and_then(|s| hft_core::parse_decimal_fast(s).ok());
+            let parsed_cum_exec = entry
+                .get("cumExecQty")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .and_then(|s| hft_core::parse_decimal_fast(s).ok());
+            let receipt = BybitPrivateOrderReceipt {
+                stream_generation: generation,
+                order_id: venue_order_id.map(str::to_owned),
+                order_link_id: client_order_id.map(str::to_owned),
+                status: status.to_string(),
+                qty: parsed_qty,
+                price: parsed_price,
+                cum_exec_qty: parsed_cum_exec,
+                reject_reason: entry
+                    .get("rejectReason")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+            };
+            if let Some(cache_lock) = active_orders {
+                if let Ok(mut cache) = cache_lock.lock() {
+                    cache.apply_order_receipt(generation, &receipt);
+                }
+            }
+            if let Some(rtx) = receipt_tx {
+                let _ = rtx.send(receipt);
+            }
             let timestamp = entry
                 .get("updatedTime")
                 .and_then(|value| value.as_str())
                 .and_then(|value| value.parse::<u64>().ok())
                 .unwrap_or_else(|| hft_core::now_micros() / 1000)
                 * 1000;
-            match entry
-                .get("orderStatus")
-                .and_then(|value| value.as_str())
-                .unwrap_or("")
-            {
+            match status {
                 "New" | "Created" => {
                     let _ = tx.send(ExecutionEvent::OrderAck {
                         order_id,
@@ -1605,10 +2551,22 @@ fn publish_private_ws_event(tx: &broadcast::Sender<ExecutionEvent>, value: &serd
                 .unwrap_or_else(|| hft_core::now_micros() / 1000)
                 * 1000;
             if let (Some(price), Some(quantity)) = (price, quantity) {
-                let fill_id = entry
+                let raw_exec_id = entry
                     .get("execId")
                     .and_then(|value| value.as_str())
-                    .filter(|value| !value.is_empty())
+                    .filter(|value| !value.is_empty());
+                if let Some(cache_lock) = active_orders {
+                    if let Ok(mut cache) = cache_lock.lock() {
+                        cache.apply_execution_fill(
+                            generation,
+                            venue_order_id,
+                            client_order_id,
+                            raw_exec_id,
+                            quantity.0,
+                        );
+                    }
+                }
+                let fill_id = raw_exec_id
                     .map(|value| value.to_string())
                     .unwrap_or_else(|| format!("BYBIT-{timestamp}"));
                 let _ = tx.send(ExecutionEvent::Fill {
@@ -1660,6 +2618,8 @@ impl ExecutionClient for BybitExecutionClient {
             self.config.mode,
             ExecutionMode::Live | ExecutionMode::Testnet
         ) {
+            let (gen_before, epoch_before) = self.current_cache_fence();
+            let was_connected = self.is_private_stream_connected();
             let payload = build_bybit_ws_order_request_raw(intent, &client_order_id);
             let ws_order = self.ws_order.as_ref().ok_or_else(|| {
                 HftError::Network("Bybit WS order channel is not connected".to_string())
@@ -1673,7 +2633,34 @@ impl ExecutionClient for BybitExecutionClient {
                 attempt.decoded_response_mono_us,
             ));
             let raw = attempt.outcome?;
-            return parse_bybit_ws_order_response_raw(&raw, &client_order_id);
+            let (oid, venue_order_id) =
+                parse_bybit_ws_order_response_with_venue_id_raw(&raw, &client_order_id)?;
+            if was_connected && self.is_private_stream_connected() {
+                let gen_after = self.current_private_generation();
+                if gen_before == gen_after {
+                    if let Some(vid) = venue_order_id {
+                        let now = hft_core::now_micros();
+                        let open_order = OpenOrder {
+                            order_id: OrderId(vid),
+                            client_order_id: Some(client_order_id),
+                            symbol: intent.symbol.clone(),
+                            side: intent.side,
+                            order_type: intent.order_type,
+                            original_quantity: intent.quantity,
+                            remaining_quantity: intent.quantity,
+                            filled_quantity: Quantity(Decimal::ZERO),
+                            price: intent.price,
+                            status: ports::OrderStatus::New,
+                            created_at: now,
+                            updated_at: now,
+                        };
+                        if let Ok(mut cache) = self.active_orders.lock() {
+                            cache.insert_placed_order(gen_after, epoch_before, open_order);
+                        }
+                    }
+                }
+            }
+            return Ok(oid);
         }
         // Paper
         let oid = OrderId(client_order_id);
@@ -1720,21 +2707,14 @@ impl ExecutionClient for BybitExecutionClient {
         ) {
             self.require_private_access("cancel_order")?;
             let mut mutation_events = self.mutation_event_receiver()?;
-            let remote_order = self
-                .list_open_orders()
-                .await?
-                .into_iter()
-                .find(|order| bybit_order_matches(order, order_id))
-                .ok_or_else(|| {
-                    HftError::OrderNotFound(format!(
-                        "Bybit venue snapshot has no open order for {}",
-                        order_id.0
-                    ))
-                })?;
+            let remote_order = self.resolve_open_order_for_mutation(order_id).await?;
             self.require_continuous_mutation_stream(&mut mutation_events)?;
+            let gen_before_submit = self.current_private_generation();
+            let mut reconciliation_guard =
+                OrderReconciliationGuard::new(Arc::clone(&self.active_orders), &remote_order);
             // Bybit WS `order.cancel` retCode=0 only acknowledges request submission, just like
-            // `POST /v5/order/cancel`. Keep private-stream terminal confirmation and venue
-            // open-order absence readback intact on both transports.
+            // `POST /v5/order/cancel`. Keep private-stream terminal confirmation on both
+            // transports, and enforce post-cancel REST absence readback in StrictRestReadback.
             let submit_result = if let Some(ws_order) = self.ws_order.clone() {
                 let seq = self.ws_request_seq.fetch_add(1, Ordering::Relaxed);
                 let req_id = format!("bb-cancel-{seq}");
@@ -1779,10 +2759,37 @@ impl ExecutionClient for BybitExecutionClient {
                 Ok(()) => {
                     self.wait_for_cancellation(&mut mutation_events, &remote_order)
                         .await?;
-                    self.confirm_order_absent(&remote_order).await
+                    if let Ok(mut cache) = self.active_orders.lock() {
+                        cache.remove_by_venue_or_client(
+                            Some(remote_order.order_id.0.as_str()),
+                            remote_order.client_order_id.as_deref(),
+                        );
+                    }
+                    match self.mutation_verification_mode {
+                        BybitMutationVerificationMode::StrictRestReadback => {
+                            self.confirm_order_absent(&remote_order).await
+                        }
+                        BybitMutationVerificationMode::AuthoritativePrivateStream => {
+                            if self.current_private_generation() != gen_before_submit
+                                || self
+                                    .require_continuous_mutation_stream(&mut mutation_events)
+                                    .is_err()
+                            {
+                                return Err(HftError::Execution(format!(
+                                    "Bybit cancel stream continuity failed for {}; reconciliation required",
+                                    remote_order.order_id.0
+                                )));
+                            }
+                            Ok(())
+                        }
+                    }
                 }
                 Err(error) => Err(error),
             };
+            if result.is_ok() {
+                reconciliation_guard.disarm();
+            }
+            drop(reconciliation_guard);
 
             // 如果熔斷器開啟，發送告警
             if let Err(ref e) = result {
@@ -1824,17 +2831,7 @@ impl ExecutionClient for BybitExecutionClient {
                     "Bybit amend requires a new quantity or price".to_string(),
                 ));
             }
-            let remote_order = self
-                .list_open_orders()
-                .await?
-                .into_iter()
-                .find(|order| bybit_order_matches(order, order_id))
-                .ok_or_else(|| {
-                    HftError::OrderNotFound(format!(
-                        "Bybit venue snapshot has no open order for {}",
-                        order_id.0
-                    ))
-                })?;
+            let remote_order = self.resolve_open_order_for_mutation(order_id).await?;
             if remote_order.order_type != hft_core::OrderType::Limit {
                 return Err(HftError::InvalidOrder(format!(
                     "Bybit amend requires an existing Spot limit order; cancel and submit a reviewed intent for {}",
@@ -1864,9 +2861,43 @@ impl ExecutionClient for BybitExecutionClient {
                 ));
             }
             self.require_continuous_mutation_stream(&mut mutation_events)?;
+            if self.mutation_verification_mode
+                == BybitMutationVerificationMode::AuthoritativePrivateStream
+            {
+                if let Some(fresh) = self.cached_open_order(order_id) {
+                    if fresh.filled_quantity.0 != Decimal::ZERO {
+                        return Err(HftError::InvalidOrder(format!(
+                            "Bybit amend requires an unfilled order; cancel and submit a reviewed intent for {}",
+                            order_id.0
+                        )));
+                    }
+                    if new_quantity.is_some_and(|quantity| quantity > fresh.remaining_quantity) {
+                        return Err(HftError::Risk(format!(
+                            "Bybit amend cannot increase quantity for {} without a new risk-reviewed intent",
+                            order_id.0
+                        )));
+                    }
+                }
+            }
+            let mut receipt_events = (self.mutation_verification_mode
+                == BybitMutationVerificationMode::AuthoritativePrivateStream)
+                .then(|| self.receipt_receiver())
+                .transpose()?;
+            let gen_before_submit = self.current_private_generation();
+            self.require_continuous_mutation_stream(&mut mutation_events)?;
+            if self.current_private_generation() != gen_before_submit {
+                return Err(HftError::Execution(
+                    "Bybit private stream generation changed before amend; request not submitted"
+                        .to_string(),
+                ));
+            }
+            let expected_qty = new_quantity.unwrap_or(remote_order.original_quantity);
+            let expected_price = new_price.or(remote_order.price);
+            let mut reconciliation_guard =
+                OrderReconciliationGuard::new(Arc::clone(&self.active_orders), &remote_order);
             // Bybit WS `order.amend` retCode=0 only acknowledges submission, just like
-            // `POST /v5/order/amend`. Keep private-stream confirmation and open-order readback
-            // intact on both transports.
+            // `POST /v5/order/amend`. Confirm matching-engine state from private-stream receipts
+            // (AuthoritativePrivateStream) or REST readback (StrictRestReadback).
             if let Some(ws_order) = self.ws_order.clone() {
                 let seq = self.ws_request_seq.fetch_add(1, Ordering::Relaxed);
                 let req_id = format!("bb-amend-{seq}");
@@ -1918,10 +2949,54 @@ impl ExecutionClient for BybitExecutionClient {
                 )
                 .await?;
             }
-            self.wait_for_amend(&mut mutation_events, &remote_order)
-                .await?;
-            self.confirm_order_amended(&remote_order, new_quantity, new_price)
-                .await?;
+            match self.mutation_verification_mode {
+                BybitMutationVerificationMode::StrictRestReadback => {
+                    self.wait_for_amend(&mut mutation_events, &remote_order)
+                        .await?;
+                    self.confirm_order_amended(&remote_order, new_quantity, new_price)
+                        .await?;
+                }
+                BybitMutationVerificationMode::AuthoritativePrivateStream => {
+                    let confirmed_via_stream = match (receipt_events.as_mut(), expected_price) {
+                        (Some(receipts), Some(exp_price)) => {
+                            self.wait_for_amend_authoritative(
+                                &mut mutation_events,
+                                receipts,
+                                &remote_order,
+                                AmendExpectation {
+                                    qty: expected_qty,
+                                    price: exp_price,
+                                    stream_generation: gen_before_submit,
+                                },
+                            )
+                            .await?
+                        }
+                        _ => {
+                            self.wait_for_amend(&mut mutation_events, &remote_order)
+                                .await?;
+                            false
+                        }
+                    };
+                    if !confirmed_via_stream {
+                        self.confirm_order_amended(&remote_order, new_quantity, new_price)
+                            .await?;
+                    }
+                }
+            }
+            reconciliation_guard.disarm();
+            drop(reconciliation_guard);
+            if self.is_private_stream_connected()
+                && self.current_private_generation() == gen_before_submit
+            {
+                if let Ok(mut cache) = self.active_orders.lock() {
+                    cache.apply_confirmed_amend(
+                        gen_before_submit,
+                        &remote_order.order_id.0,
+                        new_quantity,
+                        new_price,
+                    );
+                }
+            }
             if let Some(tx) = &self.event_tx {
                 let _ = tx.send(ExecutionEvent::OrderModified {
                     order_id: order_id.clone(),
@@ -2111,24 +3186,30 @@ impl ExecutionClient for BybitExecutionClient {
                 connect_bybit_private_ws(&self.config.ws_private_url, &self.config.credentials),
             )?;
             self.ws_order = Some(ws_order);
+            let (receipt_tx, _) = broadcast::channel(1000);
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
             let private_stream_connected = Arc::new(AtomicBool::new(true));
             let stream_health = PrivateStreamHealth {
                 connected: Arc::clone(&private_stream_connected),
+                generation: Arc::clone(&self.private_stream_generation),
+                active_orders: Arc::clone(&self.active_orders),
                 last_heartbeat: Arc::clone(&self.last_heartbeat),
             };
             stream_health.mark_connected();
             self.shutdown_tx = Some(shutdown_tx);
             self.private_stream_connected = Some(private_stream_connected);
+            self.receipt_tx = Some(receipt_tx.clone());
             tokio::spawn(run_bybit_private_ws(
                 self.config.ws_private_url.clone(),
                 self.config.credentials.clone(),
                 tx.clone(),
+                receipt_tx,
                 stream_health,
                 shutdown_rx,
                 ws,
             ));
         } else {
+            self.receipt_tx = None;
             self.last_heartbeat
                 .store(hft_core::now_micros(), Ordering::Release);
         }
@@ -2145,7 +3226,15 @@ impl ExecutionClient for BybitExecutionClient {
         }
         self.ws_order = None;
         self.event_tx = None;
+        self.receipt_tx = None;
         self.private_stream_connected = None;
+        let next_gen = self
+            .private_stream_generation
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1);
+        if let Ok(mut cache) = self.active_orders.lock() {
+            cache.reset_for_generation(next_gen);
+        }
         self.last_heartbeat.store(0, Ordering::Release);
         self.connected = false;
         Ok(())
@@ -2170,6 +3259,8 @@ impl ExecutionClient for BybitExecutionClient {
     async fn list_open_orders(&self) -> HftResult<Vec<OpenOrder>> {
         self.require_private_access("list_open_orders")?;
         let http = self.snapshot_http()?;
+        let (gen_before, epoch_before) = self.current_cache_fence();
+        let was_connected = self.is_private_stream_connected();
 
         let mut cursor: Option<String> = None;
         let mut seen_cursors = HashSet::new();
@@ -2219,6 +3310,16 @@ impl ExecutionClient for BybitExecutionClient {
                 }
             }
             if next_cursor.is_empty() {
+                if was_connected && self.is_private_stream_connected() {
+                    let gen_after = self.current_private_generation();
+                    if gen_before == gen_after {
+                        if let Ok(mut cache) = self.active_orders.lock() {
+                            for order in &orders {
+                                cache.upsert_snapshot_order(gen_after, epoch_before, order.clone());
+                            }
+                        }
+                    }
+                }
                 return Ok(orders);
             }
             if !seen_cursors.insert(next_cursor.clone()) {
@@ -3937,12 +5038,16 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         assert_eq!(client.health().await.last_heartbeat, 300);
 
+        let (receipt_tx, _) = broadcast::channel(16);
         let task = tokio::spawn(run_bybit_private_ws(
             format!("ws://{addr}"),
             BybitCredentials::new("k".to_string(), "s".to_string()),
             event_tx,
+            receipt_tx,
             PrivateStreamHealth {
                 connected: Arc::clone(&private_connected),
+                generation: Arc::clone(&client.private_stream_generation),
+                active_orders: Arc::clone(&client.active_orders),
                 last_heartbeat: Arc::clone(&client.last_heartbeat),
             },
             shutdown_rx,
@@ -4519,6 +5624,1101 @@ mod tests {
                 timestamp: 42_000,
             } if order_id == OrderId("c2".to_string())
         ));
+    }
+
+    fn attach_authoritative_stream(
+        client: &mut BybitExecutionClient,
+    ) -> (
+        broadcast::Sender<ExecutionEvent>,
+        broadcast::Sender<BybitPrivateOrderReceipt>,
+        PrivateStreamHealth,
+    ) {
+        let (tx, _) = broadcast::channel(32);
+        let (receipt_tx, _) = broadcast::channel(32);
+        let connected = Arc::new(AtomicBool::new(true));
+        let health = PrivateStreamHealth {
+            connected: Arc::clone(&connected),
+            generation: Arc::clone(&client.private_stream_generation),
+            active_orders: Arc::clone(&client.active_orders),
+            last_heartbeat: Arc::clone(&client.last_heartbeat),
+        };
+        health.mark_connected();
+        client.event_tx = Some(tx.clone());
+        client.receipt_tx = Some(receipt_tx.clone());
+        client.private_stream_connected = Some(connected);
+        (tx, receipt_tx, health)
+    }
+
+    #[tokio::test]
+    async fn authoritative_private_stream_place_amend_cancel_uses_zero_rest_calls() {
+        // Bind a REST listener that panics if any HTTP request arrives on the fast path.
+        let rest_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rest_addr = rest_listener.local_addr().unwrap();
+        let rest_hits = Arc::new(AtomicU64::new(0));
+        let rest_hits_bg = Arc::clone(&rest_hits);
+        let rest_guard = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = rest_listener.accept().await {
+                rest_hits_bg.fetch_add(1, Ordering::SeqCst);
+                let _ = sock
+                    .write_all(b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = ws_listener.local_addr().unwrap();
+
+        let mut cfg = make_test_config(ExecutionMode::Testnet);
+        cfg.rest_base_url = format!("http://{rest_addr}");
+        cfg.timeout_ms = 2000;
+        let mut client = BybitExecutionClient::new(cfg)
+            .unwrap()
+            .with_mutation_verification_mode(
+                BybitMutationVerificationMode::AuthoritativePrivateStream,
+            )
+            .with_ws_order_url(format!("ws://{ws_addr}"));
+        let (events, receipts, health) = attach_authoritative_stream(&mut client);
+        let events_srv = events.clone();
+        let receipts_srv = receipts.clone();
+        let health_srv = health.clone();
+
+        let ws_server = tokio::spawn(async move {
+            let (stream, _) = ws_listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+
+            // 1. auth
+            let tokio_tungstenite::tungstenite::Message::Text(t) =
+                ws.next().await.unwrap().unwrap()
+            else {
+                panic!("expected auth");
+            };
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&t).unwrap()["op"],
+                "auth"
+            );
+            ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                r#"{"op":"auth","retCode":0,"retMsg":"OK"}"#.into(),
+            ))
+            .await
+            .unwrap();
+
+            // 2. order.create
+            let tokio_tungstenite::tungstenite::Message::Text(t) =
+                ws.next().await.unwrap().unwrap()
+            else {
+                panic!("expected order.create");
+            };
+            let create: serde_json::Value = serde_json::from_str(&t).unwrap();
+            assert_eq!(create["op"], "order.create");
+            ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                serde_json::json!({
+                    "reqId": create["reqId"],
+                    "retCode": 0,
+                    "retMsg": "OK",
+                    "data": {"orderId": "7701", "orderLinkId": "fast-cid-1"}
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            // 3. order.amend -> emit STALE pre-amend "New" (old qty/price) first, then AMENDED "New"
+            let tokio_tungstenite::tungstenite::Message::Text(t) =
+                ws.next().await.unwrap().unwrap()
+            else {
+                panic!("expected order.amend");
+            };
+            let amend: serde_json::Value = serde_json::from_str(&t).unwrap();
+            assert_eq!(amend["op"], "order.amend");
+            assert_eq!(amend["args"][0]["orderId"], "7701");
+            ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                serde_json::json!({
+                    "reqId": amend["reqId"],
+                    "retCode": 0,
+                    "retMsg": "OK",
+                    "data": {"orderId": "7701", "orderLinkId": "fast-cid-1"}
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            let gen = health_srv.current_generation();
+            // Stale pre-amend receipt (old price 50000, old qty 1) MUST be ignored!
+            assert!(publish_private_ws_text_event_with_state(
+                &events_srv,
+                Some(&receipts_srv),
+                Some(&health_srv.active_orders),
+                gen,
+                r#"{"topic":"order.spot","data":[{"category":"spot","orderId":"7701","orderLinkId":"fast-cid-1","orderStatus":"New","qty":"1","price":"50000","cumExecQty":"0","updatedTime":"10"}]}"#,
+            ));
+            // Authoritative post-amend receipt (new qty 0.5, new price 49500, cumExecQty 0) confirms!
+            assert!(publish_private_ws_text_event_with_state(
+                &events_srv,
+                Some(&receipts_srv),
+                Some(&health_srv.active_orders),
+                gen,
+                r#"{"topic":"order.spot","data":[{"category":"spot","orderId":"7701","orderLinkId":"fast-cid-1","orderStatus":"New","qty":"0.5","price":"49500","cumExecQty":"0","updatedTime":"11"}]}"#,
+            ));
+
+            // 4. order.cancel -> ACK + private Cancelled (0 REST!)
+            let tokio_tungstenite::tungstenite::Message::Text(t) =
+                ws.next().await.unwrap().unwrap()
+            else {
+                panic!("expected order.cancel");
+            };
+            let cancel: serde_json::Value = serde_json::from_str(&t).unwrap();
+            assert_eq!(cancel["op"], "order.cancel");
+            assert_eq!(cancel["args"][0]["orderId"], "7701");
+            ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                serde_json::json!({
+                    "reqId": cancel["reqId"],
+                    "retCode": 0,
+                    "retMsg": "OK",
+                    "data": {"orderId": "7701", "orderLinkId": "fast-cid-1"}
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            assert!(publish_private_ws_text_event_with_state(
+                &events_srv,
+                Some(&receipts_srv),
+                Some(&health_srv.active_orders),
+                gen,
+                r#"{"topic":"order.spot","data":[{"category":"spot","orderId":"7701","orderLinkId":"fast-cid-1","orderStatus":"Cancelled","qty":"0.5","price":"49500","cumExecQty":"0","updatedTime":"12"}]}"#,
+            ));
+        });
+
+        client.ws_order = Some(
+            BybitWsOrderClient::connect(
+                format!("ws://{ws_addr}"),
+                client.config.credentials.clone(),
+                std::time::Duration::from_millis(500),
+            )
+            .await
+            .unwrap(),
+        );
+
+        let intent = ports::OrderIntent {
+            symbol: hft_core::Symbol::new("BTCUSDT"),
+            asset_class: hft_core::AssetClass::Crypto,
+            product_type: ProductType::Spot,
+            compliance_context: Default::default(),
+            side: hft_core::Side::Buy,
+            order_type: hft_core::OrderType::Limit,
+            quantity: Quantity::from_f64(1.0).unwrap(),
+            price: Some(Price::from_f64(50_000.0).unwrap()),
+            time_in_force: hft_core::TimeInForce::PostOnly,
+            strategy_id: "test".to_string(),
+            target_venue: Some(hft_core::VenueId::BYBIT),
+        };
+        let now = hft_core::now_micros();
+        let mut envelope = OrderIntentEnvelope::new(
+            intent.clone(),
+            ports::OrderIntentLifecycle {
+                created_ts: now,
+                max_slippage_bps: Some(25),
+                max_order_notional: Some(Decimal::from(1_000_000)),
+                max_order_quantity: Some(Decimal::from(10)),
+                max_latency_us: Some(60_000_000),
+                ..Default::default()
+            },
+        )
+        .with_client_order_id("fast-cid-1");
+        envelope.price_reference = Some(ports::ExecutionPriceReference {
+            venue: hft_core::VenueId::BYBIT,
+            symbol: intent.symbol.clone(),
+            side: intent.side,
+            price: intent.price.unwrap(),
+            book_sequence: 1,
+            received_at: hft_core::LocalReceiveTimestamp::new(now),
+        });
+
+        let placed = client.place_order_envelope(&envelope).await.unwrap();
+        assert_eq!(placed, OrderId("fast-cid-1".to_string()));
+
+        // Amend should hit active-order cache (0 pre-REST) and verify authoritative private receipt (0 post-REST).
+        client
+            .modify_order(
+                &placed,
+                Some(Quantity::from_f64(0.5).unwrap()),
+                Some(Price::from_f64(49_500.0).unwrap()),
+            )
+            .await
+            .unwrap();
+
+        // Cancel should hit active-order cache (0 pre-REST) and confirm terminal Cancelled (0 post-REST).
+        client.cancel_order(&placed).await.unwrap();
+
+        ws_server.await.unwrap();
+        rest_guard.abort();
+        assert_eq!(
+            rest_hits.load(Ordering::SeqCst),
+            0,
+            "AuthoritativePrivateStream place -> amend -> cancel must make ZERO REST requests"
+        );
+        assert!(
+            client.cached_open_order(&placed).is_none(),
+            "Cancelled order must be evicted from active-order cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn authoritative_private_stream_amend_omitted_receipt_fields_falls_back_to_rest_readback()
+    {
+        let (rest_url, rest_server) =
+            bybit_rest_server(vec![spot_open_orders_response_with_values(
+                "7801",
+                "fallback-cid-1",
+                "0.5",
+                "49500",
+            )])
+            .await;
+        let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = ws_listener.local_addr().unwrap();
+
+        let mut cfg = make_test_config(ExecutionMode::Testnet);
+        cfg.rest_base_url = rest_url;
+        cfg.timeout_ms = 2000;
+        let mut client = BybitExecutionClient::new(cfg)
+            .unwrap()
+            .with_mutation_verification_mode(
+                BybitMutationVerificationMode::AuthoritativePrivateStream,
+            )
+            .with_ws_order_url(format!("ws://{ws_addr}"));
+        let (events, receipts, health) = attach_authoritative_stream(&mut client);
+        let (gen, epoch) = client.current_cache_fence();
+        client.active_orders.lock().unwrap().insert_placed_order(
+            gen,
+            epoch,
+            OpenOrder {
+                order_id: OrderId("7801".to_string()),
+                client_order_id: Some("fallback-cid-1".to_string()),
+                symbol: hft_core::Symbol::new("BTCUSDT"),
+                side: hft_core::Side::Buy,
+                order_type: hft_core::OrderType::Limit,
+                original_quantity: Quantity::from_f64(1.0).unwrap(),
+                remaining_quantity: Quantity::from_f64(1.0).unwrap(),
+                filled_quantity: Quantity(Decimal::ZERO),
+                price: Some(Price::from_f64(50_000.0).unwrap()),
+                status: ports::OrderStatus::New,
+                created_at: 1,
+                updated_at: 1,
+            },
+        );
+
+        let events_srv = events.clone();
+        let receipts_srv = receipts.clone();
+        let health_srv = health.clone();
+        let ws_server = tokio::spawn(async move {
+            let (stream, _) = ws_listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = ws.next().await; // auth
+            ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                r#"{"op":"auth","retCode":0,"retMsg":"OK"}"#.into(),
+            ))
+            .await
+            .unwrap();
+            let tokio_tungstenite::tungstenite::Message::Text(t) =
+                ws.next().await.unwrap().unwrap()
+            else {
+                panic!("expected order.amend");
+            };
+            let amend: serde_json::Value = serde_json::from_str(&t).unwrap();
+            ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                serde_json::json!({
+                    "reqId": amend["reqId"],
+                    "retCode": 0,
+                    "retMsg": "OK",
+                    "data": {"orderId": "7801", "orderLinkId": "fallback-cid-1"}
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            // Emit "New" receipt WITHOUT qty/price/cumExecQty -> must fail closed to REST confirm!
+            assert!(publish_private_ws_text_event_with_state(
+                &events_srv,
+                Some(&receipts_srv),
+                Some(&health_srv.active_orders),
+                health_srv.current_generation(),
+                r#"{"topic":"order.spot","data":[{"category":"spot","orderId":"7801","orderLinkId":"fallback-cid-1","orderStatus":"New","updatedTime":"11"}]}"#,
+            ));
+        });
+
+        client.ws_order = Some(
+            BybitWsOrderClient::connect(
+                format!("ws://{ws_addr}"),
+                client.config.credentials.clone(),
+                std::time::Duration::from_millis(500),
+            )
+            .await
+            .unwrap(),
+        );
+
+        client
+            .modify_order(
+                &OrderId("fallback-cid-1".to_string()),
+                Some(Quantity::from_f64(0.5).unwrap()),
+                Some(Price::from_f64(49_500.0).unwrap()),
+            )
+            .await
+            .unwrap();
+        ws_server.await.unwrap();
+        let rest_requests = rest_server.await.unwrap();
+        assert_eq!(
+            rest_requests.len(),
+            1,
+            "Omitted amend receipt fields must trigger exactly one fail-closed REST readback"
+        );
+        assert!(rest_requests[0].starts_with("GET /v5/order/realtime"));
+    }
+
+    #[tokio::test]
+    async fn authoritative_private_stream_fill_updates_cache_and_blocks_amend_before_network_io() {
+        let mut cfg = make_test_config(ExecutionMode::Testnet);
+        cfg.rest_base_url = "http://127.0.0.1:9".to_string();
+        let mut client = BybitExecutionClient::new(cfg)
+            .unwrap()
+            .with_mutation_verification_mode(
+                BybitMutationVerificationMode::AuthoritativePrivateStream,
+            );
+        let (events, receipts, health) = attach_authoritative_stream(&mut client);
+        let (gen, epoch) = client.current_cache_fence();
+        client.active_orders.lock().unwrap().insert_placed_order(
+            gen,
+            epoch,
+            OpenOrder {
+                order_id: OrderId("7901".to_string()),
+                client_order_id: Some("fill-cid-1".to_string()),
+                symbol: hft_core::Symbol::new("BTCUSDT"),
+                side: hft_core::Side::Buy,
+                order_type: hft_core::OrderType::Limit,
+                original_quantity: Quantity::from_f64(1.0).unwrap(),
+                remaining_quantity: Quantity::from_f64(1.0).unwrap(),
+                filled_quantity: Quantity(Decimal::ZERO),
+                price: Some(Price::from_f64(50_000.0).unwrap()),
+                status: ports::OrderStatus::New,
+                created_at: 1,
+                updated_at: 1,
+            },
+        );
+
+        // Partial fill arrives on execution.spot:
+        assert!(publish_private_ws_text_event_with_state(
+            &events,
+            Some(&receipts),
+            Some(&health.active_orders),
+            gen,
+            r#"{"topic":"execution.spot","data":[{"category":"spot","orderId":"7901","orderLinkId":"fill-cid-1","execPrice":"50000","execQty":"0.25","execTime":"1700000000123","execId":"fill-7901"}]}"#,
+        ));
+
+        let err = client
+            .modify_order(
+                &OrderId("fill-cid-1".to_string()),
+                Some(Quantity::from_f64(0.5).unwrap()),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            HftError::InvalidOrder(ref msg) if msg.contains("unfilled order")
+        ));
+    }
+
+    #[test]
+    fn active_order_cache_race_guard_protects_against_early_private_events_and_stale_snapshots() {
+        let mut cache = BybitActiveOrderCache::new(7);
+        let epoch = cache.cache_epoch;
+        let make_order = |vid: &str, cid: &str| OpenOrder {
+            order_id: OrderId(vid.to_string()),
+            client_order_id: Some(cid.to_string()),
+            symbol: hft_core::Symbol::new("BTCUSDT"),
+            side: hft_core::Side::Buy,
+            order_type: hft_core::OrderType::Limit,
+            original_quantity: Quantity::from_f64(1.0).unwrap(),
+            remaining_quantity: Quantity::from_f64(1.0).unwrap(),
+            filled_quantity: Quantity(Decimal::ZERO),
+            price: Some(Price::from_f64(50_000.0).unwrap()),
+            status: ports::OrderStatus::New,
+            created_at: 1,
+            updated_at: 1,
+        };
+
+        // 1. Early partial fill on `/v5/private` followed by delayed `New` (cumExecQty=0) BEFORE
+        // `/v5/trade` ACK MUST preserve the early fill proof and never downgrade filled_quantity:
+        cache.apply_execution_fill(
+            7,
+            Some("v-fill"),
+            Some("c-fill"),
+            Some("exec-1"),
+            Decimal::new(25, 2),
+        );
+        cache.apply_order_receipt(
+            7,
+            &BybitPrivateOrderReceipt {
+                stream_generation: 7,
+                order_id: Some("v-fill".to_string()),
+                order_link_id: Some("c-fill".to_string()),
+                status: "New".to_string(),
+                qty: Some(Decimal::ONE),
+                price: Some(Decimal::from(50_000)),
+                cum_exec_qty: Some(Decimal::ZERO),
+                reject_reason: None,
+            },
+        );
+        cache.insert_placed_order(7, epoch, make_order("v-fill", "c-fill"));
+        let tracked = cache
+            .get_for_generation(&OrderId("c-fill".to_string()), 7)
+            .expect("partially filled order remains tracked with non-zero filled_quantity");
+        assert_eq!(tracked.filled_quantity.0, Decimal::new(25, 2));
+        assert_eq!(tracked.remaining_quantity.0, Decimal::new(75, 2));
+
+        // 2. Early terminal Cancelled followed by delayed `New` receipt BEFORE `/v5/trade` ACK or
+        // REST snapshot MUST keep Terminal and never resurrect the dead order:
+        cache.apply_order_receipt(
+            7,
+            &BybitPrivateOrderReceipt {
+                stream_generation: 7,
+                order_id: Some("v-dead".to_string()),
+                order_link_id: Some("c-dead".to_string()),
+                status: "Cancelled".to_string(),
+                qty: Some(Decimal::ONE),
+                price: Some(Decimal::from(50_000)),
+                cum_exec_qty: Some(Decimal::ZERO),
+                reject_reason: None,
+            },
+        );
+        cache.apply_order_receipt(
+            7,
+            &BybitPrivateOrderReceipt {
+                stream_generation: 7,
+                order_id: Some("v-dead".to_string()),
+                order_link_id: Some("c-dead".to_string()),
+                status: "New".to_string(),
+                qty: Some(Decimal::ONE),
+                price: Some(Decimal::from(50_000)),
+                cum_exec_qty: Some(Decimal::ZERO),
+                reject_reason: None,
+            },
+        );
+        cache.insert_placed_order(7, epoch, make_order("v-dead", "c-dead"));
+        cache.upsert_snapshot_order(7, epoch, make_order("v-dead", "c-dead"));
+        assert!(
+            cache
+                .get_for_generation(&OrderId("v-dead".to_string()), 7)
+                .is_none(),
+            "Dead order must never be resurrected by delayed New, late create ACK, or stale REST snapshot"
+        );
+
+        // 3. `PartiallyFilled` with omitted `cumExecQty` fails closed (evicts & blocks caching):
+        cache.apply_order_receipt(
+            7,
+            &BybitPrivateOrderReceipt {
+                stream_generation: 7,
+                order_id: Some("v-inc".to_string()),
+                order_link_id: Some("c-inc".to_string()),
+                status: "PartiallyFilled".to_string(),
+                qty: Some(Decimal::ONE),
+                price: Some(Decimal::from(50_000)),
+                cum_exec_qty: None,
+                reject_reason: None,
+            },
+        );
+        cache.insert_placed_order(7, epoch, make_order("v-inc", "c-inc"));
+        assert!(cache
+            .get_for_generation(&OrderId("v-inc".to_string()), 7)
+            .is_none());
+
+        // 4. `order.spot` cumExecQty=0.6 followed by `execution.spot` for the same 0.6 fill MUST
+        // NOT double-count to 1.2 or falsely evict the partially filled order as Terminal:
+        cache.insert_placed_order(7, epoch, make_order("v-partial", "c-partial"));
+        cache.apply_order_receipt(
+            7,
+            &BybitPrivateOrderReceipt {
+                stream_generation: 7,
+                order_id: Some("v-partial".to_string()),
+                order_link_id: Some("c-partial".to_string()),
+                status: "PartiallyFilled".to_string(),
+                qty: Some(Decimal::ONE),
+                price: Some(Decimal::from(50_000)),
+                cum_exec_qty: Some(Decimal::new(6, 1)),
+                reject_reason: None,
+            },
+        );
+        cache.apply_execution_fill(
+            7,
+            Some("v-partial"),
+            Some("c-partial"),
+            Some("exec-60"),
+            Decimal::new(6, 1),
+        );
+        // Duplicate delivery of the same execId is also ignored:
+        cache.apply_execution_fill(
+            7,
+            Some("v-partial"),
+            Some("c-partial"),
+            Some("exec-60"),
+            Decimal::new(6, 1),
+        );
+        let partial = cache
+            .get_for_generation(&OrderId("c-partial".to_string()), 7)
+            .expect("order with 0.4 remaining must stay active in cache");
+        assert_eq!(partial.filled_quantity.0, Decimal::new(6, 1));
+        assert_eq!(partial.remaining_quantity.0, Decimal::new(4, 1));
+
+        // A second distinct fill of 0.2 advances filled_quantity to 0.8 (remaining 0.2):
+        cache.apply_execution_fill(
+            7,
+            Some("v-partial"),
+            Some("c-partial"),
+            Some("exec-20"),
+            Decimal::new(2, 1),
+        );
+        let partial2 = cache
+            .get_for_generation(&OrderId("c-partial".to_string()), 7)
+            .expect("order with 0.2 remaining must stay active in cache");
+        assert_eq!(partial2.filled_quantity.0, Decimal::new(8, 1));
+        assert_eq!(partial2.remaining_quantity.0, Decimal::new(2, 1));
+
+        // 5. Generation bump invalidates all entries atomically:
+        assert!(cache
+            .get_for_generation(&OrderId("c-fill".to_string()), 8)
+            .is_none());
+
+        // 6. `seen_private` capacity overflow (4096 distinct orders) advances `cache_epoch` so
+        // in-flight `/v5/trade` create ACKs and REST snapshots started before overflow cannot
+        // populate stale zero-fill state after the race guard was cleared:
+        let mut overflow_cache = BybitActiveOrderCache::new(9);
+        let epoch_before_overflow = overflow_cache.cache_epoch;
+        for i in 0..(MAX_TRACKED_ACTIVE_ORDERS - 1) {
+            let vid = format!("hist-v-{i}");
+            let cid = format!("hist-c-{i}");
+            overflow_cache.apply_order_receipt(
+                9,
+                &BybitPrivateOrderReceipt {
+                    stream_generation: 9,
+                    order_id: Some(vid),
+                    order_link_id: Some(cid),
+                    status: "Cancelled".to_string(),
+                    qty: Some(Decimal::ONE),
+                    price: Some(Decimal::from(50_000)),
+                    cum_exec_qty: Some(Decimal::ZERO),
+                    reject_reason: None,
+                },
+            );
+        }
+        // Order A's early partial fill is the 4096th entry:
+        overflow_cache.apply_execution_fill(
+            9,
+            Some("v-race-a"),
+            Some("c-race-a"),
+            Some("exec-race-a"),
+            Decimal::new(25, 2),
+        );
+        assert_eq!(overflow_cache.cache_epoch, epoch_before_overflow);
+        // 4097th distinct order triggers overflow -> clears maps and advances `cache_epoch`:
+        overflow_cache.apply_order_receipt(
+            9,
+            &BybitPrivateOrderReceipt {
+                stream_generation: 9,
+                order_id: Some("v-trigger".to_string()),
+                order_link_id: Some("c-trigger".to_string()),
+                status: "New".to_string(),
+                qty: Some(Decimal::ONE),
+                price: Some(Decimal::from(50_000)),
+                cum_exec_qty: Some(Decimal::ZERO),
+                reject_reason: None,
+            },
+        );
+        assert!(overflow_cache.cache_epoch > epoch_before_overflow);
+        // Late in-flight create ACK and REST snapshot captured at `epoch_before_overflow` MUST be
+        // rejected so subsequent mutations fall back fail-closed to REST reconciliation:
+        overflow_cache.insert_placed_order(
+            9,
+            epoch_before_overflow,
+            make_order("v-race-a", "c-race-a"),
+        );
+        overflow_cache.upsert_snapshot_order(
+            9,
+            epoch_before_overflow,
+            make_order("v-race-a", "c-race-a"),
+        );
+        assert!(overflow_cache
+            .get_for_generation(&OrderId("c-race-a".to_string()), 9)
+            .is_none());
+        // Fresh post-overflow snapshot captured at the new epoch succeeds cleanly:
+        let post_overflow_epoch = overflow_cache.cache_epoch;
+        overflow_cache.upsert_snapshot_order(
+            9,
+            post_overflow_epoch,
+            make_order("v-fresh", "c-fresh"),
+        );
+        assert!(overflow_cache
+            .get_for_generation(&OrderId("c-fresh".to_string()), 9)
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn wait_for_amend_authoritative_deterministically_rejects_queued_disconnect_and_generation_change(
+    ) {
+        let mut cfg = make_test_config(ExecutionMode::Testnet);
+        cfg.timeout_ms = 500;
+        let order = OpenOrder {
+            order_id: OrderId("9301".to_string()),
+            client_order_id: Some("race-amend-cid".to_string()),
+            symbol: hft_core::Symbol::new("BTCUSDT"),
+            side: hft_core::Side::Buy,
+            order_type: hft_core::OrderType::Limit,
+            original_quantity: Quantity::from_f64(1.0).unwrap(),
+            remaining_quantity: Quantity::from_f64(1.0).unwrap(),
+            filled_quantity: Quantity(Decimal::ZERO),
+            price: Some(Price::from_f64(50_000.0).unwrap()),
+            status: ports::OrderStatus::New,
+            created_at: 1,
+            updated_at: 1,
+        };
+
+        // Run 100 iterations with BOTH a queued disconnect event AND a matching receipt ready
+        // simultaneously: continuity verification must reject 100/100 times deterministically.
+        for iter in 0..100u32 {
+            let mut client = BybitExecutionClient::new(cfg.clone())
+                .unwrap()
+                .with_mutation_verification_mode(
+                    BybitMutationVerificationMode::AuthoritativePrivateStream,
+                );
+            let (events_tx, receipts_tx, health) = attach_authoritative_stream(&mut client);
+            let gen_before = health.current_generation();
+            let mut events_rx = events_tx.subscribe();
+            let mut receipts_rx = receipts_tx.subscribe();
+
+            // Queue disconnect + reconnect + post-reconnect matching receipt simultaneously:
+            health.mark_disconnected();
+            let _ = events_tx.send(ExecutionEvent::ConnectionStatus {
+                connected: false,
+                timestamp: 1,
+            });
+            let new_gen = if iter % 2 == 0 {
+                let g = health.mark_connected();
+                let _ = events_tx.send(ExecutionEvent::ConnectionStatus {
+                    connected: true,
+                    timestamp: 2,
+                });
+                g
+            } else {
+                // Even if generation weren't bumped yet, queued ConnectionStatus(false) MUST reject!
+                gen_before
+            };
+            let _ = receipts_tx.send(BybitPrivateOrderReceipt {
+                stream_generation: new_gen,
+                order_id: Some("9301".to_string()),
+                order_link_id: Some("race-amend-cid".to_string()),
+                status: "New".to_string(),
+                qty: Some(Decimal::new(5, 1)),
+                price: Some(Decimal::from(49_500)),
+                cum_exec_qty: Some(Decimal::ZERO),
+                reject_reason: None,
+            });
+
+            let outcome = client
+                .wait_for_amend_authoritative(
+                    &mut events_rx,
+                    &mut receipts_rx,
+                    &order,
+                    AmendExpectation {
+                        qty: Quantity(Decimal::new(5, 1)),
+                        price: Price(Decimal::from(49_500)),
+                        stream_generation: gen_before,
+                    },
+                )
+                .await;
+            assert!(
+                outcome.is_err(),
+                "iteration {iter}: queued disconnect or generation bump must never accept amend receipt"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn authoritative_private_stream_disconnect_invalidates_cache_and_forces_rest_fallback() {
+        let (rest_url, rest_server) =
+            bybit_rest_server(vec![spot_open_orders_response("8101", "disc-cid-1")]).await;
+        let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = ws_listener.local_addr().unwrap();
+
+        let mut cfg = make_test_config(ExecutionMode::Testnet);
+        cfg.rest_base_url = rest_url;
+        cfg.timeout_ms = 2000;
+        let mut client = BybitExecutionClient::new(cfg)
+            .unwrap()
+            .with_mutation_verification_mode(
+                BybitMutationVerificationMode::AuthoritativePrivateStream,
+            )
+            .with_ws_order_url(format!("ws://{ws_addr}"));
+        let (events, receipts, health) = attach_authoritative_stream(&mut client);
+        let (gen1, epoch1) = client.current_cache_fence();
+        client.active_orders.lock().unwrap().insert_placed_order(
+            gen1,
+            epoch1,
+            OpenOrder {
+                order_id: OrderId("8101".to_string()),
+                client_order_id: Some("disc-cid-1".to_string()),
+                symbol: hft_core::Symbol::new("BTCUSDT"),
+                side: hft_core::Side::Buy,
+                order_type: hft_core::OrderType::Limit,
+                original_quantity: Quantity::from_f64(1.0).unwrap(),
+                remaining_quantity: Quantity::from_f64(1.0).unwrap(),
+                filled_quantity: Quantity(Decimal::ZERO),
+                price: Some(Price::from_f64(100.0).unwrap()),
+                status: ports::OrderStatus::New,
+                created_at: 1,
+                updated_at: 1,
+            },
+        );
+        assert!(client
+            .cached_open_order(&OrderId("disc-cid-1".to_string()))
+            .is_some());
+
+        // Simulate private WS drop + reconnect -> generation bumps and cache clears!
+        health.mark_disconnected();
+        assert!(client
+            .cached_open_order(&OrderId("disc-cid-1".to_string()))
+            .is_none());
+        let gen2 = health.mark_connected();
+        assert!(gen2 > gen1);
+        assert!(client
+            .cached_open_order(&OrderId("disc-cid-1".to_string()))
+            .is_none());
+
+        let events_srv = events.clone();
+        let receipts_srv = receipts.clone();
+        let health_srv = health.clone();
+        let ws_server = tokio::spawn(async move {
+            let (stream, _) = ws_listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = ws.next().await; // auth
+            ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                r#"{"op":"auth","retCode":0,"retMsg":"OK"}"#.into(),
+            ))
+            .await
+            .unwrap();
+            let tokio_tungstenite::tungstenite::Message::Text(t) =
+                ws.next().await.unwrap().unwrap()
+            else {
+                panic!("expected order.cancel");
+            };
+            let cancel: serde_json::Value = serde_json::from_str(&t).unwrap();
+            ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                serde_json::json!({
+                    "reqId": cancel["reqId"],
+                    "retCode": 0,
+                    "retMsg": "OK",
+                    "data": {"orderId": "8101", "orderLinkId": "disc-cid-1"}
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            assert!(publish_private_ws_text_event_with_state(
+                &events_srv,
+                Some(&receipts_srv),
+                Some(&health_srv.active_orders),
+                health_srv.current_generation(),
+                r#"{"topic":"order.spot","data":[{"category":"spot","orderId":"8101","orderLinkId":"disc-cid-1","orderStatus":"Cancelled","updatedTime":"20"}]}"#,
+            ));
+        });
+
+        client.ws_order = Some(
+            BybitWsOrderClient::connect(
+                format!("ws://{ws_addr}"),
+                client.config.credentials.clone(),
+                std::time::Duration::from_millis(500),
+            )
+            .await
+            .unwrap(),
+        );
+
+        client
+            .cancel_order(&OrderId("disc-cid-1".to_string()))
+            .await
+            .unwrap();
+        ws_server.await.unwrap();
+        let rest_requests = rest_server.await.unwrap();
+        assert_eq!(
+            rest_requests.len(),
+            1,
+            "Post-reconnect cache miss must fall back to REST GET /v5/order/realtime once"
+        );
+        assert!(rest_requests[0].starts_with("GET /v5/order/realtime"));
+    }
+
+    #[tokio::test]
+    async fn authoritative_private_stream_restart_cache_miss_re_seeds_cache_for_subsequent_cancel()
+    {
+        // Only ONE REST response is served: first modify_order misses cache and calls REST once,
+        // re-seeding the cache so the subsequent cancel_order makes ZERO REST calls!
+        let (rest_url, rest_server) =
+            bybit_rest_server(vec![spot_open_orders_response_with_values(
+                "8201",
+                "restart-cid-1",
+                "1",
+                "50000",
+            )])
+            .await;
+        let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = ws_listener.local_addr().unwrap();
+
+        let mut cfg = make_test_config(ExecutionMode::Testnet);
+        cfg.rest_base_url = rest_url;
+        cfg.timeout_ms = 2000;
+        let mut client = BybitExecutionClient::new(cfg)
+            .unwrap()
+            .with_mutation_verification_mode(
+                BybitMutationVerificationMode::AuthoritativePrivateStream,
+            )
+            .with_ws_order_url(format!("ws://{ws_addr}"));
+        let (events, receipts, health) = attach_authoritative_stream(&mut client);
+
+        let events_srv = events.clone();
+        let receipts_srv = receipts.clone();
+        let health_srv = health.clone();
+        let ws_server = tokio::spawn(async move {
+            let (stream, _) = ws_listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = ws.next().await; // auth
+            ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                r#"{"op":"auth","retCode":0,"retMsg":"OK"}"#.into(),
+            ))
+            .await
+            .unwrap();
+
+            // 1. order.amend
+            let tokio_tungstenite::tungstenite::Message::Text(t) =
+                ws.next().await.unwrap().unwrap()
+            else {
+                panic!("expected order.amend");
+            };
+            let amend: serde_json::Value = serde_json::from_str(&t).unwrap();
+            ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                serde_json::json!({
+                    "reqId": amend["reqId"],
+                    "retCode": 0,
+                    "retMsg": "OK",
+                    "data": {"orderId": "8201", "orderLinkId": "restart-cid-1"}
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            let gen = health_srv.current_generation();
+            assert!(publish_private_ws_text_event_with_state(
+                &events_srv,
+                Some(&receipts_srv),
+                Some(&health_srv.active_orders),
+                gen,
+                r#"{"topic":"order.spot","data":[{"category":"spot","orderId":"8201","orderLinkId":"restart-cid-1","orderStatus":"New","qty":"0.5","price":"49000","cumExecQty":"0","updatedTime":"30"}]}"#,
+            ));
+
+            // 2. order.cancel
+            let tokio_tungstenite::tungstenite::Message::Text(t) =
+                ws.next().await.unwrap().unwrap()
+            else {
+                panic!("expected order.cancel");
+            };
+            let cancel: serde_json::Value = serde_json::from_str(&t).unwrap();
+            ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                serde_json::json!({
+                    "reqId": cancel["reqId"],
+                    "retCode": 0,
+                    "retMsg": "OK",
+                    "data": {"orderId": "8201", "orderLinkId": "restart-cid-1"}
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            assert!(publish_private_ws_text_event_with_state(
+                &events_srv,
+                Some(&receipts_srv),
+                Some(&health_srv.active_orders),
+                gen,
+                r#"{"topic":"order.spot","data":[{"category":"spot","orderId":"8201","orderLinkId":"restart-cid-1","orderStatus":"Cancelled","updatedTime":"31"}]}"#,
+            ));
+        });
+
+        client.ws_order = Some(
+            BybitWsOrderClient::connect(
+                format!("ws://{ws_addr}"),
+                client.config.credentials.clone(),
+                std::time::Duration::from_millis(500),
+            )
+            .await
+            .unwrap(),
+        );
+
+        // First modify_order misses cache (restart) -> 1 REST snapshot seeds cache, private stream confirms.
+        client
+            .modify_order(
+                &OrderId("restart-cid-1".to_string()),
+                Some(Quantity::from_f64(0.5).unwrap()),
+                Some(Price::from_f64(49_000.0).unwrap()),
+            )
+            .await
+            .unwrap();
+        // Second operation (cancel_order) hits re-seeded cache -> 0 REST calls!
+        client
+            .cancel_order(&OrderId("restart-cid-1".to_string()))
+            .await
+            .unwrap();
+
+        ws_server.await.unwrap();
+        let rest_requests = rest_server.await.unwrap();
+        assert_eq!(rest_requests.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn authoritative_private_stream_amend_timeout_invalidates_cache_and_blocks_subsequent_qty_increase(
+    ) {
+        // After an ambiguous/timed-out amend (1 -> 0.5), the venue actually reduced qty to 0.5.
+        // The next modify_order(0.75) MUST hit REST readback (cache invalidated + epoch bumped),
+        // observe qty=0.5, and fail closed with Risk("cannot increase quantity").
+        let (rest_url, rest_server) =
+            bybit_rest_server(vec![spot_open_orders_response_with_values(
+                "8301",
+                "timeout-cid-1",
+                "0.5",
+                "50000",
+            )])
+            .await;
+        let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = ws_listener.local_addr().unwrap();
+
+        let mut cfg = make_test_config(ExecutionMode::Testnet);
+        cfg.rest_base_url = rest_url;
+        cfg.timeout_ms = 120;
+        let mut client = BybitExecutionClient::new(cfg)
+            .unwrap()
+            .with_mutation_verification_mode(
+                BybitMutationVerificationMode::AuthoritativePrivateStream,
+            )
+            .with_ws_order_url(format!("ws://{ws_addr}"));
+        let (_events, _receipts, _health) = attach_authoritative_stream(&mut client);
+        let (gen, epoch_before) = client.current_cache_fence();
+        let initial_order = OpenOrder {
+            order_id: OrderId("8301".to_string()),
+            client_order_id: Some("timeout-cid-1".to_string()),
+            symbol: hft_core::Symbol::new("BTCUSDT"),
+            side: hft_core::Side::Buy,
+            order_type: hft_core::OrderType::Limit,
+            original_quantity: Quantity::from_f64(1.0).unwrap(),
+            remaining_quantity: Quantity::from_f64(1.0).unwrap(),
+            filled_quantity: Quantity(Decimal::ZERO),
+            price: Some(Price::from_f64(50_000.0).unwrap()),
+            status: ports::OrderStatus::New,
+            created_at: 1,
+            updated_at: 1,
+        };
+        client.active_orders.lock().unwrap().insert_placed_order(
+            gen,
+            epoch_before,
+            initial_order.clone(),
+        );
+
+        let ws_server = tokio::spawn(async move {
+            let (stream, _) = ws_listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = ws.next().await; // auth
+            ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                r#"{"op":"auth","retCode":0,"retMsg":"OK"}"#.into(),
+            ))
+            .await
+            .unwrap();
+
+            // Accept order.amend (1 -> 0.5) but omit private receipt so confirmation times out.
+            let tokio_tungstenite::tungstenite::Message::Text(t) =
+                ws.next().await.unwrap().unwrap()
+            else {
+                panic!("expected order.amend");
+            };
+            let amend: serde_json::Value = serde_json::from_str(&t).unwrap();
+            assert_eq!(amend["op"], "order.amend");
+            ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                serde_json::json!({
+                    "reqId": amend["reqId"],
+                    "retCode": 0,
+                    "retMsg": "OK",
+                    "data": {"orderId": "8301", "orderLinkId": "timeout-cid-1"}
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            // Keep socket open briefly so client hits amend confirmation timeout cleanly.
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        });
+
+        client.ws_order = Some(
+            BybitWsOrderClient::connect(
+                format!("ws://{ws_addr}"),
+                client.config.credentials.clone(),
+                std::time::Duration::from_millis(500),
+            )
+            .await
+            .unwrap(),
+        );
+
+        let err = client
+            .modify_order(
+                &OrderId("timeout-cid-1".to_string()),
+                Some(Quantity::from_f64(0.5).unwrap()),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, HftError::Timeout(_)));
+
+        // Cache entry MUST be invalidated, cache_epoch advanced, and pre-timeout snapshot blocked:
+        let (_, epoch_after) = client.current_cache_fence();
+        assert!(epoch_after > epoch_before);
+        assert!(client
+            .cached_open_order(&OrderId("timeout-cid-1".to_string()))
+            .is_none());
+        client.active_orders.lock().unwrap().upsert_snapshot_order(
+            gen,
+            epoch_before,
+            initial_order,
+        );
+        assert!(client
+            .cached_open_order(&OrderId("timeout-cid-1".to_string()))
+            .is_none());
+
+        // Subsequent modify_order(0.75) MUST query REST (seeing qty=0.5) and reject qty increase!
+        let rejected = client
+            .modify_order(
+                &OrderId("timeout-cid-1".to_string()),
+                Some(Quantity::from_f64(0.75).unwrap()),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            rejected,
+            HftError::Risk(ref msg) if msg.contains("cannot increase quantity")
+        ));
+
+        ws_server.await.unwrap();
+        let rest_requests = rest_server.await.unwrap();
+        assert_eq!(rest_requests.len(), 1);
+        assert!(rest_requests[0].starts_with("GET /v5/order/realtime"));
     }
 }
 #[test]
