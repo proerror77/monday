@@ -26,7 +26,8 @@ pub(super) enum BinanceMarketIdentity {
 
 #[cfg(any(
     feature = "adapter-binance-data",
-    feature = "adapter-binance-execution"
+    feature = "adapter-binance-execution",
+    feature = "adapter-bybit-execution"
 ))]
 pub(super) fn execution_config_value<'a>(
     execution_config: Option<&'a serde_yaml::Value>,

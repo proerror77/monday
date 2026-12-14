@@ -2,9 +2,15 @@
 use super::binance_execution_market;
 #[cfg(any(
     feature = "adapter-binance-data",
+    feature = "adapter-binance-execution",
+    feature = "adapter-bybit-execution"
+))]
+use super::execution_config_value;
+#[cfg(any(
+    feature = "adapter-binance-data",
     feature = "adapter-binance-execution"
 ))]
-use super::{binance_data_market, execution_config_value, BinanceMarketIdentity};
+use super::{binance_data_market, BinanceMarketIdentity};
 use super::{SystemBuilder, VenueConfig, VenueType};
 use tracing::{info, warn};
 
@@ -231,6 +237,30 @@ fn validate_binance_usdm_execution_config(
         }
     }
     Ok(())
+}
+
+#[cfg(feature = "adapter-bybit-execution")]
+fn parse_bybit_mutation_verification_mode(
+    venue: &VenueConfig,
+) -> Result<adapter_bybit_execution::BybitMutationVerificationMode, String> {
+    use adapter_bybit_execution::BybitMutationVerificationMode;
+
+    let Some(mode) =
+        execution_config_value(venue.execution_config.as_ref(), "mutation_verification")
+    else {
+        return Ok(BybitMutationVerificationMode::StrictRestReadback);
+    };
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "" | "strict" | "strict_rest_readback" => {
+            Ok(BybitMutationVerificationMode::StrictRestReadback)
+        }
+        "private_stream" | "authoritative_private_stream" => {
+            Ok(BybitMutationVerificationMode::AuthoritativePrivateStream)
+        }
+        other => Err(format!(
+            "unsupported Bybit execution_config.mutation_verification '{other}'; expected strict_rest_readback or private_stream"
+        )),
+    }
 }
 
 impl SystemBuilder {
@@ -729,6 +759,17 @@ impl SystemBuilder {
         #[cfg(feature = "adapter-bybit-execution")]
         {
             use adapter_bybit_execution as bybit_exec;
+            let verification_mode = match parse_bybit_mutation_verification_mode(venue) {
+                Ok(mode) => mode,
+                Err(error) => {
+                    warn!(
+                        venue = %venue.name,
+                        %error,
+                        "invalid Bybit mutation_verification execution_config; fail-closed execution client not registered"
+                    );
+                    return self;
+                }
+            };
             let exec_mode = match venue.execution_mode.as_deref().unwrap_or("Paper") {
                 "Live" => bybit_exec::ExecutionMode::Live,
                 "Testnet" => bybit_exec::ExecutionMode::Testnet,
@@ -752,6 +793,7 @@ impl SystemBuilder {
             };
             match bybit_exec::BybitExecutionClient::new(cfg) {
                 Ok(client) => {
+                    let client = client.with_mutation_verification_mode(verification_mode);
                     self = self.register_execution_client_with_key(
                         client,
                         hft_core::VenueId::BYBIT,
@@ -1160,5 +1202,56 @@ funding_source: CEX
         let bad_auth_builder =
             SystemBuilder::new(bad_auth_cfg).register_execution_clients_from_config();
         assert!(bad_auth_builder.execution_clients.is_empty());
+    }
+
+    #[cfg(feature = "adapter-bybit-execution")]
+    #[test]
+    fn bybit_mutation_verification_mode_parses_explicit_modes_and_fails_closed_on_invalid() {
+        let base_venue = VenueConfig {
+            name: "bybit-spot".to_string(),
+            account_id: Some("bybit-main".to_string()),
+            venue_type: VenueType::Bybit,
+            ws_public: None,
+            ws_private: None,
+            rest: None,
+            api_key: Some("bybit-key".to_string()),
+            secret: Some("bybit-secret".to_string()),
+            passphrase: None,
+            secret_ref_api_key: None,
+            secret_ref_secret: None,
+            secret_ref_passphrase: None,
+            execution_mode: Some("Testnet".to_string()),
+            capabilities: VenueCapabilities::default(),
+            inst_type: Some("spot".to_string()),
+            simulate_execution: false,
+            symbol_catalog: Vec::<InstrumentId>::new(),
+            data_config: None,
+            execution_config: None,
+        };
+        assert_eq!(
+            parse_bybit_mutation_verification_mode(&base_venue).unwrap(),
+            adapter_bybit_execution::BybitMutationVerificationMode::StrictRestReadback
+        );
+
+        let mut fast_venue = base_venue.clone();
+        fast_venue.execution_config =
+            Some(serde_yaml::from_str("mutation_verification: private_stream\n").unwrap());
+        assert_eq!(
+            parse_bybit_mutation_verification_mode(&fast_venue).unwrap(),
+            adapter_bybit_execution::BybitMutationVerificationMode::AuthoritativePrivateStream
+        );
+        let mut ok_cfg = SystemConfig::default();
+        ok_cfg.venues.push(fast_venue);
+        let ok_builder = SystemBuilder::new(ok_cfg).register_execution_clients_from_config();
+        assert_eq!(ok_builder.execution_clients.len(), 1);
+
+        let mut invalid_venue = base_venue;
+        invalid_venue.execution_config =
+            Some(serde_yaml::from_str("mutation_verification: optimistic_skip\n").unwrap());
+        assert!(parse_bybit_mutation_verification_mode(&invalid_venue).is_err());
+        let mut bad_cfg = SystemConfig::default();
+        bad_cfg.venues.push(invalid_venue);
+        let bad_builder = SystemBuilder::new(bad_cfg).register_execution_clients_from_config();
+        assert!(bad_builder.execution_clients.is_empty());
     }
 }
