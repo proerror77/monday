@@ -123,15 +123,9 @@ impl ExecutionWorkerBuilder {
         self
     }
 
-    pub fn spawn(
-        self,
-    ) -> (
-        tokio::task::JoinHandle<Result<(), HftError>>,
-        mpsc::UnboundedSender<ControlCommand>,
-    ) {
+    pub fn build(self) -> (ExecutionWorker, mpsc::UnboundedSender<ControlCommand>, bool) {
         let (tx, rx) = mpsc::unbounded_channel();
         let has_router = self.router.is_some();
-        let worker_name = self.config.name.clone();
         let mut worker = match self.router {
             Some(router) => ExecutionWorker::new_with_router(
                 self.config,
@@ -168,6 +162,17 @@ impl ExecutionWorkerBuilder {
         if !self.account_environments.is_empty() {
             worker.account_environments = self.account_environments.into_iter().collect();
         }
+        (worker, tx, has_router)
+    }
+
+    pub fn spawn(
+        self,
+    ) -> (
+        tokio::task::JoinHandle<Result<(), HftError>>,
+        mpsc::UnboundedSender<ControlCommand>,
+    ) {
+        let worker_name = self.config.name.clone();
+        let (worker, tx, has_router) = self.build();
         let handle = tokio::spawn(async move {
             if has_router {
                 info!("执行 Worker {} 任务启动 (带路由器)", worker_name);

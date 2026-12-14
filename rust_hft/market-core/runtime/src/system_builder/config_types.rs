@@ -141,10 +141,18 @@ fn default_balance_reconcile_tolerance_usd() -> Decimal {
 pub struct CpuAffinityConfig {
     /// 將引擎主循環綁定到指定 CPU 核心（0-based）
     pub engine_core: Option<usize>,
+    /// Optional dedicated CPU core (0-based) for pinning `ExecutionWorker`.
+    #[serde(default)]
+    pub execution_core: Option<usize>,
     /// Optional adaptive spin-wait budget (microseconds) before parking on `Notify`.
     /// Defaults to 100 us when `engine_core` is pinned and 0 us when unpinned.
     #[serde(default)]
     pub spin_wait_us: Option<u64>,
+    /// Optional adaptive spin-wait budget (microseconds) for `ExecutionWorker` before parking on
+    /// `intent_notify`. Defaults to `spin_wait_us.unwrap_or(100)` when `execution_core` is pinned
+    /// and 0 us when unpinned.
+    #[serde(default)]
+    pub execution_spin_wait_us: Option<u64>,
 }
 
 impl CpuAffinityConfig {
@@ -154,6 +162,19 @@ impl CpuAffinityConfig {
         match self.spin_wait_us {
             Some(us) => us,
             None if self.engine_core.is_some() => 100,
+            None => 0,
+        }
+    }
+
+    /// Resolves the effective adaptive spin-wait window for `ExecutionWorker` in microseconds.
+    #[inline]
+    pub const fn effective_execution_spin_wait_us(&self) -> u64 {
+        match self.execution_spin_wait_us {
+            Some(us) => us,
+            None if self.execution_core.is_some() => match self.spin_wait_us {
+                Some(us) => us,
+                None => 100,
+            },
             None => 0,
         }
     }

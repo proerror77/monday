@@ -32,6 +32,9 @@ pub struct SystemRuntime {
     pub(super) tasks: Vec<tokio::task::JoinHandle<()>>,
     // 执行 worker 任务
     pub(super) execution_worker_tasks: Vec<tokio::task::JoinHandle<Result<(), HftError>>>,
+    // Shutdown handles for dedicated-thread pinned execution workers where JoinHandle::abort
+    // cannot preempt an active `Handle::block_on` loop.
+    pub(super) execution_worker_shutdown_txs: Vec<tokio::sync::oneshot::Sender<()>>,
     // 執行控制通道（撤單等）
     pub(super) exec_control_tx:
         Option<tokio::sync::mpsc::UnboundedSender<engine::execution_worker::ControlCommand>>,
@@ -380,6 +383,9 @@ impl SystemRuntime {
 
     pub(super) async fn abort_execution_workers(&mut self) {
         self.exec_control_tx.take();
+        for shutdown_tx in self.execution_worker_shutdown_txs.drain(..) {
+            let _ = shutdown_tx.send(());
+        }
         for worker in self.execution_worker_tasks.drain(..) {
             worker.abort();
             let _ = worker.await;
@@ -402,7 +408,7 @@ fn spawn_engine_loop(
     if let Some(core_index) = cpu_core {
         let handle = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
-            set_thread_affinity(core_index);
+            set_thread_affinity(core_index, "Engine loop");
             handle.block_on(engine_event_loop_with_spin(
                 engine_arc,
                 notify,
@@ -568,23 +574,30 @@ pub(super) async fn engine_event_loop_with_spin(
     }
 }
 
-fn set_thread_affinity(core_index: usize) {
+pub(super) fn set_thread_affinity(core_index: usize, label: &str) {
     if let Some(cores) = core_affinity::get_core_ids() {
         if let Some(core) = cores.iter().find(|c| c.id == core_index).cloned() {
             if core_affinity::set_for_current(core) {
-                info!("Engine loop pinned to CPU core {}", core_index);
+                info!("{} pinned to CPU core {}", label, core_index);
             } else {
-                warn!("Failed to set CPU affinity for engine core {}", core_index);
+                warn!(
+                    "Failed to set CPU affinity for {} core {}",
+                    label, core_index
+                );
             }
         } else {
             warn!(
-                "Requested engine core {} not available (available cores: {})",
+                "Requested {} core {} not available (available cores: {})",
+                label,
                 core_index,
                 cores.len()
             );
         }
     } else {
-        warn!("Unable to retrieve CPU core ids; engine affinity not applied");
+        warn!(
+            "Unable to retrieve CPU core ids; {} affinity not applied",
+            label
+        );
     }
 }
 

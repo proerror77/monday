@@ -52,6 +52,9 @@ pub struct ExecutionWorkerConfig {
     pub batch_size: usize,
     /// 空闲时的睡眠时间 (ms)
     pub idle_sleep_ms: u64,
+    /// Optional TTAS spin-wait budget (microseconds) before parking on `Notify`/`select!`.
+    /// Defaults to 0 us unless pinned or explicitly configured.
+    pub spin_wait_us: u64,
     /// 客户端选择策略
     pub client_selection: ClientSelectionStrategy,
     /// 延遲監控配置
@@ -70,6 +73,7 @@ impl Default for ExecutionWorkerConfig {
             name: "execution_worker".to_string(),
             batch_size: 16,
             idle_sleep_ms: 1, // 1ms 空闲睡眠
+            spin_wait_us: 0,
             client_selection: ClientSelectionStrategy::default(),
             latency_monitor: LatencyMonitorConfig::default(),
             ack_timeout_ms: 3000,
@@ -85,6 +89,7 @@ impl ExecutionWorkerConfig {
         Self {
             batch_size: 64,
             idle_sleep_ms: 0,
+            spin_wait_us: 100,
             ack_timeout_ms: 2000,
             ..Default::default()
         }
@@ -383,11 +388,29 @@ impl ExecutionWorker {
                 );
             }
 
-            // 4. 空闲控制
+            // 4. 空闲控制（可选无锁 TTAS 自旋 + 竞态安全 Notify 注册）
             if !had_activity {
                 let intent_notify = self.queues.intent_notify();
+                let intent_wakeup_flag = self.queues.intent_wakeup_flag();
                 let applied_stream_notify = self.queues.applied_stream_notify();
                 let has_execution_stream = !self.execution_streams.is_empty();
+
+                if self.spin_wait_for_intent_or_control(&intent_wakeup_flag) {
+                    last_activity = Instant::now();
+                    continue;
+                }
+
+                let intent_notified = intent_notify.notified();
+                tokio::pin!(intent_notified);
+                intent_notified.as_mut().enable();
+                if intent_wakeup_flag.swap(false, std::sync::atomic::Ordering::AcqRel)
+                    || self.queues.has_pending_intents()
+                    || !self.control_rx.is_empty()
+                {
+                    last_activity = Instant::now();
+                    continue;
+                }
+
                 let maintenance_wait = Duration::from_millis(self.config.idle_sleep_ms.max(10));
                 tokio::select! {
                     biased;
@@ -404,10 +427,13 @@ impl ExecutionWorker {
                     _ = applied_stream_notify.notified() => {
                         last_activity = Instant::now();
                     }
-                    _ = intent_notify.notified() => {
+                    _ = &mut intent_notified => {
+                        intent_wakeup_flag.swap(false, std::sync::atomic::Ordering::AcqRel);
                         last_activity = Instant::now();
                     }
-                    _ = sleep(maintenance_wait) => {}
+                    _ = sleep(maintenance_wait) => {
+                        intent_wakeup_flag.swap(false, std::sync::atomic::Ordering::AcqRel);
+                    }
                 }
             }
 
@@ -423,6 +449,41 @@ impl ExecutionWorker {
                 );
                 last_activity = tick_start; // 重置避免频繁日志
             }
+        }
+    }
+
+    /// Race-free TTAS spin-wait for queued intents or control commands before parking.
+    /// Keeps the wakeup flag cache line in Shared state during reads to avoid MESI bounce.
+    fn spin_wait_for_intent_or_control(&self, wakeup_flag: &std::sync::atomic::AtomicBool) -> bool {
+        use std::sync::atomic::Ordering;
+
+        if wakeup_flag.load(Ordering::Acquire) && wakeup_flag.swap(false, Ordering::AcqRel) {
+            return true;
+        }
+        if self.queues.has_pending_intents() || !self.control_rx.is_empty() {
+            wakeup_flag.swap(false, Ordering::AcqRel);
+            return true;
+        }
+        let budget_us = self.config.spin_wait_us;
+        if budget_us == 0 {
+            return false;
+        }
+        let spin_start = hft_core::monotonic_micros();
+        let mut spins = 0u32;
+        loop {
+            if wakeup_flag.load(Ordering::Acquire) && wakeup_flag.swap(false, Ordering::AcqRel) {
+                return true;
+            }
+            if !self.control_rx.is_empty() {
+                return true;
+            }
+            spins = spins.wrapping_add(1);
+            if (spins & 63) == 0
+                && hft_core::monotonic_micros().saturating_sub(spin_start) >= budget_us
+            {
+                return false;
+            }
+            std::hint::spin_loop();
         }
     }
 
