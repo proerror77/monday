@@ -576,6 +576,16 @@ impl InstrumentPrecision {
         self.quantize_qty(dec, mode)
     }
 
+    /// Converts a pre-accumulated integer tick-lot product sum (`sum(ticks * lots)`) into an
+    /// exact normalized quote-currency `Decimal` in one shot without per-level `Decimal` math.
+    #[inline]
+    pub fn tick_lot_sum_to_decimal(&self, tick_lot_sum: i128) -> Option<Decimal> {
+        if tick_lot_sum == 0 {
+            return Some(Decimal::ZERO);
+        }
+        self.fast_product_to_decimal(tick_lot_sum)
+    }
+
     /// Computes exact quote-currency notional `price * qty` via `i128` tick-lot product.
     pub fn notional_decimal(
         &self,

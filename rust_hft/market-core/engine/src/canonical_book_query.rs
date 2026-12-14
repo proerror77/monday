@@ -7,10 +7,124 @@
 
 use crate::canonical_book::{BookLevels, CanonicalDepthBook};
 use crate::markouts_microprice::{MarkoutBbo, MarkoutTop16Book, MARKOUT_TOP_LEVELS};
-use crate::top_n_snapshot::normalize_decimal;
-use hft_core::{Price, Quantity, RoundingMode, Side};
+use crate::top_n_snapshot::{normalize_decimal, INLINE_BOOK_LEVELS};
+use hft_core::{LotQty, Price, Quantity, RoundingMode, Side, TickPrice, Timestamp};
 use ports::TopOfBook;
 use rust_decimal::Decimal;
+use smallvec::SmallVec;
+
+/// Zero-conversion integer BBO view directly from a tick-lot [`CanonicalDepthBook`].
+///
+/// Every metric (`spread_ticks`, `mid_ticks_x2`, `spread_bps_x100`, `obi_ppm`,
+/// `bid_notional_tick_lots`, `ask_notional_tick_lots`) executes purely in 64/128-bit integer
+/// arithmetic with zero `Decimal` or `f64` conversions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CanonicalBboTicks {
+    pub bid_ticks: TickPrice,
+    pub bid_lots: LotQty,
+    pub ask_ticks: TickPrice,
+    pub ask_lots: LotQty,
+    pub sequence: u64,
+    pub timestamp: Timestamp,
+    pub generation: u64,
+}
+
+impl CanonicalBboTicks {
+    #[inline]
+    pub const fn is_crossed(&self) -> bool {
+        TickPrice::is_crossed(self.bid_ticks, self.ask_ticks)
+    }
+
+    #[inline]
+    pub const fn spread_ticks(&self) -> Option<i64> {
+        TickPrice::spread_ticks(self.bid_ticks, self.ask_ticks)
+    }
+
+    #[inline]
+    pub const fn mid_ticks_floor(&self) -> TickPrice {
+        TickPrice::mid_floor(self.bid_ticks, self.ask_ticks)
+    }
+
+    /// Exact `2 * mid_ticks = bid_ticks + ask_ticks` without division truncation.
+    #[inline]
+    pub const fn mid_ticks_x2(&self) -> Option<i128> {
+        (self.bid_ticks.0 as i128).checked_add(self.ask_ticks.0 as i128)
+    }
+
+    /// Exact integer spread in hundredths of a basis point (`0.01 bps`, i.e. `1e-6`):
+    /// `floor((ask - bid) * 2_000_000 / (bid + ask))`.
+    #[inline]
+    pub const fn spread_bps_x100(&self) -> Option<i64> {
+        let mid_x2 = match self.mid_ticks_x2() {
+            Some(v) if v > 0 => v,
+            _ => return None,
+        };
+        let spread = (self.ask_ticks.0 as i128) - (self.bid_ticks.0 as i128);
+        let scaled = match spread.checked_mul(2_000_000) {
+            Some(v) => v,
+            None => return None,
+        };
+        let result = scaled / mid_x2;
+        if result < i64::MIN as i128 || result > i64::MAX as i128 {
+            return None;
+        }
+        Some(result as i64)
+    }
+
+    /// Exact top-of-book order imbalance in parts-per-million (`-1_000_000..=1_000_000`):
+    /// `(bid_lots - ask_lots) * 1_000_000 / (bid_lots + ask_lots)`.
+    #[inline]
+    pub const fn obi_ppm(&self) -> Option<i64> {
+        let total = match (self.bid_lots.0 as i128).checked_add(self.ask_lots.0 as i128) {
+            Some(v) if v > 0 => v,
+            _ => return None,
+        };
+        let diff = (self.bid_lots.0 as i128) - (self.ask_lots.0 as i128);
+        let scaled = match diff.checked_mul(1_000_000) {
+            Some(v) => v,
+            None => return None,
+        };
+        Some((scaled / total) as i64)
+    }
+
+    #[inline]
+    pub const fn bid_notional_tick_lots(&self) -> i128 {
+        self.bid_ticks.tick_lot_product_i128(self.bid_lots)
+    }
+
+    #[inline]
+    pub const fn ask_notional_tick_lots(&self) -> i128 {
+        self.ask_ticks.tick_lot_product_i128(self.ask_lots)
+    }
+}
+
+/// Stack-allocated Top-N integer `(TickPrice, LotQty)` levels read directly from a tick-lot
+/// [`CanonicalDepthBook`] without `i64 -> Decimal` conversion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanonicalTopNTicks {
+    pub bids: SmallVec<[(TickPrice, LotQty); INLINE_BOOK_LEVELS]>,
+    pub asks: SmallVec<[(TickPrice, LotQty); INLINE_BOOK_LEVELS]>,
+    pub sequence: u64,
+    pub timestamp: Timestamp,
+    pub generation: u64,
+}
+
+impl CanonicalTopNTicks {
+    #[inline]
+    pub fn bbo(&self) -> Option<CanonicalBboTicks> {
+        let &(bid_ticks, bid_lots) = self.bids.first()?;
+        let &(ask_ticks, ask_lots) = self.asks.first()?;
+        Some(CanonicalBboTicks {
+            bid_ticks,
+            bid_lots,
+            ask_ticks,
+            ask_lots,
+            sequence: self.sequence,
+            timestamp: self.timestamp,
+            generation: self.generation,
+        })
+    }
+}
 
 /// Point-in-time read-only view of full canonical L2 depth at a target limit price.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,42 +328,85 @@ impl CanonicalDepthBook {
                 precision,
                 bids,
                 asks,
-            } => match side {
-                Side::Buy => {
-                    for &(tp, lq) in bids.iter_best_to_worst() {
-                        if count >= max_levels {
+            } => {
+                // Fast path: accumulate `sum(ticks * lots)` in `i128` and convert once at the end
+                // instead of executing 3x 128-bit `Decimal` multiplications per depth level.
+                let mut acc_tick_lots: i128 = 0;
+                let mut overflowed = false;
+                let bound_tick = strict_bound.and_then(|bound| match side {
+                    Side::Buy => precision.quantize_price(bound.0, RoundingMode::Floor).ok(),
+                    Side::Sell => precision.quantize_price(bound.0, RoundingMode::Ceil).ok(),
+                });
+                let exact_bound_matches_tick = match (strict_bound, bound_tick) {
+                    (Some(bound), Some(bt)) => {
+                        precision.price_to_decimal(bt).is_ok_and(|d| d == bound.0)
+                    }
+                    _ => false,
+                };
+                let iter = match side {
+                    Side::Buy => bids.iter_best_to_worst(),
+                    Side::Sell => asks.iter_best_to_worst(),
+                };
+                for &(tp, lq) in iter {
+                    if count >= max_levels {
+                        break;
+                    }
+                    if let Some(bound) = strict_bound {
+                        let skip = match (bound_tick, exact_bound_matches_tick, side) {
+                            (Some(bt), true, Side::Buy) => tp >= bt,
+                            (Some(bt), true, Side::Sell) => tp <= bt,
+                            _ => match precision.price_to_decimal(tp) {
+                                Ok(p) => match side {
+                                    Side::Buy => p >= bound.0,
+                                    Side::Sell => p <= bound.0,
+                                },
+                                Err(_) => true,
+                            },
+                        };
+                        if skip {
+                            continue;
+                        }
+                    }
+                    let prod = tp.tick_lot_product_i128(lq);
+                    match acc_tick_lots.checked_add(prod) {
+                        Some(next) => acc_tick_lots = next,
+                        None => {
+                            overflowed = true;
                             break;
                         }
-                        let (Ok(p), Ok(q)) =
-                            (precision.price_to_decimal(tp), precision.qty_to_decimal(lq))
-                        else {
-                            continue;
-                        };
-                        if strict_bound.is_some_and(|bound| p >= bound.0) {
-                            continue;
-                        }
-                        total += p * q;
-                        count += 1;
+                    }
+                    count += 1;
+                }
+                if !overflowed {
+                    if let Some(exact) = precision.tick_lot_sum_to_decimal(acc_tick_lots) {
+                        return exact;
                     }
                 }
-                Side::Sell => {
-                    for &(tp, lq) in asks.iter_best_to_worst() {
-                        if count >= max_levels {
-                            break;
-                        }
-                        let (Ok(p), Ok(q)) =
-                            (precision.price_to_decimal(tp), precision.qty_to_decimal(lq))
-                        else {
-                            continue;
-                        };
-                        if strict_bound.is_some_and(|bound| p <= bound.0) {
-                            continue;
-                        }
-                        total += p * q;
-                        count += 1;
+                // Overflow fallback: exact per-level Decimal accumulation.
+                count = 0;
+                let fallback_iter = match side {
+                    Side::Buy => bids.iter_best_to_worst(),
+                    Side::Sell => asks.iter_best_to_worst(),
+                };
+                for &(tp, lq) in fallback_iter {
+                    if count >= max_levels {
+                        break;
                     }
+                    let (Ok(p), Ok(q)) =
+                        (precision.price_to_decimal(tp), precision.qty_to_decimal(lq))
+                    else {
+                        continue;
+                    };
+                    if strict_bound.is_some_and(|bound| match side {
+                        Side::Buy => p >= bound.0,
+                        Side::Sell => p <= bound.0,
+                    }) {
+                        continue;
+                    }
+                    total += p * q;
+                    count += 1;
                 }
-            },
+            }
             BookLevels::ExactDecimal { bids, asks } => match side {
                 Side::Buy => {
                     for &(p, q) in bids.iter_best_to_worst() {
@@ -430,6 +587,146 @@ impl CanonicalDepthBook {
 
         out
     }
+
+    /// O(1) direct integer BBO reader on tick-lot books (zero `i64 -> Decimal` conversion).
+    /// Returns `None` for synthetic, empty, or `ExactDecimal`-fallback books, or if an active
+    /// `quote_overlay` is off-grid for the registered `InstrumentPrecision`.
+    #[inline]
+    pub(crate) fn bbo_ticks(&self, quote_overlay: Option<&TopOfBook>) -> Option<CanonicalBboTicks> {
+        if self.is_synthetic {
+            return None;
+        }
+        let BookLevels::TickLot {
+            precision,
+            bids,
+            asks,
+        } = &self.levels
+        else {
+            return None;
+        };
+        let active_quote = quote_overlay.filter(|q| q.sequence >= self.sequence);
+        let (sequence, timestamp, (bid_ticks, bid_lots), (ask_ticks, ask_lots)) =
+            if let Some(quote) = active_quote {
+                let bid =
+                    if quote.bid.price.0 > Decimal::ZERO && quote.bid.quantity.0 > Decimal::ZERO {
+                        let bp = precision
+                            .quantize_price(quote.bid.price.0, RoundingMode::Exact)
+                            .ok()?;
+                        let bq = precision
+                            .quantize_qty(quote.bid.quantity.0, RoundingMode::Exact)
+                            .ok()?;
+                        (bp, bq)
+                    } else {
+                        bids.best()?
+                    };
+                let ask =
+                    if quote.ask.price.0 > Decimal::ZERO && quote.ask.quantity.0 > Decimal::ZERO {
+                        let ap = precision
+                            .quantize_price(quote.ask.price.0, RoundingMode::Exact)
+                            .ok()?;
+                        let aq = precision
+                            .quantize_qty(quote.ask.quantity.0, RoundingMode::Exact)
+                            .ok()?;
+                        (ap, aq)
+                    } else {
+                        asks.best()?
+                    };
+                (quote.sequence, quote.timestamp, bid, ask)
+            } else {
+                (self.sequence, self.timestamp, bids.best()?, asks.best()?)
+            };
+        Some(CanonicalBboTicks {
+            bid_ticks,
+            bid_lots,
+            ask_ticks,
+            ask_lots,
+            sequence,
+            timestamp,
+            generation: self.generation,
+        })
+    }
+
+    /// Direct stack-allocated Top-N integer `(TickPrice, LotQty)` levels on tick-lot books.
+    /// Returns `None` for synthetic or `ExactDecimal`-fallback books, or if an active
+    /// `quote_overlay` is off-grid for the registered `InstrumentPrecision`.
+    pub(crate) fn top_n_ticks(
+        &self,
+        max_levels: usize,
+        quote_overlay: Option<&TopOfBook>,
+    ) -> Option<CanonicalTopNTicks> {
+        if self.is_synthetic {
+            return None;
+        }
+        let BookLevels::TickLot {
+            precision,
+            bids,
+            asks,
+        } = &self.levels
+        else {
+            return None;
+        };
+        let active_quote = quote_overlay.filter(|q| q.sequence >= self.sequence);
+        let mut out_bids = SmallVec::with_capacity(max_levels.min(INLINE_BOOK_LEVELS));
+        let mut out_asks = SmallVec::with_capacity(max_levels.min(INLINE_BOOK_LEVELS));
+        let mut bid_upper_bound: Option<TickPrice> = None;
+        let mut ask_lower_bound: Option<TickPrice> = None;
+        let (sequence, timestamp) = if let Some(quote) = active_quote {
+            if max_levels > 0
+                && quote.bid.price.0 > Decimal::ZERO
+                && quote.bid.quantity.0 > Decimal::ZERO
+            {
+                let bp = precision
+                    .quantize_price(quote.bid.price.0, RoundingMode::Exact)
+                    .ok()?;
+                let bq = precision
+                    .quantize_qty(quote.bid.quantity.0, RoundingMode::Exact)
+                    .ok()?;
+                out_bids.push((bp, bq));
+                bid_upper_bound = Some(bp);
+            }
+            if max_levels > 0
+                && quote.ask.price.0 > Decimal::ZERO
+                && quote.ask.quantity.0 > Decimal::ZERO
+            {
+                let ap = precision
+                    .quantize_price(quote.ask.price.0, RoundingMode::Exact)
+                    .ok()?;
+                let aq = precision
+                    .quantize_qty(quote.ask.quantity.0, RoundingMode::Exact)
+                    .ok()?;
+                out_asks.push((ap, aq));
+                ask_lower_bound = Some(ap);
+            }
+            (quote.sequence, quote.timestamp)
+        } else {
+            (self.sequence, self.timestamp)
+        };
+        for &(tp, lq) in bids.iter_best_to_worst() {
+            if out_bids.len() >= max_levels {
+                break;
+            }
+            if bid_upper_bound.is_some_and(|bound| tp >= bound) {
+                continue;
+            }
+            out_bids.push((tp, lq));
+        }
+        for &(tp, lq) in asks.iter_best_to_worst() {
+            if out_asks.len() >= max_levels {
+                break;
+            }
+            if ask_lower_bound.is_some_and(|bound| tp <= bound) {
+                continue;
+            }
+            out_asks.push((tp, lq));
+        }
+        Some(CanonicalTopNTicks {
+            bids: out_bids,
+            asks: out_asks,
+            sequence,
+            timestamp,
+            generation: self.generation,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -564,5 +861,89 @@ mod tests {
                 .probe_l2_depth(Side::Buy, Price(dec("100")), None)
                 .is_synthetic
         );
+    }
+
+    #[test]
+    fn direct_tick_lot_bbo_and_top_n_views_match_exact_decimal_with_zero_conversions() {
+        let prec = InstrumentPrecision::new(
+            DecimalStep::from_str_exact("0.01").unwrap(),
+            DecimalStep::from_str_exact("0.1").unwrap(),
+            LotQty::from_lots(1),
+            None,
+            Decimal::ZERO,
+            None,
+        )
+        .unwrap();
+        let s = snap(
+            &[("100.00", "12.0"), ("99.90", "25.0"), ("98.00", "40.0")],
+            &[("100.10", "4.0"), ("101.00", "30.0")],
+            10,
+            false,
+        );
+        let tick_book = CanonicalDepthBook::from_snapshot(&s, 7, Some(&prec));
+        let dec_book = CanonicalDepthBook::from_snapshot(&s, 7, None);
+
+        // ExactDecimal fallback returns None for direct integer tick views.
+        assert!(dec_book.bbo_ticks(None).is_none());
+        assert!(dec_book.top_n_ticks(5, None).is_none());
+
+        let bbo = tick_book.bbo_ticks(None).expect("tick-lot bbo");
+        assert!(!bbo.is_crossed());
+        assert_eq!(bbo.bid_ticks, TickPrice::from_ticks(10_000));
+        assert_eq!(bbo.bid_lots, LotQty::from_lots(120));
+        assert_eq!(bbo.ask_ticks, TickPrice::from_ticks(10_010));
+        assert_eq!(bbo.ask_lots, LotQty::from_lots(40));
+        assert_eq!(bbo.spread_ticks(), Some(10));
+        assert_eq!(bbo.mid_ticks_x2(), Some(20_010));
+        assert_eq!(bbo.mid_ticks_floor(), TickPrice::from_ticks(10_005));
+        // (100.10 - 100.00) / 100.05 * 10_000 = 9.995002... bps -> 999 in 0.01-bps units.
+        assert_eq!(bbo.spread_bps_x100(), Some(999));
+        // (120 - 40) / (120 + 40) = +0.5 -> +500_000 ppm.
+        assert_eq!(bbo.obi_ppm(), Some(500_000));
+        assert_eq!(bbo.bid_notional_tick_lots(), 1_200_000);
+        assert_eq!(bbo.ask_notional_tick_lots(), 400_400);
+
+        let top = tick_book.top_n_ticks(2, None).expect("top 2 ticks");
+        assert_eq!(top.bids.len(), 2);
+        assert_eq!(top.asks.len(), 2);
+        assert_eq!(top.bbo(), Some(bbo));
+        assert_eq!(
+            top.bids[1],
+            (TickPrice::from_ticks(9_990), LotQty::from_lots(250))
+        );
+
+        // Newer quote overlay overrides BBO and filters levels >= bid / <= ask.
+        let quote = TopOfBook {
+            symbol: Symbol::new("SOLUSDT"),
+            timestamp: 1_200,
+            bid: BookLevel {
+                price: Price(dec("99.95")),
+                quantity: Quantity(dec("5.0")),
+            },
+            ask: BookLevel {
+                price: Price(dec("100.05")),
+                quantity: Quantity(dec("5.0")),
+            },
+            sequence: 11,
+            source_venue: Some(VenueId::BYBIT_LINEAR),
+            timestamps: Default::default(),
+        };
+        let overlaid_bbo = tick_book.bbo_ticks(Some(&quote)).expect("overlaid bbo");
+        assert_eq!(overlaid_bbo.bid_ticks, TickPrice::from_ticks(9_995));
+        assert_eq!(overlaid_bbo.ask_ticks, TickPrice::from_ticks(10_005));
+        assert_eq!(overlaid_bbo.obi_ppm(), Some(0));
+        let overlaid_top = tick_book
+            .top_n_ticks(3, Some(&quote))
+            .expect("overlaid top");
+        assert_eq!(overlaid_top.bids[0].0, TickPrice::from_ticks(9_995));
+        assert_eq!(overlaid_top.bids[1].0, TickPrice::from_ticks(9_990));
+        assert_eq!(overlaid_top.bids[2].0, TickPrice::from_ticks(9_800));
+
+        // Integer-accumulated `top_n_side_notional_usd` must match ExactDecimal bit-for-bit.
+        for side in [Side::Buy, Side::Sell] {
+            let p_tick = tick_book.probe_l2_depth(side, Price(dec("100.00")), Some(&quote));
+            let p_dec = dec_book.probe_l2_depth(side, Price(dec("100.00")), Some(&quote));
+            assert_eq!(p_tick.same_side_top10_usd, p_dec.same_side_top10_usd);
+        }
     }
 }

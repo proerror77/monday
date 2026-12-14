@@ -63,7 +63,7 @@ pub use account_ledger::{
     LedgerView, RejectionOrigin,
 };
 pub use adapter_bridge::{AdapterBridge, AdapterBridgeConfig};
-pub use canonical_book_query::CanonicalL2Probe;
+pub use canonical_book_query::{CanonicalBboTicks, CanonicalL2Probe, CanonicalTopNTicks};
 pub use dataflow::{BackpressurePolicy, BackpressureStatus, FlipPolicy};
 pub use engine_replay::DeterministicPacketOutput;
 pub use execution_control::{ExecutionControlHandle, RuntimeReconciliationReport};
