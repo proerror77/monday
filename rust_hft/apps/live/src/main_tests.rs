@@ -3,8 +3,12 @@ use super::*;
 use hft_live::deployment_envelope::resolve_initial_trading_mode;
 use runtime::SystemBuilder;
 
+// Both config readers must see a consistent catalog environment and working directory.
+static STARTUP_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn unsigned_startup_allows_empty_operator_control_but_never_a_strategy() {
+    let _lock = STARTUP_ENV.lock().unwrap();
     let manifest_dir =
         std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR set by cargo test");
     let path = std::path::Path::new(&manifest_dir).join("../../config/prod/system.yaml");
@@ -249,28 +253,63 @@ fn initial_trading_mode_defaults_normal_for_paper_shadow_and_paused_for_live() {
     );
 }
 
-// Use a child test process so parallel tests never share catalog environment or cwd.
-#[test]
-fn standard_startup_catalog_precision() {
-    const CASE: &str = "HFT_TEST_STARTUP_CATALOG_CASE";
-    if let Ok(case) = std::env::var(CASE) {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(check_startup_catalog(&case));
-        return;
-    }
+struct StartupEnv {
+    cwd: std::path::PathBuf,
+    catalog: Option<std::ffi::OsString>,
+    strict: Option<std::ffi::OsString>,
+}
 
+impl Drop for StartupEnv {
+    fn drop(&mut self) {
+        for (key, value) in [
+            ("HFT_INSTRUMENT_CATALOG", &self.catalog),
+            ("HFT_CONFIG_STRICT", &self.strict),
+        ] {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+        std::env::set_current_dir(&self.cwd).unwrap();
+    }
+}
+
+fn prepare_catalog_startup(dir: &std::path::Path, catalog: Option<&str>) -> SystemBuilder {
+    let _lock = STARTUP_ENV.lock().unwrap();
+    let _restore = StartupEnv {
+        cwd: std::env::current_dir().unwrap(),
+        catalog: std::env::var_os("HFT_INSTRUMENT_CATALOG"),
+        strict: std::env::var_os("HFT_CONFIG_STRICT"),
+    };
+    std::env::set_current_dir(dir).unwrap();
+    std::env::remove_var("HFT_CONFIG_STRICT");
+    match catalog {
+        Some(path) => std::env::set_var("HFT_INSTRUMENT_CATALOG", path),
+        None => std::env::remove_var("HFT_INSTRUMENT_CATALOG"),
+    }
+    let args = Args::parse_from(["hft-live", "--config", "system.yaml"]);
+    let (builder, activation) = prepare_startup(&args).unwrap().unwrap();
+    assert!(activation.is_none());
+    builder
+}
+
+#[tokio::test]
+async fn standard_startup_catalog_precision() {
     let dir = tempfile::tempdir().unwrap();
-    let catalog = dir.path().join("instruments.yaml");
     std::fs::create_dir(dir.path().join("config")).unwrap();
     let config = dir.path().join("system.yaml");
     std::fs::write(&config, include_str!("../../../config/prod/system.yaml")).unwrap();
-    for case in ["mismatch", "matching", "unset", "empty"] {
-        let tick = if case == "matching" { "0.1" } else { "0.2" };
+    const CATALOG: &str = "instruments.yaml";
+    // The implicit file may resolve symbols but must not enforce its mismatched precision.
+    for (catalog, tick, lot, mismatch) in [
+        (Some(CATALOG), "0.2", "0.001", Some("tick_size")),
+        (Some(CATALOG), "0.1", "0.002", Some("lot_size")),
+        (Some(CATALOG), "0.1", "0.001", None),
+        (None, "0.2", "0.001", None),
+        (Some(""), "0.2", "0.001", None),
+    ] {
         std::fs::write(
-            &catalog,
+            dir.path().join(CATALOG),
             format!(
                 r#"
 venues: []
@@ -280,44 +319,24 @@ instruments:
     base: BTC
     quote: USDT
     tick_size: "{tick}"
-    lot_size: "0.001"
+    lot_size: "{lot}"
 "#
             ),
         )
         .unwrap();
-        // Unset still uses the default file for symbol resolution only.
-        std::fs::copy(&catalog, dir.path().join("config/instruments.yaml")).unwrap();
-        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
-        cmd.current_dir(dir.path())
-            .args([
-                "--exact",
-                "tests::standard_startup_catalog_precision",
-                "--nocapture",
-            ])
-            .env(CASE, case)
-            .env_remove("HFT_CONFIG_STRICT")
-            .env_remove("HFT_INSTRUMENT_CATALOG");
-        match case {
-            "unset" => {}
-            "empty" => {
-                cmd.env("HFT_INSTRUMENT_CATALOG", "");
-            }
-            _ => {
-                cmd.env("HFT_INSTRUMENT_CATALOG", &catalog);
-            }
+        if catalog != Some(CATALOG) {
+            std::fs::copy(
+                dir.path().join(CATALOG),
+                dir.path().join("config/instruments.yaml"),
+            )
+            .unwrap();
         }
-        let output = cmd.output().unwrap();
-        assert!(
-            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-            "{case}: {output:?}"
-        );
+        let builder = prepare_catalog_startup(dir.path(), catalog);
+        check_startup_catalog(builder, mismatch).await;
     }
 }
 
-async fn check_startup_catalog(case: &str) {
-    let args = Args::parse_from(["hft-live", "--config", "system.yaml"]);
-    let (builder, activation) = prepare_startup(&args).unwrap().unwrap();
-    assert!(activation.is_none());
+async fn check_startup_catalog(builder: SystemBuilder, mismatch: Option<&str>) {
     // Supply configured precision without opening network adapters.
     let expected = runtime::BundlePrecisionExpectation {
         venue: hft_core::VenueId::BYBIT_LINEAR,
@@ -331,14 +350,14 @@ async fn check_startup_catalog(case: &str) {
         .with_bundle_precision_expectations(vec![expected])
         .build();
     let result = system.start().await;
-    if case == "mismatch" {
+    if let Some(field) = mismatch {
         let error = result
             .expect_err("mismatched catalog must stop startup")
             .to_string();
         assert!(
             error.contains("startup precision mismatch")
-                && error.contains("instrument_catalog tick_size")
-                && error.contains("runtime_bundle tick_size"),
+                && error.contains(&format!("instrument_catalog {field}"))
+                && error.contains(&format!("runtime_bundle {field}")),
             "{error}"
         );
         assert!(system.startup_metadata_report().is_none());
