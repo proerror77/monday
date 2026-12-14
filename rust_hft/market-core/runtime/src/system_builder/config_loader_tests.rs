@@ -13,18 +13,23 @@ fn init_test_tracing() {
 
 struct EnvGuard {
     key: &'static str,
+    previous: Option<std::ffi::OsString>,
 }
 
 impl EnvGuard {
     fn set(key: &'static str, value: &str) -> Self {
+        let previous = std::env::var_os(key);
         std::env::set_var(key, value);
-        Self { key }
+        Self { key, previous }
     }
 }
 
 impl Drop for EnvGuard {
     fn drop(&mut self) {
-        std::env::remove_var(self.key);
+        match &self.previous {
+            Some(value) => std::env::set_var(self.key, value),
+            None => std::env::remove_var(self.key),
+        }
     }
 }
 
@@ -65,6 +70,62 @@ risk:
         load_config_from_str(legacy_templates).is_err(),
         "legacy strategy template blocks must be rejected"
     );
+}
+
+#[test]
+#[serial]
+fn explicit_catalog_errors_stop_config_loading() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("catalog.yaml");
+    let _guard = EnvGuard::set("HFT_INSTRUMENT_CATALOG", path.to_str().unwrap());
+    let load = || {
+        SystemConfig::from_yaml_with_catalog(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../config/prod/system.yaml"
+        ))
+    };
+    let error = load().err().expect("missing catalog").to_string();
+    assert!(
+        error.contains("catalog.yaml") && error.contains("read"),
+        "{error}"
+    );
+
+    for (tick, lot) in [(0, 1), (1, -1)] {
+        fs::write(
+            &path,
+            format!(
+                r#"
+venues: []
+instruments:
+  - symbol: BTCUSDT
+    venue: BYBIT_LINEAR
+    base: BTC
+    quote: USDT
+    tick_size: {tick}
+    lot_size: {lot}
+"#
+            ),
+        )
+        .unwrap();
+        let error = load().err().expect("invalid catalog").to_string();
+        assert!(
+            error.contains("catalog.yaml") && error.contains("must be positive"),
+            "{error}"
+        );
+    }
+    fs::write(&path, r#"{"instruments": ["#).unwrap();
+    let error = load().err().expect("malformed catalog").to_string();
+    assert!(
+        error.contains("catalog.yaml") && error.contains("parse"),
+        "{error}"
+    );
+
+    std::env::remove_var("HFT_INSTRUMENT_CATALOG");
+    assert!(load().unwrap().1.is_none());
+    for blank in ["", "  "] {
+        let _blank = EnvGuard::set("HFT_INSTRUMENT_CATALOG", blank);
+        assert!(load().unwrap().1.is_none());
+    }
 }
 
 #[test]

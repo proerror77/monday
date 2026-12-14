@@ -25,6 +25,16 @@ use super::{
 enum LoaderError {
     #[error("配置驗證失敗: {0:?}")]
     Validation(Vec<String>),
+    #[error("failed to read instrument catalog {path:?}: {source}")]
+    ReadCatalog {
+        path: std::path::PathBuf,
+        source: std::io::Error,
+    },
+    #[error("failed to parse instrument catalog {path:?}: {source}")]
+    ParseCatalog {
+        path: std::path::PathBuf,
+        source: serde_yaml::Error,
+    },
 }
 
 struct ValidationContext {
@@ -164,8 +174,8 @@ fn parse_config(
     reject_unsupported_shared_venue_ids(&shared_cfg)?;
     let overlay: RuntimeV2Overlay = serde_yaml::from_str(&expanded_content)?;
 
-    let catalog_path = std::env::var("HFT_INSTRUMENT_CATALOG").ok();
-    let catalog = load_instrument_catalog(catalog_path.as_deref());
+    let catalog_path = std::env::var_os("HFT_INSTRUMENT_CATALOG");
+    let catalog = load_instrument_catalog(catalog_path.as_deref())?;
     let (mut cfg, validation) = convert_shared_config(shared_cfg, overlay, catalog.as_ref())
         .map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) })?;
     normalize_execution_modes(&mut cfg);
@@ -175,8 +185,7 @@ fn parse_config(
         .finalize()
         .map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) })?;
     // The implicit default file remains a source of symbol and venue defaults only.
-    let explicit = catalog_path.is_some_and(|path| !path.is_empty());
-    Ok((cfg, catalog.filter(|_| explicit)))
+    Ok((cfg, catalog.filter(|_| catalog_path.is_some())))
 }
 
 fn reject_unsupported_shared_venue_ids(shared_cfg: &SharedSystemConfig) -> Result<(), LoaderError> {

@@ -1,12 +1,12 @@
 //! Resolve instrument and venue metadata for v2 configuration.
-use super::{RuntimeVenueOverlay, ValidationContext, VenueConfig, VenueType};
+use super::{LoaderError, RuntimeVenueOverlay, ValidationContext, VenueConfig, VenueType};
 use crate::system_builder::VenueCapabilities;
 use hft_core::VenueId;
 use serde::Deserialize;
 use shared_config as shared;
 use shared_instrument::{InstrumentCatalog, InstrumentCatalogConfig, VenueMeta};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tracing::{info, warn};
 
 pub(super) fn convert_venue_config(
@@ -181,24 +181,35 @@ fn map_venue_type(venue_id: VenueId) -> VenueType {
     }
 }
 
-pub(super) fn load_instrument_catalog(path: Option<&str>) -> Option<InstrumentCatalog> {
-    let path = PathBuf::from(path.unwrap_or("config/instruments.yaml"));
-
-    let content = match std::fs::read_to_string(&path) {
-        Ok(content) => content,
-        Err(err) => {
-            warn!("無法讀取 instrument catalog {:?}: {}", path, err);
-            return None;
+pub(super) fn load_instrument_catalog(
+    explicit_path: Option<&std::ffi::OsStr>,
+) -> Result<Option<InstrumentCatalog>, LoaderError> {
+    if let Some(path) = explicit_path {
+        if path.to_str().is_some_and(|value| value.trim().is_empty()) {
+            return Ok(None);
         }
-    };
-
-    match serde_yaml::from_str::<InstrumentCatalogConfig>(&content) {
-        Ok(cfg) => Some(InstrumentCatalog::new(cfg)),
-        Err(err) => {
-            warn!("instrument catalog 解析失敗 {:?}: {}", path, err);
-            None
-        }
+        return read_instrument_catalog(Path::new(path)).map(Some);
     }
+
+    Ok(
+        read_instrument_catalog(Path::new("config/instruments.yaml"))
+            .inspect_err(|err| warn!("{err}"))
+            .ok(),
+    )
+}
+
+fn read_instrument_catalog(path: &Path) -> Result<InstrumentCatalog, LoaderError> {
+    let content = std::fs::read_to_string(path).map_err(|source| LoaderError::ReadCatalog {
+        path: path.to_owned(),
+        source,
+    })?;
+    let config = serde_yaml::from_str::<InstrumentCatalogConfig>(&content).map_err(|source| {
+        LoaderError::ParseCatalog {
+            path: path.to_owned(),
+            source,
+        }
+    })?;
+    Ok(InstrumentCatalog::new(config))
 }
 
 pub(super) fn load_venue_catalog() -> Option<HashMap<VenueId, VenueMeta>> {

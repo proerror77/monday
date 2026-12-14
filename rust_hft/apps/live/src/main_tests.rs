@@ -274,7 +274,10 @@ impl Drop for StartupEnv {
     }
 }
 
-fn prepare_catalog_startup(dir: &std::path::Path, catalog: Option<&str>) -> SystemBuilder {
+fn prepare_catalog_startup(
+    dir: &std::path::Path,
+    catalog: Option<&str>,
+) -> anyhow::Result<SystemBuilder> {
     let _lock = STARTUP_ENV.lock().unwrap();
     let _restore = StartupEnv {
         cwd: std::env::current_dir().unwrap(),
@@ -288,9 +291,57 @@ fn prepare_catalog_startup(dir: &std::path::Path, catalog: Option<&str>) -> Syst
         None => std::env::remove_var("HFT_INSTRUMENT_CATALOG"),
     }
     let args = Args::parse_from(["hft-live", "--config", "system.yaml"]);
-    let (builder, activation) = prepare_startup(&args).unwrap().unwrap();
+    let (builder, activation) = prepare_startup(&args)?.unwrap();
     assert!(activation.is_none());
-    builder
+    Ok(builder)
+}
+
+fn write_startup_catalog(path: &std::path::Path, tick: &str, lot: &str) {
+    std::fs::write(
+        path,
+        format!(
+            r#"
+venues: []
+instruments:
+  - symbol: BTCUSDT
+    venue: BYBIT_LINEAR
+    base: BTC
+    quote: USDT
+    tick_size: "{tick}"
+    lot_size: "{lot}"
+"#
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn explicit_catalog_errors_stop_standard_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("system.yaml"),
+        include_str!("../../../config/prod/system.yaml"),
+    )
+    .unwrap();
+    let failure = || {
+        prepare_catalog_startup(dir.path(), Some("catalog.yaml"))
+            .err()
+            .expect("explicit catalog must stop startup")
+            .to_string()
+    };
+    let error = failure();
+    assert!(
+        error.contains("catalog.yaml") && error.contains("read"),
+        "{error}"
+    );
+    for (tick, lot) in [("0", "0.001"), ("0.1", "-0.001")] {
+        write_startup_catalog(&dir.path().join("catalog.yaml"), tick, lot);
+        let error = failure();
+        assert!(
+            error.contains("catalog.yaml") && error.contains("must be positive"),
+            "{error}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -307,23 +358,9 @@ async fn standard_startup_catalog_precision() {
         (Some(CATALOG), "0.1", "0.001", None),
         (None, "0.2", "0.001", None),
         (Some(""), "0.2", "0.001", None),
+        (Some("   "), "0.2", "0.001", None),
     ] {
-        std::fs::write(
-            dir.path().join(CATALOG),
-            format!(
-                r#"
-venues: []
-instruments:
-  - symbol: BTCUSDT
-    venue: BYBIT_LINEAR
-    base: BTC
-    quote: USDT
-    tick_size: "{tick}"
-    lot_size: "{lot}"
-"#
-            ),
-        )
-        .unwrap();
+        write_startup_catalog(&dir.path().join(CATALOG), tick, lot);
         if catalog != Some(CATALOG) {
             std::fs::copy(
                 dir.path().join(CATALOG),
@@ -331,7 +368,7 @@ instruments:
             )
             .unwrap();
         }
-        let builder = prepare_catalog_startup(dir.path(), catalog);
+        let builder = prepare_catalog_startup(dir.path(), catalog).unwrap();
         check_startup_catalog(builder, mismatch).await;
     }
 }
