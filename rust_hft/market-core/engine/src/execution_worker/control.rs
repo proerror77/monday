@@ -1,7 +1,7 @@
 use super::reconcile::WorkerReconcileSnapshot;
 use super::types::{ClientSelectionStrategy, TrackedOrder};
 use super::ExecutionWorker;
-use hft_core::{now_micros, AccountId, OrderId, Price, Quantity, Symbol, VenueId};
+use hft_core::{now_micros, AccountId, HftResult, OrderId, Price, Quantity, Symbol, VenueId};
 use ports::{classify_cancel_reject, CancelRejectKind, ExecutionEvent, VenueExecutionCapabilities};
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
@@ -9,7 +9,89 @@ use tokio::sync::oneshot;
 use tokio::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
+struct PendingCancelDispatch {
+    target: CancelTarget,
+    client_idx: usize,
+    client_order_id: Option<String>,
+}
+
 impl ExecutionWorker {
+    async fn record_ack_timeout_cancel_outcome(
+        &mut self,
+        order_id: &OrderId,
+        symbol: &Symbol,
+        outcome: HftResult<()>,
+    ) {
+        if let Err(e) = outcome {
+            self.in_flight_cancels.remove(order_id);
+            tracing::warn!("Ack timeout cancel failed: {} - {}", order_id.0, e);
+            let kind = classify_cancel_reject(&e);
+            let client_order_id = self.order_to_client_order_id.get(order_id).cloned();
+            self.queues
+                .send_event_reliable(ExecutionEvent::CancelRejected {
+                    order_id: order_id.clone(),
+                    client_order_id,
+                    reason: e.to_string(),
+                    kind,
+                    timestamp: now_micros(),
+                })
+                .await;
+            self.stats.events_sent += 1;
+            if let Some(pending) = self.pending_acks.get_mut(order_id) {
+                pending.submitted_at = Instant::now();
+                pending.cancel_sent = false;
+            }
+        } else {
+            tracing::info!(
+                "Ack timeout: cancel sent for {} ({})",
+                order_id.0,
+                symbol.as_str()
+            );
+        }
+    }
+
+    async fn record_cancel_dispatch_outcome(
+        &mut self,
+        pending: PendingCancelDispatch,
+        outcome: HftResult<()>,
+        report: &mut CancelDispatchReport,
+    ) {
+        match outcome {
+            Ok(()) => {
+                debug!(
+                    "取消訂單已提交: {} (client={})",
+                    pending.target.order_id.0, pending.client_idx
+                );
+                report.submitted.push(pending.target.order_id);
+            }
+            Err(error) => {
+                self.in_flight_cancels.remove(&pending.target.order_id);
+                let outcome_unknown = Self::submission_outcome_may_be_unknown(&error);
+                if outcome_unknown {
+                    self.accepting_intents = false;
+                    self.emergency_latched = true;
+                }
+                let kind = classify_cancel_reject(&error);
+                let reason = error.to_string();
+                self.queues
+                    .send_event_reliable(ExecutionEvent::CancelRejected {
+                        order_id: pending.target.order_id.clone(),
+                        client_order_id: pending.client_order_id,
+                        reason: reason.clone(),
+                        kind,
+                        timestamp: now_micros(),
+                    })
+                    .await;
+                self.stats.events_sent += 1;
+                report.failures.push(CancelFailure {
+                    order_id: pending.target.order_id,
+                    reason,
+                    outcome_unknown,
+                });
+            }
+        }
+    }
+
     /// 檢查等待 Ack 的訂單是否超時，嘗試取消（同步改為 async 直接等待撤單）
     pub(super) async fn check_ack_timeouts(&mut self) -> usize {
         if self.pending_acks.is_empty() || self.config.ack_timeout_ms == 0 {
@@ -30,6 +112,8 @@ impl ExecutionWorker {
             self.emergency_latched = true;
         }
 
+        let mut concurrent_batch: Vec<(OrderId, Symbol, usize)> = Vec::new();
+        let mut serial_batch: Vec<(OrderId, Symbol, usize)> = Vec::new();
         for (order_id, symbol) in &timed_out {
             if !self.in_flight_cancels.insert(order_id.clone()) {
                 continue;
@@ -38,34 +122,37 @@ impl ExecutionWorker {
                 Some(i) => i,
                 None => self.select_client_by_symbol(symbol),
             };
-            if let Some(client) = self.execution_clients.get_mut(client_idx) {
-                let oid = order_id.clone();
-                let sym = symbol.clone();
-                if let Err(e) = client.cancel_order(&oid).await {
-                    self.in_flight_cancels.remove(&oid);
-                    tracing::warn!("Ack timeout cancel failed: {} - {}", oid.0, e);
-                    let kind = classify_cancel_reject(&e);
-                    let client_order_id = self.order_to_client_order_id.get(&oid).cloned();
-                    self.queues
-                        .send_event_reliable(ExecutionEvent::CancelRejected {
-                            order_id: oid.clone(),
-                            client_order_id,
-                            reason: e.to_string(),
-                            kind,
-                            timestamp: now_micros(),
-                        })
-                        .await;
-                    self.stats.events_sent += 1;
-                    if let Some(pending) = self.pending_acks.get_mut(order_id) {
-                        pending.submitted_at = Instant::now();
-                        pending.cancel_sent = false;
-                    }
-                } else {
-                    tracing::info!("Ack timeout: cancel sent for {} ({})", oid.0, sym.as_str());
-                }
-            } else {
+            let Some(client) = self.execution_clients.get(client_idx) else {
                 self.in_flight_cancels.remove(order_id);
+                continue;
+            };
+            if client.supports_concurrent_dispatch() {
+                concurrent_batch.push((order_id.clone(), symbol.clone(), client_idx));
+            } else {
+                serial_batch.push((order_id.clone(), symbol.clone(), client_idx));
             }
+        }
+
+        if concurrent_batch.len() >= 2 {
+            let clients = &self.execution_clients;
+            let outcomes = futures::future::join_all(concurrent_batch.iter().map(
+                |(order_id, _, client_idx)| clients[*client_idx].cancel_order_concurrent(order_id),
+            ))
+            .await;
+            for ((order_id, symbol, _), outcome) in concurrent_batch.into_iter().zip(outcomes) {
+                self.record_ack_timeout_cancel_outcome(&order_id, &symbol, outcome)
+                    .await;
+            }
+        } else {
+            serial_batch.extend(concurrent_batch);
+        }
+
+        for (order_id, symbol, client_idx) in serial_batch {
+            let outcome = self.execution_clients[client_idx]
+                .cancel_order(&order_id)
+                .await;
+            self.record_ack_timeout_cancel_outcome(&order_id, &symbol, outcome)
+                .await;
         }
         timed_out.len()
     }
@@ -326,6 +413,9 @@ impl ExecutionWorker {
         };
         info!("控制指令: 取消 {} 個訂單", report.requested);
 
+        let mut concurrent_batch: Vec<PendingCancelDispatch> = Vec::new();
+        let mut serial_batch: Vec<PendingCancelDispatch> = Vec::new();
+
         for target in filtered {
             let client_order_id = self.order_to_client_order_id.get(&target.order_id).cloned();
             let client_idx = match self.select_client_for_cancel(&target) {
@@ -349,7 +439,7 @@ impl ExecutionWorker {
                     continue;
                 }
             };
-            let Some(client) = self.execution_clients.get_mut(client_idx) else {
+            let Some(client) = self.execution_clients.get(client_idx) else {
                 let reason = format!("execution client index {client_idx} is unavailable");
                 self.queues
                     .send_event_reliable(ExecutionEvent::CancelRejected {
@@ -370,40 +460,38 @@ impl ExecutionWorker {
             };
 
             self.in_flight_cancels.insert(target.order_id.clone());
-            match client.cancel_order(&target.order_id).await {
-                Ok(()) => {
-                    debug!(
-                        "取消訂單已提交: {} (client={})",
-                        target.order_id.0, client_idx
-                    );
-                    report.submitted.push(target.order_id);
-                }
-                Err(error) => {
-                    self.in_flight_cancels.remove(&target.order_id);
-                    let outcome_unknown = Self::submission_outcome_may_be_unknown(&error);
-                    if outcome_unknown {
-                        self.accepting_intents = false;
-                        self.emergency_latched = true;
-                    }
-                    let kind = classify_cancel_reject(&error);
-                    let reason = error.to_string();
-                    self.queues
-                        .send_event_reliable(ExecutionEvent::CancelRejected {
-                            order_id: target.order_id.clone(),
-                            client_order_id,
-                            reason: reason.clone(),
-                            kind,
-                            timestamp: now_micros(),
-                        })
-                        .await;
-                    self.stats.events_sent += 1;
-                    report.failures.push(CancelFailure {
-                        order_id: target.order_id,
-                        reason,
-                        outcome_unknown,
-                    });
-                }
+            let pending = PendingCancelDispatch {
+                target,
+                client_idx,
+                client_order_id,
+            };
+            if client.supports_concurrent_dispatch() {
+                concurrent_batch.push(pending);
+            } else {
+                serial_batch.push(pending);
             }
+        }
+
+        if concurrent_batch.len() >= 2 {
+            let clients = &self.execution_clients;
+            let outcomes = futures::future::join_all(concurrent_batch.iter().map(|pending| {
+                clients[pending.client_idx].cancel_order_concurrent(&pending.target.order_id)
+            }))
+            .await;
+            for (pending, outcome) in concurrent_batch.into_iter().zip(outcomes) {
+                self.record_cancel_dispatch_outcome(pending, outcome, &mut report)
+                    .await;
+            }
+        } else {
+            serial_batch.extend(concurrent_batch);
+        }
+
+        for pending in serial_batch {
+            let outcome = self.execution_clients[pending.client_idx]
+                .cancel_order(&pending.target.order_id)
+                .await;
+            self.record_cancel_dispatch_outcome(pending, outcome, &mut report)
+                .await;
         }
 
         report

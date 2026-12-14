@@ -127,6 +127,26 @@ pub trait ExecutionClient: Send + Sync {
         )
     }
 
+    /// Declares whether this adapter safely supports concurrent `&self` order placement and
+    /// cancellation over a pipelined transport (for example, a multiplexed WebSocket order
+    /// channel with request-ID correlation). Adapters that return `true` MUST override
+    /// `place_order_envelope_traced_concurrent` and `cancel_order_concurrent` without racing
+    /// on shared submission timing or mutable connection state.
+    fn supports_concurrent_dispatch(&self) -> bool {
+        false
+    }
+
+    /// Concurrent `&self` traced order placement for adapters with
+    /// `supports_concurrent_dispatch() == true`.
+    async fn place_order_envelope_traced_concurrent(
+        &self,
+        _envelope: &OrderIntentEnvelope,
+    ) -> ExecutionSubmissionAttempt {
+        ExecutionSubmissionAttempt::without_transport_timing(Err(HftError::SubmissionNotAttempted(
+            "execution client does not support concurrent order placement".to_string(),
+        )))
+    }
+
     /// 帶 VenueSpec 校驗的下單
     async fn place_order_with_spec(
         &mut self,
@@ -139,6 +159,13 @@ pub trait ExecutionClient: Send + Sync {
 
     /// 撤單
     async fn cancel_order(&mut self, order_id: &OrderId) -> HftResult<()>;
+
+    /// Concurrent `&self` cancellation for adapters with `supports_concurrent_dispatch() == true`.
+    async fn cancel_order_concurrent(&self, _order_id: &OrderId) -> HftResult<()> {
+        Err(HftError::Config(
+            "execution client does not support concurrent order cancellation".to_string(),
+        ))
+    }
 
     /// 修改訂單並返回修改後目前有效的 venue order id。
     ///

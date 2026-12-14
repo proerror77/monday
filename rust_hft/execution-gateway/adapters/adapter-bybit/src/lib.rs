@@ -1262,6 +1262,17 @@ impl BybitExecutionClient {
         expected_order_id: &str,
     ) -> HftResult<()> {
         self.ensure_http()?;
+        self.submit_order_mutation_shared(path, operation, body, expected_order_id)
+            .await
+    }
+
+    async fn submit_order_mutation_shared(
+        &self,
+        path: &str,
+        operation: &str,
+        body: String,
+        expected_order_id: &str,
+    ) -> HftResult<()> {
         let http_client = self.get_http()?.clone();
         let signer = self.signer.clone();
         let headers = signer.generate_headers("POST", path, &body, None);
@@ -2581,86 +2592,106 @@ fn publish_private_ws_event_with_state(
     }
 }
 
-#[async_trait]
-impl ExecutionClient for BybitExecutionClient {
-    fn execution_capabilities(&self) -> ports::VenueExecutionCapabilities {
-        ports::VenueExecutionCapabilities::for_venue(hft_core::VenueId::BYBIT_LINEAR)
-    }
-
-    async fn place_order(&mut self, intent: ports::OrderIntent) -> HftResult<OrderId> {
-        self.place_order_envelope(&OrderIntentEnvelope::new(intent, Default::default()))
-            .await
-    }
-
-    async fn place_order_envelope(&mut self, envelope: &OrderIntentEnvelope) -> HftResult<OrderId> {
-        self.last_submission_timing = None;
+impl BybitExecutionClient {
+    async fn place_order_envelope_traced_shared(
+        &self,
+        envelope: &OrderIntentEnvelope,
+    ) -> ExecutionSubmissionAttempt {
         let intent = &envelope.intent;
         let caps = self.execution_capabilities();
         if !caps.supports_tif(intent.time_in_force) {
-            return Err(HftError::InvalidOrder(format!(
-                "Bybit does not support time_in_force {:?}",
-                intent.time_in_force
-            )));
+            return ExecutionSubmissionAttempt::without_transport_timing(Err(
+                HftError::InvalidOrder(format!(
+                    "Bybit does not support time_in_force {:?}",
+                    intent.time_in_force
+                )),
+            ));
         }
-        require_spot_intent(intent)?;
-        let client_order_id = validate_cex_envelope_order_id(
+        if let Err(err) = require_spot_intent(intent) {
+            return ExecutionSubmissionAttempt::without_transport_timing(Err(err));
+        }
+        let client_order_id = match validate_cex_envelope_order_id(
             envelope,
             b"-_",
             "Bybit orderLinkId must be 1-36 ASCII characters [A-Za-z0-9-_]",
-        )?;
+        ) {
+            Ok(id) => id,
+            Err(err) => return ExecutionSubmissionAttempt::without_transport_timing(Err(err)),
+        };
         if matches!(
             self.config.mode,
             ExecutionMode::Live | ExecutionMode::Testnet
         ) {
-            self.require_private_access("place_order")?;
-        }
-        if matches!(
-            self.config.mode,
-            ExecutionMode::Live | ExecutionMode::Testnet
-        ) {
+            if let Err(err) = self.require_private_access("place_order") {
+                return ExecutionSubmissionAttempt::without_transport_timing(Err(err));
+            }
             let (gen_before, epoch_before) = self.current_cache_fence();
             let was_connected = self.is_private_stream_connected();
             let payload = build_bybit_ws_order_request_raw(intent, &client_order_id);
-            let ws_order = self.ws_order.as_ref().ok_or_else(|| {
-                HftError::Network("Bybit WS order channel is not connected".to_string())
-            })?;
-            let attempt = ws_order
+            let Some(ws_order) = self.ws_order.as_ref() else {
+                return ExecutionSubmissionAttempt::without_transport_timing(Err(
+                    HftError::Network("Bybit WS order channel is not connected".to_string()),
+                ));
+            };
+            let attempt = match ws_order
                 .submit_raw_traced(client_order_id.clone(), payload)
-                .await?;
-            self.last_submission_timing = Some((
-                attempt.write_started_mono_us,
-                attempt.write_returned_mono_us,
-                attempt.decoded_response_mono_us,
-            ));
-            let raw = attempt.outcome?;
-            let (oid, venue_order_id) =
-                parse_bybit_ws_order_response_with_venue_id_raw(&raw, &client_order_id)?;
-            if was_connected && self.is_private_stream_connected() {
-                let gen_after = self.current_private_generation();
-                if gen_before == gen_after {
-                    if let Some(vid) = venue_order_id {
-                        let now = hft_core::now_micros();
-                        let open_order = OpenOrder {
-                            order_id: OrderId(vid),
-                            client_order_id: Some(client_order_id),
-                            symbol: intent.symbol.clone(),
-                            side: intent.side,
-                            order_type: intent.order_type,
-                            original_quantity: intent.quantity,
-                            remaining_quantity: intent.quantity,
-                            filled_quantity: Quantity(Decimal::ZERO),
-                            price: intent.price,
-                            status: ports::OrderStatus::New,
-                            created_at: now,
-                            updated_at: now,
-                        };
-                        if let Ok(mut cache) = self.active_orders.lock() {
-                            cache.insert_placed_order(gen_after, epoch_before, open_order);
+                .await
+            {
+                Ok(attempt) => attempt,
+                Err(err) => return ExecutionSubmissionAttempt::without_transport_timing(Err(err)),
+            };
+            let write_started = attempt.write_started_mono_us;
+            let write_returned = attempt.write_returned_mono_us;
+            let response_received = attempt.decoded_response_mono_us;
+            let raw = match attempt.outcome {
+                Ok(raw) => raw,
+                Err(err) => {
+                    return ExecutionSubmissionAttempt {
+                        outcome: Err(err),
+                        userspace_write_started_mono_us: write_started,
+                        userspace_write_returned_mono_us: write_returned,
+                        response_received_mono_us: response_received,
+                    };
+                }
+            };
+            let parsed = parse_bybit_ws_order_response_with_venue_id_raw(&raw, &client_order_id);
+            let outcome = match parsed {
+                Ok((oid, venue_order_id)) => {
+                    if was_connected && self.is_private_stream_connected() {
+                        let gen_after = self.current_private_generation();
+                        if gen_before == gen_after {
+                            if let Some(vid) = venue_order_id {
+                                let now = hft_core::now_micros();
+                                let open_order = OpenOrder {
+                                    order_id: OrderId(vid),
+                                    client_order_id: Some(client_order_id),
+                                    symbol: intent.symbol.clone(),
+                                    side: intent.side,
+                                    order_type: intent.order_type,
+                                    original_quantity: intent.quantity,
+                                    remaining_quantity: intent.quantity,
+                                    filled_quantity: Quantity(Decimal::ZERO),
+                                    price: intent.price,
+                                    status: ports::OrderStatus::New,
+                                    created_at: now,
+                                    updated_at: now,
+                                };
+                                if let Ok(mut cache) = self.active_orders.lock() {
+                                    cache.insert_placed_order(gen_after, epoch_before, open_order);
+                                }
+                            }
                         }
                     }
+                    Ok(oid)
                 }
-            }
-            return Ok(oid);
+                Err(err) => Err(err),
+            };
+            return ExecutionSubmissionAttempt {
+                outcome,
+                userspace_write_started_mono_us: write_started,
+                userspace_write_returned_mono_us: write_returned,
+                response_received_mono_us: response_received,
+            };
         }
         // Paper
         let oid = OrderId(client_order_id);
@@ -2679,28 +2710,10 @@ impl ExecutionClient for BybitExecutionClient {
                 });
             }
         }
-        Ok(oid)
+        ExecutionSubmissionAttempt::without_transport_timing(Ok(oid))
     }
 
-    async fn place_order_envelope_traced(
-        &mut self,
-        envelope: &OrderIntentEnvelope,
-    ) -> ExecutionSubmissionAttempt {
-        let outcome = self.place_order_envelope(envelope).await;
-        let Some((write_started, write_returned, response_received)) =
-            self.last_submission_timing.take()
-        else {
-            return ExecutionSubmissionAttempt::without_transport_timing(outcome);
-        };
-        ExecutionSubmissionAttempt {
-            outcome,
-            userspace_write_started_mono_us: write_started,
-            userspace_write_returned_mono_us: write_returned,
-            response_received_mono_us: response_received,
-        }
-    }
-
-    async fn cancel_order(&mut self, order_id: &OrderId) -> HftResult<()> {
+    async fn cancel_order_shared(&self, order_id: &OrderId) -> HftResult<()> {
         if matches!(
             self.config.mode,
             ExecutionMode::Live | ExecutionMode::Testnet
@@ -2747,7 +2760,7 @@ impl ExecutionClient for BybitExecutionClient {
                     "orderId": remote_order.order_id.0.clone(),
                 })
                 .to_string();
-                self.submit_order_mutation(
+                self.submit_order_mutation_shared(
                     "/v5/order/cancel",
                     "order cancel",
                     body,
@@ -2812,6 +2825,71 @@ impl ExecutionClient for BybitExecutionClient {
             });
         }
         Ok(())
+    }
+}
+
+#[async_trait]
+impl ExecutionClient for BybitExecutionClient {
+    fn execution_capabilities(&self) -> ports::VenueExecutionCapabilities {
+        ports::VenueExecutionCapabilities::for_venue(hft_core::VenueId::BYBIT_LINEAR)
+    }
+
+    async fn place_order(&mut self, intent: ports::OrderIntent) -> HftResult<OrderId> {
+        self.place_order_envelope(&OrderIntentEnvelope::new(intent, Default::default()))
+            .await
+    }
+
+    async fn place_order_envelope(&mut self, envelope: &OrderIntentEnvelope) -> HftResult<OrderId> {
+        self.last_submission_timing = None;
+        let attempt = self.place_order_envelope_traced_shared(envelope).await;
+        if attempt.userspace_write_started_mono_us.is_some()
+            || attempt.userspace_write_returned_mono_us.is_some()
+            || attempt.response_received_mono_us.is_some()
+        {
+            self.last_submission_timing = Some((
+                attempt.userspace_write_started_mono_us,
+                attempt.userspace_write_returned_mono_us,
+                attempt.response_received_mono_us,
+            ));
+        }
+        attempt.outcome
+    }
+
+    async fn place_order_envelope_traced(
+        &mut self,
+        envelope: &OrderIntentEnvelope,
+    ) -> ExecutionSubmissionAttempt {
+        self.last_submission_timing = None;
+        self.place_order_envelope_traced_shared(envelope).await
+    }
+
+    fn supports_concurrent_dispatch(&self) -> bool {
+        matches!(
+            self.config.mode,
+            ExecutionMode::Live | ExecutionMode::Testnet
+        ) && self.ws_order.is_some()
+    }
+
+    async fn place_order_envelope_traced_concurrent(
+        &self,
+        envelope: &OrderIntentEnvelope,
+    ) -> ExecutionSubmissionAttempt {
+        self.place_order_envelope_traced_shared(envelope).await
+    }
+
+    async fn cancel_order(&mut self, order_id: &OrderId) -> HftResult<()> {
+        if matches!(
+            self.config.mode,
+            ExecutionMode::Live | ExecutionMode::Testnet
+        ) && self.ws_order.is_none()
+        {
+            self.ensure_http()?;
+        }
+        self.cancel_order_shared(order_id).await
+    }
+
+    async fn cancel_order_concurrent(&self, order_id: &OrderId) -> HftResult<()> {
+        self.cancel_order_shared(order_id).await
     }
 
     async fn modify_order(
