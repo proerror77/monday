@@ -147,7 +147,13 @@ impl<T: EvmRpcTransport> SpeculativeHeadProcessor<T> {
             .eth_get_block_by_number(self.profile.canonical_tag)
             .await
         {
-            Ok(Some(header)) => header,
+            Ok(Some(header)) => {
+                if matches!(self.profile.canonical_tag, BlockTag::Number(expected) if header.number != expected)
+                {
+                    return Ok(self.canonical_resync(old_tip_hash, header.hash));
+                }
+                header
+            }
             Ok(None) | Err(_) if self.profile.confirmations_fallback > 0 => {
                 let head_num = self.transport.eth_block_number().await?;
                 let target_num = head_num.saturating_sub(self.profile.confirmations_fallback);

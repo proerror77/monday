@@ -206,16 +206,22 @@ impl ReorgRingBuffer {
         canonical_header: &EvmBlockHeader,
         canonical_events_digest: B256,
     ) -> Result<(), ReorgCheckOutcome> {
-        let Some(pos) = self
+        // A matching anchor cannot prove the logs of an evicted ancestor.
+        if self
+            .highest_evicted_unverified_block
+            .is_some_and(|number| number <= canonical_header.number)
+        {
+            return Err(self.history_evicted(canonical_header));
+        }
+        let Ok(pos) = self
             .entries
             .binary_search_by_key(&canonical_header.number, |entry| entry.number)
-            .ok()
-            .filter(|_| {
-                self.highest_evicted_unverified_block
-                    .is_none_or(|n| n > canonical_header.number)
-            })
         else {
-            if let Some(anchor) = self.last_verified_canonical {
+            // A later eviction can hide an earlier gap once the anchor leaves the ring.
+            if let (Some(anchor), None) = (
+                self.last_verified_canonical,
+                self.highest_evicted_unverified_block,
+            ) {
                 if anchor.number == canonical_header.number {
                     if anchor.hash == canonical_header.hash
                         && anchor.events_digest == canonical_events_digest
@@ -234,15 +240,7 @@ impl ReorgRingBuffer {
                     });
                 }
             }
-            let old_tip_hash = self.entries.back().map_or(B256::ZERO, |tip| tip.hash);
-            return Err(ReorgCheckOutcome::HistoryEvicted {
-                block_number: canonical_header.number,
-                canonical_hash: canonical_header.hash,
-                old_tip_hash,
-                lowest_tracked_block: self.lowest_tracked_block(),
-                highest_evicted_unverified_block: self.highest_evicted_unverified_block,
-                requires_resync: true,
-            });
+            return Err(self.history_evicted(canonical_header));
         };
 
         let tracked = &self.entries[pos];
@@ -271,6 +269,17 @@ impl ReorgRingBuffer {
             events_digest: canonical_events_digest,
         });
         Ok(())
+    }
+
+    fn history_evicted(&self, header: &EvmBlockHeader) -> ReorgCheckOutcome {
+        ReorgCheckOutcome::HistoryEvicted {
+            block_number: header.number,
+            canonical_hash: header.hash,
+            old_tip_hash: self.tip().map_or(B256::ZERO, |tip| tip.hash),
+            lowest_tracked_block: self.lowest_tracked_block(),
+            highest_evicted_unverified_block: self.highest_evicted_unverified_block,
+            requires_resync: true,
+        }
     }
 
     fn push_bounded(&mut self, mut entry: TrackedBlockEntry) {

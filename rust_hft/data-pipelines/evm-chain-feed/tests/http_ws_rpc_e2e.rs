@@ -1641,6 +1641,131 @@ fn canonical_jump_ring_only_finalizes_the_verified_digest() {
     ));
 }
 
+#[test]
+fn canonical_anchor_revalidation_rejects_an_unverified_eviction_gap() {
+    let mut blocks = Vec::from(jump_blocks());
+    for number in [103, 104] {
+        let parent = blocks.last().unwrap().0.hash;
+        blocks.push(make_real_block_and_receipts(number, 4, parent, 1));
+    }
+    let ingest = |ring: &mut ReorgRingBuffer, index: usize| {
+        let (header, receipts) = &blocks[index];
+        let outcome = ring.ingest_speculative(TrackedBlockEntry {
+            number: header.number,
+            hash: header.hash,
+            parent_hash: header.parent_hash,
+            logs_bloom: header.logs_bloom,
+            events_digest: compute_receipts_log_digest(receipts),
+            finalized: false,
+        });
+        assert_eq!(outcome, ReorgCheckOutcome::Appended);
+    };
+    let (anchor, receipts) = &blocks[1];
+    let digest = compute_receipts_log_digest(receipts);
+    let mut ring = ReorgRingBuffer::new(2).unwrap();
+    ingest(&mut ring, 0);
+    ingest(&mut ring, 1);
+    ring.verify_canonical(anchor, digest).unwrap();
+    ingest(&mut ring, 2);
+    assert_eq!(ring.highest_evicted_unverified_block(), Some(100));
+    assert!(matches!(
+        ring.verify_canonical(anchor, digest),
+        Err(ReorgCheckOutcome::HistoryEvicted {
+            block_number: 101,
+            highest_evicted_unverified_block: Some(100),
+            requires_resync: true,
+            ..
+        })
+    ));
+
+    // Evicting 102 moves the high watermark past the anchor, but 100 is still missing.
+    ingest(&mut ring, 3);
+    ingest(&mut ring, 4);
+    assert_eq!(ring.highest_evicted_unverified_block(), Some(102));
+    assert!(matches!(
+        ring.verify_canonical(anchor, digest),
+        Err(ReorgCheckOutcome::HistoryEvicted {
+            block_number: 101,
+            requires_resync: true,
+            ..
+        })
+    ));
+
+    // A verified eviction alone still permits revalidation outside the ring.
+    let mut contiguous = ReorgRingBuffer::new(1).unwrap();
+    ingest(&mut contiguous, 1);
+    contiguous.verify_canonical(anchor, digest).unwrap();
+    ingest(&mut contiguous, 2);
+    assert_eq!(contiguous.highest_evicted_unverified_block(), None);
+    assert_eq!(contiguous.verify_canonical(anchor, digest), Ok(()));
+}
+
+#[tokio::test]
+async fn canonical_number_requires_the_requested_height_over_http() {
+    let (header, receipts) = make_real_block_and_receipts(101, 2, B256::ZERO, 1);
+    for (number, param) in [(100, "0x64"), (101, "0x65")] {
+        let rpc_header = header_to_rpc_json(&header, true);
+        let rpc_receipts = receipts_to_rpc_json(&receipts);
+        let hash = format!("{:#x}", header.hash);
+        let (url, hits, server) = spawn_http_json_rpc_mock(move |body, hit| {
+            let req: Value = serde_json::from_str(body).unwrap();
+            let result = match hit {
+                1 | 3 => {
+                    assert_eq!(req["method"], "eth_getBlockReceipts");
+                    assert_eq!(req["params"][0], hash);
+                    &rpc_receipts
+                }
+                2 => {
+                    assert_eq!(req["method"], "eth_getBlockByNumber");
+                    assert_eq!(req["params"][0], param);
+                    &rpc_header
+                }
+                _ => panic!("unexpected RPC {req}"),
+            };
+            json!({"jsonrpc":"2.0","id":req["id"],"result":result}).to_string()
+        })
+        .await;
+        let client = Arc::new(HttpEvmRpcClient::new(HttpEvmRpcClientConfig::new(url)).unwrap());
+        let profile = ChainFinalityProfile::eth_l1().with_canonical_tag(BlockTag::Number(number));
+        let mut proc = SpeculativeHeadProcessor::new(
+            profile,
+            client,
+            Arc::new(OnchainFeedMetricsAtomic::new()),
+        )
+        .unwrap();
+        proc.process_new_head(header.clone()).await.unwrap();
+        assert_eq!(proc.reorg_ring().tip().unwrap().number, 101);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let events = proc.verify_canonical_head().await.unwrap();
+        server.abort();
+        if number == 100 {
+            assert!(
+                matches!(
+                    events.as_slice(),
+                    [ChainFeedEvent::ReorgDetected {
+                        requires_resync: true,
+                        ..
+                    }]
+                ),
+                "{events:?}"
+            );
+            assert_eq!(proc.metrics().reorg_resync_count(), 1);
+            assert!(proc.reorg_ring().is_empty());
+            assert_eq!(hits.load(Ordering::SeqCst), 2);
+        } else {
+            assert!(matches!(
+                events.as_slice(),
+                [ChainFeedEvent::CanonicalBlockVerified {
+                    block_number: 101,
+                    ..
+                }]
+            ));
+            assert_eq!(proc.metrics().reorg_resync_count(), 0);
+            assert_eq!(hits.load(Ordering::SeqCst), 3);
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum JumpCase {
     Valid,
