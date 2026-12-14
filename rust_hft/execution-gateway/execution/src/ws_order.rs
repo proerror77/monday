@@ -9,8 +9,11 @@
 use async_trait::async_trait;
 use futures::{SinkExt, StreamExt};
 use hft_core::{HftError, HftResult};
+use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::fmt;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
@@ -22,6 +25,18 @@ pub type WsOrderSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 #[derive(Debug)]
 pub struct WsOrderAttempt {
     pub outcome: HftResult<Value>,
+    pub write_started_mono_us: Option<u64>,
+    pub write_returned_mono_us: Option<u64>,
+    pub decoded_response_mono_us: Option<u64>,
+}
+
+/// Raw JSON text outcome and monotonic timing boundaries of one WS order attempt.
+///
+/// Allows venue adapters to deserialize typed borrowed structs directly from the wire payload
+/// without constructing an intermediate `serde_json::Value` DOM tree.
+#[derive(Debug)]
+pub struct WsOrderRawAttempt {
+    pub outcome: HftResult<String>,
     pub write_started_mono_us: Option<u64>,
     pub write_returned_mono_us: Option<u64>,
     pub decoded_response_mono_us: Option<u64>,
@@ -55,22 +70,96 @@ pub struct WsOrderTransportConfig {
     pub heartbeat: Option<(Duration, String)>,
 }
 
+enum ReplySink {
+    Json(oneshot::Sender<HftResult<WsOrderAttempt>>),
+    Raw(oneshot::Sender<HftResult<WsOrderRawAttempt>>),
+}
+
+impl ReplySink {
+    fn send_pre_send_err(self, error: HftError) {
+        match self {
+            Self::Json(tx) => {
+                let _ = tx.send(Err(error));
+            }
+            Self::Raw(tx) => {
+                let _ = tx.send(Err(error));
+            }
+        }
+    }
+
+    fn send_attempt_err(
+        self,
+        error: HftError,
+        write_started_mono_us: Option<u64>,
+        write_returned_mono_us: Option<u64>,
+    ) {
+        match self {
+            Self::Json(tx) => {
+                let _ = tx.send(Ok(WsOrderAttempt {
+                    outcome: Err(error),
+                    write_started_mono_us,
+                    write_returned_mono_us,
+                    decoded_response_mono_us: None,
+                }));
+            }
+            Self::Raw(tx) => {
+                let _ = tx.send(Ok(WsOrderRawAttempt {
+                    outcome: Err(error),
+                    write_started_mono_us,
+                    write_returned_mono_us,
+                    decoded_response_mono_us: None,
+                }));
+            }
+        }
+    }
+
+    fn send_raw_response(
+        self,
+        raw_text: String,
+        write_started_mono_us: u64,
+        write_returned_mono_us: u64,
+        decoded_response_mono_us: u64,
+    ) {
+        match self {
+            Self::Raw(tx) => {
+                let _ = tx.send(Ok(WsOrderRawAttempt {
+                    outcome: Ok(raw_text),
+                    write_started_mono_us: Some(write_started_mono_us),
+                    write_returned_mono_us: Some(write_returned_mono_us),
+                    decoded_response_mono_us: Some(decoded_response_mono_us),
+                }));
+            }
+            Self::Json(tx) => {
+                let outcome = serde_json::from_str::<Value>(&raw_text)
+                    .map_err(|error| HftError::Serialization(error.to_string()));
+                let _ = tx.send(Ok(WsOrderAttempt {
+                    outcome,
+                    write_started_mono_us: Some(write_started_mono_us),
+                    write_returned_mono_us: Some(write_returned_mono_us),
+                    decoded_response_mono_us: Some(decoded_response_mono_us),
+                }));
+            }
+        }
+    }
+}
+
 struct Command {
     id: String,
     raw_payload: String,
     deadline: Instant,
-    reply: oneshot::Sender<HftResult<WsOrderAttempt>>,
+    reply: ReplySink,
 }
 
 struct InFlightRequest {
     deadline: Instant,
     write_started_mono_us: u64,
     write_returned_mono_us: u64,
-    reply: oneshot::Sender<HftResult<WsOrderAttempt>>,
+    reply: ReplySink,
 }
 
 /// Pipelined, reconnecting WebSocket request/response transport with concurrent
-/// correlation, strict per-request deadlines, and monotonic boundary timestamps.
+/// correlation, strict per-request deadlines, opportunistic burst coalescing,
+/// and monotonic boundary timestamps.
 #[derive(Clone)]
 pub struct WsOrderTransport {
     venue_label: &'static str,
@@ -99,7 +188,7 @@ impl WsOrderTransport {
         self.submit_raw(id, payload.to_string()).await
     }
 
-    /// Submits a pre-serialized JSON request frame without allocating a `serde_json::Value` tree.
+    /// Submits a pre-serialized JSON request frame and returns a parsed `serde_json::Value`.
     pub async fn submit_raw(&self, id: String, raw_payload: String) -> HftResult<WsOrderAttempt> {
         let (reply, response) = oneshot::channel();
         let deadline = Instant::now() + self.timeout;
@@ -110,7 +199,7 @@ impl WsOrderTransport {
                 id,
                 raw_payload,
                 deadline,
-                reply,
+                reply: ReplySink::Json(reply),
             }),
         )
         .await
@@ -121,6 +210,156 @@ impl WsOrderTransport {
             .map_err(|_| HftError::Timeout(format!("{venue} WS order response timed out")))?
             .map_err(|_| HftError::Network(format!("{venue} WS order response dropped")))?
     }
+
+    /// Submits a pre-serialized JSON request frame and returns the raw response JSON text without
+    /// constructing an intermediate `serde_json::Value` DOM tree.
+    pub async fn submit_raw_text(
+        &self,
+        id: String,
+        raw_payload: String,
+    ) -> HftResult<WsOrderRawAttempt> {
+        let (reply, response) = oneshot::channel();
+        let deadline = Instant::now() + self.timeout;
+        let venue = self.venue_label;
+        tokio::time::timeout_at(
+            deadline,
+            self.tx.send(Command {
+                id,
+                raw_payload,
+                deadline,
+                reply: ReplySink::Raw(reply),
+            }),
+        )
+        .await
+        .map_err(|_| HftError::Timeout(format!("{venue} WS order expired before queueing")))?
+        .map_err(|_| HftError::Network(format!("{venue} WS order channel stopped")))?;
+        tokio::time::timeout_at(deadline + Duration::from_secs(1), response)
+            .await
+            .map_err(|_| HftError::Timeout(format!("{venue} WS order response timed out")))?
+            .map_err(|_| HftError::Network(format!("{venue} WS order response dropped")))?
+    }
+}
+
+/// Validates full RFC-8259 JSON syntax and extracts a top-level string `correlation_field`
+/// in one zero-DOM pass without heap-allocating a `serde_json::Value` tree.
+fn extract_correlation_id<'de>(
+    text: &'de str,
+    correlation_field: &str,
+) -> Result<Option<Cow<'de, str>>, serde_json::Error> {
+    struct OptionalStr;
+
+    impl<'de> Visitor<'de> for OptionalStr {
+        type Value = Option<Cow<'de, str>>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("any JSON value")
+        }
+
+        fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> {
+            Ok(Some(Cow::Borrowed(v)))
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Some(Cow::Owned(v.to_owned())))
+        }
+
+        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+    }
+
+    struct OptionalStrSeed;
+
+    impl<'de> DeserializeSeed<'de> for OptionalStrSeed {
+        type Value = Option<Cow<'de, str>>;
+
+        fn deserialize<D: Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<Self::Value, D::Error> {
+            deserializer.deserialize_any(OptionalStr)
+        }
+    }
+
+    struct CorrelationExtractor<'a> {
+        field: &'a str,
+    }
+
+    impl<'de> Visitor<'de> for CorrelationExtractor<'_> {
+        type Value = Option<Cow<'de, str>>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a JSON value")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut found: Option<Cow<'de, str>> = None;
+            while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                if key.as_ref() == self.field {
+                    found = map.next_value_seed(OptionalStrSeed)?;
+                } else {
+                    let _: IgnoredAny = map.next_value()?;
+                }
+            }
+            Ok(found)
+        }
+
+        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_str(text);
+    let id = de.deserialize_any(CorrelationExtractor {
+        field: correlation_field,
+    })?;
+    de.end()?;
+    Ok(id)
 }
 
 async fn connect_socket<H: WsOrderHandshake>(
@@ -142,12 +381,11 @@ fn fail_all_in_flight(
     make_error: impl Fn() -> HftError,
 ) {
     for (_, pending) in in_flight.drain() {
-        let _ = pending.reply.send(Ok(WsOrderAttempt {
-            outcome: Err(make_error()),
-            write_started_mono_us: Some(pending.write_started_mono_us),
-            write_returned_mono_us: Some(pending.write_returned_mono_us),
-            decoded_response_mono_us: None,
-        }));
+        pending.reply.send_attempt_err(
+            make_error(),
+            Some(pending.write_started_mono_us),
+            Some(pending.write_returned_mono_us),
+        );
     }
 }
 
@@ -172,20 +410,200 @@ fn expire_due_in_flight(
     for id in expired_ids {
         if let Some(pending) = in_flight.remove(&id) {
             expired_count += 1;
-            let _ = pending.reply.send(Ok(WsOrderAttempt {
-                outcome: Err(HftError::Timeout(format!(
-                    "{venue} WS order outcome unknown"
-                ))),
-                write_started_mono_us: Some(pending.write_started_mono_us),
-                write_returned_mono_us: Some(pending.write_returned_mono_us),
-                decoded_response_mono_us: None,
-            }));
+            pending.reply.send_attempt_err(
+                HftError::Timeout(format!("{venue} WS order outcome unknown")),
+                Some(pending.write_started_mono_us),
+                Some(pending.write_returned_mono_us),
+            );
         }
     }
     expired_count
 }
 
 const MAX_CONSECUTIVE_TIMEOUTS_BEFORE_RECONNECT: u32 = 2;
+const MAX_COALESCED_WRITES: usize = 16;
+
+struct FedCommand {
+    id: String,
+    deadline: Instant,
+    write_started_mono_us: u64,
+    reply: ReplySink,
+}
+
+fn validate_command_pre_send(
+    command: Command,
+    now: Instant,
+    venue: &'static str,
+    in_flight: &HashMap<String, InFlightRequest>,
+    batch: &[Command],
+) -> Option<Command> {
+    if command.deadline <= now {
+        command.reply.send_pre_send_err(HftError::Timeout(format!(
+            "{venue} WS order expired before send"
+        )));
+        return None;
+    }
+    if in_flight.contains_key(&command.id) || batch.iter().any(|queued| queued.id == command.id) {
+        let id = command.id;
+        command
+            .reply
+            .send_pre_send_err(HftError::InvalidOrder(format!(
+                "{venue} WS order duplicate in-flight correlation id: {id}"
+            )));
+        return None;
+    }
+    Some(command)
+}
+
+async fn send_command_burst(
+    ws: &mut WsOrderSocket,
+    first: Command,
+    rx: &mut mpsc::Receiver<Command>,
+    in_flight: &mut HashMap<String, InFlightRequest>,
+    venue: &'static str,
+) -> Option<Box<dyn Fn() -> HftError + Send>> {
+    // Fast single-command path: no Vec allocation when no burst is queued.
+    let second = rx.try_recv().ok();
+    let now = Instant::now();
+    let Some(second) = second else {
+        let command = validate_command_pre_send(first, now, venue, in_flight, &[])?;
+        let write_started_mono_us = hft_core::monotonic_micros();
+        return match ws.send(Message::Text(command.raw_payload.into())).await {
+            Ok(()) => {
+                let write_returned_mono_us = hft_core::monotonic_micros();
+                in_flight.insert(
+                    command.id,
+                    InFlightRequest {
+                        deadline: command.deadline,
+                        write_started_mono_us,
+                        write_returned_mono_us,
+                        reply: command.reply,
+                    },
+                );
+                None
+            }
+            Err(error) => {
+                let err_msg = error.to_string();
+                command.reply.send_attempt_err(
+                    HftError::Network(format!("{venue} WS order send outcome unknown: {err_msg}")),
+                    Some(write_started_mono_us),
+                    None,
+                );
+                Some(Box::new(move || {
+                    HftError::Network(format!(
+                        "{venue} WS order closed after send failure with outcome unknown: {err_msg}"
+                    ))
+                }))
+            }
+        };
+    };
+
+    // Opportunistic zero-wait coalescing: drain immediately-ready commands and flush once.
+    let mut batch: Vec<Command> = Vec::with_capacity(MAX_COALESCED_WRITES);
+    if let Some(cmd) = validate_command_pre_send(first, now, venue, in_flight, &batch) {
+        batch.push(cmd);
+    }
+    if let Some(cmd) = validate_command_pre_send(second, now, venue, in_flight, &batch) {
+        batch.push(cmd);
+    }
+    while batch.len() < MAX_COALESCED_WRITES {
+        match rx.try_recv() {
+            Ok(cmd) => {
+                if let Some(valid) = validate_command_pre_send(cmd, now, venue, in_flight, &batch) {
+                    batch.push(valid);
+                }
+            }
+            Err(mpsc::error::TryRecvError::Empty | mpsc::error::TryRecvError::Disconnected) => {
+                break;
+            }
+        }
+    }
+    if batch.is_empty() {
+        return None;
+    }
+
+    let mut fed: Vec<FedCommand> = Vec::with_capacity(batch.len());
+    let mut pending_iter = batch.into_iter();
+    while let Some(command) = pending_iter.next() {
+        if command.deadline <= Instant::now() {
+            command.reply.send_pre_send_err(HftError::Timeout(format!(
+                "{venue} WS order expired before send"
+            )));
+            continue;
+        }
+        let write_started_mono_us = hft_core::monotonic_micros();
+        if let Err(error) = ws.feed(Message::Text(command.raw_payload.into())).await {
+            let err_msg = error.to_string();
+            command.reply.send_attempt_err(
+                HftError::Network(format!("{venue} WS order send outcome unknown: {err_msg}")),
+                Some(write_started_mono_us),
+                None,
+            );
+            for prior in fed {
+                prior.reply.send_attempt_err(
+                    HftError::Network(format!(
+                        "{venue} WS order closed after send failure with outcome unknown: {err_msg}"
+                    )),
+                    Some(prior.write_started_mono_us),
+                    None,
+                );
+            }
+            for unsent in pending_iter {
+                unsent.reply.send_pre_send_err(HftError::Network(format!(
+                    "{venue} WS order disconnected before send: {err_msg}"
+                )));
+            }
+            return Some(Box::new(move || {
+                HftError::Network(format!(
+                    "{venue} WS order closed after send failure with outcome unknown: {err_msg}"
+                ))
+            }));
+        }
+        fed.push(FedCommand {
+            id: command.id,
+            deadline: command.deadline,
+            write_started_mono_us,
+            reply: command.reply,
+        });
+    }
+
+    if fed.is_empty() {
+        return None;
+    }
+
+    match ws.flush().await {
+        Ok(()) => {
+            let write_returned_mono_us = hft_core::monotonic_micros();
+            for item in fed {
+                in_flight.insert(
+                    item.id,
+                    InFlightRequest {
+                        deadline: item.deadline,
+                        write_started_mono_us: item.write_started_mono_us,
+                        write_returned_mono_us,
+                        reply: item.reply,
+                    },
+                );
+            }
+            None
+        }
+        Err(error) => {
+            let err_msg = error.to_string();
+            for item in fed {
+                item.reply.send_attempt_err(
+                    HftError::Network(format!("{venue} WS order flush outcome unknown: {err_msg}")),
+                    Some(item.write_started_mono_us),
+                    None,
+                );
+            }
+            Some(Box::new(move || {
+                HftError::Network(format!(
+                    "{venue} WS order closed after flush failure with outcome unknown: {err_msg}"
+                ))
+            }))
+        }
+    }
+}
 
 async fn run<H: WsOrderHandshake>(
     config: WsOrderTransportConfig,
@@ -227,10 +645,10 @@ async fn run<H: WsOrderHandshake>(
                             () = &mut sleep => break,
                             command = rx.recv() => {
                                 let Some(command) = command else { return; };
-                                let _ = command.reply.send(Err(HftError::Network(format!(
+                                command.reply.send_pre_send_err(HftError::Network(format!(
                                     "{} WS order disconnected before send: {error}",
                                     config.venue_label
-                                ))));
+                                )));
                             }
                         }
                     }
@@ -253,50 +671,7 @@ async fn run<H: WsOrderHandshake>(
                     });
                     return;
                 };
-                if command.deadline <= Instant::now() {
-                    let _ = command.reply.send(Err(HftError::Timeout(format!(
-                        "{venue} WS order expired before send"
-                    ))));
-                    continue;
-                }
-                if in_flight.contains_key(&command.id) {
-                    let _ = command.reply.send(Err(HftError::InvalidOrder(format!(
-                        "{venue} WS order duplicate in-flight correlation id: {}",
-                        command.id
-                    ))));
-                    continue;
-                }
-                let write_started_mono_us = hft_core::monotonic_micros();
-                match ws.send(Message::Text(command.raw_payload.into())).await {
-                    Ok(()) => {
-                        let write_returned_mono_us = hft_core::monotonic_micros();
-                        in_flight.insert(
-                            command.id,
-                            InFlightRequest {
-                                deadline: command.deadline,
-                                write_started_mono_us,
-                                write_returned_mono_us,
-                                reply: command.reply,
-                            },
-                        );
-                    }
-                    Err(error) => {
-                        let err_msg = error.to_string();
-                        let _ = command.reply.send(Ok(WsOrderAttempt {
-                            outcome: Err(HftError::Network(format!(
-                                "{venue} WS order send outcome unknown: {err_msg}"
-                            ))),
-                            write_started_mono_us: Some(write_started_mono_us),
-                            write_returned_mono_us: None,
-                            decoded_response_mono_us: None,
-                        }));
-                        disconnect_reason = Some(Box::new(move || {
-                            HftError::Network(format!(
-                                "{venue} WS order closed after send failure with outcome unknown: {err_msg}"
-                            ))
-                        }));
-                    }
-                }
+                disconnect_reason = send_command_burst(ws, command, &mut rx, &mut in_flight, venue).await;
             }
             () = next_in_flight_deadline(&in_flight) => {
                 let expired = expire_due_in_flight(&mut in_flight, venue);
@@ -330,20 +705,20 @@ async fn run<H: WsOrderHandshake>(
                 match message {
                     Some(Ok(Message::Text(text))) => {
                         consecutive_timeouts = 0;
-                        match serde_json::from_str::<Value>(&text) {
-                            Ok(value) => {
-                                if let Some(id) = value.get(correlation_field).and_then(Value::as_str) {
-                                    if let Some(pending) = in_flight.remove(id) {
-                                        let response_received_mono_us = hft_core::monotonic_micros();
-                                        let _ = pending.reply.send(Ok(WsOrderAttempt {
-                                            outcome: Ok(value),
-                                            write_started_mono_us: Some(pending.write_started_mono_us),
-                                            write_returned_mono_us: Some(pending.write_returned_mono_us),
-                                            decoded_response_mono_us: Some(response_received_mono_us),
-                                        }));
-                                    }
+                        integration::ws::rearm_ws_quickack(ws.get_ref());
+                        match extract_correlation_id(&text, correlation_field) {
+                            Ok(Some(id)) => {
+                                if let Some(pending) = in_flight.remove(id.as_ref()) {
+                                    let response_received_mono_us = hft_core::monotonic_micros();
+                                    pending.reply.send_raw_response(
+                                        text.to_string(),
+                                        pending.write_started_mono_us,
+                                        pending.write_returned_mono_us,
+                                        response_received_mono_us,
+                                    );
                                 }
                             }
+                            Ok(None) => {}
                             Err(error) => {
                                 let err_msg = error.to_string();
                                 disconnect_reason = Some(Box::new(move || {
@@ -354,6 +729,7 @@ async fn run<H: WsOrderHandshake>(
                     }
                     Some(Ok(Message::Ping(payload))) => {
                         consecutive_timeouts = 0;
+                        integration::ws::rearm_ws_quickack(ws.get_ref());
                         if let Err(error) = ws.send(Message::Pong(payload)).await {
                             let err_msg = error.to_string();
                             disconnect_reason = Some(Box::new(move || {
@@ -365,6 +741,7 @@ async fn run<H: WsOrderHandshake>(
                     }
                     Some(Ok(Message::Pong(_))) => {
                         consecutive_timeouts = 0;
+                        integration::ws::rearm_ws_quickack(ws.get_ref());
                     }
                     Some(Ok(Message::Close(_))) | None => {
                         disconnect_reason = Some(Box::new(move || {
@@ -653,6 +1030,99 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(recovered.outcome.unwrap()["status"], 200);
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn extract_correlation_id_handles_borrowed_escaped_non_string_and_malformed_json() {
+        assert_eq!(
+            extract_correlation_id(
+                r#"{"retCode":0,"reqId":"bb-1","data":{"orderId":"42"}}"#,
+                "reqId"
+            )
+            .unwrap()
+            .as_deref(),
+            Some("bb-1")
+        );
+        assert_eq!(
+            extract_correlation_id(r#"{"reqId":"a\"b","ok":true}"#, "reqId")
+                .unwrap()
+                .as_deref(),
+            Some("a\"b")
+        );
+        assert_eq!(
+            extract_correlation_id(r#"{"reqId":123,"op":"pong"}"#, "reqId").unwrap(),
+            None
+        );
+        assert_eq!(
+            extract_correlation_id(r#"{"op":"pong"}"#, "reqId").unwrap(),
+            None
+        );
+        assert!(extract_correlation_id(r#"{"reqId":"ok"} trailing"#, "reqId").is_err());
+        assert!(extract_correlation_id(r#"{"reqId":"ok","broken":"#, "reqId").is_err());
+    }
+
+    #[tokio::test]
+    async fn submit_raw_text_and_burst_coalescing_deliver_exact_responses() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = accept_async(stream).await.unwrap();
+            for _ in 0..4 {
+                let Message::Text(text) = socket.next().await.unwrap().unwrap() else {
+                    panic!("expected text frame");
+                };
+                let req: Value = serde_json::from_str(&text).unwrap();
+                let req_id = req["reqId"].as_str().unwrap().to_string();
+                socket
+                    .send(Message::Text(
+                        serde_json::json!({"reqId": req_id, "retCode": 0, "data": {"orderId": "1"}})
+                            .to_string()
+                            .into(),
+                    ))
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let transport = WsOrderTransport::connect(
+            WsOrderTransportConfig {
+                venue_label: "Bybit",
+                correlation_field: "reqId",
+                url: format!("ws://{address}"),
+                timeout: Duration::from_millis(500),
+                heartbeat: None,
+            },
+            NoopWsOrderHandshake,
+        )
+        .await
+        .unwrap();
+
+        let mut handles = Vec::new();
+        for idx in 0..4 {
+            let t = transport.clone();
+            handles.push(tokio::spawn(async move {
+                let id = format!("burst-{idx}");
+                let payload = format!(r#"{{"reqId":"{id}","op":"order.create"}}"#);
+                t.submit_raw_text(id, payload).await.unwrap()
+            }));
+        }
+        for (idx, handle) in handles.into_iter().enumerate() {
+            let attempt = handle.await.unwrap();
+            let raw = attempt.outcome.unwrap();
+            assert!(raw.contains(&format!(r#""reqId":"burst-{idx}""#)));
+            assert!(attempt.write_started_mono_us.is_some());
+            assert!(attempt.write_returned_mono_us.is_some());
+            assert!(attempt.decoded_response_mono_us.is_some());
+            assert!(
+                attempt.write_started_mono_us.unwrap() <= attempt.write_returned_mono_us.unwrap()
+            );
+            assert!(
+                attempt.write_returned_mono_us.unwrap()
+                    <= attempt.decoded_response_mono_us.unwrap()
+            );
+        }
         server.await.unwrap();
     }
 }

@@ -12,6 +12,7 @@ ports = { package = "hft-ports", path = "../../market-core/ports" }
 integration = { package = "hft-integration", path = "../../market-core/integration", optional = true }
 async-trait = { workspace = true, optional = true }
 futures = { workspace = true }
+serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 tokio-tungstenite = { workspace = true, optional = true }
 tracing = { workspace = true }
@@ -22,7 +23,7 @@ tokio = { workspace = true, features = ["macros", "net", "rt", "time"] }
 
 [features]
 default = []
-ws-transport = ["dep:async-trait", "dep:integration", "dep:serde_json", "dep:tokio-tungstenite"]
+ws-transport = ["dep:async-trait", "dep:integration", "dep:serde", "dep:serde_json", "dep:tokio-tungstenite"]
 
 [lib]
 name = "execution"

@@ -215,6 +215,25 @@ pub fn set_ws_tcp_nodelay(
     apply_ws_socket_tuning(stream, WsSocketTuning::from_env_with_nodelay(enabled))
 }
 
+/// Best-effort re-arm of Linux `TCP_QUICKACK` after reading a WebSocket frame.
+///
+/// Linux resets `TCP_QUICKACK` after sending an ACK; re-arming it on request/response order and
+/// private execution sockets prevents 40 ms delayed-ACK tail latency spikes. No-op on non-Linux.
+#[inline]
+pub fn rearm_ws_quickack(stream: &MaybeTlsStream<TcpStream>) {
+    #[cfg(target_os = "linux")]
+    {
+        let tcp = match stream {
+            MaybeTlsStream::Plain(tcp) => tcp,
+            MaybeTlsStream::Rustls(tls) => tls.get_ref().0,
+            _ => return,
+        };
+        let _ = SockRef::from(tcp).set_tcp_quickack(true);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = stream;
+}
+
 #[derive(Debug)]
 pub struct WsClient {
     pub cfg: WsClientConfig,
