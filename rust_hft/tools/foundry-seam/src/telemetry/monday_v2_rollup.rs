@@ -47,6 +47,11 @@ pub fn has_execution_health_anomaly(rollup: &ExecutionQualityRollup) -> bool {
                 || oms.expected_reject_cooldowns > 0
                 || oms.fatal_reject_halts > 0
         })
+        || rollup.onchain_state_checks.as_ref().is_some_and(|checks| {
+            checks.iter().any(|c| {
+                c.reorg_resync_count > 0 || c.window_drift_count > 0 || c.bloom_retry_timeouts > 0
+            })
+        })
 }
 
 /// Normalized MondayV2 `*Source` records projected from one validated [`ExecutionQualityRollup`].
@@ -142,6 +147,9 @@ pub fn project_rollup_to_domain_records(
             markouts.sample_count,
         ));
     }
+    if let Some(ref checks) = rollup.onchain_state_checks {
+        exec_quality.push_str(&format!(" onchain_checks={}", checks.len()));
+    }
 
     let mut perf_obs_raw = json!({
         "observationId": format!("src:perf-obs:{digest_prefix}"),
@@ -171,6 +179,14 @@ pub fn project_rollup_to_domain_records(
             obj.insert(
                 "fillMarkoutsBps".to_string(),
                 serde_json::to_value(markouts)?,
+            );
+        }
+    }
+    if let Some(ref checks) = rollup.onchain_state_checks {
+        if let Some(obj) = perf_obs_raw.as_object_mut() {
+            obj.insert(
+                "onchainStateChecks".to_string(),
+                serde_json::to_value(checks)?,
             );
         }
     }
@@ -223,6 +239,30 @@ pub fn project_rollup_to_domain_records(
                 rollup
                     .oms_reject_escalation
                     .map_or(0, |oms| oms.fatal_reject_halts),
+            ),
+            (
+                "onchain_reorg_resync_count",
+                rollup.onchain_state_checks.as_ref().map_or(0, |checks| {
+                    checks
+                        .iter()
+                        .fold(0u64, |acc, c| acc.saturating_add(c.reorg_resync_count))
+                }),
+            ),
+            (
+                "onchain_window_drift_count",
+                rollup.onchain_state_checks.as_ref().map_or(0, |checks| {
+                    checks
+                        .iter()
+                        .fold(0u64, |acc, c| acc.saturating_add(c.window_drift_count))
+                }),
+            ),
+            (
+                "onchain_bloom_retry_timeouts",
+                rollup.onchain_state_checks.as_ref().map_or(0, |checks| {
+                    checks
+                        .iter()
+                        .fold(0u64, |acc, c| acc.saturating_add(c.bloom_retry_timeouts))
+                }),
             ),
         ] {
             if count > 0 {

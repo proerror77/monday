@@ -11,3 +11,4 @@ mod multi_venue_quote_contract;
 mod oms_capabilities_reject_policy_e2e;
 mod risk_readback_atomicity;
 mod risk_reservations;
+mod startup_metadata_gate_e2e;

@@ -1,0 +1,41 @@
+[package]
+workspace = "../.."
+name = "hft-evm-chain-feed"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+publish = false
+description = "Clean-room chain-agnostic EVM RPC, finality, reorg, backfill, and state self-check feed"
+
+[lib]
+name = "hft_evm_chain_feed"
+
+[dependencies]
+alloy-primitives = { version = "1.7.3", default-features = false, features = ["std", "serde"] }
+alloy-sol-types = { version = "1.6.0", default-features = false }
+async-trait = { workspace = true }
+engine = { package = "hft-engine", path = "../../market-core/engine", optional = true }
+futures-util = { workspace = true }
+hex = { workspace = true }
+hft-core = { path = "../../market-core/core" }
+hft-fs-safety = { path = "../../shared/fs-safety" }
+hft-governance-contracts = { path = "../../governance-contracts" }
+reqwest = { workspace = true, features = ["json", "rustls-tls"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio-tungstenite = { workspace = true }
+tracing = { workspace = true }
+
+[features]
+default = ["engine-bridge"]
+engine-bridge = ["dep:engine"]
+
+[dev-dependencies]
+ports = { package = "hft-ports", path = "../../market-core/ports" }
+rust_decimal = { workspace = true }
+tempfile = "3"
+
+[lints]
+workspace = true

@@ -549,6 +549,7 @@ async fn engine_markouts_e2e_serves_metrics_lock_free_and_seals_cold_rollup_dige
         feed_validity_transitions: None,
         oms_reject_escalation: None,
         fill_markouts_bps: None,
+        onchain_state_checks: None,
     };
     let legacy_sealed = base_rollup.clone().finalize().expect("seal legacy");
     legacy_sealed.validate().expect("validate legacy");

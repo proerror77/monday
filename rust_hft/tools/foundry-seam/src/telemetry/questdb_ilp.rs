@@ -503,6 +503,38 @@ fn encode_rollup_ilp(rollup: &ExecutionQualityRollup, table: &str) -> Result<Str
             u64_to_ilp_int("markout_sample_count", markouts.sample_count)?,
         ));
     }
+    if let Some(ref checks) = rollup.onchain_state_checks {
+        let mut reorg_sum = 0u64;
+        let mut drift_sum = 0u64;
+        let mut bloom_sum = 0u64;
+        let mut max_verified = 0u64;
+        for c in checks {
+            reorg_sum = reorg_sum.saturating_add(c.reorg_resync_count);
+            drift_sum = drift_sum.saturating_add(c.window_drift_count);
+            bloom_sum = bloom_sum.saturating_add(c.bloom_retry_timeouts);
+            max_verified = max_verified.max(c.last_verified_block);
+        }
+        fields.push((
+            "onchain_check_count",
+            u64_to_ilp_int("onchain_check_count", checks.len() as u64)?,
+        ));
+        fields.push((
+            "onchain_reorg_resync_count",
+            u64_to_ilp_int("onchain_reorg_resync_count", reorg_sum)?,
+        ));
+        fields.push((
+            "onchain_window_drift_count",
+            u64_to_ilp_int("onchain_window_drift_count", drift_sum)?,
+        ));
+        fields.push((
+            "onchain_bloom_retry_timeouts",
+            u64_to_ilp_int("onchain_bloom_retry_timeouts", bloom_sum)?,
+        ));
+        fields.push((
+            "onchain_last_verified_block",
+            u64_to_ilp_int("onchain_last_verified_block", max_verified)?,
+        ));
+    }
     encode_ilp_line(table, &tags, &fields, ts_ns)
 }
 
@@ -1022,6 +1054,24 @@ mod tests {
                 h16s: "44.5".to_string(),
                 sample_count: 12,
             }),
+            onchain_state_checks: Some(vec![
+                hft_governance_contracts::cold_telemetry::OnchainStateCheck {
+                    chain_id: 137,
+                    venue: "polymarket:polygon".to_string(),
+                    reorg_resync_count: 1,
+                    window_drift_count: 0,
+                    bloom_retry_timeouts: 2,
+                    last_verified_block: 65_123_456,
+                },
+                hft_governance_contracts::cold_telemetry::OnchainStateCheck {
+                    chain_id: 1,
+                    venue: "univ3:ethereum".to_string(),
+                    reorg_resync_count: 0,
+                    window_drift_count: 1,
+                    bloom_retry_timeouts: 0,
+                    last_verified_block: 21_000_042,
+                },
+            ]),
         }
         .finalize()
         .expect("finalize");
@@ -1040,6 +1090,11 @@ mod tests {
         assert!(rollup_line.contains("markout_h8s_bps=-25.5"));
         assert!(rollup_line.contains("markout_h16s_bps=44.5"));
         assert!(rollup_line.contains("markout_sample_count=12i"));
+        assert!(rollup_line.contains("onchain_check_count=2i"));
+        assert!(rollup_line.contains("onchain_reorg_resync_count=1i"));
+        assert!(rollup_line.contains("onchain_window_drift_count=1i"));
+        assert!(rollup_line.contains("onchain_bloom_retry_timeouts=2i"));
+        assert!(rollup_line.contains("onchain_last_verified_block=65123456i"));
         assert!(rollup_line.contains(&format!("payload_digest=\"{}\"", rollup.payload_digest)));
     }
 

@@ -10,8 +10,8 @@
 use crate::aggregation::AggregationEngine;
 use crate::feed_validity::FeedValidityGate;
 use crate::markouts::{
-    compute_own_order_excluded_microprice_from_levels, format_markout_bps, FillMarkoutSnapshot,
-    FillMarkoutTracker, MarkoutFillInput, STALE_MARKOUT_EXPIRY_US,
+    compute_own_order_excluded_microprice_from_levels, format_markout_bps, FillMarkoutTracker,
+    MarkoutFillInput, STALE_MARKOUT_EXPIRY_US,
 };
 use crate::markouts_state::LazyMicroprice;
 use crate::telemetry::TelemetryEventRecord;
@@ -26,11 +26,14 @@ pub(crate) struct MarkoutCaptureInputs<'a> {
     pub(crate) aggregation: &'a AggregationEngine,
     pub(crate) feed_validity: &'a FeedValidityGate,
     pub(crate) ledger: &'a AccountLedger,
+    pub(crate) raw_key: Option<&'a VenueSymbol>,
+    pub(crate) raw_ts_us: Option<Timestamp>,
 }
 
 /// Captures and records the point-in-time Top-16 own-order-excluded microprice during
 /// `Engine::tick` Phase 1 immediately after `AggregationEngine` applies a book event.
-/// Zero-cost immediate return for non-book events (`Bar`, `Trade`, `Disconnect`).
+/// Records invalidation tombstones on `Disconnect` (including sequence-gapped `Update`
+/// and crossed `Quote` translated to `Disconnect`) and skips `Bar`/`Trade`.
 #[inline]
 pub(crate) fn capture_markout_book_sample(
     tracker: &mut FillMarkoutTracker,
@@ -38,6 +41,19 @@ pub(crate) fn capture_markout_book_sample(
     event: &MarketEvent,
     key: Option<&VenueSymbol>,
 ) -> Option<PendingMarkoutSample> {
+    if let MarketEvent::Disconnect {
+        source_venue,
+        symbol,
+        ..
+    } = event
+    {
+        if let Some(target_key) = key.or(inputs.raw_key) {
+            tracker.invalidate_book_key(target_key, inputs.raw_ts_us);
+        } else {
+            tracker.invalidate_book_scope(*source_venue, symbol.as_ref(), inputs.raw_ts_us);
+        }
+        return None;
+    }
     if !matches!(
         event,
         MarketEvent::Snapshot(_) | MarketEvent::Update(_) | MarketEvent::Quote(_)
@@ -139,13 +155,34 @@ impl Engine {
 
     /// Captures and records the point-in-time Top-16 own-order-excluded microprice at the
     /// deterministic virtual-clock timestamp `packet_ts_us` during replay Phase A.
+    /// Records invalidation tombstones on `Disconnect` (including sequence-gapped `Update`
+    /// and crossed `Quote` translated into `Disconnect`).
     #[inline]
     pub(crate) fn record_markout_book_sample_at(
         &mut self,
         event: &MarketEvent,
         key: Option<&VenueSymbol>,
+        raw_key: Option<&VenueSymbol>,
         packet_ts_us: Timestamp,
     ) {
+        if let MarketEvent::Disconnect {
+            source_venue,
+            symbol,
+            ..
+        } = event
+        {
+            if let Some(target_key) = key.or(raw_key) {
+                self.markout_tracker
+                    .record_book_microprice(target_key, packet_ts_us, None);
+            } else {
+                self.markout_tracker.invalidate_book_scope(
+                    *source_venue,
+                    symbol.as_ref(),
+                    Some(packet_ts_us),
+                );
+            }
+            return;
+        }
         if !matches!(
             event,
             MarketEvent::Snapshot(_) | MarketEvent::Update(_) | MarketEvent::Quote(_)
@@ -182,6 +219,26 @@ impl Engine {
             .and_then(|(_, micro_opt)| micro_opt);
         self.markout_tracker
             .record_book_microprice(key, packet_ts_us, micro);
+    }
+
+    fn pending_defer_book_ts_for(
+        &self,
+        key: &VenueSymbol,
+        latest_ts_us: Timestamp,
+    ) -> Option<Timestamp> {
+        if self.replay_book_frame_ts_us == Some(latest_ts_us) {
+            return Some(latest_ts_us);
+        }
+        let in_pending = self.pending_market_events.iter().rev().any(|pending| {
+            let PendingStrategyInput::Market(ev) = &pending.input else {
+                return false;
+            };
+            pending
+                .markout_sample
+                .is_some_and(|s| s.ts_us == latest_ts_us)
+                && Self::event_venue_symbol(ev).as_ref() == Some(key)
+        });
+        in_pending.then_some(latest_ts_us)
     }
 
     /// Admits a newly committed fill into [`crate::markouts::FillMarkoutTracker`] using an
@@ -248,12 +305,22 @@ impl Engine {
             fee_quote: Decimal::ZERO,
             fill_ts_us,
         };
-        self.markout_tracker
-            .on_fill_with_microprice(input, h0_microprice);
-        self.telemetry.fill_markouts.set_diagnostics(
-            self.markout_tracker.overflow_evicted_count(),
-            self.markout_tracker.dropped_stale_count(),
+        let defer_ts_us = latest_ts.and_then(|ts_us| self.pending_defer_book_ts_for(&key, ts_us));
+        self.matured_markouts_buf.clear();
+        let (_, matured_now) = self.markout_tracker.on_fill_with_backfill(
+            input,
+            h0_microprice,
+            defer_ts_us,
+            &mut self.matured_markouts_buf,
         );
+        if matured_now {
+            self.publish_matured_markouts();
+        } else {
+            self.telemetry.fill_markouts.set_diagnostics(
+                self.markout_tracker.overflow_evicted_count(),
+                self.markout_tracker.dropped_stale_count(),
+            );
+        }
     }
 
     /// Attaches a newly committed quote-currency fee to its matching pending or matured fill
@@ -280,7 +347,8 @@ impl Engine {
     /// to prevent clock-domain mixing and expires silent symbols via `max_event_ts_us`.
     #[inline]
     pub(crate) fn advance_markouts_from_pending_events(&mut self, exec_processed: u32) {
-        if self.markout_tracker.is_empty() || self.pending_market_events.is_empty() {
+        let has_pending = !self.markout_tracker.is_empty();
+        if self.pending_market_events.is_empty() || (!has_pending && exec_processed == 0) {
             return;
         }
         self.matured_markouts_buf.clear();
@@ -311,24 +379,31 @@ impl Engine {
                 max_event_ts_us =
                     Some(max_event_ts_us.map_or(sample.ts_us, |prev| prev.max(sample.ts_us)));
 
-                let sample_micro = sample.microprice.resolve();
                 let is_latest_for_key = exec_processed > 0
-                    && sample_micro.is_some()
                     && self
                         .markout_tracker
                         .latest_book_sample_ts(&key)
                         .is_some_and(|latest_ts| latest_ts == sample.ts_us);
-                let micro_opt = if is_latest_for_key {
+                // A later fill can depend on this sample even when no fill is pending yet.
+                let micro_opt = if is_latest_for_key
+                    && !self.feed_validity.is_faulted(&key)
+                    && !self.aggregation_engine.is_canonical_book_crossed(&key)
+                {
                     let refreshed = self
                         .live_top16_microprice(&key)
                         .and_then(|(_, micro)| micro);
                     self.markout_tracker
                         .record_book_microprice(&key, sample.ts_us, refreshed);
                     refreshed
+                } else if has_pending {
+                    sample.microprice.resolve()
                 } else {
-                    sample_micro
+                    continue;
                 };
 
+                if !has_pending {
+                    continue;
+                }
                 if micro_opt.is_some() {
                     matured_any += self.markout_tracker.on_book_microprice(
                         key.venue,
@@ -358,14 +433,37 @@ impl Engine {
         }
     }
 
-    /// Advances due fill markout horizons during `Engine::step_wire_packet_deterministic`.
-    /// Reads full Top-16 depth directly from `canonical_books` (+ `quote_overlays`).
+    /// Refreshes current-frame `book_history` after Phase B execution reports and advances due
+    /// fill markout horizons during `Engine::step_wire_packet_deterministic`.
     #[inline]
     pub(crate) fn advance_markouts_from_frame_events(
         &mut self,
         frame_events: &[MarketEvent],
         packet_ts_us: Timestamp,
+        exec_applied: u32,
     ) {
+        if exec_applied > 0 {
+            for event in frame_events {
+                if !matches!(
+                    event,
+                    MarketEvent::Snapshot(_) | MarketEvent::Update(_) | MarketEvent::Quote(_)
+                ) {
+                    continue;
+                }
+                let Some(key) = Self::event_venue_symbol(event) else {
+                    continue;
+                };
+                if !self.feed_validity.is_faulted(&key)
+                    && !self.aggregation_engine.is_canonical_book_crossed(&key)
+                {
+                    let refreshed = self
+                        .live_top16_microprice(&key)
+                        .and_then(|(_, micro)| micro);
+                    self.markout_tracker
+                        .record_book_microprice(&key, packet_ts_us, refreshed);
+                }
+            }
+        }
         if self.markout_tracker.is_empty() {
             return;
         }
@@ -478,39 +576,5 @@ impl Engine {
         } else {
             self.matured_markouts_buf.clear();
         }
-    }
-
-    /// Cumulative session snapshot of fully matured fill markouts (`None` when `sample_count == 0`).
-    pub fn fill_markout_snapshot(&self) -> Option<FillMarkoutSnapshot> {
-        self.markout_tracker.cumulative_snapshot()
-    }
-
-    /// Captures and resets the rolling cold-rollup markout window (`None` when `sample_count == 0`).
-    pub fn drain_fill_markout_window(&mut self) -> Option<FillMarkoutSnapshot> {
-        self.markout_tracker.drain_window_snapshot()
-    }
-
-    /// Count of fills currently awaiting remaining horizons (`1s..16s`).
-    #[inline]
-    pub fn pending_fill_markout_count(&self) -> usize {
-        self.markout_tracker.pending_len()
-    }
-
-    /// Count of oldest pending fills evicted due to `MAX_PENDING_MARKOUT_FILLS` overflow.
-    #[inline]
-    pub fn markout_overflow_evicted_count(&self) -> u64 {
-        self.markout_tracker.overflow_evicted_count()
-    }
-
-    /// Count of incomplete pending fills expired past the 60s stale grace window.
-    #[inline]
-    pub fn markout_dropped_stale_count(&self) -> u64 {
-        self.markout_tracker.dropped_stale_count()
-    }
-
-    /// Count of fills rejected at `h0` due to missing, future-only, crossed, or exhausted books.
-    #[inline]
-    pub fn markout_unmeasurable_h0_count(&self) -> u64 {
-        self.markout_tracker.unmeasurable_h0_count()
     }
 }

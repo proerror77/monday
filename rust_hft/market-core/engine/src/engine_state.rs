@@ -374,4 +374,74 @@ impl Engine {
             self.latch_reconciliation_halt();
         }
     }
+
+    pub(crate) fn event_symbol(event: &ports::MarketEvent) -> Option<&hft_core::Symbol> {
+        match event {
+            ports::MarketEvent::Snapshot(snapshot) => Some(&snapshot.symbol),
+            ports::MarketEvent::Update(update) => Some(&update.symbol),
+            ports::MarketEvent::Quote(quote) => Some(&quote.symbol),
+            ports::MarketEvent::Trade(trade) => Some(&trade.symbol),
+            ports::MarketEvent::Bar(bar) => Some(&bar.symbol),
+            ports::MarketEvent::Liquidation(_)
+            | ports::MarketEvent::Arbitrage(_)
+            | ports::MarketEvent::Disconnect { .. } => None,
+        }
+    }
+
+    pub(crate) fn event_venue_symbol(event: &ports::MarketEvent) -> Option<hft_core::VenueSymbol> {
+        match event {
+            ports::MarketEvent::Snapshot(snapshot) => snapshot
+                .source_venue
+                .map(|venue| hft_core::VenueSymbol::new(venue, snapshot.symbol.clone())),
+            ports::MarketEvent::Update(update) => update
+                .source_venue
+                .map(|venue| hft_core::VenueSymbol::new(venue, update.symbol.clone())),
+            ports::MarketEvent::Quote(quote) => quote
+                .source_venue
+                .map(|venue| hft_core::VenueSymbol::new(venue, quote.symbol.clone())),
+            ports::MarketEvent::Trade(trade) => trade
+                .source_venue
+                .map(|venue| hft_core::VenueSymbol::new(venue, trade.symbol.clone())),
+            ports::MarketEvent::Bar(bar) => bar
+                .source_venue
+                .map(|venue| hft_core::VenueSymbol::new(venue, bar.symbol.clone())),
+            ports::MarketEvent::Liquidation(_)
+            | ports::MarketEvent::Arbitrage(_)
+            | ports::MarketEvent::Disconnect { .. } => None,
+        }
+    }
+
+    /// Cumulative session snapshot of fully matured fill markouts (`None` when `sample_count == 0`).
+    pub fn fill_markout_snapshot(&self) -> Option<crate::markouts::FillMarkoutSnapshot> {
+        self.markout_tracker.cumulative_snapshot()
+    }
+
+    /// Captures and resets the rolling cold-rollup markout window (`None` when `sample_count == 0`).
+    pub fn drain_fill_markout_window(&mut self) -> Option<crate::markouts::FillMarkoutSnapshot> {
+        self.markout_tracker.drain_window_snapshot()
+    }
+
+    /// Count of fills currently awaiting remaining horizons (`1s..16s`).
+    #[inline]
+    pub fn pending_fill_markout_count(&self) -> usize {
+        self.markout_tracker.pending_len()
+    }
+
+    /// Count of oldest pending fills evicted due to `MAX_PENDING_MARKOUT_FILLS` overflow.
+    #[inline]
+    pub fn markout_overflow_evicted_count(&self) -> u64 {
+        self.markout_tracker.overflow_evicted_count()
+    }
+
+    /// Count of incomplete pending fills expired past the 60s stale grace window.
+    #[inline]
+    pub fn markout_dropped_stale_count(&self) -> u64 {
+        self.markout_tracker.dropped_stale_count()
+    }
+
+    /// Count of fills rejected at `h0` due to missing, future-only, crossed, or exhausted books.
+    #[inline]
+    pub fn markout_unmeasurable_h0_count(&self) -> u64 {
+        self.markout_tracker.unmeasurable_h0_count()
+    }
 }

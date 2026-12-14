@@ -400,6 +400,11 @@ impl SystemBuilder {
             execution_client_accounts: self.execution_client_accounts,
             execution_client_is_binance_usdm: self.execution_client_is_binance_usdm,
             execution_account_admissions: self.execution_account_admissions,
+            instrument_catalog: self.instrument_catalog,
+            startup_precision_provider: self.startup_precision_provider,
+            bundle_precision_expectations: self.bundle_precision_expectations,
+            strategy_execution_requirements: self.strategy_execution_requirements,
+            startup_metadata_report: None,
             portfolio_manager,
             adapter_bridge: None,
         }

@@ -1,8 +1,8 @@
 use super::*;
 use chrono::{DateTime, Utc};
 use hft_governance_contracts::cold_telemetry::{
-    ExecutionEnvironment, FillMarkoutsBps, OmsRejectEscalation, SelectivityCounters,
-    EXECUTION_QUALITY_ROLLUP_SCHEMA_VERSION,
+    ExecutionEnvironment, FillMarkoutsBps, OmsRejectEscalation, OnchainStateCheck,
+    SelectivityCounters, EXECUTION_QUALITY_ROLLUP_SCHEMA_VERSION,
 };
 
 fn ts(rfc3339: &str) -> DateTime<Utc> {
@@ -49,6 +49,7 @@ fn sample_rollup(anomalous: bool) -> ExecutionQualityRollup {
         feed_validity_transitions: None,
         oms_reject_escalation: None,
         fill_markouts_bps: None,
+        onchain_state_checks: None,
     }
     .finalize()
     .expect("finalize")
@@ -137,6 +138,50 @@ fn projects_trading_perf_strategy_perf_and_conditional_exec_health() {
         .as_str()
         .unwrap_or("")
         .contains("markout_bps=[0s:-5.5,1s:4.5,2s:14.5,4s:34.5,8s:-25.5,16s:44.5,n=5]"));
+
+    // Clean onchain_state_checks project onto PerformanceObservation without health anomaly.
+    let mut with_clean_onchain = sample_rollup(false);
+    with_clean_onchain.onchain_state_checks = Some(vec![OnchainStateCheck {
+        chain_id: 137,
+        venue: "polymarket:polygon".to_string(),
+        reorg_resync_count: 0,
+        window_drift_count: 0,
+        bloom_retry_timeouts: 0,
+        last_verified_block: 65_123_456,
+    }]);
+    let with_clean_onchain = with_clean_onchain
+        .finalize()
+        .expect("finalize clean onchain");
+    let projected_oc =
+        project_rollup_to_domain_records(&with_clean_onchain).expect("project clean onchain");
+    assert!(projected_oc.execution_health_observation.is_none());
+    assert_eq!(
+        projected_oc.performance_observation["onchainStateChecks"][0]["chain_id"],
+        137
+    );
+
+    // Faulted onchain_state_checks independently emit ExecutionHealthObservation.
+    let mut with_fault_onchain = sample_rollup(false);
+    with_fault_onchain.onchain_state_checks = Some(vec![OnchainStateCheck {
+        chain_id: 1,
+        venue: "univ3:ethereum".to_string(),
+        reorg_resync_count: 1,
+        window_drift_count: 2,
+        bloom_retry_timeouts: 3,
+        last_verified_block: 21_000_042,
+    }]);
+    let with_fault_onchain = with_fault_onchain
+        .finalize()
+        .expect("finalize fault onchain");
+    let projected_fault =
+        project_rollup_to_domain_records(&with_fault_onchain).expect("project fault onchain");
+    let fault_health = projected_fault
+        .execution_health_observation
+        .expect("onchain fault must emit ExecutionHealthObservation");
+    let fault_str = fault_health["orderAnomalies"].as_str().unwrap_or("");
+    assert!(fault_str.contains("onchain_reorg_resync_count=1"));
+    assert!(fault_str.contains("onchain_window_drift_count=2"));
+    assert!(fault_str.contains("onchain_bloom_retry_timeouts=3"));
 }
 
 #[test]

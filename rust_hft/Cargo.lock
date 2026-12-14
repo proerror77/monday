@@ -2555,6 +2555,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "hft-evm-chain-feed"
+version = "0.1.0"
+dependencies = [
+ "alloy-primitives",
+ "alloy-sol-types",
+ "async-trait",
+ "futures-util",
+ "hex",
+ "hft-core",
+ "hft-engine",
+ "hft-fs-safety",
+ "hft-governance-contracts",
+ "hft-ports",
+ "reqwest 0.12.28",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-tungstenite 0.26.2",
+ "tracing",
+]
+
+[[package]]
 name = "hft-execution"
 version = "0.1.0"
 dependencies = [

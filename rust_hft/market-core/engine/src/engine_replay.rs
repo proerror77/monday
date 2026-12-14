@@ -225,7 +225,14 @@ impl Engine {
         // Phase A: Apply Wire Frame into AggregationEngine + FeedValidityGate
         let mut aggregation_events = std::mem::take(&mut self.aggregation_events_buf);
         for raw_event in wire_events {
+            if self
+                .feed_validity
+                .should_drop_pre_recovery_event(&raw_event, packet_ts_us)
+            {
+                continue;
+            }
             output.events_applied += 1;
+            let raw_key = Self::event_venue_symbol(&raw_event);
             let crossed_quote_key = match &raw_event {
                 MarketEvent::Quote(quote) if quote.bid.price >= quote.ask.price => quote
                     .source_venue
@@ -284,7 +291,12 @@ impl Engine {
                 if outcome.entered_stale {
                     any_stale_in_frame = true;
                 }
-                self.record_markout_book_sample_at(&event, key.as_ref(), packet_ts_us);
+                self.record_markout_book_sample_at(
+                    &event,
+                    key.as_ref(),
+                    raw_key.as_ref(),
+                    packet_ts_us,
+                );
                 frame_events.push(event);
             }
         }
@@ -314,10 +326,22 @@ impl Engine {
         // Phase B: Drain Due Execution Reports <= packet_ts_us
         let due_reports = drain_due_reports(packet_ts_us);
         if !due_reports.is_empty() {
-            output.execution_events_applied =
-                self.apply_execution_reports_inner(&due_reports, packet_ts_us)?;
+            let has_book_event = frame_events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    MarketEvent::Snapshot(_) | MarketEvent::Update(_) | MarketEvent::Quote(_)
+                )
+            });
+            self.replay_book_frame_ts_us = has_book_event.then_some(packet_ts_us);
+            let exec_res = self.apply_execution_reports_inner(&due_reports, packet_ts_us);
+            self.replay_book_frame_ts_us = None;
+            output.execution_events_applied = exec_res?;
         }
-        self.advance_markouts_from_frame_events(&frame_events, packet_ts_us);
+        self.advance_markouts_from_frame_events(
+            &frame_events,
+            packet_ts_us,
+            output.execution_events_applied,
+        );
 
         // Phase C: Publish consistent post-frame TopNSnapshot + mark ledger at packet_ts_us
         self.publish_market_snapshot_deterministic(packet_ts_us)?;

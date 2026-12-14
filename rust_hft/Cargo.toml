@@ -12,6 +12,7 @@ members = [
   "data-pipelines/adapters/adapter-bybit",
   "data-pipelines/adapters/adapter-mock",
   "data-pipelines/adapters/adapter-polymarket",
+  "data-pipelines/evm-chain-feed",
   "execution-gateway/adapters/adapter-binance",
   "execution-gateway/adapters/adapter-binance-prediction",
   "execution-gateway/adapters/adapter-bitget",

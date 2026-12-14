@@ -3,7 +3,10 @@ use super::venue_validation::{
     requires_authoritative_balance_reconciliation, validate_market_data_plans,
     validate_shared_portfolio_market_scope,
 };
-use super::{InitialTradingMode, SystemConfig, VenueType};
+use super::{
+    BundlePrecisionExpectation, InitialTradingMode, StartupMetadataGateReport,
+    StartupPrecisionProvider, StrategyExecutionRequirements, SystemConfig, VenueType,
+};
 use crate::portfolio_manager::PortfolioManager;
 use engine::Engine;
 use hft_core::{HftError, InstrumentSpec, VenueId};
@@ -44,6 +47,11 @@ pub struct SystemRuntime {
     // Runtime-owned external account proofs; only this map reaches the worker admission gate.
     pub(super) execution_account_admissions:
         HashMap<hft_core::AccountId, AccountExecutionAdmission>,
+    pub(super) instrument_catalog: Option<shared_instrument::InstrumentCatalog>,
+    pub(super) startup_precision_provider: Option<Arc<dyn StartupPrecisionProvider>>,
+    pub(super) bundle_precision_expectations: Vec<BundlePrecisionExpectation>,
+    pub(super) strategy_execution_requirements: Vec<StrategyExecutionRequirements>,
+    pub(super) startup_metadata_report: Option<StartupMetadataGateReport>,
     pub(super) portfolio_manager: Option<PortfolioManager>,
     // 🔥 修復資源洩漏：保存 AdapterBridge 以便優雅關閉
     pub(super) adapter_bridge: Option<engine::AdapterBridge>,
@@ -87,6 +95,11 @@ impl SystemRuntime {
         &self.simulated_execution_telemetries
     }
 
+    /// Startup metadata/precision/capabilities report captured before feeds opened.
+    pub fn startup_metadata_report(&self) -> Option<&StartupMetadataGateReport> {
+        self.startup_metadata_report.as_ref()
+    }
+
     /// 啟動系統
     pub async fn start(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         info!("啟動系統運行時...");
@@ -96,6 +109,9 @@ impl SystemRuntime {
             return Err(HftError::Config(error.clone()).into());
         }
         validate_market_data_plans(&self.market_plans)?;
+        self.run_startup_metadata_gate()
+            .await
+            .map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) })?;
         let require_authoritative_balances =
             requires_authoritative_balance_reconciliation(&self.config);
         let operator_control_only = self.config.strategies.is_empty();
@@ -573,68 +589,5 @@ fn set_thread_affinity(core_index: usize) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::system_builder::CpuAffinityConfig;
-
-    #[test]
-    fn cpu_affinity_effective_spin_wait_defaults_when_pinned_and_honors_override() {
-        assert_eq!(CpuAffinityConfig::default().effective_spin_wait_us(), 0);
-        assert_eq!(
-            CpuAffinityConfig {
-                engine_core: Some(2),
-                spin_wait_us: None,
-            }
-            .effective_spin_wait_us(),
-            100
-        );
-        assert_eq!(
-            CpuAffinityConfig {
-                engine_core: Some(2),
-                spin_wait_us: Some(0),
-            }
-            .effective_spin_wait_us(),
-            0
-        );
-        assert_eq!(
-            CpuAffinityConfig {
-                engine_core: None,
-                spin_wait_us: Some(250),
-            }
-            .effective_spin_wait_us(),
-            250
-        );
-    }
-
-    #[tokio::test]
-    async fn adaptive_spin_wakeup_never_misses_signals_across_spin_and_park_boundaries() {
-        let notify = Arc::new(Notify::new());
-        let flag = Arc::new(AtomicBool::new(false));
-
-        // 1. Pre-signaled flag wakes immediately without parking.
-        flag.store(true, Ordering::Release);
-        assert!(wait_for_engine_wakeup(&notify, &flag, 200, 50).await);
-        assert!(!flag.load(Ordering::Acquire));
-
-        // 2. Concurrent signal arriving inside spin window wakes cleanly with zero lost wakeups.
-        for delay_us in [0_u64, 20, 50, 500] {
-            let n = Arc::clone(&notify);
-            let f = Arc::clone(&flag);
-            let producer = tokio::spawn(async move {
-                if delay_us > 0 {
-                    tokio::time::sleep(std::time::Duration::from_micros(delay_us)).await;
-                }
-                f.store(true, Ordering::Release);
-                n.notify_one();
-            });
-            let woken = tokio::time::timeout(
-                std::time::Duration::from_millis(200),
-                wait_for_engine_wakeup(&notify, &flag, 150, 50),
-            )
-            .await
-            .expect("wakeup must never hang or drop across spin/park boundary");
-            assert!(woken);
-            producer.await.unwrap();
-        }
-    }
-}
+#[path = "runtime_lifecycle_tests.rs"]
+mod tests;

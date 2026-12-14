@@ -46,7 +46,29 @@ fn minimal_rollup() -> ExecutionQualityRollup {
         feed_validity_transitions: None,
         oms_reject_escalation: None,
         fill_markouts_bps: None,
+        onchain_state_checks: None,
     }
+}
+
+fn sample_onchain_checks() -> Vec<OnchainStateCheck> {
+    vec![
+        OnchainStateCheck {
+            chain_id: 137,
+            venue: "polymarket:polygon".to_string(),
+            reorg_resync_count: 1,
+            window_drift_count: 0,
+            bloom_retry_timeouts: 2,
+            last_verified_block: 65_123_456,
+        },
+        OnchainStateCheck {
+            chain_id: 1,
+            venue: "univ3:ethereum".to_string(),
+            reorg_resync_count: 0,
+            window_drift_count: 1,
+            bloom_retry_timeouts: 0,
+            last_verified_block: 21_000_042,
+        },
+    ]
 }
 
 fn sample_markouts() -> FillMarkoutsBps {
@@ -143,6 +165,7 @@ fn minimal_rollup_finalizes_validates_and_omits_none_optional_fields() {
         "feed_validity_transitions",
         "oms_reject_escalation",
         "fill_markouts_bps",
+        "onchain_state_checks",
     ] {
         assert!(
             !obj.contains_key(omitted),
@@ -192,6 +215,7 @@ fn full_rollup_roundtrips_and_validates_all_environments() {
             fatal_reject_halts: 0,
         });
         rollup.fill_markouts_bps = Some(sample_markouts());
+        rollup.onchain_state_checks = Some(sample_onchain_checks());
 
         let finalized = rollup.finalize().expect("finalize full");
         finalized.validate().expect("validate full");
@@ -363,6 +387,142 @@ fn fill_markouts_bps_rejects_invalid_decimal_strings_unknown_keys_and_projection
 }
 
 #[test]
+fn onchain_state_checks_digest_distinguishes_none_vs_empty_and_detects_tampering() {
+    let legacy = minimal_rollup().finalize().expect("finalize legacy");
+    let mut with_empty = minimal_rollup();
+    with_empty.onchain_state_checks = Some(Vec::new());
+    let with_empty = with_empty.finalize().expect("finalize empty checks");
+    with_empty.validate().expect("validate empty checks");
+    assert_ne!(
+        with_empty.payload_digest, legacy.payload_digest,
+        "Some(vec![]) must produce a distinct digest from None"
+    );
+
+    let mut with_checks = minimal_rollup();
+    with_checks.onchain_state_checks = Some(sample_onchain_checks());
+    let finalized = with_checks.finalize().expect("finalize with checks");
+    finalized.validate().expect("validate with checks");
+    assert_ne!(finalized.payload_digest, with_empty.payload_digest);
+
+    type CheckMutator = (&'static str, fn(&mut OnchainStateCheck));
+    let mutations: [CheckMutator; 6] = [
+        ("chain_id", |c| c.chain_id = 42_161),
+        ("venue", |c| c.venue = "polymarket:tampered".to_string()),
+        ("reorg_resync_count", |c| c.reorg_resync_count = 9),
+        ("window_drift_count", |c| c.window_drift_count = 3),
+        ("bloom_retry_timeouts", |c| c.bloom_retry_timeouts = 4),
+        ("last_verified_block", |c| {
+            c.last_verified_block = 65_123_457
+        }),
+    ];
+    for (field, mutate) in mutations {
+        let mut tampered = finalized.clone();
+        mutate(&mut tampered.onchain_state_checks.as_mut().expect("checks")[0]);
+        assert_eq!(
+            tampered.validate().unwrap_err(),
+            ColdTelemetryError::PayloadDigestMismatch,
+            "tampering onchain_state_checks[0].{field} must fail digest verification"
+        );
+    }
+}
+
+#[test]
+fn onchain_state_checks_rejects_invalid_fields_bare_object_and_projection_smuggling() {
+    // chain_id == 0 fails closed.
+    let mut bad_chain = minimal_rollup();
+    bad_chain.onchain_state_checks = Some(vec![OnchainStateCheck {
+        chain_id: 0,
+        venue: "polymarket:polygon".to_string(),
+        reorg_resync_count: 0,
+        window_drift_count: 0,
+        bloom_retry_timeouts: 0,
+        last_verified_block: 100,
+    }]);
+    assert_eq!(
+        bad_chain.finalize().unwrap_err(),
+        ColdTelemetryError::InvalidOnchainChainId
+    );
+
+    // Empty and >128-byte venue strings fail closed.
+    for bad_venue in ["", "   ", &"v".repeat(129)] {
+        let mut bad = minimal_rollup();
+        bad.onchain_state_checks = Some(vec![OnchainStateCheck {
+            chain_id: 1,
+            venue: bad_venue.to_string(),
+            reorg_resync_count: 0,
+            window_drift_count: 0,
+            bloom_retry_timeouts: 0,
+            last_verified_block: 100,
+        }]);
+        assert!(
+            bad.finalize().is_err(),
+            "must reject venue len={}",
+            bad_venue.len()
+        );
+    }
+
+    // Bare object (not array) and unknown subfield fail closed on deserialization.
+    let base = minimal_rollup().finalize().expect("finalize base");
+    let mut bare_obj = serde_json::to_value(&base).expect("to_value");
+    bare_obj.as_object_mut().unwrap().insert(
+        "onchain_state_checks".to_string(),
+        json!({
+            "chain_id": 1,
+            "venue": "univ3:ethereum",
+            "reorg_resync_count": 0,
+            "window_drift_count": 0,
+            "bloom_retry_timeouts": 0,
+            "last_verified_block": 1
+        }),
+    );
+    assert!(serde_json::from_value::<ExecutionQualityRollup>(bare_obj).is_err());
+
+    let mut extra_field = serde_json::to_value(&base).expect("to_value");
+    extra_field.as_object_mut().unwrap().insert(
+        "onchain_state_checks".to_string(),
+        json!([{
+            "chain_id": 1,
+            "venue": "univ3:ethereum",
+            "reorg_resync_count": 0,
+            "window_drift_count": 0,
+            "bloom_retry_timeouts": 0,
+            "last_verified_block": 1,
+            "unexpected": true
+        }]),
+    );
+    assert!(serde_json::from_value::<ExecutionQualityRollup>(extra_field).is_err());
+
+    // Smuggling onchain_state_checks onto AccountLedgerProjectionV1 fails closed.
+    let bad_projection = json!({
+        "schema_version": "monday.account_ledger_projection.v1",
+        "projected_at": "2026-12-09T04:00:00Z",
+        "hot_path_foundry_calls_forbidden": true,
+        "ledger_sequence": 1,
+        "strategy_version_id": "sv:strategy-b-gbdt-v2",
+        "account_id": "acct:paper-bybit-tokyo-v2",
+        "venue_id": "venue:bybit-usdt-perps",
+        "portfolio_id": "pf:paper-strategy-b-gbdt-v2",
+        "account_mode": "PAPER_ONLY_ZERO_REAL_MONEY",
+        "positions": [],
+        "open_orders": [],
+        "reconciliation": {
+            "exchange_reconciled": true,
+            "mismatch_count": 0,
+            "last_reconciled_at": "2026-12-09T04:00:00Z"
+        },
+        "monday_v2_refs": {
+            "execution_venue_ref": "venue:bybit-usdt-perps",
+            "trading_account_ref": "acct:paper-bybit-tokyo-v2",
+            "strategy_version_ref": "sv:strategy-b-gbdt-v2",
+            "portfolio_ref": "pf:paper-strategy-b-gbdt-v2"
+        },
+        "payload_digest": "0".repeat(64),
+        "onchain_state_checks": []
+    });
+    assert!(serde_json::from_value::<AccountLedgerProjectionV1>(bad_projection).is_err());
+}
+
+#[test]
 fn zero_trade_rollup_accepts_explicit_null_only_for_nullable_optional_fields() {
     let mut zero_trade = minimal_rollup();
     zero_trade.trade_count = 0;
@@ -399,6 +559,7 @@ fn zero_trade_rollup_accepts_explicit_null_only_for_nullable_optional_fields() {
         "feed_validity_transitions",
         "oms_reject_escalation",
         "fill_markouts_bps",
+        "onchain_state_checks",
     ] {
         let mut bad = serde_json::to_value(&finalized).expect("to_value");
         bad.as_object_mut()

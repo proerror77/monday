@@ -23,6 +23,9 @@ pub const MAX_IDENTIFIER_LEN: usize = 256;
 /// Maximum character length for canonical instrument symbols in the frozen schema.
 pub const MAX_SYMBOL_LEN: usize = 64;
 
+/// Maximum character length for on-chain venue identifiers in `#/$defs/onchainStateCheck`.
+pub const MAX_ONCHAIN_VENUE_LEN: usize = 128;
+
 /// Validation and digest errors for cold execution quality rollups.
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
 pub enum ColdTelemetryError {
@@ -44,6 +47,8 @@ pub enum ColdTelemetryError {
     PercentageOutOfRange(&'static str),
     #[error("{field} must be a canonical signed decimal string, got '{value}'")]
     InvalidSignedDecimal { field: &'static str, value: String },
+    #[error("onchain_state_checks.chain_id must be >= 1")]
+    InvalidOnchainChainId,
     #[error("payload_digest must be a lowercase 64-hex SHA-256 string")]
     InvalidPayloadDigest,
     #[error("payload_digest does not match canonical rollup payload")]
@@ -162,6 +167,33 @@ impl FillMarkoutsBps {
             }
         }
         Ok(())
+    }
+}
+
+/// Per-chain on-chain feed finality, reorg resync, windowed RPC state self-check drift,
+/// and bloom retry counters aligned with `#/$defs/onchainStateCheck`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OnchainStateCheck {
+    pub chain_id: u64,
+    pub venue: String,
+    pub reorg_resync_count: u64,
+    pub window_drift_count: u64,
+    pub bloom_retry_timeouts: u64,
+    pub last_verified_block: u64,
+}
+
+impl OnchainStateCheck {
+    /// Validates EIP-155 `chain_id >= 1` and canonical `venue` length `[1..=128]`.
+    pub fn validate(&self) -> Result<(), ColdTelemetryError> {
+        if self.chain_id < 1 {
+            return Err(ColdTelemetryError::InvalidOnchainChainId);
+        }
+        validate_id(
+            "onchain_state_checks.venue",
+            &self.venue,
+            MAX_ONCHAIN_VENUE_LEN,
+        )
     }
 }
 
@@ -313,6 +345,13 @@ pub struct ExecutionQualityRollup {
         deserialize_with = "deserialize_non_null_option"
     )]
     pub fill_markouts_bps: Option<FillMarkoutsBps>,
+    /// Non-nullable optional field (`array<#/$defs/onchainStateCheck>`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_non_null_option"
+    )]
+    pub onchain_state_checks: Option<Vec<OnchainStateCheck>>,
 }
 
 /// Deterministic pre-digest projection containing every field except `payload_digest`.
@@ -359,6 +398,8 @@ struct ExecutionQualityRollupDigestInput<'a> {
     oms_reject_escalation: Option<OmsRejectEscalation>,
     #[serde(skip_serializing_if = "Option::is_none")]
     fill_markouts_bps: Option<&'a FillMarkoutsBps>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    onchain_state_checks: Option<&'a [OnchainStateCheck]>,
 }
 
 impl ExecutionQualityRollup {
@@ -413,6 +454,11 @@ impl ExecutionQualityRollup {
         if let Some(ref markouts) = self.fill_markouts_bps {
             markouts.validate()?;
         }
+        if let Some(ref checks) = self.onchain_state_checks {
+            for check in checks {
+                check.validate()?;
+            }
+        }
         Ok(())
     }
 
@@ -450,6 +496,7 @@ impl ExecutionQualityRollup {
             feed_validity_transitions: self.feed_validity_transitions,
             oms_reject_escalation: self.oms_reject_escalation,
             fill_markouts_bps: self.fill_markouts_bps.as_ref(),
+            onchain_state_checks: self.onchain_state_checks.as_deref(),
         };
         Ok(canonical_hash(&input)?)
     }

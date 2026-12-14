@@ -4,7 +4,7 @@ use crate::engine_order_lifecycle::{
     observe_aggregated_feed_event, AggregatedEventObservation, FeedCancelRequest,
 };
 use crate::{Engine, EngineTickResult, PendingMarketEvent, PendingStrategyInput, TradingMode};
-use hft_core::{now_micros, HftError, HftResult, LatencyStage, Symbol};
+use hft_core::{now_micros, HftError, HftResult, LatencyStage};
 use ports::ExecutionEvent;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -43,6 +43,12 @@ impl Engine {
                 total_events += 1;
                 result.events_processed += 1;
 
+                if self
+                    .feed_validity
+                    .should_drop_pre_recovery_event(&event.event, event.tracker.origin_time)
+                {
+                    return false;
+                }
                 let capture_boundary = event.tracker.capture_boundary;
                 if capture_boundary.is_receive_latency_cohort() {
                     let ingestion_latency = now_micros().saturating_sub(event.tracker.origin_time);
@@ -95,6 +101,8 @@ impl Engine {
 
                 // 處理事件 -> 聚合引擎
                 let aggregation_start = now_micros();
+                let raw_key = Self::event_venue_symbol(&tracked_event.event);
+                let raw_ts_us = tracked_event.event.ordering_timestamp_us();
                 let crossed_quote_key = match &tracked_event.event {
                     ports::MarketEvent::Quote(quote) if quote.bid.price >= quote.ask.price => quote
                         .source_venue
@@ -181,6 +189,8 @@ impl Engine {
                                     aggregation: &self.aggregation_engine,
                                     feed_validity: &self.feed_validity,
                                     ledger: &self.account_ledger,
+                                    raw_key: raw_key.as_ref(),
+                                    raw_ts_us,
                                 },
                                 &event,
                                 key.as_ref(),
@@ -572,41 +582,5 @@ impl Engine {
         // 確保喚醒 run() / spin-wait 內的等待者，讓其能夠立即退出
         self.wakeup_flag.store(true, Ordering::Release);
         self.wakeup_notify.notify_waiters();
-    }
-
-    pub(crate) fn event_symbol(event: &ports::MarketEvent) -> Option<&Symbol> {
-        match event {
-            ports::MarketEvent::Snapshot(snapshot) => Some(&snapshot.symbol),
-            ports::MarketEvent::Update(update) => Some(&update.symbol),
-            ports::MarketEvent::Quote(quote) => Some(&quote.symbol),
-            ports::MarketEvent::Trade(trade) => Some(&trade.symbol),
-            ports::MarketEvent::Bar(bar) => Some(&bar.symbol),
-            ports::MarketEvent::Liquidation(_)
-            | ports::MarketEvent::Arbitrage(_)
-            | ports::MarketEvent::Disconnect { .. } => None,
-        }
-    }
-
-    pub(crate) fn event_venue_symbol(event: &ports::MarketEvent) -> Option<hft_core::VenueSymbol> {
-        match event {
-            ports::MarketEvent::Snapshot(snapshot) => snapshot
-                .source_venue
-                .map(|venue| hft_core::VenueSymbol::new(venue, snapshot.symbol.clone())),
-            ports::MarketEvent::Update(update) => update
-                .source_venue
-                .map(|venue| hft_core::VenueSymbol::new(venue, update.symbol.clone())),
-            ports::MarketEvent::Quote(quote) => quote
-                .source_venue
-                .map(|venue| hft_core::VenueSymbol::new(venue, quote.symbol.clone())),
-            ports::MarketEvent::Trade(trade) => trade
-                .source_venue
-                .map(|venue| hft_core::VenueSymbol::new(venue, trade.symbol.clone())),
-            ports::MarketEvent::Bar(bar) => bar
-                .source_venue
-                .map(|venue| hft_core::VenueSymbol::new(venue, bar.symbol.clone())),
-            ports::MarketEvent::Liquidation(_)
-            | ports::MarketEvent::Arbitrage(_)
-            | ports::MarketEvent::Disconnect { .. } => None,
-        }
     }
 }

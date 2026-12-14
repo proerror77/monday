@@ -24,6 +24,15 @@ struct BybitInstrumentsInfoResult {
     category: Option<String>,
     #[serde(default)]
     list: Option<Vec<BybitInstrumentEntry>>,
+    #[serde(rename = "nextPageCursor", default)]
+    next_page_cursor: Option<String>,
+}
+
+/// One parsed page of Bybit v5 `/v5/market/instruments-info?category=linear`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BybitLinearInstrumentsPage {
+    pub precisions: Vec<(Symbol, InstrumentPrecision)>,
+    pub next_page_cursor: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -81,16 +90,17 @@ fn parse_positive_decimal(symbol: &str, field: &str, raw: Option<&str>) -> HftRe
     Ok(value.normalize())
 }
 
-/// Parses Bybit v5 `/v5/market/instruments-info?category=linear` JSON into canonical
-/// `hft_core::InstrumentPrecision` pairs in the exact order of `symbols`.
+/// Parses one page of Bybit v5 `/v5/market/instruments-info?category=linear` JSON,
+/// extracting canonical `InstrumentPrecision` pairs for whichever requested `symbols` appear
+/// on this page along with the trimmed `result.nextPageCursor` (if non-empty).
 ///
-/// Rejects non-zero `retCode`, malformed payloads, missing requested symbols, non-trading
-/// contracts, and missing/malformed/non-positive precision fields fail-closed with zero `f64`
-/// parsing.
-pub fn parse_linear_instruments_info_precisions(
+/// Rejects non-zero `retCode`, malformed payloads, non-trading contracts, and malformed
+/// precision fields fail-closed with zero `f64` parsing. Missing symbols are omitted so callers
+/// can continue following `nextPageCursor` across subsequent pages.
+pub fn parse_linear_instruments_info_page(
     body: &str,
     symbols: &[Symbol],
-) -> HftResult<Vec<(Symbol, InstrumentPrecision)>> {
+) -> HftResult<BybitLinearInstrumentsPage> {
     let response: BybitInstrumentsInfoResponse = serde_json::from_str(body).map_err(|error| {
         HftError::Serialization(format!("Bybit REST instruments-info parse: {error}"))
     })?;
@@ -113,20 +123,22 @@ pub fn parse_linear_instruments_info_precisions(
     let entries = result.list.ok_or_else(|| {
         HftError::Parse("Bybit linear instruments-info response missing result.list".to_string())
     })?;
+    let next_page_cursor = result
+        .next_page_cursor
+        .map(|cursor| cursor.trim().to_string())
+        .filter(|cursor| !cursor.is_empty());
 
     let mut by_symbol: HashMap<&str, &BybitInstrumentEntry> = HashMap::with_capacity(entries.len());
     for entry in &entries {
         by_symbol.insert(entry.symbol.as_str(), entry);
     }
 
-    let mut out = Vec::with_capacity(symbols.len());
+    let mut out = Vec::new();
     for symbol in symbols {
         let sym = symbol.as_str();
-        let entry = by_symbol.get(sym).copied().ok_or_else(|| {
-            HftError::Parse(format!(
-                "Bybit linear instruments-info does not list required symbol {sym}"
-            ))
-        })?;
+        let Some(entry) = by_symbol.get(sym).copied() else {
+            continue;
+        };
         if let Some(contract_type) = entry.contract_type.as_deref() {
             if contract_type != "LinearPerpetual" {
                 return Err(HftError::Parse(format!(
@@ -215,7 +227,36 @@ pub fn parse_linear_instruments_info_precisions(
         out.push((symbol.clone(), precision));
     }
 
-    Ok(out)
+    Ok(BybitLinearInstrumentsPage {
+        precisions: out,
+        next_page_cursor,
+    })
+}
+
+/// Parses a single-page Bybit v5 `/v5/market/instruments-info?category=linear` JSON response into
+/// canonical `hft_core::InstrumentPrecision` pairs in the exact order of `symbols`, failing
+/// closed if any requested symbol is absent.
+pub fn parse_linear_instruments_info_precisions(
+    body: &str,
+    symbols: &[Symbol],
+) -> HftResult<Vec<(Symbol, InstrumentPrecision)>> {
+    let page = parse_linear_instruments_info_page(body, symbols)?;
+    if page.precisions.len() != symbols.len() {
+        let found: HashMap<&str, ()> = page
+            .precisions
+            .iter()
+            .map(|(sym, _)| (sym.as_str(), ()))
+            .collect();
+        for symbol in symbols {
+            if !found.contains_key(symbol.as_str()) {
+                return Err(HftError::Parse(format!(
+                    "Bybit linear instruments-info does not list required symbol {}",
+                    symbol.as_str()
+                )));
+            }
+        }
+    }
+    Ok(page.precisions)
 }
 
 #[cfg(test)]

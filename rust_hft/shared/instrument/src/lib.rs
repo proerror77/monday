@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use hft_core::tick_lot::Decimal;
 use hft_core::{
     AssetClass, InstrumentPrecision, LotQty, LotSize, PrecisionError, ProductType,
@@ -7,6 +9,7 @@ use serde::de::{self, Deserializer};
 use serde::ser::Serializer;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::str::FromStr;
 use thiserror::Error;
 
 /// 唯一的交易品種識別子，例如 "BTCUSDT@binance"。
@@ -61,8 +64,10 @@ pub struct InstrumentMeta {
     pub underlying_symbol: Option<String>,
     #[serde(default)]
     pub issuer: Option<String>,
-    pub tick_size: f64,
-    pub lot_size: f64,
+    #[serde(deserialize_with = "deserialize_positive_step_decimal")]
+    pub tick_size: Decimal,
+    #[serde(deserialize_with = "deserialize_positive_step_decimal")]
+    pub lot_size: Decimal,
     #[serde(default)]
     pub min_order_qty: Option<Decimal>,
     #[serde(default)]
@@ -76,10 +81,10 @@ pub struct InstrumentMeta {
 }
 
 impl InstrumentMeta {
-    /// Builds an exact `InstrumentPrecision` from catalog metadata.
+    /// Builds an exact `InstrumentPrecision` from catalog metadata with zero `f64` truncation.
     pub fn precision(&self) -> Result<InstrumentPrecision, PrecisionError> {
-        let tick_size = TickSize::from_decimal(catalog_f64_to_decimal(self.tick_size)?)?;
-        let lot_size = LotSize::from_decimal(catalog_f64_to_decimal(self.lot_size)?)?;
+        let tick_size = TickSize::from_decimal(self.tick_size.normalize())?;
+        let lot_size = LotSize::from_decimal(self.lot_size.normalize())?;
         let is_prediction_market = self.asset_class == AssetClass::PredictionMarket
             || self.product_type == ProductType::PredictionMarket;
 
@@ -122,13 +127,90 @@ impl InstrumentMeta {
     }
 }
 
-fn catalog_f64_to_decimal(value: f64) -> Result<Decimal, PrecisionError> {
-    if !value.is_finite() {
-        return Err(PrecisionError::InvalidStepValue(value.to_string()));
+fn deserialize_positive_step_decimal<'de, D>(deserializer: D) -> Result<Decimal, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct PositiveStepDecimalVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for PositiveStepDecimalVisitor {
+        type Value = Decimal;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("a positive exact decimal string or finite positive number")
+        }
+
+        fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            if value.is_empty() || value.trim() != value {
+                return Err(E::custom(format!(
+                    "step value '{value}' cannot be empty or contain whitespace"
+                )));
+            }
+            let dec = Decimal::from_str(value)
+                .map_err(|err| E::custom(format!("invalid decimal step '{value}': {err}")))?;
+            if dec <= Decimal::ZERO {
+                return Err(E::custom(format!("step value '{value}' must be positive")));
+            }
+            Ok(dec.normalize())
+        }
+
+        fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            self.visit_str(&value)
+        }
+
+        fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            if value == 0 {
+                return Err(E::custom("step value must be positive, got 0"));
+            }
+            Ok(Decimal::from(value))
+        }
+
+        fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            if value <= 0 {
+                return Err(E::custom(format!(
+                    "step value must be positive, got {value}"
+                )));
+            }
+            Ok(Decimal::from(value))
+        }
+
+        fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            if !value.is_finite() {
+                return Err(E::custom(format!("step value must be finite, got {value}")));
+            }
+            if value <= 0.0 {
+                return Err(E::custom(format!(
+                    "step value must be positive, got {value}"
+                )));
+            }
+            let dec = Decimal::try_from(value)
+                .map(|d| d.normalize())
+                .map_err(|err| E::custom(format!("invalid numeric step '{value}': {err}")))?;
+            if dec <= Decimal::ZERO {
+                return Err(E::custom(format!(
+                    "step value must be positive, got {value}"
+                )));
+            }
+            Ok(dec)
+        }
     }
-    Decimal::try_from(value)
-        .map(|dec| dec.normalize())
-        .map_err(|_| PrecisionError::InvalidStepValue(value.to_string()))
+
+    deserializer.deserialize_any(PositiveStepDecimalVisitor)
 }
 
 /// 交易所能力描述：支援的功能、限制等（跨 shared / runtime 的單一規範定義）。
@@ -266,6 +348,11 @@ impl InstrumentCatalog {
             })
             .collect()
     }
+
+    /// Iterates over all loaded catalog instruments.
+    pub fn instruments(&self) -> impl Iterator<Item = &InstrumentMeta> {
+        self.instruments.values()
+    }
 }
 
 fn venue_id_deserialize<'de, D>(deserializer: D) -> Result<VenueId, D::Error>
@@ -314,182 +401,4 @@ where
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_catalog_lookup() {
-        let config = InstrumentCatalogConfig {
-            venues: vec![VenueMeta {
-                venue_id: VenueId::BINANCE,
-                name: "Binance".into(),
-                rest_endpoint: Some("https://api.binance.com".into()),
-                ws_public_endpoint: None,
-                ws_private_endpoint: None,
-                capabilities: VenueCapabilities {
-                    supports_incremental_book: true,
-                    ..Default::default()
-                },
-                metadata: HashMap::new(),
-            }],
-            instruments: vec![InstrumentMeta {
-                symbol: Symbol::new("BTCUSDT"),
-                venue: VenueId::BINANCE,
-                base: "BTC".into(),
-                quote: "USDT".into(),
-                asset_class: AssetClass::Crypto,
-                product_type: ProductType::Spot,
-                regulatory_profile: RegulatoryProfile::None,
-                underlying_symbol: None,
-                issuer: None,
-                tick_size: 0.1,
-                lot_size: 0.001,
-                min_order_qty: Some(Decimal::new(1, 3)),
-                min_notional_value: Some(Decimal::from(5)),
-                contract_multiplier: None,
-                leverage: Some(50.0),
-                metadata: HashMap::new(),
-            }],
-        };
-
-        let catalog = InstrumentCatalog::new(config);
-        let meta = catalog
-            .instrument(&InstrumentId::new(format!(
-                "BTCUSDT@{}",
-                VenueId::BINANCE.as_str()
-            )))
-            .expect("instrument should exist");
-        assert_eq!(meta.base, "BTC");
-        assert_eq!(meta.tick_size, 0.1);
-        assert!(catalog.has_symbol(&Symbol::new("BTCUSDT")));
-
-        let precision = meta.precision().expect("valid BTCUSDT precision");
-        assert_eq!(precision.tick_size.exact(), Decimal::new(1, 1));
-        assert_eq!(precision.lot_size.exact(), Decimal::new(1, 3));
-        assert_eq!(precision.min_order_lots, LotQty::from_lots(1));
-        assert_eq!(precision.min_notional_quote, Decimal::from(5));
-        assert_eq!(precision.price_bounds, None);
-
-        let instrument_id = InstrumentId::new(format!("BTCUSDT@{}", VenueId::BINANCE.as_str()));
-        let (symbol, venue) = instrument_id.split().expect("split instrument id");
-        assert_eq!(symbol.as_str(), "BTCUSDT");
-        assert_eq!(venue, VenueId::BINANCE);
-        assert_eq!(instrument_id.symbol().unwrap().as_str(), "BTCUSDT");
-        assert_eq!(instrument_id.venue_id().unwrap(), VenueId::BINANCE);
-
-        assert!(catalog.has_instrument(&Symbol::new("BTCUSDT"), &VenueId::BINANCE));
-        let ids = catalog.instrument_ids_for_venue(&VenueId::BINANCE);
-        assert_eq!(ids.len(), 1);
-        assert_eq!(ids[0].0, instrument_id.0);
-    }
-
-    #[test]
-    fn test_instrument_meta_serde_backward_compatibility_and_precision() {
-        // Legacy catalog payload without min_order_qty or min_notional_value still deserializes.
-        let legacy_json = r#"{
-            "symbol": "1000PEPEUSDT",
-            "venue": "BYBIT_LINEAR",
-            "base": "1000PEPE",
-            "quote": "USDT",
-            "product_type": "Perp",
-            "tick_size": 0.0000001,
-            "lot_size": 100.0
-        }"#;
-        let meta: InstrumentMeta =
-            serde_json::from_str(legacy_json).expect("legacy InstrumentMeta deserializes");
-        assert_eq!(meta.min_order_qty, None);
-        assert_eq!(meta.min_notional_value, None);
-
-        let precision = meta.precision().expect("1000PEPEUSDT precision");
-        assert_eq!(precision.tick_size.scale(), 7);
-        assert_eq!(precision.tick_size.exact(), Decimal::new(1, 7));
-        assert_eq!(precision.lot_size.exact(), Decimal::from(100));
-        assert_eq!(precision.min_order_lots, LotQty::from_lots(1));
-        assert_eq!(precision.min_notional_quote, Decimal::ZERO);
-        assert_eq!(precision.price_bounds, None);
-
-        // Polymarket catalog entry derives [0, 1] tick bounds and dynamic min_order_lots = 0.
-        let poly_json = r#"{
-            "symbol": "token-yes",
-            "venue": "POLYMARKET",
-            "base": "YES",
-            "quote": "USDC",
-            "asset_class": "PredictionMarket",
-            "product_type": "PredictionMarket",
-            "tick_size": 0.01,
-            "lot_size": 0.000001
-        }"#;
-        let poly_meta: InstrumentMeta =
-            serde_json::from_str(poly_json).expect("Polymarket InstrumentMeta deserializes");
-        let poly_precision = poly_meta.precision().expect("Polymarket precision");
-        assert_eq!(poly_precision.min_order_lots, LotQty::ZERO);
-        assert_eq!(
-            poly_precision.price_bounds,
-            Some((TickPrice::ZERO, TickPrice::from_ticks(100)))
-        );
-
-        // Optional exact decimal fields deserialize from JSON strings.
-        let explicit_json = r#"{
-            "symbol": "BTCUSDT",
-            "venue": "BINANCE_FUTURES",
-            "base": "BTC",
-            "quote": "USDT",
-            "product_type": "Perp",
-            "tick_size": 0.1,
-            "lot_size": 0.001,
-            "min_order_qty": "0.002",
-            "min_notional_value": "5.5"
-        }"#;
-        let explicit_meta: InstrumentMeta =
-            serde_json::from_str(explicit_json).expect("explicit InstrumentMeta deserializes");
-        let explicit_precision = explicit_meta.precision().expect("explicit precision");
-        assert_eq!(explicit_precision.min_order_lots, LotQty::from_lots(2));
-        assert_eq!(explicit_precision.min_notional_quote, Decimal::new(55, 1));
-    }
-
-    #[test]
-    fn test_instrument_meta_precision_rejects_invalid_steps_and_minimums() {
-        let mut meta = InstrumentMeta {
-            symbol: Symbol::new("BADUSDT"),
-            venue: VenueId::BYBIT_LINEAR,
-            base: "BAD".into(),
-            quote: "USDT".into(),
-            asset_class: AssetClass::Crypto,
-            product_type: ProductType::Perp,
-            regulatory_profile: RegulatoryProfile::None,
-            underlying_symbol: None,
-            issuer: None,
-            tick_size: 0.0,
-            lot_size: 0.001,
-            min_order_qty: None,
-            min_notional_value: None,
-            contract_multiplier: None,
-            leverage: None,
-            metadata: HashMap::new(),
-        };
-        assert!(matches!(
-            meta.precision(),
-            Err(PrecisionError::NonPositiveStep(_))
-        ));
-
-        meta.tick_size = f64::NAN;
-        assert!(matches!(
-            meta.precision(),
-            Err(PrecisionError::InvalidStepValue(_))
-        ));
-
-        meta.tick_size = 0.1;
-        meta.min_order_qty = Some(Decimal::new(-1, 3));
-        assert!(matches!(
-            meta.precision(),
-            Err(PrecisionError::InvalidMinOrderQty(_))
-        ));
-
-        meta.min_order_qty = None;
-        meta.min_notional_value = Some(Decimal::from(-1));
-        assert!(matches!(
-            meta.precision(),
-            Err(PrecisionError::NegativeMinNotional(_))
-        ));
-    }
-}
+mod tests;
