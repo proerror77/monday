@@ -13,7 +13,7 @@
 use crate::fast_hash::FnvHashMap;
 use crate::reject_policy::SubmitRejectPolicy;
 use chrono::{DateTime, Datelike, Timelike, Utc, Weekday};
-use hft_core::{HftError, Price, Quantity, Side, Symbol, Timestamp, VenueId};
+use hft_core::{HftError, InstrumentSlot, Price, Quantity, Side, Symbol, Timestamp, VenueId};
 use ports::{
     AccountView, ExecutionEvent, OrderIntent, Position, RejectEscalationOutcome,
     RiskConfigSnapshot, RiskConfigUpdate, RiskManager, RiskMetrics, SubmitRejectContext, VenueSpec,
@@ -240,19 +240,93 @@ fn position_abs_notional(position: &Position) -> Decimal {
     (position.avg_price.0 * position.quantity.0 + position.unrealized_pnl).abs()
 }
 
-/// Zero-`AccountView`-clone overlay tracking intra-batch projected fills and O(1)
-/// aggregate notional and active-symbol counts.
-struct ProjectedPositionOverlay<'a> {
-    base: &'a AccountView,
-    overrides: FnvHashMap<Symbol, Position>,
+/// Cached projected position entry indexed directly by [`InstrumentSlot`].
+#[derive(Clone)]
+struct ProjectedSlotPosition {
+    position: Position,
+    abs_notional: Decimal,
+}
+
+/// Reusable O(1) slot-indexed scratch buffer for intra-batch projected position overlays.
+/// Touched slots are tracked in `dirty` so cleanup between batches is O(batch_symbols)
+/// with zero heap allocation or hash probing after warmup.
+#[derive(Default)]
+struct OverlayScratch {
+    slots: Vec<Option<ProjectedSlotPosition>>,
+    dirty: Vec<usize>,
+}
+
+impl OverlayScratch {
+    #[inline]
+    fn clear_dirty(&mut self) {
+        for idx in self.dirty.drain(..) {
+            if let Some(slot) = self.slots.get_mut(idx) {
+                *slot = None;
+            }
+        }
+    }
+
+    #[inline]
+    fn ensure_len(&mut self, len: usize) {
+        if self.slots.len() < len {
+            self.slots.resize_with(len, || None);
+        }
+    }
+}
+
+/// Zero-`AccountView`-clone, slot-indexed overlay tracking intra-batch projected fills and O(1)
+/// aggregate notional and active-symbol counts without per-intent hash lookups.
+///
+/// Every position from `account.positions` is loaded into `scratch.slots[slot]` once at batch
+/// start (alongside its precomputed `abs_notional`), so per-intent `position_at` and
+/// `record_fill_at` never touch `account.positions` (SipHash) again.
+struct ProjectedPositionOverlay {
+    scratch: OverlayScratch,
     base_equity: Decimal,
     total_position_notional: Decimal,
     active_position_count: usize,
 }
 
-impl<'a> ProjectedPositionOverlay<'a> {
-    fn with_scratch(account: &'a AccountView, mut overrides: FnvHashMap<Symbol, Position>) -> Self {
-        overrides.clear();
+impl ProjectedPositionOverlay {
+    fn from_account(
+        account: &AccountView,
+        mut scratch: OverlayScratch,
+        mut resolve_slot: impl FnMut(&Symbol) -> InstrumentSlot,
+    ) -> Self {
+        scratch.clear_dirty();
+        let mut equity_positions = Decimal::ZERO;
+        let mut total_position_notional = Decimal::ZERO;
+        let mut active_position_count = 0usize;
+        if !account.positions.is_empty() {
+            for (symbol, position) in &account.positions {
+                let signed_val =
+                    position.avg_price.0 * position.quantity.0 + position.unrealized_pnl;
+                let abs_notional = signed_val.abs();
+                equity_positions += signed_val;
+                total_position_notional += abs_notional;
+                if position.quantity.0 != Decimal::ZERO {
+                    active_position_count += 1;
+                }
+                let slot = resolve_slot(symbol);
+                let idx = slot.index();
+                scratch.ensure_len(idx + 1);
+                scratch.slots[idx] = Some(ProjectedSlotPosition {
+                    position: position.clone(),
+                    abs_notional,
+                });
+                scratch.dirty.push(idx);
+            }
+        }
+        Self {
+            scratch,
+            base_equity: account.cash_balance + equity_positions,
+            total_position_notional,
+            active_position_count,
+        }
+    }
+
+    #[cfg(test)]
+    fn new_readonly(account: &AccountView) -> Self {
         let mut equity_positions = Decimal::ZERO;
         let mut total_position_notional = Decimal::ZERO;
         let mut active_position_count = 0usize;
@@ -265,56 +339,64 @@ impl<'a> ProjectedPositionOverlay<'a> {
             }
         }
         Self {
-            base: account,
-            overrides,
+            scratch: OverlayScratch::default(),
             base_equity: account.cash_balance + equity_positions,
             total_position_notional,
             active_position_count,
         }
     }
 
-    #[cfg(test)]
-    fn new(account: &'a AccountView) -> Self {
-        Self::with_scratch(account, FnvHashMap::default())
+    #[inline]
+    fn into_scratch(mut self) -> OverlayScratch {
+        self.scratch.clear_dirty();
+        self.scratch
     }
 
+    /// O(1) direct slice lookup returning `(position, cached_abs_notional)` with zero hashing.
     #[inline]
-    fn into_scratch(mut self) -> FnvHashMap<Symbol, Position> {
-        self.overrides.clear();
-        self.overrides
-    }
-
-    #[inline]
-    fn position(&self, symbol: &Symbol) -> Option<&Position> {
-        if self.overrides.is_empty() {
-            self.base.positions.get(symbol)
-        } else {
-            self.overrides
-                .get(symbol)
-                .or_else(|| self.base.positions.get(symbol))
+    fn position_at(&self, slot: InstrumentSlot) -> (Option<&Position>, Option<Decimal>) {
+        if let Some(Some(entry)) = self.scratch.slots.get(slot.index()) {
+            return (Some(&entry.position), Some(entry.abs_notional));
         }
+        (None, None)
     }
 
     #[inline]
-    fn other_notional_with_pos(&self, current_pos: Option<&Position>) -> Decimal {
-        let sym_notional = current_pos.map_or(Decimal::ZERO, position_abs_notional);
+    fn other_notional_with_pos(
+        &self,
+        current_pos: Option<&Position>,
+        cached_abs_notional: Option<Decimal>,
+    ) -> Decimal {
+        let sym_notional = cached_abs_notional
+            .unwrap_or_else(|| current_pos.map_or(Decimal::ZERO, position_abs_notional));
         self.total_position_notional - sym_notional
     }
 
-    fn record_fill(&mut self, approved: &OrderIntent) {
+    fn record_fill_at(
+        &mut self,
+        slot: InstrumentSlot,
+        approved: &OrderIntent,
+        precomputed_new_abs: Option<Decimal>,
+    ) {
+        let idx = slot.index();
+        self.scratch.ensure_len(idx + 1);
         let signed_quantity = match approved.side {
             Side::Buy => approved.quantity.0,
             Side::Sell => -approved.quantity.0,
         };
-        if let Some(pos) = self.overrides.get_mut(&approved.symbol) {
-            let old_abs = position_abs_notional(pos);
-            let was_active = pos.quantity.0 != Decimal::ZERO;
-            pos.quantity.0 += signed_quantity;
+        if let Some(entry) = self.scratch.slots[idx].as_mut() {
+            let old_abs = entry.abs_notional;
+            let was_active = entry.position.quantity.0 != Decimal::ZERO;
+            entry.position.quantity.0 += signed_quantity;
             if let Some(price) = approved.price {
-                pos.avg_price = price;
+                entry.position.avg_price = price;
             }
-            let new_abs = position_abs_notional(pos);
-            let is_active = pos.quantity.0 != Decimal::ZERO;
+            let new_abs = match precomputed_new_abs {
+                Some(abs) if entry.position.unrealized_pnl.is_zero() => abs,
+                _ => position_abs_notional(&entry.position),
+            };
+            entry.abs_notional = new_abs;
+            let is_active = entry.position.quantity.0 != Decimal::ZERO;
             self.total_position_notional = self.total_position_notional - old_abs + new_abs;
             if !was_active && is_active {
                 self.active_position_count += 1;
@@ -323,33 +405,24 @@ impl<'a> ProjectedPositionOverlay<'a> {
             }
             return;
         }
-        let mut pos = self
-            .base
-            .positions
-            .get(&approved.symbol)
-            .cloned()
-            .unwrap_or_else(|| Position {
-                symbol: approved.symbol.clone(),
-                quantity: Quantity::zero(),
-                avg_price: approved.price.unwrap_or_else(Price::zero),
-                unrealized_pnl: Decimal::ZERO,
-                realized_pnl: Decimal::ZERO,
-            });
-        let old_abs = position_abs_notional(&pos);
-        let was_active = pos.quantity.0 != Decimal::ZERO;
-        pos.quantity.0 += signed_quantity;
-        if let Some(price) = approved.price {
-            pos.avg_price = price;
-        }
-        let new_abs = position_abs_notional(&pos);
+        let pos = Position {
+            symbol: approved.symbol.clone(),
+            quantity: Quantity(signed_quantity),
+            avg_price: approved.price.unwrap_or_else(Price::zero),
+            unrealized_pnl: Decimal::ZERO,
+            realized_pnl: Decimal::ZERO,
+        };
+        let new_abs = precomputed_new_abs.unwrap_or_else(|| position_abs_notional(&pos));
         let is_active = pos.quantity.0 != Decimal::ZERO;
-        self.total_position_notional = self.total_position_notional - old_abs + new_abs;
-        if !was_active && is_active {
+        self.total_position_notional += new_abs;
+        if is_active {
             self.active_position_count += 1;
-        } else if was_active && !is_active {
-            self.active_position_count = self.active_position_count.saturating_sub(1);
         }
-        self.overrides.insert(approved.symbol.clone(), pos);
+        self.scratch.slots[idx] = Some(ProjectedSlotPosition {
+            position: pos,
+            abs_notional: new_abs,
+        });
+        self.scratch.dirty.push(idx);
     }
 }
 
@@ -370,7 +443,9 @@ struct BatchRiskContext {
 pub struct DefaultRiskManager<C: RiskClock = SystemClock> {
     config: PreTradeRiskConfig,
     clock: C,
-    symbol_states: FnvHashMap<Symbol, SymbolRiskState>,
+    /// Compact symbol interning table mapping `Symbol -> InstrumentSlot` for O(1) dense indexing.
+    symbol_slots: FnvHashMap<Symbol, InstrumentSlot>,
+    symbol_states: Vec<SymbolRiskState>,
     orders_this_second: u32,
     orders_this_minute: u32,
     orders_this_hour: u32,
@@ -388,15 +463,16 @@ pub struct DefaultRiskManager<C: RiskClock = SystemClock> {
     peak_balance: Decimal,
     consecutive_losses: u32,
     last_loss_time_us: Option<Timestamp>,
-    last_market_data_time: FnvHashMap<Symbol, Timestamp>,
+    last_market_data_time: Vec<Option<Timestamp>>,
+    has_market_data_timestamps: bool,
     last_inference_time: Option<Timestamp>,
     circuit_breaker: CircuitBreakerState,
     total_orders_today: u64,
     total_rejected_today: u64,
     rejection_reasons: FnvHashMap<String, u64>,
     submit_reject_policy: SubmitRejectPolicy,
-    /// Reused intra-batch projected position overlay table (zero heap alloc after warmup).
-    overlay_scratch: FnvHashMap<Symbol, Position>,
+    /// Reused intra-batch slot-indexed projected position overlay (zero heap alloc after warmup).
+    overlay_scratch: OverlayScratch,
 }
 
 impl DefaultRiskManager<SystemClock> {
@@ -424,7 +500,8 @@ impl<C: RiskClock> DefaultRiskManager<C> {
         Self {
             config,
             clock,
-            symbol_states: FnvHashMap::default(),
+            symbol_slots: FnvHashMap::default(),
+            symbol_states: Vec::new(),
             orders_this_second: 0,
             orders_this_minute: 0,
             orders_this_hour: 0,
@@ -442,15 +519,49 @@ impl<C: RiskClock> DefaultRiskManager<C> {
             peak_balance: starting_balance,
             consecutive_losses: 0,
             last_loss_time_us: None,
-            last_market_data_time: FnvHashMap::default(),
+            last_market_data_time: Vec::new(),
+            has_market_data_timestamps: false,
             last_inference_time: None,
             circuit_breaker: CircuitBreakerState::default(),
             total_orders_today: 0,
             total_rejected_today: 0,
             rejection_reasons: FnvHashMap::default(),
             submit_reject_policy: SubmitRejectPolicy::default(),
-            overlay_scratch: FnvHashMap::default(),
+            overlay_scratch: OverlayScratch::default(),
         }
+    }
+
+    /// Pre-registers `symbol` and returns its dense [`InstrumentSlot`] index.
+    #[inline]
+    pub fn register_symbol_slot(&mut self, symbol: &Symbol) -> InstrumentSlot {
+        self.resolve_or_insert_symbol_slot(symbol)
+    }
+
+    /// Looks up the dense [`InstrumentSlot`] assigned to `symbol`, if already registered.
+    #[inline]
+    pub fn symbol_slot(&self, symbol: &Symbol) -> Option<InstrumentSlot> {
+        self.symbol_slots.get(symbol).copied()
+    }
+
+    #[inline]
+    fn resolve_or_insert_symbol_slot(&mut self, symbol: &Symbol) -> InstrumentSlot {
+        if let Some(&slot) = self.symbol_slots.get(symbol) {
+            return slot;
+        }
+        let slot = InstrumentSlot::new(
+            u32::try_from(self.symbol_states.len()).expect("risk symbol slot count exceeds u32"),
+        );
+        self.symbol_slots.insert(symbol.clone(), slot);
+        self.symbol_states.push(SymbolRiskState::default());
+        self.last_market_data_time.push(None);
+        slot
+    }
+
+    fn build_projected_overlay(&mut self, account: &AccountView) -> ProjectedPositionOverlay {
+        let scratch = std::mem::take(&mut self.overlay_scratch);
+        ProjectedPositionOverlay::from_account(account, scratch, |sym| {
+            self.resolve_or_insert_symbol_slot(sym)
+        })
     }
 
     pub fn clock(&self) -> &C {
@@ -501,15 +612,12 @@ impl<C: RiskClock> DefaultRiskManager<C> {
     }
 
     #[inline]
-    fn advance_symbol_bucket(&mut self, symbol: &Symbol, now_second: u64) -> &mut SymbolRiskState {
-        if !self.symbol_states.contains_key(symbol) {
-            self.symbol_states
-                .insert(symbol.clone(), SymbolRiskState::default());
-        }
-        let state = self
-            .symbol_states
-            .get_mut(symbol)
-            .expect("symbol inserted above");
+    fn advance_symbol_bucket_slot(
+        &mut self,
+        slot: InstrumentSlot,
+        now_second: u64,
+    ) -> &mut SymbolRiskState {
+        let state = &mut self.symbol_states[slot.index()];
         if state.current_second.is_none_or(|prev| now_second > prev) {
             state.current_second = Some(now_second);
             state.orders_this_second = 0;
@@ -652,17 +760,18 @@ impl<C: RiskClock> DefaultRiskManager<C> {
         now_us: Timestamp,
     ) -> Result<(), String> {
         let now_second = self.advance_global_buckets(now_us);
-        self.check_rate_limit_with_second(symbol, now_us, now_second)
+        let slot = self.resolve_or_insert_symbol_slot(symbol);
+        self.check_rate_limit_slot(slot, now_us, now_second)
     }
 
-    fn check_rate_limit_with_second(
+    fn check_rate_limit_slot(
         &mut self,
-        symbol: &Symbol,
+        slot: InstrumentSlot,
         now_us: Timestamp,
         now_second: u64,
     ) -> Result<(), String> {
         let (symbol_orders_this_second, last_order_time_us) = {
-            let state = self.advance_symbol_bucket(symbol, now_second);
+            let state = self.advance_symbol_bucket_slot(slot, now_second);
             (state.orders_this_second, state.last_order_time_us)
         };
 
@@ -743,11 +852,15 @@ impl<C: RiskClock> DefaultRiskManager<C> {
     }
 
     #[inline]
-    fn check_market_staleness_at(&self, symbol: &Symbol, now_us: Timestamp) -> Result<(), String> {
-        if self.last_market_data_time.is_empty() {
+    fn check_market_staleness_slot(
+        &self,
+        slot: InstrumentSlot,
+        now_us: Timestamp,
+    ) -> Result<(), String> {
+        if !self.has_market_data_timestamps {
             return Ok(());
         }
-        if let Some(&last_market_us) = self.last_market_data_time.get(symbol) {
+        if let Some(last_market_us) = self.last_market_data_time[slot.index()] {
             if now_us < last_market_us {
                 let skew_us = last_market_us.saturating_sub(now_us);
                 return Err(format!("行情数据时间戳超前当前时钟: {}μs", skew_us));
@@ -760,6 +873,17 @@ impl<C: RiskClock> DefaultRiskManager<C> {
                     staleness_us, threshold_us
                 ));
             }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn check_market_staleness_at(&self, symbol: &Symbol, now_us: Timestamp) -> Result<(), String> {
+        if !self.has_market_data_timestamps {
+            return Ok(());
+        }
+        if let Some(slot) = self.symbol_slot(symbol) {
+            return self.check_market_staleness_slot(slot, now_us);
         }
         Ok(())
     }
@@ -816,19 +940,24 @@ impl<C: RiskClock> DefaultRiskManager<C> {
         intent: &OrderIntent,
         account: &AccountView,
     ) -> Result<(), String> {
-        let overlay = ProjectedPositionOverlay::new(account);
-        let current_pos = overlay.position(&intent.symbol);
+        let overlay = ProjectedPositionOverlay::new_readonly(account);
+        let current_pos = account.positions.get(&intent.symbol);
         let order_notional = intent.price.map(|p| p.0 * intent.quantity.0);
-        self.check_position_limits_with_pos(intent, current_pos, &overlay, order_notional)
+        self.check_position_limits_with_pos(intent, current_pos, None, &overlay, order_notional)
+            .map(|_| ())
     }
 
+    /// Returns `Ok(Some(new_sym_notional))` when `intent.price.is_some()` and exposure did not
+    /// shrink (reused directly by `ProjectedPositionOverlay::record_fill_at` when `unrealized_pnl == 0`),
+    /// or `Ok(None)` when reducing exposure or using non-price fallback.
     fn check_position_limits_with_pos(
         &self,
         intent: &OrderIntent,
         current_pos: Option<&Position>,
-        overlay: &ProjectedPositionOverlay<'_>,
+        cached_abs_notional: Option<Decimal>,
+        overlay: &ProjectedPositionOverlay,
         order_notional: Option<Decimal>,
-    ) -> Result<(), String> {
+    ) -> Result<Option<Decimal>, String> {
         let current_position = current_pos.map_or(Quantity::zero(), |p| p.quantity);
 
         let new_position = match intent.side {
@@ -846,7 +975,7 @@ impl<C: RiskClock> DefaultRiskManager<C> {
         // Orders that strictly reduce signed exposure must remain available even
         // when another position has already pushed the account over its cap.
         if new_position.0.abs() < current_position.0.abs() {
-            return Ok(());
+            return Ok(None);
         }
 
         let new_sym_notional = if current_position.0.is_zero() {
@@ -874,7 +1003,7 @@ impl<C: RiskClock> DefaultRiskManager<C> {
                 .ok_or_else(|| "无法计算无价格新敞口的全局名义价值".to_string())?;
             reference_price.abs() * new_position.0.abs()
         };
-        let other_notional = overlay.other_notional_with_pos(current_pos);
+        let other_notional = overlay.other_notional_with_pos(current_pos, cached_abs_notional);
         let projected_notional = other_notional + new_sym_notional;
 
         if projected_notional > self.config.max_global_notional {
@@ -884,14 +1013,14 @@ impl<C: RiskClock> DefaultRiskManager<C> {
             ));
         }
 
-        Ok(())
+        Ok(intent.price.map(|_| new_sym_notional))
     }
 
     #[inline]
     fn check_max_concurrent_positions_with_pos(
         &self,
         current_pos: Option<&Position>,
-        overlay: &ProjectedPositionOverlay<'_>,
+        overlay: &ProjectedPositionOverlay,
     ) -> Result<(), String> {
         let Some(cap) = self.config.max_concurrent_positions else {
             return Ok(());
@@ -960,12 +1089,13 @@ impl<C: RiskClock> DefaultRiskManager<C> {
     /// 更新风控状态（显式时间戳）。
     pub fn update_state_at(&mut self, symbol: &Symbol, now_us: Timestamp) {
         let now_second = self.advance_global_buckets(now_us);
-        self.update_state_with_second(symbol, now_us, now_second);
+        let slot = self.resolve_or_insert_symbol_slot(symbol);
+        self.update_state_slot(slot, now_us, now_second);
     }
 
     #[inline]
-    fn update_state_with_second(&mut self, symbol: &Symbol, now_us: Timestamp, now_second: u64) {
-        let state = self.advance_symbol_bucket(symbol, now_second);
+    fn update_state_slot(&mut self, slot: InstrumentSlot, now_us: Timestamp, now_second: u64) {
+        let state = self.advance_symbol_bucket_slot(slot, now_second);
         state.last_order_time_us = Some(
             state
                 .last_order_time_us
@@ -999,7 +1129,9 @@ impl<C: RiskClock> DefaultRiskManager<C> {
 
     /// 更新行情数据时间戳（外部调用）。
     pub fn update_market_data_timestamp(&mut self, symbol: Symbol, timestamp: Timestamp) {
-        self.last_market_data_time.insert(symbol, timestamp);
+        let slot = self.resolve_or_insert_symbol_slot(&symbol);
+        self.last_market_data_time[slot.index()] = Some(timestamp);
+        self.has_market_data_timestamps = true;
     }
 
     /// 更新推理时间戳（外部调用）。
@@ -1161,8 +1293,10 @@ impl<C: RiskClock> DefaultRiskManager<C> {
         venue: &VenueSpec,
         now_us: Timestamp,
     ) -> Vec<OrderIntent> {
-        self.review_intents_with_reduce_only_at(
-            intents.into_iter().map(|intent| (intent, false)).collect(),
+        let total = intents.len();
+        self.review_iter_at(
+            intents.into_iter().map(|intent| (intent, false)),
+            total,
             account,
             venue,
             now_us,
@@ -1192,16 +1326,17 @@ impl<C: RiskClock> DefaultRiskManager<C> {
         &mut self,
         mut intent: OrderIntent,
         reduce_only_requested: bool,
-        overlay: &ProjectedPositionOverlay<'_>,
+        overlay: &ProjectedPositionOverlay,
         batch: &mut BatchRiskContext,
         venue: &VenueSpec,
-    ) -> Option<OrderIntent> {
+    ) -> Option<(OrderIntent, InstrumentSlot, Option<Decimal>)> {
         // 第一步：精度标准化
         if let Some(price) = intent.price {
             intent.price = Some(PrecisionNormalizer::normalize_price(price, venue.tick_size));
         }
         intent.quantity = PrecisionNormalizer::normalize_quantity(intent.quantity, venue.lot_size);
 
+        let slot = self.resolve_or_insert_symbol_slot(&intent.symbol);
         let order_notional = intent.price.map(|p| p.0 * intent.quantity.0);
         let venue_check = PrecisionNormalizer::validate_order_minimums_with_notional(
             intent.quantity,
@@ -1209,9 +1344,10 @@ impl<C: RiskClock> DefaultRiskManager<C> {
             venue.min_qty,
             venue.min_notional,
         );
-        let current_pos = overlay.position(&intent.symbol);
+        let (current_pos, cached_abs_notional) = overlay.position_at(slot);
 
         let mut errors: Vec<String> = Vec::new();
+        let mut precomputed_new_abs: Option<Decimal> = None;
         // D5: Exempt valid reduce_only closing orders (that strictly reduce and do not flip
         // an open position) from entry-side halts (circuit_breaker, max_daily_loss,
         // max_drawdown_pct, max_concurrent_positions) while preserving precision normalization
@@ -1246,15 +1382,11 @@ impl<C: RiskClock> DefaultRiskManager<C> {
                 errors.push(err);
             }
             if !self.config.aggressive_mode {
-                if let Err(err) = self.check_rate_limit_with_second(
-                    &intent.symbol,
-                    batch.now_us,
-                    batch.now_second,
-                ) {
+                if let Err(err) = self.check_rate_limit_slot(slot, batch.now_us, batch.now_second) {
                     errors.push(err);
                 }
             }
-            if let Err(err) = self.check_market_staleness_at(&intent.symbol, batch.now_us) {
+            if let Err(err) = self.check_market_staleness_slot(slot, batch.now_us) {
                 errors.push(err);
             } else if let Some(ref err) = batch.inference_staleness_err {
                 errors.push(err.clone());
@@ -1270,10 +1402,15 @@ impl<C: RiskClock> DefaultRiskManager<C> {
             if let Err(err) = self.check_max_concurrent_positions_with_pos(current_pos, overlay) {
                 errors.push(err);
             }
-            if let Err(err) =
-                self.check_position_limits_with_pos(&intent, current_pos, overlay, order_notional)
-            {
-                errors.push(err);
+            match self.check_position_limits_with_pos(
+                &intent,
+                current_pos,
+                cached_abs_notional,
+                overlay,
+                order_notional,
+            ) {
+                Ok(new_abs) => precomputed_new_abs = new_abs,
+                Err(err) => errors.push(err),
             }
             if let Some(ref err) = batch.daily_loss_err {
                 errors.push(err.clone());
@@ -1295,8 +1432,8 @@ impl<C: RiskClock> DefaultRiskManager<C> {
                 intent.price.as_ref().map(|p| p.0)
             );
 
-            self.update_state_with_second(&intent.symbol, batch.now_us, batch.now_second);
-            Some(intent)
+            self.update_state_slot(slot, batch.now_us, batch.now_second);
+            Some((intent, slot, precomputed_new_abs))
         } else if self.config.dry_run_mode {
             warn!(
                 "风控检查失败（演练模式仅记录）: {} {} {} @ {:?}, 原因: {}",
@@ -1309,7 +1446,7 @@ impl<C: RiskClock> DefaultRiskManager<C> {
                 intent.price.as_ref().map(|p| p.0),
                 errors.join("; ")
             );
-            Some(intent)
+            Some((intent, slot, precomputed_new_abs))
         } else {
             let reason = errors.join("; ");
             warn!(
@@ -1324,33 +1461,35 @@ impl<C: RiskClock> DefaultRiskManager<C> {
                 reason
             );
 
-            let state = self.symbol_states.entry(intent.symbol).or_default();
+            let state = &mut self.symbol_states[slot.index()];
             state.rejected_count = state.rejected_count.saturating_add(1);
             self.record_rejection(&reason);
             None
         }
     }
 
-    fn review_intents_with_reduce_only_at(
+    fn review_iter_at<I>(
         &mut self,
-        intents: Vec<(OrderIntent, bool)>,
+        intents: I,
+        total: usize,
         account: &AccountView,
         venue: &VenueSpec,
         now_us: Timestamp,
-    ) -> Vec<OrderIntent> {
-        let scratch = std::mem::take(&mut self.overlay_scratch);
-        let mut overlay = ProjectedPositionOverlay::with_scratch(account, scratch);
+    ) -> Vec<OrderIntent>
+    where
+        I: Iterator<Item = (OrderIntent, bool)>,
+    {
+        let mut overlay = self.build_projected_overlay(account);
         self.last_account_metrics = Some(AccountMetricsSummary::from_account_with_equity(
             account,
             overlay.base_equity,
         ));
         self.last_account_update_us = now_us;
-        let total = intents.len();
         let mut approved_intents = Vec::with_capacity(total);
         let mut batch = self.build_batch_context(account, overlay.base_equity, now_us);
 
-        for (idx, (intent, reduce_only_requested)) in intents.into_iter().enumerate() {
-            if let Some(approved) = self.review_single_intent_at(
+        for (idx, (intent, reduce_only_requested)) in intents.enumerate() {
+            if let Some((approved, slot, precomputed_new_abs)) = self.review_single_intent_at(
                 intent,
                 reduce_only_requested,
                 &overlay,
@@ -1361,7 +1500,7 @@ impl<C: RiskClock> DefaultRiskManager<C> {
                     && approved.time_in_force == hft_core::TimeInForce::PostOnly
                     && !reduce_only_requested;
                 if !defer_passive_projection && idx + 1 < total {
-                    overlay.record_fill(&approved);
+                    overlay.record_fill_at(slot, &approved, precomputed_new_abs);
                 }
                 approved_intents.push(approved);
             }
@@ -1407,7 +1546,7 @@ impl<C: RiskClock> DefaultRiskManager<C> {
             return Vec::new();
         }
         let mut approved_envelopes = Vec::with_capacity(total);
-        let mut overlay: Option<ProjectedPositionOverlay<'_>> = None;
+        let mut overlay: Option<ProjectedPositionOverlay> = None;
         let mut batch: Option<BatchRiskContext> = None;
         let mut batch_passive_notional = Decimal::ZERO;
         let mut reviewed_any = false;
@@ -1430,8 +1569,7 @@ impl<C: RiskClock> DefaultRiskManager<C> {
                 continue;
             };
             if !reviewed_any {
-                let scratch = std::mem::take(&mut self.overlay_scratch);
-                let ov = ProjectedPositionOverlay::with_scratch(account, scratch);
+                let ov = self.build_projected_overlay(account);
                 self.last_account_metrics = Some(AccountMetricsSummary::from_account_with_equity(
                     account,
                     ov.base_equity,
@@ -1444,7 +1582,7 @@ impl<C: RiskClock> DefaultRiskManager<C> {
             let is_passive_opening = self.config.max_pending_order_notional.is_some()
                 && intent.time_in_force == hft_core::TimeInForce::PostOnly
                 && !lifecycle.reduce_only;
-            let Some(approved) = self.review_single_intent_at(
+            let Some((approved, slot, precomputed_new_abs)) = self.review_single_intent_at(
                 intent,
                 lifecycle.reduce_only,
                 overlay.as_ref().expect("initialized"),
@@ -1478,10 +1616,11 @@ impl<C: RiskClock> DefaultRiskManager<C> {
                     batch_passive_notional = next_passive;
                 }
             } else if idx + 1 < total {
-                overlay
-                    .as_mut()
-                    .expect("initialized")
-                    .record_fill(&approved);
+                overlay.as_mut().expect("initialized").record_fill_at(
+                    slot,
+                    &approved,
+                    precomputed_new_abs,
+                );
             }
             approved_envelopes.push(ports::OrderIntentEnvelope {
                 intent: approved,
@@ -1610,12 +1749,9 @@ impl<C: RiskClock> RiskManager for DefaultRiskManager<C> {
     }
 
     fn update_market_data_timestamp(&mut self, symbol: &Symbol, timestamp_us: Timestamp) {
-        if let Some(slot) = self.last_market_data_time.get_mut(symbol) {
-            *slot = timestamp_us;
-        } else {
-            self.last_market_data_time
-                .insert(symbol.clone(), timestamp_us);
-        }
+        let slot = self.resolve_or_insert_symbol_slot(symbol);
+        self.last_market_data_time[slot.index()] = Some(timestamp_us);
+        self.has_market_data_timestamps = true;
     }
 
     fn emergency_stop(&mut self) -> Result<(), HftError> {
@@ -3041,5 +3177,59 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn slot_indexed_overlay_enforces_exact_cumulative_notional_and_resets_dirty_slots() {
+        let config = PreTradeRiskConfig {
+            aggressive_mode: true,
+            max_position_per_symbol: Quantity::from_f64(10.0).unwrap(),
+            max_global_notional: Decimal::from(2_500),
+            max_concurrent_positions: Some(2),
+            ..Default::default()
+        };
+
+        let mut mgr = DefaultRiskManager::with_clock(config, ManualClock::new(1_000_000));
+        let btc = Symbol::new("BTCUSDT");
+        let eth = Symbol::new("ETHUSDT");
+        let sol = Symbol::new("SOLUSDT");
+        let btc_slot = mgr.register_symbol_slot(&btc);
+        let eth_slot = mgr.register_symbol_slot(&eth);
+        assert_eq!(mgr.symbol_slot(&btc), Some(btc_slot));
+        assert_eq!(mgr.symbol_slot(&eth), Some(eth_slot));
+        assert_ne!(btc_slot, eth_slot);
+
+        let venue = VenueSpec {
+            tick_size: Price::from_f64(0.01).unwrap(),
+            lot_size: Quantity::from_f64(0.01).unwrap(),
+            min_qty: Quantity::from_f64(0.01).unwrap(),
+            min_notional: Decimal::from(1),
+            ..Default::default()
+        };
+        let account = AccountView {
+            cash_balance: Decimal::from(100_000),
+            ..Default::default()
+        };
+
+        // Batch 1: BTC $1,000 + BTC $1,000 (hits MRU + slot overlay!) + ETH $400 (2nd symbol, total $2,400)
+        // + SOL $50 (rejected: max_concurrent_positions = 2) + ETH $400 (rejected: 2 * $400 + $2,000 = $2,800 > $2,500).
+        let intents = vec![
+            create_test_intent("BTCUSDT", Side::Buy, 1.0, Some(1_000.0)),
+            create_test_intent("BTCUSDT", Side::Buy, 1.0, Some(1_000.0)),
+            create_test_intent("ETHUSDT", Side::Buy, 1.0, Some(400.0)),
+            create_test_intent("SOLUSDT", Side::Buy, 1.0, Some(50.0)),
+            create_test_intent("ETHUSDT", Side::Buy, 1.0, Some(400.0)),
+        ];
+        let approved = mgr.review_with_spec_at(intents, &account, &venue, 1_000_000);
+        assert_eq!(approved.len(), 3);
+        assert_eq!(approved[0].symbol, btc);
+        assert_eq!(approved[1].symbol, btc);
+        assert_eq!(approved[2].symbol, eth);
+
+        // Batch 2 on the same flat account must see clean reset dirty slots (SOL now allowed).
+        let batch2 = vec![create_test_intent("SOLUSDT", Side::Buy, 1.0, Some(500.0))];
+        let approved2 = mgr.review_with_spec_at(batch2, &account, &venue, 1_100_000);
+        assert_eq!(approved2.len(), 1);
+        assert_eq!(approved2[0].symbol, sol);
     }
 }

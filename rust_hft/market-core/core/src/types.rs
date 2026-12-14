@@ -11,6 +11,26 @@ pub type Timestamp = u64;
 
 // === 顯式 Venue 語義類型（Phase 1 重構）===
 
+/// Dense per-engine / per-risk-manager instrument slot index for O(1) slice indexing on hot paths,
+/// eliminating repeated `HashMap<Symbol / VenueSymbol, _>` lookups inside ticks and risk batches.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Serialize, Deserialize,
+)]
+#[repr(transparent)]
+pub struct InstrumentSlot(pub u32);
+
+impl InstrumentSlot {
+    #[inline]
+    pub const fn new(slot: u32) -> Self {
+        Self(slot)
+    }
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
 /// 交易所/場所標識符（數值型，避免字串分配）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct VenueId(pub u16);

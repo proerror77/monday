@@ -228,16 +228,32 @@ impl CrossExchangeJoiner {
     }
 }
 
+/// Dense per-instrument state stored inline in [`AggregationEngine::slots`], unifying
+/// canonical L2 reconstruction, registered tick/lot precision, BBO quote overlay, and
+/// O(1) dirty tracking behind a single [`InstrumentSlot`] lookup.
+struct InstrumentBookSlot {
+    key: VenueSymbol,
+    canonical: Option<CanonicalDepthBook>,
+    precision: Option<InstrumentPrecision>,
+    quote_overlay: Option<TopOfBook>,
+    dirty_orderbook: bool,
+}
+
 /// 聚合引擎 - 統一管理所有聚合功能
 pub struct AggregationEngine {
     pub top_n: usize,
-    /// Full sequence-validated books used to reconstruct published Top-N after level deletion.
-    canonical_books: FxHashMap<VenueSymbol, CanonicalDepthBook>,
-    /// Optional per-instrument tick/lot precision contracts for exact integer canonical books.
-    instrument_precisions: FxHashMap<VenueSymbol, InstrumentPrecision>,
+    /// Maps `(VenueId, Symbol)` to its dense [`InstrumentSlot`] index in `slots`.
+    slot_index: FxHashMap<VenueSymbol, InstrumentSlot>,
+    /// Unified per-instrument storage for canonical books, precision contracts, quote overlays,
+    /// and per-tick dirty flags.
+    slots: Vec<InstrumentBookSlot>,
+    /// Compact list of dirty slots since the last `mark_snapshot_published()`.
+    dirty_slots: smallvec::SmallVec<[InstrumentSlot; 8]>,
+    /// 4-byte cache of the most recently updated slot (zero Arc clone on miss, zero hash on hit).
+    last_slot: Option<InstrumentSlot>,
     last_book_generation: u64,
-    /// Faster BBO feed overlaid on the latest depth image. It never mutates canonical L2.
-    quote_overlays: FxHashMap<VenueSymbol, TopOfBook>,
+    /// Cached max timestamp across active orderbooks (`None` when invalidated by eviction).
+    latest_timestamp: Option<Timestamp>,
     /// 不可变共享订单簿（per-venue）：只在有变更时替换 Arc
     pub orderbooks: FxHashMap<VenueSymbol, Arc<TopNSnapshot>>,
     pub bar_builders: FxHashMap<(Symbol, u64), BarBuilder>,
@@ -264,32 +280,18 @@ impl Default for AggregationEngine {
 
 impl AggregationEngine {
     pub fn new() -> Self {
-        Self {
-            top_n: 10, // 預設 Top-10
-            canonical_books: FxHashMap::with_capacity_and_hasher(64, Default::default()),
-            instrument_precisions: FxHashMap::with_capacity_and_hasher(64, Default::default()),
-            last_book_generation: 0,
-            quote_overlays: FxHashMap::with_capacity_and_hasher(64, Default::default()),
-            orderbooks: FxHashMap::with_capacity_and_hasher(64, Default::default()),
-            bar_builders: FxHashMap::with_capacity_and_hasher(128, Default::default()),
-            joiners: FxHashMap::with_capacity_and_hasher(32, Default::default()),
-            stale_threshold_us: 3000, // 預設 3ms
-            changed_symbols: FxHashSet::with_capacity_and_hasher(64, Default::default()),
-            changed_orderbook_keys: smallvec::SmallVec::new(),
-            has_multi_venue_joiner: false,
-            snapshot_version: 0,
-            trade_bar_mode: TradeBarMode::Raw,
-            enable_trade_bar_synthesis: true,
-        }
+        Self::with_config(10, 3000)
     }
 
     pub fn with_config(top_n: usize, stale_threshold_us: u64) -> Self {
         Self {
             top_n,
-            canonical_books: FxHashMap::with_capacity_and_hasher(64, Default::default()),
-            instrument_precisions: FxHashMap::with_capacity_and_hasher(64, Default::default()),
+            slot_index: FxHashMap::with_capacity_and_hasher(64, Default::default()),
+            slots: Vec::with_capacity(64),
+            dirty_slots: smallvec::SmallVec::new(),
+            last_slot: None,
             last_book_generation: 0,
-            quote_overlays: FxHashMap::with_capacity_and_hasher(64, Default::default()),
+            latest_timestamp: Some(0),
             orderbooks: FxHashMap::with_capacity_and_hasher(64, Default::default()),
             bar_builders: FxHashMap::with_capacity_and_hasher(128, Default::default()),
             joiners: FxHashMap::with_capacity_and_hasher(32, Default::default()),
@@ -300,6 +302,100 @@ impl AggregationEngine {
             snapshot_version: 0,
             trade_bar_mode: TradeBarMode::Raw,
             enable_trade_bar_synthesis: true,
+        }
+    }
+
+    /// Pre-registers `(VenueId, Symbol)` and returns its dense [`InstrumentSlot`] index.
+    #[inline]
+    pub fn register_instrument_slot(&mut self, key: VenueSymbol) -> InstrumentSlot {
+        self.ensure_slot(&key)
+    }
+
+    /// Looks up the dense [`InstrumentSlot`] assigned to `key`, if registered.
+    #[inline]
+    pub fn instrument_slot(&self, key: &VenueSymbol) -> Option<InstrumentSlot> {
+        self.slot_index.get(key).copied()
+    }
+
+    #[inline]
+    fn lookup_slot_parts(&mut self, venue: VenueId, symbol: &Symbol) -> Option<InstrumentSlot> {
+        if let Some(slot_id) = self.last_slot {
+            if let Some(slot) = self.slots.get(slot_id.index()) {
+                if slot.key.venue == venue && &slot.key.symbol == symbol {
+                    return Some(slot_id);
+                }
+            }
+        }
+        let key = VenueSymbol::new(venue, symbol.clone());
+        let slot_id = *self.slot_index.get(&key)?;
+        self.last_slot = Some(slot_id);
+        Some(slot_id)
+    }
+
+    #[inline]
+    fn ensure_slot(&mut self, key: &VenueSymbol) -> InstrumentSlot {
+        if let Some(&slot) = self.slot_index.get(key) {
+            return slot;
+        }
+        let slot = InstrumentSlot::new(
+            u32::try_from(self.slots.len()).expect("aggregation instrument slot count exceeds u32"),
+        );
+        let collides_with_other_venue = !self.has_multi_venue_joiner
+            && self.slots.iter().any(|existing| {
+                existing.key.symbol == key.symbol && existing.key.venue != key.venue
+            });
+        self.slots.push(InstrumentBookSlot {
+            key: key.clone(),
+            canonical: None,
+            precision: None,
+            quote_overlay: None,
+            dirty_orderbook: false,
+        });
+        self.slot_index.insert(key.clone(), slot);
+        if collides_with_other_venue {
+            self.activate_multi_venue_joiners();
+        }
+        slot
+    }
+
+    /// Lazily populates `self.joiners` from `self.orderbooks` only once a symbol is registered on
+    /// two or more venues, keeping single-venue hot paths free of duplicate `Arc` refcount churn
+    /// and `joiners` HashMap remove/re-insert overhead.
+    fn activate_multi_venue_joiners(&mut self) {
+        self.has_multi_venue_joiner = true;
+        for (vs, snap) in &self.orderbooks {
+            let joiner = self
+                .joiners
+                .entry(vs.symbol.clone())
+                .or_insert_with(|| CrossExchangeJoiner::new(vs.symbol.clone()));
+            joiner.update_exchange(vs.venue, Arc::clone(snap));
+        }
+    }
+
+    #[inline]
+    fn mark_slot_dirty(&mut self, slot_id: InstrumentSlot) {
+        let slot = &mut self.slots[slot_id.index()];
+        if !slot.dirty_orderbook {
+            slot.dirty_orderbook = true;
+            let key = slot.key.clone();
+            self.dirty_slots.push(slot_id);
+            self.changed_orderbook_keys.push(key.clone());
+            self.changed_symbols.insert(key.symbol);
+        }
+    }
+
+    #[inline]
+    fn update_latest_timestamp(&mut self, prev_ts: Option<Timestamp>, next_ts: Timestamp) {
+        if let Some(current) = self.latest_timestamp {
+            if next_ts >= current {
+                self.latest_timestamp = Some(next_ts);
+            } else if prev_ts == Some(current) {
+                // The orderbook holding the cached maximum rolled backward in timestamp (for
+                // example, a newer-sequence L2 update replaced a quote overlay with a slightly
+                // larger timestamp). Invalidate so `get_latest_timestamp` recomputes the exact
+                // maximum across active orderbooks.
+                self.latest_timestamp = None;
+            }
         }
     }
 
@@ -331,22 +427,26 @@ impl AggregationEngine {
         key: VenueSymbol,
         precision: InstrumentPrecision,
     ) {
-        if let Some(book) = self.canonical_books.get_mut(&key) {
+        let slot_id = self.ensure_slot(&key);
+        let slot = &mut self.slots[slot_id.index()];
+        if let Some(book) = slot.canonical.as_mut() {
             book.try_upgrade_precision(precision.clone());
         }
-        self.instrument_precisions.insert(key, precision);
+        slot.precision = Some(precision);
     }
 
     /// Look up registered per-instrument precision for `(VenueId, Symbol)`.
     #[inline]
     pub fn instrument_precision(&self, key: &VenueSymbol) -> Option<&InstrumentPrecision> {
-        self.instrument_precisions.get(key)
+        let slot_id = *self.slot_index.get(key)?;
+        self.slots[slot_id.index()].precision.as_ref()
     }
 
     #[cfg(test)]
     pub(crate) fn is_canonical_book_tick_lot(&self, key: &VenueSymbol) -> bool {
-        self.canonical_books
+        self.slot_index
             .get(key)
+            .and_then(|slot| self.slots[slot.index()].canonical.as_ref())
             .is_some_and(CanonicalDepthBook::is_tick_lot_backed)
     }
 
@@ -368,7 +468,8 @@ impl AggregationEngine {
                 let mut arbitrage_opportunity = None;
                 if let Some(venue) = source_venue {
                     let key = VenueSymbol::new(venue, symbol.clone());
-                    let generation = if let Some(book) = self.canonical_books.get(&key) {
+                    let slot_id = self.ensure_slot(&key);
+                    let generation = if let Some(book) = &self.slots[slot_id.index()].canonical {
                         book.generation
                     } else if let Some(next) = self.last_book_generation.checked_add(1) {
                         self.last_book_generation = next;
@@ -382,58 +483,66 @@ impl AggregationEngine {
                         });
                         return;
                     };
-                    let sequence_reset = self
-                        .canonical_books
-                        .get(&key)
-                        .is_some_and(|old| snapshot.sequence < old.sequence);
-                    if sequence_reset {
-                        self.quote_overlays.remove(&key);
-                    }
-                    let mut canonical = CanonicalDepthBook::from_snapshot(
-                        &snapshot,
-                        generation,
-                        self.instrument_precisions.get(&key),
-                    );
-                    let drop_stale_quote;
-                    let top_n_arc = match self.quote_overlays.get(&key) {
-                        Some(quote) if quote.sequence > canonical.sequence => {
-                            drop_stale_quote = false;
-                            canonical.top_n_with_quote_arc(self.top_n, quote)
+                    let top_n_arc = {
+                        let slot = &mut self.slots[slot_id.index()];
+                        if slot
+                            .canonical
+                            .as_ref()
+                            .is_some_and(|old| snapshot.sequence < old.sequence)
+                        {
+                            slot.quote_overlay = None;
                         }
-                        Some(_) => {
-                            drop_stale_quote = true;
-                            canonical.top_n_arc(self.top_n)
+                        let mut canonical = CanonicalDepthBook::from_snapshot(
+                            &snapshot,
+                            generation,
+                            slot.precision.as_ref(),
+                        );
+                        let (top_n_arc, drop_stale_quote) = match slot.quote_overlay.as_ref() {
+                            Some(quote) if quote.sequence > canonical.sequence => {
+                                (canonical.top_n_with_quote_arc(self.top_n, quote), false)
+                            }
+                            Some(_) => (canonical.top_n_arc(self.top_n), true),
+                            None => (canonical.top_n_arc(self.top_n), false),
+                        };
+                        if drop_stale_quote {
+                            slot.quote_overlay = None;
                         }
-                        None => {
-                            drop_stale_quote = false;
-                            canonical.top_n_arc(self.top_n)
-                        }
+                        slot.canonical = Some(canonical);
+                        top_n_arc
                     };
-                    if drop_stale_quote {
-                        self.quote_overlays.remove(&key);
-                    }
-                    self.canonical_books.insert(key.clone(), canonical);
-                    self.record_changed_orderbook_key(&key);
-                    if let Some(slot) = self.orderbooks.get_mut(&key) {
-                        *slot = Arc::clone(&top_n_arc);
+                    let next_ts = top_n_arc.timestamp;
+                    let prev_ts = if self.has_multi_venue_joiner {
+                        let prev = if let Some(ob_slot) = self.orderbooks.get_mut(&key) {
+                            let old = ob_slot.timestamp;
+                            *ob_slot = Arc::clone(&top_n_arc);
+                            Some(old)
+                        } else {
+                            self.orderbooks.insert(key, Arc::clone(&top_n_arc));
+                            None
+                        };
+                        let joiner = self
+                            .joiners
+                            .entry(symbol.clone())
+                            .or_insert_with(|| CrossExchangeJoiner::new(symbol.clone()));
+                        joiner.update_exchange(venue, top_n_arc);
+                        if joiner.exchanges.len() >= 2 {
+                            arbitrage_opportunity =
+                                joiner.check_arbitrage_opportunity(DEFAULT_ARB_MIN_SPREAD_BPS);
+                        }
+                        prev
+                    } else if let Some(ob_slot) = self.orderbooks.get_mut(&key) {
+                        let old = ob_slot.timestamp;
+                        *ob_slot = top_n_arc;
+                        Some(old)
                     } else {
-                        self.orderbooks.insert(key, Arc::clone(&top_n_arc));
-                    }
-
-                    let joiner = self
-                        .joiners
-                        .entry(symbol.clone())
-                        .or_insert_with(|| CrossExchangeJoiner::new(symbol.clone()));
-                    joiner.update_exchange(venue, top_n_arc);
-                    if joiner.exchanges.len() >= 2 {
-                        self.has_multi_venue_joiner = true;
-                        arbitrage_opportunity =
-                            joiner.check_arbitrage_opportunity(DEFAULT_ARB_MIN_SPREAD_BPS);
-                    }
+                        self.orderbooks.insert(key, top_n_arc);
+                        None
+                    };
+                    self.update_latest_timestamp(prev_ts, next_ts);
+                    self.mark_slot_dirty(slot_id);
+                } else {
+                    self.changed_symbols.insert(symbol);
                 }
-
-                // 标记该 symbol 已变更
-                self.changed_symbols.insert(symbol);
 
                 // 將原始快照事件透傳給策略（允許策略基於 LOB 做決策，如 OBI）。
                 // 保留所有權移動，避免克隆整個 L2 snapshot。
@@ -444,21 +553,20 @@ impl AggregationEngine {
             }
 
             MarketEvent::Update(update) => {
-                let symbol = update.symbol.clone();
                 let Some(venue) = update.source_venue else {
+                    let symbol = update.symbol;
                     output_events.push(MarketEvent::Disconnect {
                         reason: format!("book update for {} has no source venue", symbol.as_str()),
                         source_venue: None,
-                        symbol: Some(symbol.clone()),
+                        symbol: Some(symbol),
                         connection_started_at: None,
                     });
                     return;
                 };
-                let key = VenueSymbol::new(venue, symbol.clone());
 
                 if update.is_snapshot {
                     let snapshot = MarketSnapshot {
-                        symbol,
+                        symbol: update.symbol,
                         timestamp: update.timestamp,
                         bids: update.bids,
                         asks: update.asks,
@@ -472,7 +580,8 @@ impl AggregationEngine {
                     return;
                 }
 
-                let Some(canonical) = self.canonical_books.get_mut(&key) else {
+                let Some(slot_id) = self.lookup_slot_parts(venue, &update.symbol) else {
+                    let symbol = update.symbol;
                     output_events.push(MarketEvent::Disconnect {
                         reason: format!(
                             "delta arrived before snapshot for {}:{}",
@@ -480,13 +589,31 @@ impl AggregationEngine {
                             symbol.as_str()
                         ),
                         source_venue: Some(venue),
-                        symbol: Some(symbol.clone()),
+                        symbol: Some(symbol),
+                        connection_started_at: None,
+                    });
+                    return;
+                };
+                let Some(canonical_seq) = self.slots[slot_id.index()]
+                    .canonical
+                    .as_ref()
+                    .map(|b| b.sequence)
+                else {
+                    let symbol = update.symbol;
+                    output_events.push(MarketEvent::Disconnect {
+                        reason: format!(
+                            "delta arrived before snapshot for {}:{}",
+                            venue,
+                            symbol.as_str()
+                        ),
+                        source_venue: Some(venue),
+                        symbol: Some(symbol),
                         connection_started_at: None,
                     });
                     return;
                 };
 
-                let expected = canonical.sequence.saturating_add(1);
+                let expected = canonical_seq.saturating_add(1);
                 if update.sequence < expected {
                     return;
                 }
@@ -494,98 +621,174 @@ impl AggregationEngine {
                     .first_sequence
                     .is_some_and(|first_sequence| first_sequence > expected)
                 {
-                    self.canonical_books.remove(&key);
-                    self.quote_overlays.remove(&key);
+                    let slot = &mut self.slots[slot_id.index()];
+                    let key = slot.key.clone();
+                    slot.canonical = None;
+                    slot.quote_overlay = None;
                     self.orderbooks.remove(&key);
-                    self.record_changed_orderbook_key(&key);
-                    if let Some(joiner) = self.joiners.get_mut(&symbol) {
-                        joiner.exchanges.remove(&venue);
+                    self.latest_timestamp = None;
+                    self.mark_slot_dirty(slot_id);
+                    if self.has_multi_venue_joiner {
+                        if let Some(joiner) = self.joiners.get_mut(&key.symbol) {
+                            joiner.exchanges.remove(&venue);
+                        }
                     }
-                    self.changed_symbols.insert(symbol.clone());
                     output_events.push(MarketEvent::Disconnect {
                         reason: format!(
                             "book sequence gap for {}:{} expected {}, received {:?}-{}",
                             venue,
-                            symbol.as_str(),
+                            key.symbol.as_str(),
                             expected,
                             update.first_sequence,
                             update.sequence
                         ),
                         source_venue: Some(venue),
-                        symbol: Some(symbol.clone()),
+                        symbol: Some(key.symbol),
                         connection_started_at: None,
                     });
                     return;
                 }
 
-                // Single joiner lookup: temporarily drop joiner's Arc clone so `orderbooks`
-                // can patch `TopNSnapshot` directly in place whenever no reader holds it.
-                let joiner = self
-                    .joiners
-                    .entry(symbol.clone())
-                    .or_insert_with(|| CrossExchangeJoiner::new(symbol.clone()));
-                joiner.exchanges.remove(&venue);
+                let (prev_ts, updated_ts, arbitrage_opportunity) = if self.has_multi_venue_joiner {
+                    let symbol = update.symbol.clone();
+                    let joiner = self
+                        .joiners
+                        .entry(symbol.clone())
+                        .or_insert_with(|| CrossExchangeJoiner::new(symbol));
+                    joiner.exchanges.remove(&venue);
 
-                let drop_stale_quote;
-                let quote_for_overlay = match self.quote_overlays.get(&key) {
-                    Some(quote) if quote.sequence > update.sequence => {
-                        drop_stale_quote = false;
-                        Some(quote)
-                    }
-                    Some(_) => {
-                        drop_stale_quote = true;
-                        None
-                    }
-                    None => {
-                        drop_stale_quote = false;
-                        None
-                    }
-                };
-                let next_arc = if let Some(slot) = self.orderbooks.get_mut(&key) {
-                    if let Some(in_place) = Arc::get_mut(slot) {
-                        match quote_for_overlay {
-                            Some(quote) => {
-                                canonical.apply_update(&update);
-                                canonical.fill_top_n_with_quote_into(self.top_n, quote, in_place);
-                            }
-                            None => {
-                                canonical.apply_update_with_in_place_top_n(
-                                    &update,
-                                    Some((self.top_n, in_place)),
-                                );
-                            }
+                    let slot = &mut self.slots[slot_id.index()];
+                    let canonical = slot.canonical.as_mut().expect("checked above");
+                    let drop_stale_quote;
+                    let quote_for_overlay = match slot.quote_overlay.as_ref() {
+                        Some(quote) if quote.sequence > update.sequence => {
+                            drop_stale_quote = false;
+                            Some(quote)
                         }
-                        Arc::clone(slot)
+                        Some(_) => {
+                            drop_stale_quote = true;
+                            None
+                        }
+                        None => {
+                            drop_stale_quote = false;
+                            None
+                        }
+                    };
+                    let (prev_ts, next_arc) = if let Some(ob_slot) =
+                        self.orderbooks.get_mut(&slot.key)
+                    {
+                        let old_ts = ob_slot.timestamp;
+                        let arc = if let Some(in_place) = Arc::get_mut(ob_slot) {
+                            match quote_for_overlay {
+                                Some(quote) => {
+                                    canonical.apply_update(&update);
+                                    canonical
+                                        .fill_top_n_with_quote_into(self.top_n, quote, in_place);
+                                }
+                                None => {
+                                    canonical.apply_update_with_in_place_top_n(
+                                        &update,
+                                        Some((self.top_n, in_place)),
+                                    );
+                                }
+                            }
+                            Arc::clone(ob_slot)
+                        } else {
+                            canonical.apply_update(&update);
+                            let fresh = match quote_for_overlay {
+                                Some(quote) => canonical.top_n_with_quote_arc(self.top_n, quote),
+                                None => canonical.top_n_arc(self.top_n),
+                            };
+                            *ob_slot = Arc::clone(&fresh);
+                            fresh
+                        };
+                        (Some(old_ts), arc)
                     } else {
                         canonical.apply_update(&update);
                         let fresh = match quote_for_overlay {
                             Some(quote) => canonical.top_n_with_quote_arc(self.top_n, quote),
                             None => canonical.top_n_arc(self.top_n),
                         };
-                        *slot = Arc::clone(&fresh);
-                        fresh
-                    }
-                } else {
-                    canonical.apply_update(&update);
-                    let fresh = match quote_for_overlay {
-                        Some(quote) => canonical.top_n_with_quote_arc(self.top_n, quote),
-                        None => canonical.top_n_arc(self.top_n),
+                        self.orderbooks.insert(slot.key.clone(), Arc::clone(&fresh));
+                        (None, fresh)
                     };
-                    self.orderbooks.insert(key.clone(), Arc::clone(&fresh));
-                    fresh
-                };
-                if drop_stale_quote {
-                    self.quote_overlays.remove(&key);
-                }
-                joiner.update_exchange(venue, next_arc);
-                let arbitrage_opportunity = if joiner.exchanges.len() >= 2 {
-                    self.has_multi_venue_joiner = true;
-                    joiner.check_arbitrage_opportunity(DEFAULT_ARB_MIN_SPREAD_BPS)
+                    if drop_stale_quote {
+                        slot.quote_overlay = None;
+                    }
+                    let ts = next_arc.timestamp;
+                    joiner.update_exchange(venue, next_arc);
+                    let arb = if joiner.exchanges.len() >= 2 {
+                        joiner.check_arbitrage_opportunity(DEFAULT_ARB_MIN_SPREAD_BPS)
+                    } else {
+                        None
+                    };
+                    (prev_ts, ts, arb)
                 } else {
-                    None
+                    // Single-venue fast path: `orderbooks` is the sole Arc owner between
+                    // publishes, so `Arc::get_mut` patches `TopNSnapshot` in-place with zero
+                    // joiner HashMap lookups and zero atomic Arc refcount churn.
+                    let slot = &mut self.slots[slot_id.index()];
+                    let canonical = slot.canonical.as_mut().expect("checked above");
+                    let drop_stale_quote;
+                    let quote_for_overlay = match slot.quote_overlay.as_ref() {
+                        Some(quote) if quote.sequence > update.sequence => {
+                            drop_stale_quote = false;
+                            Some(quote)
+                        }
+                        Some(_) => {
+                            drop_stale_quote = true;
+                            None
+                        }
+                        None => {
+                            drop_stale_quote = false;
+                            None
+                        }
+                    };
+                    let (prev_ts, ts) = if let Some(ob_slot) = self.orderbooks.get_mut(&slot.key) {
+                        let old_ts = ob_slot.timestamp;
+                        let next_ts = if let Some(in_place) = Arc::get_mut(ob_slot) {
+                            match quote_for_overlay {
+                                Some(quote) => {
+                                    canonical.apply_update(&update);
+                                    canonical
+                                        .fill_top_n_with_quote_into(self.top_n, quote, in_place);
+                                }
+                                None => {
+                                    canonical.apply_update_with_in_place_top_n(
+                                        &update,
+                                        Some((self.top_n, in_place)),
+                                    );
+                                }
+                            }
+                            in_place.timestamp
+                        } else {
+                            canonical.apply_update(&update);
+                            let fresh = match quote_for_overlay {
+                                Some(quote) => canonical.top_n_with_quote_arc(self.top_n, quote),
+                                None => canonical.top_n_arc(self.top_n),
+                            };
+                            let ts = fresh.timestamp;
+                            *ob_slot = fresh;
+                            ts
+                        };
+                        (Some(old_ts), next_ts)
+                    } else {
+                        canonical.apply_update(&update);
+                        let fresh = match quote_for_overlay {
+                            Some(quote) => canonical.top_n_with_quote_arc(self.top_n, quote),
+                            None => canonical.top_n_arc(self.top_n),
+                        };
+                        let ts = fresh.timestamp;
+                        self.orderbooks.insert(slot.key.clone(), fresh);
+                        (None, ts)
+                    };
+                    if drop_stale_quote {
+                        slot.quote_overlay = None;
+                    }
+                    (prev_ts, ts, None)
                 };
-                self.record_changed_orderbook_key(&key);
-                self.changed_symbols.insert(symbol);
+                self.update_latest_timestamp(prev_ts, updated_ts);
+                self.mark_slot_dirty(slot_id);
                 output_events.push(MarketEvent::Update(update));
                 if let Some(opportunity) = arbitrage_opportunity {
                     output_events.push(MarketEvent::Arbitrage(opportunity));
@@ -611,14 +814,22 @@ impl AggregationEngine {
                     || quote.ask.quantity <= Quantity::zero()
                     || quote.bid.price >= quote.ask.price
                 {
-                    self.canonical_books.remove(&key);
-                    self.quote_overlays.remove(&key);
+                    if let Some(&slot_id) = self.slot_index.get(&key) {
+                        let slot = &mut self.slots[slot_id.index()];
+                        slot.canonical = None;
+                        slot.quote_overlay = None;
+                        self.mark_slot_dirty(slot_id);
+                    } else {
+                        self.changed_symbols.insert(symbol.clone());
+                        if !self.changed_orderbook_keys.contains(&key) {
+                            self.changed_orderbook_keys.push(key.clone());
+                        }
+                    }
                     self.orderbooks.remove(&key);
-                    self.record_changed_orderbook_key(&key);
+                    self.latest_timestamp = None;
                     if let Some(joiner) = self.joiners.get_mut(&symbol) {
                         joiner.exchanges.remove(&venue);
                     }
-                    self.changed_symbols.insert(symbol.clone());
                     output_events.push(MarketEvent::Disconnect {
                         reason: format!("invalid BBO update for {}:{}", venue, symbol.as_str()),
                         source_venue: Some(venue),
@@ -628,60 +839,98 @@ impl AggregationEngine {
                     return;
                 }
 
-                if let Some(existing) = self.quote_overlays.get_mut(&key) {
-                    if existing.sequence >= quote.sequence {
-                        return;
+                let slot_id = self.ensure_slot(&key);
+                let has_canonical = {
+                    let slot = &mut self.slots[slot_id.index()];
+                    if let Some(existing) = slot.quote_overlay.as_mut() {
+                        if existing.sequence >= quote.sequence {
+                            return;
+                        }
+                        if slot
+                            .canonical
+                            .as_ref()
+                            .is_some_and(|book| book.sequence > quote.sequence)
+                        {
+                            return;
+                        }
+                        *existing = quote.clone();
+                    } else {
+                        if slot
+                            .canonical
+                            .as_ref()
+                            .is_some_and(|book| book.sequence > quote.sequence)
+                        {
+                            return;
+                        }
+                        slot.quote_overlay = Some(quote.clone());
                     }
-                    if self
-                        .canonical_books
-                        .get(&key)
-                        .is_some_and(|book| book.sequence > quote.sequence)
-                    {
-                        return;
-                    }
-                    *existing = quote.clone();
-                } else {
-                    if self
-                        .canonical_books
-                        .get(&key)
-                        .is_some_and(|book| book.sequence > quote.sequence)
-                    {
-                        return;
-                    }
-                    self.quote_overlays.insert(key.clone(), quote.clone());
-                }
-                let Some(canonical) = self.canonical_books.get_mut(&key) else {
+                    slot.canonical.is_some()
+                };
+                if !has_canonical {
                     output_events.push(MarketEvent::Quote(quote));
                     return;
-                };
-                let joiner = self
-                    .joiners
-                    .entry(symbol.clone())
-                    .or_insert_with(|| CrossExchangeJoiner::new(symbol.clone()));
-                joiner.exchanges.remove(&venue);
-                let next_arc = if let Some(slot) = self.orderbooks.get_mut(&key) {
-                    if let Some(in_place) = Arc::get_mut(slot) {
-                        canonical.fill_top_n_with_quote_into(self.top_n, &quote, in_place);
-                        Arc::clone(slot)
+                }
+                let (prev_ts, updated_ts, arbitrage_opportunity) = if self.has_multi_venue_joiner {
+                    let joiner = self
+                        .joiners
+                        .entry(symbol.clone())
+                        .or_insert_with(|| CrossExchangeJoiner::new(symbol.clone()));
+                    joiner.exchanges.remove(&venue);
+                    let canonical = self.slots[slot_id.index()]
+                        .canonical
+                        .as_mut()
+                        .expect("checked above");
+                    let (prev_ts, next_arc) = if let Some(ob_slot) = self.orderbooks.get_mut(&key) {
+                        let old_ts = ob_slot.timestamp;
+                        let arc = if let Some(in_place) = Arc::get_mut(ob_slot) {
+                            canonical.fill_top_n_with_quote_into(self.top_n, &quote, in_place);
+                            Arc::clone(ob_slot)
+                        } else {
+                            let fresh = canonical.top_n_with_quote_arc(self.top_n, &quote);
+                            *ob_slot = Arc::clone(&fresh);
+                            fresh
+                        };
+                        (Some(old_ts), arc)
                     } else {
                         let fresh = canonical.top_n_with_quote_arc(self.top_n, &quote);
-                        *slot = Arc::clone(&fresh);
-                        fresh
-                    }
+                        self.orderbooks.insert(key, Arc::clone(&fresh));
+                        (None, fresh)
+                    };
+                    let ts = next_arc.timestamp;
+                    joiner.update_exchange(venue, next_arc);
+                    let arb = if joiner.exchanges.len() >= 2 {
+                        joiner.check_arbitrage_opportunity(DEFAULT_ARB_MIN_SPREAD_BPS)
+                    } else {
+                        None
+                    };
+                    (prev_ts, ts, arb)
                 } else {
-                    let fresh = canonical.top_n_with_quote_arc(self.top_n, &quote);
-                    self.orderbooks.insert(key.clone(), Arc::clone(&fresh));
-                    fresh
+                    let canonical = self.slots[slot_id.index()]
+                        .canonical
+                        .as_mut()
+                        .expect("checked above");
+                    let (prev_ts, ts) = if let Some(ob_slot) = self.orderbooks.get_mut(&key) {
+                        let old_ts = ob_slot.timestamp;
+                        let next_ts = if let Some(in_place) = Arc::get_mut(ob_slot) {
+                            canonical.fill_top_n_with_quote_into(self.top_n, &quote, in_place);
+                            in_place.timestamp
+                        } else {
+                            let fresh = canonical.top_n_with_quote_arc(self.top_n, &quote);
+                            let ts = fresh.timestamp;
+                            *ob_slot = fresh;
+                            ts
+                        };
+                        (Some(old_ts), next_ts)
+                    } else {
+                        let fresh = canonical.top_n_with_quote_arc(self.top_n, &quote);
+                        let ts = fresh.timestamp;
+                        self.orderbooks.insert(key, fresh);
+                        (None, ts)
+                    };
+                    (prev_ts, ts, None)
                 };
-                joiner.update_exchange(venue, next_arc);
-                let arbitrage_opportunity = if joiner.exchanges.len() >= 2 {
-                    self.has_multi_venue_joiner = true;
-                    joiner.check_arbitrage_opportunity(DEFAULT_ARB_MIN_SPREAD_BPS)
-                } else {
-                    None
-                };
-                self.record_changed_orderbook_key(&key);
-                self.changed_symbols.insert(symbol);
+                self.update_latest_timestamp(prev_ts, updated_ts);
+                self.mark_slot_dirty(slot_id);
                 output_events.push(MarketEvent::Quote(quote));
                 if let Some(opportunity) = arbitrage_opportunity {
                     output_events.push(MarketEvent::Arbitrage(opportunity));
@@ -734,28 +983,28 @@ impl AggregationEngine {
                     source_venue.is_none_or(|venue| key.venue == venue)
                         && scoped_symbol.is_none_or(|value| &key.symbol == value)
                 };
-                let invalidated: Vec<VenueSymbol> = self
-                    .orderbooks
-                    .keys()
-                    .filter(|key| matches_disconnect(key))
-                    .cloned()
-                    .collect();
-                for key in invalidated {
-                    self.canonical_books.remove(&key);
-                    self.quote_overlays.remove(&key);
-                    self.orderbooks.remove(&key);
-                    if let Some(joiner) = self.joiners.get_mut(&key.symbol) {
-                        joiner.exchanges.remove(&key.venue);
+                let mut invalidated_slots: smallvec::SmallVec<[InstrumentSlot; 8]> =
+                    smallvec::SmallVec::new();
+                for (idx, slot) in self.slots.iter_mut().enumerate() {
+                    if matches_disconnect(&slot.key) {
+                        slot.canonical = None;
+                        slot.quote_overlay = None;
+                        if self.orderbooks.remove(&slot.key).is_some() {
+                            if let Some(joiner) = self.joiners.get_mut(&slot.key.symbol) {
+                                joiner.exchanges.remove(&slot.key.venue);
+                            }
+                            invalidated_slots.push(InstrumentSlot::new(idx as u32));
+                        }
                     }
-                    self.changed_symbols.insert(key.symbol.clone());
-                    self.record_changed_orderbook_key(&key);
                 }
-                self.canonical_books
-                    .retain(|key, _| !matches_disconnect(key));
+                if !invalidated_slots.is_empty() {
+                    self.latest_timestamp = None;
+                    for slot_id in invalidated_slots {
+                        self.mark_slot_dirty(slot_id);
+                    }
+                }
                 self.joiners
                     .retain(|_, joiner| !joiner.exchanges.is_empty());
-                self.quote_overlays
-                    .retain(|key, _| !matches_disconnect(key));
                 output_events.push(MarketEvent::Disconnect {
                     reason,
                     source_venue,
@@ -782,11 +1031,13 @@ impl AggregationEngine {
     }
 
     pub(crate) fn canonical_top_n(&self, key: &VenueSymbol) -> Option<Arc<TopNSnapshot>> {
-        let book = self.canonical_books.get(key)?;
+        let slot_id = *self.slot_index.get(key)?;
+        let slot = &self.slots[slot_id.index()];
+        let book = slot.canonical.as_ref()?;
         if let Some(cached) = book.cached_top_n_arc(self.top_n) {
             return Some(cached);
         }
-        if !self.quote_overlays.contains_key(key) {
+        if slot.quote_overlay.is_none() {
             if let Some(snap) = self.orderbooks.get(key) {
                 if snap.sequence == book.sequence && snap.generation == book.generation {
                     return Some(Arc::clone(snap));
@@ -808,22 +1059,41 @@ impl AggregationEngine {
         if self.orderbooks.is_empty() {
             return Ok(());
         }
-        for (symbol, joiner) in &self.joiners {
-            if joiner.exchanges.len() > 1 {
-                let mut venues = joiner.exchanges.keys().copied();
-                let first = venues.next().expect("len > 1");
-                let second = venues.next().expect("len > 1");
-                return Err(HftError::Execution(format!(
-                    "portfolio mark-to-market collision for {} across venues {} and {}",
-                    symbol, first, second
-                )));
+        if self.has_multi_venue_joiner {
+            for (symbol, joiner) in &self.joiners {
+                if joiner.exchanges.len() > 1 {
+                    let mut venues = joiner.exchanges.keys().copied();
+                    let first = venues.next().expect("len > 1");
+                    let second = venues.next().expect("len > 1");
+                    return Err(HftError::Execution(format!(
+                        "portfolio mark-to-market collision for {} across venues {} and {}",
+                        symbol, first, second
+                    )));
+                }
             }
         }
         if full_sync {
-            for (symbol, joiner) in &self.joiners {
-                if let Some(snap) = joiner.exchanges.values().next() {
+            if self.has_multi_venue_joiner {
+                for (symbol, joiner) in &self.joiners {
+                    if let Some(snap) = joiner.exchanges.values().next() {
+                        if let Some(mid_price) = snap.get_mid_price() {
+                            out.push((symbol.clone(), mid_price));
+                        }
+                    }
+                }
+            } else {
+                for (vs, snap) in &self.orderbooks {
                     if let Some(mid_price) = snap.get_mid_price() {
-                        out.push((symbol.clone(), mid_price));
+                        out.push((vs.symbol.clone(), mid_price));
+                    }
+                }
+            }
+        } else if !self.has_multi_venue_joiner && !self.dirty_slots.is_empty() {
+            for &slot_id in &self.dirty_slots {
+                let key = &self.slots[slot_id.index()].key;
+                if let Some(snap) = self.orderbooks.get(key) {
+                    if let Some(mid_price) = snap.get_mid_price() {
+                        out.push((key.symbol.clone(), mid_price));
                     }
                 }
             }
@@ -843,9 +1113,42 @@ impl AggregationEngine {
 
     #[inline]
     pub(crate) fn is_canonical_book_crossed(&self, key: &VenueSymbol) -> bool {
-        self.canonical_books
+        self.slot_index
             .get(key)
+            .and_then(|slot| self.slots[slot.index()].canonical.as_ref())
             .is_some_and(CanonicalDepthBook::is_crossed)
+    }
+
+    /// Direct O(1) integer BBO view on a tick-lot canonical book by `(VenueId, Symbol)`.
+    #[inline]
+    pub fn bbo_ticks(&self, key: &VenueSymbol) -> Option<crate::CanonicalBboTicks> {
+        let slot_id = *self.slot_index.get(key)?;
+        self.bbo_ticks_by_slot(slot_id)
+    }
+
+    /// Direct O(1) integer BBO view by pre-registered [`InstrumentSlot`] (zero hash lookup,
+    /// zero `i64 -> Decimal` conversion).
+    #[inline]
+    pub fn bbo_ticks_by_slot(&self, slot: InstrumentSlot) -> Option<crate::CanonicalBboTicks> {
+        let entry = self.slots.get(slot.index())?;
+        entry
+            .canonical
+            .as_ref()?
+            .bbo_ticks(entry.quote_overlay.as_ref())
+    }
+
+    /// Direct stack-allocated Top-N integer `(TickPrice, LotQty)` levels by [`InstrumentSlot`].
+    #[inline]
+    pub fn top_n_ticks_by_slot(
+        &self,
+        slot: InstrumentSlot,
+        levels: usize,
+    ) -> Option<crate::CanonicalTopNTicks> {
+        let entry = self.slots.get(slot.index())?;
+        entry
+            .canonical
+            .as_ref()?
+            .top_n_ticks(levels, entry.quote_overlay.as_ref())
     }
 
     /// Read-only full-depth canonical L2 probe incorporating any newer quote overlay.
@@ -855,9 +1158,10 @@ impl AggregationEngine {
         side: Side,
         limit_price: Price,
     ) -> Option<crate::CanonicalL2Probe> {
-        let book = self.canonical_books.get(key)?;
-        let quote = self.quote_overlays.get(key);
-        Some(book.probe_l2_depth(side, limit_price, quote))
+        let slot_id = *self.slot_index.get(key)?;
+        let slot = &self.slots[slot_id.index()];
+        let book = slot.canonical.as_ref()?;
+        Some(book.probe_l2_depth(side, limit_price, slot.quote_overlay.as_ref()))
     }
 
     /// Fast-path O(1) BBO reader for markout capture when no own resting book orders exist.
@@ -866,10 +1170,12 @@ impl AggregationEngine {
         &self,
         key: &VenueSymbol,
     ) -> Option<crate::markouts_microprice::MarkoutBbo> {
-        if let Some(book) = self.canonical_books.get(key) {
-            return Some(book.best_bbo_for_markout(self.quote_overlays.get(key)));
+        let slot_id = *self.slot_index.get(key)?;
+        let slot = &self.slots[slot_id.index()];
+        if let Some(book) = slot.canonical.as_ref() {
+            return Some(book.best_bbo_for_markout(slot.quote_overlay.as_ref()));
         }
-        let quote = self.quote_overlays.get(key)?;
+        let quote = slot.quote_overlay.as_ref()?;
         let bp = Price(crate::top_n_snapshot::normalize_decimal(quote.bid.price.0));
         let bq = Quantity(crate::top_n_snapshot::normalize_decimal(
             quote.bid.quantity.0,
@@ -898,10 +1204,12 @@ impl AggregationEngine {
         &self,
         key: &VenueSymbol,
     ) -> Option<crate::markouts::MarkoutTop16Book> {
-        if let Some(book) = self.canonical_books.get(key) {
-            return Some(book.top16_for_markout(self.quote_overlays.get(key)));
+        let slot_id = *self.slot_index.get(key)?;
+        let slot = &self.slots[slot_id.index()];
+        if let Some(book) = slot.canonical.as_ref() {
+            return Some(book.top16_for_markout(slot.quote_overlay.as_ref()));
         }
-        let quote = self.quote_overlays.get(key)?;
+        let quote = slot.quote_overlay.as_ref()?;
         Some(crate::markouts::MarkoutTop16Book::from_top_of_book(quote))
     }
 
@@ -909,16 +1217,15 @@ impl AggregationEngine {
     /// published orderbooks (returns `None` when zero or multiple venues trade `symbol`).
     pub(crate) fn unique_venue_for_symbol(&self, symbol: &Symbol) -> Option<VenueId> {
         let mut unique_venue: Option<VenueId> = None;
-        for key in self
-            .canonical_books
-            .keys()
-            .chain(self.quote_overlays.keys())
-            .chain(self.orderbooks.keys())
-        {
-            if &key.symbol == symbol {
+        for slot in &self.slots {
+            if &slot.key.symbol == symbol
+                && (slot.canonical.is_some()
+                    || slot.quote_overlay.is_some()
+                    || self.orderbooks.contains_key(&slot.key))
+            {
                 match unique_venue {
-                    None => unique_venue = Some(key.venue),
-                    Some(prev) if prev != key.venue => return None,
+                    None => unique_venue = Some(slot.key.venue),
+                    Some(prev) if prev != slot.key.venue => return None,
                     Some(_) => {}
                 }
             }
@@ -957,26 +1264,39 @@ impl AggregationEngine {
                 evicted_keys.push(key.clone());
             }
         }
+        if !evicted_keys.is_empty() {
+            self.latest_timestamp = None;
+        }
         for key in evicted_keys {
             self.orderbooks.remove(&key);
             if let Some(joiner) = self.joiners.get_mut(&key.symbol) {
                 joiner.exchanges.remove(&key.venue);
             }
-            self.changed_symbols.insert(key.symbol.clone());
-            self.record_changed_orderbook_key(&key);
+            if let Some(&slot_id) = self.slot_index.get(&key) {
+                self.mark_slot_dirty(slot_id);
+            } else {
+                self.changed_symbols.insert(key.symbol.clone());
+                if !self.changed_orderbook_keys.contains(&key) {
+                    self.changed_orderbook_keys.push(key);
+                }
+            }
         }
         self.joiners
             .retain(|_, joiner| !joiner.exchanges.is_empty());
         let stale_threshold_us = self.stale_threshold_us;
-        self.quote_overlays.retain(|_, quote| {
-            let reference = quote
-                .timestamps
-                .local_receive
-                .map(LocalReceiveTimestamp::as_micros)
-                .unwrap_or(quote.timestamp);
-            let age = current_time.saturating_sub(reference);
-            !(age >= stale_threshold_us && age <= 86_400_000_000)
-        });
+        for slot in &mut self.slots {
+            if let Some(ref quote) = slot.quote_overlay {
+                let reference = quote
+                    .timestamps
+                    .local_receive
+                    .map(LocalReceiveTimestamp::as_micros)
+                    .unwrap_or(quote.timestamp);
+                let age = current_time.saturating_sub(reference);
+                if age >= stale_threshold_us && age <= 86_400_000_000 {
+                    slot.quote_overlay = None;
+                }
+            }
+        }
 
         // 清理過期的 K線建構器
         self.bar_builders.retain(|_, builder| {
@@ -1057,16 +1377,21 @@ impl AggregationEngine {
 
     /// 标记快照已发布，清除变更标记并增加版本号
     pub fn mark_snapshot_published(&mut self) {
+        for slot_id in self.dirty_slots.drain(..) {
+            self.slots[slot_id.index()].dirty_orderbook = false;
+        }
         self.changed_symbols.clear();
         self.changed_orderbook_keys.clear();
-        self.snapshot_version += 1;
-    }
-
-    #[inline]
-    fn record_changed_orderbook_key(&mut self, key: &VenueSymbol) {
-        if !self.changed_orderbook_keys.contains(key) {
-            self.changed_orderbook_keys.push(key.clone());
+        if self.latest_timestamp.is_none() {
+            self.latest_timestamp = Some(
+                self.orderbooks
+                    .values()
+                    .map(|ob| ob.timestamp)
+                    .max()
+                    .unwrap_or(0),
+            );
         }
+        self.snapshot_version += 1;
     }
 
     /// Copies the currently dirty per-venue orderbook keys into `out`.
@@ -1131,8 +1456,12 @@ impl AggregationEngine {
         opportunities
     }
 
-    /// 獲取最新時間戳
+    /// 獲取最新時間戳（O(1) 缓存快路径，仅在逐出后按需重算）
+    #[inline]
     fn get_latest_timestamp(&self) -> Timestamp {
+        if let Some(ts) = self.latest_timestamp {
+            return ts;
+        }
         self.orderbooks
             .values()
             .map(|ob| ob.timestamp)
@@ -1350,6 +1679,97 @@ mod tests {
         no_synth.process_market_event_into(MarketEvent::Trade(mk_trade(t2, 105.0, "2")), &mut out);
         assert!(out.iter().all(|e| matches!(e, MarketEvent::Trade(_))));
         assert!(no_synth.bar_builders.is_empty());
+    }
+
+    #[test]
+    fn latest_timestamp_cache_invalidates_when_max_book_timestamp_rolls_back() {
+        let mut agg = AggregationEngine::with_config(5, u64::MAX);
+        let btc = Symbol::new("BTCUSDT");
+        let eth = Symbol::new("ETHUSDT");
+        let mut out = Vec::new();
+
+        // 1. BTC snapshot at ts=1000, seq=10; ETH snapshot at ts=1150, seq=10.
+        agg.process_market_event_into(
+            MarketEvent::Snapshot(ports::MarketSnapshot {
+                symbol: btc.clone(),
+                timestamp: 1_000,
+                bids: vec![ports::BookLevel::new_unchecked(100.0, 1.0)],
+                asks: vec![ports::BookLevel::new_unchecked(101.0, 1.0)],
+                sequence: 10,
+                source_venue: Some(VenueId::BINANCE),
+                timestamps: MarketDataTimestamps::default(),
+                provider_identity: None,
+                is_synthetic: false,
+            }),
+            &mut out,
+        );
+        agg.process_market_event_into(
+            MarketEvent::Snapshot(ports::MarketSnapshot {
+                symbol: eth.clone(),
+                timestamp: 1_150,
+                bids: vec![ports::BookLevel::new_unchecked(200.0, 1.0)],
+                asks: vec![ports::BookLevel::new_unchecked(201.0, 1.0)],
+                sequence: 10,
+                source_venue: Some(VenueId::BINANCE),
+                timestamps: MarketDataTimestamps::default(),
+                provider_identity: None,
+                is_synthetic: false,
+            }),
+            &mut out,
+        );
+        assert_eq!(agg.build_market_view().timestamp, 1_150);
+
+        // 2. BTC quote overlay pushes max timestamp to 1200 at seq=11.
+        agg.process_market_event_into(
+            MarketEvent::Quote(ports::TopOfBook {
+                symbol: btc.clone(),
+                timestamp: 1_200,
+                bid: ports::BookLevel::new_unchecked(100.1, 2.0),
+                ask: ports::BookLevel::new_unchecked(100.9, 2.0),
+                sequence: 11,
+                source_venue: Some(VenueId::BINANCE),
+                timestamps: MarketDataTimestamps::default(),
+            }),
+            &mut out,
+        );
+        assert_eq!(agg.build_market_view().timestamp, 1_200);
+
+        // 3. Newer-sequence BTC depth update (seq=11, ts=1100) supersedes quote overlay.
+        // Cached max (1200) must invalidate and fall back to ETH's live ts=1150 (never stale 1200).
+        agg.process_market_event_into(
+            MarketEvent::Update(ports::BookUpdate {
+                symbol: btc.clone(),
+                timestamp: 1_100,
+                bids: vec![ports::BookLevel::new_unchecked(100.0, 3.0)],
+                asks: vec![ports::BookLevel::new_unchecked(101.0, 3.0)],
+                first_sequence: Some(11),
+                sequence: 11,
+                is_snapshot: false,
+                source_venue: Some(VenueId::BINANCE),
+                timestamps: MarketDataTimestamps::default(),
+                is_synthetic: false,
+            }),
+            &mut out,
+        );
+        assert_eq!(agg.build_market_view().timestamp, 1_150);
+
+        // 4. ETH also rolls back to ts=1050 at seq=11 -> live max across books is now BTC 1100.
+        agg.process_market_event_into(
+            MarketEvent::Update(ports::BookUpdate {
+                symbol: eth,
+                timestamp: 1_050,
+                bids: vec![ports::BookLevel::new_unchecked(200.0, 2.0)],
+                asks: vec![ports::BookLevel::new_unchecked(201.0, 2.0)],
+                first_sequence: Some(11),
+                sequence: 11,
+                is_snapshot: false,
+                source_venue: Some(VenueId::BINANCE),
+                timestamps: MarketDataTimestamps::default(),
+                is_synthetic: false,
+            }),
+            &mut out,
+        );
+        assert_eq!(agg.build_market_view().timestamp, 1_100);
     }
 }
 
