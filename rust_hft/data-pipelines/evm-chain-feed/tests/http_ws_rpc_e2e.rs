@@ -515,6 +515,15 @@ async fn p1_4_evicted_and_empty_ring_canonical_verification_fails_closed() {
     assert_eq!(ring.lowest_tracked_block(), Some(101));
     assert_eq!(ring.highest_evicted_unverified_block(), Some(100));
 
+    assert!(matches!(
+        ring.verify_canonical(&b102, compute_receipts_log_digest(&r102)),
+        Err(ReorgCheckOutcome::HistoryEvicted {
+            requires_resync: true,
+            ..
+        })
+    ));
+    assert!(!ring.get_by_number(102).unwrap().finalized);
+
     let evicted_err = ring
         .verify_canonical(&b100_forged, compute_receipts_log_digest(&r100_forged))
         .expect_err("evicted unverified block must fail closed");
@@ -1589,4 +1598,201 @@ async fn p2_r4_http_rejects_non_boolean_removed_but_allows_omission() {
             .removed
     );
     server.abort();
+}
+
+fn jump_blocks() -> [(EvmBlockHeader, Vec<EvmTransactionReceipt>); 3] {
+    let first = make_real_block_and_receipts(100, 1, B256::ZERO, 1);
+    let second = make_real_block_and_receipts(101, 2, first.0.hash, 1);
+    let last = make_real_block_and_receipts(102, 3, second.0.hash, 1);
+    [first, second, last]
+}
+
+#[test]
+fn canonical_jump_ring_only_finalizes_the_verified_digest() {
+    let blocks = jump_blocks();
+    let mut ring = ReorgRingBuffer::new(3).unwrap();
+    for (header, receipts) in &blocks {
+        let mut speculative = receipts.clone();
+        if header.number == 100 {
+            speculative[0].logs[0].data = Bytes::from_static(b"altered");
+        }
+        assert!(receipts_match_header(header, &speculative));
+        ring.ingest_speculative(TrackedBlockEntry {
+            number: header.number,
+            hash: header.hash,
+            parent_hash: header.parent_hash,
+            logs_bloom: header.logs_bloom,
+            events_digest: compute_receipts_log_digest(&speculative),
+            finalized: header.number == 101, // Callers cannot confer finality.
+        });
+    }
+    assert!(!ring.get_by_number(101).unwrap().finalized);
+    ring.verify_canonical(&blocks[2].0, compute_receipts_log_digest(&blocks[2].1))
+        .unwrap();
+    assert!(!ring.get_by_number(100).unwrap().finalized);
+    assert!(!ring.get_by_number(101).unwrap().finalized);
+    assert!(ring.get_by_number(102).unwrap().finalized);
+    assert!(matches!(
+        ring.verify_canonical(&blocks[0].0, compute_receipts_log_digest(&blocks[0].1)),
+        Err(ReorgCheckOutcome::Reorg {
+            requires_resync: true,
+            ..
+        })
+    ));
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum JumpCase {
+    Valid,
+    AlteredData,
+    WrongHeight,
+    RpcFailure,
+    BadTargetReceipt,
+}
+
+async fn check_canonical_jump(case: JumpCase) {
+    let blocks = jump_blocks();
+    let rpc_blocks = blocks.clone();
+    let (url, hits, server) = spawn_http_json_rpc_mock(move |body, hit| {
+        let req: Value = serde_json::from_str(body).unwrap();
+        let param = &req["params"][0];
+        // First three calls admit speculative receipts. Each canonical block then
+        // needs one header and one receipt request, including the tagged tip.
+        let result = match hit {
+            4 | 5 | 7 => {
+                assert_eq!(req["method"], "eth_getBlockByNumber");
+                let index = match hit {
+                    4 => { assert_eq!(param, "finalized"); 2 }
+                    5 => { assert_eq!(param, "0x64"); 0 }
+                    _ => { assert_eq!(param, "0x65"); 1 }
+                };
+                let mut header = rpc_blocks[index].0.clone();
+                if case == JumpCase::WrongHeight && hit == 5 {
+                    header.number = 101;
+                }
+                header_to_rpc_json(&header, true)
+            }
+            1..=3 | 6 | 8 | 9 => {
+                assert_eq!(req["method"], "eth_getBlockReceipts");
+                let index = match hit { 6 => 0, 8 => 1, 9 => 2, _ => hit - 1 };
+                let (header, receipts) = &rpc_blocks[index];
+                assert_eq!(param, &format!("{:#x}", header.hash));
+                let mut receipts = receipts.clone();
+                if case == JumpCase::AlteredData && hit == 1 {
+                    receipts[0].logs[0].data = Bytes::from_static(b"altered");
+                    assert!(receipts_match_header(header, &receipts));
+                }
+                if case == JumpCase::RpcFailure && hit == 8 {
+                    return json!({"jsonrpc":"2.0","id":req["id"],"error":{"code":-32000,"message":"offline"}}).to_string();
+                }
+                if case == JumpCase::BadTargetReceipt && hit == 9 {
+                    receipts.clear();
+                }
+                receipts_to_rpc_json(&receipts)
+            }
+            _ => panic!("unexpected RPC {req}"),
+        };
+        json!({"jsonrpc":"2.0","id":req["id"],"result":result}).to_string()
+    }).await;
+    let client = Arc::new(HttpEvmRpcClient::new(HttpEvmRpcClientConfig::new(url)).unwrap());
+    let mut proc = SpeculativeHeadProcessor::new(
+        ChainFinalityProfile::eth_l1(),
+        client,
+        Arc::new(OnchainFeedMetricsAtomic::new()),
+    )
+    .unwrap();
+    for (header, _) in &blocks {
+        assert!(matches!(
+            proc.process_new_head(header.clone())
+                .await
+                .unwrap()
+                .as_slice(),
+            [ChainFeedEvent::SpeculativeBlock { .. }]
+        ));
+    }
+    let result = proc.verify_canonical_head().await;
+    server.abort();
+    let ring = proc.reorg_ring();
+    match case {
+        JumpCase::Valid => {
+            assert!(matches!(
+                result.unwrap().as_slice(),
+                [ChainFeedEvent::CanonicalBlockVerified {
+                    block_number: 102,
+                    ..
+                }]
+            ));
+            assert_eq!(hits.load(Ordering::SeqCst), 9);
+            for n in 100..=102 {
+                assert!(ring.get_by_number(n).unwrap().finalized);
+            }
+            assert_eq!(ring.last_verified_canonical_block(), Some(102));
+            assert_eq!(proc.metrics().reorg_resync_count(), 0);
+        }
+        JumpCase::RpcFailure => {
+            assert!(matches!(
+                result,
+                Err(EvmFeedError::RpcRemote { code: -32000, .. })
+            ));
+            assert_eq!(ring.last_verified_canonical_block(), Some(100));
+            assert!(ring.get_by_number(100).unwrap().finalized);
+            for n in 101..=102 {
+                assert!(!ring.get_by_number(n).unwrap().finalized);
+            }
+        }
+        _ => {
+            let events = result.unwrap();
+            assert!(matches!(
+                events.as_slice(),
+                [ChainFeedEvent::ReorgDetected {
+                    requires_resync: true,
+                    ..
+                }]
+            ));
+            assert_eq!(proc.metrics().reorg_resync_count(), 1);
+            let fault = OnchainFeedFault::from_feed_event(&events[0]).unwrap();
+            let mut gate = FeedValidityGate::default();
+            let outcome = apply_onchain_fault_to_feed_validity(
+                &mut gate,
+                &fault,
+                VenueId::BINANCE,
+                None,
+                2_000,
+            );
+            assert!(outcome.entered_gapped && outcome.should_cancel_open_orders);
+            let (calls, failed) = match case {
+                JumpCase::WrongHeight => (5, 100),
+                JumpCase::AlteredData => (6, 100),
+                _ => (9, 102),
+            };
+            assert_eq!(hits.load(Ordering::SeqCst), calls);
+            for n in failed..=102 {
+                assert!(!ring.get_by_number(n).is_some_and(|entry| entry.finalized));
+            }
+            assert!(ring
+                .last_verified_canonical_block()
+                .is_none_or(|n| n < failed));
+        }
+    }
+}
+
+#[tokio::test]
+async fn canonical_jump_detects_altered_intermediate_data_over_http() {
+    check_canonical_jump(JumpCase::AlteredData).await;
+}
+
+#[tokio::test]
+async fn canonical_jump_verifies_each_block_once_in_order_over_http() {
+    check_canonical_jump(JumpCase::Valid).await;
+}
+
+#[tokio::test]
+async fn canonical_jump_stops_on_wrong_height_rpc_error_or_bad_target_receipts() {
+    for case in [
+        JumpCase::WrongHeight,
+        JumpCase::RpcFailure,
+        JumpCase::BadTargetReceipt,
+    ] {
+        check_canonical_jump(case).await;
+    }
 }

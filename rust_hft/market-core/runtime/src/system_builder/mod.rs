@@ -219,8 +219,10 @@ impl SystemBuilder {
 
     /// 從 YAML 文件加載配置
     pub fn from_yaml(yaml_path: &str) -> Result<Self, Box<dyn std::error::Error>> {
-        let config = config_loader::load_config_from_yaml(yaml_path)?;
-        Ok(Self::new(config))
+        let (config, catalog) = SystemConfig::from_yaml_with_catalog(yaml_path)?;
+        let mut builder = Self::new(config);
+        builder.instrument_catalog = catalog;
+        Ok(builder)
     }
 
     /// 獲取系統配置（用於測試）

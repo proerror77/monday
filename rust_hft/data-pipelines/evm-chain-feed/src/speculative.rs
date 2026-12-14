@@ -141,7 +141,8 @@ impl<T: EvmRpcTransport> SpeculativeHeadProcessor<T> {
     /// receipts and `logsBloom`, and cross-checks both block hash and log digest against
     /// speculative emissions in [`ReorgRingBuffer`].
     pub async fn verify_canonical_head(&mut self) -> Result<Vec<ChainFeedEvent>, EvmFeedError> {
-        let mut canonical_header = match self
+        let old_tip_hash = self.reorg_ring.tip().map_or(B256::ZERO, |tip| tip.hash);
+        let canonical_header = match self
             .transport
             .eth_get_block_by_number(self.profile.canonical_tag)
             .await
@@ -157,67 +158,67 @@ impl<T: EvmRpcTransport> SpeculativeHeadProcessor<T> {
                 else {
                     return Ok(Vec::new());
                 };
+                if header.number != target_num {
+                    return Ok(self.canonical_resync(old_tip_hash, header.hash));
+                }
                 header
             }
             Ok(None) => return Ok(Vec::new()),
             Err(err) => return Err(err),
         };
 
-        let Some(receipts) = self
-            .fetch_bloom_verified_receipts(&mut canonical_header)
-            .await?
-        else {
-            self.metrics.record_bloom_retry_timeout();
-            return Ok(vec![ChainFeedEvent::BloomVerificationTimeout {
-                chain_id: self.profile.chain_id,
-                block_number: canonical_header.number,
-                block_hash: canonical_header.hash,
-            }]);
-        };
-        let canonical_digest = compute_receipts_log_digest(&receipts);
-
-        match self
-            .reorg_ring
-            .verify_canonical(&canonical_header, canonical_digest)
-        {
-            Ok(()) => Ok(vec![ChainFeedEvent::CanonicalBlockVerified {
-                chain_id: self.profile.chain_id,
-                block_number: canonical_header.number,
-                block_hash: canonical_header.hash,
-            }]),
-            Err(ReorgCheckOutcome::Reorg {
-                common_ancestor_block,
-                old_tip_hash,
-                new_tip_hash,
-                requires_resync,
-                ..
-            }) => {
-                self.metrics.record_reorg_resync();
-                Ok(vec![ChainFeedEvent::ReorgDetected {
-                    chain_id: self.profile.chain_id,
-                    common_ancestor_block,
-                    old_tip_hash,
-                    new_tip_hash,
-                    requires_resync,
-                }])
+        // The tagged header is already available. Fetch only earlier pending heights.
+        for number in self.reorg_ring.unfinalized_before(canonical_header.number) {
+            let Some(header) = self
+                .transport
+                .eth_get_block_by_number(BlockTag::Number(number))
+                .await?
+            else {
+                return Ok(self.canonical_resync(old_tip_hash, canonical_header.hash));
+            };
+            if header.number != number || !self.verify_canonical_block(&header).await? {
+                return Ok(self.canonical_resync(old_tip_hash, header.hash));
             }
-            Err(ReorgCheckOutcome::HistoryEvicted {
-                canonical_hash,
-                old_tip_hash,
-                requires_resync,
-                ..
-            }) => {
-                self.metrics.record_reorg_resync();
-                Ok(vec![ChainFeedEvent::ReorgDetected {
-                    chain_id: self.profile.chain_id,
-                    common_ancestor_block: None,
-                    old_tip_hash,
-                    new_tip_hash: canonical_hash,
-                    requires_resync,
-                }])
-            }
-            Err(_) => Ok(Vec::new()),
         }
+        if !self.verify_canonical_block(&canonical_header).await? {
+            return Ok(self.canonical_resync(old_tip_hash, canonical_header.hash));
+        }
+        Ok(vec![ChainFeedEvent::CanonicalBlockVerified {
+            chain_id: self.profile.chain_id,
+            block_number: canonical_header.number,
+            block_hash: canonical_header.hash,
+        }])
+    }
+
+    async fn verify_canonical_block(
+        &mut self,
+        header: &EvmBlockHeader,
+    ) -> Result<bool, EvmFeedError> {
+        if header.transactions.is_none() {
+            return Ok(false);
+        }
+        let Some(receipts) = self.transport.eth_get_block_receipts(header.hash).await? else {
+            return Ok(false);
+        };
+        if !receipts_match_header(header, &receipts) {
+            return Ok(false);
+        }
+        Ok(self
+            .reorg_ring
+            .verify_canonical(header, compute_receipts_log_digest(&receipts))
+            .is_ok())
+    }
+
+    fn canonical_resync(&mut self, old_tip_hash: B256, new_tip_hash: B256) -> Vec<ChainFeedEvent> {
+        self.reorg_ring.clear();
+        self.metrics.record_reorg_resync();
+        vec![ChainFeedEvent::ReorgDetected {
+            chain_id: self.profile.chain_id,
+            common_ancestor_block: None,
+            old_tip_hash,
+            new_tip_hash,
+            requires_resync: true,
+        }]
     }
 
     async fn fetch_bloom_verified_receipts(

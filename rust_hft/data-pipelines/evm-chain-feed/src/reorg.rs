@@ -114,6 +114,15 @@ impl ReorgRingBuffer {
             .find(|entry| entry.number == block_number)
     }
 
+    pub(crate) fn unfinalized_before(&self, number: u64) -> Vec<u64> {
+        self.entries
+            .iter()
+            .take_while(|entry| entry.number < number)
+            .filter(|entry| !entry.finalized)
+            .map(|entry| entry.number)
+            .collect()
+    }
+
     pub fn clear(&mut self) {
         self.entries.clear();
         self.highest_evicted_unverified_block = None;
@@ -199,8 +208,12 @@ impl ReorgRingBuffer {
     ) -> Result<(), ReorgCheckOutcome> {
         let Some(pos) = self
             .entries
-            .iter()
-            .rposition(|entry| entry.number == canonical_header.number)
+            .binary_search_by_key(&canonical_header.number, |entry| entry.number)
+            .ok()
+            .filter(|_| {
+                self.highest_evicted_unverified_block
+                    .is_none_or(|n| n > canonical_header.number)
+            })
         else {
             if let Some(anchor) = self.last_verified_canonical {
                 if anchor.number == canonical_header.number {
@@ -233,7 +246,10 @@ impl ReorgRingBuffer {
         };
 
         let tracked = &self.entries[pos];
-        if tracked.hash != canonical_header.hash || tracked.events_digest != canonical_events_digest
+        if tracked.hash != canonical_header.hash
+            || tracked.parent_hash != canonical_header.parent_hash
+            || tracked.logs_bloom != canonical_header.logs_bloom
+            || tracked.events_digest != canonical_events_digest
         {
             let old_tip_hash = self.entries.back().map_or(tracked.hash, |tip| tip.hash);
             self.last_verified_canonical = None;
@@ -247,24 +263,18 @@ impl ReorgRingBuffer {
             });
         }
 
-        for idx in 0..=pos {
-            self.entries[idx].finalized = true;
-        }
+        // A descendant's parent hash says nothing about the RPC logs of its ancestors.
+        self.entries[pos].finalized = true;
         self.last_verified_canonical = Some(VerifiedCanonicalAnchor {
             number: canonical_header.number,
             hash: canonical_header.hash,
             events_digest: canonical_events_digest,
         });
-        if self
-            .highest_evicted_unverified_block
-            .is_some_and(|evicted| evicted <= canonical_header.number)
-        {
-            self.highest_evicted_unverified_block = None;
-        }
         Ok(())
     }
 
-    fn push_bounded(&mut self, entry: TrackedBlockEntry) {
+    fn push_bounded(&mut self, mut entry: TrackedBlockEntry) {
+        entry.finalized = false;
         if self.entries.len() >= self.capacity {
             if let Some(evicted) = self.entries.pop_front() {
                 if !evicted.finalized {
