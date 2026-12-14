@@ -34,13 +34,14 @@ serde_yaml = "0.9"
 thiserror = { workspace = true }
 risk = { package = "hft-risk", path = "../../risk-control/risk" }
 hft-grpc-server = { path = "../../infra-services/core/grpc-server", optional = true }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"], optional = true }
 anyhow = "1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 mimalloc = { version = "0.1", default-features = false, optional = true }
 
 [features]
-default = ["bybit-data", "binance-data", "gbdt-wick-strategy", "simd", "mimalloc"]
+default = ["bybit-data", "binance-data", "gbdt-wick-strategy", "simd", "mimalloc", "tls-aws-lc"]
 
 # Prediction-market accounting projection (opt-in; automatically enabled by
 # polymarket*, binance-prediction*, and probability-reversal-strategy)
@@ -85,9 +86,11 @@ full-infra = ["clickhouse", "redis", "grpc"]
 simd = ["runtime/json-simd"]
 # 低尾延遲多線程全局分配器（MIT 許可，Linux 生產二進制默認啟用；macOS 保留原生 libmalloc，可通過 --no-default-features 關閉）
 mimalloc = ["dep:mimalloc"]
+# 硬件加速 TLS 加密後端（AWS-LC AES-GCM / SHA256 / Ed25519；可通過 --no-default-features 關閉）
+tls-aws-lc = ["dep:rustls"]
 
 # 完整特性集
-full = ["all-exchanges", "all-strategies", "full-infra", "simd", "mimalloc"]
+full = ["all-exchanges", "all-strategies", "full-infra", "simd", "mimalloc", "tls-aws-lc"]
 
 [lib]
 name = "hft_live"

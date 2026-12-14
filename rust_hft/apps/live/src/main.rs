@@ -142,12 +142,19 @@ struct Args {
     grpc_port: u16,
 }
 
+#[cfg(feature = "tls-aws-lc")]
+fn install_default_tls_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
 #[tokio::main]
 #[expect(
     clippy::disallowed_methods,
     reason = "live binary startup and audit lifecycle boundary reads wall clock"
 )]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(feature = "tls-aws-lc")]
+    install_default_tls_provider();
     let args = Args::parse();
     if !args.deployment_hashes_only {
         tracing_subscriber::fmt().with_env_filter("info").init();

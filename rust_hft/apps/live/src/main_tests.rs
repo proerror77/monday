@@ -406,3 +406,14 @@ async fn check_startup_catalog(builder: SystemBuilder, mismatch: Option<&str>) {
         system.stop().await.unwrap();
     }
 }
+
+#[cfg(feature = "tls-aws-lc")]
+#[test]
+fn install_default_tls_provider_is_idempotent_and_registers_provider() {
+    install_default_tls_provider();
+    install_default_tls_provider();
+    assert!(
+        rustls::crypto::CryptoProvider::get_default().is_some(),
+        "default rustls crypto provider must be installed at startup"
+    );
+}

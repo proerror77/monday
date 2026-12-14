@@ -9,9 +9,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     protobuf-compiler \
     && rm -rf /var/lib/apt/lists/*
 
+ARG TARGET_CPU=""
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/work/target,sharing=locked \
+    set -eu; \
+    resolved_cpu="${TARGET_CPU}"; \
+    if [ -z "${resolved_cpu}" ] && [ "$(uname -m)" = "x86_64" ]; then \
+        resolved_cpu="x86-64-v3"; \
+    fi; \
+    if [ -n "${resolved_cpu}" ]; then \
+        export RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=${resolved_cpu}"; \
+    fi; \
     CARGO_TARGET_DIR=/work/target cargo --config 'build.rustc-wrapper=""' build \
     --manifest-path Cargo.toml \
     --release \
