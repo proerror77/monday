@@ -163,9 +163,13 @@ enum ObservedPrivateState {
 ///
 /// Any private WS disconnect or reconnect bumps `private_stream_generation` and clears this
 /// table atomically so stale pre-disconnect state can never bypass REST reconciliation.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct BybitActiveOrderCache {
     generation: u64,
+    /// Monotonic epoch bumped on every disconnect/reset AND every `seen_private` capacity
+    /// overflow so in-flight `/v5/trade` create ACKs and REST snapshots can never populate the
+    /// active-order cache after their race guard was cleared.
+    cache_epoch: u64,
     by_venue_id: HashMap<String, TrackedBybitOrder>,
     client_to_venue: HashMap<String, String>,
     /// Tracks private WS events observed in the current stream generation to prevent a late
@@ -175,9 +179,27 @@ struct BybitActiveOrderCache {
     seen_private_by_client: HashMap<String, ObservedPrivateState>,
 }
 
+impl Default for BybitActiveOrderCache {
+    fn default() -> Self {
+        Self::new(1)
+    }
+}
+
 impl BybitActiveOrderCache {
+    fn new(generation: u64) -> Self {
+        Self {
+            generation,
+            cache_epoch: 1,
+            by_venue_id: HashMap::new(),
+            client_to_venue: HashMap::new(),
+            seen_private_by_venue: HashMap::new(),
+            seen_private_by_client: HashMap::new(),
+        }
+    }
+
     fn reset_for_generation(&mut self, generation: u64) {
         self.generation = generation;
+        self.cache_epoch = self.cache_epoch.saturating_add(1).max(1);
         self.by_venue_id.clear();
         self.client_to_venue.clear();
         self.seen_private_by_venue.clear();
@@ -243,8 +265,11 @@ impl BybitActiveOrderCache {
         }
     }
 
-    fn insert_placed_order(&mut self, generation: u64, mut order: OpenOrder) {
+    fn insert_placed_order(&mut self, generation: u64, expected_epoch: u64, mut order: OpenOrder) {
         self.ensure_generation(generation);
+        if self.cache_epoch != expected_epoch {
+            return;
+        }
         let venue_id = order.order_id.0.clone();
         let client_id = order.client_order_id.clone();
         let mut fills = FillProgress::default();
@@ -300,15 +325,14 @@ impl BybitActiveOrderCache {
         );
     }
 
-    fn upsert_snapshot_order(&mut self, generation: u64, order: OpenOrder) {
+    fn upsert_snapshot_order(&mut self, generation: u64, expected_epoch: u64, order: OpenOrder) {
         self.ensure_generation(generation);
-        let venue_id = order.order_id.0.clone();
-        if self.by_venue_id.contains_key(&venue_id) {
+        if self.cache_epoch != expected_epoch || self.by_venue_id.contains_key(&order.order_id.0) {
             return;
         }
         // Reuse the same race guard as `insert_placed_order` so an older in-flight REST snapshot
         // can never resurrect an order already marked terminal or filled by `/v5/private`.
-        self.insert_placed_order(generation, order);
+        self.insert_placed_order(generation, expected_epoch, order);
     }
 
     fn remove_by_venue_or_client(&mut self, venue_id: Option<&str>, client_id: Option<&str>) {
@@ -338,11 +362,19 @@ impl BybitActiveOrderCache {
         client_id: Option<&str>,
         state: ObservedPrivateState,
     ) {
-        if self.seen_private_by_venue.len() >= MAX_TRACKED_ACTIVE_ORDERS
-            || self.seen_private_by_client.len() >= MAX_TRACKED_ACTIVE_ORDERS
+        let needs_new_venue = venue_id
+            .filter(|v| !v.is_empty())
+            .is_some_and(|v| !self.seen_private_by_venue.contains_key(v));
+        let needs_new_client = client_id
+            .filter(|c| !c.is_empty())
+            .is_some_and(|c| !self.seen_private_by_client.contains_key(c));
+        if (needs_new_venue && self.seen_private_by_venue.len() >= MAX_TRACKED_ACTIVE_ORDERS)
+            || (needs_new_client && self.seen_private_by_client.len() >= MAX_TRACKED_ACTIVE_ORDERS)
         {
-            // Fail closed on race-guard capacity overflow: clear active entries too so no cached
-            // order can outlive its private-event race guard.
+            // Fail closed on race-guard capacity overflow: advance `cache_epoch` so all in-flight
+            // `place_order` ACKs and `list_open_orders` snapshots cannot populate stale state, and
+            // clear active entries so subsequent mutations fall back to REST reconciliation.
+            self.cache_epoch = self.cache_epoch.saturating_add(1).max(1);
             self.by_venue_id.clear();
             self.client_to_venue.clear();
             self.seen_private_by_venue.clear();
@@ -1070,10 +1102,7 @@ impl BybitExecutionClient {
             receipt_tx: None,
             private_stream_connected: None,
             private_stream_generation: Arc::new(AtomicU64::new(1)),
-            active_orders: Arc::new(std::sync::Mutex::new(BybitActiveOrderCache {
-                generation: 1,
-                ..Default::default()
-            })),
+            active_orders: Arc::new(std::sync::Mutex::new(BybitActiveOrderCache::new(1))),
             mutation_verification_mode: BybitMutationVerificationMode::StrictRestReadback,
             last_heartbeat: Arc::new(AtomicU64::new(0)),
             connected: false,
@@ -1275,6 +1304,16 @@ impl BybitExecutionClient {
 
     fn current_private_generation(&self) -> u64 {
         self.private_stream_generation.load(Ordering::Acquire)
+    }
+
+    fn current_cache_fence(&self) -> (u64, u64) {
+        let generation = self.current_private_generation();
+        let epoch = self
+            .active_orders
+            .lock()
+            .map(|cache| cache.cache_epoch)
+            .unwrap_or(0);
+        (generation, epoch)
     }
 
     fn receipt_receiver(&self) -> HftResult<broadcast::Receiver<BybitPrivateOrderReceipt>> {
@@ -2530,7 +2569,7 @@ impl ExecutionClient for BybitExecutionClient {
             self.config.mode,
             ExecutionMode::Live | ExecutionMode::Testnet
         ) {
-            let gen_before = self.current_private_generation();
+            let (gen_before, epoch_before) = self.current_cache_fence();
             let was_connected = self.is_private_stream_connected();
             let payload = build_bybit_ws_order_request_raw(intent, &client_order_id);
             let ws_order = self.ws_order.as_ref().ok_or_else(|| {
@@ -2567,7 +2606,7 @@ impl ExecutionClient for BybitExecutionClient {
                             updated_at: now,
                         };
                         if let Ok(mut cache) = self.active_orders.lock() {
-                            cache.insert_placed_order(gen_after, open_order);
+                            cache.insert_placed_order(gen_after, epoch_before, open_order);
                         }
                     }
                 }
@@ -3161,7 +3200,7 @@ impl ExecutionClient for BybitExecutionClient {
     async fn list_open_orders(&self) -> HftResult<Vec<OpenOrder>> {
         self.require_private_access("list_open_orders")?;
         let http = self.snapshot_http()?;
-        let gen_before = self.current_private_generation();
+        let (gen_before, epoch_before) = self.current_cache_fence();
         let was_connected = self.is_private_stream_connected();
 
         let mut cursor: Option<String> = None;
@@ -3217,7 +3256,7 @@ impl ExecutionClient for BybitExecutionClient {
                     if gen_before == gen_after {
                         if let Ok(mut cache) = self.active_orders.lock() {
                             for order in &orders {
-                                cache.upsert_snapshot_order(gen_after, order.clone());
+                                cache.upsert_snapshot_order(gen_after, epoch_before, order.clone());
                             }
                         }
                     }
@@ -5792,9 +5831,10 @@ mod tests {
             )
             .with_ws_order_url(format!("ws://{ws_addr}"));
         let (events, receipts, health) = attach_authoritative_stream(&mut client);
-        let gen = health.current_generation();
+        let (gen, epoch) = client.current_cache_fence();
         client.active_orders.lock().unwrap().insert_placed_order(
             gen,
+            epoch,
             OpenOrder {
                 order_id: OrderId("7801".to_string()),
                 client_order_id: Some("fallback-cid-1".to_string()),
@@ -5889,9 +5929,10 @@ mod tests {
                 BybitMutationVerificationMode::AuthoritativePrivateStream,
             );
         let (events, receipts, health) = attach_authoritative_stream(&mut client);
-        let gen = health.current_generation();
+        let (gen, epoch) = client.current_cache_fence();
         client.active_orders.lock().unwrap().insert_placed_order(
             gen,
+            epoch,
             OpenOrder {
                 order_id: OrderId("7901".to_string()),
                 client_order_id: Some("fill-cid-1".to_string()),
@@ -5933,10 +5974,8 @@ mod tests {
 
     #[test]
     fn active_order_cache_race_guard_protects_against_early_private_events_and_stale_snapshots() {
-        let mut cache = BybitActiveOrderCache {
-            generation: 7,
-            ..Default::default()
-        };
+        let mut cache = BybitActiveOrderCache::new(7);
+        let epoch = cache.cache_epoch;
         let make_order = |vid: &str, cid: &str| OpenOrder {
             order_id: OrderId(vid.to_string()),
             client_order_id: Some(cid.to_string()),
@@ -5974,7 +6013,7 @@ mod tests {
                 reject_reason: None,
             },
         );
-        cache.insert_placed_order(7, make_order("v-fill", "c-fill"));
+        cache.insert_placed_order(7, epoch, make_order("v-fill", "c-fill"));
         let tracked = cache
             .get_for_generation(&OrderId("c-fill".to_string()), 7)
             .expect("partially filled order remains tracked with non-zero filled_quantity");
@@ -6009,8 +6048,8 @@ mod tests {
                 reject_reason: None,
             },
         );
-        cache.insert_placed_order(7, make_order("v-dead", "c-dead"));
-        cache.upsert_snapshot_order(7, make_order("v-dead", "c-dead"));
+        cache.insert_placed_order(7, epoch, make_order("v-dead", "c-dead"));
+        cache.upsert_snapshot_order(7, epoch, make_order("v-dead", "c-dead"));
         assert!(
             cache
                 .get_for_generation(&OrderId("v-dead".to_string()), 7)
@@ -6032,14 +6071,14 @@ mod tests {
                 reject_reason: None,
             },
         );
-        cache.insert_placed_order(7, make_order("v-inc", "c-inc"));
+        cache.insert_placed_order(7, epoch, make_order("v-inc", "c-inc"));
         assert!(cache
             .get_for_generation(&OrderId("v-inc".to_string()), 7)
             .is_none());
 
         // 4. `order.spot` cumExecQty=0.6 followed by `execution.spot` for the same 0.6 fill MUST
         // NOT double-count to 1.2 or falsely evict the partially filled order as Terminal:
-        cache.insert_placed_order(7, make_order("v-partial", "c-partial"));
+        cache.insert_placed_order(7, epoch, make_order("v-partial", "c-partial"));
         cache.apply_order_receipt(
             7,
             &BybitPrivateOrderReceipt {
@@ -6092,6 +6131,78 @@ mod tests {
         assert!(cache
             .get_for_generation(&OrderId("c-fill".to_string()), 8)
             .is_none());
+
+        // 6. `seen_private` capacity overflow (4096 distinct orders) advances `cache_epoch` so
+        // in-flight `/v5/trade` create ACKs and REST snapshots started before overflow cannot
+        // populate stale zero-fill state after the race guard was cleared:
+        let mut overflow_cache = BybitActiveOrderCache::new(9);
+        let epoch_before_overflow = overflow_cache.cache_epoch;
+        for i in 0..(MAX_TRACKED_ACTIVE_ORDERS - 1) {
+            let vid = format!("hist-v-{i}");
+            let cid = format!("hist-c-{i}");
+            overflow_cache.apply_order_receipt(
+                9,
+                &BybitPrivateOrderReceipt {
+                    stream_generation: 9,
+                    order_id: Some(vid),
+                    order_link_id: Some(cid),
+                    status: "Cancelled".to_string(),
+                    qty: Some(Decimal::ONE),
+                    price: Some(Decimal::from(50_000)),
+                    cum_exec_qty: Some(Decimal::ZERO),
+                    reject_reason: None,
+                },
+            );
+        }
+        // Order A's early partial fill is the 4096th entry:
+        overflow_cache.apply_execution_fill(
+            9,
+            Some("v-race-a"),
+            Some("c-race-a"),
+            Some("exec-race-a"),
+            Decimal::new(25, 2),
+        );
+        assert_eq!(overflow_cache.cache_epoch, epoch_before_overflow);
+        // 4097th distinct order triggers overflow -> clears maps and advances `cache_epoch`:
+        overflow_cache.apply_order_receipt(
+            9,
+            &BybitPrivateOrderReceipt {
+                stream_generation: 9,
+                order_id: Some("v-trigger".to_string()),
+                order_link_id: Some("c-trigger".to_string()),
+                status: "New".to_string(),
+                qty: Some(Decimal::ONE),
+                price: Some(Decimal::from(50_000)),
+                cum_exec_qty: Some(Decimal::ZERO),
+                reject_reason: None,
+            },
+        );
+        assert!(overflow_cache.cache_epoch > epoch_before_overflow);
+        // Late in-flight create ACK and REST snapshot captured at `epoch_before_overflow` MUST be
+        // rejected so subsequent mutations fall back fail-closed to REST reconciliation:
+        overflow_cache.insert_placed_order(
+            9,
+            epoch_before_overflow,
+            make_order("v-race-a", "c-race-a"),
+        );
+        overflow_cache.upsert_snapshot_order(
+            9,
+            epoch_before_overflow,
+            make_order("v-race-a", "c-race-a"),
+        );
+        assert!(overflow_cache
+            .get_for_generation(&OrderId("c-race-a".to_string()), 9)
+            .is_none());
+        // Fresh post-overflow snapshot captured at the new epoch succeeds cleanly:
+        let post_overflow_epoch = overflow_cache.cache_epoch;
+        overflow_cache.upsert_snapshot_order(
+            9,
+            post_overflow_epoch,
+            make_order("v-fresh", "c-fresh"),
+        );
+        assert!(overflow_cache
+            .get_for_generation(&OrderId("c-fresh".to_string()), 9)
+            .is_some());
     }
 
     #[tokio::test]
@@ -6191,9 +6302,10 @@ mod tests {
             )
             .with_ws_order_url(format!("ws://{ws_addr}"));
         let (events, receipts, health) = attach_authoritative_stream(&mut client);
-        let gen1 = health.current_generation();
+        let (gen1, epoch1) = client.current_cache_fence();
         client.active_orders.lock().unwrap().insert_placed_order(
             gen1,
+            epoch1,
             OpenOrder {
                 order_id: OrderId("8101".to_string()),
                 client_order_id: Some("disc-cid-1".to_string()),
