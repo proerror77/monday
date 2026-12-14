@@ -569,7 +569,8 @@ impl Engine {
         info!("正在停止引擎");
         self.stats.is_running = false;
         self.telemetry.set_running(false);
-        // 確保喚醒 run() 內的等待者，讓其能夠立即退出
+        // 確保喚醒 run() / spin-wait 內的等待者，讓其能夠立即退出
+        self.wakeup_flag.store(true, Ordering::Release);
         self.wakeup_notify.notify_waiters();
     }
 

@@ -11,6 +11,7 @@ use ports::{
     ExecutionEvent, ExecutionPriceProtection, OrderIntent, OrderIntentEnvelope,
     OrderIntentRejectReason,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::{mpsc, Notify};
 use tracing::{debug, warn};
@@ -73,6 +74,7 @@ pub struct WorkerQueues {
     stats: QueueStats,
     /// 引擎唤醒通知器
     engine_notify: Option<Arc<Notify>>,
+    wakeup_flag: Option<Arc<AtomicBool>>,
     intent_notify: Arc<Notify>,
     event_space_notify: Arc<Notify>,
     applied_stream_rx: mpsc::UnboundedReceiver<u64>,
@@ -136,6 +138,7 @@ pub fn create_execution_queues(config: ExecutionQueueConfig) -> (EngineQueues, W
         config,
         stats: QueueStats::default(),
         engine_notify: None,
+        wakeup_flag: None,
         intent_notify,
         event_space_notify,
         applied_stream_rx,
@@ -430,6 +433,11 @@ impl WorkerQueues {
         self.engine_notify = Some(notify);
     }
 
+    /// Attaches the lock-free wakeup flag signaled before `engine_notify`.
+    pub fn set_wakeup_flag(&mut self, flag: Arc<AtomicBool>) {
+        self.wakeup_flag = Some(flag);
+    }
+
     /// Receive lifecycle-qualified order intents (non-blocking batch).
     pub fn receive_envelopes(&mut self) -> Vec<OrderIntentEnvelope> {
         let mut envelopes = Vec::with_capacity(self.config.batch_size);
@@ -490,6 +498,9 @@ impl WorkerQueues {
             Ok(()) => {
                 self.stats.events_sent += 1;
                 // 唤醒引擎处理新的执行事件
+                if let Some(flag) = &self.wakeup_flag {
+                    flag.store(true, Ordering::Release);
+                }
                 if let Some(notify) = &self.engine_notify {
                     notify.notify_one();
                 }

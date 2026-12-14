@@ -2780,6 +2780,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "simd-json",
+ "socket2 0.6.3",
  "tokio",
  "tokio-tungstenite 0.26.2",
  "tracing",

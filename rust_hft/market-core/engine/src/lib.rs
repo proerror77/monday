@@ -51,6 +51,7 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use snapshot::SnapshotContainer;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use tokio::sync::{broadcast, Notify};
 
@@ -263,6 +264,8 @@ pub struct Engine {
     execution_events_buf: Vec<execution_queues::ExecutionReport>,
     /// 事件驱动唤醒通知器
     wakeup_notify: Arc<Notify>,
+    /// Lock-free wakeup flag paired with `wakeup_notify` for zero-futex pinned spin-wait loops.
+    wakeup_flag: Arc<AtomicBool>,
     /// 訂單提交時間（用於 Ack/Fill 延遲計算）
     order_submit_ts: FxHashMap<hft_core::OrderId, u64>,
     /// Fail-closed latch set when a real execution event cannot be applied
@@ -421,6 +424,7 @@ impl Engine {
             intents_work_buf: Vec::new(),
             execution_events_buf: Vec::new(),
             wakeup_notify: Arc::new(Notify::new()),
+            wakeup_flag: Arc::new(AtomicBool::new(false)),
             order_submit_ts: FxHashMap::default(),
             reconciliation_halt: false,
             recent_market_event_timestamp: None,

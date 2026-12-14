@@ -141,6 +141,22 @@ fn default_balance_reconcile_tolerance_usd() -> Decimal {
 pub struct CpuAffinityConfig {
     /// 將引擎主循環綁定到指定 CPU 核心（0-based）
     pub engine_core: Option<usize>,
+    /// Optional adaptive spin-wait budget (microseconds) before parking on `Notify`.
+    /// Defaults to 100 us when `engine_core` is pinned and 0 us when unpinned.
+    #[serde(default)]
+    pub spin_wait_us: Option<u64>,
+}
+
+impl CpuAffinityConfig {
+    /// Resolves the effective adaptive spin-wait window in microseconds.
+    #[inline]
+    pub const fn effective_spin_wait_us(&self) -> u64 {
+        match self.spin_wait_us {
+            Some(us) => us,
+            None if self.engine_core.is_some() => 100,
+            None => 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

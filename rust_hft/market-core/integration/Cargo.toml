@@ -8,6 +8,7 @@ description = "低階網路：tokio-tungstenite + rustls、心跳/重連/簽名/
 
 [dependencies]
 tokio = { workspace = true, features = ["sync", "time", "net", "rt", "macros"] }
+socket2 = { version = "0.6", features = ["all"] }
 tokio-tungstenite = { workspace = true }
 serde = { workspace = true }
 tracing = { workspace = true }

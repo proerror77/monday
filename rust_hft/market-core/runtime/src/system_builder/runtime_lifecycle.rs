@@ -9,6 +9,7 @@ use engine::Engine;
 use hft_core::{HftError, InstrumentSpec, VenueId};
 use ports::{AccountExecutionAdmission, AccountView};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::{Mutex, Notify};
 use tracing::{error, info, warn};
@@ -229,14 +230,16 @@ impl SystemRuntime {
         // 3) 啟動引擎主循環（後台，事件驅動）
         let engine_arc = self.engine.clone();
 
-        // 獲取引擎唤醒通知器
-        let notify = {
+        // 獲取引擎喚醒通知器與無鎖喚醒標誌
+        let (notify, wakeup_flag) = {
             let eng = engine_arc.lock().await;
-            eng.get_wakeup_notify()
+            (eng.get_wakeup_notify(), eng.get_wakeup_flag())
         };
 
         let affinity_core = self.config.engine.cpu_affinity.engine_core;
-        let engine_handle = spawn_engine_loop(engine_arc, notify, affinity_core);
+        let spin_wait_us = self.config.engine.cpu_affinity.effective_spin_wait_us();
+        let engine_handle =
+            spawn_engine_loop(engine_arc, notify, wakeup_flag, affinity_core, spin_wait_us);
         self.tasks.push(engine_handle);
 
         if self.config.engine.reconcile_interval_ms > 0 && self.exec_control_tx.is_some() {
@@ -376,23 +379,91 @@ impl SystemRuntime {
 fn spawn_engine_loop(
     engine_arc: Arc<Mutex<Engine>>,
     notify: Arc<Notify>,
+    wakeup_flag: Arc<AtomicBool>,
     cpu_core: Option<usize>,
+    spin_wait_us: u64,
 ) -> tokio::task::JoinHandle<()> {
     if let Some(core_index) = cpu_core {
         let handle = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
             set_thread_affinity(core_index);
-            handle.block_on(engine_event_loop(engine_arc, notify));
+            handle.block_on(engine_event_loop_with_spin(
+                engine_arc,
+                notify,
+                wakeup_flag,
+                spin_wait_us,
+            ));
         })
     } else {
-        tokio::spawn(engine_event_loop(engine_arc, notify))
+        tokio::spawn(engine_event_loop_with_spin(
+            engine_arc,
+            notify,
+            wakeup_flag,
+            spin_wait_us,
+        ))
     }
 }
 
-pub(super) async fn engine_event_loop(engine_arc: Arc<Mutex<Engine>>, notify: Arc<Notify>) {
+/// Race-free hybrid wakeup wait:
+/// 1. When `spin_wait_us > 0`, polls `wakeup_flag` with `spin_loop()` for up to `spin_wait_us`
+///    microseconds to capture active market bursts with zero futex / scheduler latency.
+/// 2. Before parking on `Notify`, registers the `Notified` waiter and re-checks `wakeup_flag`
+///    so a producer setting `wakeup_flag` + `notify_one()` can never be lost.
+async fn wait_for_engine_wakeup(
+    notify: &Notify,
+    wakeup_flag: &AtomicBool,
+    spin_wait_us: u64,
+    backoff_ms: u64,
+) -> bool {
+    if wakeup_flag.load(Ordering::Acquire) && wakeup_flag.swap(false, Ordering::AcqRel) {
+        return true;
+    }
+    if spin_wait_us > 0 {
+        let spin_start = hft_core::monotonic_micros();
+        let mut spins = 0u32;
+        loop {
+            // TTAS: read-only Acquire poll keeps the cache line in Shared state and avoids
+            // bus invalidation traffic against producer cores writing `wakeup_flag`.
+            if wakeup_flag.load(Ordering::Acquire) && wakeup_flag.swap(false, Ordering::AcqRel) {
+                return true;
+            }
+            spins = spins.wrapping_add(1);
+            if (spins & 63) == 0
+                && hft_core::monotonic_micros().saturating_sub(spin_start) >= spin_wait_us
+            {
+                break;
+            }
+            std::hint::spin_loop();
+        }
+    }
+    let notified = notify.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    if wakeup_flag.swap(false, Ordering::AcqRel) {
+        return true;
+    }
+    tokio::select! {
+        () = &mut notified => {
+            wakeup_flag.swap(false, Ordering::AcqRel);
+            true
+        }
+        () = tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)) => {
+            wakeup_flag.swap(false, Ordering::AcqRel)
+        }
+    }
+}
+
+pub(super) async fn engine_event_loop_with_spin(
+    engine_arc: Arc<Mutex<Engine>>,
+    notify: Arc<Notify>,
+    wakeup_flag: Arc<AtomicBool>,
+    spin_wait_us: u64,
+) {
+    const MAX_HOT_STREAK_WITHOUT_YIELD: u32 = 64;
     let mut backoff_ms = 1u64; // 从 1ms 开始
     let max_backoff_ms = 100u64; // 最大 100ms
     let mut continue_immediately = false;
+    let mut hot_streak = 0u32;
 
     loop {
         let was_notified = if continue_immediately {
@@ -400,28 +471,35 @@ pub(super) async fn engine_event_loop(engine_arc: Arc<Mutex<Engine>>, notify: Ar
             backoff_ms = 1;
             true
         } else {
-            // 事件驱动：等待唤醒通知或自适应超时
-            tokio::select! {
-                _ = notify.notified() => {
-                    backoff_ms = 1;
-                    true
-                }
-                _ = tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)) => {
-                    false
-                }
+            let woken =
+                wait_for_engine_wakeup(&notify, &wakeup_flag, spin_wait_us, backoff_ms).await;
+            if woken {
+                backoff_ms = 1;
             }
+            woken
         };
 
         let mut guard = {
             let mut acquired = None;
-            for _ in 0..2 {
-                match engine_arc.try_lock() {
-                    Ok(eng) => {
+            if spin_wait_us > 0 {
+                for _ in 0..32 {
+                    if let Ok(eng) = engine_arc.try_lock() {
                         acquired = Some(eng);
                         break;
                     }
-                    Err(_) => {
-                        tokio::task::yield_now().await;
+                    std::hint::spin_loop();
+                }
+            }
+            if acquired.is_none() {
+                for _ in 0..2 {
+                    match engine_arc.try_lock() {
+                        Ok(eng) => {
+                            acquired = Some(eng);
+                            break;
+                        }
+                        Err(_) => {
+                            tokio::task::yield_now().await;
+                        }
                     }
                 }
             }
@@ -454,9 +532,15 @@ pub(super) async fn engine_event_loop(engine_arc: Arc<Mutex<Engine>>, notify: Ar
         if more_work_pending {
             continue_immediately = true;
             backoff_ms = 1;
-            tokio::task::yield_now().await;
+            if spin_wait_us > 0 && hot_streak < MAX_HOT_STREAK_WITHOUT_YIELD {
+                hot_streak += 1;
+            } else {
+                hot_streak = 0;
+                tokio::task::yield_now().await;
+            }
             continue;
         }
+        hot_streak = 0;
 
         if !was_notified {
             if had_activity {
@@ -485,5 +569,72 @@ fn set_thread_affinity(core_index: usize) {
         }
     } else {
         warn!("Unable to retrieve CPU core ids; engine affinity not applied");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::system_builder::CpuAffinityConfig;
+
+    #[test]
+    fn cpu_affinity_effective_spin_wait_defaults_when_pinned_and_honors_override() {
+        assert_eq!(CpuAffinityConfig::default().effective_spin_wait_us(), 0);
+        assert_eq!(
+            CpuAffinityConfig {
+                engine_core: Some(2),
+                spin_wait_us: None,
+            }
+            .effective_spin_wait_us(),
+            100
+        );
+        assert_eq!(
+            CpuAffinityConfig {
+                engine_core: Some(2),
+                spin_wait_us: Some(0),
+            }
+            .effective_spin_wait_us(),
+            0
+        );
+        assert_eq!(
+            CpuAffinityConfig {
+                engine_core: None,
+                spin_wait_us: Some(250),
+            }
+            .effective_spin_wait_us(),
+            250
+        );
+    }
+
+    #[tokio::test]
+    async fn adaptive_spin_wakeup_never_misses_signals_across_spin_and_park_boundaries() {
+        let notify = Arc::new(Notify::new());
+        let flag = Arc::new(AtomicBool::new(false));
+
+        // 1. Pre-signaled flag wakes immediately without parking.
+        flag.store(true, Ordering::Release);
+        assert!(wait_for_engine_wakeup(&notify, &flag, 200, 50).await);
+        assert!(!flag.load(Ordering::Acquire));
+
+        // 2. Concurrent signal arriving inside spin window wakes cleanly with zero lost wakeups.
+        for delay_us in [0_u64, 20, 50, 500] {
+            let n = Arc::clone(&notify);
+            let f = Arc::clone(&flag);
+            let producer = tokio::spawn(async move {
+                if delay_us > 0 {
+                    tokio::time::sleep(std::time::Duration::from_micros(delay_us)).await;
+                }
+                f.store(true, Ordering::Release);
+                n.notify_one();
+            });
+            let woken = tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                wait_for_engine_wakeup(&notify, &flag, 150, 50),
+            )
+            .await
+            .expect("wakeup must never hang or drop across spin/park boundary");
+            assert!(woken);
+            producer.await.unwrap();
+        }
     }
 }
