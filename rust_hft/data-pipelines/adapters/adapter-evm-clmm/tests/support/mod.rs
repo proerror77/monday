@@ -227,7 +227,7 @@ fn logs(spec: PoolSpec, height: u64, fault: Fault) -> Vec<EvmLog> {
         .collect()
 }
 pub fn hash(h: u64) -> B256 {
-    B256::repeat_byte(h as u8)
+    B256::from(U256::from(h))
 }
 pub fn header(spec: PoolSpec, h: u64, fault: Fault) -> EvmBlockHeader {
     EvmBlockHeader {
@@ -253,7 +253,8 @@ fn batch(spec: PoolSpec, rows: &[Value], control: &mut Control) -> Value {
     let mut pairs: Vec<(Address, Vec<u8>, Vec<u8>)> = vec![];
     let p = spec.emitter();
     let tag = rows[0]["params"][1].as_str().unwrap();
-    assert!(matches!(tag, "0x64" | "0x65" | "0x66"));
+    let height = parse_hex_u64(tag).unwrap();
+    assert!((100..=102).contains(&height) || Some(height) == control.latest);
     if metadata {
         match spec {
             PoolSpec::V3(s) => {
@@ -283,8 +284,8 @@ fn batch(spec: PoolSpec, rows: &[Value], control: &mut Control) -> Value {
             pairs[i].2 = 19u32.abi_encode();
         }
     } else {
-        control.window_heights.push(parse_hex_u64(tag).unwrap());
-        let t = i32::from(tag != "0x64");
+        control.window_heights.push(height);
+        let t = i32::from(height != 100);
         let px = price(t + i32::from(matches!(fault, Fault::Price)));
         let index = tick(t + i32::from(matches!(fault, Fault::Tick)));
         let active = L + u128::from(matches!(fault, Fault::Active));
@@ -414,9 +415,9 @@ fn answer(spec: PoolSpec, r: &Value, c: &mut Control) -> Value {
             json!({"number":format_hex_u64(h),"hash":hash,"parentHash":b.parent_hash,"timestamp":"0x1","transactions":b.transactions,"logsBloom":b.logs_bloom})
         }
         "eth_getBlockReceipts" => {
-            let h = (100..=105)
-                .find(|i| r["params"][0] == json!(hash(*i)))
-                .unwrap();
+            let block: B256 = serde_json::from_value(r["params"][0].clone()).unwrap();
+            let h = U256::from_be_bytes(block.0).to::<u64>();
+            assert!(h >= 100);
             let events = logs(spec, h, fault);
             let bloom = if matches!(fault, Fault::Bloom)
                 || (h == 101 && matches!(fault, Fault::CatchupBloom))

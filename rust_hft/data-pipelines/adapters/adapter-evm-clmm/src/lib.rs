@@ -37,7 +37,8 @@ pub enum Error {
 
 pub fn chain_profile(chain_id: u64) -> Result<ChainFinalityProfile, Error> {
     match chain_id {
-        1 => Ok(ChainFinalityProfile::eth_l1()),
+        // Keep the finalized anchor, up to 95 blocks of normal lag and catch-up headroom.
+        1 => Ok(ChainFinalityProfile::eth_l1().with_reorg_ring_capacity(256)),
         42161 => Ok(ChainFinalityProfile::arbitrum_l2()),
         8453 => Ok(ChainFinalityProfile::base_l2()),
         _ => Err(Error::Invalid("unsupported network")),

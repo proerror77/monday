@@ -133,6 +133,7 @@ impl<T: EvmRpcTransport> ClmmMonitor<T> {
             if latest == target {
                 return Ok(target);
             }
+            // The anchor itself occupies one entry in the staged ring.
             if latest.0 <= target.0
                 || latest.0 - anchor.0 >= self.profile.reorg_ring_capacity as u64
             {

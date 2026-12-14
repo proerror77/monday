@@ -450,3 +450,89 @@ fn amount0_overflow_uses_evm_intermediate_floor() {
     .unwrap();
     assert_eq!(step.sqrt_price_next, n("4999999999999999982893662875042"));
 }
+
+#[test]
+fn uninitialized_boundary_respects_swap_direction_and_word_edges() {
+    let mut p = ClmmPoolState::new(spec(false), Q96, 0).unwrap();
+    p.apply_mint(-20, 20, 100).unwrap();
+    let price = get_sqrt_ratio_at_tick(10).unwrap();
+    let before = p.clone();
+    assert_eq!(p.apply_swap(price, 100, 9), Err(ClmmError::InvalidTick));
+    assert_eq!(p, before);
+    p.apply_swap(price, 100, 10).unwrap();
+    p.apply_mint(10, 20, 70).unwrap();
+    assert_eq!(p.active_liquidity(), 170);
+
+    let interior = get_sqrt_ratio_at_tick(-10).unwrap();
+    assert_eq!(
+        p.apply_swap(interior, 100, -11),
+        Err(ClmmError::InvalidTick)
+    );
+    p.apply_swap(interior, 100, -10).unwrap();
+    p.apply_swap(get_sqrt_ratio_at_tick(-2560).unwrap(), 0, -2561)
+        .unwrap();
+}
+
+fn extreme_pool(lower: i32, price: U256) -> ClmmPoolState {
+    let PoolSpec::V3(mut s) = spec(false) else {
+        unreachable!()
+    };
+    s.tick_spacing = 1;
+    // Scale each extreme into the representable Decimal price range.
+    (s.token0_decimals, s.token1_decimals) = if lower == MIN_TICK { (18, 0) } else { (0, 18) };
+    let mut p = ClmmPoolState::new(PoolSpec::V3(s), price, lower).unwrap();
+    p.apply_mint(lower, lower + 1, 10u128.pow(29)).unwrap();
+    p
+}
+
+#[test]
+fn projection_stops_at_minimum_swappable_price() {
+    let p = extreme_pool(MIN_TICK, MIN_SQRT_RATIO + U256::ONE);
+    let b = project_l2_book(&p, Depth::levels(1)).unwrap();
+    assert!(b.bids.is_empty());
+    assert_eq!(b.bid_totals, RawTotals::default());
+    assert_eq!(b.asks.len(), 1);
+}
+
+#[test]
+fn projection_stops_at_maximum_swappable_price() {
+    let p = extreme_pool(MAX_TICK - 1, MAX_SQRT_RATIO - U256::ONE);
+    let b = project_l2_book(&p, Depth::levels(1)).unwrap();
+    assert!(b.asks.is_empty());
+    assert_eq!(b.ask_totals, RawTotals::default());
+    assert_eq!(b.bids.len(), 1);
+}
+
+#[test]
+fn projection_clamps_the_last_step_before_each_endpoint() {
+    for (lower, target, down) in [
+        (MIN_TICK, MIN_SQRT_RATIO + U256::ONE, true),
+        (MAX_TICK - 1, MAX_SQRT_RATIO - U256::ONE, false),
+    ] {
+        let price = (get_sqrt_ratio_at_tick(lower).unwrap()
+            + get_sqrt_ratio_at_tick(lower + 1).unwrap())
+            >> 1usize;
+        let p = extreme_pool(lower, price);
+        let b = project_l2_book(&p, Depth::levels(2)).unwrap();
+        let step = compute_swap_step(
+            price,
+            target,
+            p.active_liquidity(),
+            U256::MAX,
+            p.swap_fee(down),
+        )
+        .unwrap();
+        let gross = step.amount_in + step.fee_amount;
+        if down {
+            assert_eq!(
+                (b.bid_totals.base, b.bid_totals.quote),
+                (gross, step.amount_out)
+            );
+        } else {
+            assert_eq!(
+                (b.ask_totals.quote, b.ask_totals.base),
+                (gross, step.amount_out)
+            );
+        }
+    }
+}

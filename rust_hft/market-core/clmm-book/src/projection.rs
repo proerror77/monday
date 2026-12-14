@@ -9,6 +9,9 @@ use hft_core::{
 use ports::BookLevel;
 use rust_decimal::Decimal;
 
+const MIN_SWAPPABLE_SQRT_RATIO: U256 = MIN_SQRT_RATIO.wrapping_add(U256::ONE);
+const MAX_SWAPPABLE_SQRT_RATIO: U256 = MAX_SQRT_RATIO.wrapping_sub(U256::ONE);
+
 #[derive(Debug, Clone, Copy)]
 pub struct Depth {
     pub levels: usize,
@@ -122,8 +125,18 @@ fn walk(
     let limit = cap.unwrap_or(U256::MAX);
     let (mut gross, mut output) = (U256::ZERO, U256::ZERO);
     while result.len() < levels && pool.next_initialized_tick(tick, down).is_some() {
+        if (down && price <= MIN_SWAPPABLE_SQRT_RATIO)
+            || (!down && price >= MAX_SWAPPABLE_SQRT_RATIO)
+        {
+            break;
+        }
         let (boundary, initialized) = pool.next_initialized_tick_within_one_word(tick, down);
-        let target = get_sqrt_ratio_at_tick(boundary)?;
+        let boundary_price = get_sqrt_ratio_at_tick(boundary)?;
+        let target = if down {
+            boundary_price.max(MIN_SWAPPABLE_SQRT_RATIO)
+        } else {
+            boundary_price.min(MAX_SWAPPABLE_SQRT_RATIO)
+        };
         let step = compute_swap_step(price, target, liquidity, limit - gross, pool.swap_fee(down))?;
         gross = gross
             .checked_add(step.amount_in)
@@ -134,7 +147,8 @@ fn walk(
             .checked_add(step.amount_out)
             .ok_or(ClmmError::Arithmetic)?;
         price = step.sqrt_price_next;
-        if price == target {
+        // A clamped target stops short of the boundary and cannot cross its liquidity.
+        if price == boundary_price {
             tick = boundary - i32::from(down);
             if initialized {
                 liquidity = pool.ticks[&boundary].cross(liquidity, down)?;

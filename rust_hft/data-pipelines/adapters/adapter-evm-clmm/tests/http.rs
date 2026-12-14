@@ -363,6 +363,29 @@ async fn recovery_checks_live_head_then_admits_its_successor() {
 }
 
 #[tokio::test]
+async fn ethereum_finality_lag_recovers_through_195_and_admits_196() {
+    let c = config(false, 1);
+    let spec = c.spec;
+    let (rpc, ctl) = mock(spec).await;
+    ctl.lock().unwrap().latest = Some(195);
+    let mut m = verify_clmm_pool_startup(rpc, c).await.unwrap();
+    let mut e = engine();
+    m.resync(&mut e, 1_000_000).await.unwrap();
+    assert_eq!(ctl.lock().unwrap().window_heights, [195]);
+    assert_eq!(m.metrics().last_verified_block, 195);
+    assert_eq!(m.state().unwrap().last_block_number(), Some(195));
+    m.process_head(header(spec, 196, Fault::None), &mut e, 1_000_001)
+        .await
+        .unwrap();
+    assert_eq!(
+        m.snapshot(Depth::levels(1), 1_000_002).unwrap().sequence,
+        196
+    );
+    assert_eq!(m.metrics().reorg_resync_count, 0);
+    assert!(!e.feed_validity().is_external_fault_latched(&instrument()));
+}
+
+#[tokio::test]
 async fn failed_catch_up_preserves_latch_and_verified_height() {
     let c = config(false, 1);
     let (rpc, ctl) = mock(c.spec).await;
@@ -378,7 +401,10 @@ async fn failed_catch_up_preserves_latch_and_verified_height() {
         (Fault::Net, vec![101]),
         (Fault::Active, vec![101]),
         (Fault::None, vec![99]),
-        (Fault::None, vec![164]),
+        (
+            Fault::None,
+            vec![100 + chain_profile(1).unwrap().reorg_ring_capacity as u64],
+        ),
         (Fault::None, vec![101, 100]),
         (Fault::None, vec![101, 101, 102]),
         (Fault::None, vec![101, 102, 103, 104, 105]),

@@ -51,6 +51,24 @@ async fn every_finality_observation_must_match_the_staged_ring() {
         assert_eq!(ring.len(), 1);
         assert_eq!(ring.tip(), Some(&old));
     }
+    // Stage a new block before overflowing the ring. No partial replay may escape.
+    let overflow = anchor.0 + m.profile.reorg_ring_capacity as u64;
+    ctl.lock().unwrap().latest_reads = [101, overflow].into();
+    assert!(matches!(
+        m.resync(&mut e, 2_500_000).await,
+        Err(Error::Invalid(
+            "latest rolled back, forked or exceeds recovery capacity"
+        ))
+    ));
+    assert!(m.latched);
+    assert!(e.feed_validity().is_external_fault_latched(&key));
+    assert_eq!(m.live.tip, Some(anchor));
+    assert_eq!(m.live.finalized, Some(anchor));
+    assert_eq!(m.metrics().last_verified_block, 100);
+    assert_eq!(m.live.pool, pool);
+    assert_eq!(m.live.processor.reorg_ring().len(), 1);
+    assert_eq!(m.live.processor.reorg_ring().tip(), Some(&old));
+
     // Finality can advance within the checked window, even across catch-up rounds.
     {
         let mut c = ctl.lock().unwrap();
