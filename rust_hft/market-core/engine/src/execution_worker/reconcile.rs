@@ -1,4 +1,5 @@
-use super::ExecutionWorker;
+use super::{CancelScope, ControlCommand, ExecutionWorker};
+use futures::FutureExt;
 use hft_core::{now_micros, AccountId, HftError, ProductType, VenueId};
 use ports::{
     AccountBalance, AccountExecutionAdmission, AccountExecutionEnvironment,
@@ -130,7 +131,9 @@ impl ExecutionWorker {
     /// `ExecutionControlHandle`, which owns access to the engine's local truth.
     pub(super) async fn reconcile_open_orders(&mut self) -> bool {
         self.cancel_for_stream_uncertainty().await;
-        let snapshot = self.collect_reconcile_snapshot(false, false, false).await;
+        let Some(snapshot) = self.collect_reconcile_snapshot(false, false, false).await else {
+            return false;
+        };
         let complete = snapshot.is_complete();
         self.update_reconciled_open_orders(&snapshot);
         if !complete {
@@ -249,12 +252,86 @@ impl ExecutionWorker {
         true
     }
 
+    // Older queued read requests cannot prove post-stop state. Preserve FIFO
+    // order for other commands and let their original barriers handle replies.
+    fn invalidate_pending_snapshots(&mut self) {
+        for _ in 0..self.deferred_controls.len() {
+            match self.deferred_controls.pop_front() {
+                Some(ControlCommand::Reconcile { reply, .. }) => {
+                    let _ = reply.send(WorkerReconcileSnapshot::default());
+                }
+                Some(other) => self.deferred_controls.push_back(other),
+                None => break,
+            }
+        }
+    }
+
+    // Only a concurrent adapter can share an outstanding read with dispatch.
+    // Finish any issued read, since it can update the adapter's account cache.
+    async fn snapshot_rpc<T>(
+        &mut self,
+        concurrent: bool,
+        read: impl std::future::Future<Output = T>,
+    ) -> Option<T> {
+        if !concurrent {
+            return Some(read.await);
+        }
+        tokio::pin!(read);
+        let mut started = false;
+        let mut interrupted = false;
+        loop {
+            tokio::select! {
+                biased;
+                command = self.control_rx.recv() => match command {
+                    Some(ControlCommand::EnterEmergency { targets, reply }) => {
+                        self.emergency_latched = true;
+                        self.accepting_intents = false;
+                        interrupted = true;
+                        self.invalidate_pending_snapshots();
+                        let targets = self.include_worker_tracked_orders(targets, &CancelScope::All);
+                        // Drive both transports. A completed cancel can reply before
+                        // the read returns. A late read cannot clear that cancel.
+                        let cancel = self.dispatch_cancellations(targets);
+                        if !started {
+                            let _ = reply.send(cancel.await);
+                            return None;
+                        }
+                        tokio::pin!(cancel);
+                        tokio::select! {
+                            report = &mut cancel => { let _ = reply.send(report); }
+                            _ = &mut read => {
+                                let _ = reply.send(cancel.await);
+                                return None;
+                            }
+                        }
+                    }
+                    Some(command) => {
+                        if self.defer_control(command) {
+                            // Saturation already closed intake. Even if the read
+                            // completes on this poll, do not certify its result.
+                            interrupted = true;
+                            if !started || read.as_mut().now_or_never().is_some() {
+                                return None;
+                            }
+                        }
+                    }
+                    None => return (!interrupted).then_some(read.await),
+                },
+                value = async {
+                    started = true;
+                    read.as_mut().await
+                } => return (!interrupted).then_some(value),
+            }
+        }
+    }
+
+    /// None means a stop superseded this read. Do not apply any partial results.
     pub(super) async fn collect_reconcile_snapshot(
         &mut self,
         include_balances: bool,
         include_positions: bool,
         include_recent_fills: bool,
-    ) -> WorkerReconcileSnapshot {
+    ) -> Option<WorkerReconcileSnapshot> {
         let mut clients = Vec::with_capacity(self.execution_clients.len());
         for idx in 0..self.execution_clients.len() {
             let venue = self.venue_for_client(idx);
@@ -276,9 +353,14 @@ impl ExecutionWorker {
                 .as_ref()
                 .and_then(|account_id| self.account_admissions.get(account_id))
                 .cloned();
-            let client = &mut self.execution_clients[idx];
-            let open_orders = client.list_open_orders().await;
-            let cancellable_orders = client.list_cancellable_orders().await;
+            let client = self.execution_clients[idx].clone();
+            let concurrent = client.supports_concurrent_dispatch();
+            let open_orders = self
+                .snapshot_rpc(concurrent, client.list_open_orders())
+                .await?;
+            let cancellable_orders = self
+                .snapshot_rpc(concurrent, client.list_cancellable_orders())
+                .await?;
             if let Some(telemetry) = &self.telemetry {
                 telemetry
                     .counters
@@ -294,7 +376,7 @@ impl ExecutionWorker {
 
             let inventory_capability = client.asset_inventory_capability();
             let balances = if include_balances {
-                Some(client.get_balance().await)
+                Some(self.snapshot_rpc(concurrent, client.get_balance()).await?)
             } else {
                 None
             };
@@ -303,7 +385,10 @@ impl ExecutionWorker {
                     inventory_capability,
                     AssetInventoryCapability::PositionSnapshotRequired
                 ) {
-                Some(client.get_positions().await)
+                Some(
+                    self.snapshot_rpc(concurrent, client.get_positions())
+                        .await?,
+                )
             } else {
                 None
             };
@@ -328,7 +413,10 @@ impl ExecutionWorker {
                 None
             };
             let recent_fills = if include_recent_fills && client.supports_recent_fills_snapshot() {
-                Some(client.list_recent_fills().await)
+                Some(
+                    self.snapshot_rpc(concurrent, client.list_recent_fills())
+                        .await?,
+                )
             } else {
                 None
             };
@@ -348,6 +436,6 @@ impl ExecutionWorker {
             });
         }
 
-        WorkerReconcileSnapshot { clients }
+        Some(WorkerReconcileSnapshot { clients })
     }
 }

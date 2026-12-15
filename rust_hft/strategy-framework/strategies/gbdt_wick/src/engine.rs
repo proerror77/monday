@@ -216,7 +216,8 @@ pub struct GbdtWickCore {
     dual_liq_shadow: DualLiqShadowTracker,
     last_shadow_dual_liq: Option<DualLiqShadowSnapshot>,
     next_order_seq: u64,
-    state_dirty: bool,
+    risk_dirty: bool,
+    rolling_dirty: bool,
 }
 
 impl GbdtWickCore {
@@ -287,7 +288,8 @@ impl GbdtWickCore {
             dual_liq_shadow: DualLiqShadowTracker::default(),
             last_shadow_dual_liq: None,
             next_order_seq: 1,
-            state_dirty: false,
+            risk_dirty: false,
+            rolling_dirty: false,
         })
     }
 
@@ -392,14 +394,19 @@ impl GbdtWickCore {
     }
 
     pub fn state_dirty(&self) -> bool {
-        self.state_dirty
+        self.risk_dirty || self.rolling_dirty
+    }
+
+    pub(crate) fn requires_durable_checkpoint(&self) -> bool {
+        self.risk_dirty
     }
 
     pub fn take_state_if_dirty(&mut self) -> Option<StrategyBV2PersistedState> {
-        if !self.state_dirty {
+        if !self.state_dirty() {
             return None;
         }
-        self.state_dirty = false;
+        self.risk_dirty = false;
+        self.rolling_dirty = false;
         Some(self.persisted_state())
     }
 
@@ -451,7 +458,7 @@ impl GbdtWickCore {
             let next_until = bar_close_ms + self.config.cb_cooldown_ms;
             if next_until > self.cb_blocked_until_ms {
                 self.cb_blocked_until_ms = next_until;
-                self.state_dirty = true;
+                self.risk_dirty = true;
             }
         }
         let native_cb_active = cb_snap.triggered
@@ -910,8 +917,8 @@ impl GbdtWickCore {
 
         if first_fill_of_order {
             self.rolling_q50.record_entry_fill(armed.score)?;
+            self.rolling_dirty = true;
         }
-        self.state_dirty = true;
 
         let tp_px = ceil_to_tick(armed.anchor_mid, self.precisions[sym_idx].tick_size);
         let sl_px = fill_px * (1.0 - self.config.catastrophic_sl_bps * 1e-4);
@@ -1174,7 +1181,7 @@ impl GbdtWickCore {
             self.peak_usd = self.equity_usd;
         }
         self.check_utc_rollover_and_halts(now_ms);
-        self.state_dirty = true;
+        self.risk_dirty = true;
     }
 
     pub fn on_exit_fill(
@@ -1293,7 +1300,7 @@ impl GbdtWickCore {
             self.peak_usd = self.equity_usd;
         }
         self.check_utc_rollover_and_halts(now_ms);
-        self.state_dirty = true;
+        self.risk_dirty = true;
 
         let mut actions = Vec::new();
         if is_closed {
@@ -1340,17 +1347,17 @@ impl GbdtWickCore {
             if self.daily_kill_halted {
                 self.daily_kill_halted = false;
             }
-            self.state_dirty = true;
+            self.risk_dirty = true;
         }
         let dd_pct = 100.0 * (self.peak_usd - self.equity_usd) / self.peak_usd.max(1.0);
         if dd_pct >= self.config.emergency_max_dd_halt_pct && !self.emergency_max_dd_halted {
             self.emergency_max_dd_halted = true;
-            self.state_dirty = true;
+            self.risk_dirty = true;
         }
         let day_pnl_pct = 100.0 * (self.equity_usd / self.day_start_usd.max(1.0) - 1.0);
         if day_pnl_pct <= self.config.daily_kill_switch_pct && !self.daily_kill_halted {
             self.daily_kill_halted = true;
-            self.state_dirty = true;
+            self.risk_dirty = true;
         }
     }
 

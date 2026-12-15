@@ -232,10 +232,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
+    let cold_rt = build_cold_control_runtime()?;
+    let cold_handle = cold_rt.handle().clone();
+
     #[cfg(feature = "grpc")]
     let prepared_grpc =
         if !system.config.quotes_only || std::env::var_os("HFT_GRPC_AUTH_TOKEN").is_some() {
-            match helpers::prepare_grpc_server(args.grpc_port).await {
+            match cold_handle
+                .spawn(helpers::prepare_grpc_server(args.grpc_port))
+                .await
+                .map_err(|error| {
+                    anyhow::anyhow!("cold control runtime failed to prepare gRPC: {error}")
+                })? {
                 Ok(prepared) => Some(prepared),
                 Err(error) => {
                     if let Some(deployment) = activation.as_mut() {
@@ -243,6 +251,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .reservation
                             .record_startup_failed(chrono::Utc::now(), error.to_string())?;
                     }
+                    shutdown_cold_control_runtime(cold_rt).await;
                     return Err(error.into());
                 }
             }
@@ -258,11 +267,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .record_startup_failed(chrono::Utc::now(), error.to_string())?;
         }
         let _ = system.stop().await;
+        shutdown_cold_control_runtime(cold_rt).await;
         return Err(error);
     }
     #[cfg(feature = "grpc")]
-    let grpc_handle =
-        prepared_grpc.map(|prepared| prepared.start(system.execution_control_handle()));
+    let grpc_handle = prepared_grpc.map(|prepared| {
+        let _cold = cold_handle.enter();
+        prepared.start(system.execution_control_handle())
+    });
     if let Some(deployment) = activation.as_mut() {
         if let Err(error) = append_activation_feedback(&args, &deployment.request) {
             let _ = deployment.reservation.record_startup_failed(
@@ -276,6 +288,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 handle.abort();
                 let _ = handle.await;
             }
+            shutdown_cold_control_runtime(cold_rt).await;
             return Err(error.into());
         }
         if let Err(error) = deployment.reservation.record_activated(chrono::Utc::now()) {
@@ -286,6 +299,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 handle.abort();
                 let _ = handle.await;
             }
+            shutdown_cold_control_runtime(cold_rt).await;
             return Err(error.into());
         }
     }
@@ -294,7 +308,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
             (
                 Some(shutdown_tx),
-                Some(tokio::spawn(observer.run(shutdown_rx))),
+                Some(cold_handle.spawn(observer.run(shutdown_rx))),
             )
         } else {
             (None, None)
@@ -302,8 +316,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     info!("系統正在運行...");
 
-    // 啟動無鎖 Sentinel 風控 worker（默認啟用）
-    let _sentinel_handle = if args.sentinel_enable {
+    // 啟動無鎖 Sentinel 風控 worker（運行於隔離冷控制面 runtime，不與熱交易線程爭搶核心）
+    let sentinel_handle = if args.sentinel_enable {
         let sentinel_config =
             build_sentinel_worker_config(&args, &system.config, activation.is_some());
         let sentinel_sources = helpers::SentinelTelemetrySources {
@@ -311,6 +325,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             latency_monitor: system.latency_monitor(),
             account_reader: system.account_reader(),
         };
+        let _cold = cold_handle.enter();
         Some(helpers::spawn_sentinel_worker(
             system.execution_control_handle(),
             sentinel_sources,
@@ -320,7 +335,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
-    // 啟動無鎖遙測 HTTP/1.1 服務器（無條件啟用，預設綁定 127.0.0.1:9090）
+    // 啟動無鎖遙測 HTTP/1.1 服務器（運行於隔離冷控制面 runtime，預設綁定 127.0.0.1:9090）
     let telemetry_http_state = TelemetryHttpState::new(
         system.telemetry(),
         system.latency_monitor(),
@@ -328,8 +343,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )
     .with_extra_selectivity(system.selectivity_telemetry().to_vec());
     let metrics_bind = helpers::resolve_metrics_bind_address(args.metrics_bind.as_deref());
-    let _metrics_handle =
-        helpers::spawn_metrics_server(telemetry_http_state, metrics_bind, args.metrics_port);
+    let metrics_handle = {
+        let _cold = cold_handle.enter();
+        helpers::spawn_metrics_server(telemetry_http_state, metrics_bind, args.metrics_port)
+    };
 
     // 保持運行直到收到停止信號、到達自動退出時間或歸因 observer 退出。
     let shutdown_signal = async {
@@ -359,6 +376,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Keep attribution alive while the runtime cancels and reconciles outstanding orders.
     let stop_result = system.stop().await;
+    if let Some(handle) = sentinel_handle {
+        handle.abort();
+        let _ = handle.await;
+    }
+    metrics_handle.abort();
+    let _ = metrics_handle.await;
     #[cfg(feature = "grpc")]
     if let Some(handle) = grpc_handle {
         handle.abort();
@@ -376,6 +399,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
+    shutdown_cold_control_runtime(cold_rt).await;
     stop_result?;
 
     if let Some(writer) = structured_telemetry_writer {
@@ -402,6 +426,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+fn build_cold_control_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("hft-control")
+        .enable_all()
+        .build()
+}
+
+async fn shutdown_cold_control_runtime(cold_rt: tokio::runtime::Runtime) {
+    let _ = tokio::task::spawn_blocking(move || {
+        cold_rt.shutdown_timeout(std::time::Duration::from_secs(2));
+    })
+    .await;
 }
 
 fn build_sentinel_worker_config(

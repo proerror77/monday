@@ -1,8 +1,6 @@
 use crate::dataflow::EventConsumer;
 use crate::engine_markouts::{capture_markout_book_sample, MarkoutCaptureInputs};
-use crate::engine_order_lifecycle::{
-    observe_aggregated_feed_event, AggregatedEventObservation, FeedCancelRequest,
-};
+use crate::engine_order_lifecycle::{observe_aggregated_feed_event, AggregatedEventObservation};
 use crate::{Engine, EngineTickResult, PendingMarketEvent, PendingStrategyInput, TradingMode};
 use hft_core::{now_micros, HftError, HftResult, LatencyStage};
 use ports::ExecutionEvent;
@@ -28,7 +26,9 @@ impl Engine {
         // 階段 1: 消費市場事件
         let mut total_events = 0;
         let mut should_flip = false;
-        let mut pending_feed_cancels: Vec<FeedCancelRequest> = Vec::new();
+        let mut pending_feed_cancels = std::mem::take(&mut self.pending_feed_cancels_buf);
+        pending_feed_cancels.clear();
+        let mut last_clock_us: Option<u64> = None;
 
         for (idx, consumer) in self.event_consumers.iter_mut().enumerate() {
             let mut consumer_events = 0;
@@ -50,15 +50,15 @@ impl Engine {
                     return false;
                 }
                 let capture_boundary = event.tracker.capture_boundary;
+                let event_now = now_micros();
                 if capture_boundary.is_receive_latency_cohort() {
-                    let ingestion_latency = now_micros().saturating_sub(event.tracker.origin_time);
+                    let ingestion_latency = event_now.saturating_sub(event.tracker.origin_time);
                     self.latency_monitor
                         .record_latency(LatencyStage::Ingestion, ingestion_latency);
                 }
 
-                // 記錄聚合階段開始（零拷貝：直接使用隊列彈出的事件所有權）
-                let mut tracked_event = event;
-                tracked_event.record_stage(hft_core::latency::LatencyStage::Aggregation);
+                // 零拷貝：直接使用隊列彈出的事件所有權
+                let tracked_event = event;
                 let received_at = tracked_event.tracker.origin_time;
                 self.recent_market_event_timestamp =
                     Self::receive_latency_anchor(capture_boundary, received_at);
@@ -99,8 +99,8 @@ impl Engine {
                     }
                 }
 
-                // 處理事件 -> 聚合引擎
-                let aggregation_start = now_micros();
+                // 處理事件 -> 聚合引擎（複用單次讀取的 event_now，省去兩次重複時鐘調用）
+                let aggregation_start = event_now;
                 let raw_key = Self::event_venue_symbol(&tracked_event.event);
                 let raw_ts_us = tracked_event.event.ordering_timestamp_us();
                 let crossed_quote_key = match &tracked_event.event {
@@ -207,7 +207,9 @@ impl Engine {
                         self.aggregation_events_buf = aggregation_events;
 
                         // 記錄聚合階段延遲到統一監控器
-                        let aggregation_latency = now_micros().saturating_sub(aggregation_start);
+                        let aggregation_end = now_micros();
+                        last_clock_us = Some(aggregation_end);
+                        let aggregation_latency = aggregation_end.saturating_sub(aggregation_start);
                         self.latency_monitor
                             .record_latency(LatencyStage::Aggregation, aggregation_latency);
 
@@ -238,13 +240,14 @@ impl Engine {
             self.event_consumers.rotate_left(1);
         }
 
-        for req in pending_feed_cancels {
+        for req in pending_feed_cancels.drain(..) {
             let _ =
                 self.cancel_open_orders_for_feed_fault(req.venue, req.symbol.as_ref(), req.reason);
         }
+        self.pending_feed_cancels_buf = pending_feed_cancels;
 
         result.events_total = total_events;
-        let tick_now = now_micros();
+        let tick_now = last_clock_us.unwrap_or_else(now_micros);
         self.evaluate_feed_silence(tick_now);
         self.sync_feed_validity_telemetry();
         self.check_pending_fill_timeouts(tick_now);

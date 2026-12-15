@@ -417,3 +417,19 @@ fn install_default_tls_provider_is_idempotent_and_registers_provider() {
         "default rustls crypto provider must be installed at startup"
     );
 }
+
+#[tokio::test]
+async fn cold_control_runtime_isolates_threads_and_shuts_down_cleanly() {
+    let cold_rt = build_cold_control_runtime().expect("cold control runtime");
+    let thread_name = cold_rt
+        .spawn(async {
+            std::thread::current()
+                .name()
+                .unwrap_or_default()
+                .to_string()
+        })
+        .await
+        .expect("task on cold control runtime");
+    assert_eq!(thread_name, "hft-control");
+    shutdown_cold_control_runtime(cold_rt).await;
+}

@@ -163,7 +163,20 @@ impl StrategyBV2PersistedState {
     }
 
     pub fn save_atomic(&self, path: &Path) -> Result<(), GbdtWickError> {
+        Self::publish(path, &self.checkpoint_bytes()?, true)
+    }
+
+    pub(crate) fn checkpoint_bytes(&self) -> Result<Vec<u8>, GbdtWickError> {
         self.validate()?;
+        let mut bytes = serde_json::to_vec_pretty(self)
+            .map_err(|err| GbdtWickError::InvalidState(format!("serialize state: {err}")))?;
+        bytes.push(b'\n');
+        Ok(bytes)
+    }
+
+    // Only the checkpoint store may omit the second file sync. Its checksummed
+    // recovery file is already durable and survives until the canonical sync.
+    pub(crate) fn publish(path: &Path, bytes: &[u8], sync_file: bool) -> Result<(), GbdtWickError> {
         let parent = path.parent().ok_or_else(|| {
             GbdtWickError::StateIo(format!("state path {} has no parent dir", path.display()))
         })?;
@@ -180,9 +193,6 @@ impl StrategyBV2PersistedState {
             GbdtWickError::StateIo(format!("invalid state file name {}", path.display()))
         })?;
         let tmp_path = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
-
-        let serialized = serde_json::to_string_pretty(self)
-            .map_err(|err| GbdtWickError::InvalidState(format!("serialize state: {err}")))?;
 
         let mut opts = OpenOptions::new();
         opts.write(true).create(true).truncate(true);
@@ -211,9 +221,8 @@ impl StrategyBV2PersistedState {
                 })?;
         }
 
-        file.write_all(serialized.as_bytes())
-            .and_then(|()| file.write_all(b"\n"))
-            .and_then(|()| file.sync_all())
+        file.write_all(bytes)
+            .and_then(|()| if sync_file { file.sync_all() } else { Ok(()) })
             .map_err(|err| {
                 GbdtWickError::StateIo(format!(
                     "failed to write/fsync temp state file {}: {err}",

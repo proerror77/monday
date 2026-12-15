@@ -284,12 +284,22 @@ pub struct Engine {
     broadcasters: EventBroadcasters,
     /// 策略到場所的映射（用於單場策略事件過濾）
     strategy_venue_mapping: FxHashMap<String, VenueId>,
+    /// Pre-indexed `strategy_idx -> Option<VenueId>` for O(1) hot-path venue filtering.
+    strategy_venue_by_idx: Vec<Option<VenueId>>,
     /// 策略實例 ID 列表（與 strategies Vec 順序對應，用於事件過濾）
     strategy_instance_ids: Vec<String>,
     /// 已禁用的策略索引集合（索引對應 strategies Vec）
     disabled_strategy_indices: std::collections::HashSet<usize>,
     /// 策略到帳戶映射（Phase 1：由 runtime 配置）
     strategy_account_mapping: FxHashMap<String, hft_core::AccountId>,
+    /// Pre-indexed `strategy_idx -> Option<AccountId>` for O(1) hot-path account resolution.
+    strategy_account_by_idx: Vec<Option<hft_core::AccountId>>,
+    /// Reusable scratch buffer for feed-fault cancel requests during `tick()`.
+    pending_feed_cancels_buf: Vec<engine_order_lifecycle::FeedCancelRequest>,
+    /// Reusable scratch buffer for strategy delivery feedback during `run_strategies_sync()`.
+    delivery_feedback_buf: Vec<(usize, ports::OrderIntent, String)>,
+    /// Reusable scratch buffer for strategy cancel requests during `run_strategies_sync()`.
+    strategy_cancels_buf: Vec<(usize, Vec<hft_core::OrderId>)>,
     /// Limits copied from a verified deployment envelope and attached to every generated intent.
     intent_max_slippage_bps: Option<i32>,
     intent_max_order_notional: Option<rust_decimal::Decimal>,
@@ -435,9 +445,14 @@ impl Engine {
             telemetry_event_tx: None,
             broadcasters,
             strategy_venue_mapping: FxHashMap::default(),
+            strategy_venue_by_idx: Vec::new(),
             strategy_instance_ids: Vec::new(),
             disabled_strategy_indices: std::collections::HashSet::new(),
             strategy_account_mapping: FxHashMap::default(),
+            strategy_account_by_idx: Vec::new(),
+            pending_feed_cancels_buf: Vec::new(),
+            delivery_feedback_buf: Vec::new(),
+            strategy_cancels_buf: Vec::new(),
             intent_max_slippage_bps: None,
             intent_max_order_notional: None,
             intent_max_order_quantity: None,
