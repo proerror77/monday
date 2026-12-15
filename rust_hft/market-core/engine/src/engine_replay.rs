@@ -32,9 +32,14 @@ impl Engine {
     /// Invoke `Strategy::on_packet_end` once on every active strategy.
     #[inline]
     pub(crate) fn notify_strategies_packet_end(&mut self, packet_ts_us: Timestamp) {
-        for (strategy_idx, strategy) in self.strategies.iter_mut().enumerate() {
-            if !self.disabled_strategy_indices.contains(&strategy_idx) {
+        if self.disabled_strategy_indices.is_empty() {
+            for strategy in &mut self.strategies {
                 strategy.on_packet_end(packet_ts_us);
+            }
+        } else {
+            self.refresh_routes();
+            for &idx in self.routes.subscribers(None) {
+                self.strategies[idx].on_packet_end(packet_ts_us);
             }
         }
     }
