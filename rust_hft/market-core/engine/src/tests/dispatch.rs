@@ -478,10 +478,20 @@ fn strategy_account_mapping_falls_back_to_base_strategy_id() {
     let account_id = hft_core::AccountId("base-account".to_string());
     engine.set_strategy_account_mapping(HashMap::from([("base".to_string(), account_id.clone())]));
 
-    assert_eq!(
-        engine.account_for_strategy("base:BTCUSDT"),
-        Some(account_id)
-    );
+    let calls = Arc::default();
+    engine.register_strategy(SingleVenueStub::new("base:BTCUSDT", Arc::clone(&calls)));
+    assert_eq!(engine.strategy_account_by_idx, [Some(account_id.clone())]);
+
+    let exact = hft_core::AccountId("exact-account".to_string());
+    engine.set_strategy_account_mapping(HashMap::from([
+        ("base".to_string(), account_id.clone()),
+        ("base:BTCUSDT".to_string(), exact.clone()),
+    ]));
+    assert_eq!(engine.strategy_account_by_idx, [Some(exact)]);
+    engine
+        .replace_strategy(0, Box::new(SingleVenueStub::new("base:ETHUSDT", calls)))
+        .unwrap();
+    assert_eq!(engine.strategy_account_by_idx, [Some(account_id)]);
 }
 
 #[test]
@@ -913,4 +923,133 @@ fn live_and_replay_share_prediction_pricing_risk_mode_and_mandatory_feedback() {
             }
         }
     }
+}
+
+#[test]
+fn venue_subscriptions_keep_registration_order_and_refresh_after_changes() {
+    use crate::engine_decision::{DecisionClock, Trigger};
+    let calls: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let mut engine = Engine::new(EngineConfig::default());
+    let a = VenueId::BINANCE;
+    let b = VenueId::BITGET;
+    let unknown = VenueId(u16::MAX);
+    engine.set_strategy_venue_mapping(HashMap::from([
+        ("a".to_string(), a),
+        ("cross".to_string(), b),
+        ("b".to_string(), b),
+    ]));
+    engine.register_strategy(SingleVenueStub::new("a", calls.clone()));
+    engine.register_strategy_boxed(Box::new(CrossVenueStub::new("cross", calls.clone())));
+    engine.register_strategy(SingleVenueStub::new("b", calls.clone()));
+    engine.register_strategy(SingleVenueStub::new("unmapped", calls.clone()));
+    let check = |engine: &mut Engine, event: &MarketEvent, expected: &[&str]| {
+        for clock in [DecisionClock::Live, DecisionClock::Replay(10)] {
+            engine.collect_proposals(Trigger::Market(event), clock, None, None);
+            assert_eq!(std::mem::take(&mut *calls.lock().unwrap()), expected);
+        }
+    };
+    let snapshot = venue_snapshot(a, 1, 100.0, 101.0);
+    let disconnect = |source_venue| MarketEvent::Disconnect {
+        reason: "test".to_string(),
+        source_venue,
+        symbol: None,
+        connection_started_at: None,
+    };
+    check(&mut engine, &snapshot, &["a", "cross", "unmapped"]);
+    check(
+        &mut engine,
+        &disconnect(Some(b)),
+        &["cross", "b", "unmapped"],
+    );
+    check(
+        &mut engine,
+        &disconnect(Some(unknown)),
+        &["cross", "unmapped"],
+    );
+    check(
+        &mut engine,
+        &disconnect(None),
+        &["a", "cross", "b", "unmapped"],
+    );
+    let liquidation = MarketEvent::Liquidation(ports::LiquidationEvent {
+        symbol: Symbol::new("BTCUSDT"),
+        timestamp: 10,
+        price: Price(Decimal::from(100)),
+        quantity: Quantity(Decimal::ONE),
+        raw_side: Side::Sell,
+        is_long_liquidation: true,
+        source_venue: Some(b),
+        timestamps: Default::default(),
+    });
+    check(&mut engine, &liquidation, &["a", "cross", "b", "unmapped"]);
+    engine.set_strategy_enabled("cross", false).unwrap();
+    check(&mut engine, &snapshot, &["a", "unmapped"]);
+    engine.set_strategy_enabled("cross", true).unwrap();
+    check(&mut engine, &snapshot, &["a", "cross", "unmapped"]);
+    *engine.get_strategy_mut_by_id("cross").unwrap() =
+        Box::new(SingleVenueStub::new("cross", calls.clone()));
+    check(&mut engine, &snapshot, &["a", "unmapped"]);
+    engine
+        .replace_strategy(2, Box::new(CrossVenueStub::new("b", calls.clone())))
+        .unwrap();
+    check(&mut engine, &snapshot, &["a", "b", "unmapped"]);
+    engine.set_strategy_venue_mapping(HashMap::from([
+        ("a".to_string(), b),
+        ("unmapped".to_string(), unknown),
+    ]));
+    check(&mut engine, &snapshot, &["cross", "b"]);
+    check(
+        &mut engine,
+        &disconnect(Some(unknown)),
+        &["cross", "b", "unmapped"],
+    );
+}
+
+#[test]
+fn clocks_and_packet_end_reach_all_enabled_venues() {
+    use crate::engine_decision::{DecisionClock, Trigger};
+
+    struct PacketObserver(Arc<std::sync::Mutex<Vec<u64>>>);
+    impl Strategy for PacketObserver {
+        fn name(&self) -> &str {
+            "packet"
+        }
+
+        fn on_market_event(&mut self, _: &MarketEvent, _: &AccountView) -> Vec<OrderIntent> {
+            Vec::new()
+        }
+
+        fn on_execution_event(&mut self, _: &ExecutionEvent, _: &AccountView) -> Vec<OrderIntent> {
+            Vec::new()
+        }
+
+        fn on_packet_end(&mut self, ts: u64) {
+            self.0.lock().unwrap().push(ts);
+        }
+    }
+    let mut engine = Engine::new(EngineConfig::default());
+    let clocks = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let packets = Arc::new(std::sync::Mutex::new(Vec::new()));
+    engine.register_strategy(ClockCaptureStrategy {
+        interval: 10,
+        calls: clocks.clone(),
+    });
+    engine.register_strategy(PacketObserver(packets.clone()));
+    engine.set_strategy_venue_mapping(HashMap::from([
+        ("clock-capture".to_string(), VenueId::BINANCE),
+        ("packet".to_string(), VenueId::BYBIT),
+    ]));
+    for (ts, clock, packet) in [
+        (10, true, true),
+        (20, false, true),
+        (30, true, false),
+        (40, true, true),
+    ] {
+        engine.set_strategy_enabled("clock-capture", clock).unwrap();
+        engine.set_strategy_enabled("packet", packet).unwrap();
+        engine.collect_proposals(Trigger::Clock(ts), DecisionClock::Live, None, None);
+        engine.notify_strategies_packet_end(ts);
+    }
+    assert_eq!(*clocks.lock().unwrap(), [10, 30, 40]);
+    assert_eq!(*packets.lock().unwrap(), [10, 20, 40]);
 }

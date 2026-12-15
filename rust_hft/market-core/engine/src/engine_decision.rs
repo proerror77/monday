@@ -5,9 +5,7 @@ use hft_core::{
     monotonic_micros, AssetClass, HftResult, LocalReceiveTimestamp, OrderType, ProductType,
     TimeInForce, Timestamp, VenueId, VenueSymbol,
 };
-use ports::{
-    L2BookView, MarketEvent, OrderIntent, OrderIntentEnvelope, OrderIntentLifecycle, VenueScope,
-};
+use ports::{L2BookView, MarketEvent, OrderIntent, OrderIntentEnvelope, OrderIntentLifecycle};
 use rustc_hash::FxHashSet;
 use std::sync::Arc;
 use tracing::warn;
@@ -104,27 +102,28 @@ impl Engine {
     ) {
         self.intents_work_buf.clear();
         self.delivery_feedback_buf.clear();
-        let event_venue = trigger.venue();
+        self.refresh_routes();
         let ledger: &dyn ports::LedgerReadView = &self.account_ledger;
-        let account = ledger.account();
-        for (idx, strategy) in self.strategies.iter_mut().enumerate() {
-            if self.disabled_strategy_indices.contains(&idx) {
-                continue;
-            }
-            let sid = &self.strategy_instance_ids[idx];
-            if let (Some(expected), Some(actual)) = (self.strategy_venue_by_idx[idx], event_venue) {
-                if expected != actual && matches!(strategy.venue_scope(), VenueScope::Single) {
-                    continue;
-                }
-            }
+        // Subscribers share the same immutable account and event books.
+        let context = ports::StrategyContext {
+            account: ledger.account(),
+            book,
+            ledger: Some(ledger),
+        };
+        let clock_context = ports::StrategyContext {
+            book: canonical,
+            ..context
+        };
+        for &idx in self.routes.subscribers(trigger.venue()) {
+            let strategy = &mut self.strategies[idx];
             let interval = strategy.clock_interval_micros().filter(|n| *n > 0);
             let intents = match trigger {
                 Trigger::Market(event) => strategy.on_market_event_with_context(
                     event,
-                    &ports::StrategyContext {
-                        account,
-                        book: if interval.is_some() { canonical } else { book },
-                        ledger: Some(ledger),
+                    if interval.is_some() {
+                        &clock_context
+                    } else {
+                        &context
                     },
                 ),
                 Trigger::Clock(ts) if interval.is_some_and(|n| ts.is_multiple_of(n)) => {
@@ -133,6 +132,7 @@ impl Engine {
                 Trigger::Clock(_) => Vec::new(),
             };
             if !intents.is_empty() {
+                let sid = &self.strategy_instance_ids[idx];
                 let emitted_at = matches!(clock, DecisionClock::Live).then(monotonic_micros);
                 let wants_feedback = strategy.wants_delivery_feedback();
                 for mut intent in intents {

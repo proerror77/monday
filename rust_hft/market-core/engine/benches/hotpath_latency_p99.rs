@@ -296,3 +296,93 @@ fn live_and_replay_expired_proposals() {
         );
     }
 }
+
+/// Count a callback without producing orders or adding reservations to the ledger.
+struct VenueObserver {
+    id: String,
+    calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Strategy for VenueObserver {
+    fn name(&self) -> &str {
+        &self.id
+    }
+
+    fn on_market_event(&mut self, _: &MarketEvent, _: &AccountView) -> Vec<OrderIntent> {
+        self.calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Vec::new()
+    }
+
+    fn on_execution_event(&mut self, _: &ExecutionEvent, _: &AccountView) -> Vec<OrderIntent> {
+        Vec::new()
+    }
+}
+
+#[test]
+#[ignore = "release benchmark for live and replay subscription fanout"]
+fn strategy_venue_fanout() {
+    const WARMUP: u64 = 1_000;
+    const SAMPLES: u64 = 20_000;
+    for replay in [false, true] {
+        for (total, local) in [(1, 1), (10, 1), (100, 10), (10, 10), (100, 100)] {
+            let mut engine = Engine::new(benchmark_config());
+            let mut venues = HashMap::new();
+            let mut counters = Vec::new();
+            for idx in 0..total {
+                let id = format!("observer_{idx}");
+                let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                counters.push(calls.clone());
+                let venue = if idx % (total / local) == 0 {
+                    VenueId::BINANCE
+                } else {
+                    VenueId::BITGET
+                };
+                venues.insert(id.clone(), venue);
+                engine.register_strategy(VenueObserver { id, calls });
+            }
+            engine.set_strategy_venue_mapping(venues);
+            let ingester = engine.create_event_ingester_pair();
+            let mut samples = Vec::with_capacity(SAMPLES as usize);
+            for sequence in 1..=WARMUP + SAMPLES {
+                let started = Instant::now();
+                if replay {
+                    let now = 1_000_000 + sequence;
+                    let output = engine
+                        .step_wire_packet_deterministic(now, vec![snapshot(sequence, now)], |_| {
+                            Vec::new()
+                        })
+                        .unwrap();
+                    assert!(output.submitted_intents.is_empty());
+                } else {
+                    ingester
+                        .lock()
+                        .unwrap()
+                        .ingest(snapshot(sequence, hft_core::now_micros()))
+                        .unwrap();
+                    assert_eq!(engine.tick().unwrap().orders_generated, 0);
+                }
+                if sequence > WARMUP {
+                    samples.push(started.elapsed().as_nanos() as u64);
+                }
+            }
+            for (idx, calls) in counters.iter().enumerate() {
+                let expected = if idx % (total / local) == 0 {
+                    SAMPLES + WARMUP
+                } else {
+                    0
+                };
+                assert_eq!(
+                    calls.load(std::sync::atomic::Ordering::Relaxed),
+                    expected as usize
+                );
+            }
+            samples.sort_unstable();
+            println!(
+                "fanout replay={replay} total={total} local={local} p50_ns={} p99_ns={}",
+                percentile(&samples, 0.50),
+                percentile(&samples, 0.99)
+            );
+        }
+    }
+}

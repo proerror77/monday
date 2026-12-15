@@ -15,14 +15,10 @@ impl Engine {
         event: &ports::MarketEvent,
         account: &AccountView,
     ) {
-        for (strategy_idx, strategy) in self.strategies.iter_mut().enumerate() {
-            if !matches!(strategy.venue_scope(), ports::VenueScope::Single)
-                || !self.strategy_venue_by_idx[strategy_idx]
-                    .zip(Trigger::Market(event).venue())
-                    .is_some_and(|(expected, actual)| expected != actual)
-            {
-                let _ = strategy.on_market_event(event, account);
-            }
+        self.refresh_routes();
+        for &idx in self.routes.subscribers(Trigger::Market(event).venue()) {
+            let strategy = &mut self.strategies[idx];
+            let _ = strategy.on_market_event(event, account);
         }
     }
 

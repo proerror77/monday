@@ -18,6 +18,7 @@ mod engine_markouts;
 mod engine_order_lifecycle;
 mod engine_replay;
 mod engine_replay_dispatch;
+mod engine_routes;
 mod engine_setup;
 mod engine_state;
 mod engine_submit;
@@ -285,8 +286,8 @@ pub struct Engine {
     broadcasters: EventBroadcasters,
     /// 策略到場所的映射（用於單場策略事件過濾）
     strategy_venue_mapping: FxHashMap<String, VenueId>,
-    /// Pre-indexed `strategy_idx -> Option<VenueId>` for O(1) hot-path venue filtering.
-    strategy_venue_by_idx: Vec<Option<VenueId>>,
+    routes: engine_routes::StrategyRoutes,
+    routes_dirty: bool,
     /// 策略實例 ID 列表（與 strategies Vec 順序對應，用於事件過濾）
     strategy_instance_ids: Vec<String>,
     /// 已禁用的策略索引集合（索引對應 strategies Vec）
@@ -446,7 +447,8 @@ impl Engine {
             telemetry_event_tx: None,
             broadcasters,
             strategy_venue_mapping: FxHashMap::default(),
-            strategy_venue_by_idx: Vec::new(),
+            routes: engine_routes::StrategyRoutes::default(),
+            routes_dirty: false,
             strategy_instance_ids: Vec::new(),
             disabled_strategy_indices: std::collections::HashSet::new(),
             strategy_account_mapping: FxHashMap::default(),

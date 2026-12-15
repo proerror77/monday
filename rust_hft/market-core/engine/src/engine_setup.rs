@@ -309,35 +309,16 @@ impl Engine {
     /// 設置策略到場所的映射（用於單場策略事件過濾）
     pub fn set_strategy_venue_mapping(&mut self, mapping: HashMap<String, VenueId>) {
         self.strategy_venue_mapping = mapping.into_iter().collect();
-        self.rebuild_strategy_route_caches();
+        self.rebuild_routes();
     }
 
     /// 設置策略到帳戶的映射（Phase 1 多帳戶）
     pub fn set_strategy_account_mapping(&mut self, mapping: HashMap<String, hft_core::AccountId>) {
         self.strategy_account_mapping = mapping.into_iter().collect();
-        self.rebuild_strategy_route_caches();
-    }
-
-    pub(crate) fn rebuild_strategy_route_caches(&mut self) {
-        self.strategy_venue_by_idx.clear();
-        self.strategy_venue_by_idx
-            .reserve(self.strategy_instance_ids.len());
         self.strategy_account_by_idx.clear();
-        self.strategy_account_by_idx
-            .reserve(self.strategy_instance_ids.len());
         for instance_id in &self.strategy_instance_ids {
-            self.strategy_venue_by_idx
-                .push(self.strategy_venue_mapping.get(instance_id).copied());
-            let account = self
-                .strategy_account_mapping
-                .get(instance_id)
-                .cloned()
-                .or_else(|| {
-                    instance_id
-                        .split_once(':')
-                        .and_then(|(base, _)| self.strategy_account_mapping.get(base).cloned())
-                });
-            self.strategy_account_by_idx.push(account);
+            self.strategy_account_by_idx
+                .push(self.account_for_strategy(instance_id));
         }
     }
 
@@ -444,26 +425,24 @@ impl Engine {
         Arc::new(std::sync::Mutex::new(ingester))
     }
 
-    /// 註冊策略
+    /// Registers a strategy with stable ID, venue scope and clock interval.
+    /// To change venue scope, use replacement or a mutable engine lookup between packets.
     pub fn register_strategy<S: Strategy + 'static>(&mut self, s: S) {
-        // 在註冊策略時記錄其實例 ID（而不是類型名稱）
-        let instance_id = self.extract_strategy_instance_id(&s);
-        self.register_strategy_clock(s.clock_interval_micros());
-        self.strategy_instance_ids.push(instance_id);
-        self.strategies.push(Box::new(s));
-        self.rebuild_strategy_route_caches();
-        self.telemetry
-            .strategies_count
-            .store(self.strategies.len() as u64, Ordering::Relaxed);
+        self.register_strategy_boxed(Box::new(s));
     }
 
+    /// Registers a boxed strategy under the same metadata rules as [`Self::register_strategy`].
     pub fn register_strategy_boxed(&mut self, s: Box<dyn Strategy>) {
         // 在註冊策略時記錄其實例 ID（而不是類型名稱）
         let instance_id = self.extract_strategy_instance_id(s.as_ref());
         self.register_strategy_clock(s.clock_interval_micros());
+        self.refresh_routes();
+        let venue = self.strategy_venue_mapping.get(&instance_id).copied();
+        self.routes.append(self.strategies.len(), venue, s.as_ref());
+        self.strategy_account_by_idx
+            .push(self.account_for_strategy(&instance_id));
         self.strategy_instance_ids.push(instance_id);
         self.strategies.push(s);
-        self.rebuild_strategy_route_caches();
         self.telemetry
             .strategies_count
             .store(self.strategies.len() as u64, Ordering::Relaxed);
@@ -545,6 +524,7 @@ impl Engine {
             .strategy_instance_ids
             .iter()
             .position(|id| id == strategy_id)?;
+        self.routes_dirty = true;
         self.strategies.get_mut(index)
     }
 
@@ -563,7 +543,7 @@ impl Engine {
             // 添加到禁用列表
             self.disabled_strategy_indices.insert(index);
         }
-
+        self.rebuild_routes();
         Ok(())
     }
 
@@ -588,8 +568,9 @@ impl Engine {
         }
 
         self.strategies[index] = strategy;
+        self.strategy_account_by_idx[index] = self.account_for_strategy(&instance_id);
         self.strategy_instance_ids[index] = instance_id;
-        self.rebuild_strategy_route_caches();
+        self.rebuild_routes();
         Ok(())
     }
 
