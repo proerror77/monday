@@ -1519,11 +1519,11 @@ impl BybitMarketStream {
                                 let frame = tokio::select! {
                                     biased;
                                     () = &mut shutdown => return,
-                                    msg = ws.receive_message_bytes() => Some(msg),
                                     () = &mut deadline_sleep => {
                                         deadline_armed = false;
                                         None
                                     }
+                                    msg = ws.receive_message_bytes() => Some(msg),
                                 };
                                 match frame {
                                     None => {
