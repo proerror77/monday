@@ -191,12 +191,10 @@ impl Engine {
                 "execution queues are not initialized".into(),
             ));
         }
-        let client_id = envelope.client_order_id.clone();
         self.account_ledger
             .submit_order_ref(&envelope, true, now)
             .map_err(|error| HftError::Risk(error.to_string()))?;
-        let result = self
-            .execution_queues
+        self.execution_queues
             .as_mut()
             .expect("checked execution queues")
             .send_lifecycle_intent_with_price_protection(
@@ -204,25 +202,39 @@ impl Engine {
                 now,
                 latest_book_seq,
                 price_protection,
-            );
-        if let Err(ref error) = result {
-            let _ = self.account_ledger.apply(LedgerAction::RejectOrder {
-                order_id: OrderId(client_id),
-                origin: RejectionOrigin::UnsubmittedIntent,
-                reason: format!("intent rejected before queue admission: {error:?}"),
-                final_venue_proof: false,
-                timestamp_us: now,
-            });
-            self.prune_ledger_terminal_orders(now);
-        }
-        result.map_err(|error| match error {
-            execution_queues::LifecycleIntentSubmitError::LifecycleRejected { reason, .. } => {
-                HftError::Risk(format!("intent lifecycle rejected: {reason:?}"))
-            }
-            execution_queues::LifecycleIntentSubmitError::QueueFull { .. } => {
-                HftError::Execution("execution intent queue is full".into())
-            }
-        })
+            )
+            .map_err(|error| {
+                // The rejected envelope still owns its ID. Only a rejected send needs rollback.
+                let reason = format!("intent rejected before queue admission: {error:?}");
+                let (envelope, failure) = match error {
+                    execution_queues::LifecycleIntentSubmitError::LifecycleRejected {
+                        envelope,
+                        reason,
+                    } => (
+                        envelope,
+                        HftError::Risk(format!("intent lifecycle rejected: {reason:?}")),
+                    ),
+                    execution_queues::LifecycleIntentSubmitError::QueueFull { envelope } => (
+                        envelope,
+                        HftError::Execution("execution intent queue is full".into()),
+                    ),
+                };
+                if let Err(rollback) = self.account_ledger.apply(LedgerAction::RejectOrder {
+                    order_id: OrderId(envelope.client_order_id),
+                    origin: RejectionOrigin::UnsubmittedIntent,
+                    reason,
+                    final_venue_proof: false,
+                    timestamp_us: now,
+                }) {
+                    self.account_ledger.require_recovery();
+                    self.pause_trading();
+                    return HftError::Risk(format!(
+                        "{failure}, reservation rollback failed: {rollback}"
+                    ));
+                }
+                self.prune_ledger_terminal_orders(now);
+                failure
+            })
     }
 
     pub(crate) fn requires_arrival_quote(intent: &ports::OrderIntent) -> bool {

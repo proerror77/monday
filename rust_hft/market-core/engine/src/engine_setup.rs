@@ -232,7 +232,7 @@ impl Engine {
         &mut self,
         modes: HashMap<VenueId, ports::ExecutionPriceProtection>,
     ) {
-        self.execution_price_protection = modes;
+        self.execution_price_protection = modes.into_iter().collect();
     }
 
     /// Runtime binds only in-process simulated venues whose cancel follows all final fills.

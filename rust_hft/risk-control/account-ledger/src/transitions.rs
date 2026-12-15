@@ -56,27 +56,7 @@ impl AccountLedger {
             .ok_or(LedgerError::SequenceOverflow)?;
         let reservation =
             LedgerReservation::from_envelope_with_options(envelope, strip_market_price)?;
-        self.validate_submit_scope(envelope)?;
-        if self.orders.contains_key(&envelope.client_order_id) {
-            return Err(LedgerError::DuplicateClientOrderId(
-                envelope.client_order_id.clone(),
-            ));
-        }
-        if envelope.lifecycle.reduce_only {
-            validate_reduce_only(
-                ReduceOnlyCheck {
-                    symbol: &envelope.intent.symbol,
-                    side: envelope.intent.side,
-                    requested_qty: envelope.intent.quantity.0,
-                    incoming_tif: envelope.intent.time_in_force,
-                    exclude_client_order_id: None,
-                },
-                &self.positions,
-                &self.orders,
-                &self.active_order_clients,
-            )?;
-        }
-
+        self.validate_submit_constraints(envelope)?;
         let client_order_id = envelope.client_order_id.clone();
         let limit_price = if strip_market_price && envelope.intent.order_type == OrderType::Market {
             None
@@ -114,7 +94,7 @@ impl AccountLedger {
             pending_fill_timeout_flagged: false,
         };
 
-        self.insert_submitted_order(order);
+        self.insert_submitted_order(order)?;
         self.ledger_sequence = next_seq;
         Ok(LedgerTransition::Committed {
             sequence: self.ledger_sequence,
@@ -132,27 +112,7 @@ impl AccountLedger {
             .checked_add(1)
             .ok_or(LedgerError::SequenceOverflow)?;
         let reservation = LedgerReservation::from_envelope(&envelope)?;
-        self.validate_submit_scope(&envelope)?;
-        if self.orders.contains_key(&envelope.client_order_id) {
-            return Err(LedgerError::DuplicateClientOrderId(
-                envelope.client_order_id,
-            ));
-        }
-        if envelope.lifecycle.reduce_only {
-            validate_reduce_only(
-                ReduceOnlyCheck {
-                    symbol: &envelope.intent.symbol,
-                    side: envelope.intent.side,
-                    requested_qty: envelope.intent.quantity.0,
-                    incoming_tif: envelope.intent.time_in_force,
-                    exclude_client_order_id: None,
-                },
-                &self.positions,
-                &self.orders,
-                &self.active_order_clients,
-            )?;
-        }
-
+        self.validate_submit_constraints(&envelope)?;
         let client_order_id = envelope.client_order_id;
         let order = LedgerOrder {
             client_order_id: client_order_id.clone(),
@@ -185,7 +145,7 @@ impl AccountLedger {
             pending_fill_timeout_flagged: false,
         };
 
-        self.insert_submitted_order(order);
+        self.insert_submitted_order(order)?;
         self.ledger_sequence = next_seq;
         Ok(LedgerTransition::Committed {
             sequence: self.ledger_sequence,
@@ -481,7 +441,10 @@ impl AccountLedger {
         })
     }
 
-    fn validate_submit_scope(&self, envelope: &OrderIntentEnvelope) -> Result<(), LedgerError> {
+    fn validate_submit_constraints(
+        &self,
+        envelope: &OrderIntentEnvelope,
+    ) -> Result<(), LedgerError> {
         if let Some(ref ledger_acct) = self.account.account_id {
             if envelope
                 .account_id
@@ -503,6 +466,26 @@ impl AccountLedger {
                     "order target_venue disagrees with ledger venue scope",
                 ));
             }
+        }
+        if envelope.lifecycle.reduce_only {
+            // Preserve duplicate rejection precedence before scanning existing reservations.
+            if self.orders.contains_key(&envelope.client_order_id) {
+                return Err(LedgerError::DuplicateClientOrderId(
+                    envelope.client_order_id.clone(),
+                ));
+            }
+            validate_reduce_only(
+                ReduceOnlyCheck {
+                    symbol: &envelope.intent.symbol,
+                    side: envelope.intent.side,
+                    requested_qty: envelope.intent.quantity.0,
+                    incoming_tif: envelope.intent.time_in_force,
+                    exclude_client_order_id: None,
+                },
+                &self.positions,
+                &self.orders,
+                &self.active_order_clients,
+            )?;
         }
         Ok(())
     }

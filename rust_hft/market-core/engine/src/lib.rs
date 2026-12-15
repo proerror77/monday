@@ -242,7 +242,7 @@ pub struct Engine {
     execution_clients: Vec<Box<dyn ExecutionClient>>,
     /// Runtime-owned state awaiting transfer to the single execution worker.
     pending_execution_rate_budget: (rate_budget::RateBudget, HashMap<AccountId, String>),
-    execution_price_protection: HashMap<VenueId, ports::ExecutionPriceProtection>,
+    execution_price_protection: FxHashMap<VenueId, ports::ExecutionPriceProtection>,
     /// Single-writer canonical in-process ledger owning orders, positions, cash/PnL,
     /// reservations, fill/fee idempotency, and exchange reconciliation state.
     account_ledger: AccountLedger,
@@ -409,7 +409,7 @@ impl Engine {
             venue_specs: VenueSpec::build_default_venue_specs(),
             execution_clients: Vec::new(),
             pending_execution_rate_budget: Default::default(),
-            execution_price_protection: HashMap::new(),
+            execution_price_protection: FxHashMap::default(),
             account_ledger: AccountLedger::new(),
             ledger_configured: false,
             final_cancel_venues: HashSet::new(),

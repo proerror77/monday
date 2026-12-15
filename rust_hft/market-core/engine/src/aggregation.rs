@@ -252,6 +252,8 @@ pub struct AggregationEngine {
     /// 4-byte cache of the most recently updated slot (zero Arc clone on miss, zero hash on hit).
     last_slot: Option<InstrumentSlot>,
     last_book_generation: u64,
+    // Keep at most one displaced allocation. Arc::get_mut protects retained readers.
+    recycled_book: Option<Arc<TopNSnapshot>>,
     /// Cached max timestamp across active orderbooks (`None` when invalidated by eviction).
     latest_timestamp: Option<Timestamp>,
     /// 不可变共享订单簿（per-venue）：只在有变更时替换 Arc
@@ -291,6 +293,7 @@ impl AggregationEngine {
             dirty_slots: smallvec::SmallVec::new(),
             last_slot: None,
             last_book_generation: 0,
+            recycled_book: None,
             latest_timestamp: Some(0),
             orderbooks: FxHashMap::with_capacity_and_hasher(64, Default::default()),
             bar_builders: FxHashMap::with_capacity_and_hasher(128, Default::default()),
@@ -502,7 +505,11 @@ impl AggregationEngine {
                                 (canonical.top_n_with_quote_arc(self.top_n, quote), false)
                             }
                             Some(_) => (canonical.top_n_arc(self.top_n), true),
-                            None => (canonical.top_n_arc(self.top_n), false),
+                            None => {
+                                let snapshot = canonical
+                                    .top_n_arc_reusing(self.top_n, self.recycled_book.take());
+                                (snapshot, false)
+                            }
                         };
                         if drop_stale_quote {
                             slot.quote_overlay = None;
@@ -1396,24 +1403,34 @@ impl AggregationEngine {
 
     /// Copies the currently dirty per-venue orderbook keys into `out`.
     pub(crate) fn copy_changed_orderbook_keys_into(&self, out: &mut Vec<VenueSymbol>) {
-        out.clear();
-        out.extend(self.changed_orderbook_keys.iter().cloned());
+        if out.as_slice() != self.changed_orderbook_keys.as_slice() {
+            out.clear();
+            out.extend(self.changed_orderbook_keys.iter().cloned());
+        }
     }
 
     /// Incrementally updates a recycled `MarketView` in place for `prior_dirty_keys` and
     /// `self.changed_orderbook_keys`, eliminating full `FxHashMap` clones on steady-state ticks.
     pub(crate) fn sync_market_view_into(
-        &self,
+        &mut self,
         target: &mut MarketView,
         prior_dirty_keys: &[VenueSymbol],
     ) {
-        for key in prior_dirty_keys
-            .iter()
-            .chain(self.changed_orderbook_keys.iter())
-        {
+        // Adjacent frames often touch the same instrument set. Both ranges
+        // read the current snapshot, so identical ranges need only one pass.
+        let prior = if prior_dirty_keys == self.changed_orderbook_keys.as_slice() {
+            &[]
+        } else {
+            prior_dirty_keys
+        };
+        for key in prior.iter().chain(self.changed_orderbook_keys.iter()) {
             match self.orderbooks.get(key) {
                 Some(snap) => {
-                    target.orderbooks.insert(key.clone(), Arc::clone(snap));
+                    if let Some(previous) = target.orderbooks.get_mut(key) {
+                        self.recycled_book = Some(std::mem::replace(previous, Arc::clone(snap)));
+                    } else {
+                        target.orderbooks.insert(key.clone(), Arc::clone(snap));
+                    }
                 }
                 None => {
                     target.orderbooks.remove(key);
@@ -1679,6 +1696,115 @@ mod tests {
         no_synth.process_market_event_into(MarketEvent::Trade(mk_trade(t2, 105.0, "2")), &mut out);
         assert!(out.iter().all(|e| matches!(e, MarketEvent::Trade(_))));
         assert!(no_synth.bar_builders.is_empty());
+    }
+
+    #[test]
+    fn recycled_views_apply_repeated_keys_and_changes_from_both_frames() {
+        use hft_core::VenueSymbol;
+
+        let mut agg = AggregationEngine::new();
+        let mut view = agg.build_market_view();
+        let mut prior = Vec::new();
+        let mut out = Vec::new();
+        let key = |venue| VenueSymbol::new(venue, Symbol::new("BTCUSDT"));
+        for (venue, sequence) in [
+            (VenueId::BINANCE, 1),
+            (VenueId::BINANCE, 2),
+            (VenueId::BYBIT, 3),
+        ] {
+            agg.process_market_event_into(
+                crate::tests::venue_snapshot(venue, sequence, 100.0, 101.0),
+                &mut out,
+            );
+            agg.sync_market_view_into(&mut view, &prior);
+            assert_eq!(view.orderbooks[&key(venue)].sequence, sequence);
+            agg.copy_changed_orderbook_keys_into(&mut prior);
+            assert_eq!(prior, [key(venue)]);
+            agg.mark_snapshot_published();
+        }
+        // A two-frame-old standby still needs a removal from the previous frame.
+        agg.orderbooks.remove(&key(VenueId::BYBIT));
+        agg.changed_orderbook_keys.push(key(VenueId::BINANCE));
+        agg.sync_market_view_into(&mut view, &prior);
+        assert!(!view.orderbooks.contains_key(&key(VenueId::BYBIT)));
+        assert_eq!(view.orderbooks[&key(VenueId::BINANCE)].sequence, 2);
+    }
+
+    #[test]
+    fn book_recycling_preserves_readers_and_replaces_all_quote_fields() {
+        use hft_core::{LocalReceiveTimestamp, VenueSymbol};
+        use std::sync::Arc;
+
+        let mut agg = AggregationEngine::new();
+        let key = VenueSymbol::new(VenueId::BINANCE, Symbol::new("BTCUSDT"));
+        let mut out = Vec::new();
+        let mut old = super::TopNSnapshot::new(key.symbol.clone(), agg.top_n);
+        old.is_synthetic = true;
+        old.sequence = 50;
+        old.timestamp = 500;
+        old.local_receive = Some(LocalReceiveTimestamp::new(501));
+        old.generation = 5;
+        old.ask_prices
+            .push(hft_core::Price::from_f64(10.0).unwrap());
+        let retained = Arc::new(old);
+        agg.recycled_book = Some(retained.clone());
+        let snapshot = |seq| crate::tests::venue_snapshot(VenueId::BINANCE, seq, 100.0, 101.0);
+        agg.process_market_event_into(snapshot(1), &mut out);
+        assert_eq!(retained.sequence, 50);
+        assert!(retained.is_synthetic);
+        assert!(!Arc::ptr_eq(&retained, &agg.orderbooks[&key]));
+
+        let address = Arc::as_ptr(&retained);
+        agg.recycled_book = Some(retained);
+        let mut incoming = snapshot(2);
+        if let MarketEvent::Snapshot(s) = &mut incoming {
+            s.timestamp = 200;
+        }
+        agg.process_market_event_into(incoming, &mut out);
+        let book = &agg.orderbooks[&key];
+        assert_eq!(Arc::as_ptr(book), address);
+        assert_eq!(book.sequence, 2);
+        assert_eq!(book.timestamp, 200);
+        assert_eq!(book.local_receive, None);
+        assert_eq!(book.generation, 1);
+        assert!(!book.is_synthetic);
+        assert_eq!(book.ask_prices.len(), 1);
+        assert_eq!(
+            book.ask_prices[0],
+            hft_core::Price::from_f64(101.0).unwrap()
+        );
+        assert_eq!(book.symbol, key.symbol);
+
+        agg.process_market_event_into(
+            MarketEvent::Quote(ports::TopOfBook {
+                symbol: key.symbol.clone(),
+                timestamp: 400,
+                bid: ports::BookLevel::new_unchecked(100.1, 2.0),
+                ask: ports::BookLevel::new_unchecked(100.9, 2.0),
+                sequence: 4,
+                source_venue: Some(key.venue),
+                timestamps: MarketDataTimestamps::default(),
+            }),
+            &mut out,
+        );
+        agg.recycled_book = Some(Arc::new(super::TopNSnapshot::new(
+            key.symbol.clone(),
+            agg.top_n,
+        )));
+        agg.process_market_event_into(snapshot(3), &mut out);
+        assert_eq!(agg.orderbooks[&key].sequence, 4);
+        assert_eq!(
+            agg.orderbooks[&key].ask_prices[0],
+            hft_core::Price::from_f64(100.9).unwrap()
+        );
+
+        let mut eth = snapshot(5);
+        if let MarketEvent::Snapshot(s) = &mut eth {
+            s.symbol = Symbol::new("ETHUSDT");
+        }
+        agg.process_market_event_into(eth, &mut out);
+        let eth_key = VenueSymbol::new(key.venue, Symbol::new("ETHUSDT"));
+        assert_eq!(agg.orderbooks[&eth_key].symbol, eth_key.symbol);
     }
 
     #[test]
