@@ -57,59 +57,32 @@ impl ShardConfig {
 
     /// 判断给定的符号和交易所是否应该被当前分片处理
     pub fn should_handle(&self, symbol: &BaseSymbol, venue: &VenueId) -> bool {
-        match self.strategy {
-            ShardStrategy::SymbolHash => self.should_handle_symbol_hash(symbol),
-            ShardStrategy::VenueRoundRobin => self.should_handle_venue_round_robin(venue),
-            ShardStrategy::Hybrid => self.should_handle_hybrid(symbol, venue),
-        }
+        self.get_target_shard(symbol, venue) == self.shard_index
     }
 
-    fn should_handle_symbol_hash(&self, symbol: &BaseSymbol) -> bool {
-        let mut hasher = DefaultHasher::new();
-        symbol.hash(&mut hasher);
-        let hash = hasher.finish();
-        (hash as u32 % self.shard_count) == self.shard_index
-    }
-
-    fn should_handle_venue_round_robin(&self, venue: &VenueId) -> bool {
-        let mut hasher = DefaultHasher::new();
-        venue.hash(&mut hasher);
-        let hash = hasher.finish();
-        (hash as u32 % self.shard_count) == self.shard_index
-    }
-
-    fn should_handle_hybrid(&self, symbol: &BaseSymbol, venue: &VenueId) -> bool {
-        // 混合策略：先按交易所分片，如果交易所相同则按符号分片
-        let mut hasher = DefaultHasher::new();
-        venue.hash(&mut hasher);
-        symbol.hash(&mut hasher);
-        let hash = hasher.finish();
-        (hash as u32 % self.shard_count) == self.shard_index
+    pub(crate) fn should_handle_venue_symbol(&self, raw: &str, venue: &VenueId) -> bool {
+        // Match BaseSymbol::from_venue_symbol without allocating a temporary String.
+        let base = raw.split_once(':').map_or(raw, |(_, base)| base);
+        self.target_shard(base, venue) == self.shard_index
     }
 
     /// 获取给定符号和交易所应该由哪个分片处理
     pub fn get_target_shard(&self, symbol: &BaseSymbol, venue: &VenueId) -> u32 {
+        self.target_shard(&symbol.0, venue)
+    }
+
+    fn target_shard(&self, base: &str, venue: &VenueId) -> u32 {
+        let mut hasher = DefaultHasher::new();
         match self.strategy {
-            ShardStrategy::SymbolHash => {
-                let mut hasher = DefaultHasher::new();
-                symbol.hash(&mut hasher);
-                let hash = hasher.finish();
-                hash as u32 % self.shard_count
-            }
-            ShardStrategy::VenueRoundRobin => {
-                let mut hasher = DefaultHasher::new();
-                venue.hash(&mut hasher);
-                let hash = hasher.finish();
-                hash as u32 % self.shard_count
-            }
+            ShardStrategy::SymbolHash => base.hash(&mut hasher),
+            ShardStrategy::VenueRoundRobin => venue.hash(&mut hasher),
             ShardStrategy::Hybrid => {
-                let mut hasher = DefaultHasher::new();
                 venue.hash(&mut hasher);
-                symbol.hash(&mut hasher);
-                let hash = hasher.finish();
-                hash as u32 % self.shard_count
+                base.hash(&mut hasher);
             }
         }
+        // Existing subscriptions truncate the hash before taking the remainder.
+        hasher.finish() as u32 % self.shard_count
     }
 
     /// 获取分片统计信息
@@ -275,5 +248,93 @@ mod tests {
             "Shard distribution too uneven: {:?}",
             shard_counts
         );
+    }
+
+    #[test]
+    fn borrowed_and_owned_symbols_preserve_subscription_owners() {
+        for strategy in [
+            ShardStrategy::SymbolHash,
+            ShardStrategy::VenueRoundRobin,
+            ShardStrategy::Hybrid,
+        ] {
+            for (raw, venue) in [
+                ("BTCUSDT", VenueId::BINANCE),
+                ("BITGET:ETHUSDT", VenueId::BITGET),
+                ("BINANCE_PREDICTION:112233", VenueId::BINANCE_PREDICTION),
+                ("BINANCE:BTC:USD", VenueId::BINANCE),
+                (":BTCUSDT", VenueId::BINANCE),
+                ("BINANCE:", VenueId::BINANCE),
+                ("", VenueId::BINANCE),
+            ] {
+                // Reference the original owned hash inputs independently of target_shard.
+                let base = BaseSymbol::from(raw);
+                let mut hasher = DefaultHasher::new();
+                if strategy != ShardStrategy::SymbolHash {
+                    venue.hash(&mut hasher);
+                }
+                if strategy != ShardStrategy::VenueRoundRobin {
+                    base.hash(&mut hasher);
+                }
+                for count in [1, 2, 7, 31] {
+                    let owner = hasher.finish() as u32 % count;
+                    for index in 0..count {
+                        let shard = ShardConfig::new(index, count, strategy.clone());
+                        assert_eq!(shard.get_target_shard(&base, &venue), owner);
+                        assert_eq!(shard.should_handle(&base, &venue), index == owner);
+                        assert_eq!(
+                            shard.should_handle_venue_symbol(raw, &venue),
+                            index == owner
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "release microbenchmark for subscription filtering"]
+    fn subscription_filter_latency() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const PASSES: usize = 64;
+        let catalog: Vec<_> = (0..8192)
+            .map(|i| match i % 4 {
+                0 => (format!("S{i}USDT"), VenueId::BINANCE),
+                1 => (format!("BITGET:S{i}USDT"), VenueId::BITGET),
+                2 => (
+                    format!("BINANCE_PREDICTION:{}", 100000 + i),
+                    VenueId::BINANCE_PREDICTION,
+                ),
+                _ => (format!("BINANCE:S{i}:USD"), VenueId::BINANCE),
+            })
+            .collect();
+        for strategy in [
+            ShardStrategy::SymbolHash,
+            ShardStrategy::VenueRoundRobin,
+            ShardStrategy::Hybrid,
+        ] {
+            let shard = ShardConfig::new(0, 7, strategy);
+            let filter = |index| {
+                let mut shard = shard.clone();
+                shard.shard_index = index;
+                black_box(&catalog)
+                    .iter()
+                    .filter(|(raw, venue)| shard.should_handle_venue_symbol(raw, venue))
+                    .count()
+            };
+            let counts: Vec<_> = (0..shard.shard_count).map(filter).collect();
+            assert_eq!(counts.iter().sum::<usize>(), catalog.len());
+            let start = Instant::now();
+            for pass in 0..PASSES {
+                let index = pass as u32 % shard.shard_count;
+                assert_eq!(black_box(filter(index)), counts[index as usize]);
+            }
+            let ns = start.elapsed().as_nanos() as f64 / (PASSES * catalog.len()) as f64;
+            println!(
+                "strategy={:?} ns_per_item={ns:.3} counts={counts:?}",
+                shard.strategy
+            );
+        }
     }
 }
