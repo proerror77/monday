@@ -852,6 +852,11 @@ fn terminal_fill_removes_worker_order_tracking() {
 
 struct ConcurrentMockClient {
     delay_ms: u64,
+    slow_id: Option<String>,
+    release: Option<Arc<tokio::sync::Notify>>,
+    canceled_one: Arc<tokio::sync::Notify>,
+    cancel_started: Arc<tokio::sync::Notify>,
+    hold_cancel: bool,
     ambiguous_place_ids: HashSet<String>,
     ambiguous_cancel_ids: HashSet<String>,
     in_flight: Arc<std::sync::atomic::AtomicUsize>,
@@ -864,6 +869,11 @@ impl ConcurrentMockClient {
     fn new(delay_ms: u64) -> Self {
         Self {
             delay_ms,
+            slow_id: None,
+            release: None,
+            canceled_one: Default::default(),
+            cancel_started: Default::default(),
+            hold_cancel: false,
             ambiguous_place_ids: HashSet::new(),
             ambiguous_cancel_ids: HashSet::new(),
             in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -916,7 +926,17 @@ impl ExecutionClient for ConcurrentMockClient {
     ) -> ports::ExecutionSubmissionAttempt {
         self.record_in_flight_enter();
         let write_start = hft_core::monotonic_micros();
-        tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
+        let delay = if self.slow_id.as_ref() == Some(&envelope.client_order_id) {
+            if let Some(release) = &self.release {
+                release.notified().await;
+                0
+            } else {
+                100
+            }
+        } else {
+            self.delay_ms
+        };
+        tokio::time::sleep(Duration::from_millis(delay)).await;
         let resp_time = hft_core::monotonic_micros();
         self.placed
             .lock()
@@ -950,8 +970,20 @@ impl ExecutionClient for ConcurrentMockClient {
 
     async fn cancel_order_concurrent(&self, order_id: &OrderId) -> HftResult<()> {
         self.record_in_flight_enter();
-        tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
+        self.cancel_started.notify_one();
+        let delay = if self.slow_id.as_ref() == Some(&order_id.0) {
+            if self.hold_cancel {
+                self.release.as_ref().unwrap().notified().await;
+                0
+            } else {
+                100
+            }
+        } else {
+            self.delay_ms
+        };
+        tokio::time::sleep(Duration::from_millis(delay)).await;
         self.canceled.lock().unwrap().push(order_id.clone());
+        self.canceled_one.notify_one();
         self.record_in_flight_exit();
         if self.ambiguous_cancel_ids.contains(&order_id.0) {
             Err(HftError::Network("ambiguous ws cancel timeout".into()))
@@ -1176,4 +1208,261 @@ async fn concurrent_cancel_batch_dispatches_in_parallel_and_preserves_determinis
             OrderId("conc-cancel-3".to_string()),
         ]
     );
+}
+
+#[tokio::test]
+async fn skewed_ws_latency() {
+    for cancel in [false, true] {
+        let mut client = ConcurrentMockClient::new(2);
+        client.slow_id = Some("slow".into());
+        client.ambiguous_cancel_ids.insert("fast".into());
+        let (mut engine, mut queues) = crate::create_execution_queues(Default::default());
+        let notify = Arc::new(tokio::sync::Notify::new());
+        queues.set_engine_notify(notify.clone());
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let mut worker =
+            ExecutionWorker::new(Default::default(), queues, vec![Box::new(client)], rx);
+        worker.venue_to_client.insert(VenueId::MOCK, 0);
+        let now = Instant::now();
+        let dispatch = async {
+            if cancel {
+                let targets = ["slow", "fast"].map(|id| CancelTarget {
+                    order_id: OrderId(id.into()),
+                    symbol: Symbol::new("BTCUSDT"),
+                    venue: Some(VenueId::MOCK),
+                    account_id: None,
+                });
+                let report = worker.dispatch_cancellations(targets.into()).await;
+                assert_eq!(report.submitted, [OrderId("slow".into())]);
+                assert_eq!(report.failures[0].order_id.0, "fast");
+            } else {
+                let mut intents =
+                    vec![pause_readback_intent("slow"), pause_readback_intent("fast")];
+                worker.process_order_intents(&mut intents).await;
+                assert_eq!(worker.tracked_orders.len(), 2);
+            }
+            now.elapsed()
+        };
+        let observe = async {
+            loop {
+                notify.notified().await;
+                let mut events = Vec::new();
+                engine.receive_events_into(&mut events);
+                if events.into_iter().any(|event| matches!(event, ExecutionEvent::OrderNew { order_id, .. } | ExecutionEvent::CancelRejected { order_id, .. } if order_id.0 == "fast")) {
+                    return now.elapsed();
+                }
+            }
+        };
+        let (batch, fast) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(dispatch, observe)
+        })
+        .await
+        .unwrap();
+        eprintln!("cancel={cancel} fast={fast:?} batch={batch:?}");
+        assert!(fast < batch / 2, "fast result waited for slow sibling");
+    }
+}
+
+#[tokio::test]
+async fn emergency_and_ambiguity_cancel_known_then_late_sibling_before_reopening() {
+    for emergency in [true, false] {
+        let release = Arc::new(tokio::sync::Notify::new());
+        let mut client = ConcurrentMockClient::new(1);
+        client.slow_id = Some("late".into());
+        client.release = Some(release.clone());
+        if !emergency {
+            client.ambiguous_place_ids.insert("known".into());
+        }
+        let canceled = client.canceled.clone();
+        let canceled_one = client.canceled_one.clone();
+        let (_engine, mut queues) = crate::create_execution_queues(Default::default());
+        let notify = Arc::new(tokio::sync::Notify::new());
+        queues.set_engine_notify(notify.clone());
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut worker =
+            ExecutionWorker::new(Default::default(), queues, vec![Box::new(client)], rx);
+        worker.venue_to_client.insert(VenueId::MOCK, 0);
+        let mut intents = vec![
+            pause_readback_intent("late"),
+            pause_readback_intent("known"),
+        ];
+        let dispatch = worker.process_order_intents(&mut intents);
+        let (pause, mut pause_result) = oneshot::channel();
+        let stop = async {
+            notify.notified().await;
+            let (reply, mut emergency_result) = oneshot::channel();
+            if emergency {
+                tx.send(ControlCommand::SetIntake {
+                    enabled: false,
+                    reply: pause,
+                })
+                .unwrap();
+                tx.send(ControlCommand::EnterEmergency {
+                    targets: vec![],
+                    reply,
+                })
+                .unwrap();
+            }
+            canceled_one.notified().await;
+            assert_eq!(*canceled.lock().unwrap(), [OrderId("known".into())]);
+            if emergency {
+                assert!(matches!(
+                    pause_result.try_recv(),
+                    Err(oneshot::error::TryRecvError::Empty)
+                ));
+                assert!(matches!(
+                    emergency_result.try_recv(),
+                    Err(oneshot::error::TryRecvError::Empty)
+                ));
+            }
+            release.notify_one();
+            if emergency {
+                let report = emergency_result.await.unwrap();
+                assert!(report.is_complete());
+                assert_eq!(report.requested, 2);
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(dispatch, stop)
+        })
+        .await
+        .unwrap();
+        if emergency {
+            let command = worker.next_control().expect("pause preserved");
+            worker.handle_control_command(command).await;
+            pause_result.await.unwrap().unwrap();
+        }
+        assert_eq!(
+            *canceled.lock().unwrap(),
+            [OrderId("known".into()), OrderId("late".into())]
+        );
+        assert!(worker.emergency_latched);
+        assert!(!worker.accepting_intents);
+    }
+}
+
+#[tokio::test]
+async fn private_fill_waits_for_binding_but_not_the_slow_sibling() {
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mut client = ConcurrentMockClient::new(10);
+    client.slow_id = Some("late".into());
+    client.release = Some(release.clone());
+    let (mut engine, mut queues) = crate::create_execution_queues(Default::default());
+    let notify = Arc::new(tokio::sync::Notify::new());
+    queues.set_engine_notify(notify.clone());
+    let (_tx, rx) = mpsc::unbounded_channel();
+    let mut worker = ExecutionWorker::new(Default::default(), queues, vec![Box::new(client)], rx);
+    worker.venue_to_client.insert(VenueId::MOCK, 0);
+    let mut intents = vec![
+        pause_readback_intent("late"),
+        pause_readback_intent("early"),
+    ];
+    let quantity = intents[1].intent.quantity;
+    worker
+        .execution_streams
+        .push(Box::pin(futures::stream::once(async move {
+            tokio::task::yield_now().await;
+            IndexedExecutionStreamItem::Event {
+                client_idx: 0,
+                result: Ok(ExecutionEvent::Fill {
+                    order_id: OrderId("early".into()),
+                    price: Price(rust_decimal::Decimal::from(60)),
+                    quantity,
+                    timestamp: now_micros(),
+                    fill_id: "fill-early".into(),
+                }),
+            }
+        })));
+    let dispatch = worker.process_order_intents(&mut intents);
+    let observe = async {
+        let mut events = Vec::new();
+        while events.len() < 2 {
+            notify.notified().await;
+            engine.receive_events_into(&mut events);
+        }
+        assert!(
+            matches!(&events[0], ExecutionEvent::OrderNew {order_id,..} if order_id.0=="early")
+        );
+        assert!(matches!(&events[1], ExecutionEvent::Fill {order_id,..} if order_id.0=="early"));
+        release.notify_one();
+    };
+    tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(dispatch, observe)
+    })
+    .await
+    .unwrap();
+    assert_eq!(worker.tracked_orders.len(), 1);
+    assert!(worker.tracked_orders.contains_key(&OrderId("late".into())));
+}
+
+#[tokio::test]
+async fn emergency_reports_a_failed_cancel_already_in_flight() {
+    for ack_timeout in [false, true] {
+        let mut client = ConcurrentMockClient::new(1);
+        let release = Arc::new(tokio::sync::Notify::new());
+        let cancel_started = client.cancel_started.clone();
+        let canceled = client.canceled.clone();
+        let canceled_one = client.canceled_one.clone();
+        client.slow_id = Some("pending".into());
+        client.release = Some(release.clone());
+        client.hold_cancel = true;
+        client.ambiguous_cancel_ids.insert("pending".into());
+        let (_engine, queues) = crate::create_execution_queues(Default::default());
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut worker =
+            ExecutionWorker::new(Default::default(), queues, vec![Box::new(client)], rx);
+        worker.config.batch_size = 1;
+        let target = CancelTarget {
+            order_id: OrderId("pending".into()),
+            symbol: Symbol::new("BTCUSDT"),
+            venue: Some(VenueId::MOCK),
+            account_id: None,
+        };
+        worker.pending_acks.insert(
+            target.order_id.clone(),
+            PendingAck {
+                symbol: target.symbol.clone(),
+                submitted_at: Instant::now() - Duration::from_secs(5),
+                cancel_sent: false,
+            },
+        );
+        let original_target = target.clone();
+        let dispatch = async {
+            if ack_timeout {
+                assert_eq!(worker.check_ack_timeouts().await, 1);
+            } else {
+                let report = worker.dispatch_cancellations(vec![original_target]).await;
+                assert!(!report.is_complete());
+            }
+        };
+        let stop = async {
+            cancel_started.notified().await;
+            let (reply, response) = oneshot::channel();
+            let urgent = CancelTarget {
+                order_id: OrderId("urgent".into()),
+                ..target.clone()
+            };
+            tx.send(ControlCommand::EnterEmergency {
+                targets: vec![target, urgent],
+                reply,
+            })
+            .unwrap();
+            canceled_one.notified().await;
+            assert_eq!(*canceled.lock().unwrap(), [OrderId("urgent".into())]);
+            release.notify_one();
+            let report = response.await.unwrap();
+            assert!(!report.is_complete());
+            assert_eq!(report.requested, 2);
+            assert_eq!(report.failures[0].order_id.0, "pending");
+            assert!(report.failures[0].outcome_unknown);
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(dispatch, stop)
+        })
+        .await
+        .unwrap();
+        assert_eq!(canceled.lock().unwrap().len(), 2);
+        assert!(worker.emergency_latched);
+        assert!(!worker.pending_acks[&OrderId("pending".into())].cancel_sent);
+    }
 }

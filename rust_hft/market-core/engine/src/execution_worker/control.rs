@@ -9,48 +9,14 @@ use tokio::sync::oneshot;
 use tokio::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
-struct PendingCancelDispatch {
-    target: CancelTarget,
-    client_idx: usize,
-    client_order_id: Option<String>,
+pub(super) struct PendingCancelDispatch {
+    pub(super) target: CancelTarget,
+    pub(super) client_idx: usize,
+    pub(super) client_order_id: Option<String>,
 }
 
 impl ExecutionWorker {
-    async fn record_ack_timeout_cancel_outcome(
-        &mut self,
-        order_id: &OrderId,
-        symbol: &Symbol,
-        outcome: HftResult<()>,
-    ) {
-        if let Err(e) = outcome {
-            self.in_flight_cancels.remove(order_id);
-            tracing::warn!("Ack timeout cancel failed: {} - {}", order_id.0, e);
-            let kind = classify_cancel_reject(&e);
-            let client_order_id = self.order_to_client_order_id.get(order_id).cloned();
-            self.queues
-                .send_event_reliable(ExecutionEvent::CancelRejected {
-                    order_id: order_id.clone(),
-                    client_order_id,
-                    reason: e.to_string(),
-                    kind,
-                    timestamp: now_micros(),
-                })
-                .await;
-            self.stats.events_sent += 1;
-            if let Some(pending) = self.pending_acks.get_mut(order_id) {
-                pending.submitted_at = Instant::now();
-                pending.cancel_sent = false;
-            }
-        } else {
-            tracing::info!(
-                "Ack timeout: cancel sent for {} ({})",
-                order_id.0,
-                symbol.as_str()
-            );
-        }
-    }
-
-    async fn record_cancel_dispatch_outcome(
+    pub(super) async fn record_cancel_dispatch_outcome(
         &mut self,
         pending: PendingCancelDispatch,
         outcome: HftResult<()>,
@@ -110,49 +76,32 @@ impl ExecutionWorker {
         if !timed_out.is_empty() {
             self.accepting_intents = false;
             self.emergency_latched = true;
-        }
-
-        let mut concurrent_batch: Vec<(OrderId, Symbol, usize)> = Vec::new();
-        let mut serial_batch: Vec<(OrderId, Symbol, usize)> = Vec::new();
-        for (order_id, symbol) in &timed_out {
-            if !self.in_flight_cancels.insert(order_id.clone()) {
-                continue;
+            let mut batch = super::dispatch::CancelBatch::default();
+            for (order_id, symbol) in &timed_out {
+                let client_idx = self
+                    .order_to_client
+                    .get(order_id)
+                    .copied()
+                    .unwrap_or_else(|| self.select_client_by_symbol(symbol));
+                if self.execution_clients.get(client_idx).is_none()
+                    || !self.in_flight_cancels.insert(order_id.clone())
+                {
+                    continue;
+                }
+                let pending = PendingCancelDispatch {
+                    target: CancelTarget {
+                        order_id: order_id.clone(),
+                        symbol: symbol.clone(),
+                        venue: None,
+                        account_id: None,
+                    },
+                    client_idx,
+                    client_order_id: self.order_to_client_order_id.get(order_id).cloned(),
+                };
+                batch.reserve(order_id);
+                batch.push(self, pending, true);
             }
-            let client_idx = match self.order_to_client.get(order_id).copied() {
-                Some(i) => i,
-                None => self.select_client_by_symbol(symbol),
-            };
-            let Some(client) = self.execution_clients.get(client_idx) else {
-                self.in_flight_cancels.remove(order_id);
-                continue;
-            };
-            if client.supports_concurrent_dispatch() {
-                concurrent_batch.push((order_id.clone(), symbol.clone(), client_idx));
-            } else {
-                serial_batch.push((order_id.clone(), symbol.clone(), client_idx));
-            }
-        }
-
-        if concurrent_batch.len() >= 2 {
-            let clients = &self.execution_clients;
-            let outcomes = futures::future::join_all(concurrent_batch.iter().map(
-                |(order_id, _, client_idx)| clients[*client_idx].cancel_order_concurrent(order_id),
-            ))
-            .await;
-            for ((order_id, symbol, _), outcome) in concurrent_batch.into_iter().zip(outcomes) {
-                self.record_ack_timeout_cancel_outcome(&order_id, &symbol, outcome)
-                    .await;
-            }
-        } else {
-            serial_batch.extend(concurrent_batch);
-        }
-
-        for (order_id, symbol, client_idx) in serial_batch {
-            let outcome = self.execution_clients[client_idx]
-                .cancel_order(&order_id)
-                .await;
-            self.record_ack_timeout_cancel_outcome(&order_id, &symbol, outcome)
-                .await;
+            self.drive_dispatch(&mut Vec::new(), batch).await;
         }
         timed_out.len()
     }
@@ -223,7 +172,11 @@ impl ExecutionWorker {
                     self.validate_replacement(&order_id, &symbol, new_quantity, new_price);
                 let result = match replacement {
                     Ok(client_idx) => {
-                        let Some(client) = self.execution_clients.get_mut(client_idx) else {
+                        let Some(client) = self
+                            .execution_clients
+                            .get_mut(client_idx)
+                            .and_then(std::sync::Arc::get_mut)
+                        else {
                             let _ = reply
                                 .send(Err(format!("no execution client for order {}", order_id.0)));
                             return;
@@ -399,24 +352,22 @@ impl ExecutionWorker {
         &mut self,
         targets: Vec<CancelTarget>,
     ) -> CancelDispatchReport {
-        let mut seen_batch = HashSet::with_capacity(targets.len());
-        let filtered: Vec<CancelTarget> = targets
-            .into_iter()
-            .filter(|target| {
-                !self.in_flight_cancels.contains(&target.order_id)
-                    && seen_batch.insert(target.order_id.clone())
-            })
-            .collect();
-        let mut report = CancelDispatchReport {
-            requested: filtered.len(),
-            ..Default::default()
-        };
-        info!("控制指令: 取消 {} 個訂單", report.requested);
+        let mut batch = super::dispatch::CancelBatch::default();
+        self.prepare_cancels(targets, &mut batch).await;
+        self.drive_dispatch(&mut Vec::new(), batch).await
+    }
 
-        let mut concurrent_batch: Vec<PendingCancelDispatch> = Vec::new();
-        let mut serial_batch: Vec<PendingCancelDispatch> = Vec::new();
-
-        for target in filtered {
+    pub(super) async fn prepare_cancels(
+        &mut self,
+        targets: Vec<CancelTarget>,
+        batch: &mut super::dispatch::CancelBatch,
+    ) {
+        for target in targets {
+            if self.in_flight_cancels.contains(&target.order_id) || !batch.reserve(&target.order_id)
+            {
+                continue;
+            }
+            let report = &mut batch.report;
             let client_order_id = self.order_to_client_order_id.get(&target.order_id).cloned();
             let client_idx = match self.select_client_for_cancel(&target) {
                 Ok(client_idx) => client_idx,
@@ -439,7 +390,7 @@ impl ExecutionWorker {
                     continue;
                 }
             };
-            let Some(client) = self.execution_clients.get(client_idx) else {
+            let Some(_) = self.execution_clients.get(client_idx) else {
                 let reason = format!("execution client index {client_idx} is unavailable");
                 self.queues
                     .send_event_reliable(ExecutionEvent::CancelRejected {
@@ -465,36 +416,8 @@ impl ExecutionWorker {
                 client_idx,
                 client_order_id,
             };
-            if client.supports_concurrent_dispatch() {
-                concurrent_batch.push(pending);
-            } else {
-                serial_batch.push(pending);
-            }
+            batch.push(self, pending, false);
         }
-
-        if concurrent_batch.len() >= 2 {
-            let clients = &self.execution_clients;
-            let outcomes = futures::future::join_all(concurrent_batch.iter().map(|pending| {
-                clients[pending.client_idx].cancel_order_concurrent(&pending.target.order_id)
-            }))
-            .await;
-            for (pending, outcome) in concurrent_batch.into_iter().zip(outcomes) {
-                self.record_cancel_dispatch_outcome(pending, outcome, &mut report)
-                    .await;
-            }
-        } else {
-            serial_batch.extend(concurrent_batch);
-        }
-
-        for pending in serial_batch {
-            let outcome = self.execution_clients[pending.client_idx]
-                .cancel_order(&pending.target.order_id)
-                .await;
-            self.record_cancel_dispatch_outcome(pending, outcome, &mut report)
-                .await;
-        }
-
-        report
     }
 
     pub(super) fn select_client_for_cancel(&self, target: &CancelTarget) -> Result<usize, String> {

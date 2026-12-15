@@ -16,7 +16,11 @@ impl ExecutionWorker {
         }
 
         for (idx, client) in self.execution_clients.iter_mut().enumerate() {
-            match client.connect().await {
+            match std::sync::Arc::get_mut(client)
+                .expect("startup owns clients")
+                .connect()
+                .await
+            {
                 Ok(()) => {
                     info!("执行客户端 {} 连接成功", idx);
                 }
@@ -65,7 +69,7 @@ impl ExecutionWorker {
     /// reconciliation latch arriving during the previous HTTP await closes the remaining batch.
     pub(super) async fn drain_private_events_before_submission(&mut self) {
         loop {
-            while let Ok(command) = self.control_rx.try_recv() {
+            while let Some(command) = self.next_control() {
                 self.handle_control_command(command).await;
             }
             let received = self.poll_execution_events().await;
@@ -131,59 +135,20 @@ impl ExecutionWorker {
         let mut events_count = 0;
         let batch_limit = self.execution_event_batch_limit();
         while events_count < batch_limit {
-            match self.execution_streams.next().now_or_never() {
-                Some(Some(IndexedExecutionStreamItem::Event {
-                    client_idx,
-                    result: Ok(event),
-                })) => {
-                    let (captured, timing) = self.capture_private_timing(client_idx, &event);
-                    if captured {
-                        if let Some(timing) = timing {
-                            self.queues.send_event_reliable(timing).await;
-                            self.stats.events_sent += 1;
-                        }
-                        events_count += 1;
-                        continue;
-                    }
-                    if !self.private_order_event_matches_client(client_idx, &event) {
-                        events_count += 1;
-                        continue;
-                    }
-                    let requires_reconciliation =
-                        self.event_requires_reconciliation(client_idx, &event);
-                    self.update_connection_tracking(client_idx, &event);
-                    self.update_execution_tracking(&event);
-                    // Do not poll the adapter stream again until the downstream SPSC has accepted
-                    // this event. For replayable adapter batches, that next poll is the delivery
-                    // acknowledgement; cancellation during backpressure therefore replays rather
-                    // than losing the in-flight event.
-                    self.queues.send_event_reliable(event).await;
-                    self.stats.events_sent += 1;
-                    events_count += 1;
-                    if requires_reconciliation {
-                        self.attempt_stream_recovery().await;
-                    }
-                }
-                Some(Some(IndexedExecutionStreamItem::Event {
-                    client_idx,
-                    result: Err(e),
-                })) => {
-                    warn!("执行回报流错误: {}", e);
-                    self.latch_on_execution_stream_failure(client_idx).await;
-                    break;
-                }
-                Some(Some(IndexedExecutionStreamItem::Completed { client_idx })) => {
-                    self.handle_execution_stream_completion(client_idx).await;
-                    break;
-                }
-                Some(None) => {
-                    // Every production stream emits an explicit per-client Completed item before
-                    // SelectAll removes it. Reaching aggregate exhaustion therefore needs no
-                    // additional state transition.
-                    break;
-                }
-                None => break,
+            let Some(Some(item)) = self.execution_streams.next().now_or_never() else {
+                break;
+            };
+            let event = matches!(
+                &item,
+                IndexedExecutionStreamItem::Event { result: Ok(_), .. }
+            );
+            // Poll again only after downstream SPSC acceptance. The next adapter poll can
+            // acknowledge a replayable batch.
+            self.handle_execution_stream_item(Some(item)).await;
+            if !event {
+                break;
             }
+            events_count += 1;
         }
         events_count
     }
@@ -192,6 +157,17 @@ impl ExecutionWorker {
         &mut self,
         item: Option<IndexedExecutionStreamItem>,
     ) {
+        if self.apply_stream_item(item).await {
+            self.attempt_stream_recovery().await;
+        }
+    }
+
+    /// Dispatch can apply private events immediately, but must defer recovery I/O until
+    /// every in-flight placement has a definitive or explicitly unknown outcome.
+    pub(super) async fn apply_stream_item(
+        &mut self,
+        item: Option<IndexedExecutionStreamItem>,
+    ) -> bool {
         match item {
             Some(IndexedExecutionStreamItem::Event {
                 client_idx,
@@ -203,10 +179,10 @@ impl ExecutionWorker {
                         self.queues.send_event_reliable(timing).await;
                         self.stats.events_sent += 1;
                     }
-                    return;
+                    return false;
                 }
                 if !self.private_order_event_matches_client(client_idx, &event) {
-                    return;
+                    return false;
                 }
                 let requires_reconciliation =
                     self.event_requires_reconciliation(client_idx, &event);
@@ -214,9 +190,7 @@ impl ExecutionWorker {
                 self.update_execution_tracking(&event);
                 self.queues.send_event_reliable(event).await;
                 self.stats.events_sent += 1;
-                if requires_reconciliation {
-                    self.attempt_stream_recovery().await;
-                }
+                return requires_reconciliation;
             }
             Some(IndexedExecutionStreamItem::Event {
                 client_idx,
@@ -230,6 +204,7 @@ impl ExecutionWorker {
             }
             None => {}
         }
+        false
     }
 
     pub(super) async fn handle_execution_stream_completion(&mut self, client_idx: usize) {
@@ -375,12 +350,8 @@ impl ExecutionWorker {
         }
     }
 
-    pub(super) fn private_order_event_matches_client(
-        &mut self,
-        client_idx: usize,
-        event: &ExecutionEvent,
-    ) -> bool {
-        let order_id = match event {
+    pub(super) fn private_order_id(event: &ExecutionEvent) -> Option<&hft_core::OrderId> {
+        match event {
             ExecutionEvent::OrderAck { order_id, .. }
             | ExecutionEvent::Fill { order_id, .. }
             | ExecutionEvent::FeeCharged { order_id, .. }
@@ -390,8 +361,18 @@ impl ExecutionWorker {
             | ExecutionEvent::CancelRejected { order_id, .. }
             | ExecutionEvent::OrderModified { order_id, .. }
             | ExecutionEvent::PrivateOrderTiming { order_id, .. }
-            | ExecutionEvent::OrderLifecycleTiming { order_id, .. } => order_id,
-            _ => return true,
+            | ExecutionEvent::OrderLifecycleTiming { order_id, .. } => Some(order_id),
+            _ => None,
+        }
+    }
+
+    pub(super) fn private_order_event_matches_client(
+        &mut self,
+        client_idx: usize,
+        event: &ExecutionEvent,
+    ) -> bool {
+        let Some(order_id) = Self::private_order_id(event) else {
+            return true;
         };
         let Some(expected_client_idx) = self.order_to_client.get(order_id).copied() else {
             return true;

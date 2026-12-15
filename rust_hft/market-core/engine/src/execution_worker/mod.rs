@@ -28,6 +28,7 @@ use tracing::{debug, info};
 mod admission;
 mod builder;
 mod control;
+mod dispatch;
 mod reconcile;
 mod streams;
 mod submission;
@@ -112,7 +113,8 @@ pub struct ExecutionWorkerStats {
 pub struct ExecutionWorker {
     config: ExecutionWorkerConfig,
     queues: WorkerQueues,
-    execution_clients: Vec<Box<dyn ExecutionClient>>,
+    execution_clients: Vec<Arc<dyn ExecutionClient>>,
+    deferred_controls: std::collections::VecDeque<ControlCommand>,
     execution_streams: SelectAll<IndexedExecutionStream>,
     stats: ExecutionWorkerStats,
     /// 订单 ID 到客户端索引的映射
@@ -195,7 +197,8 @@ impl ExecutionWorker {
         Self {
             config,
             queues,
-            execution_clients,
+            execution_clients: execution_clients.into_iter().map(Arc::from).collect(),
+            deferred_controls: Default::default(),
             execution_streams: SelectAll::new(),
             stats: ExecutionWorkerStats::default(),
             order_to_client: FxHashMap::default(),
@@ -250,7 +253,8 @@ impl ExecutionWorker {
         Self {
             config,
             queues,
-            execution_clients,
+            execution_clients: execution_clients.into_iter().map(Arc::from).collect(),
+            deferred_controls: Default::default(),
             execution_streams: SelectAll::new(),
             stats: ExecutionWorkerStats::default(),
             order_to_client: FxHashMap::default(),
@@ -305,6 +309,18 @@ impl ExecutionWorker {
         self
     }
 
+    fn next_control(&mut self) -> Option<ControlCommand> {
+        self.deferred_controls
+            .pop_front()
+            .or_else(|| self.control_rx.try_recv().ok())
+    }
+
+    // Only scoped, fully drained dispatch futures share clients. Exclusive adapters never
+    // enter those futures, and modify/connect are only called outside the dispatch pump.
+    fn exclusive_client(&mut self, index: usize) -> &mut dyn ExecutionClient {
+        Arc::get_mut(&mut self.execution_clients[index]).expect("network dispatch already drained")
+    }
+
     /// 启动 Worker 主循环
     pub async fn run(mut self) -> Result<(), HftError> {
         info!("启动执行 Worker: {}", self.config.name);
@@ -322,7 +338,7 @@ impl ExecutionWorker {
             let mut had_activity = false;
 
             // 0. 非阻塞處理控制指令
-            while let Ok(cmd) = self.control_rx.try_recv() {
+            while let Some(cmd) = self.next_control() {
                 self.handle_control_command(cmd).await;
                 had_activity = true;
             }
