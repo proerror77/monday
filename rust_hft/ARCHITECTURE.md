@@ -2,46 +2,56 @@
 
 ## Trust Domains
 
+[ADR-0007](../docs/architecture/ADR-0007-trading-ownership.md) defines who may
+change each state and how to verify the Strategy B migration. Governance runs
+outside the trading loop.
+
 ```mermaid
 flowchart TB
-    subgraph Research["External research & Ontology V2 (ADR-0005 / ADR-0006)"]
-        FD["proerror77/monday-foundry-solution"]
-        PY["Python research & training workflows"]
-        FS["hft-foundry-seam (leaf CLI: export / executor / bundle-sign)"]
-        FD --> FS
-        PY --> FS
+    subgraph Foundry["MDN Foundry / MondayV2"]
+        REG["Research plans and model registry"]
+        GOV["Validation, allocation, approval and desired state"]
+        OBS["Observed state and receipts"]
+        REG --> GOV
     end
+    PY["Python research and training"]
+    REG -->|"approved scope via research controller"| PY
+    PY -->|"frozen candidate and evidence"| REG
 
-    subgraph Governance["Promotion and deployment authority"]
-        SB["Content-addressed monday.runtime_bundle.v1"]
-        DE["Signed DeploymentEnvelope"]
-        SB --> DE
+    subgraph Host["Monday host / cold path"]
+        SIGN["Authorized offline signer"]
+        EXEC["monday-executor"]
+        EVID["Independent host readback and durable receipts"]
     end
+    GOV -->|"executor pulls intent and checks evidence"| EXEC
+    EXEC -->|"allowlisted host operation"| RV
+    SIGN -->|"signed envelope binding the bundle hash"| RV
 
-    subgraph Runtime["Deterministic Rust runtime (rust_hft/Cargo.toml)"]
-        RV["hft-live verifier"]
-        MD["Market data"]
-        ST["Strategy"]
-        RK["Risk / OMS / reconciliation"]
-        EX["Execution adapters"]
+    subgraph Runtime["Rust runtime"]
+        RV["hft-live admission"]
+        MD["Market data and books"]
+        ST["Features, frozen inference and strategy"]
+        RK["Hard risk, OMS and AccountLedger"]
+        EX["Mode-specific execution"]
         RV --> MD --> ST --> RK --> EX
+        EX -->|"execution events"| RK
     end
-
-    FS --> SB
-    DE --> RV
-    Runtime -->|"append-only signed attribution"| Governance
+    RV -.->|"activation attribution"| EVID
+    EX -.->|"asynchronous observations"| EVID
+    EVID -->|"cold feedback"| OBS
 ```
 
-| Domain | Owns | Must not own |
+| Domain | Owns | Must exclude |
 | --- | --- | --- |
-| External Research & Foundry Seam | Ontology V2 lineage, Python/PyTorch training, manifest export, and bundle signing (`hft-foundry-seam`) | Live engine, credentials, orders, runtime resume, hard risk increases |
-| Governance | Signed `monday.runtime_bundle.v1`, deployment envelopes, approval binding, and attribution schemas (`governance-contracts`) | Market connectivity or direct execution |
-| Live Acquisition | Venue market-data streaming, account/reference archival, and Polymarket tape recording (`tools/collector`) | Order-loop engine, execution adapters, Parquet, ClickHouse, or DuckDB |
-| Runtime | Trusted keys, policy caps, nonce/audit state, account truth, risk, OMS, cancel, reconciliation, execution (`apps/live`, `market-core`, `risk-control`, `execution-gateway`) | Foundry seam, research crates, ClickHouse, Redis, DuckDB, or unverified artifacts |
+| MDN Foundry | MondayV2 objects, permissions, lifecycle decisions, registry and observed projections | Signing keys, venue commands, runtime overrides |
+| Python research | Exploration, training, evaluation and candidate export | Self-promotion, trading credentials, execution adapters |
+| Monday host | Offline signing, intent verification, bounded commands, independent readback and receipt delivery | Direct order submission through the Foundry seam |
+| Live acquisition | Market streams, account and reference archives, Polymarket tapes (`tools/collector`) | Order-loop engine, execution adapters, Parquet, ClickHouse, DuckDB |
+| Rust runtime | Trusted policy, nonce and audit state, trading decisions, risk, execution and reconciliation | Synchronous Foundry or Python calls, research crates, databases, unverified artifacts |
 
 ## Workspace & Packages
 
-All 38 surviving Rust crates live in one unified Cargo workspace (`rust_hft/Cargo.toml`,
+The Rust crates live in one unified Cargo workspace (`rust_hft/Cargo.toml`,
 registered as `core` in `rust_hft/workspaces.json`), sharing one `rust_hft/Cargo.lock`,
 Rust 1.98.1, resolver 2, unified `[workspace.lints]`, and `rust_hft/clippy.toml`.
 
@@ -49,8 +59,8 @@ Rust 1.98.1, resolver 2, unified `[workspace.lints]`, and `rust_hft/clippy.toml`
 - `shared/*` (`config`, `instrument`, `fs-safety`, `model-runtime`, `polymarket-tape`): configuration, instrument metadata, zero-network atomic filesystem helpers, pure deterministic model inference, and Polymarket tape contracts.
 - `governance-contracts`: signed deployment envelopes, `monday.runtime_bundle.v1`, and signed runtime attribution contracts.
 - `data-pipelines/*` (`adapters-common`, `adapters/*`): venue market-data helpers and concrete adapters for Binance, Binance Prediction, Bitget, Bybit, Polymarket, and Mock.
-- `strategy-framework/strategies/*` (`formula`, `probability_reversal`): deterministic Formula, `FrozenModel`, and `ProbabilityReversal` strategies.
-- `risk-control/*` (`oms-core`, `portfolio-core`, `risk`): risk checks, OMS, portfolio accounting, and reconciliation policy.
+- `strategy-framework/strategies/*` (`formula`, `gbdt_wick`, `probability_reversal`) own strategy decisions. Strategy B uses the `gbdt_wick` core.
+- `risk-control/*` (`account-ledger`, `oms-core`, `portfolio-core`, `risk`) owns risk checks, OMS, portfolio accounting and reconciliation policy.
 - `execution-gateway/*` (`execution`, `adapters/*`): venue execution interfaces and concrete adapters for Binance, Binance Prediction, Bitget, Bybit, and Polymarket.
 - `infra-services/core/*` (`grpc-server`, `secrets`): operator gRPC server and tracked-secrets contract tests (lock-free loopback telemetry lives in `hft-engine` and `hft-live`).
 - `apps/live`: signed runtime entrypoint (`hft-live`); deterministic offline replay runs through production `Engine` + `SimulatedExecutionClient`.
@@ -67,8 +77,8 @@ plane, `market-core/binance-depth`, `tools/binance-md`,
 
 ## Frozen Supervised Inference
 
-`shared/model-runtime` owns pure deterministic inference arithmetic (Ridge, CART,
-and portable Burnpack MLP) with zero network, async, or research-manifest
+`shared/model-runtime` owns pure deterministic inference arithmetic (LightGBM,
+Ridge, CART and portable Burnpack MLP) with zero network, async, or research-manifest
 dependencies. `research-core/factor-dsl` binds ordered factor ASTs, orientation,
 observation clock, instrument, and costs. Unsupported runtime features and
 invalid parameters fail closed during validation.
@@ -123,4 +133,4 @@ workspace-graph change. They mechanically enforce:
 - `hft-foundry-seam` has zero workspace reverse dependencies and excludes the live engine and execution adapters.
 - `hft-collector` excludes Parquet, ClickHouse, DuckDB, `hft-live`, and execution adapters.
 - Wall-clock methods (`SystemTime::now`, `Utc::now`, `Local::now`) are denied by `rust_hft/clippy.toml` outside explicit boundary `#[expect]` sites.
-- Zero `#[allow(clippy::too_many_arguments)]` across all 38 crates.
+- Zero `#[allow(clippy::too_many_arguments)]` across the workspace.
