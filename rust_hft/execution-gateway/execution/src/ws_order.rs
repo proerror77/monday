@@ -9,15 +9,18 @@
 use async_trait::async_trait;
 use futures::{SinkExt, StreamExt};
 use hft_core::{HftError, HftResult};
+use rustc_hash::FxHashMap;
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::fmt;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
-use tokio_tungstenite::{tungstenite::Message, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{
+    tungstenite::{Message, Utf8Bytes},
+    MaybeTlsStream, WebSocketStream,
+};
 
 pub type WsOrderSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
@@ -32,11 +35,11 @@ pub struct WsOrderAttempt {
 
 /// Raw JSON text outcome and monotonic timing boundaries of one WS order attempt.
 ///
-/// Allows venue adapters to deserialize typed borrowed structs directly from the wire payload
-/// without constructing an intermediate `serde_json::Value` DOM tree.
+/// Uses `Utf8Bytes` (backed by `bytes::Bytes`) so responses move from the WS reader to the
+/// venue parser with zero heap copy and no intermediate `serde_json::Value` DOM tree.
 #[derive(Debug)]
 pub struct WsOrderRawAttempt {
-    pub outcome: HftResult<String>,
+    pub outcome: HftResult<Utf8Bytes>,
     pub write_started_mono_us: Option<u64>,
     pub write_returned_mono_us: Option<u64>,
     pub decoded_response_mono_us: Option<u64>,
@@ -115,7 +118,7 @@ impl ReplySink {
 
     fn send_raw_response(
         self,
-        raw_text: String,
+        raw_text: Utf8Bytes,
         write_started_mono_us: u64,
         write_returned_mono_us: u64,
         decoded_response_mono_us: u64,
@@ -188,23 +191,40 @@ impl WsOrderTransport {
         self.submit_raw(id, payload.to_string()).await
     }
 
+    async fn enqueue_command(&self, command: Command, deadline: Instant) -> HftResult<()> {
+        let venue = self.venue_label;
+        match self.tx.try_send(command) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(command)) => {
+                tokio::time::timeout_at(deadline, self.tx.send(command))
+                    .await
+                    .map_err(|_| {
+                        HftError::Timeout(format!("{venue} WS order expired before queueing"))
+                    })?
+                    .map_err(|_| HftError::Network(format!("{venue} WS order channel stopped")))?;
+                Ok(())
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(HftError::Network(format!(
+                "{venue} WS order channel stopped"
+            ))),
+        }
+    }
+
     /// Submits a pre-serialized JSON request frame and returns a parsed `serde_json::Value`.
     pub async fn submit_raw(&self, id: String, raw_payload: String) -> HftResult<WsOrderAttempt> {
         let (reply, response) = oneshot::channel();
         let deadline = Instant::now() + self.timeout;
         let venue = self.venue_label;
-        tokio::time::timeout_at(
-            deadline,
-            self.tx.send(Command {
+        self.enqueue_command(
+            Command {
                 id,
                 raw_payload,
                 deadline,
                 reply: ReplySink::Json(reply),
-            }),
+            },
+            deadline,
         )
-        .await
-        .map_err(|_| HftError::Timeout(format!("{venue} WS order expired before queueing")))?
-        .map_err(|_| HftError::Network(format!("{venue} WS order channel stopped")))?;
+        .await?;
         tokio::time::timeout_at(deadline + Duration::from_secs(1), response)
             .await
             .map_err(|_| HftError::Timeout(format!("{venue} WS order response timed out")))?
@@ -221,18 +241,16 @@ impl WsOrderTransport {
         let (reply, response) = oneshot::channel();
         let deadline = Instant::now() + self.timeout;
         let venue = self.venue_label;
-        tokio::time::timeout_at(
-            deadline,
-            self.tx.send(Command {
+        self.enqueue_command(
+            Command {
                 id,
                 raw_payload,
                 deadline,
                 reply: ReplySink::Raw(reply),
-            }),
+            },
+            deadline,
         )
-        .await
-        .map_err(|_| HftError::Timeout(format!("{venue} WS order expired before queueing")))?
-        .map_err(|_| HftError::Network(format!("{venue} WS order channel stopped")))?;
+        .await?;
         tokio::time::timeout_at(deadline + Duration::from_secs(1), response)
             .await
             .map_err(|_| HftError::Timeout(format!("{venue} WS order response timed out")))?
@@ -377,7 +395,7 @@ async fn connect_socket<H: WsOrderHandshake>(
 }
 
 fn fail_all_in_flight(
-    in_flight: &mut HashMap<String, InFlightRequest>,
+    in_flight: &mut FxHashMap<String, InFlightRequest>,
     make_error: impl Fn() -> HftError,
 ) {
     for (_, pending) in in_flight.drain() {
@@ -389,15 +407,12 @@ fn fail_all_in_flight(
     }
 }
 
-async fn next_in_flight_deadline(in_flight: &HashMap<String, InFlightRequest>) {
-    match in_flight.values().map(|req| req.deadline).min() {
-        Some(earliest) => tokio::time::sleep_until(earliest).await,
-        None => std::future::pending().await,
-    }
+fn earliest_in_flight_deadline(in_flight: &FxHashMap<String, InFlightRequest>) -> Option<Instant> {
+    in_flight.values().map(|req| req.deadline).min()
 }
 
 fn expire_due_in_flight(
-    in_flight: &mut HashMap<String, InFlightRequest>,
+    in_flight: &mut FxHashMap<String, InFlightRequest>,
     venue: &'static str,
 ) -> usize {
     let now = Instant::now();
@@ -430,11 +445,25 @@ struct FedCommand {
     reply: ReplySink,
 }
 
+struct BurstScratch {
+    batch: Vec<Command>,
+    fed: Vec<FedCommand>,
+}
+
+impl BurstScratch {
+    fn new() -> Self {
+        Self {
+            batch: Vec::with_capacity(MAX_COALESCED_WRITES),
+            fed: Vec::with_capacity(MAX_COALESCED_WRITES),
+        }
+    }
+}
+
 fn validate_command_pre_send(
     command: Command,
     now: Instant,
     venue: &'static str,
-    in_flight: &HashMap<String, InFlightRequest>,
+    in_flight: &FxHashMap<String, InFlightRequest>,
     batch: &[Command],
 ) -> Option<Command> {
     if command.deadline <= now {
@@ -459,10 +488,11 @@ async fn send_command_burst(
     ws: &mut WsOrderSocket,
     first: Command,
     rx: &mut mpsc::Receiver<Command>,
-    in_flight: &mut HashMap<String, InFlightRequest>,
+    in_flight: &mut FxHashMap<String, InFlightRequest>,
+    scratch: &mut BurstScratch,
     venue: &'static str,
 ) -> Option<Box<dyn Fn() -> HftError + Send>> {
-    // Fast single-command path: no Vec allocation when no burst is queued.
+    // Fast single-command path: no burst staging when no second command is queued.
     let second = rx.try_recv().ok();
     let now = Instant::now();
     let Some(second) = second else {
@@ -498,19 +528,22 @@ async fn send_command_burst(
         };
     };
 
-    // Opportunistic zero-wait coalescing: drain immediately-ready commands and flush once.
-    let mut batch: Vec<Command> = Vec::with_capacity(MAX_COALESCED_WRITES);
-    if let Some(cmd) = validate_command_pre_send(first, now, venue, in_flight, &batch) {
-        batch.push(cmd);
+    // Opportunistic zero-wait coalescing: reuse scratch buffers and flush once.
+    scratch.batch.clear();
+    scratch.fed.clear();
+    if let Some(cmd) = validate_command_pre_send(first, now, venue, in_flight, &scratch.batch) {
+        scratch.batch.push(cmd);
     }
-    if let Some(cmd) = validate_command_pre_send(second, now, venue, in_flight, &batch) {
-        batch.push(cmd);
+    if let Some(cmd) = validate_command_pre_send(second, now, venue, in_flight, &scratch.batch) {
+        scratch.batch.push(cmd);
     }
-    while batch.len() < MAX_COALESCED_WRITES {
+    while scratch.batch.len() < MAX_COALESCED_WRITES {
         match rx.try_recv() {
             Ok(cmd) => {
-                if let Some(valid) = validate_command_pre_send(cmd, now, venue, in_flight, &batch) {
-                    batch.push(valid);
+                if let Some(valid) =
+                    validate_command_pre_send(cmd, now, venue, in_flight, &scratch.batch)
+                {
+                    scratch.batch.push(valid);
                 }
             }
             Err(mpsc::error::TryRecvError::Empty | mpsc::error::TryRecvError::Disconnected) => {
@@ -518,12 +551,11 @@ async fn send_command_burst(
             }
         }
     }
-    if batch.is_empty() {
+    if scratch.batch.is_empty() {
         return None;
     }
 
-    let mut fed: Vec<FedCommand> = Vec::with_capacity(batch.len());
-    let mut pending_iter = batch.into_iter();
+    let mut pending_iter = scratch.batch.drain(..);
     while let Some(command) = pending_iter.next() {
         if command.deadline <= Instant::now() {
             command.reply.send_pre_send_err(HftError::Timeout(format!(
@@ -539,7 +571,7 @@ async fn send_command_burst(
                 Some(write_started_mono_us),
                 None,
             );
-            for prior in fed {
+            for prior in scratch.fed.drain(..) {
                 prior.reply.send_attempt_err(
                     HftError::Network(format!(
                         "{venue} WS order closed after send failure with outcome unknown: {err_msg}"
@@ -559,7 +591,7 @@ async fn send_command_burst(
                 ))
             }));
         }
-        fed.push(FedCommand {
+        scratch.fed.push(FedCommand {
             id: command.id,
             deadline: command.deadline,
             write_started_mono_us,
@@ -567,14 +599,14 @@ async fn send_command_burst(
         });
     }
 
-    if fed.is_empty() {
+    if scratch.fed.is_empty() {
         return None;
     }
 
     match ws.flush().await {
         Ok(()) => {
             let write_returned_mono_us = hft_core::monotonic_micros();
-            for item in fed {
+            for item in scratch.fed.drain(..) {
                 in_flight.insert(
                     item.id,
                     InFlightRequest {
@@ -589,7 +621,7 @@ async fn send_command_burst(
         }
         Err(error) => {
             let err_msg = error.to_string();
-            for item in fed {
+            for item in scratch.fed.drain(..) {
                 item.reply.send_attempt_err(
                     HftError::Network(format!("{venue} WS order flush outcome unknown: {err_msg}")),
                     Some(item.write_started_mono_us),
@@ -612,7 +644,9 @@ async fn run<H: WsOrderHandshake>(
     mut rx: mpsc::Receiver<Command>,
 ) {
     let mut socket = Some(initial);
-    let mut in_flight: HashMap<String, InFlightRequest> = HashMap::with_capacity(64);
+    let mut in_flight: FxHashMap<String, InFlightRequest> =
+        FxHashMap::with_capacity_and_hasher(64, Default::default());
+    let mut scratch = BurstScratch::new();
     let mut consecutive_timeouts: u32 = 0;
     let mut backoff = Duration::from_millis(100);
     let mut heartbeat = config.heartbeat.as_ref().map(|(interval, payload)| {
@@ -623,6 +657,9 @@ async fn run<H: WsOrderHandshake>(
     if let Some((ref mut ticker, _)) = heartbeat {
         ticker.tick().await;
     }
+    let deadline_sleep = tokio::time::sleep(Duration::from_secs(86_400));
+    tokio::pin!(deadline_sleep);
+    let mut armed_deadline: Option<Instant> = None;
 
     loop {
         if socket.is_none() {
@@ -630,6 +667,7 @@ async fn run<H: WsOrderHandshake>(
                 in_flight.is_empty(),
                 "all in-flight requests must be failed closed before reconnecting"
             );
+            armed_deadline = None;
             match connect_socket(&config, &handshake).await {
                 Ok(connected) => {
                     socket = Some(connected);
@@ -658,12 +696,30 @@ async fn run<H: WsOrderHandshake>(
             }
         }
 
+        let desired_deadline = earliest_in_flight_deadline(&in_flight);
+        let has_in_flight = if let Some(deadline) = desired_deadline {
+            let needs_rearm = match armed_deadline {
+                None => true,
+                Some(armed) => {
+                    deadline < armed || deadline.saturating_duration_since(armed) >= config.timeout
+                }
+            };
+            if needs_rearm {
+                deadline_sleep.as_mut().reset(deadline);
+                armed_deadline = Some(deadline);
+            }
+            true
+        } else {
+            false
+        };
+
         let ws = socket.as_mut().expect("socket checked above");
         let venue = config.venue_label;
         let correlation_field = config.correlation_field;
         let mut disconnect_reason: Option<Box<dyn Fn() -> HftError + Send>> = None;
 
         tokio::select! {
+            biased;
             command = rx.recv() => {
                 let Some(command) = command else {
                     fail_all_in_flight(&mut in_flight, || {
@@ -671,35 +727,9 @@ async fn run<H: WsOrderHandshake>(
                     });
                     return;
                 };
-                disconnect_reason = send_command_burst(ws, command, &mut rx, &mut in_flight, venue).await;
-            }
-            () = next_in_flight_deadline(&in_flight) => {
-                let expired = expire_due_in_flight(&mut in_flight, venue);
-                if expired > 0 {
-                    consecutive_timeouts = consecutive_timeouts.saturating_add(expired as u32);
-                    // Reconnect silently unresponsive / half-open sockets once no healthy
-                    // concurrent requests remain in flight or back-to-back timeouts accumulate
-                    // with zero intervening peer frames.
-                    if in_flight.is_empty()
-                        || consecutive_timeouts >= MAX_CONSECUTIVE_TIMEOUTS_BEFORE_RECONNECT
-                    {
-                        disconnect_reason = Some(Box::new(move || {
-                            HftError::Timeout(format!(
-                                "{venue} WS order connection unresponsive; reconnecting with outcome unknown"
-                            ))
-                        }));
-                    }
-                }
-            }
-            payload = next_heartbeat(&mut heartbeat) => {
-                if let Err(error) = ws.send(Message::Text(payload.into())).await {
-                    let err_msg = error.to_string();
-                    disconnect_reason = Some(Box::new(move || {
-                        HftError::Network(format!(
-                            "{venue} WS order heartbeat failed with outcome unknown: {err_msg}"
-                        ))
-                    }));
-                }
+                disconnect_reason =
+                    send_command_burst(ws, command, &mut rx, &mut in_flight, &mut scratch, venue)
+                        .await;
             }
             message = ws.next() => {
                 match message {
@@ -711,7 +741,7 @@ async fn run<H: WsOrderHandshake>(
                                 if let Some(pending) = in_flight.remove(id.as_ref()) {
                                     let response_received_mono_us = hft_core::monotonic_micros();
                                     pending.reply.send_raw_response(
-                                        text.to_string(),
+                                        text,
                                         pending.write_started_mono_us,
                                         pending.write_returned_mono_us,
                                         response_received_mono_us,
@@ -759,6 +789,35 @@ async fn run<H: WsOrderHandshake>(
                         }));
                     }
                     _ => {}
+                }
+            }
+            () = &mut deadline_sleep, if has_in_flight => {
+                armed_deadline = None;
+                let expired = expire_due_in_flight(&mut in_flight, venue);
+                if expired > 0 {
+                    consecutive_timeouts = consecutive_timeouts.saturating_add(expired as u32);
+                    // Reconnect silently unresponsive / half-open sockets once no healthy
+                    // concurrent requests remain in flight or back-to-back timeouts accumulate
+                    // with zero intervening peer frames.
+                    if in_flight.is_empty()
+                        || consecutive_timeouts >= MAX_CONSECUTIVE_TIMEOUTS_BEFORE_RECONNECT
+                    {
+                        disconnect_reason = Some(Box::new(move || {
+                            HftError::Timeout(format!(
+                                "{venue} WS order connection unresponsive; reconnecting with outcome unknown"
+                            ))
+                        }));
+                    }
+                }
+            }
+            payload = next_heartbeat(&mut heartbeat) => {
+                if let Err(error) = ws.send(Message::Text(payload.into())).await {
+                    let err_msg = error.to_string();
+                    disconnect_reason = Some(Box::new(move || {
+                        HftError::Network(format!(
+                            "{venue} WS order heartbeat failed with outcome unknown: {err_msg}"
+                        ))
+                    }));
                 }
             }
         }
