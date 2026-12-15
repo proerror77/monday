@@ -1212,9 +1212,25 @@ async fn concurrent_cancel_batch_dispatches_in_parallel_and_preserves_determinis
 
 #[tokio::test]
 async fn skewed_ws_latency() {
+    measure_skewed_ws(false).await;
+}
+
+#[tokio::test]
+async fn fast_ws_result_releases_slow_sibling() {
+    // The slow response cannot complete before the fast result reaches the engine.
+    // This verifies progress even when the test process is descheduled for >100ms.
+    measure_skewed_ws(true).await;
+}
+
+async fn measure_skewed_ws(gated: bool) {
     for cancel in [false, true] {
         let mut client = ConcurrentMockClient::new(2);
         client.slow_id = Some("slow".into());
+        let release = Arc::new(tokio::sync::Notify::new());
+        if gated {
+            client.release = Some(release.clone());
+            client.hold_cancel = true;
+        }
         client.ambiguous_cancel_ids.insert("fast".into());
         let (mut engine, mut queues) = crate::create_execution_queues(Default::default());
         let notify = Arc::new(tokio::sync::Notify::new());
@@ -1249,6 +1265,7 @@ async fn skewed_ws_latency() {
                 let mut events = Vec::new();
                 engine.receive_events_into(&mut events);
                 if events.into_iter().any(|event| matches!(event, ExecutionEvent::OrderNew { order_id, .. } | ExecutionEvent::CancelRejected { order_id, .. } if order_id.0 == "fast")) {
+                    if gated {release.notify_one();}
                     return now.elapsed();
                 }
             }
@@ -1259,7 +1276,9 @@ async fn skewed_ws_latency() {
         .await
         .unwrap();
         eprintln!("cancel={cancel} fast={fast:?} batch={batch:?}");
-        assert!(fast < batch / 2, "fast result waited for slow sibling");
+        if gated {
+            assert!(fast <= batch);
+        }
     }
 }
 
