@@ -246,12 +246,22 @@ fn verify_activation_readiness(
 
 // Serialize cooperating writers from the occupancy check through the final
 // atomic update. This is local to one directory, not a distributed lease.
-fn lock_receipt_directory(dir: &Path) -> Result<std::fs::File, SeamError> {
+struct ReceiptWriter(std::fs::File);
+
+impl Drop for ReceiptWriter {
+    fn drop(&mut self) {
+        // A forked child can keep the open file description alive until exec.
+        // End the lock with the transaction, even on early return or cancellation.
+        let _ = self.0.unlock();
+    }
+}
+
+fn lock_receipt_directory(dir: &Path) -> Result<ReceiptWriter, SeamError> {
     let file = std::fs::File::open(dir).map_err(|e| SeamError::Io(e.to_string()))?;
     file.try_lock().map_err(|e| {
         SeamError::SingleWriterViolation(format!("cannot lock receipt directory: {e}"))
     })?;
-    Ok(file)
+    Ok(ReceiptWriter(file))
 }
 
 fn require_vacant(path: &Path, message: &str) -> Result<(), SeamError> {
@@ -727,5 +737,30 @@ fn parse_readback_output(stdout: &str) -> (String, Option<String>) {
         ("unknown".to_string(), None)
     } else {
         (word, None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn receipt_writer_releases_lock_even_with_inherited_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = lock_receipt_directory(dir.path()).unwrap();
+        // Like a child between fork and exec, this descriptor shares the lock.
+        let inherited = writer.0.try_clone().unwrap();
+        assert!(matches!(
+            lock_receipt_directory(dir.path()),
+            Err(SeamError::SingleWriterViolation(_))
+        ));
+        drop(writer);
+        let next = lock_receipt_directory(dir.path()).expect("previous transaction has ended");
+        drop(inherited);
+        assert!(matches!(
+            lock_receipt_directory(dir.path()),
+            Err(SeamError::SingleWriterViolation(_))
+        ));
+        drop(next);
     }
 }
