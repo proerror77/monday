@@ -1,7 +1,5 @@
 use crate::{Engine, EngineTickResult, PendingStrategyInput, TradingMode};
-use hft_core::{
-    monotonic_micros, now_micros, HftError, LatencyStage, LatencyTracker, OrderType, VenueSymbol,
-};
+use hft_core::{monotonic_micros, now_micros, HftError, LatencyStage, OrderType, VenueSymbol};
 #[cfg(test)]
 use ports::AccountView;
 use rustc_hash::FxHashSet;
@@ -71,7 +69,6 @@ impl Engine {
                 self.recent_market_event_timestamp =
                     Self::receive_latency_anchor(capture_boundary, received_at);
             }
-            let mut event_tracker = LatencyTracker::from_time(received_at);
 
             // 日誌降噪：逐事件改為 debug 級別
             let (event_kind, symbol) = match event {
@@ -139,13 +136,16 @@ impl Engine {
                         ask_quantities: &book.ask_quantities,
                         is_synthetic: book.is_synthetic,
                     });
-            // 使用策略實例 ID（而不是類型名稱）進行事件過濾
-            // strategy_instance_ids 與 strategies Vec 順序對應
+            // 使用預索引的 O(1) 策略路由陣列，避免熱路徑逐事件 HashMap 查找
             let strategy_account_mapping = &self.strategy_account_mapping;
+            let strategy_venue_by_idx = &self.strategy_venue_by_idx;
+            let strategy_account_by_idx = &self.strategy_account_by_idx;
             let ledger: &dyn ports::LedgerReadView = &self.account_ledger;
             let account_view = ledger.account();
-            let mut delivery_feedback = Vec::new();
-            let mut strategy_cancels: Vec<(usize, Vec<hft_core::OrderId>)> = Vec::new();
+            let mut delivery_feedback = std::mem::take(&mut self.delivery_feedback_buf);
+            delivery_feedback.clear();
+            let mut strategy_cancels = std::mem::take(&mut self.strategy_cancels_buf);
+            strategy_cancels.clear();
 
             for (strategy_idx, strategy) in self.strategies.iter_mut().enumerate() {
                 // 跳過已禁用的策略
@@ -173,9 +173,16 @@ impl Engine {
                         Some(ports::MarketEvent::Disconnect { source_venue, .. }) => *source_venue,
                         _ => None,
                     };
-                    if let Some(&expected_venue) =
-                        self.strategy_venue_mapping.get(strategy_instance_id)
-                    {
+                    let expected_venue = strategy_venue_by_idx
+                        .get(strategy_idx)
+                        .copied()
+                        .flatten()
+                        .or_else(|| {
+                            self.strategy_venue_mapping
+                                .get(strategy_instance_id)
+                                .copied()
+                        });
+                    if let Some(expected_venue) = expected_venue {
                         if let Some(ev_venue) = event_venue {
                             should_process = expected_venue == ev_venue;
                         }
@@ -247,8 +254,15 @@ impl Engine {
                     }
                 }
 
-                let emitted_at = monotonic_micros();
+                let emitted_at = if intents.is_empty() {
+                    0
+                } else {
+                    monotonic_micros()
+                };
                 let wants_feedback = strategy.wants_delivery_feedback();
+                let preindexed_account = strategy_account_by_idx
+                    .get(strategy_idx)
+                    .and_then(Option::as_ref);
                 intents_work_buf.extend(intents.into_iter().map(|intent| {
                     let mut lifecycle = ports::OrderIntentLifecycle::default();
                     if let Some(deadline) = strategy.intent_semantic_deadline(&intent) {
@@ -256,15 +270,18 @@ impl Engine {
                     }
                     lifecycle.reduce_only = strategy.intent_is_reduce_only(&intent);
                     lifecycle.timing.intent_emitted_mono_us = Some(emitted_at);
-                    let account_id = strategy_account_mapping
-                        .get(&intent.strategy_id)
-                        .cloned()
-                        .or_else(|| {
-                            intent
-                                .strategy_id
-                                .split_once(':')
-                                .and_then(|(base, _)| strategy_account_mapping.get(base).cloned())
-                        });
+                    let account_id = if intent.strategy_id == strategy_instance_id {
+                        preindexed_account.cloned()
+                    } else {
+                        strategy_account_mapping
+                            .get(&intent.strategy_id)
+                            .cloned()
+                            .or_else(|| {
+                                intent.strategy_id.split_once(':').and_then(|(base, _)| {
+                                    strategy_account_mapping.get(base).cloned()
+                                })
+                            })
+                    };
                     let custom_client_order_id = strategy.intent_client_order_id(&intent);
                     let mut envelope = ports::OrderIntentEnvelope::new(intent, lifecycle);
                     if let Some(client_order_id) = custom_client_order_id {
@@ -292,22 +309,23 @@ impl Engine {
                     strategy_cancels.push((strategy_idx, cancels));
                 }
             }
-            for (strategy_idx, cancels) in strategy_cancels {
+            for (strategy_idx, cancels) in strategy_cancels.drain(..) {
                 self.dispatch_strategy_cancel_requests(strategy_idx, cancels);
             }
+            self.strategy_cancels_buf = strategy_cancels;
 
-            // 記錄策略階段完成和延遲
-            event_tracker.record_stage(LatencyStage::Strategy);
-            let strategy_latency = now_micros().saturating_sub(strategy_start);
+            // 記錄策略階段完成和延遲（單次讀取時鐘，複用於空路徑與風控前校驗）
+            let after_strategy = now_micros();
+            let strategy_latency = after_strategy.saturating_sub(strategy_start);
             self.latency_monitor
                 .record_latency(LatencyStage::Strategy, strategy_latency);
 
             if intents_work_buf.is_empty() {
                 self.intents_work_buf = intents_work_buf;
-                event_tracker.record_stage(LatencyStage::Execution);
-                event_tracker.record_stage(LatencyStage::EndToEnd);
+                delivery_feedback.clear();
+                self.delivery_feedback_buf = delivery_feedback;
                 if capture_boundary.is_receive_latency_cohort() {
-                    let end_to_end_latency = now_micros().saturating_sub(received_at);
+                    let end_to_end_latency = after_strategy.saturating_sub(received_at);
                     self.latency_monitor
                         .record_latency(LatencyStage::EndToEnd, end_to_end_latency);
                 }
@@ -337,7 +355,7 @@ impl Engine {
                     .any(|envelope| Self::requires_arrival_quote(&envelope.intent))
                 {
                     let before_pricing = intents_work_buf.len();
-                    let arrival_now = now_micros();
+                    let arrival_now = after_strategy;
                     intents_work_buf.retain_mut(|envelope| {
                         if !Self::requires_arrival_quote(&envelope.intent) {
                             return true;
@@ -391,7 +409,7 @@ impl Engine {
                 }
 
                 // 通過風控審核（如果有配置風控管理器）
-                let pre_risk_now = now_micros();
+                let pre_risk_now = after_strategy;
                 intents_work_buf.retain(|envelope| {
                     let validation =
                         envelope
@@ -417,18 +435,18 @@ impl Engine {
                 });
             }
             let intents_total_before_risk = intents_work_buf.len();
-            let (mut intents_to_send, risk_completed_mono_us) =
+            let (mut intents_to_send, risk_completed_mono_us, after_risk_wall_us) =
                 if !intents_work_buf.is_empty() && self.risk_manager.is_some() {
-                    let risk_start = now_micros();
+                    let risk_start = after_strategy;
                     let reviewed = self.review_risk_envelopes(intents_work_buf)?;
-                    let risk_latency = now_micros().saturating_sub(risk_start);
+                    let after_risk = now_micros();
+                    let risk_latency = after_risk.saturating_sub(risk_start);
                     let completed_at = monotonic_micros();
-                    event_tracker.record_stage(LatencyStage::Risk);
                     self.latency_monitor
                         .record_latency(LatencyStage::Risk, risk_latency);
-                    (reviewed, Some(completed_at))
+                    (reviewed, Some(completed_at), after_risk)
                 } else {
-                    (intents_work_buf, None) // 無意圖或無風控時零開銷直通
+                    (intents_work_buf, None, after_strategy) // 無意圖或無風控時零開銷直通
                 };
 
             let orders_count = intents_to_send.len() as u32;
@@ -474,7 +492,7 @@ impl Engine {
             }
 
             // 發送通過風控的意圖到执行队列
-            let execution_start = now_micros();
+            let execution_start = after_risk_wall_us;
             let track_enqueued = !delivery_feedback.is_empty();
             let mut enqueued_ids = FxHashSet::default();
             if !intents_to_send.is_empty() {
@@ -491,7 +509,7 @@ impl Engine {
                 }
                 if self.execution_queues.is_some() {
                     let mut dropped = 0usize;
-                    let enqueue_now = now_micros();
+                    let enqueue_now = after_risk_wall_us;
                     for mut envelope in intents_to_send.drain(..) {
                         envelope.lifecycle.source_feature_ts = exchange_timestamp;
                         envelope.lifecycle.source_book_seq =
@@ -555,7 +573,7 @@ impl Engine {
             // successful queue send is submission; all other paths are known
             // not submitted. No retry runs inside this notification.
             let ledger: &dyn ports::LedgerReadView = &self.account_ledger;
-            for (strategy_index, intent, client_order_id) in delivery_feedback {
+            for (strategy_index, intent, client_order_id) in delivery_feedback.drain(..) {
                 let outcome = if enqueued_ids.contains(&client_order_id) {
                     ports::IntentSubmissionResult::Enqueued {
                         client_order_id: &client_order_id,
@@ -566,20 +584,19 @@ impl Engine {
                 self.strategies[strategy_index]
                     .observe_intent_submission_with_ledger(&intent, outcome, ledger);
             }
+            self.delivery_feedback_buf = delivery_feedback;
 
             // 將複用緩衝歸還給引擎，保留已擴容容量
             self.intents_work_buf = intents_to_send;
 
-            // 記錄執行階段延遲到統一監控器
-            let execution_latency = now_micros().saturating_sub(execution_start);
-            event_tracker.record_stage(LatencyStage::Execution);
+            // 記錄執行階段與端到端延遲到統一監控器（單次時鐘讀取）
+            let after_exec = now_micros();
+            let execution_latency = after_exec.saturating_sub(execution_start);
             self.latency_monitor
                 .record_latency(LatencyStage::Execution, execution_latency);
 
-            // 如果有起始時間戳，計算端到端延遲
-            event_tracker.record_stage(LatencyStage::EndToEnd);
             if capture_boundary.is_receive_latency_cohort() {
-                let end_to_end_latency = now_micros().saturating_sub(received_at);
+                let end_to_end_latency = after_exec.saturating_sub(received_at);
                 self.latency_monitor
                     .record_latency(LatencyStage::EndToEnd, end_to_end_latency);
             }
