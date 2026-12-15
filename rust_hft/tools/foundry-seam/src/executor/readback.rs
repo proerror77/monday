@@ -218,12 +218,15 @@ async fn read_stage(
     client: &FoundryHttpClient,
     saved: &PersistedExecutionReceipt,
     fixture_time: DateTime<Utc>,
+    pinned_snapshot_id: Option<&str>,
 ) -> Result<Stage, SeamError> {
     use super::client::{extract_properties, parse_deployment};
     let input = &saved.receipt_input;
-    let (raw, receipt) = tokio::try_join!(
+    let expected = expected_version(saved);
+    let (raw, receipt, version) = tokio::try_join!(
         client.fetch_object("StrategyDeployment", "deploymentId", &saved.deployment_id),
         client.find_receipt(&input.receipt_id),
+        client.strategy_version(&expected.version_id),
     )?;
     if receipt.as_ref().is_some_and(|actual| actual != input) {
         return Err(SeamError::Validation(
@@ -232,38 +235,27 @@ async fn read_stage(
     }
     let current = parse_deployment(raw.clone())?;
     let requested = &saved.evidence.requested_deployment;
-    let expected = expected_version(saved);
+    if version != expected {
+        return Err(SeamError::Validation("strategy identity changed".into()));
+    }
     let pending = &current == requested;
     if pending && input.status == "activated" {
-        let intent = client.hydrate_deployment_intent(raw).await?;
-        if intent.strategy_version != expected {
-            return Err(SeamError::Validation(
-                "activation strategy identity changed".into(),
-            ));
-        }
+        let intent = client
+            .hydrate_deployment_intent(current, pinned_snapshot_id, Some(version))
+            .await?;
         verify_intent_before_execution(
             &intent,
             super::operation_time(saved.is_fixture, fixture_time),
         )?;
-    } else {
-        // Failures and stops require the same deployment and artifact identity.
-        // They must remain reportable after activation approval expires.
-        let version = client
-            .fetch_object("StrategyVersion", "versionId", &expected.version_id)
-            .await?;
-        if serde_json::from_value::<StrategyVersionRecord>(extract_properties(version))? != expected
-        {
-            return Err(SeamError::Validation("strategy identity changed".into()));
+    } else if !pending {
+        // Terminal confirmations still require exact identity, even after approval expiry.
+        verify_confirmation(saved, current, extract_properties(raw))?;
+        if receipt.is_none() {
+            return Err(SeamError::Validation(
+                "confirmation lacks execution receipt".into(),
+            ));
         }
-        if !pending {
-            verify_confirmation(saved, current, extract_properties(raw))?;
-            if receipt.is_none() {
-                return Err(SeamError::Validation(
-                    "confirmation lacks execution receipt".into(),
-                ));
-            }
-            return Ok(Stage::Confirmed);
-        }
+        return Ok(Stage::Confirmed);
     }
     Ok(if receipt.is_some() {
         Stage::AwaitingConfirmation
@@ -307,9 +299,10 @@ pub(super) async fn submit_persisted_receipt(
     client: &FoundryHttpClient,
     saved: &PersistedExecutionReceipt,
     fixture_time: DateTime<Utc>,
+    pinned_snapshot_id: Option<&str>,
 ) -> Result<(), SeamError> {
     verify_envelope(saved)?;
-    let mut stage = read_stage(client, saved, fixture_time).await?;
+    let mut stage = read_stage(client, saved, fixture_time, pinned_snapshot_id).await?;
     if stage == Stage::MissingReceipt {
         client
             .apply_action(
@@ -318,7 +311,7 @@ pub(super) async fn submit_persisted_receipt(
                 &format!("{}:receipt", saved.idempotency_key),
             )
             .await?;
-        stage = read_stage(client, saved, fixture_time).await?;
+        stage = read_stage(client, saved, fixture_time, pinned_snapshot_id).await?;
     }
     if stage == Stage::AwaitingConfirmation {
         client
@@ -328,7 +321,7 @@ pub(super) async fn submit_persisted_receipt(
                 &format!("{}:confirm", saved.idempotency_key),
             )
             .await?;
-        stage = read_stage(client, saved, fixture_time).await?;
+        stage = read_stage(client, saved, fixture_time, pinned_snapshot_id).await?;
     }
     if stage != Stage::Confirmed {
         return Err(SeamError::Validation(
