@@ -10,8 +10,9 @@ use std::time::Duration;
 use engine::latency_monitor::LatencyMonitor;
 use engine::telemetry::EngineTelemetry;
 use engine::ExecutionControlHandle;
-use hft_core::{now_micros, LatencyStage};
+use hft_core::now_micros;
 use ports::AccountView;
+use risk::sentinel::LatencyObservations;
 use risk::{Sentinel, SentinelAction, SentinelConfig, SentinelState, SystemStats};
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
@@ -80,13 +81,18 @@ pub fn sample_sentinel_system_stats(
     sources: &SentinelTelemetrySources,
     last_orders_submitted: &mut u64,
     check_interval_ms: u64,
-) -> (SystemStats, bool) {
+) -> (SystemStats, bool, LatencyObservations) {
     let now_us = now_micros();
     let snap = sources.telemetry.snapshot_at(now_us);
-    let latency_stats = sources
-        .latency_monitor
-        .get_stage_stats(LatencyStage::EndToEnd);
-    let (latency_p99_us, latency_p50_us) = latency_stats
+    let [market, orders] = sources.latency_monitor.take_sentinel_latency();
+    let observations = LatencyObservations {
+        market_us: market.as_ref().map(|s| s.p99_micros),
+        orders_us: orders.as_ref().map(|s| s.p99_micros),
+    };
+    let (latency_p99_us, latency_p50_us) = market
+        .into_iter()
+        .chain(orders)
+        .max_by_key(|s| s.p99_micros)
         .map(|s| (s.p99_micros, s.p50_micros))
         .unwrap_or((0, 0));
 
@@ -131,7 +137,7 @@ pub fn sample_sentinel_system_stats(
         feed_gap_transitions,
     };
 
-    (stats, snap.is_running)
+    (stats, snap.is_running, observations)
 }
 
 /// 啟動 Sentinel 監控 Worker
@@ -173,7 +179,7 @@ async fn run_sentinel_loop(
     loop {
         interval.tick().await;
 
-        let (stats, is_running) =
+        let (stats, is_running, observations) =
             sample_sentinel_system_stats(&sources, &mut last_orders_submitted, check_interval_ms);
 
         if !is_running {
@@ -181,7 +187,7 @@ async fn run_sentinel_loop(
             break;
         }
 
-        let action = sentinel.check(&stats);
+        let action = sentinel.check_with_latency(&stats, observations);
 
         let current_state = sentinel.state();
         if current_state != last_state {
@@ -316,6 +322,47 @@ mod tests {
         assert_eq!(engine.trading_mode(), TradingMode::Degraded);
     }
 
+    #[test]
+    fn sparse_slow_orders_survive_market_only_and_idle_polls() {
+        let engine = Engine::new(EngineConfig::default());
+        let sources = SentinelTelemetrySources {
+            telemetry: engine.telemetry(),
+            latency_monitor: engine.latency_monitor_arc(),
+            account_reader: engine.account_reader(),
+        };
+        let mut sentinel = risk::Sentinel::with_defaults();
+        let mut last_orders = 0;
+        let mut poll = || {
+            let (stats, _, observations) =
+                sample_sentinel_system_stats(&sources, &mut last_orders, 100);
+            sentinel.check_with_latency(&stats, observations)
+        };
+        for i in 1..=3 {
+            for _ in 0..199 {
+                sources
+                    .latency_monitor
+                    .record_latency(LatencyStage::EndToEnd, 10);
+            }
+            sources
+                .latency_monitor
+                .record_latency(LatencyStage::IntentToResponse, 100_000);
+            // A gRPC status read must not consume the order sample.
+            assert_eq!(engine.get_sentinel_stats().latency_p99_us, 100_000);
+            if i == 3 {
+                assert_eq!(poll(), risk::SentinelAction::Stop);
+                break;
+            }
+            assert_eq!(poll(), risk::SentinelAction::Continue);
+            for _ in 0..200 {
+                sources
+                    .latency_monitor
+                    .record_latency(LatencyStage::EndToEnd, 10);
+            }
+            assert_eq!(poll(), risk::SentinelAction::Continue);
+            assert_eq!(poll(), risk::SentinelAction::Continue);
+        }
+    }
+
     #[tokio::test]
     async fn sentinel_loop_polls_and_exits_lock_free_while_engine_mutex_is_held() {
         let engine = Engine::new(EngineConfig::default());
@@ -348,7 +395,7 @@ mod tests {
         // Hold Mutex<Engine> across both sampling and multiple Sentinel loop cycles!
         let _guard = engine_arc.lock().await;
         let mut last_orders = 0_u64;
-        let (stats, running) = sample_sentinel_system_stats(&sources, &mut last_orders, 100);
+        let (stats, running, _) = sample_sentinel_system_stats(&sources, &mut last_orders, 100);
         assert!(running);
         assert_eq!(stats.latency_p99_us, 420);
         assert_eq!(stats.data_gap_count, 2);

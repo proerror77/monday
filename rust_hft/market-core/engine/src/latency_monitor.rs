@@ -2,9 +2,9 @@
 //!
 //! 收集並統計各階段的延遲數據，提供實時監控和告警功能
 
-use hdrhistogram::Histogram;
 use hft_core::latency::LatencyStageStats;
 use hft_core::{now_micros, LatencyStage};
+use smallvec::SmallVec;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::{debug, info, warn};
@@ -32,8 +32,8 @@ impl Default for LatencyMonitorConfig {
         alert_thresholds.insert(LatencyStage::Risk, 1500); // 1.5ms
         alert_thresholds.insert(LatencyStage::Execution, 5000); // 5ms
         alert_thresholds.insert(LatencyStage::Submission, 10_000); // 10ms
-        alert_thresholds.insert(LatencyStage::EndToEnd, 25000); // 25ms (目標)
-
+        alert_thresholds.insert(LatencyStage::EndToEnd, 25_000);
+        alert_thresholds.insert(LatencyStage::IntentToResponse, 25_000);
         Self {
             alert_thresholds,
             window_size: 200,
@@ -42,9 +42,7 @@ impl Default for LatencyMonitorConfig {
     }
 }
 
-const LATENCY_HISTOGRAM_MAX_US: u64 = 120_000_000; // 120 秒，可覆蓋極端情況
-const LATENCY_HISTOGRAM_SIGFIGS: u8 = 3;
-const LATENCY_STAGE_COUNT: usize = 9;
+const LATENCY_STAGE_COUNT: usize = LatencyStage::all_stages().len();
 
 #[derive(Debug)]
 struct AtomicLatencyWindow {
@@ -65,24 +63,10 @@ impl AtomicLatencyWindow {
     }
 
     #[inline]
-    fn record(&self, value: u64) {
+    fn record(&self, encoded: u64) -> usize {
         let slot = self.cursor.fetch_add(1, Ordering::Relaxed) as usize % self.samples.len();
-        self.samples[slot].store(value.saturating_add(1), Ordering::Release);
-    }
-
-    fn record_into_histogram(&self, histogram: &mut Histogram<u64>) -> usize {
-        let mut count = 0;
-        for sample in &self.samples {
-            let encoded = sample.load(Ordering::Acquire);
-            if encoded == 0 {
-                continue;
-            }
-            let value = encoded - 1;
-            if histogram.record(value.max(1)).is_ok() {
-                count += 1;
-            }
-        }
-        count
+        self.samples[slot].store(encoded, Ordering::Release);
+        slot
     }
 
     fn reset(&self) {
@@ -105,15 +89,45 @@ const fn stage_index(stage: LatencyStage) -> usize {
         LatencyStage::Execution => 6,
         LatencyStage::Submission => 7,
         LatencyStage::EndToEnd => 8,
+        LatencyStage::IntentToResponse => 9,
     }
+}
+
+/// Keep the default 200-sample read on the stack. Use HDR's nearest-rank
+/// semantics without allocating a 120-second histogram for each query.
+fn summarize(stage: LatencyStage, encoded: impl Iterator<Item = u64>) -> Option<LatencyStageStats> {
+    let mut values: SmallVec<[u64; 256]> = encoded
+        .filter(|sample| *sample != 0)
+        .map(|sample| (sample - 1).max(1))
+        .collect();
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_unstable();
+    let count = values.len();
+    let rank = |per_mille: usize| values[(count * per_mille).div_ceil(1000) - 1];
+    Some(LatencyStageStats {
+        stage,
+        count: count as u64,
+        min_micros: values[0],
+        max_micros: values[count - 1],
+        mean_micros: values.iter().map(|v| u128::from(*v)).sum::<u128>() as f64 / count as f64,
+        p50_micros: rank(500),
+        p95_micros: rank(950),
+        p99_micros: rank(990),
+        p999_micros: rank(999),
+    })
 }
 
 /// 延遲監控服務
 #[derive(Debug)]
 pub struct LatencyMonitor {
     config: LatencyMonitorConfig,
-    /// Fixed-capacity lock-free windows. Recording performs one fetch_add and one atomic store.
+    /// Rolling windows for non-destructive telemetry reads.
     samples: [AtomicLatencyWindow; LATENCY_STAGE_COUNT],
+    /// Sentinel alone consumes fresh observations. Reuse the rolling slots' indices.
+    fresh_market: Box<[AtomicU64]>,
+    fresh_orders: Box<[AtomicU64]>,
     /// 最後報告時間（微秒）
     last_report_time: AtomicU64,
 }
@@ -131,6 +145,8 @@ impl LatencyMonitor {
         Self {
             config,
             samples: std::array::from_fn(|_| AtomicLatencyWindow::new(window_size)),
+            fresh_market: AtomicLatencyWindow::new(window_size).samples,
+            fresh_orders: AtomicLatencyWindow::new(window_size).samples,
             last_report_time: AtomicU64::new(start_time_us),
         }
     }
@@ -138,18 +154,46 @@ impl LatencyMonitor {
     /// 記錄延遲測量
     #[inline]
     pub fn record_latency(&self, stage: LatencyStage, latency_micros: u64) {
-        self.samples[stage_index(stage)].record(latency_micros);
+        let encoded = latency_micros.saturating_add(1);
+        let slot = self.samples[stage_index(stage)].record(encoded);
+        match stage {
+            LatencyStage::EndToEnd => self.fresh_market[slot].store(encoded, Ordering::Release),
+            LatencyStage::IntentToResponse => {
+                self.fresh_orders[slot].store(encoded, Ordering::Release)
+            }
+            _ => (),
+        }
     }
 
     /// 獲取指定階段的統計信息
     pub fn get_stage_stats(&self, stage: LatencyStage) -> Option<LatencyStageStats> {
-        let mut histogram =
-            Histogram::new_with_bounds(1, LATENCY_HISTOGRAM_MAX_US, LATENCY_HISTOGRAM_SIGFIGS)
-                .expect("latency histogram bounds");
-        if self.samples[stage_index(stage)].record_into_histogram(&mut histogram) > 0 {
-            return Some(LatencyStageStats::from_histogram(stage, &histogram));
-        }
-        None
+        let samples = &self.samples[stage_index(stage)].samples;
+        summarize(
+            stage,
+            samples.iter().map(|slot| slot.load(Ordering::Acquire)),
+        )
+    }
+
+    /// Only the live Sentinel loop drains these bounded windows. Each atomic swap
+    /// either takes a concurrent observation or leaves it for the next tick.
+    /// Dashboard and gRPC reads always use the rolling windows instead.
+    pub fn take_sentinel_latency(&self) -> [Option<LatencyStageStats>; 2] {
+        [
+            (LatencyStage::EndToEnd, &self.fresh_market),
+            (LatencyStage::IntentToResponse, &self.fresh_orders),
+        ]
+        .map(|(stage, slots)| {
+            summarize(
+                stage,
+                slots.iter().map(|slot| {
+                    if slot.load(Ordering::Acquire) == 0 {
+                        0
+                    } else {
+                        slot.swap(0, Ordering::AcqRel)
+                    }
+                }),
+            )
+        })
     }
 
     /// 獲取所有階段的統計信息
@@ -169,6 +213,9 @@ impl LatencyMonitor {
     pub fn reset_stats(&self) {
         for samples in &self.samples {
             samples.reset();
+        }
+        for sample in self.fresh_market.iter().chain(self.fresh_orders.iter()) {
+            sample.store(0, Ordering::Release);
         }
         self.last_report_time.store(now_micros(), Ordering::Relaxed);
     }
@@ -336,6 +383,74 @@ mod tests {
 
         let health = monitor.check_latency_health(LatencyStage::Ingestion);
         assert!(matches!(health, LatencyHealth::Critical { .. }));
+    }
+
+    #[test]
+    fn independent_windows_keep_sparse_order_tails_and_drain_once() {
+        let monitor = LatencyMonitor::new_at(Default::default(), 0);
+        for _ in 0..199 {
+            monitor.record_latency(LatencyStage::EndToEnd, 10);
+        }
+        monitor.record_latency(LatencyStage::IntentToResponse, 100_000);
+        for _ in 0..200 {
+            monitor.record_latency(LatencyStage::EndToEnd, 10);
+        }
+        let stats = monitor.get_all_stats();
+        assert_eq!(stats[&LatencyStage::EndToEnd].count, 200);
+        assert_eq!(stats[&LatencyStage::EndToEnd].p99_micros, 10);
+        assert_eq!(stats[&LatencyStage::IntentToResponse].count, 1);
+        let [market, orders] = monitor.take_sentinel_latency();
+        assert_eq!(market.unwrap().p99_micros, 10);
+        assert_eq!(orders.unwrap().p99_micros, 100_000);
+        assert!(monitor.take_sentinel_latency().iter().all(Option::is_none));
+        assert_eq!(
+            monitor.get_all_stats()[&LatencyStage::IntentToResponse].p99_micros,
+            100_000
+        );
+    }
+
+    #[test]
+    fn sentinel_consumer_cannot_lose_or_replay_concurrent_writes_within_capacity() {
+        let monitor = Arc::new(LatencyMonitor::new_at(Default::default(), 0));
+        let writer = Arc::clone(&monitor);
+        let handle = std::thread::spawn(move || {
+            for value in 1..=200 {
+                writer.record_latency(LatencyStage::IntentToResponse, value);
+                std::thread::yield_now();
+            }
+        });
+        let mut count = 0;
+        while !handle.is_finished() {
+            let [_, orders] = monitor.take_sentinel_latency();
+            count += orders.map_or(0, |orders| orders.count);
+            std::thread::yield_now();
+        }
+        handle.join().unwrap();
+        let [_, orders] = monitor.take_sentinel_latency();
+        count += orders.map_or(0, |orders| orders.count);
+        assert_eq!(count, 200);
+    }
+
+    #[test]
+    fn exact_nearest_rank_includes_large_samples_and_avoids_mean_overflow() {
+        let monitor = LatencyMonitor::new_at(Default::default(), 0);
+        let stage = LatencyStage::IntentToResponse;
+        for i in 1..=198 {
+            monitor.record_latency(stage, i);
+        }
+        for _ in 0..2 {
+            monitor.record_latency(stage, u64::MAX - 1);
+        }
+        let stats = monitor.get_stage_stats(stage).unwrap();
+        assert_eq!(stats.p50_micros, 100);
+        assert_eq!(stats.p95_micros, 190);
+        assert_eq!(stats.p99_micros, 198);
+        assert_eq!(stats.p999_micros, u64::MAX - 1);
+        assert_eq!(stats.max_micros, u64::MAX - 1);
+        assert!(stats.mean_micros.is_finite());
+        monitor.reset_stats();
+        assert!(monitor.get_stage_stats(stage).is_none());
+        assert!(monitor.take_sentinel_latency().iter().all(Option::is_none));
     }
 
     #[test]

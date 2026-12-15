@@ -114,6 +114,7 @@ async fn all_endpoints_respond_lock_free_under_100ms_while_engine_mutex_is_held(
         .fetch_add(5, Ordering::Relaxed);
     latency_monitor.record_latency(LatencyStage::EndToEnd, 120);
     latency_monitor.record_latency(LatencyStage::EndToEnd, 240);
+    latency_monitor.record_latency(LatencyStage::IntentToResponse, 100_000);
     telemetry.fill_markouts.publish(
         [
             rust_decimal::Decimal::new(-55, 1),
@@ -202,6 +203,14 @@ async fn all_endpoints_respond_lock_free_under_100ms_while_engine_mutex_is_held(
         metrics_json.latency_us.end_to_end.as_ref().unwrap().count,
         2
     );
+    let orders = metrics_json.latency_us.intent_to_response.unwrap();
+    assert_eq!(orders.count, 1);
+    assert_eq!(orders.p99_us, 100_000);
+    assert_eq!(orders.p999_us, 100_000);
+    assert_eq!(orders.max_us, 100_000);
+    let [market, orders] = latency_monitor.take_sentinel_latency();
+    assert_eq!(market.unwrap().count, 2);
+    assert_eq!(orders.unwrap().count, 1);
     let markouts = metrics_json
         .fill_markouts_bps
         .as_ref()

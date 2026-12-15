@@ -184,13 +184,27 @@ pub struct SystemStats {
     pub feed_gap_transitions: u64,
 }
 
+/// Fresh P99s since the last live poll. An idle cohort has no observation.
+#[derive(Clone, Copy, Default)]
+pub struct LatencyObservations {
+    pub market_us: Option<u64>,
+    pub orders_us: Option<u64>,
+}
+
+#[derive(Default)]
+struct LatencyHistory {
+    violations: u32,
+    last_us: u64,
+}
+
 /// Sentinel 哨兵 - 自動化風控核心
 pub struct Sentinel {
     config: SentinelConfig,
     state: SentinelState,
 
     // 延遲追蹤
-    consecutive_latency_violations: u32,
+    market: LatencyHistory,
+    orders: LatencyHistory,
 
     // 回撤追蹤
     consecutive_drawdown_violations: u32,
@@ -216,7 +230,8 @@ impl Sentinel {
         Self {
             config,
             state: SentinelState::Normal,
-            consecutive_latency_violations: 0,
+            market: LatencyHistory::default(),
+            orders: LatencyHistory::default(),
             consecutive_drawdown_violations: 0,
             last_data_gap_count: 0,
             last_feed_gap_transitions: 0,
@@ -256,6 +271,21 @@ impl Sentinel {
     ///
     /// 這個函數應該在每個 engine tick 中調用
     pub fn check(&mut self, stats: &SystemStats) -> SentinelAction {
+        self.check_with_latency(
+            stats,
+            LatencyObservations {
+                market_us: Some(stats.latency_p99_us),
+                orders_us: None,
+            },
+        )
+    }
+
+    /// Each cohort advances its own streak only when new samples arrive.
+    pub fn check_with_latency(
+        &mut self,
+        stats: &SystemStats,
+        observations: LatencyObservations,
+    ) -> SentinelAction {
         self.total_checks += 1;
 
         if self.state == SentinelState::Emergency {
@@ -263,7 +293,7 @@ impl Sentinel {
         }
 
         // 檢查延遲
-        let latency_action = self.check_latency(stats);
+        let latency_action = self.check_latency(observations);
 
         // 檢查回撤
         let drawdown_action = self.check_drawdown(stats);
@@ -304,46 +334,49 @@ impl Sentinel {
     }
 
     /// 檢查延遲
-    fn check_latency(&mut self, stats: &SystemStats) -> SentinelAction {
-        let latency = stats.latency_p99_us;
-
-        if latency >= self.config.latency_stop_us {
-            self.consecutive_latency_violations += 1;
-            self.last_violation_time = Some(Instant::now());
-
-            if self.consecutive_latency_violations >= self.config.consecutive_anomaly_threshold {
-                error!(
-                    "Latency critical: {}us >= {}us (consecutive: {})",
-                    latency, self.config.latency_stop_us, self.consecutive_latency_violations
-                );
-                self.total_stops += 1;
-                return SentinelAction::Stop;
+    fn check_latency(&mut self, observations: LatencyObservations) -> SentinelAction {
+        let mut action = SentinelAction::Continue;
+        for (cohort, history, sample) in [
+            ("market", &mut self.market, observations.market_us),
+            ("orders", &mut self.orders, observations.orders_us),
+        ] {
+            let Some(latency) = sample else { continue };
+            history.last_us = latency;
+            let critical = latency >= self.config.latency_stop_us;
+            if critical || latency >= self.config.latency_degrade_us {
+                history.violations = history.violations.saturating_add(1);
+                self.last_violation_time = Some(Instant::now());
+                if history.violations < self.config.consecutive_anomaly_threshold {
+                    continue;
+                }
+                let consecutive = history.violations;
+                if critical {
+                    error!(
+                        cohort,
+                        latency, consecutive, "Latency stop threshold reached"
+                    );
+                    action = action.merge(SentinelAction::Stop);
+                } else {
+                    warn!(
+                        cohort,
+                        latency, consecutive, "Latency degrade threshold reached"
+                    );
+                    action = action.merge(SentinelAction::Degrade);
+                }
+            } else if latency >= self.config.latency_warn_us {
+                warn!(cohort, latency, "Latency warning");
+                action = action.merge(SentinelAction::Warn);
+            } else {
+                history.violations = 0;
             }
-        } else if latency >= self.config.latency_degrade_us {
-            self.consecutive_latency_violations += 1;
-            self.last_violation_time = Some(Instant::now());
-
-            if self.consecutive_latency_violations >= self.config.consecutive_anomaly_threshold {
-                warn!(
-                    "Latency high: {}us >= {}us - entering degrade mode",
-                    latency, self.config.latency_degrade_us
-                );
-                self.total_degrades += 1;
-                return SentinelAction::Degrade;
-            }
-        } else if latency >= self.config.latency_warn_us {
-            warn!(
-                "Latency warning: {}us >= {}us",
-                latency, self.config.latency_warn_us
-            );
-            self.total_warnings += 1;
-            return SentinelAction::Warn;
-        } else {
-            // 延遲正常，重置計數
-            self.consecutive_latency_violations = 0;
         }
-
-        SentinelAction::Continue
+        match action {
+            SentinelAction::Warn => self.total_warnings += 1,
+            SentinelAction::Degrade => self.total_degrades += 1,
+            SentinelAction::Stop => self.total_stops += 1,
+            _ => (),
+        }
+        action
     }
 
     fn check_feed_health(&mut self, stats: &SystemStats) -> SentinelAction {
@@ -471,13 +504,9 @@ impl Sentinel {
             return;
         }
         self.state = match action {
-            SentinelAction::Continue | SentinelAction::Warn => {
-                if self.state == SentinelState::Recovering {
-                    SentinelState::Recovering
-                } else {
-                    SentinelState::Normal
-                }
-            }
+            // Idle observations cannot clear a stop or bypass the recovery checks.
+            SentinelAction::Continue | SentinelAction::Warn => self.state,
+            SentinelAction::Degrade if self.state == SentinelState::Stopped => self.state,
             SentinelAction::Degrade => {
                 if self.degraded_since.is_none() {
                     self.degraded_since = Some(Instant::now());
@@ -508,7 +537,7 @@ impl Sentinel {
     /// 檢查是否應該恢復
     fn should_recover(&self, stats: &SystemStats) -> bool {
         // 檢查延遲是否恢復
-        if stats.latency_p99_us > self.config.recovery_latency_below_us {
+        if self.market.last_us.max(self.orders.last_us) > self.config.recovery_latency_below_us {
             return false;
         }
 
@@ -544,7 +573,8 @@ impl Sentinel {
         info!("Sentinel recovering to normal state");
         self.state = SentinelState::Normal;
         self.degraded_since = None;
-        self.consecutive_latency_violations = 0;
+        self.market = LatencyHistory::default();
+        self.orders = LatencyHistory::default();
         self.consecutive_drawdown_violations = 0;
     }
 
@@ -577,7 +607,7 @@ impl Sentinel {
             total_warnings: self.total_warnings,
             total_degrades: self.total_degrades,
             total_stops: self.total_stops,
-            consecutive_latency_violations: self.consecutive_latency_violations,
+            consecutive_latency_violations: self.market.violations.max(self.orders.violations),
             consecutive_drawdown_violations: self.consecutive_drawdown_violations,
             degraded_duration: self.degraded_since.map(|t| t.elapsed()),
         }
@@ -600,6 +630,51 @@ pub struct SentinelStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn latency_streaks_require_fresh_samples_from_the_same_cohort() {
+        let mut sentinel = Sentinel::with_defaults();
+        let mut poll = |market_us, orders_us| {
+            sentinel.check_with_latency(
+                &SystemStats::default(),
+                LatencyObservations {
+                    market_us,
+                    orders_us,
+                },
+            )
+        };
+        for _ in 0..2 {
+            assert_eq!(poll(Some(100_000), None), SentinelAction::Continue);
+            assert_eq!(poll(None, Some(100_000)), SentinelAction::Continue);
+        }
+        assert_eq!(poll(Some(10), None), SentinelAction::Continue);
+        assert_eq!(poll(Some(100_000), None), SentinelAction::Continue);
+        assert_eq!(poll(None, Some(100_000)), SentinelAction::Stop);
+    }
+
+    #[test]
+    fn idle_and_fast_market_polls_cannot_recover_a_slow_order_cohort() {
+        let mut sentinel = Sentinel::new(SentinelConfig {
+            recovery_cooldown_secs: 0,
+            consecutive_anomaly_threshold: 1,
+            ..Default::default()
+        });
+        let stats = SystemStats::default();
+        let observed = |market_us, orders_us| LatencyObservations {
+            market_us,
+            orders_us,
+        };
+        assert_eq!(
+            sentinel.check_with_latency(&stats, observed(None, Some(30_000))),
+            SentinelAction::Degrade
+        );
+        for poll in [observed(None, None), observed(Some(10), None)] {
+            sentinel.check_with_latency(&stats, poll);
+            assert_eq!(sentinel.state(), SentinelState::Degraded);
+        }
+        sentinel.check_with_latency(&stats, observed(None, Some(10)));
+        assert_eq!(sentinel.state(), SentinelState::Normal);
+    }
 
     #[test]
     fn test_sentinel_normal() {

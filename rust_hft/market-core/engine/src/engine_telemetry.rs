@@ -6,7 +6,7 @@ use crate::{
     AccountLedger, Engine, EngineLatencyStats, EngineStatistics, LedgerView, RuntimeTruthStatus,
     SentinelStats,
 };
-use hft_core::{now_micros, HftError};
+use hft_core::{now_micros, HftError, LatencyStage};
 use ports::Trade as MarketTrade;
 use ports::{AccountView, ExecutionEvent};
 use rust_decimal::prelude::ToPrimitive;
@@ -145,9 +145,11 @@ impl Engine {
     /// 獲取系統統計用於 Sentinel（延遲 + PnL）
     pub fn get_sentinel_stats(&self) -> SentinelStats {
         // 從延遲監控器獲取真實延遲
-        let latency_stats = self
-            .latency_monitor
-            .get_stage_stats(hft_core::LatencyStage::EndToEnd);
+        // This gRPC snapshot must not drain the live Sentinel's fresh observations.
+        let latency_stats = [LatencyStage::EndToEnd, LatencyStage::IntentToResponse]
+            .into_iter()
+            .filter_map(|stage| self.latency_monitor.get_stage_stats(stage))
+            .max_by_key(|stats| stats.p99_micros);
         let (latency_p99_us, latency_p50_us) = latency_stats
             .map(|s| (s.p99_micros, s.p50_micros))
             .unwrap_or((0, 0));
@@ -229,8 +231,6 @@ impl Engine {
 
     /// 收集延遲統計數據
     pub(crate) fn collect_latency_stats(&self) -> EngineLatencyStats {
-        use hft_core::LatencyStage;
-
         let mut stats = EngineLatencyStats::default();
 
         // 端到端延遲 (最重要的指標)
