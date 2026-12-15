@@ -320,8 +320,14 @@ pub async fn execute_intent(
         &receipt_path,
         "receipt path already occupied. Verify identity and use replay-receipt",
     )?;
-    require_vacant(&opts.receipt_dir.join(readback::legacy_filename(dep, kind)),
-        "legacy receipt path occupied. Reconcile pending v1 receipts before cutover. Do not rerun host commands.")?;
+    let legacy_id = readback::legacy_receipt_id(dep, kind);
+    let legacy_path = opts
+        .receipt_dir
+        .join(format!("{}.json", sanitize_key_fragment(&legacy_id)));
+    require_vacant(
+        &legacy_path,
+        "legacy receipt path occupied. Reconcile pending v1 receipts before cutover. Do not rerun host commands.",
+    )?;
     let client = opts
         .foundry
         .clone()
@@ -331,10 +337,18 @@ pub async fn execute_intent(
         let client = client.as_ref().ok_or_else(|| {
             SeamError::Validation("non-fixture execution requires current Foundry evidence".into())
         })?;
-        let (fresh, prior) = tokio::try_join!(
+        // A replacement executor may have no local files even though the previous
+        // host recorded its receipt before losing the confirmation response.
+        let (fresh, prior, legacy) = tokio::try_join!(
             client.fetch_deployment_intent(&dep.deployment_id),
-            client.find_receipt(&receipt_id)
+            client.receipt_properties(&receipt_id),
+            client.receipt_properties(&legacy_id),
         )?;
+        if legacy.is_some() {
+            return Err(SeamError::Validation(
+                "Foundry contains a v1 receipt. Reconcile it across all executor hosts before cutover. Do not rerun host commands.".into(),
+            ));
+        }
         if prior.is_some()
             || &fresh.deployment != dep
             || fresh.strategy_version != bundle.strategy_version

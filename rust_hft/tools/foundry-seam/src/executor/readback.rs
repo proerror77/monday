@@ -26,18 +26,17 @@ pub(super) fn receipt_id(
     )
 }
 
-// Only probe the old path. Never synthesize missing identity for a v1 receipt.
-pub(super) fn legacy_filename(
+// Probe local and remote v1 identities. Never synthesize missing evidence.
+pub(super) fn legacy_receipt_id(
     dep: &StrategyDeploymentRecord,
     kind: DeploymentIntentKind,
 ) -> String {
-    let legacy = format!(
+    format!(
         "rcpt:exec:{}:{}:{}",
         sanitize_key_fragment(&dep.deployment_id),
         sanitize_key_fragment(&dep.revision),
         kind.slug()
-    );
-    format!("{}.json", sanitize_key_fragment(&legacy))
+    )
 }
 
 pub(super) fn next_revision(raw: &str) -> Result<u64, SeamError> {

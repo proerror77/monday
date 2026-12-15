@@ -104,9 +104,10 @@ enum Commands {
     },
     /// Replay a verified local v2 receipt to Foundry without re-running commands.
     ///
-    /// Before cutover, inventory pending v1 files in each receipt directory.
-    /// Reconcile them against Foundry and the host. Preserve originals for audit.
-    /// Never relabel old files, backfill evidence or repeat host commands.
+    /// Before cutover, inventory v1 receipts on every executor host and in Foundry.
+    /// Reconcile unfinished operations against the host and ledger. Never rerun them.
+    /// Archive reconciled originals read-only outside active receipt directories
+    /// to avoid collisions with truncated v1 names. Never relabel files or backfill evidence.
     ReplayReceipt {
         #[command(flatten)]
         target: TargetArgs,

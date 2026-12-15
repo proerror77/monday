@@ -1256,7 +1256,7 @@ async fn measure_activation_cycle_latency() {
         let elapsed = start.elapsed().as_micros();
         assert_eq!(report.status, "activated");
         assert!(report.submitted);
-        assert_eq!(state.reads.swap(0, Ordering::SeqCst), 34);
+        assert_eq!(state.reads.swap(0, Ordering::SeqCst), 35);
         assert_eq!(state.actions.lock().unwrap().len(), 2);
         assert_eq!(
             state.deployments.lock().unwrap()[0]["properties"]["lastReceiptRef"],
@@ -1420,6 +1420,38 @@ async fn invalid_or_unincrementable_revisions_are_rejected_before_host_execution
         );
         assert!(execute_intent(&intent, &opts).await.is_err(), "{raw}");
     }
+    assert!(!temp.path().join("counter").exists());
+    assert!(state.actions.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn replacement_host_without_files_cannot_repeat_an_unconfirmed_v1_operation() {
+    let temp = TempDir::new().unwrap();
+    let mut opts = offline_options(&temp);
+    opts.is_fixture = false;
+    let intent = valid_intent("Activating", wall_time());
+    let state = MockFoundryState::default();
+    seed_intent(&state, &intent);
+    let legacy = "rcpt:exec:gov-dep-btcusdt-paper-1:3:activate";
+    state.objects.lock().unwrap().push((
+        "ExecutionReceipt".into(),
+        legacy.into(),
+        json!({
+            "ref":{"type":"ExecutionReceipt","id":legacy},
+            "revision":1,
+            "properties":{"receiptId":legacy,"status":"activated","payloadDigest":"d".repeat(64)}
+        }),
+    ));
+    opts.foundry = Some(loopback_target(&state).await);
+    assert!(!opts.receipt_dir.exists());
+    let error = execute_intent(&intent, &opts)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("Foundry contains a v1 receipt"), "{error}");
+    assert!(error.contains("Reconcile"));
+    assert_eq!(state.reads.load(Ordering::SeqCst), 9);
+    assert_eq!(fs::read_dir(&opts.receipt_dir).unwrap().count(), 0);
     assert!(!temp.path().join("counter").exists());
     assert!(state.actions.lock().unwrap().is_empty());
 }
