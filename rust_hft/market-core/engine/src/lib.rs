@@ -11,6 +11,7 @@ pub mod aggregation;
 mod canonical_book;
 mod canonical_book_query;
 pub mod dataflow;
+mod engine_decision;
 mod engine_dispatch;
 mod engine_execution;
 mod engine_markouts;
