@@ -139,8 +139,10 @@ impl ExecutionWorker {
                         include_recent_fills,
                     )
                     .await;
-                self.update_reconciled_open_orders(&snapshot);
-                let _ = reply.send(snapshot);
+                if let Some(snapshot) = &snapshot {
+                    self.update_reconciled_open_orders(snapshot);
+                }
+                let _ = reply.send(snapshot.unwrap_or_default());
             }
             ControlCommand::SetIntake { enabled, reply } => {
                 let result = if enabled && self.emergency_latched {
