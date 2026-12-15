@@ -45,8 +45,9 @@ mod redis_export {
         let _: String = redis::cmd("PING").query_async(&mut conn).await?;
         info!("Redis 連接測試成功");
 
-        // 克隆引擎引用以供任務使用
-        let engine_arc = this.engine.clone();
+        // 取得無鎖遙測與市場快照讀取句柄（運行期零 Mutex<Engine> 鎖定）
+        let telemetry = this.telemetry.clone();
+        let market_reader = this.engine.lock().await.market_reader();
         let redis_url = redis_config.url.clone();
 
         let handle = tokio::spawn(async move {
@@ -61,19 +62,12 @@ mod redis_export {
 
             loop {
                 interval.tick().await;
-                // 如果引擎已停止，退出任務
-                {
-                    let eng = engine_arc.lock().await;
-                    if !eng.get_statistics().is_running {
-                        break;
-                    }
+                if !telemetry.is_running() {
+                    break;
                 }
 
-                // 獲取當前市場視圖
-                let market_view = {
-                    let engine = engine_arc.lock().await;
-                    engine.get_market_view()
-                };
+                // 無鎖獲取當前市場視圖
+                let market_view = market_reader.load();
 
                 // 連接 Redis 並導出數據
                 match client.get_multiplexed_async_connection().await {
@@ -207,22 +201,19 @@ mod clickhouse_export {
             tracing::warn!("ClickHouse Writer: 連線測試失敗: {}", e);
         }
 
-        // LOB 深度 Writer（每 200ms）
-        let engine_arc = this.engine.clone();
+        // 一次性取得無鎖市場快照讀取者與遙測句柄（週期導出零 Mutex<Engine> 鎖定）
+        let market_reader_for_lob = this.engine.lock().await.market_reader();
+        let telemetry_for_lob = this.telemetry.clone();
         let client_for_lob = Client::default().with_url(&ch_url).with_database(&ch_db);
         let l1_handle = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(tokio::time::Duration::from_millis(200));
             let mut _prev_map: MarketStateMap = Default::default();
             loop {
                 ticker.tick().await;
-                // 若引擎停止則退出
-                let (mv, running) = {
-                    let eng = engine_arc.lock().await;
-                    (eng.get_market_view(), eng.get_statistics().is_running)
-                };
-                if !running {
+                if !telemetry_for_lob.is_running() {
                     break;
                 }
+                let mv = market_reader_for_lob.load();
 
                 // 批量轉換 L1/L5 深度
                 let mut batch = Vec::<LobDepthRow>::new();
@@ -269,8 +260,9 @@ mod clickhouse_export {
         this.tasks.push(l1_handle);
         info!("ClickHouse L1 per-venue Writer 已啟動（hft.l1_venue）");
 
-        // 主 Writer：市場因子 + 引擎統計（每秒）
-        let engine_arc = this.engine.clone();
+        // 主 Writer：市場因子 + 引擎統計（每秒，無鎖讀取）
+        let market_reader_for_main = this.engine.lock().await.market_reader();
+        let telemetry_for_main = this.telemetry.clone();
         let client = Client::default().with_url(&ch_url).with_database(&ch_db);
         let factors_client = Client::default().with_url(&ch_url).with_database(&ch_db);
         let handle = tokio::spawn(async move {
@@ -281,13 +273,10 @@ mod clickhouse_export {
             let mut ticker = tokio::time::interval(tokio::time::Duration::from_secs(1));
             loop {
                 ticker.tick().await;
-                let (market_view, running) = {
-                    let eng = engine_arc.lock().await;
-                    (eng.get_market_view(), eng.get_statistics().is_running)
-                };
-                if !running {
+                if !telemetry_for_main.is_running() {
                     break;
                 }
+                let market_view = market_reader_for_main.load();
 
                 let ts = market_view.timestamp;
                 let mut f_rows: Vec<FactorRow> = Vec::new();
@@ -386,11 +375,8 @@ mod clickhouse_export {
                     }
                 }
 
-                // 引擎統計（每秒一條）
-                let stats = {
-                    let eng = engine_arc.lock().await;
-                    eng.get_statistics()
-                };
+                // 引擎統計（每秒一條，無鎖原子快照）
+                let stats = telemetry_for_main.counters.snapshot();
                 let delta_submitted = stats.orders_submitted.saturating_sub(prev_submitted);
                 let delta_filled = stats.orders_filled.saturating_sub(prev_filled);
                 let fill_rate = if delta_submitted > 0 {
@@ -503,16 +489,14 @@ mod clickhouse_export {
             .clone()
             .unwrap_or_else(|| "default".into());
 
-        let engine_arc = this.engine.clone();
+        let mut rx = {
+            let eng = this.engine.lock().await;
+            eng.subscribe_execution_events()
+        };
+        let telemetry = this.telemetry.clone();
         let order_client = Client::default().with_url(&ch_url).with_database(&ch_db);
 
         let handle = tokio::spawn(async move {
-            // 訂閱執行事件
-            let mut rx = {
-                let eng = engine_arc.lock().await;
-                eng.subscribe_execution_events()
-            };
-
             let mut batch: Vec<OrderHistoryRow> = Vec::with_capacity(256);
             let mut ticker = tokio::time::interval(tokio::time::Duration::from_millis(500));
 
@@ -532,12 +516,8 @@ mod clickhouse_export {
                             batch.clear();
                         }
 
-                        // 檢查引擎是否仍在運行
-                        let running = {
-                            let eng = engine_arc.lock().await;
-                            eng.get_statistics().is_running
-                        };
-                        if !running {
+                        // 無鎖檢查引擎是否仍在運行
+                        if !telemetry.is_running() {
                             break;
                         }
                     }
