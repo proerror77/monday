@@ -3,6 +3,7 @@
 //! + readback -> local atomic receipt -> `RecordExecutionReceipt` + `RecordDeployment*`).
 
 pub mod client;
+mod readback;
 pub mod types;
 
 pub use self::client::{load_intent_file, resolve_bearer_token, FoundryHttpClient};
@@ -14,7 +15,7 @@ pub use self::types::{
     StrategyDeploymentRecord, StrategyVersionRecord,
 };
 
-use self::client::submit_persisted_receipt;
+use self::readback::submit_persisted_receipt;
 use self::types::{validate_command_template, MAX_FILE_BYTES};
 use crate::redact::{assert_no_secrets, redact_text};
 use crate::seam_schema::{is_sha256_hex, is_valid_ontology_key, sanitize_key_fragment};
@@ -88,6 +89,20 @@ pub fn verify_intent_before_execution(
     }
 
     if kind == DeploymentIntentKind::Activating {
+        if !is_valid_ontology_key(&dep.strategy_version_ref)
+            || !is_valid_ontology_key(&dep.target_runtime_deployment_ref)
+            || dep
+                .external_deployment_id
+                .as_deref()
+                .is_some_and(|id| id.trim().is_empty())
+            || bundle
+                .strategy_version
+                .model_digest
+                .as_deref()
+                .is_some_and(|digest| !is_sha256_hex(digest))
+        {
+            return Err(SeamError::Validation("invalid activation identity".into()));
+        }
         verify_activation_readiness(bundle, now)?;
     }
 
@@ -226,6 +241,19 @@ fn verify_activation_readiness(
     Ok(())
 }
 
+// A poll timestamp cannot authorize later work, especially across a slow host command.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "sample wall time at each executor authorization boundary"
+)]
+fn operation_time(is_fixture: bool, fixture_time: DateTime<Utc>) -> DateTime<Utc> {
+    if is_fixture {
+        fixture_time
+    } else {
+        Utc::now()
+    }
+}
+
 /// Validates and executes a single governance intent:
 /// 1. Independently verifies all governance/readiness/digest/approval invariants
 /// 2. Runs the allow-listed host command + independent live readback (direct argv, no shell)
@@ -247,26 +275,11 @@ pub async fn execute_intent(
         foundry.verify_fixture_post_allowed(opts.is_fixture)?;
     }
 
-    let kind = verify_intent_before_execution(bundle, opts.now)?;
+    let kind = verify_intent_before_execution(bundle, operation_time(opts.is_fixture, opts.now))?;
     let dep = &bundle.deployment;
     let idempotency_key = format!("{}:{}", dep.deployment_id, dep.revision);
-    let receipt_id = format!(
-        "rcpt:exec:{}:{}:{}",
-        sanitize_key_fragment(&dep.deployment_id),
-        sanitize_key_fragment(&dep.revision),
-        kind.slug()
-    );
-    let external_id = dep
-        .external_deployment_id
-        .clone()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| {
-            format!(
-                "monday:{}:rev-{}",
-                sanitize_key_fragment(&dep.deployment_id),
-                sanitize_key_fragment(&dep.revision)
-            )
-        });
+    let receipt_id = readback::receipt_id(&dep.deployment_id, &dep.revision, kind);
+    let external_id = readback::external_id(dep);
 
     let receipt_filename = format!("{}.json", sanitize_key_fragment(&receipt_id));
     let receipt_path = opts.receipt_dir.join(receipt_filename);
@@ -285,6 +298,39 @@ pub async fn execute_intent(
         });
     }
 
+    match receipt_path.symlink_metadata() {
+        Ok(_) => {
+            return Err(SeamError::Validation(
+                "receipt path already occupied; verify identity and use replay-receipt".into(),
+            ))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(SeamError::Io(e.to_string())),
+    }
+    let client = opts
+        .foundry
+        .clone()
+        .map(FoundryHttpClient::new)
+        .transpose()?;
+    if !opts.is_fixture {
+        let client = client.as_ref().ok_or_else(|| {
+            SeamError::Validation("non-fixture execution requires current Foundry evidence".into())
+        })?;
+        let (fresh, prior) = tokio::try_join!(
+            client.fetch_deployment_intent(&dep.deployment_id),
+            client.find_receipt(&receipt_id)
+        )?;
+        if prior.is_some()
+            || &fresh.deployment != dep
+            || fresh.strategy_version != bundle.strategy_version
+        {
+            return Err(SeamError::Validation(
+                "intent changed or already has an execution receipt".into(),
+            ));
+        }
+        verify_intent_before_execution(&fresh, operation_time(false, opts.now))?;
+    }
+
     let vars = CommandVars {
         deployment_id: &dep.deployment_id,
         revision: &dep.revision,
@@ -300,13 +346,26 @@ pub async fn execute_intent(
     let readback_out = run_allowlisted_command(&opts.allowlist.readback, &vars)?;
 
     let (observed_state, observed_ext_id) = parse_readback_output(&readback_out.stdout);
-    let final_external_id = observed_ext_id.unwrap_or(external_id);
+    // A mismatched observation cannot redirect an activation receipt.
+    if kind != DeploymentIntentKind::Activating
+        && observed_ext_id.is_some_and(|id| id != external_id)
+    {
+        return Err(SeamError::Validation(
+            "stop readback external ID mismatch".into(),
+        ));
+    }
+    let final_external_id = external_id;
 
     let (status, confirmation_action) = match kind {
         DeploymentIntentKind::Activating => {
             if action_out.exit_code == 0
                 && readback_out.exit_code == 0
-                && observed_state == "active"
+                && readback::matches_activation(
+                    &readback_out.stdout,
+                    dep,
+                    &bundle.strategy_version,
+                    &final_external_id,
+                )
             {
                 (
                     "activated".to_string(),
@@ -367,7 +426,11 @@ pub async fn execute_intent(
     };
 
     let operation_id = format!("monday-executor:{}", kind.operation_name());
+    let observed_at = operation_time(opts.is_fixture, opts.now);
     let evidence = ReceiptEvidence {
+        requested_deployment: dep.clone(),
+        model_digest: bundle.strategy_version.model_digest.clone(),
+        is_fixture: opts.is_fixture,
         deployment_id: dep.deployment_id.clone(),
         revision: dep.revision.clone(),
         idempotency_key: idempotency_key.clone(),
@@ -385,7 +448,7 @@ pub async fn execute_intent(
         readback_stderr: redact_text(&readback_out.stderr),
         observed_state,
         status: status.clone(),
-        observed_at: opts.now,
+        observed_at,
     };
     let evidence_val = serde_json::to_value(&evidence)?;
     assert_no_secrets(&evidence_val, "ExecutionReceipt evidence")?;
@@ -404,7 +467,7 @@ pub async fn execute_intent(
         provider_ref: "monday-runtime".to_string(),
         status: status.clone(),
         sequence: 1,
-        observed_at: opts.now,
+        observed_at,
         payload_digest: payload_digest.clone(),
         verified_source: format!("monday-executor:{}", sanitize_key_fragment(executor_id)),
     };
@@ -435,15 +498,14 @@ pub async fn execute_intent(
         .with_sync_parent(true);
     write_json_atomic(&receipt_path, &persisted, write_policy)?;
 
-    if let Some(ref foundry) = opts.foundry {
-        let client = FoundryHttpClient::new(foundry.clone())?;
-        if let Err(error) = submit_persisted_receipt(&client, &persisted).await {
+    if let Some(client) = client {
+        if let Err(error) = submit_persisted_receipt(&client, &persisted, opts.now).await {
             persisted.last_error = Some(redact_text(&error.to_string()));
             let _ = write_json_atomic(&receipt_path, &persisted, write_policy);
             return Err(error);
         }
         persisted.submitted = true;
-        persisted.submitted_at = Some(opts.now);
+        persisted.submitted_at = Some(operation_time(opts.is_fixture, opts.now));
         persisted.last_error = None;
         write_json_atomic(&receipt_path, &persisted, write_policy)?;
     }
@@ -493,13 +555,13 @@ pub async fn replay_receipt_file(
         .with_create_parent(false)
         .with_sync_parent(true);
 
-    if let Err(error) = submit_persisted_receipt(&client, &persisted).await {
+    if let Err(error) = submit_persisted_receipt(&client, &persisted, now).await {
         persisted.last_error = Some(redact_text(&error.to_string()));
         let _ = write_json_atomic(receipt_path, &persisted, write_policy);
         return Err(error);
     }
     persisted.submitted = true;
-    persisted.submitted_at = Some(now);
+    persisted.submitted_at = Some(operation_time(persisted.is_fixture, now));
     persisted.last_error = None;
     write_json_atomic(receipt_path, &persisted, write_policy)?;
 
@@ -515,7 +577,6 @@ pub async fn replay_receipt_file(
         submitted: true,
     })
 }
-
 
 struct CommandVars<'a> {
     deployment_id: &'a str,
@@ -601,4 +662,3 @@ fn parse_readback_output(stdout: &str) -> (String, Option<String>) {
         (word, None)
     }
 }
-

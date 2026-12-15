@@ -70,7 +70,7 @@ impl DeploymentIntentKind {
 }
 
 /// StrategyDeployment properties as exposed by MondayV2.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StrategyDeploymentRecord {
     pub deployment_id: String,
@@ -113,11 +113,13 @@ pub struct DeploymentReadiness {
     pub governance_only: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StrategyVersionRecord {
     pub version_id: String,
     pub code_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_digest: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -227,7 +229,10 @@ impl CommandAllowlist {
     }
 }
 
-pub(crate) fn validate_command_template(label: &str, tpl: &CommandTemplate) -> Result<(), SeamError> {
+pub(crate) fn validate_command_template(
+    label: &str,
+    tpl: &CommandTemplate,
+) -> Result<(), SeamError> {
     let prog = tpl.program.trim();
     if prog.is_empty() || prog.contains('\0') || prog.chars().any(char::is_whitespace) {
         return Err(SeamError::Validation(format!(
@@ -385,6 +390,10 @@ impl DeploymentConfirmationAction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReceiptEvidence {
+    /// Bind even failed activations and stop receipts to the original target.
+    pub requested_deployment: StrategyDeploymentRecord,
+    pub model_digest: Option<String>,
+    pub is_fixture: bool,
     pub deployment_id: String,
     pub revision: String,
     pub idempotency_key: String,
