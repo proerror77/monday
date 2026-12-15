@@ -6,6 +6,7 @@
 #![cfg_attr(not(test), forbid(unsafe_code))]
 #![deny(unsafe_code)]
 
+pub mod batch;
 pub mod gbdt;
 pub mod mlp_training;
 pub mod model;

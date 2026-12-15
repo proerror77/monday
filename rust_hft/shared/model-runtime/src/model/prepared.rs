@@ -50,6 +50,10 @@ impl PreparedCexBaselineModel {
         })
     }
 
+    pub(crate) fn input_dim(&self) -> usize {
+        self.input_dim
+    }
+
     pub fn predict(&self, features: &[f64]) -> Result<f64, String> {
         if features.len() != self.input_dim || features.iter().any(|value| !value.is_finite()) {
             return Err("prepared model prediction input is invalid".into());

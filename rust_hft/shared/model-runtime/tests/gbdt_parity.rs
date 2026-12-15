@@ -158,3 +158,123 @@ fn layer2_all_10_golden_vectors_match_within_1e12() {
         "Layer-2 10-vector max abs error: clf_std={max_err_std:.3e}, clf_et={max_err_et:.3e}, reg_huber_raw={max_err_raw:.3e}, reg_huber_mapped={max_err_mapped:.3e}, ensemble_score={max_err_ens:.3e}"
     );
 }
+
+#[derive(Deserialize)]
+struct BatchReference {
+    model_sha256: String,
+    feature_names: Vec<String>,
+    scenarios: Vec<ReferenceScenario>,
+}
+
+#[derive(Deserialize)]
+struct ReferenceScenario {
+    expected_features_f32_36x51: Vec<Vec<f32>>,
+    expected_ensemble_scores_36: Vec<f64>,
+}
+
+#[test]
+#[ignore = "Release timing and exact row-by-row parity for 36-symbol batches"]
+fn frozen_batch_latency() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    let model = LightGbmEnsembleV1::from_strategy_b_model_json(&load_frozen_model_json())
+        .unwrap()
+        .prepare()
+        .unwrap();
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../strategy-framework/strategies/gbdt_wick/tests/fixtures")
+        .join("strategy_b_v2_layer1_golden_fixtures.json.gz");
+    let data: BatchReference =
+        serde_json::from_reader(GzDecoder::new(File::open(path).unwrap())).unwrap();
+    assert_eq!(data.model_sha256, EXPECTED_MODEL_SHA256);
+    assert_eq!(model.model_sha256(), data.model_sha256);
+    assert_eq!(model.feature_names(), data.feature_names);
+    let mut batches = Vec::new();
+    let mut out = [0.0; 36];
+    assert_eq!(data.scenarios.len(), 3);
+    for scenario in data.scenarios {
+        let rows: Vec<[f32; 51]> = scenario
+            .expected_features_f32_36x51
+            .into_iter()
+            .map(|row| row.try_into().unwrap())
+            .collect();
+        assert_eq!(rows.len(), 36);
+        assert_eq!(scenario.expected_ensemble_scores_36.len(), 36);
+        score_batch(&model, &rows, &mut out);
+        for ((row, score), expected) in rows
+            .iter()
+            .zip(out)
+            .zip(scenario.expected_ensemble_scores_36)
+        {
+            assert_eq!(
+                score.to_bits(),
+                model
+                    .predict_sanitized(row)
+                    .unwrap()
+                    .ensemble_score
+                    .to_bits()
+            );
+            assert!((score - expected).abs() <= 1e-12);
+        }
+        batches.push(rows);
+    }
+
+    let mut samples = Vec::with_capacity(3000);
+    for i in 0..3300 {
+        let rows = &batches[i % batches.len()];
+        let start = Instant::now();
+        score_batch(black_box(&model), black_box(rows), black_box(&mut out));
+        black_box(&out);
+        if i >= 300 {
+            samples.push(start.elapsed().as_nanos());
+        }
+    }
+    samples.sort_unstable();
+    println!(
+        "batch=36x51 samples=3000 p50_ns={} p99_ns={}",
+        samples[1500], samples[2970]
+    );
+}
+
+fn score_batch(
+    model: &hft_model_runtime::gbdt::PreparedLightGbmEnsemble,
+    rows: &[[f32; 51]],
+    out: &mut [f64; 36],
+) {
+    use hft_model_runtime::batch::FrozenBatch;
+    model.score_into(rows, out).unwrap();
+}
+
+#[test]
+fn batch_scores_preserve_sanitizing_and_cross_tile_order() {
+    use hft_model_runtime::batch::FrozenBatch;
+    let model = LightGbmEnsembleV1::from_strategy_b_model_json(&load_frozen_model_json())
+        .unwrap()
+        .prepare()
+        .unwrap();
+    let spec = load_parity_spec();
+    let mut rows = [[0.0f32; 51]; 81];
+    for (i, row) in rows.iter_mut().enumerate() {
+        let source = &spec.golden_vectors[i % spec.golden_vectors.len()].input_f32_51;
+        for (dst, input) in row.iter_mut().zip(source) {
+            *dst = *input as f32;
+        }
+        row[i % 51] = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY][i % 3];
+    }
+    let mut scores = [0.; 81];
+    model.score_into(&rows, &mut scores).unwrap();
+    for (row, score) in rows.iter().zip(scores) {
+        assert_eq!(
+            score.to_bits(),
+            model
+                .predict_sanitized(row)
+                .unwrap()
+                .ensemble_score
+                .to_bits()
+        );
+    }
+    model.score_into(&rows[..0], &mut []).unwrap();
+    assert!(model.score_into(&rows, &mut scores[..80]).is_err());
+    assert!(model.score_into(&[[0.0; 50]], &mut [0.0]).is_err());
+}
