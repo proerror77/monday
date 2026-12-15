@@ -268,6 +268,109 @@ impl BybitGenerationStream {
     }
 }
 
+enum BybitEventDispatch {
+    Mux(BybitGenerationStream),
+    Direct {
+        sink: Box<dyn ports::TrackedMarketEventSink>,
+        generation: u64,
+        venue_id: VenueId,
+    },
+}
+
+impl BybitEventDispatch {
+    fn current_generation(&self) -> u64 {
+        match self {
+            Self::Mux(mux) => mux.current_generation(),
+            Self::Direct { generation, .. } => *generation,
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Mux(mux) => mux.is_closed(),
+            Self::Direct { sink, .. } => sink.is_closed(),
+        }
+    }
+
+    fn closed(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> {
+        match self {
+            Self::Mux(_) => Box::pin(std::future::pending()),
+            Self::Direct { sink, .. } => sink.closed(),
+        }
+    }
+
+    async fn send(
+        &mut self,
+        generation: u64,
+        event: TrackedMarketEvent,
+    ) -> Result<(), StreamQueueError> {
+        match self {
+            Self::Mux(mux) => mux.send(generation, event).await,
+            Self::Direct {
+                sink,
+                generation: current,
+                ..
+            } => {
+                if generation != *current {
+                    return Ok(());
+                }
+                sink.push_lossless(event)
+                    .await
+                    .map_err(|_| StreamQueueError::Closed)
+            }
+        }
+    }
+
+    fn try_send(
+        &mut self,
+        generation: u64,
+        event: TrackedMarketEvent,
+    ) -> Result<(), StreamQueueError> {
+        match self {
+            Self::Mux(mux) => mux.try_send(generation, event),
+            Self::Direct {
+                sink,
+                generation: current,
+                ..
+            } => {
+                if generation != *current {
+                    return Ok(());
+                }
+                sink.try_push(event).map_err(|err| match err {
+                    ports::MarketSinkError::Full => StreamQueueError::Full,
+                    ports::MarketSinkError::Closed => StreamQueueError::Closed,
+                })
+            }
+        }
+    }
+
+    async fn invalidate(&mut self, reason: String, error: Option<HftError>, terminal: bool) {
+        match self {
+            Self::Mux(mux) => {
+                mux.invalidate(reason, error, terminal);
+            }
+            Self::Direct {
+                sink,
+                generation,
+                venue_id,
+            } => {
+                *generation = generation.saturating_add(1);
+                if let Some(error) = error {
+                    warn!(venue = %venue_id, %error, reason = %reason, "Bybit direct stream invalidated");
+                }
+                let _ = sink
+                    .push_lossless(TrackedMarketEvent::new(MarketEvent::Disconnect {
+                        reason,
+                        source_venue: Some(*venue_id),
+                        symbol: None,
+                        connection_started_at: None,
+                    }))
+                    .await;
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct StreamInvalidation {
     generation: u64,
@@ -1184,29 +1287,12 @@ impl BybitMarketStream {
         self.warmup_kline_1m_bars = bars;
         self
     }
-}
 
-#[async_trait]
-impl MarketStream for BybitMarketStream {
-    fn trade_stream_mode(&self) -> TradeStreamMode {
-        if self.subscribe_kline_1m {
-            TradeStreamMode::None
-        } else {
-            TradeStreamMode::Raw
-        }
-    }
-
-    async fn subscribe(&self, symbols: Vec<Symbol>) -> HftResult<BoxStream<MarketEvent>> {
-        let stream = self.subscribe_tracked(symbols).await?;
-        Ok(Box::pin(
-            stream.map(|result| result.map(|tracked| tracked.event)),
-        ))
-    }
-
-    async fn subscribe_tracked(
+    fn spawn_stream_task(
         &self,
         symbols: Vec<Symbol>,
-    ) -> HftResult<BoxStream<TrackedMarketEvent>> {
+        mut mux: BybitEventDispatch,
+    ) -> HftResult<()> {
         if symbols.is_empty() {
             return Err(HftError::new("Bybit symbols cannot be empty"));
         }
@@ -1217,7 +1303,6 @@ impl MarketStream for BybitMarketStream {
             .unwrap_or(DEFAULT_EVENT_QUEUE_CAPACITY);
         let category = self.category;
         let venue_id = category.venue_id();
-        let (mux, output_stream) = BybitGenerationStream::channel(capacity, venue_id);
         let url = self
             .ws_url
             .clone()
@@ -1294,14 +1379,21 @@ impl MarketStream for BybitMarketStream {
                             "Bybit REST kline warmup failed".to_string(),
                             Some(error),
                             true,
-                        );
+                        )
+                        .await;
                         return;
                     }
                 }
             }
 
+            let shutdown = mux.closed();
+            tokio::pin!(shutdown);
+
             let mut attempts = 0u32;
             loop {
+                if mux.is_closed() {
+                    return;
+                }
                 let mut invalidation_error: Option<HftError> = None;
                 let mut invalidation_reason =
                     "Bybit public WebSocket disconnected; awaiting fresh snapshot".to_string();
@@ -1425,11 +1517,13 @@ impl MarketStream for BybitMarketStream {
                                     deadline_armed = true;
                                 }
                                 let frame = tokio::select! {
-                                    msg = ws.receive_message_bytes() => Some(msg),
+                                    biased;
+                                    () = &mut shutdown => return,
                                     () = &mut deadline_sleep => {
                                         deadline_armed = false;
                                         None
                                     }
+                                    msg = ws.receive_message_bytes() => Some(msg),
                                 };
                                 match frame {
                                     None => {
@@ -1685,7 +1779,7 @@ impl MarketStream for BybitMarketStream {
                                                 }
                                                 .to_string();
                                                 if terminal {
-                                                    mux.invalidate(reason, Some(error), true);
+                                                    mux.invalidate(reason, Some(error), true).await;
                                                     return;
                                                 }
                                                 warn!(
@@ -1721,7 +1815,8 @@ impl MarketStream for BybitMarketStream {
                     }
                 }
                 connected.store(false, Ordering::Release);
-                mux.invalidate(invalidation_reason, invalidation_error, false);
+                mux.invalidate(invalidation_reason, invalidation_error, false)
+                    .await;
                 if mux.is_closed() {
                     return;
                 }
@@ -1730,10 +1825,67 @@ impl MarketStream for BybitMarketStream {
                     attempts,
                     adapters_common::ws_helpers::constants::DEFAULT_BASE_DELAY_MS,
                 );
-                tokio::time::sleep(delay).await;
+                tokio::select! {
+                    biased;
+                    () = &mut shutdown => return,
+                    () = tokio::time::sleep(delay) => {}
+                }
             }
         });
 
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl MarketStream for BybitMarketStream {
+    fn trade_stream_mode(&self) -> TradeStreamMode {
+        if self.subscribe_kline_1m {
+            TradeStreamMode::None
+        } else {
+            TradeStreamMode::Raw
+        }
+    }
+
+    fn supports_direct_ingestion(&self) -> bool {
+        true
+    }
+
+    async fn start_direct_ingestion(
+        &self,
+        symbols: Vec<Symbol>,
+        sink: Box<dyn ports::TrackedMarketEventSink>,
+    ) -> HftResult<()> {
+        let venue_id = self.category.venue_id();
+        self.spawn_stream_task(
+            symbols,
+            BybitEventDispatch::Direct {
+                sink,
+                generation: 1,
+                venue_id,
+            },
+        )
+    }
+
+    async fn subscribe(&self, symbols: Vec<Symbol>) -> HftResult<BoxStream<MarketEvent>> {
+        let stream = self.subscribe_tracked(symbols).await?;
+        Ok(Box::pin(
+            stream.map(|result| result.map(|tracked| tracked.event)),
+        ))
+    }
+
+    async fn subscribe_tracked(
+        &self,
+        symbols: Vec<Symbol>,
+    ) -> HftResult<BoxStream<TrackedMarketEvent>> {
+        let capacity = std::env::var("BYBIT_EVENT_QUEUE_CAPACITY")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .filter(|capacity| *capacity > 1)
+            .unwrap_or(DEFAULT_EVENT_QUEUE_CAPACITY);
+        let venue_id = self.category.venue_id();
+        let (mux, output_stream) = BybitGenerationStream::channel(capacity, venue_id);
+        self.spawn_stream_task(symbols, BybitEventDispatch::Mux(mux))?;
         Ok(output_stream)
     }
 

@@ -318,6 +318,96 @@ impl BinanceGenerationStream {
     }
 }
 
+enum BinanceEventDispatch {
+    Mux(BinanceGenerationStream),
+    Direct {
+        sink: Box<dyn ports::TrackedMarketEventSink>,
+        generation: u64,
+        source_venue: hft_core::VenueId,
+    },
+}
+
+impl BinanceEventDispatch {
+    fn current_generation(&self) -> u64 {
+        match self {
+            Self::Mux(mux) => mux.current_generation(),
+            Self::Direct { generation, .. } => *generation,
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Mux(mux) => mux.is_closed(),
+            Self::Direct { sink, .. } => sink.is_closed(),
+        }
+    }
+
+    fn closed(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> {
+        match self {
+            Self::Mux(_) => Box::pin(std::future::pending()),
+            Self::Direct { sink, .. } => sink.closed(),
+        }
+    }
+
+    async fn send(
+        &mut self,
+        generation: u64,
+        event: TrackedMarketEvent,
+    ) -> Result<(), StreamQueueError> {
+        match self {
+            Self::Mux(mux) => mux.send(generation, event).await,
+            Self::Direct {
+                sink,
+                generation: current,
+                ..
+            } => {
+                if generation != *current {
+                    return Ok(());
+                }
+                sink.push_lossless(event)
+                    .await
+                    .map_err(|_| StreamQueueError::Closed)
+            }
+        }
+    }
+
+    fn try_queue_current(&mut self, event: TrackedMarketEvent) -> Result<(), StreamQueueError> {
+        match self {
+            Self::Mux(mux) => mux.try_queue_current(event),
+            Self::Direct { sink, .. } => sink.try_push(event).map_err(|err| match err {
+                ports::MarketSinkError::Full => StreamQueueError::Full,
+                ports::MarketSinkError::Closed => StreamQueueError::Closed,
+            }),
+        }
+    }
+
+    async fn invalidate(&mut self, reason: String, error: Option<HftError>, terminal: bool) {
+        match self {
+            Self::Mux(mux) => {
+                mux.invalidate(reason, error, terminal);
+            }
+            Self::Direct {
+                sink,
+                generation,
+                source_venue,
+            } => {
+                *generation = generation.saturating_add(1);
+                if let Some(error) = error {
+                    warn!(venue = %source_venue, %error, reason = %reason, "Binance direct stream invalidated");
+                }
+                let _ = sink
+                    .push_lossless(TrackedMarketEvent::new(MarketEvent::Disconnect {
+                        reason,
+                        source_venue: Some(*source_venue),
+                        symbol: None,
+                        connection_started_at: None,
+                    }))
+                    .await;
+            }
+        }
+    }
+}
+
 /// Stamps `local_receive` onto a normalized Binance `MarketEvent` and aligns quotes/snapshots
 /// without an exchange event timestamp to the adapter receive timestamp.
 fn stamp_received_event(event: &mut MarketEvent, received_at_unix_us: Option<u64>) {
@@ -924,33 +1014,12 @@ impl BinanceMarketStream {
             }
         }
     }
-}
 
-#[async_trait]
-impl MarketStream for BinanceMarketStream {
-    fn trade_stream_mode(&self) -> ports::TradeStreamMode {
-        if self.subscribe_kline_1m == Some(true) {
-            return ports::TradeStreamMode::None;
-        }
-        match self.effective_trade_streams() {
-            BinanceTradeStreams::None => ports::TradeStreamMode::None,
-            BinanceTradeStreams::Raw => ports::TradeStreamMode::Raw,
-            BinanceTradeStreams::Aggregate => ports::TradeStreamMode::Aggregate,
-            BinanceTradeStreams::Both => ports::TradeStreamMode::Both,
-        }
-    }
-
-    async fn subscribe(&self, symbols: Vec<Symbol>) -> HftResult<BoxStream<MarketEvent>> {
-        let stream = self.subscribe_tracked(symbols).await?;
-        Ok(Box::pin(
-            stream.map(|result| result.map(|tracked| tracked.event)),
-        ))
-    }
-
-    async fn subscribe_tracked(
+    fn spawn_stream_task(
         &self,
         symbols: Vec<Symbol>,
-    ) -> HftResult<BoxStream<TrackedMarketEvent>> {
+        mut mux: BinanceEventDispatch,
+    ) -> HftResult<()> {
         if symbols.is_empty() {
             return Err(HftError::new("品種列表不能為空"));
         }
@@ -976,8 +1045,6 @@ impl MarketStream for BinanceMarketStream {
 
         let event_queue_capacity = Self::event_queue_capacity();
         let source_venue = self.source_venue();
-        let (mux, output_stream) =
-            BinanceGenerationStream::channel(event_queue_capacity, source_venue);
 
         // Default mode is a WebSocket-only partial-depth snapshot stream. Full diff-depth mode is
         // opt-in and uses one rate-budgeted REST snapshot while explicitly buffering WS events.
@@ -1062,7 +1129,8 @@ impl MarketStream for BinanceMarketStream {
                             "Binance REST kline warmup failed".to_string(),
                             Some(error),
                             true,
-                        );
+                        )
+                        .await;
                         return;
                     }
                 }
@@ -1071,7 +1139,13 @@ impl MarketStream for BinanceMarketStream {
             let mut attempts: u32 = 0;
             let mut last_rest_snapshot_at: Option<tokio::time::Instant> = None;
 
+            let shutdown = mux.closed();
+            tokio::pin!(shutdown);
+
             loop {
+                if mux.is_closed() {
+                    return;
+                }
                 let mut invalidation_error = None;
                 let mut invalidation_reason =
                     "Binance public stream requires a fresh synchronized snapshot".to_string();
@@ -1250,7 +1324,12 @@ impl MarketStream for BinanceMarketStream {
                                     last_heartbeat.store(now_micros(), Ordering::Release);
                                     let live_since = tokio::time::Instant::now();
                                     loop {
-                                        match ws_client.receive_message_frame_with_metrics().await {
+                                        let next_frame = tokio::select! {
+                                            biased;
+                                            () = &mut shutdown => return,
+                                            frame = ws_client.receive_message_frame_with_metrics() => frame,
+                                        };
+                                        match next_frame {
                                             Ok(Some((frame, metrics))) => {
                                                 if live_since.elapsed()
                                                     >= std::time::Duration::from_secs(30)
@@ -1364,7 +1443,8 @@ impl MarketStream for BinanceMarketStream {
                     }
                     pending_tail_catchup = true;
                 }
-                mux.invalidate(invalidation_reason, invalidation_error, false);
+                mux.invalidate(invalidation_reason, invalidation_error, false)
+                    .await;
                 if mux.is_closed() {
                     return;
                 }
@@ -1374,10 +1454,86 @@ impl MarketStream for BinanceMarketStream {
                 }
                 attempts += 1;
                 let delay = calculate_exponential_backoff(attempts, DEFAULT_BASE_DELAY_MS);
-                tokio::time::sleep(delay).await;
+                tokio::select! {
+                    biased;
+                    () = &mut shutdown => return,
+                    () = tokio::time::sleep(delay) => {}
+                }
             }
         });
 
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl MarketStream for BinanceMarketStream {
+    fn trade_stream_mode(&self) -> ports::TradeStreamMode {
+        if self.subscribe_kline_1m == Some(true) {
+            return ports::TradeStreamMode::None;
+        }
+        match self.effective_trade_streams() {
+            BinanceTradeStreams::None => ports::TradeStreamMode::None,
+            BinanceTradeStreams::Raw => ports::TradeStreamMode::Raw,
+            BinanceTradeStreams::Aggregate => ports::TradeStreamMode::Aggregate,
+            BinanceTradeStreams::Both => ports::TradeStreamMode::Both,
+        }
+    }
+
+    fn supports_direct_ingestion(&self) -> bool {
+        true
+    }
+
+    async fn start_direct_ingestion(
+        &self,
+        symbols: Vec<Symbol>,
+        sink: Box<dyn ports::TrackedMarketEventSink>,
+    ) -> HftResult<()> {
+        let source_venue = self.source_venue();
+        self.spawn_stream_task(
+            symbols,
+            BinanceEventDispatch::Direct {
+                sink,
+                generation: 1,
+                source_venue,
+            },
+        )
+    }
+
+    async fn start_direct_ingestion_instruments(
+        &self,
+        instruments: Vec<InstrumentSpec>,
+        sink: Box<dyn ports::TrackedMarketEventSink>,
+    ) -> HftResult<()> {
+        if instruments.is_empty() {
+            return Err(HftError::new("商品列表不能為空"));
+        }
+        for instrument in &instruments {
+            self.validate_instrument_product(instrument)?;
+        }
+        let symbols = instruments
+            .into_iter()
+            .map(|instrument| instrument.symbol)
+            .collect();
+        self.start_direct_ingestion(symbols, sink).await
+    }
+
+    async fn subscribe(&self, symbols: Vec<Symbol>) -> HftResult<BoxStream<MarketEvent>> {
+        let stream = self.subscribe_tracked(symbols).await?;
+        Ok(Box::pin(
+            stream.map(|result| result.map(|tracked| tracked.event)),
+        ))
+    }
+
+    async fn subscribe_tracked(
+        &self,
+        symbols: Vec<Symbol>,
+    ) -> HftResult<BoxStream<TrackedMarketEvent>> {
+        let event_queue_capacity = Self::event_queue_capacity();
+        let source_venue = self.source_venue();
+        let (mux, output_stream) =
+            BinanceGenerationStream::channel(event_queue_capacity, source_venue);
+        self.spawn_stream_task(symbols, BinanceEventDispatch::Mux(mux))?;
         Ok(output_stream)
     }
 

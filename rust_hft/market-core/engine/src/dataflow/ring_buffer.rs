@@ -25,6 +25,12 @@ impl<T> SpscProducer<T> {
         self.inner.is_full()
     }
 
+    /// Return `true` if the paired consumer has been dropped.
+    #[inline]
+    pub fn is_abandoned(&self) -> bool {
+        self.inner.is_abandoned()
+    }
+
     /// Return current fill ratio in `[0.0, 1.0]`.
     #[inline]
     pub fn utilization(&self) -> f64 {
