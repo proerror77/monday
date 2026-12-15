@@ -719,7 +719,6 @@ async fn run<H: WsOrderHandshake>(
         let mut disconnect_reason: Option<Box<dyn Fn() -> HftError + Send>> = None;
 
         tokio::select! {
-            biased;
             command = rx.recv() => {
                 let Some(command) = command else {
                     fail_all_in_flight(&mut in_flight, || {
