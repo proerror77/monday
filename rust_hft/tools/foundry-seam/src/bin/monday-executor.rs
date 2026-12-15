@@ -102,7 +102,12 @@ enum Commands {
         #[arg(long)]
         now: Option<DateTime<Utc>>,
     },
-    /// Replay a previously persisted verified receipt to Foundry without re-running commands.
+    /// Replay a verified local v2 receipt to Foundry without re-running commands.
+    ///
+    /// Before cutover, inventory v1 receipts on every executor host and in Foundry.
+    /// Reconcile unfinished operations against the host and ledger. Never rerun them.
+    /// Archive reconciled originals read-only outside active receipt directories
+    /// to avoid collisions with truncated v1 names. Never relabel files or backfill evidence.
     ReplayReceipt {
         #[command(flatten)]
         target: TargetArgs,
@@ -138,7 +143,10 @@ fn build_target(target: &TargetArgs) -> Result<Option<FoundryTargetConfig>, Seam
     else {
         return Ok(None);
     };
-    let token_inline = target.token.clone().or_else(|| env_nonempty("FOUNDRY_TOKEN"));
+    let token_inline = target
+        .token
+        .clone()
+        .or_else(|| env_nonempty("FOUNDRY_TOKEN"));
     let token_file = target
         .token_file
         .clone()

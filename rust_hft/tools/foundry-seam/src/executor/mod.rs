@@ -3,6 +3,7 @@
 //! + readback -> local atomic receipt -> `RecordExecutionReceipt` + `RecordDeployment*`).
 
 pub mod client;
+mod readback;
 pub mod types;
 
 pub use self::client::{load_intent_file, resolve_bearer_token, FoundryHttpClient};
@@ -14,7 +15,7 @@ pub use self::types::{
     StrategyDeploymentRecord, StrategyVersionRecord,
 };
 
-use self::client::submit_persisted_receipt;
+use self::readback::submit_persisted_receipt;
 use self::types::{validate_command_template, MAX_FILE_BYTES};
 use crate::redact::{assert_no_secrets, redact_text};
 use crate::seam_schema::{is_sha256_hex, is_valid_ontology_key, sanitize_key_fragment};
@@ -26,6 +27,8 @@ use hft_fs_safety::{
 use serde_json::Value;
 use std::path::Path;
 use std::process::Command;
+
+const RECEIPT_SCHEMA: &str = "monday-execution-receipt/v2";
 
 /// Independently verifies every governance, digest, risk-assessment, approval-freshness,
 /// and snapshot-reconciliation invariant BEFORE running any host command.
@@ -40,11 +43,7 @@ pub fn verify_intent_before_execution(
             redact_text(&dep.deployment_id)
         )));
     }
-    if dep.revision.trim().is_empty() {
-        return Err(SeamError::Validation(
-            "StrategyDeployment revision must be non-empty".to_string(),
-        ));
-    }
+    readback::next_revision(&dep.revision)?;
     let kind = DeploymentIntentKind::from_state(&dep.state).ok_or_else(|| {
         SeamError::Validation(format!(
             "StrategyDeployment '{}' state '{}' is not an actionable executor intent",
@@ -88,6 +87,20 @@ pub fn verify_intent_before_execution(
     }
 
     if kind == DeploymentIntentKind::Activating {
+        if !is_valid_ontology_key(&dep.strategy_version_ref)
+            || !is_valid_ontology_key(&dep.target_runtime_deployment_ref)
+            || dep
+                .external_deployment_id
+                .as_deref()
+                .is_some_and(|id| id.trim().is_empty())
+            || bundle
+                .strategy_version
+                .model_digest
+                .as_deref()
+                .is_some_and(|digest| !is_sha256_hex(digest))
+        {
+            return Err(SeamError::Validation("invalid activation identity".into()));
+        }
         verify_activation_readiness(bundle, now)?;
     }
 
@@ -226,6 +239,37 @@ fn verify_activation_readiness(
     Ok(())
 }
 
+// Serialize cooperating writers from the occupancy check through the final
+// atomic update. This is local to one directory, not a distributed lease.
+fn lock_receipt_directory(dir: &Path) -> Result<std::fs::File, SeamError> {
+    let file = std::fs::File::open(dir).map_err(|e| SeamError::Io(e.to_string()))?;
+    file.try_lock().map_err(|e| {
+        SeamError::SingleWriterViolation(format!("cannot lock receipt directory: {e}"))
+    })?;
+    Ok(file)
+}
+
+fn require_vacant(path: &Path, message: &str) -> Result<(), SeamError> {
+    match path.symlink_metadata() {
+        Ok(_) => Err(SeamError::Validation(message.into())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(SeamError::Io(e.to_string())),
+    }
+}
+
+// A poll timestamp cannot authorize later work, especially across a slow host command.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "sample wall time at each executor authorization boundary"
+)]
+fn operation_time(is_fixture: bool, fixture_time: DateTime<Utc>) -> DateTime<Utc> {
+    if is_fixture {
+        fixture_time
+    } else {
+        Utc::now()
+    }
+}
+
 /// Validates and executes a single governance intent:
 /// 1. Independently verifies all governance/readiness/digest/approval invariants
 /// 2. Runs the allow-listed host command + independent live readback (direct argv, no shell)
@@ -247,28 +291,13 @@ pub async fn execute_intent(
         foundry.verify_fixture_post_allowed(opts.is_fixture)?;
     }
 
-    let kind = verify_intent_before_execution(bundle, opts.now)?;
+    let kind = verify_intent_before_execution(bundle, operation_time(opts.is_fixture, opts.now))?;
     let dep = &bundle.deployment;
-    let idempotency_key = format!("{}:{}", dep.deployment_id, dep.revision);
-    let receipt_id = format!(
-        "rcpt:exec:{}:{}:{}",
-        sanitize_key_fragment(&dep.deployment_id),
-        sanitize_key_fragment(&dep.revision),
-        kind.slug()
-    );
-    let external_id = dep
-        .external_deployment_id
-        .clone()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| {
-            format!(
-                "monday:{}:rev-{}",
-                sanitize_key_fragment(&dep.deployment_id),
-                sanitize_key_fragment(&dep.revision)
-            )
-        });
+    let receipt_id = readback::receipt_id(&dep.deployment_id, &dep.revision, kind);
+    let idempotency_key = receipt_id.clone();
+    let external_id = readback::external_id(dep);
 
-    let receipt_filename = format!("{}.json", sanitize_key_fragment(&receipt_id));
+    let receipt_filename = format!("{receipt_id}.json");
     let receipt_path = opts.receipt_dir.join(receipt_filename);
 
     if opts.dry_run {
@@ -283,6 +312,52 @@ pub async fn execute_intent(
             confirmation_action: "none".to_string(),
             submitted: false,
         });
+    }
+
+    ensure_real_directory(&opts.receipt_dir)?;
+    let _writer = lock_receipt_directory(&opts.receipt_dir)?;
+    require_vacant(
+        &receipt_path,
+        "receipt path already occupied. Verify identity and use replay-receipt",
+    )?;
+    let legacy_id = readback::legacy_receipt_id(dep, kind);
+    let legacy_path = opts
+        .receipt_dir
+        .join(format!("{}.json", sanitize_key_fragment(&legacy_id)));
+    require_vacant(
+        &legacy_path,
+        "legacy receipt path occupied. Reconcile pending v1 receipts before cutover. Do not rerun host commands.",
+    )?;
+    let client = opts
+        .foundry
+        .clone()
+        .map(FoundryHttpClient::new)
+        .transpose()?;
+    if !opts.is_fixture {
+        let client = client.as_ref().ok_or_else(|| {
+            SeamError::Validation("non-fixture execution requires current Foundry evidence".into())
+        })?;
+        // A replacement executor may have no local files even though the previous
+        // host recorded its receipt before losing the confirmation response.
+        let (fresh, prior, legacy) = tokio::try_join!(
+            client.fetch_deployment_intent(&dep.deployment_id),
+            client.receipt_properties(&receipt_id),
+            client.receipt_properties(&legacy_id),
+        )?;
+        if legacy.is_some() {
+            return Err(SeamError::Validation(
+                "Foundry contains a v1 receipt. Reconcile it across all executor hosts before cutover. Do not rerun host commands.".into(),
+            ));
+        }
+        if prior.is_some()
+            || &fresh.deployment != dep
+            || fresh.strategy_version != bundle.strategy_version
+        {
+            return Err(SeamError::Validation(
+                "intent changed or already has an execution receipt".into(),
+            ));
+        }
+        verify_intent_before_execution(&fresh, operation_time(false, opts.now))?;
     }
 
     let vars = CommandVars {
@@ -300,13 +375,26 @@ pub async fn execute_intent(
     let readback_out = run_allowlisted_command(&opts.allowlist.readback, &vars)?;
 
     let (observed_state, observed_ext_id) = parse_readback_output(&readback_out.stdout);
-    let final_external_id = observed_ext_id.unwrap_or(external_id);
+    // A mismatched observation cannot redirect an activation receipt.
+    if kind != DeploymentIntentKind::Activating
+        && observed_ext_id.is_some_and(|id| id != external_id)
+    {
+        return Err(SeamError::Validation(
+            "stop readback external ID mismatch".into(),
+        ));
+    }
+    let final_external_id = external_id;
 
     let (status, confirmation_action) = match kind {
         DeploymentIntentKind::Activating => {
             if action_out.exit_code == 0
                 && readback_out.exit_code == 0
-                && observed_state == "active"
+                && readback::matches_activation(
+                    &readback_out.stdout,
+                    dep,
+                    &bundle.strategy_version,
+                    &final_external_id,
+                )
             {
                 (
                     "activated".to_string(),
@@ -367,7 +455,13 @@ pub async fn execute_intent(
     };
 
     let operation_id = format!("monday-executor:{}", kind.operation_name());
+    let observed_at = operation_time(opts.is_fixture, opts.now);
+    let verified_source = format!("monday-executor:{}", sanitize_key_fragment(executor_id));
     let evidence = ReceiptEvidence {
+        verified_source: verified_source.clone(),
+        requested_deployment: dep.clone(),
+        model_digest: bundle.strategy_version.model_digest.clone(),
+        is_fixture: opts.is_fixture,
         deployment_id: dep.deployment_id.clone(),
         revision: dep.revision.clone(),
         idempotency_key: idempotency_key.clone(),
@@ -385,7 +479,7 @@ pub async fn execute_intent(
         readback_stderr: redact_text(&readback_out.stderr),
         observed_state,
         status: status.clone(),
-        observed_at: opts.now,
+        observed_at,
     };
     let evidence_val = serde_json::to_value(&evidence)?;
     assert_no_secrets(&evidence_val, "ExecutionReceipt evidence")?;
@@ -404,9 +498,9 @@ pub async fn execute_intent(
         provider_ref: "monday-runtime".to_string(),
         status: status.clone(),
         sequence: 1,
-        observed_at: opts.now,
+        observed_at,
         payload_digest: payload_digest.clone(),
-        verified_source: format!("monday-executor:{}", sanitize_key_fragment(executor_id)),
+        verified_source,
     };
     assert_no_secrets(
         &serde_json::to_value(&receipt_input)?,
@@ -414,7 +508,7 @@ pub async fn execute_intent(
     )?;
 
     let mut persisted = PersistedExecutionReceipt {
-        schema_version: "monday-execution-receipt/v1".to_string(),
+        schema_version: RECEIPT_SCHEMA.to_string(),
         deployment_id: dep.deployment_id.clone(),
         revision: dep.revision.clone(),
         idempotency_key: idempotency_key.clone(),
@@ -428,22 +522,20 @@ pub async fn execute_intent(
     };
 
     // Persist verified receipt atomically BEFORE attempting Foundry HTTP upload.
-    ensure_real_directory(&opts.receipt_dir)?;
     let write_policy = WritePolicy::default()
         .with_mode(0o600)
         .with_create_parent(true)
         .with_sync_parent(true);
     write_json_atomic(&receipt_path, &persisted, write_policy)?;
 
-    if let Some(ref foundry) = opts.foundry {
-        let client = FoundryHttpClient::new(foundry.clone())?;
-        if let Err(error) = submit_persisted_receipt(&client, &persisted).await {
+    if let Some(client) = client {
+        if let Err(error) = submit_persisted_receipt(&client, &persisted, opts.now).await {
             persisted.last_error = Some(redact_text(&error.to_string()));
             let _ = write_json_atomic(&receipt_path, &persisted, write_policy);
             return Err(error);
         }
         persisted.submitted = true;
-        persisted.submitted_at = Some(opts.now);
+        persisted.submitted_at = Some(operation_time(opts.is_fixture, opts.now));
         persisted.last_error = None;
         write_json_atomic(&receipt_path, &persisted, write_policy)?;
     }
@@ -469,7 +561,33 @@ pub async fn replay_receipt_file(
     foundry: &FoundryTargetConfig,
     now: DateTime<Utc>,
 ) -> Result<ExecuteIntentReport, SeamError> {
+    let dir = receipt_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let _writer = lock_receipt_directory(dir)?;
     let bytes = read_bound_regular(receipt_path, MAX_FILE_BYTES)?;
+    // Read the version first. A genuine v1 file lacks the deployment binding,
+    // so decoding it as v2 would hide the cutover error behind a missing field.
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ReceiptHeader {
+        schema_version: String,
+    }
+    let header: ReceiptHeader = serde_json::from_slice(&bytes)?;
+    match header.schema_version.as_str() {
+        RECEIPT_SCHEMA => {}
+        "monday-execution-receipt/v1" => {
+            return Err(SeamError::Validation(
+                "v1 receipt cannot be replayed by v2. Inventory pending v1 receipts before cutover. Preserve the originals. Do not backfill fields or rerun host commands.".into(),
+            ));
+        }
+        _ => {
+            return Err(SeamError::Validation(
+                "unsupported execution receipt schema".into(),
+            ))
+        }
+    }
     let mut persisted: PersistedExecutionReceipt = serde_json::from_slice(&bytes)?;
     foundry.verify_fixture_post_allowed(persisted.is_fixture)?;
 
@@ -493,13 +611,13 @@ pub async fn replay_receipt_file(
         .with_create_parent(false)
         .with_sync_parent(true);
 
-    if let Err(error) = submit_persisted_receipt(&client, &persisted).await {
+    if let Err(error) = submit_persisted_receipt(&client, &persisted, now).await {
         persisted.last_error = Some(redact_text(&error.to_string()));
         let _ = write_json_atomic(receipt_path, &persisted, write_policy);
         return Err(error);
     }
     persisted.submitted = true;
-    persisted.submitted_at = Some(now);
+    persisted.submitted_at = Some(operation_time(persisted.is_fixture, now));
     persisted.last_error = None;
     write_json_atomic(receipt_path, &persisted, write_policy)?;
 
@@ -515,7 +633,6 @@ pub async fn replay_receipt_file(
         submitted: true,
     })
 }
-
 
 struct CommandVars<'a> {
     deployment_id: &'a str,
@@ -601,4 +718,3 @@ fn parse_readback_output(stdout: &str) -> (String, Option<String>) {
         (word, None)
     }
 }
-
