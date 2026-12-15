@@ -14,6 +14,7 @@ struct Store {
     path: PathBuf,
     pending: PathBuf,
     _lease: File,
+    attempted: u64,
 }
 
 fn io_error(err: impl std::fmt::Display) -> GbdtWickError {
@@ -43,6 +44,7 @@ impl Store {
             path: parent.join(name),
             pending: parent.join(format!(".{name}.pending")),
             _lease: lease,
+            attempted: 0,
         };
         // A crash after staging but before publication must not reload an older
         // risk state. Validate the staged bytes before replacing the checkpoint.
@@ -73,45 +75,77 @@ impl Store {
 
 #[derive(Default)]
 struct Slot {
-    pending: Option<(u64, State)>,
-    attempted: u64,
+    pending: Option<Job>,
     shutdown: bool,
 }
 
-#[derive(Default)]
+struct Job {
+    version: u64,
+    state: State,
+    published: bool,
+}
+
 struct Mailbox {
+    store: Mutex<Store>,
     slot: Mutex<Slot>,
     changed: Condvar,
     failed: AtomicBool,
 }
 
 impl Mailbox {
-    fn run(&self, store: Store) {
+    // All disk mutations share one version fence. A stale retry must not
+    // overwrite a newer safety state, even if the newer attempt failed.
+    fn persist(&self, job: &mut Job) {
+        let mut store = self.store.lock().unwrap();
+        if job.version < store.attempted {
+            return;
+        }
+        store.attempted = job.version;
+        let recovering = self.failed.load(Ordering::Acquire);
+        let result = store.write(&job.state).and_then(|()| {
+            if recovering {
+                store.sync_parent()?;
+            }
+            Ok(())
+        });
+        job.published = result.is_ok();
+        self.failed.store(!job.published, Ordering::Release);
+        if let Err(error) = result {
+            if !recovering {
+                tracing::error!(path=%store.path.display(), %error, "GBDT checkpoint failed; blocking entry bids");
+            }
+        }
+    }
+
+    fn sync_parent(&self, job: &mut Job) {
+        let store = self.store.lock().unwrap();
+        if job.version == store.attempted {
+            if let Err(error) = store.sync_parent() {
+                self.failed.store(true, Ordering::Release);
+                job.published = false;
+                tracing::error!(path=%store.path.display(), %error, "GBDT directory sync failed; blocking entry bids");
+            }
+        }
+    }
+
+    fn run(&self) {
         let mut slot = self.slot.lock().unwrap();
         loop {
             slot = self
                 .changed
                 .wait_while(slot, |s| s.pending.is_none() && !s.shutdown)
                 .unwrap();
-            let Some((version, state)) = slot.pending.take() else {
+            let Some(mut job) = slot.pending.take() else {
                 return;
             };
             let final_attempt = slot.shutdown;
             drop(slot);
-            let mut result = store.write(&state);
-            // Preserve the original acknowledgement point: sync the file and
-            // atomically publish the canonical name before returning to strategy.
-            // Coalesce additional directory barriers for a burst of snapshots.
-            // After any failure, require both barriers before reopening entry.
-            let recovering = self.failed.load(Ordering::Acquire);
-            if result.is_ok() && recovering {
-                result = store.sync_parent();
+            if !job.published {
+                self.persist(&mut job);
             }
             slot = self.slot.lock().unwrap();
-            slot.attempted = version;
-            self.failed.store(result.is_err(), Ordering::Release);
-            self.changed.notify_all();
-            if result.is_ok() && !recovering {
+            if job.published {
+                // Coalesce supplemental directory barriers during a burst.
                 slot = self
                     .changed
                     .wait_timeout_while(slot, Duration::from_millis(25), |s| {
@@ -121,33 +155,24 @@ impl Mailbox {
                     .0;
                 if slot.pending.is_none() {
                     drop(slot);
-                    result = store.sync_parent();
+                    self.sync_parent(&mut job);
                     slot = self.slot.lock().unwrap();
-                    if result.is_err() {
-                        self.failed.store(true, Ordering::Release);
-                    }
                 }
             }
-            if let Err(error) = result {
-                if !recovering || final_attempt {
-                    drop(slot);
-                    tracing::error!(path=%store.path.display(), %error, final_attempt, "GBDT checkpoint failed; blocking entry bids");
-                    slot = self.slot.lock().unwrap();
-                }
+            if !job.published && slot.pending.is_none() {
                 if final_attempt {
+                    tracing::error!("GBDT checkpoint still unavailable at shutdown");
                     return;
                 }
-                // Keep the failed snapshot unless a newer full snapshot is waiting.
-                if slot.pending.is_none() {
-                    slot.pending = Some((version, state));
-                    slot = self
-                        .changed
-                        .wait_timeout_while(slot, Duration::from_millis(100), |s| {
-                            !s.shutdown && s.pending.as_ref().is_some_and(|(v, _)| *v == version)
-                        })
-                        .unwrap()
-                        .0;
-                }
+                let version = job.version;
+                slot.pending = Some(job);
+                slot = self
+                    .changed
+                    .wait_timeout_while(slot, Duration::from_millis(100), |s| {
+                        !s.shutdown && s.pending.as_ref().is_some_and(|j| j.version == version)
+                    })
+                    .unwrap()
+                    .0;
             }
         }
     }
@@ -163,11 +188,16 @@ impl CheckpointWriter {
     pub(super) fn open(path: &Path) -> Result<(Self, Option<State>), GbdtWickError> {
         let store = Store::open(path)?;
         let loaded = State::load_from_path(&store.path)?;
-        let mailbox = Arc::new(Mailbox::default());
+        let mailbox = Arc::new(Mailbox {
+            store: Mutex::new(store),
+            slot: Mutex::new(Slot::default()),
+            changed: Condvar::new(),
+            failed: AtomicBool::new(false),
+        });
         let reader = Arc::clone(&mailbox);
         let worker = thread::Builder::new()
             .name("gbdt-checkpoint".into())
-            .spawn(move || reader.run(store))
+            .spawn(move || reader.run())
             .map_err(io_error)?;
         Ok((
             Self {
@@ -185,22 +215,18 @@ impl CheckpointWriter {
 
     pub(super) fn submit(&mut self, state: State, durable: bool) {
         self.version += 1;
-        let mut slot = self.mailbox.slot.lock().unwrap();
-        slot.pending = Some((self.version, state));
-        self.mailbox.changed.notify_one();
-        // No other producer can overwrite a synchronous request while we wait.
-        // A failed attempt closes entry and remains queued for background retry.
-        while durable
-            && slot.attempted < self.version
-            && !self.worker.as_ref().unwrap().is_finished()
-        {
-            slot = self
-                .mailbox
-                .changed
-                .wait_timeout(slot, Duration::from_secs(1))
-                .unwrap()
-                .0;
+        let mut job = Job {
+            version: self.version,
+            state,
+            published: false,
+        };
+        if durable {
+            // Synchronous file sync and atomic publication preserve the original
+            // risk barrier without blocking on a worker scheduling round trip.
+            self.mailbox.persist(&mut job);
         }
+        self.mailbox.slot.lock().unwrap().pending = Some(job);
+        self.mailbox.changed.notify_one();
     }
 }
 
@@ -244,6 +270,33 @@ mod tests {
         drop(writer);
         let (_next, loaded) = CheckpointWriter::open(&path).unwrap();
         assert_eq!(loaded.unwrap(), state);
+    }
+
+    #[test]
+    fn stale_retry_cannot_overwrite_or_reopen_after_newer_risk_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state");
+        let (mut writer, _) = CheckpointWriter::open(&path).unwrap();
+        let mut stale = Job {
+            version: 1,
+            state: snapshot(),
+            published: false,
+        };
+        writer.submit(snapshot(), false);
+        let mut halted = snapshot();
+        halted.emergency_max_dd_halted = true;
+        writer.submit(halted.clone(), true);
+        writer.mailbox.persist(&mut stale);
+        assert_eq!(State::load_from_path(&path).unwrap().unwrap(), halted);
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        halted.daily_kill_halted = true;
+        writer.submit(halted.clone(), true);
+        writer.mailbox.persist(&mut stale);
+        assert!(!writer.healthy());
+        fs::remove_dir(&path).unwrap();
+        drop(writer);
+        assert_eq!(State::load_from_path(&path).unwrap().unwrap(), halted);
     }
 
     #[test]
