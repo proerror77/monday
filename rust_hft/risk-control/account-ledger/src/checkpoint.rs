@@ -13,7 +13,7 @@ use ports::{
 };
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Schema version for [`LedgerCheckpoint`].
 pub const LEDGER_CHECKPOINT_SCHEMA_VERSION: u32 = 1;
@@ -159,7 +159,13 @@ impl AccountLedger {
                 reason: "risk reservations require independent reconciliation".to_string(),
             });
         }
-        self.validate_active_orders_for_risk()
+        // Reuse only structural validation for the same reservations. Recovery and the
+        // risk manager's policy are checked independently at every admission.
+        if self.validated_reservations.get().is_none() {
+            self.validate_active_orders_for_risk()?;
+            let _ = self.validated_reservations.set(());
+        }
+        Ok(())
     }
 
     /// Confirms that an authoritative exchange open-order readback accounts for all
@@ -319,34 +325,38 @@ impl AccountLedger {
             if !order.has_active_reservation() {
                 continue;
             }
-            if !order.has_approved_reservation {
-                return Err(LedgerError::ReconciliationRequired {
-                    order_id: order.order_id.as_ref().map(|id| id.0.clone()),
-                    reason: "open order lacks approval-time risk valuation".to_string(),
-                });
-            }
-            if order.revision == u32::MAX {
-                return Err(LedgerError::ReconciliationRequired {
-                    order_id: order.order_id.as_ref().map(|id| id.0.clone()),
-                    reason: "order revision counter is saturated; reconciliation required"
-                        .to_string(),
-                });
-            }
-            order.reservation.validate(order.side, order.original_qty)?;
-            order
-                .remaining_qty
-                .0
-                .checked_mul(order.conservative_risk_price().0)
-                .ok_or(LedgerError::ArithmeticOverflow(
-                    "active order risk exposure",
-                ))?;
+            Self::validate_order_for_risk(order)?;
         }
+        Ok(())
+    }
+
+    pub(crate) fn validate_order_for_risk(order: &LedgerOrder) -> Result<(), LedgerError> {
+        if !order.has_approved_reservation {
+            return Err(LedgerError::ReconciliationRequired {
+                order_id: order.order_id.as_ref().map(|id| id.0.clone()),
+                reason: "open order lacks approval-time risk valuation".to_string(),
+            });
+        }
+        if order.revision == u32::MAX {
+            return Err(LedgerError::ReconciliationRequired {
+                order_id: order.order_id.as_ref().map(|id| id.0.clone()),
+                reason: "order revision counter is saturated; reconciliation required".to_string(),
+            });
+        }
+        order.reservation.validate(order.side, order.original_qty)?;
+        order
+            .remaining_qty
+            .0
+            .checked_mul(order.conservative_risk_price().0)
+            .ok_or(LedgerError::ArithmeticOverflow(
+                "active order risk exposure",
+            ))?;
         Ok(())
     }
 
     fn apply_validated_checkpoint(&mut self, checkpoint: LedgerCheckpoint) {
         let mut order_id_to_client = HashMap::with_capacity(checkpoint.orders.len());
-        let mut active_order_clients = HashSet::new();
+        let mut active_order_clients = BTreeSet::new();
         let mut resting_book_clients = HashSet::new();
         let mut terminal_order_count = 0usize;
         let mut pending_fill_count = 0usize;

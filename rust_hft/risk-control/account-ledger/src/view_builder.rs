@@ -80,61 +80,21 @@ impl AccountLedger {
         });
 
         let mut positions_by_symbol = HashMap::with_capacity(positions.len());
-        let mut account_positions = HashMap::with_capacity(positions.len());
         for (idx, pos) in positions.iter().enumerate() {
             positions_by_symbol.insert(pos.symbol.clone(), idx);
-            account_positions.insert(
-                pos.symbol.clone(),
-                Position {
-                    symbol: pos.symbol.clone(),
-                    quantity: Quantity(pos.quantity),
-                    avg_price: Price(pos.vwap_price),
-                    unrealized_pnl: pos.unrealized_pnl,
-                    realized_pnl: pos.realized_pnl,
-                },
-            );
         }
 
-        let account = AccountView {
-            account_id: self.account.account_id.clone(),
-            tokenized_securities_attestations: self
-                .account
-                .tokenized_securities_attestations
-                .clone(),
-            asset_inventory: self.account.asset_inventory.clone(),
-            cash_balance: self.account.cash_balance,
-            positions: account_positions,
-            unrealized_pnl: self.account.unrealized_pnl,
-            realized_pnl: self.account.realized_pnl,
-            high_water_mark: self.account.high_water_mark,
-            drawdown_pct: self.account.drawdown_pct,
-            max_drawdown_pct: self.account.max_drawdown_pct,
-            session_start_us: self.account.session_start_us,
-        };
-
-        let mut open_orders: Vec<LedgerOrderView> =
-            Vec::with_capacity(self.active_order_clients.len());
-        let mut exposure_orders: Vec<&LedgerOrder> =
-            Vec::with_capacity(self.active_order_clients.len());
+        // Client IDs are unique and sorted, including after checkpoint restore.
+        let mut open_orders = Vec::with_capacity(self.active_order_clients.len());
         for client_id in &self.active_order_clients {
-            let Some(order) = self.orders.get(client_id) else {
-                continue;
-            };
-            if order.state.is_open() {
+            if let Some(order) = self
+                .orders
+                .get(client_id)
+                .filter(|order| order.state.is_open())
+            {
                 open_orders.push(order_to_view(order));
             }
-            if order.has_active_reservation() && order.remaining_qty.0 > Decimal::ZERO {
-                exposure_orders.push(order);
-            }
         }
-        open_orders.sort_by(|a, b| {
-            a.client_order_id.cmp(&b.client_order_id).then_with(|| {
-                a.order_id
-                    .as_ref()
-                    .map_or("", |id| id.0.as_str())
-                    .cmp(b.order_id.as_ref().map_or("", |id| id.0.as_str()))
-            })
-        });
 
         let mut open_order_by_id = HashMap::with_capacity(open_orders.len());
         let mut open_order_by_client = HashMap::with_capacity(open_orders.len());
@@ -144,19 +104,6 @@ impl AccountLedger {
                 open_order_by_id.insert(oid.clone(), idx);
             }
         }
-
-        exposure_orders.sort_by(|a, b| {
-            a.client_order_id.cmp(&b.client_order_id).then_with(|| {
-                a.order_id
-                    .as_ref()
-                    .map_or("", |id| id.0.as_str())
-                    .cmp(b.order_id.as_ref().map_or("", |id| id.0.as_str()))
-            })
-        });
-        let pending_risk_exposures: Vec<PendingRiskExposure> = exposure_orders
-            .into_iter()
-            .map(order_to_pending_exposure)
-            .collect();
 
         let reconciliation = LedgerReconciliationView {
             exchange_reconciled: self.reconciliation.exchange_reconciled,
@@ -169,14 +116,14 @@ impl AccountLedger {
 
         LedgerView {
             ledger_sequence: self.ledger_sequence,
-            account,
+            account: self.shared_account().clone(),
             total_fees: self.account.total_fees,
             positions_by_symbol,
             positions,
             open_order_by_id,
             open_order_by_client,
             open_orders,
-            pending_risk_exposures,
+            pending_risk_exposures: self.shared_pending_exposures().clone(),
             reconciliation,
         }
     }

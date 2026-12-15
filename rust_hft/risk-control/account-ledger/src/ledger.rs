@@ -13,7 +13,7 @@ use hft_core::{AccountId, OrderId, Price, Symbol, Timestamp, VenueId};
 use ports::{ExecutionEvent, ReconciliationException};
 use rust_decimal::Decimal;
 use snapshot::{SnapshotContainer, SnapshotReader};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 use tracing::warn;
 
@@ -27,14 +27,15 @@ pub struct AccountLedger {
     pub(crate) positions: HashMap<Symbol, LedgerPosition>,
     pub(crate) orders: HashMap<String, LedgerOrder>,
     pub(crate) order_id_to_client: HashMap<OrderId, String>,
-    pub(crate) active_order_clients: HashSet<String>,
+    pub(crate) active_order_clients: BTreeSet<String>,
     pub(crate) resting_book_clients: HashSet<String>,
     pub(crate) market_prices: HashMap<Symbol, Price>,
     pub(crate) journal: LedgerFillJournal,
     pub(crate) reconciliation: LedgerReconciliation,
     pub(crate) cached_view: OnceLock<LedgerView>,
-    pub(crate) cached_account: OnceLock<ports::AccountView>,
-    pub(crate) cached_pending_exposures: OnceLock<Vec<ports::PendingRiskExposure>>,
+    pub(crate) cached_account: OnceLock<Arc<ports::AccountView>>,
+    pub(crate) cached_pending_exposures: OnceLock<Arc<Vec<ports::PendingRiskExposure>>>,
+    pub(crate) validated_reservations: OnceLock<()>,
     pub(crate) snapshot: SnapshotContainer<LedgerView>,
     pub(crate) last_published_sequence: u64,
     pub(crate) dirty: bool,
@@ -60,7 +61,7 @@ impl AccountLedger {
             positions: HashMap::new(),
             orders: HashMap::new(),
             order_id_to_client: HashMap::new(),
-            active_order_clients: HashSet::new(),
+            active_order_clients: BTreeSet::new(),
             resting_book_clients: HashSet::new(),
             market_prices: HashMap::new(),
             journal: LedgerFillJournal::default(),
@@ -68,6 +69,7 @@ impl AccountLedger {
             cached_view: OnceLock::new(),
             cached_account: OnceLock::new(),
             cached_pending_exposures: OnceLock::new(),
+            validated_reservations: OnceLock::new(),
             snapshot,
             last_published_sequence: 0,
             dirty: false,
@@ -142,18 +144,37 @@ impl AccountLedger {
     /// `AccountView` unless balances, positions, or PnL actually changed.
     #[inline]
     pub fn account_view(&self) -> &ports::AccountView {
-        self.cached_account
-            .get_or_init(|| self.build_account_view())
+        self.shared_account()
     }
 
-    /// Zero-copy borrow of active pending risk exposures without materializing full [`LedgerView`].
-    ///
-    /// Updated in O(1) on `SubmitOrder` and invalidated lazily on cancel/fill/modify/reconcile so
-    /// burst order reviews avoid O(N²) view rebuilds.
+    #[inline]
+    pub(crate) fn shared_account(&self) -> &Arc<ports::AccountView> {
+        self.cached_account
+            .get_or_init(|| Arc::new(self.build_account_view()))
+    }
+
+    /// Borrows the same client-ID-ordered reservations as the full view without building it.
     #[inline]
     pub fn pending_risk_exposures(&self) -> &[ports::PendingRiskExposure] {
+        self.shared_pending_exposures()
+    }
+
+    #[inline]
+    pub(crate) fn shared_pending_exposures(&self) -> &Arc<Vec<ports::PendingRiskExposure>> {
         self.cached_pending_exposures
-            .get_or_init(|| self.build_pending_risk_exposures())
+            .get_or_init(|| Arc::new(self.build_pending_risk_exposures()))
+    }
+
+    /// Borrows account balances and pending reservations at one risk-ready ledger state.
+    #[inline]
+    pub fn risk_review_context(&self) -> Result<ports::RiskReviewContext<'_>, LedgerError> {
+        self.validate_risk_readiness()?;
+        let account = self.account_view();
+        Ok(ports::RiskReviewContext {
+            account,
+            exposure: account,
+            pending_exposure: self.pending_risk_exposures(),
+        })
     }
 
     /// Returns a lock-free cross-thread reader backed by `SnapshotContainer<LedgerView>`.
@@ -507,6 +528,7 @@ impl AccountLedger {
     pub(crate) fn invalidate_view(&mut self, account_changed: bool) {
         let _ = self.cached_view.take();
         let _ = self.cached_pending_exposures.take();
+        let _ = self.validated_reservations.take();
         self.dirty = true;
         if account_changed {
             let _ = self.cached_account.take();
@@ -515,12 +537,65 @@ impl AccountLedger {
     }
 
     #[inline]
-    pub(crate) fn invalidate_view_after_submit(&mut self, exposure: ports::PendingRiskExposure) {
-        let _ = self.cached_view.take();
-        if let Some(exposures) = self.cached_pending_exposures.get_mut() {
-            exposures.push(exposure);
+    pub(crate) fn insert_submitted_order(&mut self, order: LedgerOrder) {
+        // Previously validated orders are unchanged. Check the new order before
+        // retaining the proof. A failed check forces full validation on the next read.
+        if self.validated_reservations.get().is_some()
+            && Self::validate_order_for_risk(&order).is_err()
+        {
+            let _ = self.validated_reservations.take();
         }
+        let id = &order.client_order_id;
+        self.update_pending_projection(id, |exposures, index| {
+            exposures.insert(
+                index,
+                crate::view_builder::order_to_pending_exposure(&order),
+            );
+        });
+        self.active_order_clients.insert(id.clone());
+        self.orders.insert(id.clone(), order);
+    }
+
+    /// A cancel request or rollback changes the flag, not the approved terms or quantity.
+    pub(crate) fn refresh_cancel_flag(&mut self, id: &str) {
+        let pending = self.orders[id].state == crate::types::LedgerOrderState::CancelPending;
+        self.update_pending_projection(id, |exposures, index| {
+            exposures[index].cancel_requested = pending;
+        });
+    }
+
+    fn update_pending_projection(
+        &mut self,
+        id: &str,
+        update: impl FnOnce(&mut Vec<ports::PendingRiskExposure>, usize),
+    ) {
+        use std::ops::Bound::{Excluded, Unbounded};
+
+        let _ = self.cached_view.take();
         self.dirty = true;
+        // Only an unshared, dense projection can be edited by active-client rank.
+        // Pinned snapshots and zero-remaining orders require a fresh projection.
+        let Some(exposures) = self
+            .cached_pending_exposures
+            .get_mut()
+            .and_then(Arc::get_mut)
+            .filter(|slice| slice.len() == self.active_order_clients.len())
+        else {
+            let _ = self.cached_pending_exposures.take();
+            return;
+        };
+        let index = if self
+            .active_order_clients
+            .last()
+            .is_none_or(|last| last.as_str() < id)
+        {
+            exposures.len()
+        } else {
+            self.active_order_clients
+                .range::<str, _>((Unbounded, Excluded(id)))
+                .count()
+        };
+        update(exposures, index);
     }
 
     #[inline]

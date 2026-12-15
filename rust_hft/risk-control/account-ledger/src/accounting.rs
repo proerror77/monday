@@ -7,7 +7,7 @@ use crate::types::{
 use hft_core::{Price, Quantity, RoundingMode, Side, Symbol, TimeInForce, Timestamp};
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 
 /// Validated, precomputed fill mutation ready to commit atomically.
 pub(crate) struct PlannedFillUpdate {
@@ -45,7 +45,7 @@ pub(crate) fn validate_reduce_only(
     check: ReduceOnlyCheck<'_>,
     positions: &HashMap<Symbol, LedgerPosition>,
     orders: &HashMap<String, LedgerOrder>,
-    active_order_clients: &HashSet<String>,
+    active_order_clients: &BTreeSet<String>,
 ) -> Result<(), LedgerError> {
     let ReduceOnlyCheck {
         symbol,

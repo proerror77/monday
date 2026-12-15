@@ -114,11 +114,8 @@ impl AccountLedger {
             pending_fill_timeout_flagged: false,
         };
 
-        let pending_exposure = crate::view_builder::order_to_pending_exposure(&order);
-        self.orders.insert(client_order_id.clone(), order);
-        self.active_order_clients.insert(client_order_id.clone());
+        self.insert_submitted_order(order);
         self.ledger_sequence = next_seq;
-        self.invalidate_view_after_submit(pending_exposure);
         Ok(LedgerTransition::Committed {
             sequence: self.ledger_sequence,
             kind: LedgerTransitionKind::OrderSubmitted { client_order_id },
@@ -188,11 +185,8 @@ impl AccountLedger {
             pending_fill_timeout_flagged: false,
         };
 
-        let pending_exposure = crate::view_builder::order_to_pending_exposure(&order);
-        self.orders.insert(client_order_id.clone(), order);
-        self.active_order_clients.insert(client_order_id.clone());
+        self.insert_submitted_order(order);
         self.ledger_sequence = next_seq;
-        self.invalidate_view_after_submit(pending_exposure);
         Ok(LedgerTransition::Committed {
             sequence: self.ledger_sequence,
             kind: LedgerTransitionKind::OrderSubmitted { client_order_id },

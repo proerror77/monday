@@ -97,11 +97,14 @@ impl Engine {
         if self.risk_manager.is_none() {
             return Ok(envelopes);
         }
-        if let Err(error) = self.account_ledger.validate_risk_readiness() {
-            self.account_ledger.require_recovery();
-            self.pause_trading();
-            return Err(HftError::Risk(error.to_string()));
-        }
+        let context = match self.account_ledger.risk_review_context() {
+            Ok(context) => context,
+            Err(error) => {
+                self.account_ledger.require_recovery();
+                self.pause_trading();
+                return Err(HftError::Risk(error.to_string()));
+            }
+        };
         let mut prepared = Vec::with_capacity(envelopes.len());
         let mut market_prices: Option<FxHashMap<String, (Option<Price>, Price)>> = None;
         // Market execution keeps its actual arrival reference; risk reviews the admitted
@@ -145,21 +148,11 @@ impl Engine {
         if prepared.is_empty() {
             return Ok(Vec::new());
         }
-        let account = self.account_ledger.account_view();
-        let pending_exposure = self.account_ledger.pending_risk_exposures();
         let reviewed = self
             .risk_manager
             .as_mut()
             .expect("risk manager checked")
-            .review_envelopes_with_venue_specs(
-                prepared,
-                ports::RiskReviewContext {
-                    account,
-                    exposure: account,
-                    pending_exposure,
-                },
-                &self.venue_specs,
-            );
+            .review_envelopes_with_venue_specs(prepared, context, &self.venue_specs);
         let mut accepted = Vec::with_capacity(reviewed.len());
         for mut envelope in reviewed {
             if !ports::intent_has_required_tokenized_compliance(&envelope.intent) {
