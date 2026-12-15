@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::Path;
 use std::time::Duration;
 
 use engine::{
@@ -24,6 +25,7 @@ use runtime::{
 use rust_decimal::Decimal;
 use strategy_gbdt_wick::config::{ESTABLISHED_ALL_36, FEATURE_COUNT};
 use strategy_gbdt_wick::ring_buffer::{MINUTE_MS, WARMUP_BARS_REQUIRED};
+use strategy_gbdt_wick::state::StrategyBV2PersistedState;
 use strategy_gbdt_wick::{GbdtWickStrategy, GbdtWickStrategyConfig};
 use tokio::time::Instant;
 
@@ -43,6 +45,37 @@ fn make_test_ensemble(leaf_logit: f64) -> LightGbmEnsembleV1 {
         lgbm_clf_et_model: make_booster("binary sigmoid:1", leaf_logit),
         lgbm_reg_huber_model: make_booster("huber", leaf_logit * 100.0),
         rolling_seed_scores: vec![0.50; 25],
+    }
+}
+
+// A checkpoint can still contain only the seeds while the writer saves the first fill.
+async fn first_fill_checkpoint(path: &Path) -> StrategyBV2PersistedState {
+    let model = make_test_ensemble(2.0);
+    let seeds = &model.rolling_seed_scores;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let state = StrategyBV2PersistedState::load_from_path(path).expect("valid checkpoint");
+        if let Some(saved) = state {
+            if saved.rolling_q50.len() > seeds.len() {
+                assert_eq!(saved.rolling_q50.len(), seeds.len() + 1);
+                assert_eq!(&saved.rolling_q50[..seeds.len()], seeds);
+                // The fixture uses only constant leaves, independent of the feature row.
+                let expected = model
+                    .prepare()
+                    .unwrap()
+                    .predict_sanitized(&[0.0; FEATURE_COUNT])
+                    .unwrap()
+                    .ensemble_score;
+                assert!((saved.rolling_q50[seeds.len()] - expected).abs() < 1e-12);
+                return saved;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "missing first fill checkpoint at {}",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
 
@@ -581,10 +614,7 @@ async fn deterministic_paper_replay_end_to_end_warmup_fill_sl_during_cb_and_max_
     }
 
     // Verify rolling_q50 was updated and atomically persisted (25 seeds + 1 fill = 26).
-    let persisted =
-        strategy_gbdt_wick::state::StrategyBV2PersistedState::load_from_path(&state_path)
-            .expect("load state")
-            .expect("state persisted");
+    let persisted = first_fill_checkpoint(&state_path).await;
     assert_eq!(persisted.rolling_q50.len(), 26);
 
     // 5. Next snapshot tick drains the buffered PostOnly TP SELL at 100.0 (`reduce_only = true`).
@@ -1161,10 +1191,7 @@ async fn real_system_builder_boot_e2e_clears_cb_winning_tp_36_bid_requote_and_pa
         );
     }
     // Verify persisted state has non-1970 day_utc (P0-5/P0-6: init_timestamp_ms=0 defaulted to now!).
-    let persisted =
-        strategy_gbdt_wick::state::StrategyBV2PersistedState::load_from_path(&state_path)
-            .expect("load persisted")
-            .expect("persisted exists");
+    let persisted = first_fill_checkpoint(&state_path).await;
     assert_ne!(persisted.day_utc, "1970-01-01");
 
     let tp_now_us = hft_core::now_micros();
