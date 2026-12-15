@@ -122,10 +122,6 @@ cargo run --manifest-path rust_hft/Cargo.toml --locked --release -p hft-strategy
 cargo test --manifest-path rust_hft/Cargo.toml --locked --release -p hft-strategy-gbdt-wick --test layer1_parity benchmark_feature_windows -- --ignored --nocapture
 ```
 
-`tv_rank_cs` ranks the 1,440-bar mean turnover in ascending order, breaking ties by frozen symbol order.
-The deployed Python reference uses NumPy's default sort. The zero-turnover fixture exposed different ranks even when scores agreed.
-**Keep cutover blocked** until the ranking rule is reconciled and independently verified.
-Require continuous Shadow comparison, recovery checks, an approved transition and a rollback identity before changing Paper.
 
 ### P3-04 — Governance evidence
 
@@ -138,3 +134,39 @@ cargo test --manifest-path rust_hft/Cargo.toml --locked -p hft-foundry-seam --te
 ```
 
 Keep the leaf CLI out of the live dependency graph. Report local contract tests and real readback separately.
+
+### P4-01 — Deterministic turnover ranks
+
+Compute `tv_rank_cs` from the last 1,440 bars. Ignore NaNs when computing the mean and map an absent mean to -1.
+Sort ascending. Break equal means by frozen symbol index. Divide each zero-based ordinal by 35 and cast to `float32`.
+This kernel rule does not authorize missing input bars. The replay and export boundaries still require complete, finite inputs.
+
+Use a stable sort in Rust and explicit `np.argsort(..., kind="stable")` in Python.
+On the zero-turnover fixture, NumPy 2.5.5 returned different symbol indices for the same mean vector.
+
+| Ordering | First six indices |
+|---|---|
+| Default on the Tokyo x86 host | 5, 10, 15, 20, 8, 7 |
+| Default on the ARM Mac | 10, 15, 5, 20, 7, 8 |
+| Stable on both hosts | 5, 10, 15, 20, 7, 8 |
+
+The Mac replay of the deployed source changed only ranks on the frozen edge case.
+With all 36 turnovers equal, it also changed 32 model scores relative to Rust.
+These are synthetic probes. The comparison does not establish a change in actual fills.
+
+Test the frozen edge case, equal turnover and six interleaved groups against each pinned Python source separately.
+The Rust test also checks missing means inside the kernel.
+Set `RANK_CASES` to a new local gzip path and build the example as in P3-01.
+
+```bash
+cargo test --manifest-path rust_hft/Cargo.toml --locked -p hft-strategy-gbdt-wick --test layer1_parity turnover_rank
+tests=rust_hft/strategy-framework/strategies/gbdt_wick/tests
+python3 "$tests/turnover_rank_cases.py" > "$RANK_CASES"
+OMP_NUM_THREADS=1 python3 "$tests/paper_compare.py" "$PAPER_SOURCE" \
+  "${CARGO_TARGET_DIR:-rust_hft/target}/release/examples/paper_replay" --cases "$RANK_CASES"
+```
+
+The stable reference and the deployed default-sort source have distinct digests in `paper_compare.py`.
+Save both results. Never substitute the stable reference for observations from the running Paper process.
+**Keep cutover blocked** while deployed ranks diverge, even when scores agree.
+Require continuous Shadow comparison, recovery checks, an approved transition and a rollback identity before changing Paper.
