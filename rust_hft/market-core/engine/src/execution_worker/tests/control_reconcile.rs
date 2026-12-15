@@ -339,7 +339,10 @@ async fn reconciliation_snapshot_is_incomplete_on_client_error() {
         control_rx,
     );
 
-    let snapshot = worker.collect_reconcile_snapshot(false, false, false).await;
+    let snapshot = worker
+        .collect_reconcile_snapshot(false, false, false)
+        .await
+        .unwrap();
     assert_eq!(snapshot.clients.len(), 1);
     assert!(snapshot.clients[0].open_orders.is_err());
     assert!(!snapshot.is_complete());
@@ -374,7 +377,10 @@ async fn spot_inventory_reuses_the_authoritative_balance_snapshot() {
         control_rx,
     );
 
-    let snapshot = worker.collect_reconcile_snapshot(true, true, false).await;
+    let snapshot = worker
+        .collect_reconcile_snapshot(true, true, false)
+        .await
+        .unwrap();
 
     assert_eq!(state.lock().unwrap().balance_reads, 1);
     assert!(matches!(
@@ -704,4 +710,207 @@ async fn private_recovery_latch_still_allows_authoritative_exchange_only_cancel(
     assert_eq!(state.lock().unwrap().canceled, vec![external_id]);
     assert!(!worker.accepting_intents);
     assert!(worker.stream_recovery_pending);
+}
+
+#[derive(Default)]
+struct SnapshotGate {
+    started: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    drained: std::sync::atomic::AtomicBool,
+}
+
+struct StalledSnapshot(Arc<SnapshotGate>);
+
+#[async_trait::async_trait]
+impl ExecutionClient for StalledSnapshot {
+    fn supports_concurrent_dispatch(&self) -> bool {
+        true
+    }
+    async fn place_order(&mut self, _: OrderIntent) -> HftResult<OrderId> {
+        unreachable!()
+    }
+    async fn cancel_order(&mut self, _: &OrderId) -> HftResult<()> {
+        unreachable!()
+    }
+    async fn cancel_order_concurrent(&self, _: &OrderId) -> HftResult<()> {
+        Ok(())
+    }
+    async fn modify_order(
+        &mut self,
+        _: &OrderId,
+        _: Option<Quantity>,
+        _: Option<Price>,
+    ) -> HftResult<OrderId> {
+        unreachable!()
+    }
+    async fn execution_stream(&self) -> HftResult<BoxStream<ExecutionEvent>> {
+        unreachable!()
+    }
+    async fn list_open_orders(&self) -> HftResult<Vec<OpenOrder>> {
+        self.0.started.notify_one();
+        self.0.release.notified().await;
+        self.0
+            .drained
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok(vec![])
+    }
+    async fn connect(&mut self) -> HftResult<()> {
+        unreachable!()
+    }
+    async fn disconnect(&mut self) -> HftResult<()> {
+        unreachable!()
+    }
+    async fn health(&self) -> ConnectionHealth {
+        unreachable!()
+    }
+}
+
+async fn cancel_during_snapshot(timed: bool, backlog: usize) {
+    let gate = Arc::new(SnapshotGate::default());
+    let (_queues, worker_queues) =
+        crate::create_execution_queues(crate::ExecutionQueueConfig::default());
+    let (tx, rx) = mpsc::unbounded_channel();
+    let mut worker = ExecutionWorker::new(
+        ExecutionWorkerConfig::default(),
+        worker_queues,
+        vec![Box::new(StalledSnapshot(gate.clone()))],
+        rx,
+    );
+    let id = OrderId("cancel-during-snapshot".into());
+    let (reply, snapshot) = oneshot::channel();
+    let task = tokio::spawn(async move {
+        worker
+            .handle_control_command(ControlCommand::Reconcile {
+                include_balances: false,
+                include_positions: false,
+                include_recent_fills: false,
+                reply,
+            })
+            .await;
+        while let Some(cmd) = worker.next_control() {
+            worker.handle_control_command(cmd).await;
+        }
+        worker
+    });
+    gate.started.notified().await;
+    let mut deferred = Vec::new();
+    for _ in 0..backlog {
+        let (reply, snapshot) = oneshot::channel();
+        tx.send(ControlCommand::Reconcile {
+            include_balances: false,
+            include_positions: false,
+            include_recent_fills: false,
+            reply,
+        })
+        .unwrap();
+        deferred.push(snapshot);
+    }
+    let pause = (backlog > 0).then(|| {
+        let (reply, paused) = oneshot::channel();
+        tx.send(ControlCommand::SetIntake {
+            enabled: false,
+            reply,
+        })
+        .unwrap();
+        paused
+    });
+    let (reply, report) = oneshot::channel();
+    let start = std::time::Instant::now();
+    tx.send(ControlCommand::EnterEmergency {
+        targets: vec![CancelTarget {
+            order_id: id.clone(),
+            symbol: Symbol::new("ETHUSDT"),
+            venue: None,
+            account_id: None,
+        }],
+        reply,
+    })
+    .unwrap();
+    if timed {
+        let release = gate.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            release.release.notify_one();
+        });
+    }
+    let report = tokio::time::timeout(std::time::Duration::from_secs(5), report)
+        .await
+        .expect("cancel should not wait for snapshot")
+        .unwrap();
+    let elapsed = start.elapsed().as_micros();
+    assert!(report.is_complete());
+    assert_eq!(report.submitted, vec![id.clone()]);
+    if !timed {
+        assert!(!gate.drained.load(std::sync::atomic::Ordering::Acquire));
+        gate.release.notify_one();
+    }
+    for stale in deferred {
+        assert!(!stale.await.unwrap().is_complete());
+    }
+    if let Some(pause) = pause {
+        assert!(
+            pause.await.unwrap().is_err(),
+            "overflow must not grant quiescence"
+        );
+    }
+    let worker = task.await.unwrap();
+    assert!(gate.drained.load(std::sync::atomic::Ordering::Acquire));
+    assert!(worker.emergency_latched && !worker.accepting_intents);
+    assert!(worker.in_flight_cancels.contains(&id));
+    let complete = snapshot.await.unwrap().is_complete();
+    if timed {
+        eprintln!("snapshot_stall_ms=100 emergency_cancel_us={elapsed} stale_complete={complete}");
+    } else {
+        assert!(!complete);
+    }
+}
+
+#[tokio::test]
+async fn emergency_cancel_precedes_stalled_snapshot_release() {
+    cancel_during_snapshot(false, 0).await;
+}
+
+#[tokio::test]
+#[ignore = "manual 100 ms snapshot contention benchmark"]
+async fn emergency_cancel_snapshot_latency() {
+    for _ in 0..7 {
+        cancel_during_snapshot(true, 0).await;
+    }
+}
+
+#[tokio::test]
+async fn emergency_preempts_saturated_reconcile_backlog_and_replies_to_every_waiter() {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        cancel_during_snapshot(false, 64),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn prequeued_stop_does_not_start_a_new_snapshot_rpc() {
+    let gate = Arc::new(SnapshotGate::default());
+    let (_queues, worker_queues) =
+        crate::create_execution_queues(crate::ExecutionQueueConfig::default());
+    let (tx, rx) = mpsc::unbounded_channel();
+    let mut worker = ExecutionWorker::new(
+        ExecutionWorkerConfig::default(),
+        worker_queues,
+        vec![Box::new(StalledSnapshot(gate.clone()))],
+        rx,
+    );
+    let (reply, report) = oneshot::channel();
+    tx.send(ControlCommand::EnterEmergency {
+        targets: vec![],
+        reply,
+    })
+    .unwrap();
+    gate.release.notify_one();
+    assert!(worker
+        .collect_reconcile_snapshot(false, false, false)
+        .await
+        .is_none());
+    assert!(report.await.unwrap().is_complete());
+    assert!(!gate.drained.load(std::sync::atomic::Ordering::Acquire));
 }

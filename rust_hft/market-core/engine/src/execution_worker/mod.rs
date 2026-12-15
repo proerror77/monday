@@ -10,8 +10,6 @@ use crate::execution_queues::WorkerQueues;
 use crate::latency_monitor::{LatencyMonitor, LatencyMonitorConfig};
 use crate::rate_budget::RateBudget;
 use crate::telemetry::EngineTelemetry;
-use futures::stream::SelectAll;
-use futures::StreamExt;
 use hft_core::{AccountId, HftError, OrderId, VenueId};
 use ports::{
     AccountExecutionAdmission, AccountExecutionEnvironment, ExecutionClient, ExecutionRouter,
@@ -28,6 +26,7 @@ use tracing::{debug, info};
 mod admission;
 mod builder;
 mod control;
+mod dispatch;
 mod reconcile;
 mod streams;
 mod submission;
@@ -41,7 +40,7 @@ pub use control::{CancelDispatchReport, CancelFailure, CancelScope, CancelTarget
 pub use reconcile::{ClientReconcileSnapshot, WorkerReconcileSnapshot};
 pub use types::ClientSelectionStrategy;
 
-use types::{ExecutionTimeline, IndexedExecutionStream, PendingAck, TrackedOrder};
+use types::{ExecutionTimeline, PendingAck, PrivateStreams, TrackedOrder};
 
 /// 执行 Worker 配置
 #[derive(Debug, Clone)]
@@ -112,8 +111,9 @@ pub struct ExecutionWorkerStats {
 pub struct ExecutionWorker {
     config: ExecutionWorkerConfig,
     queues: WorkerQueues,
-    execution_clients: Vec<Box<dyn ExecutionClient>>,
-    execution_streams: SelectAll<IndexedExecutionStream>,
+    execution_clients: Vec<Arc<dyn ExecutionClient>>,
+    deferred_controls: std::collections::VecDeque<ControlCommand>,
+    execution_streams: PrivateStreams,
     stats: ExecutionWorkerStats,
     /// 订单 ID 到客户端索引的映射
     order_to_client: FxHashMap<OrderId, usize>,
@@ -195,8 +195,9 @@ impl ExecutionWorker {
         Self {
             config,
             queues,
-            execution_clients,
-            execution_streams: SelectAll::new(),
+            execution_clients: execution_clients.into_iter().map(Arc::from).collect(),
+            deferred_controls: Default::default(),
+            execution_streams: PrivateStreams::default(),
             stats: ExecutionWorkerStats::default(),
             order_to_client: FxHashMap::default(),
             order_to_client_order_id: FxHashMap::default(),
@@ -250,8 +251,9 @@ impl ExecutionWorker {
         Self {
             config,
             queues,
-            execution_clients,
-            execution_streams: SelectAll::new(),
+            execution_clients: execution_clients.into_iter().map(Arc::from).collect(),
+            deferred_controls: Default::default(),
+            execution_streams: PrivateStreams::default(),
             stats: ExecutionWorkerStats::default(),
             order_to_client: FxHashMap::default(),
             order_to_client_order_id: FxHashMap::default(),
@@ -305,6 +307,18 @@ impl ExecutionWorker {
         self
     }
 
+    fn next_control(&mut self) -> Option<ControlCommand> {
+        self.deferred_controls
+            .pop_front()
+            .or_else(|| self.control_rx.try_recv().ok())
+    }
+
+    // Only scoped, fully drained dispatch futures share clients. Exclusive adapters never
+    // enter those futures, and modify/connect are only called outside the dispatch pump.
+    fn exclusive_client(&mut self, index: usize) -> &mut dyn ExecutionClient {
+        Arc::get_mut(&mut self.execution_clients[index]).expect("network dispatch already drained")
+    }
+
     /// 启动 Worker 主循环
     pub async fn run(mut self) -> Result<(), HftError> {
         info!("启动执行 Worker: {}", self.config.name);
@@ -322,7 +336,7 @@ impl ExecutionWorker {
             let mut had_activity = false;
 
             // 0. 非阻塞處理控制指令
-            while let Ok(cmd) = self.control_rx.try_recv() {
+            while let Some(cmd) = self.next_control() {
                 self.handle_control_command(cmd).await;
                 had_activity = true;
             }

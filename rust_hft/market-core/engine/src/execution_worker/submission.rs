@@ -6,11 +6,11 @@ use std::collections::HashSet;
 use tokio::time::Instant;
 use tracing::{debug, error, warn};
 
-struct AdmittedIntent {
-    envelope: OrderIntentEnvelope,
-    client_idx: usize,
+pub(super) struct AdmittedIntent {
+    pub(super) envelope: OrderIntentEnvelope,
+    pub(super) client_idx: usize,
     account_id: Option<AccountId>,
-    trace_id: OrderId,
+    pub(super) trace_id: OrderId,
 }
 
 impl ExecutionWorker {
@@ -210,7 +210,7 @@ impl ExecutionWorker {
         Some((envelope, client_idx, account_id))
     }
 
-    async fn admit_resolved_intent(
+    pub(super) async fn admit_resolved_intent(
         &mut self,
         envelope: OrderIntentEnvelope,
         client_idx: usize,
@@ -270,7 +270,7 @@ impl ExecutionWorker {
 
     /// Records the post-submission OMS/latency/risk outcome for one dispatched intent.
     /// Returns `true` when the outcome was ambiguous and `cancel_for_stream_uncertainty` must run.
-    async fn record_submission_attempt(
+    pub(super) async fn record_submission_attempt(
         &mut self,
         admitted: AdmittedIntent,
         attempt: ExecutionSubmissionAttempt,
@@ -476,32 +476,7 @@ impl ExecutionWorker {
         if batch.is_empty() {
             return;
         }
-        if batch.len() == 1 {
-            let admitted = batch.remove(0);
-            let attempt = self.execution_clients[admitted.client_idx]
-                .place_order_envelope_traced(&admitted.envelope)
-                .await;
-            if self.record_submission_attempt(admitted, attempt).await {
-                self.cancel_for_stream_uncertainty().await;
-            }
-            return;
-        }
-        let clients = &self.execution_clients;
-        let attempts = futures::future::join_all(batch.iter().map(|admitted| {
-            clients[admitted.client_idx].place_order_envelope_traced_concurrent(&admitted.envelope)
-        }))
-        .await;
-        // Record every order in the concurrent batch into tracked_orders/OrderNew BEFORE
-        // triggering stream-uncertainty cancellation so sibling orders are covered too.
-        let mut any_outcome_unknown = false;
-        for (admitted, attempt) in batch.drain(..).zip(attempts) {
-            if self.record_submission_attempt(admitted, attempt).await {
-                any_outcome_unknown = true;
-            }
-        }
-        if any_outcome_unknown {
-            self.cancel_for_stream_uncertainty().await;
-        }
+        self.drive_dispatch(batch, Default::default()).await;
     }
 
     /// Process lifecycle-qualified intents. A placement is submitted once; ambiguous failures latch
@@ -517,11 +492,10 @@ impl ExecutionWorker {
             return;
         }
 
-        let any_concurrent = intents.len() >= 2
-            && self
-                .execution_clients
-                .iter()
-                .any(|client| client.supports_concurrent_dispatch());
+        let any_concurrent = self
+            .execution_clients
+            .iter()
+            .any(|client| client.supports_concurrent_dispatch());
 
         if !any_concurrent {
             for envelope in intents.drain(..) {
@@ -537,7 +511,8 @@ impl ExecutionWorker {
                 else {
                     continue;
                 };
-                let attempt = self.execution_clients[admitted.client_idx]
+                let attempt = self
+                    .exclusive_client(admitted.client_idx)
                     .place_order_envelope_traced(&admitted.envelope)
                     .await;
                 if self.record_submission_attempt(admitted, attempt).await {
@@ -571,6 +546,11 @@ impl ExecutionWorker {
                 };
                 batch_client_order_ids.insert(admitted.envelope.client_order_id.clone());
                 concurrent_batch.push(admitted);
+                if concurrent_batch.len() >= self.config.batch_size.max(1) {
+                    self.flush_concurrent_intent_batch(&mut concurrent_batch)
+                        .await;
+                    batch_client_order_ids.clear();
+                }
                 continue;
             }
 
@@ -590,7 +570,14 @@ impl ExecutionWorker {
             else {
                 continue;
             };
-            let attempt = self.execution_clients[admitted.client_idx]
+            if self.execution_clients[client_idx].supports_concurrent_dispatch() {
+                concurrent_batch.push(admitted);
+                self.flush_concurrent_intent_batch(&mut concurrent_batch)
+                    .await;
+                continue;
+            }
+            let attempt = self
+                .exclusive_client(admitted.client_idx)
                 .place_order_envelope_traced(&admitted.envelope)
                 .await;
             if self.record_submission_attempt(admitted, attempt).await {
