@@ -69,6 +69,7 @@ pub use adapter_bridge::{AdapterBridge, AdapterBridgeConfig};
 pub use canonical_book_query::{CanonicalBboTicks, CanonicalL2Probe, CanonicalTopNTicks};
 pub use dataflow::{BackpressurePolicy, BackpressureStatus, FlipPolicy};
 pub use engine_replay::DeterministicPacketOutput;
+pub use engine_telemetry::EngineReadHandles;
 pub use execution_control::{ExecutionControlHandle, RuntimeReconciliationReport};
 pub use execution_queues::{
     create_execution_queues, ExecutionQueueConfig, LifecycleIntentSubmitError, WorkerQueues,

@@ -1,7 +1,7 @@
 use crate::aggregation::MarketView;
 use crate::dataflow::BackpressureStatus;
 use crate::latency_monitor::LatencyMonitor;
-use crate::telemetry::{EngineTelemetry, TelemetryEventRecord};
+use crate::telemetry::{EngineTelemetry, EngineTelemetrySnapshot, TelemetryEventRecord};
 use crate::{
     AccountLedger, Engine, EngineLatencyStats, EngineStatistics, LedgerView, RuntimeTruthStatus,
     SentinelStats,
@@ -15,7 +15,60 @@ use std::sync::Arc;
 use tokio::sync::broadcast;
 use tracing::debug;
 
+/// Lock-free read surface cloned once from [`Engine`] so cold observers (gRPC read RPCs,
+/// health probes, and periodic exporters) never contend on `Mutex<Engine>`.
+#[derive(Clone)]
+pub struct EngineReadHandles {
+    pub telemetry: Arc<EngineTelemetry>,
+    pub latency_monitor: Arc<LatencyMonitor>,
+    pub market_reader: Arc<dyn snapshot::SnapshotReader<MarketView>>,
+    pub account_reader: Arc<dyn snapshot::SnapshotReader<AccountView>>,
+}
+
+impl EngineReadHandles {
+    #[inline]
+    pub fn telemetry_snapshot(&self) -> EngineTelemetrySnapshot {
+        self.telemetry.snapshot()
+    }
+
+    #[inline]
+    pub fn is_running(&self) -> bool {
+        self.telemetry.is_running()
+    }
+
+    /// Returns `(p50_us, p99_us, max_us)` across the rolling `EndToEnd` and `IntentToResponse`
+    /// windows without draining Sentinel's fresh-breach slots or locking `Engine`.
+    pub fn latency_summary_us(&self) -> (u64, u64, u64) {
+        [LatencyStage::EndToEnd, LatencyStage::IntentToResponse]
+            .into_iter()
+            .filter_map(|stage| self.latency_monitor.get_stage_stats(stage))
+            .max_by_key(|stats| stats.p99_micros)
+            .map(|stats| (stats.p50_micros, stats.p99_micros, stats.max_micros))
+            .unwrap_or((0, 0, 0))
+    }
+
+    #[inline]
+    pub fn load_market(&self) -> Arc<MarketView> {
+        self.market_reader.load()
+    }
+
+    #[inline]
+    pub fn load_account(&self) -> Arc<AccountView> {
+        self.account_reader.load()
+    }
+}
+
 impl Engine {
+    /// Return a bundled lock-free read surface for cold gRPC/health/exporter consumers.
+    pub fn read_handles(&self) -> EngineReadHandles {
+        EngineReadHandles {
+            telemetry: Arc::clone(&self.telemetry),
+            latency_monitor: Arc::clone(&self.latency_monitor),
+            market_reader: self.market_snapshots.reader(),
+            account_reader: self.account_snapshots.reader(),
+        }
+    }
+
     /// Return the shared lock-free telemetry surface for cold observers and HTTP endpoints.
     pub fn telemetry(&self) -> Arc<EngineTelemetry> {
         Arc::clone(&self.telemetry)
