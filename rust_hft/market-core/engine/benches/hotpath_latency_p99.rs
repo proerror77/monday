@@ -191,3 +191,108 @@ fn latency_fixture_preserves_a_paused_sample_without_changing_production_freshne
         assert_eq!(worker_queues.receive_envelopes().len(), expected as usize);
     }
 }
+
+/// Measures both dispatch adapters with identical strategy fan-out. Every proposal
+/// has a stable client ID and an expired deadline. This exercises feedback and
+/// keeps the number of ledger reservations constant throughout the measurement.
+struct ExpiredProposal {
+    id: String,
+    outcomes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Strategy for ExpiredProposal {
+    fn name(&self) -> &str {
+        &self.id
+    }
+
+    fn on_market_event(&mut self, event: &MarketEvent, account: &AccountView) -> Vec<OrderIntent> {
+        let mut proposals = BenchmarkStrategy.on_market_event(event, account);
+        for proposal in &mut proposals {
+            proposal.strategy_id.clone_from(&self.id);
+        }
+        proposals
+    }
+
+    fn on_execution_event(&mut self, _: &ExecutionEvent, _: &AccountView) -> Vec<OrderIntent> {
+        Vec::new()
+    }
+
+    fn intent_semantic_deadline(&self, _: &OrderIntent) -> Option<u64> {
+        Some(1)
+    }
+
+    fn intent_client_order_id(&self, _: &OrderIntent) -> Option<String> {
+        Some(self.id.clone())
+    }
+
+    fn wants_delivery_feedback(&self) -> bool {
+        true
+    }
+
+    fn observe_intent_submission(
+        &mut self,
+        _: &OrderIntent,
+        result: ports::IntentSubmissionResult<'_>,
+    ) {
+        assert!(matches!(
+            result,
+            ports::IntentSubmissionResult::NotSubmitted
+        ));
+        self.outcomes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn live_and_replay_expired_proposals() {
+    const STRATEGIES: usize = 16;
+    const WARMUP: u64 = 1_000;
+    const SAMPLES: u64 = 20_000;
+    for replay in [false, true] {
+        let mut engine = Engine::new(benchmark_config());
+        let outcomes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut venues = HashMap::new();
+        for index in 0..STRATEGIES {
+            let id = format!("strategy_{index}");
+            venues.insert(id.clone(), VenueId::BINANCE);
+            engine.register_strategy(ExpiredProposal {
+                id,
+                outcomes: outcomes.clone(),
+            });
+        }
+        engine.set_strategy_venue_mapping(venues);
+        apply_latency_bench_execution_gates(&mut engine);
+        let ingester = engine.create_event_ingester_pair();
+        let mut samples = Vec::with_capacity(SAMPLES as usize);
+        for sequence in 1..=WARMUP + SAMPLES {
+            let started = Instant::now();
+            if replay {
+                let now = 1_000_000 + sequence;
+                let output = engine
+                    .step_wire_packet_deterministic(now, vec![snapshot(sequence, now)], |_| {
+                        Vec::new()
+                    })
+                    .unwrap();
+                assert!(output.submitted_intents.is_empty());
+            } else {
+                ingester
+                    .lock()
+                    .unwrap()
+                    .ingest(snapshot(sequence, hft_core::now_micros()))
+                    .unwrap();
+                assert_eq!(engine.tick().unwrap().orders_generated, 0);
+            }
+            if sequence > WARMUP {
+                samples.push(started.elapsed().as_nanos() as u64);
+            }
+        }
+        let callbacks = outcomes.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(callbacks, STRATEGIES * (SAMPLES + WARMUP) as usize);
+        samples.sort_unstable();
+        println!(
+            "expired replay={replay} callbacks={callbacks} samples={SAMPLES} p50_ns={} p99_ns={}",
+            percentile(&samples, 0.50),
+            percentile(&samples, 0.99)
+        );
+    }
+}

@@ -759,3 +759,158 @@ fn confirmed_exchange_bars_pass_through_without_synthetic_trade_bar_collision() 
     assert_eq!(seen[0].open_time, t0);
     assert_eq!(seen[0].close_time, t1);
 }
+
+struct PredictionProposal {
+    submissions: Arc<std::sync::Mutex<Vec<Option<String>>>>,
+}
+
+impl ports::Strategy for PredictionProposal {
+    fn name(&self) -> &str {
+        "probability:alpha"
+    }
+
+    fn on_market_event(&mut self, _: &MarketEvent, _: &AccountView) -> Vec<OrderIntent> {
+        vec![OrderIntent::prediction_market(
+            ports::OrderIntentSpec {
+                symbol: Symbol::new("456"),
+                side: Side::Buy,
+                quantity: Quantity(Decimal::ONE),
+                order_type: OrderType::Limit,
+                price: Some(Price(Decimal::new(21, 2))),
+                time_in_force: hft_core::TimeInForce::IOC,
+                strategy_id: String::new(),
+            },
+            VenueId::POLYMARKET,
+        )]
+    }
+
+    fn on_execution_event(&mut self, _: &ExecutionEvent, _: &AccountView) -> Vec<OrderIntent> {
+        Vec::new()
+    }
+
+    fn observe_intent_submission(
+        &mut self,
+        intent: &OrderIntent,
+        result: ports::IntentSubmissionResult<'_>,
+    ) {
+        assert_eq!(intent.strategy_id, self.name());
+        let id = match result {
+            ports::IntentSubmissionResult::Enqueued { client_order_id } => {
+                Some(client_order_id.to_owned())
+            }
+            ports::IntentSubmissionResult::NotSubmitted => None,
+        };
+        self.submissions.lock().unwrap().push(id);
+    }
+}
+
+#[test]
+fn live_and_replay_share_prediction_pricing_risk_mode_and_mandatory_feedback() {
+    for replay in [false, true] {
+        for (receipt_age, paused, tighten) in [
+            (Some(0), false, false),
+            (None, false, false),
+            (Some(1_000_001), false, false),
+            (Some(0), true, false),
+            (Some(0), false, true),
+        ] {
+            let mut engine = Engine::new(EngineConfig {
+                intent_max_latency_us: 1_000_000,
+                ..Default::default()
+            });
+            let submissions = Arc::new(std::sync::Mutex::new(Vec::new()));
+            engine.register_strategy(PredictionProposal {
+                submissions: submissions.clone(),
+            });
+            let account = hft_core::AccountId("paper".to_owned());
+            engine.set_strategy_account_mapping(HashMap::from([(
+                "probability".into(),
+                account.clone(),
+            )]));
+            engine.set_strategy_venue_mapping(HashMap::from([(
+                "probability:alpha".into(),
+                VenueId::MOCK,
+            )]));
+            let (queues, mut worker) = create_execution_queues(ExecutionQueueConfig::default());
+            engine.set_execution_queues(queues);
+            if tighten {
+                engine.register_risk_manager(TighteningRisk);
+            }
+            if paused {
+                engine.pause_trading();
+            }
+            let now = if replay { 1_234_567 } else { now_micros() };
+            let mut market = execution_test_market(now, 100.0);
+            let source = VenueSymbol::new(VenueId::MOCK, Symbol::new("BTCUSDT"));
+            let source_book = market.orderbooks[&source].clone();
+            engine
+                .aggregation_engine
+                .orderbooks
+                .insert(source.clone(), source_book.clone());
+            let mut target = TopNSnapshot::new(Symbol::new("456"), 1);
+            target.ask_prices.push(Price(Decimal::new(20, 2)));
+            target.bid_prices.push(Price(Decimal::new(18, 2)));
+            target.ask_quantities.push(Quantity(Decimal::ONE));
+            target.bid_quantities.push(Quantity(Decimal::ONE));
+            target.local_receive =
+                receipt_age.map(|age| hft_core::LocalReceiveTimestamp::new(now - age));
+            market.orderbooks.insert(
+                VenueSymbol::new(VenueId::POLYMARKET, target.symbol.clone()),
+                Arc::new(target),
+            );
+            engine.market_snapshots.store(Arc::new(market));
+            let mut event = venue_snapshot(VenueId::MOCK, 7, 99.99, 100.0);
+            if let MarketEvent::Snapshot(snapshot) = &mut event {
+                snapshot.timestamp = now;
+            }
+            let envelopes = if replay {
+                let mut out = Vec::new();
+                engine
+                    .dispatch_frame_events_deterministic(now, &[event], &mut out)
+                    .unwrap();
+                assert!(worker.receive_envelopes().is_empty());
+                out
+            } else {
+                engine.pending_market_events.push(PendingMarketEvent {
+                    input: PendingStrategyInput::Market(event),
+                    received_at: now,
+                    capture_boundary: LatencyCaptureBoundary::AdapterPublish,
+                    book: Some((VenueId::MOCK, source_book)),
+                    canonical_book: None,
+                    markout_sample: None,
+                });
+                engine
+                    .run_strategies_sync(&mut EngineTickResult::default())
+                    .unwrap();
+                worker.receive_envelopes()
+            };
+            let accepted = receipt_age == Some(0) && !paused && !tighten;
+            assert_eq!(
+                envelopes.len(),
+                usize::from(accepted),
+                "replay={replay} receipt_age={receipt_age:?} paused={paused} tighten={tighten}"
+            );
+            let expected = envelopes.first().map(|e| e.client_order_id.clone());
+            assert_eq!(submissions.lock().unwrap().as_slice(), &[expected]);
+            assert_eq!(engine.account_ledger.has_active_orders(), accepted);
+            if let Some(envelope) = envelopes.first() {
+                assert_eq!(envelope.account_id, Some(account));
+                assert_eq!(envelope.lifecycle.created_ts, now);
+                assert_eq!(
+                    envelope.lifecycle.arrival_price,
+                    Some(Price(Decimal::new(20, 2)))
+                );
+                assert_eq!(envelope.intent.price, Some(Price(Decimal::new(21, 2))));
+                assert_eq!(envelope.lifecycle.source_book_seq, Some(7));
+                assert_eq!(envelope.source_book_identity.as_ref(), Some(&source));
+                assert_eq!(
+                    envelope.lifecycle.timing.intent_emitted_mono_us.is_none(),
+                    replay
+                );
+                if replay {
+                    assert_eq!(envelope.client_order_id, format!("r{now:x}_1"));
+                }
+            }
+        }
+    }
+}
