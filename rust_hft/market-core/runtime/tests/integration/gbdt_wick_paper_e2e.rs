@@ -30,7 +30,9 @@ use strategy_gbdt_wick::{GbdtWickStrategy, GbdtWickStrategyConfig};
 use tokio::time::Instant;
 
 fn make_test_ensemble(leaf_logit: f64) -> LightGbmEnsembleV1 {
-    let feature_names: Vec<String> = (0..FEATURE_COUNT).map(|i| format!("f{i}")).collect();
+    let feature_names: Vec<String> = strategy_gbdt_wick::features::FEATURE_NAMES
+        .map(str::to_owned)
+        .to_vec();
     let make_booster = |objective: &str, leaf: f64| {
         format!(
             "tree\nversion=v4\nnum_class=1\nnum_tree_per_iteration=1\nmax_feature_idx=50\nobjective={objective}\n\nTree=0\nnum_leaves=1\nnum_cat=0\nleaf_value={leaf}\nis_linear=0\nshrinkage=1\nend of trees\n"
@@ -1343,6 +1345,8 @@ async fn real_system_builder_boot_e2e_clears_cb_winning_tp_36_bid_requote_and_pa
 
 #[tokio::test]
 async fn power_prob_partial_fill_and_burst_delayed_sl_ioc_full_e2e() {
+    use strategy_gbdt_wick::strategy::DEFAULT_CLOCK_INTERVAL_MICROS;
+
     let state_dir = tempfile::tempdir().expect("tempdir");
     let state_path = state_dir.path().join("strategy_b_v2_partial_e2e.json");
     let base_now_us = hft_core::now_micros();
@@ -1369,7 +1373,7 @@ async fn power_prob_partial_fill_and_burst_delayed_sl_ioc_full_e2e() {
         core_config: core_cfg,
         ensemble: make_test_ensemble(2.0),
         target_venue: VenueId::BYBIT_LINEAR,
-        clock_interval_micros: 100_000,
+        clock_interval_micros: DEFAULT_CLOCK_INTERVAL_MICROS,
         state_path: Some(state_path),
         init_timestamp_ms: t0_ms,
     })
@@ -1831,7 +1835,17 @@ async fn power_prob_partial_fill_and_burst_delayed_sl_ioc_full_e2e() {
         drain_sim_events(&mut sim_stream).await.is_empty(),
         "under 750ms burst cancel delay, orders must not cancel at +400ms"
     );
-    let tp2_cancel_ts_us = hft_core::now_micros();
+    // Align the simulated cancel acknowledgement with the real engine clock. Otherwise
+    // the first boundary after the 500ms retry deadline can fall after the 750ms fill.
+    // Keep ticking while waiting: the engine must still halt on a missed clock bucket.
+    let tp2_cancel_ts_us = hft_core::now_micros()
+        .max(sl_now_us + 10_000)
+        .div_ceil(DEFAULT_CLOCK_INTERVAL_MICROS)
+        * DEFAULT_CLOCK_INTERVAL_MICROS;
+    while let Some(remaining) = tp2_cancel_ts_us.checked_sub(hft_core::now_micros()) {
+        tokio::time::sleep(Duration::from_micros(remaining.min(50_000))).await;
+        engine.tick().unwrap();
+    }
     sim.tick_at(
         &sl_view,
         t_cancel_sl + Duration::from_millis(800),
@@ -1901,6 +1915,10 @@ async fn power_prob_partial_fill_and_burst_delayed_sl_ioc_full_e2e() {
         engine.tick().unwrap();
         ioc1_envs = drain_all_envelopes(&mut worker_queues);
         if !ioc1_envs.is_empty() {
+            assert!(
+                hft_core::now_micros() >= tp2_cancel_ts_us + 500_000,
+                "early IOC retry"
+            );
             break;
         }
     }

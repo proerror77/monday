@@ -8,7 +8,7 @@ use flate2::read::GzDecoder;
 use hft_model_runtime::gbdt::{sha256_hex, LightGbmEnsembleV1};
 use serde::Deserialize;
 use strategy_gbdt_wick::config::{
-    GbdtWickConfig, SymbolPrecision, ESTABLISHED_ALL_36, EXPECTED_SYMBOL_COUNT, FEATURE_COUNT,
+    GbdtWickConfig, SymbolPrecision, ESTABLISHED_ALL_36, EXPECTED_SYMBOL_COUNT,
 };
 use strategy_gbdt_wick::engine::{GbdtWickCore, WickAction};
 use strategy_gbdt_wick::features::compute_features_and_breaker;
@@ -103,7 +103,10 @@ fn layer1_all_3_scenarios_match_features_cb_and_ensemble_scores() {
         "monday.strategy_b_v2_layer1_golden_fixtures.v1.1"
     );
     assert_eq!(fixtures.model_sha256, EXPECTED_MODEL_SHA256);
-    assert_eq!(fixtures.feature_names.len(), FEATURE_COUNT);
+    assert_eq!(
+        fixtures.feature_names,
+        strategy_gbdt_wick::features::FEATURE_NAMES
+    );
     assert_eq!(fixtures.scenarios.len(), 3);
 
     let model_json = load_frozen_model_json();
@@ -465,4 +468,55 @@ fn daily_kill_and_emergency_max_dd_latches_and_utc_rollover_e2e() {
     let next_day_ms = normal.ts_ms + 86_400_000;
     core.on_clock(next_day_ms);
     assert!(!core.is_daily_kill_halted());
+}
+
+/// Report all three pinned windows after warm-up. Excludes IO, ring setup and scoring.
+#[test]
+#[ignore = "Release benchmark for the 36 x 51 feature kernel"]
+fn benchmark_feature_windows() {
+    use std::hint::black_box;
+    use std::time::Instant;
+    let fixtures = load_layer1_fixtures();
+    let rings: Vec<_> = fixtures
+        .scenarios
+        .iter()
+        .map(|s| {
+            MultiSymbolBarRing::from_aligned_history(
+                s.symbols.clone(),
+                &s.open,
+                &s.high,
+                &s.low,
+                &s.close,
+                &s.turnover,
+                s.ts_ms,
+            )
+            .unwrap()
+        })
+        .collect();
+    let compute = |i: usize| {
+        let s = &fixtures.scenarios[i];
+        compute_features_and_breaker(black_box(&rings[i]), s.depth_bps, s.ts_ms).unwrap()
+    };
+    let mut bytes = vec![];
+    for i in 0..rings.len() {
+        let (rows, breaker) = compute(i);
+        for v in rows.iter().flatten() {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        bytes.extend(serde_json::to_vec(&breaker).unwrap());
+    }
+    for i in 0..600 {
+        black_box(compute(i % rings.len()));
+    }
+    let start = Instant::now();
+    const WINDOWS: usize = 30_000;
+    for i in 0..WINDOWS {
+        black_box(compute(i % rings.len()));
+    }
+    let elapsed = start.elapsed();
+    println!(
+        "windows={WINDOWS} ns/window={} outputs={}",
+        elapsed.as_nanos() / WINDOWS as u128,
+        sha256_hex(&bytes)
+    );
 }

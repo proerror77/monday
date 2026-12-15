@@ -5,6 +5,62 @@ use serde::{Deserialize, Serialize};
 use crate::config::{EXPECTED_SYMBOL_COUNT, FEATURE_COUNT};
 use crate::ring_buffer::MultiSymbolBarRing;
 
+/// A change to ordered names, rank semantics or numeric encoding requires a new version.
+pub const FEATURE_SCHEMA: &str = "monday.strategy_b.features.v1";
+pub const FEATURE_NAMES: [&str; FEATURE_COUNT] = [
+    "is_long",
+    "r1m",
+    "r5m",
+    "r15m",
+    "r60m",
+    "r240m",
+    "r1440m",
+    "dir_r5m",
+    "dir_r15m",
+    "dir_r60m",
+    "dir_r240m",
+    "atr15_bps",
+    "atr60_bps",
+    "atr240_bps",
+    "atr_ratio_15_240",
+    "atr_ratio_60_1440",
+    "depth_over_atr60",
+    "depth_over_atr240",
+    "z_close_60m",
+    "z_close_240m",
+    "dd_from_240m_hi",
+    "rally_from_240m_lo",
+    "consec_adverse_bars",
+    "log_tv_60m",
+    "log_tv_1440m",
+    "tv_surge_5_60",
+    "tv_surge_15_240",
+    "tv_rank_cs",
+    "btc_r5m",
+    "btc_r15m",
+    "btc_r60m",
+    "btc_r240m",
+    "btc_abs_r15m",
+    "btc_atr60_bps",
+    "btc_vol_ratio_15_240",
+    "btc_dir_r15m",
+    "cs_frac_down_5m",
+    "cs_frac_down_15m",
+    "cs_frac_down_60m",
+    "cs_med_r15m",
+    "cs_disp_15m",
+    "sym_rel_btc_15m",
+    "sym_rel_btc_60m",
+    "recent_wicks_5m",
+    "recent_wicks_15m",
+    "recent_wicks_60m",
+    "hour_sin",
+    "hour_cos",
+    "dow_sin",
+    "dow_cos",
+    "depth_bps",
+];
+
 pub const CB_RECENT_WICKS_15M_THRESHOLD: f64 = 8.0;
 pub const CB_BTC_R15M_THRESHOLD_BPS: f64 = -150.0;
 pub const CB_BTC_R60M_THRESHOLD_BPS: f64 = -250.0;
@@ -41,69 +97,22 @@ pub fn compute_features_and_breaker(
     const NS: usize = EXPECTED_SYMBOL_COUNT;
     let hot = ring.hot_states();
 
-    let mut r1m = [0.0_f64; NS];
-    let mut r5m = [0.0_f64; NS];
-    let mut r15m = [0.0_f64; NS];
-    let mut r60m = [0.0_f64; NS];
-    let mut r240m = [0.0_f64; NS];
-    let mut r1440m = [0.0_f64; NS];
-
-    let mut atr15 = [0.0_f64; NS];
-    let mut atr60 = [0.0_f64; NS];
-    let mut atr240 = [0.0_f64; NS];
-    let mut atr1440 = [0.0_f64; NS];
-
-    let mut z60 = [0.0_f64; NS];
-    let mut z240 = [0.0_f64; NS];
-    let mut dd240 = [0.0_f64; NS];
-    let mut rl240 = [0.0_f64; NS];
-    let mut consec = [0.0_f64; NS];
-
-    let mut tv5 = [0.0_f64; NS];
-    let mut tv15 = [0.0_f64; NS];
-    let mut tv60 = [0.0_f64; NS];
-    let mut tv240 = [0.0_f64; NS];
-    let mut tv1440 = [0.0_f64; NS];
-
+    // Keep only cross-sectional inputs in scratch arrays. Other columns are
+    // consumed once per symbol while writing its output row.
+    let mut r5m = [0.0; NS];
+    let mut r15m = [0.0; NS];
+    let mut r60m = [0.0; NS];
+    let mut tv1440 = [0.0; NS];
     let mut rw5_total = 0_u32;
     let mut rw15_total = 0_u32;
     let mut rw60_total = 0_u32;
 
     for s in 0..NS {
         let st = &hot[s];
-        let c_last = st.c_last;
-
-        r1m[s] = st.r1m;
         r5m[s] = st.r5m;
         r15m[s] = st.r15m;
         r60m[s] = st.r60m;
-        r240m[s] = st.r240m;
-        r1440m[s] = st.r1440m;
-
-        atr15[s] = st.atr15.mean();
-        atr60[s] = st.atr60.mean();
-        atr240[s] = st.atr240.mean();
-        atr1440[s] = st.atr1440.mean();
-
-        let (diff60, std60) = st.var60.zscore_parts(c_last, st.c_ref);
-        z60[s] = np_clip(diff60 / np_maximum(std60, 1e-8), -10.0, 10.0);
-
-        let (diff240, std240) = st.var240.zscore_parts(c_last, st.c_ref);
-        z240[s] = np_clip(diff240 / np_maximum(std240, 1e-8), -10.0, 10.0);
-
-        let hi240 = st.hi240;
-        let lo240 = st.lo240;
-        dd240[s] = 1e4 * (c_last - hi240) / np_maximum(hi240, 1e-12);
-        rl240[s] = 1e4 * (c_last - lo240) / np_maximum(lo240, 1e-12);
-
-        consec[s] = f64::from(st.consec_streak);
-
-        tv5[s] = st.tv5.mean();
-        tv15[s] = st.tv15.mean();
-        tv60[s] = st.tv60.mean();
-        tv240[s] = st.tv240.mean();
         tv1440[s] = st.tv1440.mean();
-
         rw5_total += u32::from(st.wick5);
         rw15_total += u32::from(st.wick15);
         rw60_total += u32::from(st.wick60);
@@ -125,10 +134,10 @@ pub fn compute_features_and_breaker(
     let btc_r5_v = r5m[btc];
     let btc_r15_v = r15m[btc];
     let btc_r60_v = r60m[btc];
-    let btc_r240_v = r240m[btc];
+    let btc_r240_v = hot[btc].r240m;
     let btc_abs_r15_v = btc_r15_v.abs();
-    let btc_atr60_v = atr60[btc];
-    let btc_vol_ratio_v = atr15[btc] / np_maximum(atr240[btc], 1.0);
+    let btc_atr60_v = hot[btc].atr60.mean();
+    let btc_vol_ratio_v = hot[btc].atr15.mean() / np_maximum(hot[btc].atr240.mean(), 1.0);
 
     let cs_fd5_v = frac_negative(&r5m);
     let cs_fd15_v = frac_negative(&r15m);
@@ -168,43 +177,12 @@ pub fn compute_features_and_breaker(
     let dow_sin = (2.0 * PI * dow / 7.0).sin();
     let dow_cos = (2.0 * PI * dow / 7.0).cos();
 
-    let mut features = [[0.0_f32; FEATURE_COUNT]; NS];
-    for s in 0..NS {
-        let log_tv_5 = np_maximum(tv5[s], 0.0).ln_1p();
-        let log_tv_15 = np_maximum(tv15[s], 0.0).ln_1p();
-        let log_tv_60 = np_maximum(tv60[s], 0.0).ln_1p();
-        let log_tv_240 = np_maximum(tv240[s], 0.0).ln_1p();
-        let log_tv_1440 = np_maximum(tv1440[s], 0.0).ln_1p();
-
-        let row_f64: [f64; FEATURE_COUNT] = [
-            1.0,
-            r1m[s],
-            r5m[s],
-            r15m[s],
-            r60m[s],
-            r240m[s],
-            r1440m[s],
-            r5m[s],
-            r15m[s],
-            r60m[s],
-            r240m[s],
-            atr15[s],
-            atr60[s],
-            atr240[s],
-            atr15[s] / np_maximum(atr240[s], 1.0),
-            atr60[s] / np_maximum(atr1440[s], 1.0),
-            depth_bps / np_maximum(atr60[s], 1.0),
-            depth_bps / np_maximum(atr240[s], 1.0),
-            z60[s],
-            z240[s],
-            dd240[s],
-            rl240[s],
-            consec[s],
-            log_tv_60,
-            log_tv_1440,
-            log_tv_5 - log_tv_60,
-            log_tv_15 - log_tv_240,
-            tv_rank_cs[s],
+    // Derive shared f32 columns once. Copying the template keeps the live
+    // path and offline export on the same conversion and non-finite policy.
+    let mut common = [0.0_f32; FEATURE_COUNT];
+    common[0] = 1.0;
+    common[28..41].copy_from_slice(
+        &[
             btc_r5_v,
             btc_r15_v,
             btc_r60_v,
@@ -218,25 +196,69 @@ pub fn compute_features_and_breaker(
             cs_fd60_v,
             cs_med15_v,
             cs_disp15_v,
-            r15m[s] - btc_r15_v,
-            r60m[s] - btc_r60_v,
-            rw5_v,
-            rw15_v,
-            rw60_v,
-            hour_sin,
-            hour_cos,
-            dow_sin,
-            dow_cos,
-            depth_bps,
-        ];
+        ]
+        .map(feature_f32),
+    );
+    common[43..].copy_from_slice(
+        &[
+            rw5_v, rw15_v, rw60_v, hour_sin, hour_cos, dow_sin, dow_cos, depth_bps,
+        ]
+        .map(feature_f32),
+    );
 
-        for (dst, &val) in features[s].iter_mut().zip(row_f64.iter()) {
-            let v32 = val as f32;
-            *dst = if v32.is_finite() { v32 } else { 0.0_f32 };
-        }
-    }
+    let features = std::array::from_fn(|s| {
+        let st = &hot[s];
+        let atr15 = st.atr15.mean();
+        let atr60 = st.atr60.mean();
+        let atr240 = st.atr240.mean();
+        let atr1440 = st.atr1440.mean();
+        let (diff60, std60) = st.var60.zscore_parts(st.c_last, st.c_ref);
+        let (diff240, std240) = st.var240.zscore_parts(st.c_last, st.c_ref);
+        let log_tv = |v| np_maximum(v, 0.0).ln_1p();
+        let log_tv_60 = log_tv(st.tv60.mean());
+        let mut row = common;
+        row[1..7].copy_from_slice(
+            &[st.r1m, st.r5m, st.r15m, st.r60m, st.r240m, st.r1440m].map(feature_f32),
+        );
+        row.copy_within(2..6, 7); // Long-only directional returns.
+        row[11..28].copy_from_slice(
+            &[
+                atr15,
+                atr60,
+                atr240,
+                atr15 / np_maximum(atr240, 1.0),
+                atr60 / np_maximum(atr1440, 1.0),
+                depth_bps / np_maximum(atr60, 1.0),
+                depth_bps / np_maximum(atr240, 1.0),
+                np_clip(diff60 / np_maximum(std60, 1e-8), -10.0, 10.0),
+                np_clip(diff240 / np_maximum(std240, 1e-8), -10.0, 10.0),
+                1e4 * (st.c_last - st.hi240) / np_maximum(st.hi240, 1e-12),
+                1e4 * (st.c_last - st.lo240) / np_maximum(st.lo240, 1e-12),
+                f64::from(st.consec_streak),
+                log_tv_60,
+                log_tv(tv1440[s]),
+                log_tv(st.tv5.mean()) - log_tv_60,
+                log_tv(st.tv15.mean()) - log_tv(st.tv240.mean()),
+                tv_rank_cs[s],
+            ]
+            .map(feature_f32),
+        );
+        row[41] = feature_f32(st.r15m - btc_r15_v);
+        row[42] = feature_f32(st.r60m - btc_r60_v);
+        row
+    });
 
     Some((features, cb_snapshot))
+}
+
+#[inline]
+fn feature_f32(value: f64) -> f32 {
+    let value = value as f32;
+    if value.is_finite() {
+        value
+    } else {
+        0.0
+    }
 }
 
 #[inline]
