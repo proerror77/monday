@@ -114,18 +114,40 @@ impl FoundryHttpClient {
         .await
     }
 
+    // A replacement host may have no local files. One exact set query covers
+    // both ID schemes. Never proceed on an incomplete page or any returned row.
+    pub(super) async fn require_absent_receipts(
+        &self,
+        current: &str,
+        legacy: &str,
+    ) -> Result<(), SeamError> {
+        let items = self
+            .query_objects(json!({
+                "type": "ExecutionReceipt",
+                "filter": {"op": "in", "property": "receiptId", "values": [current, legacy]},
+                "limit": 2
+            }))
+            .await?;
+        if items.is_empty() {
+            return Ok(());
+        }
+        if items
+            .iter()
+            .any(|item| item.get("properties").unwrap_or(item)["receiptId"] == legacy)
+        {
+            return Err(SeamError::Validation(
+                "Foundry contains a v1 receipt. Reconcile it across all executor hosts before cutover. Do not rerun host commands.".into(),
+            ));
+        }
+        Err(SeamError::Validation(
+            "intent already has an execution receipt or the lookup is ambiguous".into(),
+        ))
+    }
+
     pub(super) async fn find_receipt(
         &self,
         id: &str,
     ) -> Result<Option<RecordExecutionReceiptInput>, SeamError> {
-        self.receipt_properties(id)
-            .await?
-            .map(serde_json::from_value)
-            .transpose()
-            .map_err(Into::into)
-    }
-
-    pub(super) async fn receipt_properties(&self, id: &str) -> Result<Option<Value>, SeamError> {
         let mut items = self
             .query_objects(json!({"type":"ExecutionReceipt", "where":{"receiptId":id}}))
             .await?;
@@ -136,7 +158,7 @@ impl FoundryHttpClient {
             return Err(SeamError::Validation("ambiguous execution receipt".into()));
         }
         check_identity(&item, "ExecutionReceipt", "receiptId", id)?;
-        Ok(Some(extract_properties(item)))
+        Ok(Some(serde_json::from_value(extract_properties(item))?))
     }
 
     pub(super) async fn fetch_object(
@@ -179,7 +201,8 @@ impl FoundryHttpClient {
         let dep = self
             .fetch_object("StrategyDeployment", "deploymentId", deployment_id)
             .await?;
-        self.hydrate_deployment_intent(dep).await
+        self.hydrate_deployment_intent(parse_deployment(dep)?, None, None)
+            .await
     }
 
     /// Polls Foundry for all `StrategyDeployment` objects in actionable states
@@ -215,30 +238,55 @@ impl FoundryHttpClient {
                         "duplicate deploymentId in poll".into(),
                     ));
                 }
-                bundles.push(self.hydrate_deployment_intent(item).await?);
+                bundles.push(
+                    self.hydrate_deployment_intent(parse_deployment(item)?, None, None)
+                        .await?,
+                );
             }
         }
         Ok(bundles)
     }
 
+    pub(super) async fn strategy_version(
+        &self,
+        id: &str,
+    ) -> Result<StrategyVersionRecord, SeamError> {
+        let version = self
+            .fetch_object("StrategyVersion", "versionId", id)
+            .await?;
+        Ok(serde_json::from_value(extract_properties(version))?)
+    }
+
+    // Read fresh objects at each boundary. The snapshot ID only selects a query:
+    // a changed assessment must not redirect the executor to a different snapshot.
+    // Receipt readback has already fetched the version alongside this deployment.
     pub(super) async fn hydrate_deployment_intent(
         &self,
-        dep_obj: Value,
+        deployment: StrategyDeploymentRecord,
+        pinned_snapshot_id: Option<&str>,
+        stage_version: Option<StrategyVersionRecord>,
     ) -> Result<DeploymentIntentBundle, SeamError> {
-        let deployment = parse_deployment(dep_obj)?;
         super::readback::next_revision(&deployment.revision)?;
-        // At most five independent reads per deployment. Only the snapshot
-        // depends on the assessment. Never overlap host commands or actions.
-        let (readiness_resp, version, allocation_proposal, risk_assessment, risk_approval) =
+        let version = async {
+            match stage_version {
+                Some(version) => Ok(version),
+                None => {
+                    self.strategy_version(&deployment.strategy_version_ref)
+                        .await
+                }
+            }
+        };
+        let (readiness_resp, strategy_version, allocation_proposal, risk_assessment, risk_approval, pinned_snapshot) =
             tokio::try_join!(
                 self.call_function(
                     "InspectDeploymentReadiness",
                     json!({ "deployment": { "type": "StrategyDeployment", "id": deployment.deployment_id } }),
                 ),
-                self.fetch_object("StrategyVersion", "versionId", &deployment.strategy_version_ref),
+                version,
                 self.related::<AllocationProposalRecord>("AllocationProposal", "proposalId", deployment.allocation_proposal_ref.as_deref()),
                 self.related::<RiskAssessmentRecord>("RiskAssessment", "assessmentId", deployment.risk_assessment_ref.as_deref()),
                 self.related::<RiskApprovalRecord>("RiskApproval", "approvalId", deployment.approval_ref.as_deref()),
+                self.related::<PortfolioSnapshotRecord>("PortfolioSnapshot", "snapshotId", pinned_snapshot_id),
             )?;
         let readiness: DeploymentReadiness = serde_json::from_value(
             readiness_resp
@@ -246,17 +294,21 @@ impl FoundryHttpClient {
                 .cloned()
                 .unwrap_or(readiness_resp),
         )?;
-        let strategy_version: StrategyVersionRecord =
-            serde_json::from_value(extract_properties(version))?;
-        let portfolio_snapshot = self
-            .related::<PortfolioSnapshotRecord>(
-                "PortfolioSnapshot",
-                "snapshotId",
-                risk_assessment
-                    .as_ref()
-                    .map(|a| a.portfolio_snapshot_ref.as_str()),
-            )
-            .await?;
+        let snapshot_ref = risk_assessment
+            .as_ref()
+            .map(|a| a.portfolio_snapshot_ref.as_str());
+        let portfolio_snapshot = match pinned_snapshot {
+            Some(snapshot) if snapshot_ref == Some(snapshot.snapshot_id.as_str()) => Some(snapshot),
+            Some(_) => {
+                return Err(SeamError::Validation(
+                    "RiskAssessment changed portfolioSnapshotRef".into(),
+                ))
+            }
+            None => {
+                self.related("PortfolioSnapshot", "snapshotId", snapshot_ref)
+                    .await?
+            }
+        };
 
         Ok(DeploymentIntentBundle {
             deployment,

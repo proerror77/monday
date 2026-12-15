@@ -211,6 +211,11 @@ fn verify_activation_readiness(
     let snapshot = bundle.portfolio_snapshot.as_ref().ok_or_else(|| {
         SeamError::Validation("Activating intent missing PortfolioSnapshot evidence".to_string())
     })?;
+    if proposal.portfolio_snapshot_ref.as_deref() != Some(&snapshot.snapshot_id) {
+        return Err(SeamError::Validation(
+            "PortfolioSnapshot does not match AllocationProposal portfolioSnapshotRef".into(),
+        ));
+    }
     if snapshot.snapshot_id != assessment.portfolio_snapshot_ref {
         return Err(SeamError::Validation(
             "PortfolioSnapshot does not match RiskAssessment portfolioSnapshotRef".to_string(),
@@ -333,29 +338,33 @@ pub async fn execute_intent(
         .clone()
         .map(FoundryHttpClient::new)
         .transpose()?;
+    let snapshot_id = if !opts.is_fixture && kind == DeploymentIntentKind::Activating {
+        bundle
+            .portfolio_snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.snapshot_id.as_str())
+    } else {
+        None
+    };
     if !opts.is_fixture {
         let client = client.as_ref().ok_or_else(|| {
             SeamError::Validation("non-fixture execution requires current Foundry evidence".into())
         })?;
-        // A replacement executor may have no local files even though the previous
-        // host recorded its receipt before losing the confirmation response.
-        let (fresh, prior, legacy) = tokio::try_join!(
-            client.fetch_deployment_intent(&dep.deployment_id),
-            client.receipt_properties(&receipt_id),
-            client.receipt_properties(&legacy_id),
+        let (current, ()) = tokio::try_join!(
+            client.fetch_object("StrategyDeployment", "deploymentId", &dep.deployment_id),
+            client.require_absent_receipts(&receipt_id, &legacy_id),
         )?;
-        if legacy.is_some() {
+        let current = client::parse_deployment(current)?;
+        if &current != dep {
             return Err(SeamError::Validation(
-                "Foundry contains a v1 receipt. Reconcile it across all executor hosts before cutover. Do not rerun host commands.".into(),
+                "intent changed before execution".into(),
             ));
         }
-        if prior.is_some()
-            || &fresh.deployment != dep
-            || fresh.strategy_version != bundle.strategy_version
-        {
-            return Err(SeamError::Validation(
-                "intent changed or already has an execution receipt".into(),
-            ));
+        let fresh = client
+            .hydrate_deployment_intent(current, snapshot_id, None)
+            .await?;
+        if fresh.strategy_version != bundle.strategy_version {
+            return Err(SeamError::Validation("strategy identity changed".into()));
         }
         verify_intent_before_execution(&fresh, operation_time(false, opts.now))?;
     }
@@ -529,7 +538,9 @@ pub async fn execute_intent(
     write_json_atomic(&receipt_path, &persisted, write_policy)?;
 
     if let Some(client) = client {
-        if let Err(error) = submit_persisted_receipt(&client, &persisted, opts.now).await {
+        if let Err(error) =
+            submit_persisted_receipt(&client, &persisted, opts.now, snapshot_id).await
+        {
             persisted.last_error = Some(redact_text(&error.to_string()));
             let _ = write_json_atomic(&receipt_path, &persisted, write_policy);
             return Err(error);
@@ -611,7 +622,7 @@ pub async fn replay_receipt_file(
         .with_create_parent(false)
         .with_sync_parent(true);
 
-    if let Err(error) = submit_persisted_receipt(&client, &persisted, now).await {
+    if let Err(error) = submit_persisted_receipt(&client, &persisted, now, None).await {
         persisted.last_error = Some(redact_text(&error.to_string()));
         let _ = write_json_atomic(receipt_path, &persisted, write_policy);
         return Err(error);

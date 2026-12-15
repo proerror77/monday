@@ -31,6 +31,7 @@ struct MockFoundryState {
     host_marker: Option<PathBuf>,
     delay_ms: u64,
     reads: Arc<AtomicUsize>,
+    snapshot_reads: Arc<Mutex<Vec<String>>>,
     actions: Arc<Mutex<Vec<Value>>>,
     deployments: Arc<Mutex<Vec<Value>>>,
     objects: Arc<Mutex<Vec<(String, String, Value)>>>,
@@ -60,6 +61,9 @@ async fn handle_actions(
     if action == "RecordExecutionReceipt" {
         if fault == "after_receipt" {
             state.readiness.lock().unwrap().as_mut().unwrap()["approvalValid"] = json!(false);
+        }
+        if fault == "unreconciled_after_receipt" {
+            state.objects.lock().unwrap()[4].2["properties"]["reconciled"] = json!("no");
         }
         if fault != "missing_receipt" {
             let id = input["receiptId"].as_str().unwrap();
@@ -156,6 +160,27 @@ async fn handle_query(
         return (StatusCode::OK, Json(json!({ "items": items })));
     }
 
+    if obj_type == "ExecutionReceipt" && query.get("filter").is_some() {
+        let filter = &query["filter"];
+        assert_eq!(filter["op"], "in");
+        assert_eq!(filter["property"], "receiptId");
+        assert_eq!(query["limit"], 2);
+        let ids = filter["values"].as_array().unwrap();
+        assert_eq!(ids.len(), 2);
+        let items: Vec<_> = state
+            .objects
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(ty, id, _)| ty == obj_type && ids.iter().any(|value| value == id))
+            .map(|(_, _, item)| item.clone())
+            .collect();
+        let cursor = (fault == "incomplete_receipts").then_some("next");
+        return (
+            StatusCode::OK,
+            Json(json!({"items": items, "cursor":cursor})),
+        );
+    }
     let key = match obj_type {
         "ExecutionReceipt" => "receiptId",
         "StrategyVersion" => "versionId",
@@ -170,6 +195,12 @@ async fn handle_query(
         .and_then(Value::as_str)
         .expect("primary key");
     let mut objs = state.objects.lock().expect("lock");
+    if obj_type == "PortfolioSnapshot" {
+        state.snapshot_reads.lock().unwrap().push(wanted_id.into());
+    }
+    if after_host && fault == "redirect_after_host" && obj_type == "RiskAssessment" {
+        objs[2].2["properties"]["portfolioSnapshotRef"] = json!("src:psnap:other");
+    }
     if after_host && fault == "expiry" && obj_type == "RiskApproval" {
         objs[3].2["properties"]["validUntil"] = json!("2000-01-01T00:00:00Z");
     }
@@ -1160,6 +1191,8 @@ async fn real_input_rechecks_gates_before_host_and_before_each_write() {
         "expiry",
         "drift",
         "after_receipt",
+        "redirect_after_host",
+        "unreconciled_after_receipt",
     ] {
         let temp = TempDir::new().unwrap();
         let mut opts = offline_options(&temp);
@@ -1198,10 +1231,18 @@ async fn real_input_rechecks_gates_before_host_and_before_each_write() {
             if fault == "expiry" {
                 assert!(error.contains("expired"), "{error}");
             }
+            if fault == "redirect_after_host" {
+                assert!(error.contains("changed portfolioSnapshotRef"), "{error}");
+                assert_eq!(*state.snapshot_reads.lock().unwrap(), ["src:psnap:001"; 2]);
+            }
+            if fault == "unreconciled_after_receipt" {
+                assert!(error.contains("reconciled"), "{error}");
+                assert_eq!(*state.snapshot_reads.lock().unwrap(), ["src:psnap:001"; 3]);
+            }
         }
         assert_eq!(
             state.actions.lock().unwrap().len(),
-            usize::from(fault == "after_receipt")
+            usize::from(fault.ends_with("after_receipt"))
         );
     }
 }
@@ -1256,7 +1297,7 @@ async fn measure_activation_cycle_latency() {
         let elapsed = start.elapsed().as_micros();
         assert_eq!(report.status, "activated");
         assert!(report.submitted);
-        assert_eq!(state.reads.swap(0, Ordering::SeqCst), 35);
+        assert_eq!(state.reads.swap(0, Ordering::SeqCst), 34);
         assert_eq!(state.actions.lock().unwrap().len(), 2);
         assert_eq!(
             state.deployments.lock().unwrap()[0]["properties"]["lastReceiptRef"],
@@ -1450,8 +1491,100 @@ async fn replacement_host_without_files_cannot_repeat_an_unconfirmed_v1_operatio
         .to_string();
     assert!(error.contains("Foundry contains a v1 receipt"), "{error}");
     assert!(error.contains("Reconcile"));
-    assert_eq!(state.reads.load(Ordering::SeqCst), 9);
+    // A prior receipt blocks execution before any linked object is queried.
+    assert_eq!(state.reads.load(Ordering::SeqCst), 2);
     assert_eq!(fs::read_dir(&opts.receipt_dir).unwrap().count(), 0);
     assert!(!temp.path().join("counter").exists());
     assert!(state.actions.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn deployment_and_assessment_drift_must_not_redirect_queries() {
+    for drift in ["deployment", "assessment"] {
+        let temp = TempDir::new().unwrap();
+        let mut opts = offline_options(&temp);
+        opts.is_fixture = false;
+        let intent = valid_intent("Activating", wall_time());
+        let state = MockFoundryState::default();
+        seed_intent(&state, &intent);
+        opts.foundry = Some(loopback_target(&state).await);
+        if drift == "deployment" {
+            state.deployments.lock().unwrap()[0]["properties"]["riskAssessmentRef"] =
+                json!("gov:ra:other");
+        } else {
+            state.objects.lock().unwrap()[2].2["properties"]["portfolioSnapshotRef"] =
+                json!("src:psnap:other");
+        }
+        let error = execute_intent(&intent, &opts)
+            .await
+            .unwrap_err()
+            .to_string();
+        if drift == "deployment" {
+            assert!(error.contains("intent changed"), "{error}");
+            assert_eq!(state.reads.load(Ordering::SeqCst), 2);
+        } else {
+            assert!(error.contains("changed portfolioSnapshotRef"), "{error}");
+            assert_eq!(*state.snapshot_reads.lock().unwrap(), ["src:psnap:001"]);
+        }
+        assert!(!temp.path().join("counter").exists());
+        assert!(state.actions.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn incomplete_or_existing_v2_receipts_block_the_replacement_host() {
+    for fault in ["incomplete_receipts", "remote_v2"] {
+        let temp = TempDir::new().unwrap();
+        let mut opts = offline_options(&temp);
+        opts.is_fixture = false;
+        let intent = valid_intent("Activating", wall_time());
+        let state = MockFoundryState::default();
+        seed_intent(&state, &intent);
+        opts.foundry = Some(loopback_target(&state).await);
+        *state.fault.lock().unwrap() = fault;
+        if fault == "remote_v2" {
+            opts.dry_run = true;
+            let id = execute_intent(&intent, &opts).await.unwrap().receipt_id;
+            opts.dry_run = false;
+            state.objects.lock().unwrap().push((
+                "ExecutionReceipt".into(),
+                id.clone(),
+                json!({"properties":{"receiptId":id}}),
+            ));
+        }
+        let error = execute_intent(&intent, &opts)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(if fault == "remote_v2" {
+                "already has"
+            } else {
+                "incomplete"
+            }),
+            "{error}"
+        );
+        assert!(!temp.path().join("counter").exists());
+        assert!(state.actions.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn activation_requires_the_same_snapshot_as_the_allocation() {
+    for snapshot in [None, Some("src:psnap:other".to_owned())] {
+        let mut intent = valid_intent("Activating", fixed_now());
+        intent
+            .allocation_proposal
+            .as_mut()
+            .unwrap()
+            .portfolio_snapshot_ref = snapshot;
+        let error =
+            hft_foundry_seam::executor::verify_intent_before_execution(&intent, fixed_now())
+                .unwrap_err()
+                .to_string();
+        assert!(
+            error.contains("AllocationProposal portfolioSnapshotRef"),
+            "{error}"
+        );
+    }
 }
