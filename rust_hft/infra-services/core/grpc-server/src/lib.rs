@@ -7,8 +7,9 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use engine::{Engine, ExecutionControlHandle};
+use engine::{Engine, EngineReadHandles, ExecutionControlHandle};
 use hft_core::{AccountId, HftError, HftResult, OrderId, Price, Quantity, Side, Symbol, VenueId};
+use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
@@ -58,6 +59,14 @@ impl HftControlService {
         self.execution_control
             .as_ref()
             .ok_or_else(|| Status::unavailable("execution worker control is not configured"))
+    }
+
+    async fn read_handles(&self) -> EngineReadHandles {
+        if let Some(control) = &self.execution_control {
+            control.read_handles().await
+        } else {
+            self.engine.lock().await.read_handles()
+        }
     }
 
     #[allow(clippy::result_large_err)]
@@ -544,40 +553,41 @@ impl HftControl for HftControlService {
     }
 
     async fn get_status(&self, _request: Request<Empty>) -> Result<Response<SystemStatus>, Status> {
-        let engine = self.engine.lock().await;
-        let stats = engine.get_statistics();
-        let sentinel_stats = engine.get_sentinel_stats();
+        let handles = self.read_handles().await;
+        let snap = handles.telemetry_snapshot();
+        let (latency_p50_us, latency_p99_us, latency_max_us) = handles.latency_summary_us();
 
-        let trading_mode = match engine.trading_mode() {
+        let trading_mode = match snap.trading_mode {
             engine::TradingMode::Normal => "Normal",
             engine::TradingMode::Degraded => "Degraded",
             engine::TradingMode::Paused => "Paused",
             engine::TradingMode::Emergency => "Emergency",
         };
 
-        let active_orders = stats
+        let active_orders = snap
+            .counters
             .orders_submitted
-            .saturating_sub(stats.orders_filled)
-            .saturating_sub(stats.orders_canceled)
-            .saturating_sub(stats.orders_rejected);
+            .saturating_sub(snap.counters.orders_filled)
+            .saturating_sub(snap.counters.orders_canceled)
+            .saturating_sub(snap.counters.orders_rejected);
 
         Ok(Response::new(SystemStatus {
-            is_running: stats.is_running,
+            is_running: snap.is_running,
             trading_mode: trading_mode.to_string(),
-            latency_p50_us: sentinel_stats.latency_p50_us as i64,
-            latency_p99_us: sentinel_stats.latency_p99_us as i64,
-            latency_max_us: 0,
-            orders_submitted: stats.orders_submitted as i64,
-            orders_filled: stats.orders_filled as i64,
-            orders_canceled: stats.orders_canceled as i64,
-            orders_rejected: stats.orders_rejected as i64,
+            latency_p50_us: latency_p50_us as i64,
+            latency_p99_us: latency_p99_us as i64,
+            latency_max_us: latency_max_us as i64,
+            orders_submitted: snap.counters.orders_submitted as i64,
+            orders_filled: snap.counters.orders_filled as i64,
+            orders_canceled: snap.counters.orders_canceled as i64,
+            orders_rejected: snap.counters.orders_rejected as i64,
             active_orders: active_orders as i64,
-            events_received: stats.cycle_count as i64,
-            events_processed: stats.execution_events_processed as i64,
-            events_dropped: 0,
+            events_received: snap.counters.cycle_count as i64,
+            events_processed: snap.counters.execution_events_processed as i64,
+            events_dropped: snap.counters.events_dropped as i64,
             ws_connections_active: 0,
             ws_reconnect_count: 0,
-            uptime_seconds: stats.uptime_seconds as i64,
+            uptime_seconds: snap.uptime_seconds as i64,
             timestamp_us: Self::now_us(),
         }))
     }
@@ -586,17 +596,16 @@ impl HftControl for HftControlService {
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<PortfolioStatus>, Status> {
-        let engine = self.engine.lock().await;
-        let ledger_view = engine.ledger_view();
-        let account_view = ledger_view.account();
+        let handles = self.read_handles().await;
+        let account_view = handles.load_account();
 
         let positions: Vec<Position> = account_view
             .positions
             .iter()
             .map(|(sym, pos)| {
-                let qty: f64 = pos.quantity.to_string().parse().unwrap_or(0.0);
-                let avg_price: f64 = pos.avg_price.to_string().parse().unwrap_or(0.0);
-                let unrealized: f64 = pos.unrealized_pnl.to_string().parse().unwrap_or(0.0);
+                let qty = pos.quantity.0.to_f64().unwrap_or(0.0);
+                let avg_price = pos.avg_price.0.to_f64().unwrap_or(0.0);
+                let unrealized = pos.unrealized_pnl.to_f64().unwrap_or(0.0);
                 Position {
                     symbol: sym.as_str().to_string(),
                     venue: String::new(),
@@ -608,19 +617,11 @@ impl HftControl for HftControlService {
             })
             .collect();
 
-        let cash: f64 = account_view.cash_balance.to_string().parse().unwrap_or(0.0);
-        let unrealized: f64 = account_view
-            .unrealized_pnl
-            .to_string()
-            .parse()
-            .unwrap_or(0.0);
-        let realized: f64 = account_view.realized_pnl.to_string().parse().unwrap_or(0.0);
-        let high_water: f64 = account_view
-            .high_water_mark
-            .to_string()
-            .parse()
-            .unwrap_or(0.0);
-        let total_equity = account_view.equity().to_string().parse().unwrap_or(0.0);
+        let cash = account_view.cash_balance.to_f64().unwrap_or(0.0);
+        let unrealized = account_view.unrealized_pnl.to_f64().unwrap_or(0.0);
+        let realized = account_view.realized_pnl.to_f64().unwrap_or(0.0);
+        let high_water = account_view.high_water_mark.to_f64().unwrap_or(0.0);
+        let total_equity = account_view.equity().to_f64().unwrap_or(0.0);
 
         Ok(Response::new(PortfolioStatus {
             cash_balance: cash,
@@ -756,11 +757,11 @@ impl HftControl for HftControlService {
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<HealthResponse>, Status> {
-        let engine = self.engine.lock().await;
-        let stats = engine.get_statistics();
+        let handles = self.read_handles().await;
+        let snap = handles.telemetry_snapshot();
 
-        let mode = engine.trading_mode();
-        let healthy = stats.is_running
+        let mode = snap.trading_mode;
+        let healthy = snap.is_running
             && matches!(
                 mode,
                 engine::TradingMode::Normal | engine::TradingMode::Degraded
@@ -772,7 +773,7 @@ impl HftControl for HftControlService {
             "engine".to_string(),
             ComponentHealth {
                 healthy,
-                message: format!("mode: {:?}, cycles: {}", mode, stats.cycle_count),
+                message: format!("mode: {:?}, cycles: {}", mode, snap.counters.cycle_count),
                 last_check_us: Self::now_us(),
             },
         );
@@ -1330,6 +1331,47 @@ mod tests {
         assert!(!response.healthy);
         assert_eq!(response.status, "unhealthy");
         assert!(response.components["engine"].message.contains("Paused"));
+    }
+
+    #[tokio::test]
+    async fn read_rpcs_complete_lock_free_while_engine_mutex_is_held() {
+        let engine = Arc::new(Mutex::new(Engine::new(engine::EngineConfig::default())));
+        let control = ExecutionControlHandle::new(Arc::clone(&engine), None, false);
+        let service = HftControlService::new(control);
+
+        // Hold the Engine mutex across all three cold read RPCs; none may contend on it.
+        let _engine_guard = engine.lock().await;
+
+        let health = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            service.health_check(Request::new(Empty {})),
+        )
+        .await
+        .expect("health_check must not block on Mutex<Engine>")
+        .expect("health_check response")
+        .into_inner();
+        assert!(health.healthy);
+
+        let status = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            service.get_status(Request::new(Empty {})),
+        )
+        .await
+        .expect("get_status must not block on Mutex<Engine>")
+        .expect("get_status response")
+        .into_inner();
+        assert!(status.is_running);
+        assert_eq!(status.trading_mode, "Normal");
+
+        let portfolio = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            service.get_portfolio_status(Request::new(Empty {})),
+        )
+        .await
+        .expect("get_portfolio_status must not block on Mutex<Engine>")
+        .expect("get_portfolio_status response")
+        .into_inner();
+        assert!(portfolio.timestamp_us > 0);
     }
 
     #[tokio::test]

@@ -6,6 +6,7 @@ mod reconcile_holdings;
 #[cfg(test)]
 mod tests;
 
+use crate::engine_telemetry::EngineReadHandles;
 use crate::execution_worker::{ControlCommand, WorkerReconcileSnapshot};
 use crate::Engine;
 use hft_core::{Quantity, Symbol};
@@ -13,7 +14,7 @@ use ports::OrderReconciliationReport;
 use rust_decimal::Decimal;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, Mutex, OnceCell};
 
 #[derive(Debug, Clone)]
 pub struct RuntimeReconciliationReport {
@@ -95,6 +96,7 @@ pub struct FillReconciliationReport {
 #[derive(Clone)]
 pub struct ExecutionControlHandle {
     engine: Arc<Mutex<Engine>>,
+    read_handles: Arc<OnceCell<EngineReadHandles>>,
     worker_tx: Option<mpsc::UnboundedSender<ControlCommand>>,
     execution_enabled: bool,
     response_timeout: Duration,
@@ -109,8 +111,13 @@ impl ExecutionControlHandle {
         worker_tx: Option<mpsc::UnboundedSender<ControlCommand>>,
         execution_enabled: bool,
     ) -> Self {
+        let read_handles = Arc::new(OnceCell::new());
+        if let Ok(guard) = engine.try_lock() {
+            let _ = read_handles.set(guard.read_handles());
+        }
         Self {
             engine,
+            read_handles,
             worker_tx,
             execution_enabled,
             response_timeout: Duration::from_secs(5),
@@ -140,5 +147,16 @@ impl ExecutionControlHandle {
 
     pub fn engine(&self) -> Arc<Mutex<Engine>> {
         self.engine.clone()
+    }
+
+    /// Returns lock-free read handles without acquiring `Mutex<Engine>` once initialized.
+    pub async fn read_handles(&self) -> EngineReadHandles {
+        self.read_handles
+            .get_or_init(|| async {
+                let guard = self.engine.lock().await;
+                guard.read_handles()
+            })
+            .await
+            .clone()
     }
 }
