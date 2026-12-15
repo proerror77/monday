@@ -247,11 +247,14 @@ impl EventIngester {
 
     #[inline]
     fn signal_engine_wakeup(&self) {
-        if let Some(flag) = &self.wakeup_flag {
-            flag.store(true, Ordering::Release);
-        }
-        if let Some(notify) = &self.engine_notify {
-            notify.notify_one();
+        let should_notify = match &self.wakeup_flag {
+            Some(flag) => !flag.swap(true, Ordering::AcqRel),
+            None => true,
+        };
+        if should_notify {
+            if let Some(notify) = &self.engine_notify {
+                notify.notify_one();
+            }
         }
     }
 
@@ -439,11 +442,12 @@ impl EventIngester {
         .await
     }
 
-    /// Lossless ingestion for adapters that already measured frame receive and parse boundaries.
-    pub async fn ingest_tracked_lossless(
-        &mut self,
-        mut tracked_event: TrackedMarketEvent,
-    ) -> Result<(), HftError> {
+    #[inline]
+    pub fn is_consumer_dropped(&self) -> bool {
+        self.producer.is_abandoned()
+    }
+
+    fn prepare_tracked_lossless_event(&mut self, tracked_event: &mut TrackedMarketEvent) {
         self.metrics.events_received += 1;
         if let Some(telemetry) = &self.telemetry {
             telemetry
@@ -494,7 +498,92 @@ impl EventIngester {
                 .tracker
                 .record_stage_with_offset(LatencyStage::Parsing, offset);
         }
-        tracked_event.tracker.record_stage(LatencyStage::Ingestion);
+        let ingestion_offset = received_at.saturating_sub(tracked_event.tracker.origin_time);
+        tracked_event
+            .tracker
+            .record_stage_with_offset(LatencyStage::Ingestion, ingestion_offset);
+    }
+
+    /// Non-blocking lossless push into the SPSC ring buffer.
+    /// Returns `Err(MarketSinkError::Closed)` if the consumer has dropped, or
+    /// `Err(MarketSinkError::Full)` without mutating metrics when the ring is temporarily full.
+    pub fn try_ingest_tracked_lossless(
+        &mut self,
+        mut tracked_event: TrackedMarketEvent,
+    ) -> Result<(), ports::MarketSinkError> {
+        if self.producer.is_abandoned() {
+            return Err(ports::MarketSinkError::Closed);
+        }
+        if self.producer.is_full() {
+            return Err(ports::MarketSinkError::Full);
+        }
+        self.prepare_tracked_lossless_event(&mut tracked_event);
+        match self.producer.send(tracked_event) {
+            Ok(()) => {
+                let utilization = self.producer.utilization();
+                self.metrics.ring_utilization_max =
+                    self.metrics.ring_utilization_max.max(utilization);
+                self.signal_engine_wakeup();
+                Ok(())
+            }
+            Err(_) => {
+                if self.producer.is_abandoned() {
+                    Err(ports::MarketSinkError::Closed)
+                } else {
+                    Err(ports::MarketSinkError::Full)
+                }
+            }
+        }
+    }
+
+    /// Lossless ingestion that exits promptly if `shutdown_flag` / `shutdown_notify` triggers
+    /// or if the downstream consumer is dropped while waiting for ring space.
+    pub async fn ingest_tracked_lossless_until(
+        &mut self,
+        mut tracked_event: TrackedMarketEvent,
+        shutdown_flag: &AtomicBool,
+        shutdown_notify: &Notify,
+    ) -> Result<(), ports::MarketSinkError> {
+        if shutdown_flag.load(Ordering::Acquire) || self.producer.is_abandoned() {
+            return Err(ports::MarketSinkError::Closed);
+        }
+        self.prepare_tracked_lossless_event(&mut tracked_event);
+        loop {
+            match self.producer.send(tracked_event) {
+                Ok(()) => {
+                    let utilization = self.producer.utilization();
+                    self.metrics.ring_utilization_max =
+                        self.metrics.ring_utilization_max.max(utilization);
+                    self.signal_engine_wakeup();
+                    return Ok(());
+                }
+                Err(rejected) => {
+                    tracked_event = rejected;
+                    if shutdown_flag.load(Ordering::Acquire) || self.producer.is_abandoned() {
+                        return Err(ports::MarketSinkError::Closed);
+                    }
+                    let shutdown = shutdown_notify.notified();
+                    tokio::pin!(shutdown);
+                    shutdown.as_mut().enable();
+                    if shutdown_flag.load(Ordering::Acquire) || self.producer.is_abandoned() {
+                        return Err(ports::MarketSinkError::Closed);
+                    }
+                    tokio::select! {
+                        biased;
+                        () = &mut shutdown => return Err(ports::MarketSinkError::Closed),
+                        () = self.queue_space_notify.notified() => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// Lossless ingestion for adapters that already measured frame receive and parse boundaries.
+    pub async fn ingest_tracked_lossless(
+        &mut self,
+        mut tracked_event: TrackedMarketEvent,
+    ) -> Result<(), HftError> {
+        self.prepare_tracked_lossless_event(&mut tracked_event);
 
         loop {
             match self.producer.send(tracked_event) {

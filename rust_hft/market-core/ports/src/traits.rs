@@ -36,12 +36,72 @@ pub enum TradeStreamMode {
     None,
 }
 
+/// Delivery error returned by [`TrackedMarketEventSink`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarketSinkError {
+    /// Engine ring buffer is temporarily full.
+    Full,
+    /// Downstream engine or bridge has shut down or dropped the consumer.
+    Closed,
+}
+
+/// Direct lock-free push target for market-data adapters, bypassing intermediate `mpsc` +
+/// `async_stream` + `AdapterBridge` relay tasks to write directly into the engine SPSC ring.
+pub trait TrackedMarketEventSink: Send + 'static {
+    /// Non-blocking fast path into the engine's SPSC ring buffer.
+    fn try_push(&mut self, event: TrackedMarketEvent) -> Result<(), MarketSinkError>;
+
+    /// Lossless async push that waits for ring space or exits cleanly on shutdown.
+    fn push_lossless<'a>(
+        &'a mut self,
+        event: TrackedMarketEvent,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<(), MarketSinkError>> + Send + 'a>>;
+
+    /// Returns `true` once shutdown has been requested or the consumer dropped.
+    fn is_closed(&self) -> bool;
+
+    /// Returns a `'static` future that resolves once shutdown is requested.
+    /// Callers can pin this once outside the hot WS loop for zero per-frame allocation.
+    fn closed(&self) -> Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>>;
+}
+
 #[async_trait]
 pub trait MarketStream: Send + Sync {
     /// Declare which trade channel the stream actually subscribes to so the
     /// downstream bar consumer can select one authoritative OHLCV source.
     fn trade_stream_mode(&self) -> TradeStreamMode {
         TradeStreamMode::Raw
+    }
+
+    /// Declares whether this stream supports [`Self::start_direct_ingestion`] directly into the
+    /// engine's lock-free SPSC ring buffer without intermediate `mpsc` / `async_stream` hops.
+    fn supports_direct_ingestion(&self) -> bool {
+        false
+    }
+
+    /// Spawns a direct ingestion task pushing tracked events straight into `sink`.
+    /// Only called when [`Self::supports_direct_ingestion`] returns `true`.
+    async fn start_direct_ingestion(
+        &self,
+        _symbols: Vec<Symbol>,
+        _sink: Box<dyn TrackedMarketEventSink>,
+    ) -> HftResult<()> {
+        Err(HftError::Config(
+            "market stream does not support direct SPSC ingestion".to_string(),
+        ))
+    }
+
+    /// Product-aware variant of [`Self::start_direct_ingestion`].
+    async fn start_direct_ingestion_instruments(
+        &self,
+        instruments: Vec<InstrumentSpec>,
+        sink: Box<dyn TrackedMarketEventSink>,
+    ) -> HftResult<()> {
+        let symbols = instruments
+            .into_iter()
+            .map(|instrument| instrument.symbol)
+            .collect();
+        self.start_direct_ingestion(symbols, sink).await
     }
 
     /// 訂閱指定品種，返回統一事件流

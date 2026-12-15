@@ -7,11 +7,76 @@ use crate::dataflow::{EventConsumer, EventIngester, IngestionConfig};
 use crate::telemetry::EngineTelemetry;
 use futures::StreamExt;
 use hft_core::{HftError, InstrumentSpec, Symbol};
-use ports::MarketStream;
-use std::sync::atomic::AtomicBool;
+use ports::{MarketSinkError, MarketStream, TrackedMarketEvent, TrackedMarketEventSink};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::Notify;
 use tracing::{debug, info, trace, warn};
+
+/// Direct SPSC sink handed to adapters with `supports_direct_ingestion() == true`.
+/// Eliminates the intermediate `mpsc` + `async_stream` + relay-task hop.
+struct DirectEventSink {
+    ingester: EventIngester,
+    shutdown_flag: Arc<AtomicBool>,
+    shutdown_notify: Arc<Notify>,
+}
+
+impl DirectEventSink {
+    fn new(
+        ingester: EventIngester,
+        shutdown_flag: Arc<AtomicBool>,
+        shutdown_notify: Arc<Notify>,
+    ) -> Self {
+        Self {
+            ingester,
+            shutdown_flag,
+            shutdown_notify,
+        }
+    }
+}
+
+impl TrackedMarketEventSink for DirectEventSink {
+    fn try_push(&mut self, event: TrackedMarketEvent) -> Result<(), MarketSinkError> {
+        if self.is_closed() {
+            return Err(MarketSinkError::Closed);
+        }
+        self.ingester.try_ingest_tracked_lossless(event)
+    }
+
+    fn push_lossless<'a>(
+        &'a mut self,
+        event: TrackedMarketEvent,
+    ) -> Pin<Box<dyn Future<Output = Result<(), MarketSinkError>> + Send + 'a>> {
+        Box::pin(self.ingester.ingest_tracked_lossless_until(
+            event,
+            &self.shutdown_flag,
+            &self.shutdown_notify,
+        ))
+    }
+
+    fn is_closed(&self) -> bool {
+        self.shutdown_flag.load(Ordering::Acquire) || self.ingester.is_consumer_dropped()
+    }
+
+    fn closed(&self) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+        let shutdown_flag = Arc::clone(&self.shutdown_flag);
+        let shutdown_notify = Arc::clone(&self.shutdown_notify);
+        Box::pin(async move {
+            if shutdown_flag.load(Ordering::Acquire) {
+                return;
+            }
+            let notified = shutdown_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if shutdown_flag.load(Ordering::Acquire) {
+                return;
+            }
+            notified.await;
+        })
+    }
+}
 
 /// Adapter 橋接器配置
 #[derive(Debug, Clone)]
@@ -33,6 +98,7 @@ impl Default for AdapterBridgeConfig {
 /// 負責將多個 MarketStream 橋接到 Engine 的事件消費管道
 pub struct AdapterBridge {
     config: AdapterBridgeConfig,
+    shutdown_flag: Arc<AtomicBool>,
     shutdown_notify: Arc<Notify>,
     is_running: bool,
     /// 可選：引擎喚醒通知器，用於入隊後立即喚醒引擎
@@ -45,6 +111,7 @@ impl AdapterBridge {
     pub fn new(config: AdapterBridgeConfig) -> Self {
         Self {
             config,
+            shutdown_flag: Arc::new(AtomicBool::new(false)),
             shutdown_notify: Arc::new(Notify::new()),
             is_running: false,
             engine_notify: None,
@@ -96,6 +163,23 @@ impl AdapterBridge {
         }
         consumer.set_trade_stream_mode(trade_stream_mode);
 
+        // 優先直連 SPSC 環，繞過中間 mpsc + async_stream + 橋接任務
+        if stream.supports_direct_ingestion() {
+            let sink = Box::new(DirectEventSink::new(
+                ingester,
+                Arc::clone(&self.shutdown_flag),
+                Arc::clone(&self.shutdown_notify),
+            ));
+            stream
+                .start_direct_ingestion(symbols, sink)
+                .await
+                .map_err(|e| HftError::Generic {
+                    message: format!("直連訂閱失敗: {}", e),
+                })?;
+            self.is_running = true;
+            return Ok(consumer);
+        }
+
         // 訂閱數據流
         let event_stream =
             stream
@@ -137,6 +221,23 @@ impl AdapterBridge {
             ingester.set_telemetry(Arc::clone(t));
         }
         consumer.set_trade_stream_mode(trade_stream_mode);
+
+        if stream.supports_direct_ingestion() {
+            let sink = Box::new(DirectEventSink::new(
+                ingester,
+                Arc::clone(&self.shutdown_flag),
+                Arc::clone(&self.shutdown_notify),
+            ));
+            stream
+                .start_direct_ingestion_instruments(instruments, sink)
+                .await
+                .map_err(|e| HftError::Generic {
+                    message: format!("直連訂閱失敗: {}", e),
+                })?;
+            info!("市場數據流直連橋接完成: {:?}", symbols);
+            self.is_running = true;
+            return Ok(consumer);
+        }
 
         let event_stream = stream
             .subscribe_tracked_instruments(instruments)
@@ -288,6 +389,7 @@ impl AdapterBridge {
     pub async fn shutdown(&mut self) {
         if self.is_running {
             info!("正在關閉 Adapter 橋接器");
+            self.shutdown_flag.store(true, Ordering::Release);
             self.shutdown_notify.notify_waiters();
             self.is_running = false;
 
@@ -307,6 +409,7 @@ impl Drop for AdapterBridge {
     fn drop(&mut self) {
         if self.is_running {
             // 發送關閉信號
+            self.shutdown_flag.store(true, Ordering::Release);
             self.shutdown_notify.notify_waiters();
         }
     }
@@ -329,5 +432,111 @@ mod tests {
         let config = AdapterBridgeConfig::default();
         let bridge = AdapterBridge::new(config);
         assert!(!bridge.is_running());
+    }
+
+    struct DirectMockStream {
+        started: Arc<AtomicBool>,
+        exited: Arc<AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl MarketStream for DirectMockStream {
+        fn supports_direct_ingestion(&self) -> bool {
+            true
+        }
+
+        async fn start_direct_ingestion(
+            &self,
+            symbols: Vec<Symbol>,
+            mut sink: Box<dyn TrackedMarketEventSink>,
+        ) -> hft_core::HftResult<()> {
+            self.started.store(true, Ordering::Release);
+            let exited = Arc::clone(&self.exited);
+            let symbol = symbols
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| Symbol::new("BTCUSDT"));
+            tokio::spawn(async move {
+                let trade = ports::MarketEvent::Trade(ports::Trade {
+                    symbol,
+                    price: hft_core::Price::from_f64(50_000.0).unwrap(),
+                    quantity: hft_core::Quantity::from_f64(0.1).unwrap(),
+                    side: hft_core::Side::Buy,
+                    trade_id: "direct-1".to_string(),
+                    timestamp: hft_core::now_micros(),
+                    source_venue: Some(hft_core::VenueId::BINANCE),
+                    timestamps: Default::default(),
+                    aggregate: None,
+                });
+                sink.try_push(TrackedMarketEvent::new(trade)).unwrap();
+                sink.closed().await;
+                exited.store(true, Ordering::Release);
+            });
+            Ok(())
+        }
+
+        async fn subscribe(
+            &self,
+            _symbols: Vec<Symbol>,
+        ) -> hft_core::HftResult<ports::BoxStream<ports::MarketEvent>> {
+            panic!("direct stream must not fall back to subscribe()")
+        }
+
+        async fn health(&self) -> ports::ConnectionHealth {
+            ports::ConnectionHealth {
+                connected: true,
+                latency_ms: None,
+                last_heartbeat: 0,
+            }
+        }
+
+        async fn connect(&mut self) -> hft_core::HftResult<()> {
+            Ok(())
+        }
+
+        async fn disconnect(&mut self) -> hft_core::HftResult<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_spsc_ingestion_delivers_events_and_shuts_down_cleanly() {
+        let mut bridge = AdapterBridge::new(AdapterBridgeConfig::default());
+        let wakeup_flag = Arc::new(AtomicBool::new(false));
+        bridge.set_wakeup_flag(Arc::clone(&wakeup_flag));
+        let started = Arc::new(AtomicBool::new(false));
+        let exited = Arc::new(AtomicBool::new(false));
+        let stream = DirectMockStream {
+            started: Arc::clone(&started),
+            exited: Arc::clone(&exited),
+        };
+        let mut consumer = bridge
+            .bridge_stream(stream, vec![Symbol::new("BTCUSDT")])
+            .await
+            .unwrap();
+        assert!(started.load(Ordering::Acquire));
+
+        let mut received = 0usize;
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while received == 0 {
+                consumer.consume_events_up_to(8, |_| {
+                    received += 1;
+                    true
+                });
+                if received == 0 {
+                    tokio::task::yield_now().await;
+                }
+            }
+        })
+        .await
+        .expect("direct sink must push event straight into SPSC ring");
+        assert_eq!(received, 1);
+        assert!(wakeup_flag.load(Ordering::Acquire));
+
+        bridge.shutdown().await;
+        assert!(
+            exited.load(Ordering::Acquire),
+            "shutdown must wake sink.closed() and terminate direct adapter task"
+        );
     }
 }
