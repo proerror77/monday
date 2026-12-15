@@ -3,7 +3,6 @@ use super::ExecutionWorker;
 use crate::rate_budget::RateBudgetOperation;
 use hft_core::{AccountId, ProductType, VenueId};
 use ports::{AccountReadbackState, AssetInventoryCapability, OrderIntent};
-use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use tracing::debug;
 
@@ -21,19 +20,19 @@ impl ExecutionWorker {
             }
         }
         matched.or_else(|| {
-            let mut account_venues = HashSet::new();
+            let mut account_venue: Option<VenueId> = None;
             for (account_id, bound_client_idx) in &self.account_to_client {
                 if *bound_client_idx == client_idx {
                     if let Some(admission) = self.account_admissions.get(account_id) {
-                        account_venues.insert(admission.venue);
+                        match account_venue {
+                            Some(existing) if existing != admission.venue => return None,
+                            None => account_venue = Some(admission.venue),
+                            Some(_) => {}
+                        }
                     }
                 }
             }
-            if account_venues.len() == 1 {
-                account_venues.into_iter().next()
-            } else {
-                None
-            }
+            account_venue
         })
     }
 

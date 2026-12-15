@@ -154,7 +154,7 @@ pub struct ExecutionWorker {
     account_environments: FxHashMap<AccountId, AccountExecutionEnvironment>,
     /// Local admission is deny-all until runtime configuration binds both dimensions.
     rate_budget: RateBudget,
-    account_egress: HashMap<AccountId, String>,
+    account_egress: FxHashMap<AccountId, String>,
     /// Emergency is sticky for the worker lifetime; restart is required to re-arm execution.
     accepting_intents: bool,
     /// Operator authorization is independent from transient stream recovery. Automatic recovery
@@ -178,6 +178,8 @@ pub struct ExecutionWorker {
     recovery_intent_drain_required: bool,
     last_stream_recovery_attempt: Instant,
     intents_buf: Vec<OrderIntentEnvelope>,
+    concurrent_batch_buf: Vec<submission::AdmittedIntent>,
+    batch_client_order_ids_buf: FxHashSet<String>,
 }
 
 impl ExecutionWorker {
@@ -219,7 +221,7 @@ impl ExecutionWorker {
             account_admissions: FxHashMap::default(),
             account_environments: FxHashMap::default(),
             rate_budget: RateBudget::default(),
-            account_egress: HashMap::new(),
+            account_egress: FxHashMap::default(),
             accepting_intents: true,
             operator_intake_enabled: true,
             emergency_latched: false,
@@ -232,6 +234,8 @@ impl ExecutionWorker {
             recovery_intent_drain_required: false,
             last_stream_recovery_attempt: Instant::now(),
             intents_buf: Vec::with_capacity(batch_size),
+            concurrent_batch_buf: Vec::with_capacity(batch_size),
+            batch_client_order_ids_buf: FxHashSet::default(),
         }
     }
 
@@ -275,7 +279,7 @@ impl ExecutionWorker {
             account_admissions: FxHashMap::default(),
             account_environments: FxHashMap::default(),
             rate_budget: RateBudget::default(),
-            account_egress: HashMap::new(),
+            account_egress: FxHashMap::default(),
             accepting_intents: true,
             operator_intake_enabled: true,
             emergency_latched: false,
@@ -288,6 +292,8 @@ impl ExecutionWorker {
             recovery_intent_drain_required: false,
             last_stream_recovery_attempt: Instant::now(),
             intents_buf: Vec::with_capacity(batch_size),
+            concurrent_batch_buf: Vec::with_capacity(batch_size),
+            batch_client_order_ids_buf: FxHashSet::default(),
         }
     }
 
@@ -303,7 +309,7 @@ impl ExecutionWorker {
         account_egress: HashMap<AccountId, String>,
     ) -> Self {
         self.rate_budget = budget;
-        self.account_egress = account_egress;
+        self.account_egress = account_egress.into_iter().collect();
         self
     }
 

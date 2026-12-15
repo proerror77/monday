@@ -7,7 +7,8 @@ use super::{CancelDispatchReport, CancelScope, CancelTarget, ControlCommand, Exe
 use futures::{stream::FuturesUnordered, StreamExt};
 use hft_core::{HftError, HftResult, OrderId};
 use ports::{ExecutionClient, ExecutionSubmissionAttempt};
-use std::collections::{HashMap, VecDeque};
+use rustc_hash::FxHashMap;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -48,7 +49,7 @@ struct CancelJob {
 
 #[derive(Default)]
 pub(super) struct CancelBatch {
-    sequence: HashMap<OrderId, usize>,
+    sequence: FxHashMap<OrderId, usize>,
     concurrent: VecDeque<CancelJob>,
     serial: Vec<CancelJob>,
     pub(super) report: CancelDispatchReport,

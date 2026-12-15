@@ -72,7 +72,7 @@ async fn saturated_control_fifo_cannot_hide_stop_or_start_admitted_sends() {
         let envelope = pause_readback_intent("unsent");
         let account = envelope.account_id.clone();
         let admitted = worker
-            .admit_resolved_intent(envelope, 0, account)
+            .admit_resolved_intent(envelope, 0, account, now_micros())
             .await
             .unwrap();
         let mut replies = Vec::new();
@@ -144,7 +144,7 @@ async fn unbound_fill_parks_only_its_own_replay_source() {
     let quantity = envelope.intent.quantity;
     let account = envelope.account_id.clone();
     let admitted = worker
-        .admit_resolved_intent(envelope, 0, account)
+        .admit_resolved_intent(envelope, 0, account, now_micros())
         .await
         .unwrap();
     let (announced, barrier) = oneshot::channel();
