@@ -545,3 +545,103 @@ fn recovery_after_successful_review_pauses_before_reusing_the_context() {
     ));
     assert_eq!(engine.trading_mode(), TradingMode::Paused);
 }
+
+#[test]
+fn failed_admission_rolls_back_only_the_returned_envelope() {
+    let mut engine = Engine::new(EngineConfig::default());
+    let (queues, mut worker) = create_execution_queues(ExecutionQueueConfig {
+        intent_queue_capacity: 2,
+        ..Default::default()
+    });
+    engine.set_execution_queues(queues);
+    engine.set_execution_price_protection(HashMap::from([(
+        VenueId::MOCK,
+        ports::ExecutionPriceProtection::VenueQuote,
+    )]));
+    let proposal = |id: &str| {
+        let mut lifecycle = OrderIntentLifecycle::new(10, 100);
+        lifecycle.max_order_quantity = Some(Decimal::from(2));
+        lifecycle.max_order_notional = Some(Decimal::from(500));
+        lifecycle.max_slippage_bps = Some(25);
+        OrderIntentEnvelope::new(test_intent(), lifecycle).with_client_order_id(id)
+    };
+    engine
+        .enqueue_reserved_intent(proposal("keep"), 10, None)
+        .unwrap();
+    let first = engine.account_ledger.view().state_digest();
+    for reduce_only in [false, true] {
+        let mut duplicate = proposal("keep");
+        duplicate.lifecycle.reduce_only = reduce_only;
+        let error = engine
+            .enqueue_reserved_intent(duplicate, 10, None)
+            .unwrap_err();
+        assert!(
+            matches!(error, HftError::Risk(message) if message.contains("duplicate client_order_id"))
+        );
+        assert_eq!(engine.account_ledger.view().state_digest(), first);
+    }
+    assert!(matches!(
+        engine.enqueue_reserved_intent(proposal("full"), 10, None),
+        Err(HftError::Execution(_))
+    ));
+    assert!(matches!(
+        engine.enqueue_reserved_intent(proposal("expired"), 101, None),
+        Err(HftError::Risk(_))
+    ));
+    assert!(engine.account_ledger.has_queued_client("keep"));
+    assert_eq!(engine.account_ledger.pending_risk_exposures().len(), 1);
+    for id in ["full", "expired"] {
+        let rejected = engine.account_ledger.order_by_client(id).unwrap();
+        assert_eq!(rejected.state, account_ledger::LedgerOrderState::Rejected);
+    }
+    let delivered = worker.receive_envelopes();
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].client_order_id, "keep");
+    assert!(worker.receive_envelopes().is_empty());
+}
+
+#[test]
+fn failed_reservation_rollback_requires_recovery_before_any_new_admission() {
+    let mut engine = Engine::new(EngineConfig::default());
+    let (queues, mut worker) = create_execution_queues(ExecutionQueueConfig::default());
+    engine.set_execution_queues(queues);
+    engine.set_execution_price_protection(HashMap::from([(
+        VenueId::MOCK,
+        ports::ExecutionPriceProtection::VenueQuote,
+    )]));
+
+    // Readback and reservation consume the final two sequence numbers.
+    let mut checkpoint = engine.account_ledger.export_checkpoint();
+    checkpoint.ledger_sequence = u64::MAX - 2;
+    engine
+        .account_ledger
+        .import_checkpoint(checkpoint.seal())
+        .unwrap();
+    engine
+        .account_ledger
+        .confirm_exchange_readback(&HashSet::new(), &HashSet::new(), 1)
+        .unwrap();
+    assert!(engine.account_ledger.is_risk_ready());
+
+    let mut lifecycle = OrderIntentLifecycle::new(10, 100);
+    lifecycle.max_order_quantity = Some(Decimal::from(2));
+    lifecycle.max_order_notional = Some(Decimal::from(500));
+    lifecycle.max_slippage_bps = Some(25);
+    let expired =
+        OrderIntentEnvelope::new(test_intent(), lifecycle).with_client_order_id("expired");
+    let error = engine
+        .enqueue_reserved_intent(expired, 101, None)
+        .unwrap_err();
+    assert!(matches!(error, HftError::Risk(message)
+        if message.contains("Expired") && message.contains("ledger_sequence overflow")));
+    assert!(worker.receive_envelopes().is_empty());
+    assert_eq!(engine.trading_mode(), TradingMode::Paused);
+    assert!(!engine.account_ledger.is_risk_ready());
+    assert!(engine.account_ledger.has_queued_client("expired"));
+    for reduce_only in [false, true] {
+        assert!(matches!(
+            engine.ensure_accepting_intent(reduce_only),
+            Err(HftError::Risk(_))
+        ));
+    }
+}

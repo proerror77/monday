@@ -782,6 +782,25 @@ impl CanonicalDepthBook {
         arc
     }
 
+    /// Recycle only uncached decimal books with matching identity and depth.
+    pub(crate) fn top_n_arc_reusing(
+        &mut self,
+        levels: usize,
+        recycled: Option<Arc<TopNSnapshot>>,
+    ) -> Arc<TopNSnapshot> {
+        if matches!(self.levels, BookLevels::ExactDecimal { .. }) {
+            if let Some(mut book) = recycled {
+                if let Some(out) =
+                    Arc::get_mut(&mut book).filter(|b| b.matches_layout(&self.symbol, levels))
+                {
+                    self.fill_top_n_into(levels, out);
+                    return book;
+                }
+            }
+        }
+        self.top_n_arc(levels)
+    }
+
     /// Refills an existing `TopNSnapshot` in place (zero heap allocation when the
     /// caller uniquely owns the `Arc<TopNSnapshot>`).
     pub(crate) fn fill_top_n_into(&self, levels: usize, out: &mut TopNSnapshot) {
@@ -945,48 +964,7 @@ impl CanonicalDepthBook {
 
     pub(crate) fn top_n(&self, levels: usize) -> TopNSnapshot {
         let mut snapshot = TopNSnapshot::new(self.symbol.clone(), levels);
-        snapshot.timestamp = self.timestamp;
-        snapshot.local_receive = self.local_receive;
-        snapshot.sequence = self.sequence;
-        snapshot.generation = self.generation;
-        snapshot.is_synthetic = self.is_synthetic;
-
-        match &self.levels {
-            BookLevels::TickLot {
-                precision,
-                bids,
-                asks,
-            } => {
-                for &(price, quantity) in bids.iter_best_to_worst().take(levels) {
-                    if let (Ok(price_dec), Ok(qty_dec)) = (
-                        precision.price_to_decimal(price),
-                        precision.qty_to_decimal(quantity),
-                    ) {
-                        snapshot.bid_prices.push(Price(price_dec));
-                        snapshot.bid_quantities.push(Quantity(qty_dec));
-                    }
-                }
-                for &(price, quantity) in asks.iter_best_to_worst().take(levels) {
-                    if let (Ok(price_dec), Ok(qty_dec)) = (
-                        precision.price_to_decimal(price),
-                        precision.qty_to_decimal(quantity),
-                    ) {
-                        snapshot.ask_prices.push(Price(price_dec));
-                        snapshot.ask_quantities.push(Quantity(qty_dec));
-                    }
-                }
-            }
-            BookLevels::ExactDecimal { bids, asks } => {
-                for &(price, quantity) in bids.iter_best_to_worst().take(levels) {
-                    snapshot.bid_prices.push(price);
-                    snapshot.bid_quantities.push(quantity);
-                }
-                for &(price, quantity) in asks.iter_best_to_worst().take(levels) {
-                    snapshot.ask_prices.push(price);
-                    snapshot.ask_quantities.push(quantity);
-                }
-            }
-        }
+        self.fill_top_n_into(levels, &mut snapshot);
         snapshot
     }
 

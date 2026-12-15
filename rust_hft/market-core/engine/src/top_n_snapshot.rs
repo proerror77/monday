@@ -98,6 +98,10 @@ pub struct TopNSnapshot {
 }
 
 impl TopNSnapshot {
+    pub(crate) fn matches_layout(&self, symbol: &Symbol, levels: usize) -> bool {
+        self.top_n == levels && &self.symbol == symbol
+    }
+
     pub fn new(symbol: Symbol, top_n: usize) -> Self {
         Self {
             symbol,

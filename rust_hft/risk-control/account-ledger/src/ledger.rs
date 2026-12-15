@@ -537,7 +537,13 @@ impl AccountLedger {
     }
 
     #[inline]
-    pub(crate) fn insert_submitted_order(&mut self, order: LedgerOrder) {
+    pub(crate) fn insert_submitted_order(&mut self, order: LedgerOrder) -> Result<(), LedgerError> {
+        use std::collections::hash_map::Entry;
+
+        let id = &order.client_order_id;
+        let Entry::Vacant(slot) = self.orders.entry(id.clone()) else {
+            return Err(LedgerError::DuplicateClientOrderId(order.client_order_id));
+        };
         // Previously validated orders are unchanged. Check the new order before
         // retaining the proof. A failed check forces full validation on the next read.
         if self.validated_reservations.get().is_some()
@@ -545,55 +551,61 @@ impl AccountLedger {
         {
             let _ = self.validated_reservations.take();
         }
-        let id = &order.client_order_id;
-        self.update_pending_projection(id, |exposures, index| {
-            exposures.insert(
-                index,
-                crate::view_builder::order_to_pending_exposure(&order),
-            );
-        });
+        let _ = self.cached_view.take();
+        self.dirty = true;
+        Self::update_pending_projection(
+            &mut self.cached_pending_exposures,
+            &self.active_order_clients,
+            id,
+            |exposures, index| {
+                exposures.insert(
+                    index,
+                    crate::view_builder::order_to_pending_exposure(&order),
+                );
+            },
+        );
         self.active_order_clients.insert(id.clone());
-        self.orders.insert(id.clone(), order);
+        slot.insert(order);
+        Ok(())
     }
 
     /// A cancel request or rollback changes the flag, not the approved terms or quantity.
     pub(crate) fn refresh_cancel_flag(&mut self, id: &str) {
         let pending = self.orders[id].state == crate::types::LedgerOrderState::CancelPending;
-        self.update_pending_projection(id, |exposures, index| {
-            exposures[index].cancel_requested = pending;
-        });
+        let _ = self.cached_view.take();
+        self.dirty = true;
+        Self::update_pending_projection(
+            &mut self.cached_pending_exposures,
+            &self.active_order_clients,
+            id,
+            |exposures, index| {
+                exposures[index].cancel_requested = pending;
+            },
+        );
     }
 
     fn update_pending_projection(
-        &mut self,
+        cached: &mut OnceLock<Arc<Vec<ports::PendingRiskExposure>>>,
+        clients: &BTreeSet<String>,
         id: &str,
         update: impl FnOnce(&mut Vec<ports::PendingRiskExposure>, usize),
     ) {
         use std::ops::Bound::{Excluded, Unbounded};
 
-        let _ = self.cached_view.take();
-        self.dirty = true;
         // Only an unshared, dense projection can be edited by active-client rank.
         // Pinned snapshots and zero-remaining orders require a fresh projection.
-        let Some(exposures) = self
-            .cached_pending_exposures
+        let Some(exposures) = cached
             .get_mut()
             .and_then(Arc::get_mut)
-            .filter(|slice| slice.len() == self.active_order_clients.len())
+            .filter(|slice| slice.len() == clients.len())
         else {
-            let _ = self.cached_pending_exposures.take();
+            let _ = cached.take();
             return;
         };
-        let index = if self
-            .active_order_clients
-            .last()
-            .is_none_or(|last| last.as_str() < id)
-        {
+        let index = if clients.last().is_none_or(|last| last.as_str() < id) {
             exposures.len()
         } else {
-            self.active_order_clients
-                .range::<str, _>((Unbounded, Excluded(id)))
-                .count()
+            clients.range::<str, _>((Unbounded, Excluded(id))).count()
         };
         update(exposures, index);
     }
