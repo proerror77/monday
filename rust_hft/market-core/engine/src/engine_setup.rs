@@ -309,11 +309,36 @@ impl Engine {
     /// 設置策略到場所的映射（用於單場策略事件過濾）
     pub fn set_strategy_venue_mapping(&mut self, mapping: HashMap<String, VenueId>) {
         self.strategy_venue_mapping = mapping.into_iter().collect();
+        self.rebuild_strategy_route_caches();
     }
 
     /// 設置策略到帳戶的映射（Phase 1 多帳戶）
     pub fn set_strategy_account_mapping(&mut self, mapping: HashMap<String, hft_core::AccountId>) {
         self.strategy_account_mapping = mapping.into_iter().collect();
+        self.rebuild_strategy_route_caches();
+    }
+
+    pub(crate) fn rebuild_strategy_route_caches(&mut self) {
+        self.strategy_venue_by_idx.clear();
+        self.strategy_venue_by_idx
+            .reserve(self.strategy_instance_ids.len());
+        self.strategy_account_by_idx.clear();
+        self.strategy_account_by_idx
+            .reserve(self.strategy_instance_ids.len());
+        for instance_id in &self.strategy_instance_ids {
+            self.strategy_venue_by_idx
+                .push(self.strategy_venue_mapping.get(instance_id).copied());
+            let account = self
+                .strategy_account_mapping
+                .get(instance_id)
+                .cloned()
+                .or_else(|| {
+                    instance_id
+                        .split_once(':')
+                        .and_then(|(base, _)| self.strategy_account_mapping.get(base).cloned())
+                });
+            self.strategy_account_by_idx.push(account);
+        }
     }
 
     pub(crate) fn account_for_strategy(&self, strategy_id: &str) -> Option<hft_core::AccountId> {
@@ -426,6 +451,7 @@ impl Engine {
         self.register_strategy_clock(s.clock_interval_micros());
         self.strategy_instance_ids.push(instance_id);
         self.strategies.push(Box::new(s));
+        self.rebuild_strategy_route_caches();
         self.telemetry
             .strategies_count
             .store(self.strategies.len() as u64, Ordering::Relaxed);
@@ -437,6 +463,7 @@ impl Engine {
         self.register_strategy_clock(s.clock_interval_micros());
         self.strategy_instance_ids.push(instance_id);
         self.strategies.push(s);
+        self.rebuild_strategy_route_caches();
         self.telemetry
             .strategies_count
             .store(self.strategies.len() as u64, Ordering::Relaxed);
@@ -562,6 +589,7 @@ impl Engine {
 
         self.strategies[index] = strategy;
         self.strategy_instance_ids[index] = instance_id;
+        self.rebuild_strategy_route_caches();
         Ok(())
     }
 
