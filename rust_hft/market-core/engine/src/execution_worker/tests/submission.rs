@@ -1485,3 +1485,5 @@ async fn emergency_reports_a_failed_cancel_already_in_flight() {
         assert!(!worker.pending_acks[&OrderId("pending".into())].cancel_sent);
     }
 }
+
+mod priority;

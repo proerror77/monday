@@ -1,3 +1,7 @@
+use futures::{
+    stream::{FuturesUnordered, StreamFuture},
+    StreamExt,
+};
 use hft_core::{AccountId, HftError, Price, Quantity, Symbol, VenueId};
 use ports::{ExecutionEvent, OrderIntentEnvelope};
 use std::collections::HashSet;
@@ -16,6 +20,42 @@ pub(super) enum IndexedExecutionStreamItem {
 
 pub(super) type IndexedExecutionStream =
     Pin<Box<dyn futures::Stream<Item = IndexedExecutionStreamItem> + Send>>;
+
+/// Select one source at a time and return it with the item. A held item parks only
+/// its own source. Polling that source again acknowledges a replayable batch.
+#[derive(Default)]
+pub(super) struct PrivateStreams(FuturesUnordered<StreamFuture<IndexedExecutionStream>>);
+
+impl PrivateStreams {
+    pub(super) fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(super) fn push(&mut self, stream: IndexedExecutionStream) {
+        self.0.push(stream.into_future());
+    }
+
+    pub(super) async fn next_with_source(
+        &mut self,
+    ) -> Option<(IndexedExecutionStreamItem, IndexedExecutionStream)> {
+        while let Some((item, source)) = self.0.next().await {
+            if let Some(item) = item {
+                return Some((item, source));
+            }
+        }
+        None
+    }
+
+    pub(super) async fn next(&mut self) -> Option<IndexedExecutionStreamItem> {
+        let (item, source) = self.next_with_source().await?;
+        self.push(source);
+        Some(item)
+    }
+}
 
 pub(super) const STREAM_RECOVERY_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 

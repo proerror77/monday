@@ -210,7 +210,7 @@ impl ExecutionWorker {
         Some((envelope, client_idx, account_id))
     }
 
-    async fn admit_resolved_intent(
+    pub(super) async fn admit_resolved_intent(
         &mut self,
         envelope: OrderIntentEnvelope,
         client_idx: usize,

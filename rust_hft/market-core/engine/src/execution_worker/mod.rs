@@ -10,8 +10,6 @@ use crate::execution_queues::WorkerQueues;
 use crate::latency_monitor::{LatencyMonitor, LatencyMonitorConfig};
 use crate::rate_budget::RateBudget;
 use crate::telemetry::EngineTelemetry;
-use futures::stream::SelectAll;
-use futures::StreamExt;
 use hft_core::{AccountId, HftError, OrderId, VenueId};
 use ports::{
     AccountExecutionAdmission, AccountExecutionEnvironment, ExecutionClient, ExecutionRouter,
@@ -42,7 +40,7 @@ pub use control::{CancelDispatchReport, CancelFailure, CancelScope, CancelTarget
 pub use reconcile::{ClientReconcileSnapshot, WorkerReconcileSnapshot};
 pub use types::ClientSelectionStrategy;
 
-use types::{ExecutionTimeline, IndexedExecutionStream, PendingAck, TrackedOrder};
+use types::{ExecutionTimeline, PendingAck, PrivateStreams, TrackedOrder};
 
 /// 执行 Worker 配置
 #[derive(Debug, Clone)]
@@ -115,7 +113,7 @@ pub struct ExecutionWorker {
     queues: WorkerQueues,
     execution_clients: Vec<Arc<dyn ExecutionClient>>,
     deferred_controls: std::collections::VecDeque<ControlCommand>,
-    execution_streams: SelectAll<IndexedExecutionStream>,
+    execution_streams: PrivateStreams,
     stats: ExecutionWorkerStats,
     /// 订单 ID 到客户端索引的映射
     order_to_client: FxHashMap<OrderId, usize>,
@@ -199,7 +197,7 @@ impl ExecutionWorker {
             queues,
             execution_clients: execution_clients.into_iter().map(Arc::from).collect(),
             deferred_controls: Default::default(),
-            execution_streams: SelectAll::new(),
+            execution_streams: PrivateStreams::default(),
             stats: ExecutionWorkerStats::default(),
             order_to_client: FxHashMap::default(),
             order_to_client_order_id: FxHashMap::default(),
@@ -255,7 +253,7 @@ impl ExecutionWorker {
             queues,
             execution_clients: execution_clients.into_iter().map(Arc::from).collect(),
             deferred_controls: Default::default(),
-            execution_streams: SelectAll::new(),
+            execution_streams: PrivateStreams::default(),
             stats: ExecutionWorkerStats::default(),
             order_to_client: FxHashMap::default(),
             order_to_client_order_id: FxHashMap::default(),
