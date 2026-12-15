@@ -96,6 +96,80 @@ fn load_layer1_fixtures() -> Layer1FixtureFile {
 }
 
 #[test]
+fn turnover_rank_preserves_frozen_symbol_order_at_every_tie() {
+    let mut scenario = load_layer1_fixtures()
+        .scenarios
+        .into_iter()
+        .find(|s| s.name == "zero_turnover_flat_bar_edge")
+        .expect("zero-turnover golden fixture");
+    let column = strategy_gbdt_wick::features::FEATURE_NAMES
+        .iter()
+        .position(|name| *name == "tv_rank_cs")
+        .unwrap();
+    let check = |case: &str, tv: &[Vec<f64>], ordinals: [usize; EXPECTED_SYMBOL_COUNT]| {
+        let ring = MultiSymbolBarRing::from_aligned_history(
+            scenario.symbols.clone(),
+            &scenario.open,
+            &scenario.high,
+            &scenario.low,
+            &scenario.close,
+            tv,
+            scenario.ts_ms,
+        )
+        .expect("aligned history");
+        let (features, _) =
+            compute_features_and_breaker(&ring, scenario.depth_bps, scenario.ts_ms).unwrap();
+        for (s, ordinal) in ordinals.into_iter().enumerate() {
+            let expected = (ordinal as f64 / 35.0) as f32;
+            assert_eq!(
+                features[s][column].to_bits(),
+                expected.to_bits(),
+                "{case}: {}",
+                scenario.symbols[s]
+            );
+        }
+    };
+
+    // The frozen Python stable ordering places symbols 5, 10, 15 and 20 first.
+    check(
+        "golden",
+        &scenario.turnover,
+        [
+            13, 18, 33, 8, 9, 0, 24, 4, 5, 20, 1, 28, 30, 11, 25, 2, 26, 21, 32, 7, 3, 29, 15, 31,
+            14, 22, 6, 34, 10, 19, 35, 23, 16, 12, 17, 27,
+        ],
+    );
+
+    let tv = &mut scenario.turnover;
+    for row in tv.iter_mut() {
+        row.fill(42.0);
+    }
+    check("all equal", tv, std::array::from_fn(|s| s));
+
+    for (s, row) in tv.iter_mut().enumerate() {
+        row.fill((s % 6) as f64);
+        // Older bars cannot break ties in the 1,440-bar window.
+        row[..5].fill((EXPECTED_SYMBOL_COUNT - s) as f64);
+    }
+    check(
+        "six groups",
+        tv,
+        std::array::from_fn(|s| (s % 6) * 6 + s / 6),
+    );
+
+    // Test the in-memory kernel only. Do not admit missing bars at the input boundary.
+    let prefix = [f64::NAN, 0.0, 5.0, f64::NAN, 0.0, 5.0];
+    for (s, row) in tv.iter_mut().enumerate() {
+        row.fill(prefix.get(s).copied().unwrap_or(s as f64));
+    }
+    check(
+        "missing first",
+        tv,
+        std::array::from_fn(|s| [0, 2, 4, 1, 3, 5].get(s).copied().unwrap_or(s)),
+    );
+}
+
+#[test]
 fn layer1_all_3_scenarios_match_features_cb_and_ensemble_scores() {
     let fixtures = load_layer1_fixtures();
     assert_eq!(
