@@ -97,7 +97,7 @@ impl AccountLedger {
                 order_mut.state_changed_at_us = timestamp_us;
                 self.sync_resting_book_client(&client_id);
                 self.ledger_sequence = next_seq;
-                self.invalidate_view(false);
+                self.refresh_cancel_flag(&client_id);
                 Ok(LedgerTransition::Committed {
                     sequence: self.ledger_sequence,
                     kind: LedgerTransitionKind::CancelRejected {

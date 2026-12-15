@@ -13,6 +13,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Read-only view of one open position inside [`LedgerView`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,14 +88,14 @@ pub struct LedgerReconciliationView {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LedgerView {
     pub(crate) ledger_sequence: u64,
-    pub(crate) account: AccountView,
+    pub(crate) account: Arc<AccountView>,
     pub(crate) total_fees: Decimal,
     pub(crate) positions_by_symbol: HashMap<Symbol, usize>,
     pub(crate) positions: Vec<LedgerPositionView>,
     pub(crate) open_order_by_id: HashMap<OrderId, usize>,
     pub(crate) open_order_by_client: HashMap<String, usize>,
     pub(crate) open_orders: Vec<LedgerOrderView>,
-    pub(crate) pending_risk_exposures: Vec<PendingRiskExposure>,
+    pub(crate) pending_risk_exposures: Arc<Vec<PendingRiskExposure>>,
     pub(crate) reconciliation: LedgerReconciliationView,
 }
 
@@ -317,7 +318,7 @@ impl LedgerView {
             hasher.update(order.state_changed_at_us.to_le_bytes());
         }
         hasher.update((self.pending_risk_exposures.len() as u64).to_le_bytes());
-        for exp in &self.pending_risk_exposures {
+        for exp in self.pending_risk_exposures() {
             update_str(&mut hasher, &exp.strategy_id);
             update_str(&mut hasher, exp.symbol.as_str());
             update_decimal(&mut hasher, exp.quantity.0);

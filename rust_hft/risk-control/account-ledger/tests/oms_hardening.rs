@@ -205,13 +205,18 @@ fn cancel_rejected_transient_rolls_back_to_accepted_or_partially_filled() {
         })
         .expect("partial fill");
 
-    for oid in ["oid-rb-1", "oid-rb-2"] {
+    for (index, oid) in ["oid-rb-1", "oid-rb-2"].iter().copied().enumerate() {
+        let before = ledger.risk_review_context().unwrap();
+        assert!(!before.pending_exposure[index].cancel_requested);
+        let notional = before.pending_exposure[index].notional;
         ledger
             .apply(LedgerAction::RequestCancel {
                 order_id: OrderId(oid.into()),
                 timestamp_us: 2_000,
             })
             .expect("request cancel");
+        assert!(ledger.risk_review_context().unwrap().pending_exposure[index].cancel_requested);
+        assert!(!ledger.view().pending_risk_exposures()[1 - index].cancel_requested);
         ledger
             .apply(LedgerAction::CancelRejected {
                 order_id: OrderId(oid.into()),
@@ -220,6 +225,9 @@ fn cancel_rejected_transient_rolls_back_to_accepted_or_partially_filled() {
                 timestamp_us: 2_500,
             })
             .expect("rollback");
+        let after = ledger.risk_review_context().unwrap();
+        assert!(!after.pending_exposure[index].cancel_requested);
+        assert_eq!(after.pending_exposure[index].notional, notional);
     }
 
     assert_eq!(
@@ -360,4 +368,199 @@ fn terminal_retention_enforces_300s_window_4096_cap_and_16384_journal_bound() {
     assert_eq!(ledger.journal().total_id_entries(), 0);
     assert!(ledger.journal().processed_fill_ids.is_empty());
     assert!(ledger.journal().processed_fee_ids.is_empty());
+}
+
+/// Run with `cargo test --release -p hft-account-ledger --test oms_hardening -- --ignored --nocapture`.
+#[test]
+#[ignore = "synthetic release timing, without a wall-clock test threshold"]
+fn reservation_projection_latency() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    let mut ledger = AccountLedger::with_cash_balance(dec("100000"));
+    for i in 0..64 {
+        submit_and_ack(
+            &mut ledger,
+            &format!("cid-{i:02}"),
+            &format!("oid-{i:02}"),
+            1_000,
+        );
+    }
+    let review = |ledger: &AccountLedger| {
+        ledger.validate_risk_readiness().unwrap();
+        black_box(ledger.account_view());
+        black_box(ledger.pending_risk_exposures());
+    };
+    review(&ledger);
+    assert_eq!(ledger.pending_risk_exposures().len(), 64);
+    let mut timestamp_us = 2_000;
+    for (name, count, target, full_view) in [
+        ("review", 50_000, None, false),
+        ("cancel_review", 10_000, Some("oid-00"), false),
+        ("cancel_review_last", 10_000, Some("oid-63"), false),
+        ("cancel_review_view", 4_000, Some("oid-00"), true),
+        ("cancel_review_view_last", 4_000, Some("oid-63"), true),
+    ] {
+        let start = Instant::now();
+        for index in 0..count {
+            if let Some(id) = target {
+                timestamp_us += 1;
+                let order_id = OrderId(id.into());
+                let action = if index % 2 == 0 {
+                    LedgerAction::RequestCancel {
+                        order_id,
+                        timestamp_us,
+                    }
+                } else {
+                    LedgerAction::CancelRejected {
+                        order_id,
+                        kind: CancelRejectKind::TransientOrRateLimit,
+                        reason: "retry".into(),
+                        timestamp_us,
+                    }
+                };
+                ledger.apply(action).unwrap();
+            }
+            review(black_box(&ledger));
+            if full_view {
+                black_box(ledger.view());
+            }
+        }
+        let ns = start.elapsed().as_nanos() as f64 / count as f64;
+        let exposures = ledger.pending_risk_exposures();
+        assert_eq!(exposures.len(), 64);
+        assert!(exposures
+            .iter()
+            .all(|e| !e.cancel_requested && e.notional == dec("200")));
+        if let Some(id) = target {
+            assert_eq!(
+                ledger.order_by_id(&OrderId(id.into())).unwrap().state,
+                LedgerOrderState::Accepted
+            );
+        }
+        println!(
+            "{name} {ns:.2} ns/op digest={}",
+            ledger.view().state_digest()
+        );
+    }
+}
+
+#[test]
+#[ignore = "synthetic release timing with a retained snapshot and 256 new reservations"]
+fn submit_review_latency() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    for stride in [1, 149] {
+        let orders: Vec<_> = (0..256)
+            .map(|i| {
+                limit_envelope(
+                    &format!("cid-{:03}", (i * stride) % 256),
+                    "BTCUSDT",
+                    "100",
+                    "2",
+                )
+            })
+            .collect();
+        let mut elapsed = std::time::Duration::ZERO;
+        for _ in 0..100 {
+            let mut ledger = AccountLedger::with_cash_balance(dec("100000"));
+            submit_and_ack(&mut ledger, "cid-000-first", "oid-first", 1_000);
+            let snapshot = ledger.view().clone();
+            ledger.validate_risk_readiness().unwrap();
+            black_box(ledger.pending_risk_exposures());
+            let start = Instant::now();
+            for (i, envelope) in orders.iter().enumerate() {
+                ledger
+                    .submit_order_ref(envelope, false, 2_000 + i as u64)
+                    .unwrap();
+                ledger.validate_risk_readiness().unwrap();
+                black_box(ledger.account_view());
+                black_box(ledger.pending_risk_exposures());
+            }
+            elapsed += start.elapsed();
+            assert_eq!(snapshot.pending_risk_exposures().len(), 1);
+            assert_eq!(ledger.pending_risk_exposures().len(), orders.len() + 1);
+        }
+        println!(
+            "submit_review_stride_{stride} {:.2} ns/op",
+            elapsed.as_nanos() as f64 / (100 * orders.len()) as f64
+        );
+    }
+}
+
+#[test]
+fn risk_and_snapshot_share_sorted_reservations_without_mutating_older_views() {
+    let mut ledger = AccountLedger::with_cash_balance(dec("10000"));
+    submit_and_ack(&mut ledger, "c", "oid-c", 1_000);
+    let old = ledger.view().clone();
+    for (id, price) in [("a", "10"), ("d", "120"), ("b", "20")] {
+        let order = limit_envelope(id, "BTCUSDT", price, "2");
+        ledger.risk_review_context().unwrap();
+        if id == "b" {
+            ledger
+                .apply(LedgerAction::SubmitOrder {
+                    envelope: order,
+                    timestamp_us: 1_500,
+                })
+                .unwrap();
+        } else {
+            ledger.submit_order_ref(&order, false, 1_500).unwrap();
+        }
+        let context = ledger.risk_review_context().unwrap();
+        assert!(std::ptr::eq(context.account, context.exposure));
+        assert!(std::ptr::eq(context.account, ledger.view().account()));
+        assert!(std::ptr::eq(
+            context.pending_exposure,
+            ledger.view().pending_risk_exposures()
+        ));
+    }
+    let notionals = |ledger: &AccountLedger| {
+        ledger
+            .pending_risk_exposures()
+            .iter()
+            .map(|e| e.notional)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        notionals(&ledger),
+        [dec("20"), dec("40"), dec("200"), dec("240")]
+    );
+    assert_eq!(old.pending_risk_exposures().len(), 1);
+    assert_eq!(old.pending_risk_exposures()[0].notional, dec("200"));
+    ledger
+        .apply(LedgerAction::ApplyFill {
+            order_id: OrderId("oid-c".into()),
+            fill_id: "partial".into(),
+            price: Price(dec("100")),
+            quantity: Quantity(dec("0.5")),
+            timestamp_us: 2_000,
+        })
+        .unwrap();
+    assert_eq!(
+        ledger.view().pending_risk_exposures()[2].notional,
+        dec("150")
+    );
+    assert_eq!(
+        ledger.risk_review_context().unwrap().pending_exposure[2].notional,
+        dec("150")
+    );
+    assert_ne!(
+        old.account().cash_balance,
+        ledger.view().account().cash_balance
+    );
+
+    let mut restored = AccountLedger::new();
+    restored
+        .import_checkpoint(ledger.export_checkpoint())
+        .unwrap();
+    assert!(restored.risk_review_context().is_err());
+    assert_eq!(notionals(&restored), notionals(&ledger));
+    assert!(std::ptr::eq(
+        restored.pending_risk_exposures(),
+        restored.view().pending_risk_exposures()
+    ));
+    let encoded = serde_json::to_string(ledger.view()).unwrap();
+    let decoded: account_ledger::LedgerView = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(decoded.state_digest(), ledger.view().state_digest());
 }

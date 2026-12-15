@@ -526,3 +526,22 @@ fn paused_trading_mode_blocks_opening_entries_but_allows_verified_reduce_only_ex
         "Emergency mode must block all intents"
     );
 }
+
+#[test]
+fn recovery_after_successful_review_pauses_before_reusing_the_context() {
+    let mut engine = Engine::new(EngineConfig::default());
+    engine.register_risk_manager(TighteningRisk);
+    let request = || {
+        vec![
+            OrderIntentEnvelope::new(test_intent(), OrderIntentLifecycle::new(1, 10))
+                .with_client_order_id("risk-readiness"),
+        ]
+    };
+    assert_eq!(engine.review_risk_envelopes(request()).unwrap().len(), 1);
+    engine.account_ledger.require_recovery();
+    assert!(matches!(
+        engine.review_risk_envelopes(request()),
+        Err(HftError::Risk(_))
+    ));
+    assert_eq!(engine.trading_mode(), TradingMode::Paused);
+}
