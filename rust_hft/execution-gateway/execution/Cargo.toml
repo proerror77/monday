@@ -14,6 +14,7 @@ async-trait = { workspace = true, optional = true }
 futures = { workspace = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
+rustc-hash = { version = "1.1", optional = true }
 tokio-tungstenite = { workspace = true, optional = true }
 tracing = { workspace = true }
 tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
@@ -23,7 +24,7 @@ tokio = { workspace = true, features = ["macros", "net", "rt", "time"] }
 
 [features]
 default = []
-ws-transport = ["dep:async-trait", "dep:integration", "dep:serde", "dep:serde_json", "dep:tokio-tungstenite"]
+ws-transport = ["dep:async-trait", "dep:integration", "dep:rustc-hash", "dep:serde", "dep:serde_json", "dep:tokio-tungstenite"]
 
 [lib]
 name = "execution"

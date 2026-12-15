@@ -2617,6 +2617,7 @@ dependencies = [
  "hft-core",
  "hft-integration",
  "hft-ports",
+ "rustc-hash 1.1.0",
  "serde",
  "serde_json",
  "tokio",
