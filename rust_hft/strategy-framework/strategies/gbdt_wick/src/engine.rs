@@ -230,11 +230,10 @@ impl GbdtWickCore {
         persisted: Option<StrategyBV2PersistedState>,
     ) -> Result<Self, GbdtWickError> {
         config.validate()?;
-        if ensemble.feature_names().len() != crate::config::FEATURE_COUNT {
+        if ensemble.feature_names() != crate::features::FEATURE_NAMES {
             return Err(GbdtWickError::InvalidConfig(format!(
-                "ensemble feature count {} != {}",
-                ensemble.feature_names().len(),
-                crate::config::FEATURE_COUNT
+                "ensemble feature names or order differ from {}",
+                crate::features::FEATURE_SCHEMA
             )));
         }
 
@@ -1602,19 +1601,23 @@ struct IocExitRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{ESTABLISHED_ALL_36, FEATURE_COUNT};
+    use crate::config::ESTABLISHED_ALL_36;
     use crate::quantize::floor_to_tick;
     use crate::ring_buffer::{OhlcvBar, MINUTE_MS, WARMUP_BARS_REQUIRED};
     use hft_model_runtime::gbdt::{LightGbmEnsembleV1, LIGHTGBM_ENSEMBLE_SCHEMA_V1};
 
     fn test_ensemble(leaf_logit: f64) -> PreparedLightGbmEnsemble {
-        let feature_names: Vec<String> = (0..FEATURE_COUNT).map(|i| format!("f{i}")).collect();
+        test_model(leaf_logit).prepare().expect("prepare")
+    }
+
+    fn test_model(leaf_logit: f64) -> LightGbmEnsembleV1 {
+        let feature_names: Vec<String> = crate::features::FEATURE_NAMES.map(str::to_owned).to_vec();
         let make_booster = |objective: &str, leaf: f64| {
             format!(
                 "tree\nversion=v4\nnum_class=1\nnum_tree_per_iteration=1\nmax_feature_idx=50\nobjective={objective}\n\nTree=0\nnum_leaves=1\nnum_cat=0\nleaf_value={leaf}\nis_linear=0\nshrinkage=1\nend of trees\n"
             )
         };
-        let ens = LightGbmEnsembleV1 {
+        LightGbmEnsembleV1 {
             schema_version: LIGHTGBM_ENSEMBLE_SCHEMA_V1.to_string(),
             model_id: "engine_unit_model".to_string(),
             model_sha256: "d".repeat(64),
@@ -1623,8 +1626,17 @@ mod tests {
             lgbm_clf_et_model: make_booster("binary sigmoid:1", leaf_logit),
             lgbm_reg_huber_model: make_booster("huber", leaf_logit * 100.0),
             rolling_seed_scores: vec![0.50; 25],
-        };
-        ens.prepare().expect("prepare")
+        }
+    }
+
+    #[test]
+    fn same_width_swapped_columns_fail_before_strategy_startup() {
+        let mut model = test_model(1.0);
+        model.feature_names.swap(1, 2);
+        let cfg = GbdtWickConfig::strategy_b_v2_default(test_precisions(), 1_000.0);
+        let result = GbdtWickCore::new(cfg, model.prepare().unwrap(), 0, None);
+        assert!(matches!(result, Err(GbdtWickError::InvalidConfig(message))
+            if message.contains(crate::features::FEATURE_SCHEMA)));
     }
 
     fn test_precisions() -> Vec<SymbolPrecision> {

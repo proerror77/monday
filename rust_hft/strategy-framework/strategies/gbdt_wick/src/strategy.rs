@@ -1583,7 +1583,7 @@ impl Strategy for GbdtWickStrategy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{SymbolPrecision, ESTABLISHED_ALL_36, FEATURE_COUNT};
+    use crate::config::{SymbolPrecision, ESTABLISHED_ALL_36};
     use crate::ring_buffer::WARMUP_BARS_REQUIRED;
     use crate::state::StrategyBV2PersistedState;
     use hft_model_runtime::gbdt::LIGHTGBM_ENSEMBLE_SCHEMA_V1;
@@ -1896,7 +1896,7 @@ mod tests {
     }
 
     fn test_ensemble(leaf_logit: f64) -> LightGbmEnsembleV1 {
-        let feature_names: Vec<String> = (0..FEATURE_COUNT).map(|i| format!("f{i}")).collect();
+        let feature_names: Vec<String> = crate::features::FEATURE_NAMES.map(str::to_owned).to_vec();
         let make_booster = |objective: &str, leaf: f64| {
             format!(
                 "tree\nversion=v4\nnum_class=1\nnum_tree_per_iteration=1\nmax_feature_idx=50\nobjective={objective}\n\nTree=0\nnum_leaves=1\nnum_cat=0\nleaf_value={leaf}\nis_linear=0\nshrinkage=1\nend of trees\n"

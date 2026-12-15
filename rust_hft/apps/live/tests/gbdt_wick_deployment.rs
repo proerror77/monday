@@ -1062,7 +1062,7 @@ mod full_stack_boot_e2e {
     const WARMUP_BARS_REQUIRED: usize = 1_445;
 
     fn make_high_score_ensemble(leaf_logit: f64) -> LightGbmEnsembleV1 {
-        let feature_names: Vec<String> = (0..51).map(|i| format!("f{i}")).collect();
+        let feature_names: Vec<String> = super::load_committed_strategy_b_model().feature_names;
         let make_booster = |objective: &str, leaf: f64| {
             format!(
                 "tree\nversion=v4\nnum_class=1\nnum_tree_per_iteration=1\nmax_feature_idx=50\nobjective={objective}\n\nTree=0\nnum_leaves=1\nnum_cat=0\nleaf_value={leaf}\nis_linear=0\nshrinkage=1\nend of trees\n"
@@ -2966,7 +2966,7 @@ mod binance_usdm_full_stack_boot_e2e {
     const WARMUP_BARS_REQUIRED: usize = 1_445;
 
     fn make_high_score_ensemble(leaf_logit: f64) -> LightGbmEnsembleV1 {
-        let feature_names: Vec<String> = (0..51).map(|i| format!("f{i}")).collect();
+        let feature_names: Vec<String> = super::load_committed_strategy_b_model().feature_names;
         let make_booster = |objective: &str, leaf: f64| {
             format!(
                 "tree\nversion=v4\nnum_class=1\nnum_tree_per_iteration=1\nmax_feature_idx=50\nobjective={objective}\n\nTree=0\nnum_leaves=1\nnum_cat=0\nleaf_value={leaf}\nis_linear=0\nshrinkage=1\nend of trees\n"
