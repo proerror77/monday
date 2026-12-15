@@ -10,6 +10,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 ARG TARGET_CPU=""
+ARG RELEASE_LTO="fat"
+ARG PGO_PROFDATA=""
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/work/target,sharing=locked \
@@ -21,6 +23,12 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     if [ -n "${resolved_cpu}" ]; then \
         export RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=${resolved_cpu}"; \
     fi; \
+    export RUSTFLAGS="${RUSTFLAGS:-} -C linker=clang -C link-arg=-fuse-ld=mold"; \
+    if [ -n "${PGO_PROFDATA}" ]; then \
+        test -f "${PGO_PROFDATA}"; \
+        export RUSTFLAGS="${RUSTFLAGS} -C profile-use=${PGO_PROFDATA}"; \
+    fi; \
+    export CARGO_PROFILE_RELEASE_LTO="${RELEASE_LTO}"; \
     CARGO_TARGET_DIR=/work/target cargo --config 'build.rustc-wrapper=""' build \
     --manifest-path Cargo.toml \
     --release \
