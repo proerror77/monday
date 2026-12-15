@@ -528,13 +528,12 @@ impl ExecutionWorker {
         concurrent_batch.clear();
         let mut batch_client_order_ids = std::mem::take(&mut self.batch_client_order_ids_buf);
         batch_client_order_ids.clear();
-        let mut now_us = 0u64;
 
         for envelope in intents.drain(..) {
             if concurrent_batch.is_empty() {
                 self.drain_private_events_before_submission().await;
-                now_us = now_micros();
             }
+            let mut now_us = now_micros();
             let Some((envelope, client_idx, account_id)) =
                 self.resolve_intent_route(envelope, now_us).await
             else {
