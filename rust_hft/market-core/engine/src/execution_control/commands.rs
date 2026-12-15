@@ -14,7 +14,7 @@ impl ExecutionControlHandle {
     pub(super) async fn pause_trading_unlocked(&self) -> HftResult<()> {
         self.engine.lock().await.pause_trading();
         if self.execution_enabled {
-            self.set_intake(false).await?;
+            self.close_intake().await?;
         }
         Ok(())
     }
@@ -50,20 +50,28 @@ impl ExecutionControlHandle {
         &self,
         target_mode: crate::TradingMode,
     ) -> HftResult<()> {
-        if self.engine.lock().await.trading_mode() == crate::TradingMode::Emergency {
-            return Err(HftError::Risk(
-                "Emergency mode is sticky; restart is required".to_string(),
-            ));
-        }
-        self.engine.lock().await.ensure_risk_resume_ready()?;
-        if self.execution_enabled {
-            self.set_intake(true).await?;
+        // Serialize the enable send with the emergency latch. Never hold the
+        // engine across a worker ACK. Recheck after any in-flight enable.
+        let pending = {
+            let engine = self.engine.lock().await;
+            if engine.trading_mode() == crate::TradingMode::Emergency {
+                return Err(HftError::Risk(
+                    "Emergency mode is sticky; restart is required".to_string(),
+                ));
+            }
+            engine.ensure_risk_resume_ready()?;
+            self.execution_enabled
+                .then(|| self.request_intake(true))
+                .transpose()?
+        };
+        if let Some(reply) = pending {
+            self.await_intake(reply).await?;
         }
         let mut engine = self.engine.lock().await;
         if engine.trading_mode() == crate::TradingMode::Emergency {
             drop(engine);
             if self.execution_enabled {
-                self.set_intake(false).await?;
+                self.close_intake().await?;
             }
             return Err(HftError::Risk(
                 "Emergency mode is sticky; restart is required".to_string(),
@@ -73,7 +81,7 @@ impl ExecutionControlHandle {
             engine.pause_trading();
             drop(engine);
             if self.execution_enabled {
-                self.set_intake(false).await?;
+                self.close_intake().await?;
             }
             return Err(error);
         }
@@ -85,7 +93,7 @@ impl ExecutionControlHandle {
             crate::TradingMode::Paused | crate::TradingMode::Emergency => {
                 drop(engine);
                 if self.execution_enabled {
-                    self.set_intake(false).await?;
+                    self.close_intake().await?;
                 }
                 return Err(HftError::Risk(
                     "cannot resume execution into a non-trading mode".to_string(),
@@ -96,11 +104,13 @@ impl ExecutionControlHandle {
     }
 
     pub async fn emergency_stop(&self, cancel_orders: bool) -> HftResult<CancelDispatchReport> {
-        let _operation = self.operation_gate.lock().await;
         if !cancel_orders {
-            self.pause_trading_unlocked().await?;
+            // The non-cancelling API is a reversible pause.
+            self.pause_trading().await?;
             return Ok(CancelDispatchReport::default());
         }
+        // A reconciliation may hold operation_gate across venue I/O. The
+        // engine's sticky Emergency state supersedes any pending restore.
         let targets = {
             let mut engine = self.engine.lock().await;
             engine.emergency_exit();
@@ -331,7 +341,7 @@ impl ExecutionControlHandle {
         self.await_reply(reply_rx, "cancellation").await
     }
 
-    pub(super) async fn set_intake(&self, enabled: bool) -> HftResult<()> {
+    fn request_intake(&self, enabled: bool) -> HftResult<oneshot::Receiver<Result<(), String>>> {
         let worker_tx = self.worker_sender()?;
         let (reply_tx, reply_rx) = oneshot::channel();
         worker_tx
@@ -340,6 +350,14 @@ impl ExecutionControlHandle {
                 reply: reply_tx,
             })
             .map_err(|_| HftError::Execution("execution worker control channel closed".into()))?;
+        Ok(reply_rx)
+    }
+
+    async fn close_intake(&self) -> HftResult<()> {
+        self.await_intake(self.request_intake(false)?).await
+    }
+
+    async fn await_intake(&self, reply_rx: oneshot::Receiver<Result<(), String>>) -> HftResult<()> {
         self.await_reply(reply_rx, "execution intake")
             .await?
             .map_err(HftError::Execution)
