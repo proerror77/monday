@@ -9,17 +9,47 @@ use crate::SeamError;
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
+fn identity_digest(deployment_id: &str, revision: &str, kind: DeploymentIntentKind) -> String {
+    // Valid deployment keys and decimal revisions cannot contain NUL.
+    let identity = format!("{deployment_id}\0{revision}\0{}", kind.slug());
+    hft_fs_safety::sha256_bytes(identity.as_bytes())
+}
+
 pub(super) fn receipt_id(
     deployment_id: &str,
     revision: &str,
     kind: DeploymentIntentKind,
 ) -> String {
     format!(
-        "rcpt:exec:{}:{}:{}",
-        sanitize_key_fragment(deployment_id),
-        sanitize_key_fragment(revision),
-        kind.slug()
+        "rcpt:exec:v2:{}",
+        identity_digest(deployment_id, revision, kind)
     )
+}
+
+// Only probe the old path. Never synthesize missing identity for a v1 receipt.
+pub(super) fn legacy_filename(
+    dep: &StrategyDeploymentRecord,
+    kind: DeploymentIntentKind,
+) -> String {
+    let legacy = format!(
+        "rcpt:exec:{}:{}:{}",
+        sanitize_key_fragment(&dep.deployment_id),
+        sanitize_key_fragment(&dep.revision),
+        kind.slug()
+    );
+    format!("{}.json", sanitize_key_fragment(&legacy))
+}
+
+pub(super) fn next_revision(raw: &str) -> Result<u64, SeamError> {
+    raw.parse::<u64>()
+        .ok()
+        .filter(|value| value.to_string() == raw)
+        .and_then(|value| value.checked_add(1))
+        .ok_or_else(|| {
+            SeamError::Validation(
+                "deployment revision must be a canonical u64 with a successor".into(),
+            )
+        })
 }
 
 pub(super) fn external_id(dep: &StrategyDeploymentRecord) -> String {
@@ -28,9 +58,12 @@ pub(super) fn external_id(dep: &StrategyDeploymentRecord) -> String {
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| {
             format!(
-                "monday:{}:rev-{}",
-                sanitize_key_fragment(&dep.deployment_id),
-                sanitize_key_fragment(&dep.revision)
+                "monday:v2:{}",
+                identity_digest(
+                    &dep.deployment_id,
+                    &dep.revision,
+                    DeploymentIntentKind::Activating
+                )
             )
         })
 }
@@ -102,11 +135,12 @@ fn verify_envelope(saved: &PersistedExecutionReceipt) -> Result<(), SeamError> {
             receipt_id,
         } => (RetirementRequested, "retired", deployment_id, receipt_id),
     };
-    if saved.schema_version != "monday-execution-receipt/v1"
+    next_revision(&saved.revision)?;
+    if saved.schema_version != super::RECEIPT_SCHEMA
         || *id != saved.deployment_id
         || *id != evidence.deployment_id
         || saved.revision != evidence.revision
-        || saved.idempotency_key != format!("{}:{}", id, saved.revision)
+        || saved.idempotency_key != *receipt
         || saved.idempotency_key != evidence.idempotency_key
         || *receipt != receipt_id(id, &saved.revision, kind)
         || *receipt != input.receipt_id
@@ -128,6 +162,7 @@ fn verify_envelope(saved: &PersistedExecutionReceipt) -> Result<(), SeamError> {
         || requested.config_digest != evidence.config_digest
         || external_id(requested) != evidence.external_id
         || evidence.is_fixture != saved.is_fixture
+        || input.verified_source != evidence.verified_source
         || input.provider_ref != "monday-runtime"
         || input.sequence != 1
     {
@@ -255,13 +290,7 @@ fn verify_confirmation(
         RecordDeploymentRetired { .. } => ("Retired", "retired"),
     };
     expected.state = state.into();
-    expected.revision = expected
-        .revision
-        .parse::<u64>()
-        .ok()
-        .and_then(|v| v.checked_add(1))
-        .ok_or_else(|| SeamError::Validation("invalid confirmation revision".into()))?
-        .to_string();
+    expected.revision = next_revision(&expected.revision)?.to_string();
     if current != expected
         || properties["lastReceiptRef"] != saved.receipt_input.receipt_id
         || properties["observedState"] != observed

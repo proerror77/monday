@@ -28,6 +28,8 @@ use serde_json::Value;
 use std::path::Path;
 use std::process::Command;
 
+const RECEIPT_SCHEMA: &str = "monday-execution-receipt/v2";
+
 /// Independently verifies every governance, digest, risk-assessment, approval-freshness,
 /// and snapshot-reconciliation invariant BEFORE running any host command.
 pub fn verify_intent_before_execution(
@@ -41,11 +43,7 @@ pub fn verify_intent_before_execution(
             redact_text(&dep.deployment_id)
         )));
     }
-    if dep.revision.trim().is_empty() {
-        return Err(SeamError::Validation(
-            "StrategyDeployment revision must be non-empty".to_string(),
-        ));
-    }
+    readback::next_revision(&dep.revision)?;
     let kind = DeploymentIntentKind::from_state(&dep.state).ok_or_else(|| {
         SeamError::Validation(format!(
             "StrategyDeployment '{}' state '{}' is not an actionable executor intent",
@@ -241,6 +239,24 @@ fn verify_activation_readiness(
     Ok(())
 }
 
+// Serialize cooperating writers from the occupancy check through the final
+// atomic update. This is local to one directory, not a distributed lease.
+fn lock_receipt_directory(dir: &Path) -> Result<std::fs::File, SeamError> {
+    let file = std::fs::File::open(dir).map_err(|e| SeamError::Io(e.to_string()))?;
+    file.try_lock().map_err(|e| {
+        SeamError::SingleWriterViolation(format!("cannot lock receipt directory: {e}"))
+    })?;
+    Ok(file)
+}
+
+fn require_vacant(path: &Path, message: &str) -> Result<(), SeamError> {
+    match path.symlink_metadata() {
+        Ok(_) => Err(SeamError::Validation(message.into())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(SeamError::Io(e.to_string())),
+    }
+}
+
 // A poll timestamp cannot authorize later work, especially across a slow host command.
 #[expect(
     clippy::disallowed_methods,
@@ -277,11 +293,11 @@ pub async fn execute_intent(
 
     let kind = verify_intent_before_execution(bundle, operation_time(opts.is_fixture, opts.now))?;
     let dep = &bundle.deployment;
-    let idempotency_key = format!("{}:{}", dep.deployment_id, dep.revision);
     let receipt_id = readback::receipt_id(&dep.deployment_id, &dep.revision, kind);
+    let idempotency_key = receipt_id.clone();
     let external_id = readback::external_id(dep);
 
-    let receipt_filename = format!("{}.json", sanitize_key_fragment(&receipt_id));
+    let receipt_filename = format!("{receipt_id}.json");
     let receipt_path = opts.receipt_dir.join(receipt_filename);
 
     if opts.dry_run {
@@ -298,15 +314,14 @@ pub async fn execute_intent(
         });
     }
 
-    match receipt_path.symlink_metadata() {
-        Ok(_) => {
-            return Err(SeamError::Validation(
-                "receipt path already occupied; verify identity and use replay-receipt".into(),
-            ))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(SeamError::Io(e.to_string())),
-    }
+    ensure_real_directory(&opts.receipt_dir)?;
+    let _writer = lock_receipt_directory(&opts.receipt_dir)?;
+    require_vacant(
+        &receipt_path,
+        "receipt path already occupied. Verify identity and use replay-receipt",
+    )?;
+    require_vacant(&opts.receipt_dir.join(readback::legacy_filename(dep, kind)),
+        "legacy receipt path occupied. Reconcile pending v1 receipts before cutover. Do not rerun host commands.")?;
     let client = opts
         .foundry
         .clone()
@@ -427,7 +442,9 @@ pub async fn execute_intent(
 
     let operation_id = format!("monday-executor:{}", kind.operation_name());
     let observed_at = operation_time(opts.is_fixture, opts.now);
+    let verified_source = format!("monday-executor:{}", sanitize_key_fragment(executor_id));
     let evidence = ReceiptEvidence {
+        verified_source: verified_source.clone(),
         requested_deployment: dep.clone(),
         model_digest: bundle.strategy_version.model_digest.clone(),
         is_fixture: opts.is_fixture,
@@ -469,7 +486,7 @@ pub async fn execute_intent(
         sequence: 1,
         observed_at,
         payload_digest: payload_digest.clone(),
-        verified_source: format!("monday-executor:{}", sanitize_key_fragment(executor_id)),
+        verified_source,
     };
     assert_no_secrets(
         &serde_json::to_value(&receipt_input)?,
@@ -477,7 +494,7 @@ pub async fn execute_intent(
     )?;
 
     let mut persisted = PersistedExecutionReceipt {
-        schema_version: "monday-execution-receipt/v1".to_string(),
+        schema_version: RECEIPT_SCHEMA.to_string(),
         deployment_id: dep.deployment_id.clone(),
         revision: dep.revision.clone(),
         idempotency_key: idempotency_key.clone(),
@@ -491,7 +508,6 @@ pub async fn execute_intent(
     };
 
     // Persist verified receipt atomically BEFORE attempting Foundry HTTP upload.
-    ensure_real_directory(&opts.receipt_dir)?;
     let write_policy = WritePolicy::default()
         .with_mode(0o600)
         .with_create_parent(true)
@@ -531,7 +547,33 @@ pub async fn replay_receipt_file(
     foundry: &FoundryTargetConfig,
     now: DateTime<Utc>,
 ) -> Result<ExecuteIntentReport, SeamError> {
+    let dir = receipt_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let _writer = lock_receipt_directory(dir)?;
     let bytes = read_bound_regular(receipt_path, MAX_FILE_BYTES)?;
+    // Read the version first. A genuine v1 file lacks the deployment binding,
+    // so decoding it as v2 would hide the cutover error behind a missing field.
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ReceiptHeader {
+        schema_version: String,
+    }
+    let header: ReceiptHeader = serde_json::from_slice(&bytes)?;
+    match header.schema_version.as_str() {
+        RECEIPT_SCHEMA => {}
+        "monday-execution-receipt/v1" => {
+            return Err(SeamError::Validation(
+                "v1 receipt cannot be replayed by v2. Inventory pending v1 receipts before cutover. Preserve the originals. Do not backfill fields or rerun host commands.".into(),
+            ));
+        }
+        _ => {
+            return Err(SeamError::Validation(
+                "unsupported execution receipt schema".into(),
+            ))
+        }
+    }
     let mut persisted: PersistedExecutionReceipt = serde_json::from_slice(&bytes)?;
     foundry.verify_fixture_post_allowed(persisted.is_fixture)?;
 

@@ -830,7 +830,7 @@ fn active_readback() -> Value {
         "observedState": "active",
         "deploymentId": "gov:dep:btcusdt-paper-1",
         "revision": "3",
-        "externalDeploymentId": "monday:gov-dep-btcusdt-paper-1:rev-3",
+        "externalDeploymentId": "monday:v2:7e70d47cc3c1958c784a4d094676be5e003db6de096cda2766d7a1521ade302b",
         "targetRuntimeDeploymentRef": "svc:hft-trading-tokyo",
         "strategyVersionRef": "src:sv:ofi-v1",
         "codeDigest": "a".repeat(64),
@@ -889,6 +889,50 @@ async fn activation_needs_matching_observation_and_dry_run_never_executes() {
             "RecordDeploymentActivationFailed"
         );
     }
+}
+
+#[tokio::test]
+async fn v2_cutover_rejects_original_or_relabelled_v1_before_reads_or_writes() {
+    let temp = TempDir::new().unwrap();
+    let (intent, state) = prepared_activation();
+    let target = loopback_target(&state).await;
+    let opts = offline_options(&temp);
+    let path = execute_intent(&intent, &opts).await.unwrap().receipt_path;
+    let mut receipt: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(receipt["schemaVersion"], "monday-execution-receipt/v2");
+    for (version, original_shape) in [("v3", false), ("v1", false), ("v1", true)] {
+        receipt["schemaVersion"] = json!(format!("monday-execution-receipt/{version}"));
+        if original_shape {
+            let evidence = receipt["evidence"].as_object_mut().unwrap();
+            for key in [
+                "requestedDeployment",
+                "modelDigest",
+                "isFixture",
+                "verifiedSource",
+            ] {
+                assert!(evidence.remove(key).is_some());
+            }
+        }
+        let bytes = serde_json::to_vec(&receipt).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let error = replay_receipt_file(&path, &target, fixed_now())
+            .await
+            .unwrap_err()
+            .to_string();
+        if version == "v1" {
+            assert!(
+                error.contains("Inventory pending v1 receipts before cutover"),
+                "{error}"
+            );
+        } else {
+            assert!(error.contains("unsupported execution receipt schema"));
+        }
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert!(execute_intent(&intent, &opts).await.is_err());
+    }
+    assert_eq!(state.reads.load(Ordering::SeqCst), 0);
+    assert!(state.actions.lock().unwrap().is_empty());
+    assert_ran_once(&temp);
 }
 
 #[tokio::test]
@@ -1224,4 +1268,158 @@ async fn measure_activation_cycle_latency() {
         }
     }
     println!("cycle_us={samples:?}");
+}
+
+#[tokio::test]
+async fn v2_receipts_keep_distinct_long_and_similarly_spelled_targets_separate() {
+    use std::collections::HashSet;
+    let temp = TempDir::new().unwrap();
+    let mut opts = offline_options(&temp);
+    let state = MockFoundryState::default();
+    opts.foundry = Some(loopback_target(&state).await);
+    let mut ids = HashSet::new();
+    let mut paths = HashSet::new();
+    let mut external = HashSet::new();
+    for id in [
+        "a:b".into(),
+        "a-b".into(),
+        "x".repeat(110),
+        format!("{}a", "y".repeat(120)),
+        format!("{}b", "y".repeat(120)),
+        "explicit".into(),
+    ] {
+        let mut intent = valid_intent("Activating", fixed_now());
+        intent.deployment.deployment_id.clone_from(&id);
+        intent.readiness.deployment_id.clone_from(&id);
+        let digest =
+            hft_fs_safety::sha256_bytes([id.as_str(), "3", "activate"].join("\0").as_bytes());
+        let ext = if id == "explicit" {
+            intent.deployment.external_deployment_id = Some("host:fixed".to_owned());
+            "host:fixed".to_owned()
+        } else {
+            format!("monday:v2:{digest}")
+        };
+        assert!(external.insert(ext.clone()));
+        let mut observation = active_readback();
+        observation["deploymentId"] = json!(id);
+        observation["externalDeploymentId"] = json!(ext);
+        opts.allowlist.readback.program = write_executable_script(
+            temp.path(),
+            "observe-activation",
+            &format!("echo '{observation}'"),
+        )
+        .to_string_lossy()
+        .into_owned();
+        seed_intent(&state, &intent);
+        let report = execute_intent(&intent, &opts).await.unwrap();
+        assert_eq!(report.status, "activated");
+        assert_eq!(report.receipt_id, format!("rcpt:exec:v2:{digest}"));
+        assert!(hft_foundry_seam::seam_schema::is_valid_ontology_key(
+            &report.receipt_id
+        ));
+        assert!(ids.insert(report.receipt_id));
+        assert!(paths.insert(report.receipt_path));
+        assert!(execute_intent(&intent, &opts).await.is_err());
+        if id.len() == 110 {
+            intent.deployment.state = "SuspensionRequested".into();
+            intent.readiness.state.clone_from(&intent.deployment.state);
+            intent.deployment.external_deployment_id = Some(ext);
+            seed_intent(&state, &intent);
+            opts.allowlist.readback.program = temp
+                .path()
+                .join("host-readback")
+                .to_string_lossy()
+                .into_owned();
+            let stop = execute_intent(&intent, &opts).await.unwrap();
+            assert_eq!(stop.status, "suspended");
+            assert!(ids.insert(stop.receipt_id));
+            assert!(paths.insert(stop.receipt_path));
+        }
+    }
+    assert_eq!(paths.len(), 7);
+    assert_eq!(
+        fs::read_to_string(temp.path().join("counter"))
+            .unwrap()
+            .lines()
+            .count(),
+        7
+    );
+    assert_eq!(state.actions.lock().unwrap().len(), 14);
+}
+
+#[tokio::test]
+async fn writer_lock_and_legacy_path_prevent_duplicate_host_execution() {
+    let temp = TempDir::new().unwrap();
+    let opts = offline_options(&temp);
+    let (intent, _) = prepared_activation();
+    fs::create_dir_all(&opts.receipt_dir).unwrap();
+    let first_writer = fs::File::open(&opts.receipt_dir).unwrap();
+    first_writer.try_lock().unwrap();
+    let error = execute_intent(&intent, &opts).await.unwrap_err();
+    assert!(error.to_string().contains("cannot lock receipt directory"));
+    drop(first_writer);
+    let legacy = opts
+        .receipt_dir
+        .join("rcpt-exec-gov-dep-btcusdt-paper-1-3-activate.json");
+    fs::write(&legacy, "pending v1").unwrap();
+    assert!(execute_intent(&intent, &opts)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("legacy receipt"));
+    assert_eq!(fs::read_to_string(legacy).unwrap(), "pending v1");
+    assert!(!temp.path().join("counter").exists());
+}
+
+#[tokio::test]
+async fn replay_uses_the_executor_source_bound_by_the_evidence_digest() {
+    let temp = TempDir::new().unwrap();
+    let (intent, state) = prepared_activation();
+    let target = loopback_target(&state).await;
+    let path = execute_intent(&intent, &offline_options(&temp))
+        .await
+        .unwrap()
+        .receipt_path;
+    let mut saved: PersistedExecutionReceipt =
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    saved.receipt_input.verified_source = "monday-executor:other".into();
+    fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+    assert!(replay_receipt_file(&path, &target, fixed_now())
+        .await
+        .is_err());
+    assert!(state.actions.lock().unwrap().is_empty());
+    assert_eq!(state.reads.load(Ordering::SeqCst), 0);
+    assert_ran_once(&temp);
+}
+
+#[tokio::test]
+async fn invalid_or_unincrementable_revisions_are_rejected_before_host_execution() {
+    let temp = TempDir::new().unwrap();
+    let opts = offline_options(&temp);
+    let (mut intent, state) = prepared_activation();
+    let client = FoundryHttpClient::new(loopback_target(&state).await).unwrap();
+    for raw in [
+        "",
+        "01",
+        "+1",
+        "-1",
+        " 1",
+        "1.0",
+        "abc",
+        "18446744073709551615",
+        "18446744073709551616",
+    ] {
+        intent.deployment.revision = raw.into();
+        state.deployments.lock().unwrap()[0]["revision"] = json!(raw);
+        assert!(
+            client
+                .fetch_deployment_intent(&intent.deployment.deployment_id)
+                .await
+                .is_err(),
+            "{raw}"
+        );
+        assert!(execute_intent(&intent, &opts).await.is_err(), "{raw}");
+    }
+    assert!(!temp.path().join("counter").exists());
+    assert!(state.actions.lock().unwrap().is_empty());
 }

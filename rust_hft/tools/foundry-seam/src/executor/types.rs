@@ -392,6 +392,7 @@ impl DeploymentConfirmationAction {
 pub struct ReceiptEvidence {
     /// Bind even failed activations and stop receipts to the original target.
     pub requested_deployment: StrategyDeploymentRecord,
+    pub verified_source: String,
     pub model_digest: Option<String>,
     pub is_fixture: bool,
     pub deployment_id: String,

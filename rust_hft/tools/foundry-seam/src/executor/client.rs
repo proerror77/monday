@@ -218,6 +218,7 @@ impl FoundryHttpClient {
         dep_obj: Value,
     ) -> Result<DeploymentIntentBundle, SeamError> {
         let deployment = parse_deployment(dep_obj)?;
+        super::readback::next_revision(&deployment.revision)?;
         // At most five independent reads per deployment. Only the snapshot
         // depends on the assessment. Never overlap host commands or actions.
         let (readiness_resp, version, allocation_proposal, risk_assessment, risk_approval) =
