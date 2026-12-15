@@ -53,8 +53,10 @@ pub enum LatencyStage {
     Execution,
     /// 訂單送出至交易所
     Submission,
-    /// 端到端：從接收到發送的完整鏈路（兼容指標）
+    /// Market receive to local decision/dispatch completion in the live engine.
     EndToEnd,
+    /// Order intent emission to venue response, measured on one monotonic clock.
+    IntentToResponse,
 }
 
 /// Local capture boundary that anchors a latency tracker.
@@ -88,8 +90,8 @@ impl LatencyStage {
         ]
     }
 
-    /// 核心階段加上端到端聚合
-    pub const fn all_stages() -> [LatencyStage; 9] {
+    /// Core stages and independent market/order aggregates.
+    pub const fn all_stages() -> [LatencyStage; 10] {
         [
             LatencyStage::WsReceive,
             LatencyStage::Parsing,
@@ -100,6 +102,7 @@ impl LatencyStage {
             LatencyStage::Execution,
             LatencyStage::Submission,
             LatencyStage::EndToEnd,
+            LatencyStage::IntentToResponse,
         ]
     }
 
@@ -115,6 +118,7 @@ impl LatencyStage {
             Self::Execution => "execution",
             Self::Submission => "submission",
             Self::EndToEnd => "end_to_end",
+            Self::IntentToResponse => "intent_to_response",
         }
     }
 }
@@ -289,6 +293,7 @@ pub struct LatencyStats {
     pub execution_micros: Vec<u64>,
     pub submission_micros: Vec<u64>,
     pub end_to_end_micros: Vec<u64>,
+    pub intent_to_response_micros: Vec<u64>,
 }
 
 impl LatencyStats {
@@ -310,6 +315,7 @@ impl LatencyStats {
             LatencyStage::Execution => self.execution_micros.push(micros),
             LatencyStage::Submission => self.submission_micros.push(micros),
             LatencyStage::EndToEnd => self.end_to_end_micros.push(micros),
+            LatencyStage::IntentToResponse => self.intent_to_response_micros.push(micros),
         }
     }
 
@@ -332,6 +338,7 @@ impl LatencyStats {
             LatencyStage::Execution => &self.execution_micros,
             LatencyStage::Submission => &self.submission_micros,
             LatencyStage::EndToEnd => &self.end_to_end_micros,
+            LatencyStage::IntentToResponse => &self.intent_to_response_micros,
         };
 
         LatencyStageStats::from_samples(stage, samples)
@@ -349,6 +356,7 @@ pub struct LatencyStageStats {
     pub p50_micros: u64,
     pub p95_micros: u64,
     pub p99_micros: u64,
+    pub p999_micros: u64,
 }
 
 impl LatencyStageStats {
@@ -364,6 +372,7 @@ impl LatencyStageStats {
                 p50_micros: 0,
                 p95_micros: 0,
                 p99_micros: 0,
+                p999_micros: 0,
             };
         }
 
@@ -388,6 +397,7 @@ impl LatencyStageStats {
             p50_micros,
             p95_micros,
             p99_micros,
+            p999_micros: percentile(&sorted_samples, 0.999),
         }
     }
 
@@ -406,6 +416,7 @@ impl LatencyStageStats {
                 p50_micros: 0,
                 p95_micros: 0,
                 p99_micros: 0,
+                p999_micros: 0,
             };
         }
 
@@ -418,6 +429,7 @@ impl LatencyStageStats {
             p50_micros: histogram.value_at_quantile(0.5),
             p95_micros: histogram.value_at_quantile(0.95),
             p99_micros: histogram.value_at_quantile(0.99),
+            p999_micros: histogram.value_at_quantile(0.999),
         }
     }
 }

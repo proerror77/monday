@@ -3,6 +3,27 @@ use hft_core::{OrderType, Price, Quantity, Side, Symbol};
 use std::collections::HashSet;
 use std::sync::Mutex as StdMutex;
 
+#[tokio::test]
+async fn traced_submission_records_response_without_polluting_market_latency() {
+    let (_engine_queues, worker_queues) =
+        crate::create_execution_queues(crate::ExecutionQueueConfig::default());
+    let (_control_tx, control_rx) = mpsc::unbounded_channel();
+    let mut worker = ExecutionWorker::new(
+        ExecutionWorkerConfig::default(),
+        worker_queues,
+        vec![Box::new(ConcurrentMockClient::new(1))],
+        control_rx,
+    );
+    worker.venue_to_client.insert(VenueId::MOCK, 0);
+    let mut intent = pause_readback_intent("latency-test");
+    intent.lifecycle.timing.intent_emitted_mono_us = Some(hft_core::monotonic_micros());
+    worker.process_order_intents(&mut vec![intent]).await;
+    let stats = worker.latency_monitor().get_all_stats();
+    assert_eq!(stats[&hft_core::LatencyStage::IntentToResponse].count, 1);
+    assert_eq!(stats[&hft_core::LatencyStage::Submission].count, 1);
+    assert!(!stats.contains_key(&hft_core::LatencyStage::EndToEnd));
+}
+
 #[test]
 fn explicit_exchange_rejections_are_known_but_transport_failures_are_ambiguous() {
     assert!(!ExecutionWorker::submission_outcome_may_be_unknown(

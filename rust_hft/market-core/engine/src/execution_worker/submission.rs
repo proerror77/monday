@@ -292,7 +292,7 @@ impl ExecutionWorker {
             self.latency_monitor
                 .record_latency(LatencyStage::Submission, sub_us);
         }
-        if let Some(end_to_end) = envelope
+        if let Some(intent_to_response) = envelope
             .lifecycle
             .timing
             .intent_emitted_mono_us
@@ -300,7 +300,7 @@ impl ExecutionWorker {
             .and_then(|(start, end)| end.checked_sub(start))
         {
             self.latency_monitor
-                .record_latency(LatencyStage::EndToEnd, end_to_end);
+                .record_latency(LatencyStage::IntentToResponse, intent_to_response);
         }
 
         match attempt.outcome {

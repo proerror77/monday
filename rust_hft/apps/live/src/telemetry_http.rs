@@ -135,6 +135,8 @@ pub struct StageLatencyMetrics {
     pub p50_us: u64,
     pub p95_us: u64,
     pub p99_us: u64,
+    pub p999_us: u64,
+    pub max_us: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -146,6 +148,7 @@ pub struct LatencyMetricsSection {
     pub execution: Option<StageLatencyMetrics>,
     pub submission: Option<StageLatencyMetrics>,
     pub end_to_end: Option<StageLatencyMetrics>,
+    pub intent_to_response: Option<StageLatencyMetrics>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -352,6 +355,8 @@ fn stage_latency(monitor: &LatencyMonitor, stage: LatencyStage) -> Option<StageL
             p50_us: stats.p50_micros,
             p95_us: stats.p95_micros,
             p99_us: stats.p99_micros,
+            p999_us: stats.p999_micros,
+            max_us: stats.max_micros,
         })
 }
 
@@ -414,6 +419,7 @@ fn build_metrics_response(state: &TelemetryHttpState) -> HttpResponse {
             execution: stage_latency(monitor, LatencyStage::Execution),
             submission: stage_latency(monitor, LatencyStage::Submission),
             end_to_end: stage_latency(monitor, LatencyStage::EndToEnd),
+            intent_to_response: stage_latency(monitor, LatencyStage::IntentToResponse),
         },
         runtime: RuntimeMetricsSection {
             is_running: snap.is_running,
