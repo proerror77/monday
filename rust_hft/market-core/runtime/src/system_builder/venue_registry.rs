@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use hft_core::{BaseSymbol, InstrumentSpec, Symbol, VenueId};
+use hft_core::{InstrumentSpec, Symbol, VenueId};
 use tracing::info;
 
 use super::{StrategyParams, StrategyType, SystemBuilder, VenueConfig, VenueType};
@@ -511,8 +511,8 @@ impl SystemBuilder {
                 let filtered: Vec<InstrumentSpec> = base_instruments
                     .into_iter()
                     .filter(|instrument| {
-                        let base_symbol = BaseSymbol::from(instrument.symbol.as_str());
-                        shard_config.should_handle(&base_symbol, &instrument.venue)
+                        let raw = instrument.symbol.as_str();
+                        shard_config.should_handle_venue_symbol(raw, &instrument.venue)
                     })
                     .collect();
 
@@ -652,6 +652,7 @@ mod tests {
         VenueCapabilities,
     };
     use super::*;
+    use hft_core::BaseSymbol;
     use rust_decimal::Decimal;
     use shared_instrument::InstrumentId;
 
