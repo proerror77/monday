@@ -541,14 +541,31 @@ impl Engine {
         let max_backoff_us: u64 = 10_000; // 最大 10ms（極低負載時）
 
         while self.stats.is_running {
-            // 等待事件或超時計時（保證 liveness）
-            tokio::select! {
-                _ = self.wakeup_notify.notified() => {
-                    backoff_us = 50; // 收到事件，重置退避
-                }
-                _ = tokio::time::sleep(std::time::Duration::from_micros(backoff_us)) => {
-                    // 無通知，維持/增加退避
-                    backoff_us = (backoff_us.saturating_mul(2)).min(max_backoff_us);
+            // 等待事件或超時計時（保證 liveness）；與 `wait_for_engine_wakeup` 共用
+            // 先註冊 `Notify` 再清除 `wakeup_flag` 的無丟失邊沿喚醒協議。
+            if self.wakeup_flag.swap(false, Ordering::AcqRel) {
+                backoff_us = 50;
+            } else {
+                let notified = self.wakeup_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.wakeup_flag.swap(false, Ordering::AcqRel) {
+                    backoff_us = 50;
+                } else {
+                    tokio::select! {
+                        _ = &mut notified => {
+                            self.wakeup_flag.swap(false, Ordering::AcqRel);
+                            backoff_us = 50; // 收到事件，重置退避
+                        }
+                        _ = tokio::time::sleep(std::time::Duration::from_micros(backoff_us)) => {
+                            if self.wakeup_flag.swap(false, Ordering::AcqRel) {
+                                backoff_us = 50;
+                            } else {
+                                // 無通知，維持/增加退避
+                                backoff_us = (backoff_us.saturating_mul(2)).min(max_backoff_us);
+                            }
+                        }
+                    }
                 }
             }
 
