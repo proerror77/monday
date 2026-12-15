@@ -300,7 +300,18 @@ fn gbdt_wick_paper_and_shadow_signed_intake_roundtrip_wires_full_runtime_contrac
     let now = ts("2026-12-08T12:00:00Z");
     let key = SigningKey::from_bytes(&[19_u8; 32]);
     let keys = trusted_keys(&key);
-    let bundle = gbdt_wick_bundle(now);
+    let state_dir = tempdir().unwrap();
+    let mut bundle = gbdt_wick_bundle(now);
+    if let RuntimeArtifact::GbdtWick { strategy } = &mut bundle.artifact {
+        strategy.state_path = Some(
+            state_dir
+                .path()
+                .join("state.json")
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    let bundle = bundle.finalize().unwrap();
 
     for (mode_intent, approval_class, expected_mode, nonce) in [
         (
@@ -2469,7 +2480,18 @@ fn binance_usdm_gbdt_wick_paper_and_shadow_signed_intake_wires_full_runtime_cont
     let now = ts("2026-12-09T12:00:00Z");
     let key = SigningKey::from_bytes(&[51_u8; 32]);
     let keys = trusted_keys(&key);
-    let bundle = binance_usdm_gbdt_wick_bundle(now);
+    let state_dir = tempdir().unwrap();
+    let mut bundle = binance_usdm_gbdt_wick_bundle(now);
+    if let RuntimeArtifact::GbdtWick { strategy } = &mut bundle.artifact {
+        strategy.state_path = Some(
+            state_dir
+                .path()
+                .join("state.json")
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    let bundle = bundle.finalize().unwrap();
 
     for (mode_intent, approval_class, expected_mode, nonce) in [
         (

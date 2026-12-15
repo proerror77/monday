@@ -96,13 +96,13 @@ impl SymbolDecimalSteps {
     }
 }
 
+use crate::checkpoint::CheckpointWriter;
 use crate::config::GbdtWickConfig;
 use crate::dual_liq_shadow::{
     is_long_liquidation, DualLiqShadowSnapshot, LiquidationVenue, RawLiquidationSide,
 };
 use crate::engine::{GbdtWickCore, WickAction};
 use crate::ring_buffer::{OhlcvBar, MINUTE_MS};
-use crate::state::StrategyBV2PersistedState;
 use crate::GbdtWickError;
 
 pub const DEFAULT_CLOCK_INTERVAL_MICROS: u64 = 500_000;
@@ -241,7 +241,7 @@ pub struct GbdtWickStrategy {
     core: GbdtWickCore,
     symbol_lookup: FastSymbolLookup,
     symbol_steps: Vec<SymbolDecimalSteps>,
-    state_path: Option<PathBuf>,
+    checkpoint: Option<CheckpointWriter>,
     buffered_intents: VecDeque<PendingEmittedIntent>,
     current_batch_meta: Vec<BatchIntentMeta>,
     /// Strategy-private order classification `(sym_idx, EntryBid|TpSell|IocSell)` keyed by
@@ -273,9 +273,12 @@ impl GbdtWickStrategy {
             .ensemble
             .prepare()
             .map_err(GbdtWickError::InvalidConfig)?;
-        let persisted = match &config.state_path {
-            Some(path) => StrategyBV2PersistedState::load_from_path(path)?,
-            None => None,
+        let (checkpoint, persisted) = match &config.state_path {
+            Some(path) => {
+                let (writer, state) = CheckpointWriter::open(path)?;
+                (Some(writer), state)
+            }
+            None => (None, None),
         };
         let symbol_lookup = FastSymbolLookup::new(&config.core_config.symbols);
         let mut symbol_steps = Vec::with_capacity(config.core_config.symbols.len());
@@ -304,7 +307,7 @@ impl GbdtWickStrategy {
             core,
             symbol_lookup,
             symbol_steps,
-            state_path: config.state_path,
+            checkpoint,
             buffered_intents: VecDeque::new(),
             current_batch_meta: Vec::with_capacity(36),
             strategy_order_kind: FastHashMap::default(),
@@ -438,18 +441,12 @@ impl GbdtWickStrategy {
     }
 
     fn flush_state_if_dirty(&mut self) {
-        let Some(path) = self.state_path.clone() else {
+        let Some(writer) = &mut self.checkpoint else {
             return;
         };
+        let durable = self.core.requires_durable_checkpoint();
         if let Some(state) = self.core.take_state_if_dirty() {
-            if let Err(err) = state.save_atomic(&path) {
-                error!(
-                    strategy = %self.name,
-                    path = %path.display(),
-                    error = %err,
-                    "failed to atomically persist Strategy B v2 state"
-                );
-            }
+            writer.submit(state, durable);
         }
     }
 
@@ -774,13 +771,27 @@ impl GbdtWickStrategy {
 
     fn finalize_batch(&mut self, batch: Vec<PendingEmittedIntent>) -> Vec<OrderIntent> {
         self.current_batch_meta.clear();
+        self.flush_state_if_dirty();
         if self.buffered_intents.is_empty() && batch.is_empty() {
-            self.flush_state_if_dirty();
             return Vec::new();
         }
         let total = self.buffered_intents.len() + batch.len();
         let mut intents = Vec::with_capacity(total);
+        let entry_allowed = self
+            .checkpoint
+            .as_ref()
+            .is_none_or(CheckpointWriter::healthy);
         for item in self.buffered_intents.drain(..).chain(batch) {
+            // A known storage failure suppresses new exposure only. Revoke
+            // the local proposal as if the engine had rejected it before send.
+            if !entry_allowed && item.meta.kind == TrackedOrderKind::EntryBid {
+                let cid = &item.meta.client_order_id;
+                self.core
+                    .on_entry_post_only_rejected(item.meta.sym_idx, cid);
+                self.strategy_order_kind.remove(cid);
+                self.pending_cancels_by_client.remove(cid);
+                continue;
+            }
             self.current_batch_meta.push(BatchIntentMeta {
                 symbol: item.intent.symbol.clone(),
                 side: item.intent.side,
@@ -791,7 +802,6 @@ impl GbdtWickStrategy {
             });
             intents.push(item.intent);
         }
-        self.flush_state_if_dirty();
         intents
     }
     fn run_minute_close(
@@ -1575,6 +1585,7 @@ mod tests {
     use super::*;
     use crate::config::{SymbolPrecision, ESTABLISHED_ALL_36, FEATURE_COUNT};
     use crate::ring_buffer::WARMUP_BARS_REQUIRED;
+    use crate::state::StrategyBV2PersistedState;
     use hft_model_runtime::gbdt::LIGHTGBM_ENSEMBLE_SCHEMA_V1;
     use ports::{AggregatedBar, BookLevel, LedgerOrderSummary, Position, TopOfBook};
     use rust_decimal::prelude::ToPrimitive;
@@ -1904,6 +1915,13 @@ mod tests {
     }
 
     fn make_strategy(init_timestamp_ms: i64) -> GbdtWickStrategy {
+        make_strategy_with_path(init_timestamp_ms, None)
+    }
+
+    fn make_strategy_with_path(
+        init_timestamp_ms: i64,
+        state_path: Option<PathBuf>,
+    ) -> GbdtWickStrategy {
         let precisions: Vec<SymbolPrecision> = ESTABLISHED_ALL_36
             .iter()
             .map(|sym| SymbolPrecision {
@@ -1921,7 +1939,7 @@ mod tests {
             ensemble: test_ensemble(2.0),
             target_venue: VenueId::BYBIT_LINEAR,
             clock_interval_micros: DEFAULT_CLOCK_INTERVAL_MICROS,
-            state_path: None,
+            state_path,
             init_timestamp_ms,
         })
         .expect("strategy")
@@ -2677,6 +2695,125 @@ mod tests {
             }
         }
         armed
+    }
+
+    #[test]
+    fn checkpoint_failure_suppresses_new_entries_and_allows_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state");
+        let now_ms = 1_765_152_000_000_i64;
+        let mut strat = make_strategy_with_path(now_ms, Some(path.clone()));
+        std::fs::create_dir(&path).unwrap();
+        strat.core.sync_equity_usd(999.0, now_ms);
+        let mut ledger = TestLedger::with_cash(Decimal::from(1_000));
+        assert!(arm_all_36_bids(&mut strat, &mut ledger, now_ms).is_empty());
+        assert_eq!(strat.core.armed_bid_count(), 0);
+        assert!(strat.strategy_order_kind.is_empty());
+        assert!(!strat.checkpoint.as_ref().unwrap().healthy());
+
+        let path = dir.path().join("exit");
+        let mut strat = make_strategy_with_path(now_ms, Some(path.clone()));
+        let mut ledger = TestLedger::with_cash(Decimal::from(1_000));
+        let (bid, _, oid) = arm_btc_bid(&mut strat, &mut ledger, now_ms);
+        std::fs::create_dir(&path).unwrap();
+        strat.core.sync_equity_usd(999.0, now_ms);
+        ledger.deliver_fill(
+            &mut strat,
+            &oid,
+            bid.price.unwrap().0,
+            bid.quantity.0,
+            now_ms + 510,
+            "entry",
+        );
+        let tp = strat.on_clock_with_ledger(((now_ms + 520) as u64) * 1000, &ledger);
+        assert!(!strat.checkpoint.as_ref().unwrap().healthy());
+        assert_eq!(tp.len(), 1);
+        assert!(strat.intent_is_reduce_only(&tp[0]));
+    }
+
+    #[test]
+    fn checkpoint_emergency_halt_is_durable_before_callback_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state");
+        let now_ms = 1_765_152_000_000_i64;
+        let mut strat = make_strategy_with_path(now_ms, Some(path.clone()));
+        strat.core.sync_equity_usd(100.0, now_ms);
+        assert!(strat.finalize_batch(vec![]).is_empty());
+        let saved = StrategyBV2PersistedState::load_from_path(&path)
+            .unwrap()
+            .unwrap();
+        assert!(saved.emergency_max_dd_halted && saved.daily_kill_halted);
+        drop(strat);
+        let restarted = make_strategy_with_path(now_ms, Some(path));
+        assert!(restarted.core.is_emergency_max_dd_halted());
+        assert!(restarted.core.is_daily_kill_halted());
+    }
+
+    /// Run in release mode on the same local filesystem for both revisions.
+    #[test]
+    #[ignore = "manual checkpoint latency benchmark with filesystem sync"]
+    fn checkpoint_entry_latency() {
+        use std::time::Instant;
+
+        let dir = tempfile::tempdir().unwrap();
+        let now_ms = 1_765_152_000_000_i64;
+        let mut samples = Vec::new();
+        let mut drain_ns = 0;
+        let mut safety = Vec::new();
+        for round in 0..20 {
+            let path = dir.path().join(format!("state-{round}.json"));
+            let mut strat = make_strategy_with_path(now_ms, Some(path.clone()));
+            let mut ledger = TestLedger::with_cash(Decimal::from(1_000));
+            let armed = arm_all_36_bids(&mut strat, &mut ledger, now_ms);
+            assert_eq!(armed.len(), 36);
+            for (bid, cid) in armed {
+                let oid = OrderId(format!("bid-{}", bid.symbol.as_str()));
+                ledger.bind_order_new(&mut strat, oid.clone(), cid, &bid, now_ms + 500);
+                let id = format!("fill-{}", bid.symbol.as_str());
+                let start = Instant::now();
+                ledger.deliver_fill(
+                    &mut strat,
+                    &oid,
+                    bid.price.unwrap().0,
+                    bid.quantity.0,
+                    now_ms + 510,
+                    &id,
+                );
+                samples.push(start.elapsed().as_nanos());
+            }
+            let expected = strat.core.persisted_state();
+            assert_eq!(expected.rolling_q50.len(), 25 + 36);
+            let start = Instant::now();
+            drop(strat);
+            drain_ns += start.elapsed().as_nanos();
+            let saved = StrategyBV2PersistedState::load_from_path(&path)
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved.rolling_q50.len(), expected.rolling_q50.len());
+            assert!(saved
+                .rolling_q50
+                .iter()
+                .zip(&expected.rolling_q50)
+                .all(|(a, b)| (a - b).abs() < 1e-12));
+            let mut strat = make_strategy_with_path(now_ms, Some(path.clone()));
+            for step in 1..=10 {
+                strat.core.sync_equity_usd(1000.0 - f64::from(step), now_ms);
+                let start = Instant::now();
+                strat.flush_state_if_dirty();
+                safety.push(start.elapsed().as_nanos());
+                let saved = StrategyBV2PersistedState::load_from_path(&path)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(saved.equity_usd, Some(1000.0 - f64::from(step)));
+            }
+        }
+        samples.sort_unstable();
+        safety.sort_unstable();
+        let total = samples.iter().sum::<u128>() + drain_ns;
+        println!("entry_n={} p50_ns={} p99_ns={} max_ns={} drain_inclusive_fills_per_sec={} safety_n={} safety_p50_ns={} safety_p99_ns={}",
+            samples.len(), samples[samples.len()/2], samples[samples.len()*99/100], samples.last().unwrap(),
+            samples.len() as u128 * 1_000_000_000 / total,
+            safety.len(), safety[safety.len()/2], safety[safety.len()*99/100]);
     }
 
     fn bind_and_fill_slot(

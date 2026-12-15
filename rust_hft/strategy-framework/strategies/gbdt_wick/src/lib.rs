@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod checkpoint;
 pub mod config;
 pub mod dual_liq_shadow;
 pub mod engine;
