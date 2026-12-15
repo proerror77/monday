@@ -99,7 +99,7 @@ pub struct ExecutionControlHandle {
     execution_enabled: bool,
     response_timeout: Duration,
     balance_tolerance_usd: Decimal,
-    // ponytail: one process-wide mode-change gate; split per account only if measured control-plane contention requires it.
+    // Serialize reversible mode changes. Sticky emergency preempts this gate.
     operation_gate: Arc<Mutex<()>>,
 }
 

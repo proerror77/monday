@@ -469,3 +469,136 @@ async fn emergency_resume_does_not_reenable_worker_intake() {
         "resume must not send an intake-enable command while emergency-latched"
     );
 }
+
+/// Same 100 ms worker stall on both revisions. Check causality, not a wall-clock budget.
+#[tokio::test]
+async fn emergency_preempts_guarded_reconciliation_before_snapshot_returns() {
+    let mut initial = Engine::new(EngineConfig::default());
+    initial.set_trading_mode(TradingMode::Normal);
+    let engine = Arc::new(Mutex::new(initial));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let control = ExecutionControlHandle::new(engine.clone(), Some(tx), true);
+    let other = control.clone();
+    let reconcile = tokio::spawn(async move { other.reconcile_guarded(false).await });
+    let Some(ControlCommand::SetIntake {
+        enabled: false,
+        reply,
+    }) = rx.recv().await
+    else {
+        panic!("expected intake barrier");
+    };
+    reply.send(Ok(())).unwrap();
+    let Some(ControlCommand::Reconcile {
+        reply: snapshot, ..
+    }) = rx.recv().await
+    else {
+        panic!("expected reconcile");
+    };
+
+    let mut stop = Box::pin(control.emergency_stop(true));
+    let started = std::time::Instant::now();
+    assert!(futures::poll!(stop.as_mut()).is_pending());
+    let latched = engine.lock().await.trading_mode() == TradingMode::Emergency;
+    let early = rx.try_recv().ok();
+    let dispatched_early = early.is_some();
+    let early_us = started.elapsed().as_micros();
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    snapshot
+        .send(WorkerReconcileSnapshot {
+            clients: vec![crate::execution_worker::ClientReconcileSnapshot {
+                client_index: 0,
+                venue: Some(VenueId::POLYMARKET),
+                open_orders: Ok(Vec::new()),
+                ..Default::default()
+            }],
+        })
+        .unwrap();
+
+    let mut reenabled = false;
+    let mut next = early;
+    let mut dispatch_us = None;
+    let report = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let command = match next.take() {
+                Some(command) => command,
+                None => tokio::select! {
+                    result = &mut stop => break result.unwrap(),
+                    command = rx.recv() => command.unwrap(),
+                },
+            };
+            match command {
+                ControlCommand::EnterEmergency { reply, .. } => {
+                    dispatch_us = Some(if dispatched_early {
+                        early_us
+                    } else {
+                        started.elapsed().as_micros()
+                    });
+                    reply.send(CancelDispatchReport::default()).unwrap();
+                }
+                ControlCommand::SetIntake { enabled, reply } => {
+                    reenabled |= enabled;
+                    reply.send(Ok(())).unwrap();
+                }
+                _ => panic!("unexpected worker command"),
+            }
+        }
+    })
+    .await
+    .expect("emergency reply");
+    assert!(report.is_complete());
+    let outcome = reconcile.await.unwrap();
+    eprintln!("snapshot_delay_ms=100 emergency_dispatch_us={} latched_before_reply={latched} reenabled={reenabled}", dispatch_us.unwrap());
+    assert!(latched && dispatched_early);
+    assert!(!reenabled && rx.is_empty());
+    assert!(matches!(outcome, Err(HftError::Risk(_))));
+    assert_eq!(engine.lock().await.trading_mode(), TradingMode::Emergency);
+}
+
+#[tokio::test]
+async fn emergency_supersedes_in_flight_resume_ack() {
+    let mut initial = Engine::new(EngineConfig::default());
+    initial.pause_trading();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    initial.set_execution_control_sender(tx.clone());
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(ControlCommand::SetIntake { enabled: false, .. })
+    ));
+    let engine = Arc::new(Mutex::new(initial));
+    let control = ExecutionControlHandle::new(engine.clone(), Some(tx), true);
+    let mut resume = Box::pin(control.resume_trading());
+    assert!(futures::poll!(resume.as_mut()).is_pending());
+    let Ok(ControlCommand::SetIntake {
+        enabled: true,
+        reply: enable,
+    }) = rx.try_recv()
+    else {
+        panic!("expected intake enable");
+    };
+    let mut stop = Box::pin(control.emergency_stop(true));
+    assert!(futures::poll!(stop.as_mut()).is_pending());
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(ControlCommand::SetIntake { enabled: false, .. })
+    ));
+    let Ok(ControlCommand::EnterEmergency { reply, .. }) = rx.try_recv() else {
+        panic!("emergency must not wait for enable ACK");
+    };
+    assert_eq!(engine.lock().await.trading_mode(), TradingMode::Emergency);
+    enable.send(Ok(())).unwrap();
+    assert!(futures::poll!(resume.as_mut()).is_pending());
+    let Ok(ControlCommand::SetIntake {
+        enabled: false,
+        reply: disable,
+    }) = rx.try_recv()
+    else {
+        panic!("a stale ACK must close intake");
+    };
+    reply.send(CancelDispatchReport::default()).unwrap();
+    disable.send(Ok(())).unwrap();
+    assert!(stop.await.unwrap().is_complete());
+    assert!(matches!(resume.await, Err(HftError::Risk(_))));
+    assert_eq!(engine.lock().await.trading_mode(), TradingMode::Emergency);
+    assert!(rx.is_empty());
+}
