@@ -5,7 +5,7 @@
 //! admitted attempts remain charged even if the adapter subsequently rejects them.
 
 use hft_core::{AccountId, ProductType, VenueId};
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 use tokio::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -39,17 +39,20 @@ pub struct RateBudgetSpec {
     pub refill_interval: Duration,
 }
 
+type BudgetDimensionKey = (VenueId, ProductType, RateBudgetOperation);
+
 #[derive(Debug)]
 struct BudgetBucket {
-    spec: RateBudgetSpec,
+    max_requests: u32,
+    refill_interval: Duration,
     remaining: u32,
     last_refill: Instant,
 }
 
 impl BudgetBucket {
     fn refill(&mut self, now: Instant) {
-        if now.saturating_duration_since(self.last_refill) >= self.spec.refill_interval {
-            self.remaining = self.spec.max_requests;
+        if now.saturating_duration_since(self.last_refill) >= self.refill_interval {
+            self.remaining = self.max_requests;
             self.last_refill = now;
         }
     }
@@ -58,7 +61,8 @@ impl BudgetBucket {
 /// Empty is deny-all. State is local to one worker and is never cloned or refunded.
 #[derive(Debug, Default)]
 pub struct RateBudget {
-    buckets: HashMap<RateBudgetKey, BudgetBucket>,
+    account_buckets: FxHashMap<BudgetDimensionKey, FxHashMap<String, BudgetBucket>>,
+    egress_buckets: FxHashMap<BudgetDimensionKey, FxHashMap<String, BudgetBucket>>,
 }
 
 impl RateBudget {
@@ -71,9 +75,9 @@ impl RateBudget {
     }
 
     pub(crate) fn add(&mut self, spec: RateBudgetSpec) -> Result<(), String> {
-        let identity = match &spec.key.scope {
-            RateBudgetScope::Account(account) => &account.0,
-            RateBudgetScope::Egress(egress) => egress,
+        let (target_map, identity) = match &spec.key.scope {
+            RateBudgetScope::Account(account) => (&mut self.account_buckets, account.0.as_str()),
+            RateBudgetScope::Egress(egress) => (&mut self.egress_buckets, egress.as_str()),
         };
         if identity.trim().is_empty() {
             return Err("rate budget identity is empty".to_string());
@@ -81,15 +85,19 @@ impl RateBudget {
         if spec.max_requests == 0 || spec.refill_interval.is_zero() {
             return Err("rate budget quota and refill interval must be positive".to_string());
         }
-        if self.buckets.contains_key(&spec.key) {
+        let dim = (spec.key.venue, spec.key.product, spec.key.operation);
+        let scope_buckets = target_map.entry(dim).or_default();
+        if scope_buckets.contains_key(identity) {
             return Err("duplicate rate budget dimension".to_string());
         }
-        self.buckets.insert(
-            spec.key.clone(),
+        let key_str = identity.to_string();
+        scope_buckets.insert(
+            key_str,
             BudgetBucket {
+                max_requests: spec.max_requests,
+                refill_interval: spec.refill_interval,
                 remaining: spec.max_requests,
                 last_refill: Instant::now(),
-                spec,
             },
         );
         Ok(())
@@ -115,44 +123,29 @@ impl RateBudget {
         egress: &str,
         now: Instant,
     ) -> Result<(), String> {
-        let keys = [
-            RateBudgetKey {
-                venue,
-                product,
-                operation,
-                scope: RateBudgetScope::Account(account.clone()),
-            },
-            RateBudgetKey {
-                venue,
-                product,
-                operation,
-                scope: RateBudgetScope::Egress(egress.to_string()),
-            },
-        ];
+        let dim = (venue, product, operation);
         // Validate every dimension before decrementing any of them. No await or
         // second writer can interleave the check and charge in this worker.
-        for key in &keys {
-            let dimension = match &key.scope {
-                RateBudgetScope::Account(_) => "account",
-                RateBudgetScope::Egress(_) => "egress",
-            };
-            let bucket = self
-                .buckets
-                .get_mut(key)
-                .ok_or_else(|| format!("unconfigured {dimension} rate budget for {operation:?}"))?;
-            bucket.refill(now);
-            if bucket.remaining == 0 {
-                return Err(format!(
-                    "{dimension} rate budget exhausted for {operation:?}"
-                ));
-            }
+        let account_bucket = self
+            .account_buckets
+            .get_mut(&dim)
+            .and_then(|buckets| buckets.get_mut(account.0.as_str()))
+            .ok_or_else(|| format!("unconfigured account rate budget for {operation:?}"))?;
+        account_bucket.refill(now);
+        if account_bucket.remaining == 0 {
+            return Err(format!("account rate budget exhausted for {operation:?}"));
         }
-        for key in &keys {
-            self.buckets
-                .get_mut(key)
-                .expect("validated dimension")
-                .remaining -= 1;
+        let egress_bucket = self
+            .egress_buckets
+            .get_mut(&dim)
+            .and_then(|buckets| buckets.get_mut(egress))
+            .ok_or_else(|| format!("unconfigured egress rate budget for {operation:?}"))?;
+        egress_bucket.refill(now);
+        if egress_bucket.remaining == 0 {
+            return Err(format!("egress rate budget exhausted for {operation:?}"));
         }
+        account_bucket.remaining -= 1;
+        egress_bucket.remaining -= 1;
         Ok(())
     }
 }

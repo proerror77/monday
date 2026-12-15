@@ -25,8 +25,9 @@ impl ExecutionWorker {
     async fn resolve_intent_route(
         &mut self,
         mut envelope: OrderIntentEnvelope,
+        now_us: u64,
     ) -> Option<(OrderIntentEnvelope, usize, Option<AccountId>)> {
-        if let Err(reason) = envelope.validate_pre_execution(now_micros(), None) {
+        if let Err(reason) = envelope.validate_pre_execution(now_us, None) {
             self.reject_intent(
                 &envelope.client_order_id,
                 format!("execution lifecycle gate rejected intent: {reason:?}"),
@@ -112,12 +113,9 @@ impl ExecutionWorker {
                     .get(bound_client_idx)
                     .is_some_and(|client| !client.is_simulated_execution()) =>
             {
-                if let Err(reason) = self.validate_account_admission(
-                    &account_id,
-                    intent,
-                    bound_client_idx,
-                    now_micros(),
-                ) {
+                if let Err(reason) =
+                    self.validate_account_admission(&account_id, intent, bound_client_idx, now_us)
+                {
                     warn!(
                         account_id = %account_id.0,
                         client_idx = bound_client_idx,
@@ -162,13 +160,13 @@ impl ExecutionWorker {
         let account_id = if self.execution_clients[client_idx].is_simulated_execution() {
             Some(account_id)
         } else {
-            match self.account_to_client.get(&account_id) {
-                Some(expected_client_idx) if *expected_client_idx == client_idx => {}
+            match bound_client_idx {
+                Some(expected_client_idx) if expected_client_idx == client_idx => {}
                 Some(expected_client_idx) => {
                     warn!(
                         account_id = %account_id.0,
                         selected_client_idx = client_idx,
-                        expected_client_idx = *expected_client_idx,
+                        expected_client_idx,
                         "account identity does not match selected execution client"
                     );
                     self.reject_intent(
@@ -193,7 +191,7 @@ impl ExecutionWorker {
             }
             if !admission_validated {
                 if let Err(reason) =
-                    self.validate_account_admission(&account_id, intent, client_idx, now_micros())
+                    self.validate_account_admission(&account_id, intent, client_idx, now_us)
                 {
                     warn!(
                         account_id = %account_id.0,
@@ -215,10 +213,11 @@ impl ExecutionWorker {
         envelope: OrderIntentEnvelope,
         client_idx: usize,
         account_id: Option<AccountId>,
+        now_us: u64,
     ) -> Option<AdmittedIntent> {
         if let Err(reason) = self.queues.validate_execution_market_reference(
             &envelope,
-            now_micros(),
+            now_us,
             self.execution_clients[client_idx].price_protection(),
         ) {
             self.reject_intent(
@@ -353,7 +352,7 @@ impl ExecutionWorker {
                 } = envelope.intent;
 
                 let symbol_for_ack = symbol.clone();
-                let client_order_id = envelope.client_order_id.clone();
+                let client_order_id = envelope.client_order_id;
 
                 let new_event = ExecutionEvent::OrderNew {
                     order_id: order_id.clone(),
@@ -437,6 +436,7 @@ impl ExecutionWorker {
                 }
                 // Once the adapter has been called, a broad error category is not proof of
                 // non-submission. Bind risk before forwarding even a definite rejection.
+                let reject_now = now_micros();
                 self.queues
                     .send_event_reliable(ExecutionEvent::OrderNew {
                         order_id,
@@ -447,7 +447,7 @@ impl ExecutionWorker {
                         quantity: intent.quantity,
                         requested_price: intent.price,
                         arrival_price: arrival_price(&envelope),
-                        timestamp: now_micros(),
+                        timestamp: reject_now,
                         venue,
                         strategy_id: intent.strategy_id.clone(),
                     })
@@ -463,7 +463,7 @@ impl ExecutionWorker {
                     let reject_event = ExecutionEvent::OrderReject {
                         order_id: OrderId(envelope.client_order_id.clone()),
                         reason: format!("Worker 下单失败: {}", e),
-                        timestamp: now_micros(),
+                        timestamp: reject_now,
                     };
                     self.queues.send_event_reliable(reject_event).await;
                 }
@@ -500,13 +500,14 @@ impl ExecutionWorker {
         if !any_concurrent {
             for envelope in intents.drain(..) {
                 self.drain_private_events_before_submission().await;
+                let now_us = now_micros();
                 let Some((envelope, client_idx, account_id)) =
-                    self.resolve_intent_route(envelope).await
+                    self.resolve_intent_route(envelope, now_us).await
                 else {
                     continue;
                 };
                 let Some(admitted) = self
-                    .admit_resolved_intent(envelope, client_idx, account_id)
+                    .admit_resolved_intent(envelope, client_idx, account_id, now_us)
                     .await
                 else {
                     continue;
@@ -522,34 +523,43 @@ impl ExecutionWorker {
             return;
         }
 
-        let mut concurrent_batch: Vec<AdmittedIntent> = Vec::new();
-        let mut batch_client_order_ids: HashSet<String> = HashSet::new();
+        let track_batch_duplicates = intents.len() > 1;
+        let mut concurrent_batch = std::mem::take(&mut self.concurrent_batch_buf);
+        concurrent_batch.clear();
+        let mut batch_client_order_ids = std::mem::take(&mut self.batch_client_order_ids_buf);
+        batch_client_order_ids.clear();
 
         for envelope in intents.drain(..) {
             if concurrent_batch.is_empty() {
                 self.drain_private_events_before_submission().await;
             }
+            let mut now_us = now_micros();
             let Some((envelope, client_idx, account_id)) =
-                self.resolve_intent_route(envelope).await
+                self.resolve_intent_route(envelope, now_us).await
             else {
                 continue;
             };
-            let duplicate_in_batch = batch_client_order_ids.contains(&envelope.client_order_id);
+            let duplicate_in_batch = track_batch_duplicates
+                && batch_client_order_ids.contains(&envelope.client_order_id);
             if self.execution_clients[client_idx].supports_concurrent_dispatch()
                 && !duplicate_in_batch
             {
                 let Some(admitted) = self
-                    .admit_resolved_intent(envelope, client_idx, account_id)
+                    .admit_resolved_intent(envelope, client_idx, account_id, now_us)
                     .await
                 else {
                     continue;
                 };
-                batch_client_order_ids.insert(admitted.envelope.client_order_id.clone());
+                if track_batch_duplicates {
+                    batch_client_order_ids.insert(admitted.envelope.client_order_id.clone());
+                }
                 concurrent_batch.push(admitted);
                 if concurrent_batch.len() >= self.config.batch_size.max(1) {
                     self.flush_concurrent_intent_batch(&mut concurrent_batch)
                         .await;
-                    batch_client_order_ids.clear();
+                    if track_batch_duplicates {
+                        batch_client_order_ids.clear();
+                    }
                 }
                 continue;
             }
@@ -557,15 +567,18 @@ impl ExecutionWorker {
             if !concurrent_batch.is_empty() {
                 self.flush_concurrent_intent_batch(&mut concurrent_batch)
                     .await;
-                batch_client_order_ids.clear();
+                if track_batch_duplicates {
+                    batch_client_order_ids.clear();
+                }
                 self.drain_private_events_before_submission().await;
                 if !self.accepting_intents {
                     self.reject_for_disabled_intake(&envelope).await;
                     continue;
                 }
+                now_us = now_micros();
             }
             let Some(admitted) = self
-                .admit_resolved_intent(envelope, client_idx, account_id)
+                .admit_resolved_intent(envelope, client_idx, account_id, now_us)
                 .await
             else {
                 continue;
@@ -587,6 +600,9 @@ impl ExecutionWorker {
 
         self.flush_concurrent_intent_batch(&mut concurrent_batch)
             .await;
+        batch_client_order_ids.clear();
+        self.concurrent_batch_buf = concurrent_batch;
+        self.batch_client_order_ids_buf = batch_client_order_ids;
     }
 
     pub(super) async fn reject_for_disabled_intake(&mut self, envelope: &OrderIntentEnvelope) {

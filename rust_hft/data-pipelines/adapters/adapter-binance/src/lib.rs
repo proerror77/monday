@@ -1331,13 +1331,18 @@ impl BinanceMarketStream {
                                         };
                                         match next_frame {
                                             Ok(Some((frame, metrics))) => {
-                                                if live_since.elapsed()
-                                                    >= std::time::Duration::from_secs(30)
+                                                if attempts > 0
+                                                    && live_since.elapsed()
+                                                        >= std::time::Duration::from_secs(30)
                                                 {
                                                     attempts = 0;
                                                 }
-                                                last_heartbeat
-                                                    .store(now_micros(), Ordering::Release);
+                                                last_heartbeat.store(
+                                                    metrics
+                                                        .received_at_unix_us
+                                                        .unwrap_or_else(now_micros),
+                                                    Ordering::Release,
+                                                );
                                                 match BinanceMarketStream::parse_tracked_socket_frame_with_mode(
                                                     frame,
                                                     metrics,
