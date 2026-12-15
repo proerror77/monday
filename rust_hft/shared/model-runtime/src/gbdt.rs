@@ -56,6 +56,49 @@ struct FlatSplitNode {
     feat: u32,
 }
 
+impl FlatSplitNode {
+    #[inline]
+    fn child(self, parent: usize, row: &[f32; 64]) -> usize {
+        (parent << 1) | usize::from(row[self.feat as usize & 63] > self.thresh)
+    }
+}
+
+/// Bounds are computed across sanitized rows, once per tile for all boosters.
+struct Tile64<'a> {
+    rows: &'a [[f32; 64]],
+    min: [f32; 64],
+    max: [f32; 64],
+}
+
+impl<'a> Tile64<'a> {
+    fn new(rows: &'a [[f32; 64]]) -> Self {
+        let mut min = rows[0];
+        let mut max = min;
+        for row in &rows[1..] {
+            for i in 0..64 {
+                min[i] = min[i].min(row[i]);
+                max[i] = max[i].max(row[i]);
+            }
+        }
+        Self { rows, min, max }
+    }
+
+    #[inline]
+    fn common_branch(&self, split: FlatSplitNode) -> Option<usize> {
+        let feature = split.feat as usize & 63;
+        let left = self.max[feature] <= split.thresh;
+        let right = self.min[feature] > split.thresh;
+        (left || right).then_some(usize::from(right))
+    }
+
+    #[inline]
+    fn add(&self, out: &mut [f64], eval: impl Fn(&[f32; 64]) -> f64) {
+        for (row, value) in self.rows.iter().zip(out) {
+            *value += eval(row);
+        }
+    }
+}
+
 /// Complete depth-4 flat tree layout (240 B/tree; each booster ~52 KiB < 42% of M3 128 KiB L1d)
 /// for branchless, bounds-check-free evaluation in 100% safe Rust.
 #[repr(C)]
@@ -260,108 +303,40 @@ impl PreparedLightGbmBooster {
         sum
     }
 
-    fn predict_raw_batch_flat64(&self, rows: &[[f32; 64]], out: &mut [f64]) {
+    fn predict_raw_batch_flat64(&self, tile: &Tile64<'_>, out: &mut [f64]) {
         let flat = self.flat_depth4.as_deref().expect("checked flat_depth4");
-        // Process 8 symbols at a time with register-resident FP accumulators across the
-        // entire L1d-resident booster (~52 KiB), eliminating per-tree `out[i]` load/stores
-        // and hiding L1d load latency via 8-way symbol ILP.
-        let (row_chunks, row_rem8) = rows.as_chunks::<8>();
-        let (out_chunks, out_rem8) = out.as_chunks_mut::<8>();
-        for ([r0, r1, r2, r3, r4, r5, r6, r7], [o0, o1, o2, o3, o4, o5, o6, o7]) in
-            row_chunks.iter().zip(out_chunks.iter_mut())
-        {
-            let (mut a0, mut a1, mut a2, mut a3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
-            let (mut a4, mut a5, mut a6, mut a7) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
-            for t in flat {
-                let f0 = (t.l0.feat as usize) & 63;
-                let th0 = t.l0.thresh;
-                let n1_0 = t.l1[0];
-                let n1_1 = t.l1[1];
-                let f1_0 = (n1_0.feat as usize) & 63;
-                let f1_1 = (n1_1.feat as usize) & 63;
-                let th1_0 = n1_0.thresh;
-                let th1_1 = n1_1.thresh;
-
-                macro_rules! step_sym {
-                    ($r:expr, $a:expr) => {{
-                        let go_r0 = $r[f0] > th0;
-                        let c1 = usize::from(go_r0);
-                        let f1 = if go_r0 { f1_1 } else { f1_0 };
-                        let th1 = if go_r0 { th1_1 } else { th1_0 };
-                        let c2 = (c1 << 1) | usize::from($r[f1] > th1);
-                        let n2 = t.l2[c2];
-                        let c3 = (c2 << 1) | usize::from($r[(n2.feat as usize) & 63] > n2.thresh);
-                        let n3 = t.l3[c3];
-                        let lf = (c3 << 1) | usize::from($r[(n3.feat as usize) & 63] > n3.thresh);
-                        $a += t.leaves[lf];
-                    }};
+        out.fill(0.0);
+        // Preserve tree order for bit-identical f64 accumulation. Each shared
+        // prefix can be resolved once, even for distinct feature vectors.
+        for t in flat {
+            let Some(c1) = tile.common_branch(t.l0) else {
+                tile.add(out, |row| t.eval_64(row));
+                continue;
+            };
+            let Some(branch) = tile.common_branch(t.l1[c1]) else {
+                tile.add(out, |row| {
+                    let c2 = t.l1[c1].child(c1, row);
+                    let c3 = t.l2[c2].child(c2, row);
+                    t.leaves[t.l3[c3].child(c3, row)]
+                });
+                continue;
+            };
+            let c2 = 2 * c1 + branch;
+            let Some(branch) = tile.common_branch(t.l2[c2]) else {
+                tile.add(out, |row| {
+                    let c3 = t.l2[c2].child(c2, row);
+                    t.leaves[t.l3[c3].child(c3, row)]
+                });
+                continue;
+            };
+            let c3 = 2 * c2 + branch;
+            if let Some(branch) = tile.common_branch(t.l3[c3]) {
+                let leaf = t.leaves[2 * c3 + branch];
+                for value in &mut *out {
+                    *value += leaf;
                 }
-
-                step_sym!(r0, a0);
-                step_sym!(r1, a1);
-                step_sym!(r2, a2);
-                step_sym!(r3, a3);
-                step_sym!(r4, a4);
-                step_sym!(r5, a5);
-                step_sym!(r6, a6);
-                step_sym!(r7, a7);
-            }
-            *o0 = a0;
-            *o1 = a1;
-            *o2 = a2;
-            *o3 = a3;
-            *o4 = a4;
-            *o5 = a5;
-            *o6 = a6;
-            *o7 = a7;
-        }
-        let (rem_row_chunks, rem_rows) = row_rem8.as_chunks::<4>();
-        let (rem_out_chunks, rem_out) = out_rem8.as_chunks_mut::<4>();
-        for ([r0, r1, r2, r3], [o0, o1, o2, o3]) in
-            rem_row_chunks.iter().zip(rem_out_chunks.iter_mut())
-        {
-            let (mut a0, mut a1, mut a2, mut a3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
-            for t in flat {
-                let f0 = (t.l0.feat as usize) & 63;
-                let th0 = t.l0.thresh;
-                let n1_0 = t.l1[0];
-                let n1_1 = t.l1[1];
-                let f1_0 = (n1_0.feat as usize) & 63;
-                let f1_1 = (n1_1.feat as usize) & 63;
-                let th1_0 = n1_0.thresh;
-                let th1_1 = n1_1.thresh;
-
-                macro_rules! step_sym4 {
-                    ($r:expr, $a:expr) => {{
-                        let go_r0 = $r[f0] > th0;
-                        let c1 = usize::from(go_r0);
-                        let f1 = if go_r0 { f1_1 } else { f1_0 };
-                        let th1 = if go_r0 { th1_1 } else { th1_0 };
-                        let c2 = (c1 << 1) | usize::from($r[f1] > th1);
-                        let n2 = t.l2[c2];
-                        let c3 = (c2 << 1) | usize::from($r[(n2.feat as usize) & 63] > n2.thresh);
-                        let n3 = t.l3[c3];
-                        let lf = (c3 << 1) | usize::from($r[(n3.feat as usize) & 63] > n3.thresh);
-                        $a += t.leaves[lf];
-                    }};
-                }
-
-                step_sym4!(r0, a0);
-                step_sym4!(r1, a1);
-                step_sym4!(r2, a2);
-                step_sym4!(r3, a3);
-            }
-            *o0 = a0;
-            *o1 = a1;
-            *o2 = a2;
-            *o3 = a3;
-        }
-        if !rem_rows.is_empty() {
-            rem_out.fill(0.0);
-            for t in flat {
-                for (r, o) in rem_rows.iter().zip(rem_out.iter_mut()) {
-                    *o += t.eval_64(r);
-                }
+            } else {
+                tile.add(out, |row| t.leaves[t.l3[c3].child(c3, row)]);
             }
         }
     }
@@ -683,13 +658,22 @@ impl PreparedLightGbmEnsemble {
         self.predict_widened(&widened[..expected])
     }
 
-    /// Batched sanitized inference with zero heap allocation (processes in 64-row L1d tiles
-    /// using tree-outer, 4-symbol-chunked branchless depth-4 traversal when eligible, falling
+    /// Batched sanitized inference with zero heap allocation (processes in 40-row tiles
+    /// sharing common depth-4 split decisions when eligible, falling
     /// back transparently to the general tree walker otherwise).
     pub fn predict_batch_sanitized_into<const N: usize>(
         &self,
         rows: &[[f32; N]],
         out: &mut [EnsembleScoreV1],
+    ) -> Result<(), String> {
+        self.predict_mapped(rows, out, |score| score)
+    }
+
+    pub(crate) fn predict_mapped<const N: usize, T>(
+        &self,
+        rows: &[[f32; N]],
+        out: &mut [T],
+        project: impl Fn(EnsembleScoreV1) -> T,
     ) -> Result<(), String> {
         let expected = self.feature_names.len();
         if N != expected {
@@ -709,7 +693,7 @@ impl PreparedLightGbmEnsemble {
         }
         if !self.all_flat_depth4() {
             for (row, dst) in rows.iter().zip(out.iter_mut()) {
-                *dst = self.predict_sanitized(row)?;
+                *dst = project(self.predict_sanitized(row)?);
             }
             return Ok(());
         }
@@ -728,14 +712,19 @@ impl PreparedLightGbmEnsemble {
                         *d = if s.is_finite() { s } else { 0.0_f32 };
                     }
                 }
+                let tile = Tile64::new(&tile_rows[..len]);
                 self.clf_std
-                    .predict_raw_batch_flat64(&tile_rows[..len], &mut raw_std[..len]);
+                    .predict_raw_batch_flat64(&tile, &mut raw_std[..len]);
                 self.clf_et
-                    .predict_raw_batch_flat64(&tile_rows[..len], &mut raw_et[..len]);
+                    .predict_raw_batch_flat64(&tile, &mut raw_et[..len]);
                 self.reg_huber
-                    .predict_raw_batch_flat64(&tile_rows[..len], &mut raw_huber[..len]);
+                    .predict_raw_batch_flat64(&tile, &mut raw_huber[..len]);
                 for i in 0..len {
-                    out_tile[i] = Self::finalize_raw_scores(raw_std[i], raw_et[i], raw_huber[i])?;
+                    out_tile[i] = project(Self::finalize_raw_scores(
+                        raw_std[i],
+                        raw_et[i],
+                        raw_huber[i],
+                    )?);
                 }
             }
         } else {
@@ -754,7 +743,11 @@ impl PreparedLightGbmEnsemble {
                 self.reg_huber
                     .predict_raw_batch_flat256(&tile_rows[..len], &mut raw_huber[..len]);
                 for i in 0..len {
-                    out_tile[i] = Self::finalize_raw_scores(raw_std[i], raw_et[i], raw_huber[i])?;
+                    out_tile[i] = project(Self::finalize_raw_scores(
+                        raw_std[i],
+                        raw_et[i],
+                        raw_huber[i],
+                    )?);
                 }
             }
         }

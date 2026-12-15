@@ -1,4 +1,5 @@
-use hft_model_runtime::gbdt::{EnsembleScoreV1, PreparedLightGbmEnsemble};
+use hft_model_runtime::batch::FrozenBatch;
+use hft_model_runtime::gbdt::PreparedLightGbmEnsemble;
 
 use crate::config::{GbdtWickConfig, SymbolPrecision, EXPECTED_SYMBOL_COUNT, FEATURE_COUNT};
 use crate::dual_liq_shadow::{
@@ -197,7 +198,8 @@ impl Default for QuoteState {
 pub struct GbdtWickCore {
     config: GbdtWickConfig,
     precisions: Vec<SymbolPrecision>,
-    ensemble: PreparedLightGbmEnsemble,
+    model: Box<dyn FrozenBatch<FEATURE_COUNT, Input = f32> + Send + Sync>,
+    model_sha256: String,
     ring: MultiSymbolBarRing,
     rolling_q50: RollingQuantileGate,
     quotes: Vec<QuoteState>,
@@ -277,7 +279,8 @@ impl GbdtWickCore {
             emergency_max_dd_halted: state.emergency_max_dd_halted,
             config,
             precisions,
-            ensemble,
+            model: Box::new(ensemble),
+            model_sha256: state.model_sha256,
             ring,
             rolling_q50,
             quotes: vec![QuoteState::default(); n],
@@ -413,7 +416,7 @@ impl GbdtWickCore {
     pub fn persisted_state(&self) -> StrategyBV2PersistedState {
         StrategyBV2PersistedState {
             schema_version: STATE_SCHEMA_VERSION_V1.to_string(),
-            model_sha256: self.ensemble.model_sha256().to_string(),
+            model_sha256: self.model_sha256.clone(),
             rolling_q50: self.rolling_q50.as_vec(),
             cb_blocked_until_ms: self.cb_blocked_until_ms,
             emergency_max_dd_halted: self.emergency_max_dd_halted,
@@ -444,7 +447,7 @@ impl GbdtWickCore {
         self.check_utc_rollover_and_halts(now_ms);
         let mut actions = Vec::new();
 
-        let Some((features, cb_snap)) =
+        let Some((mut features, cb_snap)) =
             compute_features_and_breaker(&self.ring, self.config.depth_bps, bar_close_ms)
         else {
             if self.daily_kill_halted || self.emergency_max_dd_halted {
@@ -494,37 +497,29 @@ impl GbdtWickCore {
         let depth_frac = self.config.depth_bps * 1e-4;
         let slot_notional_usd = self.equity_usd / (self.config.max_concurrent as f64);
 
-        // Compact symbols without an open position into contiguous stack buffers so
-        // the ensemble runs a single L1d-resident tree-outer batch pass with zero heap allocs.
-        let mut active_rows = [[0.0_f32; FEATURE_COUNT]; EXPECTED_SYMBOL_COUNT];
+        // The feature frame is owned. Compact eligible rows in place, preserving
+        // registration order and skipping every copy when all symbols are eligible.
         let mut active_syms = [0_usize; EXPECTED_SYMBOL_COUNT];
         let mut active_len = 0_usize;
-        for (s, feat_row) in features.iter().enumerate().take(EXPECTED_SYMBOL_COUNT) {
-            if self.open_positions[s].is_some() {
+        for (s, position) in self.open_positions.iter().enumerate() {
+            if position.is_some() {
                 continue;
             }
-            active_rows[active_len] = *feat_row;
+            if s != active_len {
+                features[active_len] = features[s];
+            }
             active_syms[active_len] = s;
             active_len += 1;
         }
-        let mut active_scores = [EnsembleScoreV1 {
-            clf_std_prob: 0.0,
-            clf_et_prob: 0.0,
-            reg_huber_raw: 0.0,
-            reg_huber_mapped: 0.0,
-            ensemble_score: 0.0,
-        }; EXPECTED_SYMBOL_COUNT];
-        self.ensemble
-            .predict_batch_sanitized_into(
-                &active_rows[..active_len],
-                &mut active_scores[..active_len],
-            )
+        let mut active_scores = [0.0; EXPECTED_SYMBOL_COUNT];
+        self.model
+            .score_into(&features[..active_len], &mut active_scores[..active_len])
             .map_err(GbdtWickError::ModelInference)?;
 
         for i in 0..active_len {
             let s = active_syms[i];
             let scored = active_scores[i];
-            if scored.ensemble_score < threshold {
+            if scored < threshold {
                 continue;
             }
 
@@ -561,7 +556,7 @@ impl GbdtWickCore {
                 qty: quantized.qty,
                 cum_filled_qty: 0.0,
                 anchor_mid,
-                score: scored.ensemble_score,
+                score: scored,
             });
             actions.push(WickAction::PlacePostOnlyBid {
                 client_order_id,
@@ -571,7 +566,7 @@ impl GbdtWickCore {
                 qty: quantized.qty,
                 notional_usd: quantized.notional_usd,
                 anchor_mid,
-                score: scored.ensemble_score,
+                score: scored,
                 threshold,
             });
         }
