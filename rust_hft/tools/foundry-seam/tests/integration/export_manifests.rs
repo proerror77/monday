@@ -578,12 +578,61 @@ risk:
     let ev_fill_1 = mk_order_ev("fill-1", AttributionKind::Fill);
     let ev_fill_2 = mk_order_ev("fill-2", AttributionKind::Fill);
     let ev_cancel = mk_order_ev("cancel-1", AttributionKind::Cancel);
+    // Partial fill on `open-ord-7` WITHOUT cancel and WITHOUT remaining_qty=0:
+    // must NOT infer terminal `filled`, and must unify with `open-ord-7` in AccountLedgerProjectionV1!
+    let ev_partial_only = sign_runtime_attribution_event(
+        RuntimeAttributionEvent {
+            event_id: "fill-open-7".to_string(),
+            deployment_id: "dep-strat-b".to_string(),
+            asset_revision_id: "rev-3".to_string(),
+            mission_id: None,
+            mode: AttributionMode::Shadow,
+            outcome: AttributionOutcome::Healthy,
+            kind: AttributionKind::Fill,
+            strategy_id: Some("strategy-b-v2".to_string()),
+            order_id: Some("open-ord-7".to_string()),
+            account_id: Some("acct-bybit-1".to_string()),
+            venue: Some("BYBIT_LINEAR".to_string()),
+            symbol: Some("BTCUSDT".to_string()),
+            metrics: BTreeMap::new(),
+            reason: None,
+            observed_at: fixed_time(),
+        },
+        "k1",
+        &signing_key,
+    )
+    .expect("sign partial fill");
+    // Standalone partial fill NOT present in ledger open_orders -> still `partially_filled`, NOT `filled`.
+    let ev_partial_standalone = sign_runtime_attribution_event(
+        RuntimeAttributionEvent {
+            event_id: "fill-partial-only".to_string(),
+            deployment_id: "dep-strat-b".to_string(),
+            asset_revision_id: "rev-3".to_string(),
+            mission_id: None,
+            mode: AttributionMode::Shadow,
+            outcome: AttributionOutcome::Healthy,
+            kind: AttributionKind::Fill,
+            strategy_id: Some("strategy-b-v2".to_string()),
+            order_id: Some("ord-partial-only".to_string()),
+            account_id: Some("acct-bybit-1".to_string()),
+            venue: Some("BYBIT_LINEAR".to_string()),
+            symbol: Some("BTCUSDT".to_string()),
+            metrics: BTreeMap::new(),
+            reason: None,
+            observed_at: fixed_time(),
+        },
+        "k1",
+        &signing_key,
+    )
+    .expect("sign standalone partial");
+    // PortfolioSnapshot with mission_id = None (exact live runtime shape): must resolve to
+    // `src:portfolio:crypto-perp`, NOT `src:portfolio:acct-bybit-1`!
     let ev_snap = sign_runtime_attribution_event(
         RuntimeAttributionEvent {
             event_id: "snap-1".to_string(),
             deployment_id: "dep-strat-b".to_string(),
             asset_revision_id: "rev-3".to_string(),
-            mission_id: Some("crypto-perp".to_string()),
+            mission_id: None,
             mode: AttributionMode::Shadow,
             outcome: AttributionOutcome::Healthy,
             kind: AttributionKind::PortfolioSnapshot,
@@ -605,18 +654,61 @@ risk:
     fs::write(
         &feedback_path,
         format!(
-            "{}\n{}\n{}\n{}\n",
+            "{}\n{}\n{}\n{}\n{}\n{}\n",
             serde_json::to_string(&ev_fill_1).unwrap(),
             serde_json::to_string(&ev_fill_2).unwrap(),
             serde_json::to_string(&ev_cancel).unwrap(),
+            serde_json::to_string(&ev_partial_only).unwrap(),
+            serde_json::to_string(&ev_partial_standalone).unwrap(),
             serde_json::to_string(&ev_snap).unwrap(),
         ),
     )
     .expect("write feedback");
 
-    // 3. Validated AccountLedgerProjectionV1 directory exporting Position + PortfolioSnapshot + Open Order.
+    // 3. Validated AccountLedgerProjectionV1 directory with TWO sequences across a portfolio
+    //    transfer (seq 41 under `old-portfolio` vs seq 42 under `crypto-perp`) for the SAME
+    //    (account_id, venue_id) holding BTCUSDT -> latest seq 42 wins with zero Position PK collisions!
     let ledger_dir = root.join("ledger");
     fs::create_dir(&ledger_dir).expect("mkdir ledger");
+    let old_projection = AccountLedgerProjectionV1::new(AccountLedgerProjectionParams {
+        projected_at: fixed_time(),
+        ledger_sequence: 41,
+        strategy_version_id: "src:version:strat-b-v1".to_string(),
+        account_id: "acct-bybit-1".to_string(),
+        venue_id: "bybit-linear".to_string(),
+        portfolio_id: "old-portfolio".to_string(),
+        account_mode: AccountModeV1::Shadow,
+        positions: vec![LedgerPositionProjectionV1 {
+            symbol: "BTCUSDT".to_string(),
+            venue_symbol: "BTCUSDT".to_string(),
+            exact_decimal_qty: "0.10".to_string(),
+            vwap_price: "94000.0".to_string(),
+            realized_pnl_usd: "10.0".to_string(),
+            unrealized_pnl_usd: "0.0".to_string(),
+            updated_at: fixed_time(),
+        }],
+        open_orders: vec![],
+        reconciliation: LedgerReconciliationProjectionV1 {
+            exchange_reconciled: true,
+            mismatch_count: 0,
+            last_reconciled_at: fixed_time(),
+        },
+        monday_v2_refs: MondayV2RefsV1 {
+            execution_venue_ref: "src:venue:bybit-linear".to_string(),
+            trading_account_ref: "src:account:bybit-linear:acct-bybit-1".to_string(),
+            strategy_version_ref: "src:version:strat-b-v1".to_string(),
+            portfolio_ref: "src:portfolio:old-portfolio".to_string(),
+            latest_snapshot_ref: Some("src:ledger-snap:old-portfolio:41".to_string()),
+            latest_receipt_ref: None,
+        },
+    })
+    .expect("valid old projection");
+    fs::write(
+        ledger_dir.join("seq41.json"),
+        serde_json::to_vec_pretty(&old_projection).unwrap(),
+    )
+    .expect("write old projection");
+
     let projection = AccountLedgerProjectionV1::new(AccountLedgerProjectionParams {
         projected_at: fixed_time(),
         ledger_sequence: 42,
@@ -688,33 +780,62 @@ risk:
     let summary = export_manifests(&cfg).expect("export succeeds");
     verify_manifest_bundle(&out_dir).expect("bundle verifies");
     assert!(summary.index.domains["Trading"].complete, "Trading must stay complete on multi-fill orders");
-    assert!(summary.index.domains["Portfolio"].complete, "Portfolio must stay complete");
+    assert!(summary.index.domains["Portfolio"].complete, "Portfolio must stay complete across portfolio transfer");
     assert!(summary.index.domains["Risk"].complete, "Risk must stay complete");
 
     let trading: DomainManifest =
         serde_json::from_str(&fs::read_to_string(out_dir.join("trading.json")).unwrap()).unwrap();
     let orders = trading.records.get("Order").expect("Orders");
     let fills = trading.records.get("Fill").expect("Fills");
-    assert_eq!(fills.len(), 2, "both fills preserved");
+    assert_eq!(fills.len(), 4, "all four fills preserved");
+    assert_eq!(orders.len(), 3, "open-ord-7 unified into one Order (no duplicate src:open-order vs src:order)");
+
     let multi_order = orders
         .iter()
-        .find(|o| o["orderId"] == "src:order:ord-multi-99")
-        .expect("aggregated multi-fill order present");
+        .find(|o| o["orderId"] == "src:order:bybit-linear:acct-bybit-1:ord-multi-99")
+        .expect("aggregated multi-fill order uses configured venue slug");
     assert_eq!(multi_order["orderStatus"], "cancelled");
+    assert_eq!(multi_order["accountRef"], "src:account:bybit-linear:acct-bybit-1");
+    assert_eq!(multi_order["instrumentRef"], "src:instrument:bybit-linear:BTCUSDT");
     assert!(multi_order["summary"].as_str().unwrap().contains("fills=2"));
+
+    let partial_only = orders
+        .iter()
+        .find(|o| o["orderId"] == "src:order:bybit-linear:acct-bybit-1:ord-partial-only")
+        .expect("standalone partial order present");
+    assert_eq!(
+        partial_only["orderStatus"], "partially_filled",
+        "single fill without remaining_qty=0 must not be marked filled"
+    );
+
+    let unified_open = orders
+        .iter()
+        .find(|o| o["orderId"] == "src:order:bybit-linear:acct-bybit-1:open-ord-7")
+        .expect("open-ord-7 unified between feedback and ledger projection");
+    assert_eq!(unified_open["orderStatus"], "partially_filled");
+    assert!(unified_open["summary"].as_str().unwrap().contains("remaining=0.08"));
+    assert!(unified_open["summary"].as_str().unwrap().contains("feedback=("));
     assert!(
-        orders.iter().any(|o| o["orderId"] == "src:open-order:open-ord-7" && o["orderStatus"] == "partially_filled"),
-        "open order from ledger projection exported"
+        fills.iter().any(|f| f["orderRef"] == "src:order:bybit-linear:acct-bybit-1:open-ord-7"),
+        "Fill.orderRef links directly to unified ledger+feedback Order"
     );
 
     let portfolio: DomainManifest =
         serde_json::from_str(&fs::read_to_string(out_dir.join("portfolio.json")).unwrap()).unwrap();
     let positions = portfolio.records.get("Position").expect("Positions exported");
-    assert_eq!(positions.len(), 1);
+    assert_eq!(positions.len(), 1, "only latest seq 42 Position emitted");
+    assert_eq!(positions[0]["quantity"], 0.25);
     assert_eq!(positions[0]["reconciliationStatus"], "reconciled");
     assert_eq!(portfolio.records["Portfolio"][0]["currency"], "USDT");
     let snaps = portfolio.records.get("PortfolioSnapshot").expect("Snapshots");
-    assert!(snaps.iter().all(|s| s["portfolioRef"] == "src:portfolio:crypto-perp"));
+    let feedback_snap = snaps
+        .iter()
+        .find(|s| s["snapshotId"] == "src:psnap:snap-1")
+        .expect("feedback PortfolioSnapshot present");
+    assert_eq!(
+        feedback_snap["portfolioRef"], "src:portfolio:crypto-perp",
+        "mission_id=None feedback snapshot resolves to configured portfolio, not account_id"
+    );
 
     let risk: DomainManifest =
         serde_json::from_str(&fs::read_to_string(out_dir.join("risk.json")).unwrap()).unwrap();

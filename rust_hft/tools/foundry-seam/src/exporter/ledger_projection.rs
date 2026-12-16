@@ -5,7 +5,9 @@
 //! (`Position`, `PortfolioSnapshot`, `TradingAccount`) and `Trading` (`Order`)
 //! manifest records without any hot-path Foundry dependency.
 
-use super::{mark_domains_incomplete, MAX_INPUT_FILE_BYTES};
+use super::{
+    canonical_order_id, mark_domains_incomplete, ExportLookupContext, MAX_INPUT_FILE_BYTES,
+};
 use crate::seam_schema::{sanitize_key_fragment, DomainManifest, DomainName};
 use crate::SeamError;
 use hft_fs_safety::{ensure_real_directory, read_bound_regular};
@@ -17,11 +19,55 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Best-effort read-only pre-scan populating `ExportLookupContext` with authoritative
+/// `account_id -> portfolio_ref` mappings from the latest verified ledger projection per account.
+/// Full fail-closed validation and emission runs in `ingest_ledger_projections_dir`.
+pub(crate) fn preindex_ledger_projections(dir: &Path, lookup: &mut ExportLookupContext) {
+    if ensure_real_directory(dir).is_err() {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    let mut latest: BTreeMap<(String, String), AccountLedgerProjectionV1> = BTreeMap::new();
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(bytes) = read_bound_regular(&path, MAX_INPUT_FILE_BYTES) else {
+            continue;
+        };
+        let Ok(proj) = serde_json::from_slice::<AccountLedgerProjectionV1>(&bytes) else {
+            continue;
+        };
+        if proj.validate().is_err() {
+            continue;
+        }
+        let venue_slug = lookup
+            .resolve_venue_slug(Some(&proj.venue_id), Some(&proj.account_id))
+            .unwrap_or_else(|| sanitize_key_fragment(&proj.venue_id.to_ascii_lowercase()));
+        let key = (proj.account_id.clone(), venue_slug);
+        if latest
+            .get(&key)
+            .is_none_or(|prev| proj.ledger_sequence >= prev.ledger_sequence)
+        {
+            latest.insert(key, proj);
+        }
+    }
+    for proj in latest.values() {
+        lookup.index_account_portfolio(
+            &proj.account_id,
+            &proj.venue_id,
+            &proj.monday_v2_refs.portfolio_ref,
+        );
+    }
+}
+
 /// Ingests all `*.json` `monday.account_ledger_projection.v1` files in `dir`
 /// into `Portfolio` (`Position`, `PortfolioSnapshot`, `TradingAccount`) and
-/// `Trading` (non-terminal open `Order`) domain manifests.
+/// `Trading` (non-terminal open `Order`, merged onto unified `Order` keys) domain manifests.
 pub(crate) fn ingest_ledger_projections_dir(
     dir: &Path,
+    lookup: &ExportLookupContext,
     domains: &mut BTreeMap<DomainName, DomainManifest>,
 ) {
     let affected = [DomainName::Portfolio, DomainName::Trading];
@@ -67,9 +113,9 @@ pub(crate) fn ingest_ledger_projections_dir(
     }
     files.sort();
 
-    // Retain the highest ledger_sequence per (account_id, venue_id, portfolio_id)
-    // so standing `Position` records reflect the latest verified projection without PK collisions.
-    let mut latest_by_account: BTreeMap<(String, String, String), AccountLedgerProjectionV1> =
+    // Retain the single highest ledger_sequence per (account_id, venue_slug) matching the
+    // Position primary-key scope so portfolio transfers never emit duplicate Position PKs.
+    let mut latest_by_account: BTreeMap<(String, String), AccountLedgerProjectionV1> =
         BTreeMap::new();
     let mut all_projections: Vec<AccountLedgerProjectionV1> = Vec::new();
 
@@ -109,11 +155,10 @@ pub(crate) fn ingest_ledger_projections_dir(
             return;
         }
 
-        let key = (
-            proj.account_id.clone(),
-            proj.venue_id.clone(),
-            proj.portfolio_id.clone(),
-        );
+        let venue_slug = lookup
+            .resolve_venue_slug(Some(&proj.venue_id), Some(&proj.account_id))
+            .unwrap_or_else(|| sanitize_key_fragment(&proj.venue_id.to_ascii_lowercase()));
+        let key = (proj.account_id.clone(), venue_slug);
         let replace = latest_by_account
             .get(&key)
             .is_none_or(|prev| proj.ledger_sequence >= prev.ledger_sequence);
@@ -135,10 +180,10 @@ pub(crate) fn ingest_ledger_projections_dir(
         }
     }
 
-    // Emit standing TradingAccount, Position, and active non-terminal Order records
-    // strictly from the latest verified sequence per account.
+    // Emit standing TradingAccount, Position, and unified Order records
+    // strictly from the latest verified sequence per (account, venue).
     for proj in latest_by_account.values() {
-        if let Err(error) = emit_latest_ledger_records(proj, domains) {
+        if let Err(error) = emit_latest_ledger_records(proj, lookup, domains) {
             mark_domains_incomplete(
                 domains,
                 &affected,
@@ -196,6 +241,7 @@ fn emit_snapshot_record(
 
 fn emit_latest_ledger_records(
     proj: &AccountLedgerProjectionV1,
+    lookup: &ExportLookupContext,
     domains: &mut BTreeMap<DomainName, DomainManifest>,
 ) -> Result<(), SeamError> {
     let recon_status = if proj.reconciliation.exchange_reconciled
@@ -207,7 +253,9 @@ fn emit_latest_ledger_records(
     } else {
         "pending"
     };
-    let venue_slug = sanitize_key_fragment(&proj.venue_id.to_ascii_lowercase());
+    let venue_slug = lookup
+        .resolve_venue_slug(Some(&proj.venue_id), Some(&proj.account_id))
+        .unwrap_or_else(|| sanitize_key_fragment(&proj.venue_id.to_ascii_lowercase()));
     let acct_slug = sanitize_key_fragment(&proj.account_id);
     let native_source = format!("account-ledger:{}:seq:{}", acct_slug, proj.ledger_sequence);
 
@@ -267,14 +315,38 @@ fn emit_latest_ledger_records(
                 LedgerOpenOrderStateV1::Accepted | LedgerOpenOrderStateV1::CancelPending => "open",
                 LedgerOpenOrderStateV1::PartiallyFilled => "partially_filled",
             };
-            let mut obj = Map::new();
-            obj.insert(
-                "orderId".into(),
-                json!(format!(
-                    "src:open-order:{}",
-                    sanitize_key_fragment(&order.order_id)
-                )),
+            let order_id =
+                canonical_order_id(Some(&venue_slug), Some(&proj.account_id), &order.order_id);
+            let ledger_summary = format!(
+                "cid={} side={} type={} qty={} filled={} remaining={} reduce_only={}",
+                order.client_order_id,
+                side,
+                order_type,
+                order.original_qty,
+                order.filled_qty,
+                order.remaining_qty,
+                order.reduce_only
             );
+
+            // Merge authoritative ledger fields into any existing feedback-aggregated Order
+            // sharing this canonical orderId instead of emitting two separate Order objects.
+            let prior_feedback_summary = trading
+                .records
+                .get_mut("Order")
+                .and_then(|rows| {
+                    let pos = rows
+                        .iter()
+                        .position(|r| r.get("orderId").and_then(Value::as_str) == Some(&order_id))?;
+                    let prev = rows.remove(pos);
+                    prev.get("summary").and_then(Value::as_str).map(str::to_string)
+                });
+            let merged_summary = match prior_feedback_summary {
+                Some(prev) => format!("{ledger_summary} | feedback=({prev})"),
+                None => ledger_summary,
+            };
+
+            let mut obj = Map::new();
+            obj.insert("orderId".into(), json!(order_id));
             obj.insert(
                 "title".into(),
                 json!(format!("Open order {} ({})", order.order_id, order.symbol)),
@@ -290,19 +362,7 @@ fn emit_latest_ledger_records(
             obj.insert("instrumentRef".into(), json!(instrument_ref));
             obj.insert("externalOrderId".into(), json!(order.order_id));
             obj.insert("ledgerRef".into(), json!(native_source));
-            obj.insert(
-                "summary".into(),
-                json!(format!(
-                    "cid={} side={} type={} qty={} filled={} remaining={} reduce_only={}",
-                    order.client_order_id,
-                    side,
-                    order_type,
-                    order.original_qty,
-                    order.filled_qty,
-                    order.remaining_qty,
-                    order.reduce_only
-                )),
-            );
+            obj.insert("summary".into(), json!(merged_summary));
             trading.push_record(DomainName::Trading, "Order", Value::Object(obj))?;
         }
     }

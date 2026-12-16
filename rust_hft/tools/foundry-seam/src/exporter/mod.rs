@@ -7,7 +7,7 @@ mod ledger_projection;
 
 use self::directories::{ingest_collector_receipts_dir, ingest_host_health_dir, ingest_research_dir};
 use self::feedback::ingest_feedback_log;
-use self::ledger_projection::ingest_ledger_projections_dir;
+use self::ledger_projection::{ingest_ledger_projections_dir, preindex_ledger_projections};
 use crate::redact::{assert_no_secrets, redact_text};
 use crate::seam_schema::{
     sanitize_key_fragment, DomainIndexEntry, DomainManifest, DomainName, ManifestIndex,
@@ -24,10 +24,169 @@ use rust_decimal::prelude::ToPrimitive;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use shared_config::{RiskConfig, StrategyConfig, StrategyType, SystemConfig, VenueConfig};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 pub(crate) const MAX_INPUT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Normalizes venue identifiers (e.g. `BYBIT_LINEAR`, `bybit-linear`, `BybitLinear`) to a common
+/// alphanumeric lowercase key so feedback events resolve to configured venue slugs.
+pub(crate) fn normalize_venue_token(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// Canonical `Trading.Order` primary key shared between feedback log aggregation and
+/// `AccountLedgerProjectionV1` open-order projection so both paths merge onto one object.
+pub(crate) fn canonical_order_id(
+    venue_slug: Option<&str>,
+    account_id: Option<&str>,
+    external_order_id: &str,
+) -> String {
+    let ext = sanitize_key_fragment(external_order_id);
+    match (venue_slug, account_id) {
+        (Some(v), Some(a)) => format!(
+            "src:order:{}:{}:{}",
+            sanitize_key_fragment(v),
+            sanitize_key_fragment(a),
+            ext
+        ),
+        (Some(v), None) => format!("src:order:{}:{}", sanitize_key_fragment(v), ext),
+        _ => format!("src:order:{ext}"),
+    }
+}
+
+/// Cross-source lookup index populated from `SystemConfig` and verified `AccountLedgerProjectionV1`
+/// snapshots so feedback records resolve to real configured venue slugs and portfolio references.
+#[derive(Debug, Default)]
+pub(crate) struct ExportLookupContext {
+    venue_slug_by_norm: BTreeMap<String, Option<String>>,
+    venue_slug_by_account: BTreeMap<String, Option<String>>,
+    portfolio_ref_by_account: BTreeMap<String, String>,
+    portfolio_ref_by_strategy: BTreeMap<String, Option<String>>,
+    configured_portfolio_names: BTreeSet<String>,
+    single_portfolio_ref: Option<String>,
+}
+
+impl ExportLookupContext {
+    fn insert_unique(map: &mut BTreeMap<String, Option<String>>, key: String, val: String) {
+        map.entry(key)
+            .and_modify(|existing| {
+                if existing.as_deref() != Some(val.as_str()) {
+                    *existing = None;
+                }
+            })
+            .or_insert(Some(val));
+    }
+
+    pub(crate) fn index_system_config(&mut self, config: &SystemConfig) {
+        for venue in &config.venues {
+            let slug = sanitize_key_fragment(&venue.name.to_ascii_lowercase());
+            Self::insert_unique(
+                &mut self.venue_slug_by_norm,
+                normalize_venue_token(&venue.name),
+                slug.clone(),
+            );
+            Self::insert_unique(
+                &mut self.venue_slug_by_norm,
+                normalize_venue_token(venue.venue_type.as_str()),
+                slug.clone(),
+            );
+            if let Some(ref account_id) = venue.account_id {
+                Self::insert_unique(
+                    &mut self.venue_slug_by_account,
+                    account_id.clone(),
+                    slug,
+                );
+            }
+        }
+        for portfolio in &config.portfolios {
+            let pf_ref = format!("src:portfolio:{}", sanitize_key_fragment(&portfolio.name));
+            self.configured_portfolio_names
+                .insert(portfolio.name.clone());
+            self.configured_portfolio_names.insert(pf_ref.clone());
+            for strategy_name in &portfolio.strategies {
+                Self::insert_unique(
+                    &mut self.portfolio_ref_by_strategy,
+                    strategy_name.clone(),
+                    pf_ref.clone(),
+                );
+            }
+        }
+        if config.portfolios.len() == 1 {
+            self.single_portfolio_ref = Some(format!(
+                "src:portfolio:{}",
+                sanitize_key_fragment(&config.portfolios[0].name)
+            ));
+        }
+    }
+
+    pub(crate) fn index_account_portfolio(
+        &mut self,
+        account_id: &str,
+        venue_id: &str,
+        portfolio_ref: &str,
+    ) {
+        self.portfolio_ref_by_account
+            .insert(account_id.to_string(), portfolio_ref.to_string());
+        let slug = self.resolve_venue_slug(Some(venue_id), Some(account_id))
+            .unwrap_or_else(|| sanitize_key_fragment(&venue_id.to_ascii_lowercase()));
+        Self::insert_unique(
+            &mut self.venue_slug_by_account,
+            account_id.to_string(),
+            slug,
+        );
+    }
+
+    pub(crate) fn resolve_venue_slug(
+        &self,
+        raw_venue: Option<&str>,
+        account_id: Option<&str>,
+    ) -> Option<String> {
+        if let Some(raw) = raw_venue {
+            let norm = normalize_venue_token(raw);
+            if let Some(Some(mapped)) = self.venue_slug_by_norm.get(&norm) {
+                return Some(mapped.clone());
+            }
+        }
+        if let Some(acct) = account_id {
+            if let Some(Some(mapped)) = self.venue_slug_by_account.get(acct) {
+                return Some(mapped.clone());
+            }
+        }
+        raw_venue.map(|v| sanitize_key_fragment(&v.to_ascii_lowercase()))
+    }
+
+    pub(crate) fn resolve_portfolio_ref(
+        &self,
+        account_id: Option<&str>,
+        strategy_id: Option<&str>,
+        mission_id: Option<&str>,
+    ) -> Option<String> {
+        if let Some(acct) = account_id {
+            if let Some(pf_ref) = self.portfolio_ref_by_account.get(acct) {
+                return Some(pf_ref.clone());
+            }
+        }
+        if let Some(strat) = strategy_id {
+            if let Some(Some(pf_ref)) = self.portfolio_ref_by_strategy.get(strat) {
+                return Some(pf_ref.clone());
+            }
+        }
+        if let Some(mission) = mission_id {
+            if self.configured_portfolio_names.contains(mission) {
+                return Some(if mission.starts_with("src:portfolio:") {
+                    mission.to_string()
+                } else {
+                    format!("src:portfolio:{}", sanitize_key_fragment(mission))
+                });
+            }
+        }
+        self.single_portfolio_ref.clone()
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ExportConfig {
@@ -64,12 +223,18 @@ pub fn export_manifests(cfg: &ExportConfig) -> Result<ExportSummary, SeamError> 
         })
         .collect();
 
+    let mut lookup = ExportLookupContext::default();
+
     if let Some(path) = cfg.system_config.as_deref() {
-        ingest_system_config(path, &cfg.scope, &mut domains);
+        ingest_system_config(path, &cfg.scope, &mut lookup, &mut domains);
+    }
+
+    if let Some(dir) = cfg.ledger_projections_dir.as_deref() {
+        preindex_ledger_projections(dir, &mut lookup);
     }
 
     if let Some(path) = cfg.feedback_log.as_deref() {
-        ingest_feedback_log(path, cfg.trusted_keys.as_deref(), &mut domains);
+        ingest_feedback_log(path, cfg.trusted_keys.as_deref(), &lookup, &mut domains);
     }
 
     if let Some(dir) = cfg.collector_receipts_dir.as_deref() {
@@ -89,7 +254,7 @@ pub fn export_manifests(cfg: &ExportConfig) -> Result<ExportSummary, SeamError> 
     }
 
     if let Some(dir) = cfg.ledger_projections_dir.as_deref() {
-        ingest_ledger_projections_dir(dir, &mut domains);
+        ingest_ledger_projections_dir(dir, &lookup, &mut domains);
     }
 
     ensure_real_directory(&cfg.out_dir)?;
@@ -170,6 +335,7 @@ pub(crate) fn mark_domains_incomplete(
 fn ingest_system_config(
     path: &Path,
     scope: &str,
+    lookup: &mut ExportLookupContext,
     domains: &mut BTreeMap<DomainName, DomainManifest>,
 ) {
     let affected = [
@@ -212,6 +378,8 @@ fn ingest_system_config(
             return;
         }
     };
+
+    lookup.index_system_config(&config);
 
     if let Err(error) = emit_system_config_records(&config, &config_sha, scope, domains) {
         mark_domains_incomplete(
