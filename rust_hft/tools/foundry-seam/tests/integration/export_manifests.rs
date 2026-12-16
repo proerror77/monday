@@ -943,3 +943,330 @@ risk:
     assert_eq!(max_pending["threshold"], 15000.0, "enhanced.max_pending_order_notional overrides top-level");
     assert!(limits.iter().any(|l| l["measure"] == "cb_drawdown_threshold"));
 }
+
+#[test]
+fn venue_scoped_portfolio_history_and_out_of_order_order_feedback() {
+    use hft_governance_contracts::account_ledger_projection::{
+        AccountLedgerProjectionParams, AccountLedgerProjectionV1, AccountModeV1,
+        LedgerOpenOrderProjectionV1, LedgerOpenOrderStateV1, LedgerOrderSideV1, LedgerOrderTypeV1,
+        LedgerReconciliationProjectionV1, LedgerTimeInForceV1, MondayV2RefsV1,
+    };
+
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path();
+
+    // Two venues sharing the exact same account_id (`acct-shared`) mapped to two distinct portfolios.
+    let system_yaml = r#"
+schema_version: "2.0"
+engine:
+  queue_capacity: 1024
+  stale_us: 500000
+  top_n: 20
+venues:
+  - name: "bybit-linear"
+    account_id: "acct-shared"
+    venue_type: "BYBIT_LINEAR"
+    symbol_catalog:
+      - "BTCUSDT@BYBIT"
+    simulate_execution: true
+    execution_mode: "Shadow"
+  - name: "binance-spot"
+    account_id: "acct-shared"
+    venue_type: "BINANCE"
+    symbol_catalog:
+      - "BTCUSDT@BINANCE"
+    simulate_execution: true
+    execution_mode: "Shadow"
+strategies:
+  - name: "strat-bybit"
+    strategy_type: Formula
+    symbols:
+      - "BTCUSDT"
+  - name: "strat-binance"
+    strategy_type: Formula
+    symbols:
+      - "BTCUSDT"
+risk:
+  risk_type: "Enhanced"
+  global_position_limit: "5"
+  global_notional_limit: "10000"
+  max_daily_trades: 200
+  max_orders_per_second: 10
+  staleness_threshold_us: 250000
+  max_daily_loss: "250"
+  max_drawdown_pct: 3.5
+portfolios:
+  - name: "crypto-perp"
+    strategies:
+      - "strat-bybit"
+    max_notional: "50000"
+  - name: "spot-arb"
+    strategies:
+      - "strat-binance"
+    max_notional: "50000"
+"#;
+    let system_yaml_path = root.join("system.yaml");
+    fs::write(&system_yaml_path, system_yaml).expect("write system yaml");
+
+    let signing_key = SigningKey::from_bytes(&[0x55; 32]);
+    let trusted_keys_path = root.join("trusted_keys.json");
+    fs::write(
+        &trusted_keys_path,
+        serde_json::to_vec_pretty(&json!({
+            "k1": hex::encode(signing_key.verifying_key().to_bytes())
+        }))
+        .unwrap(),
+    )
+    .expect("write keys");
+
+    let t_1200 = fixed_time();
+    let t_1201 = fixed_time() + chrono::Duration::minutes(1);
+    let t_1202 = fixed_time() + chrono::Duration::minutes(2);
+    let t_1203 = fixed_time() + chrono::Duration::minutes(3);
+
+    // Out-of-order fills for `ord-ooo`: 12:02 appended FIRST (line 1), 12:00 appended SECOND (line 2).
+    // Ledger projection at 12:01 still reports `Accepted` (`open`).
+    let ev_fill_late = sign_runtime_attribution_event(
+        RuntimeAttributionEvent {
+            event_id: "fill-late-1202".to_string(),
+            deployment_id: "dep-bybit".to_string(),
+            asset_revision_id: "rev-1".to_string(),
+            mission_id: None,
+            mode: AttributionMode::Shadow,
+            outcome: AttributionOutcome::Healthy,
+            kind: AttributionKind::Fill,
+            strategy_id: Some("strat-bybit".to_string()),
+            order_id: Some("ord-ooo".to_string()),
+            account_id: Some("acct-shared".to_string()),
+            venue: Some("BYBIT_LINEAR".to_string()),
+            symbol: Some("BTCUSDT".to_string()),
+            metrics: BTreeMap::new(),
+            reason: None,
+            observed_at: t_1202,
+        },
+        "k1",
+        &signing_key,
+    )
+    .expect("sign late fill");
+    let ev_fill_early = sign_runtime_attribution_event(
+        RuntimeAttributionEvent {
+            event_id: "fill-early-1200".to_string(),
+            deployment_id: "dep-bybit".to_string(),
+            asset_revision_id: "rev-1".to_string(),
+            mission_id: None,
+            mode: AttributionMode::Paper,
+            outcome: AttributionOutcome::Healthy,
+            kind: AttributionKind::Fill,
+            strategy_id: Some("strat-bybit".to_string()),
+            order_id: Some("ord-ooo".to_string()),
+            account_id: Some("acct-shared".to_string()),
+            venue: Some("BYBIT_LINEAR".to_string()),
+            symbol: Some("BTCUSDT".to_string()),
+            metrics: BTreeMap::new(),
+            reason: None,
+            observed_at: t_1200,
+        },
+        "k1",
+        &signing_key,
+    )
+    .expect("sign early fill");
+
+    // Feedback snapshots on the same `acct-shared` at 12:03 on two different venues (no strategy_id
+    // so resolution must come strictly from venue-scoped PIT ledger history).
+    let ev_snap_bybit = sign_runtime_attribution_event(
+        RuntimeAttributionEvent {
+            event_id: "snap-bybit".to_string(),
+            deployment_id: "dep-bybit".to_string(),
+            asset_revision_id: "rev-1".to_string(),
+            mission_id: None,
+            mode: AttributionMode::Shadow,
+            outcome: AttributionOutcome::Healthy,
+            kind: AttributionKind::PortfolioSnapshot,
+            strategy_id: Some("unmapped-shared-strat".to_string()),
+            order_id: None,
+            account_id: Some("acct-shared".to_string()),
+            venue: Some("BYBIT_LINEAR".to_string()),
+            symbol: None,
+            metrics: BTreeMap::from([("net_pnl_usd".to_string(), 11.0)]),
+            reason: None,
+            observed_at: t_1203,
+        },
+        "k1",
+        &signing_key,
+    )
+    .expect("sign bybit snap");
+    let ev_snap_binance = sign_runtime_attribution_event(
+        RuntimeAttributionEvent {
+            event_id: "snap-binance".to_string(),
+            deployment_id: "dep-binance".to_string(),
+            asset_revision_id: "rev-1".to_string(),
+            mission_id: None,
+            mode: AttributionMode::Shadow,
+            outcome: AttributionOutcome::Healthy,
+            kind: AttributionKind::PortfolioSnapshot,
+            strategy_id: Some("unmapped-shared-strat".to_string()),
+            order_id: None,
+            account_id: Some("acct-shared".to_string()),
+            venue: Some("BINANCE".to_string()),
+            symbol: None,
+            metrics: BTreeMap::from([("net_pnl_usd".to_string(), 22.0)]),
+            reason: None,
+            observed_at: t_1203,
+        },
+        "k1",
+        &signing_key,
+    )
+    .expect("sign binance snap");
+
+    let feedback_path = root.join("feedback.jsonl");
+    fs::write(
+        &feedback_path,
+        format!(
+            "{}\n{}\n{}\n{}\n",
+            serde_json::to_string(&ev_fill_late).unwrap(),
+            serde_json::to_string(&ev_fill_early).unwrap(),
+            serde_json::to_string(&ev_snap_bybit).unwrap(),
+            serde_json::to_string(&ev_snap_binance).unwrap(),
+        ),
+    )
+    .expect("write feedback");
+
+    let ledger_dir = root.join("ledger");
+    fs::create_dir(&ledger_dir).expect("mkdir ledger");
+    // Bybit projection at 12:01 -> `crypto-perp` (contains `ord-ooo` still `Accepted`).
+    let proj_bybit = AccountLedgerProjectionV1::new(AccountLedgerProjectionParams {
+        projected_at: t_1201,
+        ledger_sequence: 10,
+        strategy_version_id: "src:version:strat-bybit-v1".to_string(),
+        account_id: "acct-shared".to_string(),
+        venue_id: "bybit-linear".to_string(),
+        portfolio_id: "crypto-perp".to_string(),
+        account_mode: AccountModeV1::Shadow,
+        positions: vec![],
+        open_orders: vec![LedgerOpenOrderProjectionV1 {
+            order_id: "ord-ooo".to_string(),
+            client_order_id: "cid-ooo".to_string(),
+            symbol: "BTCUSDT".to_string(),
+            side: LedgerOrderSideV1::Buy,
+            order_type: LedgerOrderTypeV1::Limit,
+            tif: LedgerTimeInForceV1::PostOnly,
+            reduce_only: false,
+            limit_price: Some("95000".to_string()),
+            original_qty: "0.2".to_string(),
+            filled_qty: "0".to_string(),
+            remaining_qty: "0.2".to_string(),
+            state: LedgerOpenOrderStateV1::Accepted,
+        }],
+        reconciliation: LedgerReconciliationProjectionV1 {
+            exchange_reconciled: true,
+            mismatch_count: 0,
+            last_reconciled_at: t_1201,
+        },
+        monday_v2_refs: MondayV2RefsV1 {
+            execution_venue_ref: "src:venue:bybit-linear".to_string(),
+            trading_account_ref: "src:account:bybit-linear:acct-shared".to_string(),
+            strategy_version_ref: "src:version:strat-bybit-v1".to_string(),
+            portfolio_ref: "src:portfolio:crypto-perp".to_string(),
+            latest_snapshot_ref: Some("src:ledger-snap:bybit:10".to_string()),
+            latest_receipt_ref: None,
+        },
+    })
+    .expect("valid bybit projection");
+    // Binance projection at 12:02 (strictly later than bybit!) -> `spot-arb` on same `acct-shared`.
+    let proj_binance = AccountLedgerProjectionV1::new(AccountLedgerProjectionParams {
+        projected_at: t_1202,
+        ledger_sequence: 20,
+        strategy_version_id: "src:version:strat-binance-v1".to_string(),
+        account_id: "acct-shared".to_string(),
+        venue_id: "binance-spot".to_string(),
+        portfolio_id: "spot-arb".to_string(),
+        account_mode: AccountModeV1::Shadow,
+        positions: vec![],
+        open_orders: vec![],
+        reconciliation: LedgerReconciliationProjectionV1 {
+            exchange_reconciled: true,
+            mismatch_count: 0,
+            last_reconciled_at: t_1202,
+        },
+        monday_v2_refs: MondayV2RefsV1 {
+            execution_venue_ref: "src:venue:binance-spot".to_string(),
+            trading_account_ref: "src:account:binance-spot:acct-shared".to_string(),
+            strategy_version_ref: "src:version:strat-binance-v1".to_string(),
+            portfolio_ref: "src:portfolio:spot-arb".to_string(),
+            latest_snapshot_ref: Some("src:ledger-snap:binance:20".to_string()),
+            latest_receipt_ref: None,
+        },
+    })
+    .expect("valid binance projection");
+    fs::write(
+        ledger_dir.join("bybit_10.json"),
+        serde_json::to_vec_pretty(&proj_bybit).unwrap(),
+    )
+    .expect("write bybit proj");
+    fs::write(
+        ledger_dir.join("binance_20.json"),
+        serde_json::to_vec_pretty(&proj_binance).unwrap(),
+    )
+    .expect("write binance proj");
+
+    let out_dir = root.join("out");
+    let cfg = ExportConfig {
+        out_dir: out_dir.clone(),
+        system_config: Some(system_yaml_path),
+        feedback_log: Some(feedback_path),
+        trusted_keys: Some(trusted_keys_path),
+        collector_receipts_dir: None,
+        host_health_dir: None,
+        research_dir: None,
+        execution_rollups_dir: None,
+        ledger_projections_dir: Some(ledger_dir),
+        monday_commit: None,
+        scope: "ooo-venue-test".to_string(),
+        generated_at: t_1203,
+    };
+
+    let summary = export_manifests(&cfg).expect("export succeeds");
+    verify_manifest_bundle(&out_dir).expect("bundle verifies");
+    assert!(summary.index.domains["Trading"].complete);
+    assert!(summary.index.domains["Portfolio"].complete);
+
+    let trading: DomainManifest =
+        serde_json::from_str(&fs::read_to_string(out_dir.join("trading.json")).unwrap()).unwrap();
+    let order = trading.records["Order"]
+        .iter()
+        .find(|o| o["orderId"] == "src:order:bybit-linear:acct-shared:ord-ooo")
+        .expect("out-of-order unified order present");
+    assert_eq!(
+        order["orderStatus"], "partially_filled",
+        "12:02 fill must not be overwritten by 12:01 Accepted projection even when 12:00 fill appeared later in log"
+    );
+    assert_eq!(order["knownAt"], t_1202.to_rfc3339());
+    assert!(
+        order["ledgerRef"].as_str().unwrap().ends_with("#line:1"),
+        "latest ledgerRef must stay on the 12:02 fill (line 1)"
+    );
+    let summary_str = order["summary"].as_str().unwrap();
+    assert!(summary_str.contains("fills=2"), "both fills accumulated");
+    assert!(summary_str.contains("mode=shadow"), "latest mode from 12:02 preserved over earlier 12:00 event");
+    assert!(summary_str.contains("#line:2"), "first_ref points to earliest 12:00 fill (line 2)");
+
+    let portfolio: DomainManifest =
+        serde_json::from_str(&fs::read_to_string(out_dir.join("portfolio.json")).unwrap()).unwrap();
+    let snaps = &portfolio.records["PortfolioSnapshot"];
+    let bybit_snap = snaps
+        .iter()
+        .find(|s| s["snapshotId"] == "src:psnap:snap-bybit")
+        .expect("bybit feedback snap");
+    let binance_snap = snaps
+        .iter()
+        .find(|s| s["snapshotId"] == "src:psnap:snap-binance")
+        .expect("binance feedback snap");
+    assert_eq!(
+        bybit_snap["portfolioRef"], "src:portfolio:crypto-perp",
+        "bybit snapshot resolves to bybit portfolio despite later binance projection on same account_id"
+    );
+    assert_eq!(
+        binance_snap["portfolioRef"], "src:portfolio:spot-arb",
+        "binance snapshot resolves to binance portfolio"
+    );
+}

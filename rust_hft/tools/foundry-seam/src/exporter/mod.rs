@@ -58,21 +58,25 @@ pub(crate) fn canonical_order_id(
     }
 }
 
+type VenueAccountKey = (String, String);
+type PortfolioHistoryEntry = (DateTime<Utc>, u64, String);
+
 /// Cross-source lookup index populated from `SystemConfig` and verified `AccountLedgerProjectionV1`
 /// snapshots so feedback records resolve to real configured venue slugs and PIT portfolio references.
 #[derive(Debug, Default)]
 pub(crate) struct ExportLookupContext {
     venue_slug_by_norm: BTreeMap<String, Option<String>>,
+    venue_slug_by_norm_account: BTreeMap<VenueAccountKey, Option<String>>,
     venue_slug_by_account: BTreeMap<String, Option<String>>,
-    /// Time-ordered PIT history of `(projected_at, ledger_sequence, portfolio_ref)` per `account_id`.
-    portfolio_history_by_account: BTreeMap<String, Vec<(DateTime<Utc>, u64, String)>>,
+    /// Time-ordered PIT history of `(projected_at, ledger_sequence, portfolio_ref)` per `(venue_slug, account_id)`.
+    portfolio_history_by_venue_account: BTreeMap<VenueAccountKey, Vec<PortfolioHistoryEntry>>,
     portfolio_ref_by_strategy: BTreeMap<String, Option<String>>,
     configured_portfolio_names: BTreeSet<String>,
     single_portfolio_ref: Option<String>,
 }
 
 impl ExportLookupContext {
-    fn insert_unique(map: &mut BTreeMap<String, Option<String>>, key: String, val: String) {
+    fn insert_unique<K: Ord>(map: &mut BTreeMap<K, Option<String>>, key: K, val: String) {
         map.entry(key)
             .and_modify(|existing| {
                 if existing.as_deref() != Some(val.as_str()) {
@@ -85,17 +89,21 @@ impl ExportLookupContext {
     pub(crate) fn index_system_config(&mut self, config: &SystemConfig) {
         for venue in &config.venues {
             let slug = sanitize_key_fragment(&venue.name.to_ascii_lowercase());
-            Self::insert_unique(
-                &mut self.venue_slug_by_norm,
-                normalize_venue_token(&venue.name),
-                slug.clone(),
-            );
-            Self::insert_unique(
-                &mut self.venue_slug_by_norm,
-                normalize_venue_token(venue.venue_type.as_str()),
-                slug.clone(),
-            );
+            let name_norm = normalize_venue_token(&venue.name);
+            let type_norm = normalize_venue_token(venue.venue_type.as_str());
+            Self::insert_unique(&mut self.venue_slug_by_norm, name_norm.clone(), slug.clone());
+            Self::insert_unique(&mut self.venue_slug_by_norm, type_norm.clone(), slug.clone());
             if let Some(ref account_id) = venue.account_id {
+                Self::insert_unique(
+                    &mut self.venue_slug_by_norm_account,
+                    (name_norm, account_id.clone()),
+                    slug.clone(),
+                );
+                Self::insert_unique(
+                    &mut self.venue_slug_by_norm_account,
+                    (type_norm, account_id.clone()),
+                    slug.clone(),
+                );
                 Self::insert_unique(
                     &mut self.venue_slug_by_account,
                     account_id.clone(),
@@ -132,15 +140,20 @@ impl ExportLookupContext {
         ledger_sequence: u64,
         portfolio_ref: &str,
     ) {
-        let history = self
-            .portfolio_history_by_account
-            .entry(account_id.to_string())
-            .or_default();
-        history.push((projected_at, ledger_sequence, portfolio_ref.to_string()));
-        history.sort_by_key(|(ts, seq, _)| (*ts, *seq));
         let slug = self
             .resolve_venue_slug(Some(venue_id), Some(account_id))
             .unwrap_or_else(|| sanitize_key_fragment(&venue_id.to_ascii_lowercase()));
+        let history = self
+            .portfolio_history_by_venue_account
+            .entry((slug.clone(), account_id.to_string()))
+            .or_default();
+        history.push((projected_at, ledger_sequence, portfolio_ref.to_string()));
+        history.sort_by_key(|(ts, seq, _)| (*ts, *seq));
+        Self::insert_unique(
+            &mut self.venue_slug_by_norm_account,
+            (normalize_venue_token(venue_id), account_id.to_string()),
+            slug.clone(),
+        );
         Self::insert_unique(
             &mut self.venue_slug_by_account,
             account_id.to_string(),
@@ -153,27 +166,37 @@ impl ExportLookupContext {
         raw_venue: Option<&str>,
         account_id: Option<&str>,
     ) -> Option<String> {
-        if let Some(raw) = raw_venue {
+        if let Some(raw) = raw_venue.map(str::trim).filter(|s| !s.is_empty()) {
             let norm = normalize_venue_token(raw);
+            if let Some(acct) = account_id {
+                if let Some(Some(mapped)) = self
+                    .venue_slug_by_norm_account
+                    .get(&(norm.clone(), acct.to_string()))
+                {
+                    return Some(mapped.clone());
+                }
+            }
             if let Some(Some(mapped)) = self.venue_slug_by_norm.get(&norm) {
                 return Some(mapped.clone());
             }
+            return Some(sanitize_key_fragment(&raw.to_ascii_lowercase()));
         }
         if let Some(acct) = account_id {
             if let Some(Some(mapped)) = self.venue_slug_by_account.get(acct) {
                 return Some(mapped.clone());
             }
         }
-        raw_venue.map(|v| sanitize_key_fragment(&v.to_ascii_lowercase()))
+        None
     }
 
     /// Resolves `portfolioRef` point-in-time at `observed_at`:
     /// 1. Explicit `mission_id` when it names a known configured or projected portfolio.
-    /// 2. Most recent ledger projection for `account_id` at or before `observed_at` (PIT).
+    /// 2. Most recent ledger projection for `(venue_slug, account_id)` at or before `observed_at` (PIT).
     /// 3. Configured `strategy_id -> portfolio` mapping from `SystemConfig`.
     /// 4. Single configured portfolio fallback when unambiguous.
     pub(crate) fn resolve_portfolio_ref(
         &self,
+        venue: Option<&str>,
         account_id: Option<&str>,
         strategy_id: Option<&str>,
         mission_id: Option<&str>,
@@ -185,11 +208,14 @@ impl ExportLookupContext {
             } else {
                 format!("src:portfolio:{}", sanitize_key_fragment(mission))
             };
-            let known_in_history = self.portfolio_history_by_account.values().any(|entries| {
-                entries
-                    .iter()
-                    .any(|(_, _, pf)| pf == mission || pf == &candidate_ref)
-            });
+            let known_in_history = self
+                .portfolio_history_by_venue_account
+                .values()
+                .any(|entries| {
+                    entries
+                        .iter()
+                        .any(|(_, _, pf)| pf == mission || pf == &candidate_ref)
+                });
             if self.configured_portfolio_names.contains(mission)
                 || self.configured_portfolio_names.contains(&candidate_ref)
                 || known_in_history
@@ -198,13 +224,35 @@ impl ExportLookupContext {
             }
         }
         if let Some(acct) = account_id {
-            if let Some(history) = self.portfolio_history_by_account.get(acct) {
-                if let Some((_, _, pf_ref)) = history
-                    .iter()
-                    .rev()
-                    .find(|(ts, _, _)| *ts <= observed_at)
+            if let Some(venue_slug) = self.resolve_venue_slug(venue, Some(acct)) {
+                if let Some(history) = self
+                    .portfolio_history_by_venue_account
+                    .get(&(venue_slug, acct.to_string()))
                 {
-                    return Some(pf_ref.clone());
+                    if let Some((_, _, pf_ref)) = history
+                        .iter()
+                        .rev()
+                        .find(|(ts, _, _)| *ts <= observed_at)
+                    {
+                        return Some(pf_ref.clone());
+                    }
+                }
+            } else {
+                let mut candidates = self
+                    .portfolio_history_by_venue_account
+                    .iter()
+                    .filter(|((_, a), _)| a == acct)
+                    .filter_map(|(_, history)| {
+                        history
+                            .iter()
+                            .rev()
+                            .find(|(ts, _, _)| *ts <= observed_at)
+                            .map(|(_, _, pf_ref)| pf_ref.as_str())
+                    });
+                if let Some(first) = candidates.next() {
+                    if candidates.all(|pf| pf == first) {
+                        return Some(first.to_string());
+                    }
                 }
             }
         }

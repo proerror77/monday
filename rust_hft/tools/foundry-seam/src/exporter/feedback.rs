@@ -6,6 +6,7 @@ use super::{
 };
 use crate::seam_schema::{sanitize_key_fragment, DomainManifest, DomainName};
 use crate::SeamError;
+use chrono::{DateTime, Utc};
 use hft_fs_safety::{read_bound_regular, sha256_bytes};
 use hft_governance_contracts::attribution::{
     verify_runtime_attribution_event, AttributionKind, AttributionMode, AttributionOutcome,
@@ -21,7 +22,9 @@ use std::path::Path;
 struct AggregatedOrder {
     order_id: String,
     external_order_id: String,
+    first_observed_at: DateTime<Utc>,
     first_ledger_ref: String,
+    latest_observed_at: DateTime<Utc>,
     latest_ledger_ref: String,
     latest_observed_iso: String,
     account_ref: Option<String>,
@@ -286,28 +289,45 @@ fn upsert_order_aggregate(
         .unwrap_or("unknown")
         .to_string();
 
-    let entry = orders
-        .entry(order_id.clone())
-        .or_insert_with(|| AggregatedOrder {
+    let mut is_new = false;
+    let entry = orders.entry(order_id.clone()).or_insert_with(|| {
+        is_new = true;
+        AggregatedOrder {
             order_id: order_id.clone(),
             external_order_id: ext_order_id,
+            first_observed_at: event.observed_at,
             first_ledger_ref: ledger_ref.to_string(),
+            latest_observed_at: event.observed_at,
             latest_ledger_ref: ledger_ref.to_string(),
             latest_observed_iso: observed_iso.to_string(),
             account_ref: account_ref.clone(),
             instrument_ref: instrument_ref.clone(),
             mode: mode_str,
-            symbol,
+            symbol: symbol.clone(),
             fill_count: 0,
             confirmed_zero_remaining: false,
             saw_cancel: false,
             saw_reject: false,
             last_outcome: outcome_str,
-        });
+        }
+    });
 
-    entry.latest_ledger_ref = ledger_ref.to_string();
-    entry.latest_observed_iso = observed_iso.to_string();
-    entry.last_outcome = outcome_str;
+    if !is_new {
+        if event.observed_at < entry.first_observed_at {
+            entry.first_observed_at = event.observed_at;
+            entry.first_ledger_ref = ledger_ref.to_string();
+        }
+        if event.observed_at >= entry.latest_observed_at {
+            entry.latest_observed_at = event.observed_at;
+            entry.latest_ledger_ref = ledger_ref.to_string();
+            entry.latest_observed_iso = observed_iso.to_string();
+            entry.last_outcome = outcome_str;
+            entry.mode = mode_str;
+            if event.symbol.is_some() {
+                entry.symbol = symbol;
+            }
+        }
+    }
     if entry.account_ref.is_none() {
         entry.account_ref = account_ref;
     }
@@ -463,6 +483,7 @@ fn emit_feedback_event_records(
                 "no"
             };
             let portfolio_ref = lookup.resolve_portfolio_ref(
+                event.venue.as_deref(),
                 event.account_id.as_deref(),
                 event.strategy_id.as_deref(),
                 event.mission_id.as_deref(),
