@@ -379,11 +379,20 @@ pub async fn execute_intent(
         verify_intent_before_execution(&fresh, operation_time(false, opts.now))?;
     }
 
+    let model_digest = bundle
+        .strategy_version
+        .model_digest
+        .as_deref()
+        .unwrap_or("");
     let vars = CommandVars {
         deployment_id: &dep.deployment_id,
         revision: &dep.revision,
         config_digest: &dep.config_digest,
         code_digest: &bundle.strategy_version.code_digest,
+        model_digest,
+        strategy_version_ref: &dep.strategy_version_ref,
+        target_portfolio_ref: &dep.target_portfolio_ref,
+        trading_account_ref: dep.trading_account_ref.as_deref().unwrap_or(""),
         external_deployment_id: &external_id,
         target_runtime: &dep.target_runtime_deployment_ref,
         idempotency_key: &idempotency_key,
@@ -660,6 +669,10 @@ struct CommandVars<'a> {
     revision: &'a str,
     config_digest: &'a str,
     code_digest: &'a str,
+    model_digest: &'a str,
+    strategy_version_ref: &'a str,
+    target_portfolio_ref: &'a str,
+    trading_account_ref: &'a str,
     external_deployment_id: &'a str,
     target_runtime: &'a str,
     idempotency_key: &'a str,
@@ -671,24 +684,31 @@ struct CommandOutcome {
     stderr: String,
 }
 
-fn run_allowlisted_command(
-    tpl: &CommandTemplate,
-    vars: &CommandVars<'_>,
-) -> Result<CommandOutcome, SeamError> {
-    validate_command_template("runtime", tpl)?;
-    let resolved_args: Vec<String> = tpl
-        .args
+fn resolve_template_args(tpl: &CommandTemplate, vars: &CommandVars<'_>) -> Vec<String> {
+    tpl.args
         .iter()
         .map(|arg| {
             arg.replace("{deployment_id}", vars.deployment_id)
                 .replace("{revision}", vars.revision)
                 .replace("{config_digest}", vars.config_digest)
                 .replace("{code_digest}", vars.code_digest)
+                .replace("{model_digest}", vars.model_digest)
+                .replace("{strategy_version_ref}", vars.strategy_version_ref)
+                .replace("{target_portfolio_ref}", vars.target_portfolio_ref)
+                .replace("{trading_account_ref}", vars.trading_account_ref)
                 .replace("{external_deployment_id}", vars.external_deployment_id)
                 .replace("{target_runtime}", vars.target_runtime)
                 .replace("{idempotency_key}", vars.idempotency_key)
         })
-        .collect();
+        .collect()
+}
+
+fn run_allowlisted_command(
+    tpl: &CommandTemplate,
+    vars: &CommandVars<'_>,
+) -> Result<CommandOutcome, SeamError> {
+    validate_command_template("runtime", tpl)?;
+    let resolved_args = resolve_template_args(tpl, vars);
 
     let output = Command::new(&tpl.program)
         .args(&resolved_args)
@@ -762,5 +782,55 @@ mod tests {
             Err(SeamError::SingleWriterViolation(_))
         ));
         drop(next);
+    }
+
+    #[test]
+    fn template_substitution_resolves_all_activation_identity_vars() {
+        let tpl = CommandTemplate {
+            program: "/usr/local/bin/monday-activate".to_string(),
+            args: vec![
+                "--dep={deployment_id}".to_string(),
+                "--rev={revision}".to_string(),
+                "--cfg={config_digest}".to_string(),
+                "--code={code_digest}".to_string(),
+                "--model={model_digest}".to_string(),
+                "--ver={strategy_version_ref}".to_string(),
+                "--pf={target_portfolio_ref}".to_string(),
+                "--acct={trading_account_ref}".to_string(),
+                "--ext={external_deployment_id}".to_string(),
+                "--rt={target_runtime}".to_string(),
+                "--idem={idempotency_key}".to_string(),
+            ],
+        };
+        let vars = CommandVars {
+            deployment_id: "dep-1",
+            revision: "3",
+            config_digest: "aaa",
+            code_digest: "bbb",
+            model_digest: "ccc",
+            strategy_version_ref: "ver-1",
+            target_portfolio_ref: "pf-1",
+            trading_account_ref: "acct-1",
+            external_deployment_id: "ext-1",
+            target_runtime: "rt-1",
+            idempotency_key: "idem-1",
+        };
+        let args = resolve_template_args(&tpl, &vars);
+        assert_eq!(
+            args,
+            vec![
+                "--dep=dep-1",
+                "--rev=3",
+                "--cfg=aaa",
+                "--code=bbb",
+                "--model=ccc",
+                "--ver=ver-1",
+                "--pf=pf-1",
+                "--acct=acct-1",
+                "--ext=ext-1",
+                "--rt=rt-1",
+                "--idem=idem-1",
+            ]
+        );
     }
 }

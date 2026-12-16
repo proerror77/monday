@@ -23,6 +23,12 @@ pub struct SystemConfig {
     pub strategy_accounts: HashMap<String, String>,
     #[serde(default)]
     pub portfolios: Vec<PortfolioSpec>,
+    #[serde(default)]
+    pub quotes_only: bool,
+    #[serde(default)]
+    pub router: Option<YamlValue>,
+    #[serde(default)]
+    pub infra: Option<YamlValue>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -94,6 +100,8 @@ pub struct PortfolioSpec {
     #[serde(default)]
     pub strategies: Vec<String>,
     #[serde(default)]
+    pub currency: Option<String>,
+    #[serde(default)]
     pub max_notional: Option<Decimal>,
     #[serde(default)]
     pub max_position: Option<Decimal>,
@@ -116,6 +124,18 @@ pub enum StrategyParams {
         ast: hft_factor_dsl::FactorAst,
         max_order_notional: Decimal,
         signal_threshold: f64,
+    },
+    FrozenModel {
+        #[serde(flatten)]
+        fields: HashMap<String, YamlValue>,
+    },
+    ProbabilityReversal {
+        #[serde(flatten)]
+        fields: HashMap<String, YamlValue>,
+    },
+    GbdtWick {
+        #[serde(flatten)]
+        fields: HashMap<String, YamlValue>,
     },
 }
 
@@ -375,7 +395,9 @@ where
         where
             E: de::Error,
         {
-            VenueId::from_str(value).ok_or_else(|| E::custom(format!("未知的 venue_id: {}", value)))
+            VenueId::from_str(value)
+                .or_else(|| VenueId::from_str(&camel_to_snake_upper(value)))
+                .ok_or_else(|| E::custom(format!("未知的 venue_id: {}", value)))
         }
 
         fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
@@ -387,6 +409,17 @@ where
     }
 
     deserializer.deserialize_any(VenueIdVisitor)
+}
+
+fn camel_to_snake_upper(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 4);
+    for (idx, ch) in value.chars().enumerate() {
+        if idx > 0 && ch.is_ascii_uppercase() && !out.ends_with('_') {
+            out.push('_');
+        }
+        out.push(ch.to_ascii_uppercase());
+    }
+    out
 }
 
 fn venue_id_serialize<S>(venue: &VenueId, serializer: S) -> Result<S::Ok, S::Error>

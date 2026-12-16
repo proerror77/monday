@@ -3,9 +3,11 @@
 
 mod directories;
 mod feedback;
+mod ledger_projection;
 
 use self::directories::{ingest_collector_receipts_dir, ingest_host_health_dir, ingest_research_dir};
 use self::feedback::ingest_feedback_log;
+use self::ledger_projection::ingest_ledger_projections_dir;
 use crate::redact::{assert_no_secrets, redact_text};
 use crate::seam_schema::{
     sanitize_key_fragment, DomainIndexEntry, DomainManifest, DomainName, ManifestIndex,
@@ -37,6 +39,7 @@ pub struct ExportConfig {
     pub host_health_dir: Option<PathBuf>,
     pub research_dir: Option<PathBuf>,
     pub execution_rollups_dir: Option<PathBuf>,
+    pub ledger_projections_dir: Option<PathBuf>,
     pub monday_commit: Option<String>,
     pub scope: String,
     pub generated_at: DateTime<Utc>,
@@ -83,6 +86,10 @@ pub fn export_manifests(cfg: &ExportConfig) -> Result<ExportSummary, SeamError> 
 
     if let Some(dir) = cfg.execution_rollups_dir.as_deref() {
         ingest_execution_rollups_dir(dir, &mut domains);
+    }
+
+    if let Some(dir) = cfg.ledger_projections_dir.as_deref() {
+        ingest_ledger_projections_dir(dir, &mut domains);
     }
 
     ensure_real_directory(&cfg.out_dir)?;
@@ -254,6 +261,12 @@ fn emit_system_config_records(
     let portfolio_kind = if all_simulated { "simulated" } else { "live" };
     for portfolio in &config.portfolios {
         let portfolio_id = format!("src:portfolio:{}", sanitize_key_fragment(&portfolio.name));
+        let currency = portfolio
+            .currency
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .unwrap_or("USD");
         if let Some(pf) = domains.get_mut(&DomainName::Portfolio) {
             pf.push_record(
                 DomainName::Portfolio,
@@ -262,7 +275,7 @@ fn emit_system_config_records(
                     "portfolioId": portfolio_id,
                     "title": format!("Portfolio {}", portfolio.name),
                     "kind": portfolio_kind,
-                    "currency": "USD",
+                    "currency": currency,
                     "status": "active",
                 }),
             )?;
@@ -277,7 +290,7 @@ fn emit_system_config_records(
                             "portfolioRef": portfolio_id,
                             "kind": "desired",
                             "amount": max_notional,
-                            "currency": "USD",
+                            "currency": currency,
                         }),
                     )?;
                 }
@@ -456,6 +469,71 @@ fn emit_risk_config_records(
                     "unit": unit,
                 }),
             )?;
+        }
+    }
+
+    if let Some(max_conc) = risk.max_concurrent_positions {
+        risk_domain.push_record(
+            DomainName::Risk,
+            "RiskLimit",
+            json!({
+                "limitId": format!("src:risk-limit:{short_sha}:max_concurrent_positions"),
+                "title": "Global max_concurrent_positions",
+                "policyRef": policy_id,
+                "scope": scope,
+                "measure": "max_concurrent_positions",
+                "threshold": max_conc as f64,
+                "unit": "positions",
+            }),
+        )?;
+    }
+    if let Some(max_pending) = risk.max_pending_order_notional.and_then(|d| d.to_f64()).filter(|v| v.is_finite()) {
+        risk_domain.push_record(
+            DomainName::Risk,
+            "RiskLimit",
+            json!({
+                "limitId": format!("src:risk-limit:{short_sha}:max_pending_order_notional"),
+                "title": "Global max_pending_order_notional",
+                "policyRef": policy_id,
+                "scope": scope,
+                "measure": "max_pending_order_notional",
+                "threshold": max_pending,
+                "unit": "USD",
+            }),
+        )?;
+    }
+    if let Some(ref enhanced) = risk.enhanced {
+        if enhanced.circuit_breaker_enabled {
+            if let Some(cb_loss) = enhanced.cb_daily_loss_threshold.to_f64().filter(|v| v.is_finite() && *v > 0.0) {
+                risk_domain.push_record(
+                    DomainName::Risk,
+                    "RiskLimit",
+                    json!({
+                        "limitId": format!("src:risk-limit:{short_sha}:cb_daily_loss_threshold"),
+                        "title": "Circuit breaker daily loss threshold",
+                        "policyRef": policy_id,
+                        "scope": scope,
+                        "measure": "cb_daily_loss_threshold",
+                        "threshold": cb_loss,
+                        "unit": "USD",
+                    }),
+                )?;
+            }
+            if enhanced.cb_drawdown_threshold.is_finite() && enhanced.cb_drawdown_threshold > 0.0 {
+                risk_domain.push_record(
+                    DomainName::Risk,
+                    "RiskLimit",
+                    json!({
+                        "limitId": format!("src:risk-limit:{short_sha}:cb_drawdown_threshold"),
+                        "title": "Circuit breaker drawdown threshold",
+                        "policyRef": policy_id,
+                        "scope": scope,
+                        "measure": "cb_drawdown_threshold",
+                        "threshold": enhanced.cb_drawdown_threshold,
+                        "unit": "pct",
+                    }),
+                )?;
+            }
         }
     }
 

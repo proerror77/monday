@@ -238,6 +238,7 @@ fn exports_valid_atomic_bundle_with_verified_sha256_index_and_signed_feedback() 
         host_health_dir: Some(health_dir),
         research_dir: Some(research_dir),
         execution_rollups_dir: None,
+        ledger_projections_dir: None,
         monday_commit: Some("99dc60ed0e580317312250b44dbdb939067a501d".to_string()),
         scope: "tokyo-prod".to_string(),
         generated_at: fixed_time(),
@@ -364,6 +365,7 @@ fn corrupt_inputs_and_bad_signatures_mark_domains_incomplete_fail_closed() {
         host_health_dir: None,
         research_dir: Some(research_dir),
         execution_rollups_dir: None,
+        ledger_projections_dir: None,
         monday_commit: None,
         scope: "test".to_string(),
         generated_at: fixed_time(),
@@ -456,6 +458,7 @@ fn verify_manifest_bundle_rejects_tampered_digest_and_symlinks() {
         host_health_dir: None,
         research_dir: None,
         execution_rollups_dir: None,
+        ledger_projections_dir: None,
         monday_commit: None,
         scope: "verify-test".to_string(),
         generated_at: fixed_time(),
@@ -477,4 +480,245 @@ fn verify_manifest_bundle_rejects_tampered_digest_and_symlinks() {
     fs::remove_file(&trading_path).expect("rm");
     std::os::unix::fs::symlink(&target, &trading_path).expect("symlink");
     assert!(verify_manifest_bundle(&out_dir).is_err());
+}
+
+#[test]
+fn multi_fill_order_aggregates_cleanly_and_ledger_projection_exports_positions() {
+    use hft_governance_contracts::account_ledger_projection::{
+        AccountLedgerProjectionParams, AccountLedgerProjectionV1, AccountModeV1,
+        LedgerOpenOrderProjectionV1, LedgerOpenOrderStateV1, LedgerOrderSideV1, LedgerOrderTypeV1,
+        LedgerPositionProjectionV1, LedgerReconciliationProjectionV1, LedgerTimeInForceV1,
+        MondayV2RefsV1,
+    };
+
+    let temp = TempDir::new().expect("tempdir");
+    let root = temp.path();
+
+    // 1. Modern system.yaml exercising GbdtWick, BinancePrediction, BybitLinear, quotes_only & portfolio currency.
+    let system_yaml_path = root.join("system-modern.yaml");
+    fs::write(
+        &system_yaml_path,
+        r#"
+schema_version: "3.0"
+quotes_only: false
+engine:
+  queue_capacity: 1024
+  stale_us: 1000000
+  top_n: 5
+venues:
+  - name: bybit-linear
+    account_id: acct-bybit-1
+    venue_type: BybitLinear
+    simulate_execution: true
+    symbol_catalog:
+      - "BTCUSDT@BYBIT_LINEAR"
+  - name: binance-prediction
+    account_id: acct-pred-1
+    venue_type: BinancePrediction
+    simulate_execution: true
+strategies:
+  - name: strategy-b-v2
+    strategy_type: GbdtWick
+    symbols:
+      - "BTCUSDT"
+    params:
+      kind: gbdt_wick
+      model_path: "/models/gbdt.json"
+portfolios:
+  - name: crypto-perp
+    currency: USDT
+    max_notional: 25000
+risk:
+  risk_type: Enhanced
+  global_position_limit: 5
+  global_notional_limit: 50000
+  max_daily_trades: 200
+  max_orders_per_second: 10
+  staleness_threshold_us: 500000
+  max_concurrent_positions: 4
+  max_pending_order_notional: 10000
+  enhanced:
+    circuit_breaker_enabled: true
+    cb_daily_loss_threshold: 2500
+    cb_drawdown_threshold: 15.0
+"#,
+    )
+    .expect("write modern yaml");
+
+    // 2. Signed feedback.jsonl with 2 partial fills + 1 cancel on the SAME external order_id.
+    let signing_key = SigningKey::from_bytes(&[9u8; 32]);
+    let verifying_hex = hex::encode(signing_key.verifying_key().to_bytes());
+    let trusted_keys_path = root.join("keys.json");
+    fs::write(&trusted_keys_path, json!({ "k1": verifying_hex }).to_string()).expect("write keys");
+
+    let mk_order_ev = |event_id: &str, kind: AttributionKind| {
+        sign_runtime_attribution_event(
+            RuntimeAttributionEvent {
+                event_id: event_id.to_string(),
+                deployment_id: "dep-strat-b".to_string(),
+                asset_revision_id: "rev-3".to_string(),
+                mission_id: Some("crypto-perp".to_string()),
+                mode: AttributionMode::Shadow,
+                outcome: AttributionOutcome::Healthy,
+                kind,
+                strategy_id: Some("strategy-b-v2".to_string()),
+                order_id: Some("ord-multi-99".to_string()),
+                account_id: Some("acct-bybit-1".to_string()),
+                venue: Some("BYBIT_LINEAR".to_string()),
+                symbol: Some("BTCUSDT".to_string()),
+                metrics: BTreeMap::new(),
+                reason: None,
+                observed_at: fixed_time(),
+            },
+            "k1",
+            &signing_key,
+        )
+        .expect("sign")
+    };
+    let ev_fill_1 = mk_order_ev("fill-1", AttributionKind::Fill);
+    let ev_fill_2 = mk_order_ev("fill-2", AttributionKind::Fill);
+    let ev_cancel = mk_order_ev("cancel-1", AttributionKind::Cancel);
+    let ev_snap = sign_runtime_attribution_event(
+        RuntimeAttributionEvent {
+            event_id: "snap-1".to_string(),
+            deployment_id: "dep-strat-b".to_string(),
+            asset_revision_id: "rev-3".to_string(),
+            mission_id: Some("crypto-perp".to_string()),
+            mode: AttributionMode::Shadow,
+            outcome: AttributionOutcome::Healthy,
+            kind: AttributionKind::PortfolioSnapshot,
+            strategy_id: Some("strategy-b-v2".to_string()),
+            order_id: None,
+            account_id: Some("acct-bybit-1".to_string()),
+            venue: Some("BYBIT_LINEAR".to_string()),
+            symbol: None,
+            metrics: BTreeMap::from([("net_pnl_usd".to_string(), 42.5)]),
+            reason: None,
+            observed_at: fixed_time(),
+        },
+        "k1",
+        &signing_key,
+    )
+    .expect("sign snap");
+
+    let feedback_path = root.join("feedback.jsonl");
+    fs::write(
+        &feedback_path,
+        format!(
+            "{}\n{}\n{}\n{}\n",
+            serde_json::to_string(&ev_fill_1).unwrap(),
+            serde_json::to_string(&ev_fill_2).unwrap(),
+            serde_json::to_string(&ev_cancel).unwrap(),
+            serde_json::to_string(&ev_snap).unwrap(),
+        ),
+    )
+    .expect("write feedback");
+
+    // 3. Validated AccountLedgerProjectionV1 directory exporting Position + PortfolioSnapshot + Open Order.
+    let ledger_dir = root.join("ledger");
+    fs::create_dir(&ledger_dir).expect("mkdir ledger");
+    let projection = AccountLedgerProjectionV1::new(AccountLedgerProjectionParams {
+        projected_at: fixed_time(),
+        ledger_sequence: 42,
+        strategy_version_id: "src:version:strat-b-v2".to_string(),
+        account_id: "acct-bybit-1".to_string(),
+        venue_id: "bybit-linear".to_string(),
+        portfolio_id: "crypto-perp".to_string(),
+        account_mode: AccountModeV1::Shadow,
+        positions: vec![LedgerPositionProjectionV1 {
+            symbol: "BTCUSDT".to_string(),
+            venue_symbol: "BTCUSDT".to_string(),
+            exact_decimal_qty: "0.25".to_string(),
+            vwap_price: "95000.5".to_string(),
+            realized_pnl_usd: "120.25".to_string(),
+            unrealized_pnl_usd: "-15.5".to_string(),
+            updated_at: fixed_time(),
+        }],
+        open_orders: vec![LedgerOpenOrderProjectionV1 {
+            order_id: "open-ord-7".to_string(),
+            client_order_id: "cid-7".to_string(),
+            symbol: "BTCUSDT".to_string(),
+            side: LedgerOrderSideV1::Buy,
+            order_type: LedgerOrderTypeV1::Limit,
+            tif: LedgerTimeInForceV1::PostOnly,
+            reduce_only: false,
+            limit_price: Some("94500".to_string()),
+            original_qty: "0.1".to_string(),
+            filled_qty: "0.02".to_string(),
+            remaining_qty: "0.08".to_string(),
+            state: LedgerOpenOrderStateV1::PartiallyFilled,
+        }],
+        reconciliation: LedgerReconciliationProjectionV1 {
+            exchange_reconciled: true,
+            mismatch_count: 0,
+            last_reconciled_at: fixed_time(),
+        },
+        monday_v2_refs: MondayV2RefsV1 {
+            execution_venue_ref: "src:venue:bybit-linear".to_string(),
+            trading_account_ref: "src:account:bybit-linear:acct-bybit-1".to_string(),
+            strategy_version_ref: "src:version:strat-b-v2".to_string(),
+            portfolio_ref: "src:portfolio:crypto-perp".to_string(),
+            latest_snapshot_ref: Some("src:ledger-snap:crypto-perp:42".to_string()),
+            latest_receipt_ref: None,
+        },
+    })
+    .expect("valid projection");
+    fs::write(
+        ledger_dir.join("seq42.json"),
+        serde_json::to_vec_pretty(&projection).unwrap(),
+    )
+    .expect("write projection");
+
+    let out_dir = root.join("out");
+    let cfg = ExportConfig {
+        out_dir: out_dir.clone(),
+        system_config: Some(system_yaml_path),
+        feedback_log: Some(feedback_path),
+        trusted_keys: Some(trusted_keys_path),
+        collector_receipts_dir: None,
+        host_health_dir: None,
+        research_dir: None,
+        execution_rollups_dir: None,
+        ledger_projections_dir: Some(ledger_dir),
+        monday_commit: None,
+        scope: "phase0-test".to_string(),
+        generated_at: fixed_time(),
+    };
+
+    let summary = export_manifests(&cfg).expect("export succeeds");
+    verify_manifest_bundle(&out_dir).expect("bundle verifies");
+    assert!(summary.index.domains["Trading"].complete, "Trading must stay complete on multi-fill orders");
+    assert!(summary.index.domains["Portfolio"].complete, "Portfolio must stay complete");
+    assert!(summary.index.domains["Risk"].complete, "Risk must stay complete");
+
+    let trading: DomainManifest =
+        serde_json::from_str(&fs::read_to_string(out_dir.join("trading.json")).unwrap()).unwrap();
+    let orders = trading.records.get("Order").expect("Orders");
+    let fills = trading.records.get("Fill").expect("Fills");
+    assert_eq!(fills.len(), 2, "both fills preserved");
+    let multi_order = orders
+        .iter()
+        .find(|o| o["orderId"] == "src:order:ord-multi-99")
+        .expect("aggregated multi-fill order present");
+    assert_eq!(multi_order["orderStatus"], "cancelled");
+    assert!(multi_order["summary"].as_str().unwrap().contains("fills=2"));
+    assert!(
+        orders.iter().any(|o| o["orderId"] == "src:open-order:open-ord-7" && o["orderStatus"] == "partially_filled"),
+        "open order from ledger projection exported"
+    );
+
+    let portfolio: DomainManifest =
+        serde_json::from_str(&fs::read_to_string(out_dir.join("portfolio.json")).unwrap()).unwrap();
+    let positions = portfolio.records.get("Position").expect("Positions exported");
+    assert_eq!(positions.len(), 1);
+    assert_eq!(positions[0]["reconciliationStatus"], "reconciled");
+    assert_eq!(portfolio.records["Portfolio"][0]["currency"], "USDT");
+    let snaps = portfolio.records.get("PortfolioSnapshot").expect("Snapshots");
+    assert!(snaps.iter().all(|s| s["portfolioRef"] == "src:portfolio:crypto-perp"));
+
+    let risk: DomainManifest =
+        serde_json::from_str(&fs::read_to_string(out_dir.join("risk.json")).unwrap()).unwrap();
+    let limits = risk.records.get("RiskLimit").expect("RiskLimits");
+    assert!(limits.iter().any(|l| l["measure"] == "max_concurrent_positions"));
+    assert!(limits.iter().any(|l| l["measure"] == "cb_drawdown_threshold"));
 }

@@ -108,6 +108,7 @@ impl FoundryHttpClient {
             json!({
                 "function": function,
                 "input": input,
+                "organization": self.config.organization,
                 "ontology": self.config.ontology,
             }),
         )

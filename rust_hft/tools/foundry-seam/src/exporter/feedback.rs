@@ -9,9 +9,71 @@ use hft_governance_contracts::attribution::{
     RuntimeAttributionEvent, SignedRuntimeAttributionEvent,
 };
 use hft_governance_contracts::runtime_bundle::canonical_hash;
-use serde_json::json;
+use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::path::Path;
+
+/// Aggregated order state across multiple fills / cancel / reject events sharing one `orderId`.
+/// Prevents duplicate-PK content-hash collisions when a single order receives multiple fills.
+struct AggregatedOrder {
+    order_id: String,
+    external_order_id: String,
+    first_ledger_ref: String,
+    latest_ledger_ref: String,
+    latest_observed_iso: String,
+    account_ref: Option<String>,
+    instrument_ref: Option<String>,
+    mode: &'static str,
+    symbol: String,
+    fill_count: usize,
+    saw_cancel: bool,
+    saw_reject: bool,
+    last_outcome: &'static str,
+}
+
+impl AggregatedOrder {
+    fn derived_status(&self) -> &'static str {
+        if self.saw_reject && self.fill_count == 0 {
+            "rejected"
+        } else if self.saw_cancel {
+            "cancelled"
+        } else if self.fill_count > 0 {
+            "filled"
+        } else {
+            "open"
+        }
+    }
+
+    fn to_record(&self) -> Value {
+        let mut obj = Map::new();
+        obj.insert("orderId".into(), json!(self.order_id));
+        obj.insert(
+            "title".into(),
+            json!(format!("Order summary {}", self.external_order_id)),
+        );
+        obj.insert("externalOrderId".into(), json!(self.external_order_id));
+        obj.insert("orderStatus".into(), json!(self.derived_status()));
+        obj.insert("knownAt".into(), json!(self.latest_observed_iso));
+        obj.insert("ledgerRef".into(), json!(self.latest_ledger_ref));
+        if let Some(ref account_ref) = self.account_ref {
+            obj.insert("accountRef".into(), json!(account_ref));
+        }
+        if let Some(ref instrument_ref) = self.instrument_ref {
+            obj.insert("instrumentRef".into(), json!(instrument_ref));
+        }
+        let summary = format!(
+            "status={} fills={} mode={} outcome={} symbol={} first_ref={}",
+            self.derived_status(),
+            self.fill_count,
+            self.mode,
+            self.last_outcome,
+            self.symbol,
+            self.first_ledger_ref
+        );
+        obj.insert("summary".into(), json!(summary));
+        Value::Object(obj)
+    }
+}
 
 pub(crate) fn ingest_feedback_log(
     log_path: &Path,
@@ -123,10 +185,16 @@ pub(crate) fn ingest_feedback_log(
         }
     }
 
+    let mut aggregated_orders: BTreeMap<String, AggregatedOrder> = BTreeMap::new();
     for (line_no, content_hash, event) in verified_events {
-        if let Err(error) =
-            emit_feedback_event_records(line_no, &log_ref_prefix, &content_hash, &event, domains)
-        {
+        if let Err(error) = emit_feedback_event_records(
+            line_no,
+            &log_ref_prefix,
+            &content_hash,
+            &event,
+            &mut aggregated_orders,
+            domains,
+        ) {
             mark_domains_incomplete(
                 domains,
                 &affected,
@@ -135,6 +203,104 @@ pub(crate) fn ingest_feedback_log(
             return;
         }
     }
+
+    if let Some(trading) = domains.get_mut(&DomainName::Trading) {
+        for order in aggregated_orders.values() {
+            if let Err(error) =
+                trading.push_record(DomainName::Trading, "Order", order.to_record())
+            {
+                mark_domains_incomplete(
+                    domains,
+                    &affected,
+                    &format!(
+                        "feedback aggregated Order '{}' emission failed: {error}",
+                        order.order_id
+                    ),
+                );
+                return;
+            }
+        }
+    }
+}
+
+fn scope_account_ref(event: &RuntimeAttributionEvent) -> Option<String> {
+    let account = event.account_id.as_deref()?;
+    let venue_slug = event
+        .venue
+        .as_deref()
+        .map(|v| sanitize_key_fragment(&v.to_ascii_lowercase()));
+    Some(match venue_slug {
+        Some(v) => format!("src:account:{v}:{}", sanitize_key_fragment(account)),
+        None => format!("src:account:{}", sanitize_key_fragment(account)),
+    })
+}
+
+fn scope_instrument_ref(event: &RuntimeAttributionEvent) -> Option<String> {
+    let symbol = event.symbol.as_deref()?;
+    let venue = event.venue.as_deref()?;
+    Some(format!(
+        "src:instrument:{}:{}",
+        sanitize_key_fragment(&venue.to_ascii_lowercase()),
+        sanitize_key_fragment(symbol)
+    ))
+}
+
+fn upsert_order_aggregate(
+    orders: &mut BTreeMap<String, AggregatedOrder>,
+    event: &RuntimeAttributionEvent,
+    ledger_ref: &str,
+    observed_iso: &str,
+    mode_str: &'static str,
+    outcome_str: &'static str,
+) -> String {
+    let ext_order_id = event
+        .order_id
+        .as_deref()
+        .unwrap_or(&event.event_id)
+        .to_string();
+    let order_id = format!("src:order:{}", sanitize_key_fragment(&ext_order_id));
+    let account_ref = scope_account_ref(event);
+    let instrument_ref = scope_instrument_ref(event);
+    let symbol = event
+        .symbol
+        .as_deref()
+        .unwrap_or("unknown")
+        .to_string();
+
+    let entry = orders
+        .entry(order_id.clone())
+        .or_insert_with(|| AggregatedOrder {
+            order_id: order_id.clone(),
+            external_order_id: ext_order_id,
+            first_ledger_ref: ledger_ref.to_string(),
+            latest_ledger_ref: ledger_ref.to_string(),
+            latest_observed_iso: observed_iso.to_string(),
+            account_ref: account_ref.clone(),
+            instrument_ref: instrument_ref.clone(),
+            mode: mode_str,
+            symbol,
+            fill_count: 0,
+            saw_cancel: false,
+            saw_reject: false,
+            last_outcome: outcome_str,
+        });
+
+    entry.latest_ledger_ref = ledger_ref.to_string();
+    entry.latest_observed_iso = observed_iso.to_string();
+    entry.last_outcome = outcome_str;
+    if entry.account_ref.is_none() {
+        entry.account_ref = account_ref;
+    }
+    if entry.instrument_ref.is_none() {
+        entry.instrument_ref = instrument_ref;
+    }
+    match event.kind {
+        AttributionKind::Fill => entry.fill_count += 1,
+        AttributionKind::Cancel => entry.saw_cancel = true,
+        AttributionKind::Reject => entry.saw_reject = true,
+        _ => {}
+    }
+    order_id
 }
 
 fn emit_feedback_event_records(
@@ -142,6 +308,7 @@ fn emit_feedback_event_records(
     log_ref_prefix: &str,
     content_hash: &str,
     event: &RuntimeAttributionEvent,
+    aggregated_orders: &mut BTreeMap<String, AggregatedOrder>,
     domains: &mut BTreeMap<DomainName, DomainManifest>,
 ) -> Result<(), SeamError> {
     let ev_slug = sanitize_key_fragment(&event.event_id);
@@ -191,28 +358,19 @@ fn emit_feedback_event_records(
             }
         }
         AttributionKind::Fill => {
-            let ext_order_id = event
-                .order_id
-                .as_deref()
-                .unwrap_or(&event.event_id)
-                .to_string();
-            let order_id = format!("src:order:{}", sanitize_key_fragment(&ext_order_id));
+            let order_id = upsert_order_aggregate(
+                aggregated_orders,
+                event,
+                &ledger_ref,
+                &observed_iso,
+                mode_str,
+                outcome_str,
+            );
             let summary = format!(
                 "mode={mode_str} outcome={outcome_str} symbol={}",
                 event.symbol.as_deref().unwrap_or("unknown")
             );
             if let Some(trading) = domains.get_mut(&DomainName::Trading) {
-                trading.push_record(
-                    DomainName::Trading,
-                    "Order",
-                    json!({
-                        "orderId": order_id,
-                        "title": format!("Order summary {ext_order_id}"),
-                        "externalOrderId": ext_order_id,
-                        "ledgerRef": ledger_ref,
-                        "summary": summary,
-                    }),
-                )?;
                 trading.push_record(
                     DomainName::Trading,
                     "Fill",
@@ -228,34 +386,16 @@ fn emit_feedback_event_records(
             }
         }
         AttributionKind::Reject | AttributionKind::Cancel => {
-            let ext_order_id = event
-                .order_id
-                .as_deref()
-                .unwrap_or(&event.event_id)
-                .to_string();
-            let order_id = format!("src:order:{}", sanitize_key_fragment(&ext_order_id));
-            let kind_label = if event.kind == AttributionKind::Reject {
-                "reject"
-            } else {
-                "cancel"
-            };
-            let summary = format!(
-                "kind={kind_label} mode={mode_str} outcome={outcome_str} symbol={}",
-                event.symbol.as_deref().unwrap_or("unknown")
+            upsert_order_aggregate(
+                aggregated_orders,
+                event,
+                &ledger_ref,
+                &observed_iso,
+                mode_str,
+                outcome_str,
             );
-            if let Some(trading) = domains.get_mut(&DomainName::Trading) {
-                trading.push_record(
-                    DomainName::Trading,
-                    "Order",
-                    json!({
-                        "orderId": order_id,
-                        "title": format!("Order summary {ext_order_id}"),
-                        "externalOrderId": ext_order_id,
-                        "ledgerRef": ledger_ref,
-                        "summary": summary,
-                    }),
-                )?;
-                if event.kind == AttributionKind::Reject {
+            if event.kind == AttributionKind::Reject {
+                if let Some(trading) = domains.get_mut(&DomainName::Trading) {
                     trading.push_record(
                         DomainName::Trading,
                         "ExecutionHealthObservation",
@@ -292,6 +432,17 @@ fn emit_feedback_event_records(
             } else {
                 "no"
             };
+            let portfolio_ref = event
+                .mission_id
+                .as_deref()
+                .or(event.account_id.as_deref())
+                .map(|raw| format!("src:portfolio:{}", sanitize_key_fragment(raw)))
+                .unwrap_or_else(|| {
+                    format!(
+                        "src:portfolio:{}",
+                        sanitize_key_fragment(&event.deployment_id)
+                    )
+                });
             if let Some(portfolio) = domains.get_mut(&DomainName::Portfolio) {
                 portfolio.push_record(
                     DomainName::Portfolio,
@@ -299,6 +450,7 @@ fn emit_feedback_event_records(
                     json!({
                         "snapshotId": format!("src:psnap:{ev_slug}"),
                         "title": format!("Portfolio snapshot {}", event.deployment_id),
+                        "portfolioRef": portfolio_ref,
                         "revision": format!("rev:{ev_slug}"),
                         "takenAt": observed_iso,
                         "hash": content_hash,
@@ -313,6 +465,7 @@ fn emit_feedback_event_records(
                     json!({
                         "snapshotId": format!("src:perf:{ev_slug}"),
                         "title": format!("Trading performance {}", event.deployment_id),
+                        "portfolioRef": portfolio_ref,
                         "windowFrom": observed_iso,
                         "windowTo": observed_iso,
                         "return": event.metrics.get("net_pnl_usd").or_else(|| event.metrics.get("return")),
@@ -336,6 +489,7 @@ fn emit_feedback_event_records(
                         json!({
                             "observationId": format!("src:risk-obs:{ev_slug}"),
                             "title": format!("Risk observation {}", event.deployment_id),
+                            "portfolioRef": portfolio_ref,
                             "measure": if event.metrics.contains_key("drawdown_pct") { "drawdown_pct" } else { "daily_loss_usd" },
                             "value": drawdown,
                             "state": outcome_str,
@@ -349,4 +503,3 @@ fn emit_feedback_event_records(
     }
     Ok(())
 }
-
