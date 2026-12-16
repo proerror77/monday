@@ -149,9 +149,9 @@ pub(crate) fn ingest_ledger_projections_dir(
             .resolve_venue_slug(Some(&proj.venue_id), Some(&proj.account_id))
             .unwrap_or_else(|| sanitize_key_fragment(&proj.venue_id.to_ascii_lowercase()));
         let key = (proj.account_id.clone(), venue_slug);
-        let replace = latest_by_account
-            .get(&key)
-            .is_none_or(|prev| proj.ledger_sequence >= prev.ledger_sequence);
+        let replace = latest_by_account.get(&key).is_none_or(|prev| {
+            (proj.ledger_sequence, proj.projected_at) >= (prev.ledger_sequence, prev.projected_at)
+        });
         if replace {
             latest_by_account.insert(key, proj.clone());
         }
@@ -160,7 +160,7 @@ pub(crate) fn ingest_ledger_projections_dir(
 
     // Emit immutable PortfolioSnapshot records for every verified projection.
     for proj in &all_projections {
-        if let Err(error) = emit_snapshot_record(proj, domains) {
+        if let Err(error) = emit_snapshot_record(proj, lookup, domains) {
             mark_domains_incomplete(
                 domains,
                 &affected,
@@ -186,12 +186,16 @@ pub(crate) fn ingest_ledger_projections_dir(
 
 fn emit_snapshot_record(
     proj: &AccountLedgerProjectionV1,
+    lookup: &ExportLookupContext,
     domains: &mut BTreeMap<DomainName, DomainManifest>,
 ) -> Result<(), SeamError> {
     let Some(portfolio) = domains.get_mut(&DomainName::Portfolio) else {
         return Ok(());
     };
-    let short_digest = &proj.payload_digest[..12];
+    let short_digest = proj
+        .payload_digest
+        .get(..16)
+        .unwrap_or(&proj.payload_digest);
     let reconciled = if proj.reconciliation.exchange_reconciled
         && proj.reconciliation.mismatch_count == 0
     {
@@ -199,18 +203,18 @@ fn emit_snapshot_record(
     } else {
         "no"
     };
-    let snapshot_id = proj
-        .monday_v2_refs
-        .latest_snapshot_ref
-        .clone()
-        .unwrap_or_else(|| {
-            format!(
-                "src:ledger-snap:{}:{}:{}",
-                sanitize_key_fragment(&proj.account_id),
-                proj.ledger_sequence,
-                short_digest
-            )
-        });
+    let venue_slug = lookup
+        .resolve_venue_slug(Some(&proj.venue_id), Some(&proj.account_id))
+        .unwrap_or_else(|| sanitize_key_fragment(&proj.venue_id.to_ascii_lowercase()));
+    // Always derive a content-addressed snapshot identity per projection rather than reusing
+    // `latest_snapshot_ref`, which may point to a previously reconciled snapshot across sequences.
+    let snapshot_id = format!(
+        "src:ledger-snap:{}:{}:{}:{}",
+        venue_slug,
+        sanitize_key_fragment(&proj.account_id),
+        proj.ledger_sequence,
+        short_digest
+    );
     portfolio.push_record(
         DomainName::Portfolio,
         "PortfolioSnapshot",

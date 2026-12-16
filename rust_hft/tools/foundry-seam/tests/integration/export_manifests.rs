@@ -754,7 +754,9 @@ risk:
             trading_account_ref: "src:account:bybit-linear:acct-bybit-1".to_string(),
             strategy_version_ref: "src:version:strat-b-v1".to_string(),
             portfolio_ref: "src:portfolio:old-portfolio".to_string(),
-            latest_snapshot_ref: Some("src:ledger-snap:old-portfolio:41".to_string()),
+            // Intentionally reuse the same `latest_snapshot_ref` as seq 42 to verify each
+            // projection emits its own content-addressed PortfolioSnapshot PK without collision.
+            latest_snapshot_ref: Some("src:ledger-snap:shared-prior-ref".to_string()),
             latest_receipt_ref: None,
         },
     })
@@ -822,7 +824,7 @@ risk:
             trading_account_ref: "src:account:bybit-linear:acct-bybit-1".to_string(),
             strategy_version_ref: "src:version:strat-b-v2".to_string(),
             portfolio_ref: "src:portfolio:crypto-perp".to_string(),
-            latest_snapshot_ref: Some("src:ledger-snap:crypto-perp:42".to_string()),
+            latest_snapshot_ref: Some("src:ledger-snap:shared-prior-ref".to_string()),
             latest_receipt_ref: None,
         },
     })
@@ -911,6 +913,19 @@ risk:
     assert_eq!(positions[0]["reconciliationStatus"], "reconciled");
     assert_eq!(portfolio.records["Portfolio"][0]["currency"], "USDT");
     let snaps = portfolio.records.get("PortfolioSnapshot").expect("Snapshots");
+    let ledger_snaps: Vec<_> = snaps
+        .iter()
+        .filter(|s| {
+            s["snapshotId"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("src:ledger-snap:bybit-linear:acct-bybit-1:"))
+        })
+        .collect();
+    assert_eq!(
+        ledger_snaps.len(),
+        2,
+        "seq 41 and seq 42 must emit two distinct content-addressed PortfolioSnapshots despite shared latest_snapshot_ref"
+    );
     let feedback_snap_old = snaps
         .iter()
         .find(|s| s["snapshotId"] == "src:psnap:snap-old")
