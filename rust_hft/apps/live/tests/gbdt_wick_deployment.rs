@@ -6,7 +6,8 @@ use flate2::read::GzDecoder;
 use governance::{
     deployment_scope_hash,
     runtime_bundle::{
-        RuntimeArtifact, RuntimeBundle, RuntimeGbdtWickStrategy, RuntimeSymbolPrecision,
+        RuntimeArtifact, RuntimeBundle, RuntimeGbdtWickStrategy, RuntimeMicroToxicityGuard,
+        RuntimeSymbolPrecision,
     },
     sign_envelope, AllowedIntentType, ApprovalClass, DeploymentEnvelope, GovernanceError,
     RuntimeApprovalEvidence, RuntimeEnvelopePolicy, SignedDeploymentEnvelope,
@@ -17,6 +18,7 @@ use hft_live::deployment_envelope::{
     SystemConfigActivationAdapter,
 };
 use hft_model_runtime::gbdt::LightGbmEnsembleV1;
+use hft_model_runtime::micro_transformer::{MicroToxicityMode, MicroTransformer30s2mV1};
 use rust_decimal::Decimal;
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -134,7 +136,22 @@ fn gbdt_wick_strategy() -> RuntimeGbdtWickStrategy {
         fill_delay_ms: 250,
         cancel_delay_ms: 250,
         state_path: Some("/app/state/strategy_b_v2_state.json".to_string()),
+        micro_toxicity_guard: None,
     }
+}
+
+fn load_committed_micro_transformer_model() -> MicroTransformer30s2mV1 {
+    let manifest_dir =
+        std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR set by cargo test");
+    let path = Path::new(&manifest_dir)
+        .join("../../shared/model-runtime/tests/fixtures/micro_transformer_r29_s42.json.gz");
+    let file = std::fs::File::open(path).expect("open committed micro_transformer_r29_s42.json.gz");
+    let mut decoder = GzDecoder::new(file);
+    let mut raw = String::new();
+    decoder
+        .read_to_string(&mut raw)
+        .expect("decompress micro_transformer_r29_s42.json.gz");
+    MicroTransformer30s2mV1::from_json(&raw).expect("parse committed MicroTransformer30s2m model")
 }
 
 fn gbdt_wick_bundle(now: DateTime<Utc>) -> RuntimeBundle {
@@ -3362,4 +3379,191 @@ mod binance_usdm_full_stack_boot_e2e {
             "expected >= 1 healthy BINANCE_FUTURES PortfolioSnapshot event"
         );
     }
+}
+
+#[test]
+fn gbdt_wick_signed_intake_propagates_r29_micro_toxicity_guard_and_blocks_tampering_and_live_small()
+{
+    let now = ts("2026-12-08T12:00:00Z");
+    let key = SigningKey::from_bytes(&[29_u8; 32]);
+    let keys = trusted_keys(&key);
+    let r29_model = load_committed_micro_transformer_model();
+    let expected_sha = r29_model.model_sha256.clone();
+
+    for (guard_mode, nonce) in [
+        (MicroToxicityMode::Shadow, "nonce-r29-shadow-1"),
+        (MicroToxicityMode::ActiveBidGuard, "nonce-r29-active-1"),
+    ] {
+        let state_dir = tempdir().expect("state tempdir");
+        let dir = tempdir().expect("intake tempdir");
+        let mut bundle = gbdt_wick_bundle(now);
+        if let RuntimeArtifact::GbdtWick { strategy } = &mut bundle.artifact {
+            strategy.state_path = Some(
+                state_dir
+                    .path()
+                    .join("state.json")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            strategy.micro_toxicity_guard = Some(RuntimeMicroToxicityGuard {
+                mode: guard_mode,
+                bid_pull_threshold_bps: 3.0,
+                ask_pull_threshold_bps: 3.0,
+                min_eval_interval_ms: 250,
+                require_full_warmup: true,
+                model: r29_model.clone(),
+            });
+        }
+        let bundle = bundle.finalize().expect("finalize r29 guarded bundle");
+
+        let mut config = bybit_linear_runtime_config();
+        let env = envelope_for(
+            now,
+            &bundle,
+            "dep-gbdt-r29",
+            nonce,
+            AllowedIntentType::StartPaper,
+            ApprovalClass::Paper,
+            symbols_36(),
+        );
+        let policy = policy_for(&env);
+        let signed = sign_envelope(env, "deploy-key-1", &key).expect("sign envelope");
+        let request = run_intake(
+            &signed,
+            &keys,
+            &policy,
+            now,
+            dir.path(),
+            &mut config,
+            bundle,
+        )
+        .expect("signed intake must accept valid R29 micro_toxicity_guard in Paper mode");
+        assert_eq!(request.mode, ActivationMode::Paper);
+        assert_eq!(request.artifact, ActivationArtifact::GbdtWick);
+        let data_map = config.venues[0]
+            .data_config
+            .as_ref()
+            .and_then(serde_yaml::Value::as_mapping)
+            .expect("bybit data_config mapping");
+        assert_eq!(
+            data_map
+                .get(serde_yaml::Value::String("subscribe_tickers".into()))
+                .and_then(serde_yaml::Value::as_bool),
+            Some(true),
+            "micro_toxicity_guard on Bybit Linear must auto-enable subscribe_tickers for OI/mark/index"
+        );
+        assert_eq!(
+            data_map
+                .get(serde_yaml::Value::String("subscribe_liquidations".into()))
+                .and_then(serde_yaml::Value::as_bool),
+            Some(true),
+            "micro_toxicity_guard on Bybit Linear must auto-enable subscribe_liquidations"
+        );
+
+        match &config.strategies[0].params {
+            runtime::StrategyParams::GbdtWick { micro_toxicity, .. } => {
+                let tox = micro_toxicity
+                    .as_ref()
+                    .expect("micro_toxicity propagated into StrategyParams::GbdtWick");
+                assert_eq!(tox.guard.mode, guard_mode);
+                assert_eq!(tox.guard.bid_pull_threshold_bps, 3.0);
+                assert_eq!(tox.guard.min_eval_interval_ms, 250);
+                assert!(tox.guard.require_full_warmup);
+                assert_eq!(tox.model.model_sha256, expected_sha);
+            }
+            other => panic!("expected StrategyParams::GbdtWick, got {other:?}"),
+        }
+
+        #[cfg(all(feature = "bybit-data", feature = "gbdt-wick-strategy"))]
+        {
+            runtime::SystemBuilder::new(config)
+                .auto_register_adapters_strict()
+                .expect("strict runtime registration builds GbdtWickStrategy with R29 MicroToxicityGuard");
+        }
+    }
+
+    // LiveSmall remains hard-blocked even with a valid R29 micro_toxicity_guard.
+    let mut live_small_bundle = gbdt_wick_bundle(now);
+    if let RuntimeArtifact::GbdtWick { strategy } = &mut live_small_bundle.artifact {
+        strategy.state_path = None;
+        strategy.micro_toxicity_guard = Some(RuntimeMicroToxicityGuard {
+            mode: MicroToxicityMode::ActiveBidGuard,
+            bid_pull_threshold_bps: 3.0,
+            ask_pull_threshold_bps: 3.0,
+            min_eval_interval_ms: 250,
+            require_full_warmup: true,
+            model: r29_model.clone(),
+        });
+    }
+    let live_small_bundle = live_small_bundle.finalize().expect("finalize");
+    let dir = tempdir().expect("tempdir");
+    let mut config = bybit_linear_runtime_config();
+    let env = envelope_for(
+        now,
+        &live_small_bundle,
+        "dep-gbdt-r29-live-small",
+        "nonce-r29-live-small-denied",
+        AllowedIntentType::StartLiveSmall,
+        ApprovalClass::HumanApprovedLiveSmall,
+        symbols_36(),
+    );
+    let policy = policy_for(&env);
+    let signed = sign_envelope(env, "deploy-key-1", &key).expect("sign");
+    let err = run_intake(
+        &signed,
+        &keys,
+        &policy,
+        now,
+        dir.path(),
+        &mut config,
+        live_small_bundle,
+    )
+    .expect_err("LiveSmall must remain rejected");
+    assert!(matches!(err, IntakeError::Activation(_)));
+
+    // Tampered R29 model weights inside a finalized bundle must fail closed at intake.
+    let mut tampered = gbdt_wick_bundle(now);
+    if let RuntimeArtifact::GbdtWick { strategy } = &mut tampered.artifact {
+        strategy.state_path = None;
+        strategy.micro_toxicity_guard = Some(RuntimeMicroToxicityGuard {
+            mode: MicroToxicityMode::Shadow,
+            bid_pull_threshold_bps: 3.0,
+            ask_pull_threshold_bps: 3.0,
+            min_eval_interval_ms: 250,
+            require_full_warmup: true,
+            model: r29_model,
+        });
+    }
+    let mut tampered = tampered.finalize().expect("finalize before tamper");
+    if let RuntimeArtifact::GbdtWick { strategy } = &mut tampered.artifact {
+        strategy
+            .micro_toxicity_guard
+            .as_mut()
+            .unwrap()
+            .bid_pull_threshold_bps = 9.0;
+    }
+    let dir_tamper = tempdir().expect("tempdir");
+    let mut config_tamper = bybit_linear_runtime_config();
+    let env_tamper = envelope_for(
+        now,
+        &tampered,
+        "dep-gbdt-r29-tamper",
+        "nonce-r29-tamper-denied",
+        AllowedIntentType::StartPaper,
+        ApprovalClass::Paper,
+        symbols_36(),
+    );
+    let policy_tamper = policy_for(&env_tamper);
+    let signed_tamper = sign_envelope(env_tamper, "deploy-key-1", &key).expect("sign");
+    let err_tamper = run_intake(
+        &signed_tamper,
+        &keys,
+        &policy_tamper,
+        now,
+        dir_tamper.path(),
+        &mut config_tamper,
+        tampered,
+    )
+    .expect_err("tampered micro_toxicity_guard must fail closed");
+    assert!(matches!(err_tamper, IntakeError::Activation(_)));
 }

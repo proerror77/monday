@@ -407,6 +407,18 @@ struct FastKlineWsEntry<'a> {
     timestamp: Option<u64>,
 }
 
+#[derive(Deserialize)]
+struct FastTickerWsData<'a> {
+    #[serde(borrow, default)]
+    symbol: Option<Cow<'a, str>>,
+    #[serde(rename = "openInterestValue", borrow, default)]
+    open_interest_value: Option<Cow<'a, str>>,
+    #[serde(rename = "markPrice", borrow, default)]
+    mark_price: Option<Cow<'a, str>>,
+    #[serde(rename = "indexPrice", borrow, default)]
+    index_price: Option<Cow<'a, str>>,
+}
+
 enum FastBybitData<'a> {
     OrderBookL1(FastL1OrderBookData<'a>),
     OrderBookL1Depth(FastOrderBookData<'a, 1>),
@@ -414,6 +426,7 @@ enum FastBybitData<'a> {
     PublicTrades(Vec<FastPublicTradeData<'a>>),
     Liquidations(Vec<FastAllLiquidationData<'a>>),
     Klines(Vec<FastKlineWsEntry<'a>>),
+    Ticker(FastTickerWsData<'a>),
     Ignored,
     NeedsFallback,
 }
@@ -548,6 +561,9 @@ impl<'de> DeserializeSeed<'de> for BybitFastEnvelopeSeed {
                                 let parsed: Option<Vec<FastKlineWsEntry<'de>>> =
                                     map.next_value()?;
                                 data = parsed.map(FastBybitData::Klines);
+                            } else if topic_str.starts_with("tickers.") {
+                                let parsed: Option<FastTickerWsData<'de>> = map.next_value()?;
+                                data = parsed.map(FastBybitData::Ticker);
                             } else {
                                 let _: IgnoredAny = map.next_value()?;
                                 data = Some(FastBybitData::Ignored);
@@ -690,6 +706,14 @@ pub(crate) fn try_parse_ws_frame_fast(
             topic.as_ref(),
             envelope.ts,
             entries,
+            symbol_cache,
+            venue_id,
+            local_receive,
+        ),
+        FastBybitData::Ticker(item) => convert_ticker_fast(
+            topic.as_ref(),
+            envelope.ts,
+            item,
             symbol_cache,
             venue_id,
             local_receive,
@@ -1072,6 +1096,65 @@ fn convert_klines_fast(
     Ok(events)
 }
 
+fn convert_ticker_fast(
+    topic: &str,
+    envelope_ts: Option<u64>,
+    item: FastTickerWsData<'_>,
+    symbol_cache: &mut BybitSymbolCache,
+    venue_id: VenueId,
+    local_receive: Option<LocalReceiveTimestamp>,
+) -> HftResult<ParsedEvents> {
+    let topic_sym = topic.strip_prefix("tickers.").unwrap_or("");
+    let sym_str = item
+        .symbol
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(topic_sym);
+    if sym_str.is_empty() {
+        return Ok(ParsedEvents::empty());
+    }
+    let open_interest_usd = item
+        .open_interest_value
+        .as_deref()
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let mark_price = item
+        .mark_price
+        .as_deref()
+        .and_then(|s| parse_decimal_field_fast("ticker markPrice", s).ok())
+        .filter(|d| *d > Decimal::ZERO)
+        .map(Price);
+    let index_price = item
+        .index_price
+        .as_deref()
+        .and_then(|s| parse_decimal_field_fast("ticker indexPrice", s).ok())
+        .filter(|d| *d > Decimal::ZERO)
+        .map(Price);
+    if open_interest_usd.is_none() && mark_price.is_none() && index_price.is_none() {
+        return Ok(ParsedEvents::empty());
+    }
+    let exchange_event_us = envelope_ts.map(|ms| ms.saturating_mul(1000));
+    let exchange_publish = exchange_event_us.map(ExchangeEventTimestamp::new);
+    let fallback_ts_us = local_receive.map(LocalReceiveTimestamp::as_micros);
+    Ok(ParsedEvents::one(MarketEvent::TickerMeta(
+        ports::TickerMetaEvent {
+            symbol: symbol_cache.intern(sym_str),
+            timestamp: exchange_event_us.or(fallback_ts_us).unwrap_or(0),
+            open_interest_usd,
+            mark_price,
+            index_price,
+            source_venue: Some(venue_id),
+            timestamps: MarketDataTimestamps {
+                exchange_event: exchange_publish,
+                exchange_trade: None,
+                exchange_publish,
+                local_receive,
+            },
+        },
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1198,5 +1281,30 @@ mod tests {
         .err()
         .expect("negative L1 second level must fail closed");
         assert!(matches!(err, HftError::Parse(_)));
+
+        // 4. tickers.<SYMBOL> hits zero-DOM fast path directly and parses OI/mark/index.
+        let ticker = br#"{"topic":"tickers.BTCUSDT","type":"snapshot","ts":1700000000300,"data":{"symbol":"BTCUSDT","openInterestValue":"75000000.5","markPrice":"50010.25","indexPrice":"50000.0"}}"#;
+        let parsed_ticker = try_parse_ws_frame_fast(
+            ticker,
+            &mut seqs,
+            &mut cache,
+            true,
+            VenueId::BYBIT_LINEAR,
+            Some(1_700_000_000_305_000),
+        )
+        .expect("tickers must stay on zero-DOM fast path")
+        .expect("tickers must parse cleanly");
+        let tevs = parsed_ticker.events.into_vec();
+        assert_eq!(tevs.len(), 1);
+        let MarketEvent::TickerMeta(meta) = &tevs[0] else {
+            panic!("expected TickerMeta");
+        };
+        assert!(std::ptr::eq(
+            meta.symbol.as_str().as_ptr(),
+            seeded.as_str().as_ptr()
+        ));
+        assert!((meta.open_interest_usd.unwrap() - 75_000_000.5).abs() < 1e-6);
+        assert_eq!(meta.mark_price, Some(Price(Decimal::new(5001025, 2))));
+        assert_eq!(meta.index_price, Some(Price(Decimal::from(50000))));
     }
 }

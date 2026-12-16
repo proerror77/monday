@@ -432,6 +432,9 @@ fn stamp_received_event(event: &mut MarketEvent, received_at_unix_us: Option<u64
                 MarketEvent::Liquidation(liq) => {
                     liq.timestamp = local_receive.as_micros();
                 }
+                MarketEvent::TickerMeta(meta) => {
+                    meta.timestamp = local_receive.as_micros();
+                }
                 _ => {}
             }
         }
@@ -2034,6 +2037,7 @@ mod tests {
             MarketEvent::Trade(trade) => trade.source_venue,
             MarketEvent::Bar(bar) => bar.source_venue,
             MarketEvent::Liquidation(liq) => liq.source_venue,
+            MarketEvent::TickerMeta(meta) => meta.source_venue,
             MarketEvent::Arbitrage(_) | MarketEvent::Disconnect { .. } => None,
         };
         for message in [trade, depth, kline] {

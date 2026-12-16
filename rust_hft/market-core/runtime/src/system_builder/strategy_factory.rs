@@ -44,6 +44,7 @@ fn create_gbdt_wick_strategy(
             clock_interval_micros,
             state_path,
             init_timestamp_ms,
+            micro_toxicity,
         } = &config.params
         else {
             return Err(
@@ -93,6 +94,12 @@ fn create_gbdt_wick_strategy(
                     .unwrap_or(strategy_gbdt_wick::strategy::DEFAULT_CLOCK_INTERVAL_MICROS),
                 state_path: state_path.as_ref().map(std::path::PathBuf::from),
                 init_timestamp_ms: effective_init_timestamp_ms,
+                micro_toxicity: micro_toxicity.as_ref().map(|cfg| {
+                    strategy_gbdt_wick::MicroToxicityStrategyConfig {
+                        guard_config: cfg.guard,
+                        model: cfg.model.clone(),
+                    }
+                }),
             })
             .map_err(|error| StrategyFactoryError::BuildFailure(error.to_string()))?;
         Ok(vec![Box::new(strategy)])

@@ -591,6 +591,18 @@ struct AllLiquidationData {
     p: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct TickerWsData {
+    #[serde(default)]
+    symbol: Option<String>,
+    #[serde(rename = "openInterestValue", default)]
+    open_interest_value: Option<String>,
+    #[serde(rename = "markPrice", default)]
+    mark_price: Option<String>,
+    #[serde(rename = "indexPrice", default)]
+    index_price: Option<String>,
+}
+
 pub fn build_subscribe_chunks(
     symbols: &[Symbol],
     depth_levels: usize,
@@ -598,11 +610,29 @@ pub fn build_subscribe_chunks(
     subscribe_liquidations: bool,
     max_subscription_args: usize,
 ) -> Vec<Vec<String>> {
+    build_subscribe_chunks_with_tickers(
+        symbols,
+        depth_levels,
+        subscribe_kline_1m,
+        subscribe_liquidations,
+        false,
+        max_subscription_args,
+    )
+}
+
+pub fn build_subscribe_chunks_with_tickers(
+    symbols: &[Symbol],
+    depth_levels: usize,
+    subscribe_kline_1m: bool,
+    subscribe_liquidations: bool,
+    subscribe_tickers: bool,
+    max_subscription_args: usize,
+) -> Vec<Vec<String>> {
     let fast_bbo_enabled = depth_levels != 1;
     let args: Vec<String> = symbols
         .iter()
         .flat_map(|s| {
-            let mut topics = Vec::with_capacity(5);
+            let mut topics = Vec::with_capacity(6);
             if fast_bbo_enabled {
                 topics.push(format!("orderbook.1.{}", s.as_str()));
             }
@@ -613,6 +643,9 @@ pub fn build_subscribe_chunks(
             }
             if subscribe_liquidations {
                 topics.push(format!("allLiquidation.{}", s.as_str()));
+            }
+            if subscribe_tickers {
+                topics.push(format!("tickers.{}", s.as_str()));
             }
             topics
         })
@@ -1190,6 +1223,54 @@ fn convert_message_with_options_and_fallback(
             }));
         }
         Ok(events)
+    } else if let Some(topic_sym) = topic.strip_prefix("tickers.") {
+        let item: TickerWsData = serde_json::from_value(data)
+            .map_err(|error| HftError::Serialization(error.to_string()))?;
+        let symbol_name = item
+            .symbol
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(topic_sym);
+        if symbol_name.is_empty() {
+            return Ok(Vec::new());
+        }
+        let open_interest_usd = item
+            .open_interest_value
+            .as_deref()
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let mark_price = item
+            .mark_price
+            .as_deref()
+            .and_then(|s| parse_decimal_field("ticker markPrice", s).ok())
+            .filter(|d| *d > Decimal::ZERO)
+            .map(Price);
+        let index_price = item
+            .index_price
+            .as_deref()
+            .and_then(|s| parse_decimal_field("ticker indexPrice", s).ok())
+            .filter(|d| *d > Decimal::ZERO)
+            .map(Price);
+        if open_interest_usd.is_none() && mark_price.is_none() && index_price.is_none() {
+            return Ok(Vec::new());
+        }
+        let exchange_event_us = message.ts.map(|ms| ms.saturating_mul(1000));
+        let exchange_publish = exchange_event_us.map(ExchangeEventTimestamp::new);
+        Ok(vec![MarketEvent::TickerMeta(ports::TickerMetaEvent {
+            symbol: Symbol::from(symbol_name),
+            timestamp: exchange_event_us.or(fallback_ts_us).unwrap_or(0),
+            open_interest_usd,
+            mark_price,
+            index_price,
+            source_venue: Some(venue_id),
+            timestamps: MarketDataTimestamps {
+                exchange_event: exchange_publish,
+                exchange_trade: None,
+                exchange_publish,
+                local_receive: None,
+            },
+        })])
     } else {
         Ok(Vec::new())
     }
@@ -1219,6 +1300,7 @@ pub struct BybitMarketStream {
     depth_levels: usize,
     subscribe_kline_1m: bool,
     subscribe_liquidations: bool,
+    subscribe_tickers: bool,
     warmup_kline_1m_bars: usize,
     connected: Arc<AtomicBool>,
     last_heartbeat: Arc<AtomicU64>,
@@ -1242,6 +1324,7 @@ impl BybitMarketStream {
                 .unwrap_or(50),
             subscribe_kline_1m: false,
             subscribe_liquidations: false,
+            subscribe_tickers: false,
             warmup_kline_1m_bars: 0,
             connected: Arc::new(AtomicBool::new(false)),
             last_heartbeat: Arc::new(AtomicU64::new(0)),
@@ -1283,6 +1366,11 @@ impl BybitMarketStream {
         self
     }
 
+    pub fn with_tickers(mut self, enabled: bool) -> Self {
+        self.subscribe_tickers = enabled;
+        self
+    }
+
     pub fn with_warmup_kline_1m_bars(mut self, bars: usize) -> Self {
         self.warmup_kline_1m_bars = bars;
         self
@@ -1319,7 +1407,13 @@ impl BybitMarketStream {
                 "Bybit allLiquidation stream requires BybitCategory::Linear".to_string(),
             ));
         }
+        if self.subscribe_tickers && !matches!(category, BybitCategory::Linear) {
+            return Err(HftError::Config(
+                "Bybit tickers metadata stream requires BybitCategory::Linear".to_string(),
+            ));
+        }
         let subscribe_liquidations = self.subscribe_liquidations;
+        let subscribe_tickers = self.subscribe_tickers;
         let warmup_kline_1m_bars = self.warmup_kline_1m_bars;
         if !matches!(levels, 1 | 50 | 200 | 1000) {
             return Err(HftError::Config(format!(
@@ -1406,11 +1500,12 @@ impl BybitMarketStream {
                 match ws.connect().await {
                     Ok(()) => {
                         let fast_bbo_enabled = levels != 1;
-                        let chunks = build_subscribe_chunks(
+                        let chunks = build_subscribe_chunks_with_tickers(
                             &symbols,
                             levels,
                             subscribe_kline_1m,
                             subscribe_liquidations,
+                            subscribe_tickers,
                             max_subscription_args,
                         );
                         let mut subscribe_error = None;
@@ -2567,6 +2662,47 @@ mod tests {
             .iter()
             .flatten()
             .any(|arg| arg == "allLiquidation.BTCUSDT"));
+    }
+
+    #[test]
+    fn tickers_ws_emits_open_interest_mark_and_index_on_snapshot_and_partial_delta() {
+        let mut last_update_ids = HashMap::new();
+        let snap: BybitWsMsg = serde_json::from_str(
+            r#"{"topic":"tickers.BTCUSDT","type":"snapshot","ts":1765152030000,"data":{"symbol":"BTCUSDT","openInterestValue":"51234567.89","markPrice":"100005.5","indexPrice":"100000.0"}}"#,
+        )
+        .unwrap();
+        let events =
+            convert_message_with_options(snap, &mut last_update_ids, false, VenueId::BYBIT_LINEAR)
+                .unwrap();
+        assert_eq!(events.len(), 1);
+        let MarketEvent::TickerMeta(meta) = &events[0] else {
+            panic!("expected MarketEvent::TickerMeta");
+        };
+        assert_eq!(meta.symbol.as_str(), "BTCUSDT");
+        assert_eq!(meta.source_venue, Some(VenueId::BYBIT_LINEAR));
+        assert_eq!(meta.timestamp, 1_765_152_030_000_000);
+        assert!((meta.open_interest_usd.unwrap() - 51_234_567.89).abs() < 1e-6);
+        assert_eq!(meta.mark_price, Some(Price(Decimal::new(1000055, 1))));
+        assert_eq!(meta.index_price, Some(Price(Decimal::from(100000))));
+
+        let delta: BybitWsMsg = serde_json::from_str(
+            r#"{"topic":"tickers.BTCUSDT","type":"delta","ts":1765152031000,"data":{"symbol":"BTCUSDT","markPrice":"100010.0"}}"#,
+        )
+        .unwrap();
+        let delta_events =
+            convert_message_with_options(delta, &mut last_update_ids, false, VenueId::BYBIT_LINEAR)
+                .unwrap();
+        assert_eq!(delta_events.len(), 1);
+        let MarketEvent::TickerMeta(dmeta) = &delta_events[0] else {
+            panic!("expected MarketEvent::TickerMeta");
+        };
+        assert_eq!(dmeta.open_interest_usd, None);
+        assert_eq!(dmeta.mark_price, Some(Price(Decimal::from(100010))));
+        assert_eq!(dmeta.index_price, None);
+
+        let chunks =
+            build_subscribe_chunks_with_tickers(&[Symbol::new("BTCUSDT")], 1, true, true, true, 10);
+        assert!(chunks.iter().flatten().any(|arg| arg == "tickers.BTCUSDT"));
     }
 
     #[test]

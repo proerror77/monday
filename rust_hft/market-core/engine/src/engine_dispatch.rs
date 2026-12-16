@@ -53,6 +53,7 @@ impl Engine {
                 Some(ports::MarketEvent::Snapshot(snap)) => ("snapshot", snap.symbol.as_str()),
                 Some(ports::MarketEvent::Quote(quote)) => ("quote", quote.symbol.as_str()),
                 Some(ports::MarketEvent::Liquidation(liq)) => ("liquidation", liq.symbol.as_str()),
+                Some(ports::MarketEvent::TickerMeta(meta)) => ("ticker_meta", meta.symbol.as_str()),
                 None => ("clock", ""),
                 _ => ("other", ""),
             };
