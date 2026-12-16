@@ -617,6 +617,12 @@ fn apply_strategy_bundle(
                 daily_loss_limit: config.risk.max_daily_loss,
                 cooldown_ms: 100,
             };
+            let micro_toxicity = strategy.micro_toxicity_guard.as_ref().map(|guard| {
+                Box::new(runtime::GbdtWickMicroToxicityConfig {
+                    guard: guard.guard_config(),
+                    model: guard.model.clone(),
+                })
+            });
             (
                 runtime::RuntimeStrategyConfig {
                     name: strategy_name.clone(),
@@ -631,6 +637,7 @@ fn apply_strategy_bundle(
                         clock_interval_micros: None,
                         state_path: strategy.state_path.clone(),
                         init_timestamp_ms,
+                        micro_toxicity,
                     },
                 },
                 vec![strategy_name.clone()],
@@ -894,6 +901,16 @@ fn gbdt_wick_execution_contract(
         serde_yaml::Value::String("depth_levels".to_string()),
         serde_yaml::Value::Number(1u64.into()),
     );
+    if strategy.micro_toxicity_guard.is_some() && target_venue == hft_core::VenueId::BYBIT_LINEAR {
+        data_map.insert(
+            serde_yaml::Value::String("subscribe_liquidations".to_string()),
+            serde_yaml::Value::Bool(true),
+        );
+        data_map.insert(
+            serde_yaml::Value::String("subscribe_tickers".to_string()),
+            serde_yaml::Value::Bool(true),
+        );
+    }
     venue.data_config = Some(serde_yaml::Value::Mapping(data_map));
 
     let mut exec_map = venue

@@ -358,6 +358,13 @@ pub struct GbdtWickSymbolPrecisionConfig {
     pub min_notional_value: f64,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GbdtWickMicroToxicityConfig {
+    pub guard: hft_model_runtime::micro_transformer::MicroToxicityGuardConfig,
+    pub model: hft_model_runtime::micro_transformer::MicroTransformer30s2mV1,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum StrategyParams {
     ProbabilityReversal {
@@ -392,5 +399,7 @@ pub enum StrategyParams {
         state_path: Option<String>,
         #[serde(default)]
         init_timestamp_ms: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        micro_toxicity: Option<Box<GbdtWickMicroToxicityConfig>>,
     },
 }

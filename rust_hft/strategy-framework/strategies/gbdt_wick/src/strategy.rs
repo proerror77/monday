@@ -4,13 +4,14 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::path::PathBuf;
 
 use hft_core::{
-    decimal_to_f64_fast, AssetClass, ComplianceContext, DecimalStep, OrderId, OrderType, Price,
-    ProductType, Quantity, Side, Symbol, TimeInForce, Timestamp, VenueId,
+    decimal_to_f64_fast, AssetClass, ComplianceContext, DecimalStep, MarketDataTimestamps, OrderId,
+    OrderType, Price, ProductType, Quantity, Side, Symbol, TimeInForce, Timestamp, VenueId,
 };
 use hft_model_runtime::gbdt::LightGbmEnsembleV1;
+use hft_model_runtime::micro_transformer::MicroTransformer30s2mV1;
 use ports::{
-    AccountView, ExecutionEvent, IntentSubmissionResult, LedgerReadView, MarketEvent, OrderIntent,
-    Strategy, StrategyContext, VenueScope,
+    AccountView, ExecutionEvent, IntentSubmissionResult, L2BookView, LedgerReadView, MarketEvent,
+    OrderIntent, Strategy, StrategyContext, VenueScope,
 };
 use rust_decimal::prelude::FromPrimitive;
 use rust_decimal::Decimal;
@@ -102,11 +103,21 @@ use crate::dual_liq_shadow::{
     is_long_liquidation, DualLiqShadowSnapshot, LiquidationVenue, RawLiquidationSide,
 };
 use crate::engine::{GbdtWickCore, WickAction};
+use crate::micro_toxicity::{
+    MicroLiqInput, MicroTickerMetaInput, MicroToxicityGuard, MicroToxicityGuardConfig,
+    MicroToxicityMode, MicroToxicityTelemetry, MicroTradeInput, PrimaryBboInput,
+};
 use crate::ring_buffer::{OhlcvBar, MINUTE_MS};
 use crate::GbdtWickError;
 
 pub const DEFAULT_CLOCK_INTERVAL_MICROS: u64 = 500_000;
 const WARMUP_LAG_THRESHOLD_MS: i64 = 120_000;
+
+#[derive(Debug, Clone)]
+pub struct MicroToxicityStrategyConfig {
+    pub guard_config: MicroToxicityGuardConfig,
+    pub model: MicroTransformer30s2mV1,
+}
 
 #[derive(Debug, Clone)]
 pub struct GbdtWickStrategyConfig {
@@ -117,6 +128,7 @@ pub struct GbdtWickStrategyConfig {
     pub clock_interval_micros: u64,
     pub state_path: Option<PathBuf>,
     pub init_timestamp_ms: i64,
+    pub micro_toxicity: Option<MicroToxicityStrategyConfig>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -294,12 +306,21 @@ impl GbdtWickStrategy {
                 );
             symbol_steps.push(steps);
         }
-        let core = GbdtWickCore::new(
+        let mut core = GbdtWickCore::new(
             config.core_config,
             ensemble,
             config.init_timestamp_ms,
             persisted,
         )?;
+        if let Some(tox_cfg) = config.micro_toxicity {
+            let prepared_tox = tox_cfg
+                .model
+                .prepare()
+                .map_err(GbdtWickError::InvalidConfig)?;
+            let guard =
+                MicroToxicityGuard::new(tox_cfg.guard_config, prepared_tox, core.ring().symbols())?;
+            core.attach_micro_toxicity(guard);
+        }
         Ok(Self {
             name: config.name,
             target_venue: config.target_venue,
@@ -355,6 +376,56 @@ impl GbdtWickStrategy {
 
     pub fn last_shadow_dual_liq_snapshot(&self) -> Option<DualLiqShadowSnapshot> {
         self.core.last_shadow_dual_liq_snapshot()
+    }
+
+    pub fn micro_toxicity_telemetry(&self) -> Option<MicroToxicityTelemetry> {
+        self.core.micro_toxicity_telemetry()
+    }
+
+    pub fn micro_toxicity_live_features(&self, symbol: &str) -> Option<[f32; 18]> {
+        let sym_idx = self.symbol_lookup.get(symbol)?;
+        self.core.micro_toxicity_live_features(sym_idx)
+    }
+
+    pub fn on_ticker_meta(
+        &mut self,
+        symbol: &str,
+        input: MicroTickerMetaInput,
+        ledger: Option<&dyn LedgerReadView>,
+    ) {
+        let Some(sym_idx) = self.symbol_lookup.get(symbol) else {
+            return;
+        };
+        let mut adjusted = input;
+        adjusted.sym_idx = sym_idx;
+        let actions = self.core.on_micro_ticker_meta(adjusted);
+        if actions.is_empty() {
+            return;
+        }
+        let mut emitted = Vec::new();
+        self.translate_actions(
+            actions,
+            &mut emitted,
+            ledger,
+            ledger.map(LedgerReadView::account),
+        );
+        self.buffered_intents.extend(emitted);
+        self.flush_state_if_dirty();
+    }
+
+    #[inline]
+    fn pit_ts_ms(&self, timestamps: &MarketDataTimestamps, fallback_us: Timestamp) -> i64 {
+        let pit_us = timestamps
+            .exchange_publish
+            .map(|ts| ts.as_micros())
+            .or((fallback_us > 0).then_some(fallback_us))
+            .or_else(|| timestamps.local_receive.map(|ts| ts.as_micros()))
+            .unwrap_or(0);
+        if pit_us > 0 {
+            (pit_us / 1_000) as i64
+        } else {
+            self.last_known_now_ms
+        }
     }
 
     #[cfg(test)]
@@ -848,6 +919,7 @@ impl GbdtWickStrategy {
         &mut self,
         event: &MarketEvent,
         account: &AccountView,
+        book: Option<L2BookView<'_>>,
         ledger: Option<&dyn LedgerReadView>,
     ) -> Vec<OrderIntent> {
         if let MarketEvent::Liquidation(liq) = event {
@@ -898,6 +970,37 @@ impl GbdtWickStrategy {
                         notional_usd,
                         ts_ms,
                     );
+                    if self.core.has_micro_toxicity()
+                        && liq
+                            .source_venue
+                            .is_none_or(|source| source == self.target_venue)
+                    {
+                        if let Some(sym_idx) = self.symbol_lookup.get(liq.symbol.as_str()) {
+                            let normalized_side = if liq.is_long_liquidation {
+                                RawLiquidationSide::Buy
+                            } else {
+                                RawLiquidationSide::Sell
+                            };
+                            let actions = self.core.on_micro_liquidation(MicroLiqInput {
+                                sym_idx,
+                                raw_side: normalized_side,
+                                notional_usd,
+                                ts_ms,
+                            });
+                            if self.core.micro_toxicity_mode()
+                                == Some(MicroToxicityMode::ActiveBidGuard)
+                                && !actions.is_empty()
+                            {
+                                let mut emitted = Vec::new();
+                                self.translate_actions(
+                                    actions,
+                                    &mut emitted,
+                                    ledger,
+                                    Some(account),
+                                );
+                            }
+                        }
+                    }
                 }
             }
             return Vec::new();
@@ -909,7 +1012,10 @@ impl GbdtWickStrategy {
         let mut emitted = Vec::new();
         match event {
             MarketEvent::Bar(bar) => {
-                if bar.interval_ms == 60_000 {
+                let is_ref = bar
+                    .source_venue
+                    .is_some_and(|venue| venue != self.target_venue);
+                if !is_ref && bar.interval_ms == 60_000 {
                     if let Some(sym_idx) = self.symbol_lookup.get(bar.symbol.as_str()) {
                         let open = decimal_to_f64_fast(bar.open.0).unwrap_or(f64::NAN);
                         let high = decimal_to_f64_fast(bar.high.0).unwrap_or(f64::NAN);
@@ -1009,60 +1115,192 @@ impl GbdtWickStrategy {
             }
             MarketEvent::Quote(quote) => {
                 if let Some(sym_idx) = self.symbol_lookup.get(quote.symbol.as_str()) {
-                    let bid1 = decimal_to_f64_fast(quote.bid.price.0).unwrap_or(f64::NAN);
-                    let ask1 = decimal_to_f64_fast(quote.ask.price.0).unwrap_or(f64::NAN);
-                    self.core.on_quote(sym_idx, bid1, ask1);
+                    let is_ref = quote
+                        .source_venue
+                        .is_some_and(|venue| venue != self.target_venue);
+                    if !is_ref {
+                        let bid1 = decimal_to_f64_fast(quote.bid.price.0).unwrap_or(f64::NAN);
+                        let ask1 = decimal_to_f64_fast(quote.ask.price.0).unwrap_or(f64::NAN);
+                        self.core.on_quote(sym_idx, bid1, ask1);
+                        if self.core.has_micro_toxicity() {
+                            let bid1_qty = decimal_to_f64_fast(quote.bid.quantity.0).unwrap_or(0.0);
+                            let ask1_qty = decimal_to_f64_fast(quote.ask.quantity.0).unwrap_or(0.0);
+                            let ts_ms = self.pit_ts_ms(&quote.timestamps, quote.timestamp);
+                            let actions = self.core.on_micro_bbo(PrimaryBboInput {
+                                sym_idx,
+                                bid1,
+                                bid1_qty,
+                                ask1,
+                                ask1_qty,
+                                ts_ms,
+                            });
+                            self.translate_actions(actions, &mut emitted, ledger, Some(account));
+                        }
+                    }
                 }
             }
             MarketEvent::Snapshot(snap) => {
                 if let Some(sym_idx) = self.symbol_lookup.get(snap.symbol.as_str()) {
-                    let bid1 = snap
-                        .bids
-                        .iter()
-                        .filter(|l| l.quantity.0 > Decimal::ZERO)
-                        .map(|l| l.price.0)
-                        .max()
-                        .and_then(decimal_to_f64_fast)
-                        .unwrap_or(f64::NAN);
-                    let ask1 = snap
-                        .asks
-                        .iter()
-                        .filter(|l| l.quantity.0 > Decimal::ZERO)
-                        .map(|l| l.price.0)
-                        .min()
-                        .and_then(decimal_to_f64_fast)
-                        .unwrap_or(f64::NAN);
-                    self.core.on_quote(sym_idx, bid1, ask1);
+                    let is_ref = snap
+                        .source_venue
+                        .is_some_and(|venue| venue != self.target_venue);
+                    if !is_ref {
+                        let best_bid = snap
+                            .bids
+                            .iter()
+                            .filter(|l| l.quantity.0 > Decimal::ZERO)
+                            .max_by_key(|l| l.price.0);
+                        let best_ask = snap
+                            .asks
+                            .iter()
+                            .filter(|l| l.quantity.0 > Decimal::ZERO)
+                            .min_by_key(|l| l.price.0);
+                        let bid1 = best_bid
+                            .and_then(|l| decimal_to_f64_fast(l.price.0))
+                            .unwrap_or(f64::NAN);
+                        let ask1 = best_ask
+                            .and_then(|l| decimal_to_f64_fast(l.price.0))
+                            .unwrap_or(f64::NAN);
+                        self.core.on_quote(sym_idx, bid1, ask1);
+                        if self.core.has_micro_toxicity() {
+                            let bid1_qty = best_bid
+                                .and_then(|l| decimal_to_f64_fast(l.quantity.0))
+                                .unwrap_or(0.0);
+                            let ask1_qty = best_ask
+                                .and_then(|l| decimal_to_f64_fast(l.quantity.0))
+                                .unwrap_or(0.0);
+                            let ts_ms = self.pit_ts_ms(&snap.timestamps, snap.timestamp);
+                            let actions = self.core.on_micro_bbo(PrimaryBboInput {
+                                sym_idx,
+                                bid1,
+                                bid1_qty,
+                                ask1,
+                                ask1_qty,
+                                ts_ms,
+                            });
+                            self.translate_actions(actions, &mut emitted, ledger, Some(account));
+                        }
+                    }
                 }
             }
             MarketEvent::Update(upd) => {
                 if let Some(sym_idx) = self.symbol_lookup.get(upd.symbol.as_str()) {
-                    let bid1 = upd
-                        .bids
-                        .iter()
-                        .filter(|l| l.quantity.0 > Decimal::ZERO)
-                        .map(|l| l.price.0)
-                        .max()
-                        .and_then(decimal_to_f64_fast)
-                        .unwrap_or(f64::NAN);
-                    let ask1 = upd
-                        .asks
-                        .iter()
-                        .filter(|l| l.quantity.0 > Decimal::ZERO)
-                        .map(|l| l.price.0)
-                        .min()
-                        .and_then(decimal_to_f64_fast)
-                        .unwrap_or(f64::NAN);
-                    self.core.on_quote(sym_idx, bid1, ask1);
+                    let is_ref = upd
+                        .source_venue
+                        .is_some_and(|venue| venue != self.target_venue);
+                    if !is_ref {
+                        let matching_book = book.filter(|b| {
+                            b.venue == self.target_venue && b.symbol.as_str() == upd.symbol.as_str()
+                        });
+                        if let Some(b) = matching_book {
+                            let bid1 = b
+                                .bid_prices
+                                .first()
+                                .and_then(|p| decimal_to_f64_fast(p.0))
+                                .unwrap_or(f64::NAN);
+                            let ask1 = b
+                                .ask_prices
+                                .first()
+                                .and_then(|p| decimal_to_f64_fast(p.0))
+                                .unwrap_or(f64::NAN);
+                            self.core.on_quote(sym_idx, bid1, ask1);
+                            if self.core.has_micro_toxicity() {
+                                let bid1_qty = b
+                                    .bid_quantities
+                                    .first()
+                                    .and_then(|q| decimal_to_f64_fast(q.0))
+                                    .unwrap_or(0.0);
+                                let ask1_qty = b
+                                    .ask_quantities
+                                    .first()
+                                    .and_then(|q| decimal_to_f64_fast(q.0))
+                                    .unwrap_or(0.0);
+                                let ts_ms = self.pit_ts_ms(&upd.timestamps, upd.timestamp);
+                                let actions = self.core.on_micro_bbo(PrimaryBboInput {
+                                    sym_idx,
+                                    bid1,
+                                    bid1_qty,
+                                    ask1,
+                                    ask1_qty,
+                                    ts_ms,
+                                });
+                                self.translate_actions(
+                                    actions,
+                                    &mut emitted,
+                                    ledger,
+                                    Some(account),
+                                );
+                            }
+                        } else {
+                            let best_bid = upd
+                                .bids
+                                .iter()
+                                .filter(|l| l.quantity.0 > Decimal::ZERO)
+                                .max_by_key(|l| l.price.0);
+                            let best_ask = upd
+                                .asks
+                                .iter()
+                                .filter(|l| l.quantity.0 > Decimal::ZERO)
+                                .min_by_key(|l| l.price.0);
+                            let bid1 = best_bid
+                                .and_then(|l| decimal_to_f64_fast(l.price.0))
+                                .unwrap_or(f64::NAN);
+                            let ask1 = best_ask
+                                .and_then(|l| decimal_to_f64_fast(l.price.0))
+                                .unwrap_or(f64::NAN);
+                            self.core.on_quote(sym_idx, bid1, ask1);
+                        }
+                    }
                 }
             }
             MarketEvent::Trade(trade) => {
                 if let Some(sym_idx) = self.symbol_lookup.get(trade.symbol.as_str()) {
+                    let is_ref = trade
+                        .source_venue
+                        .is_some_and(|venue| venue != self.target_venue);
                     let px = decimal_to_f64_fast(trade.price.0).unwrap_or(f64::NAN);
                     let now_ms = (trade.timestamp / 1000) as i64;
-                    self.advance_clock_ms(now_ms);
-                    let actions = self.core.on_trade(sym_idx, px, now_ms);
-                    self.translate_actions(actions, &mut emitted, ledger, Some(account));
+                    if !is_ref {
+                        self.advance_clock_ms(now_ms);
+                        let actions = self.core.on_trade(sym_idx, px, now_ms);
+                        self.translate_actions(actions, &mut emitted, ledger, Some(account));
+                    }
+                    if self.core.has_micro_toxicity() {
+                        let qty = decimal_to_f64_fast(trade.quantity.0).unwrap_or(0.0);
+                        let is_buy = match &trade.aggregate {
+                            Some(agg) => !agg.is_buyer_maker,
+                            None => matches!(trade.side, Side::Buy),
+                        };
+                        let ts_ms = self.pit_ts_ms(&trade.timestamps, trade.timestamp);
+                        let actions = self.core.on_micro_trade(MicroTradeInput {
+                            sym_idx,
+                            price: px,
+                            qty,
+                            is_buy,
+                            is_reference_venue: is_ref,
+                            ts_ms,
+                        });
+                        self.translate_actions(actions, &mut emitted, ledger, Some(account));
+                    }
+                }
+            }
+            MarketEvent::TickerMeta(meta) => {
+                if self.core.has_micro_toxicity()
+                    && meta
+                        .source_venue
+                        .is_none_or(|venue| venue == self.target_venue)
+                {
+                    if let Some(sym_idx) = self.symbol_lookup.get(meta.symbol.as_str()) {
+                        let ts_ms = self.pit_ts_ms(&meta.timestamps, meta.timestamp);
+                        let actions = self.core.on_micro_ticker_meta(MicroTickerMetaInput {
+                            sym_idx,
+                            open_interest_usd: meta.open_interest_usd,
+                            mark_price: meta.mark_price.and_then(|p| decimal_to_f64_fast(p.0)),
+                            index_price: meta.index_price.and_then(|p| decimal_to_f64_fast(p.0)),
+                            ts_ms,
+                        });
+                        self.translate_actions(actions, &mut emitted, ledger, Some(account));
+                    }
                 }
             }
             MarketEvent::Liquidation(_) | MarketEvent::Arbitrage(_) => {}
@@ -1089,6 +1327,12 @@ impl GbdtWickStrategy {
         ledger: Option<&dyn LedgerReadView>,
     ) {
         if source_venue.is_some_and(|venue| venue != self.target_venue) {
+            let ref_sym_idx = symbol
+                .filter(|sym| !sym.as_str().is_empty())
+                .and_then(|sym| self.symbol_lookup.get(sym.as_str()));
+            if symbol.is_none_or(|sym| sym.as_str().is_empty()) || ref_sym_idx.is_some() {
+                self.core.on_micro_disconnect(true, ref_sym_idx);
+            }
             return;
         }
         let target_sym_idx = match symbol.filter(|sym| !sym.as_str().is_empty()) {
@@ -1098,6 +1342,7 @@ impl GbdtWickStrategy {
             },
             None => None,
         };
+        self.core.on_micro_disconnect(false, target_sym_idx);
 
         let mut dropped_buffered = 0usize;
         let mut retained = VecDeque::with_capacity(self.buffered_intents.len());
@@ -1276,7 +1521,7 @@ impl Strategy for GbdtWickStrategy {
     }
 
     fn on_market_event(&mut self, event: &MarketEvent, account: &AccountView) -> Vec<OrderIntent> {
-        self.handle_market_event(event, account, None)
+        self.handle_market_event(event, account, None, None)
     }
 
     fn on_market_event_with_context(
@@ -1284,7 +1529,7 @@ impl Strategy for GbdtWickStrategy {
         event: &MarketEvent,
         context: &StrategyContext<'_>,
     ) -> Vec<OrderIntent> {
-        self.handle_market_event(event, context.account, context.ledger)
+        self.handle_market_event(event, context.account, context.book, context.ledger)
     }
 
     fn on_clock(&mut self, timestamp: Timestamp, account: &AccountView) -> Vec<OrderIntent> {
@@ -1568,7 +1813,11 @@ impl Strategy for GbdtWickStrategy {
     }
 
     fn venue_scope(&self) -> VenueScope {
-        VenueScope::Single
+        if self.core.has_micro_toxicity() {
+            VenueScope::Cross
+        } else {
+            VenueScope::Single
+        }
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -1941,6 +2190,7 @@ mod tests {
             clock_interval_micros: DEFAULT_CLOCK_INTERVAL_MICROS,
             state_path,
             init_timestamp_ms,
+            micro_toxicity: None,
         })
         .expect("strategy")
     }
@@ -2650,6 +2900,7 @@ mod tests {
             clock_interval_micros: DEFAULT_CLOCK_INTERVAL_MICROS,
             state_path: None,
             init_timestamp_ms,
+            micro_toxicity: None,
         })
         .expect("strategy")
     }

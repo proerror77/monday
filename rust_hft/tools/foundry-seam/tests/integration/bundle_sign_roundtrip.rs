@@ -436,6 +436,7 @@ fn gbdt_wick_bundle_sign_cli_and_verify_roundtrip_paper_and_shadow() {
                 fill_delay_ms: 250,
                 cancel_delay_ms: 250,
                 state_path: Some("/app/state/strategy_b_v2_state.json".to_string()),
+                micro_toxicity_guard: None,
             }),
         },
         bundle_hash: String::new(),

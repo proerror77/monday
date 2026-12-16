@@ -8,6 +8,7 @@
 
 pub mod batch;
 pub mod gbdt;
+pub mod micro_transformer;
 pub mod mlp_training;
 pub mod model;
 pub mod prediction_probability;

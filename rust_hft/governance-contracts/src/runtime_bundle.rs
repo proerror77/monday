@@ -2,7 +2,11 @@
 //! producer; the runtime consumes its sealed projection and deployment approval.
 use chrono::{DateTime, Utc};
 use hft_factor_dsl::{model_program::FrozenFactorModelV1, validate_live_formula, FactorAst};
-use hft_model_runtime::{gbdt::LightGbmEnsembleV1, ArtifactRef, ManifestId};
+use hft_model_runtime::{
+    gbdt::LightGbmEnsembleV1,
+    micro_transformer::{MicroToxicityGuardConfig, MicroToxicityMode, MicroTransformer30s2mV1},
+    ArtifactRef, ManifestId,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -273,6 +277,40 @@ impl RuntimeSymbolPrecision {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct RuntimeMicroToxicityGuard {
+    pub mode: MicroToxicityMode,
+    pub bid_pull_threshold_bps: f64,
+    pub ask_pull_threshold_bps: f64,
+    pub min_eval_interval_ms: i64,
+    pub require_full_warmup: bool,
+    pub model: MicroTransformer30s2mV1,
+}
+
+impl RuntimeMicroToxicityGuard {
+    pub fn guard_config(&self) -> MicroToxicityGuardConfig {
+        MicroToxicityGuardConfig {
+            mode: self.mode,
+            bid_pull_threshold_bps: self.bid_pull_threshold_bps,
+            ask_pull_threshold_bps: self.ask_pull_threshold_bps,
+            min_eval_interval_ms: self.min_eval_interval_ms,
+            require_full_warmup: self.require_full_warmup,
+        }
+    }
+
+    pub fn validate(&self, expected_symbols: &[String]) -> Result<(), RuntimeBundleError> {
+        self.guard_config()
+            .validate()
+            .map_err(|_| RuntimeBundleError::Invalid)?;
+        let prepared = self
+            .model
+            .prepare()
+            .map_err(|_| RuntimeBundleError::Invalid)?;
+        require(prepared.symbols() == expected_symbols)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RuntimeGbdtWickStrategy {
     pub mission_id: String,
     pub precommit_id: String,
@@ -307,6 +345,8 @@ pub struct RuntimeGbdtWickStrategy {
     pub cancel_delay_ms: u64,
     #[serde(default)]
     pub state_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub micro_toxicity_guard: Option<RuntimeMicroToxicityGuard>,
 }
 
 impl RuntimeGbdtWickStrategy {
@@ -416,6 +456,10 @@ impl RuntimeGbdtWickStrategy {
                         .components()
                         .any(|component| matches!(component, std::path::Component::ParentDir)),
             )?;
+        }
+
+        if let Some(guard) = self.micro_toxicity_guard.as_ref() {
+            guard.validate(&self.symbols)?;
         }
 
         Ok(())
@@ -709,7 +753,22 @@ mod tests {
             fill_delay_ms: 250,
             cancel_delay_ms: 250,
             state_path: Some("/app/state/strategy_b_v2_state.json".to_string()),
+            micro_toxicity_guard: None,
         }
+    }
+
+    fn load_committed_micro_transformer_model() -> MicroTransformer30s2mV1 {
+        let manifest_dir =
+            std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR set by cargo test");
+        let path = std::path::Path::new(&manifest_dir)
+            .join("../shared/model-runtime/tests/fixtures/micro_transformer_r29_s42.json.gz");
+        let file =
+            std::fs::File::open(path).expect("open committed micro_transformer_r29_s42.json.gz");
+        let mut decoder = flate2::read::GzDecoder::new(file);
+        let mut raw = String::new();
+        std::io::Read::read_to_string(&mut decoder, &mut raw)
+            .expect("decompress micro_transformer_r29_s42.json.gz");
+        MicroTransformer30s2mV1::from_json(&raw).expect("valid committed micro transformer")
     }
 
     #[test]
@@ -816,5 +875,80 @@ mod tests {
         let mut corrupt_model = base.clone();
         corrupt_model.model.lgbm_clf_std_model = "not a lightgbm model".to_string();
         assert_eq!(corrupt_model.validate(), Err(RuntimeBundleError::Invalid));
+    }
+
+    #[test]
+    fn gbdt_wick_micro_toxicity_guard_is_backward_compatible_and_fail_closed() {
+        let base = gbdt_wick_strategy_fixture();
+        let base_json = serde_json::to_string(&base).expect("serialize base strategy");
+        assert!(
+            !base_json.contains("micro_toxicity_guard"),
+            "omitting micro_toxicity_guard when None preserves bit-identical canonical hashes"
+        );
+
+        let guard = RuntimeMicroToxicityGuard {
+            mode: MicroToxicityMode::Shadow,
+            bid_pull_threshold_bps: 3.0,
+            ask_pull_threshold_bps: 3.0,
+            min_eval_interval_ms: 250,
+            require_full_warmup: true,
+            model: load_committed_micro_transformer_model(),
+        };
+
+        let mut with_guard = base.clone();
+        with_guard.micro_toxicity_guard = Some(guard.clone());
+        with_guard.validate().expect("shadow micro guard validates");
+
+        let mut bundle = fixture();
+        bundle.bundle_id = "bundle-gbdt-wick-v2-micro-shadow".to_string();
+        bundle.candidate_id = "sv:strategy-b-gbdt-v2-micro-shadow".to_string();
+        bundle.artifact = RuntimeArtifact::GbdtWick {
+            strategy: Box::new(with_guard.clone()),
+        };
+        let sealed = bundle.finalize().expect("finalize with micro guard");
+        sealed.validate().expect("validate sealed with micro guard");
+        let json = serde_json::to_string(&sealed).expect("serialize");
+        let reparsed: RuntimeBundle = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(reparsed, sealed);
+        reparsed.validate().expect("reparsed validates");
+
+        let mut active = with_guard.clone();
+        active.micro_toxicity_guard.as_mut().unwrap().mode = MicroToxicityMode::ActiveBidGuard;
+        active.validate().expect("active micro guard validates");
+
+        let mut bad_threshold = with_guard.clone();
+        bad_threshold
+            .micro_toxicity_guard
+            .as_mut()
+            .unwrap()
+            .bid_pull_threshold_bps = 0.0;
+        assert_eq!(bad_threshold.validate(), Err(RuntimeBundleError::Invalid));
+
+        let mut bad_interval = with_guard.clone();
+        bad_interval
+            .micro_toxicity_guard
+            .as_mut()
+            .unwrap()
+            .min_eval_interval_ms = 10;
+        assert_eq!(bad_interval.validate(), Err(RuntimeBundleError::Invalid));
+
+        let mut bad_sha = with_guard.clone();
+        bad_sha
+            .micro_toxicity_guard
+            .as_mut()
+            .unwrap()
+            .model
+            .model_sha256 = "0".repeat(64);
+        assert_eq!(bad_sha.validate(), Err(RuntimeBundleError::Invalid));
+
+        let mut swapped_symbols = with_guard.clone();
+        swapped_symbols
+            .micro_toxicity_guard
+            .as_mut()
+            .unwrap()
+            .model
+            .symbols
+            .swap(1, 2);
+        assert_eq!(swapped_symbols.validate(), Err(RuntimeBundleError::Invalid));
     }
 }

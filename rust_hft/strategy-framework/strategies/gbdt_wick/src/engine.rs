@@ -6,6 +6,10 @@ use crate::dual_liq_shadow::{
     DualLiqShadowSnapshot, DualLiqShadowTracker, LiquidationVenue, RawLiquidationSide,
 };
 use crate::features::{compute_features_and_breaker, CircuitBreakerSnapshot};
+use crate::micro_toxicity::{
+    MicroLiqInput, MicroTickerMetaInput, MicroToxicityGuard, MicroToxicityMode,
+    MicroToxicityTelemetry, MicroTradeInput, PrimaryBboInput,
+};
 use crate::quantize::{ceil_to_tick, quantize_entry_bid, quantize_ioc_sell_limit_px};
 use crate::ring_buffer::MultiSymbolBarRing;
 use crate::rolling_quantile::RollingQuantileGate;
@@ -23,6 +27,7 @@ pub enum CancelReason {
     CatastrophicSl,
     TtlTimeout,
     MaxConcurrentReached,
+    ToxicFlow,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -217,6 +222,7 @@ pub struct GbdtWickCore {
     last_cb_snapshot: Option<CircuitBreakerSnapshot>,
     dual_liq_shadow: DualLiqShadowTracker,
     last_shadow_dual_liq: Option<DualLiqShadowSnapshot>,
+    micro_toxicity: Option<MicroToxicityGuard>,
     next_order_seq: u64,
     risk_dirty: bool,
     rolling_dirty: bool,
@@ -289,6 +295,7 @@ impl GbdtWickCore {
             last_cb_snapshot: None,
             dual_liq_shadow: DualLiqShadowTracker::default(),
             last_shadow_dual_liq: None,
+            micro_toxicity: None,
             next_order_seq: 1,
             risk_dirty: false,
             rolling_dirty: false,
@@ -345,6 +352,121 @@ impl GbdtWickCore {
 
     pub fn shadow_symbol_would_suppress(&self, sym_idx: usize, now_ms: i64) -> bool {
         self.dual_liq_shadow.symbol_would_suppress(sym_idx, now_ms)
+    }
+
+    pub fn attach_micro_toxicity(&mut self, guard: MicroToxicityGuard) {
+        self.micro_toxicity = Some(guard);
+    }
+
+    pub fn has_micro_toxicity(&self) -> bool {
+        self.micro_toxicity.is_some()
+    }
+
+    pub fn micro_toxicity_mode(&self) -> Option<MicroToxicityMode> {
+        self.micro_toxicity.as_ref().map(MicroToxicityGuard::mode)
+    }
+
+    pub fn micro_toxicity_telemetry(&self) -> Option<MicroToxicityTelemetry> {
+        self.micro_toxicity
+            .as_ref()
+            .map(MicroToxicityGuard::telemetry)
+    }
+
+    pub fn micro_toxicity_live_features(&self, sym_idx: usize) -> Option<[f32; 18]> {
+        self.micro_toxicity
+            .as_ref()
+            .and_then(|g| g.live_feature_snapshot(sym_idx))
+    }
+
+    pub fn on_micro_bbo(&mut self, input: PrimaryBboInput) -> Vec<WickAction> {
+        let mut actions = Vec::new();
+        let Some(guard) = self.micro_toxicity.as_mut() else {
+            return actions;
+        };
+        if guard.on_primary_bbo(input) {
+            self.check_armed_bid_toxicity_for(input.sym_idx, input.ts_ms, &mut actions);
+        }
+        actions
+    }
+
+    pub fn on_micro_trade(&mut self, input: MicroTradeInput) -> Vec<WickAction> {
+        let mut actions = Vec::new();
+        let Some(guard) = self.micro_toxicity.as_mut() else {
+            return actions;
+        };
+        if guard.on_trade(input) {
+            self.check_armed_bid_toxicity_for(input.sym_idx, input.ts_ms, &mut actions);
+        }
+        actions
+    }
+
+    pub fn on_micro_liquidation(&mut self, input: MicroLiqInput) -> Vec<WickAction> {
+        let mut actions = Vec::new();
+        let Some(guard) = self.micro_toxicity.as_mut() else {
+            return actions;
+        };
+        if guard.on_liquidation(input) {
+            self.check_armed_bid_toxicity_for(input.sym_idx, input.ts_ms, &mut actions);
+        }
+        actions
+    }
+
+    pub fn on_micro_ticker_meta(&mut self, input: MicroTickerMetaInput) -> Vec<WickAction> {
+        let mut actions = Vec::new();
+        let Some(guard) = self.micro_toxicity.as_mut() else {
+            return actions;
+        };
+        if guard.on_ticker_meta(input) {
+            self.check_armed_bid_toxicity_for(input.sym_idx, input.ts_ms, &mut actions);
+        }
+        actions
+    }
+
+    pub fn on_micro_disconnect(&mut self, is_reference_venue: bool, sym_idx: Option<usize>) {
+        if let Some(guard) = self.micro_toxicity.as_mut() {
+            guard.on_disconnect(is_reference_venue, sym_idx);
+        }
+    }
+
+    fn check_armed_bid_toxicity_for(
+        &mut self,
+        trigger_sym_idx: usize,
+        now_ms: i64,
+        actions: &mut Vec<WickAction>,
+    ) {
+        let Some(btc_idx) = self
+            .micro_toxicity
+            .as_ref()
+            .map(MicroToxicityGuard::btc_idx)
+        else {
+            return;
+        };
+        if trigger_sym_idx == btc_idx {
+            for s in 0..self.armed_bids.len() {
+                if self.armed_bids[s].is_none() {
+                    continue;
+                }
+                let cancel = self
+                    .micro_toxicity
+                    .as_mut()
+                    .is_some_and(|g| g.should_cancel_armed_bid(s, now_ms));
+                if cancel {
+                    self.cancel_armed_bid(s, CancelReason::ToxicFlow, actions);
+                }
+            }
+        } else if self
+            .armed_bids
+            .get(trigger_sym_idx)
+            .is_some_and(Option::is_some)
+        {
+            let cancel = self
+                .micro_toxicity
+                .as_mut()
+                .is_some_and(|g| g.should_cancel_armed_bid(trigger_sym_idx, now_ms));
+            if cancel {
+                self.cancel_armed_bid(trigger_sym_idx, CancelReason::ToxicFlow, actions);
+            }
+        }
     }
 
     /// Record a raw venue liquidation event into the shadow-only dual-venue long-liquidation
@@ -526,6 +648,11 @@ impl GbdtWickCore {
             if !(q.bid1.is_finite() && q.ask1.is_finite() && q.bid1 > 0.0 && q.ask1 >= q.bid1) {
                 continue;
             }
+            if let Some(guard) = self.micro_toxicity.as_mut() {
+                if guard.should_suppress_entry_bid(s, now_ms) {
+                    continue;
+                }
+            }
             let anchor_mid = 0.5 * (q.bid1 + q.ask1);
             let raw_bid_px = anchor_mid * (1.0 - depth_frac);
             let quantized = match quantize_entry_bid(
@@ -610,6 +737,24 @@ impl GbdtWickCore {
             },
             &mut actions,
         );
+        if self.micro_toxicity.is_some() {
+            if let Some(guard) = self.micro_toxicity.as_mut() {
+                guard.advance_to_ts(now_ms);
+            }
+            for s in 0..self.armed_bids.len() {
+                if self.armed_bids[s].is_none() {
+                    continue;
+                }
+                let cancel = self
+                    .micro_toxicity
+                    .as_mut()
+                    .is_some_and(|g| g.should_cancel_armed_bid(s, now_ms));
+                if cancel {
+                    self.cancel_armed_bid(s, CancelReason::ToxicFlow, &mut actions);
+                }
+            }
+        }
+
         actions
     }
 
@@ -764,6 +909,24 @@ impl GbdtWickCore {
                             });
                         }
                     }
+                }
+            }
+        }
+
+        if self.micro_toxicity.is_some() {
+            if let Some(guard) = self.micro_toxicity.as_mut() {
+                guard.advance_to_ts(now_ms);
+            }
+            for s in 0..self.armed_bids.len() {
+                if self.armed_bids[s].is_none() {
+                    continue;
+                }
+                let cancel = self
+                    .micro_toxicity
+                    .as_mut()
+                    .is_some_and(|g| g.should_cancel_armed_bid(s, now_ms));
+                if cancel {
+                    self.cancel_armed_bid(s, CancelReason::ToxicFlow, &mut actions);
                 }
             }
         }
@@ -1028,6 +1191,24 @@ impl GbdtWickCore {
                     .retain(|id| id != client_order_id);
             }
         }
+        if self.micro_toxicity.is_some() {
+            if let Some(guard) = self.micro_toxicity.as_mut() {
+                guard.advance_to_ts(now_ms);
+            }
+            for s in 0..self.armed_bids.len() {
+                if self.armed_bids[s].is_none() {
+                    continue;
+                }
+                let cancel = self
+                    .micro_toxicity
+                    .as_mut()
+                    .is_some_and(|g| g.should_cancel_armed_bid(s, now_ms));
+                if cancel {
+                    self.cancel_armed_bid(s, CancelReason::ToxicFlow, &mut actions);
+                }
+            }
+        }
+
         actions
     }
 
@@ -1082,6 +1263,24 @@ impl GbdtWickCore {
                     if pending.next_retry_ms > max_next {
                         pending.next_retry_ms = max_next;
                     }
+                }
+            }
+        }
+
+        if self.micro_toxicity.is_some() {
+            if let Some(guard) = self.micro_toxicity.as_mut() {
+                guard.advance_to_ts(now_ms);
+            }
+            for s in 0..self.armed_bids.len() {
+                if self.armed_bids[s].is_none() {
+                    continue;
+                }
+                let cancel = self
+                    .micro_toxicity
+                    .as_mut()
+                    .is_some_and(|g| g.should_cancel_armed_bid(s, now_ms));
+                if cancel {
+                    self.cancel_armed_bid(s, CancelReason::ToxicFlow, &mut actions);
                 }
             }
         }
@@ -1145,6 +1344,24 @@ impl GbdtWickCore {
                 });
             }
         }
+        if self.micro_toxicity.is_some() {
+            if let Some(guard) = self.micro_toxicity.as_mut() {
+                guard.advance_to_ts(now_ms);
+            }
+            for s in 0..self.armed_bids.len() {
+                if self.armed_bids[s].is_none() {
+                    continue;
+                }
+                let cancel = self
+                    .micro_toxicity
+                    .as_mut()
+                    .is_some_and(|g| g.should_cancel_armed_bid(s, now_ms));
+                if cancel {
+                    self.cancel_armed_bid(s, CancelReason::ToxicFlow, &mut actions);
+                }
+            }
+        }
+
         actions
     }
 

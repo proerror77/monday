@@ -287,7 +287,8 @@ impl FeedValidityGate {
         match event {
             MarketEvent::Disconnect { .. }
             | MarketEvent::Arbitrage(_)
-            | MarketEvent::Liquidation(_) => false,
+            | MarketEvent::Liquidation(_)
+            | MarketEvent::TickerMeta(_) => false,
             MarketEvent::Bar(bar) if bar.timestamps.local_receive.is_none() => bar
                 .source_venue
                 .is_some_and(|v| self.is_faulted(&VenueSymbol::new(v, bar.symbol.clone()))),

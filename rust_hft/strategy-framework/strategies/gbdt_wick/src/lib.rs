@@ -5,6 +5,7 @@ pub mod config;
 pub mod dual_liq_shadow;
 pub mod engine;
 pub mod features;
+pub mod micro_toxicity;
 pub mod quantize;
 pub mod ring_buffer;
 pub mod rolling_quantile;
@@ -16,7 +17,12 @@ pub use dual_liq_shadow::{
     LiquidationVenue, RawLiquidationSide, SHADOW_DUAL_LIQ_MARKET_60S_THRESHOLD_USD,
     SHADOW_DUAL_LIQ_SYMBOL_60S_THRESHOLD_USD, SHADOW_DUAL_LIQ_WINDOW_SECS,
 };
-pub use strategy::{GbdtWickStrategy, GbdtWickStrategyConfig};
+pub use micro_toxicity::{
+    MicroLiqInput, MicroTickerMetaInput, MicroToxicityEval, MicroToxicityGuard,
+    MicroToxicityGuardConfig, MicroToxicityMode, MicroToxicityTelemetry, MicroTradeInput,
+    PrimaryBboInput,
+};
+pub use strategy::{GbdtWickStrategy, GbdtWickStrategyConfig, MicroToxicityStrategyConfig};
 
 use thiserror::Error;
 

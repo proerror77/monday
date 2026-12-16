@@ -383,6 +383,7 @@ impl Engine {
             ports::MarketEvent::Trade(trade) => Some(&trade.symbol),
             ports::MarketEvent::Bar(bar) => Some(&bar.symbol),
             ports::MarketEvent::Liquidation(_)
+            | ports::MarketEvent::TickerMeta(_)
             | ports::MarketEvent::Arbitrage(_)
             | ports::MarketEvent::Disconnect { .. } => None,
         }
@@ -406,6 +407,7 @@ impl Engine {
                 .source_venue
                 .map(|venue| hft_core::VenueSymbol::new(venue, bar.symbol.clone())),
             ports::MarketEvent::Liquidation(_)
+            | ports::MarketEvent::TickerMeta(_)
             | ports::MarketEvent::Arbitrage(_)
             | ports::MarketEvent::Disconnect { .. } => None,
         }

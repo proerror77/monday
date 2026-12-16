@@ -309,6 +309,7 @@ fn stressed_paper_config_accepts_the_governed_gbdt_wick_paper_target() {
                 fill_delay_ms: 250,
                 cancel_delay_ms: 250,
                 state_path: None,
+                micro_toxicity_guard: None,
             }),
         },
         bundle_hash: String::new(),

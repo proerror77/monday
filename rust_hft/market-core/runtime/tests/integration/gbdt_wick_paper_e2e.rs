@@ -270,6 +270,7 @@ async fn system_builder_wires_bybit_linear_gbdt_wick_and_trade_through_paper_sim
                 clock_interval_micros: Some(500_000),
                 state_path: None,
                 init_timestamp_ms: 1_765_152_000_000,
+                micro_toxicity: None,
             },
             risk_limits: StrategyRiskLimits::default(),
         }],
@@ -384,6 +385,7 @@ async fn deterministic_paper_replay_end_to_end_warmup_fill_sl_during_cb_and_max_
         clock_interval_micros: 500_000,
         state_path: Some(state_path.clone()),
         init_timestamp_ms: t0_ms,
+        micro_toxicity: None,
     })
     .expect("strategy");
 
@@ -908,6 +910,7 @@ async fn real_system_builder_boot_e2e_clears_cb_winning_tp_36_bid_requote_and_pa
                 state_path: Some(state_path.to_string_lossy().to_string()),
                 // P0-5/P0-6: leave init_timestamp_ms=0 to verify strategy_factory defaults to now!
                 init_timestamp_ms: 0,
+                micro_toxicity: None,
             },
             risk_limits: StrategyRiskLimits::default(),
         }],
@@ -1376,6 +1379,7 @@ async fn power_prob_partial_fill_and_burst_delayed_sl_ioc_full_e2e() {
         clock_interval_micros: DEFAULT_CLOCK_INTERVAL_MICROS,
         state_path: Some(state_path),
         init_timestamp_ms: t0_ms,
+        micro_toxicity: None,
     })
     .expect("strategy");
 
@@ -2203,6 +2207,7 @@ async fn full_stack_four_concurrent_positions_with_resting_reduce_only_tps_and_s
                 clock_interval_micros: Some(500_000),
                 state_path: Some(state_path.to_string_lossy().to_string()),
                 init_timestamp_ms: 0,
+                micro_toxicity: None,
             },
             risk_limits: StrategyRiskLimits::default(),
         }],
@@ -3074,6 +3079,7 @@ fn dual_venue_real_wire_liquidation_tape_reaches_single_venue_bybit_gbdt_wick_wi
             clock_interval_micros: strategy_gbdt_wick::strategy::DEFAULT_CLOCK_INTERVAL_MICROS,
             state_path: None,
             init_timestamp_ms: init_ms,
+            micro_toxicity: None,
         })
         .expect("gbdt_wick strategy");
         let last_shadow = Arc::new(Mutex::new(None));
@@ -3264,4 +3270,477 @@ fn dual_venue_real_wire_liquidation_tape_reaches_single_venue_bybit_gbdt_wick_wi
         .expect("baseline shadow snapshot present");
     assert!((base_snap.market_long_liq_60s_usd - 0.0).abs() < 1e-6);
     assert!(!base_snap.cond_dual_liq_60s);
+}
+
+#[test]
+fn engine_routes_cross_venue_trade_canonical_book_ticker_meta_and_primary_liq_for_micro_toxicity_guard(
+) {
+    use hft_model_runtime::micro_transformer::{
+        MicroToxicityGuardConfig, MicroToxicityMode, MicroTransformer30s2mV1,
+        MicroTransformerLayerWeightsV1, MicroTransformerSeedWeightsV1, MICRO_CHANNELS,
+        MICRO_D_MODEL, MICRO_FFN_DIM, MICRO_HEAD_IN_DIM, MICRO_NUM_LAYERS, MICRO_NUM_PATCHES,
+        MICRO_OUTPUT_DIM, MICRO_PATCH_DIM, MICRO_TRANSFORMER_SCHEMA_V1,
+    };
+    use ports::{AggregateTradeMetadata, BookUpdate, LiquidationEvent, TickerMetaEvent};
+    use strategy_gbdt_wick::MicroToxicityStrategyConfig;
+
+    let make_lead_model = || -> MicroTransformer30s2mV1 {
+        let zero_layer = MicroTransformerLayerWeightsV1 {
+            self_attn_in_proj_weight: vec![0.0; MICRO_D_MODEL * 3 * MICRO_D_MODEL],
+            self_attn_in_proj_bias: vec![0.0; MICRO_D_MODEL * 3],
+            self_attn_out_proj_weight: vec![0.0; MICRO_D_MODEL * MICRO_D_MODEL],
+            self_attn_out_proj_bias: vec![0.0; MICRO_D_MODEL],
+            linear1_weight: vec![0.0; MICRO_FFN_DIM * MICRO_D_MODEL],
+            linear1_bias: vec![0.0; MICRO_FFN_DIM],
+            linear2_weight: vec![0.0; MICRO_D_MODEL * MICRO_FFN_DIM],
+            linear2_bias: vec![0.0; MICRO_D_MODEL],
+            norm1_weight: vec![1.0; MICRO_D_MODEL],
+            norm1_bias: vec![0.0; MICRO_D_MODEL],
+            norm2_weight: vec![1.0; MICRO_D_MODEL],
+            norm2_bias: vec![0.0; MICRO_D_MODEL],
+        };
+        let mut patch_proj_weight = vec![0.0; MICRO_D_MODEL * MICRO_PATCH_DIM];
+        let bn_timb_col = 4 * MICRO_CHANNELS + 11;
+        patch_proj_weight[bn_timb_col] = 1.0;
+        patch_proj_weight[MICRO_PATCH_DIM + bn_timb_col] = -1.0;
+
+        let mut head_0_weight = vec![0.0; MICRO_D_MODEL * MICRO_HEAD_IN_DIM];
+        head_0_weight[MICRO_D_MODEL] = 1.0;
+        head_0_weight[MICRO_D_MODEL + 1] = -1.0;
+        head_0_weight[MICRO_HEAD_IN_DIM + MICRO_D_MODEL] = -1.0;
+        head_0_weight[MICRO_HEAD_IN_DIM + MICRO_D_MODEL + 1] = 1.0;
+
+        let mut head_out_weight = vec![0.0; MICRO_OUTPUT_DIM * MICRO_D_MODEL];
+        head_out_weight[0] = 2.0;
+        head_out_weight[1] = -2.0;
+        head_out_weight[MICRO_D_MODEL] = 2.0;
+        head_out_weight[MICRO_D_MODEL + 1] = -2.0;
+
+        let seed = MicroTransformerSeedWeightsV1 {
+            seed: 42,
+            pos_emb: vec![0.0; MICRO_NUM_PATCHES * MICRO_D_MODEL],
+            patch_proj_weight,
+            patch_proj_bias: vec![0.0; MICRO_D_MODEL],
+            patch_ln_weight: vec![1.0; MICRO_D_MODEL],
+            patch_ln_bias: vec![0.0; MICRO_D_MODEL],
+            layers: vec![zero_layer; MICRO_NUM_LAYERS],
+            attn_pool_weight: vec![0.0; MICRO_D_MODEL],
+            attn_pool_bias: 0.0,
+            head_0_weight,
+            head_0_bias: vec![0.0; MICRO_D_MODEL],
+            head_ln_weight: vec![1.0; MICRO_D_MODEL],
+            head_ln_bias: vec![0.0; MICRO_D_MODEL],
+            head_out_weight,
+            head_out_bias: vec![0.0; MICRO_OUTPUT_DIM],
+        };
+        let mut model = MicroTransformer30s2mV1 {
+            schema_version: MICRO_TRANSFORMER_SCHEMA_V1.to_string(),
+            model_id: "engine_e2e_micro_guard".to_string(),
+            model_sha256: "0".repeat(64),
+            dataset_snapshot_digest: "a".repeat(64),
+            symbols: ESTABLISHED_ALL_36
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            norm_mu: vec![0.0; MICRO_CHANNELS],
+            norm_sd: vec![1.0; MICRO_CHANNELS],
+            seeds: vec![seed],
+        };
+        model.model_sha256 = model.canonical_weights_sha256();
+        model
+    };
+
+    let base_open_ms: i64 = 1_797_300_000_000 - (1_797_300_000_000 % MINUTE_MS);
+    let live_open_ms = base_open_ms + (WARMUP_BARS_REQUIRED as i64) * MINUTE_MS;
+    let live_close_ms = live_open_ms + MINUTE_MS;
+    let init_ms = live_close_ms - 65_000;
+
+    let precisions: Vec<strategy_gbdt_wick::config::SymbolPrecision> = ESTABLISHED_ALL_36
+        .iter()
+        .map(|sym| strategy_gbdt_wick::config::SymbolPrecision {
+            symbol: (*sym).to_string(),
+            tick_size: 0.01,
+            qty_step: 0.01,
+            min_order_qty: 0.01,
+            min_notional_value: 5.0,
+        })
+        .collect();
+    let core_cfg =
+        strategy_gbdt_wick::config::GbdtWickConfig::strategy_b_v2_default(precisions, 1_000.0);
+    let strat = GbdtWickStrategy::new(GbdtWickStrategyConfig {
+        name: "strategy-b-v2-micro-engine".to_string(),
+        core_config: core_cfg,
+        ensemble: make_test_ensemble(2.0),
+        target_venue: VenueId::BYBIT_LINEAR,
+        clock_interval_micros: strategy_gbdt_wick::strategy::DEFAULT_CLOCK_INTERVAL_MICROS,
+        state_path: None,
+        init_timestamp_ms: init_ms,
+        micro_toxicity: Some(MicroToxicityStrategyConfig {
+            guard_config: MicroToxicityGuardConfig {
+                mode: MicroToxicityMode::ActiveBidGuard,
+                bid_pull_threshold_bps: 3.0,
+                ask_pull_threshold_bps: 3.0,
+                min_eval_interval_ms: 250,
+                require_full_warmup: false,
+            },
+            model: make_lead_model(),
+        }),
+    })
+    .expect("gbdt_wick guarded strategy");
+
+    let mut engine = Engine::new_deterministic(
+        EngineConfig {
+            intent_max_latency_us: 60_000_000,
+            top_n: 5,
+            ..EngineConfig::default()
+        },
+        (init_ms as u64) * 1_000,
+    );
+    engine
+        .set_intent_execution_limits(
+            Some(250),
+            Some(Decimal::from(500)),
+            Some(Decimal::from(100_000)),
+        )
+        .unwrap();
+    engine.set_account_ledger(engine::AccountLedger::with_cash_balance(Decimal::from(
+        1_000,
+    )));
+    // Bind strategy to BYBIT_LINEAR exactly like SystemBuilder does!
+    // Routing BINANCE_FUTURES events here REQUIRES VenueScope::Cross via StrategyRoutes.
+    let account_id = AccountId("paper-bybit-linear".to_string());
+    engine.register_strategy(strat);
+    engine.set_strategy_venue_mapping(HashMap::from([(
+        "strategy-b-v2-micro-engine".to_string(),
+        VenueId::BYBIT_LINEAR,
+    )]));
+    engine.set_strategy_account_mapping(HashMap::from([(
+        "strategy-b-v2-micro-engine".to_string(),
+        account_id.clone(),
+    )]));
+
+    // 1. Seed canonical L2 books for all 36 symbols on BYBIT_LINEAR (L1 = 100.00 / 101.00)
+    let seed_ts_us = ((live_close_ms - 60_000) as u64) * 1_000;
+    let seed_snaps: Vec<MarketEvent> = ESTABLISHED_ALL_36
+        .iter()
+        .map(|sym| {
+            MarketEvent::Snapshot(MarketSnapshot {
+                symbol: Symbol::new(*sym),
+                timestamp: seed_ts_us,
+                sequence: 1,
+                bids: vec![
+                    BookLevel::new_unchecked(100.0, 10.0),
+                    BookLevel::new_unchecked(99.0, 20.0),
+                ],
+                asks: vec![
+                    BookLevel::new_unchecked(101.0, 10.0),
+                    BookLevel::new_unchecked(102.0, 20.0),
+                ],
+                source_venue: Some(VenueId::BYBIT_LINEAR),
+                timestamps: hft_core::MarketDataTimestamps {
+                    exchange_event: Some(hft_core::ExchangeEventTimestamp::new(seed_ts_us)),
+                    exchange_trade: None,
+                    exchange_publish: Some(hft_core::ExchangeEventTimestamp::new(seed_ts_us)),
+                    local_receive: Some(hft_core::LocalReceiveTimestamp::new(seed_ts_us)),
+                },
+                provider_identity: None,
+                is_synthetic: false,
+            })
+        })
+        .collect();
+    engine
+        .step_wire_packet_deterministic(seed_ts_us, seed_snaps, |_| Vec::new())
+        .unwrap();
+
+    // 2. Send a deep-level BookUpdate on BTCUSDT (touching ONLY 99.00 / 102.00) through real Engine.
+    //    AggregationEngine reconstructs canonical L1 = 100.00 / 101.00 and supplies it via ctx.book!
+    let upd_ts_us = ((live_close_ms - 59_000) as u64) * 1_000;
+    let deep_upd = MarketEvent::Update(BookUpdate {
+        symbol: Symbol::new("BTCUSDT"),
+        timestamp: upd_ts_us,
+        first_sequence: None,
+        sequence: 2,
+        is_snapshot: false,
+        is_synthetic: false,
+        bids: vec![BookLevel::new_unchecked(99.0, 99.0)],
+        asks: vec![BookLevel::new_unchecked(102.0, 99.0)],
+        source_venue: Some(VenueId::BYBIT_LINEAR),
+        timestamps: hft_core::MarketDataTimestamps {
+            exchange_event: Some(hft_core::ExchangeEventTimestamp::new(upd_ts_us)),
+            exchange_trade: None,
+            exchange_publish: Some(hft_core::ExchangeEventTimestamp::new(upd_ts_us)),
+            local_receive: Some(hft_core::LocalReceiveTimestamp::new(upd_ts_us)),
+        },
+    });
+    engine
+        .step_wire_packet_deterministic(upd_ts_us, vec![deep_upd], |_| Vec::new())
+        .unwrap();
+
+    // 3. Stream Bybit TickerMeta at t0 and t0+60s (12 bins later -> populates oi_ret60 & mk_basis!)
+    //    plus a BINANCE_FUTURES liquidation (must NOT pollute Bybit liq_net_l!).
+    let meta0_us = ((live_close_ms - 60_000) as u64) * 1_000;
+    let meta0 = MarketEvent::TickerMeta(TickerMetaEvent {
+        symbol: Symbol::new("BTCUSDT"),
+        timestamp: meta0_us,
+        open_interest_usd: Some(50_000_000.0),
+        mark_price: Some(Price(Decimal::new(10010, 2))),
+        index_price: Some(Price(Decimal::from(100))),
+        source_venue: Some(VenueId::BYBIT_LINEAR),
+        timestamps: hft_core::MarketDataTimestamps {
+            exchange_event: Some(hft_core::ExchangeEventTimestamp::new(meta0_us)),
+            exchange_trade: None,
+            exchange_publish: Some(hft_core::ExchangeEventTimestamp::new(meta0_us)),
+            local_receive: Some(hft_core::LocalReceiveTimestamp::new(meta0_us)),
+        },
+    });
+    engine
+        .step_wire_packet_deterministic(meta0_us, vec![meta0], |_| Vec::new())
+        .unwrap();
+
+    // Warm up 1m historical bars across all 36 symbols.
+    for bar_idx in 0..WARMUP_BARS_REQUIRED {
+        let open_ms = base_open_ms + (bar_idx as i64) * MINUTE_MS;
+        let close_ms = open_ms + MINUTE_MS;
+        let bars: Vec<MarketEvent> = ESTABLISHED_ALL_36
+            .iter()
+            .map(|sym| {
+                MarketEvent::Bar(AggregatedBar {
+                    symbol: Symbol::new(*sym),
+                    interval_ms: 60_000,
+                    open_time: (open_ms as u64) * 1_000,
+                    close_time: (close_ms as u64) * 1_000,
+                    open: Price(Decimal::from(100)),
+                    high: Price(Decimal::new(1005, 1)),
+                    low: Price(Decimal::new(995, 1)),
+                    close: Price(Decimal::from(100)),
+                    volume: Quantity(Decimal::from(100)),
+                    quote_volume: Some(Decimal::from(10_000)),
+                    trade_count: 0,
+                    source_venue: Some(VenueId::BYBIT_LINEAR),
+                    timestamps: hft_core::MarketDataTimestamps::default(),
+                })
+            })
+            .collect();
+        engine
+            .step_wire_packet_deterministic(upd_ts_us, bars, |_| Vec::new())
+            .unwrap();
+    }
+
+    // Deliver updated TickerMeta + fresh BBO at live_close_ms, plus BINANCE_FUTURES liquidation
+    // (filtered out of Bybit liq_net_l) and a BINANCE_FUTURES 1m Bar (must be ignored by primary ring!).
+    let close_ts_us = (live_close_ms as u64) * 1_000;
+    let meta1 = MarketEvent::TickerMeta(TickerMetaEvent {
+        symbol: Symbol::new("BTCUSDT"),
+        timestamp: close_ts_us,
+        open_interest_usd: Some(50_500_000.0), // +1% OI over 60s -> oi_ret60 ~= +100 bps
+        mark_price: Some(Price(Decimal::new(10015, 2))), // +15 bps over index 100.00
+        index_price: None,                     // partial delta uses cached index 100.00!
+        source_venue: Some(VenueId::BYBIT_LINEAR),
+        timestamps: hft_core::MarketDataTimestamps {
+            exchange_event: Some(hft_core::ExchangeEventTimestamp::new(close_ts_us)),
+            exchange_trade: None,
+            exchange_publish: Some(hft_core::ExchangeEventTimestamp::new(close_ts_us)),
+            local_receive: Some(hft_core::LocalReceiveTimestamp::new(close_ts_us)),
+        },
+    });
+    let binance_liq = MarketEvent::Liquidation(LiquidationEvent {
+        symbol: Symbol::new("BTCUSDT"),
+        timestamp: close_ts_us,
+        price: Price(Decimal::from(100)),
+        quantity: Quantity(Decimal::from(1_000)),
+        raw_side: Side::Sell,
+        is_long_liquidation: true,
+        source_venue: Some(VenueId::BINANCE_FUTURES),
+        timestamps: hft_core::MarketDataTimestamps {
+            exchange_event: Some(hft_core::ExchangeEventTimestamp::new(close_ts_us)),
+            exchange_trade: None,
+            exchange_publish: Some(hft_core::ExchangeEventTimestamp::new(close_ts_us)),
+            local_receive: Some(hft_core::LocalReceiveTimestamp::new(close_ts_us)),
+        },
+    });
+    let binance_ref_bar = MarketEvent::Bar(AggregatedBar {
+        symbol: Symbol::new("BTCUSDT"),
+        interval_ms: 60_000,
+        open_time: (live_open_ms as u64) * 1_000,
+        close_time: close_ts_us,
+        open: Price(Decimal::from(50)),
+        high: Price(Decimal::from(50)),
+        low: Price(Decimal::from(50)),
+        close: Price(Decimal::from(50)),
+        volume: Quantity(Decimal::from(1)),
+        quote_volume: Some(Decimal::from(50)),
+        trade_count: 1,
+        source_venue: Some(VenueId::BINANCE_FUTURES),
+        timestamps: hft_core::MarketDataTimestamps {
+            exchange_event: Some(hft_core::ExchangeEventTimestamp::new(close_ts_us)),
+            exchange_trade: None,
+            exchange_publish: None,
+            local_receive: Some(hft_core::LocalReceiveTimestamp::new(close_ts_us)),
+        },
+    });
+    engine
+        .step_wire_packet_deterministic(
+            close_ts_us,
+            vec![meta1, binance_liq, binance_ref_bar],
+            |_| Vec::new(),
+        )
+        .unwrap();
+
+    // Refresh Bybit BBO + close live minute on BYBIT_LINEAR -> arms all 36 bids cleanly!
+    let mut live_close_events: Vec<MarketEvent> = ESTABLISHED_ALL_36
+        .iter()
+        .map(|sym| {
+            MarketEvent::Snapshot(MarketSnapshot {
+                symbol: Symbol::new(*sym),
+                timestamp: close_ts_us,
+                sequence: 10,
+                bids: vec![BookLevel::new_unchecked(100.0, 10.0)],
+                asks: vec![BookLevel::new_unchecked(101.0, 10.0)],
+                source_venue: Some(VenueId::BYBIT_LINEAR),
+                timestamps: hft_core::MarketDataTimestamps {
+                    exchange_event: Some(hft_core::ExchangeEventTimestamp::new(close_ts_us)),
+                    exchange_trade: None,
+                    exchange_publish: Some(hft_core::ExchangeEventTimestamp::new(close_ts_us)),
+                    local_receive: Some(hft_core::LocalReceiveTimestamp::new(close_ts_us)),
+                },
+                provider_identity: None,
+                is_synthetic: false,
+            })
+        })
+        .collect();
+    for sym in ESTABLISHED_ALL_36 {
+        live_close_events.push(MarketEvent::Bar(AggregatedBar {
+            symbol: Symbol::new(sym),
+            interval_ms: 60_000,
+            open_time: (live_open_ms as u64) * 1_000,
+            close_time: close_ts_us,
+            open: Price(Decimal::from(100)),
+            high: Price(Decimal::new(1005, 1)),
+            low: Price(Decimal::new(995, 1)),
+            close: Price(Decimal::from(100)),
+            volume: Quantity(Decimal::from(100)),
+            quote_volume: Some(Decimal::from(10_000)),
+            trade_count: 10,
+            source_venue: Some(VenueId::BYBIT_LINEAR),
+            timestamps: hft_core::MarketDataTimestamps {
+                exchange_event: Some(hft_core::ExchangeEventTimestamp::new(close_ts_us)),
+                exchange_trade: None,
+                exchange_publish: None,
+                local_receive: Some(hft_core::LocalReceiveTimestamp::new(close_ts_us)),
+            },
+        }));
+    }
+    let close_out = engine
+        .step_wire_packet_deterministic(close_ts_us, live_close_events, |_| Vec::new())
+        .unwrap();
+    assert_eq!(close_out.submitted_intents.len(), 36);
+
+    let mut eth_order_id = None;
+    let mut ack_events = Vec::with_capacity(close_out.submitted_intents.len());
+    for (idx, env) in close_out.submitted_intents.iter().enumerate() {
+        let oid = OrderId(format!("bybit-oid-{idx}"));
+        if env.intent.symbol.as_str() == "ETHUSDT" {
+            eth_order_id = Some(oid.clone());
+        }
+        ack_events.push(ExecutionEvent::OrderNew {
+            order_id: oid,
+            client_order_id: Some(env.client_order_id.clone()),
+            account_id: Some(account_id.clone()),
+            symbol: env.intent.symbol.clone(),
+            side: env.intent.side,
+            quantity: env.intent.quantity,
+            requested_price: env.intent.price,
+            arrival_price: None,
+            timestamp: close_ts_us + 10_000,
+            venue: Some(VenueId::BYBIT_LINEAR),
+            strategy_id: "strategy-b-v2-micro-engine".to_string(),
+        });
+    }
+    engine
+        .step_wire_packet_deterministic(close_ts_us + 10_000, Vec::new(), |_| {
+            std::mem::take(&mut ack_events)
+        })
+        .unwrap();
+    let eth_oid = eth_order_id.expect("ETHUSDT armed bid acknowledged");
+
+    // 4. Send a sub-second toxic BINANCE_FUTURES aggressive sell trade on ETHUSDT through real Engine!
+    //    Must route via StrategyRoutes (VenueScope::Cross) and immediately cancel ETHUSDT resting bid!
+    let toxic_ts_us = close_ts_us + 350_000; // +350ms
+    let bn_toxic_trade = MarketEvent::Trade(Trade {
+        symbol: Symbol::new("ETHUSDT"),
+        timestamp: toxic_ts_us,
+        price: Price(Decimal::from(99)),
+        quantity: Quantity(Decimal::from(500)),
+        side: Side::Sell,
+        trade_id: "bn-engine-toxic-1".to_string(),
+        source_venue: Some(VenueId::BINANCE_FUTURES),
+        timestamps: hft_core::MarketDataTimestamps {
+            exchange_event: Some(hft_core::ExchangeEventTimestamp::new(toxic_ts_us)),
+            exchange_trade: Some(hft_core::ExchangeTradeTimestamp::new(toxic_ts_us)),
+            exchange_publish: Some(hft_core::ExchangeEventTimestamp::new(toxic_ts_us)),
+            local_receive: Some(hft_core::LocalReceiveTimestamp::new(toxic_ts_us)),
+        },
+        aggregate: Some(AggregateTradeMetadata {
+            aggregate_trade_id: 1,
+            first_trade_id: 1,
+            last_trade_id: 1,
+            is_buyer_maker: true,
+        }),
+    });
+    let toxic_out = engine
+        .step_wire_packet_deterministic(toxic_ts_us, vec![bn_toxic_trade], |_| Vec::new())
+        .unwrap();
+    let strat_ref = engine
+        .get_strategy_by_id("strategy-b-v2-micro-engine")
+        .and_then(|s| s.as_any().downcast_ref::<GbdtWickStrategy>())
+        .expect("downcast GbdtWickStrategy");
+    assert_eq!(
+        toxic_out.cancel_requests,
+        vec![eth_oid],
+        "real Engine must route BINANCE_FUTURES trade to Bybit-bound GbdtWickStrategy and emit cancel; tel={:?}, eth_feats={:?}, armed={}",
+        strat_ref.micro_toxicity_telemetry(),
+        strat_ref.micro_toxicity_live_features("ETHUSDT"),
+        strat_ref.core().armed_bid_count(),
+    );
+
+    // 5. Inspect live strategy state through Engine: verify canonical L1 spread_bps (not deep 99/102),
+    //    live TickerMeta (mk_basis=+15bps, oi_ret60~=+99.5bps), and Bybit-only liq_net_l (==0.0).
+    let btc_feats = strat_ref
+        .micro_toxicity_live_features("BTCUSDT")
+        .expect("BTCUSDT live features");
+    assert!(
+        (btc_feats[1] - 99.502_49_f32).abs() < 0.05,
+        "Engine canonical L1 spread_bps expected ~99.50bps, got {}",
+        btc_feats[1]
+    );
+    assert_eq!(
+        btc_feats[13], 0.0,
+        "BINANCE_FUTURES liquidation must not pollute Bybit liq_net_l"
+    );
+    assert!(
+        (btc_feats[14] - 99.503_3_f32).abs() < 0.5,
+        "TickerMeta oi_ret60 expected ~+99.5bps, got {}",
+        btc_feats[14]
+    );
+    assert!(
+        (btc_feats[15] - 15.0).abs() < 0.05,
+        "TickerMeta mk_basis expected +15.0bps from partial delta, got {}",
+        btc_feats[15]
+    );
+
+    // 6. Send a BINANCE_FUTURES Disconnect through real Engine: must NOT cancel Bybit orders!
+    let disc_ts_us = toxic_ts_us + 200_000;
+    let bn_disc = MarketEvent::Disconnect {
+        reason: "binance ref disconnect".to_string(),
+        source_venue: Some(VenueId::BINANCE_FUTURES),
+        symbol: Some(Symbol::new("ETHUSDT")),
+        connection_started_at: None,
+    };
+    let disc_out = engine
+        .step_wire_packet_deterministic(disc_ts_us, vec![bn_disc], |_| Vec::new())
+        .unwrap();
+    assert!(
+        disc_out.cancel_requests.is_empty(),
+        "reference BINANCE_FUTURES disconnect must not cancel primary Bybit orders"
+    );
 }
