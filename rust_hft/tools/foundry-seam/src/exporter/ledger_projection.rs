@@ -10,6 +10,7 @@ use super::{
 };
 use crate::seam_schema::{sanitize_key_fragment, DomainManifest, DomainName};
 use crate::SeamError;
+use chrono::{DateTime, Utc};
 use hft_fs_safety::{ensure_real_directory, read_bound_regular};
 use hft_governance_contracts::account_ledger_projection::{
     AccountLedgerProjectionV1, LedgerOpenOrderStateV1, LedgerOrderSideV1, LedgerOrderTypeV1,
@@ -19,15 +20,14 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Best-effort read-only pre-scan populating `ExportLookupContext` with authoritative
-/// `account_id -> portfolio_ref` mappings from the latest verified ledger projection per account.
+/// Best-effort read-only pre-scan populating `ExportLookupContext` with PIT
+/// `(projected_at, sequence, portfolio_ref)` history across all valid ledger projections.
 /// Full fail-closed validation and emission runs in `ingest_ledger_projections_dir`.
 pub(crate) fn preindex_ledger_projections(dir: &Path, lookup: &mut ExportLookupContext) {
     if ensure_real_directory(dir).is_err() {
         return;
     }
     let Ok(rd) = fs::read_dir(dir) else { return };
-    let mut latest: BTreeMap<(String, String), AccountLedgerProjectionV1> = BTreeMap::new();
     for entry in rd.flatten() {
         let path = entry.path();
         if path.extension().and_then(|s| s.to_str()) != Some("json") {
@@ -42,21 +42,11 @@ pub(crate) fn preindex_ledger_projections(dir: &Path, lookup: &mut ExportLookupC
         if proj.validate().is_err() {
             continue;
         }
-        let venue_slug = lookup
-            .resolve_venue_slug(Some(&proj.venue_id), Some(&proj.account_id))
-            .unwrap_or_else(|| sanitize_key_fragment(&proj.venue_id.to_ascii_lowercase()));
-        let key = (proj.account_id.clone(), venue_slug);
-        if latest
-            .get(&key)
-            .is_none_or(|prev| proj.ledger_sequence >= prev.ledger_sequence)
-        {
-            latest.insert(key, proj);
-        }
-    }
-    for proj in latest.values() {
-        lookup.index_account_portfolio(
+        lookup.index_account_portfolio_at(
             &proj.account_id,
             &proj.venue_id,
+            proj.projected_at,
+            proj.ledger_sequence,
             &proj.monday_v2_refs.portfolio_ref,
         );
     }
@@ -328,22 +318,20 @@ fn emit_latest_ledger_records(
                 order.reduce_only
             );
 
-            // Merge authoritative ledger fields into any existing feedback-aggregated Order
-            // sharing this canonical orderId instead of emitting two separate Order objects.
-            let prior_feedback_summary = trading
-                .records
-                .get_mut("Order")
-                .and_then(|rows| {
-                    let pos = rows
-                        .iter()
-                        .position(|r| r.get("orderId").and_then(Value::as_str) == Some(&order_id))?;
-                    let prev = rows.remove(pos);
-                    prev.get("summary").and_then(Value::as_str).map(str::to_string)
-                });
-            let merged_summary = match prior_feedback_summary {
-                Some(prev) => format!("{ledger_summary} | feedback=({prev})"),
-                None => ledger_summary,
-            };
+            // Compare evidence timestamps before merging onto an existing feedback-aggregated Order:
+            // if feedback is strictly newer than `proj.projected_at`, preserve the newer feedback
+            // orderStatus/knownAt/ledgerRef and enrich only non-conflicting ledger metadata.
+            let prior_feedback = trading.records.get_mut("Order").and_then(|rows| {
+                let pos = rows
+                    .iter()
+                    .position(|r| r.get("orderId").and_then(Value::as_str) == Some(&order_id))?;
+                Some(rows.remove(pos))
+            });
+            let feedback_is_newer = prior_feedback
+                .as_ref()
+                .and_then(|prev| prev.get("knownAt").and_then(Value::as_str))
+                .and_then(|iso| DateTime::parse_from_rfc3339(iso).ok())
+                .is_some_and(|dt| dt.with_timezone(&Utc) > proj.projected_at);
 
             let mut obj = Map::new();
             obj.insert("orderId".into(), json!(order_id));
@@ -353,16 +341,49 @@ fn emit_latest_ledger_records(
             );
             obj.insert("side".into(), json!(side));
             obj.insert("orderType".into(), json!(order_type));
-            obj.insert("orderStatus".into(), json!(status));
-            obj.insert("knownAt".into(), json!(proj.projected_at.to_rfc3339()));
             obj.insert(
                 "accountRef".into(),
                 json!(proj.monday_v2_refs.trading_account_ref),
             );
             obj.insert("instrumentRef".into(), json!(instrument_ref));
             obj.insert("externalOrderId".into(), json!(order.order_id));
-            obj.insert("ledgerRef".into(), json!(native_source));
-            obj.insert("summary".into(), json!(merged_summary));
+
+            if feedback_is_newer {
+                let prev = prior_feedback.as_ref().expect("feedback_is_newer implies Some");
+                obj.insert(
+                    "orderStatus".into(),
+                    prev.get("orderStatus").cloned().unwrap_or_else(|| json!(status)),
+                );
+                obj.insert(
+                    "knownAt".into(),
+                    prev.get("knownAt")
+                        .cloned()
+                        .unwrap_or_else(|| json!(proj.projected_at.to_rfc3339())),
+                );
+                obj.insert(
+                    "ledgerRef".into(),
+                    prev.get("ledgerRef")
+                        .cloned()
+                        .unwrap_or_else(|| json!(native_source)),
+                );
+                let prev_summary = prev.get("summary").and_then(Value::as_str).unwrap_or("");
+                obj.insert(
+                    "summary".into(),
+                    json!(format!("{prev_summary} | prior_ledger=({ledger_summary})")),
+                );
+            } else {
+                let merged_summary = match prior_feedback
+                    .as_ref()
+                    .and_then(|p| p.get("summary").and_then(Value::as_str))
+                {
+                    Some(prev) => format!("{ledger_summary} | feedback=({prev})"),
+                    None => ledger_summary,
+                };
+                obj.insert("orderStatus".into(), json!(status));
+                obj.insert("knownAt".into(), json!(proj.projected_at.to_rfc3339()));
+                obj.insert("ledgerRef".into(), json!(native_source));
+                obj.insert("summary".into(), json!(merged_summary));
+            }
             trading.push_record(DomainName::Trading, "Order", Value::Object(obj))?;
         }
     }

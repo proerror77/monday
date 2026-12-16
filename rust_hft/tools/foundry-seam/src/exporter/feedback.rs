@@ -466,6 +466,7 @@ fn emit_feedback_event_records(
                 event.account_id.as_deref(),
                 event.strategy_id.as_deref(),
                 event.mission_id.as_deref(),
+                event.observed_at,
             );
             if let Some(portfolio) = domains.get_mut(&DomainName::Portfolio) {
                 let mut snap_obj = Map::new();

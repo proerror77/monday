@@ -538,6 +538,8 @@ risk:
   max_concurrent_positions: 4
   max_pending_order_notional: 10000
   enhanced:
+    max_concurrent_positions: 2
+    max_pending_order_notional: 15000
     circuit_breaker_enabled: true
     cb_daily_loss_threshold: 2500
     cb_drawdown_threshold: 15.0
@@ -625,6 +627,58 @@ risk:
         &signing_key,
     )
     .expect("sign standalone partial");
+    let t_old = fixed_time() - chrono::Duration::minutes(10);
+    let t_after = fixed_time() + chrono::Duration::minutes(1);
+
+    // Newer feedback Cancel at t_after (1 min AFTER seq 42 ledger projection) on `open-ord-8`:
+    // must preserve newer `cancelled` status & newer `knownAt`, NOT revert to `open`!
+    let ev_cancel_after_proj = sign_runtime_attribution_event(
+        RuntimeAttributionEvent {
+            event_id: "cancel-after-proj".to_string(),
+            deployment_id: "dep-strat-b".to_string(),
+            asset_revision_id: "rev-3".to_string(),
+            mission_id: None,
+            mode: AttributionMode::Shadow,
+            outcome: AttributionOutcome::Healthy,
+            kind: AttributionKind::Cancel,
+            strategy_id: Some("strategy-b-v2".to_string()),
+            order_id: Some("open-ord-8".to_string()),
+            account_id: Some("acct-bybit-1".to_string()),
+            venue: Some("BYBIT_LINEAR".to_string()),
+            symbol: Some("BTCUSDT".to_string()),
+            metrics: BTreeMap::new(),
+            reason: None,
+            observed_at: t_after,
+        },
+        "k1",
+        &signing_key,
+    )
+    .expect("sign newer cancel");
+
+    // Pre-transfer historical PortfolioSnapshot at t_old: must resolve PIT to `src:portfolio:old-portfolio`!
+    let ev_snap_old = sign_runtime_attribution_event(
+        RuntimeAttributionEvent {
+            event_id: "snap-old".to_string(),
+            deployment_id: "dep-strat-b".to_string(),
+            asset_revision_id: "rev-2".to_string(),
+            mission_id: None,
+            mode: AttributionMode::Shadow,
+            outcome: AttributionOutcome::Healthy,
+            kind: AttributionKind::PortfolioSnapshot,
+            strategy_id: Some("strategy-b-v2".to_string()),
+            order_id: None,
+            account_id: Some("acct-bybit-1".to_string()),
+            venue: Some("BYBIT_LINEAR".to_string()),
+            symbol: None,
+            metrics: BTreeMap::from([("net_pnl_usd".to_string(), 10.0)]),
+            reason: None,
+            observed_at: t_old,
+        },
+        "k1",
+        &signing_key,
+    )
+    .expect("sign old snap");
+
     // PortfolioSnapshot with mission_id = None (exact live runtime shape): must resolve to
     // `src:portfolio:crypto-perp`, NOT `src:portfolio:acct-bybit-1`!
     let ev_snap = sign_runtime_attribution_event(
@@ -654,24 +708,26 @@ risk:
     fs::write(
         &feedback_path,
         format!(
-            "{}\n{}\n{}\n{}\n{}\n{}\n",
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
             serde_json::to_string(&ev_fill_1).unwrap(),
             serde_json::to_string(&ev_fill_2).unwrap(),
             serde_json::to_string(&ev_cancel).unwrap(),
             serde_json::to_string(&ev_partial_only).unwrap(),
             serde_json::to_string(&ev_partial_standalone).unwrap(),
+            serde_json::to_string(&ev_cancel_after_proj).unwrap(),
+            serde_json::to_string(&ev_snap_old).unwrap(),
             serde_json::to_string(&ev_snap).unwrap(),
         ),
     )
     .expect("write feedback");
 
     // 3. Validated AccountLedgerProjectionV1 directory with TWO sequences across a portfolio
-    //    transfer (seq 41 under `old-portfolio` vs seq 42 under `crypto-perp`) for the SAME
-    //    (account_id, venue_id) holding BTCUSDT -> latest seq 42 wins with zero Position PK collisions!
+    //    transfer (seq 41 under `old-portfolio` at t_old vs seq 42 under `crypto-perp` at fixed_time)
+    //    for the SAME (account_id, venue_id) holding BTCUSDT -> latest seq 42 wins with zero Position PK collisions!
     let ledger_dir = root.join("ledger");
     fs::create_dir(&ledger_dir).expect("mkdir ledger");
     let old_projection = AccountLedgerProjectionV1::new(AccountLedgerProjectionParams {
-        projected_at: fixed_time(),
+        projected_at: t_old,
         ledger_sequence: 41,
         strategy_version_id: "src:version:strat-b-v1".to_string(),
         account_id: "acct-bybit-1".to_string(),
@@ -726,20 +782,36 @@ risk:
             unrealized_pnl_usd: "-15.5".to_string(),
             updated_at: fixed_time(),
         }],
-        open_orders: vec![LedgerOpenOrderProjectionV1 {
-            order_id: "open-ord-7".to_string(),
-            client_order_id: "cid-7".to_string(),
-            symbol: "BTCUSDT".to_string(),
-            side: LedgerOrderSideV1::Buy,
-            order_type: LedgerOrderTypeV1::Limit,
-            tif: LedgerTimeInForceV1::PostOnly,
-            reduce_only: false,
-            limit_price: Some("94500".to_string()),
-            original_qty: "0.1".to_string(),
-            filled_qty: "0.02".to_string(),
-            remaining_qty: "0.08".to_string(),
-            state: LedgerOpenOrderStateV1::PartiallyFilled,
-        }],
+        open_orders: vec![
+            LedgerOpenOrderProjectionV1 {
+                order_id: "open-ord-7".to_string(),
+                client_order_id: "cid-7".to_string(),
+                symbol: "BTCUSDT".to_string(),
+                side: LedgerOrderSideV1::Buy,
+                order_type: LedgerOrderTypeV1::Limit,
+                tif: LedgerTimeInForceV1::PostOnly,
+                reduce_only: false,
+                limit_price: Some("94500".to_string()),
+                original_qty: "0.1".to_string(),
+                filled_qty: "0.02".to_string(),
+                remaining_qty: "0.08".to_string(),
+                state: LedgerOpenOrderStateV1::PartiallyFilled,
+            },
+            LedgerOpenOrderProjectionV1 {
+                order_id: "open-ord-8".to_string(),
+                client_order_id: "cid-8".to_string(),
+                symbol: "BTCUSDT".to_string(),
+                side: LedgerOrderSideV1::Sell,
+                order_type: LedgerOrderTypeV1::Limit,
+                tif: LedgerTimeInForceV1::PostOnly,
+                reduce_only: false,
+                limit_price: Some("96000".to_string()),
+                original_qty: "0.1".to_string(),
+                filled_qty: "0".to_string(),
+                remaining_qty: "0.1".to_string(),
+                state: LedgerOpenOrderStateV1::Accepted,
+            },
+        ],
         reconciliation: LedgerReconciliationProjectionV1 {
             exchange_reconciled: true,
             mismatch_count: 0,
@@ -788,7 +860,18 @@ risk:
     let orders = trading.records.get("Order").expect("Orders");
     let fills = trading.records.get("Fill").expect("Fills");
     assert_eq!(fills.len(), 4, "all four fills preserved");
-    assert_eq!(orders.len(), 3, "open-ord-7 unified into one Order (no duplicate src:open-order vs src:order)");
+    assert_eq!(orders.len(), 4, "open-ord-7 and open-ord-8 unified into one Order each");
+
+    let cancelled_after_proj = orders
+        .iter()
+        .find(|o| o["orderId"] == "src:order:bybit-linear:acct-bybit-1:open-ord-8")
+        .expect("open-ord-8 unified with newer cancel");
+    assert_eq!(
+        cancelled_after_proj["orderStatus"], "cancelled",
+        "newer feedback cancel must not be overwritten by older ledger projection"
+    );
+    assert_eq!(cancelled_after_proj["knownAt"], t_after.to_rfc3339());
+    assert_eq!(cancelled_after_proj["side"], "sell");
 
     let multi_order = orders
         .iter()
@@ -828,6 +911,14 @@ risk:
     assert_eq!(positions[0]["reconciliationStatus"], "reconciled");
     assert_eq!(portfolio.records["Portfolio"][0]["currency"], "USDT");
     let snaps = portfolio.records.get("PortfolioSnapshot").expect("Snapshots");
+    let feedback_snap_old = snaps
+        .iter()
+        .find(|s| s["snapshotId"] == "src:psnap:snap-old")
+        .expect("pre-transfer historical PortfolioSnapshot present");
+    assert_eq!(
+        feedback_snap_old["portfolioRef"], "src:portfolio:old-portfolio",
+        "historical snapshot at t_old resolves PIT to old-portfolio, not later crypto-perp"
+    );
     let feedback_snap = snaps
         .iter()
         .find(|s| s["snapshotId"] == "src:psnap:snap-1")
@@ -840,6 +931,15 @@ risk:
     let risk: DomainManifest =
         serde_json::from_str(&fs::read_to_string(out_dir.join("risk.json")).unwrap()).unwrap();
     let limits = risk.records.get("RiskLimit").expect("RiskLimits");
-    assert!(limits.iter().any(|l| l["measure"] == "max_concurrent_positions"));
+    let max_conc = limits
+        .iter()
+        .find(|l| l["measure"] == "max_concurrent_positions")
+        .expect("max_concurrent_positions present");
+    assert_eq!(max_conc["threshold"], 2.0, "enhanced.max_concurrent_positions overrides top-level");
+    let max_pending = limits
+        .iter()
+        .find(|l| l["measure"] == "max_pending_order_notional")
+        .expect("max_pending_order_notional present");
+    assert_eq!(max_pending["threshold"], 15000.0, "enhanced.max_pending_order_notional overrides top-level");
     assert!(limits.iter().any(|l| l["measure"] == "cb_drawdown_threshold"));
 }

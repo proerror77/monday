@@ -59,12 +59,13 @@ pub(crate) fn canonical_order_id(
 }
 
 /// Cross-source lookup index populated from `SystemConfig` and verified `AccountLedgerProjectionV1`
-/// snapshots so feedback records resolve to real configured venue slugs and portfolio references.
+/// snapshots so feedback records resolve to real configured venue slugs and PIT portfolio references.
 #[derive(Debug, Default)]
 pub(crate) struct ExportLookupContext {
     venue_slug_by_norm: BTreeMap<String, Option<String>>,
     venue_slug_by_account: BTreeMap<String, Option<String>>,
-    portfolio_ref_by_account: BTreeMap<String, String>,
+    /// Time-ordered PIT history of `(projected_at, ledger_sequence, portfolio_ref)` per `account_id`.
+    portfolio_history_by_account: BTreeMap<String, Vec<(DateTime<Utc>, u64, String)>>,
     portfolio_ref_by_strategy: BTreeMap<String, Option<String>>,
     configured_portfolio_names: BTreeSet<String>,
     single_portfolio_ref: Option<String>,
@@ -123,15 +124,22 @@ impl ExportLookupContext {
         }
     }
 
-    pub(crate) fn index_account_portfolio(
+    pub(crate) fn index_account_portfolio_at(
         &mut self,
         account_id: &str,
         venue_id: &str,
+        projected_at: DateTime<Utc>,
+        ledger_sequence: u64,
         portfolio_ref: &str,
     ) {
-        self.portfolio_ref_by_account
-            .insert(account_id.to_string(), portfolio_ref.to_string());
-        let slug = self.resolve_venue_slug(Some(venue_id), Some(account_id))
+        let history = self
+            .portfolio_history_by_account
+            .entry(account_id.to_string())
+            .or_default();
+        history.push((projected_at, ledger_sequence, portfolio_ref.to_string()));
+        history.sort_by_key(|(ts, seq, _)| (*ts, *seq));
+        let slug = self
+            .resolve_venue_slug(Some(venue_id), Some(account_id))
             .unwrap_or_else(|| sanitize_key_fragment(&venue_id.to_ascii_lowercase()));
         Self::insert_unique(
             &mut self.venue_slug_by_account,
@@ -159,29 +167,50 @@ impl ExportLookupContext {
         raw_venue.map(|v| sanitize_key_fragment(&v.to_ascii_lowercase()))
     }
 
+    /// Resolves `portfolioRef` point-in-time at `observed_at`:
+    /// 1. Explicit `mission_id` when it names a known configured or projected portfolio.
+    /// 2. Most recent ledger projection for `account_id` at or before `observed_at` (PIT).
+    /// 3. Configured `strategy_id -> portfolio` mapping from `SystemConfig`.
+    /// 4. Single configured portfolio fallback when unambiguous.
     pub(crate) fn resolve_portfolio_ref(
         &self,
         account_id: Option<&str>,
         strategy_id: Option<&str>,
         mission_id: Option<&str>,
+        observed_at: DateTime<Utc>,
     ) -> Option<String> {
+        if let Some(mission) = mission_id {
+            let candidate_ref = if mission.starts_with("src:portfolio:") {
+                mission.to_string()
+            } else {
+                format!("src:portfolio:{}", sanitize_key_fragment(mission))
+            };
+            let known_in_history = self.portfolio_history_by_account.values().any(|entries| {
+                entries
+                    .iter()
+                    .any(|(_, _, pf)| pf == mission || pf == &candidate_ref)
+            });
+            if self.configured_portfolio_names.contains(mission)
+                || self.configured_portfolio_names.contains(&candidate_ref)
+                || known_in_history
+            {
+                return Some(candidate_ref);
+            }
+        }
         if let Some(acct) = account_id {
-            if let Some(pf_ref) = self.portfolio_ref_by_account.get(acct) {
-                return Some(pf_ref.clone());
+            if let Some(history) = self.portfolio_history_by_account.get(acct) {
+                if let Some((_, _, pf_ref)) = history
+                    .iter()
+                    .rev()
+                    .find(|(ts, _, _)| *ts <= observed_at)
+                {
+                    return Some(pf_ref.clone());
+                }
             }
         }
         if let Some(strat) = strategy_id {
             if let Some(Some(pf_ref)) = self.portfolio_ref_by_strategy.get(strat) {
                 return Some(pf_ref.clone());
-            }
-        }
-        if let Some(mission) = mission_id {
-            if self.configured_portfolio_names.contains(mission) {
-                return Some(if mission.starts_with("src:portfolio:") {
-                    mission.to_string()
-                } else {
-                    format!("src:portfolio:{}", sanitize_key_fragment(mission))
-                });
             }
         }
         self.single_portfolio_ref.clone()
@@ -640,7 +669,13 @@ fn emit_risk_config_records(
         }
     }
 
-    if let Some(max_conc) = risk.max_concurrent_positions {
+    // Match runtime priority in risk_manager_factory.rs: enhanced overrides top-level limits.
+    let effective_max_conc = risk
+        .enhanced
+        .as_ref()
+        .and_then(|e| e.max_concurrent_positions)
+        .or(risk.max_concurrent_positions);
+    if let Some(max_conc) = effective_max_conc {
         risk_domain.push_record(
             DomainName::Risk,
             "RiskLimit",
@@ -655,7 +690,15 @@ fn emit_risk_config_records(
             }),
         )?;
     }
-    if let Some(max_pending) = risk.max_pending_order_notional.and_then(|d| d.to_f64()).filter(|v| v.is_finite()) {
+    let effective_max_pending = risk
+        .enhanced
+        .as_ref()
+        .and_then(|e| e.max_pending_order_notional)
+        .or(risk.max_pending_order_notional);
+    if let Some(max_pending) = effective_max_pending
+        .and_then(|d| d.to_f64())
+        .filter(|v| v.is_finite())
+    {
         risk_domain.push_record(
             DomainName::Risk,
             "RiskLimit",
