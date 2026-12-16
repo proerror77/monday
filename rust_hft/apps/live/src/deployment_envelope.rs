@@ -617,6 +617,12 @@ fn apply_strategy_bundle(
                 daily_loss_limit: config.risk.max_daily_loss,
                 cooldown_ms: 100,
             };
+            let micro_toxicity = strategy.micro_toxicity_guard.as_ref().map(|guard| {
+                Box::new(runtime::GbdtWickMicroToxicityConfig {
+                    guard: guard.guard_config(),
+                    model: guard.model.clone(),
+                })
+            });
             (
                 runtime::RuntimeStrategyConfig {
                     name: strategy_name.clone(),
@@ -631,6 +637,7 @@ fn apply_strategy_bundle(
                         clock_interval_micros: None,
                         state_path: strategy.state_path.clone(),
                         init_timestamp_ms,
+                        micro_toxicity,
                     },
                 },
                 vec![strategy_name.clone()],

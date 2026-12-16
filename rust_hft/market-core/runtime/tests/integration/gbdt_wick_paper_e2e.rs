@@ -270,6 +270,7 @@ async fn system_builder_wires_bybit_linear_gbdt_wick_and_trade_through_paper_sim
                 clock_interval_micros: Some(500_000),
                 state_path: None,
                 init_timestamp_ms: 1_765_152_000_000,
+                micro_toxicity: None,
             },
             risk_limits: StrategyRiskLimits::default(),
         }],
@@ -384,6 +385,7 @@ async fn deterministic_paper_replay_end_to_end_warmup_fill_sl_during_cb_and_max_
         clock_interval_micros: 500_000,
         state_path: Some(state_path.clone()),
         init_timestamp_ms: t0_ms,
+        micro_toxicity: None,
     })
     .expect("strategy");
 
@@ -908,6 +910,7 @@ async fn real_system_builder_boot_e2e_clears_cb_winning_tp_36_bid_requote_and_pa
                 state_path: Some(state_path.to_string_lossy().to_string()),
                 // P0-5/P0-6: leave init_timestamp_ms=0 to verify strategy_factory defaults to now!
                 init_timestamp_ms: 0,
+                micro_toxicity: None,
             },
             risk_limits: StrategyRiskLimits::default(),
         }],
@@ -1376,6 +1379,7 @@ async fn power_prob_partial_fill_and_burst_delayed_sl_ioc_full_e2e() {
         clock_interval_micros: DEFAULT_CLOCK_INTERVAL_MICROS,
         state_path: Some(state_path),
         init_timestamp_ms: t0_ms,
+        micro_toxicity: None,
     })
     .expect("strategy");
 
@@ -2203,6 +2207,7 @@ async fn full_stack_four_concurrent_positions_with_resting_reduce_only_tps_and_s
                 clock_interval_micros: Some(500_000),
                 state_path: Some(state_path.to_string_lossy().to_string()),
                 init_timestamp_ms: 0,
+                micro_toxicity: None,
             },
             risk_limits: StrategyRiskLimits::default(),
         }],
@@ -3074,6 +3079,7 @@ fn dual_venue_real_wire_liquidation_tape_reaches_single_venue_bybit_gbdt_wick_wi
             clock_interval_micros: strategy_gbdt_wick::strategy::DEFAULT_CLOCK_INTERVAL_MICROS,
             state_path: None,
             init_timestamp_ms: init_ms,
+            micro_toxicity: None,
         })
         .expect("gbdt_wick strategy");
         let last_shadow = Arc::new(Mutex::new(None));
