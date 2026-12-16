@@ -1117,16 +1117,41 @@ portfolios:
         &signing_key,
     )
     .expect("sign binance snap");
+    // Explicit non-`src:portfolio:` mission_id matching a projected `pf:...` portfolioRef must be
+    // preserved verbatim without re-prefixing `src:portfolio:`.
+    let ev_snap_custom_ref = sign_runtime_attribution_event(
+        RuntimeAttributionEvent {
+            event_id: "snap-custom-pf".to_string(),
+            deployment_id: "dep-binance".to_string(),
+            asset_revision_id: "rev-1".to_string(),
+            mission_id: Some("pf:custom-spot-desk".to_string()),
+            mode: AttributionMode::Shadow,
+            outcome: AttributionOutcome::Healthy,
+            kind: AttributionKind::PortfolioSnapshot,
+            strategy_id: Some("unmapped-shared-strat".to_string()),
+            order_id: None,
+            account_id: Some("acct-shared".to_string()),
+            venue: Some("BYBIT_LINEAR".to_string()),
+            symbol: None,
+            metrics: BTreeMap::from([("net_pnl_usd".to_string(), 33.0)]),
+            reason: None,
+            observed_at: t_1203,
+        },
+        "k1",
+        &signing_key,
+    )
+    .expect("sign custom ref snap");
 
     let feedback_path = root.join("feedback.jsonl");
     fs::write(
         &feedback_path,
         format!(
-            "{}\n{}\n{}\n{}\n",
+            "{}\n{}\n{}\n{}\n{}\n",
             serde_json::to_string(&ev_fill_late).unwrap(),
             serde_json::to_string(&ev_fill_early).unwrap(),
             serde_json::to_string(&ev_snap_bybit).unwrap(),
             serde_json::to_string(&ev_snap_binance).unwrap(),
+            serde_json::to_string(&ev_snap_custom_ref).unwrap(),
         ),
     )
     .expect("write feedback");
@@ -1192,7 +1217,7 @@ portfolios:
             execution_venue_ref: "src:venue:binance-spot".to_string(),
             trading_account_ref: "src:account:binance-spot:acct-shared".to_string(),
             strategy_version_ref: "src:version:strat-binance-v1".to_string(),
-            portfolio_ref: "src:portfolio:spot-arb".to_string(),
+            portfolio_ref: "pf:custom-spot-desk".to_string(),
             latest_snapshot_ref: Some("src:ledger-snap:binance:20".to_string()),
             latest_receipt_ref: None,
         },
@@ -1261,12 +1286,20 @@ portfolios:
         .iter()
         .find(|s| s["snapshotId"] == "src:psnap:snap-binance")
         .expect("binance feedback snap");
+    let custom_ref_snap = snaps
+        .iter()
+        .find(|s| s["snapshotId"] == "src:psnap:snap-custom-pf")
+        .expect("custom pf ref feedback snap");
     assert_eq!(
         bybit_snap["portfolioRef"], "src:portfolio:crypto-perp",
         "bybit snapshot resolves to bybit portfolio despite later binance projection on same account_id"
     );
     assert_eq!(
-        binance_snap["portfolioRef"], "src:portfolio:spot-arb",
+        binance_snap["portfolioRef"], "pf:custom-spot-desk",
         "binance snapshot resolves to binance portfolio"
+    );
+    assert_eq!(
+        custom_ref_snap["portfolioRef"], "pf:custom-spot-desk",
+        "explicit mission_id matching projected non-src:portfolio ref is preserved verbatim"
     );
 }

@@ -203,22 +203,25 @@ impl ExportLookupContext {
         observed_at: DateTime<Utc>,
     ) -> Option<String> {
         if let Some(mission) = mission_id {
+            // Preserve exact projected `portfolio_ref` values verbatim (e.g. `pf:...`).
+            if self
+                .portfolio_history_by_venue_account
+                .values()
+                .any(|entries| entries.iter().any(|(_, _, pf)| pf == mission))
+            {
+                return Some(mission.to_string());
+            }
             let candidate_ref = if mission.starts_with("src:portfolio:") {
                 mission.to_string()
             } else {
                 format!("src:portfolio:{}", sanitize_key_fragment(mission))
             };
-            let known_in_history = self
-                .portfolio_history_by_venue_account
-                .values()
-                .any(|entries| {
-                    entries
-                        .iter()
-                        .any(|(_, _, pf)| pf == mission || pf == &candidate_ref)
-                });
             if self.configured_portfolio_names.contains(mission)
                 || self.configured_portfolio_names.contains(&candidate_ref)
-                || known_in_history
+                || self
+                    .portfolio_history_by_venue_account
+                    .values()
+                    .any(|entries| entries.iter().any(|(_, _, pf)| pf == &candidate_ref))
             {
                 return Some(candidate_ref);
             }
