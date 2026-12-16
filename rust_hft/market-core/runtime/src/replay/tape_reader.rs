@@ -395,6 +395,7 @@ fn event_symbol(event: &MarketEvent) -> Option<&Symbol> {
         MarketEvent::Trade(t) => Some(&t.symbol),
         MarketEvent::Bar(b) => Some(&b.symbol),
         MarketEvent::Liquidation(l) => Some(&l.symbol),
+        MarketEvent::TickerMeta(t) => Some(&t.symbol),
         MarketEvent::Disconnect { symbol, .. } => symbol.as_ref(),
         _ => None,
     }
@@ -408,6 +409,7 @@ fn event_venue(event: &MarketEvent) -> Option<VenueId> {
         MarketEvent::Trade(t) => t.source_venue,
         MarketEvent::Bar(b) => b.source_venue,
         MarketEvent::Liquidation(l) => l.source_venue,
+        MarketEvent::TickerMeta(t) => t.source_venue,
         MarketEvent::Disconnect { source_venue, .. } => *source_venue,
         _ => None,
     }

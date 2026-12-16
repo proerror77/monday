@@ -372,6 +372,12 @@ impl GbdtWickCore {
             .map(MicroToxicityGuard::telemetry)
     }
 
+    pub fn micro_toxicity_live_features(&self, sym_idx: usize) -> Option<[f32; 18]> {
+        self.micro_toxicity
+            .as_ref()
+            .and_then(|g| g.live_feature_snapshot(sym_idx))
+    }
+
     pub fn on_micro_bbo(&mut self, input: PrimaryBboInput) -> Vec<WickAction> {
         let mut actions = Vec::new();
         let Some(guard) = self.micro_toxicity.as_mut() else {

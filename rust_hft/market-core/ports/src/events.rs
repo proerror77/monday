@@ -184,6 +184,27 @@ pub struct LiquidationEvent {
     pub timestamps: MarketDataTimestamps,
 }
 
+/// Perpetual ticker auxiliary metadata event (`open_interest_usd`, `mark_price`, `index_price`).
+///
+/// Separate from `Quote` / `Snapshot` / `Trade` so auxiliary metadata updates never contaminate
+/// L2 orderbooks, trade-through fill models, or bar aggregation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TickerMetaEvent {
+    pub symbol: Symbol,
+    /// Ordering timestamp in microseconds (exchange event time when available).
+    pub timestamp: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_interest_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark_price: Option<Price>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_price: Option<Price>,
+    #[serde(default)]
+    pub source_venue: Option<VenueId>,
+    #[serde(default)]
+    pub timestamps: MarketDataTimestamps,
+}
+
 /// 統一市場事件
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum MarketEvent {
@@ -193,6 +214,7 @@ pub enum MarketEvent {
     Trade(Trade),
     Bar(AggregatedBar),
     Liquidation(LiquidationEvent),
+    TickerMeta(TickerMetaEvent),
     Arbitrage(ArbitrageOpportunity),
     Disconnect {
         reason: String,
@@ -218,6 +240,7 @@ impl MarketEvent {
             Self::Trade(trade) => Some(trade.timestamp),
             Self::Bar(bar) => Some(bar.close_time),
             Self::Liquidation(liq) => Some(liq.timestamp),
+            Self::TickerMeta(meta) => Some(meta.timestamp),
             Self::Arbitrage(arbitrage) => Some(arbitrage.timestamp),
             Self::Disconnect { .. } => None,
         }
@@ -231,6 +254,7 @@ impl MarketEvent {
             Self::Trade(trade) => Some(&trade.timestamps),
             Self::Bar(bar) => Some(&bar.timestamps),
             Self::Liquidation(liq) => Some(&liq.timestamps),
+            Self::TickerMeta(meta) => Some(&meta.timestamps),
             _ => None,
         }
     }
@@ -243,6 +267,7 @@ impl MarketEvent {
             Self::Trade(trade) => Some(&mut trade.timestamps),
             Self::Bar(bar) => Some(&mut bar.timestamps),
             Self::Liquidation(liq) => Some(&mut liq.timestamps),
+            Self::TickerMeta(meta) => Some(&mut meta.timestamps),
             _ => None,
         }
     }
@@ -306,6 +331,7 @@ impl TrackedMarketEvent {
             MarketEvent::Trade(t) => Some(&t.symbol),
             MarketEvent::Bar(b) => Some(&b.symbol),
             MarketEvent::Liquidation(l) => Some(&l.symbol),
+            MarketEvent::TickerMeta(t) => Some(&t.symbol),
             MarketEvent::Arbitrage(arb) => Some(&arb.symbol),
             MarketEvent::Disconnect { symbol, .. } => symbol.as_ref(),
         }

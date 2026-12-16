@@ -3440,6 +3440,25 @@ fn gbdt_wick_signed_intake_propagates_r29_micro_toxicity_guard_and_blocks_tamper
         .expect("signed intake must accept valid R29 micro_toxicity_guard in Paper mode");
         assert_eq!(request.mode, ActivationMode::Paper);
         assert_eq!(request.artifact, ActivationArtifact::GbdtWick);
+        let data_map = config.venues[0]
+            .data_config
+            .as_ref()
+            .and_then(serde_yaml::Value::as_mapping)
+            .expect("bybit data_config mapping");
+        assert_eq!(
+            data_map
+                .get(serde_yaml::Value::String("subscribe_tickers".into()))
+                .and_then(serde_yaml::Value::as_bool),
+            Some(true),
+            "micro_toxicity_guard on Bybit Linear must auto-enable subscribe_tickers for OI/mark/index"
+        );
+        assert_eq!(
+            data_map
+                .get(serde_yaml::Value::String("subscribe_liquidations".into()))
+                .and_then(serde_yaml::Value::as_bool),
+            Some(true),
+            "micro_toxicity_guard on Bybit Linear must auto-enable subscribe_liquidations"
+        );
 
         match &config.strategies[0].params {
             runtime::StrategyParams::GbdtWick { micro_toxicity, .. } => {

@@ -94,6 +94,7 @@ struct SymbolLiveBin {
     bid1_sz: f64,
     ask1_sz: f64,
     last_bbo_bin: i64,
+    last_bbo_ts_ms: i64,
     prev_mid: f64,
     prev_mid_bin: i64,
 
@@ -106,6 +107,7 @@ struct SymbolLiveBin {
 
     bn_last: f64,
     last_bn_bin: i64,
+    last_bn_ts_ms: i64,
     prev_bn: f64,
     prev_bn_bin: i64,
     bn_buy_usd: f64,
@@ -116,9 +118,13 @@ struct SymbolLiveBin {
 
     oi_usd: f64,
     last_oi_bin: i64,
+    last_oi_ts_ms: i64,
     mark_px: f64,
+    last_mark_bin: i64,
+    last_mark_ts_ms: i64,
     index_px: f64,
-    last_mk_bin: i64,
+    last_index_bin: i64,
+    last_index_ts_ms: i64,
 }
 
 impl Default for SymbolLiveBin {
@@ -129,6 +135,7 @@ impl Default for SymbolLiveBin {
             bid1_sz: 0.0,
             ask1_sz: 0.0,
             last_bbo_bin: i64::MIN / 2,
+            last_bbo_ts_ms: i64::MIN / 2,
             prev_mid: f64::NAN,
             prev_mid_bin: i64::MIN / 2,
             bb_buy_usd: 0.0,
@@ -139,6 +146,7 @@ impl Default for SymbolLiveBin {
             bb_tr_lo: f64::NAN,
             bn_last: f64::NAN,
             last_bn_bin: i64::MIN / 2,
+            last_bn_ts_ms: i64::MIN / 2,
             prev_bn: f64::NAN,
             prev_bn_bin: i64::MIN / 2,
             bn_buy_usd: 0.0,
@@ -147,9 +155,13 @@ impl Default for SymbolLiveBin {
             liq_sell_usd: 0.0,
             oi_usd: f64::NAN,
             last_oi_bin: i64::MIN / 2,
+            last_oi_ts_ms: i64::MIN / 2,
             mark_px: f64::NAN,
+            last_mark_bin: i64::MIN / 2,
+            last_mark_ts_ms: i64::MIN / 2,
             index_px: f64::NAN,
-            last_mk_bin: i64::MIN / 2,
+            last_index_bin: i64::MIN / 2,
+            last_index_ts_ms: i64::MIN / 2,
         }
     }
 }
@@ -176,6 +188,7 @@ impl SymbolLiveBin {
         self.bid1_sz = 0.0;
         self.ask1_sz = 0.0;
         self.last_bbo_bin = i64::MIN / 2;
+        self.last_bbo_ts_ms = i64::MIN / 2;
         self.prev_mid = f64::NAN;
         self.prev_mid_bin = i64::MIN / 2;
     }
@@ -184,10 +197,24 @@ impl SymbolLiveBin {
     fn invalidate_reference(&mut self) {
         self.bn_last = f64::NAN;
         self.last_bn_bin = i64::MIN / 2;
+        self.last_bn_ts_ms = i64::MIN / 2;
         self.prev_bn = f64::NAN;
         self.prev_bn_bin = i64::MIN / 2;
         self.bn_buy_usd = 0.0;
         self.bn_sell_usd = 0.0;
+    }
+
+    #[inline]
+    fn invalidate_aux_meta(&mut self) {
+        self.oi_usd = f64::NAN;
+        self.last_oi_bin = i64::MIN / 2;
+        self.last_oi_ts_ms = i64::MIN / 2;
+        self.mark_px = f64::NAN;
+        self.last_mark_bin = i64::MIN / 2;
+        self.last_mark_ts_ms = i64::MIN / 2;
+        self.index_px = f64::NAN;
+        self.last_index_bin = i64::MIN / 2;
+        self.last_index_ts_ms = i64::MIN / 2;
     }
 
     #[inline]
@@ -215,7 +242,8 @@ impl SymbolLiveBin {
 
     #[inline]
     fn mk_is_fresh(&self, bin: i64) -> bool {
-        bin.saturating_sub(self.last_mk_bin) <= MAX_AUX_STALE_BINS
+        bin.saturating_sub(self.last_mark_bin) <= MAX_AUX_STALE_BINS
+            && bin.saturating_sub(self.last_index_bin) <= MAX_AUX_STALE_BINS
             && self.mark_px.is_finite()
             && self.index_px.is_finite()
             && self.index_px > 0.0
@@ -346,6 +374,18 @@ impl MicroToxicityGuard {
 
     pub fn last_symbol_eval(&self, sym_idx: usize) -> Option<MicroToxicityEval> {
         self.last_symbol_eval.get(sym_idx).copied().flatten()
+    }
+
+    /// Read-only snapshot of the current in-progress 5-second bin's 18-channel microstructure
+    /// feature vector for `sym_idx`. Returns `None` if no bin is active or `sym_idx` is invalid.
+    pub fn live_feature_snapshot(&self, sym_idx: usize) -> Option<[f32; MICRO_CHANNELS]> {
+        if sym_idx >= EXPECTED_SYMBOL_COUNT {
+            return None;
+        }
+        let cur_bin = self.current_bin?;
+        let (btc_ret, btc_bn_timb) = self.compute_btc_pair(cur_bin);
+        let (row, _) = self.compute_bin_features_single(sym_idx, cur_bin, btc_ret, btc_bn_timb);
+        Some(row)
     }
 
     fn compute_bin_features_single(
@@ -566,6 +606,7 @@ impl MicroToxicityGuard {
                 self.oi_rings[s] = [f64::NAN; MICRO_RING_SLOTS];
                 self.live[s].invalidate_bbo();
                 self.live[s].invalidate_reference();
+                self.live[s].invalidate_aux_meta();
                 self.live[s].clear_flow_accumulators();
             }
             self.completed_bins = 0;
@@ -596,6 +637,9 @@ impl MicroToxicityGuard {
             return false;
         }
         let st = &mut self.live[input.sym_idx];
+        if input.ts_ms < st.last_bbo_ts_ms {
+            return false;
+        }
         st.bid1 = input.bid1;
         st.ask1 = input.ask1;
         if input.bid1_qty.is_finite() && input.bid1_qty >= 0.0 {
@@ -605,6 +649,7 @@ impl MicroToxicityGuard {
             st.ask1_sz = input.ask1_qty;
         }
         st.last_bbo_bin = cur_bin;
+        st.last_bbo_ts_ms = input.ts_ms;
         true
     }
 
@@ -631,8 +676,11 @@ impl MicroToxicityGuard {
         }
         let st = &mut self.live[input.sym_idx];
         if input.is_reference_venue {
-            st.bn_last = input.price;
-            st.last_bn_bin = cur_bin;
+            if input.ts_ms >= st.last_bn_ts_ms {
+                st.bn_last = input.price;
+                st.last_bn_bin = cur_bin;
+                st.last_bn_ts_ms = input.ts_ms;
+            }
             if input.is_buy {
                 st.bn_buy_usd += notional;
             } else {
@@ -701,18 +749,28 @@ impl MicroToxicityGuard {
             .open_interest_usd
             .filter(|v| v.is_finite() && *v > 0.0)
         {
-            st.oi_usd = oi;
-            st.last_oi_bin = cur_bin;
-            updated = true;
+            if input.ts_ms >= st.last_oi_ts_ms {
+                st.oi_usd = oi;
+                st.last_oi_bin = cur_bin;
+                st.last_oi_ts_ms = input.ts_ms;
+                updated = true;
+            }
         }
-        if let (Some(mk), Some(ix)) = (
-            input.mark_price.filter(|v| v.is_finite() && *v > 0.0),
-            input.index_price.filter(|v| v.is_finite() && *v > 0.0),
-        ) {
-            st.mark_px = mk;
-            st.index_px = ix;
-            st.last_mk_bin = cur_bin;
-            updated = true;
+        if let Some(mk) = input.mark_price.filter(|v| v.is_finite() && *v > 0.0) {
+            if input.ts_ms >= st.last_mark_ts_ms {
+                st.mark_px = mk;
+                st.last_mark_bin = cur_bin;
+                st.last_mark_ts_ms = input.ts_ms;
+                updated = true;
+            }
+        }
+        if let Some(ix) = input.index_price.filter(|v| v.is_finite() && *v > 0.0) {
+            if input.ts_ms >= st.last_index_ts_ms {
+                st.index_px = ix;
+                st.last_index_bin = cur_bin;
+                st.last_index_ts_ms = input.ts_ms;
+                updated = true;
+            }
         }
         updated
     }

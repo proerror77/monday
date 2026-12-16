@@ -901,6 +901,16 @@ fn gbdt_wick_execution_contract(
         serde_yaml::Value::String("depth_levels".to_string()),
         serde_yaml::Value::Number(1u64.into()),
     );
+    if strategy.micro_toxicity_guard.is_some() && target_venue == hft_core::VenueId::BYBIT_LINEAR {
+        data_map.insert(
+            serde_yaml::Value::String("subscribe_liquidations".to_string()),
+            serde_yaml::Value::Bool(true),
+        );
+        data_map.insert(
+            serde_yaml::Value::String("subscribe_tickers".to_string()),
+            serde_yaml::Value::Bool(true),
+        );
+    }
     venue.data_config = Some(serde_yaml::Value::Mapping(data_map));
 
     let mut exec_map = venue

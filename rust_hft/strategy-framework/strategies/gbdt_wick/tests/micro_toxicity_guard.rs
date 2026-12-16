@@ -18,8 +18,9 @@ use hft_model_runtime::micro_transformer::{
     MICRO_TRANSFORMER_SCHEMA_V1,
 };
 use ports::{
-    AccountView, AggregateTradeMetadata, AggregatedBar, BookLevel, LedgerOrderSummary,
-    LedgerReadView, LiquidationEvent, MarketEvent, Strategy, StrategyContext, TopOfBook, Trade,
+    AccountView, AggregateTradeMetadata, AggregatedBar, BookLevel, BookUpdate, L2BookView,
+    LedgerOrderSummary, LedgerReadView, LiquidationEvent, MarketEvent, Strategy, StrategyContext,
+    TickerMetaEvent, TopOfBook, Trade, VenueScope,
 };
 use rust_decimal::Decimal;
 use strategy_gbdt_wick::config::{GbdtWickConfig, SymbolPrecision, ESTABLISHED_ALL_36};
@@ -360,9 +361,40 @@ fn real_r29_model_streams_18_channels_and_evaluates_after_warmup_only() {
     }));
     assert!(guard.evaluate_symbol(0, ts59 - 10_000, true).is_none());
 
+    // Intra-bin out-of-order BBO (newer 1010ms followed by older 100ms in the SAME 5s bin)
+    // MUST be rejected so independent Quote/Snapshot streams cannot overwrite newer L1 state!
+    let ts59_newer = ts59 + 1_000;
+    assert!(guard.on_primary_bbo(PrimaryBboInput {
+        sym_idx: 0,
+        bid1: 100_050.0,
+        bid1_qty: 1.0,
+        ask1: 100_070.0,
+        ask1_qty: 4.0,
+        ts_ms: ts59_newer,
+    }));
+    let ev_before = guard
+        .evaluate_symbol(0, ts59_newer, true)
+        .expect("eval after newer BBO");
+    assert!(!guard.on_primary_bbo(PrimaryBboInput {
+        sym_idx: 0,
+        bid1: 100_010.0,
+        bid1_qty: 20.0,
+        ask1: 100_090.0,
+        ask1_qty: 0.2,
+        ts_ms: ts59 + 100,
+    }));
+    let ev_after = guard
+        .evaluate_symbol(0, ts59_newer + 50, true)
+        .expect("eval after rejected intra-bin older BBO");
+    assert_eq!(
+        ev_before.prediction.fair_alpha_bps.to_bits(),
+        ev_after.prediction.fair_alpha_bps.to_bits(),
+        "rejected intra-bin older BBO must leave fair_alpha_bps bit-identical"
+    );
+
     // Primary disconnect invalidates BBO freshness so stale pre-disconnect quotes stop evaluating
     guard.on_disconnect(false, Some(0));
-    assert!(guard.evaluate_symbol(0, ts59 + 400, true).is_none());
+    assert!(guard.evaluate_symbol(0, ts59_newer + 400, true).is_none());
 }
 
 #[test]
@@ -707,5 +739,179 @@ fn active_guard_never_blocks_reduce_only_exits_under_extreme_toxicity() {
             .iter()
             .any(|a| matches!(a, WickAction::PlaceLimitIocSell { sym_idx: 0, .. })),
         "ActiveBidGuard must NEVER block reduce-only CatastrophicSl IOC exits"
+    );
+}
+
+#[test]
+fn strategy_enforces_venue_scope_primary_liq_canonical_l1_and_ticker_meta() {
+    let init_ms = 1_765_300_000_000_i64;
+    let baseline = GbdtWickStrategy::new(GbdtWickStrategyConfig {
+        name: "baseline-single".to_string(),
+        core_config: GbdtWickConfig::strategy_b_v2_default(make_precisions(), 1_000.0),
+        ensemble: make_constant_gbdt_model(),
+        target_venue: VenueId::BYBIT_LINEAR,
+        clock_interval_micros: 500_000,
+        state_path: None,
+        init_timestamp_ms: init_ms,
+        micro_toxicity: None,
+    })
+    .expect("baseline");
+    assert_eq!(baseline.venue_scope(), VenueScope::Single);
+
+    let mut guarded = GbdtWickStrategy::new(GbdtWickStrategyConfig {
+        name: "guarded-cross".to_string(),
+        core_config: GbdtWickConfig::strategy_b_v2_default(make_precisions(), 1_000.0),
+        ensemble: make_constant_gbdt_model(),
+        target_venue: VenueId::BYBIT_LINEAR,
+        clock_interval_micros: 500_000,
+        state_path: None,
+        init_timestamp_ms: init_ms,
+        micro_toxicity: Some(MicroToxicityStrategyConfig {
+            guard_config: MicroToxicityGuardConfig {
+                mode: MicroToxicityMode::ActiveBidGuard,
+                bid_pull_threshold_bps: 3.0,
+                ask_pull_threshold_bps: 3.0,
+                min_eval_interval_ms: 250,
+                require_full_warmup: false,
+            },
+            model: make_calibrated_micro_model(0.0, 20.0),
+        }),
+    })
+    .expect("guarded");
+    assert_eq!(guarded.venue_scope(), VenueScope::Cross);
+
+    let ledger = MockLedger::new();
+    let t0 = init_ms + 60_000;
+
+    // 1. Deep-level BookUpdate WITHOUT canonical ctx.book MUST NOT corrupt micro BBO;
+    //    WITH reconstructed canonical ctx.book MUST feed canonical L1 (100/101), NOT deep delta (99/102).
+    let deep_upd = MarketEvent::Update(BookUpdate {
+        symbol: Symbol::new("BTCUSDT"),
+        timestamp: (t0 as u64) * 1_000,
+        first_sequence: None,
+        sequence: 2,
+        is_snapshot: false,
+        is_synthetic: false,
+        bids: vec![BookLevel::new_unchecked(99.0, 50.0)],
+        asks: vec![BookLevel::new_unchecked(102.0, 50.0)],
+        source_venue: Some(VenueId::BYBIT_LINEAR),
+        timestamps: MarketDataTimestamps::default(),
+    });
+    let _ = guarded.on_market_event_with_context(&deep_upd, &ledger.context());
+    assert!(
+        guarded.micro_toxicity_live_features("BTCUSDT").is_none(),
+        "Update without reconstructed ctx.book must not feed raw delta levels to micro_toxicity"
+    );
+
+    let sym_btc = Symbol::new("BTCUSDT");
+    let bid_prices = [Price(Decimal::from(100))];
+    let bid_qtys = [Quantity(Decimal::from(10))];
+    let ask_prices = [Price(Decimal::from(101))];
+    let ask_qtys = [Quantity(Decimal::from(10))];
+    let ctx_with_book = StrategyContext {
+        account: &ledger.account,
+        book: Some(L2BookView {
+            symbol: &sym_btc,
+            venue: VenueId::BYBIT_LINEAR,
+            timestamp: ((t0 + 100) as u64) * 1_000,
+            sequence: 3,
+            bid_prices: &bid_prices,
+            bid_quantities: &bid_qtys,
+            ask_prices: &ask_prices,
+            ask_quantities: &ask_qtys,
+            is_synthetic: false,
+        }),
+        ledger: Some(&ledger),
+    };
+    let _ = guarded.on_market_event_with_context(&deep_upd, &ctx_with_book);
+    let f_book = guarded
+        .micro_toxicity_live_features("BTCUSDT")
+        .expect("canonical book L1 ingested");
+    // Expected spread_bps for 100/101 = 10000 * 1 / 100.5 ~= 99.502 bps (NOT 99/102 = 298.5 bps clamped to 200!)
+    assert!(
+        (f_book[1] - 99.502_49_f32).abs() < 0.05,
+        "spread_bps={} must reflect canonical L1 100/101, not deep delta 99/102",
+        f_book[1]
+    );
+
+    // 2. Cross-venue BINANCE_FUTURES liquidation MUST NOT pollute Bybit micro_toxicity ch13 (liq_net_l),
+    //    whereas primary BYBIT_LINEAR long liquidation MUST accumulate positively into liq_net_l.
+    let binance_long_liq = MarketEvent::Liquidation(LiquidationEvent {
+        symbol: Symbol::new("BTCUSDT"),
+        timestamp: ((t0 + 200) as u64) * 1_000,
+        price: Price(Decimal::from(100)),
+        quantity: Quantity(Decimal::from(500)),
+        raw_side: Side::Sell,
+        is_long_liquidation: true,
+        source_venue: Some(VenueId::BINANCE_FUTURES),
+        timestamps: MarketDataTimestamps::default(),
+    });
+    let _ = guarded.on_market_event_with_context(&binance_long_liq, &ledger.context());
+    let f_after_bn_liq = guarded
+        .micro_toxicity_live_features("BTCUSDT")
+        .expect("features");
+    assert_eq!(
+        f_after_bn_liq[13], 0.0,
+        "BINANCE_FUTURES liquidation must NOT pollute Bybit micro_toxicity liq_net_l"
+    );
+
+    let bybit_long_liq = MarketEvent::Liquidation(LiquidationEvent {
+        symbol: Symbol::new("BTCUSDT"),
+        timestamp: ((t0 + 300) as u64) * 1_000,
+        price: Price(Decimal::from(100)),
+        quantity: Quantity(Decimal::from(500)),
+        raw_side: Side::Buy,
+        is_long_liquidation: true,
+        source_venue: Some(VenueId::BYBIT_LINEAR),
+        timestamps: MarketDataTimestamps::default(),
+    });
+    let _ = guarded.on_market_event_with_context(&bybit_long_liq, &ledger.context());
+    let f_after_bb_liq = guarded
+        .micro_toxicity_live_features("BTCUSDT")
+        .expect("features");
+    assert!(
+        f_after_bb_liq[13] > 10.0,
+        "BYBIT_LINEAR long liquidation must populate positive liq_net_l, got {}",
+        f_after_bb_liq[13]
+    );
+
+    // 3. MarketEvent::TickerMeta (snapshot + partial markPrice delta) populates mk_basis (ch15) & oi_ret60 (ch14).
+    let ticker_snap = MarketEvent::TickerMeta(TickerMetaEvent {
+        symbol: Symbol::new("BTCUSDT"),
+        timestamp: ((t0 + 400) as u64) * 1_000,
+        open_interest_usd: Some(50_000_000.0),
+        mark_price: Some(Price(Decimal::new(10010, 2))), // 100.10
+        index_price: Some(Price(Decimal::from(100))),    // 100.00 -> +10 bps
+        source_venue: Some(VenueId::BYBIT_LINEAR),
+        timestamps: MarketDataTimestamps::default(),
+    });
+    let _ = guarded.on_market_event_with_context(&ticker_snap, &ledger.context());
+    let f_snap_meta = guarded
+        .micro_toxicity_live_features("BTCUSDT")
+        .expect("features");
+    assert!(
+        (f_snap_meta[15] - 10.0).abs() < 0.05,
+        "mk_basis expected +10bps, got {}",
+        f_snap_meta[15]
+    );
+
+    // Single-field Bybit delta updating ONLY markPrice to 100.20 (+20 bps vs cached index 100.00)
+    let ticker_delta = MarketEvent::TickerMeta(TickerMetaEvent {
+        symbol: Symbol::new("BTCUSDT"),
+        timestamp: ((t0 + 500) as u64) * 1_000,
+        open_interest_usd: None,
+        mark_price: Some(Price(Decimal::new(10020, 2))),
+        index_price: None,
+        source_venue: Some(VenueId::BYBIT_LINEAR),
+        timestamps: MarketDataTimestamps::default(),
+    });
+    let _ = guarded.on_market_event_with_context(&ticker_delta, &ledger.context());
+    let f_delta_meta = guarded
+        .micro_toxicity_live_features("BTCUSDT")
+        .expect("features");
+    assert!(
+        (f_delta_meta[15] - 20.0).abs() < 0.05,
+        "partial markPrice delta must update mk_basis to +20bps, got {}",
+        f_delta_meta[15]
     );
 }

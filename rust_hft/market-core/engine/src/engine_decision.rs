@@ -31,6 +31,7 @@ impl Trigger<'_> {
                 MarketEvent::Quote(q) => q.source_venue,
                 MarketEvent::Trade(t) => t.source_venue,
                 MarketEvent::Bar(b) => b.source_venue,
+                MarketEvent::TickerMeta(meta) => meta.source_venue,
                 MarketEvent::Disconnect { source_venue, .. } => *source_venue,
                 MarketEvent::Liquidation(_) | MarketEvent::Arbitrage(_) => None,
             },

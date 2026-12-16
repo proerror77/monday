@@ -568,6 +568,7 @@ fn spawn_polymarket_market_stream_until(
                                 | MarketEvent::Quote(_)
                                 | MarketEvent::Bar(_)
                                 | MarketEvent::Liquidation(_)
+                                | MarketEvent::TickerMeta(_)
                                 | MarketEvent::Arbitrage(_) => {}
                             }
                         }
