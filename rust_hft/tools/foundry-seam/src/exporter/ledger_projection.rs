@@ -42,13 +42,7 @@ pub(crate) fn preindex_ledger_projections(dir: &Path, lookup: &mut ExportLookupC
         if proj.validate().is_err() {
             continue;
         }
-        lookup.index_account_portfolio_at(
-            &proj.account_id,
-            &proj.venue_id,
-            proj.projected_at,
-            proj.ledger_sequence,
-            &proj.monday_v2_refs.portfolio_ref,
-        );
+        lookup.index_ledger_projection(&proj);
     }
 }
 

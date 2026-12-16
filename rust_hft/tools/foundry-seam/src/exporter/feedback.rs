@@ -240,12 +240,7 @@ fn scope_account_ref(
     event: &RuntimeAttributionEvent,
     lookup: &ExportLookupContext,
 ) -> Option<String> {
-    let account = event.account_id.as_deref()?;
-    let venue_slug = lookup.resolve_venue_slug(event.venue.as_deref(), Some(account));
-    Some(match venue_slug {
-        Some(v) => format!("src:account:{v}:{}", sanitize_key_fragment(account)),
-        None => format!("src:account:{}", sanitize_key_fragment(account)),
-    })
+    lookup.resolve_account_ref(event.venue.as_deref(), event.account_id.as_deref())
 }
 
 fn scope_instrument_ref(

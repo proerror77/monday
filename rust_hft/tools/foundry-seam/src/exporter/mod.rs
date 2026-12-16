@@ -20,6 +20,7 @@ use ed25519_dalek::VerifyingKey;
 use hft_fs_safety::{
     ensure_real_directory, read_bound_regular, sha256_bytes, write_atomic_replace, WritePolicy,
 };
+use hft_governance_contracts::account_ledger_projection::AccountLedgerProjectionV1;
 use rust_decimal::prelude::ToPrimitive;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -59,17 +60,25 @@ pub(crate) fn canonical_order_id(
 }
 
 type VenueAccountKey = (String, String);
-type PortfolioHistoryEntry = (DateTime<Utc>, u64, String);
+
+#[derive(Debug, Clone)]
+struct ProjectionRefEntry {
+    projected_at: DateTime<Utc>,
+    ledger_sequence: u64,
+    portfolio_ref: String,
+    trading_account_ref: String,
+}
 
 /// Cross-source lookup index populated from `SystemConfig` and verified `AccountLedgerProjectionV1`
-/// snapshots so feedback records resolve to real configured venue slugs and PIT portfolio references.
+/// snapshots so feedback records resolve to real configured venue slugs, authoritative account
+/// references, and PIT portfolio references.
 #[derive(Debug, Default)]
 pub(crate) struct ExportLookupContext {
     venue_slug_by_norm: BTreeMap<String, Option<String>>,
     venue_slug_by_norm_account: BTreeMap<VenueAccountKey, Option<String>>,
     venue_slug_by_account: BTreeMap<String, Option<String>>,
-    /// Time-ordered PIT history of `(projected_at, ledger_sequence, portfolio_ref)` per `(venue_slug, account_id)`.
-    portfolio_history_by_venue_account: BTreeMap<VenueAccountKey, Vec<PortfolioHistoryEntry>>,
+    /// Time-ordered PIT history of ledger projection references per `(venue_slug, account_id)`.
+    projection_history_by_venue_account: BTreeMap<VenueAccountKey, Vec<ProjectionRefEntry>>,
     portfolio_ref_by_strategy: BTreeMap<String, Option<String>>,
     configured_portfolio_names: BTreeSet<String>,
     single_portfolio_ref: Option<String>,
@@ -132,33 +141,73 @@ impl ExportLookupContext {
         }
     }
 
-    pub(crate) fn index_account_portfolio_at(
-        &mut self,
-        account_id: &str,
-        venue_id: &str,
-        projected_at: DateTime<Utc>,
-        ledger_sequence: u64,
-        portfolio_ref: &str,
-    ) {
+    pub(crate) fn index_ledger_projection(&mut self, proj: &AccountLedgerProjectionV1) {
         let slug = self
-            .resolve_venue_slug(Some(venue_id), Some(account_id))
-            .unwrap_or_else(|| sanitize_key_fragment(&venue_id.to_ascii_lowercase()));
+            .resolve_venue_slug(Some(&proj.venue_id), Some(&proj.account_id))
+            .unwrap_or_else(|| sanitize_key_fragment(&proj.venue_id.to_ascii_lowercase()));
         let history = self
-            .portfolio_history_by_venue_account
-            .entry((slug.clone(), account_id.to_string()))
+            .projection_history_by_venue_account
+            .entry((slug.clone(), proj.account_id.clone()))
             .or_default();
-        history.push((projected_at, ledger_sequence, portfolio_ref.to_string()));
-        history.sort_by_key(|(ts, seq, _)| (*ts, *seq));
+        history.push(ProjectionRefEntry {
+            projected_at: proj.projected_at,
+            ledger_sequence: proj.ledger_sequence,
+            portfolio_ref: proj.monday_v2_refs.portfolio_ref.clone(),
+            trading_account_ref: proj.monday_v2_refs.trading_account_ref.clone(),
+        });
+        history.sort_by_key(|e| (e.projected_at, e.ledger_sequence));
         Self::insert_unique(
             &mut self.venue_slug_by_norm_account,
-            (normalize_venue_token(venue_id), account_id.to_string()),
+            (normalize_venue_token(&proj.venue_id), proj.account_id.clone()),
             slug.clone(),
         );
         Self::insert_unique(
             &mut self.venue_slug_by_account,
-            account_id.to_string(),
+            proj.account_id.clone(),
             slug,
         );
+    }
+
+    pub(crate) fn resolve_account_ref(
+        &self,
+        venue: Option<&str>,
+        account_id: Option<&str>,
+    ) -> Option<String> {
+        let acct = account_id?;
+        let venue_slug = self.resolve_venue_slug(venue, Some(acct));
+        if let Some(ref v_slug) = venue_slug {
+            if let Some(history) = self
+                .projection_history_by_venue_account
+                .get(&(v_slug.clone(), acct.to_string()))
+            {
+                if let Some(latest) = history
+                    .iter()
+                    .max_by_key(|e| (e.ledger_sequence, e.projected_at))
+                {
+                    return Some(latest.trading_account_ref.clone());
+                }
+            }
+            return Some(format!(
+                "src:account:{v_slug}:{}",
+                sanitize_key_fragment(acct)
+            ));
+        }
+        let mut candidates = self
+            .projection_history_by_venue_account
+            .iter()
+            .filter(|((_, a), _)| a == acct)
+            .filter_map(|(_, history)| {
+                history
+                    .iter()
+                    .max_by_key(|e| (e.ledger_sequence, e.projected_at))
+                    .map(|e| e.trading_account_ref.as_str())
+            });
+        if let Some(first) = candidates.next() {
+            if candidates.all(|r| r == first) {
+                return Some(first.to_string());
+            }
+        }
+        Some(format!("src:account:{}", sanitize_key_fragment(acct)))
     }
 
     pub(crate) fn resolve_venue_slug(
@@ -205,9 +254,9 @@ impl ExportLookupContext {
         if let Some(mission) = mission_id {
             // Preserve exact projected `portfolio_ref` values verbatim (e.g. `pf:...`).
             if self
-                .portfolio_history_by_venue_account
+                .projection_history_by_venue_account
                 .values()
-                .any(|entries| entries.iter().any(|(_, _, pf)| pf == mission))
+                .any(|entries| entries.iter().any(|e| e.portfolio_ref == mission))
             {
                 return Some(mission.to_string());
             }
@@ -219,9 +268,9 @@ impl ExportLookupContext {
             if self.configured_portfolio_names.contains(mission)
                 || self.configured_portfolio_names.contains(&candidate_ref)
                 || self
-                    .portfolio_history_by_venue_account
+                    .projection_history_by_venue_account
                     .values()
-                    .any(|entries| entries.iter().any(|(_, _, pf)| pf == &candidate_ref))
+                    .any(|entries| entries.iter().any(|e| e.portfolio_ref == candidate_ref))
             {
                 return Some(candidate_ref);
             }
@@ -229,28 +278,28 @@ impl ExportLookupContext {
         if let Some(acct) = account_id {
             if let Some(venue_slug) = self.resolve_venue_slug(venue, Some(acct)) {
                 if let Some(history) = self
-                    .portfolio_history_by_venue_account
+                    .projection_history_by_venue_account
                     .get(&(venue_slug, acct.to_string()))
                 {
-                    if let Some((_, _, pf_ref)) = history
+                    if let Some(entry) = history
                         .iter()
                         .rev()
-                        .find(|(ts, _, _)| *ts <= observed_at)
+                        .find(|e| e.projected_at <= observed_at)
                     {
-                        return Some(pf_ref.clone());
+                        return Some(entry.portfolio_ref.clone());
                     }
                 }
             } else {
                 let mut candidates = self
-                    .portfolio_history_by_venue_account
+                    .projection_history_by_venue_account
                     .iter()
                     .filter(|((_, a), _)| a == acct)
                     .filter_map(|(_, history)| {
                         history
                             .iter()
                             .rev()
-                            .find(|(ts, _, _)| *ts <= observed_at)
-                            .map(|(_, _, pf_ref)| pf_ref.as_str())
+                            .find(|e| e.projected_at <= observed_at)
+                            .map(|e| e.portfolio_ref.as_str())
                     });
                 if let Some(first) = candidates.next() {
                     if candidates.all(|pf| pf == first) {

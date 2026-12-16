@@ -1085,6 +1085,30 @@ portfolios:
         &signing_key,
     )
     .expect("sign early fill");
+    // Cancelled feedback-only order (not present in ledger `open_orders`) must still resolve its
+    // `accountRef` to the authoritative non-`src:account:` `trading_account_ref` from the ledger projection.
+    let ev_closed_feedback = sign_runtime_attribution_event(
+        RuntimeAttributionEvent {
+            event_id: "cancel-closed-feedback".to_string(),
+            deployment_id: "dep-bybit".to_string(),
+            asset_revision_id: "rev-1".to_string(),
+            mission_id: None,
+            mode: AttributionMode::Shadow,
+            outcome: AttributionOutcome::Healthy,
+            kind: AttributionKind::Cancel,
+            strategy_id: Some("strat-bybit".to_string()),
+            order_id: Some("ord-closed-feedback".to_string()),
+            account_id: Some("acct-shared".to_string()),
+            venue: Some("BYBIT_LINEAR".to_string()),
+            symbol: Some("BTCUSDT".to_string()),
+            metrics: BTreeMap::new(),
+            reason: None,
+            observed_at: t_1202,
+        },
+        "k1",
+        &signing_key,
+    )
+    .expect("sign closed feedback cancel");
 
     // Feedback snapshots on the same `acct-shared` at 12:03 on two different venues (no strategy_id
     // so resolution must come strictly from venue-scoped PIT ledger history).
@@ -1161,9 +1185,10 @@ portfolios:
     fs::write(
         &feedback_path,
         format!(
-            "{}\n{}\n{}\n{}\n{}\n",
+            "{}\n{}\n{}\n{}\n{}\n{}\n",
             serde_json::to_string(&ev_fill_late).unwrap(),
             serde_json::to_string(&ev_fill_early).unwrap(),
+            serde_json::to_string(&ev_closed_feedback).unwrap(),
             serde_json::to_string(&ev_snap_bybit).unwrap(),
             serde_json::to_string(&ev_snap_binance).unwrap(),
             serde_json::to_string(&ev_snap_custom_ref).unwrap(),
@@ -1204,7 +1229,7 @@ portfolios:
         },
         monday_v2_refs: MondayV2RefsV1 {
             execution_venue_ref: "src:venue:bybit-linear".to_string(),
-            trading_account_ref: "src:account:bybit-linear:acct-shared".to_string(),
+            trading_account_ref: "acct:paper-bybit-tokyo-v2".to_string(),
             strategy_version_ref: "src:version:strat-bybit-v1".to_string(),
             portfolio_ref: "src:portfolio:crypto-perp".to_string(),
             latest_snapshot_ref: Some("src:ledger-snap:bybit:10".to_string()),
@@ -1289,6 +1314,16 @@ portfolios:
     assert!(summary_str.contains("fills=2"), "both fills accumulated");
     assert!(summary_str.contains("mode=shadow"), "latest mode from 12:02 preserved over earlier 12:00 event");
     assert!(summary_str.contains("#line:2"), "first_ref points to earliest 12:00 fill (line 2)");
+    assert_eq!(order["accountRef"], "acct:paper-bybit-tokyo-v2");
+
+    let closed_feedback_order = trading.records["Order"]
+        .iter()
+        .find(|o| o["orderId"] == "src:order:bybit-linear:acct-shared:ord-closed-feedback")
+        .expect("feedback-only cancelled order present");
+    assert_eq!(
+        closed_feedback_order["accountRef"], "acct:paper-bybit-tokyo-v2",
+        "feedback-only order not in ledger open_orders must still link to authoritative trading_account_ref"
+    );
 
     let portfolio: DomainManifest =
         serde_json::from_str(&fs::read_to_string(out_dir.join("portfolio.json")).unwrap()).unwrap();
