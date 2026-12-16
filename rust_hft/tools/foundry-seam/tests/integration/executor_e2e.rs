@@ -214,8 +214,13 @@ async fn handle_query(
 
 async fn handle_functions(
     State(state): State<MockFoundryState>,
-    Json(_body): Json<Value>,
+    Json(body): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
+    assert_eq!(
+        body.get("organization").and_then(Value::as_str),
+        Some("monday"),
+        "POST /ontology/functions must include organization namespace"
+    );
     state.reads.fetch_add(1, Ordering::SeqCst);
     if state.delay_ms != 0 {
         tokio::time::sleep(std::time::Duration::from_millis(state.delay_ms)).await;

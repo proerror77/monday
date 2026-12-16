@@ -3,9 +3,11 @@
 
 mod directories;
 mod feedback;
+mod ledger_projection;
 
 use self::directories::{ingest_collector_receipts_dir, ingest_host_health_dir, ingest_research_dir};
 use self::feedback::ingest_feedback_log;
+use self::ledger_projection::{ingest_ledger_projections_dir, preindex_ledger_projections};
 use crate::redact::{assert_no_secrets, redact_text};
 use crate::seam_schema::{
     sanitize_key_fragment, DomainIndexEntry, DomainManifest, DomainName, ManifestIndex,
@@ -18,14 +20,302 @@ use ed25519_dalek::VerifyingKey;
 use hft_fs_safety::{
     ensure_real_directory, read_bound_regular, sha256_bytes, write_atomic_replace, WritePolicy,
 };
+use hft_governance_contracts::account_ledger_projection::AccountLedgerProjectionV1;
 use rust_decimal::prelude::ToPrimitive;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use shared_config::{RiskConfig, StrategyConfig, StrategyType, SystemConfig, VenueConfig};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 pub(crate) const MAX_INPUT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Normalizes venue identifiers (e.g. `BYBIT_LINEAR`, `bybit-linear`, `BybitLinear`) to a common
+/// alphanumeric lowercase key so feedback events resolve to configured venue slugs.
+pub(crate) fn normalize_venue_token(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// Canonical `Trading.Order` primary key shared between feedback log aggregation and
+/// `AccountLedgerProjectionV1` open-order projection so both paths merge onto one object.
+pub(crate) fn canonical_order_id(
+    venue_slug: Option<&str>,
+    account_id: Option<&str>,
+    external_order_id: &str,
+) -> String {
+    let ext = sanitize_key_fragment(external_order_id);
+    match (venue_slug, account_id) {
+        (Some(v), Some(a)) => format!(
+            "src:order:{}:{}:{}",
+            sanitize_key_fragment(v),
+            sanitize_key_fragment(a),
+            ext
+        ),
+        (Some(v), None) => format!("src:order:{}:{}", sanitize_key_fragment(v), ext),
+        _ => format!("src:order:{ext}"),
+    }
+}
+
+type VenueAccountKey = (String, String);
+
+#[derive(Debug, Clone)]
+struct ProjectionRefEntry {
+    projected_at: DateTime<Utc>,
+    ledger_sequence: u64,
+    portfolio_ref: String,
+    trading_account_ref: String,
+}
+
+/// Cross-source lookup index populated from `SystemConfig` and verified `AccountLedgerProjectionV1`
+/// snapshots so feedback records resolve to real configured venue slugs, authoritative account
+/// references, and PIT portfolio references.
+#[derive(Debug, Default)]
+pub(crate) struct ExportLookupContext {
+    venue_slug_by_norm: BTreeMap<String, Option<String>>,
+    venue_slug_by_norm_account: BTreeMap<VenueAccountKey, Option<String>>,
+    venue_slug_by_account: BTreeMap<String, Option<String>>,
+    /// Time-ordered PIT history of ledger projection references per `(venue_slug, account_id)`.
+    projection_history_by_venue_account: BTreeMap<VenueAccountKey, Vec<ProjectionRefEntry>>,
+    portfolio_ref_by_strategy: BTreeMap<String, Option<String>>,
+    configured_portfolio_names: BTreeSet<String>,
+    single_portfolio_ref: Option<String>,
+}
+
+impl ExportLookupContext {
+    fn insert_unique<K: Ord>(map: &mut BTreeMap<K, Option<String>>, key: K, val: String) {
+        map.entry(key)
+            .and_modify(|existing| {
+                if existing.as_deref() != Some(val.as_str()) {
+                    *existing = None;
+                }
+            })
+            .or_insert(Some(val));
+    }
+
+    pub(crate) fn index_system_config(&mut self, config: &SystemConfig) {
+        for venue in &config.venues {
+            let slug = sanitize_key_fragment(&venue.name.to_ascii_lowercase());
+            let name_norm = normalize_venue_token(&venue.name);
+            let type_norm = normalize_venue_token(venue.venue_type.as_str());
+            Self::insert_unique(&mut self.venue_slug_by_norm, name_norm.clone(), slug.clone());
+            Self::insert_unique(&mut self.venue_slug_by_norm, type_norm.clone(), slug.clone());
+            if let Some(ref account_id) = venue.account_id {
+                Self::insert_unique(
+                    &mut self.venue_slug_by_norm_account,
+                    (name_norm, account_id.clone()),
+                    slug.clone(),
+                );
+                Self::insert_unique(
+                    &mut self.venue_slug_by_norm_account,
+                    (type_norm, account_id.clone()),
+                    slug.clone(),
+                );
+                Self::insert_unique(
+                    &mut self.venue_slug_by_account,
+                    account_id.clone(),
+                    slug,
+                );
+            }
+        }
+        for portfolio in &config.portfolios {
+            let pf_ref = format!("src:portfolio:{}", sanitize_key_fragment(&portfolio.name));
+            self.configured_portfolio_names
+                .insert(portfolio.name.clone());
+            self.configured_portfolio_names.insert(pf_ref.clone());
+            for strategy_name in &portfolio.strategies {
+                Self::insert_unique(
+                    &mut self.portfolio_ref_by_strategy,
+                    strategy_name.clone(),
+                    pf_ref.clone(),
+                );
+            }
+        }
+        if config.portfolios.len() == 1 {
+            self.single_portfolio_ref = Some(format!(
+                "src:portfolio:{}",
+                sanitize_key_fragment(&config.portfolios[0].name)
+            ));
+        }
+    }
+
+    pub(crate) fn index_ledger_projection(&mut self, proj: &AccountLedgerProjectionV1) {
+        let slug = self
+            .resolve_venue_slug(Some(&proj.venue_id), Some(&proj.account_id))
+            .unwrap_or_else(|| sanitize_key_fragment(&proj.venue_id.to_ascii_lowercase()));
+        let history = self
+            .projection_history_by_venue_account
+            .entry((slug.clone(), proj.account_id.clone()))
+            .or_default();
+        history.push(ProjectionRefEntry {
+            projected_at: proj.projected_at,
+            ledger_sequence: proj.ledger_sequence,
+            portfolio_ref: proj.monday_v2_refs.portfolio_ref.clone(),
+            trading_account_ref: proj.monday_v2_refs.trading_account_ref.clone(),
+        });
+        history.sort_by_key(|e| (e.projected_at, e.ledger_sequence));
+        Self::insert_unique(
+            &mut self.venue_slug_by_norm_account,
+            (normalize_venue_token(&proj.venue_id), proj.account_id.clone()),
+            slug.clone(),
+        );
+        Self::insert_unique(
+            &mut self.venue_slug_by_account,
+            proj.account_id.clone(),
+            slug,
+        );
+    }
+
+    pub(crate) fn resolve_account_ref(
+        &self,
+        venue: Option<&str>,
+        account_id: Option<&str>,
+    ) -> Option<String> {
+        let acct = account_id?;
+        let venue_slug = self.resolve_venue_slug(venue, Some(acct));
+        if let Some(ref v_slug) = venue_slug {
+            if let Some(history) = self
+                .projection_history_by_venue_account
+                .get(&(v_slug.clone(), acct.to_string()))
+            {
+                if let Some(latest) = history
+                    .iter()
+                    .max_by_key(|e| (e.ledger_sequence, e.projected_at))
+                {
+                    return Some(latest.trading_account_ref.clone());
+                }
+            }
+            return Some(format!(
+                "src:account:{v_slug}:{}",
+                sanitize_key_fragment(acct)
+            ));
+        }
+        let mut candidates = self
+            .projection_history_by_venue_account
+            .iter()
+            .filter(|((_, a), _)| a == acct)
+            .filter_map(|(_, history)| {
+                history
+                    .iter()
+                    .max_by_key(|e| (e.ledger_sequence, e.projected_at))
+                    .map(|e| e.trading_account_ref.as_str())
+            });
+        if let Some(first) = candidates.next() {
+            if candidates.all(|r| r == first) {
+                return Some(first.to_string());
+            }
+        }
+        Some(format!("src:account:{}", sanitize_key_fragment(acct)))
+    }
+
+    pub(crate) fn resolve_venue_slug(
+        &self,
+        raw_venue: Option<&str>,
+        account_id: Option<&str>,
+    ) -> Option<String> {
+        if let Some(raw) = raw_venue.map(str::trim).filter(|s| !s.is_empty()) {
+            let norm = normalize_venue_token(raw);
+            if let Some(acct) = account_id {
+                if let Some(Some(mapped)) = self
+                    .venue_slug_by_norm_account
+                    .get(&(norm.clone(), acct.to_string()))
+                {
+                    return Some(mapped.clone());
+                }
+            }
+            if let Some(Some(mapped)) = self.venue_slug_by_norm.get(&norm) {
+                return Some(mapped.clone());
+            }
+            return Some(sanitize_key_fragment(&raw.to_ascii_lowercase()));
+        }
+        if let Some(acct) = account_id {
+            if let Some(Some(mapped)) = self.venue_slug_by_account.get(acct) {
+                return Some(mapped.clone());
+            }
+        }
+        None
+    }
+
+    /// Resolves `portfolioRef` point-in-time at `observed_at`:
+    /// 1. Explicit `mission_id` when it names a known configured or projected portfolio.
+    /// 2. Most recent ledger projection for `(venue_slug, account_id)` at or before `observed_at` (PIT).
+    /// 3. Configured `strategy_id -> portfolio` mapping from `SystemConfig`.
+    /// 4. Single configured portfolio fallback when unambiguous.
+    pub(crate) fn resolve_portfolio_ref(
+        &self,
+        venue: Option<&str>,
+        account_id: Option<&str>,
+        strategy_id: Option<&str>,
+        mission_id: Option<&str>,
+        observed_at: DateTime<Utc>,
+    ) -> Option<String> {
+        if let Some(mission) = mission_id {
+            // Preserve exact projected `portfolio_ref` values verbatim (e.g. `pf:...`).
+            if self
+                .projection_history_by_venue_account
+                .values()
+                .any(|entries| entries.iter().any(|e| e.portfolio_ref == mission))
+            {
+                return Some(mission.to_string());
+            }
+            let candidate_ref = if mission.starts_with("src:portfolio:") {
+                mission.to_string()
+            } else {
+                format!("src:portfolio:{}", sanitize_key_fragment(mission))
+            };
+            if self.configured_portfolio_names.contains(mission)
+                || self.configured_portfolio_names.contains(&candidate_ref)
+                || self
+                    .projection_history_by_venue_account
+                    .values()
+                    .any(|entries| entries.iter().any(|e| e.portfolio_ref == candidate_ref))
+            {
+                return Some(candidate_ref);
+            }
+        }
+        if let Some(acct) = account_id {
+            if let Some(venue_slug) = self.resolve_venue_slug(venue, Some(acct)) {
+                if let Some(history) = self
+                    .projection_history_by_venue_account
+                    .get(&(venue_slug, acct.to_string()))
+                {
+                    if let Some(entry) = history
+                        .iter()
+                        .rev()
+                        .find(|e| e.projected_at <= observed_at)
+                    {
+                        return Some(entry.portfolio_ref.clone());
+                    }
+                }
+            } else {
+                let mut candidates = self
+                    .projection_history_by_venue_account
+                    .iter()
+                    .filter(|((_, a), _)| a == acct)
+                    .filter_map(|(_, history)| {
+                        history
+                            .iter()
+                            .rev()
+                            .find(|e| e.projected_at <= observed_at)
+                            .map(|e| e.portfolio_ref.as_str())
+                    });
+                if let Some(first) = candidates.next() {
+                    if candidates.all(|pf| pf == first) {
+                        return Some(first.to_string());
+                    }
+                }
+            }
+        }
+        if let Some(strat) = strategy_id {
+            if let Some(Some(pf_ref)) = self.portfolio_ref_by_strategy.get(strat) {
+                return Some(pf_ref.clone());
+            }
+        }
+        self.single_portfolio_ref.clone()
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ExportConfig {
@@ -37,6 +327,7 @@ pub struct ExportConfig {
     pub host_health_dir: Option<PathBuf>,
     pub research_dir: Option<PathBuf>,
     pub execution_rollups_dir: Option<PathBuf>,
+    pub ledger_projections_dir: Option<PathBuf>,
     pub monday_commit: Option<String>,
     pub scope: String,
     pub generated_at: DateTime<Utc>,
@@ -61,12 +352,18 @@ pub fn export_manifests(cfg: &ExportConfig) -> Result<ExportSummary, SeamError> 
         })
         .collect();
 
+    let mut lookup = ExportLookupContext::default();
+
     if let Some(path) = cfg.system_config.as_deref() {
-        ingest_system_config(path, &cfg.scope, &mut domains);
+        ingest_system_config(path, &cfg.scope, &mut lookup, &mut domains);
+    }
+
+    if let Some(dir) = cfg.ledger_projections_dir.as_deref() {
+        preindex_ledger_projections(dir, &mut lookup);
     }
 
     if let Some(path) = cfg.feedback_log.as_deref() {
-        ingest_feedback_log(path, cfg.trusted_keys.as_deref(), &mut domains);
+        ingest_feedback_log(path, cfg.trusted_keys.as_deref(), &lookup, &mut domains);
     }
 
     if let Some(dir) = cfg.collector_receipts_dir.as_deref() {
@@ -83,6 +380,10 @@ pub fn export_manifests(cfg: &ExportConfig) -> Result<ExportSummary, SeamError> 
 
     if let Some(dir) = cfg.execution_rollups_dir.as_deref() {
         ingest_execution_rollups_dir(dir, &mut domains);
+    }
+
+    if let Some(dir) = cfg.ledger_projections_dir.as_deref() {
+        ingest_ledger_projections_dir(dir, &lookup, &mut domains);
     }
 
     ensure_real_directory(&cfg.out_dir)?;
@@ -163,6 +464,7 @@ pub(crate) fn mark_domains_incomplete(
 fn ingest_system_config(
     path: &Path,
     scope: &str,
+    lookup: &mut ExportLookupContext,
     domains: &mut BTreeMap<DomainName, DomainManifest>,
 ) {
     let affected = [
@@ -205,6 +507,8 @@ fn ingest_system_config(
             return;
         }
     };
+
+    lookup.index_system_config(&config);
 
     if let Err(error) = emit_system_config_records(&config, &config_sha, scope, domains) {
         mark_domains_incomplete(
@@ -254,6 +558,12 @@ fn emit_system_config_records(
     let portfolio_kind = if all_simulated { "simulated" } else { "live" };
     for portfolio in &config.portfolios {
         let portfolio_id = format!("src:portfolio:{}", sanitize_key_fragment(&portfolio.name));
+        let currency = portfolio
+            .currency
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .unwrap_or("USD");
         if let Some(pf) = domains.get_mut(&DomainName::Portfolio) {
             pf.push_record(
                 DomainName::Portfolio,
@@ -262,7 +572,7 @@ fn emit_system_config_records(
                     "portfolioId": portfolio_id,
                     "title": format!("Portfolio {}", portfolio.name),
                     "kind": portfolio_kind,
-                    "currency": "USD",
+                    "currency": currency,
                     "status": "active",
                 }),
             )?;
@@ -277,7 +587,7 @@ fn emit_system_config_records(
                             "portfolioRef": portfolio_id,
                             "kind": "desired",
                             "amount": max_notional,
-                            "currency": "USD",
+                            "currency": currency,
                         }),
                     )?;
                 }
@@ -456,6 +766,85 @@ fn emit_risk_config_records(
                     "unit": unit,
                 }),
             )?;
+        }
+    }
+
+    // Match runtime priority in risk_manager_factory.rs: enhanced overrides top-level limits.
+    let effective_max_conc = risk
+        .enhanced
+        .as_ref()
+        .and_then(|e| e.max_concurrent_positions)
+        .or(risk.max_concurrent_positions);
+    if let Some(max_conc) = effective_max_conc {
+        risk_domain.push_record(
+            DomainName::Risk,
+            "RiskLimit",
+            json!({
+                "limitId": format!("src:risk-limit:{short_sha}:max_concurrent_positions"),
+                "title": "Global max_concurrent_positions",
+                "policyRef": policy_id,
+                "scope": scope,
+                "measure": "max_concurrent_positions",
+                "threshold": max_conc as f64,
+                "unit": "positions",
+            }),
+        )?;
+    }
+    let effective_max_pending = risk
+        .enhanced
+        .as_ref()
+        .and_then(|e| e.max_pending_order_notional)
+        .or(risk.max_pending_order_notional);
+    if let Some(max_pending) = effective_max_pending
+        .and_then(|d| d.to_f64())
+        .filter(|v| v.is_finite())
+    {
+        risk_domain.push_record(
+            DomainName::Risk,
+            "RiskLimit",
+            json!({
+                "limitId": format!("src:risk-limit:{short_sha}:max_pending_order_notional"),
+                "title": "Global max_pending_order_notional",
+                "policyRef": policy_id,
+                "scope": scope,
+                "measure": "max_pending_order_notional",
+                "threshold": max_pending,
+                "unit": "USD",
+            }),
+        )?;
+    }
+    if let Some(ref enhanced) = risk.enhanced {
+        if enhanced.circuit_breaker_enabled {
+            if let Some(cb_loss) = enhanced.cb_daily_loss_threshold.to_f64().filter(|v| v.is_finite() && *v > 0.0) {
+                risk_domain.push_record(
+                    DomainName::Risk,
+                    "RiskLimit",
+                    json!({
+                        "limitId": format!("src:risk-limit:{short_sha}:cb_daily_loss_threshold"),
+                        "title": "Circuit breaker daily loss threshold",
+                        "policyRef": policy_id,
+                        "scope": scope,
+                        "measure": "cb_daily_loss_threshold",
+                        "threshold": cb_loss,
+                        "unit": "USD",
+                    }),
+                )?;
+            }
+            if enhanced.cb_drawdown_threshold.is_finite() && enhanced.cb_drawdown_threshold > 0.0 {
+                risk_domain.push_record(
+                    DomainName::Risk,
+                    "RiskLimit",
+                    json!({
+                        "limitId": format!("src:risk-limit:{short_sha}:cb_drawdown_threshold"),
+                        "title": "Circuit breaker drawdown threshold",
+                        "policyRef": policy_id,
+                        "scope": scope,
+                        "measure": "cb_drawdown_threshold",
+                        "threshold": enhanced.cb_drawdown_threshold,
+                        "unit": "pct",
+                    }),
+                )?;
+            }
         }
     }
 
