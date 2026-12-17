@@ -97,6 +97,57 @@ def _acquire_state_lock(state_dir: Path):
     return fp
 
 
+def _account_exit_order_fill_on_pos(
+    pos: OpenPosition,
+    order_id: str,
+    exec_qty: float,
+    avg_px: float,
+    *,
+    is_taker: bool,
+    qty_step: float,
+) -> float:
+    """Idempotently account cumulative order fills using exact delta(cumExecQty * cumAvgPrice)."""
+    if not order_id:
+        return 0.0
+    prev_q = pos.exit_order_accounted_qty.get(order_id, 0.0)
+    prev_notional = pos.exit_order_accounted_notional_usd.get(order_id, 0.0)
+    if order_id not in pos.exit_order_accounted_qty:
+        pos.exit_order_accounted_qty[order_id] = prev_q
+    if order_id not in pos.exit_order_accounted_notional_usd:
+        pos.exit_order_accounted_notional_usd[order_id] = prev_notional
+    if not (math.isfinite(exec_qty) and exec_qty > prev_q and math.isfinite(avg_px) and avg_px > 0.0):
+        return 0.0
+    delta_q = exec_qty - prev_q
+    available_to_account = pos.qty + pos.unattributed_closed_qty
+    applied_q = min(delta_q, available_to_account) if available_to_account > 0.0 else 0.0
+    if applied_q <= 0.0:
+        return 0.0
+    target_cum_notional = exec_qty * avg_px
+    raw_delta_notional = max(0.0, target_cum_notional - prev_notional)
+    exit_notional = (
+        raw_delta_notional
+        if applied_q >= delta_q - 1e-12
+        else raw_delta_notional * (applied_q / delta_q)
+    )
+    fee_rate = 0.00055 if is_taker else 0.0002
+    entry_cost = applied_q * pos.entry_price
+    fee = entry_cost * 0.0002 + exit_notional * fee_rate
+    pos.cum_closed_qty += applied_q
+    pos.cum_entry_cost_closed_usd += entry_cost
+    pos.cum_exit_notional_usd += exit_notional
+    pos.cum_exit_fee_usd += fee
+    # Conservation invariant: pos.qty + pos.unattributed_closed_qty + pos.cum_closed_qty == Q_opened.
+    absorbed = min(applied_q, pos.unattributed_closed_qty)
+    rem_unattr = pos.unattributed_closed_qty - absorbed
+    pos.unattributed_closed_qty = 0.0 if rem_unattr <= qty_step * 0.25 else rem_unattr
+    net_qty_dec = applied_q - absorbed
+    rem = pos.qty - net_qty_dec
+    pos.qty = 0.0 if rem <= qty_step * 0.25 else rem
+    pos.exit_order_accounted_qty[order_id] = prev_q + applied_q
+    pos.exit_order_accounted_notional_usd[order_id] = prev_notional + exit_notional
+    return applied_q
+
+
 def _load_or_init_state(state_dir: Path, profile: StrategyProfile, mode: ExecutionMode) -> RuntimeState:
     state_path = state_dir / "state.json"
     if state_path.exists() or state_path.is_symlink():
@@ -255,6 +306,7 @@ class DeepWickRunner:
         self._last_backfill_attempt_ms: int = 0
         self._backfill_task: Optional[asyncio.Task[Any]] = None
         self._reconcile_healthy: bool = False
+        self._unsettled_short_symbols: Set[str] = set()
 
     def _is_reconcile_fresh(self, now_ms: int) -> bool:
         """Fail closed on new entries whenever account risk reconciliation failed or went stale."""
@@ -302,6 +354,20 @@ class DeepWickRunner:
         return await asyncio.shield(fut)
 
     def warmup_sync(self) -> Dict[str, Any]:
+        # In LIVE_SMALL mode, authenticate account & cancel any crash-leftover entry orders FIRST
+        # (before public REST instrument/ticker/kline warmup) so a public REST outage during restart
+        # never leaves stale unmanaged entry orders resting on Bybit!
+        acct_id = ""
+        eq = 0.0
+        avail = 0.0
+        cancelled_stale_entries = 0
+        if self.mode == ExecutionMode.LIVE_SMALL:
+            assert self.private_client is not None
+            acct_id, eq, avail = self.private_client.verify_account_and_envelope(allow_nav_above_cap=False)
+            cancelled_stale_entries = self.private_client.cancel_all_open_orders(entry_only=True)
+            self.state.armed_entries.clear()
+            atomic_write_json(self.state_dir / "state.json", self.state.to_dict(), mode=0o600)
+
         all_syms = (self.spec.market_ref_symbol,) + self.spec.universe
         self.instruments = self.public_client.fetch_instruments_info(all_syms)
         if self.spec.market_ref_symbol not in self.instruments:
@@ -336,14 +402,9 @@ class DeepWickRunner:
         self._cb_active, self._cb_reason, self._cb_metrics = cb_active, cb_reason, cb_metrics
 
         if self.mode == ExecutionMode.LIVE_SMALL:
-            assert self.private_client is not None
-            acct_id, eq, avail = self.private_client.verify_account_and_envelope(allow_nav_above_cap=False)
             self.engine.check_day_rollover_and_equity_halts(
                 eq, avail, now_ms, daily_halt_usd_cap=self._eff_daily_halt_usd()
             )
-            # On startup, clear any stray entry orders left over from a prior crash.
-            cancelled = self.private_client.cancel_all_open_orders(entry_only=True)
-            self.state.armed_entries.clear()
             append_jsonl(
                 self.ledger_path,
                 {
@@ -351,7 +412,7 @@ class DeepWickRunner:
                     "timestamp_utc": utc_iso_str(now_ms),
                     "account_id": acct_id,
                     "equity_usd": round(eq, 4),
-                    "cancelled_stale_entries": cancelled,
+                    "cancelled_stale_entries": cancelled_stale_entries,
                     "eligible_alts": eligible_alts,
                     "cb_active": cb_active,
                     "cb_reason": cb_reason,
@@ -469,48 +530,9 @@ class DeepWickRunner:
         is_taker: bool,
         qty_step: float,
     ) -> float:
-        if not order_id:
-            return 0.0
-        prev_q = pos.exit_order_accounted_qty.get(order_id, 0.0)
-        prev_notional = pos.exit_order_accounted_notional_usd.get(order_id, 0.0)
-        if order_id not in pos.exit_order_accounted_qty:
-            pos.exit_order_accounted_qty[order_id] = prev_q
-        if order_id not in pos.exit_order_accounted_notional_usd:
-            pos.exit_order_accounted_notional_usd[order_id] = prev_notional
-        if not (math.isfinite(exec_qty) and exec_qty > prev_q and math.isfinite(avg_px) and avg_px > 0.0):
-            return 0.0
-        delta_q = exec_qty - prev_q
-        available_to_account = pos.qty + pos.unattributed_closed_qty
-        applied_q = min(delta_q, available_to_account) if available_to_account > 0.0 else 0.0
-        if applied_q <= 0.0:
-            return 0.0
-        # fetch_order_status returns cumulative (cumExecQty, cumAvgPrice): compute incremental notional
-        # strictly as delta(cumExecQty * cumAvgPrice) so partial fills at shifting avg prices stay exact!
-        target_cum_notional = exec_qty * avg_px
-        raw_delta_notional = max(0.0, target_cum_notional - prev_notional)
-        exit_notional = (
-            raw_delta_notional
-            if applied_q >= delta_q - 1e-12
-            else raw_delta_notional * (applied_q / delta_q)
+        return _account_exit_order_fill_on_pos(
+            pos, order_id, exec_qty, avg_px, is_taker=is_taker, qty_step=qty_step
         )
-        fee_rate = 0.00055 if is_taker else 0.0002
-        entry_cost = applied_q * pos.entry_price
-        fee = entry_cost * 0.0002 + exit_notional * fee_rate
-        pos.cum_closed_qty += applied_q
-        pos.cum_entry_cost_closed_usd += entry_cost
-        pos.cum_exit_notional_usd += exit_notional
-        pos.cum_exit_fee_usd += fee
-        # Conservation invariant: pos.qty + pos.unattributed_closed_qty + pos.cum_closed_qty == Q_opened.
-        # Absorb any previously observed unattributed exchange shrink FIRST before reducing live pos.qty!
-        absorbed = min(applied_q, pos.unattributed_closed_qty)
-        rem_unattr = pos.unattributed_closed_qty - absorbed
-        pos.unattributed_closed_qty = 0.0 if rem_unattr <= qty_step * 0.25 else rem_unattr
-        net_qty_dec = applied_q - absorbed
-        rem = pos.qty - net_qty_dec
-        pos.qty = 0.0 if rem <= qty_step * 0.25 else rem
-        pos.exit_order_accounted_qty[order_id] = prev_q + applied_q
-        pos.exit_order_accounted_notional_usd[order_id] = prev_notional + exit_notional
-        return applied_q
 
     def _poll_pending_ioc_exit_fills(self, pos: OpenPosition, sym: str, qty_step: float) -> float:
         assert self.private_client is not None
@@ -945,12 +967,17 @@ class DeepWickRunner:
         self._reconcile_closed_positions(ex_positions, ex_tp_by_sym, now_ms)
 
         # 5. Reconcile open positions on exchange (protect every long, flatten unexpected shorts).
+        # Track ANY unexpected short position immediately so new entries stay blocked until confirmed flat!
+        short_syms = {s for s, (sq, _, _) in ex_positions.items() if sq < 0.0}
+        self._unsettled_short_symbols = set(short_syms)
+        short_flatten_attempted = False
         for sym, (signed_qty, avg_entry, mark_px) in ex_positions.items():
             inst, bid1, ask1 = self._resolve_exit_meta(sym, now_ms)
             if inst is None:
                 continue
             if signed_qty < 0.0:
                 if bid1 > 0.0 and ask1 > 0.0:
+                    short_flatten_attempted = True
                     self._submit_chunked_ioc_exit(
                         sym=sym,
                         side="Buy",
@@ -1111,6 +1138,12 @@ class DeepWickRunner:
                     },
                 )
 
+        if short_flatten_attempted:
+            post_short_positions = self.private_client.fetch_open_positions()
+            self._unsettled_short_symbols = {
+                s for s, (sq, _, _) in post_short_positions.items() if sq < 0.0
+            }
+
         self.state.last_reconcile_ms = now_ms
         self._reconcile_healthy = True
         _persist_all(self.state_dir, self.engine, self.spec, now_ms, cb_active, cb_reason, cb_metrics)
@@ -1205,6 +1238,8 @@ class DeepWickRunner:
                 return
             if not self._is_reconcile_fresh(now_ms):
                 return
+            if self._unsettled_short_symbols:
+                return
             env_block, _ = self._envelope_expiry_state(now_ms)
             if env_block:
                 return
@@ -1213,7 +1248,7 @@ class DeepWickRunner:
                 now_ms,
                 max_concurrent_cap=self._eff_max_concurrent(),
                 max_order_usd_cap=self._eff_max_order_usd(),
-                in_flight_symbols=frozenset(self._in_flight),
+                in_flight_symbols=frozenset(self._in_flight | self._unsettled_short_symbols),
             )
             if intent is None:
                 return
@@ -1613,27 +1648,31 @@ def run_flatten(
     state_dir: Path,
     confirm_live_small: bool,
     reason: str = "operator_requested_flatten",
+    public_client: Optional[BybitV5PublicClient] = None,
+    private_client: Optional[BybitV5PrivateClient] = None,
+    sleep_sec: float = 1.0,
 ) -> Dict[str, Any]:
     if not confirm_live_small:
         raise EnvelopeError("flatten requires --confirm-live-small")
     spec = spec_for_profile(profile)
     env = load_envelope(envelope_path)
-    priv = BybitV5PrivateClient(
+    priv = private_client or BybitV5PrivateClient(
         envelope=env,
         profile=profile,
         spec=spec,
         confirm_live_small=True,
     )
     acct_id, eq, _avail = priv.verify_account_and_envelope(allow_nav_above_cap=True)
-    pub = BybitV5PublicClient()
+    pub = public_client or BybitV5PublicClient()
 
     lock_fp = _acquire_state_lock(state_dir)
     try:
         st = _load_or_init_state(state_dir, profile, ExecutionMode.LIVE_SMALL)
-        now_ms = _now_ms()
         cancelled_total = priv.cancel_all_open_orders(entry_only=False)
         st.armed_entries.clear()
         submitted = 0
+        last_insts: Dict[str, InstrumentMeta] = {}
+        last_tickers: Dict[str, Tuple[float, float, float]] = {}
         for _attempt in range(3):
             ex_pos = priv.fetch_open_positions()
             if not ex_pos:
@@ -1641,15 +1680,22 @@ def run_flatten(
             syms = list(ex_pos.keys())
             insts = pub.fetch_instruments_info(syms)
             tickers = pub.fetch_tickers(syms)
+            last_insts.update(insts)
+            last_tickers.update(tickers)
             for sym, (signed_qty, _avg_px, _mark_px) in ex_pos.items():
                 inst = insts.get(sym)
                 tk = tickers.get(sym)
                 if inst is None or tk is None:
                     continue
                 side = "Sell" if signed_qty > 0 else "Buy"
+                tracked_pos = st.open_positions.get(sym) if signed_qty > 0 else None
+                if tracked_pos is not None:
+                    tracked_pos.pending_exit_reason = tracked_pos.pending_exit_reason or reason
                 slip = min(spec.max_slippage_bps, env.max_slippage_bps) * 1e-4
                 cap_ref_px = max(tk[0], tk[1]) * (1.0 + slip) + inst.tick_size
-                chunks = slice_qty_for_order_cap(abs(signed_qty), cap_ref_px, inst, min(spec.max_order_usd_cap, env.max_order_usd))
+                chunks = slice_qty_for_order_cap(
+                    abs(signed_qty), cap_ref_px, inst, min(spec.max_order_usd_cap, env.max_order_usd)
+                )
                 for idx, ch_qty in enumerate(chunks):
                     oid, st_str, ex_q, ex_px = priv.place_ioc_reduce_only(
                         symbol=sym,
@@ -1662,6 +1708,12 @@ def run_flatten(
                         nav_usd=eq,
                     )
                     submitted += 1
+                    if tracked_pos is not None:
+                        tracked_pos.last_exit_order_id = oid
+                        _account_exit_order_fill_on_pos(
+                            tracked_pos, oid, ex_q, ex_px, is_taker=True, qty_step=inst.qty_step
+                        )
+                        atomic_write_json(state_dir / "state.json", st.to_dict(), mode=0o600)
                     append_jsonl(
                         state_dir / "ledger.jsonl",
                         {
@@ -1676,14 +1728,82 @@ def run_flatten(
                             "reason": reason,
                         },
                     )
-            time.sleep(1.0)
+            if sleep_sec > 0.0:
+                time.sleep(sleep_sec)
 
         rem_orders = priv.fetch_open_orders()
         rem_pos = priv.fetch_open_positions()
         eq_after, avail_after = priv.fetch_wallet_equity()
+
+        # Reconcile every confirmed-closed tracked position BEFORE removing from st.open_positions!
+        now_close_ms = _now_ms()
+        for sym in list(st.open_positions.keys()):
+            if sym in rem_pos and abs(rem_pos[sym][0]) > 0.0:
+                rem_signed = rem_pos[sym][0]
+                if rem_signed > 0.0 and rem_signed < st.open_positions[sym].qty:
+                    st.open_positions[sym].unattributed_closed_qty += st.open_positions[sym].qty - rem_signed
+                    st.open_positions[sym].qty = rem_signed
+                continue
+            pos = st.open_positions[sym]
+            inst = last_insts.get(sym)
+            qty_step = inst.qty_step if inst is not None else 1e-8
+            for oid in list(pos.exit_order_accounted_qty.keys()):
+                if (pos.qty + pos.unattributed_closed_qty) <= 0.0:
+                    break
+                _st_s, eq_ord, ap_ord = priv.fetch_order_status(sym, oid)
+                _account_exit_order_fill_on_pos(
+                    pos, oid, eq_ord, ap_ord, is_taker=True, qty_step=qty_step
+                )
+            residual_qty = pos.qty + pos.unattributed_closed_qty
+            fallback_px = pos.entry_price
+            if sym in last_tickers and last_tickers[sym][2] > 0.0:
+                fallback_px = last_tickers[sym][2]
+            if residual_qty > 0.0:
+                if pos.last_exit_order_id:
+                    _st_s, eq_ord, ap_ord = priv.fetch_order_status(sym, pos.last_exit_order_id)
+                    if eq_ord > 0.0 and ap_ord > 0.0:
+                        fallback_px = ap_ord
+                entry_cost = residual_qty * pos.entry_price
+                exit_notional = residual_qty * fallback_px
+                fee = entry_cost * 0.0002 + exit_notional * 0.00055
+                pos.cum_closed_qty += residual_qty
+                pos.cum_entry_cost_closed_usd += entry_cost
+                pos.cum_exit_notional_usd += exit_notional
+                pos.cum_exit_fee_usd += fee
+                pos.qty = 0.0
+                pos.unattributed_closed_qty = 0.0
+            total_closed_qty = pos.cum_closed_qty
+            total_entry_cost = pos.cum_entry_cost_closed_usd
+            total_exit_notional = pos.cum_exit_notional_usd
+            total_fee = pos.cum_exit_fee_usd
+            eff_exit_px = total_exit_notional / total_closed_qty if total_closed_qty > 0.0 else fallback_px
+            est_net = (total_exit_notional - total_entry_cost) - total_fee
+            total_vol = total_entry_cost + total_exit_notional
+            st.total_trades += 1
+            if est_net > 0.0:
+                st.win_trades += 1
+            st.cumulative_volume_usd += total_vol
+            st.cumulative_realized_pnl_usd += est_net
+            st.symbol_cooldown_until_ms[sym] = now_close_ms + spec.symbol_cooldown_seconds * 1000
+            st.open_positions.pop(sym, None)
+            append_jsonl(
+                state_dir / "ledger.jsonl",
+                {
+                    "event": "position_closed",
+                    "timestamp_utc": utc_iso_str(now_close_ms),
+                    "symbol": sym,
+                    "reason": pos.pending_exit_reason or reason,
+                    "qty": total_closed_qty,
+                    "entry_price": pos.entry_price,
+                    "exit_price": round(eff_exit_px, 8),
+                    "volume_usd": round(total_vol, 4),
+                    "est_net_usd": round(est_net, 4),
+                    "hold_sec": max(0, (now_close_ms - pos.opened_at_ms) // 1000),
+                },
+            )
+
         st.equity_usd = eq_after
         st.available_balance_usd = avail_after
-        st.open_positions.clear()
         st.emergency_paused = True
         st.emergency_pause_reason = reason
         st.day_new_entry_halted = True

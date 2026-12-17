@@ -26,7 +26,7 @@ from python.deep_wick_live.envelope import (
     sign_envelope,
     verify_envelope,
 )
-from python.deep_wick_live.runner import DeepWickRunner, _acquire_state_lock
+from python.deep_wick_live.runner import DeepWickRunner, _acquire_state_lock, run_flatten
 from python.deep_wick_live.spec import (
     CANONICAL_UNIVERSE_36,
     MARKET_REF_SYMBOL,
@@ -1539,6 +1539,119 @@ class TestReconciliationAndExecution(unittest.TestCase):
                     private_client=priv,  # type: ignore[arg-type]
                     envelope=env,
                 )
+
+    def test_unsettled_short_blocks_new_entries_until_exchange_confirms_flat(self):
+        with tempfile.TemporaryDirectory() as td:
+            runner, priv, _ = self._make_live_runner(td)
+            assert runner.engine is not None
+            t0 = int(datetime.datetime.now(tz=datetime.timezone.utc).timestamp() * 1000)
+            runner.state.ws_last_msg_ms = t0
+            runner.engine.update_ticker("ADAUSDT", 9.99, 10.01, 10.0, t0)
+            runner.engine.update_ticker("SOLUSDT", 9.87, 9.88, 9.875, t0)
+            # Unexpected short on ADA whose Buy IOC fills 0 (short remains open on exchange!)
+            priv.positions["ADAUSDT"] = (-4.0, 10.0, 10.0)
+            priv.place_ioc_reduce_only = lambda **kw: ("ioc-zero", "Cancelled", 0.0, 0.0)  # type: ignore[method-assign]
+            runner._reconcile_live_sync(t0)
+            self.assertIn("ADAUSDT", runner._unsettled_short_symbols)
+            # New SOL entry MUST be blocked while unexpected short remains unsettled!
+            asyncio.run(runner._maybe_arm_entry("SOLUSDT", t0))
+            self.assertEqual(len(priv.placed_post_only), 0)
+
+            # Once exchange confirms short is flat, entries may resume cleanly!
+            priv.positions.pop("ADAUSDT")
+            runner._reconcile_live_sync(t0 + 2_000)
+            self.assertEqual(len(runner._unsettled_short_symbols), 0)
+            asyncio.run(runner._maybe_arm_entry("SOLUSDT", t0 + 2_000))
+            self.assertEqual(len(priv.placed_post_only), 1)
+
+    def test_operator_flatten_reconciles_tracked_position_volume_and_pnl(self):
+        with tempfile.TemporaryDirectory() as td:
+            runner, priv, _ = self._make_live_runner(td)
+            assert runner.engine is not None and runner.envelope is not None
+            t0 = int(datetime.datetime.now(tz=datetime.timezone.utc).timestamp() * 1000)
+            runner.state.ws_last_msg_ms = t0
+            runner.engine.update_ticker("SOLUSDT", 10.0, 10.0, 10.0, t0)
+            priv.positions["SOLUSDT"] = (4.0, 10.0, 10.0)
+            runner._reconcile_live_sync(t0)
+
+            env_path = Path(td) / "envelope.json"
+            save_envelope(runner.envelope, env_path)
+            orig_ioc = priv.place_ioc_reduce_only
+
+            def closing_ioc(**kwargs):
+                res = orig_ioc(**kwargs)
+                priv.positions.pop(kwargs["symbol"], None)
+                return res
+
+            priv.place_ioc_reduce_only = closing_ioc  # type: ignore[method-assign]
+            runner.public_client._tickers["SOLUSDT"] = (10.0, 10.0, 10.0)  # type: ignore[attr-defined]
+
+            summary = run_flatten(
+                profile=StrategyProfile.DEEP_WICK_180_MICRO,
+                envelope_path=env_path,
+                state_dir=Path(td),
+                confirm_live_small=True,
+                reason="unit_test_flatten",
+                public_client=runner.public_client,
+                private_client=priv,  # type: ignore[arg-type]
+                sleep_sec=0.0,
+            )
+            self.assertEqual(summary["remaining_open_positions"], 0)
+            persisted = json.loads((Path(td) / "state.json").read_text(encoding="utf-8"))
+            self.assertEqual(persisted["open_positions"], {})
+            self.assertEqual(persisted["total_trades"], 1)
+            # 4@10 entry + 4@10 exit -> vol = 80.0, fee = 40*0.0002 + 40*0.00055 = 0.03 -> net = -0.03!
+            self.assertAlmostEqual(persisted["cumulative_volume_usd"], 80.0, places=4)
+            self.assertAlmostEqual(persisted["cumulative_realized_pnl_usd"], -0.03, places=5)
+
+    def test_startup_warmup_cancels_crash_entry_orders_before_public_kline_fetch(self):
+        with tempfile.TemporaryDirectory() as td:
+            spec = spec_for_profile(StrategyProfile.DEEP_WICK_180_MICRO)
+            all_syms = (spec.market_ref_symbol,) + spec.universe
+            insts = _make_instruments(all_syms)
+            tickers = {
+                s: (99.95, 100.05, 100.0) if s == MARKET_REF_SYMBOL else (9.995, 10.005, 10.0)
+                for s in all_syms
+            }
+            pub = _FakePublicClient(insts, tickers)
+            pub.fetch_closed_1m_klines = lambda *a, **kw: (_ for _ in ()).throw(OSError("public kline outage"))  # type: ignore[method-assign]
+            priv = _FakePrivateClient(equity=96.5)
+            priv.open_orders.append(
+                {
+                    "orderId": "crash-ent-1",
+                    "symbol": "SOLUSDT",
+                    "side": "Buy",
+                    "qty": "4.0",
+                    "leavesQty": "4.0",
+                    "price": "9.82",
+                    "reduceOnly": False,
+                    "orderLinkId": f"{ENTRY_LINK_PREFIX}SOLUSDT-crash",
+                }
+            )
+            env = sign_envelope(
+                account_id="226708813",
+                profile=StrategyProfile.DEEP_WICK_180_MICRO,
+                max_nav_usd=200.0,
+                max_order_usd=55.0,
+                max_concurrent=3,
+                daily_new_entry_halt_usd=5.0,
+                max_slippage_bps=35.0,
+                valid_days=30,
+                hmac_secret=TEST_HMAC,
+            )
+            runner = DeepWickRunner(
+                profile=StrategyProfile.DEEP_WICK_180_MICRO,
+                mode=ExecutionMode.LIVE_SMALL,
+                state_dir=Path(td),
+                public_client=pub,
+                private_client=priv,  # type: ignore[arg-type]
+                envelope=env,
+            )
+            with self.assertRaises(OSError):
+                runner.warmup_sync()
+            # Crash-leftover entry order MUST already have been cancelled BEFORE public klines failed!
+            self.assertIn(True, priv.cancel_all_calls)
+            self.assertEqual(len(priv.open_orders), 0)
 
 
 class TestStdlibWebSocketClient(unittest.TestCase):
