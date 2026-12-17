@@ -24,7 +24,8 @@ pub use backfill::{
     InMemoryBackfillSink, PromotedBatchSummary, VerifiedBackfillBlock,
 };
 pub use profile::{
-    BlockTag, ChainFinalityPreset, ChainFinalityProfile, DEFAULT_BLOOM_RETRY_INTERVAL_MS,
+    BlockTag, ChainFinalityPreset, ChainFinalityProfile, CHAIN_ID_ARBITRUM_L2, CHAIN_ID_BASE_L2,
+    CHAIN_ID_BSC, CHAIN_ID_ETH_L1, CHAIN_ID_POLYGON_POS, DEFAULT_BLOOM_RETRY_INTERVAL_MS,
     DEFAULT_BLOOM_RETRY_MAX_ATTEMPTS, DEFAULT_STATE_LAG_BACKOFF_MS,
 };
 pub use reorg::{ReorgCheckOutcome, ReorgRingBuffer, TrackedBlockEntry};

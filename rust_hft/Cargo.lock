@@ -2877,6 +2877,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "hft-mev-searcher"
+version = "0.1.0"
+dependencies = [
+ "alloy-primitives",
+ "alloy-sol-types",
+ "clap",
+ "futures-util",
+ "hex",
+ "hft-clmm-book",
+ "hft-evm-chain-feed",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-tungstenite 0.26.2",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "hft-model-runtime"
 version = "0.1.0"
 dependencies = [

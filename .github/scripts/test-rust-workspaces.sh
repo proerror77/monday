@@ -239,6 +239,15 @@ cargo tree --manifest-path "$manifest" -p hft-foundry-seam \
 if grep -E '^(hft-(live|engine|runtime|execution|execution-adapter-[a-z-]+) |alpha-(domain|engine|harness|store|onnx-evaluator) |burn(-[a-z-]+)? )' "$work/foundry-seam.tree"; then
   echo 'hft-foundry-seam must remain strictly external to hft-live, engine, execution adapters, and alpha-harness' >&2; exit 1
 fi
+# Read-only Shadow MEV searcher must stay strictly leaf-only with zero live hot-path, execution, or DB dependencies.
+if jq -e '.packages[] | select(.dependencies[]?.name == "hft-mev-searcher")' "$work/metadata.json" >/dev/null; then
+  echo 'hft-mev-searcher must remain strictly leaf-only with zero workspace dependents' >&2; exit 1
+fi
+cargo tree --manifest-path "$manifest" -p hft-mev-searcher \
+  --locked --edges normal --prefix none >"$work/mev-searcher.tree"
+if grep -E '^(alloy-(provider|consensus|contract|network|rpc-client) |hft-(live|engine|runtime|execution|foundry-seam|execution-adapter-[a-z-]+) |clickhouse |redis |duckdb |libduckdb-sys |sqlx-|prometheus |parquet |arrow-[a-z0-9-]+ )' "$work/mev-searcher.tree"; then
+  echo 'hft-mev-searcher imports forbidden live, execution, foundry-seam, alloy-provider, or DB crates' >&2; exit 1
+fi
 # Live edge acquisition must not compile the order-loop engine, execution adapters, or retired depth/research crates.
 if jq -e '.packages[] | select(.name == "hft-collector") | .dependencies[]? | select(.name == "hft-binance-depth" or .name == "hft-research-manifest" or .name == "hft-cex-research-input" or .name == "hft-data")' "$work/metadata.json" >/dev/null; then
   echo 'hft-collector must not declare direct dependencies on hft-binance-depth, hft-research-manifest, hft-cex-research-input, or hft-data' >&2; exit 1
