@@ -30,6 +30,7 @@ run_case() {
 
 printf '%s\n' package-lock.json >"$tmp_dir/root-node.txt"
 printf '%s\n' python/xs_multi_alpha/runner.py >"$tmp_dir/python-runtime.txt"
+printf '%s\n' deployment/aliyun/xs-multi-alpha-hostctl.sh >"$tmp_dir/xs-hostctl.txt"
 printf '%s\n' python/xs_multi_alpha/README.md >"$tmp_dir/python-readme.txt"
 printf '%s\n' .github/workflows/security.yml >"$tmp_dir/unknown-workflow.txt"
 printf '%s\n' .github/workflows/security-enabled.yml >"$tmp_dir/security-workflow.txt"
@@ -513,6 +514,7 @@ job_cases=(
   'root-node|pull_request|root-node.txt|ci/node-install'
   'python-runtime|pull_request|python-runtime.txt|ci/python-runtime,ploy/commit-hygiene'
   'python-runtime-push|push|python-runtime.txt|ci/python-runtime'
+  'xs-hostctl|pull_request|xs-hostctl.txt|ci/python-runtime,ploy/commit-hygiene,ploy/safety-scans'
   'python-readme|pull_request|python-readme.txt|'
   'security-workflow|pull_request|security-workflow.txt|ci/ci-contracts,ploy/workflow-lint,ploy/commit-hygiene'
   'security-workflow-push|push|security-workflow.txt|ci/ci-contracts,ploy/workflow-lint'
