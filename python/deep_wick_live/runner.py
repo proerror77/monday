@@ -9,6 +9,7 @@ import fcntl
 import json
 import math
 import os
+import secrets
 import signal
 import sys
 import time
@@ -62,6 +63,14 @@ RECONCILE_STALE_MS = 15_000           # Fail closed on new entries if account re
 
 def _now_ms() -> int:
     return int(time.time() * 1000)
+
+
+def _unique_link_id(prefix: str, tag: str = "") -> str:
+    """Generate a guaranteed-unique <=36-char Bybit V5 orderLinkId (never wraps on modulo)."""
+    clean_tag = "".join(ch for ch in tag if ch.isalnum())[:10]
+    nonce = secrets.token_hex(8)
+    base = f"{prefix}{clean_tag}-{nonce}" if clean_tag else f"{prefix}{nonce}"
+    return base[:36]
 
 
 def _acquire_state_lock(state_dir: Path):
@@ -468,7 +477,8 @@ class DeepWickRunner:
         if not (math.isfinite(exec_qty) and exec_qty > prev_q and math.isfinite(avg_px) and avg_px > 0.0):
             return 0.0
         delta_q = exec_qty - prev_q
-        applied_q = min(delta_q, pos.qty) if pos.qty > 0.0 else 0.0
+        available_to_account = pos.qty + pos.unattributed_closed_qty
+        applied_q = min(delta_q, available_to_account) if available_to_account > 0.0 else 0.0
         if applied_q <= 0.0:
             return 0.0
         # fetch_order_status returns cumulative (cumExecQty, cumAvgPrice): compute incremental notional
@@ -487,7 +497,13 @@ class DeepWickRunner:
         pos.cum_entry_cost_closed_usd += entry_cost
         pos.cum_exit_notional_usd += exit_notional
         pos.cum_exit_fee_usd += fee
-        rem = pos.qty - applied_q
+        # Conservation invariant: pos.qty + pos.unattributed_closed_qty + pos.cum_closed_qty == Q_opened.
+        # Absorb any previously observed unattributed exchange shrink FIRST before reducing live pos.qty!
+        absorbed = min(applied_q, pos.unattributed_closed_qty)
+        rem_unattr = pos.unattributed_closed_qty - absorbed
+        pos.unattributed_closed_qty = 0.0 if rem_unattr <= qty_step * 0.25 else rem_unattr
+        net_qty_dec = applied_q - absorbed
+        rem = pos.qty - net_qty_dec
         pos.qty = 0.0 if rem <= qty_step * 0.25 else rem
         pos.exit_order_accounted_qty[order_id] = prev_q + applied_q
         pos.exit_order_accounted_notional_usd[order_id] = prev_notional + exit_notional
@@ -497,7 +513,7 @@ class DeepWickRunner:
         assert self.private_client is not None
         applied_total = 0.0
         for oid in list(pos.exit_order_accounted_qty.keys()):
-            if pos.qty <= 0.0:
+            if (pos.qty + pos.unattributed_closed_qty) <= 0.0:
                 break
             _st_str, exec_q, avg_px = self.private_client.fetch_order_status(sym, oid)
             applied_total += self._account_exit_order_fill(
@@ -525,13 +541,14 @@ class DeepWickRunner:
                 is_taker_exit = pos.pending_exit_reason is not None
 
                 # First fold in any tracked IOC exit chunk fills that have not yet been accounted (idempotent).
-                if pos.qty > 0.0 and pos.exit_order_accounted_qty:
+                if (pos.qty + pos.unattributed_closed_qty) > 0.0 and pos.exit_order_accounted_qty:
                     self._poll_pending_ioc_exit_fills(pos, sym, qty_step)
 
-                # Fetch final order status BEFORE mutating residual pos.qty or removing open_positions[sym].
+                # Fetch final order status BEFORE mutating residual qty or removing open_positions[sym].
                 fallback_exit_px = pos.tp_price
                 tp_filled = False
-                if pos.qty > 0.0:
+                residual_qty = pos.qty + pos.unattributed_closed_qty
+                if residual_qty > 0.0:
                     if pos.last_exit_order_id and is_taker_exit:
                         _st_str, exec_q, avg_px = self.private_client.fetch_order_status(
                             sym, pos.last_exit_order_id
@@ -559,14 +576,15 @@ class DeepWickRunner:
                         if tq is not None and tq.last_px > 0:
                             fallback_exit_px = tq.last_px
                     exit_fee_rate = 0.00055 if is_taker_exit else 0.0002
-                    final_entry_cost = pos.qty * pos.entry_price
-                    final_exit_notional = pos.qty * fallback_exit_px
+                    final_entry_cost = residual_qty * pos.entry_price
+                    final_exit_notional = residual_qty * fallback_exit_px
                     final_fee = final_entry_cost * 0.0002 + final_exit_notional * exit_fee_rate
-                    pos.cum_closed_qty += pos.qty
+                    pos.cum_closed_qty += residual_qty
                     pos.cum_entry_cost_closed_usd += final_entry_cost
                     pos.cum_exit_notional_usd += final_exit_notional
                     pos.cum_exit_fee_usd += final_fee
                     pos.qty = 0.0
+                    pos.unattributed_closed_qty = 0.0
 
                 if pos.pending_exit_reason == "catastrophic_sl":
                     self.state.sl_hits += 1
@@ -665,7 +683,7 @@ class DeepWickRunner:
                 bid1=bid1,
                 ask1=ask1,
                 inst=inst,
-                order_link_id=f"{EXIT_LINK_PREFIX}{link_tag}-{idx}-{sym}-{now_ms % 10000}",
+                order_link_id=_unique_link_id(EXIT_LINK_PREFIX, f"{link_tag[:3]}{idx}{sym[:5]}"),
                 nav_usd=nav_usd,
             )
             results.append((oid, st_str, ex_q, ex_px))
@@ -771,15 +789,7 @@ class DeepWickRunner:
                     if signed_qty < tracked_pos.qty - inst.qty_step * 0.5:
                         self._poll_pending_ioc_exit_fills(tracked_pos, sym, inst.qty_step)
                         if signed_qty < tracked_pos.qty - inst.qty_step * 0.5:
-                            rem_delta = tracked_pos.qty - signed_qty
-                            part_px = mark_px if mark_px > 0.0 else tracked_pos.entry_price
-                            part_entry_cost = rem_delta * tracked_pos.entry_price
-                            part_exit_notional = rem_delta * part_px
-                            part_fee = part_entry_cost * 0.0002 + part_exit_notional * 0.00055
-                            tracked_pos.cum_closed_qty += rem_delta
-                            tracked_pos.cum_entry_cost_closed_usd += part_entry_cost
-                            tracked_pos.cum_exit_notional_usd += part_exit_notional
-                            tracked_pos.cum_exit_fee_usd += part_fee
+                            tracked_pos.unattributed_closed_qty += tracked_pos.qty - signed_qty
                             tracked_pos.qty = signed_qty
             self.state.last_reconcile_ms = now_ms
             self._reconcile_healthy = True
@@ -920,43 +930,46 @@ class DeepWickRunner:
                 pos = self._ensure_open_position_tracked(sym, signed_qty, avg_entry, mark_px, now_ms)
                 if pos is None:
                     continue
-            elif abs(signed_qty - pos.qty) > inst.qty_step * 0.5:
-                # If position shrank due to partial TP/IOC fill, fold any tracked IOC fills first.
-                # NEVER restore pos.qty upward from a stale ex_positions snapshot after newer
-                # order-status fills already decremented pos.qty!
-                if signed_qty < pos.qty:
-                    if pos.exit_order_accounted_qty:
-                        self._poll_pending_ioc_exit_fills(pos, sym, inst.qty_step)
-                    if signed_qty < pos.qty - inst.qty_step * 0.5:
+            else:
+                if pos.exit_order_accounted_qty and (pos.qty + pos.unattributed_closed_qty) > 0.0:
+                    self._poll_pending_ioc_exit_fills(pos, sym, inst.qty_step)
+                if abs(signed_qty - pos.qty) > inst.qty_step * 0.5:
+                    # When IOC orders are pending and order-status lags ex_positions, defer unconfirmed
+                    # shrinkage into unattributed_closed_qty so subsequent order-status catch-up never
+                    # double-deducts pos.qty and never strands real remaining exchange quantity!
+                    if signed_qty < pos.qty:
                         delta_closed = pos.qty - signed_qty
-                        is_taker_part = pos.pending_exit_reason is not None
-                        part_px = mark_px if mark_px > 0.0 else pos.tp_price
-                        check_oid = pos.last_exit_order_id if is_taker_part else pos.tp_order_id
-                        if check_oid:
-                            _st_s, eq_part, avg_part = self.private_client.fetch_order_status(sym, check_oid)
-                            if eq_part > 0.0 and avg_part > 0.0:
-                                part_px = avg_part
-                        part_entry_cost = delta_closed * pos.entry_price
-                        part_exit_notional = delta_closed * part_px
-                        part_fee_rate = 0.00055 if is_taker_part else 0.0002
-                        part_fee = part_entry_cost * 0.0002 + part_exit_notional * part_fee_rate
-                        pos.cum_closed_qty += delta_closed
-                        pos.cum_entry_cost_closed_usd += part_entry_cost
-                        pos.cum_exit_notional_usd += part_exit_notional
-                        pos.cum_exit_fee_usd += part_fee
-                        pos.qty = signed_qty
-                    elif pos.qty <= 0.0:
-                        continue
-                else:
-                    if not pos.exit_order_accounted_qty:
-                        pos.qty = signed_qty
-                pos.entry_price = entry_px
-                pos.tp_price = quantize_up(entry_px * (1.0 + self.spec.tp_bps * 1e-4), inst.tick_size)
-                pos.sl_price = entry_px * (1.0 - self.spec.catastrophic_sl_bps * 1e-4)
-                for tp_o in ex_tp_by_sym.get(sym, []):
-                    self.private_client.cancel_order(sym, str(tp_o["orderId"]))
-                ex_tp_by_sym[sym] = []
-                pos.tp_order_id = None
+                        if pos.pending_exit_reason is not None or pos.exit_order_accounted_qty:
+                            pos.unattributed_closed_qty += delta_closed
+                            pos.qty = signed_qty
+                        else:
+                            tp_attributed = False
+                            if pos.tp_order_id:
+                                _st_s, eq_part, avg_part = self.private_client.fetch_order_status(
+                                    sym, pos.tp_order_id
+                                )
+                                if eq_part > 0.0 and avg_part > 0.0:
+                                    part_entry_cost = delta_closed * pos.entry_price
+                                    part_exit_notional = delta_closed * avg_part
+                                    part_fee = part_entry_cost * 0.0002 + part_exit_notional * 0.0002
+                                    pos.cum_closed_qty += delta_closed
+                                    pos.cum_entry_cost_closed_usd += part_entry_cost
+                                    pos.cum_exit_notional_usd += part_exit_notional
+                                    pos.cum_exit_fee_usd += part_fee
+                                    tp_attributed = True
+                            if not tp_attributed:
+                                pos.unattributed_closed_qty += delta_closed
+                            pos.qty = signed_qty
+                    else:
+                        if not pos.exit_order_accounted_qty:
+                            pos.qty = signed_qty
+                    pos.entry_price = entry_px
+                    pos.tp_price = quantize_up(entry_px * (1.0 + self.spec.tp_bps * 1e-4), inst.tick_size)
+                    pos.sl_price = entry_px * (1.0 - self.spec.catastrophic_sl_bps * 1e-4)
+                    for tp_o in ex_tp_by_sym.get(sym, []):
+                        self.private_client.cancel_order(sym, str(tp_o["orderId"]))
+                    ex_tp_by_sym[sym] = []
+                    pos.tp_order_id = None
             if pos.qty <= 0.0:
                 continue
 
@@ -1037,7 +1050,7 @@ class DeepWickRunner:
                     qty=target_tp_qty,
                     price=eff_tp_px,
                     reduce_only=True,
-                    order_link_id=f"{TP_LINK_PREFIX}{sym}-{now_ms % 1000000}",
+                    order_link_id=_unique_link_id(TP_LINK_PREFIX, sym),
                     inst=inst,
                     nav_usd=eq,
                 )
@@ -1166,7 +1179,7 @@ class DeepWickRunner:
                 return
             self._in_flight.add(sym)
             try:
-                link_id = f"{ENTRY_LINK_PREFIX}{sym}-{now_ms % 1000000}"
+                link_id = _unique_link_id(ENTRY_LINK_PREFIX, sym)
                 if self.mode == ExecutionMode.LIVE_SMALL:
                     assert self.private_client is not None
                     inst = self.instruments[sym]
@@ -1578,7 +1591,7 @@ def run_flatten(
                         bid1=tk[0],
                         ask1=tk[1],
                         inst=inst,
-                        order_link_id=f"{EXIT_LINK_PREFIX}flt-{idx}-{sym}-{_now_ms() % 10000}",
+                        order_link_id=_unique_link_id(EXIT_LINK_PREFIX, f"flt{idx}{sym[:5]}"),
                         nav_usd=eq,
                     )
                     submitted += 1

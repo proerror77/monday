@@ -1371,6 +1371,80 @@ class TestReconciliationAndExecution(unittest.TestCase):
             self.assertEqual(len(priv.placed_post_only), 1)
             self.assertIn("SOLUSDT", runner.state.armed_entries)
 
+    def test_lagging_ioc_status_deduplicates_unattributed_shrink_and_exits_remaining(self):
+        with tempfile.TemporaryDirectory() as td:
+            runner, priv, _ = self._make_live_runner(td)
+            assert runner.engine is not None
+            t0 = int(datetime.datetime.now(tz=datetime.timezone.utc).timestamp() * 1000)
+            runner.state.ws_last_msg_ms = t0
+            runner.engine.update_ticker("SOLUSDT", 10.0, 10.01, 10.0, t0)
+            priv.positions["SOLUSDT"] = (4.0, 10.0, 10.0)
+            runner._reconcile_live_sync(t0)
+            pos = runner.state.open_positions["SOLUSDT"]
+
+            # Simulate IOC already submitted whose status initially returns Unknown/0 while exchange
+            # already shrank to 2.0 on tick 1, then on tick 2 exchange is at 1.0 and IOC catches up to 3.0!
+            pos.pending_exit_reason = "ttl_60m"
+            pos.last_exit_order_id = "ioc-orig-1"
+            pos.exit_order_accounted_qty["ioc-orig-1"] = 0.0
+            pos.exit_order_accounted_notional_usd["ioc-orig-1"] = 0.0
+            priv.order_statuses["ioc-orig-1"] = ("Unknown", 0.0, 0.0)
+            priv.positions["SOLUSDT"] = (2.0, 10.0, 10.0)
+
+            # On tick 1, make the retry IOC return Unknown/0 so we test pure unattributed shrink -> catchup.
+            def pending_ioc(**kwargs):
+                priv._seq += 1
+                oid = f"ioc-retry-{priv._seq}"
+                priv.placed_ioc.append({"orderId": oid, "qty": kwargs["qty"], "orderLinkId": kwargs["order_link_id"]})
+                priv.order_statuses[oid] = ("Unknown", 0.0, 0.0)
+                return oid, "Unknown", 0.0, 0.0
+
+            priv.place_ioc_reduce_only = pending_ioc  # type: ignore[method-assign]
+            runner._reconcile_live_sync(t0 + 2_000)
+            self.assertAlmostEqual(pos.qty, 2.0, places=6)
+            self.assertAlmostEqual(pos.unattributed_closed_qty, 2.0, places=6)
+            self.assertAlmostEqual(priv.placed_ioc[-1]["qty"], 2.0, places=6)
+
+            # Tick 2: exchange has 1.0 remaining and original IOC catches up to cumulative 3.0 @ 9.98!
+            # Deduplication MUST absorb unattributed=2.0 and leave pos.qty=1.0 (NOT 0.0!), actively exiting 1.0!
+            priv.positions["SOLUSDT"] = (1.0, 10.0, 9.98)
+            priv.order_statuses["ioc-orig-1"] = ("PartiallyFilled", 3.0, 9.98)
+            runner._reconcile_live_sync(t0 + 4_000)
+            self.assertAlmostEqual(pos.unattributed_closed_qty, 0.0, places=6)
+            self.assertAlmostEqual(pos.cum_closed_qty, 3.0, places=6)
+            self.assertAlmostEqual(pos.qty, 1.0, places=6)
+            self.assertAlmostEqual(priv.placed_ioc[-1]["qty"], 1.0, places=6)
+
+            # Tick 3: retry IOC fills final 1.0 @ 9.97 and exchange is flat -> exact total_closed_qty == 4.0!
+            last_retry_oid = priv.placed_ioc[-1]["orderId"]
+            priv.order_statuses[last_retry_oid] = ("Filled", 1.0, 9.97)
+            priv.positions.pop("SOLUSDT")
+            runner._reconcile_live_sync(t0 + 6_000)
+            self.assertEqual(runner.state.total_trades, 1)
+            # Exact exit notional = 3*9.98 + 1*9.97 = 39.91, total_vol = 40.0 + 39.91 = 79.91!
+            self.assertAlmostEqual(runner.state.cumulative_volume_usd, 79.91, places=4)
+
+    def test_ioc_order_link_ids_are_unique_across_10s_retry_boundary(self):
+        with tempfile.TemporaryDirectory() as td:
+            runner, priv, _ = self._make_live_runner(td)
+            inst = runner.instruments["SOLUSDT"]
+            t1 = 1_765_900_000_000
+            t2 = t1 + 10_000  # Exact 10-second modulo boundary that previously collided!
+            runner._submit_chunked_ioc_exit(
+                sym="SOLUSDT", side="Sell", qty=4.0, bid1=10.0, ask1=10.01,
+                inst=inst, link_tag="ttl", nav_usd=96.5, now_ms=t1,
+            )
+            runner._submit_chunked_ioc_exit(
+                sym="SOLUSDT", side="Sell", qty=4.0, bid1=10.0, ask1=10.01,
+                inst=inst, link_tag="ttl", nav_usd=96.5, now_ms=t2,
+            )
+            ids = [o["orderLinkId"] for o in priv.placed_ioc]
+            self.assertEqual(len(ids), 2)
+            self.assertNotEqual(ids[0], ids[1])
+            for lid in ids:
+                self.assertTrue(lid.startswith("dw-ex-"))
+                self.assertLessEqual(len(lid), 36)
+
 
 class TestStdlibWebSocketClient(unittest.TestCase):
     def test_rfc6455_accept_key_normative_vector(self):
