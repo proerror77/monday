@@ -3,11 +3,13 @@
 
 #![forbid(unsafe_code)]
 
+use chrono::{DateTime, Utc};
 use clap::Parser;
 use hft_evm_chain_feed::{ChainFinalityProfile, EvmBlockHeader, CHAIN_ID_BSC};
 use hft_mev_searcher::bsc_feed::{
     now_epoch_ms, spawn_binance_book_ticker, BscFeedClient, CexTopOfBook,
 };
+use hft_mev_searcher::bundle::{load_and_verify_shadow_bundle, VerifiedBundleMetadata};
 use hft_mev_searcher::config::{
     bsc_default_pools, PoolConfig, SearchParams, DEFAULT_BINANCE_WS_URL, DEFAULT_BSC_HTTP_URL,
     DEFAULT_BSC_WS_URL,
@@ -75,6 +77,23 @@ struct Cli {
     /// Optional bounded block count (useful for live smoke testing).
     #[arg(long)]
     max_blocks: Option<u64>,
+
+    /// Optional signed MondayV3 shadow bundle JSON (`monday.mev_shadow_bundle.v1`).
+    /// Must be paired with `--bundle-trusted-keys`; verified offline on startup and SIGHUP.
+    #[arg(long, env = "MEV_SEARCHER_BUNDLE")]
+    bundle: Option<PathBuf>,
+
+    /// Path to JSON map of trusted Ed25519 verifying keys (`{ key_id: hex_pubkey }`).
+    #[arg(long, env = "MEV_SEARCHER_TRUSTED_KEYS")]
+    bundle_trusted_keys: Option<PathBuf>,
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "CLI runtime boundary wall-clock for signed shadow bundle expiry verification"
+)]
+fn current_utc_now() -> DateTime<Utc> {
+    Utc::now()
 }
 
 const MAX_GAS_PRICE_AGE: Duration = Duration::from_secs(60);
@@ -85,6 +104,10 @@ struct SearchRunner {
     pools_by_id: HashMap<String, PoolConfig>,
     cex_book: Arc<RwLock<HashMap<String, CexTopOfBook>>>,
     params: SearchParams,
+    bundle_source: Option<(PathBuf, PathBuf)>,
+    active_bundle_expires_at: Option<DateTime<Utc>>,
+    bundle_reload_sequence: u64,
+    last_processed_block: u64,
     gas_price_wei: u128,
     gas_price_updated_at: Instant,
     blocks_seen: u64,
@@ -93,7 +116,71 @@ struct SearchRunner {
 }
 
 impl SearchRunner {
+    fn try_reload_signed_bundle(&mut self) -> Result<(), JournalError> {
+        let Some((bundle_path, keys_path)) = self.bundle_source.as_ref() else {
+            warn!("received SIGHUP reload signal but no --bundle is configured; ignoring");
+            return Ok(());
+        };
+        match load_and_verify_shadow_bundle(bundle_path, keys_path, CHAIN_ID_BSC, current_utc_now())
+        {
+            Ok(signed) => {
+                let next_seq = self.bundle_reload_sequence.saturating_add(1);
+                let next_params = signed.apply_to_search_params(&self.params);
+                let meta: VerifiedBundleMetadata =
+                    signed.to_verified_metadata(now_epoch_ms(), next_seq);
+                if let Err(err) = self.journal.record_bundle_activation(
+                    self.last_processed_block,
+                    meta.clone(),
+                    next_params.clone(),
+                ) {
+                    error!(
+                        error = %err,
+                        "fatal journal persistence error while recording SIGHUP bundle activation; aborting session fail-closed"
+                    );
+                    return Err(err);
+                }
+                let params_changed = next_params != self.params;
+                if params_changed {
+                    self.decay_tracker.mark_configuration_changed();
+                }
+                self.bundle_reload_sequence = next_seq;
+                self.active_bundle_expires_at = Some(signed.payload.expires_at_utc);
+                self.params = next_params;
+                info!(
+                    mandate_id = %meta.mandate_id,
+                    bundle_digest = %meta.bundle_digest,
+                    key_id = %meta.key_id,
+                    reload_sequence = meta.reload_sequence,
+                    effective_after_block = self.last_processed_block,
+                    principal_usd = self.params.principal_usd,
+                    min_net_bps = self.params.min_net_bps,
+                    "reloaded and verified signed MondayV3 shadow bundle on SIGHUP"
+                );
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                warn!(
+                    error = %msg,
+                    "SIGHUP bundle verification failed (fail-closed: keeping last verified parameters)"
+                );
+                self.journal.record_bundle_reload_error(msg);
+            }
+        }
+        Ok(())
+    }
     async fn process_block(&mut self, header: &EvmBlockHeader) -> Result<(), JournalError> {
+        if let Some(expires_at) = self.active_bundle_expires_at {
+            let now = current_utc_now();
+            if now >= expires_at {
+                let msg = format!(
+                    "active signed shadow bundle expired at {}; pausing block evaluation fail-closed until SIGHUP reload",
+                    expires_at.to_rfc3339()
+                );
+                warn!(block = header.number, %msg);
+                self.journal.record_bundle_reload_error(msg);
+                return Ok(());
+            }
+        }
         // Refresh live gas price across BOTH WebSocket and HTTP polling paths every 20 blocks
         // or whenever the cached gas quote has aged past MAX_GAS_PRICE_AGE.
         let gas_stale = self.gas_price_updated_at.elapsed() >= MAX_GAS_PRICE_AGE;
@@ -186,6 +273,7 @@ impl SearchRunner {
                 return Err(err);
             }
         };
+        self.last_processed_block = snapshot.block_number;
 
         if !final_eval.candidates.is_empty() || rollup.blocks_scanned % 20 == 1 {
             info!(
@@ -236,6 +324,20 @@ fn spawn_shutdown_signals(tx: watch::Sender<bool>) {
     });
 }
 
+fn spawn_reload_signals(tx: tokio::sync::mpsc::Sender<()>) {
+    #[cfg(unix)]
+    tokio::spawn(async move {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut sighup) = signal(SignalKind::hangup()) {
+            while sighup.recv().await.is_some() {
+                let _ = tx.try_send(());
+            }
+        }
+    });
+    #[cfg(not(unix))]
+    let _ = tx;
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
@@ -254,7 +356,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pools_by_id: HashMap<String, PoolConfig> =
         pools.iter().map(|p| (p.id.clone(), p.clone())).collect();
 
-    let params = SearchParams {
+    let mut params = SearchParams {
         chain_id: CHAIN_ID_BSC,
         principal_usd: cli.principal_usd,
         min_net_bps: cli.min_net_bps,
@@ -264,6 +366,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         verify_crossed_ticks: !cli.no_verify_crossed_ticks,
         ..SearchParams::default()
     };
+
+    let (bundle_source, initial_verified_bundle, initial_expires_at, initial_reload_seq) =
+        match (&cli.bundle, &cli.bundle_trusted_keys) {
+            (Some(bundle_path), Some(keys_path)) => {
+                let signed = load_and_verify_shadow_bundle(
+                    bundle_path,
+                    keys_path,
+                    CHAIN_ID_BSC,
+                    current_utc_now(),
+                )?;
+                params = signed.apply_to_search_params(&params);
+                let expires_at = signed.payload.expires_at_utc;
+                let meta = signed.to_verified_metadata(now_epoch_ms(), 1);
+                info!(
+                    mandate_id = %meta.mandate_id,
+                    program_id = %meta.program_id,
+                    bundle_digest = %meta.bundle_digest,
+                    config_digest = %meta.config_digest,
+                    key_id = %meta.key_id,
+                    principal_usd = params.principal_usd,
+                    min_net_bps = params.min_net_bps,
+                    "verified signed MondayV3 shadow bundle at startup"
+                );
+                (
+                    Some((bundle_path.clone(), keys_path.clone())),
+                    Some(meta),
+                    Some(expires_at),
+                    1_u64,
+                )
+            }
+            (None, None) => (None, None, None, 0_u64),
+            _ => {
+                return Err(
+                    "both --bundle and --bundle-trusted-keys must be provided together".into(),
+                );
+            }
+        };
 
     let feed = BscFeedClient::new(
         cli.http_url.clone(),
@@ -276,13 +415,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let started_at_ms = now_epoch_ms();
     let session_id = format!("bsc-mev-{started_at_ms}");
-    let journal = SearchJournal::open(
+    let mut journal = SearchJournal::open(
         &cli.out,
         session_id.clone(),
         started_at_ms,
         pools.len(),
         params.clone(),
     )?;
+    if let Some(meta) = initial_verified_bundle {
+        journal.record_bundle_activation(0, meta, params.clone())?;
+    }
 
     info!(
         session_id = %session_id,
@@ -309,6 +451,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         shutdown_rx,
     );
     spawn_shutdown_signals(shutdown_tx.clone());
+    let (reload_tx, mut reload_rx) = tokio::sync::mpsc::channel::<()>(4);
+    spawn_reload_signals(reload_tx);
 
     // Brief warm-up so Binance WS delivers initial bookTicker frames before block 1.
     tokio::time::sleep(Duration::from_millis(600)).await;
@@ -319,6 +463,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         pools_by_id,
         cex_book,
         params,
+        bundle_source,
+        active_bundle_expires_at: initial_expires_at,
+        bundle_reload_sequence: initial_reload_seq,
+        last_processed_block: 0,
         gas_price_wei,
         gas_price_updated_at: Instant::now(),
         blocks_seen: 0,
@@ -334,6 +482,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut shutdown_watch = shutdown_tx.subscribe();
 
     'outer: loop {
+        while reload_rx.try_recv().is_ok() {
+            if let Err(err) = runner.try_reload_signed_bundle() {
+                let _ = shutdown_tx.send(true);
+                return Err(err.into());
+            }
+        }
         if *shutdown_watch.borrow() {
             break;
         }
@@ -356,6 +510,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             if *shutdown_watch.borrow() {
                                 ws_handle.abort();
                                 break 'outer;
+                            }
+                        }
+                        Some(()) = reload_rx.recv() => {
+                            if let Err(err) = runner.try_reload_signed_bundle() {
+                                ws_handle.abort();
+                                let _ = shutdown_tx.send(true);
+                                return Err(err.into());
                             }
                         }
                         recv_res = tokio::time::timeout(ws_head_idle_timeout, rx.recv()) => {

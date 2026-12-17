@@ -8,6 +8,9 @@ use hft_foundry_seam::bundle_sign::{
     generate_keypair, seal_runtime_bundle, sign_deployment_envelope_file,
     verify_deployment_envelope_file, VerifyEnvelopeRequest,
 };
+use hft_foundry_seam::mev_bundle::{
+    compile_v3_mev_shadow_bundle, verify_v3_mev_shadow_bundle, CompileV3MevBundleRequest,
+};
 use hft_foundry_seam::SeamError;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -74,6 +77,44 @@ enum Commands {
         risk_policy_hash: Option<String>,
         #[arg(long)]
         bundle: Option<PathBuf>,
+        #[arg(long)]
+        now: Option<DateTime<Utc>>,
+    },
+    /// Compile and offline-sign a MondayV3 CompileMandateToRustBundle JSON into a monday.mev_shadow_bundle.v1 artifact.
+    CompileV3MevBundle {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        signing_key: PathBuf,
+        #[arg(long)]
+        key_id: String,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long, default_value_t = 56)]
+        chain_id: u64,
+        #[arg(long, default_value_t = 2_592_000)]
+        ttl_seconds: i64,
+        #[arg(long)]
+        principal_usd: Option<f64>,
+        #[arg(long)]
+        min_net_bps: Option<f64>,
+        #[arg(long)]
+        cex_fee_bps: Option<f64>,
+        #[arg(long)]
+        cex_slippage_bps: Option<f64>,
+        #[arg(long)]
+        max_cex_age_ms: Option<u64>,
+        #[arg(long, default_value_t = false)]
+        no_verify_crossed_ticks: bool,
+        #[arg(long)]
+        now: Option<DateTime<Utc>>,
+    },
+    /// Verify a signed monday.mev_shadow_bundle.v1 JSON file offline against trusted Ed25519 keys.
+    VerifyV3MevBundle {
+        #[arg(long)]
+        bundle: PathBuf,
+        #[arg(long)]
+        trusted_keys: PathBuf,
         #[arg(long)]
         now: Option<DateTime<Utc>>,
     },
@@ -148,6 +189,47 @@ fn run(cli: Cli) -> Result<serde_json::Value, SeamError> {
                 now: resolve_now(now),
             };
             let out = verify_deployment_envelope_file(&req)?;
+            Ok(serde_json::to_value(out)?)
+        }
+        Commands::CompileV3MevBundle {
+            input,
+            signing_key,
+            key_id,
+            output,
+            chain_id,
+            ttl_seconds,
+            principal_usd,
+            min_net_bps,
+            cex_fee_bps,
+            cex_slippage_bps,
+            max_cex_age_ms,
+            no_verify_crossed_ticks,
+            now,
+        } => {
+            let req = CompileV3MevBundleRequest {
+                input_path: input,
+                signing_key_path: signing_key,
+                key_id,
+                output_path: output,
+                chain_id,
+                ttl_seconds,
+                principal_usd,
+                min_net_bps,
+                cex_fee_bps,
+                cex_slippage_bps,
+                max_cex_age_ms,
+                verify_crossed_ticks: !no_verify_crossed_ticks,
+                now: resolve_now(now),
+            };
+            let out = compile_v3_mev_shadow_bundle(&req)?;
+            Ok(serde_json::to_value(out)?)
+        }
+        Commands::VerifyV3MevBundle {
+            bundle,
+            trusted_keys,
+            now,
+        } => {
+            let out = verify_v3_mev_shadow_bundle(&bundle, &trusted_keys, resolve_now(now))?;
             Ok(serde_json::to_value(out)?)
         }
     }

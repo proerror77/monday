@@ -2755,6 +2755,7 @@ dependencies = [
  "rust_decimal",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
@@ -2882,7 +2883,9 @@ version = "0.1.0"
 dependencies = [
  "alloy-primitives",
  "alloy-sol-types",
+ "chrono",
  "clap",
+ "ed25519-dalek 3.0.0",
  "futures-util",
  "hex",
  "hft-clmm-book",

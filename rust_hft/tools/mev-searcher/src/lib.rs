@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod bsc_feed;
+pub mod bundle;
 pub mod clmm_quote;
 pub mod config;
 pub mod journal;

@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 use crate::bsc_feed::BlockSnapshot;
+use crate::bundle::VerifiedBundleMetadata;
 use crate::config::SearchParams;
 use crate::search::{
     ActiveOpportunityDecay, BlockEvaluation, DecayCloseReason, OpportunityFamily,
@@ -75,6 +76,8 @@ pub struct SearchStatusRollup {
     pub compute_latency_us_p50: u64,
     pub compute_latency_us_p99: u64,
     pub params: SearchParams,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_bundle: Option<VerifiedBundleMetadata>,
     pub rejections_total: BTreeMap<String, u64>,
     pub decay_summary: DecaySummary,
     pub active_candidates: Vec<SearchCandidate>,
@@ -95,6 +98,12 @@ enum JournalLine<'a> {
         session_id: &'a str,
         payload: &'a SettledDecayRecord,
     },
+    BundleConfigActivated {
+        session_id: &'a str,
+        effective_after_block: u64,
+        verified_bundle: &'a VerifiedBundleMetadata,
+        params: &'a SearchParams,
+    },
 }
 
 /// Stateful rollup accumulator + crash-safe file journal.
@@ -106,6 +115,7 @@ pub struct SearchJournal {
     started_at_ms: u64,
     pools_tracked: usize,
     params: SearchParams,
+    verified_bundle: Option<VerifiedBundleMetadata>,
     blocks_scanned: u64,
     rpc_errors: u64,
     routes_evaluated_total: u64,
@@ -155,6 +165,7 @@ impl SearchJournal {
             started_at_ms,
             pools_tracked,
             params,
+            verified_bundle: None,
             blocks_scanned: 0,
             rpc_errors: 0,
             routes_evaluated_total: 0,
@@ -191,6 +202,56 @@ impl SearchJournal {
 
     pub fn record_rpc_error(&mut self) {
         self.rpc_errors = self.rpc_errors.saturating_add(1);
+    }
+
+    pub fn set_verified_bundle(&mut self, meta: VerifiedBundleMetadata) {
+        self.verified_bundle = Some(meta);
+    }
+
+    pub fn set_params(&mut self, params: SearchParams) {
+        self.params = params;
+    }
+
+    /// Persists an immutable `bundle_config_activated` provenance record in `candidates.jsonl`
+    /// BEFORE updating active search parameters or verified bundle metadata so every prior and
+    /// subsequent candidate/decay record can be attributed to its exact signed bundle and block boundary.
+    pub fn record_bundle_activation(
+        &mut self,
+        effective_after_block: u64,
+        meta: VerifiedBundleMetadata,
+        params: SearchParams,
+    ) -> Result<(), JournalError> {
+        let mut dir_changed = false;
+        let line = JournalLine::BundleConfigActivated {
+            session_id: &self.session_id,
+            effective_after_block,
+            verified_bundle: &meta,
+            params: &params,
+        };
+        let encoded = serde_json::to_vec(&line)?;
+        let existed = self.jsonl_path.exists();
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.jsonl_path)?;
+        if !existed {
+            dir_changed = true;
+        }
+        file.write_all(&encoded)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        if dir_changed {
+            self.sync_out_dir()?;
+        }
+        self.params = params;
+        self.verified_bundle = Some(meta);
+        Ok(())
+    }
+
+    pub fn record_bundle_reload_error(&mut self, error: String) {
+        if let Some(meta) = self.verified_bundle.as_mut() {
+            meta.last_reload_error = Some(error);
+        }
     }
 
     pub fn record_block(
@@ -342,6 +403,7 @@ impl SearchJournal {
             compute_latency_us_p50: percentile(&self.compute_latencies_us, 50),
             compute_latency_us_p99: percentile(&self.compute_latencies_us, 99),
             params: self.params.clone(),
+            verified_bundle: self.verified_bundle.clone(),
             rejections_total: self.rejections_total.clone(),
             decay_summary,
             active_candidates: eval.candidates.clone(),
