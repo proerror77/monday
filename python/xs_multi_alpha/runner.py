@@ -384,8 +384,11 @@ def _execute_rebalance_under_lock(
         fills = ShadowBroker().execute_intents(state, intents, check_now, reset_day_refs=True)
 
     # Advance EMA weights and last_rebalance_day_utc ONLY when all rebalance orders were admitted
-    # (prevents double-EMA smoothing across reduce-first -> increase two-phase completions).
-    if deferred_increase_orders == 0:
+    # (prevents double-EMA smoothing across reduce-first completions AND retries PostOnly auto-cancels).
+    admitted_statuses = frozenset({"New", "PartiallyFilled", "Filled", "Untriggered"})
+    failed_orders = [f for f in fills if f.order_status not in admitted_statuses]
+    rebalance_complete = deferred_increase_orders == 0 and len(failed_orders) == 0
+    if rebalance_complete:
         state.ema_weights_a = dict(sig_res.ema_weights_a)
         state.ema_weights_tsmom = dict(sig_res.ema_weights_tsmom)
         state.last_rebalance_day_utc = sig_res.signal_day_utc
@@ -406,8 +409,15 @@ def _execute_rebalance_under_lock(
         key=lambda x: x[1],
     )[:5]
 
+    if deferred_increase_orders > 0:
+        event_name = "rebalance_partial_reduce_first"
+    elif failed_orders:
+        event_name = "rebalance_incomplete_orders"
+    else:
+        event_name = "rebalance_executed"
+
     receipt = {
-        "event": "rebalance_partial_reduce_first" if deferred_increase_orders > 0 else "rebalance_executed",
+        "event": event_name,
         "timestamp_utc": check_now.isoformat(),
         "mode": mode.value,
         "profile": profile.value,
@@ -421,6 +431,7 @@ def _execute_rebalance_under_lock(
         "target_net_exposure": round(long_gross - short_gross, 4),
         "cancelled_open_orders": cancelled_open_orders,
         "deferred_increase_orders": deferred_increase_orders,
+        "failed_orders_count": len(failed_orders),
         "orders_submitted": len(fills),
         "confirmed_fills_count": len(confirmed_fills),
         "turnover_one_way": round(turnover_one_way, 4),

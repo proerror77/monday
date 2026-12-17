@@ -1499,6 +1499,71 @@ class TestXsMultiAlpha(unittest.TestCase):
         self.assertEqual(by_sym["SOLUSDT"].side, "Buy")
         self.assertTrue(by_sym["SOLUSDT"].reason.startswith("single_coin_hard_stop_"))
 
+    def test_live_small_cancelled_postonly_does_not_mark_rebalance_day_complete(self) -> None:
+        # Codex exact scenario: all PostOnly rebalance orders auto-cancelled ("Cancelled", cumExecQty="0").
+        # Must NOT advance last_rebalance_day_utc, so next run retries instead of skipping idempotently!
+        prof = StrategyProfile.MAIN_A_SIGNALNET_3F
+        hmac_key = hashlib.sha256(b"monday-xs-cancelled-po-fixture").hexdigest()
+        env = _valid_envelope(prof, self.now, secret=hmac_key, account_id="uid-cp", max_nav_usd=5000.0, max_order_usd=1000.0)
+        snap = _make_synthetic_snapshot(self.now, n_syms=30)
+        order_status_reply = ["Cancelled"]
+
+        def fake_signed(method: str, path: str, body_or_query: str) -> dict:
+            if path == "/v5/user/query-api":
+                return {"retCode": 0, "result": {"userID": "uid-cp"}}
+            if path in ("/v5/order/realtime", "/v5/order/history"):
+                if "orderId=" in body_or_query:
+                    st_val = order_status_reply[0]
+                    q_val = "0" if st_val != "Filled" else "1.0"
+                    return {"retCode": 0, "result": {"list": [{"orderStatus": st_val, "cumExecQty": q_val, "avgPrice": "0"}]}}
+                return {"retCode": 0, "result": {"list": [], "nextPageCursor": ""}}
+            if path == "/v5/account/wallet-balance":
+                return {"retCode": 0, "result": {"list": [{"totalEquity": "4000.0"}]}}
+            if path == "/v5/position/list":
+                return {"retCode": 0, "result": {"list": [], "nextPageCursor": ""}}
+            if path == "/v5/order/create":
+                return {"retCode": 0, "result": {"orderId": "po-cancel-1"}}
+            raise AssertionError(f"unexpected {path}")
+
+        env_vars = {"MONDAY_ENVELOPE_HMAC_KEY": hmac_key, "BYBIT_API_KEY": "k", "BYBIT_API_SECRET": "s"}
+        with mock.patch.dict(os.environ, env_vars), mock.patch.object(
+            BybitV5LiveSmallBroker, "_signed_request", side_effect=fake_signed
+        ):
+            with tempfile.TemporaryDirectory() as td:
+                r1 = run_rebalance_cycle(
+                    state_dir=td,
+                    mode=ExecutionMode.LIVE_SMALL,
+                    profile=prof,
+                    initial_nav_usd=4000.0,
+                    snapshot=snap,
+                    envelope=env,
+                    confirm_live_small=True,
+                    now_utc=self.now,
+                )
+                self.assertEqual(r1["event"], "rebalance_incomplete_orders")
+                self.assertEqual(r1["failed_orders_count"], r1["orders_submitted"])
+                with open(os.path.join(td, "state.json"), "r", encoding="utf-8") as f:
+                    st1 = RuntimeState.from_dict(json.load(f))
+                self.assertIsNone(st1.last_rebalance_day_utc)
+
+                # Retry when orders are accepted ("New") -> completes rebalance and sets last_rebalance_day_utc!
+                order_status_reply[0] = "New"
+                r2 = run_rebalance_cycle(
+                    state_dir=td,
+                    mode=ExecutionMode.LIVE_SMALL,
+                    profile=prof,
+                    initial_nav_usd=4000.0,
+                    snapshot=snap,
+                    envelope=env,
+                    confirm_live_small=True,
+                    now_utc=self.now + datetime.timedelta(minutes=2),
+                )
+                self.assertEqual(r2["event"], "rebalance_executed")
+                self.assertEqual(r2["failed_orders_count"], 0)
+                with open(os.path.join(td, "state.json"), "r", encoding="utf-8") as f:
+                    st2 = RuntimeState.from_dict(json.load(f))
+                self.assertEqual(st2.last_rebalance_day_utc, r2["signal_day_utc"])
+
 
 if __name__ == "__main__":
     unittest.main()
