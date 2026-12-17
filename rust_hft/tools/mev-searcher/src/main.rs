@@ -116,10 +116,10 @@ struct SearchRunner {
 }
 
 impl SearchRunner {
-    fn try_reload_signed_bundle(&mut self) {
+    fn try_reload_signed_bundle(&mut self) -> Result<(), JournalError> {
         let Some((bundle_path, keys_path)) = self.bundle_source.as_ref() else {
             warn!("received SIGHUP reload signal but no --bundle is configured; ignoring");
-            return;
+            return Ok(());
         };
         match load_and_verify_shadow_bundle(bundle_path, keys_path, CHAIN_ID_BSC, current_utc_now())
         {
@@ -133,10 +133,11 @@ impl SearchRunner {
                     meta.clone(),
                     next_params.clone(),
                 ) {
-                    let msg = format!("failed to persist bundle activation record: {err}");
-                    warn!(error = %msg, "SIGHUP bundle reload aborted fail-closed");
-                    self.journal.record_bundle_reload_error(msg);
-                    return;
+                    error!(
+                        error = %err,
+                        "fatal journal persistence error while recording SIGHUP bundle activation; aborting session fail-closed"
+                    );
+                    return Err(err);
                 }
                 let params_changed = next_params != self.params;
                 if params_changed {
@@ -165,6 +166,7 @@ impl SearchRunner {
                 self.journal.record_bundle_reload_error(msg);
             }
         }
+        Ok(())
     }
     async fn process_block(&mut self, header: &EvmBlockHeader) -> Result<(), JournalError> {
         if let Some(expires_at) = self.active_bundle_expires_at {
@@ -481,7 +483,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     'outer: loop {
         while reload_rx.try_recv().is_ok() {
-            runner.try_reload_signed_bundle();
+            if let Err(err) = runner.try_reload_signed_bundle() {
+                let _ = shutdown_tx.send(true);
+                return Err(err.into());
+            }
         }
         if *shutdown_watch.borrow() {
             break;
@@ -508,7 +513,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                         Some(()) = reload_rx.recv() => {
-                            runner.try_reload_signed_bundle();
+                            if let Err(err) = runner.try_reload_signed_bundle() {
+                                ws_handle.abort();
+                                let _ = shutdown_tx.send(true);
+                                return Err(err.into());
+                            }
                         }
                         recv_res = tokio::time::timeout(ws_head_idle_timeout, rx.recv()) => {
                             let Some(mut header) = (match recv_res {
