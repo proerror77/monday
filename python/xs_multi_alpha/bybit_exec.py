@@ -5,18 +5,30 @@ from __future__ import annotations
 import datetime
 import hashlib
 import hmac
-import http.client
 import json
+import math
 import os
 import ssl
 import tempfile
 import urllib.parse
+import urllib.request
 from dataclasses import asdict, dataclass
 from decimal import Decimal, ROUND_DOWN
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 ALLOWED_BYBIT_HOSTS = frozenset({"api.bybit.com", "api-testnet.bybit.com"})
 _TLS_CONTEXT = ssl.create_default_context()
+
+
+def _build_https_only_opener() -> urllib.request.OpenerDirector:
+    """Build a strict HTTPS-only OpenerDirector (no FileHandler, HTTPHandler, or FTPHandler)."""
+    opener = urllib.request.OpenerDirector()
+    opener.add_handler(urllib.request.HTTPSHandler(context=_TLS_CONTEXT))
+    opener.add_handler(urllib.request.HTTPErrorProcessor())
+    return opener
+
+
+_HTTPS_OPENER = _build_https_only_opener()
 
 from .market_data import InstrumentMeta
 from .risk import (
@@ -112,6 +124,85 @@ def build_rebalance_intents(
     return intents
 
 
+def split_intents_to_max_order_usd(
+    intents: Sequence[OrderIntent],
+    instruments: Mapping[str, InstrumentMeta],
+    max_order_usd: float,
+    max_slippage_bps: float = 0.0,
+) -> List[OrderIntent]:
+    """Deterministically slice oversized intents into lot-size-valid orders <= max_order_usd."""
+    if not (math.isfinite(max_order_usd) and max_order_usd > 0.0):
+        raise RiskRejectionError(f"invalid max_order_usd: {max_order_usd}")
+    slip_guard = 1.0 + max(0.0, max_slippage_bps) / 1e4
+    out: List[OrderIntent] = []
+    for order in intents:
+        if order.notional_usd * slip_guard <= max_order_usd + 1e-6:
+            out.append(order)
+            continue
+        inst = instruments.get(order.symbol)
+        if inst is None:
+            raise RiskRejectionError(f"missing instrument metadata to slice oversized order {order.symbol}")
+        ref_px = max(order.ref_price, order.ask_price if order.side == "Buy" else order.bid_price) * slip_guard
+        max_chunk_qty = round_qty_down((max_order_usd * 0.999999) / ref_px, inst.qty_step)
+        if max_chunk_qty <= 0.0 or max_chunk_qty < inst.min_order_qty:
+            raise RiskRejectionError(
+                f"minimum lot for {order.symbol} exceeds max_order_usd ${max_order_usd:.2f}"
+            )
+        rem = order.delta_qty
+        while rem >= inst.min_order_qty - 1e-12:
+            chunk = round_qty_down(min(rem, max_chunk_qty), inst.qty_step)
+            if chunk < inst.min_order_qty:
+                break
+            out.append(
+                OrderIntent(
+                    symbol=order.symbol,
+                    bybit_symbol=order.bybit_symbol,
+                    side=order.side,
+                    delta_qty=chunk,
+                    notional_usd=chunk * order.ref_price,
+                    ref_price=order.ref_price,
+                    bid_price=order.bid_price,
+                    ask_price=order.ask_price,
+                    reduce_only=order.reduce_only,
+                    reason=order.reason,
+                )
+            )
+            rem -= chunk
+            if rem <= 1e-12:
+                break
+    return out
+
+
+def compute_post_rebalance_weights(
+    state: RuntimeState,
+    intents: Sequence[OrderIntent],
+    live_bbo: Mapping[str, Tuple[float, float]],
+) -> Dict[str, float]:
+    """Compute actual portfolio weights after applying intents to ALL existing (including untradable) positions."""
+    if state.equity_usd <= 0.0:
+        raise RiskRejectionError(f"non-positive equity_usd: {state.equity_usd}")
+    qty_by_sym: Dict[str, float] = {
+        sym: pos.qty for sym, pos in state.positions.items() if abs(pos.qty) > 1e-12
+    }
+    for order in intents:
+        signed_dq = order.delta_qty if order.side == "Buy" else -order.delta_qty
+        qty_by_sym[order.symbol] = qty_by_sym.get(order.symbol, 0.0) + signed_dq
+
+    weights: Dict[str, float] = {}
+    for sym, qty in qty_by_sym.items():
+        if abs(qty) <= 1e-12:
+            continue
+        bbo = live_bbo.get(sym)
+        if bbo is not None and bbo[0] > 0.0 and bbo[1] > bbo[0]:
+            mark = 0.5 * (bbo[0] + bbo[1])
+        elif sym in state.positions and state.positions[sym].last_mark_price > 0.0:
+            mark = state.positions[sym].last_mark_price
+        else:
+            raise RiskRejectionError(f"missing mark price for post-rebalance position {sym}")
+        weights[sym] = (qty * mark) / state.equity_usd
+    return weights
+
+
 @dataclass(frozen=True)
 class FillReceipt:
     symbol: str
@@ -181,9 +272,14 @@ class ShadowBroker:
                     mid = 0.5 * (bid + ask)
                     price_pnl += pos.qty * (mid - pos.last_mark_price)
                     pos.last_mark_price = mid
-            if funding_rates_since_last and sym in funding_rates_since_last:
+            if funding_rates_since_last is not None:
+                fr_val = funding_rates_since_last.get(sym)
+                if fr_val is None or not math.isfinite(float(fr_val)):
+                    raise RiskRejectionError(
+                        f"missing or non-finite funding rate for held Shadow position {sym}"
+                    )
                 # Long pays +fr, short receives +fr.
-                f_usd = -(pos.qty * pos.last_mark_price) * float(funding_rates_since_last[sym])
+                f_usd = -(pos.qty * pos.last_mark_price) * float(fr_val)
                 fund_pnl += f_usd
 
         state.equity_usd += price_pnl + fund_pnl
@@ -201,12 +297,12 @@ class ShadowBroker:
         now_utc: datetime.datetime,
         reset_day_refs: bool = False,
     ) -> List[FillReceipt]:
-        """Simulate fills at realistic BBO + fee and update Shadow RuntimeState."""
+        """Simulate fills at realistic BBO + fee and book exact mark-to-fill slippage PnL."""
         receipts: List[FillReceipt] = []
         ts_tag = now_utc.strftime("%Y%m%dT%H%M%SZ")
 
         for idx, order in enumerate(intents):
-            # Reduce-only emergency exits cross BBO (Taker 6.5bp); rebalances use blended 3.25bp.
+            # Reduce-only emergency exits cross BBO (Taker 5.5bp); rebalances use blended 3.25bp.
             if order.reduce_only and order.reason != "daily_rebalance":
                 fill_px = order.ask_price if order.side == "Buy" else order.bid_price
                 fee_bps = 5.5
@@ -219,20 +315,30 @@ class ShadowBroker:
             signed_dq = order.delta_qty if order.side == "Buy" else -order.delta_qty
 
             pos = state.positions.get(order.symbol)
+            ref_mark = (
+                pos.last_mark_price
+                if (pos is not None and pos.last_mark_price > 0.0)
+                else order.ref_price
+            )
+            # Exact accounting identity: equity was marked at ref_mark; trading signed_dq at fill_px
+            # realizes signed_dq * (ref_mark - fill_px) immediately while remaining qty stays at ref_mark.
+            mark_to_fill_pnl = signed_dq * (ref_mark - fill_px)
+
             if pos is None:
                 state.positions[order.symbol] = PositionState(
                     symbol=order.symbol,
                     bybit_symbol=order.bybit_symbol,
                     qty=signed_dq,
                     entry_price=fill_px,
-                    day_ref_price=fill_px,
-                    last_mark_price=fill_px,
+                    day_ref_price=ref_mark,
+                    last_mark_price=ref_mark,
                     stopped_today=False,
                 )
             else:
                 new_qty = pos.qty + signed_dq
                 if abs(new_qty) < 1e-12:
                     pos.qty = 0.0
+                    pos.last_mark_price = ref_mark
                     if order.reason.startswith("single_coin_hard_stop"):
                         pos.stopped_today = True
                 else:
@@ -243,9 +349,9 @@ class ShadowBroker:
                     elif (pos.qty > 0.0 and new_qty < 0.0) or (pos.qty < 0.0 and new_qty > 0.0):
                         pos.entry_price = fill_px
                     pos.qty = new_qty
-                    pos.last_mark_price = fill_px
+                    pos.last_mark_price = ref_mark
 
-            state.equity_usd -= fee_usd
+            state.equity_usd += mark_to_fill_pnl - fee_usd
             state.cumulative_fees_usd += fee_usd
             receipts.append(
                 FillReceipt(
@@ -293,9 +399,9 @@ class BybitV5LiveSmallBroker:
         if parsed.scheme != "https" or parsed.hostname not in ALLOWED_BYBIT_HOSTS:
             raise RiskRejectionError(f"disallowed Bybit base_url: {base_url}")
         self.risk_guard = risk_guard
-        self._host = parsed.hostname
-        self._port = parsed.port or 443
+        self._base_url = f"https://{parsed.hostname}" + (f":{parsed.port}" if parsed.port else "")
         self.recv_window_ms = recv_window_ms
+        self._verified_account_id: Optional[str] = None
         self._api_key = os.environ.get("BYBIT_API_KEY", "").strip()
         self._api_secret = os.environ.get("BYBIT_API_SECRET", "").strip()
         if not self._api_key or not self._api_secret:
@@ -315,26 +421,118 @@ class BybitV5LiveSmallBroker:
             "Content-Type": "application/json",
             "User-Agent": "monday-xs-multi-alpha/1.0",
         }
-        target = path
+        url = f"{self._base_url}{path}"
         if method == "GET" and body_or_query:
-            target = f"{path}?{body_or_query}"
+            url = f"{url}?{body_or_query}"
             body_bytes: Optional[bytes] = None
         else:
             body_bytes = body_or_query.encode("utf-8") if body_or_query else b""
 
-        conn = http.client.HTTPSConnection(self._host, self._port, timeout=15.0, context=_TLS_CONTEXT)
-        try:
-            conn.request(method, target, body=body_bytes, headers=headers)
-            resp = conn.getresponse()
+        req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method)
+        with _HTTPS_OPENER.open(req, timeout=15.0) as resp:
             raw = resp.read().decode("utf-8")
-            if resp.status < 200 or resp.status >= 300:
-                raise RuntimeError(f"Bybit V5 HTTP {resp.status}: {raw[:200]}")
+            status = getattr(resp, "status", 200)
+            if status < 200 or status >= 300:
+                raise RuntimeError(f"Bybit V5 HTTP {status}: {raw[:200]}")
             out = json.loads(raw)
-        finally:
-            conn.close()
         if out.get("retCode") != 0:
             raise RuntimeError(f"Bybit V5 error {out.get('retCode')}: {out.get('retMsg')}")
         return out
+
+    def fetch_authenticated_account_id(self) -> str:
+        """Query authenticated API key identity and fail closed if userID is unavailable."""
+        res = self._signed_request("GET", "/v5/user/query-api", "")
+        result = res.get("result")
+        if not isinstance(result, Mapping):
+            raise RiskRejectionError("Bybit V5 /v5/user/query-api returned invalid result")
+        raw_id = result.get("userID") or result.get("id")
+        acct_id = str(raw_id).strip() if raw_id is not None else ""
+        if not acct_id:
+            raise RiskRejectionError("Bybit V5 /v5/user/query-api returned empty account identity")
+        return acct_id
+
+    def verify_account_identity(
+        self,
+        now_utc: datetime.datetime,
+        nav_usd: float,
+        allow_nav_above_cap_for_reduce_only: bool = False,
+    ) -> str:
+        """Bind live API credentials to the signed LiveSmallEnvelope account_id fail-closed."""
+        acct_id = self.fetch_authenticated_account_id()
+        self.risk_guard.validate_activation(
+            now_utc,
+            nav_usd,
+            allow_nav_above_cap_for_reduce_only=allow_nav_above_cap_for_reduce_only,
+            authenticated_account_id=acct_id,
+        )
+        self._verified_account_id = acct_id
+        return acct_id
+
+    def fetch_open_orders(self, bybit_symbol: Optional[str] = None) -> List[dict]:
+        """List all active open linear USDT orders (paginated)."""
+        orders: List[dict] = []
+        cursor = ""
+        while True:
+            if bybit_symbol:
+                q = f"category=linear&symbol={bybit_symbol}&openOnly=0&limit=50"
+            else:
+                q = "category=linear&settleCoin=USDT&openOnly=0&limit=50"
+            if cursor:
+                q = f"{q}&cursor={urllib.parse.quote(cursor, safe='')}"
+            res = self._signed_request("GET", "/v5/order/realtime", q)
+            result = res.get("result", {})
+            lst = result.get("list") or []
+            orders.extend(lst)
+            next_cursor = str(result.get("nextPageCursor") or "")
+            if not next_cursor or next_cursor == cursor:
+                break
+            cursor = next_cursor
+        return orders
+
+    def cancel_all_open_orders(self, bybit_symbols: Optional[Sequence[str]] = None) -> int:
+        """Cancel open orders and verify zero remain on exchange read-back (fail-closed)."""
+        if bybit_symbols is None:
+            open_before = self.fetch_open_orders()
+            if open_before:
+                self._signed_request(
+                    "POST",
+                    "/v5/order/cancel-all",
+                    json.dumps({"category": "linear", "settleCoin": "USDT"}, separators=(",", ":")),
+                )
+            remaining = self.fetch_open_orders()
+            if remaining:
+                raise RiskRejectionError(
+                    f"failed to clear all open linear orders before action ({len(remaining)} remaining)"
+                )
+            return len(open_before)
+
+        cancelled = 0
+        for bbs in sorted(set(bybit_symbols)):
+            open_before = self.fetch_open_orders(bybit_symbol=bbs)
+            if open_before:
+                self._signed_request(
+                    "POST",
+                    "/v5/order/cancel-all",
+                    json.dumps({"category": "linear", "symbol": bbs}, separators=(",", ":")),
+                )
+                cancelled += len(open_before)
+            remaining = self.fetch_open_orders(bybit_symbol=bbs)
+            if remaining:
+                raise RiskRejectionError(
+                    f"failed to clear open orders for {bbs} ({len(remaining)} remaining)"
+                )
+        return cancelled
+
+    def fetch_order_fill_status(self, bybit_symbol: str, order_id: str) -> Tuple[str, float]:
+        """Read back terminal or current execution status and cumExecQty for an orderId."""
+        q = f"category=linear&symbol={bybit_symbol}&orderId={urllib.parse.quote(order_id, safe='')}"
+        for endpoint in ("/v5/order/realtime", "/v5/order/history"):
+            res = self._signed_request("GET", endpoint, q)
+            lst = res.get("result", {}).get("list") or []
+            if lst:
+                item = lst[0]
+                return str(item.get("orderStatus") or "Unknown"), float(item.get("cumExecQty") or 0.0)
+        return "Unknown", 0.0
 
     def fetch_account_equity_and_positions(
         self, canonical_by_bybit: Mapping[str, str]
@@ -373,13 +571,24 @@ class BybitV5LiveSmallBroker:
         now_utc: datetime.datetime,
         nav_usd: float,
     ) -> List[FillReceipt]:
-        """Submit Post-Only Maker limit orders (rebalance) or Reduce-Only Market orders (stops)."""
+        """Submit Post-Only Maker limit orders (rebalance) or slippage-capped IOC limits (stops)."""
         all_reduce_only = bool(intents) and all(o.reduce_only for o in intents)
-        self.risk_guard.validate_activation(
+        acct_id = self._verified_account_id or self.verify_account_identity(
             now_utc, nav_usd, allow_nav_above_cap_for_reduce_only=all_reduce_only
         )
+        _, _, max_order_usd, max_slip_bps = self.risk_guard.effective_order_limits(nav_usd)
+        sized_intents = split_intents_to_max_order_usd(
+            intents, instruments, max_order_usd, max_slippage_bps=max_slip_bps
+        )
+        self.risk_guard.validate_orders_for_submission(
+            intents=sized_intents,
+            nav_usd=nav_usd,
+            now_utc=now_utc,
+            authenticated_account_id=acct_id,
+        )
+
         receipts: List[FillReceipt] = []
-        for order in intents:
+        for order in sized_intents:
             inst = instruments[order.symbol]
             qty_str = format_decimal_clean(order.delta_qty, inst.qty_step)
             if Decimal(qty_str) <= 0:
@@ -393,9 +602,18 @@ class BybitV5LiveSmallBroker:
                 "reduceOnly": bool(order.reduce_only),
             }
             if is_emergency:
-                body["orderType"] = "Market"
+                # Slippage-capped IOC Limit order (never unbounded Market) enforcing envelope max_slippage_bps.
+                slip_mult = max_slip_bps / 1e4
+                if order.side == "Buy":
+                    raw_px = order.ref_price * (1.0 + slip_mult)
+                    lim_px = round_price_to_tick(raw_px, inst.tick_size, "Buy")
+                else:
+                    raw_px = order.ref_price * (1.0 - slip_mult)
+                    lim_px = round_price_to_tick(raw_px, inst.tick_size, "Sell")
+                body["orderType"] = "Limit"
+                body["price"] = format_decimal_clean(lim_px, inst.tick_size)
                 body["timeInForce"] = "IOC"
-                px_used = order.ask_price if order.side == "Buy" else order.bid_price
+                px_used = lim_px
             else:
                 # Post-Only resting quote at best bid (Buy) or best ask (Sell) to earn VIP0 Maker fee.
                 raw_px = order.bid_price if order.side == "Buy" else order.ask_price
@@ -407,14 +625,18 @@ class BybitV5LiveSmallBroker:
 
             res = self._signed_request("POST", "/v5/order/create", json.dumps(body, separators=(",", ":")))
             oid = str(res["result"].get("orderId", ""))
+            reported_qty = float(qty_str)
+            if is_emergency and oid:
+                _, exec_qty = self.fetch_order_fill_status(order.bybit_symbol, oid)
+                reported_qty = exec_qty
             receipts.append(
                 FillReceipt(
                     symbol=order.symbol,
                     bybit_symbol=order.bybit_symbol,
                     side=order.side,
-                    qty=float(qty_str),
+                    qty=reported_qty,
                     fill_price=px_used,
-                    notional_usd=float(qty_str) * px_used,
+                    notional_usd=reported_qty * px_used,
                     fee_usd=0.0,
                     reduce_only=order.reduce_only,
                     order_id=oid,

@@ -7,11 +7,11 @@ so running at any hour of the day never leaks partial-day highs, closes, or OI.
 from __future__ import annotations
 
 import datetime
-import http.client
 import json
 import ssl
 import time
 import urllib.parse
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Dict, Mapping, Optional, Sequence, Tuple
@@ -22,6 +22,17 @@ from .spec import BINANCE_SYMBOL_MAP, BYBIT_SYMBOL_MAP, CANON_40_SYMBOLS
 DAY_MS = 86_400_000
 ALLOWED_MARKET_DATA_HOSTS = frozenset({"api.bybit.com", "fapi.binance.com"})
 _TLS_CONTEXT = ssl.create_default_context()
+
+
+def _build_https_only_opener() -> urllib.request.OpenerDirector:
+    """Build a strict HTTPS-only OpenerDirector (no FileHandler, HTTPHandler, or FTPHandler)."""
+    opener = urllib.request.OpenerDirector()
+    opener.add_handler(urllib.request.HTTPSHandler(context=_TLS_CONTEXT))
+    opener.add_handler(urllib.request.HTTPErrorProcessor())
+    return opener
+
+
+_HTTPS_OPENER = _build_https_only_opener()
 
 
 @dataclass(frozen=True)
@@ -49,23 +60,19 @@ def _http_get_json(url: str, timeout_sec: float = 15.0, retries: int = 3) -> Opt
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme != "https" or parsed.hostname not in ALLOWED_MARKET_DATA_HOSTS:
         raise ValueError(f"disallowed market data URL: {url}")
-    target = parsed.path or "/"
-    if parsed.query:
-        target = f"{target}?{parsed.query}"
-    port = parsed.port or 443
 
     for attempt in range(retries):
-        conn = http.client.HTTPSConnection(parsed.hostname, port, timeout=timeout_sec, context=_TLS_CONTEXT)
         try:
-            conn.request("GET", target, headers={"User-Agent": "monday-xs-multi-alpha/1.0"})
-            resp = conn.getresponse()
-            body = resp.read().decode("utf-8")
-            if 200 <= resp.status < 300:
-                return json.loads(body)
+            req = urllib.request.Request(
+                url,
+                headers={"User-Agent": "monday-xs-multi-alpha/1.0"},
+                method="GET",
+            )
+            with _HTTPS_OPENER.open(req, timeout=timeout_sec) as resp:
+                if 200 <= getattr(resp, "status", 200) < 300:
+                    return json.loads(resp.read().decode("utf-8"))
         except Exception:
             pass
-        finally:
-            conn.close()
         if attempt + 1 < retries:
             time.sleep(0.35 * (attempt + 1))
     return None
@@ -136,8 +143,9 @@ def _fetch_one_symbol_history(
     high = [float("nan")] * n
     close = [float("nan")] * n
     oi = [float("nan")] * n
-    fr_bb = [0.0] * n
-    fr_bn = [0.0] * n
+    # Keep missing funding strictly NaN (never fabricate 0.0 when an endpoint fails or truncates).
+    fr_bb = [float("nan")] * n
+    fr_bn = [float("nan")] * n
 
     # 1) Official Bybit V5 daily klines (strictly closed bars within day_grid_ms)
     kl = _http_get_json(
@@ -164,12 +172,16 @@ def _fetch_one_symbol_history(
 
     # 3) Official Bybit V5 funding history (last 14 days sufficient for 7d Carry + 24h accrual)
     fr_start_ms = max(start_ms, day_grid_ms[-1] - 14 * DAY_MS)
+    bb_acc: Dict[int, float] = {}
+    bb_cnt: Dict[int, int] = {}
+    bb_fetch_ok = True
     cur_end = end_ms
     while cur_end >= fr_start_ms:
         fr_d = _http_get_json(
             f"https://api.bybit.com/v5/market/funding/history?category=linear&symbol={bbs}&endTime={cur_end}&limit=200"
         )
         if not isinstance(fr_d, dict) or fr_d.get("retCode") != 0:
+            bb_fetch_ok = False
             break
         lst = fr_d["result"]["list"]
         if not lst:
@@ -181,14 +193,22 @@ def _fetch_one_symbol_history(
                 td = (ts // DAY_MS) * DAY_MS
                 idx = d_idx.get(td)
                 if idx is not None:
-                    fr_bb[idx] += float(it["fundingRate"])
+                    bb_acc[idx] = bb_acc.get(idx, 0.0) + float(it["fundingRate"])
+                    bb_cnt[idx] = bb_cnt.get(idx, 0) + 1
             if ts < min_t:
                 min_t = ts
-        if min_t >= cur_end or len(lst) < 10:
+        if min_t >= cur_end or len(lst) < 200:
             break
         cur_end = min_t - 1000
 
+    if bb_fetch_ok:
+        for idx, total in bb_acc.items():
+            if bb_cnt.get(idx, 0) > 0:
+                fr_bb[idx] = total
+
     # 4) Official Binance Futures funding history (last 14 days)
+    bn_acc: Dict[int, float] = {}
+    bn_cnt: Dict[int, int] = {}
     bn_d = _http_get_json(
         f"https://fapi.binance.com/fapi/v1/fundingRate?symbol={bns}&startTime={fr_start_ms}&endTime={end_ms}&limit=1000"
     )
@@ -199,7 +219,11 @@ def _fetch_one_symbol_history(
                 td = (ts // DAY_MS) * DAY_MS
                 idx = d_idx.get(td)
                 if idx is not None:
-                    fr_bn[idx] += float(it["fundingRate"])
+                    bn_acc[idx] = bn_acc.get(idx, 0.0) + float(it["fundingRate"])
+                    bn_cnt[idx] = bn_cnt.get(idx, 0) + 1
+        for idx, total in bn_acc.items():
+            if bn_cnt.get(idx, 0) > 0:
+                fr_bn[idx] = total
 
     ds = DailySeries(
         symbol=sym,
@@ -227,6 +251,8 @@ def fetch_live_market_snapshot(
     day_grid = tuple(last_closed_ms - (lookback_days - 1 - i) * DAY_MS for i in range(lookback_days))
 
     instruments, live_bbo = fetch_bybit_instruments_and_bbo(symbols, bybit_map)
+    # Record actual BBO capture time BEFORE history fan-out so slow fetches cannot bypass staleness checks.
+    bbo_captured_at_utc = datetime.datetime.now(tz=datetime.timezone.utc)
     trading_syms = [
         s for s in symbols if (s in instruments and instruments[s].status == "Trading")
     ]
@@ -243,8 +269,12 @@ def fetch_live_market_snapshot(
             series_by_symbol[sym] = ds
             recent_funding_24h[sym] = last_fr
 
+    # Refresh live BBO right after history fan-out so quotes are fresh and accurately timestamped.
+    instruments, live_bbo = fetch_bybit_instruments_and_bbo(symbols, bybit_map)
+    bbo_captured_at_utc = datetime.datetime.now(tz=datetime.timezone.utc)
+
     return LiveMarketSnapshot(
-        fetched_at_utc=datetime.datetime.now(tz=datetime.timezone.utc),
+        fetched_at_utc=bbo_captured_at_utc,
         last_closed_day_ms=last_closed_ms,
         series_by_symbol=series_by_symbol,
         live_bbo=live_bbo,

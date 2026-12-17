@@ -23,8 +23,11 @@ from .bybit_exec import (
     append_jsonl,
     atomic_write_json,
     build_rebalance_intents,
+    compute_post_rebalance_weights,
+    split_intents_to_max_order_usd,
 )
 from .market_data import (
+    InstrumentMeta,
     LiveMarketSnapshot,
     fetch_bybit_instruments_and_bbo,
     fetch_live_market_snapshot,
@@ -90,9 +93,10 @@ def run_rebalance_cycle(
     confirm_live_small: bool = False,
     force_same_day: bool = False,
     now_utc: Optional[datetime.datetime] = None,
+    live_broker: Optional[BybitV5LiveSmallBroker] = None,
 ) -> dict:
     """Execute one fail-closed daily rebalance cycle and emit durable audit receipt."""
-    now = now_utc or datetime.datetime.now(tz=datetime.timezone.utc)
+    start_now = now_utc or datetime.datetime.now(tz=datetime.timezone.utc)
     state_path, ledger_path = _state_paths(state_dir)
     state = load_or_init_state(state_dir, mode, profile, initial_nav_usd)
 
@@ -103,14 +107,20 @@ def run_rebalance_cycle(
         envelope=envelope,
         confirm_live_small=confirm_live_small,
     )
-    guard.validate_activation(now, state.equity_usd)
+    guard.validate_activation(
+        start_now,
+        state.equity_usd,
+        allow_nav_above_cap_for_reduce_only=(mode == ExecutionMode.LIVE_SMALL),
+    )
     if state.paused:
         raise RiskRejectionError(
             f"runtime paused ({state.pause_reason}); manual review and reset required"
         )
 
-    snap = snapshot or fetch_live_market_snapshot(now_utc=now)
-    data_age_sec = max(0.0, (now - snap.fetched_at_utc).total_seconds())
+    snap = snapshot or fetch_live_market_snapshot(now_utc=start_now)
+    # Re-read current UTC time AFTER snapshot fetch so slow/stalled fetches cannot bypass staleness checks.
+    eval_now = now_utc if now_utc is not None else datetime.datetime.now(tz=datetime.timezone.utc)
+    data_age_sec = (eval_now - snap.fetched_at_utc).total_seconds()
     snap_day_utc = datetime.datetime.fromtimestamp(
         snap.last_closed_day_ms / 1000.0, tz=datetime.timezone.utc
     ).strftime("%Y-%m-%d")
@@ -121,7 +131,7 @@ def run_rebalance_cycle(
             ShadowBroker().mark_to_market(state, snap.live_bbo, funding_rates_since_last=None)
         receipt = {
             "event": "rebalance_skipped_idempotent",
-            "timestamp_utc": now.isoformat(),
+            "timestamp_utc": eval_now.isoformat(),
             "signal_day_utc": snap_day_utc,
             "mode": mode.value,
             "profile": profile.value,
@@ -131,16 +141,28 @@ def run_rebalance_cycle(
         append_jsonl(ledger_path, receipt)
         return receipt
 
-    live_broker: Optional[BybitV5LiveSmallBroker] = None
+    verified_acct_id: Optional[str] = None
+    cancelled_open_orders = 0
     if mode == ExecutionMode.LIVE_SMALL:
-        live_broker = BybitV5LiveSmallBroker(guard)
+        broker = live_broker if live_broker is not None else BybitV5LiveSmallBroker(guard)
+        live_broker = broker
+        # Bind live API key identity to signed envelope before any cancellation or order mutation.
+        verified_acct_id = broker.verify_account_identity(
+            eval_now, state.equity_usd, allow_nav_above_cap_for_reduce_only=True
+        )
+        # Cancel stale open PostOnly orders and verify zero remain BEFORE reading live positions.
+        cancelled_open_orders = broker.cancel_all_open_orders()
         canon_by_bb = {v: k for k, v in BYBIT_SYMBOL_MAP.items()}
-        live_eq, live_pos = live_broker.fetch_account_equity_and_positions(canon_by_bb)
+        live_eq, live_pos = broker.fetch_account_equity_and_positions(canon_by_bb)
+        is_first_live_init = state.last_rebalance_day_utc is None
         state.equity_usd = live_eq
         state.positions = live_pos
-        if live_eq > state.peak_equity_usd:
+        if is_first_live_init:
             state.peak_equity_usd = live_eq
-        guard.validate_activation(now, state.equity_usd)
+            state.day_peak_equity_usd = live_eq
+        elif live_eq > state.peak_equity_usd:
+            state.peak_equity_usd = live_eq
+        guard.validate_activation(eval_now, state.equity_usd, authenticated_account_id=verified_acct_id)
     else:
         shadow_broker = ShadowBroker()
         apply_funding = (
@@ -176,6 +198,16 @@ def run_rebalance_cycle(
         instruments=snap.instruments,
         bybit_map=BYBIT_SYMBOL_MAP,
     )
+    if mode == ExecutionMode.LIVE_SMALL:
+        _, _, max_order_usd, max_slip_bps = guard.effective_order_limits(state.equity_usd)
+        intents = split_intents_to_max_order_usd(
+            intents, snap.instruments, max_order_usd, max_slippage_bps=max_slip_bps
+        )
+
+    post_weights = compute_post_rebalance_weights(state, intents, snap.live_bbo)
+    # Re-read wall clock right before pre-trade gate in live mode so staleness covers reconciliation too.
+    check_now = now_utc if now_utc is not None else datetime.datetime.now(tz=datetime.timezone.utc)
+    data_age_sec = (check_now - snap.fetched_at_utc).total_seconds()
 
     guard.validate_rebalance_batch(
         state=state,
@@ -183,14 +215,25 @@ def run_rebalance_cycle(
         intents=intents,
         data_age_sec=data_age_sec,
         valid_symbol_count=sig_res.valid_symbol_count,
-        now_utc=now,
+        now_utc=check_now,
+        post_rebalance_weights=post_weights,
+        authenticated_account_id=verified_acct_id,
     )
 
     if mode == ExecutionMode.LIVE_SMALL:
         assert live_broker is not None
-        fills = live_broker.submit_orders(intents, snap.instruments, now, state.equity_usd)
+        fills = live_broker.submit_orders(intents, snap.instruments, check_now, state.equity_usd)
+        # Reset daily intraday risk anchors for the new trading day in LiveSmall just like Shadow.
+        state.day_peak_equity_usd = state.equity_usd
+        state.halved_today = False
+        for pos in state.positions.values():
+            bbo = snap.live_bbo.get(pos.symbol)
+            if bbo is not None and bbo[0] > 0.0 and bbo[1] > bbo[0]:
+                pos.last_mark_price = 0.5 * (bbo[0] + bbo[1])
+            pos.day_ref_price = pos.last_mark_price
+            pos.stopped_today = False
     else:
-        fills = ShadowBroker().execute_intents(state, intents, now, reset_day_refs=True)
+        fills = ShadowBroker().execute_intents(state, intents, check_now, reset_day_refs=True)
 
     state.ema_weights_a = dict(sig_res.ema_weights_a)
     state.ema_weights_tsmom = dict(sig_res.ema_weights_tsmom)
@@ -213,7 +256,7 @@ def run_rebalance_cycle(
 
     receipt = {
         "event": "rebalance_executed",
-        "timestamp_utc": now.isoformat(),
+        "timestamp_utc": check_now.isoformat(),
         "mode": mode.value,
         "profile": profile.value,
         "spec_version": SPEC_VERSION,
@@ -224,6 +267,7 @@ def run_rebalance_cycle(
         "target_long_gross": round(long_gross, 4),
         "target_short_gross": round(short_gross, 4),
         "target_net_exposure": round(long_gross - short_gross, 4),
+        "cancelled_open_orders": cancelled_open_orders,
         "orders_submitted": len(fills),
         "turnover_one_way": round(turnover_one_way, 4),
         "fees_usd_cycle": round(sum(f.fee_usd for f in fills), 4),
@@ -240,9 +284,11 @@ def run_monitor_cycle(
     mode: ExecutionMode,
     profile: StrategyProfile,
     live_bbo: Optional[Dict[str, tuple[float, float]]] = None,
+    instruments: Optional[Dict[str, InstrumentMeta]] = None,
     envelope: Optional[LiveSmallEnvelope] = None,
     confirm_live_small: bool = False,
     now_utc: Optional[datetime.datetime] = None,
+    live_broker: Optional[BybitV5LiveSmallBroker] = None,
 ) -> dict:
     """Run intraday sentinel: enforce 25% coin stop, -5% halve breaker, and -10% kill-switch."""
     now = now_utc or datetime.datetime.now(tz=datetime.timezone.utc)
@@ -263,12 +309,11 @@ def run_monitor_cycle(
         envelope=envelope,
         confirm_live_small=confirm_live_small,
     )
-    live_broker: Optional[BybitV5LiveSmallBroker] = None
-    if mode == ExecutionMode.LIVE_SMALL:
-        guard.validate_activation(now, state.equity_usd, allow_nav_above_cap_for_reduce_only=True)
-        live_broker = BybitV5LiveSmallBroker(guard)
-        canon_by_bb = {v: k for k, v in BYBIT_SYMBOL_MAP.items()}
-        live_eq, live_pos = live_broker.fetch_account_equity_and_positions(canon_by_bb)
+    canon_by_bb = {v: k for k, v in BYBIT_SYMBOL_MAP.items()}
+    cancelled_open_orders = 0
+
+    def _sync_live_positions(broker: BybitV5LiveSmallBroker) -> None:
+        live_eq, live_pos = broker.fetch_account_equity_and_positions(canon_by_bb)
         prev_positions = state.positions
         for sym, pos in live_pos.items():
             if sym in prev_positions:
@@ -281,31 +326,77 @@ def run_monitor_cycle(
         if live_eq > state.day_peak_equity_usd:
             state.day_peak_equity_usd = live_eq
 
-    instruments, fetched_bbo = (
-        ({}, live_bbo)
-        if live_bbo is not None
-        else fetch_bybit_instruments_and_bbo(CANON_40_SYMBOLS, BYBIT_SYMBOL_MAP)
-    )
+    if mode == ExecutionMode.LIVE_SMALL:
+        broker = live_broker if live_broker is not None else BybitV5LiveSmallBroker(guard)
+        live_broker = broker
+        broker.verify_account_identity(now, state.equity_usd, allow_nav_above_cap_for_reduce_only=True)
+        _sync_live_positions(broker)
+
+    if live_bbo is not None and instruments is not None:
+        fetched_insts, fetched_bbo = instruments, live_bbo
+    elif live_bbo is not None:
+        fetched_insts, fetched_bbo = {}, live_bbo
+    else:
+        fetched_insts, fetched_bbo = fetch_bybit_instruments_and_bbo(CANON_40_SYMBOLS, BYBIT_SYMBOL_MAP)
+
     decision = guard.evaluate_intraday_risk(state, fetched_bbo)
 
     fills = []
+    residual_positions: Dict[str, float] = {}
     if decision.reduce_only_intents:
         if mode == ExecutionMode.LIVE_SMALL:
             assert live_broker is not None
-            if not instruments:
-                instruments, _ = fetch_bybit_instruments_and_bbo(CANON_40_SYMBOLS, BYBIT_SYMBOL_MAP)
-            fills = live_broker.submit_orders(
-                decision.reduce_only_intents, instruments, now, decision.equity_usd
-            )
-            for sym in decision.triggered_symbols:
-                if decision.action == "single_coin_stop" and sym in state.positions:
-                    state.positions[sym].stopped_today = True
+            # Cancel resting PostOnly orders BEFORE flattening/halving/stopping so no new fill re-opens risk!
+            if decision.action == "single_coin_stop":
+                target_bbs = [BYBIT_SYMBOL_MAP.get(s, s) for s in decision.triggered_symbols]
+                cancelled_open_orders = live_broker.cancel_all_open_orders(bybit_symbols=target_bbs)
+            else:
+                cancelled_open_orders = live_broker.cancel_all_open_orders()
+
+            # Re-sync live positions after cancelling open orders so exit qty matches exact post-cancel holdings.
+            _sync_live_positions(live_broker)
+            decision = guard.evaluate_intraday_risk(state, fetched_bbo)
+            pre_exit_qty = {s: abs(state.positions[s].qty) for s in state.positions}
+
+            if decision.reduce_only_intents:
+                if not fetched_insts:
+                    fetched_insts, _ = fetch_bybit_instruments_and_bbo(CANON_40_SYMBOLS, BYBIT_SYMBOL_MAP)
+                fills = live_broker.submit_orders(
+                    decision.reduce_only_intents, fetched_insts, now, decision.equity_usd
+                )
+                # Read back actual live positions to confirm terminal fills before setting risk flags.
+                _sync_live_positions(live_broker)
+                if decision.action == "single_coin_stop":
+                    for sym in decision.triggered_symbols:
+                        inst = fetched_insts.get(sym)
+                        min_q = inst.min_order_qty if inst is not None else 1e-9
+                        rem_q = abs(state.positions[sym].qty) if sym in state.positions else 0.0
+                        if rem_q < max(min_q * 0.5, 1e-12):
+                            if sym in state.positions:
+                                state.positions[sym].stopped_today = True
+                        else:
+                            residual_positions[sym] = rem_q
+                elif decision.action == "emergency_halve":
+                    all_halved = True
+                    for sym in decision.triggered_symbols:
+                        inst = fetched_insts.get(sym)
+                        min_q = inst.min_order_qty if inst is not None else 1e-9
+                        rem_q = abs(state.positions[sym].qty) if sym in state.positions else 0.0
+                        if rem_q > pre_exit_qty.get(sym, 0.0) * 0.55 + min_q:
+                            all_halved = False
+                            residual_positions[sym] = rem_q
+                    if all_halved:
+                        state.halved_today = True
+                elif decision.action == "kill_switch_flatten":
+                    for sym, pos in state.positions.items():
+                        if abs(pos.qty) > 1e-12:
+                            residual_positions[sym] = abs(pos.qty)
         else:
             sb = ShadowBroker()
             sb.mark_to_market(state, fetched_bbo)
             fills = sb.execute_intents(state, decision.reduce_only_intents, now, reset_day_refs=False)
-        if decision.action == "emergency_halve":
-            state.halved_today = True
+            if decision.action == "emergency_halve":
+                state.halved_today = True
     else:
         if mode == ExecutionMode.SHADOW:
             ShadowBroker().mark_to_market(state, fetched_bbo)
@@ -326,7 +417,9 @@ def run_monitor_cycle(
         "paused": state.paused,
         "pause_reason": state.pause_reason,
         "triggered_symbols": list(decision.triggered_symbols),
+        "cancelled_open_orders": cancelled_open_orders,
         "orders_submitted": len(fills),
+        "residual_positions": residual_positions,
     }
     append_jsonl(ledger_path, receipt)
     return receipt

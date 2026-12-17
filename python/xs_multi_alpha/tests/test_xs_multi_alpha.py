@@ -10,14 +10,18 @@ import math
 import os
 import tempfile
 import unittest
+from unittest import mock
 
+from python.xs_multi_alpha import market_data as md_mod
 from python.xs_multi_alpha.bybit_exec import (
     BybitV5LiveSmallBroker,
     ShadowBroker,
     build_rebalance_intents,
+    compute_post_rebalance_weights,
     format_decimal_clean,
     round_price_to_tick,
     round_qty_down,
+    split_intents_to_max_order_usd,
 )
 from python.xs_multi_alpha.market_data import (
     DAY_MS,
@@ -413,6 +417,294 @@ class TestXsMultiAlpha(unittest.TestCase):
                     force_same_day=True,
                     now_utc=self.now + datetime.timedelta(days=1),
                 )
+
+    def test_cap_constrained_ties_preserve_exact_dollar_neutrality(self) -> None:
+        # 24 identical prices, 23 tied funding rates and 1 outlier -> 1 symbol vs 23 symbols.
+        # Single-coin 10% cap limits the 1-symbol side to 0.10, so the other side MUST also cap at 0.10 (net = 0.0).
+        last_closed = compute_last_closed_utc_day_ms(self.now)
+        n_days = 75
+        day_grid = tuple(last_closed - (n_days - 1 - i) * DAY_MS for i in range(n_days))
+        closes = tuple(100.0 * (1.0 + 0.02 * math.sin(0.5 * d)) for d in range(n_days))
+        highs = tuple(c * 1.01 for c in closes)
+        ois = tuple(10000.0 for _ in range(n_days))
+        series = {}
+        for idx, sym in enumerate(CANON_40_SYMBOLS[:24]):
+            fr_val = 0.001 if idx == 0 else -0.0001
+            series[sym] = DailySeries(
+                symbol=sym,
+                day_ts_ms=day_grid,
+                high=highs,
+                close=closes,
+                oi_contracts=ois,
+                fr_bybit_daily=tuple(fr_val for _ in range(n_days)),
+                fr_binance_daily=tuple(fr_val for _ in range(n_days)),
+            )
+        res = compute_target_weights(series, StrategyProfile.SOLO_CARRY7D, apply_deadband=False)
+        long_sum = sum(w for w in res.target_weights.values() if w > 0.0)
+        short_sum = sum(-w for w in res.target_weights.values() if w < 0.0)
+        self.assertAlmostEqual(long_sum, short_sum, places=8)
+        self.assertAlmostEqual(long_sum, 0.10, places=6)
+        self.assertAlmostEqual(long_sum - short_sum, 0.0, places=8)
+
+    def test_shadow_emergency_exit_books_mark_to_fill_pnl_and_preserves_mark(self) -> None:
+        sb = ShadowBroker()
+        st = RuntimeState(
+            equity_usd=1000.0,
+            peak_equity_usd=1000.0,
+            day_peak_equity_usd=1000.0,
+            positions={"SOLUSDT": PositionState("SOLUSDT", "SOLUSDT", 10.0, 100.0, 100.0, 100.0)},
+        )
+        # Full emergency close at bid=99 (mark=100) must deduct $10 slippage + 5.5bp fee!
+        full_exit = OrderIntent(
+            "SOLUSDT", "SOLUSDT", "Sell", 10.0, 1000.0, 100.0, 99.0, 101.0, True, "single_coin_hard_stop_26.0pct"
+        )
+        sb.execute_intents(st, [full_exit], self.now)
+        expected_fee = (10.0 * 99.0) * (5.5 / 1e4)
+        self.assertAlmostEqual(st.equity_usd, 1000.0 - 10.0 - expected_fee, places=6)
+        self.assertAlmostEqual(st.positions["SOLUSDT"].qty, 0.0)
+
+        # Partial emergency halve (sell 5 of 10 at bid=99) deducts $5 + fee and keeps remaining last_mark_price=100!
+        st2 = RuntimeState(
+            equity_usd=1000.0,
+            peak_equity_usd=1000.0,
+            day_peak_equity_usd=1000.0,
+            positions={"SOLUSDT": PositionState("SOLUSDT", "SOLUSDT", 10.0, 100.0, 100.0, 100.0)},
+        )
+        half_exit = OrderIntent(
+            "SOLUSDT", "SOLUSDT", "Sell", 5.0, 500.0, 100.0, 99.0, 101.0, True, "portfolio_emergency_halve_5pct"
+        )
+        sb.execute_intents(st2, [half_exit], self.now)
+        expected_fee2 = (5.0 * 99.0) * (5.5 / 1e4)
+        self.assertAlmostEqual(st2.equity_usd, 1000.0 - 5.0 - expected_fee2, places=6)
+        self.assertAlmostEqual(st2.positions["SOLUSDT"].qty, 5.0)
+        self.assertAlmostEqual(st2.positions["SOLUSDT"].last_mark_price, 100.0)
+
+    def test_missing_funding_stays_nan_and_fails_closed(self) -> None:
+        last_closed = compute_last_closed_utc_day_ms(self.now)
+        day_grid = tuple(last_closed - (74 - i) * DAY_MS for i in range(75))
+
+        def fake_get(url: str, **_: object) -> object:
+            if "/v5/market/kline" in url:
+                return {"retCode": 0, "result": {"list": [[str(t), "10", "11", "9", "10.5", "1", "10"] for t in day_grid]}}
+            if "/v5/market/open-interest" in url:
+                return {"retCode": 0, "result": {"list": [{"timestamp": str(t), "openInterest": "1000"} for t in day_grid]}}
+            # Both funding endpoints fail -> return None!
+            return None
+
+        with mock.patch.object(md_mod, "_http_get_json", side_effect=fake_get):
+            _, ds, last_fr = md_mod._fetch_one_symbol_history("BTCUSDT", "BTCUSDT", "BTCUSDT", day_grid)
+        self.assertTrue(math.isnan(last_fr))
+        self.assertTrue(all(math.isnan(x) for x in ds.fr_bybit_daily))
+        self.assertTrue(all(math.isnan(x) for x in ds.fr_binance_daily))
+
+        # Shadow mark_to_market must fail closed on NaN funding for a held position!
+        sb = ShadowBroker()
+        st = RuntimeState(
+            equity_usd=5000.0,
+            positions={"BTCUSDT": PositionState("BTCUSDT", "BTCUSDT", 0.01, 50000.0, 50000.0, 50000.0)},
+        )
+        with self.assertRaises(RiskRejectionError):
+            sb.mark_to_market(st, {"BTCUSDT": (49995.0, 50005.0)}, {"BTCUSDT": float("nan")})
+
+    def test_untradable_existing_position_included_in_post_rebalance_risk_check(self) -> None:
+        prof = StrategyProfile.MAIN_A_SIGNALNET_3F
+        guard = RiskGuard(ExecutionMode.SHADOW, prof)
+        # Stuck untradable existing position takes 0.90x of equity; new intent adds 0.20x -> post gross 1.10x > 1.0x!
+        st = RuntimeState(
+            equity_usd=1000.0,
+            positions={"STUCKUSDT": PositionState("STUCKUSDT", "STUCKUSDT", 9.0, 100.0, 100.0, 100.0)},
+        )
+        new_intent = OrderIntent("BTCUSDT", "BTCUSDT", "Buy", 0.002, 200.0, 100000.0, 99990.0, 100010.0, False, "daily_rebalance")
+        post_w = compute_post_rebalance_weights(st, [new_intent], {"BTCUSDT": (99990.0, 100010.0)})
+        self.assertAlmostEqual(post_w["STUCKUSDT"], 0.90, places=6)
+        self.assertAlmostEqual(post_w["BTCUSDT"], 0.20, places=6)
+        with self.assertRaises(RiskRejectionError):
+            guard.validate_rebalance_batch(
+                state=st,
+                target_weights={"BTCUSDT": 0.10, "ETHUSDT": -0.10},
+                intents=[new_intent],
+                data_age_sec=5.0,
+                valid_symbol_count=30,
+                now_utc=self.now,
+                post_rebalance_weights=post_w,
+            )
+
+    def test_stale_snapshot_rejected_against_current_clock(self) -> None:
+        real_now = datetime.datetime.now(tz=datetime.timezone.utc)
+        stale_snap = _make_synthetic_snapshot(real_now - datetime.timedelta(seconds=950), n_syms=30)
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(RiskRejectionError):
+                run_rebalance_cycle(
+                    state_dir=td,
+                    mode=ExecutionMode.SHADOW,
+                    profile=StrategyProfile.MAIN_B_ALLWEATHER_4F,
+                    initial_nav_usd=5000.0,
+                    snapshot=stale_snap,
+                    now_utc=None,
+                )
+
+    def test_live_small_account_binding_cancel_split_ioc_and_daily_reset(self) -> None:
+        prof = StrategyProfile.MAIN_B_ALLWEATHER_4F
+        hmac_key = hashlib.sha256(b"monday-xs-live-small-e2e-fixture").hexdigest()
+        env = _valid_envelope(
+            prof,
+            self.now,
+            secret=hmac_key,
+            account_id="uid-acct-A",
+            max_nav_usd=5000.0,
+            max_order_usd=100.0,
+            max_slippage_bps=25.0,
+        )
+        snap = _make_synthetic_snapshot(self.now, n_syms=30)
+
+        api_calls: list[tuple[str, str, str]] = []
+        mock_state = {
+            "user_id": "uid-acct-B",  # Deliberately mismatched first!
+            "open_orders": [{"orderId": "old-po-1", "symbol": "BTCUSDT"}],
+            "equity": 4000.0,
+            "positions": [],
+            "order_fills": {},
+            "next_oid": 1,
+        }
+
+        def fake_signed(method: str, path: str, body_or_query: str) -> dict:
+            api_calls.append((method, path, body_or_query))
+            if path == "/v5/user/query-api":
+                return {"retCode": 0, "result": {"userID": mock_state["user_id"]}}
+            if path == "/v5/order/realtime":
+                if "orderId=" in body_or_query:
+                    oid = body_or_query.split("orderId=")[1].split("&")[0]
+                    q = mock_state["order_fills"].get(oid, 0.0)
+                    return {"retCode": 0, "result": {"list": [{"orderStatus": "Filled", "cumExecQty": str(q)}]}}
+                return {"retCode": 0, "result": {"list": list(mock_state["open_orders"]), "nextPageCursor": ""}}
+            if path == "/v5/order/cancel-all":
+                mock_state["open_orders"].clear()
+                return {"retCode": 0, "result": {"list": []}}
+            if path == "/v5/account/wallet-balance":
+                return {"retCode": 0, "result": {"list": [{"totalEquity": str(mock_state["equity"])}]}}
+            if path == "/v5/position/list":
+                return {"retCode": 0, "result": {"list": list(mock_state["positions"])}}
+            if path == "/v5/order/create":
+                body = json.loads(body_or_query)
+                oid = f"live-{mock_state['next_oid']}"
+                mock_state["next_oid"] += 1
+                mock_state["order_fills"][oid] = float(body["qty"])
+                return {"retCode": 0, "result": {"orderId": oid}}
+            raise AssertionError(f"unexpected endpoint: {method} {path}")
+
+        env_vars = {
+            "MONDAY_ENVELOPE_HMAC_KEY": hmac_key,
+            "BYBIT_API_KEY": "fixture_key",
+            "BYBIT_API_SECRET": "fixture_sig",
+        }
+        with mock.patch.dict(os.environ, env_vars), mock.patch.object(
+            BybitV5LiveSmallBroker, "_signed_request", side_effect=fake_signed
+        ):
+            with tempfile.TemporaryDirectory() as td:
+                # 1) Mismatched Bybit userID must fail closed BEFORE any cancel or order!
+                with self.assertRaises(RiskRejectionError):
+                    run_rebalance_cycle(
+                        state_dir=td,
+                        mode=ExecutionMode.LIVE_SMALL,
+                        profile=prof,
+                        initial_nav_usd=9999.0,  # Different from live equity 4000; must not block or corrupt peak!
+                        snapshot=snap,
+                        envelope=env,
+                        confirm_live_small=True,
+                        now_utc=self.now,
+                    )
+                self.assertEqual(len(mock_state["open_orders"]), 1)
+
+                # 2) Matching userID succeeds: cancels open orders first, slices <= $100, resets daily refs!
+                mock_state["user_id"] = "uid-acct-A"
+                api_calls.clear()
+                rec = run_rebalance_cycle(
+                    state_dir=td,
+                    mode=ExecutionMode.LIVE_SMALL,
+                    profile=prof,
+                    initial_nav_usd=9999.0,
+                    snapshot=snap,
+                    envelope=env,
+                    confirm_live_small=True,
+                    now_utc=self.now,
+                )
+                self.assertEqual(rec["event"], "rebalance_executed")
+                self.assertEqual(rec["cancelled_open_orders"], 1)
+                self.assertEqual(rec["equity_usd"], 4000.0)
+                # Every submitted order must obey max_order_usd = $100!
+                create_bodies = [json.loads(b) for m, p, b in api_calls if p == "/v5/order/create"]
+                self.assertGreater(len(create_bodies), 15)
+                for b in create_bodies:
+                    self.assertEqual(b["orderType"], "Limit")
+                    self.assertEqual(b["timeInForce"], "PostOnly")
+                    self.assertLessEqual(float(b["qty"]) * float(b["price"]), 100.0 + 1e-4)
+
+                # Verify first init set day_peak_equity_usd == reconciled 4000.0 (NOT 9999.0!)
+                with open(os.path.join(td, "state.json"), "r", encoding="utf-8") as f:
+                    st_saved = RuntimeState.from_dict(json.load(f))
+                self.assertAlmostEqual(st_saved.day_peak_equity_usd, 4000.0)
+                self.assertFalse(st_saved.halved_today)
+
+                # 3) LiveSmall monitor: oversized single-coin stop must cancel open orders, split to <= $100,
+                #    use slippage-capped IOC Limit (NEVER Market), and NOT set stopped_today on partial fill!
+                st_saved.positions["SOLUSDT"] = PositionState("SOLUSDT", "SOLUSDT", -3.0, 100.0, 100.0, 100.0)
+                with open(os.path.join(td, "state.json"), "w", encoding="utf-8") as f:
+                    json.dump(st_saved.to_dict(), f)
+                mock_state["open_orders"] = [{"orderId": "resting-sol", "symbol": "SOLUSDT"}]
+                mock_state["positions"] = [{"symbol": "SOLUSDT", "side": "Sell", "size": "3.0", "avgPrice": "100", "markPrice": "126"}]
+                mock_state["equity"] = 3922.0
+                api_calls.clear()
+
+                # Simulate partial fill (position still 1.5 remaining after IOC exits!)
+                m_partial = run_monitor_cycle(
+                    state_dir=td,
+                    mode=ExecutionMode.LIVE_SMALL,
+                    profile=prof,
+                    live_bbo={"SOLUSDT": (125.95, 126.05)},
+                    instruments={"SOLUSDT": snap.instruments["SOLUSDT"]},
+                    envelope=env,
+                    confirm_live_small=True,
+                    now_utc=self.now + datetime.timedelta(hours=1),
+                )
+                self.assertEqual(m_partial["action"], "single_coin_stop")
+                self.assertEqual(m_partial["cancelled_open_orders"], 1)
+                self.assertIn("SOLUSDT", m_partial["residual_positions"])
+                stop_orders = [json.loads(b) for m, p, b in api_calls if p == "/v5/order/create"]
+                self.assertGreaterEqual(len(stop_orders), 4)  # $378 split into <= $100 slices
+                for b in stop_orders:
+                    self.assertEqual(b["orderType"], "Limit")
+                    self.assertEqual(b["timeInForce"], "IOC")
+                    self.assertTrue(b["reduceOnly"])
+                    self.assertLessEqual(float(b["qty"]) * float(b["price"]), 100.0 + 1e-4)
+                    self.assertLessEqual(float(b["price"]), 126.0 * (1.0 + 25.0 / 1e4) + 1e-6)
+                with open(os.path.join(td, "state.json"), "r", encoding="utf-8") as f:
+                    st_after_partial = RuntimeState.from_dict(json.load(f))
+                # Because residual position remained, stopped_today MUST still be False!
+                self.assertFalse(st_after_partial.positions["SOLUSDT"].stopped_today)
+
+                # 4) Next day's LiveSmall rebalance resets halved_today=False and day_peak_equity_usd!
+                st_after_partial.halved_today = True
+                st_after_partial.day_peak_equity_usd = 4500.0
+                with open(os.path.join(td, "state.json"), "w", encoding="utf-8") as f:
+                    json.dump(st_after_partial.to_dict(), f)
+                mock_state["positions"] = []
+                mock_state["equity"] = 3950.0
+                snap_next = _make_synthetic_snapshot(self.now + datetime.timedelta(days=1), n_syms=30)
+                rec2 = run_rebalance_cycle(
+                    state_dir=td,
+                    mode=ExecutionMode.LIVE_SMALL,
+                    profile=prof,
+                    initial_nav_usd=4000.0,
+                    snapshot=snap_next,
+                    envelope=env,
+                    confirm_live_small=True,
+                    now_utc=self.now + datetime.timedelta(days=1),
+                )
+                self.assertEqual(rec2["event"], "rebalance_executed")
+                with open(os.path.join(td, "state.json"), "r", encoding="utf-8") as f:
+                    st_reset = RuntimeState.from_dict(json.load(f))
+                self.assertFalse(st_reset.halved_today)
+                self.assertAlmostEqual(st_reset.day_peak_equity_usd, 3950.0)
 
 
 if __name__ == "__main__":

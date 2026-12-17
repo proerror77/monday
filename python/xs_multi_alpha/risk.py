@@ -184,11 +184,28 @@ class RiskGuard:
         self.confirm_live_small = confirm_live_small
         self._hmac_secret = hmac_secret
 
+    def effective_order_limits(self, nav_usd: float) -> Tuple[float, float, float, float]:
+        """Return (max_gross, max_single_coin_w, max_order_usd, max_slippage_bps)."""
+        if self.mode == ExecutionMode.LIVE_SMALL and self.envelope is not None:
+            return (
+                min(self.limits.max_gross_leverage, self.envelope.max_gross_leverage),
+                min(self.limits.max_single_coin_weight, self.envelope.max_single_coin_weight),
+                self.envelope.max_order_usd,
+                min(self.limits.max_slippage_bps, self.envelope.max_slippage_bps),
+            )
+        return (
+            self.limits.max_gross_leverage,
+            self.limits.max_single_coin_weight,
+            max(nav_usd * self.limits.max_single_coin_weight * 2.0, 1e-6),
+            self.limits.max_slippage_bps,
+        )
+
     def validate_activation(
         self,
         now_utc: datetime.datetime,
         nav_usd: float,
         allow_nav_above_cap_for_reduce_only: bool = False,
+        authenticated_account_id: Optional[str] = None,
     ) -> None:
         """Fail closed if LiveSmall is requested without a complete, valid, unexpired signed envelope."""
         if not (math.isfinite(nav_usd) and nav_usd > 0.0):
@@ -208,6 +225,14 @@ class RiskGuard:
             raise RiskRejectionError(f"envelope mode mismatch: {env.mode}")
         if env.venue != "bybit":
             raise RiskRejectionError(f"envelope venue mismatch: {env.venue}")
+        if not env.account_id or not env.account_id.strip():
+            raise RiskRejectionError("envelope account_id must be non-empty")
+        if authenticated_account_id is not None:
+            auth_id = str(authenticated_account_id).strip()
+            if not auth_id or not hmac.compare_digest(env.account_id.strip(), auth_id):
+                raise RiskRejectionError(
+                    f"authenticated Bybit account '{auth_id}' does not match envelope account_id '{env.account_id}'"
+                )
         if env.profile != self.profile.value:
             raise RiskRejectionError(
                 f"envelope profile {env.profile} != runtime profile {self.profile.value}"
@@ -250,69 +275,30 @@ class RiskGuard:
         if not hmac.compare_digest(env.hmac_sha256, expected_sig):
             raise RiskRejectionError("envelope hmac_sha256 verification failed")
 
-    def validate_rebalance_batch(
+    def validate_orders_for_submission(
         self,
-        state: RuntimeState,
-        target_weights: Mapping[str, float],
         intents: Sequence[OrderIntent],
-        data_age_sec: float,
-        valid_symbol_count: int,
+        nav_usd: float,
         now_utc: datetime.datetime,
+        authenticated_account_id: Optional[str] = None,
     ) -> None:
-        """Fail-closed pre-trade gate checked before ANY rebalance order is sent."""
-        if state.paused:
-            raise RiskRejectionError(
-                f"runtime is paused ({state.pause_reason}); cannot auto-resume or submit rebalance"
-            )
-        self.validate_activation(now_utc, state.equity_usd)
-        if not math.isfinite(data_age_sec) or data_age_sec < 0.0 or data_age_sec > self.limits.stale_data_max_age_sec:
-            raise RiskRejectionError(
-                f"stale market data: age={data_age_sec:.1f}s > limit={self.limits.stale_data_max_age_sec}s"
-            )
-        if valid_symbol_count < self.limits.min_valid_universe_symbols:
-            raise RiskRejectionError(
-                f"insufficient universe: {valid_symbol_count} < {self.limits.min_valid_universe_symbols}"
-            )
-
-        max_gross = (
-            min(self.limits.max_gross_leverage, self.envelope.max_gross_leverage)
-            if (self.mode == ExecutionMode.LIVE_SMALL and self.envelope is not None)
-            else self.limits.max_gross_leverage
+        """Enforce order-size and slippage/spread limits on EVERY order path (including reduce-only)."""
+        all_reduce_only = bool(intents) and all(o.reduce_only for o in intents)
+        self.validate_activation(
+            now_utc,
+            nav_usd,
+            allow_nav_above_cap_for_reduce_only=all_reduce_only,
+            authenticated_account_id=authenticated_account_id,
         )
-        max_coin_w = (
-            min(self.limits.max_single_coin_weight, self.envelope.max_single_coin_weight)
-            if (self.mode == ExecutionMode.LIVE_SMALL and self.envelope is not None)
-            else self.limits.max_single_coin_weight
-        )
-        max_slip_bps = (
-            min(self.limits.max_slippage_bps, self.envelope.max_slippage_bps)
-            if (self.mode == ExecutionMode.LIVE_SMALL and self.envelope is not None)
-            else self.limits.max_slippage_bps
-        )
-        max_order_usd = (
-            self.envelope.max_order_usd
-            if (self.mode == ExecutionMode.LIVE_SMALL and self.envelope is not None)
-            else state.equity_usd * max_coin_w * 2.0
-        )
-
-        gross = 0.0
-        for sym, w in target_weights.items():
-            if not math.isfinite(w):
-                raise RiskRejectionError(f"non-finite target weight for {sym}: {w}")
-            if abs(w) > max_coin_w + 1e-9:
-                raise RiskRejectionError(
-                    f"single-coin weight breach for {sym}: |{w:.4f}| > {max_coin_w:.4f}"
-                )
-            gross += abs(w)
-        if gross > max_gross + 1e-6:
-            raise RiskRejectionError(f"gross leverage breach: {gross:.4f} > {max_gross:.4f}")
+        _, _, max_order_usd, max_slip_bps = self.effective_order_limits(nav_usd)
+        enforce_reduce_only_caps = self.mode == ExecutionMode.LIVE_SMALL
 
         for order in intents:
             if not (math.isfinite(order.delta_qty) and order.delta_qty > 0.0):
                 raise RiskRejectionError(f"invalid order qty for {order.symbol}: {order.delta_qty}")
             if not (math.isfinite(order.notional_usd) and order.notional_usd > 0.0):
                 raise RiskRejectionError(f"invalid order notional for {order.symbol}")
-            if not order.reduce_only and order.notional_usd > max_order_usd + 1e-6:
+            if (enforce_reduce_only_caps or not order.reduce_only) and order.notional_usd > max_order_usd + 1e-6:
                 raise RiskRejectionError(
                     f"order notional breach for {order.symbol}: ${order.notional_usd:.2f} > max ${max_order_usd:.2f}"
                 )
@@ -322,10 +308,68 @@ class RiskGuard:
                 )
             mid = 0.5 * (order.bid_price + order.ask_price)
             spread_bps = (order.ask_price - order.bid_price) / mid * 1e4
-            if not order.reduce_only and spread_bps > max_slip_bps:
+            if (enforce_reduce_only_caps or not order.reduce_only) and spread_bps > max_slip_bps:
                 raise RiskRejectionError(
                     f"spread/slippage gate breach for {order.symbol}: {spread_bps:.2f}bp > {max_slip_bps:.2f}bp"
                 )
+
+    def validate_rebalance_batch(
+        self,
+        state: RuntimeState,
+        target_weights: Mapping[str, float],
+        intents: Sequence[OrderIntent],
+        data_age_sec: float,
+        valid_symbol_count: int,
+        now_utc: datetime.datetime,
+        post_rebalance_weights: Optional[Mapping[str, float]] = None,
+        authenticated_account_id: Optional[str] = None,
+    ) -> None:
+        """Fail-closed pre-trade gate checked before ANY rebalance order is sent."""
+        if state.paused:
+            raise RiskRejectionError(
+                f"runtime is paused ({state.pause_reason}); cannot auto-resume or submit rebalance"
+            )
+        self.validate_activation(
+            now_utc, state.equity_usd, authenticated_account_id=authenticated_account_id
+        )
+        if not math.isfinite(data_age_sec) or data_age_sec < -5.0 or data_age_sec > self.limits.stale_data_max_age_sec:
+            raise RiskRejectionError(
+                f"stale or invalid market data age: age={data_age_sec:.1f}s (limit={self.limits.stale_data_max_age_sec}s)"
+            )
+        if valid_symbol_count < self.limits.min_valid_universe_symbols:
+            raise RiskRejectionError(
+                f"insufficient universe: {valid_symbol_count} < {self.limits.min_valid_universe_symbols}"
+            )
+
+        max_gross, max_coin_w, _, _ = self.effective_order_limits(state.equity_usd)
+
+        def _check_weight_map(label: str, wmap: Mapping[str, float]) -> None:
+            gross = 0.0
+            for sym, w in wmap.items():
+                if not math.isfinite(w):
+                    raise RiskRejectionError(f"non-finite {label} weight for {sym}: {w}")
+                if abs(w) > max_coin_w + 1e-6:
+                    raise RiskRejectionError(
+                        f"single-coin {label} weight breach for {sym}: |{w:.4f}| > {max_coin_w:.4f}"
+                    )
+                gross += abs(w)
+            if gross > max_gross + 1e-5:
+                raise RiskRejectionError(
+                    f"gross leverage {label} breach: {gross:.4f} > {max_gross:.4f}"
+                )
+
+        _check_weight_map("target", target_weights)
+        if post_rebalance_weights is not None:
+            has_risk_increasing = any(not o.reduce_only for o in intents)
+            if has_risk_increasing:
+                _check_weight_map("post-rebalance", post_rebalance_weights)
+
+        self.validate_orders_for_submission(
+            intents=intents,
+            nav_usd=state.equity_usd,
+            now_utc=now_utc,
+            authenticated_account_id=authenticated_account_id,
+        )
 
     def evaluate_intraday_risk(
         self,

@@ -161,33 +161,54 @@ def _compute_cs_dollar_neutral_weights(
 
     sum_l = sum(longs.values())
     sum_s = sum(-w for w in shorts.values())
+    target_leg = min(0.5, len(longs) * single_coin_cap, len(shorts) * single_coin_cap)
+    if target_leg <= 1e-9:
+        return weights
+
     loc: Dict[str, float] = {}
     for s in valid_syms:
         if s in longs:
-            loc[s] = min(single_coin_cap, 0.5 * longs[s] / sum_l)
+            loc[s] = min(single_coin_cap, target_leg * longs[s] / sum_l)
         elif s in shorts:
-            loc[s] = max(-single_coin_cap, -0.5 * (-shorts[s]) / sum_s)
+            loc[s] = max(-single_coin_cap, -target_leg * (-shorts[s]) / sum_s)
         else:
             loc[s] = 0.0
 
-    # Iterative cap-preserving renormalization so gross <= 1.0 and each leg respects single_coin_cap.
-    for _ in range(8):
+    # Iterative cap-preserving renormalization so both legs converge to exact target_leg (net = 0).
+    for _ in range(12):
         l_sum = sum(w for w in loc.values() if w > 0.0)
         s_sum = sum(-w for w in loc.values() if w < 0.0)
         if l_sum > 0.0:
-            scale_l = 0.5 / l_sum
+            scale_l = target_leg / l_sum
             for s in list(loc):
                 if loc[s] > 0.0:
                     loc[s] = min(single_coin_cap, loc[s] * scale_l)
         if s_sum > 0.0:
-            scale_s = 0.5 / s_sum
+            scale_s = target_leg / s_sum
             for s in list(loc):
                 if loc[s] < 0.0:
                     loc[s] = max(-single_coin_cap, loc[s] * scale_s)
-        if abs(sum(w for w in loc.values() if w > 0.0) - 0.5) < 1e-9 and abs(
-            sum(-w for w in loc.values() if w < 0.0) - 0.5
+        if abs(sum(w for w in loc.values() if w > 0.0) - target_leg) < 1e-9 and abs(
+            sum(-w for w in loc.values() if w < 0.0) - target_leg
         ) < 1e-9:
             break
+
+    # Final exact dollar-neutral equalization: never return a net-biased leg if one side hit cap.
+    l_final = sum(w for w in loc.values() if w > 0.0)
+    s_final = sum(-w for w in loc.values() if w < 0.0)
+    common_leg = min(l_final, s_final)
+    if common_leg <= 1e-9:
+        return weights
+    if l_final > common_leg + 1e-12:
+        ratio = common_leg / l_final
+        for s in list(loc):
+            if loc[s] > 0.0:
+                loc[s] *= ratio
+    if s_final > common_leg + 1e-12:
+        ratio = common_leg / s_final
+        for s in list(loc):
+            if loc[s] < 0.0:
+                loc[s] *= ratio
 
     for s, w in loc.items():
         weights[s] = w
