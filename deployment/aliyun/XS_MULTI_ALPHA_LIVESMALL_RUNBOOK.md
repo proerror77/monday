@@ -8,7 +8,7 @@ This runbook activates the standalone ADR-0006 `python/xs_multi_alpha` runtime i
 2. Create an isolated Bybit Unified Trading Account (UTA) sub-account:
    - Set **One-Way Mode** (`positionIdx=0`); Hedge Mode fails closed.
    - Hold zero manual positions and zero open orders.
-   - Fund **`$2,000`–`$5,000` USDT** (`$2,000` is the clean Canon-40 minimum for `BTCUSDT` lot size).
+   - Fund **`$2,000`–`$5,000` USDT** for full 40-coin `main_b_allweather_4f` (`$2,000` is the clean Canon-40 minimum for `BTCUSDT` lot size), or **`$70`–`$2,000` USDT** for concentrated 10-coin `main_b_micro_10c` (`5L+5S` excluding `BTC/ETH/BNB/LTC`, `0.94x` target gross, `hysteresis=2`, `-6%` halve / `-15%` kill-switch).
 3. Create a least-privilege Bybit V5 API key on that sub-account:
    - Grant Contract/UTA read + trade only; disable withdrawals.
    - Restrict IP whitelist to the Alibaba Cloud Tokyo execution host IP.
@@ -22,6 +22,7 @@ Keep the HMAC signing key (`>= 32` random hex chars, mode `0600`) strictly offli
 umask 077 && openssl rand -hex 32 > ~/.monday-secrets/xs-envelope.key
 
 # Sign a 14-day bounded envelope bound to the exact Bybit sub-account UID
+# (Use `--profile main_b_micro_10c --max-nav-usd 150 --max-order-usd 18` for $70-$150 micro live)
 python3 -m python.xs_multi_alpha.envelope sign \
   --profile main_b_allweather_4f \
   --account-id "<BYBIT_SUBACCOUNT_UID>" \
@@ -48,7 +49,9 @@ git archive --format=tar.gz --output="/tmp/xs_multi_alpha_${GIT_SHA:0:9}.tar.gz"
 TAR_SHA=$(shasum -a 256 "/tmp/xs_multi_alpha_${GIT_SHA:0:9}.tar.gz" | awk '{print $1}')
 
 # On Aliyun Tokyo host (does NOT start or enable timers; leaves existing Tokyo Paper untouched)
+# Pass `--profile main_b_micro_10c` for $70-$2,000 micro live (default: main_b_allweather_4f)
 sudo deployment/aliyun/xs-multi-alpha-hostctl.sh stage \
+  --profile main_b_allweather_4f \
   "/tmp/xs_multi_alpha_${GIT_SHA:0:9}.tar.gz" "$TAR_SHA" "$GIT_SHA"
 ```
 
