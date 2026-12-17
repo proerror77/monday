@@ -28,7 +28,6 @@ TIMERS=(
   "xs-multi-alpha-live-small-monitor.timer"
   "xs-multi-alpha-live-small-rebalance.timer"
 )
-UNITS=("${SERVICES[@]}" "${TIMERS[@]}")
 
 TEST_ROOT=""
 SYSTEMCTL_BIN="systemctl"
