@@ -66,7 +66,17 @@ BINANCE_SYMBOL_MAP: Dict[str, str] = {sym: sym for sym in CANON_40_SYMBOLS}
 class StrategyProfile(str, Enum):
     MAIN_A_SIGNALNET_3F = "main_a_signalnet_3f"
     MAIN_B_ALLWEATHER_4F = "main_b_allweather_4f"
+    MAIN_B_MICRO_10C = "main_b_micro_10c"
     SOLO_CARRY7D = "solo_carry7d"
+
+
+# Micro-capital 10-coin concentrated parameters (excludes high first-valid-lot majors
+# BTC/ETH/BNB/LTC whose qtyStep*price or minOrderQty exceeds $8 so all 36 remaining Canon-40
+# coins clear Bybit's $5 minNotional cleanly even at the $70 NAV floor).
+MICRO_10C_EXCLUDED_SYMBOLS: Tuple[str, ...] = ("BTCUSDT", "ETHUSDT", "BNBUSDT", "LTCUSDT")
+MICRO_10C_TOP_K: int = 5
+MICRO_10C_HYSTERESIS: int = 2
+MICRO_10C_TARGET_GROSS: float = 0.94
 
 
 @dataclass(frozen=True)
@@ -88,10 +98,33 @@ class RiskLimits:
 
 DEFAULT_RISK_LIMITS = RiskLimits()
 
+MICRO_10C_RISK_LIMITS = RiskLimits(
+    max_gross_leverage=1.0,
+    max_single_coin_weight=0.12,
+    cs_single_coin_cap=0.10,
+    tsmom_single_coin_cap=0.15,
+    single_coin_intraday_hard_stop_pct=0.25,
+    portfolio_intraday_emergency_halve_dd_pct=0.06,
+    portfolio_hard_kill_switch_dd_pct=0.15,
+    max_slippage_bps=25.0,
+    stale_data_max_age_sec=900,
+    min_valid_universe_symbols=24,
+    deadband_min_delta_w=0.015,
+    ema_smoothing=0.50,
+    recommended_min_nav_usd=70.0,
+)
+
+
+def risk_limits_for_profile(profile: StrategyProfile) -> RiskLimits:
+    """Return canonical RiskLimits bound to the given strategy profile."""
+    if profile == StrategyProfile.MAIN_B_MICRO_10C:
+        return MICRO_10C_RISK_LIMITS
+    return DEFAULT_RISK_LIMITS
+
 
 def build_frozen_spec(profile: StrategyProfile = StrategyProfile.MAIN_B_ALLWEATHER_4F) -> dict:
     """Return canonical deterministic spec dictionary for hashing and envelope binding."""
-    return {
+    spec = {
         "spec_version": SPEC_VERSION,
         "profile": profile.value,
         "universe": {
@@ -111,8 +144,17 @@ def build_frozen_spec(profile: StrategyProfile = StrategyProfile.MAIN_B_ALLWEATH
                 "TSMOM_14_30_60d": 0.15,
             },
         },
-        "risk_limits": asdict(DEFAULT_RISK_LIMITS),
+        "risk_limits": asdict(risk_limits_for_profile(profile)),
     }
+    if profile == StrategyProfile.MAIN_B_MICRO_10C:
+        spec["micro_10c"] = {
+            "excluded_symbols": list(MICRO_10C_EXCLUDED_SYMBOLS),
+            "hysteresis_rank_buffer": MICRO_10C_HYSTERESIS,
+            "target_gross_leverage": MICRO_10C_TARGET_GROSS,
+            "top_k_per_side": MICRO_10C_TOP_K,
+            "weighting": "equal_weight_dollar_neutral",
+        }
+    return spec
 
 
 def spec_sha256(profile: StrategyProfile = StrategyProfile.MAIN_B_ALLWEATHER_4F) -> str:

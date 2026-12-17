@@ -3055,6 +3055,337 @@ class TestXsMultiAlpha(unittest.TestCase):
                     envelope_path=env_path, state_dir=td, now_utc=self.now
                 )
 
+    def test_main_b_micro_10c_selection_excludes_btc_eth_hysteresis_and_deadband(self) -> None:
+        from python.xs_multi_alpha.spec import (
+            MICRO_10C_EXCLUDED_SYMBOLS,
+            MICRO_10C_TARGET_GROSS,
+            build_frozen_spec,
+        )
+
+        # Frozen 40-coin spec_sha256 MUST stay unchanged while micro_10c has its own distinct hash.
+        self.assertEqual(
+            spec_sha256(StrategyProfile.MAIN_B_ALLWEATHER_4F),
+            "b315d6afa424cba641a71b78831e012adefbcfa5357935b3247adff0e4c554f6",
+        )
+        self.assertNotEqual(
+            spec_sha256(StrategyProfile.MAIN_B_MICRO_10C),
+            spec_sha256(StrategyProfile.MAIN_B_ALLWEATHER_4F),
+        )
+        self.assertIn("micro_10c", build_frozen_spec(StrategyProfile.MAIN_B_MICRO_10C))
+
+        snap_raw = _make_synthetic_snapshot(self.now, n_syms=40)
+        # Match real Bybit micro-eligible lot granularity (stepUSD <= $5.57 for all non-BTC/ETH/BNB/LTC coins).
+        micro_insts = {
+            s: InstrumentMeta(
+                symbol=im.symbol,
+                bybit_symbol=im.bybit_symbol,
+                status=im.status,
+                qty_step="0.001",
+                min_order_qty=0.001,
+                min_notional_usd=5.0,
+                tick_size=im.tick_size,
+            )
+            for s, im in snap_raw.instruments.items()
+        }
+        snap = LiveMarketSnapshot(
+            fetched_at_utc=snap_raw.fetched_at_utc,
+            last_closed_day_ms=snap_raw.last_closed_day_ms,
+            series_by_symbol=snap_raw.series_by_symbol,
+            live_bbo=snap_raw.live_bbo,
+            instruments=micro_insts,
+            recent_funding_24h=snap_raw.recent_funding_24h,
+        )
+        res = compute_target_weights(
+            snap.series_by_symbol,
+            profile=StrategyProfile.MAIN_B_MICRO_10C,
+        )
+        tw = res.target_weights
+        for ex in MICRO_10C_EXCLUDED_SYMBOLS:
+            self.assertEqual(tw.get(ex, 0.0), 0.0)
+        longs = [s for s, w in tw.items() if w > 1e-9]
+        shorts = [s for s, w in tw.items() if w < -1e-9]
+        self.assertEqual(len(longs), 5)
+        self.assertEqual(len(shorts), 5)
+        self.assertAlmostEqual(sum(abs(w) for w in tw.values()), MICRO_10C_TARGET_GROSS, places=6)
+        self.assertAlmostEqual(sum(tw.values()), 0.0, places=6)
+
+        # Rank hysteresis: derive full 4F ranking on the same snapshot so we pick exact rank #6 & #10 longs.
+        res_4f = compute_target_weights(
+            snap.series_by_symbol,
+            profile=StrategyProfile.MAIN_B_ALLWEATHER_4F,
+        )
+        ranked_pos = sorted(
+            ((s, w) for s, w in res_4f.target_weights.items() if s not in MICRO_10C_EXCLUDED_SYMBOLS and w > 1e-9),
+            key=lambda x: (-x[1], x[0]),
+        )
+        ranked_neg = sorted(
+            ((s, w) for s, w in res_4f.target_weights.items() if s not in MICRO_10C_EXCLUDED_SYMBOLS and w < -1e-9),
+            key=lambda x: (x[1], x[0]),
+        )
+        rank6_long = ranked_pos[5][0]  # inside top 5 + hysteresis(2) = top 7 -> MUST be retained
+        rank9_long = ranked_pos[8][0]  # outside top 7 -> MUST exit to 0.0 (even with small prev_w < deadband!)
+        rank1_long = ranked_pos[0][0]
+        prev_live = {
+            rank1_long: 0.098,  # within deadband 0.015 of 0.094 -> stays 0.098
+            rank6_long: 0.094,  # hysteresis retains rank #6
+            rank9_long: 0.010,  # small leftover outside top 7 -> MUST exit to 0.0, NOT suppressed by deadband!
+            ranked_neg[0][0]: -0.094,
+        }
+        res_h = compute_target_weights(
+            snap.series_by_symbol,
+            profile=StrategyProfile.MAIN_B_MICRO_10C,
+            prev_live_weights=prev_live,
+            apply_deadband=True,
+        )
+        self.assertGreater(res_h.target_weights[rank6_long], 0.0)
+        self.assertEqual(res_h.target_weights[rank9_long], 0.0)
+        self.assertAlmostEqual(res_h.target_weights[rank1_long], 0.098, places=6)
+
+    def test_main_b_micro_10c_envelope_preflight_live_rebalance_and_kill_switch(self) -> None:
+        hmac_key = hashlib.sha256(b"monday-xs-micro10c-live-fixture").hexdigest()
+        prof = StrategyProfile.MAIN_B_MICRO_10C
+
+        # Bounds: accepts $70..$2000 for micro_10c; rejects $50 and $2500; 40-coin still rejects $150.
+        with self.assertRaises(RiskRejectionError):
+            envelope_mod.sign_live_small_envelope(
+                profile=prof, account_id="uid-m10", max_nav_usd=50.0, max_order_usd=6.0, hmac_secret=hmac_key, now_utc=self.now
+            )
+        with self.assertRaises(RiskRejectionError):
+            envelope_mod.sign_live_small_envelope(
+                profile=prof, account_id="uid-m10", max_nav_usd=2500.0, max_order_usd=100.0, hmac_secret=hmac_key, now_utc=self.now
+            )
+        with self.assertRaises(RiskRejectionError):
+            envelope_mod.sign_live_small_envelope(
+                profile=StrategyProfile.MAIN_B_ALLWEATHER_4F,
+                account_id="uid-m10",
+                max_nav_usd=150.0,
+                max_order_usd=18.0,
+                hmac_secret=hmac_key,
+                now_utc=self.now,
+            )
+
+        env = envelope_mod.sign_live_small_envelope(
+            profile=prof,
+            account_id="uid-m10",
+            max_nav_usd=150.0,
+            max_order_usd=18.0,
+            ttl_days=14.0,
+            hmac_secret=hmac_key,
+            now_utc=self.now,
+        )
+
+        snap_raw = _make_synthetic_snapshot(self.now, n_syms=40)
+        # Match real Bybit micro-eligible lot granularity (stepUSD <= $5.57 for all non-BTC/ETH/BNB/LTC coins).
+        micro_insts = {
+            s: InstrumentMeta(
+                symbol=im.symbol,
+                bybit_symbol=im.bybit_symbol,
+                status=im.status,
+                qty_step="0.001",
+                min_order_qty=0.001,
+                min_notional_usd=5.0,
+                tick_size=im.tick_size,
+            )
+            for s, im in snap_raw.instruments.items()
+        }
+        snap = LiveMarketSnapshot(
+            fetched_at_utc=snap_raw.fetched_at_utc,
+            last_closed_day_ms=snap_raw.last_closed_day_ms,
+            series_by_symbol=snap_raw.series_by_symbol,
+            live_bbo=snap_raw.live_bbo,
+            instruments=micro_insts,
+            recent_funding_24h=snap_raw.recent_funding_24h,
+        )
+        created_orders: list[dict] = []
+        mock_state = {"equity": "87.04", "positions": []}
+
+        def fake_signed(method: str, path: str, body_or_query: str) -> dict:
+            if path == "/v5/user/query-api":
+                return {"retCode": 0, "result": {"userID": "uid-m10"}}
+            if path == "/v5/account/wallet-balance":
+                return {"retCode": 0, "result": {"list": [{"totalEquity": mock_state["equity"]}]}}
+            if path == "/v5/position/list":
+                if "symbol=BTCUSDT" in body_or_query:
+                    return {"retCode": 0, "result": {"list": [{"symbol": "BTCUSDT", "positionIdx": 0, "size": "0"}]}}
+                return {"retCode": 0, "result": {"list": list(mock_state["positions"]), "nextPageCursor": ""}}
+            if path in ("/v5/order/realtime", "/v5/order/history"):
+                if "orderId=" in body_or_query:
+                    return {"retCode": 0, "result": {"list": [{"orderStatus": "New", "cumExecQty": "0", "avgPrice": "0"}]}}
+                return {"retCode": 0, "result": {"list": [], "nextPageCursor": ""}}
+            if path == "/v5/order/create":
+                body = json.loads(body_or_query)
+                created_orders.append(body)
+                return {"retCode": 0, "result": {"orderId": f"m10-{len(created_orders)}"}}
+            raise AssertionError(f"unexpected {method} {path}")
+
+        env_vars = {"MONDAY_ENVELOPE_HMAC_KEY": hmac_key, "BYBIT_API_KEY": "k", "BYBIT_API_SECRET": "s"}
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, env_vars), mock.patch.object(
+            BybitV5LiveSmallBroker, "_signed_request", side_effect=fake_signed
+        ):
+            env_path = os.path.join(td, "env.json")
+            envelope_mod.write_envelope_atomic(env_path, env)
+
+            # Preflight accepts $87.04, rejects $60 (< $70 floor), rejects $160 (> $150 max_nav).
+            pre = envelope_mod.preflight_live_small_account(
+                envelope_path=env_path, state_dir=td, expected_profile=prof, now_utc=self.now
+            )
+            self.assertEqual(pre["event"], "live_small_preflight_ok")
+            self.assertEqual(pre["profile"], "main_b_micro_10c")
+            self.assertAlmostEqual(pre["live_equity_usd"], 87.04)
+
+            mock_state["equity"] = "60.0"
+            with self.assertRaises(RiskRejectionError):
+                envelope_mod.preflight_live_small_account(
+                    envelope_path=env_path, state_dir=td, expected_profile=prof, now_utc=self.now
+                )
+            mock_state["equity"] = "160.0"
+            with self.assertRaises(RiskRejectionError):
+                envelope_mod.preflight_live_small_account(
+                    envelope_path=env_path, state_dir=td, expected_profile=prof, now_utc=self.now
+                )
+            mock_state["equity"] = "87.04"
+
+            # Cold-start live rebalance even with default initial_nav_usd=5000.0 initializes peak=87.04
+            # and submits exact 10 PostOnly orders (5 Buy + 5 Sell, zero BTC/ETH, each >= $5 and <= $18).
+            rec = run_rebalance_cycle(
+                state_dir=td,
+                mode=ExecutionMode.LIVE_SMALL,
+                profile=prof,
+                initial_nav_usd=5000.0,
+                snapshot=snap,
+                envelope=env,
+                confirm_live_small=True,
+                now_utc=self.now,
+            )
+            self.assertEqual(rec["event"], "rebalance_executed")
+            self.assertEqual(len(created_orders), 10)
+            self.assertEqual(sum(1 for o in created_orders if o["side"] == "Buy"), 5)
+            self.assertEqual(sum(1 for o in created_orders if o["side"] == "Sell"), 5)
+            self.assertNotIn("BTCUSDT", {o["symbol"] for o in created_orders})
+            self.assertNotIn("ETHUSDT", {o["symbol"] for o in created_orders})
+            for o in created_orders:
+                notional = float(o["qty"]) * float(o["price"])
+                self.assertGreaterEqual(notional, 5.0)
+                self.assertLessEqual(notional, 18.0)
+
+            with open(os.path.join(td, "state.json"), "r", encoding="utf-8") as f:
+                st = RuntimeState.from_dict(json.load(f))
+            self.assertAlmostEqual(st.peak_equity_usd, 87.04)
+            self.assertTrue(st.live_initialized)
+
+            # Risk limits: micro_10c intraday kill-switch is 15% (not 10%): -12% DD does NOT latch pause, -16% DOES!
+            guard = RiskGuard(ExecutionMode.LIVE_SMALL, prof, envelope=env, confirm_live_small=True, hmac_secret=hmac_key)
+            st_12 = RuntimeState(
+                mode=ExecutionMode.LIVE_SMALL.value,
+                profile=prof.value,
+                equity_usd=87.04 * 0.88,
+                peak_equity_usd=87.04,
+                day_peak_equity_usd=87.04,
+            )
+            dec_12 = guard.evaluate_intraday_risk(st_12, {})
+            self.assertFalse(dec_12.latch_pause)
+            st_16 = RuntimeState(
+                mode=ExecutionMode.LIVE_SMALL.value,
+                profile=prof.value,
+                equity_usd=87.04 * 0.84,
+                peak_equity_usd=87.04,
+                day_peak_equity_usd=87.04,
+            )
+            dec_16 = guard.evaluate_intraday_risk(st_16, {})
+            self.assertTrue(dec_16.latch_pause)
+            self.assertEqual(dec_16.action, "kill_switch_flatten")
+
+    def test_main_b_micro_10c_verifies_live_lot_tradability_reselects_and_fails_closed(self) -> None:
+        # Codex P2 exact scenario: at $70 NAV (leg=$6.58), a symbol priced at $3.50 with qtyStep=1
+        # and minNotional=$5 rounds down to 1 unit = $3.50 < $5.00. Runtime MUST skip it,
+        # re-select the next tradeable coin to emit exact 5L+5S=10 orders, and fail closed if <5 exist!
+        snap_raw = _make_synthetic_snapshot(self.now, n_syms=40)
+        micro_insts = {
+            s: InstrumentMeta(
+                symbol=im.symbol,
+                bybit_symbol=im.bybit_symbol,
+                status=im.status,
+                qty_step="0.001",
+                min_order_qty=0.001,
+                min_notional_usd=5.0,
+                tick_size=im.tick_size,
+            )
+            for s, im in snap_raw.instruments.items()
+        }
+        # Find the top-ranked micro long on this snapshot and make it untradable at $70 ($3.50, step=1)
+        base_res = compute_target_weights(snap_raw.series_by_symbol, StrategyProfile.MAIN_B_MICRO_10C)
+        top_long = next(s for s, w in base_res.target_weights.items() if w > 0.0)
+        reselect_bbo = {**snap_raw.live_bbo, top_long: (3.499, 3.501)}
+        reselect_insts = {
+            **micro_insts,
+            top_long: InstrumentMeta(
+                symbol=top_long,
+                bybit_symbol=BYBIT_SYMBOL_MAP[top_long],
+                status="Trading",
+                qty_step="1",
+                min_order_qty=1.0,
+                min_notional_usd=5.0,
+                tick_size="0.001",
+            ),
+        }
+        snap_reselect = LiveMarketSnapshot(
+            fetched_at_utc=snap_raw.fetched_at_utc,
+            last_closed_day_ms=snap_raw.last_closed_day_ms,
+            series_by_symbol=snap_raw.series_by_symbol,
+            live_bbo=reselect_bbo,
+            instruments=reselect_insts,
+            recent_funding_24h=snap_raw.recent_funding_24h,
+        )
+
+        with tempfile.TemporaryDirectory() as td1:
+            rec = run_rebalance_cycle(
+                state_dir=td1,
+                mode=ExecutionMode.SHADOW,
+                profile=StrategyProfile.MAIN_B_MICRO_10C,
+                initial_nav_usd=70.0,
+                snapshot=snap_reselect,
+                now_utc=self.now,
+            )
+            self.assertEqual(rec["event"], "rebalance_executed")
+            submitted = rec["submitted_orders"]
+            self.assertEqual(len(submitted), 10)
+            self.assertEqual(sum(1 for o in submitted if o["side"] == "Buy"), 5)
+            self.assertEqual(sum(1 for o in submitted if o["side"] == "Sell"), 5)
+            self.assertNotIn(top_long, {o["symbol"] for o in submitted})
+
+        # Fail closed when ALL symbols fail min-lot tradability at $70 NAV (cannot form 5L+5S)
+        all_untradable_bbo = {s: (3.499, 3.501) for s in snap_raw.live_bbo}
+        all_untradable_insts = {
+            s: InstrumentMeta(
+                symbol=s,
+                bybit_symbol=BYBIT_SYMBOL_MAP[s],
+                status="Trading",
+                qty_step="1",
+                min_order_qty=1.0,
+                min_notional_usd=5.0,
+                tick_size="0.001",
+            )
+            for s in micro_insts
+        }
+        snap_impossible = LiveMarketSnapshot(
+            fetched_at_utc=snap_raw.fetched_at_utc,
+            last_closed_day_ms=snap_raw.last_closed_day_ms,
+            series_by_symbol=snap_raw.series_by_symbol,
+            live_bbo=all_untradable_bbo,
+            instruments=all_untradable_insts,
+            recent_funding_24h=snap_raw.recent_funding_24h,
+        )
+        with tempfile.TemporaryDirectory() as td2:
+            with self.assertRaises(RiskRejectionError):
+                run_rebalance_cycle(
+                    state_dir=td2,
+                    mode=ExecutionMode.SHADOW,
+                    profile=StrategyProfile.MAIN_B_MICRO_10C,
+                    initial_nav_usd=70.0,
+                    snapshot=snap_impossible,
+                    now_utc=self.now,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

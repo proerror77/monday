@@ -349,4 +349,59 @@ assert d["state"]["equity_usd"] == 2000.0
 assert len(d["ledgerEvents"]) == 1
 ' "$EXPORT_OUT" "$FIX_REDACT_SENTINEL" "$FIX_HMAC_VAL"
 
+# 8) Micro-10c profile staging: renders service units for main_b_micro_10c, rejects unsupported profile,
+#    rejects tampered service unit mismatch, and exports main_b_micro_10c state cleanly!
+if bash "$HOSTCTL" --test-root "${TMP}/badprof" stage --profile solo_carry7d "$TARBALL" "$TAR_SHA" "$DUMMY_COMMIT" >/dev/null 2>&1; then
+  echo "FAIL: stage accepted unsupported LiveSmall profile solo_carry7d" >&2
+  exit 1
+fi
+
+MICRO_ROOT="${TMP}/micro10c"
+MICRO_STAGE_OUT=$(XS_TEST_SYSTEMCTL="$FRESH_255_SYSCTL" \
+  bash "$HOSTCTL" --test-root "$MICRO_ROOT" stage --profile main_b_micro_10c "$TARBALL" "$TAR_SHA" "$DUMMY_COMMIT")
+python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["event"] == "xs_multi_alpha_staged", d
+assert d["profile"] == "main_b_micro_10c", d
+assert d["state_dir"].endswith("/main_b_micro_10c"), d
+assert d["live_timers_enabled"] is False, d
+' "$MICRO_STAGE_OUT"
+grep -Eq '^ExecStart=.*--profile main_b_micro_10c --state-dir /var/lib/monday-xs-live-small/main_b_micro_10c ' \
+  "${MICRO_ROOT}/etc/systemd/system/xs-multi-alpha-live-small-rebalance.service"
+grep -Eq '^ExecStart=.*--profile main_b_micro_10c --state-dir /var/lib/monday-xs-live-small/main_b_micro_10c ' \
+  "${MICRO_ROOT}/etc/systemd/system/xs-multi-alpha-live-small-monitor.service"
+
+# Tampered service unit (mismatching RELEASE_INFO.json profile) MUST fail preflight closed!
+cp "${REPO_ROOT}/deployment/aliyun/xs-multi-alpha-live-small-rebalance.service" \
+  "${MICRO_ROOT}/etc/systemd/system/xs-multi-alpha-live-small-rebalance.service"
+mkdir -p "${MICRO_ROOT}/etc/monday-xs-live-small"
+chmod 0750 "${MICRO_ROOT}/etc/monday-xs-live-small"
+printf '%s=%s\n%s=%s\n%s=%s\n' \
+  "$FIX_KEY_NAME" "fixture-api-id" \
+  "$FIX_SEC_NAME" "$FIX_REDACT_SENTINEL" \
+  "$FIX_HMAC_NAME" "$FIX_HMAC_VAL" > "${MICRO_ROOT}/etc/monday-xs-live-small/secrets.env"
+chmod 0400 "${MICRO_ROOT}/etc/monday-xs-live-small/secrets.env"
+PYTHONPATH="${REPO_ROOT}" PYTHONDONTWRITEBYTECODE=1 MONDAY_ENVELOPE_HMAC_KEY="$FIX_HMAC_VAL" \
+  python3 -m python.xs_multi_alpha.envelope sign \
+    --profile main_b_micro_10c \
+    --account-id "uid-micro-test" \
+    --max-nav-usd 150 --max-order-usd 18 --ttl-days 14 \
+    --output "${MICRO_ROOT}/etc/monday-xs-live-small/envelope.json" >/dev/null
+chmod 0440 "${MICRO_ROOT}/etc/monday-xs-live-small/envelope.json"
+if bash "$HOSTCTL" --test-root "$MICRO_ROOT" preflight >/dev/null 2>&1; then
+  echo "FAIL: preflight accepted mismatched systemd service unit vs RELEASE_INFO.json!" >&2
+  exit 1
+fi
+
+echo '{"mode":"live_small","profile":"main_b_micro_10c","equity_usd":87.04}' \
+  > "${MICRO_ROOT}/var/lib/monday-xs-live-small/main_b_micro_10c/state.json"
+MICRO_EXPORT=$(bash "$HOSTCTL" --test-root "$MICRO_ROOT" readonly-export)
+python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["profile"] == "main_b_micro_10c", d
+assert d["state"]["equity_usd"] == 87.04, d
+' "$MICRO_EXPORT"
+
 echo "PASS: xs-multi-alpha-hostctl.sh contract tests passed"
