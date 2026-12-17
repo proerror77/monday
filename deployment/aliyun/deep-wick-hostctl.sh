@@ -397,14 +397,92 @@ cmd_stage() {
 
   assert_service_stopped_and_disabled
 
-  for chk_path in "$APP_DIR" "$STATE_ROOT" "$STATE_DIR" "$ETC_DIR" "${APP_DIR}/python" "${APP_DIR}/RELEASE_INFO.json"; do
+  if [[ -z $TEST_ROOT ]]; then
+    if ! id -u "$SERVICE_USER" >/dev/null 2>&1; then
+      useradd --system --no-create-home --shell /usr/sbin/nologin "$SERVICE_USER"
+    fi
+  fi
+
+  # Atomically verify/create/own APP_DIR, ETC_DIR, STATE_ROOT (root:mondaydw 0750), and STATE_DIR
+  # (mondaydw:mondaydw 0750) strictly via dirfd + O_DIRECTORY|O_NOFOLLOW + fstat + fchown + fchmod!
+  PYTHONDONTWRITEBYTECODE=1 python3 - \
+    "$APP_DIR" "$STATE_ROOT" "$SERVICE_PROFILE" "$ETC_DIR" "$SYSTEMD_DIR" "$SERVICE_USER" "${TEST_ROOT:-}" <<'PY'
+import grp, os, pwd, stat, sys
+
+app_dir, state_root, profile, etc_dir, systemd_dir, svc_user, test_root = sys.argv[1:8]
+in_prod = (test_root == "")
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+
+svc_uid = svc_gid = 0
+if in_prod:
+    pw = pwd.getpwnam(svc_user)
+    svc_uid = pw.pw_uid
+    svc_gid = grp.getgrnam(svc_user).gr_gid
+
+def open_parent_dir(path: str) -> int:
+    parent = os.path.dirname(path)
+    if not in_prod:
+        os.makedirs(parent, exist_ok=True)
+    return os.open(parent, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+
+def ensure_dir_at(parent_fd: int, name: str, uid: int, gid: int, mode: int) -> int:
+    try:
+        os.mkdir(name, mode, dir_fd=parent_fd)
+    except FileExistsError:
+        pass
+    dfd = os.open(name, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW, dir_fd=parent_fd)
+    try:
+        st = os.fstat(dfd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise OSError(f"not a directory: {name}")
+        if in_prod:
+            os.fchown(dfd, uid, gid)
+            os.fchmod(dfd, mode)
+        else:
+            os.fchmod(dfd, mode)
+    except Exception:
+        os.close(dfd)
+        raise
+    return dfd
+
+try:
+    for target_path, uid, gid, mode in (
+        (app_dir, 0, svc_gid, 0o750),
+        (etc_dir, 0, svc_gid, 0o750),
+        (systemd_dir, 0, 0, 0o755),
+    ):
+        pfd = open_parent_dir(target_path)
+        try:
+            dfd = ensure_dir_at(pfd, os.path.basename(target_path), uid, gid, mode)
+            os.close(dfd)
+        finally:
+            os.close(pfd)
+
+    # Keep STATE_ROOT strictly root-owned (root:mondaydw 0750) so service user cannot swap STATE_DIR,
+    # then atomically verify & own STATE_DIR via openat(state_root_fd, profile, O_DIRECTORY|O_NOFOLLOW).
+    sr_parent_fd = open_parent_dir(state_root)
+    try:
+        sr_fd = ensure_dir_at(sr_parent_fd, os.path.basename(state_root), 0, svc_gid, 0o750)
+        try:
+            sd_fd = ensure_dir_at(sr_fd, profile, svc_uid, svc_gid, 0o750)
+            os.close(sd_fd)
+        finally:
+            os.close(sr_fd)
+    finally:
+        os.close(sr_parent_fd)
+except OSError as exc:
+    print(f"ERROR: refusing unsafe or symlinked staging directory: {exc}", file=sys.stderr)
+    raise SystemExit(2)
+PY
+
+  for chk_path in "${APP_DIR}/python" "${APP_DIR}/RELEASE_INFO.json"; do
     if [[ -L $chk_path ]]; then
       echo "ERROR: refusing to operate on symlink path: $chk_path" >&2
       exit 2
     fi
   done
 
-  mkdir -p "$APP_DIR" "$STATE_DIR" "$ETC_DIR" "$SYSTEMD_DIR"
   rm -rf "${APP_DIR}/python"
   cp -R "$TMP_STAGE/python" "${APP_DIR}/python"
 
@@ -426,18 +504,44 @@ EOF
   install -m 0644 "${TMP_STAGE}/${SERVICE_UNIT}" "${SYSTEMD_DIR}/${SERVICE_UNIT}"
 
   if [[ -z $TEST_ROOT ]]; then
-    if ! id -u "$SERVICE_USER" >/dev/null 2>&1; then
-      useradd --system --no-create-home --shell /usr/sbin/nologin "$SERVICE_USER"
-    fi
-    # Keep staged code & RELEASE_INFO.json owned by root:mondaydw (read-only for service user).
-    chown -RP "root:${SERVICE_USER}" "$APP_DIR"
-    find "$APP_DIR" -type d -exec chmod 0750 {} +
-    find "$APP_DIR" -type f -exec chmod 0640 {} +
-    # Own only the state directories themselves (non-recursive; never chown -R a service-writable tree).
-    chown "${SERVICE_USER}:${SERVICE_USER}" "$STATE_ROOT" "$STATE_DIR"
-    chmod 0750 "$STATE_ROOT" "$STATE_DIR"
-    chown "root:${SERVICE_USER}" "$ETC_DIR"
-    chmod 0750 "$ETC_DIR"
+    # Harden staged APP_DIR tree via O_NOFOLLOW + fchown/fchmod (strictly read-only to mondaydw).
+    PYTHONDONTWRITEBYTECODE=1 python3 - "$APP_DIR" "$SERVICE_USER" <<'PY'
+import grp, os, stat, sys
+
+app_dir, svc_user = sys.argv[1:3]
+svc_gid = grp.getgrnam(svc_user).gr_gid
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+
+def harden_tree(dfd: int) -> None:
+    os.fchown(dfd, 0, svc_gid)
+    os.fchmod(dfd, 0o750)
+    with os.scandir(dfd) as it:
+        entries = list(it)
+    for entry in entries:
+        st = os.lstat(entry.name, dir_fd=dfd)
+        if stat.S_ISLNK(st.st_mode):
+            raise OSError(f"unexpected symlink in staged APP_DIR: {entry.name}")
+        if stat.S_ISDIR(st.st_mode):
+            sub_fd = os.open(entry.name, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW, dir_fd=dfd)
+            try:
+                harden_tree(sub_fd)
+            finally:
+                os.close(sub_fd)
+        elif stat.S_ISREG(st.st_mode):
+            ffd = os.open(entry.name, os.O_RDONLY | O_NOFOLLOW, dir_fd=dfd)
+            try:
+                os.fchown(ffd, 0, svc_gid)
+                os.fchmod(ffd, 0o640)
+            finally:
+                os.close(ffd)
+
+root_fd = os.open(app_dir, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+try:
+    harden_tree(root_fd)
+finally:
+    os.close(root_fd)
+PY
   fi
   if should_use_systemctl; then
     "$SYSTEMCTL_BIN" daemon-reload

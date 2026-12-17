@@ -444,7 +444,12 @@ class BybitV5PrivateClient:
         order_id = str((res.get("result") or {}).get("orderId") or "")
         if not order_id:
             raise EnvelopeError(f"Bybit /v5/order/create returned empty orderId for {symbol}")
-        status, _, _ = self.fetch_order_status(symbol, order_id)
+        try:
+            status, _, _ = self.fetch_order_status(symbol, order_id)
+        except Exception:
+            # Order creation succeeded on Bybit (order_id confirmed); NEVER drop order_id on status-query
+            # failure so caller retains concurrency occupancy until reconciliation resolves terminal status.
+            return order_id, "Unknown"
         return order_id, status
 
     def place_ioc_reduce_only(
@@ -515,5 +520,9 @@ class BybitV5PrivateClient:
         order_id = str((res.get("result") or {}).get("orderId") or "")
         if not order_id:
             raise EnvelopeError(f"Bybit IOC /v5/order/create returned empty orderId for {symbol}")
-        status, exec_qty, avg_px = self.fetch_order_status(symbol, order_id)
+        try:
+            status, exec_qty, avg_px = self.fetch_order_status(symbol, order_id)
+        except Exception:
+            # IOC order creation succeeded (order_id confirmed); preserve order_id for next reconciliation poll.
+            return order_id, "Unknown", 0.0, 0.0
         return order_id, status, exec_qty, avg_px

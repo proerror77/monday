@@ -1136,6 +1136,152 @@ class TestReconciliationAndExecution(unittest.TestCase):
             self.assertAlmostEqual(runner.state.cumulative_volume_usd, 79.96, places=4)
             self.assertAlmostEqual(runner.state.cumulative_realized_pnl_usd, -0.069978, places=6)
 
+    def test_order_status_failure_after_create_preserves_concurrency_slot(self):
+        with tempfile.TemporaryDirectory() as td:
+            spec = spec_for_profile(StrategyProfile.DEEP_WICK_180_MICRO)
+            all_syms = (spec.market_ref_symbol,) + spec.universe
+            insts = _make_instruments(all_syms)
+            tickers = {
+                s: (99.95, 100.05, 100.0) if s == MARKET_REF_SYMBOL else (9.995, 10.005, 10.0)
+                for s in all_syms
+            }
+            pub = _FakePublicClient(insts, tickers)
+            env = sign_envelope(
+                account_id="226708813",
+                profile=StrategyProfile.DEEP_WICK_180_MICRO,
+                max_nav_usd=200.0,
+                max_order_usd=55.0,
+                max_concurrent=1,
+                daily_new_entry_halt_usd=5.0,
+                max_slippage_bps=35.0,
+                valid_days=30,
+                hmac_secret=TEST_HMAC,
+            )
+            old_env = {k: os.environ.get(k) for k in ("BYBIT_API_KEY", "BYBIT_API_SECRET", "MONDAY_ENVELOPE_HMAC_KEY")}
+            os.environ["BYBIT_API_KEY"] = "test-key"
+            os.environ["BYBIT_API_SECRET"] = "test-secret"
+            os.environ["MONDAY_ENVELOPE_HMAC_KEY"] = TEST_HMAC
+            try:
+                real_priv = BybitV5PrivateClient(
+                    envelope=env,
+                    profile=StrategyProfile.DEEP_WICK_180_MICRO,
+                    spec=spec,
+                    confirm_live_small=True,
+                )
+                real_priv.verify_account_and_envelope = lambda allow_nav_above_cap=False: ("226708813", 96.5, 96.5)  # type: ignore[method-assign]
+                real_priv.cancel_all_open_orders = lambda entry_only=False: 0  # type: ignore[method-assign]
+                created_orders: List[dict] = []
+
+                def fake_signed_req(method: str, path: str, body: str = ""):
+                    if path == "/v5/order/create":
+                        created_orders.append(json.loads(body))
+                        return {"result": {"orderId": f"real-ent-{len(created_orders)}"}}
+                    raise OSError("status query network failure")
+
+                real_priv._signed_request = fake_signed_req  # type: ignore[method-assign]
+
+                runner = DeepWickRunner(
+                    profile=StrategyProfile.DEEP_WICK_180_MICRO,
+                    mode=ExecutionMode.LIVE_SMALL,
+                    state_dir=Path(td),
+                    public_client=pub,
+                    private_client=real_priv,
+                    envelope=env,
+                )
+                runner.warmup_sync()
+                assert runner.engine is not None
+                t0 = int(datetime.datetime.now(tz=datetime.timezone.utc).timestamp() * 1000)
+                runner.state.ws_last_msg_ms = t0
+                runner.engine.update_ticker("SOLUSDT", 9.87, 9.88, 9.875, t0)
+                runner.engine.update_ticker("ADAUSDT", 9.87, 9.88, 9.875, t0)
+
+                # SOL creates order, then fetch_order_status throws -> MUST keep SOL in armed_entries!
+                asyncio.run(runner._maybe_arm_entry("SOLUSDT", t0))
+                self.assertEqual(len(created_orders), 1)
+                self.assertIn("SOLUSDT", runner.state.armed_entries)
+                self.assertEqual(runner.state.armed_entries["SOLUSDT"].order_id, "real-ent-1")
+
+                # With max_concurrent=1, ADA MUST be blocked immediately!
+                asyncio.run(runner._maybe_arm_entry("ADAUSDT", t0))
+                self.assertEqual(len(created_orders), 1)
+                self.assertNotIn("ADAUSDT", runner.state.armed_entries)
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+    def test_partial_chunked_ioc_failure_persists_earlier_chunk_fill(self):
+        with tempfile.TemporaryDirectory() as td:
+            runner, priv, _ = self._make_live_runner(td)
+            assert runner.engine is not None
+            t0 = int(datetime.datetime.now(tz=datetime.timezone.utc).timestamp() * 1000)
+            runner.state.ws_last_msg_ms = t0
+            runner.engine.update_ticker("SOLUSDT", 10.00, 10.01, 10.00, t0)
+            priv.positions["SOLUSDT"] = (10.0, 10.0, 10.0)
+            runner._reconcile_live_sync(t0)
+            pos = runner.state.open_positions["SOLUSDT"]
+
+            # Chunk 1 fills 5.4@9.97, Chunk 2 times out!
+            t_ttl = pos.deadline_ms + 1_000
+            runner.state.ws_last_msg_ms = t_ttl
+            runner.engine.update_ticker("SOLUSDT", 10.00, 10.01, 10.00, t_ttl)
+            calls = {"n": 0}
+
+            def fail_second_chunk(**kwargs):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    priv.order_statuses["ioc-c1"] = ("Filled", 5.4, 9.97)
+                    return "ioc-c1", "Filled", 5.4, 9.97
+                raise TimeoutError("chunk 2 timeout")
+
+            priv.place_ioc_reduce_only = fail_second_chunk  # type: ignore[method-assign]
+            with self.assertRaises(TimeoutError):
+                runner._reconcile_live_sync(t_ttl)
+
+            # Chunk 1 fill MUST already be accounted in memory AND persisted in state.json!
+            self.assertAlmostEqual(pos.cum_closed_qty, 5.4, places=4)
+            self.assertAlmostEqual(pos.cum_exit_notional_usd, 5.4 * 9.97, places=4)
+            self.assertAlmostEqual(pos.qty, 4.6, places=4)
+            self.assertIn("ioc-c1", pos.exit_order_accounted_qty)
+            persisted = json.loads((Path(td) / "state.json").read_text(encoding="utf-8"))
+            self.assertAlmostEqual(persisted["open_positions"]["SOLUSDT"]["cum_closed_qty"], 5.4, places=4)
+
+    def test_shadow_reconcile_rolls_over_utc_day_without_trades(self):
+        with tempfile.TemporaryDirectory() as td:
+            spec = spec_for_profile(StrategyProfile.DEEP_WICK_180_MICRO)
+            all_syms = (spec.market_ref_symbol,) + spec.universe
+            insts = _make_instruments(all_syms)
+            tickers = {
+                s: (99.95, 100.05, 100.0) if s == MARKET_REF_SYMBOL else (9.995, 10.005, 10.0)
+                for s in all_syms
+            }
+            pub = _FakePublicClient(insts, tickers)
+            runner = DeepWickRunner(
+                profile=StrategyProfile.DEEP_WICK_180_MICRO,
+                mode=ExecutionMode.SHADOW,
+                state_dir=Path(td),
+                public_client=pub,
+            )
+            runner.warmup_sync()
+            assert runner.engine is not None
+            # Simulate daily halt with zero open positions on day 1
+            runner.state.day_utc = "2026-12-17"
+            runner.state.day_start_equity_usd = 100.0
+            runner.state.equity_usd = 94.5
+            runner.state.day_new_entry_halted = True
+            runner.state.day_halt_reason = "daily_pnl_-5.50usd_le_-5.00usd"
+
+            # Advance across UTC midnight to 2026-12-18 with zero open positions -> halt MUST clear!
+            next_day_ms = int(
+                datetime.datetime(2026, 12, 18, 0, 5, 0, tzinfo=datetime.timezone.utc).timestamp() * 1000
+            )
+            runner._reconcile_shadow_sync(next_day_ms)
+            self.assertEqual(runner.state.day_utc, "2026-12-18")
+            self.assertFalse(runner.state.day_new_entry_halted)
+            self.assertAlmostEqual(runner.state.day_start_equity_usd, 94.5, places=4)
+
 
 class TestStdlibWebSocketClient(unittest.TestCase):
     def test_rfc6455_accept_key_normative_vector(self):

@@ -13,7 +13,7 @@ import signal
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .bybit_v5 import (
     ALLOWED_BYBIT_WS_HOSTS,
@@ -336,10 +336,10 @@ class DeepWickRunner:
                 },
             )
         else:
-            if self.state.equity_usd <= 0.0:
-                self.engine.check_day_rollover_and_equity_halts(
-                    100.0, 100.0, now_ms, daily_halt_usd_cap=self._eff_daily_halt_usd()
-                )
+            eq_shadow = self.state.equity_usd if self.state.equity_usd > 0.0 else 100.0
+            self.engine.check_day_rollover_and_equity_halts(
+                eq_shadow, eq_shadow, now_ms, daily_halt_usd_cap=self._eff_daily_halt_usd()
+            )
         return _persist_all(
             self.state_dir, self.engine, self.spec, now_ms, cb_active, cb_reason, cb_metrics
         )
@@ -633,8 +633,13 @@ class DeepWickRunner:
         link_tag: str,
         nav_usd: float,
         now_ms: int,
+        on_chunk: Optional[Callable[[str, str, float, float], None]] = None,
     ) -> List[Tuple[str, str, float, float]]:
-        """Slice reduce-only IOC exit so every order strictly obeys envelope.max_order_usd."""
+        """Slice reduce-only IOC exit so every order strictly obeys envelope.max_order_usd.
+
+        Invokes ``on_chunk`` immediately after each chunk succeeds (before submitting the next chunk)
+        so earlier fills are accounted and persisted even if a subsequent chunk raises an error.
+        """
         assert self.private_client is not None
         slip = self._eff_max_slippage_bps() * 1e-4
         cap_ref_px = max(bid1, ask1) * (1.0 + slip) + inst.tick_size
@@ -652,6 +657,8 @@ class DeepWickRunner:
                 nav_usd=nav_usd,
             )
             results.append((oid, st_str, ex_q, ex_px))
+            if on_chunk is not None:
+                on_chunk(oid, st_str, ex_q, ex_px)
         return results
 
     def _reconcile_live_sync(self, now_ms: int) -> None:
@@ -688,7 +695,49 @@ class DeepWickRunner:
                 if inst is None or bid1 <= 0.0 or ask1 <= 0.0:
                     continue
                 side = "Sell" if signed_qty > 0 else "Buy"
-                chunk_results = self._submit_chunked_ioc_exit(
+                tracked_pos = self.state.open_positions.get(sym) if signed_qty > 0 else None
+                if tracked_pos is not None:
+                    tracked_pos.pending_exit_reason = (
+                        tracked_pos.pending_exit_reason
+                        or self.state.emergency_pause_reason
+                        or "emergency_flatten"
+                    )
+
+                def _on_emg_chunk(
+                    oid: str,
+                    st_str: str,
+                    ex_q: float,
+                    ex_px: float,
+                    _sym: str = sym,
+                    _side: str = side,
+                    _pos: Optional[OpenPosition] = tracked_pos,
+                    _step: float = inst.qty_step,
+                ) -> None:
+                    nonlocal submitted_any
+                    submitted_any = True
+                    if _pos is not None:
+                        _pos.last_exit_order_id = oid
+                        self._account_exit_order_fill(
+                            _pos, oid, ex_q, ex_px, is_taker=True, qty_step=_step
+                        )
+                        atomic_write_json(self.state_dir / "state.json", self.state.to_dict(), mode=0o600)
+                    append_jsonl(
+                        self.ledger_path,
+                        {
+                            "event": "emergency_flatten_order",
+                            "timestamp_utc": utc_iso_str(now_ms),
+                            "symbol": _sym,
+                            "side": _side,
+                            "order_id": oid,
+                            "status": st_str,
+                            "exec_qty": ex_q,
+                            "avg_price": ex_px,
+                            "reason": self.state.emergency_pause_reason,
+                            "cancelled_open_orders": cancelled,
+                        },
+                    )
+
+                self._submit_chunked_ioc_exit(
                     sym=sym,
                     side=side,
                     qty=abs(signed_qty),
@@ -698,41 +747,8 @@ class DeepWickRunner:
                     link_tag="emg",
                     nav_usd=eq,
                     now_ms=now_ms,
+                    on_chunk=_on_emg_chunk,
                 )
-                submitted_any = True
-                tracked_pos = self.state.open_positions.get(sym) if signed_qty > 0 else None
-                if tracked_pos is not None:
-                    tracked_pos.pending_exit_reason = (
-                        tracked_pos.pending_exit_reason
-                        or self.state.emergency_pause_reason
-                        or "emergency_flatten"
-                    )
-                for oid, st_str, ex_q, ex_px in chunk_results:
-                    if tracked_pos is not None:
-                        tracked_pos.last_exit_order_id = oid
-                        self._account_exit_order_fill(
-                            tracked_pos,
-                            oid,
-                            ex_q,
-                            ex_px,
-                            is_taker=True,
-                            qty_step=inst.qty_step,
-                        )
-                    append_jsonl(
-                        self.ledger_path,
-                        {
-                            "event": "emergency_flatten_order",
-                            "timestamp_utc": utc_iso_str(now_ms),
-                            "symbol": sym,
-                            "side": side,
-                            "order_id": oid,
-                            "status": st_str,
-                            "exec_qty": ex_q,
-                            "avg_price": ex_px,
-                            "reason": self.state.emergency_pause_reason,
-                            "cancelled_open_orders": cancelled,
-                        },
-                    )
             if submitted_any:
                 ex_positions = self.private_client.fetch_open_positions()
             self._reconcile_closed_positions(ex_positions, {}, now_ms)
@@ -936,7 +952,36 @@ class DeepWickRunner:
                     self.private_client.cancel_order(sym, str(tp_o["orderId"]))
                 pos.tp_order_id = None
                 if bid1 > 0.0 and ask1 > 0.0:
-                    chunk_results = self._submit_chunked_ioc_exit(
+                    def _on_exit_chunk(
+                        oid: str,
+                        st_str: str,
+                        ex_q: float,
+                        ex_px: float,
+                        _sym: str = sym,
+                        _pos: OpenPosition = pos,
+                        _reason: str = exit_reason,
+                        _step: float = inst.qty_step,
+                    ) -> None:
+                        _pos.last_exit_order_id = oid
+                        self._account_exit_order_fill(
+                            _pos, oid, ex_q, ex_px, is_taker=True, qty_step=_step
+                        )
+                        atomic_write_json(self.state_dir / "state.json", self.state.to_dict(), mode=0o600)
+                        append_jsonl(
+                            self.ledger_path,
+                            {
+                                "event": "position_exit_submitted",
+                                "timestamp_utc": utc_iso_str(now_ms),
+                                "symbol": _sym,
+                                "reason": _reason,
+                                "order_id": oid,
+                                "status": st_str,
+                                "exec_qty": ex_q,
+                                "avg_price": ex_px,
+                            },
+                        )
+
+                    self._submit_chunked_ioc_exit(
                         sym=sym,
                         side="Sell",
                         qty=pos.qty,
@@ -946,25 +991,8 @@ class DeepWickRunner:
                         link_tag=exit_reason[:3],
                         nav_usd=eq,
                         now_ms=now_ms,
+                        on_chunk=_on_exit_chunk,
                     )
-                    for oid, st_str, ex_q, ex_px in chunk_results:
-                        pos.last_exit_order_id = oid
-                        self._account_exit_order_fill(
-                            pos, oid, ex_q, ex_px, is_taker=True, qty_step=inst.qty_step
-                        )
-                        append_jsonl(
-                            self.ledger_path,
-                            {
-                                "event": "position_exit_submitted",
-                                "timestamp_utc": utc_iso_str(now_ms),
-                                "symbol": sym,
-                                "reason": exit_reason,
-                                "order_id": oid,
-                                "status": st_str,
-                                "exec_qty": ex_q,
-                                "avg_price": ex_px,
-                            },
-                        )
                 continue
 
             # Ensure a resting PostOnly reduceOnly TP Sell order exists strictly within envelope.max_order_usd.
@@ -1014,6 +1042,10 @@ class DeepWickRunner:
 
     def _reconcile_shadow_sync(self, now_ms: int) -> None:
         assert self.engine is not None
+        eq_shadow = self.state.equity_usd if self.state.equity_usd > 0.0 else 100.0
+        self.engine.check_day_rollover_and_equity_halts(
+            eq_shadow, eq_shadow, now_ms, daily_halt_usd_cap=self._eff_daily_halt_usd()
+        )
         cb_active, cb_reason, cb_metrics = self.engine.evaluate_systemic_cb(now_ms)
         self._cb_active, self._cb_reason, self._cb_metrics = cb_active, cb_reason, cb_metrics
         if cb_active or self.state.day_new_entry_halted or self.state.emergency_paused:
