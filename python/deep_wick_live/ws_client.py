@@ -64,8 +64,12 @@ class AsyncWebSocketClient:
             timeout=self.connect_timeout,
         )
         key_b64 = base64.b64encode(os.urandom(16)).decode("ascii")
+        # RFC 6455 section 1.3 mandates SHA-1 for Sec-WebSocket-Accept handshake (non-cryptographic framing check).
         expected_accept = base64.b64encode(
-            hashlib.sha1((key_b64 + _WS_GUID).encode("ascii")).digest()
+            hashlib.sha1(  # nosemgrep: python.lang.security.insecure-hash-algorithms.insecure-hash-algorithm-sha1
+                (key_b64 + _WS_GUID).encode("ascii"),
+                usedforsecurity=False,
+            ).digest()
         ).decode("ascii")
 
         host_hdr = (
@@ -86,9 +90,12 @@ class AsyncWebSocketClient:
         self._writer.write(req)
         await asyncio.wait_for(self._writer.drain(), timeout=self.connect_timeout)
 
-        raw_hdr = await asyncio.wait_for(
-            self._reader.readuntil(b"\r\n\r\n"), timeout=self.connect_timeout
-        )
+        try:
+            raw_hdr = await asyncio.wait_for(
+                self._reader.readuntil(b"\r\n\r\n"), timeout=self.connect_timeout
+            )
+        except (asyncio.IncompleteReadError, EOFError) as exc:
+            raise WebSocketError(f"WebSocket handshake EOF: {exc}") from exc
         lines = raw_hdr.decode("latin-1").split("\r\n")
         if not lines or " 101 " not in lines[0]:
             raise WebSocketError(f"WebSocket handshake rejected: {lines[0] if lines else 'empty'}")
@@ -128,7 +135,10 @@ class AsyncWebSocketClient:
 
     async def _read_exact(self, n: int, timeout: float) -> bytes:
         assert self._reader is not None
-        return await asyncio.wait_for(self._reader.readexactly(n), timeout=timeout)
+        try:
+            return await asyncio.wait_for(self._reader.readexactly(n), timeout=timeout)
+        except (asyncio.IncompleteReadError, EOFError) as exc:
+            raise WebSocketError(f"WebSocket stream closed unexpectedly (EOF): {exc}") from exc
 
     async def recv_text(self, timeout: float = 20.0) -> str:
         if self._reader is None or self._closed:

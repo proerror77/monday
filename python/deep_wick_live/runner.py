@@ -23,8 +23,9 @@ from .bybit_v5 import (
     TP_LINK_PREFIX,
     BybitV5PrivateClient,
     BybitV5PublicClient,
+    slice_qty_for_order_cap,
 )
-from .envelope import EnvelopeError, LiveSmallEnvelope, load_envelope
+from .envelope import EnvelopeError, LiveSmallEnvelope, load_envelope, parse_iso_utc
 from .spec import (
     SPEC_VERSION,
     DeepWickSpec,
@@ -43,11 +44,16 @@ from .strategy import (
     RuntimeState,
     append_jsonl,
     atomic_write_json,
+    quantize_down,
     quantize_up,
     utc_day_str,
     utc_iso_str,
 )
 from .ws_client import AsyncWebSocketClient, WebSocketError
+
+# Pre-expiry wind-down windows so the runtime never leaves unmanaged positions after envelope expiry.
+PRE_EXPIRY_ENTRY_STOP_SECONDS = 7200  # 2h before expiry: stop new entries & cancel resting entry quotes
+PRE_EXPIRY_FLATTEN_SECONDS = 900      # 15m before expiry: actively flatten open positions while valid
 
 
 def _now_ms() -> int:
@@ -213,6 +219,7 @@ class DeepWickRunner:
         self.engine: Optional[DeepWickEngine] = None
         self._order_lock = asyncio.Lock()
         self._in_flight: Set[str] = set()
+        self._inflight_futures: Set[asyncio.Future[Any]] = set()
         self._stop_event = asyncio.Event()
         self._cb_active = True
         self._cb_reason: Optional[str] = "initializing"
@@ -232,6 +239,28 @@ class DeepWickRunner:
         if self.envelope is not None:
             return min(self.spec.daily_new_entry_halt_usd, self.envelope.daily_new_entry_halt_usd)
         return self.spec.daily_new_entry_halt_usd
+
+    def _eff_max_slippage_bps(self) -> float:
+        if self.envelope is not None:
+            return min(self.spec.max_slippage_bps, self.envelope.max_slippage_bps)
+        return self.spec.max_slippage_bps
+
+    def _envelope_expiry_state(self, now_ms: int) -> Tuple[bool, bool]:
+        """Return (block_entries, force_flatten) relative to envelope expiration."""
+        if self.envelope is None:
+            return False, False
+        exp_ms = int(parse_iso_utc(self.envelope.expires_at_utc).timestamp() * 1000)
+        rem_sec = (exp_ms - now_ms) / 1000.0
+        block_entries = rem_sec <= PRE_EXPIRY_ENTRY_STOP_SECONDS
+        force_flatten = rem_sec <= PRE_EXPIRY_FLATTEN_SECONDS
+        return block_entries, force_flatten
+
+    async def _run_tracked_thread(self, func, *args, **kwargs):
+        loop = asyncio.get_running_loop()
+        fut = loop.run_in_executor(None, lambda: func(*args, **kwargs))
+        self._inflight_futures.add(fut)
+        fut.add_done_callback(self._inflight_futures.discard)
+        return await asyncio.shield(fut)
 
     def warmup_sync(self) -> Dict[str, Any]:
         all_syms = (self.spec.market_ref_symbol,) + self.spec.universe
@@ -298,8 +327,10 @@ class DeepWickRunner:
             self.state_dir, self.engine, self.spec, now_ms, cb_active, cb_reason, cb_metrics
         )
 
-    def _resolve_exit_meta(self, sym: str) -> Tuple[Optional[InstrumentMeta], float, float]:
-        """Resolve live instrument & BBO for exits, falling back to public REST if WS/cache lacks it."""
+    def _resolve_exit_meta(
+        self, sym: str, now_ms: int
+    ) -> Tuple[Optional[InstrumentMeta], float, float]:
+        """Resolve live instrument & fresh BBO for exits, refreshing via public REST when stale or absent."""
         inst = self.instruments.get(sym)
         if inst is None:
             fetched_insts = self.public_client.fetch_instruments_info([sym])
@@ -307,13 +338,50 @@ class DeepWickRunner:
             if inst is not None:
                 self.instruments[sym] = inst
         tq = self.engine.tickers.get(sym) if self.engine is not None else None
-        if tq is not None and tq.is_valid():
+        if tq is not None and tq.is_valid() and (now_ms - tq.updated_ms) <= self.spec.ticker_stale_ms:
             return inst, tq.bid1, tq.ask1
         fetched_tks = self.public_client.fetch_tickers([sym])
         tk = fetched_tks.get(sym)
         if tk is not None:
+            if self.engine is not None:
+                self.engine.update_ticker(sym, tk[0], tk[1], tk[2], now_ms, from_ws=False)
             return inst, tk[0], tk[1]
+        if tq is not None and tq.is_valid():
+            return inst, tq.bid1, tq.ask1
         return inst, 0.0, 0.0
+
+    def _submit_chunked_ioc_exit(
+        self,
+        *,
+        sym: str,
+        side: str,
+        qty: float,
+        bid1: float,
+        ask1: float,
+        inst: InstrumentMeta,
+        link_tag: str,
+        nav_usd: float,
+        now_ms: int,
+    ) -> List[Tuple[str, str, float, float]]:
+        """Slice reduce-only IOC exit so every order strictly obeys envelope.max_order_usd."""
+        assert self.private_client is not None
+        slip = self._eff_max_slippage_bps() * 1e-4
+        cap_ref_px = max(bid1, ask1) * (1.0 + slip) + inst.tick_size
+        chunks = slice_qty_for_order_cap(qty, cap_ref_px, inst, self._eff_max_order_usd())
+        results: List[Tuple[str, str, float, float]] = []
+        for idx, ch_qty in enumerate(chunks):
+            oid, st_str, ex_q, ex_px = self.private_client.place_ioc_reduce_only(
+                symbol=sym,
+                side=side,
+                qty=ch_qty,
+                bid1=bid1,
+                ask1=ask1,
+                inst=inst,
+                order_link_id=f"{EXIT_LINK_PREFIX}{link_tag}-{idx}-{sym}-{now_ms % 10000}",
+                nav_usd=nav_usd,
+            )
+            results.append((oid, st_str, ex_q, ex_px))
+        return results
 
     def _reconcile_live_sync(self, now_ms: int) -> None:
         assert self.engine is not None and self.private_client is not None
@@ -323,57 +391,78 @@ class DeepWickRunner:
         )
         cb_active, cb_reason, cb_metrics = self.engine.evaluate_systemic_cb(now_ms)
         self._cb_active, self._cb_reason, self._cb_metrics = cb_active, cb_reason, cb_metrics
+        env_block_entries, env_force_flatten = self._envelope_expiry_state(now_ms)
+        if env_force_flatten and not self.state.emergency_paused:
+            self.state.emergency_paused = True
+            self.state.emergency_pause_reason = "envelope_pre_expiry_winddown"
+            self.state.day_new_entry_halted = True
+            self.state.day_halt_reason = "envelope_pre_expiry_winddown"
+            emerg_paused = True
 
         ex_positions = self.private_client.fetch_open_positions()
         ex_orders = self.private_client.fetch_open_orders()
 
-        # 1. Emergency account kill-switch: cancel ALL orders and flatten ALL positions!
+        # 1. Emergency account kill-switch / pre-expiry winddown: cancel ALL orders and chunk-flatten ALL positions!
         if emerg_paused:
             cancelled = self.private_client.cancel_all_open_orders(entry_only=False)
             self.state.armed_entries.clear()
+            # Re-read positions after cancel in case an entry filled during cancel!
+            ex_positions = self.private_client.fetch_open_positions()
             for sym, (signed_qty, _avg_px, _mark_px) in ex_positions.items():
-                inst, bid1, ask1 = self._resolve_exit_meta(sym)
+                inst, bid1, ask1 = self._resolve_exit_meta(sym, now_ms)
                 if inst is None or bid1 <= 0.0 or ask1 <= 0.0:
                     continue
                 side = "Sell" if signed_qty > 0 else "Buy"
-                oid, st_str, ex_q, ex_px = self.private_client.place_ioc_reduce_only(
-                    symbol=sym,
+                chunk_results = self._submit_chunked_ioc_exit(
+                    sym=sym,
                     side=side,
                     qty=abs(signed_qty),
                     bid1=bid1,
                     ask1=ask1,
                     inst=inst,
-                    order_link_id=f"{EXIT_LINK_PREFIX}emg-{sym}-{now_ms % 100000}",
+                    link_tag="emg",
                     nav_usd=eq,
+                    now_ms=now_ms,
                 )
-                append_jsonl(
-                    self.ledger_path,
-                    {
-                        "event": "emergency_flatten_order",
-                        "timestamp_utc": utc_iso_str(now_ms),
-                        "symbol": sym,
-                        "side": side,
-                        "order_id": oid,
-                        "status": st_str,
-                        "exec_qty": ex_q,
-                        "avg_price": ex_px,
-                        "reason": self.state.emergency_pause_reason,
-                        "cancelled_open_orders": cancelled,
-                    },
-                )
+                for oid, st_str, ex_q, ex_px in chunk_results:
+                    append_jsonl(
+                        self.ledger_path,
+                        {
+                            "event": "emergency_flatten_order",
+                            "timestamp_utc": utc_iso_str(now_ms),
+                            "symbol": sym,
+                            "side": side,
+                            "order_id": oid,
+                            "status": st_str,
+                            "exec_qty": ex_q,
+                            "avg_price": ex_px,
+                            "reason": self.state.emergency_pause_reason,
+                            "cancelled_open_orders": cancelled,
+                        },
+                    )
             self.state.last_reconcile_ms = now_ms
             _persist_all(self.state_dir, self.engine, self.spec, now_ms, cb_active, cb_reason, cb_metrics)
             return
 
-        # 2. If daily -$5 halt, systemic CB, or stale WS: cancel ALL resting entry orders.
+        # 2. If daily -$5 halt, systemic CB, stale WS, or pre-expiry window: cancel ALL resting entry orders.
         ws_stale = self.state.ws_last_msg_ms <= 0 or (now_ms - self.state.ws_last_msg_ms) > self.spec.ws_stale_ms
-        if day_halted or cb_active or ws_stale:
+        if day_halted or cb_active or ws_stale or env_block_entries:
             if self.state.armed_entries or any(
                 (not bool(o.get("reduceOnly"))) or str(o.get("orderLinkId") or "").startswith(ENTRY_LINK_PREFIX)
                 for o in ex_orders
             ):
                 cancelled = self.private_client.cancel_all_open_orders(entry_only=True)
-                self.state.armed_entries.clear()
+                # Refresh positions AFTER cancel so any entry filled during cancel preserves slot occupancy!
+                ex_positions = self.private_client.fetch_open_positions()
+                ex_orders = self.private_client.fetch_open_orders()
+                for sym in list(self.state.armed_entries.keys()):
+                    armed = self.state.armed_entries[sym]
+                    if sym in ex_positions and abs(ex_positions[sym][0]) > 0.0:
+                        self.state.armed_entries.pop(sym, None)
+                        continue
+                    st_str, exec_q, _ = self.private_client.fetch_order_status(sym, armed.order_id)
+                    if exec_q <= 0.0 and st_str in ("Cancelled", "Rejected", "Deactivated"):
+                        self.state.armed_entries.pop(sym, None)
                 append_jsonl(
                     self.ledger_path,
                     {
@@ -384,34 +473,55 @@ class DeepWickRunner:
                         "cb_active": cb_active,
                         "cb_reason": cb_reason,
                         "ws_stale": ws_stale,
+                        "env_block_entries": env_block_entries,
                     },
                 )
-                ex_orders = self.private_client.fetch_open_orders()
 
         ex_order_by_id = {str(o.get("orderId") or ""): o for o in ex_orders}
 
-        # 3. Reconcile tracked armed entry orders (cancel expired or filled-remainder entries).
+        # 3. Reconcile tracked armed entry orders (confirm terminal fill/cancel BEFORE releasing concurrency slot!).
+        need_pos_refresh = False
         for sym in list(self.state.armed_entries.keys()):
             armed = self.state.armed_entries[sym]
             in_ex_pos = sym in ex_positions and abs(ex_positions[sym][0]) > 0.0
             expired = now_ms >= armed.expires_at_ms
             still_open = armed.order_id in ex_order_by_id
-            if in_ex_pos or expired or not still_open:
+            if in_ex_pos:
                 if still_open:
                     self.private_client.cancel_order(sym, armed.order_id)
                     ex_order_by_id.pop(armed.order_id, None)
+                    need_pos_refresh = True
                 self.state.armed_entries.pop(sym, None)
-                if expired and not in_ex_pos:
-                    append_jsonl(
-                        self.ledger_path,
-                        {
-                            "event": "entry_quote_expired",
-                            "timestamp_utc": utc_iso_str(now_ms),
-                            "symbol": sym,
-                            "order_id": armed.order_id,
-                            "limit_price": armed.limit_price,
-                        },
-                    )
+            elif expired or not still_open:
+                if still_open:
+                    self.private_client.cancel_order(sym, armed.order_id)
+                    ex_order_by_id.pop(armed.order_id, None)
+                st_str, exec_q, _ = self.private_client.fetch_order_status(sym, armed.order_id)
+                if exec_q > 0.0 or st_str in ("Filled", "PartiallyFilled"):
+                    need_pos_refresh = True
+                    # Keep slot reserved until refreshed ex_positions confirms position takeover below.
+                elif st_str in ("Cancelled", "Rejected", "Deactivated"):
+                    self.state.armed_entries.pop(sym, None)
+                    if expired:
+                        append_jsonl(
+                            self.ledger_path,
+                            {
+                                "event": "entry_quote_expired",
+                                "timestamp_utc": utc_iso_str(now_ms),
+                                "symbol": sym,
+                                "order_id": armed.order_id,
+                                "limit_price": armed.limit_price,
+                            },
+                        )
+                else:
+                    # Unknown or still-open status: retain concurrency slot conservatively until confirmed.
+                    need_pos_refresh = True
+
+        if need_pos_refresh:
+            ex_positions = self.private_client.fetch_open_positions()
+            for sym in list(self.state.armed_entries.keys()):
+                if sym in ex_positions and abs(ex_positions[sym][0]) > 0.0:
+                    self.state.armed_entries.pop(sym, None)
 
         # Cancel any orphaned dw-ent- order not tracked in state.armed_entries.
         tracked_entry_ids = {o.order_id for o in self.state.armed_entries.values()}
@@ -427,11 +537,10 @@ class DeepWickRunner:
             if bool(o.get("reduceOnly")) and str(o.get("side") or "") == "Sell":
                 ex_tp_by_sym.setdefault(str(o["symbol"]), []).append(o)
 
-        # 4. Detect closed positions first.
+        # 4. Detect closed positions first (combining accumulated partial fills + final closing slice).
         for sym in list(self.state.open_positions.keys()):
             if sym not in ex_positions or abs(ex_positions[sym][0]) <= 0.0:
                 pos = self.state.open_positions.pop(sym)
-                # Cancel any leftover reduce-only orders on this symbol.
                 for leftover in ex_tp_by_sym.get(sym, []):
                     self.private_client.cancel_order(sym, str(leftover["orderId"]))
                 close_reason = pos.pending_exit_reason or "external_or_tp"
@@ -459,14 +568,20 @@ class DeepWickRunner:
                         tq = self.engine.tickers.get(sym)
                         if tq is not None and tq.last_px > 0:
                             exit_px = tq.last_px
-                est_gross = pos.qty * (exit_px - pos.entry_price)
                 exit_fee_rate = 0.00055 if is_taker_exit else 0.0002
-                est_fee = pos.qty * pos.entry_price * 0.0002 + pos.qty * exit_px * exit_fee_rate
-                est_net = est_gross - est_fee
+                final_entry_cost = pos.qty * pos.entry_price
+                final_exit_notional = pos.qty * exit_px
+                final_fee = final_entry_cost * 0.0002 + final_exit_notional * exit_fee_rate
+                total_closed_qty = pos.cum_closed_qty + pos.qty
+                total_entry_cost = pos.cum_entry_cost_closed_usd + final_entry_cost
+                total_exit_notional = pos.cum_exit_notional_usd + final_exit_notional
+                total_fee = pos.cum_exit_fee_usd + final_fee
+                est_net = (total_exit_notional - total_entry_cost) - total_fee
+                total_vol = total_entry_cost + total_exit_notional
                 self.state.total_trades += 1
                 if est_net > 0.0:
                     self.state.win_trades += 1
-                self.state.cumulative_volume_usd += pos.qty * (pos.entry_price + exit_px)
+                self.state.cumulative_volume_usd += total_vol
                 self.state.cumulative_realized_pnl_usd += est_net
                 self.state.symbol_cooldown_until_ms[sym] = now_ms + self.spec.symbol_cooldown_seconds * 1000
                 append_jsonl(
@@ -476,9 +591,10 @@ class DeepWickRunner:
                         "timestamp_utc": utc_iso_str(now_ms),
                         "symbol": sym,
                         "reason": close_reason,
-                        "qty": pos.qty,
+                        "qty": total_closed_qty,
                         "entry_price": pos.entry_price,
                         "exit_price": exit_px,
+                        "volume_usd": round(total_vol, 4),
                         "est_net_usd": round(est_net, 4),
                         "hold_sec": max(0, (now_ms - pos.opened_at_ms) // 1000),
                     },
@@ -486,21 +602,21 @@ class DeepWickRunner:
 
         # 5. Reconcile open positions on exchange (protect every long, flatten unexpected shorts).
         for sym, (signed_qty, avg_entry, mark_px) in ex_positions.items():
-            inst, bid1, ask1 = self._resolve_exit_meta(sym)
+            inst, bid1, ask1 = self._resolve_exit_meta(sym, now_ms)
             if inst is None:
                 continue
             if signed_qty < 0.0:
-                # Deep Wick is strictly Long-Only; flatten unexpected short immediately.
                 if bid1 > 0.0 and ask1 > 0.0:
-                    self.private_client.place_ioc_reduce_only(
-                        symbol=sym,
+                    self._submit_chunked_ioc_exit(
+                        sym=sym,
                         side="Buy",
                         qty=abs(signed_qty),
                         bid1=bid1,
                         ask1=ask1,
                         inst=inst,
-                        order_link_id=f"{EXIT_LINK_PREFIX}short-{sym}-{now_ms % 100000}",
+                        link_tag="sht",
                         nav_usd=eq,
+                        now_ms=now_ms,
                     )
                 continue
 
@@ -523,68 +639,93 @@ class DeepWickRunner:
                     },
                 )
             elif abs(signed_qty - pos.qty) > inst.qty_step * 0.5:
+                # If position shrank due to partial TP/IOC fill, accumulate closed slice PnL & volume first!
+                if signed_qty < pos.qty:
+                    delta_closed = pos.qty - signed_qty
+                    is_taker_part = pos.pending_exit_reason in ("catastrophic_sl", "ttl_60m")
+                    part_px = mark_px if mark_px > 0.0 else pos.tp_price
+                    check_oid = pos.last_exit_order_id if is_taker_part else pos.tp_order_id
+                    if check_oid:
+                        _st_s, eq_part, avg_part = self.private_client.fetch_order_status(sym, check_oid)
+                        if eq_part > 0.0 and avg_part > 0.0:
+                            part_px = avg_part
+                    part_entry_cost = delta_closed * pos.entry_price
+                    part_exit_notional = delta_closed * part_px
+                    part_fee_rate = 0.00055 if is_taker_part else 0.0002
+                    part_fee = part_entry_cost * 0.0002 + part_exit_notional * part_fee_rate
+                    pos.cum_closed_qty += delta_closed
+                    pos.cum_entry_cost_closed_usd += part_entry_cost
+                    pos.cum_exit_notional_usd += part_exit_notional
+                    pos.cum_exit_fee_usd += part_fee
                 pos.qty = signed_qty
                 pos.entry_price = entry_px
                 pos.tp_price = quantize_up(entry_px * (1.0 + self.spec.tp_bps * 1e-4), inst.tick_size)
                 pos.sl_price = entry_px * (1.0 - self.spec.catastrophic_sl_bps * 1e-4)
-                # Cancel stale TP order so we replace it with updated full qty below.
                 for tp_o in ex_tp_by_sym.get(sym, []):
                     self.private_client.cancel_order(sym, str(tp_o["orderId"]))
                 ex_tp_by_sym[sym] = []
                 pos.tp_order_id = None
 
-            # Check immediate SL or 60m TTL exit (or latched pending exit retry)!
-            exit_reason = pos.pending_exit_reason or self.engine.evaluate_position_exit(pos, now_ms)
+            # Check immediate SL or 60m TTL exit using refreshed BBO and live exchange mark_px!
+            exit_reason = pos.pending_exit_reason or self.engine.evaluate_position_exit(
+                pos,
+                now_ms,
+                fresh_bid1=bid1 if bid1 > 0.0 else None,
+                mark_price=mark_px if mark_px > 0.0 else None,
+            )
             if exit_reason is not None:
                 pos.pending_exit_reason = exit_reason
                 for tp_o in ex_tp_by_sym.get(sym, []):
                     self.private_client.cancel_order(sym, str(tp_o["orderId"]))
                 pos.tp_order_id = None
                 if bid1 > 0.0 and ask1 > 0.0:
-                    oid, st_str, ex_q, ex_px = self.private_client.place_ioc_reduce_only(
-                        symbol=sym,
+                    chunk_results = self._submit_chunked_ioc_exit(
+                        sym=sym,
                         side="Sell",
                         qty=pos.qty,
                         bid1=bid1,
                         ask1=ask1,
                         inst=inst,
-                        order_link_id=f"{EXIT_LINK_PREFIX}{exit_reason[:3]}-{sym}-{now_ms % 100000}",
+                        link_tag=exit_reason[:3],
                         nav_usd=eq,
+                        now_ms=now_ms,
                     )
-                    pos.last_exit_order_id = oid
-                    append_jsonl(
-                        self.ledger_path,
-                        {
-                            "event": "position_exit_submitted",
-                            "timestamp_utc": utc_iso_str(now_ms),
-                            "symbol": sym,
-                            "reason": exit_reason,
-                            "order_id": oid,
-                            "status": st_str,
-                            "exec_qty": ex_q,
-                            "avg_price": ex_px,
-                        },
-                    )
+                    for oid, st_str, ex_q, ex_px in chunk_results:
+                        pos.last_exit_order_id = oid
+                        append_jsonl(
+                            self.ledger_path,
+                            {
+                                "event": "position_exit_submitted",
+                                "timestamp_utc": utc_iso_str(now_ms),
+                                "symbol": sym,
+                                "reason": exit_reason,
+                                "order_id": oid,
+                                "status": st_str,
+                                "exec_qty": ex_q,
+                                "avg_price": ex_px,
+                            },
+                        )
                 continue
 
-            # Ensure a resting PostOnly reduceOnly TP Sell order exists covering pos.qty.
+            # Ensure a resting PostOnly reduceOnly TP Sell order exists strictly within envelope.max_order_usd.
+            eff_tp_px = pos.tp_price
+            if ask1 > 0.0:
+                eff_tp_px = max(pos.tp_price, quantize_up(ask1, inst.tick_size))
+            max_tp_qty = quantize_down(self._eff_max_order_usd() / eff_tp_px, inst.qty_step)
+            target_tp_qty = min(pos.qty, max_tp_qty) if max_tp_qty > 0.0 else pos.qty
+            target_tp_qty = quantize_down(target_tp_qty, inst.qty_step)
             active_tps = ex_tp_by_sym.get(sym, [])
             has_matching_tp = any(
-                abs(float(o.get("leavesQty") or o.get("qty") or 0.0) - pos.qty) <= inst.qty_step * 0.5
+                abs(float(o.get("leavesQty") or o.get("qty") or 0.0) - target_tp_qty) <= inst.qty_step * 0.5
                 for o in active_tps
             )
-            if not has_matching_tp:
+            if target_tp_qty > 0.0 and not has_matching_tp:
                 for stale_tp in active_tps:
                     self.private_client.cancel_order(sym, str(stale_tp["orderId"]))
-                tq = self.engine.tickers.get(sym)
-                eff_tp_px = pos.tp_price
-                if tq is not None and tq.is_valid():
-                    # Ensure PostOnly Sell sits strictly at or above ask1 so it never gets rejected.
-                    eff_tp_px = max(pos.tp_price, quantize_up(tq.ask1, inst.tick_size))
                 oid, st_str = self.private_client.place_post_only_limit(
                     symbol=sym,
                     side="Sell",
-                    qty=pos.qty,
+                    qty=target_tp_qty,
                     price=eff_tp_px,
                     reduce_only=True,
                     order_link_id=f"{TP_LINK_PREFIX}{sym}-{now_ms % 1000000}",
@@ -594,7 +735,7 @@ class DeepWickRunner:
                 if st_str not in ("Cancelled", "Rejected"):
                     pos.tp_order_id = oid
                     pos.tp_order_price = eff_tp_px
-                    pos.tp_order_qty = pos.qty
+                    pos.tp_order_qty = target_tp_qty
                 append_jsonl(
                     self.ledger_path,
                     {
@@ -603,7 +744,7 @@ class DeepWickRunner:
                         "symbol": sym,
                         "order_id": oid,
                         "status": st_str,
-                        "qty": pos.qty,
+                        "qty": target_tp_qty,
                         "price": eff_tp_px,
                     },
                 )
@@ -689,9 +830,14 @@ class DeepWickRunner:
 
     async def _maybe_arm_entry(self, sym: str, now_ms: int) -> None:
         assert self.engine is not None
-        if self._order_lock.locked():
+        if self._stop_event.is_set() or self._order_lock.locked():
             return
         async with self._order_lock:
+            if self._stop_event.is_set():
+                return
+            env_block, _ = self._envelope_expiry_state(now_ms)
+            if env_block:
+                return
             intent = self.engine.evaluate_entry_candidate(
                 sym,
                 now_ms,
@@ -707,7 +853,7 @@ class DeepWickRunner:
                 if self.mode == ExecutionMode.LIVE_SMALL:
                     assert self.private_client is not None
                     inst = self.instruments[sym]
-                    oid, st_str = await asyncio.to_thread(
+                    oid, st_str = await self._run_tracked_thread(
                         self.private_client.place_post_only_limit,
                         symbol=sym,
                         side="Buy",
@@ -837,7 +983,14 @@ class DeepWickRunner:
                     except asyncio.TimeoutError:
                         continue
                     await self._handle_ws_message(txt)
-            except (WebSocketError, OSError, asyncio.TimeoutError) as exc:
+            except (
+                WebSocketError,
+                asyncio.IncompleteReadError,
+                EOFError,
+                ConnectionError,
+                OSError,
+                asyncio.TimeoutError,
+            ) as exc:
                 append_jsonl(
                     self.ledger_path,
                     {
@@ -861,9 +1014,11 @@ class DeepWickRunner:
         while not self._stop_event.is_set():
             try:
                 async with self._order_lock:
+                    if self._stop_event.is_set():
+                        break
                     now_ms = _now_ms()
                     if self.mode == ExecutionMode.LIVE_SMALL:
-                        await asyncio.to_thread(self._reconcile_live_sync, now_ms)
+                        await self._run_tracked_thread(self._reconcile_live_sync, now_ms)
                     else:
                         self._reconcile_shadow_sync(now_ms)
             except Exception as exc:
@@ -888,46 +1043,73 @@ class DeepWickRunner:
             except NotImplementedError:
                 pass
 
-        await asyncio.to_thread(self.warmup_sync)
+        await self._run_tracked_thread(self.warmup_sync)
 
-        ws_task = asyncio.create_task(self._ws_loop())
-        rec_task = asyncio.create_task(self._reconcile_loop())
+        ws_task = asyncio.create_task(self._ws_loop(), name="deep_wick_ws_loop")
+        rec_task = asyncio.create_task(self._reconcile_loop(), name="deep_wick_reconcile_loop")
+        stop_task = asyncio.create_task(self._stop_event.wait(), name="deep_wick_stop_wait")
 
-        if max_runtime_seconds is not None and max_runtime_seconds > 0:
-            try:
-                await asyncio.wait_for(self._stop_event.wait(), timeout=max_runtime_seconds)
-            except asyncio.TimeoutError:
+        task_failure: Optional[BaseException] = None
+        try:
+            done, _pending = await asyncio.wait(
+                {ws_task, rec_task, stop_task},
+                timeout=max_runtime_seconds if (max_runtime_seconds is not None and max_runtime_seconds > 0) else None,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if not done:
                 self._stop_event.set()
-        else:
-            await self._stop_event.wait()
-
-        ws_task.cancel()
-        rec_task.cancel()
-        await asyncio.gather(ws_task, rec_task, return_exceptions=True)
+            else:
+                for finished in done:
+                    if finished in (ws_task, rec_task) and not self._stop_event.is_set():
+                        exc = finished.exception() if not finished.cancelled() else None
+                        task_failure = exc or RuntimeError(f"background task {finished.get_name()} exited unexpectedly")
+                        self._stop_event.set()
+                        append_jsonl(
+                            self.ledger_path,
+                            {
+                                "event": "background_task_failed",
+                                "timestamp_utc": utc_iso_str(_now_ms()),
+                                "task": finished.get_name(),
+                                "error": str(task_failure)[:300],
+                            },
+                        )
+        finally:
+            self._stop_event.set()
+            stop_task.cancel()
+            ws_task.cancel()
+            rec_task.cancel()
+            await asyncio.gather(ws_task, rec_task, stop_task, return_exceptions=True)
+            # Wait for ALL in-flight executor threads (e.g. place_post_only_limit) to finish BEFORE shutdown cancel!
+            if self._inflight_futures:
+                await asyncio.gather(*list(self._inflight_futures), return_exceptions=True)
 
         # Graceful shutdown: cancel resting entry orders while preserving protective reduceOnly TP orders.
         now_ms = _now_ms()
-        if self.mode == ExecutionMode.LIVE_SMALL and self.private_client is not None:
-            cancelled = await asyncio.to_thread(self.private_client.cancel_all_open_orders, entry_only=True)
-            self.state.armed_entries.clear()
-            append_jsonl(
-                self.ledger_path,
-                {
-                    "event": "graceful_shutdown",
-                    "timestamp_utc": utc_iso_str(now_ms),
-                    "cancelled_entry_orders": cancelled,
-                },
+        async with self._order_lock:
+            if self.mode == ExecutionMode.LIVE_SMALL and self.private_client is not None:
+                cancelled = await asyncio.to_thread(self.private_client.cancel_all_open_orders, entry_only=True)
+                self.state.armed_entries.clear()
+                append_jsonl(
+                    self.ledger_path,
+                    {
+                        "event": "graceful_shutdown",
+                        "timestamp_utc": utc_iso_str(now_ms),
+                        "cancelled_entry_orders": cancelled,
+                    },
+                )
+            assert self.engine is not None
+            final_status = _persist_all(
+                self.state_dir,
+                self.engine,
+                self.spec,
+                now_ms,
+                self._cb_active,
+                self._cb_reason,
+                self._cb_metrics,
             )
-        assert self.engine is not None
-        return _persist_all(
-            self.state_dir,
-            self.engine,
-            self.spec,
-            now_ms,
-            self._cb_active,
-            self._cb_reason,
-            self._cb_metrics,
-        )
+        if task_failure is not None:
+            raise task_failure
+        return final_status
 
 
 def run_preflight(
@@ -1044,31 +1226,35 @@ def run_flatten(
                 if inst is None or tk is None:
                     continue
                 side = "Sell" if signed_qty > 0 else "Buy"
-                oid, st_str, ex_q, ex_px = priv.place_ioc_reduce_only(
-                    symbol=sym,
-                    side=side,
-                    qty=abs(signed_qty),
-                    bid1=tk[0],
-                    ask1=tk[1],
-                    inst=inst,
-                    order_link_id=f"{EXIT_LINK_PREFIX}flt-{sym}-{_now_ms() % 100000}",
-                    nav_usd=eq,
-                )
-                submitted += 1
-                append_jsonl(
-                    state_dir / "ledger.jsonl",
-                    {
-                        "event": "operator_flatten_order",
-                        "timestamp_utc": utc_iso_str(_now_ms()),
-                        "symbol": sym,
-                        "side": side,
-                        "order_id": oid,
-                        "status": st_str,
-                        "exec_qty": ex_q,
-                        "avg_price": ex_px,
-                        "reason": reason,
-                    },
-                )
+                slip = min(spec.max_slippage_bps, env.max_slippage_bps) * 1e-4
+                cap_ref_px = max(tk[0], tk[1]) * (1.0 + slip) + inst.tick_size
+                chunks = slice_qty_for_order_cap(abs(signed_qty), cap_ref_px, inst, min(spec.max_order_usd_cap, env.max_order_usd))
+                for idx, ch_qty in enumerate(chunks):
+                    oid, st_str, ex_q, ex_px = priv.place_ioc_reduce_only(
+                        symbol=sym,
+                        side=side,
+                        qty=ch_qty,
+                        bid1=tk[0],
+                        ask1=tk[1],
+                        inst=inst,
+                        order_link_id=f"{EXIT_LINK_PREFIX}flt-{idx}-{sym}-{_now_ms() % 10000}",
+                        nav_usd=eq,
+                    )
+                    submitted += 1
+                    append_jsonl(
+                        state_dir / "ledger.jsonl",
+                        {
+                            "event": "operator_flatten_order",
+                            "timestamp_utc": utc_iso_str(_now_ms()),
+                            "symbol": sym,
+                            "side": side,
+                            "order_id": oid,
+                            "status": st_str,
+                            "exec_qty": ex_q,
+                            "avg_price": ex_px,
+                            "reason": reason,
+                        },
+                    )
             time.sleep(1.0)
 
         rem_orders = priv.fetch_open_orders()

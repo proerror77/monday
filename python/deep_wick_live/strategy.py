@@ -155,6 +155,10 @@ class OpenPosition:
     tp_order_qty: float = 0.0
     pending_exit_reason: Optional[str] = None
     last_exit_order_id: Optional[str] = None
+    cum_closed_qty: float = 0.0
+    cum_entry_cost_closed_usd: float = 0.0
+    cum_exit_notional_usd: float = 0.0
+    cum_exit_fee_usd: float = 0.0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -170,6 +174,10 @@ class OpenPosition:
             "tp_order_qty": self.tp_order_qty,
             "pending_exit_reason": self.pending_exit_reason,
             "last_exit_order_id": self.last_exit_order_id,
+            "cum_closed_qty": self.cum_closed_qty,
+            "cum_entry_cost_closed_usd": self.cum_entry_cost_closed_usd,
+            "cum_exit_notional_usd": self.cum_exit_notional_usd,
+            "cum_exit_fee_usd": self.cum_exit_fee_usd,
         }
 
     @classmethod
@@ -191,6 +199,10 @@ class OpenPosition:
             last_exit_order_id=(
                 str(d["last_exit_order_id"]) if d.get("last_exit_order_id") else None
             ),
+            cum_closed_qty=float(d.get("cum_closed_qty", 0.0)),
+            cum_entry_cost_closed_usd=float(d.get("cum_entry_cost_closed_usd", 0.0)),
+            cum_exit_notional_usd=float(d.get("cum_exit_notional_usd", 0.0)),
+            cum_exit_fee_usd=float(d.get("cum_exit_fee_usd", 0.0)),
         )
 
 
@@ -352,7 +364,16 @@ class DeepWickEngine:
         ring.append(bar)
         return True
 
-    def update_ticker(self, sym: str, bid1: float, ask1: float, last_px: float, now_ms: int) -> None:
+    def update_ticker(
+        self,
+        sym: str,
+        bid1: float,
+        ask1: float,
+        last_px: float,
+        now_ms: int,
+        *,
+        from_ws: bool = True,
+    ) -> None:
         tq = self.tickers.get(sym)
         if tq is None:
             return
@@ -363,7 +384,7 @@ class DeepWickEngine:
         if last_px > 0.0 and math.isfinite(last_px):
             tq.last_px = last_px
         tq.updated_ms = now_ms
-        if now_ms > self.state.ws_last_msg_ms:
+        if from_ws and now_ms > self.state.ws_last_msg_ms:
             self.state.ws_last_msg_ms = now_ms
 
     def is_warmed_up(self) -> Tuple[bool, Dict[str, int]]:
@@ -613,13 +634,25 @@ class DeepWickEngine:
             deadline_ms=now_ms + self.spec.ttl_seconds * 1000,
         )
 
-    def evaluate_position_exit(self, pos: OpenPosition, now_ms: int) -> Optional[str]:
+    def evaluate_position_exit(
+        self,
+        pos: OpenPosition,
+        now_ms: int,
+        *,
+        fresh_bid1: Optional[float] = None,
+        mark_price: Optional[float] = None,
+    ) -> Optional[str]:
         """Return 'catastrophic_sl' or 'ttl_60m' when immediate reduce-only exit is required."""
+        candidates: List[float] = []
         tq = self.tickers.get(pos.symbol)
-        if tq is not None and tq.is_valid():
-            ref_px = min(tq.last_px, tq.bid1)
-            if ref_px <= pos.sl_price:
-                return "catastrophic_sl"
+        if tq is not None and tq.is_valid() and (now_ms - tq.updated_ms) <= self.spec.ticker_stale_ms:
+            candidates.append(min(tq.last_px, tq.bid1))
+        if fresh_bid1 is not None and math.isfinite(fresh_bid1) and fresh_bid1 > 0.0:
+            candidates.append(fresh_bid1)
+        if mark_price is not None and math.isfinite(mark_price) and mark_price > 0.0:
+            candidates.append(mark_price)
+        if candidates and min(candidates) <= pos.sl_price:
+            return "catastrophic_sl"
         if now_ms >= pos.deadline_ms:
             return "ttl_60m"
         return None

@@ -10,6 +10,7 @@ import math
 import os
 import urllib.parse
 import urllib.request
+from decimal import Decimal, ROUND_DOWN
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .envelope import EnvelopeError, LiveSmallEnvelope, verify_envelope
@@ -37,6 +38,37 @@ def _validate_rest_url(base_url: str) -> str:
     if parsed.scheme != "https" or parsed.hostname not in ALLOWED_BYBIT_REST_HOSTS:
         raise EnvelopeError(f"disallowed Bybit REST base_url: {base_url!r}")
     return f"https://{parsed.hostname}" + (f":{parsed.port}" if parsed.port else "")
+
+
+def slice_qty_for_order_cap(
+    qty: float,
+    ref_price: float,
+    inst: InstrumentMeta,
+    max_order_usd: float,
+) -> List[float]:
+    """Split a quantity into reduce-only chunks each strictly <= max_order_usd (Decimal-exact)."""
+    if not (math.isfinite(qty) and math.isfinite(ref_price) and ref_price > 0.0 and inst.qty_step > 0.0):
+        return []
+    d_step = Decimal(str(inst.qty_step))
+    d_total_units = (Decimal(str(abs(qty))) / d_step).to_integral_value(rounding=ROUND_DOWN)
+    if d_total_units <= 0:
+        return []
+    d_max_units = (Decimal(str(max_order_usd)) / (Decimal(str(ref_price)) * d_step)).to_integral_value(
+        rounding=ROUND_DOWN
+    )
+    if d_max_units <= 0:
+        raise EnvelopeError(
+            f"cannot size chunk for {inst.symbol} under max_order_usd={max_order_usd:.2f} at price={ref_price}"
+        )
+    chunks: List[float] = []
+    rem_units = d_total_units
+    guard = 0
+    while rem_units > 0 and guard < 1000:
+        guard += 1
+        ch_units = rem_units if rem_units <= d_max_units else d_max_units
+        chunks.append(float(ch_units * d_step))
+        rem_units -= ch_units
+    return chunks
 
 
 class BybitV5PublicClient:
@@ -388,13 +420,14 @@ class BybitV5PrivateClient:
         if q_qty <= 0.0 or q_px <= 0.0:
             raise EnvelopeError(f"invalid quantized order for {symbol}: qty={q_qty}, px={q_px}")
         notional = q_qty * q_px
+        if notional > self.envelope.max_order_usd:
+            raise EnvelopeError(
+                f"order notional {notional:.2f} on {symbol} (reduce_only={reduce_only}) "
+                f"exceeds envelope max_order_usd {self.envelope.max_order_usd:.2f}"
+            )
         if not reduce_only:
             if q_qty < inst.min_order_qty or notional < inst.min_notional_usd:
                 raise EnvelopeError(f"entry below exchange minimum on {symbol}: notional={notional:.2f}")
-            if notional > self.envelope.max_order_usd:
-                raise EnvelopeError(
-                    f"entry notional {notional:.2f} exceeds envelope max_order_usd {self.envelope.max_order_usd:.2f}"
-                )
         body = {
             "category": "linear",
             "symbol": symbol,
@@ -442,6 +475,13 @@ class BybitV5PrivateClient:
             q_px = quantize_up(ask1 * (1.0 + slip), inst.tick_size)
         if q_px <= 0.0:
             raise EnvelopeError(f"invalid quantized IOC limit price for {symbol}: {q_px}")
+        ref_px = max(q_px, bid1 if side == "Sell" else ask1)
+        notional = q_qty * ref_px
+        if notional > self.envelope.max_order_usd:
+            raise EnvelopeError(
+                f"reduce-only IOC notional {notional:.2f} on {symbol} exceeds envelope max_order_usd "
+                f"{self.envelope.max_order_usd:.2f}; slice exit before submission"
+            )
 
         body = {
             "category": "linear",

@@ -147,18 +147,27 @@ class _FakePrivateClient:
         self.cancelled_ids.append(order_id)
         before = len(self.open_orders)
         self.open_orders = [o for o in self.open_orders if o["orderId"] != order_id]
+        if len(self.open_orders) < before and self.order_statuses.get(order_id, ("New", 0.0, 0.0))[0] == "New":
+            self.order_statuses[order_id] = ("Cancelled", 0.0, 0.0)
         return len(self.open_orders) < before
 
     def cancel_all_open_orders(self, *, entry_only: bool = False) -> int:
         self.cancel_all_calls.append(entry_only)
         if not entry_only:
             n = len(self.open_orders)
+            for o in self.open_orders:
+                oid = o["orderId"]
+                if self.order_statuses.get(oid, ("New", 0.0, 0.0))[0] == "New":
+                    self.order_statuses[oid] = ("Cancelled", 0.0, 0.0)
             self.open_orders = []
             return n
         kept = []
         n = 0
         for o in self.open_orders:
             if (not bool(o.get("reduceOnly"))) or str(o.get("orderLinkId", "")).startswith(ENTRY_LINK_PREFIX):
+                oid = o["orderId"]
+                if self.order_statuses.get(oid, ("New", 0.0, 0.0))[0] == "New":
+                    self.order_statuses[oid] = ("Cancelled", 0.0, 0.0)
                 n += 1
             else:
                 kept.append(o)
@@ -600,12 +609,243 @@ class TestReconciliationAndExecution(unittest.TestCase):
                     inst=inst,
                     nav_usd=96.5,
                 )
+            # Reduce-only PostOnly TP notional $60 > envelope max_order_usd $50 -> ALSO rejected fail-closed!
+            with self.assertRaises(EnvelopeError):
+                client.place_post_only_limit(
+                    symbol="SOLUSDT",
+                    side="Sell",
+                    qty=6.0,
+                    price=10.0,
+                    reduce_only=True,
+                    order_link_id="dw-tp-over",
+                    inst=inst,
+                    nav_usd=96.5,
+                )
+            # Reduce-only IOC exit notional $100 > envelope max_order_usd $50 -> ALSO rejected fail-closed!
+            with self.assertRaises(EnvelopeError):
+                client.place_ioc_reduce_only(
+                    symbol="SOLUSDT",
+                    side="Sell",
+                    qty=10.0,
+                    bid1=10.0,
+                    ask1=10.01,
+                    inst=inst,
+                    order_link_id="dw-ioc-over",
+                    nav_usd=96.5,
+                )
         finally:
             for k, v in old_env.items():
                 if v is None:
                     os.environ.pop(k, None)
                 else:
                     os.environ[k] = v
+
+    def test_stale_ticker_refreshes_from_rest_and_mark_px_triggers_sl(self):
+        with tempfile.TemporaryDirectory() as td:
+            runner, priv, _ = self._make_live_runner(td)
+            assert runner.engine is not None
+            t0 = int(datetime.datetime.now(tz=datetime.timezone.utc).timestamp() * 1000)
+            # Seed stale cached ticker (bid=10.0, updated 60s ago > ticker_stale_ms=30s) while live REST dropped to 8.0!
+            runner.engine.update_ticker("SOLUSDT", 9.99, 10.01, 10.0, t0 - 60_000)
+            runner.public_client._tickers["SOLUSDT"] = (7.99, 8.01, 8.0)  # type: ignore[attr-defined]
+            priv.positions["SOLUSDT"] = (4.0, 9.82, 8.0)
+            runner._reconcile_live_sync(t0)
+            # Must have refreshed from REST (7.99) and triggered catastrophic SL at ~7.99 instead of stale 9.99!
+            self.assertEqual(len(priv.placed_ioc), 1)
+            self.assertAlmostEqual(priv.placed_ioc[0]["fill_px"], 7.99, places=2)
+
+    def test_large_exit_is_chunked_under_envelope_max_order_usd(self):
+        with tempfile.TemporaryDirectory() as td:
+            runner, priv, _ = self._make_live_runner(td)
+            assert runner.engine is not None
+            t0 = int(datetime.datetime.now(tz=datetime.timezone.utc).timestamp() * 1000)
+            runner.state.ws_last_msg_ms = t0
+            runner.engine.update_ticker("SOLUSDT", 10.0, 10.01, 10.0, t0)
+            # Large orphan position ($140 notional > $55 envelope max_order_usd)
+            priv.positions["SOLUSDT"] = (14.0, 10.0, 10.0)
+            runner._reconcile_live_sync(t0)
+            # Resting TP must be sliced <= $55 notional!
+            self.assertEqual(len(priv.placed_post_only), 1)
+            tp_notional = float(priv.placed_post_only[0]["qty"]) * float(priv.placed_post_only[0]["price"])
+            self.assertLessEqual(tp_notional, 55.0)
+            # Emergency flatten must chunk $140 across >= 3 IOC orders each <= $55!
+            priv.equity = 75.0
+            runner._reconcile_live_sync(t0 + 2_000)
+            self.assertGreaterEqual(len(priv.placed_ioc), 3)
+            self.assertAlmostEqual(sum(o["qty"] for o in priv.placed_ioc), 14.0, places=4)
+            for o in priv.placed_ioc:
+                self.assertLessEqual(o["qty"] * 10.01, 55.0)
+
+    def test_pre_expiry_winddown_blocks_entries_and_flattens_positions(self):
+        with tempfile.TemporaryDirectory() as td:
+            runner, priv, _ = self._make_live_runner(td)
+            assert runner.engine is not None and runner.envelope is not None
+            exp_dt = datetime.datetime.fromisoformat(runner.envelope.expires_at_utc)
+            # 1h before expiry (< 2h stop window, > 15m flatten window): blocks entries & cancels resting entry
+            t_block = int((exp_dt - datetime.timedelta(minutes=60)).timestamp() * 1000)
+            runner.state.ws_last_msg_ms = t_block
+            priv.open_orders.append(
+                {
+                    "orderId": "ent-exp",
+                    "symbol": "ADAUSDT",
+                    "side": "Buy",
+                    "qty": "4.0",
+                    "leavesQty": "4.0",
+                    "price": "9.82",
+                    "reduceOnly": False,
+                    "orderLinkId": f"{ENTRY_LINK_PREFIX}ADAUSDT-1",
+                }
+            )
+            runner.state.armed_entries["ADAUSDT"] = ArmedEntryOrder(
+                symbol="ADAUSDT",
+                order_id="ent-exp",
+                order_link_id=f"{ENTRY_LINK_PREFIX}ADAUSDT-1",
+                limit_price=9.82,
+                qty=4.0,
+                anchor_mid=10.0,
+                armed_at_ms=t_block - 1_000,
+                expires_at_ms=t_block + 59_000,
+            )
+            runner._reconcile_live_sync(t_block)
+            self.assertNotIn("ADAUSDT", runner.state.armed_entries)
+            self.assertFalse(runner.state.emergency_paused)
+
+            # 10m before expiry (< 15m flatten window): flattens open position while envelope is still valid!
+            t_flat = int((exp_dt - datetime.timedelta(minutes=10)).timestamp() * 1000)
+            runner.engine.update_ticker("SOLUSDT", 9.95, 9.96, 9.955, t_flat)
+            priv.positions["SOLUSDT"] = (4.0, 9.82, 9.95)
+            runner._reconcile_live_sync(t_flat)
+            self.assertTrue(runner.state.emergency_paused)
+            self.assertEqual(runner.state.emergency_pause_reason, "envelope_pre_expiry_winddown")
+            self.assertEqual(len(priv.placed_ioc), 1)
+            self.assertEqual(priv.placed_ioc[0]["symbol"], "SOLUSDT")
+
+    def test_cancel_race_preserves_concurrency_slot_when_entry_filled_mid_cancel(self):
+        with tempfile.TemporaryDirectory() as td:
+            runner, priv, _ = self._make_live_runner(td)
+            assert runner.engine is not None
+            t0 = int(datetime.datetime.now(tz=datetime.timezone.utc).timestamp() * 1000)
+            runner.state.ws_last_msg_ms = t0
+            # Set up expired entry that actually FILLED between fetch_open_positions and cancel_order!
+            runner.state.armed_entries["SOLUSDT"] = ArmedEntryOrder(
+                symbol="SOLUSDT",
+                order_id="ent-race",
+                order_link_id=f"{ENTRY_LINK_PREFIX}SOLUSDT-race",
+                limit_price=9.82,
+                qty=4.0,
+                anchor_mid=10.0,
+                armed_at_ms=t0 - 65_000,
+                expires_at_ms=t0 - 1_000,
+            )
+            priv.order_statuses["ent-race"] = ("Filled", 4.0, 9.82)
+            # First fetch_open_positions returns empty (stale snapshot); second refresh after status check sees SOL!
+            calls = {"n": 0}
+            def racing_positions():
+                calls["n"] += 1
+                return {} if calls["n"] == 1 else {"SOLUSDT": (4.0, 9.82, 9.85)}
+            priv.fetch_open_positions = racing_positions  # type: ignore[method-assign]
+            runner.engine.update_ticker("SOLUSDT", 9.85, 9.86, 9.855, t0)
+            runner._reconcile_live_sync(t0)
+            # Slot must seamlessly transition to open_positions in the SAME reconcile pass!
+            self.assertIn("SOLUSDT", runner.state.open_positions)
+            self.assertNotIn("SOLUSDT", runner.state.armed_entries)
+            # With max_concurrent=1, ADAUSDT must NOT be allowed to arm!
+            runner.engine.update_ticker("ADAUSDT", 9.85, 9.86, 9.85, t0)
+            self.assertIsNone(
+                runner.engine.evaluate_entry_candidate("ADAUSDT", t0, max_concurrent_cap=1)
+            )
+
+    def test_partial_exit_fills_accumulate_full_volume_and_realized_pnl(self):
+        with tempfile.TemporaryDirectory() as td:
+            runner, priv, _ = self._make_live_runner(td)
+            assert runner.engine is not None
+            t0 = int(datetime.datetime.now(tz=datetime.timezone.utc).timestamp() * 1000)
+            runner.state.ws_last_msg_ms = t0
+            runner.engine.update_ticker("SOLUSDT", 9.85, 9.86, 9.855, t0)
+            # Open 4.0 qty @ 10.00 -> TP at 10.18
+            priv.positions["SOLUSDT"] = (4.0, 10.0, 10.0)
+            runner._reconcile_live_sync(t0)
+            tp1_id = runner.state.open_positions["SOLUSDT"].tp_order_id
+            assert tp1_id is not None
+
+            # Partial TP fill #1: 2.0 sold @ 10.18 -> remaining 2.0 on exchange
+            priv.order_statuses[tp1_id] = ("PartiallyFilled", 2.0, 10.18)
+            priv.positions["SOLUSDT"] = (2.0, 10.0, 10.18)
+            runner._reconcile_live_sync(t0 + 2_000)
+            tp2_id = runner.state.open_positions["SOLUSDT"].tp_order_id
+            assert tp2_id is not None
+
+            # Partial TP fill #2: remaining 2.0 sold @ 10.18 -> position flat
+            priv.order_statuses[tp2_id] = ("Filled", 2.0, 10.18)
+            priv.positions.pop("SOLUSDT")
+            runner._reconcile_live_sync(t0 + 4_000)
+
+            # Full 4.0 qty round-trip volume = 4*(10.00 + 10.18) = 80.72, net = 4*0.18 - 80.72*0.0002 = 0.703856!
+            self.assertAlmostEqual(runner.state.cumulative_volume_usd, 80.72, places=3)
+            self.assertAlmostEqual(runner.state.cumulative_realized_pnl_usd, 0.703856, places=4)
+            self.assertEqual(runner.state.total_trades, 1)
+
+    def test_graceful_shutdown_waits_for_inflight_order_thread_before_cancel(self):
+        import threading
+
+        with tempfile.TemporaryDirectory() as td:
+            runner, priv, _ = self._make_live_runner(td)
+            assert runner.engine is not None
+            entered = threading.Event()
+            release = threading.Event()
+            orig_place = priv.place_post_only_limit
+
+            def slow_place(**kwargs):
+                entered.set()
+                release.wait(timeout=3.0)
+                return orig_place(**kwargs)
+
+            priv.place_post_only_limit = slow_place  # type: ignore[method-assign]
+
+            async def fake_ws_loop():
+                t_now = int(datetime.datetime.now(tz=datetime.timezone.utc).timestamp() * 1000)
+                runner.engine.update_ticker("SOLUSDT", 9.87, 9.88, 9.875, t_now)
+                await runner._maybe_arm_entry("SOLUSDT", t_now)
+                await runner._stop_event.wait()
+
+            async def fake_reconcile_loop():
+                await runner._stop_event.wait()
+
+            runner._ws_loop = fake_ws_loop  # type: ignore[method-assign]
+            runner._reconcile_loop = fake_reconcile_loop  # type: ignore[method-assign]
+
+            async def _run():
+                run_task = asyncio.create_task(runner.run())
+                while not entered.is_set():
+                    await asyncio.sleep(0.01)
+                # Trigger shutdown while place_post_only_limit is STILL blocked inside worker thread!
+                runner._stop_event.set()
+                await asyncio.sleep(0.05)
+                # Release worker thread; shutdown MUST wait for it and THEN cancel the created order!
+                release.set()
+                await run_task
+
+            asyncio.run(_run())
+            self.assertEqual(len(priv.open_orders), 0)
+            self.assertEqual(len(priv.placed_post_only), 1)
+            self.assertIn(True, priv.cancel_all_calls)
+
+    def test_unexpected_background_task_exit_surfaces_exception(self):
+        with tempfile.TemporaryDirectory() as td:
+            runner, _priv, _ = self._make_live_runner(td)
+
+            async def crashing_ws():
+                await asyncio.sleep(0.02)
+                raise ValueError("synthetic fatal ws crash")
+
+            async def idle_rec():
+                await runner._stop_event.wait()
+
+            runner._ws_loop = crashing_ws  # type: ignore[method-assign]
+            runner._reconcile_loop = idle_rec  # type: ignore[method-assign]
+
+            with self.assertRaises(ValueError):
+                asyncio.run(runner.run(max_runtime_seconds=2.0))
 
 
 class TestStdlibWebSocketClient(unittest.TestCase):
@@ -630,7 +870,10 @@ class TestStdlibWebSocketClient(unittest.TestCase):
                     if ln.lower().startswith("sec-websocket-key:"):
                         key = ln.split(":", 1)[1].strip()
                 acc = base64.b64encode(
-                    hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
+                    hashlib.sha1(  # nosemgrep: python.lang.security.insecure-hash-algorithms.insecure-hash-algorithm-sha1
+                        (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode(),
+                        usedforsecurity=False,
+                    ).digest()
                 ).decode()
                 writer.write(
                     f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {acc}\r\n\r\n".encode()
@@ -679,6 +922,42 @@ class TestStdlibWebSocketClient(unittest.TestCase):
         self.assertEqual(rec, ['{"op":"subscribe"}'])
         self.assertEqual(json.loads(msg)["topic"], "tickers.SOLUSDT")
         self.assertTrue(pong)
+
+    def test_ws_abrupt_tcp_eof_raises_websocket_error(self):
+        async def _run():
+            async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+                raw = await reader.readuntil(b"\r\n\r\n")
+                key = ""
+                for ln in raw.decode("latin-1").split("\r\n"):
+                    if ln.lower().startswith("sec-websocket-key:"):
+                        key = ln.split(":", 1)[1].strip()
+                acc = base64.b64encode(
+                    hashlib.sha1(  # nosemgrep: python.lang.security.insecure-hash-algorithms.insecure-hash-algorithm-sha1
+                        (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode(),
+                        usedforsecurity=False,
+                    ).digest()
+                ).decode()
+                writer.write(
+                    f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {acc}\r\n\r\n".encode()
+                )
+                await writer.drain()
+                # Close TCP immediately without a Close frame -> triggers IncompleteReadError -> WebSocketError!
+                writer.close()
+                await writer.wait_closed()
+
+            server = await asyncio.start_server(handle, "127.0.0.1", 0)
+            port = server.sockets[0].getsockname()[1]
+            try:
+                cli = AsyncWebSocketClient(f"ws://127.0.0.1:{port}/ws")
+                await cli.connect()
+                with self.assertRaises(WebSocketError):
+                    await cli.recv_text(timeout=2.0)
+                await cli.close()
+            finally:
+                server.close()
+                await server.wait_closed()
+
+        asyncio.run(_run())
 
 
 if __name__ == "__main__":
