@@ -363,6 +363,7 @@ impl OnchainFeedMetricsAtomic {
             window_drift_count: self.window_drift_count(),
             bloom_retry_timeouts: self.bloom_retry_timeouts(),
             last_verified_block,
+            chain_ref: None,
         }
     }
 }
