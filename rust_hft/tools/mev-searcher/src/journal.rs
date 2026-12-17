@@ -201,6 +201,13 @@ impl SearchJournal {
         cex_symbols_live: usize,
         compute_latency_us: u64,
     ) -> Result<SearchStatusRollup, JournalError> {
+        // Persist append-only candidate/decay evidence FIRST before mutating any in-memory
+        // counters so a failed JSONL write can never advance status.json statistics past
+        // unpersisted evidence.
+        if !eval.candidates.is_empty() || !settled_decay.is_empty() {
+            self.append_jsonl(&eval.candidates, settled_decay)?;
+        }
+
         self.blocks_scanned = self.blocks_scanned.saturating_add(1);
         self.routes_evaluated_total = self
             .routes_evaluated_total
@@ -281,10 +288,6 @@ impl SearchJournal {
                 rec.clone(),
                 MAX_RECENT_ITEMS,
             );
-        }
-
-        if !eval.candidates.is_empty() || !settled_decay.is_empty() {
-            self.append_jsonl(&eval.candidates, settled_decay)?;
         }
 
         let decay_summary = DecaySummary {
@@ -635,5 +638,58 @@ mod tests {
         assert!(seg0.contains("route-0"));
         assert!(seg1.contains("route-1"));
         assert!(active.contains("route-2"));
+    }
+
+    #[test]
+    fn failed_jsonl_append_leaves_journal_counters_unchanged() {
+        let dir = tempdir().expect("tempdir");
+        let mut journal = SearchJournal::open(
+            dir.path(),
+            "bsc-mev-failclosed".to_string(),
+            1_700_000_000_000,
+            15,
+            SearchParams::default(),
+        )
+        .expect("open journal");
+
+        // Block candidates.jsonl with a directory so append_jsonl fails deterministically.
+        fs::create_dir(dir.path().join("candidates.jsonl")).expect("create blocking dir");
+
+        let snap = BlockSnapshot {
+            block_number: 42,
+            block_hash: B256::repeat_byte(0x33),
+            parent_hash: B256::repeat_byte(0x32),
+            block_timestamp_ms: 1_700_000_001_000,
+            fetched_at_ms: 1_700_000_001_100,
+            rpc_latency_ms: 50,
+            gas_price_wei: 50_000_000,
+            bnb_usd_price: 434.0,
+            pools: HashMap::new(),
+        };
+        let rec = SettledDecayRecord {
+            route_key: "dex_dex:WBNB/USDT:a->b".to_string(),
+            family: OpportunityFamily::DexDex,
+            pair: "WBNB/USDT".to_string(),
+            buy_venue: "a".to_string(),
+            sell_venue: "b".to_string(),
+            first_seen_block: 41,
+            last_seen_block: 41,
+            disappeared_block: 42,
+            survived_blocks: 1,
+            survived_ms: 750,
+            peak_net_bps: 3.0,
+            final_net_bps: 3.0,
+            peak_profit_usd: 0.6,
+            verification: QuoteVerification::ExactActiveBand,
+            close_reason: DecayCloseReason::ConfirmedClosed,
+        };
+
+        let err = journal
+            .record_block(&snap, &BlockEvaluation::default(), &[rec], vec![], 5, 10)
+            .expect_err("directory at candidates.jsonl must fail record_block");
+        assert!(matches!(err, JournalError::Io(_)));
+        assert_eq!(journal.blocks_scanned, 0);
+        assert_eq!(journal.settled_count, 0);
+        assert!(!dir.path().join("status.json").exists());
     }
 }

@@ -12,7 +12,7 @@ use hft_mev_searcher::config::{
     bsc_default_pools, PoolConfig, SearchParams, DEFAULT_BINANCE_WS_URL, DEFAULT_BSC_HTTP_URL,
     DEFAULT_BSC_WS_URL,
 };
-use hft_mev_searcher::journal::SearchJournal;
+use hft_mev_searcher::journal::{JournalError, SearchJournal};
 use hft_mev_searcher::search::{evaluate_block, verify_crossed_tick_candidates, DecayTracker};
 use hft_mev_searcher::RESEARCH_ONLY_SHADOW;
 use std::collections::HashMap;
@@ -84,12 +84,24 @@ struct SearchRunner {
     cex_book: Arc<RwLock<HashMap<String, CexTopOfBook>>>,
     params: SearchParams,
     gas_price_wei: u128,
+    blocks_seen: u64,
     decay_tracker: DecayTracker,
     journal: SearchJournal,
 }
 
 impl SearchRunner {
-    async fn process_block(&mut self, header: &EvmBlockHeader) {
+    async fn process_block(&mut self, header: &EvmBlockHeader) -> Result<(), JournalError> {
+        // Refresh live gas price across BOTH WebSocket and HTTP polling paths every 20 blocks.
+        if self.blocks_seen > 0 && self.blocks_seen.is_multiple_of(20) {
+            match self.feed.fetch_gas_price_wei().await {
+                Ok(fresh_gas) => self.gas_price_wei = fresh_gas,
+                Err(err) => {
+                    warn!(block = header.number, error = %err, "transient eth_gasPrice refresh error");
+                }
+            }
+        }
+        self.blocks_seen = self.blocks_seen.saturating_add(1);
+
         let snapshot = match self
             .feed
             .fetch_block_snapshot(header, &self.pools, self.gas_price_wei)
@@ -99,7 +111,7 @@ impl SearchRunner {
             Err(err) => {
                 self.journal.record_rpc_error();
                 warn!(block = header.number, error = %err, "failed to fetch BSC block snapshot");
-                return;
+                return Ok(());
             }
         };
 
@@ -133,7 +145,9 @@ impl SearchRunner {
         );
         let active_decay = self.decay_tracker.active_snapshot();
 
-        match self.journal.record_block(
+        // Fail closed on any journal persistence error rather than silently advancing
+        // status counters past unpersisted candidate/decay evidence.
+        let rollup = match self.journal.record_block(
             &snapshot,
             &final_eval,
             &settled,
@@ -141,31 +155,33 @@ impl SearchRunner {
             cex_symbols_live,
             compute_us,
         ) {
-            Ok(rollup) => {
-                if !final_eval.candidates.is_empty() || rollup.blocks_scanned % 20 == 1 {
-                    info!(
-                        block = snapshot.block_number,
-                        pools_live = snapshot.pools.len(),
-                        cex_live = cex_symbols_live,
-                        routes = final_eval.evaluated_routes,
-                        candidates = final_eval.candidates.len(),
-                        settled_decay = settled.len(),
-                        best_dex_bps = ?final_eval.best_dex_dex_net_bps,
-                        best_cex_bps = ?final_eval.best_cex_dex_net_bps,
-                        rpc_ms = snapshot.rpc_latency_ms,
-                        compute_us,
-                        "BSC block evaluated (shadow read-only)"
-                    );
-                }
-            }
+            Ok(rollup) => rollup,
             Err(err) => {
                 error!(
                     block = snapshot.block_number,
                     error = %err,
-                    "failed to persist search rollup"
+                    "fatal journal persistence error; aborting session fail-closed"
                 );
+                return Err(err);
             }
+        };
+
+        if !final_eval.candidates.is_empty() || rollup.blocks_scanned % 20 == 1 {
+            info!(
+                block = snapshot.block_number,
+                pools_live = snapshot.pools.len(),
+                cex_live = cex_symbols_live,
+                routes = final_eval.evaluated_routes,
+                candidates = final_eval.candidates.len(),
+                settled_decay = settled.len(),
+                best_dex_bps = ?final_eval.best_dex_dex_net_bps,
+                best_cex_bps = ?final_eval.best_cex_dex_net_bps,
+                rpc_ms = snapshot.rpc_latency_ms,
+                compute_us,
+                "BSC block evaluated (shadow read-only)"
+            );
         }
+        Ok(())
     }
 }
 
@@ -283,6 +299,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cex_book,
         params,
         gas_price_wei,
+        blocks_seen: 0,
         decay_tracker: DecayTracker::new(),
         journal,
     };
@@ -332,13 +349,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             last_block = Some((header.number, header.hash));
 
-                            if processed_blocks > 0 && processed_blocks.is_multiple_of(20) {
-                                if let Ok(fresh_gas) = runner.feed.fetch_gas_price_wei().await {
-                                    runner.gas_price_wei = fresh_gas;
-                                }
+                            if let Err(err) = runner.process_block(&header).await {
+                                ws_handle.abort();
+                                let _ = shutdown_tx.send(true);
+                                return Err(err.into());
                             }
-
-                            runner.process_block(&header).await;
                             processed_blocks += 1;
                             if cli.max_blocks.is_some_and(|max| processed_blocks >= max) {
                                 ws_handle.abort();
@@ -362,7 +377,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     });
                     if !is_stale_or_dup {
                         last_block = Some((header.number, header.hash));
-                        runner.process_block(&header).await;
+                        if let Err(err) = runner.process_block(&header).await {
+                            let _ = shutdown_tx.send(true);
+                            return Err(err.into());
+                        }
                         processed_blocks += 1;
                         if cli.max_blocks.is_some_and(|max| processed_blocks >= max) {
                             break 'outer;
