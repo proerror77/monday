@@ -2,11 +2,13 @@
 # Fail-closed host controller for isolated Aliyun Tokyo xs_multi_alpha LiveSmall deployment.
 #
 # Invariants:
-#   - `stage` checks all timers AND services are stopped/disabled BEFORE any filesystem mutation,
-#     and NEVER enables or starts LiveSmall timers (Live remains disabled by default).
-#   - `preflight` enforces strict file/group/owner permissions (root:root 0400 secrets.env,
+#   - `stage` accepts `--profile <main_b_allweather_4f|main_b_micro_10c>` (default `main_b_allweather_4f`),
+#     checks all timers AND services are stopped/disabled BEFORE any filesystem mutation,
+#     renders installed service units for that profile, and NEVER enables or starts LiveSmall timers.
+#   - `preflight` resolves the staged profile from RELEASE_INFO.json, verifies installed systemd service
+#     units match that exact profile, enforces strict file/group/owner permissions (root:root 0400 secrets.env,
 #     root:mondayxs 0440/0640 envelope.json, traversable 0750 etc_dir), parses secrets.env in
-#     Python without shell evaluation, binds expected profile main_b_allweather_4f, and runs
+#     Python without shell evaluation, binds `--expected-profile`, and runs
 #     strictly read-only Bybit V5 sub-account checks (0 orders, 0 mutations).
 #   - `activate` requires `--confirm-activate` and passing `preflight`.
 #   - `pause` stops and disables both timers AND stops both running services, verifying all four
@@ -166,14 +168,84 @@ assert_all_units_stopped_and_disabled() {
   done
 }
 
+validate_profile_name() {
+  local prof=${1:-}
+  case "$prof" in
+    main_b_allweather_4f|main_b_micro_10c) return 0 ;;
+    *)
+      echo "ERROR: unsupported LiveSmall profile '$prof' (allowed: main_b_allweather_4f, main_b_micro_10c)" >&2
+      exit 2
+      ;;
+  esac
+}
+
+resolve_staged_profile() {
+  local rel="${APP_DIR}/RELEASE_INFO.json"
+  if [[ -L $rel || ! -f $rel ]]; then
+    echo "ERROR: missing ${rel}; run stage first" >&2
+    exit 2
+  fi
+  local staged_prof
+  staged_prof=$(PYTHONDONTWRITEBYTECODE=1 python3 - "$rel" <<'PY'
+import json, sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as f:
+        d = json.load(f)
+    p = str(d.get("profile") or "").strip()
+    if p not in ("main_b_allweather_4f", "main_b_micro_10c"):
+        raise ValueError(f"unsupported profile: {p!r}")
+    print(p)
+except Exception as exc:
+    print(f"ERROR: invalid RELEASE_INFO.json: {exc}", file=sys.stderr)
+    raise SystemExit(2)
+PY
+)
+  validate_profile_name "$staged_prof"
+  SERVICE_PROFILE="$staged_prof"
+  STATE_DIR="${STATE_ROOT}/${SERVICE_PROFILE}"
+}
+
+verify_installed_service_units_match_profile() {
+  local prof=$1
+  local u unit_path expected_fragment
+  expected_fragment="--profile ${prof} --state-dir /var/lib/monday-xs-live-small/${prof}"
+  for u in "${SERVICES[@]}"; do
+    unit_path="${SYSTEMD_DIR}/${u}"
+    if [[ -L $unit_path || ! -f $unit_path ]]; then
+      echo "ERROR: missing installed systemd unit ${unit_path}; run stage first" >&2
+      exit 2
+    fi
+    if ! grep -Eq "^ExecStart=.*--profile ${prof} --state-dir /var/lib/monday-xs-live-small/${prof}( |$)" "$unit_path"; then
+      echo "ERROR: installed unit ${unit_path} does not match staged profile ${prof} (expected '${expected_fragment}')" >&2
+      exit 2
+    fi
+  done
+}
+
 cmd_stage() {
   require_root_in_prod
+  while (($#)); do
+    case "$1" in
+      --profile)
+        SERVICE_PROFILE=${2:-}
+        shift 2 || { echo "ERROR: --profile requires a value" >&2; exit 2; }
+        ;;
+      --*)
+        echo "ERROR: unknown stage option: $1" >&2
+        exit 2
+        ;;
+      *) break ;;
+    esac
+  done
+  validate_profile_name "$SERVICE_PROFILE"
+  STATE_DIR="${STATE_ROOT}/${SERVICE_PROFILE}"
+
   local tarball=${1:-}
   local expected_sha=${2:-}
   local git_commit=${3:-}
 
   if [[ -z $tarball || -z $expected_sha || -z $git_commit ]]; then
-    echo "Usage: $0 stage <release-tarball> <expected-sha256> <git-commit-40hex>" >&2
+    echo "Usage: $0 stage [--profile main_b_allweather_4f|main_b_micro_10c] <release-tarball> <expected-sha256> <git-commit-40hex>" >&2
     exit 2
   fi
   if [[ ! $expected_sha =~ ^[a-f0-9]{64}$ ]]; then
@@ -235,8 +307,12 @@ cmd_stage() {
 }
 EOF
 
-  for u in "${UNITS[@]}"; do
+  for u in "${TIMERS[@]}"; do
     install -m 0644 "${SCRIPT_DIR}/${u}" "${SYSTEMD_DIR}/${u}"
+  done
+  for u in "${SERVICES[@]}"; do
+    sed "s/main_b_allweather_4f/${SERVICE_PROFILE}/g" "${SCRIPT_DIR}/${u}" > "${TMP_STAGE}/${u}"
+    install -m 0644 "${TMP_STAGE}/${u}" "${SYSTEMD_DIR}/${u}"
   done
 
   if [[ -z $TEST_ROOT ]]; then
@@ -258,6 +334,7 @@ EOF
   "event": "xs_multi_alpha_staged",
   "app_dir": "${APP_DIR}",
   "state_dir": "${STATE_DIR}",
+  "profile": "${SERVICE_PROFILE}",
   "git_commit": "${git_commit}",
   "code_archive_sha256": "${actual_sha}",
   "spec_sha256": "${spec_sha}",
@@ -280,6 +357,8 @@ cmd_preflight() {
     echo "ERROR: xs_multi_alpha not staged at ${APP_DIR}; run stage first" >&2
     exit 2
   fi
+  resolve_staged_profile
+  verify_installed_service_units_match_profile "$SERVICE_PROFILE"
 
   # Validate ownership/group/permissions (including service-user readability of envelope.json and
   # traversal of etc_dir) AND parse secrets.env strictly in Python (never shell-source).
@@ -506,7 +585,7 @@ EOF
 cmd_readonly_export() {
   # Strictly read-only JSON export for GCP MondayV3 forced-command SSH sync.
   # Never accesses ETC_DIR, secrets.env, or envelope.json.
-  PYTHONDONTWRITEBYTECODE=1 python3 - "$APP_DIR" "$STATE_DIR" <<'PY'
+  PYTHONDONTWRITEBYTECODE=1 python3 - "$APP_DIR" "$STATE_ROOT" "$SERVICE_PROFILE" <<'PY'
 import datetime
 import hashlib
 import json
@@ -514,10 +593,8 @@ import os
 import socket
 import sys
 
-app_dir, state_dir = sys.argv[1:3]
+app_dir, state_root, default_profile = sys.argv[1:4]
 rel_path = os.path.join(app_dir, "RELEASE_INFO.json")
-state_path = os.path.join(state_dir, "state.json")
-ledger_path = os.path.join(state_dir, "ledger.jsonl")
 
 def read_opt(path: str):
     if not os.path.exists(path):
@@ -527,6 +604,15 @@ def read_opt(path: str):
     return raw.decode("utf-8"), hashlib.sha256(raw).hexdigest()
 
 rel_raw, rel_sha = read_opt(rel_path)
+rel_info = json.loads(rel_raw) if rel_raw else None
+active_profile = (
+    str(rel_info["profile"])
+    if isinstance(rel_info, dict) and rel_info.get("profile") in ("main_b_allweather_4f", "main_b_micro_10c")
+    else default_profile
+)
+state_dir = os.path.join(state_root, active_profile)
+state_path = os.path.join(state_dir, "state.json")
+ledger_path = os.path.join(state_dir, "ledger.jsonl")
 st_raw, st_sha = read_opt(state_path)
 led_raw, led_sha = read_opt(ledger_path)
 
@@ -540,8 +626,9 @@ if led_raw:
 out = {
     "host": socket.gethostname(),
     "exportedAtUtc": datetime.datetime.now(tz=datetime.timezone.utc).isoformat(),
+    "profile": active_profile,
     "releaseSha256": rel_sha,
-    "releaseInfo": json.loads(rel_raw) if rel_raw else None,
+    "releaseInfo": rel_info,
     "stateSha256": st_sha,
     "state": json.loads(st_raw) if st_raw else None,
     "ledgerSha256": led_sha,
