@@ -45,15 +45,25 @@ from .risk import (
 from .spec import (
     BYBIT_SYMBOL_MAP,
     DEFAULT_RISK_LIMITS,
+    MICRO_10C_RISK_LIMITS,
     SPEC_VERSION,
     StrategyProfile,
+    risk_limits_for_profile,
     spec_sha256,
 )
 
 MIN_HMAC_KEY_LEN = 32
 MIN_CLEAN_LIVE_SMALL_NAV_USD = 2000.0
 MAX_LIVE_SMALL_NAV_USD = 25000.0
+MAX_MICRO_10C_NAV_USD = 2000.0
 MAX_ENVELOPE_TTL_DAYS = 30.0
+
+
+def nav_bounds_for_profile(profile: StrategyProfile) -> tuple[float, float]:
+    """Return canonical (min_clean_nav_usd, max_nav_usd) bounds for the given profile."""
+    if profile == StrategyProfile.MAIN_B_MICRO_10C:
+        return (MICRO_10C_RISK_LIMITS.recommended_min_nav_usd, MAX_MICRO_10C_NAV_USD)
+    return (MIN_CLEAN_LIVE_SMALL_NAV_USD, MAX_LIVE_SMALL_NAV_USD)
 
 
 def load_hmac_key(hmac_key_file: Optional[str] = None) -> str:
@@ -104,34 +114,36 @@ def sign_live_small_envelope(
         now = now.replace(tzinfo=datetime.timezone.utc)
     now = now.astimezone(datetime.timezone.utc)
 
+    limits = risk_limits_for_profile(profile)
+    min_nav, max_nav = nav_bounds_for_profile(profile)
     acct = account_id.strip()
     if not acct or acct != account_id or any(ord(ch) < 33 for ch in acct):
         raise RiskRejectionError("account_id must be non-empty without whitespace or control characters")
     if not (math.isfinite(ttl_days) and 0.0 < ttl_days <= MAX_ENVELOPE_TTL_DAYS):
         raise RiskRejectionError(f"ttl_days must be in (0, {MAX_ENVELOPE_TTL_DAYS}]: {ttl_days}")
-    if not (math.isfinite(max_nav_usd) and MIN_CLEAN_LIVE_SMALL_NAV_USD <= max_nav_usd <= MAX_LIVE_SMALL_NAV_USD):
+    if not (math.isfinite(max_nav_usd) and min_nav <= max_nav_usd <= max_nav):
         raise RiskRejectionError(
-            f"max_nav_usd must be within [${MIN_CLEAN_LIVE_SMALL_NAV_USD:.0f}, ${MAX_LIVE_SMALL_NAV_USD:.0f}]: {max_nav_usd}"
+            f"max_nav_usd for {profile.value} must be within [${min_nav:.0f}, ${max_nav:.0f}]: {max_nav_usd}"
         )
-    if not (math.isfinite(max_gross_leverage) and 0.0 < max_gross_leverage <= DEFAULT_RISK_LIMITS.max_gross_leverage):
+    if not (math.isfinite(max_gross_leverage) and 0.0 < max_gross_leverage <= limits.max_gross_leverage):
         raise RiskRejectionError(
-            f"max_gross_leverage out of bounds (0, {DEFAULT_RISK_LIMITS.max_gross_leverage}]: {max_gross_leverage}"
+            f"max_gross_leverage out of bounds (0, {limits.max_gross_leverage}]: {max_gross_leverage}"
         )
     if not (
         math.isfinite(max_single_coin_weight)
-        and 0.0 < max_single_coin_weight <= DEFAULT_RISK_LIMITS.max_single_coin_weight
+        and 0.0 < max_single_coin_weight <= limits.max_single_coin_weight
     ):
         raise RiskRejectionError(
-            f"max_single_coin_weight out of bounds (0, {DEFAULT_RISK_LIMITS.max_single_coin_weight}]: {max_single_coin_weight}"
+            f"max_single_coin_weight out of bounds (0, {limits.max_single_coin_weight}]: {max_single_coin_weight}"
         )
     max_allowed_order = max_nav_usd * max_single_coin_weight
     if not (math.isfinite(max_order_usd) and 5.0 <= max_order_usd <= max_allowed_order + 1e-6):
         raise RiskRejectionError(
             f"max_order_usd must be in [$5, ${max_allowed_order:.2f}] (max_nav * max_single_coin_weight): {max_order_usd}"
         )
-    if not (math.isfinite(max_slippage_bps) and 1.0 <= max_slippage_bps <= DEFAULT_RISK_LIMITS.max_slippage_bps):
+    if not (math.isfinite(max_slippage_bps) and 1.0 <= max_slippage_bps <= limits.max_slippage_bps):
         raise RiskRejectionError(
-            f"max_slippage_bps out of bounds [1, {DEFAULT_RISK_LIMITS.max_slippage_bps}]: {max_slippage_bps}"
+            f"max_slippage_bps out of bounds [1, {limits.max_slippage_bps}]: {max_slippage_bps}"
         )
 
     key = hmac_secret.strip() if hmac_secret is not None else load_hmac_key(hmac_key_file)
@@ -170,7 +182,7 @@ def sign_live_small_envelope(
     guard = RiskGuard(
         mode=ExecutionMode.LIVE_SMALL,
         profile=profile,
-        limits=DEFAULT_RISK_LIMITS,
+        limits=limits,
         envelope=signed,
         confirm_live_small=True,
         hmac_secret=key,
@@ -234,7 +246,7 @@ def verify_envelope_file(
     guard = RiskGuard(
         mode=ExecutionMode.LIVE_SMALL,
         profile=profile,
-        limits=DEFAULT_RISK_LIMITS,
+        limits=risk_limits_for_profile(profile),
         envelope=env,
         confirm_live_small=True,
         hmac_secret=key,
@@ -262,7 +274,7 @@ def preflight_live_small_account(
     envelope_path: str,
     state_dir: Optional[str] = None,
     expected_profile: Optional[StrategyProfile] = None,
-    min_equity_usd: float = MIN_CLEAN_LIVE_SMALL_NAV_USD,
+    min_equity_usd: Optional[float] = None,
     allow_existing_positions: bool = False,
     hmac_secret: Optional[str] = None,
     hmac_key_file: Optional[str] = None,
@@ -314,15 +326,17 @@ def preflight_live_small_account(
             if st.halve_target_abs_qty:
                 raise RiskRejectionError("state.json has pending halve_target_abs_qty")
 
-    if not (math.isfinite(min_equity_usd) and 0.0 < min_equity_usd <= env.max_nav_usd):
+    profile_min_nav, _ = nav_bounds_for_profile(profile)
+    eff_min_equity = profile_min_nav if min_equity_usd is None else float(min_equity_usd)
+    if not (math.isfinite(eff_min_equity) and profile_min_nav <= eff_min_equity <= env.max_nav_usd):
         raise RiskRejectionError(
-            f"invalid min_equity_usd ({min_equity_usd}); must be in (0, max_nav_usd={env.max_nav_usd}]"
+            f"invalid min_equity_usd ({eff_min_equity}); must be in [profile_floor={profile_min_nav:.2f}, max_nav_usd={env.max_nav_usd}]"
         )
 
     guard = RiskGuard(
         mode=ExecutionMode.LIVE_SMALL,
         profile=profile,
-        limits=DEFAULT_RISK_LIMITS,
+        limits=risk_limits_for_profile(profile),
         envelope=env,
         confirm_live_small=True,
         hmac_secret=key,
@@ -335,9 +349,9 @@ def preflight_live_small_account(
     live_eq, live_pos = broker.fetch_account_equity_and_positions(canon_by_bb, reject_unmanaged=True)
     open_orders = broker.fetch_open_orders()
 
-    if not (math.isfinite(live_eq) and live_eq >= min_equity_usd):
+    if not (math.isfinite(live_eq) and live_eq >= eff_min_equity):
         raise RiskRejectionError(
-            f"live Bybit UTA equity ${live_eq:.2f} below clean LiveSmall minimum ${min_equity_usd:.2f}"
+            f"live Bybit UTA equity ${live_eq:.2f} below clean LiveSmall minimum ${eff_min_equity:.2f} for {profile.value}"
         )
     guard.validate_activation(now, live_eq, authenticated_account_id=acct_id)
 
@@ -397,7 +411,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_pre.add_argument("--envelope", required=True)
     p_pre.add_argument("--state-dir", default=None)
     p_pre.add_argument("--expected-profile", choices=[pr.value for pr in StrategyProfile], default=None)
-    p_pre.add_argument("--min-equity-usd", type=float, default=MIN_CLEAN_LIVE_SMALL_NAV_USD)
+    p_pre.add_argument("--min-equity-usd", type=float, default=None)
     p_pre.add_argument("--allow-existing-positions", action="store_true")
     p_pre.add_argument("--hmac-key-file", default=None)
     return p

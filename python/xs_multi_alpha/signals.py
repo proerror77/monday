@@ -10,7 +10,15 @@ import math
 from dataclasses import dataclass
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
-from .spec import DEFAULT_RISK_LIMITS, RiskLimits, StrategyProfile
+from .spec import (
+    MICRO_10C_EXCLUDED_SYMBOLS,
+    MICRO_10C_HYSTERESIS,
+    MICRO_10C_TARGET_GROSS,
+    MICRO_10C_TOP_K,
+    RiskLimits,
+    StrategyProfile,
+    risk_limits_for_profile,
+)
 
 
 @dataclass(frozen=True)
@@ -306,6 +314,59 @@ def _compute_tsmom_weights(
     return weights
 
 
+def _select_micro_10c_weights(
+    base_weights: Mapping[str, float],
+    prev_live_weights: Optional[Mapping[str, float]],
+    symbols: Sequence[str],
+    limits: RiskLimits,
+) -> Dict[str, float]:
+    """Select concentrated equal-weight dollar-neutral Top-5L+5S portfolio with rank hysteresis.
+
+    Excludes high-minOrderQty majors (BTC/ETH) so $70-$2000 micro accounts clear Bybit's
+    $5 minNotional / lotSize floors cleanly across all 10 legs while preserving a 6% gross buffer.
+    """
+    excluded = frozenset(MICRO_10C_EXCLUDED_SYMBOLS)
+    elig = [(s, float(base_weights.get(s, 0.0))) for s in symbols if s not in excluded and abs(float(base_weights.get(s, 0.0))) > 1e-9]
+    pos_list = sorted((x for x in elig if x[1] > 0.0), key=lambda x: (-x[1], x[0]))
+    neg_list = sorted((x for x in elig if x[1] < 0.0), key=lambda x: (x[1], x[0]))
+
+    top_k = MICRO_10C_TOP_K
+    hyst = MICRO_10C_HYSTERESIS
+    if prev_live_weights is not None:
+        held_long = {s for s, w in prev_live_weights.items() if w > 1e-9 and s not in excluded}
+        held_short = {s for s, w in prev_live_weights.items() if w < -1e-9 and s not in excluded}
+        l_band = {s for s, _ in pos_list[: top_k + hyst]}
+        s_band = {s for s, _ in neg_list[: top_k + hyst]}
+        chosen_l = [s for s, _ in pos_list if s in held_long and s in l_band][:top_k]
+        for s, _ in pos_list:
+            if len(chosen_l) >= top_k:
+                break
+            if s not in chosen_l:
+                chosen_l.append(s)
+        chosen_s = [s for s, _ in neg_list if s in held_short and s in s_band][:top_k]
+        for s, _ in neg_list:
+            if len(chosen_s) >= top_k:
+                break
+            if s not in chosen_s:
+                chosen_s.append(s)
+    else:
+        chosen_l = [s for s, _ in pos_list[:top_k]]
+        chosen_s = [s for s, _ in neg_list[:top_k]]
+
+    k_eff = min(len(chosen_l), len(chosen_s))
+    if k_eff <= 0:
+        raise ValueError("fail-closed: main_b_micro_10c cannot form balanced long/short legs")
+
+    target_gross = min(limits.max_gross_leverage, MICRO_10C_TARGET_GROSS)
+    leg_w = min(limits.max_single_coin_weight, (target_gross * 0.5) / k_eff)
+    out = {s: 0.0 for s in symbols}
+    for s in chosen_l[:k_eff]:
+        out[s] = leg_w
+    for s in chosen_s[:k_eff]:
+        out[s] = -leg_w
+    return out
+
+
 def compute_target_weights(
     series_by_symbol: Mapping[str, DailySeries],
     profile: StrategyProfile,
@@ -313,12 +374,13 @@ def compute_target_weights(
     prev_ema_weights_tsmom: Optional[Mapping[str, float]] = None,
     prev_live_weights: Optional[Mapping[str, float]] = None,
     apply_deadband: bool = True,
-    limits: RiskLimits = DEFAULT_RISK_LIMITS,
+    limits: Optional[RiskLimits] = None,
 ) -> SignalComputationResult:
     """Compute strictly causal target portfolio weights from closed daily series.
 
     Raises ValueError fail-closed if history is empty, timestamps misalign, or valid symbols < min.
     """
+    eff_limits = limits if limits is not None else risk_limits_for_profile(profile)
     if not series_by_symbol:
         raise ValueError("empty series_by_symbol")
 
@@ -432,19 +494,19 @@ def compute_target_weights(
         and vol14_map.get(s) is not None
         and (vol14_map[s] or 0.0) > 1e-5
     )
-    if valid_symbol_count < limits.min_valid_universe_symbols:
+    if valid_symbol_count < eff_limits.min_valid_universe_symbols:
         raise ValueError(
-            f"fail-closed: valid universe {valid_symbol_count} < min {limits.min_valid_universe_symbols}"
+            f"fail-closed: valid universe {valid_symbol_count} < min {eff_limits.min_valid_universe_symbols}"
         )
 
     raw_w_a = _compute_cs_dollar_neutral_weights(
-        cs_score_map, vol14_map, symbols, single_coin_cap=limits.cs_single_coin_cap
+        cs_score_map, vol14_map, symbols, single_coin_cap=eff_limits.cs_single_coin_cap
     )
     raw_w_t = _compute_tsmom_weights(
-        tsmom_map, vol14_map, symbols, single_coin_cap=limits.tsmom_single_coin_cap
+        tsmom_map, vol14_map, symbols, single_coin_cap=eff_limits.tsmom_single_coin_cap
     )
 
-    ema = limits.ema_smoothing
+    ema = eff_limits.ema_smoothing
     ema_w_a: Dict[str, float] = {}
     ema_w_t: Dict[str, float] = {}
     for s in symbols:
@@ -459,26 +521,33 @@ def compute_target_weights(
             ema_w_t[s] = ema * raw_w_t[s] + (1.0 - ema) * float(prev_ema_weights_tsmom.get(s, 0.0))
 
     # Re-equalize dollar-neutral legs if any previously held symbol exited the active universe!
-    ema_w_a = _rebalance_dollar_neutral_legs(ema_w_a, single_coin_cap=limits.cs_single_coin_cap)
+    ema_w_a = _rebalance_dollar_neutral_legs(ema_w_a, single_coin_cap=eff_limits.cs_single_coin_cap)
 
     if profile == StrategyProfile.MAIN_B_ALLWEATHER_4F:
         target = {s: 0.85 * ema_w_a[s] + 0.15 * ema_w_t[s] for s in symbols}
+    elif profile == StrategyProfile.MAIN_B_MICRO_10C:
+        base_4f = {s: 0.85 * ema_w_a[s] + 0.15 * ema_w_t[s] for s in symbols}
+        target = _select_micro_10c_weights(base_4f, prev_live_weights, symbols, eff_limits)
     else:
         target = dict(ema_w_a)
 
     # Apply deadband only when we have an existing live position vector (never on cold start).
-    if apply_deadband and prev_live_weights is not None and limits.deadband_min_delta_w > 0.0:
+    if apply_deadband and prev_live_weights is not None and eff_limits.deadband_min_delta_w > 0.0:
         for s in symbols:
             cur_w = float(prev_live_weights.get(s, 0.0))
-            if abs(target[s] - cur_w) < limits.deadband_min_delta_w:
+            if profile == StrategyProfile.MAIN_B_MICRO_10C:
+                # Never suppress explicit exits (target==0) or sign flips on concentrated 10-coin rotation.
+                if target[s] != 0.0 and (cur_w * target[s] > 0.0) and abs(target[s] - cur_w) < eff_limits.deadband_min_delta_w:
+                    target[s] = cur_w
+            elif abs(target[s] - cur_w) < eff_limits.deadband_min_delta_w:
                 target[s] = cur_w
 
     # Enforce hard safety caps post-deadband.
     for s in symbols:
-        target[s] = max(-limits.max_single_coin_weight, min(limits.max_single_coin_weight, target[s]))
+        target[s] = max(-eff_limits.max_single_coin_weight, min(eff_limits.max_single_coin_weight, target[s]))
     gross = sum(abs(w) for w in target.values())
-    if gross > limits.max_gross_leverage and gross > 0.0:
-        scale = limits.max_gross_leverage / gross
+    if gross > eff_limits.max_gross_leverage and gross > 0.0:
+        scale = eff_limits.max_gross_leverage / gross
         target = {s: w * scale for s, w in target.items()}
 
     alpha_scores = {

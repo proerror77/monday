@@ -12,7 +12,7 @@ from dataclasses import asdict, dataclass, field
 from enum import Enum
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
-from .spec import DEFAULT_RISK_LIMITS, SPEC_VERSION, RiskLimits, StrategyProfile, spec_sha256
+from .spec import SPEC_VERSION, RiskLimits, StrategyProfile, risk_limits_for_profile, spec_sha256
 
 
 class ExecutionMode(str, Enum):
@@ -217,14 +217,14 @@ class RiskGuard:
         self,
         mode: ExecutionMode,
         profile: StrategyProfile,
-        limits: RiskLimits = DEFAULT_RISK_LIMITS,
+        limits: Optional[RiskLimits] = None,
         envelope: Optional[LiveSmallEnvelope] = None,
         confirm_live_small: bool = False,
         hmac_secret: Optional[str] = None,
     ) -> None:
         self.mode = mode
         self.profile = profile
-        self.limits = limits
+        self.limits = limits if limits is not None else risk_limits_for_profile(profile)
         self.envelope = envelope
         self.confirm_live_small = confirm_live_small
         self._hmac_secret = hmac_secret

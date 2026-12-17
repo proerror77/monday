@@ -50,10 +50,10 @@ from .signals import compute_target_weights
 from .spec import (
     BYBIT_SYMBOL_MAP,
     CANON_40_SYMBOLS,
-    DEFAULT_RISK_LIMITS,
     SPEC_VERSION,
     StrategyProfile,
     build_frozen_spec,
+    risk_limits_for_profile,
     spec_sha256,
 )
 
@@ -122,7 +122,7 @@ def run_rebalance_cycle(
     guard = RiskGuard(
         mode=mode,
         profile=profile,
-        limits=DEFAULT_RISK_LIMITS,
+        limits=risk_limits_for_profile(profile),
         envelope=envelope,
         confirm_live_small=confirm_live_small,
     )
@@ -467,7 +467,7 @@ def _execute_rebalance_under_lock(
         prev_ema_weights_tsmom=state.ema_weights_tsmom or None,
         prev_live_weights=prev_live_w,
         apply_deadband=(prev_live_w is not None),
-        limits=DEFAULT_RISK_LIMITS,
+        limits=guard.limits,
     )
 
     intents = build_rebalance_intents(
@@ -690,7 +690,7 @@ def _execute_monitor_under_lock(
     guard = RiskGuard(
         mode=mode,
         profile=profile,
-        limits=DEFAULT_RISK_LIMITS,
+        limits=risk_limits_for_profile(profile),
         envelope=envelope,
         confirm_live_small=confirm_live_small,
     )
