@@ -563,107 +563,125 @@ class DeepWickRunner:
         ex_positions: Mapping[str, Tuple[float, float, float]],
         ex_tp_by_sym: Mapping[str, List[dict]],
         now_ms: int,
-    ) -> None:
+    ) -> bool:
+        """Reconcile confirmed-closed positions per symbol; return False if any symbol errored."""
         assert self.engine is not None and self.private_client is not None
+        all_ok = True
         for sym in list(self.state.open_positions.keys()):
             if sym not in ex_positions or abs(ex_positions[sym][0]) <= 0.0:
-                # Keep position in state.open_positions until ALL network queries & cancellations succeed
-                # so transient errors cleanly retry on the next reconciliation tick without losing stats!
-                pos = self.state.open_positions[sym]
-                inst = self.instruments.get(sym)
-                qty_step = inst.qty_step if inst is not None else 1e-8
-                for leftover in ex_tp_by_sym.get(sym, []):
-                    self.private_client.cancel_order(sym, str(leftover["orderId"]))
-                close_reason = pos.pending_exit_reason or "external_or_tp"
-                is_taker_exit = pos.pending_exit_reason is not None
+                try:
+                    # Keep position in state.open_positions until ALL network queries & cancellations succeed
+                    # so transient errors cleanly retry on the next reconciliation tick without losing stats
+                    # AND without blocking risk-reducing exits on other symbols!
+                    pos = self.state.open_positions[sym]
+                    inst = self.instruments.get(sym)
+                    qty_step = inst.qty_step if inst is not None else 1e-8
+                    for leftover in ex_tp_by_sym.get(sym, []):
+                        self.private_client.cancel_order(sym, str(leftover["orderId"]))
+                    close_reason = pos.pending_exit_reason or "external_or_tp"
+                    is_taker_exit = pos.pending_exit_reason is not None
 
-                # First fold in any tracked IOC exit chunk fills that have not yet been accounted (idempotent).
-                if (pos.qty + pos.unattributed_closed_qty) > 0.0 and pos.exit_order_accounted_qty:
-                    self._poll_pending_ioc_exit_fills(pos, sym, qty_step)
+                    # First fold in any tracked IOC exit chunk fills that have not yet been accounted (idempotent).
+                    if (pos.qty + pos.unattributed_closed_qty) > 0.0 and pos.exit_order_accounted_qty:
+                        self._poll_pending_ioc_exit_fills(pos, sym, qty_step)
 
-                # Fetch final order status BEFORE mutating residual qty or removing open_positions[sym].
-                fallback_exit_px = pos.tp_price
-                tp_filled = False
-                residual_qty = pos.qty + pos.unattributed_closed_qty
-                if residual_qty > 0.0:
-                    if pos.last_exit_order_id and is_taker_exit:
-                        _st_str, exec_q, avg_px = self.private_client.fetch_order_status(
-                            sym, pos.last_exit_order_id
-                        )
-                        if exec_q > 0.0 and avg_px > 0.0:
-                            fallback_exit_px = avg_px
+                    # Fetch final order status BEFORE mutating residual qty or removing open_positions[sym].
+                    fallback_exit_px = pos.tp_price
+                    tp_filled = False
+                    residual_qty = pos.qty + pos.unattributed_closed_qty
+                    if residual_qty > 0.0:
+                        if pos.last_exit_order_id and is_taker_exit:
+                            _st_str, exec_q, avg_px = self.private_client.fetch_order_status(
+                                sym, pos.last_exit_order_id
+                            )
+                            if exec_q > 0.0 and avg_px > 0.0:
+                                fallback_exit_px = avg_px
+                            else:
+                                tq = self.engine.tickers.get(sym)
+                                if tq is not None and tq.last_px > 0:
+                                    fallback_exit_px = tq.last_px
+                        elif pos.tp_order_id and not is_taker_exit:
+                            _st_str, exec_q, avg_px = self.private_client.fetch_order_status(
+                                sym, pos.tp_order_id
+                            )
+                            if exec_q > 0.0 and avg_px > 0.0:
+                                close_reason = "tp_passive_filled"
+                                fallback_exit_px = avg_px
+                                tp_filled = True
+                            else:
+                                tq = self.engine.tickers.get(sym)
+                                if tq is not None and tq.last_px > 0:
+                                    fallback_exit_px = tq.last_px
                         else:
                             tq = self.engine.tickers.get(sym)
                             if tq is not None and tq.last_px > 0:
                                 fallback_exit_px = tq.last_px
-                    elif pos.tp_order_id and not is_taker_exit:
-                        _st_str, exec_q, avg_px = self.private_client.fetch_order_status(
-                            sym, pos.tp_order_id
-                        )
-                        if exec_q > 0.0 and avg_px > 0.0:
-                            close_reason = "tp_passive_filled"
-                            fallback_exit_px = avg_px
-                            tp_filled = True
-                        else:
-                            tq = self.engine.tickers.get(sym)
-                            if tq is not None and tq.last_px > 0:
-                                fallback_exit_px = tq.last_px
-                    else:
-                        tq = self.engine.tickers.get(sym)
-                        if tq is not None and tq.last_px > 0:
-                            fallback_exit_px = tq.last_px
-                    exit_fee_rate = 0.00055 if is_taker_exit else 0.0002
-                    final_entry_cost = residual_qty * pos.entry_price
-                    final_exit_notional = residual_qty * fallback_exit_px
-                    final_fee = final_entry_cost * 0.0002 + final_exit_notional * exit_fee_rate
-                    pos.cum_closed_qty += residual_qty
-                    pos.cum_entry_cost_closed_usd += final_entry_cost
-                    pos.cum_exit_notional_usd += final_exit_notional
-                    pos.cum_exit_fee_usd += final_fee
-                    pos.qty = 0.0
-                    pos.unattributed_closed_qty = 0.0
+                        exit_fee_rate = 0.00055 if is_taker_exit else 0.0002
+                        final_entry_cost = residual_qty * pos.entry_price
+                        final_exit_notional = residual_qty * fallback_exit_px
+                        final_fee = final_entry_cost * 0.0002 + final_exit_notional * exit_fee_rate
+                        pos.cum_closed_qty += residual_qty
+                        pos.cum_entry_cost_closed_usd += final_entry_cost
+                        pos.cum_exit_notional_usd += final_exit_notional
+                        pos.cum_exit_fee_usd += final_fee
+                        pos.qty = 0.0
+                        pos.unattributed_closed_qty = 0.0
 
-                if pos.pending_exit_reason == "catastrophic_sl":
-                    self.state.sl_hits += 1
-                elif pos.pending_exit_reason == "ttl_60m":
-                    self.state.ttl_hits += 1
-                elif tp_filled:
-                    self.state.tp_hits += 1
+                    if pos.pending_exit_reason == "catastrophic_sl":
+                        self.state.sl_hits += 1
+                    elif pos.pending_exit_reason == "ttl_60m":
+                        self.state.ttl_hits += 1
+                    elif tp_filled:
+                        self.state.tp_hits += 1
 
-                total_closed_qty = pos.cum_closed_qty
-                total_entry_cost = pos.cum_entry_cost_closed_usd
-                total_exit_notional = pos.cum_exit_notional_usd
-                total_fee = pos.cum_exit_fee_usd
-                eff_exit_px = (
-                    total_exit_notional / total_closed_qty if total_closed_qty > 0.0 else fallback_exit_px
-                )
-                est_net = (total_exit_notional - total_entry_cost) - total_fee
-                total_vol = total_entry_cost + total_exit_notional
-                self.state.total_trades += 1
-                if est_net > 0.0:
-                    self.state.win_trades += 1
-                self.state.cumulative_volume_usd += total_vol
-                self.state.cumulative_realized_pnl_usd += est_net
-                self.state.symbol_cooldown_until_ms[sym] = (
-                    now_ms + self.spec.symbol_cooldown_seconds * 1000
-                )
-                # All queries & stats updates succeeded: now remove from open_positions!
-                self.state.open_positions.pop(sym, None)
-                append_jsonl(
-                    self.ledger_path,
-                    {
-                        "event": "position_closed",
-                        "timestamp_utc": utc_iso_str(now_ms),
-                        "symbol": sym,
-                        "reason": close_reason,
-                        "qty": total_closed_qty,
-                        "entry_price": pos.entry_price,
-                        "exit_price": round(eff_exit_px, 8),
-                        "volume_usd": round(total_vol, 4),
-                        "est_net_usd": round(est_net, 4),
-                        "hold_sec": max(0, (now_ms - pos.opened_at_ms) // 1000),
-                    },
-                )
+                    total_closed_qty = pos.cum_closed_qty
+                    total_entry_cost = pos.cum_entry_cost_closed_usd
+                    total_exit_notional = pos.cum_exit_notional_usd
+                    total_fee = pos.cum_exit_fee_usd
+                    eff_exit_px = (
+                        total_exit_notional / total_closed_qty if total_closed_qty > 0.0 else fallback_exit_px
+                    )
+                    est_net = (total_exit_notional - total_entry_cost) - total_fee
+                    total_vol = total_entry_cost + total_exit_notional
+                    self.state.total_trades += 1
+                    if est_net > 0.0:
+                        self.state.win_trades += 1
+                    self.state.cumulative_volume_usd += total_vol
+                    self.state.cumulative_realized_pnl_usd += est_net
+                    self.state.symbol_cooldown_until_ms[sym] = (
+                        now_ms + self.spec.symbol_cooldown_seconds * 1000
+                    )
+                    # All queries & stats updates succeeded: now remove from open_positions!
+                    self.state.open_positions.pop(sym, None)
+                    append_jsonl(
+                        self.ledger_path,
+                        {
+                            "event": "position_closed",
+                            "timestamp_utc": utc_iso_str(now_ms),
+                            "symbol": sym,
+                            "reason": close_reason,
+                            "qty": total_closed_qty,
+                            "entry_price": pos.entry_price,
+                            "exit_price": round(eff_exit_px, 8),
+                            "volume_usd": round(total_vol, 4),
+                            "est_net_usd": round(est_net, 4),
+                            "hold_sec": max(0, (now_ms - pos.opened_at_ms) // 1000),
+                        },
+                    )
+                except Exception as sym_exc:
+                    all_ok = False
+                    self._reconcile_healthy = False
+                    append_jsonl(
+                        self.ledger_path,
+                        {
+                            "event": "symbol_reconcile_error",
+                            "timestamp_utc": utc_iso_str(now_ms),
+                            "symbol": sym,
+                            "phase": "closed_position",
+                            "error": str(sym_exc)[:200],
+                        },
+                    )
+        return all_ok
 
     def _resolve_exit_meta(
         self, sym: str, now_ms: int
@@ -872,13 +890,28 @@ class DeepWickRunner:
                     )
             if submitted_any:
                 ex_positions = self.private_client.fetch_open_positions()
-            self._reconcile_closed_positions(ex_positions, {}, now_ms)
+            if not self._reconcile_closed_positions(ex_positions, {}, now_ms):
+                reconcile_clean = False
             for sym, (signed_qty, _avg_px, mark_px) in ex_positions.items():
                 tracked_pos = self.state.open_positions.get(sym)
                 inst = self.instruments.get(sym)
                 if tracked_pos is not None and inst is not None and signed_qty > 0.0:
                     if signed_qty < tracked_pos.qty - inst.qty_step * 0.5:
-                        self._poll_pending_ioc_exit_fills(tracked_pos, sym, inst.qty_step)
+                        try:
+                            self._poll_pending_ioc_exit_fills(tracked_pos, sym, inst.qty_step)
+                        except Exception as sym_exc:
+                            reconcile_clean = False
+                            self._reconcile_healthy = False
+                            append_jsonl(
+                                self.ledger_path,
+                                {
+                                    "event": "symbol_reconcile_error",
+                                    "timestamp_utc": utc_iso_str(now_ms),
+                                    "symbol": sym,
+                                    "phase": "emergency_poll_exit",
+                                    "error": str(sym_exc)[:200],
+                                },
+                            )
                         if signed_qty < tracked_pos.qty - inst.qty_step * 0.5:
                             tracked_pos.unattributed_closed_qty += tracked_pos.qty - signed_qty
                             tracked_pos.qty = signed_qty
@@ -908,26 +941,40 @@ class DeepWickRunner:
                     str(o.get("orderLinkId") or ""): o for o in ex_orders if o.get("orderLinkId")
                 }
                 for sym in list(self.state.armed_entries.keys()):
-                    armed = self.state.armed_entries[sym]
-                    if not armed.order_id and armed.order_link_id in ex_by_link_guard:
-                        armed.order_id = str(ex_by_link_guard[armed.order_link_id].get("orderId") or "")
-                    if sym in ex_positions and abs(ex_positions[sym][0]) > 0.0:
-                        if ex_positions[sym][0] > 0.0:
-                            self._ensure_open_position_tracked(sym, *ex_positions[sym], now_ms)
-                        self.state.armed_entries.pop(sym, None)
-                        continue
-                    if armed.order_id:
-                        st_str, exec_q, _ = self.private_client.fetch_order_status(sym, armed.order_id)
-                        if exec_q <= 0.0 and st_str in ("Cancelled", "Rejected", "Deactivated"):
+                    try:
+                        armed = self.state.armed_entries[sym]
+                        if not armed.order_id and armed.order_link_id in ex_by_link_guard:
+                            armed.order_id = str(ex_by_link_guard[armed.order_link_id].get("orderId") or "")
+                        if sym in ex_positions and abs(ex_positions[sym][0]) > 0.0:
+                            if ex_positions[sym][0] > 0.0:
+                                self._ensure_open_position_tracked(sym, *ex_positions[sym], now_ms)
                             self.state.armed_entries.pop(sym, None)
-                    elif armed.order_link_id:
-                        lookup = getattr(self.private_client, "fetch_order_status_by_link_id", None)
-                        if callable(lookup):
-                            found_oid, st_str, exec_q, _ = lookup(sym, armed.order_link_id)
-                            if found_oid:
-                                armed.order_id = found_oid
-                            if exec_q <= 0.0 and st_str in ("Cancelled", "Rejected", "Deactivated", "NotFound"):
+                            continue
+                        if armed.order_id:
+                            st_str, exec_q, _ = self.private_client.fetch_order_status(sym, armed.order_id)
+                            if exec_q <= 0.0 and st_str in ("Cancelled", "Rejected", "Deactivated"):
                                 self.state.armed_entries.pop(sym, None)
+                        elif armed.order_link_id:
+                            lookup = getattr(self.private_client, "fetch_order_status_by_link_id", None)
+                            if callable(lookup):
+                                found_oid, st_str, exec_q, _ = lookup(sym, armed.order_link_id)
+                                if found_oid:
+                                    armed.order_id = found_oid
+                                if exec_q <= 0.0 and st_str in ("Cancelled", "Rejected", "Deactivated", "NotFound"):
+                                    self.state.armed_entries.pop(sym, None)
+                    except Exception as sym_exc:
+                        reconcile_clean = False
+                        self._reconcile_healthy = False
+                        append_jsonl(
+                            self.ledger_path,
+                            {
+                                "event": "symbol_reconcile_error",
+                                "timestamp_utc": utc_iso_str(now_ms),
+                                "symbol": sym,
+                                "phase": "guard_entry",
+                                "error": str(sym_exc)[:200],
+                            },
+                        )
                 append_jsonl(
                     self.ledger_path,
                     {
@@ -950,60 +997,88 @@ class DeepWickRunner:
         # 3. Reconcile tracked armed entry orders (confirm terminal fill/cancel BEFORE releasing concurrency slot!).
         need_pos_refresh = False
         for sym in list(self.state.armed_entries.keys()):
-            armed = self.state.armed_entries[sym]
-            # Resolve any create-response-unknown pending placeholder via orderLinkId first.
-            if not armed.order_id and armed.order_link_id in ex_order_by_link:
-                armed.order_id = str(ex_order_by_link[armed.order_link_id].get("orderId") or "")
-            in_ex_pos = sym in ex_positions and abs(ex_positions[sym][0]) > 0.0
-            expired = now_ms >= armed.expires_at_ms
-            still_open = bool(armed.order_id) and armed.order_id in ex_order_by_id
-            if in_ex_pos:
-                if ex_positions[sym][0] > 0.0:
-                    self._ensure_open_position_tracked(sym, *ex_positions[sym], now_ms)
-                if still_open:
-                    self.private_client.cancel_order(sym, armed.order_id)
-                    ex_order_by_id.pop(armed.order_id, None)
-                    need_pos_refresh = True
-                self.state.armed_entries.pop(sym, None)
-            elif expired or not still_open:
-                if still_open:
-                    self.private_client.cancel_order(sym, armed.order_id)
-                    ex_order_by_id.pop(armed.order_id, None)
-                if armed.order_id:
-                    st_str, exec_q, _ = self.private_client.fetch_order_status(sym, armed.order_id)
-                else:
-                    lookup = getattr(self.private_client, "fetch_order_status_by_link_id", None)
-                    if callable(lookup):
-                        found_oid, st_str, exec_q, _ = lookup(sym, armed.order_link_id)
-                        if found_oid:
-                            armed.order_id = found_oid
-                            if expired and st_str in ("New", "Untriggered"):
-                                self.private_client.cancel_order(sym, found_oid)
-                                st_str, exec_q, _ = self.private_client.fetch_order_status(sym, found_oid)
-                    else:
-                        st_str, exec_q = "Unknown", 0.0
-                if exec_q > 0.0 or st_str in ("Filled", "PartiallyFilled"):
-                    need_pos_refresh = True
-                    # Keep slot reserved until refreshed ex_positions confirms position takeover below.
-                elif st_str in ("Cancelled", "Rejected", "Deactivated", "NotFound"):
+            try:
+                armed = self.state.armed_entries[sym]
+                # Resolve any create-response-unknown pending placeholder via orderLinkId first.
+                if not armed.order_id and armed.order_link_id in ex_order_by_link:
+                    armed.order_id = str(ex_order_by_link[armed.order_link_id].get("orderId") or "")
+                in_ex_pos = sym in ex_positions and abs(ex_positions[sym][0]) > 0.0
+                expired = now_ms >= armed.expires_at_ms
+                still_open = bool(armed.order_id) and armed.order_id in ex_order_by_id
+                if in_ex_pos:
+                    if ex_positions[sym][0] > 0.0:
+                        self._ensure_open_position_tracked(sym, *ex_positions[sym], now_ms)
+                    if still_open:
+                        self.private_client.cancel_order(sym, armed.order_id)
+                        ex_order_by_id.pop(armed.order_id, None)
+                        need_pos_refresh = True
                     self.state.armed_entries.pop(sym, None)
-                    if expired:
-                        append_jsonl(
-                            self.ledger_path,
-                            {
-                                "event": "entry_quote_expired",
-                                "timestamp_utc": utc_iso_str(now_ms),
-                                "symbol": sym,
-                                "order_id": armed.order_id,
-                                "limit_price": armed.limit_price,
-                            },
-                        )
-                else:
-                    # Unknown or still-open status: retain concurrency slot conservatively until confirmed.
-                    need_pos_refresh = True
+                elif expired or not still_open:
+                    if still_open:
+                        self.private_client.cancel_order(sym, armed.order_id)
+                        ex_order_by_id.pop(armed.order_id, None)
+                    if armed.order_id:
+                        st_str, exec_q, _ = self.private_client.fetch_order_status(sym, armed.order_id)
+                    else:
+                        lookup = getattr(self.private_client, "fetch_order_status_by_link_id", None)
+                        if callable(lookup):
+                            found_oid, st_str, exec_q, _ = lookup(sym, armed.order_link_id)
+                            if found_oid:
+                                armed.order_id = found_oid
+                                if expired and st_str in ("New", "Untriggered"):
+                                    self.private_client.cancel_order(sym, found_oid)
+                                    st_str, exec_q, _ = self.private_client.fetch_order_status(sym, found_oid)
+                        else:
+                            st_str, exec_q = "Unknown", 0.0
+                    if exec_q > 0.0 or st_str in ("Filled", "PartiallyFilled"):
+                        need_pos_refresh = True
+                        # Keep slot reserved until refreshed ex_positions confirms position takeover below.
+                    elif st_str in ("Cancelled", "Rejected", "Deactivated", "NotFound"):
+                        self.state.armed_entries.pop(sym, None)
+                        if expired:
+                            append_jsonl(
+                                self.ledger_path,
+                                {
+                                    "event": "entry_quote_expired",
+                                    "timestamp_utc": utc_iso_str(now_ms),
+                                    "symbol": sym,
+                                    "order_id": armed.order_id,
+                                    "limit_price": armed.limit_price,
+                                },
+                            )
+                    else:
+                        # Unknown or still-open status: retain concurrency slot conservatively until confirmed.
+                        need_pos_refresh = True
+            except Exception as sym_exc:
+                reconcile_clean = False
+                self._reconcile_healthy = False
+                append_jsonl(
+                    self.ledger_path,
+                    {
+                        "event": "symbol_reconcile_error",
+                        "timestamp_utc": utc_iso_str(now_ms),
+                        "symbol": sym,
+                        "phase": "armed_entry",
+                        "error": str(sym_exc)[:200],
+                    },
+                )
 
         if need_pos_refresh:
-            ex_positions = self.private_client.fetch_open_positions()
+            try:
+                ex_positions = self.private_client.fetch_open_positions()
+            except Exception as ref_exc:
+                reconcile_clean = False
+                self._reconcile_healthy = False
+                append_jsonl(
+                    self.ledger_path,
+                    {
+                        "event": "symbol_reconcile_error",
+                        "timestamp_utc": utc_iso_str(now_ms),
+                        "symbol": "*",
+                        "phase": "refresh_positions",
+                        "error": str(ref_exc)[:200],
+                    },
+                )
             for sym in list(self.state.armed_entries.keys()):
                 if sym in ex_positions and abs(ex_positions[sym][0]) > 0.0:
                     if ex_positions[sym][0] > 0.0:
@@ -1026,8 +1101,22 @@ class DeepWickRunner:
                 and oid not in tracked_entry_ids
                 and link_id not in tracked_entry_links
             ):
-                self.private_client.cancel_order(str(o["symbol"]), oid)
-                ex_order_by_id.pop(oid, None)
+                try:
+                    self.private_client.cancel_order(str(o["symbol"]), oid)
+                    ex_order_by_id.pop(oid, None)
+                except Exception as sym_exc:
+                    reconcile_clean = False
+                    self._reconcile_healthy = False
+                    append_jsonl(
+                        self.ledger_path,
+                        {
+                            "event": "symbol_reconcile_error",
+                            "timestamp_utc": utc_iso_str(now_ms),
+                            "symbol": str(o.get("symbol") or ""),
+                            "phase": "orphan_entry",
+                            "error": str(sym_exc)[:200],
+                        },
+                    )
 
         # Map resting reduce-only Sell orders by symbol.
         ex_tp_by_sym: Dict[str, List[dict]] = {}
@@ -1035,8 +1124,9 @@ class DeepWickRunner:
             if bool(o.get("reduceOnly")) and str(o.get("side") or "") == "Sell":
                 ex_tp_by_sym.setdefault(str(o["symbol"]), []).append(o)
 
-        # 4. Detect closed positions first (combining accumulated partial fills + final closing slice).
-        self._reconcile_closed_positions(ex_positions, ex_tp_by_sym, now_ms)
+        # 4. Detect closed positions first (per-symbol isolated so a status error never blocks Step 5 exits!).
+        if not self._reconcile_closed_positions(ex_positions, ex_tp_by_sym, now_ms):
+            reconcile_clean = False
 
         # 5. Reconcile open positions on exchange (protect every long, flatten unexpected shorts).
         # Track ANY unexpected short position immediately so new entries stay blocked until confirmed flat!

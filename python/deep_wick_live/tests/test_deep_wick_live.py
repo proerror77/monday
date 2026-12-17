@@ -1095,9 +1095,9 @@ class TestReconciliationAndExecution(unittest.TestCase):
                 return orig_fetch(sym, oid)
 
             priv.fetch_order_status = flaky_status  # type: ignore[method-assign]
-            with self.assertRaises(OSError):
-                runner._reconcile_live_sync(t0 + 2_000)
-            # Position MUST still be tracked until reconciliation succeeds!
+            runner._reconcile_live_sync(t0 + 2_000)
+            # Position MUST still be tracked until reconciliation succeeds, and reconcile_healthy must be False!
+            self.assertFalse(runner._reconcile_healthy)
             self.assertIn("SOLUSDT", runner.state.open_positions)
             self.assertEqual(runner.state.total_trades, 0)
 
@@ -1911,6 +1911,44 @@ class TestReconciliationAndExecution(unittest.TestCase):
             self.assertEqual(runner.state.open_positions, {})
             self.assertEqual(runner.state.total_trades, 1)
             self.assertAlmostEqual(runner.state.cumulative_volume_usd, 80.0, places=4)
+
+    def test_closed_position_status_error_does_not_block_other_position_exits(self):
+        with tempfile.TemporaryDirectory() as td:
+            runner, priv, _ = self._make_live_runner(td)
+            assert runner.engine is not None
+            t0 = int(datetime.datetime.now(tz=datetime.timezone.utc).timestamp() * 1000)
+            runner.state.ws_last_msg_ms = t0
+            runner.engine.update_ticker("ADAUSDT", 10.0, 10.01, 10.0, t0)
+            runner.engine.update_ticker("SOLUSDT", 10.0, 10.01, 10.0, t0)
+            priv.positions["ADAUSDT"] = (4.0, 10.0, 10.0)
+            priv.positions["SOLUSDT"] = (4.0, 10.0, 10.0)
+            runner._reconcile_live_sync(t0)
+
+            # ADA closes on exchange, but its order-status query keeps throwing OSError;
+            # meanwhile SOL hits TTL with a fresh quote!
+            priv.positions.pop("ADAUSDT")
+            ada_tp_oid = runner.state.open_positions["ADAUSDT"].tp_order_id
+            assert ada_tp_oid is not None
+            orig_fetch = priv.fetch_order_status
+
+            def failing_ada_status(sym: str, oid: str):
+                if sym == "ADAUSDT":
+                    raise OSError("ADA order-status endpoint 503")
+                return orig_fetch(sym, oid)
+
+            priv.fetch_order_status = failing_ada_status  # type: ignore[method-assign]
+            t_ttl = runner.state.open_positions["SOLUSDT"].deadline_ms + 1_000
+            runner.state.ws_last_msg_ms = t_ttl
+            runner.engine.update_ticker("SOLUSDT", 10.0, 10.01, 10.0, t_ttl)
+            runner._reconcile_live_sync(t_ttl)
+
+            # ADA stays preserved for retry, _reconcile_healthy=False blocks new entries,
+            # AND SOL STILL executes its TTL IOC exit immediately!
+            self.assertFalse(runner._reconcile_healthy)
+            self.assertIn("ADAUSDT", runner.state.open_positions)
+            sol_iocs = [o for o in priv.placed_ioc if o["symbol"] == "SOLUSDT"]
+            self.assertEqual(len(sol_iocs), 1)
+            self.assertAlmostEqual(sol_iocs[0]["qty"], 4.0, places=4)
 
 
 class TestStdlibWebSocketClient(unittest.TestCase):
