@@ -105,6 +105,7 @@ struct SearchRunner {
     cex_book: Arc<RwLock<HashMap<String, CexTopOfBook>>>,
     params: SearchParams,
     bundle_source: Option<(PathBuf, PathBuf)>,
+    active_bundle_expires_at: Option<DateTime<Utc>>,
     bundle_reload_sequence: u64,
     gas_price_wei: u128,
     gas_price_updated_at: Instant,
@@ -135,6 +136,11 @@ impl SearchRunner {
                     min_net_bps = next_params.min_net_bps,
                     "reloaded and verified signed MondayV3 shadow bundle on SIGHUP"
                 );
+                let params_changed = next_params != self.params;
+                if params_changed {
+                    self.decay_tracker.mark_configuration_changed();
+                }
+                self.active_bundle_expires_at = Some(signed.payload.expires_at_utc);
                 self.params = next_params.clone();
                 self.journal.set_params(next_params);
                 self.journal.set_verified_bundle(meta);
@@ -150,6 +156,18 @@ impl SearchRunner {
         }
     }
     async fn process_block(&mut self, header: &EvmBlockHeader) -> Result<(), JournalError> {
+        if let Some(expires_at) = self.active_bundle_expires_at {
+            let now = current_utc_now();
+            if now >= expires_at {
+                let msg = format!(
+                    "active signed shadow bundle expired at {}; pausing block evaluation fail-closed until SIGHUP reload",
+                    expires_at.to_rfc3339()
+                );
+                warn!(block = header.number, %msg);
+                self.journal.record_bundle_reload_error(msg);
+                return Ok(());
+            }
+        }
         // Refresh live gas price across BOTH WebSocket and HTTP polling paths every 20 blocks
         // or whenever the cached gas quote has aged past MAX_GAS_PRICE_AGE.
         let gas_stale = self.gas_price_updated_at.elapsed() >= MAX_GAS_PRICE_AGE;
@@ -335,7 +353,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..SearchParams::default()
     };
 
-    let (bundle_source, initial_verified_bundle, initial_reload_seq) =
+    let (bundle_source, initial_verified_bundle, initial_expires_at, initial_reload_seq) =
         match (&cli.bundle, &cli.bundle_trusted_keys) {
             (Some(bundle_path), Some(keys_path)) => {
                 let signed = load_and_verify_shadow_bundle(
@@ -345,6 +363,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     current_utc_now(),
                 )?;
                 params = signed.apply_to_search_params(&params);
+                let expires_at = signed.payload.expires_at_utc;
                 let meta = signed.to_verified_metadata(now_epoch_ms(), 1);
                 info!(
                     mandate_id = %meta.mandate_id,
@@ -359,10 +378,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 (
                     Some((bundle_path.clone(), keys_path.clone())),
                     Some(meta),
+                    Some(expires_at),
                     1_u64,
                 )
             }
-            (None, None) => (None, None, 0_u64),
+            (None, None) => (None, None, None, 0_u64),
             _ => {
                 return Err(
                     "both --bundle and --bundle-trusted-keys must be provided together".into(),
@@ -430,6 +450,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cex_book,
         params,
         bundle_source,
+        active_bundle_expires_at: initial_expires_at,
         bundle_reload_sequence: initial_reload_seq,
         gas_price_wei,
         gas_price_updated_at: Instant::now(),

@@ -166,11 +166,18 @@ pub struct SettledDecayRecord {
 pub struct DecayTracker {
     active: BTreeMap<String, ActiveOpportunityDecay>,
     last_observed_block: Option<(u64, alloy_primitives::B256)>,
+    config_changed: bool,
 }
 
 impl DecayTracker {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Marks that search parameters changed (e.g. via SIGHUP bundle reload) so any active decay
+    /// intervals settle as `ObservationInterrupted` on the next block instead of mixing configs.
+    pub fn mark_configuration_changed(&mut self) {
+        self.config_changed = true;
     }
 
     pub fn active_snapshot(&self) -> Vec<ActiveOpportunityDecay> {
@@ -190,12 +197,14 @@ impl DecayTracker {
         // If one or more blocks were skipped OR the chain forked/reorged (parent_hash != prev_hash),
         // close all prior active intervals as ObservationInterrupted so missing blocks or distinct
         // forks are never merged into one survival window.
-        let is_contiguous_canonical = match self.last_observed_block {
-            None => true,
-            Some((prev_num, prev_hash)) => {
-                block_number == prev_num.saturating_add(1) && snapshot.parent_hash == prev_hash
-            }
-        };
+        let is_contiguous_canonical = !self.config_changed
+            && match self.last_observed_block {
+                None => true,
+                Some((prev_num, prev_hash)) => {
+                    block_number == prev_num.saturating_add(1) && snapshot.parent_hash == prev_hash
+                }
+            };
+        self.config_changed = false;
         if !is_contiguous_canonical {
             let stale_active: Vec<ActiveOpportunityDecay> =
                 std::mem::take(&mut self.active).into_values().collect();
