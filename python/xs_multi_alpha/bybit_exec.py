@@ -626,31 +626,51 @@ class BybitV5LiveSmallBroker:
     def fetch_account_equity_and_positions(
         self, canonical_by_bybit: Mapping[str, str]
     ) -> Tuple[float, Dict[str, PositionState]]:
-        """Reconcile live UTA equity and open linear perpetual positions."""
+        """Reconcile live UTA equity and open one-way linear perpetual positions (rejects Hedge Mode)."""
         w_res = self._signed_request("GET", "/v5/account/wallet-balance", "accountType=UNIFIED")
         equity = float(w_res["result"]["list"][0]["totalEquity"])
 
-        p_res = self._signed_request("GET", "/v5/position/list", "category=linear&settleCoin=USDT&limit=200")
         positions: Dict[str, PositionState] = {}
-        for item in p_res["result"]["list"]:
-            size = float(item.get("size") or 0.0)
-            if size <= 0.0:
-                continue
-            bbs = str(item["symbol"])
-            canon = canonical_by_bybit.get(bbs, bbs)
-            side = str(item.get("side", ""))
-            signed_qty = size if side == "Buy" else -size
-            mark = float(item.get("markPrice") or item.get("avgPrice") or 0.0)
-            avg = float(item.get("avgPrice") or mark)
-            positions[canon] = PositionState(
-                symbol=canon,
-                bybit_symbol=bbs,
-                qty=signed_qty,
-                entry_price=avg,
-                day_ref_price=mark,
-                last_mark_price=mark,
-                stopped_today=False,
-            )
+        cursor = ""
+        while True:
+            q = "category=linear&settleCoin=USDT&limit=200"
+            if cursor:
+                q = f"{q}&cursor={urllib.parse.quote(cursor, safe='')}"
+            p_res = self._signed_request("GET", "/v5/position/list", q)
+            result = p_res.get("result", {})
+            for item in result.get("list") or []:
+                pos_idx = int(item.get("positionIdx") or 0)
+                bbs = str(item["symbol"])
+                if pos_idx != 0:
+                    raise RiskRejectionError(
+                        f"unsupported Bybit Hedge Mode (positionIdx={pos_idx}) detected on {bbs}; "
+                        "switch account to One-Way mode (positionIdx=0)"
+                    )
+                size = float(item.get("size") or 0.0)
+                if size <= 0.0:
+                    continue
+                canon = canonical_by_bybit.get(bbs, bbs)
+                if canon in positions:
+                    raise RiskRejectionError(
+                        f"duplicate active position entry for {canon} ({bbs}); unsupported multi-leg position mode"
+                    )
+                side = str(item.get("side", ""))
+                signed_qty = size if side == "Buy" else -size
+                mark = float(item.get("markPrice") or item.get("avgPrice") or 0.0)
+                avg = float(item.get("avgPrice") or mark)
+                positions[canon] = PositionState(
+                    symbol=canon,
+                    bybit_symbol=bbs,
+                    qty=signed_qty,
+                    entry_price=avg,
+                    day_ref_price=mark,
+                    last_mark_price=mark,
+                    stopped_today=False,
+                )
+            next_cursor = str(result.get("nextPageCursor") or "")
+            if not next_cursor or next_cursor == cursor:
+                break
+            cursor = next_cursor
         return equity, positions
 
     def submit_orders(
@@ -705,6 +725,7 @@ class BybitV5LiveSmallBroker:
                 "symbol": order.bybit_symbol,
                 "side": order.side,
                 "qty": qty_str,
+                "positionIdx": 0,
                 "reduceOnly": bool(order.reduce_only),
             }
             if is_emergency:

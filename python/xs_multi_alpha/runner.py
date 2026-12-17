@@ -10,13 +10,15 @@ Usage examples:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
+import fcntl
 import json
 import math
 import os
 import sys
 from dataclasses import asdict
-from typing import Dict, Mapping, Optional
+from typing import Dict, Iterator, Mapping, Optional
 
 from .bybit_exec import (
     BybitV5LiveSmallBroker,
@@ -56,6 +58,19 @@ from .spec import (
 
 def _state_paths(state_dir: str) -> tuple[str, str]:
     return os.path.join(state_dir, "state.json"), os.path.join(state_dir, "ledger.jsonl")
+
+
+@contextlib.contextmanager
+def _state_dir_lock(state_dir: str) -> Iterator[None]:
+    """Serialize rebalance and monitor mutations on the same state_dir across processes."""
+    os.makedirs(state_dir, exist_ok=True)
+    lock_path = os.path.join(state_dir, ".runtime.lock")
+    with open(lock_path, "a+", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
 def load_or_init_state(
@@ -101,7 +116,6 @@ def run_rebalance_cycle(
     """Execute one fail-closed daily rebalance cycle and emit durable audit receipt."""
     start_now = now_utc or datetime.datetime.now(tz=datetime.timezone.utc)
     state_path, ledger_path = _state_paths(state_dir)
-    state = load_or_init_state(state_dir, mode, profile, initial_nav_usd)
 
     guard = RiskGuard(
         mode=mode,
@@ -110,19 +124,66 @@ def run_rebalance_cycle(
         envelope=envelope,
         confirm_live_small=confirm_live_small,
     )
-    guard.validate_activation(
-        start_now,
-        state.equity_usd,
-        allow_nav_above_cap_for_reduce_only=(mode == ExecutionMode.LIVE_SMALL),
-    )
+    # Fail fast before expensive market-data fan-out if state is already paused or envelope invalid.
+    with _state_dir_lock(state_dir):
+        pre_state = load_or_init_state(state_dir, mode, profile, initial_nav_usd)
+        guard.validate_activation(
+            start_now,
+            pre_state.equity_usd,
+            allow_nav_above_cap_for_reduce_only=(mode == ExecutionMode.LIVE_SMALL),
+        )
+        if pre_state.paused:
+            raise RiskRejectionError(
+                f"runtime paused ({pre_state.pause_reason}); manual review and reset required"
+            )
+
+    # Fetch market data outside lock so intraday monitor is never blocked during history fan-out.
+    snap = snapshot or fetch_live_market_snapshot(now_utc=start_now)
+
+    # Acquire exclusive state_dir lock and RE-LOAD state from disk so a concurrent monitor kill-switch
+    # cannot be overwritten or bypassed by stale pre-fetch state!
+    with _state_dir_lock(state_dir):
+        return _execute_rebalance_under_lock(
+            state_dir=state_dir,
+            state_path=state_path,
+            ledger_path=ledger_path,
+            mode=mode,
+            profile=profile,
+            initial_nav_usd=initial_nav_usd,
+            guard=guard,
+            snap=snap,
+            force_same_day=force_same_day,
+            now_utc=now_utc,
+            live_broker=live_broker,
+        )
+
+
+def _execute_rebalance_under_lock(
+    state_dir: str,
+    state_path: str,
+    ledger_path: str,
+    mode: ExecutionMode,
+    profile: StrategyProfile,
+    initial_nav_usd: float,
+    guard: RiskGuard,
+    snap: LiveMarketSnapshot,
+    force_same_day: bool,
+    now_utc: Optional[datetime.datetime],
+    live_broker: Optional[BybitV5LiveSmallBroker],
+) -> dict:
+    state = load_or_init_state(state_dir, mode, profile, initial_nav_usd)
     if state.paused:
         raise RiskRejectionError(
             f"runtime paused ({state.pause_reason}); manual review and reset required"
         )
 
-    snap = snapshot or fetch_live_market_snapshot(now_utc=start_now)
     # Re-read current UTC time AFTER snapshot fetch so slow/stalled fetches cannot bypass staleness checks.
     eval_now = now_utc if now_utc is not None else datetime.datetime.now(tz=datetime.timezone.utc)
+    guard.validate_activation(
+        eval_now,
+        state.equity_usd,
+        allow_nav_above_cap_for_reduce_only=(mode == ExecutionMode.LIVE_SMALL),
+    )
     data_age_sec = (eval_now - snap.fetched_at_utc).total_seconds()
     snap_day_utc = datetime.datetime.fromtimestamp(
         snap.last_closed_day_ms / 1000.0, tz=datetime.timezone.utc
@@ -371,6 +432,34 @@ def run_rebalance_cycle(
 
 
 def run_monitor_cycle(
+    state_dir: str,
+    mode: ExecutionMode,
+    profile: StrategyProfile,
+    live_bbo: Optional[Dict[str, tuple[float, float]]] = None,
+    instruments: Optional[Dict[str, InstrumentMeta]] = None,
+    envelope: Optional[LiveSmallEnvelope] = None,
+    confirm_live_small: bool = False,
+    now_utc: Optional[datetime.datetime] = None,
+    live_broker: Optional[BybitV5LiveSmallBroker] = None,
+    funding_rates_since_last: Optional[Mapping[str, float]] = None,
+) -> dict:
+    """Run intraday sentinel under exclusive state_dir lock."""
+    with _state_dir_lock(state_dir):
+        return _execute_monitor_under_lock(
+            state_dir=state_dir,
+            mode=mode,
+            profile=profile,
+            live_bbo=live_bbo,
+            instruments=instruments,
+            envelope=envelope,
+            confirm_live_small=confirm_live_small,
+            now_utc=now_utc,
+            live_broker=live_broker,
+            funding_rates_since_last=funding_rates_since_last,
+        )
+
+
+def _execute_monitor_under_lock(
     state_dir: str,
     mode: ExecutionMode,
     profile: StrategyProfile,

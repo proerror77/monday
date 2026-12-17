@@ -13,6 +13,7 @@ import unittest
 from unittest import mock
 
 from python.xs_multi_alpha import market_data as md_mod
+from python.xs_multi_alpha import runner as runner_mod
 from python.xs_multi_alpha.bybit_exec import (
     BybitV5LiveSmallBroker,
     ShadowBroker,
@@ -1179,6 +1180,107 @@ class TestXsMultiAlpha(unittest.TestCase):
                 st_end = RuntimeState.from_dict(json.load(f))
             # Total cumulative funding = BTC full day (-$1.00) + SOL pre-stop (+$0.504) = -$0.496 exact!
             self.assertAlmostEqual(st_end.cumulative_funding_usd, -1.00 + 126.0 * 0.004, places=5)
+
+    def test_rebalance_reloads_state_under_lock_and_respects_concurrent_kill_switch(self) -> None:
+        snap_d0 = _make_synthetic_snapshot(self.now, n_syms=30)
+        snap_d1 = _make_synthetic_snapshot(self.now + datetime.timedelta(days=1), n_syms=30)
+
+        with tempfile.TemporaryDirectory() as td:
+            run_rebalance_cycle(
+                state_dir=td,
+                mode=ExecutionMode.SHADOW,
+                profile=StrategyProfile.MAIN_A_SIGNALNET_3F,
+                initial_nav_usd=5000.0,
+                snapshot=snap_d0,
+                now_utc=self.now,
+            )
+            with open(os.path.join(td, "state.json"), "r", encoding="utf-8") as f:
+                st0 = RuntimeState.from_dict(json.load(f))
+            crash_bbo = {
+                sym: (
+                    pos.last_mark_price * (0.85 if pos.qty > 0.0 else 1.15) * 0.9999,
+                    pos.last_mark_price * (0.85 if pos.qty > 0.0 else 1.15) * 1.0001,
+                )
+                for sym, pos in st0.positions.items()
+            }
+
+            # Interleave a monitor kill-switch RIGHT DURING rebalance's market-data fetch!
+            def interleaved_fetch(**_: object) -> LiveMarketSnapshot:
+                m_res = run_monitor_cycle(
+                    state_dir=td,
+                    mode=ExecutionMode.SHADOW,
+                    profile=StrategyProfile.MAIN_A_SIGNALNET_3F,
+                    live_bbo=crash_bbo,
+                    now_utc=self.now + datetime.timedelta(hours=23),
+                )
+                self.assertEqual(m_res["action"], "kill_switch_flatten")
+                self.assertTrue(m_res["paused"])
+                return snap_d1
+
+            with mock.patch.object(runner_mod, "fetch_live_market_snapshot", side_effect=interleaved_fetch):
+                with self.assertRaises(RiskRejectionError):
+                    run_rebalance_cycle(
+                        state_dir=td,
+                        mode=ExecutionMode.SHADOW,
+                        profile=StrategyProfile.MAIN_A_SIGNALNET_3F,
+                        initial_nav_usd=5000.0,
+                        snapshot=None,
+                        now_utc=self.now + datetime.timedelta(days=1),
+                    )
+
+            # Disk state MUST stay paused=True (never overwritten by stale pre-fetch rebalance state!).
+            with open(os.path.join(td, "state.json"), "r", encoding="utf-8") as f:
+                st_final = RuntimeState.from_dict(json.load(f))
+            self.assertTrue(st_final.paused)
+
+    def test_live_small_rejects_hedge_mode_and_duplicate_positions(self) -> None:
+        prof = StrategyProfile.MAIN_A_SIGNALNET_3F
+        hmac_key = hashlib.sha256(b"monday-xs-hedge-reject-fixture").hexdigest()
+        env = _valid_envelope(prof, self.now, secret=hmac_key, account_id="uid-hm", max_nav_usd=5000.0, max_order_usd=1000.0)
+        guard = RiskGuard(ExecutionMode.LIVE_SMALL, prof, envelope=env, confirm_live_small=True, hmac_secret=hmac_key)
+
+        def hedge_signed(method: str, path: str, body_or_query: str) -> dict:
+            if path == "/v5/account/wallet-balance":
+                return {"retCode": 0, "result": {"list": [{"totalEquity": "4000.0"}]}}
+            if path == "/v5/position/list":
+                return {
+                    "retCode": 0,
+                    "result": {
+                        "list": [
+                            {"symbol": "BTCUSDT", "side": "Buy", "size": "1.0", "positionIdx": 1, "markPrice": "100"},
+                            {"symbol": "BTCUSDT", "side": "Sell", "size": "1.0", "positionIdx": 2, "markPrice": "100"},
+                        ],
+                        "nextPageCursor": "",
+                    },
+                }
+            raise AssertionError(f"unexpected {path}")
+
+        def dup_signed(method: str, path: str, body_or_query: str) -> dict:
+            if path == "/v5/account/wallet-balance":
+                return {"retCode": 0, "result": {"list": [{"totalEquity": "4000.0"}]}}
+            if path == "/v5/position/list":
+                return {
+                    "retCode": 0,
+                    "result": {
+                        "list": [
+                            {"symbol": "BTCUSDT", "side": "Buy", "size": "1.0", "positionIdx": 0, "markPrice": "100"},
+                            {"symbol": "BTCUSDT", "side": "Sell", "size": "1.0", "positionIdx": 0, "markPrice": "100"},
+                        ],
+                        "nextPageCursor": "",
+                    },
+                }
+            raise AssertionError(f"unexpected {path}")
+
+        env_vars = {"MONDAY_ENVELOPE_HMAC_KEY": hmac_key, "BYBIT_API_KEY": "k", "BYBIT_API_SECRET": "s"}
+        canon_by_bb = {v: k for k, v in BYBIT_SYMBOL_MAP.items()}
+        with mock.patch.dict(os.environ, env_vars):
+            broker = BybitV5LiveSmallBroker(guard)
+            with mock.patch.object(BybitV5LiveSmallBroker, "_signed_request", side_effect=hedge_signed):
+                with self.assertRaises(RiskRejectionError):
+                    broker.fetch_account_equity_and_positions(canon_by_bb)
+            with mock.patch.object(BybitV5LiveSmallBroker, "_signed_request", side_effect=dup_signed):
+                with self.assertRaises(RiskRejectionError):
+                    broker.fetch_account_equity_and_positions(canon_by_bb)
 
 
 if __name__ == "__main__":
