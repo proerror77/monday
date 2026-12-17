@@ -85,16 +85,26 @@ def build_rebalance_intents(
     all_syms = sorted(set(target_weights.keys()) | set(state.positions.keys()))
 
     for sym in all_syms:
-        bbo = live_bbo.get(sym)
-        inst = instruments.get(sym)
-        if bbo is None or inst is None or inst.status != "Trading":
-            continue
-        bid, ask = bbo
-        if not (bid > 0.0 and ask > bid):
-            continue
-        mid = 0.5 * (bid + ask)
         tgt_w = float(target_weights.get(sym, 0.0))
         cur_qty = state.positions[sym].qty if sym in state.positions else 0.0
+        if abs(tgt_w) <= 1e-12 and abs(cur_qty) <= 1e-12:
+            continue
+        inst = instruments.get(sym)
+        if inst is None or inst.status != "Trading":
+            raise RiskRejectionError(
+                f"missing or non-trading instrument metadata for required rebalance symbol {sym}"
+            )
+        bbo = live_bbo.get(sym)
+        if bbo is None:
+            raise RiskRejectionError(
+                f"missing live BBO for required rebalance symbol {sym}"
+            )
+        bid, ask = bbo
+        if not (math.isfinite(bid) and math.isfinite(ask) and bid > 0.0 and ask > bid):
+            raise RiskRejectionError(
+                f"invalid live BBO for required rebalance symbol {sym}: bid={bid}, ask={ask}"
+            )
+        mid = 0.5 * (bid + ask)
         tgt_qty = (tgt_w * nav) / mid
         raw_delta = tgt_qty - cur_qty
         if abs(raw_delta) <= 1e-12:

@@ -2358,6 +2358,157 @@ class TestXsMultiAlpha(unittest.TestCase):
             self.assertAlmostEqual(sth2.positions["BTCUSDT"].qty, 5.0)
             self.assertAlmostEqual(sth2.positions["ETHUSDT"].qty, 5.0)
 
+    def test_live_small_emergency_halve_persists_targets_before_cancel_failure(self) -> None:
+        # Codex exact scenario: equity drops 4000 -> 3760 (-6% DD), cancel_all_open_orders times out.
+        # halve_target_abs_qty MUST already be persisted on disk BEFORE cancel fails, so when equity
+        # bounces to 3840 (-4% < -5%) on next tick, monitor STILL completes the 50% halve!
+        prof = StrategyProfile.MAIN_A_SIGNALNET_3F
+        hmac_key = hashlib.sha256(b"monday-xs-halve-precancel-fixture").hexdigest()
+        env = _valid_envelope(prof, self.now, secret=hmac_key, account_id="uid-hpc", max_nav_usd=5000.0, max_order_usd=2000.0)
+        inst = InstrumentMeta("BTCUSDT", "BTCUSDT", "Trading", "0.1", 0.1, 5.0, "0.01")
+        live_qty = [10.0]
+        live_eq = [3760.0]
+        fail_cancel = [True]
+
+        def fake_signed(method: str, path: str, body_or_query: str) -> dict:
+            if path == "/v5/user/query-api":
+                return {"retCode": 0, "result": {"userID": "uid-hpc"}}
+            if path == "/v5/account/wallet-balance":
+                return {"retCode": 0, "result": {"list": [{"totalEquity": f"{live_eq[0]:.2f}"}]}}
+            if path == "/v5/position/list":
+                return {
+                    "retCode": 0,
+                    "result": {
+                        "list": [{"symbol": "BTCUSDT", "side": "Buy", "size": f"{live_qty[0]:.4f}", "positionIdx": 0, "avgPrice": "100", "markPrice": "94"}],
+                        "nextPageCursor": "",
+                    },
+                }
+            if path == "/v5/order/realtime":
+                if "orderId=" in body_or_query:
+                    return {"retCode": 0, "result": {"list": [{"orderStatus": "Filled", "cumExecQty": "5.0", "avgPrice": "96"}]}}
+                if fail_cancel[0]:
+                    raise RuntimeError("simulated exchange cancel timeout")
+                return {"retCode": 0, "result": {"list": [], "nextPageCursor": ""}}
+            if path == "/v5/order/history":
+                return {"retCode": 0, "result": {"list": []}}
+            if path == "/v5/order/create":
+                body = json.loads(body_or_query)
+                live_qty[0] = round(live_qty[0] - float(body["qty"]), 6)
+                return {"retCode": 0, "result": {"orderId": "halve-btc-2"}}
+            raise AssertionError(f"unexpected {path}")
+
+        env_vars = {"MONDAY_ENVELOPE_HMAC_KEY": hmac_key, "BYBIT_API_KEY": "k", "BYBIT_API_SECRET": "s"}
+        with mock.patch.dict(os.environ, env_vars), mock.patch.object(
+            BybitV5LiveSmallBroker, "_signed_request", side_effect=fake_signed
+        ):
+            with tempfile.TemporaryDirectory() as td:
+                st0 = RuntimeState(
+                    mode=ExecutionMode.LIVE_SMALL.value,
+                    profile=prof.value,
+                    equity_usd=4000.0,
+                    peak_equity_usd=4000.0,
+                    day_peak_equity_usd=4000.0,
+                    positions={"BTCUSDT": PositionState("BTCUSDT", "BTCUSDT", 10.0, 100.0, 100.0, 100.0)},
+                )
+                with open(os.path.join(td, "state.json"), "w", encoding="utf-8") as f:
+                    json.dump(st0.to_dict(), f)
+
+                # Tick 1: cancel fails at -6% DD -> halve_target_abs_qty MUST already be on disk!
+                with self.assertRaises(RuntimeError):
+                    run_monitor_cycle(
+                        state_dir=td,
+                        mode=ExecutionMode.LIVE_SMALL,
+                        profile=prof,
+                        live_bbo={"BTCUSDT": (93.99, 94.01)},
+                        instruments={"BTCUSDT": inst},
+                        envelope=env,
+                        confirm_live_small=True,
+                        now_utc=self.now,
+                    )
+                with open(os.path.join(td, "state.json"), "r", encoding="utf-8") as f:
+                    st_after_err = RuntimeState.from_dict(json.load(f))
+                self.assertFalse(st_after_err.halved_today)
+                self.assertAlmostEqual(st_after_err.halve_target_abs_qty["BTCUSDT"], 5.0)
+
+                # Tick 2: equity recovers to $3,840 (-4% DD < -5%) -> MUST still execute latched halve!
+                fail_cancel[0] = False
+                live_eq[0] = 3840.0
+                m2 = run_monitor_cycle(
+                    state_dir=td,
+                    mode=ExecutionMode.LIVE_SMALL,
+                    profile=prof,
+                    live_bbo={"BTCUSDT": (95.99, 96.01)},
+                    instruments={"BTCUSDT": inst},
+                    envelope=env,
+                    confirm_live_small=True,
+                    now_utc=self.now + datetime.timedelta(minutes=1),
+                )
+                self.assertEqual(m2["action"], "emergency_halve")
+                self.assertEqual(m2["confirmed_fills_count"], 1)
+                self.assertAlmostEqual(live_qty[0], 5.0)
+                with open(os.path.join(td, "state.json"), "r", encoding="utf-8") as f:
+                    st_done = RuntimeState.from_dict(json.load(f))
+                self.assertTrue(st_done.halved_today)
+                self.assertEqual(st_done.halve_target_abs_qty, {})
+
+    def test_rebalance_rejects_missing_bbo_or_non_trading_instrument_without_marking_complete(self) -> None:
+        # Codex exact scenario: 30 valid historical symbols with empty BBO (or partial missing BBO /
+        # non-Trading instrument) MUST fail closed instead of returning rebalance_executed with 0 orders,
+        # and once valid BBO returns on the same day, retry MUST execute normally!
+        snap_ok = _make_synthetic_snapshot(self.now, n_syms=30)
+        snap_empty_bbo = LiveMarketSnapshot(
+            fetched_at_utc=snap_ok.fetched_at_utc,
+            last_closed_day_ms=snap_ok.last_closed_day_ms,
+            series_by_symbol=snap_ok.series_by_symbol,
+            live_bbo={},
+            instruments=snap_ok.instruments,
+            recent_funding_24h=snap_ok.recent_funding_24h,
+        )
+        # Pick one symbol guaranteed to have a non-zero target weight
+        sig = compute_target_weights(snap_ok.series_by_symbol, StrategyProfile.MAIN_A_SIGNALNET_3F, apply_deadband=False)
+        nonzero_sym = next(s for s, w in sig.target_weights.items() if abs(w) > 1e-6)
+        snap_partial_bbo = LiveMarketSnapshot(
+            fetched_at_utc=snap_ok.fetched_at_utc,
+            last_closed_day_ms=snap_ok.last_closed_day_ms,
+            series_by_symbol=snap_ok.series_by_symbol,
+            live_bbo={k: v for k, v in snap_ok.live_bbo.items() if k != nonzero_sym},
+            instruments=snap_ok.instruments,
+            recent_funding_24h=snap_ok.recent_funding_24h,
+        )
+        closed_inst = InstrumentMeta(nonzero_sym, nonzero_sym, "Closed", "0.001", 0.001, 5.0, "0.01")
+        snap_non_trading = LiveMarketSnapshot(
+            fetched_at_utc=snap_ok.fetched_at_utc,
+            last_closed_day_ms=snap_ok.last_closed_day_ms,
+            series_by_symbol=snap_ok.series_by_symbol,
+            live_bbo=snap_ok.live_bbo,
+            instruments={**snap_ok.instruments, nonzero_sym: closed_inst},
+            recent_funding_24h=snap_ok.recent_funding_24h,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            for bad_snap in (snap_empty_bbo, snap_partial_bbo, snap_non_trading):
+                with self.assertRaises(RiskRejectionError):
+                    run_rebalance_cycle(
+                        state_dir=td,
+                        mode=ExecutionMode.SHADOW,
+                        profile=StrategyProfile.MAIN_A_SIGNALNET_3F,
+                        initial_nav_usd=5000.0,
+                        snapshot=bad_snap,
+                        now_utc=self.now,
+                    )
+
+            # Once real quotes recover on the same day, rebalance executes full portfolio cleanly!
+            r_ok = run_rebalance_cycle(
+                state_dir=td,
+                mode=ExecutionMode.SHADOW,
+                profile=StrategyProfile.MAIN_A_SIGNALNET_3F,
+                initial_nav_usd=5000.0,
+                snapshot=snap_ok,
+                now_utc=self.now + datetime.timedelta(minutes=5),
+            )
+            self.assertEqual(r_ok["event"], "rebalance_executed")
+            self.assertGreater(r_ok["confirmed_fills_count"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -759,6 +759,19 @@ def _execute_monitor_under_lock(
             if o.reason.startswith("single_coin_hard_stop") and o.symbol not in state.pending_coin_stops:
                 state.pending_coin_stops.append(o.symbol)
                 dirty = True
+        if dec.action == "emergency_halve" and (not state.halved_today):
+            if not state.halve_target_abs_qty:
+                targets = {
+                    s: abs(p.qty) * 0.5 for s, p in state.positions.items() if abs(p.qty) > 1e-12
+                }
+                if targets:
+                    state.halve_target_abs_qty = targets
+                    dirty = True
+            else:
+                for s, p in state.positions.items():
+                    if abs(p.qty) > 1e-12 and s not in state.halve_target_abs_qty:
+                        state.halve_target_abs_qty[s] = abs(p.qty) * 0.5
+                        dirty = True
         if dirty:
             atomic_write_json(state_path, state.to_dict())
 
@@ -778,6 +791,16 @@ def _execute_monitor_under_lock(
     # Always cancel resting open orders when paused / kill-switch is active — EVEN when current positions are empty!
     already_cancelled_all = False
     had_kill_switch_action = decision.action == "kill_switch_flatten"
+    def _capture_new_halve_targets_if_active() -> None:
+        if state.halve_target_abs_qty and not state.halved_today:
+            added = False
+            for s, p in state.positions.items():
+                if abs(p.qty) > 1e-12 and s not in state.halve_target_abs_qty:
+                    state.halve_target_abs_qty[s] = abs(p.qty) * 0.5
+                    added = True
+            if added:
+                atomic_write_json(state_path, state.to_dict())
+
     if mode == ExecutionMode.LIVE_SMALL and (
         state.paused or decision.latch_pause or decision.action == "kill_switch_flatten"
     ):
@@ -786,6 +809,7 @@ def _execute_monitor_under_lock(
         already_cancelled_all = True
         # Re-sync positions in case a resting order partially filled just before cancel!
         _sync_live_positions(live_broker)
+        _capture_new_halve_targets_if_active()
         decision = guard.evaluate_intraday_risk(state, fetched_bbo)
         _latch_and_persist_decision(decision)
         had_kill_switch_action = had_kill_switch_action or (decision.action == "kill_switch_flatten")
@@ -808,6 +832,7 @@ def _execute_monitor_under_lock(
                         cancelled_open_orders += live_broker.cancel_all_open_orders()
                         already_cancelled_all = True
                         _sync_live_positions(live_broker)
+                        _capture_new_halve_targets_if_active()
                         decision = guard.evaluate_intraday_risk(state, fetched_bbo)
                         _latch_and_persist_decision(decision)
                         had_kill_switch_action = had_kill_switch_action or (
@@ -826,6 +851,7 @@ def _execute_monitor_under_lock(
                         cancelled_open_orders += live_broker.cancel_all_open_orders(bybit_symbols=target_bbs)
                         cancelled_stop_syms.update(needed)
                         _sync_live_positions(live_broker)
+                        _capture_new_halve_targets_if_active()
                         decision = guard.evaluate_intraday_risk(state, fetched_bbo)
                         _latch_and_persist_decision(decision)
                         had_kill_switch_action = had_kill_switch_action or (
@@ -833,14 +859,6 @@ def _execute_monitor_under_lock(
                         )
                         continue
                     break
-
-            # Persist original per-symbol 50% halve targets BEFORE submitting orders so partial retries
-            # finish only remaining symbols without double-halving already-completed coins!
-            if decision.action == "emergency_halve" and not state.halve_target_abs_qty:
-                state.halve_target_abs_qty = {
-                    s: abs(p.qty) * 0.5 for s, p in state.positions.items() if abs(p.qty) > 1e-12
-                }
-                atomic_write_json(state_path, state.to_dict())
 
             if decision.reduce_only_intents:
                 missing_exit_meta = any(o.symbol not in fetched_insts for o in decision.reduce_only_intents)
@@ -902,10 +920,6 @@ def _execute_monitor_under_lock(
                         residual_positions[sym] = abs(pos.qty)
         else:
             sb = ShadowBroker()
-            if decision.action == "emergency_halve" and not state.halve_target_abs_qty:
-                state.halve_target_abs_qty = {
-                    s: abs(p.qty) * 0.5 for s, p in state.positions.items() if abs(p.qty) > 1e-12
-                }
             sb.mark_to_market(state, fetched_bbo)
             if decision.reduce_only_intents:
                 fills = sb.execute_intents(state, decision.reduce_only_intents, now, reset_day_refs=False)
