@@ -771,87 +771,105 @@ class DeepWickRunner:
         ex_positions = self.private_client.fetch_open_positions()
         ex_orders = self.private_client.fetch_open_orders()
 
-        # 1. Emergency account kill-switch / pre-expiry winddown: cancel ALL orders, chunk-flatten ALL positions,
-        #    and reconcile closed positions & trade stats immediately!
+        reconcile_clean = wallet_ok
+        # 1. Emergency account kill-switch / pre-expiry winddown: cancel ALL orders, adopt any newly filled
+        #    long positions, chunk-flatten ALL positions (isolating per-symbol errors), and reconcile closed stats!
         if emerg_paused:
             cancelled = self.private_client.cancel_all_open_orders(entry_only=False)
             self.state.armed_entries.clear()
-            # Re-read positions after cancel in case an entry filled during cancel!
+            # Re-read positions after cancel in case an entry filled during cancel, and adopt any new long!
             ex_positions = self.private_client.fetch_open_positions()
+            for sym, (signed_qty, avg_px, mark_px) in ex_positions.items():
+                if signed_qty > 0.0 and sym not in self.state.open_positions:
+                    self._ensure_open_position_tracked(sym, signed_qty, avg_px, mark_px, now_ms)
             submitted_any = False
             for sym, (signed_qty, _avg_px, _mark_px) in ex_positions.items():
-                inst, bid1, ask1 = self._resolve_exit_meta(sym, now_ms)
-                if inst is None or bid1 <= 0.0 or ask1 <= 0.0:
-                    continue
-                side = "Sell" if signed_qty > 0 else "Buy"
-                tracked_pos = self.state.open_positions.get(sym) if signed_qty > 0 else None
-                if tracked_pos is not None:
-                    tracked_pos.pending_exit_reason = (
-                        tracked_pos.pending_exit_reason
-                        or self.state.emergency_pause_reason
-                        or "emergency_flatten"
-                    )
-                    if tracked_pos.tp_order_id:
-                        _st_tp, tp_exec_q, tp_avg_px = self.private_client.fetch_order_status(
-                            sym, tracked_pos.tp_order_id
+                try:
+                    inst, bid1, ask1 = self._resolve_exit_meta(sym, now_ms)
+                    if inst is None or bid1 <= 0.0 or ask1 <= 0.0:
+                        continue
+                    side = "Sell" if signed_qty > 0 else "Buy"
+                    tracked_pos = self.state.open_positions.get(sym) if signed_qty > 0 else None
+                    if tracked_pos is not None:
+                        tracked_pos.pending_exit_reason = (
+                            tracked_pos.pending_exit_reason
+                            or self.state.emergency_pause_reason
+                            or "emergency_flatten"
                         )
-                        if tp_exec_q > 0.0 and tp_avg_px > 0.0:
-                            _account_exit_order_fill_on_pos(
-                                tracked_pos,
-                                tracked_pos.tp_order_id,
-                                tp_exec_q,
-                                tp_avg_px,
-                                is_taker=False,
-                                qty_step=inst.qty_step,
+                        if tracked_pos.tp_order_id:
+                            _st_tp, tp_exec_q, tp_avg_px = self.private_client.fetch_order_status(
+                                sym, tracked_pos.tp_order_id
                             )
-                        tracked_pos.tp_order_id = None
+                            if tp_exec_q > 0.0 and tp_avg_px > 0.0:
+                                _account_exit_order_fill_on_pos(
+                                    tracked_pos,
+                                    tracked_pos.tp_order_id,
+                                    tp_exec_q,
+                                    tp_avg_px,
+                                    is_taker=False,
+                                    qty_step=inst.qty_step,
+                                )
+                            tracked_pos.tp_order_id = None
 
-                def _on_emg_chunk(
-                    oid: str,
-                    st_str: str,
-                    ex_q: float,
-                    ex_px: float,
-                    _sym: str = sym,
-                    _side: str = side,
-                    _pos: Optional[OpenPosition] = tracked_pos,
-                    _step: float = inst.qty_step,
-                ) -> None:
-                    nonlocal submitted_any
-                    submitted_any = True
-                    if _pos is not None:
-                        _pos.last_exit_order_id = oid
-                        self._account_exit_order_fill(
-                            _pos, oid, ex_q, ex_px, is_taker=True, qty_step=_step
+                    def _on_emg_chunk(
+                        oid: str,
+                        st_str: str,
+                        ex_q: float,
+                        ex_px: float,
+                        _sym: str = sym,
+                        _side: str = side,
+                        _pos: Optional[OpenPosition] = tracked_pos,
+                        _step: float = inst.qty_step,
+                    ) -> None:
+                        nonlocal submitted_any
+                        submitted_any = True
+                        if _pos is not None:
+                            _pos.last_exit_order_id = oid
+                            self._account_exit_order_fill(
+                                _pos, oid, ex_q, ex_px, is_taker=True, qty_step=_step
+                            )
+                            atomic_write_json(self.state_dir / "state.json", self.state.to_dict(), mode=0o600)
+                        append_jsonl(
+                            self.ledger_path,
+                            {
+                                "event": "emergency_flatten_order",
+                                "timestamp_utc": utc_iso_str(now_ms),
+                                "symbol": _sym,
+                                "side": _side,
+                                "order_id": oid,
+                                "status": st_str,
+                                "exec_qty": ex_q,
+                                "avg_price": ex_px,
+                                "reason": self.state.emergency_pause_reason,
+                                "cancelled_open_orders": cancelled,
+                            },
                         )
-                        atomic_write_json(self.state_dir / "state.json", self.state.to_dict(), mode=0o600)
+
+                    self._submit_chunked_ioc_exit(
+                        sym=sym,
+                        side=side,
+                        qty=abs(signed_qty),
+                        bid1=bid1,
+                        ask1=ask1,
+                        inst=inst,
+                        link_tag="emg",
+                        nav_usd=eq,
+                        now_ms=now_ms,
+                        on_chunk=_on_emg_chunk,
+                    )
+                except Exception as sym_exc:
+                    reconcile_clean = False
+                    self._reconcile_healthy = False
                     append_jsonl(
                         self.ledger_path,
                         {
-                            "event": "emergency_flatten_order",
+                            "event": "symbol_reconcile_error",
                             "timestamp_utc": utc_iso_str(now_ms),
-                            "symbol": _sym,
-                            "side": _side,
-                            "order_id": oid,
-                            "status": st_str,
-                            "exec_qty": ex_q,
-                            "avg_price": ex_px,
-                            "reason": self.state.emergency_pause_reason,
-                            "cancelled_open_orders": cancelled,
+                            "symbol": sym,
+                            "phase": "emergency_flatten",
+                            "error": str(sym_exc)[:200],
                         },
                     )
-
-                self._submit_chunked_ioc_exit(
-                    sym=sym,
-                    side=side,
-                    qty=abs(signed_qty),
-                    bid1=bid1,
-                    ask1=ask1,
-                    inst=inst,
-                    link_tag="emg",
-                    nav_usd=eq,
-                    now_ms=now_ms,
-                    on_chunk=_on_emg_chunk,
-                )
             if submitted_any:
                 ex_positions = self.private_client.fetch_open_positions()
             self._reconcile_closed_positions(ex_positions, {}, now_ms)
@@ -864,7 +882,7 @@ class DeepWickRunner:
                         if signed_qty < tracked_pos.qty - inst.qty_step * 0.5:
                             tracked_pos.unattributed_closed_qty += tracked_pos.qty - signed_qty
                             tracked_pos.qty = signed_qty
-            if wallet_ok:
+            if reconcile_clean:
                 self.state.last_reconcile_ms = now_ms
                 self._reconcile_healthy = True
             _persist_all(self.state_dir, self.engine, self.spec, now_ms, cb_active, cb_reason, cb_metrics)
@@ -1022,187 +1040,202 @@ class DeepWickRunner:
 
         # 5. Reconcile open positions on exchange (protect every long, flatten unexpected shorts).
         # Track ANY unexpected short position immediately so new entries stay blocked until confirmed flat!
+        # Isolate per-symbol metadata/order failures so one stale/failing symbol NEVER blocks exits on others!
         short_syms = {s for s, (sq, _, _) in ex_positions.items() if sq < 0.0}
         self._unsettled_short_symbols = set(short_syms)
         short_flatten_attempted = False
         for sym, (signed_qty, avg_entry, mark_px) in ex_positions.items():
-            inst, bid1, ask1 = self._resolve_exit_meta(sym, now_ms)
-            if inst is None:
-                continue
-            if signed_qty < 0.0:
-                if bid1 > 0.0 and ask1 > 0.0:
-                    short_flatten_attempted = True
-                    self._submit_chunked_ioc_exit(
-                        sym=sym,
-                        side="Buy",
-                        qty=abs(signed_qty),
-                        bid1=bid1,
-                        ask1=ask1,
-                        inst=inst,
-                        link_tag="sht",
-                        nav_usd=eq,
-                        now_ms=now_ms,
-                    )
-                continue
-
-            entry_px = avg_entry if avg_entry > 0.0 else mark_px
-            pos = self.state.open_positions.get(sym)
-            if pos is None:
-                pos = self._ensure_open_position_tracked(sym, signed_qty, avg_entry, mark_px, now_ms)
-                if pos is None:
+            try:
+                inst, bid1, ask1 = self._resolve_exit_meta(sym, now_ms)
+                if inst is None:
                     continue
-            else:
-                if pos.exit_order_accounted_qty and (pos.qty + pos.unattributed_closed_qty) > 0.0:
-                    self._poll_pending_ioc_exit_fills(pos, sym, inst.qty_step)
-                if abs(signed_qty - pos.qty) > inst.qty_step * 0.5:
-                    # When IOC orders are pending and order-status lags ex_positions, defer unconfirmed
-                    # shrinkage into unattributed_closed_qty so subsequent order-status catch-up never
-                    # double-deducts pos.qty and never strands real remaining exchange quantity!
-                    if signed_qty < pos.qty:
-                        delta_closed = pos.qty - signed_qty
-                        if pos.pending_exit_reason is not None or pos.exit_order_accounted_qty:
-                            pos.unattributed_closed_qty += delta_closed
-                            pos.qty = signed_qty
-                        else:
-                            tp_attributed = False
-                            if pos.tp_order_id:
-                                _st_s, eq_part, avg_part = self.private_client.fetch_order_status(
-                                    sym, pos.tp_order_id
-                                )
-                                if eq_part > 0.0 and avg_part > 0.0:
-                                    part_entry_cost = delta_closed * pos.entry_price
-                                    part_exit_notional = delta_closed * avg_part
-                                    part_fee = part_entry_cost * 0.0002 + part_exit_notional * 0.0002
-                                    pos.cum_closed_qty += delta_closed
-                                    pos.cum_entry_cost_closed_usd += part_entry_cost
-                                    pos.cum_exit_notional_usd += part_exit_notional
-                                    pos.cum_exit_fee_usd += part_fee
-                                    tp_attributed = True
-                            if not tp_attributed:
-                                pos.unattributed_closed_qty += delta_closed
-                            pos.qty = signed_qty
-                    else:
-                        if not pos.exit_order_accounted_qty:
-                            pos.qty = signed_qty
-                    pos.entry_price = entry_px
-                    pos.tp_price = quantize_up(entry_px * (1.0 + self.spec.tp_bps * 1e-4), inst.tick_size)
-                    pos.sl_price = entry_px * (1.0 - self.spec.catastrophic_sl_bps * 1e-4)
-                    for tp_o in ex_tp_by_sym.get(sym, []):
-                        self.private_client.cancel_order(sym, str(tp_o["orderId"]))
-                    ex_tp_by_sym[sym] = []
-                    pos.tp_order_id = None
-            if pos.qty <= 0.0:
-                continue
-
-            # Check immediate SL or 60m TTL exit using refreshed BBO and live exchange mark_px!
-            exit_reason = pos.pending_exit_reason or self.engine.evaluate_position_exit(
-                pos,
-                now_ms,
-                fresh_bid1=bid1 if bid1 > 0.0 else None,
-                mark_price=mark_px if mark_px > 0.0 else None,
-            )
-            if exit_reason is not None:
-                pos.pending_exit_reason = exit_reason
-                tp_ids_to_reconcile: List[str] = []
-                for tp_o in ex_tp_by_sym.get(sym, []):
-                    tid = str(tp_o["orderId"])
-                    self.private_client.cancel_order(sym, tid)
-                    if tid not in tp_ids_to_reconcile:
-                        tp_ids_to_reconcile.append(tid)
-                if pos.tp_order_id and pos.tp_order_id not in tp_ids_to_reconcile:
-                    tp_ids_to_reconcile.append(pos.tp_order_id)
-                for tid in tp_ids_to_reconcile:
-                    _st_tp, tp_exec_q, tp_avg_px = self.private_client.fetch_order_status(sym, tid)
-                    if tp_exec_q > 0.0 and tp_avg_px > 0.0:
-                        _account_exit_order_fill_on_pos(
-                            pos, tid, tp_exec_q, tp_avg_px, is_taker=False, qty_step=inst.qty_step
+                if signed_qty < 0.0:
+                    if bid1 > 0.0 and ask1 > 0.0:
+                        short_flatten_attempted = True
+                        self._submit_chunked_ioc_exit(
+                            sym=sym,
+                            side="Buy",
+                            qty=abs(signed_qty),
+                            bid1=bid1,
+                            ask1=ask1,
+                            inst=inst,
+                            link_tag="sht",
+                            nav_usd=eq,
+                            now_ms=now_ms,
                         )
-                pos.tp_order_id = None
+                    continue
+
+                entry_px = avg_entry if avg_entry > 0.0 else mark_px
+                pos = self.state.open_positions.get(sym)
+                if pos is None:
+                    pos = self._ensure_open_position_tracked(sym, signed_qty, avg_entry, mark_px, now_ms)
+                    if pos is None:
+                        continue
+                else:
+                    if pos.exit_order_accounted_qty and (pos.qty + pos.unattributed_closed_qty) > 0.0:
+                        self._poll_pending_ioc_exit_fills(pos, sym, inst.qty_step)
+                    if abs(signed_qty - pos.qty) > inst.qty_step * 0.5:
+                        # When IOC orders are pending and order-status lags ex_positions, defer unconfirmed
+                        # shrinkage into unattributed_closed_qty so subsequent order-status catch-up never
+                        # double-deducts pos.qty and never strands real remaining exchange quantity!
+                        if signed_qty < pos.qty:
+                            delta_closed = pos.qty - signed_qty
+                            if pos.pending_exit_reason is not None or pos.exit_order_accounted_qty:
+                                pos.unattributed_closed_qty += delta_closed
+                                pos.qty = signed_qty
+                            else:
+                                tp_attributed = False
+                                if pos.tp_order_id:
+                                    _st_s, eq_part, avg_part = self.private_client.fetch_order_status(
+                                        sym, pos.tp_order_id
+                                    )
+                                    if eq_part > 0.0 and avg_part > 0.0:
+                                        part_entry_cost = delta_closed * pos.entry_price
+                                        part_exit_notional = delta_closed * avg_part
+                                        part_fee = part_entry_cost * 0.0002 + part_exit_notional * 0.0002
+                                        pos.cum_closed_qty += delta_closed
+                                        pos.cum_entry_cost_closed_usd += part_entry_cost
+                                        pos.cum_exit_notional_usd += part_exit_notional
+                                        pos.cum_exit_fee_usd += part_fee
+                                        tp_attributed = True
+                                if not tp_attributed:
+                                    pos.unattributed_closed_qty += delta_closed
+                                pos.qty = signed_qty
+                        else:
+                            if not pos.exit_order_accounted_qty:
+                                pos.qty = signed_qty
+                        pos.entry_price = entry_px
+                        pos.tp_price = quantize_up(entry_px * (1.0 + self.spec.tp_bps * 1e-4), inst.tick_size)
+                        pos.sl_price = entry_px * (1.0 - self.spec.catastrophic_sl_bps * 1e-4)
+                        for tp_o in ex_tp_by_sym.get(sym, []):
+                            self.private_client.cancel_order(sym, str(tp_o["orderId"]))
+                        ex_tp_by_sym[sym] = []
+                        pos.tp_order_id = None
                 if pos.qty <= 0.0:
                     continue
-                if bid1 > 0.0 and ask1 > 0.0:
-                    def _on_exit_chunk(
-                        oid: str,
-                        st_str: str,
-                        ex_q: float,
-                        ex_px: float,
-                        _sym: str = sym,
-                        _pos: OpenPosition = pos,
-                        _reason: str = exit_reason,
-                        _step: float = inst.qty_step,
-                    ) -> None:
-                        _pos.last_exit_order_id = oid
-                        self._account_exit_order_fill(
-                            _pos, oid, ex_q, ex_px, is_taker=True, qty_step=_step
-                        )
-                        atomic_write_json(self.state_dir / "state.json", self.state.to_dict(), mode=0o600)
-                        append_jsonl(
-                            self.ledger_path,
-                            {
-                                "event": "position_exit_submitted",
-                                "timestamp_utc": utc_iso_str(now_ms),
-                                "symbol": _sym,
-                                "reason": _reason,
-                                "order_id": oid,
-                                "status": st_str,
-                                "exec_qty": ex_q,
-                                "avg_price": ex_px,
-                            },
-                        )
 
-                    self._submit_chunked_ioc_exit(
-                        sym=sym,
-                        side="Sell",
-                        qty=pos.qty,
-                        bid1=bid1,
-                        ask1=ask1,
-                        inst=inst,
-                        link_tag=exit_reason[:3],
-                        nav_usd=eq,
-                        now_ms=now_ms,
-                        on_chunk=_on_exit_chunk,
-                    )
-                continue
-
-            # Ensure a resting PostOnly reduceOnly TP Sell order exists strictly within envelope.max_order_usd.
-            eff_tp_px = pos.tp_price
-            if ask1 > 0.0:
-                eff_tp_px = max(pos.tp_price, quantize_up(ask1, inst.tick_size))
-            max_tp_qty = quantize_down(self._eff_max_order_usd() / eff_tp_px, inst.qty_step)
-            target_tp_qty = min(pos.qty, max_tp_qty) if max_tp_qty > 0.0 else pos.qty
-            target_tp_qty = quantize_down(target_tp_qty, inst.qty_step)
-            active_tps = ex_tp_by_sym.get(sym, [])
-            has_matching_tp = any(
-                abs(float(o.get("leavesQty") or o.get("qty") or 0.0) - target_tp_qty) <= inst.qty_step * 0.5
-                for o in active_tps
-            )
-            if target_tp_qty > 0.0 and not has_matching_tp:
-                for stale_tp in active_tps:
-                    self.private_client.cancel_order(sym, str(stale_tp["orderId"]))
-                oid, st_str = self.private_client.place_post_only_limit(
-                    symbol=sym,
-                    side="Sell",
-                    qty=target_tp_qty,
-                    price=eff_tp_px,
-                    reduce_only=True,
-                    order_link_id=_unique_link_id(TP_LINK_PREFIX, sym),
-                    inst=inst,
-                    nav_usd=eq,
+                # Check immediate SL or 60m TTL exit using refreshed BBO and live exchange mark_px!
+                exit_reason = pos.pending_exit_reason or self.engine.evaluate_position_exit(
+                    pos,
+                    now_ms,
+                    fresh_bid1=bid1 if bid1 > 0.0 else None,
+                    mark_price=mark_px if mark_px > 0.0 else None,
                 )
-                if st_str not in ("Cancelled", "Rejected"):
-                    pos.tp_order_id = oid
-                    pos.tp_order_price = eff_tp_px
-                    pos.tp_order_qty = target_tp_qty
+                if exit_reason is not None:
+                    pos.pending_exit_reason = exit_reason
+                    tp_ids_to_reconcile: List[str] = []
+                    for tp_o in ex_tp_by_sym.get(sym, []):
+                        tid = str(tp_o["orderId"])
+                        self.private_client.cancel_order(sym, tid)
+                        if tid not in tp_ids_to_reconcile:
+                            tp_ids_to_reconcile.append(tid)
+                    if pos.tp_order_id and pos.tp_order_id not in tp_ids_to_reconcile:
+                        tp_ids_to_reconcile.append(pos.tp_order_id)
+                    for tid in tp_ids_to_reconcile:
+                        _st_tp, tp_exec_q, tp_avg_px = self.private_client.fetch_order_status(sym, tid)
+                        if tp_exec_q > 0.0 and tp_avg_px > 0.0:
+                            _account_exit_order_fill_on_pos(
+                                pos, tid, tp_exec_q, tp_avg_px, is_taker=False, qty_step=inst.qty_step
+                            )
+                    pos.tp_order_id = None
+                    if pos.qty <= 0.0:
+                        continue
+                    if bid1 > 0.0 and ask1 > 0.0:
+                        def _on_exit_chunk(
+                            oid: str,
+                            st_str: str,
+                            ex_q: float,
+                            ex_px: float,
+                            _sym: str = sym,
+                            _pos: OpenPosition = pos,
+                            _reason: str = exit_reason,
+                            _step: float = inst.qty_step,
+                        ) -> None:
+                            _pos.last_exit_order_id = oid
+                            self._account_exit_order_fill(
+                                _pos, oid, ex_q, ex_px, is_taker=True, qty_step=_step
+                            )
+                            atomic_write_json(self.state_dir / "state.json", self.state.to_dict(), mode=0o600)
+                            append_jsonl(
+                                self.ledger_path,
+                                {
+                                    "event": "position_exit_submitted",
+                                    "timestamp_utc": utc_iso_str(now_ms),
+                                    "symbol": _sym,
+                                    "reason": _reason,
+                                    "order_id": oid,
+                                    "status": st_str,
+                                    "exec_qty": ex_q,
+                                    "avg_price": ex_px,
+                                },
+                            )
+
+                        self._submit_chunked_ioc_exit(
+                            sym=sym,
+                            side="Sell",
+                            qty=pos.qty,
+                            bid1=bid1,
+                            ask1=ask1,
+                            inst=inst,
+                            link_tag=exit_reason[:3],
+                            nav_usd=eq,
+                            now_ms=now_ms,
+                            on_chunk=_on_exit_chunk,
+                        )
+                    continue
+
+                # Ensure a resting PostOnly reduceOnly TP Sell order exists strictly within envelope.max_order_usd.
+                eff_tp_px = pos.tp_price
+                if ask1 > 0.0:
+                    eff_tp_px = max(pos.tp_price, quantize_up(ask1, inst.tick_size))
+                max_tp_qty = quantize_down(self._eff_max_order_usd() / eff_tp_px, inst.qty_step)
+                target_tp_qty = min(pos.qty, max_tp_qty) if max_tp_qty > 0.0 else pos.qty
+                target_tp_qty = quantize_down(target_tp_qty, inst.qty_step)
+                active_tps = ex_tp_by_sym.get(sym, [])
+                has_matching_tp = any(
+                    abs(float(o.get("leavesQty") or o.get("qty") or 0.0) - target_tp_qty) <= inst.qty_step * 0.5
+                    for o in active_tps
+                )
+                if target_tp_qty > 0.0 and not has_matching_tp:
+                    for stale_tp in active_tps:
+                        self.private_client.cancel_order(sym, str(stale_tp["orderId"]))
+                    oid, st_str = self.private_client.place_post_only_limit(
+                        symbol=sym,
+                        side="Sell",
+                        qty=target_tp_qty,
+                        price=eff_tp_px,
+                        reduce_only=True,
+                        order_link_id=_unique_link_id(TP_LINK_PREFIX, sym),
+                        inst=inst,
+                        nav_usd=eq,
+                    )
+                    if st_str not in ("Cancelled", "Rejected"):
+                        pos.tp_order_id = oid
+                        pos.tp_order_price = eff_tp_px
+                        pos.tp_order_qty = target_tp_qty
+                    append_jsonl(
+                        self.ledger_path,
+                        {
+                            "event": "tp_order_submitted",
+                            "timestamp_utc": utc_iso_str(now_ms),
+                            "symbol": sym,
+                            "order_id": oid,
+                            "status": st_str,
+                            "qty": target_tp_qty,
+                            "price": eff_tp_px,
+                        },
+                    )
+            except Exception as sym_exc:
+                reconcile_clean = False
+                self._reconcile_healthy = False
                 append_jsonl(
                     self.ledger_path,
                     {
-                        "event": "tp_order_submitted",
+                        "event": "symbol_reconcile_error",
                         "timestamp_utc": utc_iso_str(now_ms),
                         "symbol": sym,
-                        "order_id": oid,
-                        "status": st_str,
-                        "qty": target_tp_qty,
-                        "price": eff_tp_px,
+                        "phase": "open_position",
+                        "error": str(sym_exc)[:200],
                     },
                 )
 
@@ -1212,7 +1245,7 @@ class DeepWickRunner:
                 s for s, (sq, _, _) in post_short_positions.items() if sq < 0.0
             }
 
-        if wallet_ok:
+        if reconcile_clean:
             self.state.last_reconcile_ms = now_ms
             self._reconcile_healthy = True
         _persist_all(self.state_dir, self.engine, self.spec, now_ms, cb_active, cb_reason, cb_metrics)

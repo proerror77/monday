@@ -1058,10 +1058,11 @@ class TestReconciliationAndExecution(unittest.TestCase):
                 raise OSError("transient public REST outage")
 
             runner.public_client.fetch_tickers = failing_tickers  # type: ignore[method-assign]
-            with self.assertRaises(OSError):
-                runner._reconcile_live_sync(t0)
+            runner._reconcile_live_sync(t0)
 
-            # Even though _resolve_exit_meta failed, SOLUSDT must ALREADY occupy open_positions!
+            # Even though _resolve_exit_meta failed (marking reconcile unhealthy), SOLUSDT must ALREADY
+            # occupy open_positions and block ADAUSDT under max_concurrent=1!
+            self.assertFalse(runner._reconcile_healthy)
             self.assertIn("SOLUSDT", runner.state.open_positions)
             self.assertNotIn("SOLUSDT", runner.state.armed_entries)
             runner.engine.update_ticker("ADAUSDT", 9.85, 9.86, 9.85, t0)
@@ -1245,8 +1246,8 @@ class TestReconciliationAndExecution(unittest.TestCase):
                 raise TimeoutError("chunk 2 timeout")
 
             priv.place_ioc_reduce_only = fail_second_chunk  # type: ignore[method-assign]
-            with self.assertRaises(TimeoutError):
-                runner._reconcile_live_sync(t_ttl)
+            runner._reconcile_live_sync(t_ttl)
+            self.assertFalse(runner._reconcile_healthy)
 
             # Chunk 1 fill MUST already be accounted in memory AND persisted in state.json!
             self.assertAlmostEqual(pos.cum_closed_qty, 5.4, places=4)
@@ -1853,6 +1854,63 @@ class TestReconciliationAndExecution(unittest.TestCase):
                         os.environ.pop(k, None)
                     else:
                         os.environ[k] = v
+
+    def test_per_symbol_ticker_refresh_failure_does_not_block_other_position_exits(self):
+        with tempfile.TemporaryDirectory() as td:
+            runner, priv, _ = self._make_live_runner(td)
+            assert runner.engine is not None
+            t0 = int(datetime.datetime.now(tz=datetime.timezone.utc).timestamp() * 1000)
+            runner.state.ws_last_msg_ms = t0
+            runner.engine.update_ticker("ADAUSDT", 10.0, 10.01, 10.0, t0)
+            runner.engine.update_ticker("SOLUSDT", 10.0, 10.01, 10.0, t0)
+            priv.positions["ADAUSDT"] = (4.0, 10.0, 10.0)
+            priv.positions["SOLUSDT"] = (4.0, 10.0, 10.0)
+            runner._reconcile_live_sync(t0)
+
+            # Both hit TTL; ADA ticker is STALE and public REST raises OSError, while SOL ticker is FRESH!
+            t_ttl = runner.state.open_positions["SOLUSDT"].deadline_ms + 1_000
+            runner.state.ws_last_msg_ms = t_ttl
+            runner.engine.update_ticker("ADAUSDT", 10.0, 10.01, 10.0, t_ttl - 60_000)  # stale!
+            runner.engine.update_ticker("SOLUSDT", 10.0, 10.01, 10.0, t_ttl)           # fresh!
+            runner.public_client.fetch_tickers = lambda syms: (_ for _ in ()).throw(OSError("public ticker timeout"))  # type: ignore[method-assign]
+
+            runner._reconcile_live_sync(t_ttl)
+            # SOL MUST still execute its TTL IOC exit even though ADA failed, while reconcile_healthy stays False!
+            self.assertFalse(runner._reconcile_healthy)
+            sol_iocs = [o for o in priv.placed_ioc if o["symbol"] == "SOLUSDT"]
+            self.assertEqual(len(sol_iocs), 1)
+            self.assertAlmostEqual(sol_iocs[0]["qty"], 4.0, places=4)
+
+    def test_emergency_flatten_adopts_position_filled_during_cancel_and_accounts_trade(self):
+        with tempfile.TemporaryDirectory() as td:
+            runner, priv, _ = self._make_live_runner(td)
+            assert runner.engine is not None
+            t0 = int(datetime.datetime.now(tz=datetime.timezone.utc).timestamp() * 1000)
+            runner.state.ws_last_msg_ms = t0
+            runner.engine.update_ticker("SOLUSDT", 10.0, 10.01, 10.0, t0)
+            orig_cancel_all = priv.cancel_all_open_orders
+            orig_ioc = priv.place_ioc_reduce_only
+
+            def cancel_with_mid_fill(*, entry_only: bool = False) -> int:
+                n = orig_cancel_all(entry_only=entry_only)
+                # Entry fills RIGHT as emergency cancel runs!
+                if not entry_only:
+                    priv.positions["SOLUSDT"] = (4.0, 10.0, 10.0)
+                return n
+
+            def closing_ioc(**kwargs):
+                res = orig_ioc(**kwargs)
+                priv.positions.pop(kwargs["symbol"], None)
+                return res
+
+            priv.cancel_all_open_orders = cancel_with_mid_fill  # type: ignore[method-assign]
+            priv.place_ioc_reduce_only = closing_ioc  # type: ignore[method-assign]
+            priv.equity = 75.0
+            runner._reconcile_live_sync(t0)
+            self.assertTrue(runner.state.emergency_paused)
+            self.assertEqual(runner.state.open_positions, {})
+            self.assertEqual(runner.state.total_trades, 1)
+            self.assertAlmostEqual(runner.state.cumulative_volume_usd, 80.0, places=4)
 
 
 class TestStdlibWebSocketClient(unittest.TestCase):
