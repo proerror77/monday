@@ -718,10 +718,32 @@ class DeepWickRunner:
 
     def _reconcile_live_sync(self, now_ms: int) -> None:
         assert self.engine is not None and self.private_client is not None
-        eq, avail = self.private_client.fetch_wallet_equity()
-        day_halted, emerg_paused = self.engine.check_day_rollover_and_equity_halts(
-            eq, avail, now_ms, daily_halt_usd_cap=self._eff_daily_halt_usd()
-        )
+        wallet_ok = True
+        try:
+            eq, avail = self.private_client.fetch_wallet_equity()
+            day_halted, emerg_paused = self.engine.check_day_rollover_and_equity_halts(
+                eq, avail, now_ms, daily_halt_usd_cap=self._eff_daily_halt_usd()
+            )
+        except Exception as wallet_exc:
+            # Isolate risk-reducing exits from wallet-balance failures: keep new entries closed
+            # and cancel resting entries, while still executing SL, TTL, pre-expiry, and TP protection!
+            wallet_ok = False
+            self._reconcile_healthy = False
+            eq = (
+                self.state.equity_usd
+                if self.state.equity_usd > 0.0
+                else (self.envelope.max_nav_usd if self.envelope is not None else 100.0)
+            )
+            day_halted = True
+            emerg_paused = self.state.emergency_paused
+            append_jsonl(
+                self.ledger_path,
+                {
+                    "event": "wallet_equity_query_error",
+                    "timestamp_utc": utc_iso_str(now_ms),
+                    "error": str(wallet_exc)[:200],
+                },
+            )
         # Never run blocking REST kline backfill inside risk reconciliation; evaluate CB from memory
         # (fail-closed on any gap/staleness) while background backfill repairs missing bars off-lock.
         cb_active, cb_reason, cb_metrics = self.engine.evaluate_systemic_cb(now_ms)
@@ -757,6 +779,20 @@ class DeepWickRunner:
                         or self.state.emergency_pause_reason
                         or "emergency_flatten"
                     )
+                    if tracked_pos.tp_order_id:
+                        _st_tp, tp_exec_q, tp_avg_px = self.private_client.fetch_order_status(
+                            sym, tracked_pos.tp_order_id
+                        )
+                        if tp_exec_q > 0.0 and tp_avg_px > 0.0:
+                            _account_exit_order_fill_on_pos(
+                                tracked_pos,
+                                tracked_pos.tp_order_id,
+                                tp_exec_q,
+                                tp_avg_px,
+                                is_taker=False,
+                                qty_step=inst.qty_step,
+                            )
+                        tracked_pos.tp_order_id = None
 
                 def _on_emg_chunk(
                     oid: str,
@@ -816,8 +852,9 @@ class DeepWickRunner:
                         if signed_qty < tracked_pos.qty - inst.qty_step * 0.5:
                             tracked_pos.unattributed_closed_qty += tracked_pos.qty - signed_qty
                             tracked_pos.qty = signed_qty
-            self.state.last_reconcile_ms = now_ms
-            self._reconcile_healthy = True
+            if wallet_ok:
+                self.state.last_reconcile_ms = now_ms
+                self._reconcile_healthy = True
             _persist_all(self.state_dir, self.engine, self.spec, now_ms, cb_active, cb_reason, cb_metrics)
             return
 
@@ -1049,9 +1086,23 @@ class DeepWickRunner:
             )
             if exit_reason is not None:
                 pos.pending_exit_reason = exit_reason
+                tp_ids_to_reconcile: List[str] = []
                 for tp_o in ex_tp_by_sym.get(sym, []):
-                    self.private_client.cancel_order(sym, str(tp_o["orderId"]))
+                    tid = str(tp_o["orderId"])
+                    self.private_client.cancel_order(sym, tid)
+                    if tid not in tp_ids_to_reconcile:
+                        tp_ids_to_reconcile.append(tid)
+                if pos.tp_order_id and pos.tp_order_id not in tp_ids_to_reconcile:
+                    tp_ids_to_reconcile.append(pos.tp_order_id)
+                for tid in tp_ids_to_reconcile:
+                    _st_tp, tp_exec_q, tp_avg_px = self.private_client.fetch_order_status(sym, tid)
+                    if tp_exec_q > 0.0 and tp_avg_px > 0.0:
+                        _account_exit_order_fill_on_pos(
+                            pos, tid, tp_exec_q, tp_avg_px, is_taker=False, qty_step=inst.qty_step
+                        )
                 pos.tp_order_id = None
+                if pos.qty <= 0.0:
+                    continue
                 if bid1 > 0.0 and ask1 > 0.0:
                     def _on_exit_chunk(
                         oid: str,
@@ -1144,8 +1195,9 @@ class DeepWickRunner:
                 s for s, (sq, _, _) in post_short_positions.items() if sq < 0.0
             }
 
-        self.state.last_reconcile_ms = now_ms
-        self._reconcile_healthy = True
+        if wallet_ok:
+            self.state.last_reconcile_ms = now_ms
+            self._reconcile_healthy = True
         _persist_all(self.state_dir, self.engine, self.spec, now_ms, cb_active, cb_reason, cb_metrics)
 
     def _reconcile_shadow_sync(self, now_ms: int) -> None:
@@ -1184,20 +1236,25 @@ class DeepWickRunner:
             tq = self.engine.tickers.get(sym)
             if tq is None or not tq.is_valid():
                 continue
-            reason = self.engine.evaluate_position_exit(pos, now_ms)
             closed_px: Optional[float] = None
+            reason: Optional[str] = None
             fee_rate = 0.00075
-            if reason == "catastrophic_sl":
-                closed_px = min(tq.bid1, pos.sl_price)
-                self.state.sl_hits += 1
-            elif tq.last_px > pos.tp_price:
-                reason = "tp_passive"
-                closed_px = pos.tp_price
-                fee_rate = 0.0004
-                self.state.tp_hits += 1
-            elif reason == "ttl_60m":
+            if self.state.emergency_paused:
+                reason = self.state.emergency_pause_reason or "emergency_flatten"
                 closed_px = tq.bid1
-                self.state.ttl_hits += 1
+            else:
+                reason = self.engine.evaluate_position_exit(pos, now_ms)
+                if reason == "catastrophic_sl":
+                    closed_px = min(tq.bid1, pos.sl_price)
+                    self.state.sl_hits += 1
+                elif tq.last_px > pos.tp_price:
+                    reason = "tp_passive"
+                    closed_px = pos.tp_price
+                    fee_rate = 0.0004
+                    self.state.tp_hits += 1
+                elif reason == "ttl_60m":
+                    closed_px = tq.bid1
+                    self.state.ttl_hits += 1
             if closed_px is not None and reason is not None:
                 self.state.open_positions.pop(sym, None)
                 gross = pos.qty * (closed_px - pos.entry_price)

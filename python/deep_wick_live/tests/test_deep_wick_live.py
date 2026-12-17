@@ -1653,6 +1653,91 @@ class TestReconciliationAndExecution(unittest.TestCase):
             self.assertIn(True, priv.cancel_all_calls)
             self.assertEqual(len(priv.open_orders), 0)
 
+    def test_wallet_equity_outage_blocks_entries_but_still_executes_ttl_exits(self):
+        with tempfile.TemporaryDirectory() as td:
+            runner, priv, _ = self._make_live_runner(td)
+            assert runner.engine is not None
+            t0 = int(datetime.datetime.now(tz=datetime.timezone.utc).timestamp() * 1000)
+            runner.state.ws_last_msg_ms = t0
+            runner.engine.update_ticker("SOLUSDT", 10.0, 10.01, 10.0, t0)
+            priv.positions["SOLUSDT"] = (4.0, 10.0, 10.0)
+            runner._reconcile_live_sync(t0)
+            pos = runner.state.open_positions["SOLUSDT"]
+
+            # Simulate persistent wallet-balance outage while TTL expires!
+            priv.fetch_wallet_equity = lambda: (_ for _ in ()).throw(OSError("wallet-balance 503"))  # type: ignore[method-assign]
+            t_ttl = pos.deadline_ms + 1_000
+            runner.state.ws_last_msg_ms = t_ttl
+            runner.engine.update_ticker("SOLUSDT", 10.0, 10.01, 10.0, t_ttl)
+            runner.engine.update_ticker("ADAUSDT", 9.87, 9.88, 9.875, t_ttl)
+            runner._reconcile_live_sync(t_ttl)
+            # TTL IOC exit MUST still execute, while _reconcile_healthy stays False blocking new entries!
+            self.assertEqual(len(priv.placed_ioc), 1)
+            self.assertEqual(priv.placed_ioc[0]["symbol"], "SOLUSDT")
+            self.assertFalse(runner._reconcile_healthy)
+            asyncio.run(runner._maybe_arm_entry("ADAUSDT", t_ttl))
+            self.assertEqual(len([o for o in priv.placed_post_only if o["symbol"] == "ADAUSDT"]), 0)
+
+    def test_tp_partial_fill_during_exit_cancel_is_accounted_at_tp_price(self):
+        with tempfile.TemporaryDirectory() as td:
+            runner, priv, _ = self._make_live_runner(td)
+            assert runner.engine is not None
+            t0 = int(datetime.datetime.now(tz=datetime.timezone.utc).timestamp() * 1000)
+            runner.state.ws_last_msg_ms = t0
+            runner.engine.update_ticker("SOLUSDT", 9.995, 10.005, 10.0, t0)
+            priv.positions["SOLUSDT"] = (4.0, 10.0, 10.0)
+            runner._reconcile_live_sync(t0)
+            pos = runner.state.open_positions["SOLUSDT"]
+            tp_oid = pos.tp_order_id
+            assert tp_oid is not None
+
+            # Simulate TP partially filling 2.0 @ 10.18 right before TTL cancels TP (ex_positions still showed 4.0)!
+            priv.order_statuses[tp_oid] = ("Cancelled", 2.0, 10.18)
+            t_ttl = pos.deadline_ms + 1_000
+            runner.state.ws_last_msg_ms = t_ttl
+            runner.engine.update_ticker("SOLUSDT", 9.995, 10.005, 10.0, t_ttl)
+            runner._reconcile_live_sync(t_ttl)
+            # IOC MUST only sell remaining 2.0 (at 9.995), NOT all 4.0!
+            self.assertEqual(len(priv.placed_ioc), 1)
+            self.assertAlmostEqual(priv.placed_ioc[0]["qty"], 2.0, places=6)
+
+            priv.positions.pop("SOLUSDT")
+            runner._reconcile_live_sync(t_ttl + 2_000)
+            # Exact exit notional = 2*10.18 + 2*9.995 = 20.36 + 19.99 = 40.35 -> volume = 40.0 + 40.35 = 80.35!
+            self.assertEqual(runner.state.total_trades, 1)
+            self.assertAlmostEqual(runner.state.cumulative_volume_usd, 80.35, places=4)
+
+    def test_shadow_emergency_pause_flattens_open_positions(self):
+        with tempfile.TemporaryDirectory() as td:
+            spec = spec_for_profile(StrategyProfile.DEEP_WICK_180_MICRO)
+            all_syms = (spec.market_ref_symbol,) + spec.universe
+            insts = _make_instruments(all_syms)
+            tickers = {
+                s: (99.95, 100.05, 100.0) if s == MARKET_REF_SYMBOL else (9.995, 10.005, 10.0)
+                for s in all_syms
+            }
+            pub = _FakePublicClient(insts, tickers)
+            runner = DeepWickRunner(
+                profile=StrategyProfile.DEEP_WICK_180_MICRO,
+                mode=ExecutionMode.SHADOW,
+                state_dir=Path(td),
+                public_client=pub,
+            )
+            runner.warmup_sync()
+            assert runner.engine is not None
+            t0 = int(datetime.datetime.now(tz=datetime.timezone.utc).timestamp() * 1000)
+            runner.state.day_start_equity_usd = 96.5
+            runner.state.peak_equity_usd = 96.5
+            runner.state.equity_usd = 75.0  # Breaches -$15 daily loss & 22% DD emergency halt!
+            runner.engine.update_ticker("SOLUSDT", 9.90, 9.91, 9.90, t0)
+            runner.state.open_positions["SOLUSDT"] = runner.engine.build_open_position("SOLUSDT", 4.0, 10.0, t0)
+
+            runner._reconcile_shadow_sync(t0)
+            self.assertTrue(runner.state.emergency_paused)
+            self.assertEqual(runner.state.open_positions, {})
+            self.assertEqual(runner.state.total_trades, 1)
+            self.assertGreater(runner.state.cumulative_volume_usd, 70.0)
+
 
 class TestStdlibWebSocketClient(unittest.TestCase):
     def test_rfc6455_accept_key_normative_vector(self):
