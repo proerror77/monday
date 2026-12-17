@@ -120,6 +120,7 @@ select_all_ci_jobs() {
   select_job ci/polymarket-evidence-compiler-image
   select_job ci/rust-hft-engine-fast-lane
   select_job ci/node-install
+  select_job ci/python-runtime
 }
 
 select_all_rust_ci_jobs() {
@@ -591,6 +592,15 @@ for path in "${paths[@]}"; do
       ;;
     package.json|package-lock.json|pnpm-lock.yaml|yarn.lock|.nvmrc|.node-version)
       select_job ci/node-install
+      continue
+      ;;
+    python/*.md|python/*/README*)
+      ignored_documentation["$path"]=true
+      continue
+      ;;
+    python/*)
+      select_job ci/python-runtime
+      [[ $event == pull_request ]] && select_job ploy/commit-hygiene
       continue
       ;;
     .github/workflows/monitor-collector-host.yml|.github/scripts/test-monitor-collector-host.sh|\

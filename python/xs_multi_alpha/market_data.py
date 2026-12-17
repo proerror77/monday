@@ -1,0 +1,253 @@
+"""Live official Bybit V5 & Binance Futures public market-data client (pure stdlib).
+
+Strictly filters daily bars to CLOSED UTC days (`bar_open_ms + 86_400_000 <= now_utc_ms`)
+so running at any hour of the day never leaks partial-day highs, closes, or OI.
+"""
+
+from __future__ import annotations
+
+import datetime
+import http.client
+import json
+import ssl
+import time
+import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from typing import Dict, Mapping, Optional, Sequence, Tuple
+
+from .signals import DailySeries
+from .spec import BINANCE_SYMBOL_MAP, BYBIT_SYMBOL_MAP, CANON_40_SYMBOLS
+
+DAY_MS = 86_400_000
+ALLOWED_MARKET_DATA_HOSTS = frozenset({"api.bybit.com", "fapi.binance.com"})
+_TLS_CONTEXT = ssl.create_default_context()
+
+
+@dataclass(frozen=True)
+class InstrumentMeta:
+    symbol: str
+    bybit_symbol: str
+    status: str
+    qty_step: str
+    min_order_qty: float
+    min_notional_usd: float
+    tick_size: str
+
+
+@dataclass(frozen=True)
+class LiveMarketSnapshot:
+    fetched_at_utc: datetime.datetime
+    last_closed_day_ms: int
+    series_by_symbol: Dict[str, DailySeries]
+    live_bbo: Dict[str, Tuple[float, float]]  # canonical_sym -> (bid1, ask1)
+    instruments: Dict[str, InstrumentMeta]
+    recent_funding_24h: Dict[str, float]  # canonical_sym -> last 24h Bybit funding sum
+
+
+def _http_get_json(url: str, timeout_sec: float = 15.0, retries: int = 3) -> Optional[object]:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https" or parsed.hostname not in ALLOWED_MARKET_DATA_HOSTS:
+        raise ValueError(f"disallowed market data URL: {url}")
+    target = parsed.path or "/"
+    if parsed.query:
+        target = f"{target}?{parsed.query}"
+    port = parsed.port or 443
+
+    for attempt in range(retries):
+        conn = http.client.HTTPSConnection(parsed.hostname, port, timeout=timeout_sec, context=_TLS_CONTEXT)
+        try:
+            conn.request("GET", target, headers={"User-Agent": "monday-xs-multi-alpha/1.0"})
+            resp = conn.getresponse()
+            body = resp.read().decode("utf-8")
+            if 200 <= resp.status < 300:
+                return json.loads(body)
+        except Exception:
+            pass
+        finally:
+            conn.close()
+        if attempt + 1 < retries:
+            time.sleep(0.35 * (attempt + 1))
+    return None
+
+
+def compute_last_closed_utc_day_ms(now_utc: datetime.datetime) -> int:
+    """Return open timestamp (ms) of the most recently CLOSED UTC daily candle."""
+    now_ms = int(now_utc.timestamp() * 1000)
+    today_open_ms = (now_ms // DAY_MS) * DAY_MS
+    return today_open_ms - DAY_MS
+
+
+def fetch_bybit_instruments_and_bbo(
+    symbols: Sequence[str] = CANON_40_SYMBOLS,
+    bybit_map: Mapping[str, str] = BYBIT_SYMBOL_MAP,
+) -> Tuple[Dict[str, InstrumentMeta], Dict[str, Tuple[float, float]]]:
+    """Fetch official Bybit V5 linear instruments metadata and live L1 BBO in 2 public calls."""
+    inst_raw = _http_get_json("https://api.bybit.com/v5/market/instruments-info?category=linear&limit=1000")
+    tick_raw = _http_get_json("https://api.bybit.com/v5/market/tickers?category=linear")
+    if not isinstance(inst_raw, dict) or inst_raw.get("retCode") != 0:
+        raise RuntimeError("failed to fetch Bybit V5 instruments-info")
+    if not isinstance(tick_raw, dict) or tick_raw.get("retCode") != 0:
+        raise RuntimeError("failed to fetch Bybit V5 tickers")
+
+    inst_by_bb = {it["symbol"]: it for it in inst_raw["result"]["list"]}
+    tick_by_bb = {it["symbol"]: it for it in tick_raw["result"]["list"]}
+
+    instruments: Dict[str, InstrumentMeta] = {}
+    live_bbo: Dict[str, Tuple[float, float]] = {}
+
+    for sym in symbols:
+        bbs = bybit_map[sym]
+        it = inst_by_bb.get(bbs)
+        if it is not None:
+            lf = it.get("lotSizeFilter", {})
+            pf = it.get("priceFilter", {})
+            instruments[sym] = InstrumentMeta(
+                symbol=sym,
+                bybit_symbol=bbs,
+                status=str(it.get("status", "UNKNOWN")),
+                qty_step=str(lf.get("qtyStep", "0.001")),
+                min_order_qty=float(lf.get("minOrderQty", 0.0)),
+                min_notional_usd=float(lf.get("minNotionalValue", 5.0)),
+                tick_size=str(pf.get("tickSize", "0.0001")),
+            )
+        tk = tick_by_bb.get(bbs)
+        if tk is not None:
+            try:
+                b1 = float(tk.get("bid1Price") or 0.0)
+                a1 = float(tk.get("ask1Price") or 0.0)
+                if b1 > 0.0 and a1 > b1:
+                    live_bbo[sym] = (b1, a1)
+            except (TypeError, ValueError):
+                pass
+    return instruments, live_bbo
+
+
+def _fetch_one_symbol_history(
+    sym: str,
+    bbs: str,
+    bns: str,
+    day_grid_ms: Tuple[int, ...],
+) -> Tuple[str, DailySeries, float]:
+    start_ms = day_grid_ms[0]
+    end_ms = day_grid_ms[-1] + DAY_MS - 1
+    d_idx = {t: i for i, t in enumerate(day_grid_ms)}
+    n = len(day_grid_ms)
+    high = [float("nan")] * n
+    close = [float("nan")] * n
+    oi = [float("nan")] * n
+    fr_bb = [0.0] * n
+    fr_bn = [0.0] * n
+
+    # 1) Official Bybit V5 daily klines (strictly closed bars within day_grid_ms)
+    kl = _http_get_json(
+        f"https://api.bybit.com/v5/market/kline?category=linear&symbol={bbs}&interval=D&start={start_ms}&end={end_ms}&limit=200"
+    )
+    if isinstance(kl, dict) and kl.get("retCode") == 0:
+        for it in kl["result"]["list"]:
+            t = int(it[0])
+            idx = d_idx.get(t)
+            if idx is not None:
+                high[idx] = float(it[2])
+                close[idx] = float(it[4])
+
+    # 2) Official Bybit V5 daily Open Interest (contracts)
+    oi_d = _http_get_json(
+        f"https://api.bybit.com/v5/market/open-interest?category=linear&symbol={bbs}&intervalTime=1d&startTime={start_ms}&endTime={end_ms}&limit=200"
+    )
+    if isinstance(oi_d, dict) and oi_d.get("retCode") == 0:
+        for it in oi_d["result"]["list"]:
+            t = (int(it["timestamp"]) // DAY_MS) * DAY_MS
+            idx = d_idx.get(t)
+            if idx is not None:
+                oi[idx] = float(it["openInterest"])
+
+    # 3) Official Bybit V5 funding history (last 14 days sufficient for 7d Carry + 24h accrual)
+    fr_start_ms = max(start_ms, day_grid_ms[-1] - 14 * DAY_MS)
+    cur_end = end_ms
+    while cur_end >= fr_start_ms:
+        fr_d = _http_get_json(
+            f"https://api.bybit.com/v5/market/funding/history?category=linear&symbol={bbs}&endTime={cur_end}&limit=200"
+        )
+        if not isinstance(fr_d, dict) or fr_d.get("retCode") != 0:
+            break
+        lst = fr_d["result"]["list"]
+        if not lst:
+            break
+        min_t = cur_end
+        for it in lst:
+            ts = int(it["fundingRateTimestamp"])
+            if fr_start_ms <= ts <= end_ms:
+                td = (ts // DAY_MS) * DAY_MS
+                idx = d_idx.get(td)
+                if idx is not None:
+                    fr_bb[idx] += float(it["fundingRate"])
+            if ts < min_t:
+                min_t = ts
+        if min_t >= cur_end or len(lst) < 10:
+            break
+        cur_end = min_t - 1000
+
+    # 4) Official Binance Futures funding history (last 14 days)
+    bn_d = _http_get_json(
+        f"https://fapi.binance.com/fapi/v1/fundingRate?symbol={bns}&startTime={fr_start_ms}&endTime={end_ms}&limit=1000"
+    )
+    if isinstance(bn_d, list):
+        for it in bn_d:
+            ts = int(it["fundingTime"])
+            if fr_start_ms <= ts <= end_ms:
+                td = (ts // DAY_MS) * DAY_MS
+                idx = d_idx.get(td)
+                if idx is not None:
+                    fr_bn[idx] += float(it["fundingRate"])
+
+    ds = DailySeries(
+        symbol=sym,
+        day_ts_ms=day_grid_ms,
+        high=tuple(high),
+        close=tuple(close),
+        oi_contracts=tuple(oi),
+        fr_bybit_daily=tuple(fr_bb),
+        fr_binance_daily=tuple(fr_bn),
+    )
+    return sym, ds, fr_bb[-1]
+
+
+def fetch_live_market_snapshot(
+    now_utc: Optional[datetime.datetime] = None,
+    lookback_days: int = 75,
+    symbols: Sequence[str] = CANON_40_SYMBOLS,
+    bybit_map: Mapping[str, str] = BYBIT_SYMBOL_MAP,
+    binance_map: Mapping[str, str] = BINANCE_SYMBOL_MAP,
+    max_workers: int = 8,
+) -> LiveMarketSnapshot:
+    """Fetch strictly closed UTC daily history + live BBO + instruments metadata."""
+    now = now_utc or datetime.datetime.now(tz=datetime.timezone.utc)
+    last_closed_ms = compute_last_closed_utc_day_ms(now)
+    day_grid = tuple(last_closed_ms - (lookback_days - 1 - i) * DAY_MS for i in range(lookback_days))
+
+    instruments, live_bbo = fetch_bybit_instruments_and_bbo(symbols, bybit_map)
+    trading_syms = [
+        s for s in symbols if (s in instruments and instruments[s].status == "Trading")
+    ]
+
+    series_by_symbol: Dict[str, DailySeries] = {}
+    recent_funding_24h: Dict[str, float] = {}
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futs = [
+            pool.submit(_fetch_one_symbol_history, s, bybit_map[s], binance_map[s], day_grid)
+            for s in trading_syms
+        ]
+        for fut in futs:
+            sym, ds, last_fr = fut.result()
+            series_by_symbol[sym] = ds
+            recent_funding_24h[sym] = last_fr
+
+    return LiveMarketSnapshot(
+        fetched_at_utc=datetime.datetime.now(tz=datetime.timezone.utc),
+        last_closed_day_ms=last_closed_ms,
+        series_by_symbol=series_by_symbol,
+        live_bbo=live_bbo,
+        instruments=instruments,
+        recent_funding_24h=recent_funding_24h,
+    )
