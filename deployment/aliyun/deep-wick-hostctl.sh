@@ -1,0 +1,590 @@
+#!/usr/bin/env bash
+# Fail-closed host controller for isolated Aliyun Tokyo deep_wick_live LiveSmall deployment.
+#
+# Invariants:
+#   - `stage` accepts `--profile <deep_wick_180_micro|deep_wick_200_micro>` (default `deep_wick_180_micro`),
+#     verifies service is stopped AND disabled BEFORE any filesystem mutation, runs the full Python
+#     unit test suite inside the extracted tarball, renders the service unit, and NEVER enables live trading.
+#   - `preflight` resolves staged profile from RELEASE_INFO.json, verifies installed systemd service matches
+#     that profile, enforces strict ownership/permissions (root:root 0400 secrets.env, root:mondaydw 0440/0640
+#     envelope.json, 0750 etc_dir), parses secrets.env in Python without shell eval, and runs read-only
+#     Bybit V5 account & instrument checks (0 orders, 0 mutations).
+#   - `activate` requires `--confirm-activate` and passing `preflight`.
+#   - `pause` stops and disables the service and verifies stopped/disabled.
+#   - `flatten` requires `--confirm-flatten`, stops/disables the service first, then cancels all open orders
+#     and flattens all open positions via reduce-only IOC orders while latching emergency_paused=true.
+#   - `readonly-export` never reads secrets.env or envelope.json.
+
+set -euo pipefail
+
+SCRIPT_PATH="${BASH_SOURCE[0]}"
+while [[ -L $SCRIPT_PATH ]]; do
+  LINK_DIR=$(cd -P "$(dirname "$SCRIPT_PATH")" && pwd)
+  SCRIPT_PATH=$(readlink "$SCRIPT_PATH")
+  [[ $SCRIPT_PATH != /* ]] && SCRIPT_PATH="${LINK_DIR}/${SCRIPT_PATH}"
+done
+SCRIPT_DIR=$(cd -P "$(dirname "$SCRIPT_PATH")" && pwd)
+
+SERVICE_PROFILE="deep_wick_180_micro"
+SERVICE_USER="mondaydw"
+SERVICE_UNIT="deep-wick-live-small.service"
+
+TEST_ROOT=""
+SYSTEMCTL_BIN="systemctl"
+if [[ ${1:-} == "--test-root" ]]; then
+  if [[ $EUID -eq 0 ]]; then
+    echo "ERROR: --test-root is forbidden when running as root" >&2
+    exit 2
+  fi
+  TEST_ROOT=${2:-}
+  shift 2
+  if [[ -z $TEST_ROOT || $TEST_ROOT == "/" || $TEST_ROOT == *".."* ]]; then
+    echo "ERROR: invalid --test-root path: $TEST_ROOT" >&2
+    exit 2
+  fi
+  if [[ -n ${DW_TEST_SYSTEMCTL:-} ]]; then
+    SYSTEMCTL_BIN=$DW_TEST_SYSTEMCTL
+  fi
+fi
+
+if [[ -n $TEST_ROOT ]]; then
+  APP_DIR="${TEST_ROOT}/opt/monday-deep-wick-live"
+  STATE_ROOT="${TEST_ROOT}/var/lib/monday-deep-wick-live-small"
+  STATE_DIR="${STATE_ROOT}/${SERVICE_PROFILE}"
+  ETC_DIR="${TEST_ROOT}/etc/monday-deep-wick-live-small"
+  SYSTEMD_DIR="${TEST_ROOT}/etc/systemd/system"
+else
+  APP_DIR="/opt/monday-deep-wick-live"
+  STATE_ROOT="/var/lib/monday-deep-wick-live-small"
+  STATE_DIR="${STATE_ROOT}/${SERVICE_PROFILE}"
+  ETC_DIR="/etc/monday-deep-wick-live-small"
+  SYSTEMD_DIR="/etc/systemd/system"
+fi
+
+SECRETS_FILE="${ETC_DIR}/secrets.env"
+ENVELOPE_FILE="${ETC_DIR}/envelope.json"
+TMP_STAGE=""
+
+sha256_file() {
+  local target=$1
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$target" | awk '{print $1}'
+  else
+    shasum -a 256 "$target" | awk '{print $1}'
+  fi
+}
+
+require_root_in_prod() {
+  if [[ -z $TEST_ROOT && $EUID -ne 0 ]]; then
+    echo "ERROR: this command requires root (use sudo)" >&2
+    exit 2
+  fi
+}
+
+should_use_systemctl() {
+  [[ -z $TEST_ROOT || -n ${DW_TEST_SYSTEMCTL:-} ]]
+}
+
+validate_profile_name() {
+  local prof=${1:-}
+  case "$prof" in
+    deep_wick_180_micro|deep_wick_200_micro) return 0 ;;
+    *)
+      echo "ERROR: unsupported profile '$prof' (allowed: deep_wick_180_micro, deep_wick_200_micro)" >&2
+      exit 2
+      ;;
+  esac
+}
+
+query_unit_active_state() {
+  local unit=$1
+  local err_file out rc err
+  err_file=$(mktemp)
+  rc=0
+  out=$("$SYSTEMCTL_BIN" is-active "$unit" 2>"$err_file") || rc=$?
+  err=$(cat "$err_file" 2>/dev/null || true)
+  rm -f "$err_file"
+  out=$(printf '%s' "$out" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+  case "$out" in
+    inactive|failed)
+      if [[ $rc -ne 3 && $rc -ne 4 ]]; then
+        echo "ERROR: unexpected systemctl is-active exit code for $unit (state=${out}, rc=${rc}, stderr=${err})" >&2
+        return 2
+      fi
+      printf '%s\n' "$out"
+      return 0
+      ;;
+    active|activating|deactivating|reloading|refreshing|maintenance)
+      echo "ERROR: unit $unit is not stopped (state=${out}); run pause before proceeding" >&2
+      return 2
+      ;;
+    *)
+      echo "ERROR: failed to verify active state for $unit (rc=${rc}, stdout='${out}', stderr='${err}')" >&2
+      return 2
+      ;;
+  esac
+}
+
+query_unit_enabled_state() {
+  local unit=$1
+  local err_file out rc err
+  err_file=$(mktemp)
+  rc=0
+  out=$("$SYSTEMCTL_BIN" is-enabled "$unit" 2>"$err_file") || rc=$?
+  err=$(cat "$err_file" 2>/dev/null || true)
+  rm -f "$err_file"
+  out=$(printf '%s' "$out" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+  case "$out" in
+    disabled|masked|masked-runtime|not-found)
+      if [[ $rc -ne 1 && $rc -ne 4 ]]; then
+        echo "ERROR: unexpected systemctl is-enabled exit code for $unit (state=${out}, rc=${rc}, stderr=${err})" >&2
+        return 2
+      fi
+      printf '%s\n' "$out"
+      return 0
+      ;;
+    enabled|enabled-runtime|linked|linked-runtime|alias|indirect|generated|transient)
+      echo "ERROR: unit $unit is enabled (state=${out}); run pause before proceeding" >&2
+      return 2
+      ;;
+    "")
+      if [[ ! -e "${SYSTEMD_DIR}/${unit}" && ( $rc -eq 1 || $rc -eq 4 ) && $err == *"Failed to get unit file state for ${unit}: No such file or directory"* ]]; then
+        printf '%s\n' "not-found"
+        return 0
+      fi
+      echo "ERROR: failed to verify enabled state for $unit (rc=${rc}, stderr='${err}')" >&2
+      return 2
+      ;;
+    *)
+      echo "ERROR: failed to verify enabled state for $unit (rc=${rc}, stdout='${out}', stderr='${err}')" >&2
+      return 2
+      ;;
+  esac
+}
+
+assert_service_stopped_and_disabled() {
+  if ! should_use_systemctl; then
+    return 0
+  fi
+  query_unit_active_state "$SERVICE_UNIT" >/dev/null
+  query_unit_enabled_state "$SERVICE_UNIT" >/dev/null
+}
+
+resolve_staged_profile() {
+  local rel="${APP_DIR}/RELEASE_INFO.json"
+  if [[ -L $rel || ! -f $rel ]]; then
+    echo "ERROR: missing ${rel}; run stage first" >&2
+    exit 2
+  fi
+  local staged_prof
+  staged_prof=$(PYTHONDONTWRITEBYTECODE=1 python3 - "$rel" <<'PY'
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+    p = str(d.get("profile") or "").strip()
+    if p not in ("deep_wick_180_micro", "deep_wick_200_micro"):
+        raise ValueError(f"unsupported profile: {p!r}")
+    print(p)
+except Exception as exc:
+    print(f"ERROR: invalid RELEASE_INFO.json: {exc}", file=sys.stderr)
+    raise SystemExit(2)
+PY
+)
+  validate_profile_name "$staged_prof"
+  SERVICE_PROFILE="$staged_prof"
+  STATE_DIR="${STATE_ROOT}/${SERVICE_PROFILE}"
+}
+
+verify_installed_service_matches_profile() {
+  local prof=$1
+  local unit_path="${SYSTEMD_DIR}/${SERVICE_UNIT}"
+  if [[ -L $unit_path || ! -f $unit_path ]]; then
+    echo "ERROR: missing installed systemd unit ${unit_path}; run stage first" >&2
+    exit 2
+  fi
+  if ! grep -Eq "^ExecStart=.*--profile ${prof} --state-dir /var/lib/monday-deep-wick-live-small/${prof}( |$)" "$unit_path"; then
+    echo "ERROR: installed unit ${unit_path} does not match staged profile ${prof}" >&2
+    exit 2
+  fi
+}
+
+run_with_validated_secrets() {
+  local subcmd=$1
+  shift
+  PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${APP_DIR}" python3 - \
+    "$ETC_DIR" "$SECRETS_FILE" "$ENVELOPE_FILE" "$STATE_DIR" "${TEST_ROOT:-}" "$SERVICE_PROFILE" "$SERVICE_USER" "$subcmd" "$@" <<'PY'
+import grp
+import json
+import os
+import pwd
+import stat
+import subprocess
+import sys
+
+etc_dir, secrets_file, envelope_file, state_dir, test_root, svc_profile, svc_user, subcmd = sys.argv[1:9]
+extra_args = sys.argv[9:]
+in_prod = (test_root == "")
+
+def fail(msg: str) -> None:
+    print(json.dumps({"event": "hostctl_rejected", "error": msg}, indent=2), file=sys.stderr)
+    raise SystemExit(2)
+
+svc_gid = None
+if in_prod:
+    try:
+        svc_pw = pwd.getpwnam(svc_user)
+        svc_gid = grp.getgrnam(svc_user).gr_gid
+    except KeyError:
+        fail(f"required service user/group '{svc_user}' does not exist; run stage first")
+    if svc_pw.pw_gid != svc_gid:
+        fail(f"service user '{svc_user}' primary gid mismatch ({svc_pw.pw_gid} != {svc_gid})")
+
+for label, path in (
+    ("etc_dir", etc_dir),
+    ("secrets.env", secrets_file),
+    ("envelope.json", envelope_file),
+):
+    if os.path.islink(path):
+        fail(f"{label} must not be a symlink: {path}")
+    if not os.path.exists(path):
+        fail(f"missing required {label}: {path}")
+    st = os.stat(path)
+    mode = st.st_mode & 0o777
+    if label == "etc_dir":
+        if not stat.S_ISDIR(st.st_mode):
+            fail(f"{label} must be a directory: {path}")
+        if (mode & 0o027) != 0 or (mode & 0o050) != 0o050:
+            fail(f"{label} permissions {oct(mode)} invalid; require 0750")
+        if in_prod and (st.st_uid != 0 or st.st_gid != svc_gid):
+            fail(f"{label} must be owned by root:{svc_user}, got uid={st.st_uid} gid={st.st_gid}")
+    elif label == "secrets.env":
+        if not stat.S_ISREG(st.st_mode):
+            fail(f"{label} must be a regular file: {path}")
+        if mode != 0o400:
+            fail(f"{label} permissions {oct(mode)} invalid; require strictly 0400")
+        if in_prod and (st.st_uid != 0 or st.st_gid != 0):
+            fail(f"{label} must be owned by root:root, got uid={st.st_uid} gid={st.st_gid}")
+    else:
+        if not stat.S_ISREG(st.st_mode):
+            fail(f"{label} must be a regular file: {path}")
+        if mode not in (0o440, 0o640):
+            fail(f"{label} permissions {oct(mode)} invalid; require 0440 or 0640")
+        if in_prod and (st.st_uid != 0 or st.st_gid != svc_gid):
+            fail(f"{label} must be owned by root:{svc_user}, got uid={st.st_uid} gid={st.st_gid}")
+
+allowed_keys = {"BYBIT_API_KEY", "BYBIT_API_SECRET", "MONDAY_ENVELOPE_HMAC_KEY"}
+parsed = {}
+with open(secrets_file, "r", encoding="utf-8") as f:
+    for line_no, raw in enumerate(f, start=1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" not in line:
+            fail(f"malformed line {line_no} in secrets.env")
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        if k not in allowed_keys:
+            fail(f"unexpected key '{k}' on line {line_no} of secrets.env")
+        if k in parsed:
+            fail(f"duplicate key '{k}' on line {line_no} of secrets.env")
+        if not v or any(ch.isspace() for ch in v) or any(ch in v for ch in ("'", '"', ";", "$", "`", "\\")):
+            fail(f"invalid or quoted/unsafe value for {k} on line {line_no} of secrets.env")
+        parsed[k] = v
+
+missing = sorted(allowed_keys - set(parsed.keys()))
+if missing:
+    fail(f"secrets.env missing required keys: {missing}")
+
+env = {
+    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+    "PYTHONDONTWRITEBYTECODE": "1",
+    "PYTHONPATH": os.environ["PYTHONPATH"],
+    **parsed,
+}
+cmd = [
+    sys.executable,
+    "-m",
+    "python.deep_wick_live.runner",
+    subcmd,
+    "--profile",
+    svc_profile,
+    "--envelope",
+    envelope_file,
+    "--state-dir",
+    state_dir,
+    *extra_args,
+]
+proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+if proc.stdout:
+    sys.stdout.write(proc.stdout)
+if proc.stderr:
+    sys.stderr.write(proc.stderr)
+if in_prod and subcmd == "flatten" and os.path.isdir(state_dir):
+    # Ensure mondaydw keeps ownership of state/status/ledger files after root-invoked flatten.
+    svc_pw = pwd.getpwnam(svc_user)
+    for fn in ("state.json", "status.json", "ledger.jsonl", ".runtime.lock"):
+        p = os.path.join(state_dir, fn)
+        if os.path.exists(p) and not os.path.islink(p):
+            os.chown(p, svc_pw.pw_uid, svc_pw.pw_gid)
+raise SystemExit(proc.returncode)
+PY
+}
+
+cmd_stage() {
+  require_root_in_prod
+  while (($#)); do
+    case "$1" in
+      --profile)
+        SERVICE_PROFILE=${2:-}
+        shift 2 || { echo "ERROR: --profile requires a value" >&2; exit 2; }
+        ;;
+      --*)
+        echo "ERROR: unknown stage option: $1" >&2
+        exit 2
+        ;;
+      *) break ;;
+    esac
+  done
+  validate_profile_name "$SERVICE_PROFILE"
+  STATE_DIR="${STATE_ROOT}/${SERVICE_PROFILE}"
+
+  local tarball=${1:-}
+  local expected_sha=${2:-}
+  local git_commit=${3:-}
+  if [[ -z $tarball || -z $expected_sha || -z $git_commit ]]; then
+    echo "Usage: $0 stage [--profile deep_wick_180_micro|deep_wick_200_micro] <release-tarball> <expected-sha256> <git-commit-40hex>" >&2
+    exit 2
+  fi
+  if [[ ! $expected_sha =~ ^[a-f0-9]{64}$ ]]; then
+    echo "ERROR: expected-sha256 must be 64 lowercase hex characters" >&2
+    exit 2
+  fi
+  if [[ ! $git_commit =~ ^[a-f0-9]{40}$ ]]; then
+    echo "ERROR: git-commit must be 40 lowercase hex characters" >&2
+    exit 2
+  fi
+  if [[ -L $tarball || ! -f $tarball ]]; then
+    echo "ERROR: tarball must be a regular non-symlink file: $tarball" >&2
+    exit 2
+  fi
+
+  assert_service_stopped_and_disabled
+
+  local actual_sha
+  actual_sha=$(sha256_file "$tarball")
+  if [[ $actual_sha != "$expected_sha" ]]; then
+    echo "ERROR: tarball SHA-256 mismatch: got $actual_sha, expected $expected_sha" >&2
+    exit 2
+  fi
+
+  TMP_STAGE=$(mktemp -d)
+  trap '[[ -n ${TMP_STAGE:-} ]] && rm -rf "$TMP_STAGE"' EXIT
+  tar -xzf "$tarball" -C "$TMP_STAGE"
+  if [[ ! -f "$TMP_STAGE/python/deep_wick_live/runner.py" || ! -f "$TMP_STAGE/python/deep_wick_live/envelope.py" ]]; then
+    echo "ERROR: archive missing required python/deep_wick_live runtime files" >&2
+    exit 2
+  fi
+
+  # Verify full Python unit test suite BEFORE promoting into APP_DIR.
+  (cd "$TMP_STAGE" && PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s python/deep_wick_live/tests >&2)
+
+  local spec_sha
+  spec_sha=$(cd "$TMP_STAGE" && PYTHONDONTWRITEBYTECODE=1 python3 -m python.deep_wick_live.runner verify-spec --profile "$SERVICE_PROFILE" | python3 -c 'import json,sys; print(json.load(sys.stdin)["spec_sha256"])')
+
+  assert_service_stopped_and_disabled
+
+  mkdir -p "$APP_DIR" "$STATE_DIR" "$ETC_DIR" "$SYSTEMD_DIR"
+  rm -rf "${APP_DIR}/python"
+  cp -R "$TMP_STAGE/python" "${APP_DIR}/python"
+
+  local staged_at
+  staged_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  cat > "${APP_DIR}/RELEASE_INFO.json" <<EOF
+{
+  "code_archive_sha256": "${actual_sha}",
+  "git_commit": "${git_commit}",
+  "mode": "live_small",
+  "profile": "${SERVICE_PROFILE}",
+  "repo": "proerror77/monday",
+  "spec_sha256": "${spec_sha}",
+  "staged_at_utc": "${staged_at}"
+}
+EOF
+
+  sed "s/deep_wick_180_micro/${SERVICE_PROFILE}/g" "${SCRIPT_DIR}/${SERVICE_UNIT}" > "${TMP_STAGE}/${SERVICE_UNIT}"
+  install -m 0644 "${TMP_STAGE}/${SERVICE_UNIT}" "${SYSTEMD_DIR}/${SERVICE_UNIT}"
+
+  if [[ -z $TEST_ROOT ]]; then
+    if ! id -u "$SERVICE_USER" >/dev/null 2>&1; then
+      useradd --system --no-create-home --shell /usr/sbin/nologin "$SERVICE_USER"
+    fi
+    chown -R "${SERVICE_USER}:${SERVICE_USER}" "$APP_DIR" "$STATE_ROOT"
+    chmod 0750 "$STATE_ROOT" "$STATE_DIR"
+    chown "root:${SERVICE_USER}" "$ETC_DIR"
+    chmod 0750 "$ETC_DIR"
+  fi
+  if should_use_systemctl; then
+    "$SYSTEMCTL_BIN" daemon-reload
+    assert_service_stopped_and_disabled
+  fi
+
+  cat <<EOF
+{
+  "event": "deep_wick_staged",
+  "app_dir": "${APP_DIR}",
+  "state_dir": "${STATE_DIR}",
+  "profile": "${SERVICE_PROFILE}",
+  "git_commit": "${git_commit}",
+  "code_archive_sha256": "${actual_sha}",
+  "spec_sha256": "${spec_sha}",
+  "live_service_enabled": false,
+  "staged_at_utc": "${staged_at}"
+}
+EOF
+}
+
+cmd_preflight() {
+  local extra=()
+  while (($#)); do
+    case "$1" in
+      --allow-existing-positions) extra+=("--allow-existing-positions"); shift ;;
+      *) echo "ERROR: unknown preflight option: $1" >&2; exit 2 ;;
+    esac
+  done
+  if [[ ! -f "${APP_DIR}/python/deep_wick_live/runner.py" ]]; then
+    echo "ERROR: deep_wick_live not staged at ${APP_DIR}; run stage first" >&2
+    exit 2
+  fi
+  resolve_staged_profile
+  verify_installed_service_matches_profile "$SERVICE_PROFILE"
+  run_with_validated_secrets preflight "${extra[@]}"
+}
+
+cmd_activate() {
+  require_root_in_prod
+  local confirmed=false
+  local preflight_args=()
+  while (($#)); do
+    case "$1" in
+      --confirm-activate) confirmed=true; shift ;;
+      --allow-existing-positions) preflight_args+=("--allow-existing-positions"); shift ;;
+      *) echo "ERROR: unknown activate option: $1" >&2; exit 2 ;;
+    esac
+  done
+  if [[ $confirmed != true ]]; then
+    echo "ERROR: activate requires explicit --confirm-activate flag" >&2
+    exit 2
+  fi
+  if [[ ! -f "${APP_DIR}/RELEASE_INFO.json" ]]; then
+    echo "ERROR: missing ${APP_DIR}/RELEASE_INFO.json; run stage before activate" >&2
+    exit 2
+  fi
+  cmd_preflight "${preflight_args[@]}"
+  if should_use_systemctl; then
+    "$SYSTEMCTL_BIN" daemon-reload
+    "$SYSTEMCTL_BIN" enable --now "$SERVICE_UNIT"
+    local active_state
+    active_state=$("$SYSTEMCTL_BIN" is-active "$SERVICE_UNIT")
+    if [[ $active_state != "active" ]]; then
+      echo "ERROR: expected ${SERVICE_UNIT} active after enable, got ${active_state}" >&2
+      exit 2
+    fi
+  fi
+  cat <<EOF
+{
+  "event": "deep_wick_live_small_activated",
+  "profile": "${SERVICE_PROFILE}",
+  "service": "${SERVICE_UNIT}",
+  "service_state": "active",
+  "activated_at_utc": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+}
+EOF
+}
+
+cmd_pause() {
+  require_root_in_prod
+  local svc_state="inactive" svc_enabled="disabled"
+  if should_use_systemctl; then
+    "$SYSTEMCTL_BIN" disable --now "$SERVICE_UNIT" >/dev/null 2>&1 || true
+    svc_state=$(query_unit_active_state "$SERVICE_UNIT")
+    svc_enabled=$(query_unit_enabled_state "$SERVICE_UNIT")
+  fi
+  cat <<EOF
+{
+  "event": "deep_wick_live_small_paused",
+  "service": "${SERVICE_UNIT}",
+  "service_state": "${svc_state}",
+  "service_enabled": "${svc_enabled}",
+  "paused_at_utc": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+}
+EOF
+}
+
+cmd_flatten() {
+  require_root_in_prod
+  local confirmed=false
+  local reason="operator_requested_flatten"
+  while (($#)); do
+    case "$1" in
+      --confirm-flatten) confirmed=true; shift ;;
+      --reason) reason=${2:-$reason}; shift 2 || { echo "ERROR: --reason requires value" >&2; exit 2; } ;;
+      *) echo "ERROR: unknown flatten option: $1" >&2; exit 2 ;;
+    esac
+  done
+  if [[ $confirmed != true ]]; then
+    echo "ERROR: flatten requires explicit --confirm-flatten flag" >&2
+    exit 2
+  fi
+  cmd_pause >/dev/null
+  resolve_staged_profile
+  run_with_validated_secrets flatten --confirm-live-small --reason "$reason"
+}
+
+cmd_readonly_export() {
+  resolve_staged_profile
+  PYTHONDONTWRITEBYTECODE=1 python3 - "$APP_DIR" "$STATE_DIR" "$SERVICE_PROFILE" <<'PY'
+import hashlib, json, os, sys
+app_dir, state_dir, profile = sys.argv[1:4]
+def load_json(p):
+    if not os.path.isfile(p) or os.path.islink(p):
+        return None
+    return json.loads(open(p, "r", encoding="utf-8").read())
+def sha(p):
+    if not os.path.isfile(p) or os.path.islink(p):
+        return None
+    return hashlib.sha256(open(p, "rb").read()).hexdigest()
+rel_p = os.path.join(app_dir, "RELEASE_INFO.json")
+st_p = os.path.join(state_dir, "status.json")
+led_p = os.path.join(state_dir, "ledger.jsonl")
+events = []
+if os.path.isfile(led_p) and not os.path.islink(led_p):
+    with open(led_p, "r", encoding="utf-8") as f:
+        lines = [l.strip() for l in f if l.strip()]
+    events = [json.loads(l) for l in lines[-40:]]
+print(json.dumps({
+    "profile": profile,
+    "releaseSha256": sha(rel_p),
+    "releaseInfo": load_json(rel_p),
+    "statusSha256": sha(st_p),
+    "status": load_json(st_p),
+    "ledgerSha256": sha(led_p),
+    "recentLedgerEvents": events,
+}, sort_keys=True))
+PY
+}
+
+CMD=${1:-}
+shift || true
+case "$CMD" in
+  stage) cmd_stage "$@" ;;
+  preflight) cmd_preflight "$@" ;;
+  activate) cmd_activate "$@" ;;
+  pause) cmd_pause "$@" ;;
+  flatten) cmd_flatten "$@" ;;
+  readonly-export) cmd_readonly_export "$@" ;;
+  *)
+    echo "Usage: $0 [--test-root <dir>] stage|preflight|activate|pause|flatten|readonly-export ..." >&2
+    exit 2
+    ;;
+esac

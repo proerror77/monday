@@ -797,6 +797,8 @@ jobs:
           PYTHONDONTWRITEBYTECODE=1 python3 -m compileall -q python/
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s python/xs_multi_alpha/tests -v
           bash deployment/aliyun/test-xs-multi-alpha-hostctl.sh
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s python/deep_wick_live/tests -v
+          bash deployment/aliyun/test-deep-wick-hostctl.sh
 
   ci-gate:
     name: Monorepo CI gate

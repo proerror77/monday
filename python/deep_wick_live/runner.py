@@ -1,0 +1,1219 @@
+"""Async LiveSmall & Shadow runtime, preflight, and emergency flatten CLI for Deep Wick."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import datetime
+import fcntl
+import json
+import math
+import os
+import signal
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
+
+from .bybit_v5 import (
+    ALLOWED_BYBIT_WS_HOSTS,
+    BYBIT_PUBLIC_LINEAR_WS_URL,
+    ENTRY_LINK_PREFIX,
+    EXIT_LINK_PREFIX,
+    TP_LINK_PREFIX,
+    BybitV5PrivateClient,
+    BybitV5PublicClient,
+)
+from .envelope import EnvelopeError, LiveSmallEnvelope, load_envelope
+from .spec import (
+    SPEC_VERSION,
+    DeepWickSpec,
+    ExecutionMode,
+    StrategyProfile,
+    canonical_spec_dict,
+    spec_for_profile,
+    spec_sha256,
+)
+from .strategy import (
+    ArmedEntryOrder,
+    Bar1m,
+    DeepWickEngine,
+    InstrumentMeta,
+    OpenPosition,
+    RuntimeState,
+    append_jsonl,
+    atomic_write_json,
+    quantize_up,
+    utc_day_str,
+    utc_iso_str,
+)
+from .ws_client import AsyncWebSocketClient, WebSocketError
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def _acquire_state_lock(state_dir: Path):
+    state_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = state_dir / ".runtime.lock"
+    fp = open(lock_path, "a+", encoding="utf-8")
+    try:
+        fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as exc:
+        fp.close()
+        raise RuntimeError(f"another deep_wick_live process holds {lock_path}") from exc
+    return fp
+
+
+def _load_or_init_state(state_dir: Path, profile: StrategyProfile, mode: ExecutionMode) -> RuntimeState:
+    state_path = state_dir / "state.json"
+    if state_path.exists():
+        raw = json.loads(state_path.read_text(encoding="utf-8"))
+        st = RuntimeState.from_dict(raw)
+        if st.profile != profile.value:
+            raise EnvelopeError(f"state.json profile '{st.profile}' != requested '{profile.value}'")
+        st.mode = mode.value
+        return st
+    now_ms = _now_ms()
+    return RuntimeState(
+        profile=profile.value,
+        mode=mode.value,
+        day_utc=utc_day_str(now_ms),
+        started_at_utc=utc_iso_str(now_ms),
+    )
+
+
+def _build_status_payload(
+    engine: DeepWickEngine,
+    spec: DeepWickSpec,
+    now_ms: int,
+    cb_active: bool,
+    cb_reason: Optional[str],
+    cb_metrics: Mapping[str, float],
+) -> Dict[str, Any]:
+    st = engine.state
+    day_pnl = st.equity_usd - st.day_start_equity_usd if st.day_start_equity_usd > 0 else 0.0
+    dd_pct = (
+        max(0.0, 1.0 - st.equity_usd / st.peak_equity_usd) * 100.0 if st.peak_equity_usd > 0 else 0.0
+    )
+    ok_warm, warm_counts = engine.is_warmed_up()
+    open_notional = 0.0
+    open_pos_summary: Dict[str, Any] = {}
+    for sym, pos in sorted(st.open_positions.items()):
+        tq = engine.tickers.get(sym)
+        mark = tq.last_px if (tq is not None and tq.last_px > 0) else pos.entry_price
+        notional = pos.qty * mark
+        open_notional += notional
+        open_pos_summary[sym] = {
+            "qty": pos.qty,
+            "entry_price": pos.entry_price,
+            "mark_price": mark,
+            "notional_usd": round(notional, 2),
+            "tp_price": pos.tp_price,
+            "sl_price": round(pos.sl_price, 6),
+            "tp_order_id": pos.tp_order_id,
+            "age_sec": max(0, (now_ms - pos.opened_at_ms) // 1000),
+            "ttl_left_sec": max(0, (pos.deadline_ms - now_ms) // 1000),
+        }
+
+    return {
+        "schema": SPEC_VERSION,
+        "profile": spec.profile,
+        "spec_sha256": spec_sha256(StrategyProfile(spec.profile)),
+        "mode": st.mode,
+        "updated_utc": utc_iso_str(now_ms),
+        "started_at_utc": st.started_at_utc,
+        "day_utc": st.day_utc,
+        "equity_usd": round(st.equity_usd, 4),
+        "available_balance_usd": round(st.available_balance_usd, 4),
+        "day_start_equity_usd": round(st.day_start_equity_usd, 4),
+        "day_pnl_usd": round(day_pnl, 4),
+        "peak_equity_usd": round(st.peak_equity_usd, 4),
+        "account_dd_pct": round(dd_pct, 3),
+        "day_new_entry_halted": st.day_new_entry_halted,
+        "day_halt_reason": st.day_halt_reason,
+        "emergency_paused": st.emergency_paused,
+        "emergency_pause_reason": st.emergency_pause_reason,
+        "cb_active": cb_active,
+        "cb_reason": cb_reason,
+        "cb_metrics": dict(cb_metrics),
+        "warmed_up": ok_warm,
+        "warmup_counts": warm_counts,
+        "ws_age_ms": max(0, now_ms - st.ws_last_msg_ms) if st.ws_last_msg_ms > 0 else -1,
+        "armed_entries_count": len(st.armed_entries),
+        "armed_entries": [
+            {
+                "symbol": o.symbol,
+                "limit_price": o.limit_price,
+                "qty": o.qty,
+                "ttl_left_sec": max(0, (o.expires_at_ms - now_ms) // 1000),
+            }
+            for o in sorted(st.armed_entries.values(), key=lambda x: x.symbol)
+        ],
+        "open_positions_count": len(st.open_positions),
+        "open_notional_usd": round(open_notional, 2),
+        "open_positions": open_pos_summary,
+        "total_trades": st.total_trades,
+        "win_trades": st.win_trades,
+        "tp_hits": st.tp_hits,
+        "sl_hits": st.sl_hits,
+        "ttl_hits": st.ttl_hits,
+        "cumulative_volume_usd": round(st.cumulative_volume_usd, 2),
+        "cumulative_realized_pnl_usd": round(st.cumulative_realized_pnl_usd, 4),
+    }
+
+
+def _persist_all(
+    state_dir: Path,
+    engine: DeepWickEngine,
+    spec: DeepWickSpec,
+    now_ms: int,
+    cb_active: bool,
+    cb_reason: Optional[str],
+    cb_metrics: Mapping[str, float],
+) -> Dict[str, Any]:
+    atomic_write_json(state_dir / "state.json", engine.state.to_dict(), mode=0o600)
+    status = _build_status_payload(engine, spec, now_ms, cb_active, cb_reason, cb_metrics)
+    atomic_write_json(state_dir / "status.json", status, mode=0o644)
+    return status
+
+
+class DeepWickRunner:
+    """Orchestrates public WS feed, 2s live exchange reconciliation, and risk guards."""
+
+    def __init__(
+        self,
+        *,
+        profile: StrategyProfile,
+        mode: ExecutionMode,
+        state_dir: Path,
+        public_client: BybitV5PublicClient,
+        private_client: Optional[BybitV5PrivateClient] = None,
+        envelope: Optional[LiveSmallEnvelope] = None,
+        ws_url: str = BYBIT_PUBLIC_LINEAR_WS_URL,
+        reconcile_interval_sec: float = 2.0,
+    ) -> None:
+        self.profile = profile
+        self.spec = spec_for_profile(profile)
+        self.mode = mode
+        self.state_dir = state_dir
+        self.ledger_path = state_dir / "ledger.jsonl"
+        self.public_client = public_client
+        self.private_client = private_client
+        self.envelope = envelope
+        self.ws_url = ws_url
+        self.reconcile_interval_sec = reconcile_interval_sec
+
+        if self.mode == ExecutionMode.LIVE_SMALL and (self.private_client is None or self.envelope is None):
+            raise EnvelopeError("LIVE_SMALL mode requires private_client and signed envelope")
+
+        self.state = _load_or_init_state(state_dir, profile, mode)
+        self.instruments: Dict[str, InstrumentMeta] = {}
+        self.engine: Optional[DeepWickEngine] = None
+        self._order_lock = asyncio.Lock()
+        self._in_flight: Set[str] = set()
+        self._stop_event = asyncio.Event()
+        self._cb_active = True
+        self._cb_reason: Optional[str] = "initializing"
+        self._cb_metrics: Dict[str, float] = {}
+
+    def _eff_max_concurrent(self) -> int:
+        if self.envelope is not None:
+            return min(self.spec.max_concurrent, self.envelope.max_concurrent)
+        return self.spec.max_concurrent
+
+    def _eff_max_order_usd(self) -> float:
+        if self.envelope is not None:
+            return min(self.spec.max_order_usd_cap, self.envelope.max_order_usd)
+        return self.spec.max_order_usd_cap
+
+    def _eff_daily_halt_usd(self) -> float:
+        if self.envelope is not None:
+            return min(self.spec.daily_new_entry_halt_usd, self.envelope.daily_new_entry_halt_usd)
+        return self.spec.daily_new_entry_halt_usd
+
+    def warmup_sync(self) -> Dict[str, Any]:
+        all_syms = (self.spec.market_ref_symbol,) + self.spec.universe
+        self.instruments = self.public_client.fetch_instruments_info(all_syms)
+        if self.spec.market_ref_symbol not in self.instruments:
+            raise EnvelopeError(f"market reference symbol {self.spec.market_ref_symbol} missing on Bybit")
+
+        eligible_alts = 0
+        tickers = self.public_client.fetch_tickers(all_syms)
+        for s in self.spec.universe:
+            inst = self.instruments.get(s)
+            tk = tickers.get(s)
+            if inst is None or tk is None:
+                continue
+            mid = 0.5 * (tk[0] + tk[1])
+            min_usd = max(inst.min_order_qty * mid, inst.min_notional_usd)
+            if min_usd <= self.spec.clip_usd:
+                eligible_alts += 1
+        if eligible_alts < self.spec.min_ready_universe_symbols:
+            raise EnvelopeError(
+                f"eligible universe {eligible_alts} < min {self.spec.min_ready_universe_symbols}"
+            )
+
+        self.engine = DeepWickEngine(self.spec, self.state, self.instruments)
+        now_ms = _now_ms()
+        for sym, (bid1, ask1, last_px) in tickers.items():
+            self.engine.update_ticker(sym, bid1, ask1, last_px, now_ms)
+        for sym in all_syms:
+            bars = self.public_client.fetch_closed_1m_klines(sym, now_ms, limit=90)
+            for bar in bars:
+                self.engine.append_closed_bar(sym, bar)
+
+        cb_active, cb_reason, cb_metrics = self.engine.evaluate_systemic_cb(now_ms)
+        self._cb_active, self._cb_reason, self._cb_metrics = cb_active, cb_reason, cb_metrics
+
+        if self.mode == ExecutionMode.LIVE_SMALL:
+            assert self.private_client is not None
+            acct_id, eq, avail = self.private_client.verify_account_and_envelope(allow_nav_above_cap=False)
+            self.engine.check_day_rollover_and_equity_halts(
+                eq, avail, now_ms, daily_halt_usd_cap=self._eff_daily_halt_usd()
+            )
+            # On startup, clear any stray entry orders left over from a prior crash.
+            cancelled = self.private_client.cancel_all_open_orders(entry_only=True)
+            self.state.armed_entries.clear()
+            append_jsonl(
+                self.ledger_path,
+                {
+                    "event": "startup_warmup_ok",
+                    "timestamp_utc": utc_iso_str(now_ms),
+                    "account_id": acct_id,
+                    "equity_usd": round(eq, 4),
+                    "cancelled_stale_entries": cancelled,
+                    "eligible_alts": eligible_alts,
+                    "cb_active": cb_active,
+                    "cb_reason": cb_reason,
+                },
+            )
+        else:
+            if self.state.equity_usd <= 0.0:
+                self.engine.check_day_rollover_and_equity_halts(
+                    100.0, 100.0, now_ms, daily_halt_usd_cap=self._eff_daily_halt_usd()
+                )
+        return _persist_all(
+            self.state_dir, self.engine, self.spec, now_ms, cb_active, cb_reason, cb_metrics
+        )
+
+    def _resolve_exit_meta(self, sym: str) -> Tuple[Optional[InstrumentMeta], float, float]:
+        """Resolve live instrument & BBO for exits, falling back to public REST if WS/cache lacks it."""
+        inst = self.instruments.get(sym)
+        if inst is None:
+            fetched_insts = self.public_client.fetch_instruments_info([sym])
+            inst = fetched_insts.get(sym)
+            if inst is not None:
+                self.instruments[sym] = inst
+        tq = self.engine.tickers.get(sym) if self.engine is not None else None
+        if tq is not None and tq.is_valid():
+            return inst, tq.bid1, tq.ask1
+        fetched_tks = self.public_client.fetch_tickers([sym])
+        tk = fetched_tks.get(sym)
+        if tk is not None:
+            return inst, tk[0], tk[1]
+        return inst, 0.0, 0.0
+
+    def _reconcile_live_sync(self, now_ms: int) -> None:
+        assert self.engine is not None and self.private_client is not None
+        eq, avail = self.private_client.fetch_wallet_equity()
+        day_halted, emerg_paused = self.engine.check_day_rollover_and_equity_halts(
+            eq, avail, now_ms, daily_halt_usd_cap=self._eff_daily_halt_usd()
+        )
+        cb_active, cb_reason, cb_metrics = self.engine.evaluate_systemic_cb(now_ms)
+        self._cb_active, self._cb_reason, self._cb_metrics = cb_active, cb_reason, cb_metrics
+
+        ex_positions = self.private_client.fetch_open_positions()
+        ex_orders = self.private_client.fetch_open_orders()
+
+        # 1. Emergency account kill-switch: cancel ALL orders and flatten ALL positions!
+        if emerg_paused:
+            cancelled = self.private_client.cancel_all_open_orders(entry_only=False)
+            self.state.armed_entries.clear()
+            for sym, (signed_qty, _avg_px, _mark_px) in ex_positions.items():
+                inst, bid1, ask1 = self._resolve_exit_meta(sym)
+                if inst is None or bid1 <= 0.0 or ask1 <= 0.0:
+                    continue
+                side = "Sell" if signed_qty > 0 else "Buy"
+                oid, st_str, ex_q, ex_px = self.private_client.place_ioc_reduce_only(
+                    symbol=sym,
+                    side=side,
+                    qty=abs(signed_qty),
+                    bid1=bid1,
+                    ask1=ask1,
+                    inst=inst,
+                    order_link_id=f"{EXIT_LINK_PREFIX}emg-{sym}-{now_ms % 100000}",
+                    nav_usd=eq,
+                )
+                append_jsonl(
+                    self.ledger_path,
+                    {
+                        "event": "emergency_flatten_order",
+                        "timestamp_utc": utc_iso_str(now_ms),
+                        "symbol": sym,
+                        "side": side,
+                        "order_id": oid,
+                        "status": st_str,
+                        "exec_qty": ex_q,
+                        "avg_price": ex_px,
+                        "reason": self.state.emergency_pause_reason,
+                        "cancelled_open_orders": cancelled,
+                    },
+                )
+            self.state.last_reconcile_ms = now_ms
+            _persist_all(self.state_dir, self.engine, self.spec, now_ms, cb_active, cb_reason, cb_metrics)
+            return
+
+        # 2. If daily -$5 halt, systemic CB, or stale WS: cancel ALL resting entry orders.
+        ws_stale = self.state.ws_last_msg_ms <= 0 or (now_ms - self.state.ws_last_msg_ms) > self.spec.ws_stale_ms
+        if day_halted or cb_active or ws_stale:
+            if self.state.armed_entries or any(
+                (not bool(o.get("reduceOnly"))) or str(o.get("orderLinkId") or "").startswith(ENTRY_LINK_PREFIX)
+                for o in ex_orders
+            ):
+                cancelled = self.private_client.cancel_all_open_orders(entry_only=True)
+                self.state.armed_entries.clear()
+                append_jsonl(
+                    self.ledger_path,
+                    {
+                        "event": "entries_cancelled_guard",
+                        "timestamp_utc": utc_iso_str(now_ms),
+                        "cancelled_count": cancelled,
+                        "day_halted": day_halted,
+                        "cb_active": cb_active,
+                        "cb_reason": cb_reason,
+                        "ws_stale": ws_stale,
+                    },
+                )
+                ex_orders = self.private_client.fetch_open_orders()
+
+        ex_order_by_id = {str(o.get("orderId") or ""): o for o in ex_orders}
+
+        # 3. Reconcile tracked armed entry orders (cancel expired or filled-remainder entries).
+        for sym in list(self.state.armed_entries.keys()):
+            armed = self.state.armed_entries[sym]
+            in_ex_pos = sym in ex_positions and abs(ex_positions[sym][0]) > 0.0
+            expired = now_ms >= armed.expires_at_ms
+            still_open = armed.order_id in ex_order_by_id
+            if in_ex_pos or expired or not still_open:
+                if still_open:
+                    self.private_client.cancel_order(sym, armed.order_id)
+                    ex_order_by_id.pop(armed.order_id, None)
+                self.state.armed_entries.pop(sym, None)
+                if expired and not in_ex_pos:
+                    append_jsonl(
+                        self.ledger_path,
+                        {
+                            "event": "entry_quote_expired",
+                            "timestamp_utc": utc_iso_str(now_ms),
+                            "symbol": sym,
+                            "order_id": armed.order_id,
+                            "limit_price": armed.limit_price,
+                        },
+                    )
+
+        # Cancel any orphaned dw-ent- order not tracked in state.armed_entries.
+        tracked_entry_ids = {o.order_id for o in self.state.armed_entries.values()}
+        for oid, o in list(ex_order_by_id.items()):
+            link_id = str(o.get("orderLinkId") or "")
+            if link_id.startswith(ENTRY_LINK_PREFIX) and oid not in tracked_entry_ids:
+                self.private_client.cancel_order(str(o["symbol"]), oid)
+                ex_order_by_id.pop(oid, None)
+
+        # Map resting reduce-only Sell orders by symbol.
+        ex_tp_by_sym: Dict[str, List[dict]] = {}
+        for o in ex_order_by_id.values():
+            if bool(o.get("reduceOnly")) and str(o.get("side") or "") == "Sell":
+                ex_tp_by_sym.setdefault(str(o["symbol"]), []).append(o)
+
+        # 4. Detect closed positions first.
+        for sym in list(self.state.open_positions.keys()):
+            if sym not in ex_positions or abs(ex_positions[sym][0]) <= 0.0:
+                pos = self.state.open_positions.pop(sym)
+                # Cancel any leftover reduce-only orders on this symbol.
+                for leftover in ex_tp_by_sym.get(sym, []):
+                    self.private_client.cancel_order(sym, str(leftover["orderId"]))
+                close_reason = pos.pending_exit_reason or "external_or_tp"
+                exit_px = pos.tp_price
+                is_taker_exit = pos.pending_exit_reason in ("catastrophic_sl", "ttl_60m")
+                if pos.last_exit_order_id and is_taker_exit:
+                    _st_str, exec_q, avg_px = self.private_client.fetch_order_status(sym, pos.last_exit_order_id)
+                    if exec_q > 0.0 and avg_px > 0.0:
+                        exit_px = avg_px
+                    else:
+                        tq = self.engine.tickers.get(sym)
+                        if tq is not None and tq.last_px > 0:
+                            exit_px = tq.last_px
+                    if pos.pending_exit_reason == "catastrophic_sl":
+                        self.state.sl_hits += 1
+                    elif pos.pending_exit_reason == "ttl_60m":
+                        self.state.ttl_hits += 1
+                elif pos.tp_order_id:
+                    _st_str, exec_q, avg_px = self.private_client.fetch_order_status(sym, pos.tp_order_id)
+                    if exec_q > 0.0 and avg_px > 0.0:
+                        close_reason = "tp_passive_filled"
+                        exit_px = avg_px
+                        self.state.tp_hits += 1
+                    else:
+                        tq = self.engine.tickers.get(sym)
+                        if tq is not None and tq.last_px > 0:
+                            exit_px = tq.last_px
+                est_gross = pos.qty * (exit_px - pos.entry_price)
+                exit_fee_rate = 0.00055 if is_taker_exit else 0.0002
+                est_fee = pos.qty * pos.entry_price * 0.0002 + pos.qty * exit_px * exit_fee_rate
+                est_net = est_gross - est_fee
+                self.state.total_trades += 1
+                if est_net > 0.0:
+                    self.state.win_trades += 1
+                self.state.cumulative_volume_usd += pos.qty * (pos.entry_price + exit_px)
+                self.state.cumulative_realized_pnl_usd += est_net
+                self.state.symbol_cooldown_until_ms[sym] = now_ms + self.spec.symbol_cooldown_seconds * 1000
+                append_jsonl(
+                    self.ledger_path,
+                    {
+                        "event": "position_closed",
+                        "timestamp_utc": utc_iso_str(now_ms),
+                        "symbol": sym,
+                        "reason": close_reason,
+                        "qty": pos.qty,
+                        "entry_price": pos.entry_price,
+                        "exit_price": exit_px,
+                        "est_net_usd": round(est_net, 4),
+                        "hold_sec": max(0, (now_ms - pos.opened_at_ms) // 1000),
+                    },
+                )
+
+        # 5. Reconcile open positions on exchange (protect every long, flatten unexpected shorts).
+        for sym, (signed_qty, avg_entry, mark_px) in ex_positions.items():
+            inst, bid1, ask1 = self._resolve_exit_meta(sym)
+            if inst is None:
+                continue
+            if signed_qty < 0.0:
+                # Deep Wick is strictly Long-Only; flatten unexpected short immediately.
+                if bid1 > 0.0 and ask1 > 0.0:
+                    self.private_client.place_ioc_reduce_only(
+                        symbol=sym,
+                        side="Buy",
+                        qty=abs(signed_qty),
+                        bid1=bid1,
+                        ask1=ask1,
+                        inst=inst,
+                        order_link_id=f"{EXIT_LINK_PREFIX}short-{sym}-{now_ms % 100000}",
+                        nav_usd=eq,
+                    )
+                continue
+
+            entry_px = avg_entry if avg_entry > 0.0 else mark_px
+            pos = self.state.open_positions.get(sym)
+            if pos is None:
+                pos = self.engine.build_open_position(sym, signed_qty, entry_px, now_ms)
+                self.state.open_positions[sym] = pos
+                append_jsonl(
+                    self.ledger_path,
+                    {
+                        "event": "position_opened",
+                        "timestamp_utc": utc_iso_str(now_ms),
+                        "symbol": sym,
+                        "qty": pos.qty,
+                        "entry_price": pos.entry_price,
+                        "tp_price": pos.tp_price,
+                        "sl_price": round(pos.sl_price, 6),
+                        "deadline_utc": utc_iso_str(pos.deadline_ms),
+                    },
+                )
+            elif abs(signed_qty - pos.qty) > inst.qty_step * 0.5:
+                pos.qty = signed_qty
+                pos.entry_price = entry_px
+                pos.tp_price = quantize_up(entry_px * (1.0 + self.spec.tp_bps * 1e-4), inst.tick_size)
+                pos.sl_price = entry_px * (1.0 - self.spec.catastrophic_sl_bps * 1e-4)
+                # Cancel stale TP order so we replace it with updated full qty below.
+                for tp_o in ex_tp_by_sym.get(sym, []):
+                    self.private_client.cancel_order(sym, str(tp_o["orderId"]))
+                ex_tp_by_sym[sym] = []
+                pos.tp_order_id = None
+
+            # Check immediate SL or 60m TTL exit (or latched pending exit retry)!
+            exit_reason = pos.pending_exit_reason or self.engine.evaluate_position_exit(pos, now_ms)
+            if exit_reason is not None:
+                pos.pending_exit_reason = exit_reason
+                for tp_o in ex_tp_by_sym.get(sym, []):
+                    self.private_client.cancel_order(sym, str(tp_o["orderId"]))
+                pos.tp_order_id = None
+                if bid1 > 0.0 and ask1 > 0.0:
+                    oid, st_str, ex_q, ex_px = self.private_client.place_ioc_reduce_only(
+                        symbol=sym,
+                        side="Sell",
+                        qty=pos.qty,
+                        bid1=bid1,
+                        ask1=ask1,
+                        inst=inst,
+                        order_link_id=f"{EXIT_LINK_PREFIX}{exit_reason[:3]}-{sym}-{now_ms % 100000}",
+                        nav_usd=eq,
+                    )
+                    pos.last_exit_order_id = oid
+                    append_jsonl(
+                        self.ledger_path,
+                        {
+                            "event": "position_exit_submitted",
+                            "timestamp_utc": utc_iso_str(now_ms),
+                            "symbol": sym,
+                            "reason": exit_reason,
+                            "order_id": oid,
+                            "status": st_str,
+                            "exec_qty": ex_q,
+                            "avg_price": ex_px,
+                        },
+                    )
+                continue
+
+            # Ensure a resting PostOnly reduceOnly TP Sell order exists covering pos.qty.
+            active_tps = ex_tp_by_sym.get(sym, [])
+            has_matching_tp = any(
+                abs(float(o.get("leavesQty") or o.get("qty") or 0.0) - pos.qty) <= inst.qty_step * 0.5
+                for o in active_tps
+            )
+            if not has_matching_tp:
+                for stale_tp in active_tps:
+                    self.private_client.cancel_order(sym, str(stale_tp["orderId"]))
+                tq = self.engine.tickers.get(sym)
+                eff_tp_px = pos.tp_price
+                if tq is not None and tq.is_valid():
+                    # Ensure PostOnly Sell sits strictly at or above ask1 so it never gets rejected.
+                    eff_tp_px = max(pos.tp_price, quantize_up(tq.ask1, inst.tick_size))
+                oid, st_str = self.private_client.place_post_only_limit(
+                    symbol=sym,
+                    side="Sell",
+                    qty=pos.qty,
+                    price=eff_tp_px,
+                    reduce_only=True,
+                    order_link_id=f"{TP_LINK_PREFIX}{sym}-{now_ms % 1000000}",
+                    inst=inst,
+                    nav_usd=eq,
+                )
+                if st_str not in ("Cancelled", "Rejected"):
+                    pos.tp_order_id = oid
+                    pos.tp_order_price = eff_tp_px
+                    pos.tp_order_qty = pos.qty
+                append_jsonl(
+                    self.ledger_path,
+                    {
+                        "event": "tp_order_submitted",
+                        "timestamp_utc": utc_iso_str(now_ms),
+                        "symbol": sym,
+                        "order_id": oid,
+                        "status": st_str,
+                        "qty": pos.qty,
+                        "price": eff_tp_px,
+                    },
+                )
+
+        self.state.last_reconcile_ms = now_ms
+        _persist_all(self.state_dir, self.engine, self.spec, now_ms, cb_active, cb_reason, cb_metrics)
+
+    def _reconcile_shadow_sync(self, now_ms: int) -> None:
+        assert self.engine is not None
+        cb_active, cb_reason, cb_metrics = self.engine.evaluate_systemic_cb(now_ms)
+        self._cb_active, self._cb_reason, self._cb_metrics = cb_active, cb_reason, cb_metrics
+        if cb_active or self.state.day_new_entry_halted or self.state.emergency_paused:
+            self.state.armed_entries.clear()
+        for expired in self.engine.expired_armed_entries(now_ms):
+            self.state.armed_entries.pop(expired.symbol, None)
+        # Simulate passive fills & exits against live tickers in Shadow mode.
+        for sym in list(self.state.armed_entries.keys()):
+            armed = self.state.armed_entries[sym]
+            tq = self.engine.tickers.get(sym)
+            if tq is not None and tq.is_valid() and tq.last_px < armed.limit_price:
+                self.state.armed_entries.pop(sym, None)
+                pos = self.engine.build_open_position(sym, armed.qty, armed.limit_price, now_ms)
+                self.state.open_positions[sym] = pos
+                append_jsonl(
+                    self.ledger_path,
+                    {
+                        "event": "shadow_position_opened",
+                        "timestamp_utc": utc_iso_str(now_ms),
+                        "symbol": sym,
+                        "qty": pos.qty,
+                        "entry_price": pos.entry_price,
+                        "tp_price": pos.tp_price,
+                    },
+                )
+        for sym in list(self.state.open_positions.keys()):
+            pos = self.state.open_positions[sym]
+            tq = self.engine.tickers.get(sym)
+            if tq is None or not tq.is_valid():
+                continue
+            reason = self.engine.evaluate_position_exit(pos, now_ms)
+            closed_px: Optional[float] = None
+            fee_rate = 0.00075
+            if reason == "catastrophic_sl":
+                closed_px = min(tq.bid1, pos.sl_price)
+                self.state.sl_hits += 1
+            elif tq.last_px > pos.tp_price:
+                reason = "tp_passive"
+                closed_px = pos.tp_price
+                fee_rate = 0.0004
+                self.state.tp_hits += 1
+            elif reason == "ttl_60m":
+                closed_px = tq.bid1
+                self.state.ttl_hits += 1
+            if closed_px is not None and reason is not None:
+                self.state.open_positions.pop(sym, None)
+                gross = pos.qty * (closed_px - pos.entry_price)
+                fee = pos.qty * pos.entry_price * fee_rate
+                net = gross - fee
+                self.state.total_trades += 1
+                if net > 0.0:
+                    self.state.win_trades += 1
+                self.state.cumulative_volume_usd += pos.qty * (pos.entry_price + closed_px)
+                self.state.cumulative_realized_pnl_usd += net
+                self.state.symbol_cooldown_until_ms[sym] = now_ms + self.spec.symbol_cooldown_seconds * 1000
+                new_eq = max(1.0, self.state.equity_usd + net)
+                self.engine.check_day_rollover_and_equity_halts(
+                    new_eq, new_eq, now_ms, daily_halt_usd_cap=self._eff_daily_halt_usd()
+                )
+                append_jsonl(
+                    self.ledger_path,
+                    {
+                        "event": "shadow_position_closed",
+                        "timestamp_utc": utc_iso_str(now_ms),
+                        "symbol": sym,
+                        "reason": reason,
+                        "entry_price": pos.entry_price,
+                        "exit_price": closed_px,
+                        "net_usd": round(net, 4),
+                    },
+                )
+        self.state.last_reconcile_ms = now_ms
+        _persist_all(self.state_dir, self.engine, self.spec, now_ms, cb_active, cb_reason, cb_metrics)
+
+    async def _maybe_arm_entry(self, sym: str, now_ms: int) -> None:
+        assert self.engine is not None
+        if self._order_lock.locked():
+            return
+        async with self._order_lock:
+            intent = self.engine.evaluate_entry_candidate(
+                sym,
+                now_ms,
+                max_concurrent_cap=self._eff_max_concurrent(),
+                max_order_usd_cap=self._eff_max_order_usd(),
+                in_flight_symbols=frozenset(self._in_flight),
+            )
+            if intent is None:
+                return
+            self._in_flight.add(sym)
+            try:
+                link_id = f"{ENTRY_LINK_PREFIX}{sym}-{now_ms % 1000000}"
+                if self.mode == ExecutionMode.LIVE_SMALL:
+                    assert self.private_client is not None
+                    inst = self.instruments[sym]
+                    oid, st_str = await asyncio.to_thread(
+                        self.private_client.place_post_only_limit,
+                        symbol=sym,
+                        side="Buy",
+                        qty=intent.qty,
+                        price=intent.limit_price,
+                        reduce_only=False,
+                        order_link_id=link_id,
+                        inst=inst,
+                        nav_usd=self.state.equity_usd,
+                    )
+                    if st_str not in ("Cancelled", "Rejected"):
+                        self.state.armed_entries[sym] = ArmedEntryOrder(
+                            symbol=sym,
+                            order_id=oid,
+                            order_link_id=link_id,
+                            limit_price=intent.limit_price,
+                            qty=intent.qty,
+                            anchor_mid=intent.anchor_mid,
+                            armed_at_ms=now_ms,
+                            expires_at_ms=intent.expires_at_ms,
+                        )
+                    append_jsonl(
+                        self.ledger_path,
+                        {
+                            "event": "entry_quote_armed",
+                            "timestamp_utc": utc_iso_str(now_ms),
+                            "symbol": sym,
+                            "order_id": oid,
+                            "status": st_str,
+                            "limit_price": intent.limit_price,
+                            "qty": intent.qty,
+                            "notional_usd": intent.notional_usd,
+                            "anchor_mid": intent.anchor_mid,
+                            "trigger_drop_bps": intent.trigger_drop_bps,
+                        },
+                    )
+                else:
+                    self.state.armed_entries[sym] = ArmedEntryOrder(
+                        symbol=sym,
+                        order_id=f"shadow-{link_id}",
+                        order_link_id=link_id,
+                        limit_price=intent.limit_price,
+                        qty=intent.qty,
+                        anchor_mid=intent.anchor_mid,
+                        armed_at_ms=now_ms,
+                        expires_at_ms=intent.expires_at_ms,
+                    )
+                    append_jsonl(
+                        self.ledger_path,
+                        {
+                            "event": "shadow_entry_armed",
+                            "timestamp_utc": utc_iso_str(now_ms),
+                            "symbol": sym,
+                            "limit_price": intent.limit_price,
+                            "qty": intent.qty,
+                            "trigger_drop_bps": intent.trigger_drop_bps,
+                        },
+                    )
+            finally:
+                self._in_flight.discard(sym)
+
+    async def _handle_ws_message(self, raw_text: str) -> None:
+        assert self.engine is not None
+        try:
+            msg = json.loads(raw_text)
+        except json.JSONDecodeError:
+            return
+        topic = str(msg.get("topic") or "")
+        data = msg.get("data")
+        now_ms = _now_ms()
+        if not topic or data is None:
+            return
+
+        if topic.startswith("tickers."):
+            sym = topic.split(".", 1)[1]
+            if isinstance(data, Mapping):
+                bid1 = float(data.get("bid1Price") or 0.0)
+                ask1 = float(data.get("ask1Price") or 0.0)
+                last_px = float(data.get("lastPrice") or 0.0)
+                self.engine.update_ticker(sym, bid1, ask1, last_px, now_ms)
+                # Fast-path check for two-stage arming!
+                await self._maybe_arm_entry(sym, now_ms)
+        elif topic.startswith("kline.1."):
+            sym = topic.split(".", 2)[2]
+            rows = data if isinstance(data, list) else [data]
+            appended = False
+            for row in rows:
+                if isinstance(row, Mapping) and bool(row.get("confirm")):
+                    bar = Bar1m(
+                        ts_ms=int(row["start"]),
+                        open=float(row["open"]),
+                        high=float(row["high"]),
+                        low=float(row["low"]),
+                        close=float(row["close"]),
+                    )
+                    if self.engine.append_closed_bar(sym, bar):
+                        appended = True
+            if appended:
+                self.state.ws_last_msg_ms = now_ms
+                cb_active, cb_reason, cb_metrics = self.engine.evaluate_systemic_cb(now_ms)
+                self._cb_active, self._cb_reason, self._cb_metrics = cb_active, cb_reason, cb_metrics
+
+    async def _ws_loop(self) -> None:
+        assert self.engine is not None
+        topics: List[str] = []
+        for sym in self.engine.all_tracked:
+            topics.append(f"tickers.{sym}")
+            topics.append(f"kline.1.{sym}")
+
+        backoff = 1.0
+        while not self._stop_event.is_set():
+            ws = AsyncWebSocketClient(self.ws_url, allowed_hosts=ALLOWED_BYBIT_WS_HOSTS)
+            try:
+                await ws.connect()
+                # Subscribe in chunks of 10 topics (Bybit V5 linear public WS limit).
+                for idx in range(0, len(topics), 10):
+                    chunk = topics[idx : idx + 10]
+                    await ws.send_text(json.dumps({"op": "subscribe", "args": chunk}))
+                backoff = 1.0
+                last_ping = time.monotonic()
+                while not self._stop_event.is_set():
+                    if time.monotonic() - last_ping >= 18.0:
+                        await ws.send_text(json.dumps({"op": "ping"}))
+                        last_ping = time.monotonic()
+                    try:
+                        txt = await ws.recv_text(timeout=5.0)
+                    except asyncio.TimeoutError:
+                        continue
+                    await self._handle_ws_message(txt)
+            except (WebSocketError, OSError, asyncio.TimeoutError) as exc:
+                append_jsonl(
+                    self.ledger_path,
+                    {
+                        "event": "ws_disconnected",
+                        "timestamp_utc": utc_iso_str(_now_ms()),
+                        "error": str(exc)[:200],
+                    },
+                )
+            finally:
+                await ws.close()
+
+            if self._stop_event.is_set():
+                break
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=backoff)
+            except asyncio.TimeoutError:
+                pass
+            backoff = min(backoff * 2.0, 15.0)
+
+    async def _reconcile_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                async with self._order_lock:
+                    now_ms = _now_ms()
+                    if self.mode == ExecutionMode.LIVE_SMALL:
+                        await asyncio.to_thread(self._reconcile_live_sync, now_ms)
+                    else:
+                        self._reconcile_shadow_sync(now_ms)
+            except Exception as exc:
+                append_jsonl(
+                    self.ledger_path,
+                    {
+                        "event": "reconcile_error",
+                        "timestamp_utc": utc_iso_str(_now_ms()),
+                        "error": str(exc)[:300],
+                    },
+                )
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=self.reconcile_interval_sec)
+            except asyncio.TimeoutError:
+                pass
+
+    async def run(self, max_runtime_seconds: Optional[float] = None) -> Dict[str, Any]:
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(sig, self._stop_event.set)
+            except NotImplementedError:
+                pass
+
+        await asyncio.to_thread(self.warmup_sync)
+
+        ws_task = asyncio.create_task(self._ws_loop())
+        rec_task = asyncio.create_task(self._reconcile_loop())
+
+        if max_runtime_seconds is not None and max_runtime_seconds > 0:
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=max_runtime_seconds)
+            except asyncio.TimeoutError:
+                self._stop_event.set()
+        else:
+            await self._stop_event.wait()
+
+        ws_task.cancel()
+        rec_task.cancel()
+        await asyncio.gather(ws_task, rec_task, return_exceptions=True)
+
+        # Graceful shutdown: cancel resting entry orders while preserving protective reduceOnly TP orders.
+        now_ms = _now_ms()
+        if self.mode == ExecutionMode.LIVE_SMALL and self.private_client is not None:
+            cancelled = await asyncio.to_thread(self.private_client.cancel_all_open_orders, entry_only=True)
+            self.state.armed_entries.clear()
+            append_jsonl(
+                self.ledger_path,
+                {
+                    "event": "graceful_shutdown",
+                    "timestamp_utc": utc_iso_str(now_ms),
+                    "cancelled_entry_orders": cancelled,
+                },
+            )
+        assert self.engine is not None
+        return _persist_all(
+            self.state_dir,
+            self.engine,
+            self.spec,
+            now_ms,
+            self._cb_active,
+            self._cb_reason,
+            self._cb_metrics,
+        )
+
+
+def run_preflight(
+    *,
+    profile: StrategyProfile,
+    envelope_path: Path,
+    state_dir: Path,
+    allow_existing_positions: bool = False,
+) -> Dict[str, Any]:
+    spec = spec_for_profile(profile)
+    env = load_envelope(envelope_path)
+    state_path = state_dir / "state.json"
+    if state_path.exists():
+        st = RuntimeState.from_dict(json.loads(state_path.read_text(encoding="utf-8")))
+        if st.profile != profile.value:
+            raise EnvelopeError(f"state.json profile '{st.profile}' != expected '{profile.value}'")
+        if st.emergency_paused:
+            raise EnvelopeError(
+                f"state.json is emergency_paused ({st.emergency_pause_reason}); resolve before activating"
+            )
+
+    priv = BybitV5PrivateClient(
+        envelope=env,
+        profile=profile,
+        spec=spec,
+        confirm_live_small=False,
+    )
+    acct_id, eq, avail = priv.verify_account_and_envelope(allow_nav_above_cap=False)
+    open_orders = priv.fetch_open_orders()
+    open_positions = priv.fetch_open_positions()
+    if open_orders:
+        raise EnvelopeError(f"preflight rejected: {len(open_orders)} open linear orders on account")
+    if open_positions and not allow_existing_positions:
+        raise EnvelopeError(f"preflight rejected: {len(open_positions)} open linear positions on account")
+
+    pub = BybitV5PublicClient()
+    all_syms = (spec.market_ref_symbol,) + spec.universe
+    insts = pub.fetch_instruments_info(all_syms)
+    tickers = pub.fetch_tickers(all_syms)
+    if spec.market_ref_symbol not in insts or spec.market_ref_symbol not in tickers:
+        raise EnvelopeError(f"preflight rejected: {spec.market_ref_symbol} unavailable on Bybit")
+    eligible = [
+        s
+        for s in spec.universe
+        if s in insts
+        and s in tickers
+        and max(insts[s].min_order_qty * 0.5 * (tickers[s][0] + tickers[s][1]), insts[s].min_notional_usd)
+        <= spec.clip_usd
+    ]
+    if len(eligible) < spec.min_ready_universe_symbols:
+        raise EnvelopeError(
+            f"preflight rejected: eligible universe {len(eligible)} < {spec.min_ready_universe_symbols}"
+        )
+
+    return {
+        "event": "deep_wick_live_small_preflight_ok",
+        "timestamp_utc": utc_iso_str(_now_ms()),
+        "profile": profile.value,
+        "spec_sha256": spec_sha256(profile),
+        "envelope_id": env.envelope_id,
+        "account_id": acct_id,
+        "one_way_mode_verified": True,
+        "live_equity_usd": round(eq, 4),
+        "available_balance_usd": round(avail, 4),
+        "max_nav_usd": env.max_nav_usd,
+        "max_order_usd": env.max_order_usd,
+        "max_concurrent": env.max_concurrent,
+        "daily_new_entry_halt_usd": env.daily_new_entry_halt_usd,
+        "eligible_universe_count": len(eligible),
+        "open_orders_count": len(open_orders),
+        "open_positions_count": len(open_positions),
+        "live_orders_submitted": 0,
+    }
+
+
+def run_flatten(
+    *,
+    profile: StrategyProfile,
+    envelope_path: Path,
+    state_dir: Path,
+    confirm_live_small: bool,
+    reason: str = "operator_requested_flatten",
+) -> Dict[str, Any]:
+    if not confirm_live_small:
+        raise EnvelopeError("flatten requires --confirm-live-small")
+    spec = spec_for_profile(profile)
+    env = load_envelope(envelope_path)
+    priv = BybitV5PrivateClient(
+        envelope=env,
+        profile=profile,
+        spec=spec,
+        confirm_live_small=True,
+    )
+    acct_id, eq, _avail = priv.verify_account_and_envelope(allow_nav_above_cap=True)
+    pub = BybitV5PublicClient()
+
+    lock_fp = _acquire_state_lock(state_dir)
+    try:
+        st = _load_or_init_state(state_dir, profile, ExecutionMode.LIVE_SMALL)
+        now_ms = _now_ms()
+        cancelled_total = priv.cancel_all_open_orders(entry_only=False)
+        st.armed_entries.clear()
+        submitted = 0
+        for _attempt in range(3):
+            ex_pos = priv.fetch_open_positions()
+            if not ex_pos:
+                break
+            syms = list(ex_pos.keys())
+            insts = pub.fetch_instruments_info(syms)
+            tickers = pub.fetch_tickers(syms)
+            for sym, (signed_qty, _avg_px, _mark_px) in ex_pos.items():
+                inst = insts.get(sym)
+                tk = tickers.get(sym)
+                if inst is None or tk is None:
+                    continue
+                side = "Sell" if signed_qty > 0 else "Buy"
+                oid, st_str, ex_q, ex_px = priv.place_ioc_reduce_only(
+                    symbol=sym,
+                    side=side,
+                    qty=abs(signed_qty),
+                    bid1=tk[0],
+                    ask1=tk[1],
+                    inst=inst,
+                    order_link_id=f"{EXIT_LINK_PREFIX}flt-{sym}-{_now_ms() % 100000}",
+                    nav_usd=eq,
+                )
+                submitted += 1
+                append_jsonl(
+                    state_dir / "ledger.jsonl",
+                    {
+                        "event": "operator_flatten_order",
+                        "timestamp_utc": utc_iso_str(_now_ms()),
+                        "symbol": sym,
+                        "side": side,
+                        "order_id": oid,
+                        "status": st_str,
+                        "exec_qty": ex_q,
+                        "avg_price": ex_px,
+                        "reason": reason,
+                    },
+                )
+            time.sleep(1.0)
+
+        rem_orders = priv.fetch_open_orders()
+        rem_pos = priv.fetch_open_positions()
+        eq_after, avail_after = priv.fetch_wallet_equity()
+        st.equity_usd = eq_after
+        st.available_balance_usd = avail_after
+        st.open_positions.clear()
+        st.emergency_paused = True
+        st.emergency_pause_reason = reason
+        st.day_new_entry_halted = True
+        st.day_halt_reason = reason
+        atomic_write_json(state_dir / "state.json", st.to_dict(), mode=0o600)
+
+        summary = {
+            "event": "deep_wick_live_small_flattened",
+            "timestamp_utc": utc_iso_str(_now_ms()),
+            "account_id": acct_id,
+            "profile": profile.value,
+            "cancelled_open_orders": cancelled_total,
+            "flatten_orders_submitted": submitted,
+            "remaining_open_orders": len(rem_orders),
+            "remaining_open_positions": len(rem_pos),
+            "equity_usd": round(eq_after, 4),
+            "available_balance_usd": round(avail_after, 4),
+            "emergency_paused": True,
+            "reason": reason,
+        }
+        atomic_write_json(state_dir / "status.json", summary, mode=0o644)
+        if rem_orders or rem_pos:
+            raise EnvelopeError(
+                f"flatten incomplete: {len(rem_orders)} open orders, {len(rem_pos)} open positions remaining"
+            )
+        return summary
+    finally:
+        lock_fp.close()
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Monday Deep Wick LiveSmall runtime CLI")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_spec = sub.add_parser("verify-spec")
+    p_spec.add_argument(
+        "--profile",
+        choices=[p.value for p in StrategyProfile],
+        default=StrategyProfile.DEEP_WICK_180_MICRO.value,
+    )
+
+    p_pre = sub.add_parser("preflight")
+    p_pre.add_argument("--profile", choices=[p.value for p in StrategyProfile], required=True)
+    p_pre.add_argument("--envelope", required=True)
+    p_pre.add_argument("--state-dir", required=True)
+    p_pre.add_argument("--allow-existing-positions", action="store_true")
+
+    p_run = sub.add_parser("run")
+    p_run.add_argument("--mode", choices=[m.value for m in ExecutionMode], default=ExecutionMode.SHADOW.value)
+    p_run.add_argument(
+        "--profile",
+        choices=[p.value for p in StrategyProfile],
+        default=StrategyProfile.DEEP_WICK_180_MICRO.value,
+    )
+    p_run.add_argument("--state-dir", required=True)
+    p_run.add_argument("--envelope", default=None)
+    p_run.add_argument("--confirm-live-small", action="store_true")
+    p_run.add_argument("--max-runtime-seconds", type=float, default=None)
+
+    p_flt = sub.add_parser("flatten")
+    p_flt.add_argument("--profile", choices=[p.value for p in StrategyProfile], required=True)
+    p_flt.add_argument("--envelope", required=True)
+    p_flt.add_argument("--state-dir", required=True)
+    p_flt.add_argument("--confirm-live-small", action="store_true")
+    p_flt.add_argument("--reason", default="operator_requested_flatten")
+
+    args = parser.parse_args(argv)
+    try:
+        if args.cmd == "verify-spec":
+            prof = StrategyProfile(args.profile)
+            out = {
+                "event": "spec_verified",
+                "profile": prof.value,
+                "spec_version": SPEC_VERSION,
+                "spec_sha256": spec_sha256(prof),
+                "spec": canonical_spec_dict(prof),
+            }
+            print(json.dumps(out, indent=2, sort_keys=True))
+            return 0
+
+        if args.cmd == "preflight":
+            out = run_preflight(
+                profile=StrategyProfile(args.profile),
+                envelope_path=Path(args.envelope),
+                state_dir=Path(args.state_dir),
+                allow_existing_positions=bool(args.allow_existing_positions),
+            )
+            print(json.dumps(out, indent=2, sort_keys=True))
+            return 0
+
+        if args.cmd == "flatten":
+            out = run_flatten(
+                profile=StrategyProfile(args.profile),
+                envelope_path=Path(args.envelope),
+                state_dir=Path(args.state_dir),
+                confirm_live_small=bool(args.confirm_live_small),
+                reason=str(args.reason),
+            )
+            print(json.dumps(out, indent=2, sort_keys=True))
+            return 0
+
+        prof = StrategyProfile(args.profile)
+        mode = ExecutionMode(args.mode)
+        state_dir = Path(args.state_dir)
+        lock_fp = _acquire_state_lock(state_dir)
+        try:
+            priv: Optional[BybitV5PrivateClient] = None
+            env: Optional[LiveSmallEnvelope] = None
+            if mode == ExecutionMode.LIVE_SMALL:
+                if not args.confirm_live_small:
+                    raise EnvelopeError("run --mode live_small requires --confirm-live-small")
+                if not args.envelope:
+                    raise EnvelopeError("run --mode live_small requires --envelope")
+                env = load_envelope(Path(args.envelope))
+                priv = BybitV5PrivateClient(
+                    envelope=env,
+                    profile=prof,
+                    spec=spec_for_profile(prof),
+                    confirm_live_small=True,
+                )
+            runner = DeepWickRunner(
+                profile=prof,
+                mode=mode,
+                state_dir=state_dir,
+                public_client=BybitV5PublicClient(),
+                private_client=priv,
+                envelope=env,
+            )
+            final_status = asyncio.run(runner.run(max_runtime_seconds=args.max_runtime_seconds))
+            print(json.dumps(final_status, indent=2, sort_keys=True))
+            return 0
+        finally:
+            lock_fp.close()
+    except (EnvelopeError, RuntimeError) as exc:
+        print(json.dumps({"event": "rejected_fail_closed", "error": str(exc)}, indent=2), file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

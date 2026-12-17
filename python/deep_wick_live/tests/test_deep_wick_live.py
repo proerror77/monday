@@ -1,0 +1,685 @@
+"""Comprehensive unit tests for Deep Wick LiveSmall runtime, envelope, strategy, WS, and reconciliation."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import datetime
+import hashlib
+import json
+import os
+import struct
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+from python.deep_wick_live.bybit_v5 import (
+    ENTRY_LINK_PREFIX,
+    TP_LINK_PREFIX,
+    BybitV5PrivateClient,
+    BybitV5PublicClient,
+)
+from python.deep_wick_live.envelope import (
+    EnvelopeError,
+    LiveSmallEnvelope,
+    load_envelope,
+    main as envelope_cli_main,
+    save_envelope,
+    sign_envelope,
+    verify_envelope,
+)
+from python.deep_wick_live.runner import DeepWickRunner
+from python.deep_wick_live.spec import (
+    CANONICAL_UNIVERSE_36,
+    MARKET_REF_SYMBOL,
+    ExecutionMode,
+    StrategyProfile,
+    spec_for_profile,
+    spec_sha256,
+)
+from python.deep_wick_live.strategy import (
+    ArmedEntryOrder,
+    Bar1m,
+    DeepWickEngine,
+    InstrumentMeta,
+    RuntimeState,
+    format_quantized,
+    quantize_down,
+    quantize_up,
+)
+from python.deep_wick_live.ws_client import AsyncWebSocketClient, WebSocketError
+
+TEST_HMAC = "unit-test-hmac-secret-deep-wick-2026"
+
+
+def _make_instruments(syms) -> Dict[str, InstrumentMeta]:
+    return {
+        s: InstrumentMeta(
+            symbol=s,
+            tick_size=0.001,
+            qty_step=0.1,
+            min_order_qty=0.1,
+            min_notional_usd=5.0,
+        )
+        for s in syms
+    }
+
+
+def _seed_warmed_engine(
+    profile: StrategyProfile = StrategyProfile.DEEP_WICK_180_MICRO,
+    now_ms: int = 1_765_900_000_000,
+) -> DeepWickEngine:
+    spec = spec_for_profile(profile)
+    all_syms = (spec.market_ref_symbol,) + spec.universe
+    st = RuntimeState(
+        profile=profile.value,
+        mode=ExecutionMode.LIVE_SMALL.value,
+        day_utc="2026-12-17",
+        day_start_equity_usd=96.5,
+        equity_usd=96.5,
+        available_balance_usd=96.5,
+        peak_equity_usd=96.5,
+        ws_last_msg_ms=now_ms,
+    )
+    eng = DeepWickEngine(spec, st, _make_instruments(all_syms))
+    base_min = ((now_ms // 60_000) - 70) * 60_000
+    for s in all_syms:
+        px = 100.0 if s == MARKET_REF_SYMBOL else 10.0
+        for k in range(70):
+            ts = base_min + k * 60_000
+            eng.append_closed_bar(s, Bar1m(ts_ms=ts, open=px, high=px * 1.001, low=px * 0.999, close=px))
+        eng.update_ticker(s, bid1=px * 0.9995, ask1=px * 1.0005, last_px=px, now_ms=now_ms)
+    return eng
+
+
+class _FakePublicClient(BybitV5PublicClient):
+    def __init__(self, insts: Dict[str, InstrumentMeta], tickers: Dict[str, Tuple[float, float, float]]):
+        self._insts = dict(insts)
+        self._tickers = dict(tickers)
+
+    def fetch_instruments_info(self, symbols):
+        return {s: self._insts[s] for s in symbols if s in self._insts}
+
+    def fetch_tickers(self, symbols):
+        return {s: self._tickers[s] for s in symbols if s in self._tickers}
+
+    def fetch_closed_1m_klines(self, symbol: str, now_ms: int, limit: int = 95):
+        base_min = ((now_ms // 60_000) - 70) * 60_000
+        px = 100.0 if symbol == MARKET_REF_SYMBOL else 10.0
+        return [
+            Bar1m(ts_ms=base_min + k * 60_000, open=px, high=px * 1.001, low=px * 0.999, close=px)
+            for k in range(70)
+        ]
+
+
+class _FakePrivateClient:
+    def __init__(self, equity: float = 96.5):
+        self.equity = equity
+        self.avail = equity
+        self.positions: Dict[str, Tuple[float, float, float]] = {}
+        self.open_orders: List[dict] = []
+        self.order_statuses: Dict[str, Tuple[str, float, float]] = {}
+        self.placed_post_only: List[dict] = []
+        self.placed_ioc: List[dict] = []
+        self.cancelled_ids: List[str] = []
+        self.cancel_all_calls: List[bool] = []
+        self._seq = 0
+
+    def verify_account_and_envelope(self, *, allow_nav_above_cap: bool = False):
+        return "226708813", self.equity, self.avail
+
+    def fetch_wallet_equity(self):
+        return self.equity, self.avail
+
+    def fetch_open_positions(self):
+        return dict(self.positions)
+
+    def fetch_open_orders(self, symbol: Optional[str] = None):
+        if symbol:
+            return [o for o in self.open_orders if o["symbol"] == symbol]
+        return list(self.open_orders)
+
+    def fetch_order_status(self, symbol: str, order_id: str):
+        return self.order_statuses.get(order_id, ("New", 0.0, 0.0))
+
+    def cancel_order(self, symbol: str, order_id: str) -> bool:
+        self.cancelled_ids.append(order_id)
+        before = len(self.open_orders)
+        self.open_orders = [o for o in self.open_orders if o["orderId"] != order_id]
+        return len(self.open_orders) < before
+
+    def cancel_all_open_orders(self, *, entry_only: bool = False) -> int:
+        self.cancel_all_calls.append(entry_only)
+        if not entry_only:
+            n = len(self.open_orders)
+            self.open_orders = []
+            return n
+        kept = []
+        n = 0
+        for o in self.open_orders:
+            if (not bool(o.get("reduceOnly"))) or str(o.get("orderLinkId", "")).startswith(ENTRY_LINK_PREFIX):
+                n += 1
+            else:
+                kept.append(o)
+        self.open_orders = kept
+        return n
+
+    def place_post_only_limit(
+        self, *, symbol, side, qty, price, reduce_only, order_link_id, inst, nav_usd
+    ):
+        self._seq += 1
+        oid = f"po-{self._seq}"
+        rec = {
+            "orderId": oid,
+            "symbol": symbol,
+            "side": side,
+            "qty": str(qty),
+            "leavesQty": str(qty),
+            "price": str(price),
+            "reduceOnly": bool(reduce_only),
+            "orderLinkId": order_link_id,
+            "orderStatus": "New",
+        }
+        self.placed_post_only.append(rec)
+        self.open_orders.append(rec)
+        self.order_statuses[oid] = ("New", 0.0, 0.0)
+        return oid, "New"
+
+    def place_ioc_reduce_only(
+        self, *, symbol, side, qty, bid1, ask1, inst, order_link_id, nav_usd
+    ):
+        self._seq += 1
+        oid = f"ioc-{self._seq}"
+        fill_px = bid1 if side == "Sell" else ask1
+        rec = {
+            "orderId": oid,
+            "symbol": symbol,
+            "side": side,
+            "qty": qty,
+            "fill_px": fill_px,
+            "orderLinkId": order_link_id,
+        }
+        self.placed_ioc.append(rec)
+        self.order_statuses[oid] = ("Filled", qty, fill_px)
+        return oid, "Filled", qty, fill_px
+
+
+class TestDeepWickSpecAndEnvelope(unittest.TestCase):
+    def test_spec_universe_and_sha_deterministic(self):
+        self.assertEqual(len(CANONICAL_UNIVERSE_36), 36)
+        self.assertNotIn(MARKET_REF_SYMBOL, CANONICAL_UNIVERSE_36)
+        self.assertEqual(len(set(CANONICAL_UNIVERSE_36)), 36)
+        s1 = spec_sha256(StrategyProfile.DEEP_WICK_180_MICRO)
+        s2 = spec_sha256(StrategyProfile.DEEP_WICK_200_MICRO)
+        self.assertEqual(len(s1), 64)
+        self.assertNotEqual(s1, s2)
+        self.assertEqual(s1, spec_sha256(StrategyProfile.DEEP_WICK_180_MICRO))
+
+    def test_envelope_sign_verify_and_fail_closed(self):
+        now = datetime.datetime(2026, 12, 17, 12, 0, 0, tzinfo=datetime.timezone.utc)
+        env = sign_envelope(
+            account_id="226708813",
+            profile=StrategyProfile.DEEP_WICK_180_MICRO,
+            max_nav_usd=200.0,
+            max_order_usd=55.0,
+            max_concurrent=3,
+            daily_new_entry_halt_usd=5.0,
+            max_slippage_bps=35.0,
+            valid_days=30,
+            hmac_secret=TEST_HMAC,
+            now_utc=now,
+        )
+        verify_envelope(
+            env,
+            expected_profile=StrategyProfile.DEEP_WICK_180_MICRO,
+            hmac_secret=TEST_HMAC,
+            now_utc=now,
+            authenticated_account_id="226708813",
+            nav_usd=96.5,
+        )
+        # Wrong HMAC key
+        with self.assertRaises(EnvelopeError):
+            verify_envelope(
+                env,
+                expected_profile=StrategyProfile.DEEP_WICK_180_MICRO,
+                hmac_secret="wrong-secret",
+                now_utc=now,
+            )
+        # Wrong account_id
+        with self.assertRaises(EnvelopeError):
+            verify_envelope(
+                env,
+                expected_profile=StrategyProfile.DEEP_WICK_180_MICRO,
+                hmac_secret=TEST_HMAC,
+                now_utc=now,
+                authenticated_account_id="999999",
+            )
+        # Expired
+        with self.assertRaises(EnvelopeError):
+            verify_envelope(
+                env,
+                expected_profile=StrategyProfile.DEEP_WICK_180_MICRO,
+                hmac_secret=TEST_HMAC,
+                now_utc=now + datetime.timedelta(days=31),
+            )
+        # Wrong profile
+        with self.assertRaises(EnvelopeError):
+            verify_envelope(
+                env,
+                expected_profile=StrategyProfile.DEEP_WICK_200_MICRO,
+                hmac_secret=TEST_HMAC,
+                now_utc=now,
+            )
+        # Over NAV cap blocked for entries, allowed for reduce-only
+        with self.assertRaises(EnvelopeError):
+            verify_envelope(
+                env,
+                expected_profile=StrategyProfile.DEEP_WICK_180_MICRO,
+                hmac_secret=TEST_HMAC,
+                now_utc=now,
+                nav_usd=250.0,
+            )
+        verify_envelope(
+            env,
+            expected_profile=StrategyProfile.DEEP_WICK_180_MICRO,
+            hmac_secret=TEST_HMAC,
+            now_utc=now,
+            nav_usd=250.0,
+            allow_nav_above_cap_for_reduce_only=True,
+        )
+        # CLI sign + verify roundtrip
+        with tempfile.TemporaryDirectory() as td:
+            out_p = Path(td) / "env.json"
+            old = os.environ.get("MONDAY_ENVELOPE_HMAC_KEY")
+            os.environ["MONDAY_ENVELOPE_HMAC_KEY"] = TEST_HMAC
+            try:
+                rc1 = envelope_cli_main(
+                    [
+                        "sign",
+                        "--account-id",
+                        "226708813",
+                        "--profile",
+                        "deep_wick_180_micro",
+                        "--max-nav-usd",
+                        "200",
+                        "--output",
+                        str(out_p),
+                    ]
+                )
+                self.assertEqual(rc1, 0)
+                loaded = load_envelope(out_p)
+                self.assertEqual(loaded.account_id, "226708813")
+                rc2 = envelope_cli_main(
+                    ["verify", "--envelope", str(out_p), "--expected-profile", "deep_wick_180_micro"]
+                )
+                self.assertEqual(rc2, 0)
+            finally:
+                if old is None:
+                    os.environ.pop("MONDAY_ENVELOPE_HMAC_KEY", None)
+                else:
+                    os.environ["MONDAY_ENVELOPE_HMAC_KEY"] = old
+
+
+class TestDeepWickStrategyAndGuards(unittest.TestCase):
+    def test_decimal_quantization(self):
+        self.assertAlmostEqual(quantize_down(0.12599, 0.001), 0.125)
+        self.assertAlmostEqual(quantize_up(0.12501, 0.001), 0.126)
+        self.assertEqual(format_quantized(45.0 / 0.125, 1.0), "360")
+        self.assertEqual(format_quantized(0.0037559, 0.000001), "0.003755")
+
+    def test_two_stage_arming_and_concurrency_cap(self):
+        now_ms = 1_765_900_000_000
+        eng = _seed_warmed_engine(now_ms=now_ms)
+        cb_active, reason, _ = eng.evaluate_systemic_cb(now_ms)
+        self.assertFalse(cb_active, f"unexpected CB active: {reason}")
+
+        # Dip of only -80bp (< -105bp stage-1 trigger) -> NO order armed!
+        eng.update_ticker("SOLUSDT", bid1=9.919, ask1=9.921, last_px=9.920, now_ms=now_ms)
+        self.assertIsNone(eng.evaluate_entry_candidate("SOLUSDT", now_ms))
+
+        # Dip of -120bp (>= -105bp trigger) -> arms PostOnly Buy strictly at -180bp (9.820)
+        eng.update_ticker("SOLUSDT", bid1=9.879, ask1=9.881, last_px=9.880, now_ms=now_ms)
+        intent = eng.evaluate_entry_candidate("SOLUSDT", now_ms)
+        self.assertIsNotNone(intent)
+        assert intent is not None
+        self.assertAlmostEqual(intent.limit_price, 9.820, places=6)
+        self.assertLess(intent.limit_price, 9.881)
+        self.assertLessEqual(intent.notional_usd, 45.01)
+        self.assertGreaterEqual(intent.notional_usd, 40.0)
+
+        # BTCUSDT is NEVER traded even on huge dip
+        eng.update_ticker(MARKET_REF_SYMBOL, bid1=95.0, ask1=95.1, last_px=95.0, now_ms=now_ms)
+        self.assertIsNone(eng.evaluate_entry_candidate(MARKET_REF_SYMBOL, now_ms))
+
+        # Combined max_concurrent=3 across open_positions + armed_entries + in_flight
+        eng.state.open_positions["ADAUSDT"] = eng.build_open_position("ADAUSDT", 4.5, 9.82, now_ms)
+        eng.state.armed_entries["XRPUSDT"] = ArmedEntryOrder(
+            symbol="XRPUSDT",
+            order_id="o1",
+            order_link_id="dw-ent-1",
+            limit_price=9.82,
+            qty=4.5,
+            anchor_mid=10.0,
+            armed_at_ms=now_ms,
+            expires_at_ms=now_ms + 60_000,
+        )
+        # With 1 open + 1 armed + 1 in_flight = 3 -> SOLUSDT must be blocked!
+        self.assertIsNone(
+            eng.evaluate_entry_candidate(
+                "SOLUSDT", now_ms, in_flight_symbols=frozenset({"DOGEUSDT"})
+            )
+        )
+        # Without in_flight (only 2 occupied) -> allowed!
+        self.assertIsNotNone(eng.evaluate_entry_candidate("SOLUSDT", now_ms))
+
+        # Stale WS blocks entry fail-closed
+        self.assertIsNone(eng.evaluate_entry_candidate("SOLUSDT", now_ms + 20_000))
+
+    def test_systemic_cb_trips_on_btc_crash_and_breadth_and_wicks(self):
+        now_ms = 1_765_900_000_000
+        eng = _seed_warmed_engine(now_ms=now_ms)
+        next_ts = eng.bars[MARKET_REF_SYMBOL][-1].ts_ms + 60_000
+        # Crash BTC by -180bp in 1 bar -> trips btc_r15m <= -150bp
+        eng.append_closed_bar(
+            MARKET_REF_SYMBOL, Bar1m(ts_ms=next_ts, open=100.0, high=100.0, low=98.1, close=98.2)
+        )
+        cb_active, reason, metrics = eng.evaluate_systemic_cb(now_ms + 60_000)
+        self.assertTrue(cb_active)
+        self.assertIn("btc_r15m", reason or "")
+        self.assertLessEqual(metrics["btc_r15m_bps"], -150.0)
+        # Must block new entry while CB active
+        eng.update_ticker("SOLUSDT", bid1=9.85, ask1=9.86, last_px=9.85, now_ms=now_ms + 60_000)
+        self.assertIsNone(eng.evaluate_entry_candidate("SOLUSDT", now_ms + 60_000))
+
+        # Test wick-count CB on a fresh engine (8 symbols drop >= 120bp in 1m)
+        eng2 = _seed_warmed_engine(now_ms=now_ms)
+        t2 = eng2.bars["SOLUSDT"][-1].ts_ms + 60_000
+        for sym in CANONICAL_UNIVERSE_36[:9]:
+            eng2.append_closed_bar(sym, Bar1m(ts_ms=t2, open=10.0, high=10.0, low=9.85, close=9.99))
+        cb2, reason2, _ = eng2.evaluate_systemic_cb(now_ms + 60_000)
+        self.assertTrue(cb2)
+        self.assertIn("wicks_15m", reason2 or "")
+
+    def test_daily_5usd_halt_and_emergency_kill_switch_and_rollover(self):
+        now_ms = 1_765_900_000_000  # 2025-12-16
+        eng = _seed_warmed_engine(now_ms=now_ms)
+        eng.state.day_utc = "2025-12-16"
+        eng.state.day_start_equity_usd = 96.5
+        eng.state.peak_equity_usd = 96.5
+
+        # Drop by -$4.90 -> still active
+        h, e = eng.check_day_rollover_and_equity_halts(91.6, 91.6, now_ms)
+        self.assertFalse(h)
+        self.assertFalse(e)
+
+        # Drop by -$5.05 -> halts new entries, does NOT trip emergency flatten!
+        h, e = eng.check_day_rollover_and_equity_halts(91.45, 91.45, now_ms + 5_000)
+        self.assertTrue(h)
+        self.assertFalse(e)
+
+        # Next UTC day rollover clears daily halt automatically!
+        next_day_ms = now_ms + 86_400_000
+        h, e = eng.check_day_rollover_and_equity_halts(91.45, 91.45, next_day_ms)
+        self.assertFalse(h)
+        self.assertFalse(e)
+        self.assertAlmostEqual(eng.state.day_start_equity_usd, 91.45)
+
+        # Drop by -$15.50 in one day -> trips emergency_paused AND never auto-clears on rollover!
+        h, e = eng.check_day_rollover_and_equity_halts(75.95, 75.95, next_day_ms + 10_000)
+        self.assertTrue(h)
+        self.assertTrue(e)
+        _, e_after = eng.check_day_rollover_and_equity_halts(75.95, 75.95, next_day_ms + 86_400_000)
+        self.assertTrue(e_after)
+
+
+class TestReconciliationAndExecution(unittest.TestCase):
+    def _make_live_runner(self, td: str):
+        now_ms = 1_765_900_000_000
+        spec = spec_for_profile(StrategyProfile.DEEP_WICK_180_MICRO)
+        all_syms = (spec.market_ref_symbol,) + spec.universe
+        insts = _make_instruments(all_syms)
+        tickers = {s: (99.95, 100.05, 100.0) if s == MARKET_REF_SYMBOL else (9.995, 10.005, 10.0) for s in all_syms}
+        pub = _FakePublicClient(insts, tickers)
+        priv = _FakePrivateClient(equity=96.5)
+        env = sign_envelope(
+            account_id="226708813",
+            profile=StrategyProfile.DEEP_WICK_180_MICRO,
+            max_nav_usd=200.0,
+            max_order_usd=55.0,
+            max_concurrent=3,
+            daily_new_entry_halt_usd=5.0,
+            max_slippage_bps=35.0,
+            valid_days=30,
+            hmac_secret=TEST_HMAC,
+        )
+        runner = DeepWickRunner(
+            profile=StrategyProfile.DEEP_WICK_180_MICRO,
+            mode=ExecutionMode.LIVE_SMALL,
+            state_dir=Path(td),
+            public_client=pub,
+            private_client=priv,  # type: ignore[arg-type]
+            envelope=env,
+        )
+        runner.warmup_sync()
+        return runner, priv, now_ms
+
+    def test_reconcile_attaches_tp_handles_daily_halt_and_sl_and_emergency(self):
+        with tempfile.TemporaryDirectory() as td:
+            runner, priv, _ = self._make_live_runner(td)
+            assert runner.engine is not None
+            t0 = int(datetime.datetime.now(tz=datetime.timezone.utc).timestamp() * 1000)
+            runner.state.ws_last_msg_ms = t0
+            runner.engine.update_ticker("SOLUSDT", 9.85, 9.86, 9.855, t0)
+
+            # 1. Simulate a resting armed entry that just got filled on Bybit!
+            priv.open_orders.append(
+                {
+                    "orderId": "ent-1",
+                    "symbol": "SOLUSDT",
+                    "side": "Buy",
+                    "qty": "4.5",
+                    "leavesQty": "0.5",
+                    "price": "9.82",
+                    "reduceOnly": False,
+                    "orderLinkId": f"{ENTRY_LINK_PREFIX}SOLUSDT-1",
+                }
+            )
+            runner.state.armed_entries["SOLUSDT"] = ArmedEntryOrder(
+                symbol="SOLUSDT",
+                order_id="ent-1",
+                order_link_id=f"{ENTRY_LINK_PREFIX}SOLUSDT-1",
+                limit_price=9.82,
+                qty=4.5,
+                anchor_mid=10.0,
+                armed_at_ms=t0 - 5_000,
+                expires_at_ms=t0 + 55_000,
+            )
+            priv.positions["SOLUSDT"] = (4.0, 9.82, 9.85)
+            runner._reconcile_live_sync(t0)
+
+            # Leftover partial entry cancelled, position tracked, PostOnly reduceOnly TP posted!
+            self.assertIn("ent-1", priv.cancelled_ids)
+            self.assertNotIn("SOLUSDT", runner.state.armed_entries)
+            self.assertIn("SOLUSDT", runner.state.open_positions)
+            self.assertEqual(len(priv.placed_post_only), 1)
+            tp_ord = priv.placed_post_only[0]
+            self.assertEqual(tp_ord["side"], "Sell")
+            self.assertTrue(tp_ord["reduceOnly"])
+            self.assertAlmostEqual(float(tp_ord["price"]), 9.997, places=3)
+
+            # 2. Simulate daily -$5.10 halt while holding another resting entry order on ADAUSDT:
+            #    must cancel entry order on ADAUSDT while KEEPING protective TP order on SOLUSDT!
+            priv.open_orders.append(
+                {
+                    "orderId": "ent-ada",
+                    "symbol": "ADAUSDT",
+                    "side": "Buy",
+                    "qty": "4.5",
+                    "leavesQty": "4.5",
+                    "price": "9.82",
+                    "reduceOnly": False,
+                    "orderLinkId": f"{ENTRY_LINK_PREFIX}ADAUSDT-2",
+                }
+            )
+            priv.equity = 91.35
+            runner._reconcile_live_sync(t0 + 2_000)
+            self.assertTrue(runner.state.day_new_entry_halted)
+            self.assertFalse(runner.state.emergency_paused)
+            # Entry order cancelled, TP order still alive!
+            rem_ids = {o["orderId"] for o in priv.open_orders}
+            self.assertNotIn("ent-ada", rem_ids)
+            self.assertIn(tp_ord["orderId"], rem_ids)
+
+            # 3. Simulate catastrophic -8% SL breach on SOLUSDT (9.82 * 0.92 = 9.0344 -> drop to 9.00):
+            #    must cancel TP first and submit IOC reduceOnly Sell, without double-counting sl_hits!
+            runner.engine.update_ticker("SOLUSDT", 9.00, 9.01, 9.00, t0 + 4_000)
+            runner._reconcile_live_sync(t0 + 4_000)
+            self.assertIn(tp_ord["orderId"], priv.cancelled_ids)
+            self.assertEqual(len(priv.placed_ioc), 1)
+            self.assertEqual(priv.placed_ioc[0]["side"], "Sell")
+            # Position closes on exchange on next reconcile tick -> sl_hits incremented exactly ONCE!
+            priv.positions.pop("SOLUSDT", None)
+            runner._reconcile_live_sync(t0 + 6_000)
+            self.assertEqual(runner.state.sl_hits, 1)
+            self.assertEqual(runner.state.total_trades, 1)
+            self.assertNotIn("SOLUSDT", runner.state.open_positions)
+
+            # 4. Simulate emergency -$16 loss with an open position missing from WS cache:
+            #    must cancel ALL orders and flatten via REST ticker fallback!
+            priv.positions["XRPUSDT"] = (4.5, 9.82, 9.50)
+            runner.engine.tickers["XRPUSDT"].bid1 = 0.0
+            priv.equity = 80.0
+            runner._reconcile_live_sync(t0 + 8_000)
+            self.assertTrue(runner.state.emergency_paused)
+            self.assertIn(False, priv.cancel_all_calls)
+            self.assertEqual(priv.placed_ioc[-1]["symbol"], "XRPUSDT")
+
+    def test_private_client_guards_host_and_order_caps(self):
+        env = sign_envelope(
+            account_id="226708813",
+            profile=StrategyProfile.DEEP_WICK_180_MICRO,
+            max_nav_usd=200.0,
+            max_order_usd=50.0,
+            max_concurrent=3,
+            daily_new_entry_halt_usd=5.0,
+            max_slippage_bps=35.0,
+            valid_days=30,
+            hmac_secret=TEST_HMAC,
+        )
+        spec = spec_for_profile(StrategyProfile.DEEP_WICK_180_MICRO)
+        old_env = {k: os.environ.get(k) for k in ("BYBIT_API_KEY", "BYBIT_API_SECRET", "MONDAY_ENVELOPE_HMAC_KEY")}
+        os.environ["BYBIT_API_KEY"] = "test-key"
+        os.environ["BYBIT_API_SECRET"] = "test-secret"
+        os.environ["MONDAY_ENVELOPE_HMAC_KEY"] = TEST_HMAC
+        try:
+            with self.assertRaises(EnvelopeError):
+                BybitV5PrivateClient(
+                    envelope=env,
+                    profile=StrategyProfile.DEEP_WICK_180_MICRO,
+                    spec=spec,
+                    confirm_live_small=True,
+                    base_url="https://evil.example.com",
+                )
+            client = BybitV5PrivateClient(
+                envelope=env,
+                profile=StrategyProfile.DEEP_WICK_180_MICRO,
+                spec=spec,
+                confirm_live_small=True,
+            )
+            inst = InstrumentMeta("SOLUSDT", 0.01, 0.1, 0.1, 5.0)
+            # Entry notional $60 > envelope max_order_usd $50 -> rejected fail-closed before HTTP!
+            with self.assertRaises(EnvelopeError):
+                client.place_post_only_limit(
+                    symbol="SOLUSDT",
+                    side="Buy",
+                    qty=6.0,
+                    price=10.0,
+                    reduce_only=False,
+                    order_link_id="dw-ent-over",
+                    inst=inst,
+                    nav_usd=96.5,
+                )
+        finally:
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+
+class TestStdlibWebSocketClient(unittest.TestCase):
+    def test_ws_rejects_disallowed_host_and_remote_plaintext(self):
+        with self.assertRaises(WebSocketError):
+            AsyncWebSocketClient("ws://stream.bybit.com/v5/public/linear")
+        with self.assertRaises(WebSocketError):
+            AsyncWebSocketClient(
+                "wss://evil.example.com/ws", allowed_hosts=frozenset({"stream.bybit.com"})
+            )
+
+    def test_ws_loopback_handshake_ping_pong_and_fragmented_text(self):
+        async def _run():
+            received_from_client: List[str] = []
+            pong_seen = False
+
+            async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+                nonlocal pong_seen
+                raw = await reader.readuntil(b"\r\n\r\n")
+                key = ""
+                for ln in raw.decode("latin-1").split("\r\n"):
+                    if ln.lower().startswith("sec-websocket-key:"):
+                        key = ln.split(":", 1)[1].strip()
+                acc = base64.b64encode(
+                    hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
+                ).decode()
+                writer.write(
+                    f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {acc}\r\n\r\n".encode()
+                )
+                await writer.drain()
+
+                # Read 1 masked text frame from client
+                b1, b2 = await reader.readexactly(2)
+                ln = b2 & 0x7F
+                mask = await reader.readexactly(4)
+                payload = await reader.readexactly(ln)
+                txt = bytes(b ^ mask[i & 3] for i, b in enumerate(payload)).decode()
+                received_from_client.append(txt)
+
+                # Send a Ping frame, then a 2-fragment text message!
+                writer.write(bytes([0x89, 4]) + b"ping")
+                p1, p2 = b'{"topic":"tickers.SOLUSDT",', b'"data":{"lastPrice":"9.85"}}'
+                writer.write(bytes([0x01, len(p1)]) + p1)
+                writer.write(bytes([0x80, len(p2)]) + p2)
+                await writer.drain()
+
+                # Verify client replied with masked Pong frame!
+                pb1, pb2 = await reader.readexactly(2)
+                pln = pb2 & 0x7F
+                pmask = await reader.readexactly(4)
+                pp = await reader.readexactly(pln)
+                if (pb1 & 0x0F) == 0xA and bytes(b ^ pmask[i & 3] for i, b in enumerate(pp)) == b"ping":
+                    pong_seen = True
+                writer.close()
+                await writer.wait_closed()
+
+            server = await asyncio.start_server(handle, "127.0.0.1", 0)
+            port = server.sockets[0].getsockname()[1]
+            try:
+                cli = AsyncWebSocketClient(f"ws://127.0.0.1:{port}/ws")
+                await cli.connect()
+                await cli.send_text('{"op":"subscribe"}')
+                msg = await cli.recv_text(timeout=3.0)
+                await cli.close()
+            finally:
+                server.close()
+                await server.wait_closed()
+            return received_from_client, msg, pong_seen
+
+        rec, msg, pong = asyncio.run(_run())
+        self.assertEqual(rec, ['{"op":"subscribe"}'])
+        self.assertEqual(json.loads(msg)["topic"], "tickers.SOLUSDT")
+        self.assertTrue(pong)
+
+
+if __name__ == "__main__":
+    unittest.main()

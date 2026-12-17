@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+# Contract tests for deployment/aliyun/deep-wick-hostctl.sh (runs strictly under --test-root).
+
+set -euo pipefail
+
+REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+HOSTCTL="${REPO_ROOT}/deployment/aliyun/deep-wick-hostctl.sh"
+TEST_TMP=$(mktemp -d)
+trap 'rm -rf "$TEST_TMP"' EXIT
+
+chmod +x "$HOSTCTL"
+
+# Create release tarball from python/deep_wick_live
+TAR="${TEST_TMP}/deep-wick-rel.tar.gz"
+tar -C "$REPO_ROOT" -czf "$TAR" python/deep_wick_live
+if command -v sha256sum >/dev/null 2>&1; then
+  TAR_SHA=$(sha256sum "$TAR" | awk '{print $1}')
+else
+  TAR_SHA=$(shasum -a 256 "$TAR" | awk '{print $1}')
+fi
+COMMIT_SHA=$(git -C "$REPO_ROOT" rev-parse HEAD)
+
+# Fake systemctl harness
+FAKE_SYSCTL="${TEST_TMP}/fake-systemctl"
+STATE_FILE="${TEST_TMP}/svc-state"
+printf 'inactive\ndisabled\n' > "$STATE_FILE"
+cat > "$FAKE_SYSCTL" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+SF="${DW_FAKE_STATE_FILE}"
+act=$(sed -n '1p' "$SF")
+ena=$(sed -n '2p' "$SF")
+case "${1:-}" in
+  daemon-reload) exit 0 ;;
+  is-active)
+    echo "$act"
+    [[ $act == active ]] && exit 0 || exit 3
+    ;;
+  is-enabled)
+    echo "$ena"
+    [[ $ena == enabled ]] && exit 0 || exit 1
+    ;;
+  enable)
+    printf 'active\nenabled\n' > "$SF"
+    exit 0
+    ;;
+  disable)
+    printf 'inactive\ndisabled\n' > "$SF"
+    exit 0
+    ;;
+  *) exit 0 ;;
+esac
+EOF
+chmod +x "$FAKE_SYSCTL"
+export DW_FAKE_STATE_FILE="$STATE_FILE"
+export DW_TEST_SYSTEMCTL="$FAKE_SYSCTL"
+
+ROOT1="${TEST_TMP}/root1"
+mkdir -p "$ROOT1"
+
+# 1. Symlink invocation must resolve SCRIPT_DIR cleanly and stage deep_wick_180_micro
+SYMLINK_CTL="${TEST_TMP}/deep-wick-hostctl-link"
+ln -s "$HOSTCTL" "$SYMLINK_CTL"
+out_stage=$("$SYMLINK_CTL" --test-root "$ROOT1" stage --profile deep_wick_180_micro "$TAR" "$TAR_SHA" "$COMMIT_SHA")
+echo "$out_stage" | grep -q '"event": "deep_wick_staged"'
+echo "$out_stage" | grep -q '"profile": "deep_wick_180_micro"'
+grep -q -- '--profile deep_wick_180_micro --state-dir /var/lib/monday-deep-wick-live-small/deep_wick_180_micro' "${ROOT1}/etc/systemd/system/deep-wick-live-small.service"
+
+# 2. Stage must reject bad SHA-256
+if "$HOSTCTL" --test-root "$ROOT1" stage "$TAR" "0000000000000000000000000000000000000000000000000000000000000000" "$COMMIT_SHA" 2>/dev/null; then
+  echo "FAIL: expected bad SHA-256 rejection" >&2
+  exit 1
+fi
+
+# 3. Stage must reject while service is active
+printf 'active\nenabled\n' > "$STATE_FILE"
+if "$HOSTCTL" --test-root "$ROOT1" stage "$TAR" "$TAR_SHA" "$COMMIT_SHA" 2>/dev/null; then
+  echo "FAIL: expected stage rejection while service active" >&2
+  exit 1
+fi
+
+# 4. Pause must stop and disable service cleanly
+out_pause=$("$HOSTCTL" --test-root "$ROOT1" pause)
+echo "$out_pause" | grep -q '"service_state": "inactive"'
+echo "$out_pause" | grep -q '"service_enabled": "disabled"'
+
+# 5. Stage deep_wick_200_micro renders profile-bound service unit
+out_stage2=$("$HOSTCTL" --test-root "$ROOT1" stage --profile deep_wick_200_micro "$TAR" "$TAR_SHA" "$COMMIT_SHA")
+echo "$out_stage2" | grep -q '"profile": "deep_wick_200_micro"'
+grep -q -- '--profile deep_wick_200_micro --state-dir /var/lib/monday-deep-wick-live-small/deep_wick_200_micro' "${ROOT1}/etc/systemd/system/deep-wick-live-small.service"
+
+# 6. Preflight rejects insecure secrets.env permissions (0644) and quoted shell values
+ETC="${ROOT1}/etc/monday-deep-wick-live-small"
+mkdir -p "$ETC"
+chmod 0750 "$ETC"
+printf 'BYBIT_API_KEY=k\nBYBIT_API_SECRET=s\nMONDAY_ENVELOPE_HMAC_KEY=h\n' > "${ETC}/secrets.env"
+printf '{}\n' > "${ETC}/envelope.json"
+chmod 0644 "${ETC}/secrets.env"
+chmod 0440 "${ETC}/envelope.json"
+if "$HOSTCTL" --test-root "$ROOT1" preflight 2>/dev/null; then
+  echo "FAIL: expected preflight rejection on 0644 secrets.env" >&2
+  exit 1
+fi
+chmod 0400 "${ETC}/secrets.env"
+chmod 0600 "${ETC}/envelope.json"
+if "$HOSTCTL" --test-root "$ROOT1" preflight 2>/dev/null; then
+  echo "FAIL: expected preflight rejection on 0600 envelope.json" >&2
+  exit 1
+fi
+
+# 7. Activate and flatten require explicit confirmation flags
+if "$HOSTCTL" --test-root "$ROOT1" activate 2>/dev/null; then
+  echo "FAIL: expected activate rejection without --confirm-activate" >&2
+  exit 1
+fi
+if "$HOSTCTL" --test-root "$ROOT1" flatten 2>/dev/null; then
+  echo "FAIL: expected flatten rejection without --confirm-flatten" >&2
+  exit 1
+fi
+
+# 8. readonly-export never reads or outputs secrets
+exp_out=$("$HOSTCTL" --test-root "$ROOT1" readonly-export)
+echo "$exp_out" | grep -q '"profile": "deep_wick_200_micro"'
+if echo "$exp_out" | grep -q 'BYBIT_API_KEY'; then
+  echo "FAIL: readonly-export leaked secrets" >&2
+  exit 1
+fi
+
+echo "PASS: all deep-wick-hostctl contract tests passed"
