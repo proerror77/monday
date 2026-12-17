@@ -649,6 +649,27 @@ class BybitV5LiveSmallBroker:
                 return status, exec_qty, avg_px, fee_usd
         return "Unknown", 0.0, 0.0, None
 
+    def verify_one_way_mode(self, probe_bybit_symbol: str = "BTCUSDT") -> None:
+        """Read-only probe proving the account uses One-Way Mode (positionIdx=0) even when flat."""
+        q = f"category=linear&symbol={urllib.parse.quote(probe_bybit_symbol, safe='')}"
+        res = self._signed_request("GET", "/v5/position/list", q)
+        rows = res.get("result", {}).get("list") or []
+        if not rows:
+            raise RiskRejectionError(
+                f"unable to verify Bybit One-Way Mode: empty position/list response for {probe_bybit_symbol}"
+            )
+        try:
+            idxs = [int(item["positionIdx"]) for item in rows]
+        except (KeyError, TypeError, ValueError) as exc:
+            raise RiskRejectionError(
+                f"malformed positionIdx in Bybit position/list response for {probe_bybit_symbol}: {exc}"
+            ) from exc
+        if len(rows) != 1 or idxs != [0]:
+            raise RiskRejectionError(
+                f"Bybit account is not in One-Way Mode on {probe_bybit_symbol} (positionIdx={idxs}); "
+                "switch sub-account to One-Way Mode (positionIdx=0) before activation"
+            )
+
     def fetch_account_equity_and_positions(
         self,
         canonical_by_bybit: Mapping[str, str],

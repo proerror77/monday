@@ -12,6 +12,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+from python.xs_multi_alpha import envelope as envelope_mod
 from python.xs_multi_alpha import market_data as md_mod
 from python.xs_multi_alpha import runner as runner_mod
 from python.xs_multi_alpha.bybit_exec import (
@@ -2827,6 +2828,232 @@ class TestXsMultiAlpha(unittest.TestCase):
                 now_utc=self.now,
                 signal_day_utc=today_str,
             )
+
+    def test_envelope_sign_verify_and_bounds_fail_closed(self) -> None:
+        hmac_key = hashlib.sha256(b"monday-xs-offline-signer-fixture").hexdigest()
+        with tempfile.TemporaryDirectory() as td:
+            key_path = os.path.join(td, "hmac.key")
+            with open(key_path, "w", encoding="utf-8") as f:
+                f.write(hmac_key + "\n")
+            os.chmod(key_path, 0o600)
+            env_path = os.path.join(td, "livesmall_envelope.json")
+
+            # 1) Valid offline sign + write + verify
+            signed = envelope_mod.sign_live_small_envelope(
+                profile=StrategyProfile.MAIN_B_ALLWEATHER_4F,
+                account_id="uid-sub-1",
+                max_nav_usd=2500.0,
+                max_order_usd=250.0,
+                ttl_days=14.0,
+                hmac_key_file=key_path,
+                now_utc=self.now,
+            )
+            envelope_mod.write_envelope_atomic(env_path, signed)
+            self.assertEqual(os.stat(env_path).st_mode & 0o777, 0o600)
+
+            ver = envelope_mod.verify_envelope_file(
+                envelope_path=env_path,
+                nav_usd=2000.0,
+                expected_account_id="uid-sub-1",
+                hmac_key_file=key_path,
+                now_utc=self.now,
+            )
+            self.assertEqual(ver["event"], "envelope_verified")
+            self.assertEqual(ver["account_id"], "uid-sub-1")
+            self.assertEqual(ver["spec_sha256"], spec_sha256(StrategyProfile.MAIN_B_ALLWEATHER_4F))
+
+            # 2) Tampered envelope fails closed
+            with open(env_path, "r", encoding="utf-8") as f:
+                tampered = json.load(f)
+            tampered["max_nav_usd"] = 9999.0
+            tampered_path = os.path.join(td, "tampered.json")
+            with open(tampered_path, "w", encoding="utf-8") as f:
+                json.dump(tampered, f)
+            with self.assertRaises(RiskRejectionError):
+                envelope_mod.verify_envelope_file(
+                    envelope_path=tampered_path,
+                    hmac_key_file=key_path,
+                    now_utc=self.now,
+                )
+
+            # 3) Open-permission key file (0644) and symlink key file fail closed
+            os.chmod(key_path, 0o644)
+            with self.assertRaises(RiskRejectionError):
+                envelope_mod.load_hmac_key(key_path)
+            os.chmod(key_path, 0o600)
+            link_path = os.path.join(td, "hmac.link")
+            os.symlink(key_path, link_path)
+            with self.assertRaises(RiskRejectionError):
+                envelope_mod.load_hmac_key(link_path)
+
+            # 4) Out-of-bounds caps fail closed at sign time
+            bad_kwargs_list = [
+                {"max_nav_usd": 1000.0, "max_order_usd": 100.0},  # < $2000 clean floor
+                {"max_nav_usd": 50000.0, "max_order_usd": 500.0},  # > $25000 LiveSmall cap
+                {"max_nav_usd": 2500.0, "max_order_usd": 350.0},  # > max_nav * max_single_coin_weight (12%)
+                {"max_nav_usd": 2500.0, "max_order_usd": 250.0, "ttl_days": 45.0},  # > 30d TTL
+                {"max_nav_usd": 2500.0, "max_order_usd": 250.0, "max_slippage_bps": 40.0},  # > 25bp
+                {"max_nav_usd": 2500.0, "max_order_usd": 250.0, "account_id": " uid-space "},
+            ]
+            for bad in bad_kwargs_list:
+                params = {
+                    "profile": StrategyProfile.MAIN_B_ALLWEATHER_4F,
+                    "account_id": "uid-sub-1",
+                    "hmac_key_file": key_path,
+                    "now_utc": self.now,
+                    **bad,
+                }
+                with self.assertRaises(RiskRejectionError):
+                    envelope_mod.sign_live_small_envelope(**params)  # type: ignore[arg-type]
+
+            # 5) CLI exit codes: 0 on valid sign+verify, 2 on rejected verify
+            cli_out = os.path.join(td, "cli_env.json")
+            self.assertEqual(
+                envelope_mod.main([
+                    "sign",
+                    "--profile", "main_b_allweather_4f",
+                    "--account-id", "uid-sub-1",
+                    "--max-nav-usd", "2500",
+                    "--max-order-usd", "250",
+                    "--ttl-days", "14",
+                    "--hmac-key-file", key_path,
+                    "--output", cli_out,
+                ]),
+                0,
+            )
+            self.assertEqual(
+                envelope_mod.main([
+                    "verify",
+                    "--envelope", cli_out,
+                    "--nav-usd", "2000",
+                    "--expected-account-id", "uid-sub-1",
+                    "--hmac-key-file", key_path,
+                ]),
+                0,
+            )
+            self.assertEqual(
+                envelope_mod.main([
+                    "verify",
+                    "--envelope", cli_out,
+                    "--nav-usd", "2000",
+                    "--expected-account-id", "uid-wrong",
+                    "--hmac-key-file", key_path,
+                ]),
+                2,
+            )
+
+    def test_envelope_preflight_account_enforces_one_way_clean_flat_equity_and_state(self) -> None:
+        hmac_key = hashlib.sha256(b"monday-xs-preflight-acct-fixture").hexdigest()
+        prof = StrategyProfile.MAIN_B_ALLWEATHER_4F
+        env = envelope_mod.sign_live_small_envelope(
+            profile=prof,
+            account_id="uid-clean-1",
+            max_nav_usd=2500.0,
+            max_order_usd=250.0,
+            ttl_days=14.0,
+            hmac_secret=hmac_key,
+            now_utc=self.now,
+        )
+
+        mock_acct = {
+            "uid": "uid-clean-1",
+            "equity": "2200.0",
+            "btc_probe": [{"symbol": "BTCUSDT", "positionIdx": 0, "size": "0"}],
+            "positions": [],
+            "open_orders": [],
+        }
+
+        def fake_signed(method: str, path: str, body_or_query: str) -> dict:
+            if path == "/v5/user/query-api":
+                return {"retCode": 0, "result": {"userID": mock_acct["uid"]}}
+            if path == "/v5/account/wallet-balance":
+                return {"retCode": 0, "result": {"list": [{"totalEquity": mock_acct["equity"]}]}}
+            if path == "/v5/position/list":
+                if "symbol=BTCUSDT" in body_or_query:
+                    return {"retCode": 0, "result": {"list": list(mock_acct["btc_probe"])}}
+                return {"retCode": 0, "result": {"list": list(mock_acct["positions"]), "nextPageCursor": ""}}
+            if path == "/v5/order/realtime":
+                return {"retCode": 0, "result": {"list": list(mock_acct["open_orders"]), "nextPageCursor": ""}}
+            raise AssertionError(f"unexpected mutating or unknown path in read-only preflight: {method} {path}")
+
+        env_vars = {"MONDAY_ENVELOPE_HMAC_KEY": hmac_key, "BYBIT_API_KEY": "k", "BYBIT_API_SECRET": "s"}
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, env_vars), mock.patch.object(
+            BybitV5LiveSmallBroker, "_signed_request", side_effect=fake_signed
+        ):
+            env_path = os.path.join(td, "env.json")
+            envelope_mod.write_envelope_atomic(env_path, env)
+
+            # 1) Clean One-Way Mode sub-account passes read-only preflight with 0 orders
+            ok = envelope_mod.preflight_live_small_account(
+                envelope_path=env_path,
+                state_dir=td,
+                expected_profile=prof,
+                now_utc=self.now,
+            )
+            self.assertEqual(ok["event"], "live_small_preflight_ok")
+            self.assertEqual(ok["account_id"], "uid-clean-1")
+            self.assertAlmostEqual(ok["live_equity_usd"], 2200.0)
+            self.assertTrue(ok["one_way_mode_verified"])
+            self.assertEqual(ok["live_orders_submitted"], 0)
+
+            # 1b) Profile mismatch against service's expected profile MUST fail closed!
+            with self.assertRaises(RiskRejectionError):
+                envelope_mod.preflight_live_small_account(
+                    envelope_path=env_path,
+                    state_dir=td,
+                    expected_profile=StrategyProfile.MAIN_A_SIGNALNET_3F,
+                    now_utc=self.now,
+                )
+
+            # 2) Hedge Mode on flat BTCUSDT probe MUST fail closed!
+            mock_acct["btc_probe"] = [
+                {"symbol": "BTCUSDT", "positionIdx": 1, "size": "0"},
+                {"symbol": "BTCUSDT", "positionIdx": 2, "size": "0"},
+            ]
+            with self.assertRaises(RiskRejectionError):
+                envelope_mod.preflight_live_small_account(envelope_path=env_path, now_utc=self.now)
+            mock_acct["btc_probe"] = [{"symbol": "BTCUSDT", "positionIdx": 0, "size": "0"}]
+
+            # 3) Equity below $2000 floor or above max_nav_usd fails closed!
+            mock_acct["equity"] = "1500.0"
+            with self.assertRaises(RiskRejectionError):
+                envelope_mod.preflight_live_small_account(envelope_path=env_path, now_utc=self.now)
+            mock_acct["equity"] = "3000.0"
+            with self.assertRaises(RiskRejectionError):
+                envelope_mod.preflight_live_small_account(envelope_path=env_path, now_utc=self.now)
+            mock_acct["equity"] = "2200.0"
+
+            # 4) Existing open position rejected by default; allowed only with allow_existing_positions=True
+            mock_acct["positions"] = [
+                {"symbol": "BTCUSDT", "side": "Buy", "size": "0.01", "positionIdx": 0, "avgPrice": "90000", "markPrice": "90000"}
+            ]
+            with self.assertRaises(RiskRejectionError):
+                envelope_mod.preflight_live_small_account(envelope_path=env_path, now_utc=self.now)
+            ok_resume = envelope_mod.preflight_live_small_account(
+                envelope_path=env_path, allow_existing_positions=True, now_utc=self.now
+            )
+            self.assertEqual(ok_resume["open_positions_count"], 1)
+            mock_acct["positions"] = []
+
+            # 5) Resting open order rejected by default
+            mock_acct["open_orders"] = [{"orderId": "resting-1", "symbol": "BTCUSDT"}]
+            with self.assertRaises(RiskRejectionError):
+                envelope_mod.preflight_live_small_account(envelope_path=env_path, now_utc=self.now)
+            mock_acct["open_orders"] = []
+
+            # 6) Paused state.json in state_dir fails closed!
+            st_paused = RuntimeState(
+                mode=ExecutionMode.LIVE_SMALL.value,
+                profile=prof.value,
+                paused=True,
+                pause_reason="manual_stop",
+            )
+            with open(os.path.join(td, "state.json"), "w", encoding="utf-8") as f:
+                json.dump(st_paused.to_dict(), f)
+            with self.assertRaises(RiskRejectionError):
+                envelope_mod.preflight_live_small_account(
+                    envelope_path=env_path, state_dir=td, now_utc=self.now
+                )
 
 
 if __name__ == "__main__":

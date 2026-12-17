@@ -1,0 +1,10 @@
+[Unit]
+Description=Every 5m Intraday LiveSmall Risk Monitor for Monday XS Multi-Alpha AllWeather-4F
+
+[Timer]
+OnBootSec=60s
+OnUnitActiveSec=5m
+Persistent=false
+
+[Install]
+WantedBy=timers.target
