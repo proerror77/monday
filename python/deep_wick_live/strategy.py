@@ -161,6 +161,7 @@ class OpenPosition:
     cum_exit_notional_usd: float = 0.0
     cum_exit_fee_usd: float = 0.0
     exit_order_accounted_qty: Dict[str, float] = field(default_factory=dict)
+    exit_order_accounted_notional_usd: Dict[str, float] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -181,6 +182,9 @@ class OpenPosition:
             "cum_exit_notional_usd": self.cum_exit_notional_usd,
             "cum_exit_fee_usd": self.cum_exit_fee_usd,
             "exit_order_accounted_qty": dict(sorted(self.exit_order_accounted_qty.items())),
+            "exit_order_accounted_notional_usd": dict(
+                sorted(self.exit_order_accounted_notional_usd.items())
+            ),
         }
 
     @classmethod
@@ -208,6 +212,10 @@ class OpenPosition:
             cum_exit_fee_usd=float(d.get("cum_exit_fee_usd", 0.0)),
             exit_order_accounted_qty={
                 str(k): float(v) for k, v in (d.get("exit_order_accounted_qty") or {}).items()
+            },
+            exit_order_accounted_notional_usd={
+                str(k): float(v)
+                for k, v in (d.get("exit_order_accounted_notional_usd") or {}).items()
             },
         )
 

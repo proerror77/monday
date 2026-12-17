@@ -240,6 +240,7 @@ class DeepWickRunner:
         self._cb_reason: Optional[str] = "initializing"
         self._cb_metrics: Dict[str, float] = {}
         self._last_backfill_attempt_ms: int = 0
+        self._backfill_task: Optional[asyncio.Task[Any]] = None
 
     def _eff_max_concurrent(self) -> int:
         if self.envelope is not None:
@@ -373,6 +374,67 @@ class DeepWickRunner:
         )
         return total_added
 
+    async def _run_backfill_once(self, symbols: Optional[Sequence[str]] = None) -> None:
+        try:
+            await asyncio.to_thread(self.backfill_klines_sync, symbols)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            append_jsonl(
+                self.ledger_path,
+                {
+                    "event": "kline_backfill_error",
+                    "timestamp_utc": utc_iso_str(_now_ms()),
+                    "error": str(exc)[:200],
+                },
+            )
+
+    def _schedule_backfill_task(self, symbols: Optional[Sequence[str]] = None) -> None:
+        """Schedule non-blocking background kline backfill outside _order_lock (never delays emergency exits)."""
+        if self._stop_event.is_set() or self.state.emergency_paused:
+            return
+        if self._backfill_task is not None and not self._backfill_task.done():
+            return
+        self._backfill_task = asyncio.create_task(
+            self._run_backfill_once(symbols),
+            name="deep_wick_kline_backfill",
+        )
+
+    def _ensure_open_position_tracked(
+        self,
+        sym: str,
+        signed_qty: float,
+        avg_entry: float,
+        mark_px: float,
+        now_ms: int,
+    ) -> Optional[OpenPosition]:
+        """Atomically record a live long position in state BEFORE releasing armed_entries occupancy."""
+        assert self.engine is not None
+        if signed_qty <= 0.0:
+            return None
+        existing = self.state.open_positions.get(sym)
+        if existing is not None:
+            return existing
+        entry_px = avg_entry if avg_entry > 0.0 else mark_px
+        if not (math.isfinite(entry_px) and entry_px > 0.0):
+            return None
+        pos = self.engine.build_open_position(sym, signed_qty, entry_px, now_ms)
+        self.state.open_positions[sym] = pos
+        append_jsonl(
+            self.ledger_path,
+            {
+                "event": "position_opened",
+                "timestamp_utc": utc_iso_str(now_ms),
+                "symbol": sym,
+                "qty": pos.qty,
+                "entry_price": pos.entry_price,
+                "tp_price": pos.tp_price,
+                "sl_price": round(pos.sl_price, 6),
+                "deadline_utc": utc_iso_str(pos.deadline_ms),
+            },
+        )
+        return pos
+
     def _account_exit_order_fill(
         self,
         pos: OpenPosition,
@@ -386,17 +448,28 @@ class DeepWickRunner:
         if not order_id:
             return 0.0
         prev_q = pos.exit_order_accounted_qty.get(order_id, 0.0)
+        prev_notional = pos.exit_order_accounted_notional_usd.get(order_id, 0.0)
         if order_id not in pos.exit_order_accounted_qty:
             pos.exit_order_accounted_qty[order_id] = prev_q
+        if order_id not in pos.exit_order_accounted_notional_usd:
+            pos.exit_order_accounted_notional_usd[order_id] = prev_notional
         if not (math.isfinite(exec_qty) and exec_qty > prev_q and math.isfinite(avg_px) and avg_px > 0.0):
             return 0.0
         delta_q = exec_qty - prev_q
         applied_q = min(delta_q, pos.qty) if pos.qty > 0.0 else 0.0
         if applied_q <= 0.0:
             return 0.0
+        # fetch_order_status returns cumulative (cumExecQty, cumAvgPrice): compute incremental notional
+        # strictly as delta(cumExecQty * cumAvgPrice) so partial fills at shifting avg prices stay exact!
+        target_cum_notional = exec_qty * avg_px
+        raw_delta_notional = max(0.0, target_cum_notional - prev_notional)
+        exit_notional = (
+            raw_delta_notional
+            if applied_q >= delta_q - 1e-12
+            else raw_delta_notional * (applied_q / delta_q)
+        )
         fee_rate = 0.00055 if is_taker else 0.0002
         entry_cost = applied_q * pos.entry_price
-        exit_notional = applied_q * avg_px
         fee = entry_cost * 0.0002 + exit_notional * fee_rate
         pos.cum_closed_qty += applied_q
         pos.cum_entry_cost_closed_usd += entry_cost
@@ -405,6 +478,7 @@ class DeepWickRunner:
         rem = pos.qty - applied_q
         pos.qty = 0.0 if rem <= qty_step * 0.25 else rem
         pos.exit_order_accounted_qty[order_id] = prev_q + applied_q
+        pos.exit_order_accounted_notional_usd[order_id] = prev_notional + exit_notional
         return applied_q
 
     def _poll_pending_ioc_exit_fills(self, pos: OpenPosition, sym: str, qty_step: float) -> float:
@@ -428,7 +502,9 @@ class DeepWickRunner:
         assert self.engine is not None and self.private_client is not None
         for sym in list(self.state.open_positions.keys()):
             if sym not in ex_positions or abs(ex_positions[sym][0]) <= 0.0:
-                pos = self.state.open_positions.pop(sym)
+                # Keep position in state.open_positions until ALL network queries & cancellations succeed
+                # so transient errors cleanly retry on the next reconciliation tick without losing stats!
+                pos = self.state.open_positions[sym]
                 inst = self.instruments.get(sym)
                 qty_step = inst.qty_step if inst is not None else 1e-8
                 for leftover in ex_tp_by_sym.get(sym, []):
@@ -436,11 +512,11 @@ class DeepWickRunner:
                 close_reason = pos.pending_exit_reason or "external_or_tp"
                 is_taker_exit = pos.pending_exit_reason is not None
 
-                # First fold in any tracked IOC exit chunk fills that have not yet been accounted.
+                # First fold in any tracked IOC exit chunk fills that have not yet been accounted (idempotent).
                 if pos.qty > 0.0 and pos.exit_order_accounted_qty:
                     self._poll_pending_ioc_exit_fills(pos, sym, qty_step)
 
-                # Account any remaining unaccounted quantity (e.g. passive TP fill or external close).
+                # Fetch final order status BEFORE mutating residual pos.qty or removing open_positions[sym].
                 fallback_exit_px = pos.tp_price
                 tp_filled = False
                 if pos.qty > 0.0:
@@ -504,6 +580,8 @@ class DeepWickRunner:
                 self.state.symbol_cooldown_until_ms[sym] = (
                     now_ms + self.spec.symbol_cooldown_seconds * 1000
                 )
+                # All queries & stats updates succeeded: now remove from open_positions!
+                self.state.open_positions.pop(sym, None)
                 append_jsonl(
                     self.ledger_path,
                     {
@@ -582,19 +660,8 @@ class DeepWickRunner:
         day_halted, emerg_paused = self.engine.check_day_rollover_and_equity_halts(
             eq, avail, now_ms, daily_halt_usd_cap=self._eff_daily_halt_usd()
         )
-        if not self.engine.is_warmed_up(now_ms)[0] and (now_ms - self._last_backfill_attempt_ms) >= 30_000:
-            self._last_backfill_attempt_ms = now_ms
-            try:
-                self.backfill_klines_sync(now_ms=now_ms)
-            except Exception as exc:
-                append_jsonl(
-                    self.ledger_path,
-                    {
-                        "event": "kline_backfill_error",
-                        "timestamp_utc": utc_iso_str(now_ms),
-                        "error": str(exc)[:200],
-                    },
-                )
+        # Never run blocking REST kline backfill inside risk reconciliation; evaluate CB from memory
+        # (fail-closed on any gap/staleness) while background backfill repairs missing bars off-lock.
         cb_active, cb_reason, cb_metrics = self.engine.evaluate_systemic_cb(now_ms)
         self._cb_active, self._cb_reason, self._cb_metrics = cb_active, cb_reason, cb_metrics
         env_block_entries, env_force_flatten = self._envelope_expiry_state(now_ms)
@@ -704,6 +771,8 @@ class DeepWickRunner:
                 for sym in list(self.state.armed_entries.keys()):
                     armed = self.state.armed_entries[sym]
                     if sym in ex_positions and abs(ex_positions[sym][0]) > 0.0:
+                        if ex_positions[sym][0] > 0.0:
+                            self._ensure_open_position_tracked(sym, *ex_positions[sym], now_ms)
                         self.state.armed_entries.pop(sym, None)
                         continue
                     st_str, exec_q, _ = self.private_client.fetch_order_status(sym, armed.order_id)
@@ -733,6 +802,8 @@ class DeepWickRunner:
             expired = now_ms >= armed.expires_at_ms
             still_open = armed.order_id in ex_order_by_id
             if in_ex_pos:
+                if ex_positions[sym][0] > 0.0:
+                    self._ensure_open_position_tracked(sym, *ex_positions[sym], now_ms)
                 if still_open:
                     self.private_client.cancel_order(sym, armed.order_id)
                     ex_order_by_id.pop(armed.order_id, None)
@@ -767,7 +838,15 @@ class DeepWickRunner:
             ex_positions = self.private_client.fetch_open_positions()
             for sym in list(self.state.armed_entries.keys()):
                 if sym in ex_positions and abs(ex_positions[sym][0]) > 0.0:
+                    if ex_positions[sym][0] > 0.0:
+                        self._ensure_open_position_tracked(sym, *ex_positions[sym], now_ms)
                     self.state.armed_entries.pop(sym, None)
+
+        # Ensure EVERY live exchange long position is recorded in state.open_positions BEFORE any
+        # potentially failing public REST metadata/ticker refresh so concurrency occupancy never drops!
+        for sym, (signed_qty, avg_entry, mark_px) in ex_positions.items():
+            if signed_qty > 0.0 and sym not in self.state.open_positions:
+                self._ensure_open_position_tracked(sym, signed_qty, avg_entry, mark_px, now_ms)
 
         # Cancel any orphaned dw-ent- order not tracked in state.armed_entries.
         tracked_entry_ids = {o.order_id for o in self.state.armed_entries.values()}
@@ -809,21 +888,9 @@ class DeepWickRunner:
             entry_px = avg_entry if avg_entry > 0.0 else mark_px
             pos = self.state.open_positions.get(sym)
             if pos is None:
-                pos = self.engine.build_open_position(sym, signed_qty, entry_px, now_ms)
-                self.state.open_positions[sym] = pos
-                append_jsonl(
-                    self.ledger_path,
-                    {
-                        "event": "position_opened",
-                        "timestamp_utc": utc_iso_str(now_ms),
-                        "symbol": sym,
-                        "qty": pos.qty,
-                        "entry_price": pos.entry_price,
-                        "tp_price": pos.tp_price,
-                        "sl_price": round(pos.sl_price, 6),
-                        "deadline_utc": utc_iso_str(pos.deadline_ms),
-                    },
-                )
+                pos = self._ensure_open_position_tracked(sym, signed_qty, avg_entry, mark_px, now_ms)
+                if pos is None:
+                    continue
             elif abs(signed_qty - pos.qty) > inst.qty_step * 0.5:
                 # If position shrank due to partial TP/IOC fill, fold any tracked IOC fills first,
                 # then accumulate any remaining unaccounted closed slice before updating pos.qty!
@@ -947,19 +1014,6 @@ class DeepWickRunner:
 
     def _reconcile_shadow_sync(self, now_ms: int) -> None:
         assert self.engine is not None
-        if not self.engine.is_warmed_up(now_ms)[0] and (now_ms - self._last_backfill_attempt_ms) >= 30_000:
-            self._last_backfill_attempt_ms = now_ms
-            try:
-                self.backfill_klines_sync(now_ms=now_ms)
-            except Exception as exc:
-                append_jsonl(
-                    self.ledger_path,
-                    {
-                        "event": "kline_backfill_error",
-                        "timestamp_utc": utc_iso_str(now_ms),
-                        "error": str(exc)[:200],
-                    },
-                )
         cb_active, cb_reason, cb_metrics = self.engine.evaluate_systemic_cb(now_ms)
         self._cb_active, self._cb_reason, self._cb_metrics = cb_active, cb_reason, cb_metrics
         if cb_active or self.state.day_new_entry_halted or self.state.emergency_paused:
@@ -1180,19 +1234,9 @@ class DeepWickRunner:
                     chunk = topics[idx : idx + 10]
                     await ws.send_text(json.dumps({"op": "subscribe", "args": chunk}))
                 if had_disconnect or not self.engine.is_warmed_up(_now_ms())[0]:
-                    try:
-                        await self._run_tracked_thread(self.backfill_klines_sync, list(self.engine.all_tracked))
-                        if self.engine.is_warmed_up(_now_ms())[0]:
-                            had_disconnect = False
-                    except Exception as bf_exc:
-                        append_jsonl(
-                            self.ledger_path,
-                            {
-                                "event": "kline_backfill_error",
-                                "timestamp_utc": utc_iso_str(_now_ms()),
-                                "error": str(bf_exc)[:200],
-                            },
-                        )
+                    self._last_backfill_attempt_ms = _now_ms()
+                    self._schedule_backfill_task(list(self.engine.all_tracked))
+                    had_disconnect = False
                 backoff = 1.0
                 last_ping = time.monotonic()
                 while not self._stop_event.is_set():
@@ -1252,6 +1296,16 @@ class DeepWickRunner:
                         "error": str(exc)[:300],
                     },
                 )
+            # Schedule off-lock kline backfill AFTER risk reconciliation so missing bars never delay exits.
+            if (
+                self.engine is not None
+                and not self._stop_event.is_set()
+                and not self.state.emergency_paused
+                and not self.engine.is_warmed_up(_now_ms())[0]
+                and (_now_ms() - self._last_backfill_attempt_ms) >= 30_000
+            ):
+                self._last_backfill_attempt_ms = _now_ms()
+                self._schedule_backfill_task()
             try:
                 await asyncio.wait_for(self._stop_event.wait(), timeout=self.reconcile_interval_sec)
             except asyncio.TimeoutError:
@@ -1300,7 +1354,11 @@ class DeepWickRunner:
             stop_task.cancel()
             ws_task.cancel()
             rec_task.cancel()
-            await asyncio.gather(ws_task, rec_task, stop_task, return_exceptions=True)
+            tasks_to_await: List[asyncio.Task[Any]] = [ws_task, rec_task, stop_task]
+            if self._backfill_task is not None:
+                self._backfill_task.cancel()
+                tasks_to_await.append(self._backfill_task)
+            await asyncio.gather(*tasks_to_await, return_exceptions=True)
             # Wait for ALL in-flight executor threads (e.g. place_post_only_limit) to finish BEFORE shutdown cancel!
             if self._inflight_futures:
                 await asyncio.gather(*list(self._inflight_futures), return_exceptions=True)

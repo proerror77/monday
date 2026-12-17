@@ -1005,6 +1005,137 @@ class TestReconciliationAndExecution(unittest.TestCase):
                 _acquire_state_lock(state_dir)
             self.assertEqual(victim.read_text(encoding="utf-8"), "UNTOUCHED")
 
+    def test_emergency_flatten_not_blocked_by_kline_backfill(self):
+        with tempfile.TemporaryDirectory() as td:
+            runner, priv, _ = self._make_live_runner(td)
+            assert runner.engine is not None
+            # Advance 30m so klines are stale, AND rig kline backfill to fail loudly if invoked synchronously!
+            t_gap = int(datetime.datetime.now(tz=datetime.timezone.utc).timestamp() * 1000) + 30 * 60_000
+            runner.state.ws_last_msg_ms = t_gap
+            runner.engine.update_ticker("SOLUSDT", 9.50, 9.51, 9.50, t_gap)
+            priv.positions["SOLUSDT"] = (4.0, 10.0, 9.50)
+
+            def forbidden_backfill(*args, **kwargs):
+                raise AssertionError("kline backfill must not block emergency reconcile")
+
+            runner.public_client.fetch_closed_1m_klines = forbidden_backfill  # type: ignore[method-assign]
+            priv.equity = 75.0
+            runner._reconcile_live_sync(t_gap)
+            self.assertTrue(runner.state.emergency_paused)
+            self.assertIn(False, priv.cancel_all_calls)
+            self.assertEqual(len(priv.placed_ioc), 1)
+            self.assertEqual(priv.placed_ioc[0]["symbol"], "SOLUSDT")
+
+    def test_position_handover_preserves_occupancy_when_exit_meta_fails(self):
+        with tempfile.TemporaryDirectory() as td:
+            runner, priv, _ = self._make_live_runner(td)
+            assert runner.engine is not None
+            t0 = int(datetime.datetime.now(tz=datetime.timezone.utc).timestamp() * 1000)
+            runner.state.ws_last_msg_ms = t0
+            runner.state.armed_entries["SOLUSDT"] = ArmedEntryOrder(
+                symbol="SOLUSDT",
+                order_id="ent-sol-1",
+                order_link_id=f"{ENTRY_LINK_PREFIX}SOLUSDT-1",
+                limit_price=9.82,
+                qty=4.0,
+                anchor_mid=10.0,
+                armed_at_ms=t0 - 5_000,
+                expires_at_ms=t0 + 55_000,
+            )
+            # SOL filled on exchange, ticker is stale so _resolve_exit_meta tries public REST and raises OSError!
+            priv.positions["SOLUSDT"] = (4.0, 9.82, 9.85)
+            runner.engine.update_ticker("SOLUSDT", 9.85, 9.86, 9.85, t0 - 60_000)
+
+            def failing_tickers(symbols):
+                raise OSError("transient public REST outage")
+
+            runner.public_client.fetch_tickers = failing_tickers  # type: ignore[method-assign]
+            with self.assertRaises(OSError):
+                runner._reconcile_live_sync(t0)
+
+            # Even though _resolve_exit_meta failed, SOLUSDT must ALREADY occupy open_positions!
+            self.assertIn("SOLUSDT", runner.state.open_positions)
+            self.assertNotIn("SOLUSDT", runner.state.armed_entries)
+            runner.engine.update_ticker("ADAUSDT", 9.85, 9.86, 9.85, t0)
+            self.assertIsNone(
+                runner.engine.evaluate_entry_candidate("ADAUSDT", t0, max_concurrent_cap=1)
+            )
+
+    def test_closed_position_preserved_on_order_status_error_and_reconciled_on_retry(self):
+        with tempfile.TemporaryDirectory() as td:
+            runner, priv, _ = self._make_live_runner(td)
+            assert runner.engine is not None
+            t0 = int(datetime.datetime.now(tz=datetime.timezone.utc).timestamp() * 1000)
+            runner.state.ws_last_msg_ms = t0
+            runner.engine.update_ticker("SOLUSDT", 10.0, 10.01, 10.0, t0)
+            priv.positions["SOLUSDT"] = (4.0, 10.0, 10.0)
+            runner._reconcile_live_sync(t0)
+            tp_oid = runner.state.open_positions["SOLUSDT"].tp_order_id
+            assert tp_oid is not None
+
+            # Position closes on exchange via TP, but first fetch_order_status throws OSError!
+            priv.positions.pop("SOLUSDT")
+            priv.order_statuses[tp_oid] = ("Filled", 4.0, 10.18)
+            orig_fetch = priv.fetch_order_status
+            fail_once = {"done": False}
+
+            def flaky_status(sym: str, oid: str):
+                if not fail_once["done"] and oid == tp_oid:
+                    fail_once["done"] = True
+                    raise OSError("temporary exchange status timeout")
+                return orig_fetch(sym, oid)
+
+            priv.fetch_order_status = flaky_status  # type: ignore[method-assign]
+            with self.assertRaises(OSError):
+                runner._reconcile_live_sync(t0 + 2_000)
+            # Position MUST still be tracked until reconciliation succeeds!
+            self.assertIn("SOLUSDT", runner.state.open_positions)
+            self.assertEqual(runner.state.total_trades, 0)
+
+            # Retry after network recovers -> cleanly records trade, TP hit, and cooldown!
+            runner._reconcile_live_sync(t0 + 4_000)
+            self.assertNotIn("SOLUSDT", runner.state.open_positions)
+            self.assertEqual(runner.state.total_trades, 1)
+            self.assertEqual(runner.state.tp_hits, 1)
+            self.assertGreater(runner.state.symbol_cooldown_until_ms.get("SOLUSDT", 0), t0)
+            self.assertAlmostEqual(runner.state.cumulative_volume_usd, 80.72, places=3)
+
+    def test_incremental_ioc_fill_uses_cumulative_notional_delta(self):
+        with tempfile.TemporaryDirectory() as td:
+            runner, priv, _ = self._make_live_runner(td)
+            assert runner.engine is not None
+            t0 = int(datetime.datetime.now(tz=datetime.timezone.utc).timestamp() * 1000)
+            runner.state.ws_last_msg_ms = t0
+            runner.engine.update_ticker("SOLUSDT", 10.00, 10.01, 10.00, t0)
+            priv.positions["SOLUSDT"] = (4.0, 10.0, 10.0)
+            runner._reconcile_live_sync(t0)
+            pos = runner.state.open_positions["SOLUSDT"]
+
+            # Trigger TTL exit: initial IOC poll reports partial fill 2.0 @ 10.00 (cum notional 20.00);
+            # subsequent poll reports cumulative 4.0 @ 9.99 (cum notional 39.96 -> delta 19.96, NOT 19.98)!
+            t_ttl = pos.deadline_ms + 1_000
+            runner.state.ws_last_msg_ms = t_ttl
+            runner.engine.update_ticker("SOLUSDT", 10.00, 10.01, 10.00, t_ttl)
+
+            def partial_then_full_ioc(**kwargs):
+                oid = "ioc-inc-1"
+                priv.placed_ioc.append({"orderId": oid, "qty": kwargs["qty"]})
+                priv.order_statuses[oid] = ("Filled", 4.0, 9.99)
+                return oid, "PartiallyFilled", 2.0, 10.00
+
+            priv.place_ioc_reduce_only = partial_then_full_ioc  # type: ignore[method-assign]
+            runner._reconcile_live_sync(t_ttl)
+            # Position finishes closing on exchange on next tick
+            priv.positions.pop("SOLUSDT")
+            runner._reconcile_live_sync(t_ttl + 2_000)
+
+            # Exact exit notional = 39.96, volume = 40.0 + 39.96 = 79.96
+            # Exact fee = 40.0*0.0002 + 39.96*0.00055 = 0.008 + 0.021978 = 0.029978
+            # Exact net = (39.96 - 40.0) - 0.029978 = -0.069978!
+            self.assertEqual(runner.state.total_trades, 1)
+            self.assertAlmostEqual(runner.state.cumulative_volume_usd, 79.96, places=4)
+            self.assertAlmostEqual(runner.state.cumulative_realized_pnl_usd, -0.069978, places=6)
+
 
 class TestStdlibWebSocketClient(unittest.TestCase):
     def test_rfc6455_accept_key_normative_vector(self):
