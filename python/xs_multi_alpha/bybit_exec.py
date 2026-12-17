@@ -459,6 +459,7 @@ class ShadowBroker:
             state.day_peak_equity_usd = state.equity_usd
             state.halved_today = False
             state.halve_target_abs_qty = {}
+            state.pending_coin_stops = []
             for pos in state.positions.values():
                 pos.day_ref_price = pos.last_mark_price
                 pos.stopped_today = False

@@ -1625,6 +1625,134 @@ class TestXsMultiAlpha(unittest.TestCase):
                 st_end = RuntimeState.from_dict(json.load(f))
             self.assertAlmostEqual(st_end.cumulative_funding_usd, -6.0, places=5)
 
+    def test_latched_single_coin_stop_keeps_closing_residual_even_after_price_reverts(self) -> None:
+        # Codex exact scenario: short ref=100, squeezed to 126 -> partial IOC reduces 10 -> 5.
+        # Next monitor sees price revert to 124 (<25%) -> MUST STILL close remaining 5 until flat!
+        prof = StrategyProfile.MAIN_A_SIGNALNET_3F
+        hmac_key = hashlib.sha256(b"monday-xs-latched-stop-fixture").hexdigest()
+        env = _valid_envelope(prof, self.now, secret=hmac_key, account_id="uid-ls", max_nav_usd=5000.0, max_order_usd=2000.0)
+        inst = InstrumentMeta("SOLUSDT", "SOLUSDT", "Trading", "0.1", 0.1, 5.0, "0.01")
+        live_qty = [10.0]
+        pass_num = [1]
+
+        def fake_signed(method: str, path: str, body_or_query: str) -> dict:
+            if path == "/v5/user/query-api":
+                return {"retCode": 0, "result": {"userID": "uid-ls"}}
+            if path == "/v5/account/wallet-balance":
+                return {"retCode": 0, "result": {"list": [{"totalEquity": "3900.0"}]}}
+            if path == "/v5/position/list":
+                lst = (
+                    [{"symbol": "SOLUSDT", "side": "Sell", "size": f"{live_qty[0]:.4f}", "positionIdx": 0, "avgPrice": "100", "markPrice": "126"}]
+                    if live_qty[0] > 0.0
+                    else []
+                )
+                return {"retCode": 0, "result": {"list": lst, "nextPageCursor": ""}}
+            if path in ("/v5/order/realtime", "/v5/order/history"):
+                if "orderId=" in body_or_query:
+                    return {"retCode": 0, "result": {"list": [{"orderStatus": "Filled", "cumExecQty": "5.0", "avgPrice": "125"}]}}
+                return {"retCode": 0, "result": {"list": [], "nextPageCursor": ""}}
+            if path == "/v5/order/create":
+                if pass_num[0] == 1:
+                    live_qty[0] = 5.0  # Partial fill: 10 -> 5!
+                else:
+                    live_qty[0] = 0.0  # Pass 2 closes remaining 5 -> 0!
+                return {"retCode": 0, "result": {"orderId": f"stop-p{pass_num[0]}"}}
+            raise AssertionError(f"unexpected {path}")
+
+        env_vars = {"MONDAY_ENVELOPE_HMAC_KEY": hmac_key, "BYBIT_API_KEY": "k", "BYBIT_API_SECRET": "s"}
+        with mock.patch.dict(os.environ, env_vars), mock.patch.object(
+            BybitV5LiveSmallBroker, "_signed_request", side_effect=fake_signed
+        ):
+            with tempfile.TemporaryDirectory() as td:
+                st0 = RuntimeState(
+                    mode=ExecutionMode.LIVE_SMALL.value,
+                    profile=prof.value,
+                    equity_usd=4000.0,
+                    peak_equity_usd=4000.0,
+                    day_peak_equity_usd=4000.0,
+                    positions={"SOLUSDT": PositionState("SOLUSDT", "SOLUSDT", -10.0, 100.0, 100.0, 100.0)},
+                )
+                with open(os.path.join(td, "state.json"), "w", encoding="utf-8") as f:
+                    json.dump(st0.to_dict(), f)
+
+                # Pass 1 @ 126: triggers stop, partially fills 10 -> 5, latches SOLUSDT in pending_coin_stops!
+                m1 = run_monitor_cycle(
+                    state_dir=td,
+                    mode=ExecutionMode.LIVE_SMALL,
+                    profile=prof,
+                    live_bbo={"SOLUSDT": (125.95, 126.05)},
+                    instruments={"SOLUSDT": inst},
+                    envelope=env,
+                    confirm_live_small=True,
+                    now_utc=self.now,
+                )
+                self.assertEqual(m1["action"], "single_coin_stop")
+                self.assertIn("SOLUSDT", m1["residual_positions"])
+                with open(os.path.join(td, "state.json"), "r", encoding="utf-8") as f:
+                    st1 = RuntimeState.from_dict(json.load(f))
+                self.assertIn("SOLUSDT", st1.pending_coin_stops)
+
+                # Pass 2 @ 124 (reverted below 25%!): MUST STILL close remaining 5 -> 0 and clear latch!
+                pass_num[0] = 2
+                m2 = run_monitor_cycle(
+                    state_dir=td,
+                    mode=ExecutionMode.LIVE_SMALL,
+                    profile=prof,
+                    live_bbo={"SOLUSDT": (123.95, 124.05)},
+                    instruments={"SOLUSDT": inst},
+                    envelope=env,
+                    confirm_live_small=True,
+                    now_utc=self.now + datetime.timedelta(minutes=1),
+                )
+                self.assertEqual(m2["action"], "single_coin_stop")
+                self.assertEqual(m2["residual_positions"], {})
+                self.assertAlmostEqual(live_qty[0], 0.0)
+                with open(os.path.join(td, "state.json"), "r", encoding="utf-8") as f:
+                    st2 = RuntimeState.from_dict(json.load(f))
+                self.assertEqual(st2.pending_coin_stops, [])
+
+    def test_shadow_initial_open_midday_excludes_pre_open_funding_events(self) -> None:
+        # Codex exact scenario: first Shadow rebalance opens at 12:00 UTC -> funding cursor MUST be 12:00 UTC
+        # (not 00:00 UTC), so 13:00 UTC monitor excludes 08:00 UTC pre-open funding event!
+        noon_utc = datetime.datetime(2026, 12, 17, 12, 0, tzinfo=datetime.timezone.utc)
+        snap = _make_synthetic_snapshot(noon_utc, n_syms=30)
+        with tempfile.TemporaryDirectory() as td:
+            run_rebalance_cycle(
+                state_dir=td,
+                mode=ExecutionMode.SHADOW,
+                profile=StrategyProfile.MAIN_A_SIGNALNET_3F,
+                initial_nav_usd=5000.0,
+                snapshot=snap,
+                now_utc=noon_utc,
+            )
+            with open(os.path.join(td, "state.json"), "r", encoding="utf-8") as f:
+                st_open = RuntimeState.from_dict(json.load(f))
+            noon_ms = int(noon_utc.timestamp() * 1000)
+            self.assertEqual(st_open.last_funding_settled_ms, noon_ms)
+            self.assertEqual(st_open.funding_epoch_start_ms, noon_ms)
+
+            # Online monitor at 13:00 UTC queries funding with start_ms_exclusive == 12:00 UTC (never 00:00 UTC!)
+            seen_starts: list[int] = []
+
+            def fake_by_day(bbs: str, start_ms: int, end_ms: int) -> dict[int, float]:
+                seen_starts.append(start_ms)
+                return {}
+
+            with mock.patch.object(
+                runner_mod,
+                "fetch_bybit_instruments_and_bbo",
+                return_value=(snap.instruments, snap.live_bbo),
+            ), mock.patch.object(runner_mod, "fetch_bybit_funding_by_day_between", side_effect=fake_by_day):
+                run_monitor_cycle(
+                    state_dir=td,
+                    mode=ExecutionMode.SHADOW,
+                    profile=StrategyProfile.MAIN_A_SIGNALNET_3F,
+                    live_bbo=None,
+                    now_utc=noon_utc + datetime.timedelta(hours=1),
+                )
+            self.assertGreater(len(seen_starts), 0)
+            self.assertTrue(all(s == noon_ms for s in seen_starts))
+
 
 if __name__ == "__main__":
     unittest.main()

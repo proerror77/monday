@@ -155,6 +155,7 @@ def run_rebalance_cycle(
             force_same_day=force_same_day,
             now_utc=now_utc,
             live_broker=live_broker,
+            online_mode=(snapshot is None),
         )
 
 
@@ -170,6 +171,7 @@ def _execute_rebalance_under_lock(
     force_same_day: bool,
     now_utc: Optional[datetime.datetime],
     live_broker: Optional[BybitV5LiveSmallBroker],
+    online_mode: bool = False,
 ) -> dict:
     state = load_or_init_state(state_dir, mode, profile, initial_nav_usd)
     if state.paused:
@@ -275,26 +277,47 @@ def _execute_rebalance_under_lock(
                         raise RiskRejectionError(
                             f"missing or non-finite funding rate for held Shadow position {sym} on day_ts={ds.day_ts_ms[idx]}"
                         )
+
+                # Effective daily rate for each epoch day, excluding pre-open funding on a mid-day opening day.
+                eff_day_rates: list[tuple[int, float]] = []
+                for idx in epoch_indices:
+                    ts = ds.day_ts_ms[idx]
+                    day_rate = ds.fr_bybit_daily[idx]
+                    if ts < epoch_start_ms < (ts + DAY_MS):
+                        if online_mode:
+                            by_day_exact = fetch_bybit_funding_by_day_between(
+                                pos.bybit_symbol, epoch_start_ms, ts + DAY_MS
+                            )
+                            if by_day_exact is None:
+                                raise RiskRejectionError(
+                                    f"failed to fetch exact post-open funding for {sym} on partial opening day"
+                                )
+                            day_rate = by_day_exact.get(ts, 0.0)
+                        else:
+                            held_frac = ((ts + DAY_MS) - epoch_start_ms) / float(DAY_MS)
+                            day_rate = day_rate * max(0.0, min(1.0, held_frac))
+                    eff_day_rates.append((idx, day_rate))
+
                 scalar_already = state.intraday_funding_settled_rates.get(sym, 0.0)
                 if state.funding_settled_by_day and scalar_already == 0.0:
                     # Exact day-keyed subtraction (online Bybit monitor settlements split by UTC day).
-                    for idx in epoch_indices:
+                    for idx, day_rate in eff_day_rates:
                         day_key = str(ds.day_ts_ms[idx])
                         settled_that_day = state.funding_settled_by_day.get(day_key, {}).get(sym, 0.0)
-                        rem_rate = ds.fr_bybit_daily[idx] - settled_that_day
+                        rem_rate = day_rate - settled_that_day
                         px_day = ds.close[idx] if (math.isfinite(ds.close[idx]) and ds.close[idx] > 0.0) else pos.last_mark_price
                         multi_day_funding_pnl += -(pos.qty * px_day) * rem_rate
                 elif scalar_already != 0.0:
                     # Epoch-total subtraction (cross-midnight scalar monitor settlements cover [epoch_start, settled]).
-                    total_epoch_rate = sum(ds.fr_bybit_daily[idx] for idx in epoch_indices)
+                    total_epoch_rate = sum(r for _, r in eff_day_rates)
                     rem_rate = total_epoch_rate - scalar_already
                     last_px = ds.close[epoch_indices[-1]]
                     px_ref = last_px if (math.isfinite(last_px) and last_px > 0.0) else pos.last_mark_price
                     multi_day_funding_pnl += -(pos.qty * px_ref) * rem_rate
                 else:
-                    for idx in epoch_indices:
+                    for idx, day_rate in eff_day_rates:
                         px_day = ds.close[idx] if (math.isfinite(ds.close[idx]) and ds.close[idx] > 0.0) else pos.last_mark_price
-                        multi_day_funding_pnl += -(pos.qty * px_day) * ds.fr_bybit_daily[idx]
+                        multi_day_funding_pnl += -(pos.qty * px_day) * day_rate
             state.equity_usd += multi_day_funding_pnl
             state.cumulative_funding_usd += multi_day_funding_pnl
             state.funding_epoch_start_ms = snap_end_ms
@@ -303,6 +326,11 @@ def _execute_rebalance_under_lock(
             state.funding_settled_by_day = {
                 dk: dv for dk, dv in state.funding_settled_by_day.items() if int(dk) >= snap_end_ms
             }
+        elif not held_syms:
+            # Opening fresh positions from flat: initialize funding cursor to actual execution time below
+            # (never UTC midnight, so pre-open funding events earlier today are never credited to new positions!).
+            state.intraday_funding_settled_rates = {}
+            state.funding_settled_by_day = {}
         elif state.funding_epoch_start_ms is None or snap_end_ms > state.funding_epoch_start_ms:
             state.funding_epoch_start_ms = snap_end_ms
             state.last_funding_settled_ms = max(state.last_funding_settled_ms or 0, snap_end_ms)
@@ -391,6 +419,7 @@ def _execute_rebalance_under_lock(
             state.day_peak_equity_usd = state.equity_usd
             state.halved_today = False
             state.halve_target_abs_qty = {}
+            state.pending_coin_stops = []
             state.daily_refs_day_utc = sig_res.signal_day_utc
             state.daily_ref_prices = {
                 sym: 0.5 * (bbo[0] + bbo[1])
@@ -407,7 +436,12 @@ def _execute_rebalance_under_lock(
         # Pass now_utc directly (None in live CLI -> live UTC re-read before EVERY /v5/order/create!).
         fills = live_broker.submit_orders(intents, snap.instruments, now_utc, state.equity_usd)
     else:
+        was_flat_before = not any(abs(p.qty) > 1e-12 for p in state.positions.values())
         fills = ShadowBroker().execute_intents(state, intents, check_now, reset_day_refs=True)
+        if was_flat_before and any(abs(p.qty) > 1e-12 for p in state.positions.values()):
+            open_ms = int(check_now.timestamp() * 1000)
+            state.funding_epoch_start_ms = open_ms
+            state.last_funding_settled_ms = open_ms
 
     # Advance EMA weights and last_rebalance_day_utc ONLY when all rebalance orders were admitted
     # (prevents double-EMA smoothing across reduce-first completions AND retries PostOnly auto-cancels).
@@ -617,12 +651,28 @@ def _execute_monitor_under_lock(
                         )
             state.last_funding_settled_ms = max(state.last_funding_settled_ms or 0, now_ms)
 
+    # Prune any latched pending_coin_stops whose live positions are already confirmed flat!
+    if state.pending_coin_stops:
+        state.pending_coin_stops = [
+            s for s in state.pending_coin_stops if s in state.positions and abs(state.positions[s].qty) > 1e-12
+        ]
+
     decision = guard.evaluate_intraday_risk(state, fetched_bbo)
 
-    # Persist latched kill-switch pause BEFORE any potentially failing exchange cancel/flatten calls!
+    # Persist latched kill-switch pause & newly triggered single-coin stops BEFORE any exchange calls!
+    state_dirty_pre_exit = False
     if decision.latch_pause and (not state.paused or state.pause_reason != decision.pause_reason):
         state.paused = True
         state.pause_reason = decision.pause_reason
+        state_dirty_pre_exit = True
+    new_stop_syms = [
+        o.symbol for o in decision.reduce_only_intents if o.reason.startswith("single_coin_hard_stop")
+    ]
+    for s in new_stop_syms:
+        if s not in state.pending_coin_stops:
+            state.pending_coin_stops.append(s)
+            state_dirty_pre_exit = True
+    if state_dirty_pre_exit:
         atomic_write_json(state_path, state.to_dict())
 
     # If a prior partial emergency halve has already reached all target residuals (e.g. filled out-of-band),
@@ -680,6 +730,8 @@ def _execute_monitor_under_lock(
                         if rem_q < max(min_q * 0.5, 1e-12):
                             if sym in state.positions:
                                 state.positions[sym].stopped_today = True
+                            if sym in state.pending_coin_stops:
+                                state.pending_coin_stops.remove(sym)
                         else:
                             residual_positions[sym] = rem_q
                 elif decision.action == "emergency_halve":
@@ -693,6 +745,8 @@ def _execute_monitor_under_lock(
                         if rem_q < max(min_q * 0.5, 1e-12):
                             if sym in state.positions:
                                 state.positions[sym].stopped_today = True
+                            if sym in state.pending_coin_stops:
+                                state.pending_coin_stops.remove(sym)
                         else:
                             residual_positions[sym] = rem_q
                     all_halved = True
@@ -714,6 +768,9 @@ def _execute_monitor_under_lock(
             sb = ShadowBroker()
             sb.mark_to_market(state, fetched_bbo)
             fills = sb.execute_intents(state, decision.reduce_only_intents, now, reset_day_refs=False)
+            for o in decision.reduce_only_intents:
+                if o.reason.startswith("single_coin_hard_stop") and o.symbol in state.pending_coin_stops:
+                    state.pending_coin_stops.remove(o.symbol)
             if decision.action == "emergency_halve":
                 state.halved_today = True
                 state.halve_target_abs_qty = {}

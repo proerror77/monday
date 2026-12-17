@@ -80,6 +80,7 @@ class RuntimeState:
     pause_reason: Optional[str] = None
     halved_today: bool = False
     halve_target_abs_qty: Dict[str, float] = field(default_factory=dict)
+    pending_coin_stops: List[str] = field(default_factory=list)
     cumulative_funding_usd: float = 0.0
     cumulative_fees_usd: float = 0.0
     ema_weights_a: Dict[str, float] = field(default_factory=dict)
@@ -124,6 +125,7 @@ class RuntimeState:
                 str(k): float(v)
                 for k, v in dict(raw.get("halve_target_abs_qty", {})).items()  # type: ignore[arg-type]
             },
+            pending_coin_stops=[str(s) for s in list(raw.get("pending_coin_stops", []))],  # type: ignore[arg-type]
             cumulative_funding_usd=float(raw.get("cumulative_funding_usd", 0.0)),  # type: ignore[arg-type]
             cumulative_fees_usd=float(raw.get("cumulative_fees_usd", 0.0)),  # type: ignore[arg-type]
             ema_weights_a={
@@ -512,26 +514,40 @@ class RiskGuard:
                 pause_reason=f"intraday_dd_{dd_pct*100:.2f}pct_exceeded_{self.limits.portfolio_hard_kill_switch_dd_pct*100:.1f}pct",
             )
 
-        # 2) Evaluate Single-Coin Intraday Hard Squeeze Stops (25% adverse move from daily reference price)
-        #    independently so an active/retrying emergency halve NEVER blocks a 25% coin stop!
+        # 2) Evaluate Single-Coin Intraday Hard Squeeze Stops (25% adverse move from daily reference price
+        #    OR already latched in state.pending_coin_stops until confirmed flat on exchange!)
         stop_orders_by_sym: Dict[str, OrderIntent] = {}
+        pending_stop_set = set(state.pending_coin_stops)
         for sym, pos in state.positions.items():
-            if pos.qty == 0.0 or pos.stopped_today or pos.day_ref_price <= 0.0:
+            if abs(pos.qty) <= 1e-12 or pos.stopped_today:
                 continue
+            is_latched_stop = sym in pending_stop_set
             bbo = live_bbo.get(sym)
             if bbo is None:
-                continue
-            bid, ask = bbo
-            if not (bid > 0.0 and ask > bid):
-                continue
+                if not is_latched_stop:
+                    continue
+                bid, ask = pos.last_mark_price, pos.last_mark_price * 1.0002
+            else:
+                bid, ask = bbo
+                if not (bid > 0.0 and ask > bid):
+                    if not is_latched_stop:
+                        continue
+                    bid, ask = pos.last_mark_price, pos.last_mark_price * 1.0002
             mid = 0.5 * (bid + ask)
-            adv = (
-                (pos.day_ref_price - mid) / pos.day_ref_price
-                if pos.qty > 0.0
-                else (mid - pos.day_ref_price) / pos.day_ref_price
-            )
-            if adv >= self.limits.single_coin_intraday_hard_stop_pct:
+            adv = 0.0
+            if pos.day_ref_price > 0.0:
+                adv = (
+                    (pos.day_ref_price - mid) / pos.day_ref_price
+                    if pos.qty > 0.0
+                    else (mid - pos.day_ref_price) / pos.day_ref_price
+                )
+            if is_latched_stop or (pos.day_ref_price > 0.0 and adv >= self.limits.single_coin_intraday_hard_stop_pct):
                 side = "Sell" if pos.qty > 0.0 else "Buy"
+                reason_tag = (
+                    f"single_coin_hard_stop_{adv*100:.1f}pct"
+                    if adv >= self.limits.single_coin_intraday_hard_stop_pct
+                    else "single_coin_hard_stop_latched_residual"
+                )
                 stop_orders_by_sym[sym] = OrderIntent(
                     symbol=sym,
                     bybit_symbol=pos.bybit_symbol,
@@ -542,7 +558,7 @@ class RiskGuard:
                     bid_price=bid,
                     ask_price=ask,
                     reduce_only=True,
-                    reason=f"single_coin_hard_stop_{adv*100:.1f}pct",
+                    reason=reason_tag,
                 )
 
         # 3) Emergency Halve Breaker (-5% intraday DD, or active partial-halve retry):
