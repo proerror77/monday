@@ -146,11 +146,117 @@ import json, sys
 d = json.loads(sys.argv[1])
 assert d["event"] == "xs_multi_alpha_live_small_paused", d
 assert d["monitor_timer"] == "inactive", d
+assert d["monitor_timer_enabled"] == "disabled", d
 assert d["rebalance_timer"] == "inactive", d
+assert d["rebalance_timer_enabled"] == "disabled", d
 assert d["monitor_service"] == "inactive", d
 assert d["rebalance_service"] == "inactive", d
 ' "$PAUSE_OUT"
 grep -q '^stop xs-multi-alpha-live-small-rebalance.service xs-multi-alpha-live-small-monitor.service$' "${MOCK_STATE}/calls.log"
+
+# 4b) Unreachable / always-failing systemctl MUST fail closed for BOTH pause (staged & unstaged) AND stage!
+FAILING_SYSCTL="${TMP}/failing-systemctl"
+cat > "$FAILING_SYSCTL" <<'MOCK'
+#!/usr/bin/env bash
+echo "Failed to connect to bus: No such file or directory" >&2
+exit 1
+MOCK
+chmod +x "$FAILING_SYSCTL"
+
+if XS_TEST_SYSTEMCTL="$FAILING_SYSCTL" bash "$HOSTCTL" --test-root "$TEST_ROOT" pause >/dev/null 2>&1; then
+  echo "FAIL: pause reported success when systemctl could not connect to bus (staged host)!" >&2
+  exit 1
+fi
+UNSTAGED_ROOT="${TMP}/unstaged-root"
+if XS_TEST_SYSTEMCTL="$FAILING_SYSCTL" bash "$HOSTCTL" --test-root "$UNSTAGED_ROOT" pause >/dev/null 2>&1; then
+  echo "FAIL: pause reported success when systemctl could not connect to bus (unstaged host)!" >&2
+  exit 1
+fi
+if XS_TEST_SYSTEMCTL="$FAILING_SYSCTL" bash "$HOSTCTL" --test-root "$TEST_ROOT" stage "$TARBALL" "$TAR_SHA" "3333333333333333333333333333333333333333" >/dev/null 2>&1; then
+  echo "FAIL: stage succeeded when systemctl could not verify stopped state!" >&2
+  exit 1
+fi
+AFTER_FAIL_STAGE_SHA=$(shasum -a 256 "${TEST_ROOT}/opt/monday-xs-multi-alpha/RELEASE_INFO.json" | awk '{print $1}')
+if [[ $ORIG_REL_SHA != "$AFTER_FAIL_STAGE_SHA" ]]; then
+  echo "FAIL: stage mutated RELEASE_INFO.json after systemctl query failure!" >&2
+  exit 1
+fi
+
+# 4c) Pause MUST also fail closed if stop/disable return 0 but is-active errors OR reports deactivating!
+QUERY_ERR_SYSCTL="${TMP}/query-err-systemctl"
+cat > "$QUERY_ERR_SYSCTL" <<'MOCK'
+#!/usr/bin/env bash
+case "${1:-}" in
+  disable|stop) exit 0 ;;
+  is-active) echo "Failed to connect to bus" >&2; exit 1 ;;
+  *) exit 1 ;;
+esac
+MOCK
+chmod +x "$QUERY_ERR_SYSCTL"
+if XS_TEST_SYSTEMCTL="$QUERY_ERR_SYSCTL" bash "$HOSTCTL" --test-root "$TEST_ROOT" pause >/dev/null 2>&1; then
+  echo "FAIL: pause reported success when post-stop is-active query failed!" >&2
+  exit 1
+fi
+
+DEACT_SYSCTL="${TMP}/deact-systemctl"
+cat > "$DEACT_SYSCTL" <<'MOCK'
+#!/usr/bin/env bash
+case "${1:-}" in
+  disable|stop) exit 0 ;;
+  is-active)
+    if [[ ${2:-} == *rebalance.service ]]; then
+      echo "deactivating"
+      exit 3
+    fi
+    echo "inactive"
+    exit 3
+    ;;
+  is-enabled) echo "disabled"; exit 1 ;;
+  *) exit 0 ;;
+esac
+MOCK
+chmod +x "$DEACT_SYSCTL"
+if XS_TEST_SYSTEMCTL="$DEACT_SYSCTL" bash "$HOSTCTL" --test-root "$TEST_ROOT" pause >/dev/null 2>&1; then
+  echo "FAIL: pause reported success while rebalance service was still deactivating!" >&2
+  exit 1
+fi
+
+# 4d) Fresh-host stage MUST succeed cleanly on both systemd 255 (not-found rc=4) and older systemd (<249)
+FRESH_255_SYSCTL="${TMP}/fresh-255-systemctl"
+cat > "$FRESH_255_SYSCTL" <<'MOCK'
+#!/usr/bin/env bash
+case "${1:-}" in
+  daemon-reload) exit 0 ;;
+  is-active) echo "inactive"; exit 4 ;;
+  is-enabled) echo "not-found"; exit 4 ;;
+  *) exit 0 ;;
+esac
+MOCK
+chmod +x "$FRESH_255_SYSCTL"
+XS_TEST_SYSTEMCTL="$FRESH_255_SYSCTL" bash "$HOSTCTL" --test-root "${TMP}/fresh255" stage "$TARBALL" "$TAR_SHA" "$DUMMY_COMMIT" >/dev/null
+
+FRESH_OLD_SYSCTL="${TMP}/fresh-old-systemctl"
+cat > "$FRESH_OLD_SYSCTL" <<'MOCK'
+#!/usr/bin/env bash
+ROOT_ETC="${XS_FRESH_OLD_SYSDIR:?}"
+case "${1:-}" in
+  daemon-reload) exit 0 ;;
+  is-active) echo "inactive"; exit 3 ;;
+  is-enabled)
+    u="${2:?}"
+    if [[ -e "${ROOT_ETC}/${u}" ]]; then
+      echo "disabled"
+      exit 1
+    fi
+    echo "Failed to get unit file state for ${u}: No such file or directory" >&2
+    exit 1
+    ;;
+  *) exit 0 ;;
+esac
+MOCK
+chmod +x "$FRESH_OLD_SYSCTL"
+XS_TEST_SYSTEMCTL="$FRESH_OLD_SYSCTL" XS_FRESH_OLD_SYSDIR="${TMP}/freshold/etc/systemd/system" \
+  bash "$HOSTCTL" --test-root "${TMP}/freshold" stage "$TARBALL" "$TAR_SHA" "$DUMMY_COMMIT" >/dev/null
 
 # 5) Preflight permission, non-readable envelope (0400), profile mismatch, and shell-injection checks
 # Construct synthetic fixture env values dynamically (zero tracked secret literals in repo).

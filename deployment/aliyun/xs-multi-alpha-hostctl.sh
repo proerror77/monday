@@ -84,27 +84,85 @@ should_use_systemctl() {
   [[ -z $TEST_ROOT || -n ${XS_TEST_SYSTEMCTL:-} ]]
 }
 
+query_unit_active_state() {
+  local unit=$1
+  local err_file out rc err
+  err_file=$(mktemp)
+  rc=0
+  out=$("$SYSTEMCTL_BIN" is-active "$unit" 2>"$err_file") || rc=$?
+  err=$(cat "$err_file" 2>/dev/null || true)
+  rm -f "$err_file"
+  out=$(printf '%s' "$out" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+  case "$out" in
+    inactive|failed)
+      if [[ $rc -ne 3 && $rc -ne 4 ]]; then
+        echo "ERROR: unexpected systemctl is-active exit code for $unit (state=${out}, rc=${rc}, stderr=${err})" >&2
+        return 2
+      fi
+      printf '%s\n' "$out"
+      return 0
+      ;;
+    active|activating|deactivating|reloading|refreshing|maintenance)
+      echo "ERROR: unit $unit is not stopped (state=${out}); run pause and verify stopped before proceeding" >&2
+      return 2
+      ;;
+    *)
+      echo "ERROR: failed to verify systemd active state for $unit (rc=${rc}, stdout='${out}', stderr='${err}')" >&2
+      return 2
+      ;;
+  esac
+}
+
+query_unit_enabled_state() {
+  local unit=$1
+  local err_file out rc err
+  err_file=$(mktemp)
+  rc=0
+  out=$("$SYSTEMCTL_BIN" is-enabled "$unit" 2>"$err_file") || rc=$?
+  err=$(cat "$err_file" 2>/dev/null || true)
+  rm -f "$err_file"
+  out=$(printf '%s' "$out" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+  case "$out" in
+    disabled|masked|masked-runtime|not-found)
+      if [[ $rc -ne 1 && $rc -ne 4 ]]; then
+        echo "ERROR: unexpected systemctl is-enabled exit code for $unit (state=${out}, rc=${rc}, stderr=${err})" >&2
+        return 2
+      fi
+      printf '%s\n' "$out"
+      return 0
+      ;;
+    enabled|enabled-runtime|linked|linked-runtime|alias|indirect|generated|transient)
+      echo "ERROR: timer $unit is enabled (state=${out}); run pause and verify disabled before proceeding" >&2
+      return 2
+      ;;
+    "")
+      # Older systemd (<249) emits empty stdout + rc=1 + specific stderr when a unit file
+      # is not installed yet. Never treat generic errors (e.g. D-Bus connection failure) as absent.
+      if [[ ! -e "${SYSTEMD_DIR}/${unit}" && ( $rc -eq 1 || $rc -eq 4 ) && $err == *"Failed to get unit file state for ${unit}: No such file or directory"* ]]; then
+        printf '%s\n' "not-found"
+        return 0
+      fi
+      echo "ERROR: failed to verify systemd enabled state for $unit (rc=${rc}, stderr='${err}')" >&2
+      return 2
+      ;;
+    *)
+      echo "ERROR: failed to verify systemd enabled state for $unit (rc=${rc}, stdout='${out}', stderr='${err}')" >&2
+      return 2
+      ;;
+  esac
+}
+
 assert_all_units_stopped_and_disabled() {
   if ! should_use_systemctl; then
     return 0
   fi
-  local u state
+  local u
   for u in "${TIMERS[@]}"; do
-    if "$SYSTEMCTL_BIN" is-active --quiet "$u" 2>/dev/null; then
-      echo "ERROR: timer $u is active; run pause and confirm stopped before proceeding" >&2
-      exit 2
-    fi
-    if "$SYSTEMCTL_BIN" is-enabled --quiet "$u" 2>/dev/null; then
-      echo "ERROR: timer $u is enabled; run pause and confirm disabled before proceeding" >&2
-      exit 2
-    fi
+    query_unit_active_state "$u" >/dev/null
+    query_unit_enabled_state "$u" >/dev/null
   done
   for u in "${SERVICES[@]}"; do
-    state=$("$SYSTEMCTL_BIN" is-active "$u" 2>/dev/null || true)
-    if [[ $state == "active" || $state == "activating" || $state == "deactivating" || $state == "reloading" ]]; then
-      echo "ERROR: service $u is still running (state=${state}); run pause and wait for exit before proceeding" >&2
-      exit 2
-    fi
+    query_unit_active_state "$u" >/dev/null
   done
 }
 
@@ -370,6 +428,10 @@ cmd_activate() {
     local mon_active reb_active
     mon_active=$("$SYSTEMCTL_BIN" is-active xs-multi-alpha-live-small-monitor.timer)
     reb_active=$("$SYSTEMCTL_BIN" is-active xs-multi-alpha-live-small-rebalance.timer)
+    if [[ $mon_active != "active" || $reb_active != "active" ]]; then
+      echo "ERROR: expected both timers active after enable (monitor=${mon_active}, rebalance=${reb_active})" >&2
+      exit 2
+    fi
     cat <<EOF
 {
   "event": "xs_multi_alpha_live_small_activated",
@@ -384,25 +446,57 @@ EOF
 cmd_pause() {
   require_root_in_prod
   if should_use_systemctl; then
-    # Disable and stop both timers FIRST so no new service invocation starts,
-    # then explicitly stop any in-flight rebalance/monitor service process!
-    "$SYSTEMCTL_BIN" disable --now "${TIMERS[@]}" 2>/dev/null || true
-    "$SYSTEMCTL_BIN" stop "${SERVICES[@]}" 2>/dev/null || true
-    # Verify ALL timers AND services are completely stopped/disabled before reporting paused.
-    assert_all_units_stopped_and_disabled
+    local existing_timers=() missing_timers=()
+    local existing_services=() missing_services=()
+    local u
+    for u in "${TIMERS[@]}"; do
+      if [[ -e "${SYSTEMD_DIR}/${u}" ]]; then
+        existing_timers+=("$u")
+      else
+        missing_timers+=("$u")
+      fi
+    done
+    for u in "${SERVICES[@]}"; do
+      if [[ -e "${SYSTEMD_DIR}/${u}" ]]; then
+        existing_services+=("$u")
+      else
+        missing_services+=("$u")
+      fi
+    done
 
-    local mon_t reb_t mon_s reb_s
-    mon_t=$("$SYSTEMCTL_BIN" is-active xs-multi-alpha-live-small-monitor.timer 2>/dev/null || true)
-    reb_t=$("$SYSTEMCTL_BIN" is-active xs-multi-alpha-live-small-rebalance.timer 2>/dev/null || true)
-    mon_s=$("$SYSTEMCTL_BIN" is-active xs-multi-alpha-live-small-monitor.service 2>/dev/null || true)
-    reb_s=$("$SYSTEMCTL_BIN" is-active xs-multi-alpha-live-small-rebalance.service 2>/dev/null || true)
+    # Disable and stop timers FIRST so no new service invocation starts,
+    # then explicitly stop any in-flight rebalance/monitor service process.
+    if ((${#existing_timers[@]} > 0)); then
+      "$SYSTEMCTL_BIN" disable --now "${existing_timers[@]}"
+    fi
+    if ((${#missing_timers[@]} > 0)); then
+      "$SYSTEMCTL_BIN" disable --now "${missing_timers[@]}" >/dev/null 2>&1 || true
+    fi
+    if ((${#existing_services[@]} > 0)); then
+      "$SYSTEMCTL_BIN" stop "${existing_services[@]}"
+    fi
+    if ((${#missing_services[@]} > 0)); then
+      "$SYSTEMCTL_BIN" stop "${missing_services[@]}" >/dev/null 2>&1 || true
+    fi
+
+    # Verify ALL timers AND services are explicitly stopped/disabled via systemd;
+    # never treat query failures or empty output as stopped.
+    local mon_t reb_t mon_s reb_s mon_t_en reb_t_en
+    mon_t=$(query_unit_active_state xs-multi-alpha-live-small-monitor.timer)
+    mon_t_en=$(query_unit_enabled_state xs-multi-alpha-live-small-monitor.timer)
+    reb_t=$(query_unit_active_state xs-multi-alpha-live-small-rebalance.timer)
+    reb_t_en=$(query_unit_enabled_state xs-multi-alpha-live-small-rebalance.timer)
+    mon_s=$(query_unit_active_state xs-multi-alpha-live-small-monitor.service)
+    reb_s=$(query_unit_active_state xs-multi-alpha-live-small-rebalance.service)
     cat <<EOF
 {
   "event": "xs_multi_alpha_live_small_paused",
-  "monitor_timer": "${mon_t:-inactive}",
-  "rebalance_timer": "${reb_t:-inactive}",
-  "monitor_service": "${mon_s:-inactive}",
-  "rebalance_service": "${reb_s:-inactive}",
+  "monitor_timer": "${mon_t}",
+  "monitor_timer_enabled": "${mon_t_en}",
+  "rebalance_timer": "${reb_t}",
+  "rebalance_timer_enabled": "${reb_t_en}",
+  "monitor_service": "${mon_s}",
+  "rebalance_service": "${reb_s}",
   "paused_at_utc": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 }
 EOF
