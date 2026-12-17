@@ -2638,6 +2638,94 @@ class TestXsMultiAlpha(unittest.TestCase):
                 self.assertEqual(len(err2), 1)
                 self.assertEqual(err2[0]["prior_accepted_order_ids"], ["ord-mon-btc-1"])
 
+    def test_live_small_records_actual_fill_fee_and_marks_unknown_fee_none(self) -> None:
+        # Codex exact scenario:
+        # 1) Confirmed fill with cumExecQty=1, avgPrice=100, cumExecFee=0.055 -> receipt.fee_usd == 0.055
+        #    and rebalance fees_usd_cycle aggregates actual fees (never hardcoded 0.0)!
+        # 2) Confirmed fill omitting cumExecFee -> receipt.fee_usd is None and fees_usd_cycle is None (unknown)!
+        prof = StrategyProfile.MAIN_A_SIGNALNET_3F
+        hmac_key = hashlib.sha256(b"monday-xs-live-fee-audit-fixture").hexdigest()
+        env = _valid_envelope(prof, self.now, secret=hmac_key, account_id="uid-fee", max_nav_usd=5000.0, max_order_usd=2000.0)
+        guard = RiskGuard(ExecutionMode.LIVE_SMALL, prof, envelope=env, confirm_live_small=True, hmac_secret=hmac_key)
+        inst = InstrumentMeta("BTCUSDT", "BTCUSDT", "Trading", "0.1", 0.1, 5.0, "0.01")
+        intent = OrderIntent("BTCUSDT", "BTCUSDT", "Buy", 1.0, 100.0, 100.0, 99.99, 100.01, False, "daily_rebalance")
+        fee_payload: list[dict] = [{"orderStatus": "Filled", "cumExecQty": "1", "avgPrice": "100", "cumExecFee": "0.055"}]
+
+        def fake_signed(method: str, path: str, body_or_query: str) -> dict:
+            if path == "/v5/user/query-api":
+                return {"retCode": 0, "result": {"userID": "uid-fee"}}
+            if path == "/v5/order/create":
+                return {"retCode": 0, "result": {"orderId": "ord-fee-1"}}
+            if path == "/v5/order/realtime":
+                return {"retCode": 0, "result": {"list": list(fee_payload)}}
+            if path == "/v5/account/wallet-balance":
+                return {"retCode": 0, "result": {"list": [{"totalEquity": "3760.0"}]}}
+            if path == "/v5/position/list":
+                return {
+                    "retCode": 0,
+                    "result": {
+                        "list": [{"symbol": "BTCUSDT", "side": "Buy", "size": "2.0", "positionIdx": 0, "avgPrice": "100", "markPrice": "94"}],
+                        "nextPageCursor": "",
+                    },
+                }
+            raise AssertionError(f"unexpected {path}")
+
+        env_vars = {"MONDAY_ENVELOPE_HMAC_KEY": hmac_key, "BYBIT_API_KEY": "k", "BYBIT_API_SECRET": "s"}
+        with mock.patch.dict(os.environ, env_vars), mock.patch.object(
+            BybitV5LiveSmallBroker, "_signed_request", side_effect=fake_signed
+        ):
+            broker = BybitV5LiveSmallBroker(guard)
+            with tempfile.TemporaryDirectory() as td:
+                ledger = os.path.join(td, "ledger.jsonl")
+                # 1) Known cumExecFee = 0.055
+                r_known = broker.submit_orders([intent], {"BTCUSDT": inst}, self.now, 4000.0, audit_ledger_path=ledger)
+                self.assertEqual(len(r_known), 1)
+                self.assertAlmostEqual(r_known[0].notional_usd, 100.0)
+                self.assertAlmostEqual(r_known[0].fee_usd or 0.0, 0.055, places=6)
+
+                # 2) Omitted cumExecFee on confirmed fill -> fee_usd MUST be None (never 0.0)!
+                fee_payload[:] = [{"orderStatus": "Filled", "cumExecQty": "1", "avgPrice": "100"}]
+                r_unknown = broker.submit_orders([intent], {"BTCUSDT": inst}, self.now, 4000.0, audit_ledger_path=ledger)
+                self.assertEqual(len(r_unknown), 1)
+                self.assertIsNone(r_unknown[0].fee_usd)
+
+                with open(ledger, "r", encoding="utf-8") as f:
+                    rbs = [json.loads(ln) for ln in f if json.loads(ln)["event"] == "live_order_readback"]
+                self.assertAlmostEqual(rbs[0]["fee_usd"], 0.055, places=6)
+                self.assertIsNone(rbs[1]["fee_usd"])
+
+            # 3) End-to-end monitor receipt aggregates known fee (0.055) vs unknown (None)!
+            with tempfile.TemporaryDirectory() as td2:
+                st0 = RuntimeState(
+                    mode=ExecutionMode.LIVE_SMALL.value,
+                    profile=prof.value,
+                    equity_usd=4000.0,
+                    peak_equity_usd=4000.0,
+                    day_peak_equity_usd=4000.0,
+                    positions={"BTCUSDT": PositionState("BTCUSDT", "BTCUSDT", 2.0, 100.0, 100.0, 100.0)},
+                )
+                with open(os.path.join(td2, "state.json"), "w", encoding="utf-8") as f:
+                    json.dump(st0.to_dict(), f)
+                fee_payload[:] = [{"orderStatus": "Filled", "cumExecQty": "1", "avgPrice": "94", "cumExecFee": "0.0517"}]
+
+                def mon_signed(method: str, path: str, body_or_query: str) -> dict:
+                    if path == "/v5/order/realtime" and "orderId=" not in body_or_query:
+                        return {"retCode": 0, "result": {"list": [], "nextPageCursor": ""}}
+                    return fake_signed(method, path, body_or_query)
+
+                with mock.patch.object(BybitV5LiveSmallBroker, "_signed_request", side_effect=mon_signed):
+                    m = run_monitor_cycle(
+                        state_dir=td2,
+                        mode=ExecutionMode.LIVE_SMALL,
+                        profile=prof,
+                        live_bbo={"BTCUSDT": (93.99, 94.01)},
+                        instruments={"BTCUSDT": inst},
+                        envelope=env,
+                        confirm_live_small=True,
+                        now_utc=self.now,
+                    )
+                self.assertAlmostEqual(m["fees_usd_cycle"], 0.0517, places=4)
+
 
 if __name__ == "__main__":
     unittest.main()

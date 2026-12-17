@@ -301,7 +301,7 @@ class FillReceipt:
     qty: float  # confirmed filled qty (0.0 for resting unfilled LiveSmall PostOnly order)
     fill_price: float  # confirmed average fill price (0.0 if unfilled)
     notional_usd: float  # confirmed filled notional_usd (0.0 if unfilled)
-    fee_usd: float
+    fee_usd: Optional[float]  # confirmed execution fee in USD; None if filled but exchange omitted fee
     reduce_only: bool
     order_id: str
     mode: str
@@ -621,8 +621,10 @@ class BybitV5LiveSmallBroker:
                 )
         return cancelled
 
-    def fetch_order_fill_status(self, bybit_symbol: str, order_id: str) -> Tuple[str, float, float]:
-        """Read back current/terminal execution status, cumExecQty, and avgPrice for an orderId."""
+    def fetch_order_fill_status(
+        self, bybit_symbol: str, order_id: str
+    ) -> Tuple[str, float, float, Optional[float]]:
+        """Read back execution status, cumExecQty, avgPrice, and optional cumExecFee for an orderId."""
         q = f"category=linear&symbol={bybit_symbol}&orderId={urllib.parse.quote(order_id, safe='')}"
         for endpoint in ("/v5/order/realtime", "/v5/order/history"):
             res = self._signed_request("GET", endpoint, q)
@@ -632,8 +634,20 @@ class BybitV5LiveSmallBroker:
                 status = str(item.get("orderStatus") or "Unknown")
                 exec_qty = float(item.get("cumExecQty") or 0.0)
                 avg_px = float(item.get("avgPrice") or 0.0)
-                return status, exec_qty, avg_px
-        return "Unknown", 0.0, 0.0
+                fee_usd: Optional[float] = None
+                raw_fee = item.get("cumExecFee")
+                if raw_fee is not None and str(raw_fee).strip() != "":
+                    val = float(raw_fee)
+                    if math.isfinite(val):
+                        fee_usd = val
+                elif isinstance(item.get("cumFeeDetail"), Mapping):
+                    usdt_fee = item["cumFeeDetail"].get("USDT")
+                    if usdt_fee is not None and str(usdt_fee).strip() != "":
+                        val = float(usdt_fee)
+                        if math.isfinite(val):
+                            fee_usd = val
+                return status, exec_qty, avg_px, fee_usd
+        return "Unknown", 0.0, 0.0, None
 
     def fetch_account_equity_and_positions(
         self,
@@ -816,13 +830,16 @@ class BybitV5LiveSmallBroker:
                     },
                 )
 
-            # Always read back actual execution status & cumExecQty; never assume submission == fill!
+            # Always read back actual execution status, cumExecQty, and cumExecFee; never assume fill or zero fee!
             order_status = "Submitted"
             confirmed_qty = 0.0
             confirmed_px = 0.0
+            confirmed_fee: Optional[float] = 0.0
             if oid:
                 try:
-                    order_status, confirmed_qty, avg_px = self.fetch_order_fill_status(order.bybit_symbol, oid)
+                    order_status, confirmed_qty, avg_px, raw_fee = self.fetch_order_fill_status(
+                        order.bybit_symbol, oid
+                    )
                 except Exception as exc:
                     if audit_ledger_path is not None:
                         append_jsonl(
@@ -844,6 +861,9 @@ class BybitV5LiveSmallBroker:
                     raise
                 if confirmed_qty > 0.0:
                     confirmed_px = avg_px if avg_px > 0.0 else px_used
+                    confirmed_fee = raw_fee  # None explicitly marks unknown fee when exchange omits cumExecFee
+                else:
+                    confirmed_fee = raw_fee if raw_fee is not None else 0.0
 
             receipt = FillReceipt(
                 symbol=order.symbol,
@@ -852,7 +872,7 @@ class BybitV5LiveSmallBroker:
                 qty=confirmed_qty,
                 fill_price=confirmed_px,
                 notional_usd=confirmed_qty * confirmed_px,
-                fee_usd=0.0,
+                fee_usd=confirmed_fee,
                 reduce_only=order.reduce_only,
                 order_id=oid,
                 mode=ExecutionMode.LIVE_SMALL.value,
@@ -877,6 +897,7 @@ class BybitV5LiveSmallBroker:
                         "confirmed_qty": confirmed_qty,
                         "fill_price": confirmed_px,
                         "notional_usd": confirmed_qty * confirmed_px,
+                        "fee_usd": confirmed_fee,
                         "limit_price": px_used,
                         "order_status": order_status,
                         "reduce_only": bool(order.reduce_only),

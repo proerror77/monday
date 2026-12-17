@@ -557,6 +557,11 @@ def _execute_rebalance_under_lock(
     short_gross = sum(-w for w in sig_res.target_weights.values() if w < 0.0)
     confirmed_fills = [f for f in fills if f.qty > 0.0]
     turnover_one_way = sum(f.notional_usd for f in confirmed_fills) / max(2.0 * state.equity_usd, 1e-9)
+    fees_usd_cycle: Optional[float] = (
+        None
+        if any(f.fee_usd is None for f in confirmed_fills)
+        else round(sum(float(f.fee_usd) for f in confirmed_fills if f.fee_usd is not None), 4)
+    )
 
     top_longs = sorted(
         ((s, w) for s, w in sig_res.target_weights.items() if w > 0.0),
@@ -594,7 +599,7 @@ def _execute_rebalance_under_lock(
         "orders_submitted": len(fills),
         "confirmed_fills_count": len(confirmed_fills),
         "turnover_one_way": round(turnover_one_way, 4),
-        "fees_usd_cycle": round(sum(f.fee_usd for f in confirmed_fills), 4),
+        "fees_usd_cycle": fees_usd_cycle,
         "top_longs": [(s, round(w, 4)) for s, w in top_longs],
         "top_shorts": [(s, round(w, 4)) for s, w in top_shorts],
         "submitted_orders": [asdict(f) for f in fills],
@@ -977,6 +982,11 @@ def _execute_monitor_under_lock(
 
     atomic_write_json(state_path, state.to_dict())
     confirmed_fills = [f for f in fills if f.qty > 0.0]
+    monitor_fees_usd: Optional[float] = (
+        None
+        if any(f.fee_usd is None for f in confirmed_fills)
+        else round(sum(float(f.fee_usd) for f in confirmed_fills if f.fee_usd is not None), 4)
+    )
     receipt = {
         "event": "intraday_monitor",
         "timestamp_utc": now.isoformat(),
@@ -992,6 +1002,7 @@ def _execute_monitor_under_lock(
         "cancelled_open_orders": cancelled_open_orders,
         "orders_submitted": len(fills),
         "confirmed_fills_count": len(confirmed_fills),
+        "fees_usd_cycle": monitor_fees_usd,
         "residual_positions": residual_positions,
     }
     append_jsonl(ledger_path, receipt)
