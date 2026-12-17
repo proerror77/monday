@@ -1473,6 +1473,32 @@ class TestXsMultiAlpha(unittest.TestCase):
                 self.assertEqual(m_res["triggered_symbols"], ["ZECUSDT"])
                 self.assertEqual(m_res["orders_submitted"], 1)
 
+    def test_single_coin_hard_stop_executes_during_active_emergency_halve_retry(self) -> None:
+        # Codex exact scenario: BTC=10 (halve target=5 still pending), SOL=-5 (already at halve target=5)
+        # squeezes +26% -> MUST emit BOTH BTC halve (5.0) AND SOL full close stop (5.0)!
+        guard = RiskGuard(ExecutionMode.SHADOW, StrategyProfile.MAIN_A_SIGNALNET_3F)
+        st = RuntimeState(
+            equity_usd=9800.0,
+            peak_equity_usd=10000.0,
+            day_peak_equity_usd=10000.0,
+            halved_today=False,
+            halve_target_abs_qty={"BTCUSDT": 5.0, "SOLUSDT": 5.0},
+            positions={
+                "BTCUSDT": PositionState("BTCUSDT", "BTCUSDT", 10.0, 100.0, 100.0, 100.0),
+                "SOLUSDT": PositionState("SOLUSDT", "SOLUSDT", -5.0, 100.0, 100.0, 100.0),
+            },
+        )
+        dec = guard.evaluate_intraday_risk(st, {"BTCUSDT": (99.99, 100.01), "SOLUSDT": (125.95, 126.05)})
+        self.assertEqual(dec.action, "emergency_halve")
+        by_sym = {o.symbol: o for o in dec.reduce_only_intents}
+        self.assertIn("BTCUSDT", by_sym)
+        self.assertIn("SOLUSDT", by_sym)
+        self.assertAlmostEqual(by_sym["BTCUSDT"].delta_qty, 5.0)
+        self.assertEqual(by_sym["BTCUSDT"].reason, "portfolio_emergency_halve_5pct")
+        self.assertAlmostEqual(by_sym["SOLUSDT"].delta_qty, 5.0)
+        self.assertEqual(by_sym["SOLUSDT"].side, "Buy")
+        self.assertTrue(by_sym["SOLUSDT"].reason.startswith("single_coin_hard_stop_"))
+
 
 if __name__ == "__main__":
     unittest.main()

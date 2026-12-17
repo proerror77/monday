@@ -639,6 +639,18 @@ def _execute_monitor_under_lock(
                         else:
                             residual_positions[sym] = rem_q
                 elif decision.action == "emergency_halve":
+                    stop_syms_in_batch = {
+                        o.symbol for o in decision.reduce_only_intents if o.reason.startswith("single_coin_hard_stop")
+                    }
+                    for sym in stop_syms_in_batch:
+                        inst = fetched_insts.get(sym)
+                        min_q = inst.min_order_qty if inst is not None else 1e-9
+                        rem_q = abs(state.positions[sym].qty) if sym in state.positions else 0.0
+                        if rem_q < max(min_q * 0.5, 1e-12):
+                            if sym in state.positions:
+                                state.positions[sym].stopped_today = True
+                        else:
+                            residual_positions[sym] = rem_q
                     all_halved = True
                     for sym, target_abs in state.halve_target_abs_qty.items():
                         inst = fetched_insts.get(sym)

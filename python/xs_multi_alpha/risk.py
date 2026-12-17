@@ -501,59 +501,9 @@ class RiskGuard:
                 pause_reason=f"intraday_dd_{dd_pct*100:.2f}pct_exceeded_{self.limits.portfolio_hard_kill_switch_dd_pct*100:.1f}pct",
             )
 
-        # 2) Emergency Halve Breaker (-5% intraday DD, or active partial-halve retry):
-        #    use persisted halve_target_abs_qty on retry so already-halved coins are NEVER halved twice!
-        if (not state.halved_today) and (
-            bool(state.halve_target_abs_qty)
-            or dd_pct >= self.limits.portfolio_intraday_emergency_halve_dd_pct
-        ):
-            halve_orders: List[OrderIntent] = []
-            trig = []
-            has_persisted_targets = bool(state.halve_target_abs_qty)
-            for sym, pos in state.positions.items():
-                cur_abs = abs(pos.qty)
-                if cur_abs <= 1e-12:
-                    continue
-                target_abs = (
-                    state.halve_target_abs_qty.get(sym, cur_abs)
-                    if has_persisted_targets
-                    else cur_abs * 0.5
-                )
-                dq = cur_abs - target_abs
-                if dq <= 1e-12:
-                    continue
-                bid, ask = live_bbo.get(sym, (pos.last_mark_price, pos.last_mark_price * 1.0002))
-                mid = 0.5 * (bid + ask)
-                side = "Sell" if pos.qty > 0.0 else "Buy"
-                halve_orders.append(
-                    OrderIntent(
-                        symbol=sym,
-                        bybit_symbol=pos.bybit_symbol,
-                        side=side,
-                        delta_qty=dq,
-                        notional_usd=dq * mid,
-                        ref_price=mid,
-                        bid_price=bid,
-                        ask_price=ask,
-                        reduce_only=True,
-                        reason="portfolio_emergency_halve_5pct",
-                    )
-                )
-                trig.append(sym)
-            if halve_orders:
-                return IntradayRiskDecision(
-                    equity_usd=cur_eq,
-                    intraday_dd_pct=dd_pct,
-                    action="emergency_halve",
-                    reduce_only_intents=tuple(halve_orders),
-                    triggered_symbols=tuple(trig),
-                    latch_pause=False,
-                    pause_reason=None,
-                )
-
-        # 3) Single-Coin Intraday Hard Squeeze Stop (25% adverse move from daily reference price!)
-        stop_orders: List[OrderIntent] = []
-        stop_syms: List[str] = []
+        # 2) Evaluate Single-Coin Intraday Hard Squeeze Stops (25% adverse move from daily reference price)
+        #    independently so an active/retrying emergency halve NEVER blocks a 25% coin stop!
+        stop_orders_by_sym: Dict[str, OrderIntent] = {}
         for sym, pos in state.positions.items():
             if pos.qty == 0.0 or pos.stopped_today or pos.day_ref_price <= 0.0:
                 continue
@@ -571,28 +521,81 @@ class RiskGuard:
             )
             if adv >= self.limits.single_coin_intraday_hard_stop_pct:
                 side = "Sell" if pos.qty > 0.0 else "Buy"
-                stop_orders.append(
+                stop_orders_by_sym[sym] = OrderIntent(
+                    symbol=sym,
+                    bybit_symbol=pos.bybit_symbol,
+                    side=side,
+                    delta_qty=abs(pos.qty),
+                    notional_usd=abs(pos.qty) * mid,
+                    ref_price=mid,
+                    bid_price=bid,
+                    ask_price=ask,
+                    reduce_only=True,
+                    reason=f"single_coin_hard_stop_{adv*100:.1f}pct",
+                )
+
+        # 3) Emergency Halve Breaker (-5% intraday DD, or active partial-halve retry):
+        #    merge full-close single-coin stops (priority) with remaining 50% halve targets!
+        if (not state.halved_today) and (
+            bool(state.halve_target_abs_qty)
+            or dd_pct >= self.limits.portfolio_intraday_emergency_halve_dd_pct
+        ):
+            merged_orders: List[OrderIntent] = []
+            trig: List[str] = []
+            has_persisted_targets = bool(state.halve_target_abs_qty)
+            for sym, pos in state.positions.items():
+                cur_abs = abs(pos.qty)
+                if cur_abs <= 1e-12:
+                    continue
+                if sym in stop_orders_by_sym:
+                    # 100% hard stop strictly dominates 50% halve for this symbol.
+                    merged_orders.append(stop_orders_by_sym[sym])
+                    trig.append(sym)
+                    continue
+                target_abs = (
+                    state.halve_target_abs_qty.get(sym, cur_abs)
+                    if has_persisted_targets
+                    else cur_abs * 0.5
+                )
+                dq = cur_abs - target_abs
+                if dq <= 1e-12:
+                    continue
+                bid, ask = live_bbo.get(sym, (pos.last_mark_price, pos.last_mark_price * 1.0002))
+                mid = 0.5 * (bid + ask)
+                side = "Sell" if pos.qty > 0.0 else "Buy"
+                merged_orders.append(
                     OrderIntent(
                         symbol=sym,
                         bybit_symbol=pos.bybit_symbol,
                         side=side,
-                        delta_qty=abs(pos.qty),
-                        notional_usd=abs(pos.qty) * mid,
+                        delta_qty=dq,
+                        notional_usd=dq * mid,
                         ref_price=mid,
                         bid_price=bid,
                         ask_price=ask,
                         reduce_only=True,
-                        reason=f"single_coin_hard_stop_{adv*100:.1f}pct",
+                        reason="portfolio_emergency_halve_5pct",
                     )
                 )
-                stop_syms.append(sym)
+                trig.append(sym)
+            if merged_orders:
+                return IntradayRiskDecision(
+                    equity_usd=cur_eq,
+                    intraday_dd_pct=dd_pct,
+                    action="emergency_halve",
+                    reduce_only_intents=tuple(merged_orders),
+                    triggered_symbols=tuple(trig),
+                    latch_pause=False,
+                    pause_reason=None,
+                )
 
-        if stop_orders:
+        if stop_orders_by_sym:
+            stop_syms = list(stop_orders_by_sym.keys())
             return IntradayRiskDecision(
                 equity_usd=cur_eq,
                 intraday_dd_pct=dd_pct,
                 action="single_coin_stop",
-                reduce_only_intents=tuple(stop_orders),
+                reduce_only_intents=tuple(stop_orders_by_sym[s] for s in stop_syms),
                 triggered_symbols=tuple(stop_syms),
                 latch_pause=False,
                 pause_reason=None,
