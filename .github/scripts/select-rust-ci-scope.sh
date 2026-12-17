@@ -656,6 +656,12 @@ for path in "${paths[@]}"; do
       toolchain=true
       select_job ci/rust
       ;;
+    deployment/aliyun/xs-multi-alpha-*|deployment/aliyun/test-xs-multi-alpha-*)
+      control=true
+      select_job ci/python-runtime
+      [[ $event == pull_request ]] && select_job ploy/commit-hygiene
+      continue
+      ;;
     deployment/aliyun/*.md)
       ignored_documentation["$path"]=true
       continue

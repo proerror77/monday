@@ -32,4 +32,13 @@ python3 -m python.xs_multi_alpha.runner rebalance --state-dir /tmp/xs_shadow --n
 # Run intraday risk monitor and inspect Shadow status
 python3 -m python.xs_multi_alpha.runner monitor --state-dir /tmp/xs_shadow
 python3 -m python.xs_multi_alpha.runner status  --state-dir /tmp/xs_shadow
+
+# Offline LiveSmallEnvelope signing, verification, and read-only sub-account preflight
+python3 -m python.xs_multi_alpha.envelope sign --profile main_b_allweather_4f \
+  --account-id "<BYBIT_UID>" --max-nav-usd 2500 --max-order-usd 250 --ttl-days 14 \
+  --hmac-key-file ~/.monday-secrets/xs-envelope.key --output /tmp/xs_envelope.json
+python3 -m python.xs_multi_alpha.envelope verify --envelope /tmp/xs_envelope.json --nav-usd 2000
+python3 -m python.xs_multi_alpha.envelope preflight-account --envelope /tmp/xs_envelope.json
 ```
+
+See [XS_MULTI_ALPHA_LIVESMALL_RUNBOOK.md](../../deployment/aliyun/XS_MULTI_ALPHA_LIVESMALL_RUNBOOK.md) for isolated Aliyun Tokyo `LiveSmall` staging, preflight, activation, and emergency pause.

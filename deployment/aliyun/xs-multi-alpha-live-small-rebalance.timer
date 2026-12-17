@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily 00:05 UTC LiveSmall Rebalance (+00:15/00:25 Idempotent Phase-2 Retries)
+
+[Timer]
+OnCalendar=*-*-* 00:05,00:15,00:25:00 UTC
+RandomizedDelaySec=10s
+Persistent=false
+
+[Install]
+WantedBy=timers.target
