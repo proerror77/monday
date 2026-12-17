@@ -414,4 +414,27 @@ assert d["profile"] == "main_b_micro_10c", d
 assert d["state"]["equity_usd"] == 87.04, d
 ' "$MICRO_EXPORT"
 
+# 9) Micro-10c 3x profile staging renders units for main_b_micro_10c_3x and exports state cleanly
+MICRO3X_ROOT="${TMP}/micro10c3x"
+MICRO3X_STAGE_OUT=$(XS_TEST_SYSTEMCTL="$FRESH_255_SYSCTL" \
+  bash "$HOSTCTL_LINK" --test-root "$MICRO3X_ROOT" stage --profile main_b_micro_10c_3x "$TARBALL" "$TAR_SHA" "$DUMMY_COMMIT")
+python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["event"] == "xs_multi_alpha_staged", d
+assert d["profile"] == "main_b_micro_10c_3x", d
+assert d["state_dir"].endswith("/main_b_micro_10c_3x"), d
+' "$MICRO3X_STAGE_OUT"
+grep -Eq '^ExecStart=.*--profile main_b_micro_10c_3x --state-dir /var/lib/monday-xs-live-small/main_b_micro_10c_3x ' \
+  "${MICRO3X_ROOT}/etc/systemd/system/xs-multi-alpha-live-small-rebalance.service"
+echo '{"mode":"live_small","profile":"main_b_micro_10c_3x","equity_usd":86.82}' \
+  > "${MICRO3X_ROOT}/var/lib/monday-xs-live-small/main_b_micro_10c_3x/state.json"
+MICRO3X_EXPORT=$(bash "$HOSTCTL" --test-root "$MICRO3X_ROOT" readonly-export)
+python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["profile"] == "main_b_micro_10c_3x", d
+assert d["state"]["equity_usd"] == 86.82, d
+' "$MICRO3X_EXPORT"
+
 echo "PASS: xs-multi-alpha-hostctl.sh contract tests passed"

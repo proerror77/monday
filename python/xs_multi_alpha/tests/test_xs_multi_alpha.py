@@ -3386,6 +3386,158 @@ class TestXsMultiAlpha(unittest.TestCase):
                     now_utc=self.now,
                 )
 
+    def test_main_b_micro_10c_3x_sizing_bounds_scale_up_and_risk_limits(self) -> None:
+        from python.xs_multi_alpha.spec import (
+            MICRO_10C_3X_TARGET_GROSS,
+            MICRO_10C_EXCLUDED_SYMBOLS,
+            build_frozen_spec,
+        )
+
+        # Preserve frozen hashes of 40-coin and 1x micro profiles while giving 3x its own committed hash.
+        self.assertEqual(
+            spec_sha256(StrategyProfile.MAIN_B_ALLWEATHER_4F),
+            "b315d6afa424cba641a71b78831e012adefbcfa5357935b3247adff0e4c554f6",
+        )
+        self.assertEqual(
+            spec_sha256(StrategyProfile.MAIN_B_MICRO_10C),
+            "003d29943f485dd3eb242ae47226417e19e32c0f98d45c987b0cdd326d057253",
+        )
+        self.assertNotEqual(
+            spec_sha256(StrategyProfile.MAIN_B_MICRO_10C_3X),
+            spec_sha256(StrategyProfile.MAIN_B_MICRO_10C),
+        )
+        spec3 = build_frozen_spec(StrategyProfile.MAIN_B_MICRO_10C_3X)
+        self.assertAlmostEqual(spec3["micro_10c"]["target_gross_leverage"], MICRO_10C_3X_TARGET_GROSS)
+        self.assertAlmostEqual(spec3["risk_limits"]["max_gross_leverage"], 3.0)
+
+        hmac_key = hashlib.sha256(b"monday-xs-micro10c-3x-fixture").hexdigest()
+        prof = StrategyProfile.MAIN_B_MICRO_10C_3X
+
+        # Envelope defaults pick 3.0x gross / 0.36 single coin; rejects out-of-range caps.
+        with self.assertRaises(RiskRejectionError):
+            envelope_mod.sign_live_small_envelope(
+                profile=prof, account_id="uid-3x", max_nav_usd=150.0, max_order_usd=50.0, max_gross_leverage=3.5, hmac_secret=hmac_key, now_utc=self.now
+            )
+        with self.assertRaises(RiskRejectionError):
+            envelope_mod.sign_live_small_envelope(
+                profile=prof, account_id="uid-3x", max_nav_usd=40.0, max_order_usd=10.0, hmac_secret=hmac_key, now_utc=self.now
+            )
+        env = envelope_mod.sign_live_small_envelope(
+            profile=prof,
+            account_id="uid-3x",
+            max_nav_usd=150.0,
+            max_order_usd=54.0,
+            ttl_days=30.0,
+            hmac_secret=hmac_key,
+            now_utc=self.now,
+        )
+        self.assertAlmostEqual(env.max_gross_leverage, 3.0)
+        self.assertAlmostEqual(env.max_single_coin_weight, 0.36)
+
+        # Live scale-up from existing 10 1x positions (~$8.1/coin on $86.82) to 3x (~$24.5/coin) in ONE pass!
+        snap_raw = _make_synthetic_snapshot(self.now, n_syms=40)
+        micro_insts = {
+            s: InstrumentMeta(
+                symbol=im.symbol,
+                bybit_symbol=im.bybit_symbol,
+                status=im.status,
+                qty_step="0.001",
+                min_order_qty=0.001,
+                min_notional_usd=5.0,
+                tick_size=im.tick_size,
+            )
+            for s, im in snap_raw.instruments.items()
+        }
+        snap = LiveMarketSnapshot(
+            fetched_at_utc=snap_raw.fetched_at_utc,
+            last_closed_day_ms=snap_raw.last_closed_day_ms,
+            series_by_symbol=snap_raw.series_by_symbol,
+            live_bbo=snap_raw.live_bbo,
+            instruments=micro_insts,
+            recent_funding_24h=snap_raw.recent_funding_24h,
+        )
+        res_1x = compute_target_weights(snap.series_by_symbol, StrategyProfile.MAIN_B_MICRO_10C)
+        existing_pos = []
+        for s, w in res_1x.target_weights.items():
+            if abs(w) <= 1e-9:
+                continue
+            mid = 0.5 * (snap.live_bbo[s][0] + snap.live_bbo[s][1])
+            q = round(abs(w) * 86.82 / mid, 3)
+            existing_pos.append({
+                "symbol": BYBIT_SYMBOL_MAP[s],
+                "side": "Buy" if w > 0 else "Sell",
+                "size": str(q),
+                "positionIdx": 0,
+                "avgPrice": f"{mid:.4f}",
+                "markPrice": f"{mid:.4f}",
+            })
+
+        created_orders: list[dict] = []
+
+        def fake_signed(method: str, path: str, body_or_query: str) -> dict:
+            if path == "/v5/user/query-api":
+                return {"retCode": 0, "result": {"userID": "uid-3x"}}
+            if path == "/v5/account/wallet-balance":
+                return {"retCode": 0, "result": {"list": [{"totalEquity": "86.82"}]}}
+            if path == "/v5/position/list":
+                if "symbol=BTCUSDT" in body_or_query:
+                    return {"retCode": 0, "result": {"list": [{"symbol": "BTCUSDT", "positionIdx": 0, "size": "0"}]}}
+                return {"retCode": 0, "result": {"list": list(existing_pos), "nextPageCursor": ""}}
+            if path in ("/v5/order/realtime", "/v5/order/history"):
+                if "orderId=" in body_or_query:
+                    return {"retCode": 0, "result": {"list": [{"orderStatus": "New", "cumExecQty": "0", "avgPrice": "0"}]}}
+                return {"retCode": 0, "result": {"list": [], "nextPageCursor": ""}}
+            if path == "/v5/order/create":
+                body = json.loads(body_or_query)
+                created_orders.append(body)
+                return {"retCode": 0, "result": {"orderId": f"m3x-{len(created_orders)}"}}
+            raise AssertionError(f"unexpected {method} {path}")
+
+        env_vars = {"MONDAY_ENVELOPE_HMAC_KEY": hmac_key, "BYBIT_API_KEY": "k", "BYBIT_API_SECRET": "s"}
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, env_vars), mock.patch.object(
+            BybitV5LiveSmallBroker, "_signed_request", side_effect=fake_signed
+        ):
+            rec = run_rebalance_cycle(
+                state_dir=td,
+                mode=ExecutionMode.LIVE_SMALL,
+                profile=prof,
+                initial_nav_usd=5000.0,
+                snapshot=snap,
+                envelope=env,
+                confirm_live_small=True,
+                now_utc=self.now,
+            )
+            self.assertEqual(rec["event"], "rebalance_executed")
+            self.assertEqual(rec["deferred_increase_orders"], 0)
+            self.assertEqual(len(created_orders), 10)
+            self.assertTrue(all(not o["reduceOnly"] for o in created_orders))
+            for o in created_orders:
+                self.assertNotIn(o["symbol"], MICRO_10C_EXCLUDED_SYMBOLS)
+                add_notional = float(o["qty"]) * float(o["price"])
+                # Adding ~2x ($16.3) on top of existing 1x ($8.2) -> final leg ~$24.5
+                self.assertGreater(add_notional, 14.0)
+                self.assertLess(add_notional, 19.0)
+
+            # Verify 3x risk sentinel: -10% DD OK, -13% triggers halve, -26% triggers kill-switch!
+            guard = RiskGuard(ExecutionMode.LIVE_SMALL, prof, envelope=env, confirm_live_small=True, hmac_secret=hmac_key)
+            dummy_pos = {"SOLUSDT": PositionState("SOLUSDT", "SOLUSDT", 0.5, 50.0, 50.0, 50.0)}
+            dec_ok = guard.evaluate_intraday_risk(
+                RuntimeState(mode="live_small", profile=prof.value, equity_usd=90.0, peak_equity_usd=100.0, day_peak_equity_usd=100.0, positions=dummy_pos),
+                {"SOLUSDT": (49.99, 50.01)},
+            )
+            self.assertEqual(dec_ok.action, "ok")
+            dec_halve = guard.evaluate_intraday_risk(
+                RuntimeState(mode="live_small", profile=prof.value, equity_usd=87.0, peak_equity_usd=100.0, day_peak_equity_usd=100.0, positions=dummy_pos),
+                {"SOLUSDT": (49.99, 50.01)},
+            )
+            self.assertEqual(dec_halve.action, "emergency_halve")
+            dec_kill = guard.evaluate_intraday_risk(
+                RuntimeState(mode="live_small", profile=prof.value, equity_usd=74.0, peak_equity_usd=100.0, day_peak_equity_usd=100.0, positions=dummy_pos),
+                {"SOLUSDT": (49.99, 50.01)},
+            )
+            self.assertTrue(dec_kill.latch_pause)
+            self.assertEqual(dec_kill.action, "kill_switch_flatten")
+
 
 if __name__ == "__main__":
     unittest.main()

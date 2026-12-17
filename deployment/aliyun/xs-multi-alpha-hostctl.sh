@@ -2,7 +2,7 @@
 # Fail-closed host controller for isolated Aliyun Tokyo xs_multi_alpha LiveSmall deployment.
 #
 # Invariants:
-#   - `stage` accepts `--profile <main_b_allweather_4f|main_b_micro_10c>` (default `main_b_allweather_4f`),
+#   - `stage` accepts `--profile <main_b_allweather_4f|main_b_micro_10c|main_b_micro_10c_3x>` (default `main_b_allweather_4f`),
 #     checks all timers AND services are stopped/disabled BEFORE any filesystem mutation,
 #     renders installed service units for that profile, and NEVER enables or starts LiveSmall timers.
 #   - `preflight` resolves the staged profile from RELEASE_INFO.json, verifies installed systemd service
@@ -176,9 +176,9 @@ assert_all_units_stopped_and_disabled() {
 validate_profile_name() {
   local prof=${1:-}
   case "$prof" in
-    main_b_allweather_4f|main_b_micro_10c) return 0 ;;
+    main_b_allweather_4f|main_b_micro_10c|main_b_micro_10c_3x) return 0 ;;
     *)
-      echo "ERROR: unsupported LiveSmall profile '$prof' (allowed: main_b_allweather_4f, main_b_micro_10c)" >&2
+      echo "ERROR: unsupported LiveSmall profile '$prof' (allowed: main_b_allweather_4f, main_b_micro_10c, main_b_micro_10c_3x)" >&2
       exit 2
       ;;
   esac
@@ -197,7 +197,7 @@ try:
     with open(sys.argv[1], "r", encoding="utf-8") as f:
         d = json.load(f)
     p = str(d.get("profile") or "").strip()
-    if p not in ("main_b_allweather_4f", "main_b_micro_10c"):
+    if p not in ("main_b_allweather_4f", "main_b_micro_10c", "main_b_micro_10c_3x"):
         raise ValueError(f"unsupported profile: {p!r}")
     print(p)
 except Exception as exc:
@@ -250,7 +250,7 @@ cmd_stage() {
   local git_commit=${3:-}
 
   if [[ -z $tarball || -z $expected_sha || -z $git_commit ]]; then
-    echo "Usage: $0 stage [--profile main_b_allweather_4f|main_b_micro_10c] <release-tarball> <expected-sha256> <git-commit-40hex>" >&2
+    echo "Usage: $0 stage [--profile main_b_allweather_4f|main_b_micro_10c|main_b_micro_10c_3x] <release-tarball> <expected-sha256> <git-commit-40hex>" >&2
     exit 2
   fi
   if [[ ! $expected_sha =~ ^[a-f0-9]{64}$ ]]; then
@@ -612,7 +612,7 @@ rel_raw, rel_sha = read_opt(rel_path)
 rel_info = json.loads(rel_raw) if rel_raw else None
 active_profile = (
     str(rel_info["profile"])
-    if isinstance(rel_info, dict) and rel_info.get("profile") in ("main_b_allweather_4f", "main_b_micro_10c")
+    if isinstance(rel_info, dict) and rel_info.get("profile") in ("main_b_allweather_4f", "main_b_micro_10c", "main_b_micro_10c_3x")
     else default_profile
 )
 state_dir = os.path.join(state_root, active_profile)

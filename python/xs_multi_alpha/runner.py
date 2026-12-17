@@ -50,11 +50,12 @@ from .signals import compute_target_weights
 from .spec import (
     BYBIT_SYMBOL_MAP,
     CANON_40_SYMBOLS,
-    MICRO_10C_TARGET_GROSS,
     MICRO_10C_TOP_K,
     SPEC_VERSION,
     StrategyProfile,
     build_frozen_spec,
+    is_micro_10c_profile,
+    micro_10c_target_gross,
     risk_limits_for_profile,
     spec_sha256,
 )
@@ -462,12 +463,12 @@ def _execute_rebalance_under_lock(
             if abs(p.qty) > 1e-12
         }
 
-    # For main_b_micro_10c, verify live instrument lotSize/minNotional tradability at current equity
+    # For micro-10c profiles, verify live instrument lotSize/minNotional tradability at current equity
     # BEFORE selecting Top-5L+5S so untradable step-size coins are re-selected or rejected fail-closed!
     micro_tradable: Optional[set[str]] = None
-    if profile == StrategyProfile.MAIN_B_MICRO_10C:
+    if is_micro_10c_profile(profile):
         eff_max_gross, eff_max_coin_w, _, _ = guard.effective_order_limits(state.equity_usd)
-        leg_w = min(eff_max_coin_w, (min(eff_max_gross, MICRO_10C_TARGET_GROSS) * 0.5) / MICRO_10C_TOP_K)
+        leg_w = min(eff_max_coin_w, (min(eff_max_gross, micro_10c_target_gross(profile)) * 0.5) / MICRO_10C_TOP_K)
         leg_usd = state.equity_usd * leg_w
         micro_tradable = set()
         for sym in snap.series_by_symbol:
