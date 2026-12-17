@@ -104,7 +104,10 @@ def _load_or_init_state(state_dir: Path, profile: StrategyProfile, mode: Executi
         st = RuntimeState.from_dict(raw)
         if st.profile != profile.value:
             raise EnvelopeError(f"state.json profile '{st.profile}' != requested '{profile.value}'")
-        st.mode = mode.value
+        if st.mode != mode.value:
+            raise EnvelopeError(
+                f"state.json mode '{st.mode}' != requested '{mode.value}'; use a separate state_dir per mode"
+            )
         return st
     now_ms = _now_ms()
     return RuntimeState(
@@ -807,16 +810,30 @@ class DeepWickRunner:
                 # Refresh positions AFTER cancel so any entry filled during cancel preserves slot occupancy!
                 ex_positions = self.private_client.fetch_open_positions()
                 ex_orders = self.private_client.fetch_open_orders()
+                ex_by_link_guard = {
+                    str(o.get("orderLinkId") or ""): o for o in ex_orders if o.get("orderLinkId")
+                }
                 for sym in list(self.state.armed_entries.keys()):
                     armed = self.state.armed_entries[sym]
+                    if not armed.order_id and armed.order_link_id in ex_by_link_guard:
+                        armed.order_id = str(ex_by_link_guard[armed.order_link_id].get("orderId") or "")
                     if sym in ex_positions and abs(ex_positions[sym][0]) > 0.0:
                         if ex_positions[sym][0] > 0.0:
                             self._ensure_open_position_tracked(sym, *ex_positions[sym], now_ms)
                         self.state.armed_entries.pop(sym, None)
                         continue
-                    st_str, exec_q, _ = self.private_client.fetch_order_status(sym, armed.order_id)
-                    if exec_q <= 0.0 and st_str in ("Cancelled", "Rejected", "Deactivated"):
-                        self.state.armed_entries.pop(sym, None)
+                    if armed.order_id:
+                        st_str, exec_q, _ = self.private_client.fetch_order_status(sym, armed.order_id)
+                        if exec_q <= 0.0 and st_str in ("Cancelled", "Rejected", "Deactivated"):
+                            self.state.armed_entries.pop(sym, None)
+                    elif armed.order_link_id:
+                        lookup = getattr(self.private_client, "fetch_order_status_by_link_id", None)
+                        if callable(lookup):
+                            found_oid, st_str, exec_q, _ = lookup(sym, armed.order_link_id)
+                            if found_oid:
+                                armed.order_id = found_oid
+                            if exec_q <= 0.0 and st_str in ("Cancelled", "Rejected", "Deactivated", "NotFound"):
+                                self.state.armed_entries.pop(sym, None)
                 append_jsonl(
                     self.ledger_path,
                     {
@@ -832,14 +849,20 @@ class DeepWickRunner:
                 )
 
         ex_order_by_id = {str(o.get("orderId") or ""): o for o in ex_orders}
+        ex_order_by_link = {
+            str(o.get("orderLinkId") or ""): o for o in ex_orders if o.get("orderLinkId")
+        }
 
         # 3. Reconcile tracked armed entry orders (confirm terminal fill/cancel BEFORE releasing concurrency slot!).
         need_pos_refresh = False
         for sym in list(self.state.armed_entries.keys()):
             armed = self.state.armed_entries[sym]
+            # Resolve any create-response-unknown pending placeholder via orderLinkId first.
+            if not armed.order_id and armed.order_link_id in ex_order_by_link:
+                armed.order_id = str(ex_order_by_link[armed.order_link_id].get("orderId") or "")
             in_ex_pos = sym in ex_positions and abs(ex_positions[sym][0]) > 0.0
             expired = now_ms >= armed.expires_at_ms
-            still_open = armed.order_id in ex_order_by_id
+            still_open = bool(armed.order_id) and armed.order_id in ex_order_by_id
             if in_ex_pos:
                 if ex_positions[sym][0] > 0.0:
                     self._ensure_open_position_tracked(sym, *ex_positions[sym], now_ms)
@@ -852,11 +875,23 @@ class DeepWickRunner:
                 if still_open:
                     self.private_client.cancel_order(sym, armed.order_id)
                     ex_order_by_id.pop(armed.order_id, None)
-                st_str, exec_q, _ = self.private_client.fetch_order_status(sym, armed.order_id)
+                if armed.order_id:
+                    st_str, exec_q, _ = self.private_client.fetch_order_status(sym, armed.order_id)
+                else:
+                    lookup = getattr(self.private_client, "fetch_order_status_by_link_id", None)
+                    if callable(lookup):
+                        found_oid, st_str, exec_q, _ = lookup(sym, armed.order_link_id)
+                        if found_oid:
+                            armed.order_id = found_oid
+                            if expired and st_str in ("New", "Untriggered"):
+                                self.private_client.cancel_order(sym, found_oid)
+                                st_str, exec_q, _ = self.private_client.fetch_order_status(sym, found_oid)
+                    else:
+                        st_str, exec_q = "Unknown", 0.0
                 if exec_q > 0.0 or st_str in ("Filled", "PartiallyFilled"):
                     need_pos_refresh = True
                     # Keep slot reserved until refreshed ex_positions confirms position takeover below.
-                elif st_str in ("Cancelled", "Rejected", "Deactivated"):
+                elif st_str in ("Cancelled", "Rejected", "Deactivated", "NotFound"):
                     self.state.armed_entries.pop(sym, None)
                     if expired:
                         append_jsonl(
@@ -888,10 +923,15 @@ class DeepWickRunner:
                 self._ensure_open_position_tracked(sym, signed_qty, avg_entry, mark_px, now_ms)
 
         # Cancel any orphaned dw-ent- order not tracked in state.armed_entries.
-        tracked_entry_ids = {o.order_id for o in self.state.armed_entries.values()}
+        tracked_entry_ids = {o.order_id for o in self.state.armed_entries.values() if o.order_id}
+        tracked_entry_links = {o.order_link_id for o in self.state.armed_entries.values() if o.order_link_id}
         for oid, o in list(ex_order_by_id.items()):
             link_id = str(o.get("orderLinkId") or "")
-            if link_id.startswith(ENTRY_LINK_PREFIX) and oid not in tracked_entry_ids:
+            if (
+                link_id.startswith(ENTRY_LINK_PREFIX)
+                and oid not in tracked_entry_ids
+                and link_id not in tracked_entry_links
+            ):
                 self.private_client.cancel_order(str(o["symbol"]), oid)
                 ex_order_by_id.pop(oid, None)
 
@@ -1183,28 +1223,51 @@ class DeepWickRunner:
                 if self.mode == ExecutionMode.LIVE_SMALL:
                     assert self.private_client is not None
                     inst = self.instruments[sym]
-                    oid, st_str = await self._run_tracked_thread(
-                        self.private_client.place_post_only_limit,
+                    # Reserve concurrency slot via pending orderLinkId BEFORE submitting HTTP create
+                    # so a dropped/timed-out response after Bybit accepted the order NEVER frees the slot!
+                    pending_entry = ArmedEntryOrder(
                         symbol=sym,
-                        side="Buy",
-                        qty=intent.qty,
-                        price=intent.limit_price,
-                        reduce_only=False,
+                        order_id="",
                         order_link_id=link_id,
-                        inst=inst,
-                        nav_usd=self.state.equity_usd,
+                        limit_price=intent.limit_price,
+                        qty=intent.qty,
+                        anchor_mid=intent.anchor_mid,
+                        armed_at_ms=now_ms,
+                        expires_at_ms=intent.expires_at_ms,
                     )
-                    if st_str not in ("Cancelled", "Rejected"):
-                        self.state.armed_entries[sym] = ArmedEntryOrder(
+                    self.state.armed_entries[sym] = pending_entry
+                    try:
+                        oid, st_str = await self._run_tracked_thread(
+                            self.private_client.place_post_only_limit,
                             symbol=sym,
-                            order_id=oid,
-                            order_link_id=link_id,
-                            limit_price=intent.limit_price,
+                            side="Buy",
                             qty=intent.qty,
-                            anchor_mid=intent.anchor_mid,
-                            armed_at_ms=now_ms,
-                            expires_at_ms=intent.expires_at_ms,
+                            price=intent.limit_price,
+                            reduce_only=False,
+                            order_link_id=link_id,
+                            inst=inst,
+                            nav_usd=self.state.equity_usd,
                         )
+                    except Exception as exc:
+                        # Create outcome is ambiguous: retain pending placeholder in armed_entries AND
+                        # fail closed on new entries until reconciliation verifies exchange state!
+                        self._reconcile_healthy = False
+                        append_jsonl(
+                            self.ledger_path,
+                            {
+                                "event": "entry_create_outcome_unknown",
+                                "timestamp_utc": utc_iso_str(now_ms),
+                                "symbol": sym,
+                                "order_link_id": link_id,
+                                "error": str(exc)[:200],
+                            },
+                        )
+                        return
+                    if st_str in ("Cancelled", "Rejected"):
+                        self.state.armed_entries.pop(sym, None)
+                    else:
+                        pending_entry.order_id = oid
+                        self.state.armed_entries[sym] = pending_entry
                     append_jsonl(
                         self.ledger_path,
                         {
@@ -1480,6 +1543,10 @@ def run_preflight(
         st = RuntimeState.from_dict(json.loads(safe_read_text(state_path)))
         if st.profile != profile.value:
             raise EnvelopeError(f"state.json profile '{st.profile}' != expected '{profile.value}'")
+        if st.mode != ExecutionMode.LIVE_SMALL.value:
+            raise EnvelopeError(
+                f"state.json mode '{st.mode}' != expected '{ExecutionMode.LIVE_SMALL.value}'; refuse cross-mode state reuse"
+            )
         if st.emergency_paused:
             raise EnvelopeError(
                 f"state.json is emergency_paused ({st.emergency_pause_reason}); resolve before activating"

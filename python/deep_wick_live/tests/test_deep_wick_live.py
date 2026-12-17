@@ -142,6 +142,14 @@ class _FakePrivateClient:
     def fetch_order_status(self, symbol: str, order_id: str):
         return self.order_statuses.get(order_id, ("New", 0.0, 0.0))
 
+    def fetch_order_status_by_link_id(self, symbol: str, order_link_id: str):
+        for o in self.open_orders:
+            if o.get("symbol") == symbol and o.get("orderLinkId") == order_link_id:
+                oid = str(o["orderId"])
+                st, eq, ap = self.order_statuses.get(oid, ("New", 0.0, 0.0))
+                return oid, st, eq, ap
+        return "", "NotFound", 0.0, 0.0
+
     def cancel_order(self, symbol: str, order_id: str) -> bool:
         self.cancelled_ids.append(order_id)
         before = len(self.open_orders)
@@ -1444,6 +1452,93 @@ class TestReconciliationAndExecution(unittest.TestCase):
             for lid in ids:
                 self.assertTrue(lid.startswith("dw-ex-"))
                 self.assertLessEqual(len(lid), 36)
+
+    def test_create_response_lost_preserves_concurrency_slot_and_resolves_by_link_id(self):
+        with tempfile.TemporaryDirectory() as td:
+            runner, priv, _ = self._make_live_runner(td)
+            assert runner.engine is not None
+            # Restrict envelope concurrency to 1
+            runner.envelope = sign_envelope(
+                account_id="226708813",
+                profile=StrategyProfile.DEEP_WICK_180_MICRO,
+                max_nav_usd=200.0,
+                max_order_usd=55.0,
+                max_concurrent=1,
+                daily_new_entry_halt_usd=5.0,
+                max_slippage_bps=35.0,
+                valid_days=30,
+                hmac_secret=TEST_HMAC,
+            )
+            t0 = int(datetime.datetime.now(tz=datetime.timezone.utc).timestamp() * 1000)
+            runner.state.ws_last_msg_ms = t0
+            runner.engine.update_ticker("SOLUSDT", 9.87, 9.88, 9.875, t0)
+            runner.engine.update_ticker("ADAUSDT", 9.87, 9.88, 9.875, t0)
+            orig_place = priv.place_post_only_limit
+
+            def create_then_drop_response(**kwargs):
+                # Exchange actually creates the order, then TCP response drops!
+                orig_place(**kwargs)
+                raise OSError("connection reset after exchange accepted /v5/order/create")
+
+            priv.place_post_only_limit = create_then_drop_response  # type: ignore[method-assign]
+            asyncio.run(runner._maybe_arm_entry("SOLUSDT", t0))
+            self.assertEqual(len(priv.placed_post_only), 1)
+            self.assertIn("SOLUSDT", runner.state.armed_entries)
+            self.assertEqual(runner.state.armed_entries["SOLUSDT"].order_id, "")
+            self.assertFalse(runner._reconcile_healthy)
+
+            # Subsequent ADA dip MUST be blocked (zero 2nd order created)!
+            asyncio.run(runner._maybe_arm_entry("ADAUSDT", t0))
+            self.assertEqual(len(priv.placed_post_only), 1)
+            self.assertNotIn("ADAUSDT", runner.state.armed_entries)
+
+            # Next reconcile resolves SOL order_id via orderLinkId and keeps concurrency occupied!
+            runner._reconcile_live_sync(t0 + 2_000)
+            self.assertTrue(runner._reconcile_healthy)
+            self.assertIn("SOLUSDT", runner.state.armed_entries)
+            self.assertEqual(runner.state.armed_entries["SOLUSDT"].order_id, priv.placed_post_only[0]["orderId"])
+            asyncio.run(runner._maybe_arm_entry("ADAUSDT", t0 + 2_000))
+            self.assertEqual(len(priv.placed_post_only), 1)
+
+    def test_cross_mode_state_reuse_is_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
+            spec = spec_for_profile(StrategyProfile.DEEP_WICK_180_MICRO)
+            all_syms = (spec.market_ref_symbol,) + spec.universe
+            insts = _make_instruments(all_syms)
+            tickers = {
+                s: (99.95, 100.05, 100.0) if s == MARKET_REF_SYMBOL else (9.995, 10.005, 10.0)
+                for s in all_syms
+            }
+            pub = _FakePublicClient(insts, tickers)
+            shadow_runner = DeepWickRunner(
+                profile=StrategyProfile.DEEP_WICK_180_MICRO,
+                mode=ExecutionMode.SHADOW,
+                state_dir=Path(td),
+                public_client=pub,
+            )
+            shadow_runner.warmup_sync()
+            # Attempting to start LIVE_SMALL against the same state_dir MUST fail closed!
+            priv = _FakePrivateClient(equity=96.5)
+            env = sign_envelope(
+                account_id="226708813",
+                profile=StrategyProfile.DEEP_WICK_180_MICRO,
+                max_nav_usd=200.0,
+                max_order_usd=55.0,
+                max_concurrent=3,
+                daily_new_entry_halt_usd=5.0,
+                max_slippage_bps=35.0,
+                valid_days=30,
+                hmac_secret=TEST_HMAC,
+            )
+            with self.assertRaises(EnvelopeError):
+                DeepWickRunner(
+                    profile=StrategyProfile.DEEP_WICK_180_MICRO,
+                    mode=ExecutionMode.LIVE_SMALL,
+                    state_dir=Path(td),
+                    public_client=pub,
+                    private_client=priv,  # type: ignore[arg-type]
+                    envelope=env,
+                )
 
 
 class TestStdlibWebSocketClient(unittest.TestCase):

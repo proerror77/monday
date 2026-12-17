@@ -141,4 +141,22 @@ if "$HOSTCTL" --test-root "$ROOT_SYM" stage --profile deep_wick_180_micro "$TAR"
   exit 1
 fi
 
+# 10. stage refuses tarballs containing symlink members
+BAD_TAR_DIR="${TEST_TMP}/bad-tar-src"
+mkdir -p "${BAD_TAR_DIR}/python/deep_wick_live"
+ln -s /etc/passwd "${BAD_TAR_DIR}/python/deep_wick_live/evil.py"
+BAD_TAR="${TEST_TMP}/bad-rel.tar.gz"
+tar -C "$BAD_TAR_DIR" -czf "$BAD_TAR" python/deep_wick_live
+if command -v sha256sum >/dev/null 2>&1; then
+  BAD_SHA=$(sha256sum "$BAD_TAR" | awk '{print $1}')
+else
+  BAD_SHA=$(shasum -a 256 "$BAD_TAR" | awk '{print $1}')
+fi
+ROOT_BADTAR="${TEST_TMP}/root-badtar"
+mkdir -p "$ROOT_BADTAR"
+if "$HOSTCTL" --test-root "$ROOT_BADTAR" stage --profile deep_wick_180_micro "$BAD_TAR" "$BAD_SHA" "$COMMIT_SHA" 2>/dev/null; then
+  echo "FAIL: expected stage rejection on tarball with symlink member" >&2
+  exit 1
+fi
+
 echo "PASS: all deep-wick-hostctl contract tests passed"

@@ -356,6 +356,25 @@ class BybitV5PrivateClient:
                 )
         return "Unknown", 0.0, 0.0
 
+    def fetch_order_status_by_link_id(self, symbol: str, order_link_id: str) -> Tuple[str, str, float, float]:
+        """Look up order (orderId, orderStatus, cumExecQty, avgPrice) by client orderLinkId."""
+        q = (
+            f"category=linear&symbol={urllib.parse.quote(symbol, safe='')}"
+            f"&orderLinkId={urllib.parse.quote(order_link_id, safe='')}"
+        )
+        for ep in ("/v5/order/realtime", "/v5/order/history"):
+            res = self._signed_request("GET", ep, q)
+            lst = (res.get("result") or {}).get("list") or []
+            if lst:
+                it = lst[0]
+                return (
+                    str(it.get("orderId") or ""),
+                    str(it.get("orderStatus") or "Unknown"),
+                    float(it.get("cumExecQty") or 0.0),
+                    float(it.get("avgPrice") or 0.0),
+                )
+        return "", "NotFound", 0.0, 0.0
+
     def cancel_order(self, symbol: str, order_id: str) -> bool:
         body = json.dumps(
             {"category": "linear", "symbol": symbol, "orderId": order_id},

@@ -374,16 +374,72 @@ cmd_stage() {
 
   assert_service_stopped_and_disabled
 
-  local actual_sha
-  actual_sha=$(sha256_file "$tarball")
-  if [[ $actual_sha != "$expected_sha" ]]; then
-    echo "ERROR: tarball SHA-256 mismatch: got $actual_sha, expected $expected_sha" >&2
-    exit 2
-  fi
-
   TMP_STAGE=$(mktemp -d)
+  chmod 0700 "$TMP_STAGE"
   trap '[[ -n ${TMP_STAGE:-} ]] && rm -rf "$TMP_STAGE"' EXIT
-  tar -xzf "$tarball" -C "$TMP_STAGE"
+
+  # Open the release tarball ONCE (O_NOFOLLOW + fstat S_ISREG), stream into a private 0700 temp copy
+  # while computing SHA-256 on the exact same bytes, verify digest, and extract from that immutable copy!
+  local actual_sha
+  actual_sha=$(PYTHONDONTWRITEBYTECODE=1 python3 - "$tarball" "$expected_sha" "$TMP_STAGE" <<'PY'
+import hashlib, os, stat, sys, tarfile
+
+src_path, expected_sha, tmp_stage = sys.argv[1:4]
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+copy_path = os.path.join(tmp_stage, "verified-release.tar.gz")
+
+src_fd = os.open(src_path, os.O_RDONLY | O_NOFOLLOW)
+try:
+    st = os.fstat(src_fd)
+    if not stat.S_ISREG(st.st_mode):
+        print(f"ERROR: tarball is not a regular file: {src_path}", file=sys.stderr)
+        raise SystemExit(2)
+    h = hashlib.sha256()
+    dst_fd = os.open(copy_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(src_fd, "rb") as src_fp, os.fdopen(dst_fd, "wb") as dst_fp:
+            src_fd = -1
+            dst_fd = -1
+            while True:
+                buf = src_fp.read(65536)
+                if not buf:
+                    break
+                h.update(buf)
+                dst_fp.write(buf)
+            dst_fp.flush()
+    finally:
+        if dst_fd >= 0:
+            os.close(dst_fd)
+finally:
+    if src_fd >= 0:
+        os.close(src_fd)
+
+digest = h.hexdigest()
+if digest != expected_sha:
+    print(f"ERROR: tarball SHA-256 mismatch: got {digest}, expected {expected_sha}", file=sys.stderr)
+    raise SystemExit(2)
+
+stage_real = os.path.realpath(tmp_stage)
+with tarfile.open(copy_path, "r:gz") as tf:
+    members = tf.getmembers()
+    for m in members:
+        if m.issym() or m.islnk() or m.isdev() or m.isfifo():
+            print(f"ERROR: refusing unsafe tar member type: {m.name}", file=sys.stderr)
+            raise SystemExit(2)
+        if m.name.startswith("/") or ".." in m.name.split("/"):
+            print(f"ERROR: refusing unsafe tar member path: {m.name}", file=sys.stderr)
+            raise SystemExit(2)
+        dest = os.path.realpath(os.path.join(stage_real, m.name))
+        if dest != stage_real and not dest.startswith(stage_real + os.sep):
+            print(f"ERROR: tar member escapes staging dir: {m.name}", file=sys.stderr)
+            raise SystemExit(2)
+    for m in members:
+        tf.extract(m, path=stage_real)
+
+os.unlink(copy_path)
+print(digest)
+PY
+)
   if [[ ! -f "$TMP_STAGE/python/deep_wick_live/runner.py" || ! -f "$TMP_STAGE/python/deep_wick_live/envelope.py" ]]; then
     echo "ERROR: archive missing required python/deep_wick_live runtime files" >&2
     exit 2
