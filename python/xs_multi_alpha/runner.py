@@ -362,6 +362,7 @@ def _execute_rebalance_under_lock(
         if state.daily_refs_day_utc != sig_res.signal_day_utc:
             state.day_peak_equity_usd = state.equity_usd
             state.halved_today = False
+            state.halve_target_abs_qty = {}
             state.daily_refs_day_utc = sig_res.signal_day_utc
             state.daily_ref_prices = {
                 sym: 0.5 * (bbo[0] + bbo[1])
@@ -569,6 +570,16 @@ def _execute_monitor_under_lock(
         state.pause_reason = decision.pause_reason
         atomic_write_json(state_path, state.to_dict())
 
+    # If a prior partial emergency halve has already reached all target residuals (e.g. filled out-of-band),
+    # mark halved_today=True and clear targets cleanly.
+    if (not state.halved_today) and state.halve_target_abs_qty and decision.action != "emergency_halve":
+        if all(
+            (abs(state.positions[s].qty) if s in state.positions else 0.0) <= tgt + 1e-9
+            for s, tgt in state.halve_target_abs_qty.items()
+        ):
+            state.halved_today = True
+            state.halve_target_abs_qty = {}
+
     fills = []
     residual_positions: Dict[str, float] = {}
     if decision.reduce_only_intents:
@@ -588,7 +599,13 @@ def _execute_monitor_under_lock(
                 state.paused = True
                 state.pause_reason = decision.pause_reason
                 atomic_write_json(state_path, state.to_dict())
-            pre_exit_qty = {s: abs(state.positions[s].qty) for s in state.positions}
+            # Persist original per-symbol 50% halve targets BEFORE submitting orders so partial retries
+            # finish only remaining symbols without double-halving already-completed coins!
+            if decision.action == "emergency_halve" and not state.halve_target_abs_qty:
+                state.halve_target_abs_qty = {
+                    s: abs(p.qty) * 0.5 for s, p in state.positions.items() if abs(p.qty) > 1e-12
+                }
+                atomic_write_json(state_path, state.to_dict())
 
             if decision.reduce_only_intents:
                 if not fetched_insts:
@@ -610,15 +627,16 @@ def _execute_monitor_under_lock(
                             residual_positions[sym] = rem_q
                 elif decision.action == "emergency_halve":
                     all_halved = True
-                    for sym in decision.triggered_symbols:
+                    for sym, target_abs in state.halve_target_abs_qty.items():
                         inst = fetched_insts.get(sym)
                         min_q = inst.min_order_qty if inst is not None else 1e-9
                         rem_q = abs(state.positions[sym].qty) if sym in state.positions else 0.0
-                        if rem_q > pre_exit_qty.get(sym, 0.0) * 0.55 + min_q:
+                        if rem_q > target_abs + min_q:
                             all_halved = False
                             residual_positions[sym] = rem_q
                     if all_halved:
                         state.halved_today = True
+                        state.halve_target_abs_qty = {}
                 elif decision.action == "kill_switch_flatten":
                     for sym, pos in state.positions.items():
                         if abs(pos.qty) > 1e-12:
@@ -629,6 +647,7 @@ def _execute_monitor_under_lock(
             fills = sb.execute_intents(state, decision.reduce_only_intents, now, reset_day_refs=False)
             if decision.action == "emergency_halve":
                 state.halved_today = True
+                state.halve_target_abs_qty = {}
     else:
         if mode == ExecutionMode.SHADOW:
             ShadowBroker().mark_to_market(state, fetched_bbo)

@@ -79,6 +79,7 @@ class RuntimeState:
     paused: bool = False
     pause_reason: Optional[str] = None
     halved_today: bool = False
+    halve_target_abs_qty: Dict[str, float] = field(default_factory=dict)
     cumulative_funding_usd: float = 0.0
     cumulative_fees_usd: float = 0.0
     ema_weights_a: Dict[str, float] = field(default_factory=dict)
@@ -117,6 +118,10 @@ class RuntimeState:
                 str(raw["pause_reason"]) if raw.get("pause_reason") is not None else None
             ),
             halved_today=bool(raw.get("halved_today", False)),
+            halve_target_abs_qty={
+                str(k): float(v)
+                for k, v in dict(raw.get("halve_target_abs_qty", {})).items()  # type: ignore[arg-type]
+            },
             cumulative_funding_usd=float(raw.get("cumulative_funding_usd", 0.0)),  # type: ignore[arg-type]
             cumulative_fees_usd=float(raw.get("cumulative_fees_usd", 0.0)),  # type: ignore[arg-type]
             ema_weights_a={
@@ -496,17 +501,30 @@ class RiskGuard:
                 pause_reason=f"intraday_dd_{dd_pct*100:.2f}pct_exceeded_{self.limits.portfolio_hard_kill_switch_dd_pct*100:.1f}pct",
             )
 
-        # 2) Emergency Halve Breaker (-5% intraday DD): halve gross exposure once per day!
-        if (not state.halved_today) and dd_pct >= self.limits.portfolio_intraday_emergency_halve_dd_pct:
+        # 2) Emergency Halve Breaker (-5% intraday DD, or active partial-halve retry):
+        #    use persisted halve_target_abs_qty on retry so already-halved coins are NEVER halved twice!
+        if (not state.halved_today) and (
+            bool(state.halve_target_abs_qty)
+            or dd_pct >= self.limits.portfolio_intraday_emergency_halve_dd_pct
+        ):
             halve_orders: List[OrderIntent] = []
             trig = []
+            has_persisted_targets = bool(state.halve_target_abs_qty)
             for sym, pos in state.positions.items():
-                if pos.qty == 0.0:
+                cur_abs = abs(pos.qty)
+                if cur_abs <= 1e-12:
+                    continue
+                target_abs = (
+                    state.halve_target_abs_qty.get(sym, cur_abs)
+                    if has_persisted_targets
+                    else cur_abs * 0.5
+                )
+                dq = cur_abs - target_abs
+                if dq <= 1e-12:
                     continue
                 bid, ask = live_bbo.get(sym, (pos.last_mark_price, pos.last_mark_price * 1.0002))
                 mid = 0.5 * (bid + ask)
                 side = "Sell" if pos.qty > 0.0 else "Buy"
-                dq = abs(pos.qty) * 0.5
                 halve_orders.append(
                     OrderIntent(
                         symbol=sym,
@@ -522,15 +540,16 @@ class RiskGuard:
                     )
                 )
                 trig.append(sym)
-            return IntradayRiskDecision(
-                equity_usd=cur_eq,
-                intraday_dd_pct=dd_pct,
-                action="emergency_halve",
-                reduce_only_intents=tuple(halve_orders),
-                triggered_symbols=tuple(trig),
-                latch_pause=False,
-                pause_reason=None,
-            )
+            if halve_orders:
+                return IntradayRiskDecision(
+                    equity_usd=cur_eq,
+                    intraday_dd_pct=dd_pct,
+                    action="emergency_halve",
+                    reduce_only_intents=tuple(halve_orders),
+                    triggered_symbols=tuple(trig),
+                    latch_pause=False,
+                    pause_reason=None,
+                )
 
         # 3) Single-Coin Intraday Hard Squeeze Stop (25% adverse move from daily reference price!)
         stop_orders: List[OrderIntent] = []

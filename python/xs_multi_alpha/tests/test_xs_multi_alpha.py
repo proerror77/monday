@@ -1282,6 +1282,116 @@ class TestXsMultiAlpha(unittest.TestCase):
                 with self.assertRaises(RiskRejectionError):
                     broker.fetch_account_equity_and_positions(canon_by_bb)
 
+    def test_live_small_partial_emergency_halve_persists_targets_without_double_halving(self) -> None:
+        # Codex exact scenario: BTC=10, ETH=10 trigger -6% halve -> target BTC=5, ETH=5.
+        # Pass 1 fills ONLY BTC (10 -> 5), ETH stays 10.
+        # Pass 2 MUST submit reduce-only ONLY for ETH (10 -> 5) and NEVER halve BTC again (stays 5)!
+        prof = StrategyProfile.MAIN_A_SIGNALNET_3F
+        hmac_key = hashlib.sha256(b"monday-xs-halve-target-fixture").hexdigest()
+        env = _valid_envelope(prof, self.now, secret=hmac_key, account_id="uid-ht", max_nav_usd=5000.0, max_order_usd=1000.0)
+        insts = {
+            "BTCUSDT": InstrumentMeta("BTCUSDT", "BTCUSDT", "Trading", "0.1", 0.1, 5.0, "0.01"),
+            "ETHUSDT": InstrumentMeta("ETHUSDT", "ETHUSDT", "Trading", "0.1", 0.1, 5.0, "0.01"),
+        }
+        live_qty = {"BTCUSDT": 10.0, "ETHUSDT": 10.0}
+        pass_num = [1]
+        created_by_pass: dict[int, list[dict]] = {1: [], 2: []}
+
+        def fake_signed(method: str, path: str, body_or_query: str) -> dict:
+            if path == "/v5/user/query-api":
+                return {"retCode": 0, "result": {"userID": "uid-ht"}}
+            if path == "/v5/account/wallet-balance":
+                return {"retCode": 0, "result": {"list": [{"totalEquity": "3760.0"}]}}  # -6% DD from 4000
+            if path == "/v5/position/list":
+                lst = [
+                    {"symbol": s, "side": "Buy", "size": f"{q:.4f}", "positionIdx": 0, "avgPrice": "100", "markPrice": "94"}
+                    for s, q in live_qty.items()
+                    if q > 0.0
+                ]
+                return {"retCode": 0, "result": {"list": lst, "nextPageCursor": ""}}
+            if path in ("/v5/order/realtime", "/v5/order/history"):
+                if "orderId=" in body_or_query:
+                    oid = body_or_query.split("orderId=")[1].split("&")[0]
+                    q_filled = "5.0" if oid.startswith("fill-") else "0"
+                    return {"retCode": 0, "result": {"list": [{"orderStatus": "Filled" if q_filled != "0" else "Cancelled", "cumExecQty": q_filled, "avgPrice": "94"}]}}
+                return {"retCode": 0, "result": {"list": [], "nextPageCursor": ""}}
+            if path == "/v5/order/create":
+                body = json.loads(body_or_query)
+                created_by_pass[pass_num[0]].append(body)
+                sym = body["symbol"]
+                # Pass 1: BTC fills 5.0 (10 -> 5), ETH IOC does not fill (stays 10)!
+                # Pass 2: ETH fills 5.0 (10 -> 5)!
+                if pass_num[0] == 1 and sym == "BTCUSDT":
+                    live_qty["BTCUSDT"] = round(live_qty["BTCUSDT"] - float(body["qty"]), 6)
+                    return {"retCode": 0, "result": {"orderId": "fill-btc-1"}}
+                if pass_num[0] == 2 and sym == "ETHUSDT":
+                    live_qty["ETHUSDT"] = round(live_qty["ETHUSDT"] - float(body["qty"]), 6)
+                    return {"retCode": 0, "result": {"orderId": "fill-eth-2"}}
+                return {"retCode": 0, "result": {"orderId": "unfilled-eth-1"}}
+            raise AssertionError(f"unexpected {path}")
+
+        env_vars = {"MONDAY_ENVELOPE_HMAC_KEY": hmac_key, "BYBIT_API_KEY": "k", "BYBIT_API_SECRET": "s"}
+        bbo = {"BTCUSDT": (93.99, 94.01), "ETHUSDT": (93.99, 94.01)}
+        with mock.patch.dict(os.environ, env_vars), mock.patch.object(
+            BybitV5LiveSmallBroker, "_signed_request", side_effect=fake_signed
+        ):
+            with tempfile.TemporaryDirectory() as td:
+                st0 = RuntimeState(
+                    mode=ExecutionMode.LIVE_SMALL.value,
+                    profile=prof.value,
+                    equity_usd=4000.0,
+                    peak_equity_usd=4000.0,
+                    day_peak_equity_usd=4000.0,
+                    positions={
+                        "BTCUSDT": PositionState("BTCUSDT", "BTCUSDT", 10.0, 100.0, 100.0, 100.0),
+                        "ETHUSDT": PositionState("ETHUSDT", "ETHUSDT", 10.0, 100.0, 100.0, 100.0),
+                    },
+                )
+                with open(os.path.join(td, "state.json"), "w", encoding="utf-8") as f:
+                    json.dump(st0.to_dict(), f)
+
+                # Pass 1: BTC halved 10 -> 5, ETH still 10 -> halved_today stays False, targets persisted!
+                m1 = run_monitor_cycle(
+                    state_dir=td,
+                    mode=ExecutionMode.LIVE_SMALL,
+                    profile=prof,
+                    live_bbo=bbo,
+                    instruments=insts,
+                    envelope=env,
+                    confirm_live_small=True,
+                    now_utc=self.now,
+                )
+                self.assertEqual(m1["action"], "emergency_halve")
+                self.assertIn("ETHUSDT", m1["residual_positions"])
+                self.assertNotIn("BTCUSDT", m1["residual_positions"])
+                with open(os.path.join(td, "state.json"), "r", encoding="utf-8") as f:
+                    st1 = RuntimeState.from_dict(json.load(f))
+                self.assertFalse(st1.halved_today)
+                self.assertAlmostEqual(st1.halve_target_abs_qty["BTCUSDT"], 5.0)
+                self.assertAlmostEqual(st1.halve_target_abs_qty["ETHUSDT"], 5.0)
+
+                # Pass 2: retry MUST ONLY order ETH (5.0 -> leaves 5.0), NEVER touch BTC (stays 5.0)!
+                pass_num[0] = 2
+                m2 = run_monitor_cycle(
+                    state_dir=td,
+                    mode=ExecutionMode.LIVE_SMALL,
+                    profile=prof,
+                    live_bbo=bbo,
+                    instruments=insts,
+                    envelope=env,
+                    confirm_live_small=True,
+                    now_utc=self.now + datetime.timedelta(minutes=1),
+                )
+                self.assertEqual(m2["action"], "emergency_halve")
+                self.assertEqual(m2["residual_positions"], {})
+                self.assertEqual([b["symbol"] for b in created_by_pass[2]], ["ETHUSDT"])
+                self.assertAlmostEqual(live_qty["BTCUSDT"], 5.0)
+                self.assertAlmostEqual(live_qty["ETHUSDT"], 5.0)
+                with open(os.path.join(td, "state.json"), "r", encoding="utf-8") as f:
+                    st2 = RuntimeState.from_dict(json.load(f))
+                self.assertTrue(st2.halved_today)
+                self.assertEqual(st2.halve_target_abs_qty, {})
+
 
 if __name__ == "__main__":
     unittest.main()
