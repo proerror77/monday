@@ -369,6 +369,14 @@ class RiskGuard:
             raise RiskRejectionError(
                 f"runtime is paused ({state.pause_reason}); cannot auto-resume or submit rebalance"
             )
+        if state.pending_coin_stops:
+            raise RiskRejectionError(
+                f"pending single-coin stops {state.pending_coin_stops} must finish via monitor before rebalancing"
+            )
+        if state.halve_target_abs_qty:
+            raise RiskRejectionError(
+                f"pending emergency halve {sorted(state.halve_target_abs_qty.keys())} must finish via monitor before rebalancing"
+            )
         self.validate_activation(
             now_utc, state.equity_usd, authenticated_account_id=authenticated_account_id
         )

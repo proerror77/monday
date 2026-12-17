@@ -136,6 +136,20 @@ def run_rebalance_cycle(
             raise RiskRejectionError(
                 f"runtime paused ({pre_state.pause_reason}); manual review and reset required"
             )
+        if mode == ExecutionMode.SHADOW:
+            active_stops = [
+                s
+                for s in pre_state.pending_coin_stops
+                if s in pre_state.positions and abs(pre_state.positions[s].qty) > 1e-12
+            ]
+            if active_stops:
+                raise RiskRejectionError(
+                    f"pending single-coin stops {active_stops} must finish via monitor before rebalancing"
+                )
+            if pre_state.halve_target_abs_qty:
+                raise RiskRejectionError(
+                    f"pending emergency halve {sorted(pre_state.halve_target_abs_qty.keys())} must finish via monitor before rebalancing"
+                )
 
     # Fetch market data outside lock so intraday monitor is never blocked during history fan-out.
     snap = snapshot or fetch_live_market_snapshot(now_utc=start_now)
@@ -238,6 +252,27 @@ def _execute_rebalance_under_lock(
                     pos.day_ref_price = pos.entry_price
         state.equity_usd = live_eq
         state.positions = live_pos
+        # Prune any latched stops/halve targets that live exchange reconciliation confirms are already satisfied;
+        # fail closed BEFORE generating any rebalance orders if any risk exit is still uncompleted!
+        if state.pending_coin_stops:
+            state.pending_coin_stops = [
+                s for s in state.pending_coin_stops if s in live_pos and abs(live_pos[s].qty) > 1e-12
+            ]
+        if state.halve_target_abs_qty:
+            if all(
+                (abs(live_pos[s].qty) if s in live_pos else 0.0) <= tgt + 1e-9
+                for s, tgt in state.halve_target_abs_qty.items()
+            ):
+                state.halved_today = True
+                state.halve_target_abs_qty = {}
+        if state.pending_coin_stops:
+            raise RiskRejectionError(
+                f"pending single-coin stops {state.pending_coin_stops} must finish via monitor before rebalancing"
+            )
+        if state.halve_target_abs_qty:
+            raise RiskRejectionError(
+                f"pending emergency halve {sorted(state.halve_target_abs_qty.keys())} must finish via monitor before rebalancing"
+            )
         if is_first_live_init:
             state.peak_equity_usd = live_eq
             state.day_peak_equity_usd = live_eq
@@ -363,6 +398,18 @@ def _execute_rebalance_under_lock(
                     dk: dv for dk, dv in state.funding_settled_by_day.items() if int(dk) >= snap_end_ms
                 }
         shadow_broker.mark_to_market(state, snap.live_bbo, funding_rates_since_last=None)
+        if state.pending_coin_stops:
+            state.pending_coin_stops = [
+                s for s in state.pending_coin_stops if s in state.positions and abs(state.positions[s].qty) > 1e-12
+            ]
+        if state.pending_coin_stops:
+            raise RiskRejectionError(
+                f"pending single-coin stops {state.pending_coin_stops} must finish via monitor before rebalancing"
+            )
+        if state.halve_target_abs_qty:
+            raise RiskRejectionError(
+                f"pending emergency halve {sorted(state.halve_target_abs_qty.keys())} must finish via monitor before rebalancing"
+            )
 
     # Current live weights relative to equity
     prev_live_w: Optional[Dict[str, float]] = None
@@ -711,25 +758,43 @@ def _execute_monitor_under_lock(
             state.halved_today = True
             state.halve_target_abs_qty = {}
 
+    # Always cancel resting open orders when paused / kill-switch is active — EVEN when current positions are empty!
+    already_cancelled_all = False
+    had_kill_switch_action = decision.action == "kill_switch_flatten"
+    if mode == ExecutionMode.LIVE_SMALL and (
+        state.paused or decision.latch_pause or decision.action == "kill_switch_flatten"
+    ):
+        assert live_broker is not None
+        cancelled_open_orders = live_broker.cancel_all_open_orders()
+        already_cancelled_all = True
+        # Re-sync positions in case a resting order partially filled just before cancel!
+        _sync_live_positions(live_broker)
+        decision = guard.evaluate_intraday_risk(state, fetched_bbo)
+        if decision.latch_pause and (not state.paused or state.pause_reason != decision.pause_reason):
+            state.paused = True
+            state.pause_reason = decision.pause_reason
+            atomic_write_json(state_path, state.to_dict())
+
     fills = []
     residual_positions: Dict[str, float] = {}
     if decision.reduce_only_intents:
         if mode == ExecutionMode.LIVE_SMALL:
             assert live_broker is not None
             # Cancel resting PostOnly orders BEFORE flattening/halving/stopping so no new fill re-opens risk!
-            if decision.action == "single_coin_stop":
-                target_bbs = [BYBIT_SYMBOL_MAP.get(s, s) for s in decision.triggered_symbols]
-                cancelled_open_orders = live_broker.cancel_all_open_orders(bybit_symbols=target_bbs)
-            else:
-                cancelled_open_orders = live_broker.cancel_all_open_orders()
+            if not already_cancelled_all:
+                if decision.action == "single_coin_stop":
+                    target_bbs = [BYBIT_SYMBOL_MAP.get(s, s) for s in decision.triggered_symbols]
+                    cancelled_open_orders = live_broker.cancel_all_open_orders(bybit_symbols=target_bbs)
+                else:
+                    cancelled_open_orders = live_broker.cancel_all_open_orders()
 
-            # Re-sync live positions after cancelling open orders so exit qty matches exact post-cancel holdings.
-            _sync_live_positions(live_broker)
-            decision = guard.evaluate_intraday_risk(state, fetched_bbo)
-            if decision.latch_pause and not state.paused:
-                state.paused = True
-                state.pause_reason = decision.pause_reason
-                atomic_write_json(state_path, state.to_dict())
+                # Re-sync live positions after cancelling open orders so exit qty matches exact post-cancel holdings.
+                _sync_live_positions(live_broker)
+                decision = guard.evaluate_intraday_risk(state, fetched_bbo)
+                if decision.latch_pause and not state.paused:
+                    state.paused = True
+                    state.pause_reason = decision.pause_reason
+                    atomic_write_json(state_path, state.to_dict())
             # Persist original per-symbol 50% halve targets BEFORE submitting orders so partial retries
             # finish only remaining symbols without double-halving already-completed coins!
             if decision.action == "emergency_halve" and not state.halve_target_abs_qty:
@@ -815,7 +880,7 @@ def _execute_monitor_under_lock(
         "timestamp_utc": now.isoformat(),
         "mode": mode.value,
         "profile": profile.value,
-        "action": decision.action,
+        "action": "kill_switch_flatten" if had_kill_switch_action else decision.action,
         "equity_usd": round(state.equity_usd, 4),
         "intraday_dd_pct": round(decision.intraday_dd_pct * 100.0, 4),
         "paused": state.paused,

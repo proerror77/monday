@@ -1827,6 +1827,122 @@ class TestXsMultiAlpha(unittest.TestCase):
             self.assertEqual(st2.last_funding_settled_ms, d2_noon_ms)
             self.assertEqual(st2.funding_epoch_start_ms, d2_noon_ms)
 
+    def test_rebalance_blocked_while_pending_coin_stops_or_halve_incomplete(self) -> None:
+        # Codex exact scenario: BTCUSDT has latched residual in pending_coin_stops during same-day retry.
+        # Rebalance MUST fail closed instead of opening additional risk on BTCUSDT!
+        snap = _make_synthetic_snapshot(self.now, n_syms=30)
+        with tempfile.TemporaryDirectory() as td:
+            st = RuntimeState(
+                mode=ExecutionMode.SHADOW.value,
+                profile=StrategyProfile.MAIN_A_SIGNALNET_3F.value,
+                equity_usd=4000.0,
+                peak_equity_usd=4000.0,
+                day_peak_equity_usd=4000.0,
+                pending_coin_stops=["BTCUSDT"],
+                positions={"BTCUSDT": PositionState("BTCUSDT", "BTCUSDT", -0.1, 100.0, 100.0, 126.0)},
+            )
+            with open(os.path.join(td, "state.json"), "w", encoding="utf-8") as f:
+                json.dump(st.to_dict(), f)
+            with self.assertRaises(RiskRejectionError):
+                run_rebalance_cycle(
+                    state_dir=td,
+                    mode=ExecutionMode.SHADOW,
+                    profile=StrategyProfile.MAIN_A_SIGNALNET_3F,
+                    initial_nav_usd=4000.0,
+                    snapshot=snap,
+                    now_utc=self.now,
+                )
+
+            # Also blocked when halve_target_abs_qty is still pending!
+            st.pending_coin_stops = []
+            st.halve_target_abs_qty = {"BTCUSDT": 0.05}
+            with open(os.path.join(td, "state.json"), "w", encoding="utf-8") as f:
+                json.dump(st.to_dict(), f)
+            with self.assertRaises(RiskRejectionError):
+                run_rebalance_cycle(
+                    state_dir=td,
+                    mode=ExecutionMode.SHADOW,
+                    profile=StrategyProfile.MAIN_A_SIGNALNET_3F,
+                    initial_nav_usd=4000.0,
+                    snapshot=snap,
+                    now_utc=self.now,
+                )
+
+    def test_live_small_kill_switch_and_paused_monitor_cancel_open_orders_even_when_flat(self) -> None:
+        # Codex exact scenario: equity drops 4000 -> 3500 (-12.5%) while positions are EMPTY,
+        # but a resting BTCUSDT PostOnly Buy order exists on Bybit -> MUST cancel & verify zero remaining!
+        prof = StrategyProfile.MAIN_A_SIGNALNET_3F
+        hmac_key = hashlib.sha256(b"monday-xs-flat-cancel-fixture").hexdigest()
+        env = _valid_envelope(prof, self.now, secret=hmac_key, account_id="uid-fc", max_nav_usd=5000.0, max_order_usd=1000.0)
+        inst = InstrumentMeta("BTCUSDT", "BTCUSDT", "Trading", "0.001", 0.001, 5.0, "0.1")
+        open_orders = [{"orderId": "resting-buy-1", "symbol": "BTCUSDT"}]
+        cancel_calls = [0]
+
+        def fake_signed(method: str, path: str, body_or_query: str) -> dict:
+            if path == "/v5/user/query-api":
+                return {"retCode": 0, "result": {"userID": "uid-fc"}}
+            if path == "/v5/account/wallet-balance":
+                return {"retCode": 0, "result": {"list": [{"totalEquity": "3500.0"}]}}
+            if path == "/v5/position/list":
+                return {"retCode": 0, "result": {"list": [], "nextPageCursor": ""}}
+            if path == "/v5/order/realtime":
+                return {"retCode": 0, "result": {"list": list(open_orders), "nextPageCursor": ""}}
+            if path == "/v5/order/cancel-all":
+                cancel_calls[0] += 1
+                open_orders.clear()
+                return {"retCode": 0, "result": {"list": []}}
+            raise AssertionError(f"unexpected {path}")
+
+        env_vars = {"MONDAY_ENVELOPE_HMAC_KEY": hmac_key, "BYBIT_API_KEY": "k", "BYBIT_API_SECRET": "s"}
+        with mock.patch.dict(os.environ, env_vars), mock.patch.object(
+            BybitV5LiveSmallBroker, "_signed_request", side_effect=fake_signed
+        ):
+            with tempfile.TemporaryDirectory() as td:
+                st0 = RuntimeState(
+                    mode=ExecutionMode.LIVE_SMALL.value,
+                    profile=prof.value,
+                    equity_usd=4000.0,
+                    peak_equity_usd=4000.0,
+                    day_peak_equity_usd=4000.0,
+                    positions={},
+                )
+                with open(os.path.join(td, "state.json"), "w", encoding="utf-8") as f:
+                    json.dump(st0.to_dict(), f)
+
+                # 1) Initial flat kill-switch MUST cancel resting order and latch paused=True!
+                m1 = run_monitor_cycle(
+                    state_dir=td,
+                    mode=ExecutionMode.LIVE_SMALL,
+                    profile=prof,
+                    live_bbo={"BTCUSDT": (49995.0, 50005.0)},
+                    instruments={"BTCUSDT": inst},
+                    envelope=env,
+                    confirm_live_small=True,
+                    now_utc=self.now,
+                )
+                self.assertEqual(m1["action"], "kill_switch_flatten")
+                self.assertTrue(m1["paused"])
+                self.assertEqual(m1["cancelled_open_orders"], 1)
+                self.assertEqual(cancel_calls[0], 1)
+                self.assertEqual(open_orders, [])
+
+                # 2) Subsequent monitor while flat & paused MUST ALSO cancel any rogue open order!
+                open_orders.append({"orderId": "rogue-order-2", "symbol": "BTCUSDT"})
+                m2 = run_monitor_cycle(
+                    state_dir=td,
+                    mode=ExecutionMode.LIVE_SMALL,
+                    profile=prof,
+                    live_bbo={"BTCUSDT": (49995.0, 50005.0)},
+                    instruments={"BTCUSDT": inst},
+                    envelope=env,
+                    confirm_live_small=True,
+                    now_utc=self.now + datetime.timedelta(minutes=5),
+                )
+                self.assertTrue(m2["paused"])
+                self.assertEqual(m2["cancelled_open_orders"], 1)
+                self.assertEqual(cancel_calls[0], 2)
+                self.assertEqual(open_orders, [])
+
 
 if __name__ == "__main__":
     unittest.main()
