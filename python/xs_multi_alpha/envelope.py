@@ -44,10 +44,9 @@ from .risk import (
 )
 from .spec import (
     BYBIT_SYMBOL_MAP,
-    DEFAULT_RISK_LIMITS,
-    MICRO_10C_RISK_LIMITS,
     SPEC_VERSION,
     StrategyProfile,
+    is_micro_10c_profile,
     risk_limits_for_profile,
     spec_sha256,
 )
@@ -61,8 +60,8 @@ MAX_ENVELOPE_TTL_DAYS = 30.0
 
 def nav_bounds_for_profile(profile: StrategyProfile) -> tuple[float, float]:
     """Return canonical (min_clean_nav_usd, max_nav_usd) bounds for the given profile."""
-    if profile == StrategyProfile.MAIN_B_MICRO_10C:
-        return (MICRO_10C_RISK_LIMITS.recommended_min_nav_usd, MAX_MICRO_10C_NAV_USD)
+    if is_micro_10c_profile(profile):
+        return (risk_limits_for_profile(profile).recommended_min_nav_usd, MAX_MICRO_10C_NAV_USD)
     return (MIN_CLEAN_LIVE_SMALL_NAV_USD, MAX_LIVE_SMALL_NAV_USD)
 
 
@@ -100,9 +99,9 @@ def sign_live_small_envelope(
     max_nav_usd: float,
     max_order_usd: float,
     ttl_days: float = 14.0,
-    max_gross_leverage: float = DEFAULT_RISK_LIMITS.max_gross_leverage,
-    max_single_coin_weight: float = DEFAULT_RISK_LIMITS.max_single_coin_weight,
-    max_slippage_bps: float = DEFAULT_RISK_LIMITS.max_slippage_bps,
+    max_gross_leverage: Optional[float] = None,
+    max_single_coin_weight: Optional[float] = None,
+    max_slippage_bps: Optional[float] = None,
     envelope_id: Optional[str] = None,
     hmac_secret: Optional[str] = None,
     hmac_key_file: Optional[str] = None,
@@ -116,6 +115,9 @@ def sign_live_small_envelope(
 
     limits = risk_limits_for_profile(profile)
     min_nav, max_nav = nav_bounds_for_profile(profile)
+    eff_max_gross = limits.max_gross_leverage if max_gross_leverage is None else float(max_gross_leverage)
+    eff_max_coin = limits.max_single_coin_weight if max_single_coin_weight is None else float(max_single_coin_weight)
+    eff_max_slip = limits.max_slippage_bps if max_slippage_bps is None else float(max_slippage_bps)
     acct = account_id.strip()
     if not acct or acct != account_id or any(ord(ch) < 33 for ch in acct):
         raise RiskRejectionError("account_id must be non-empty without whitespace or control characters")
@@ -125,25 +127,25 @@ def sign_live_small_envelope(
         raise RiskRejectionError(
             f"max_nav_usd for {profile.value} must be within [${min_nav:.0f}, ${max_nav:.0f}]: {max_nav_usd}"
         )
-    if not (math.isfinite(max_gross_leverage) and 0.0 < max_gross_leverage <= limits.max_gross_leverage):
+    if not (math.isfinite(eff_max_gross) and 0.0 < eff_max_gross <= limits.max_gross_leverage):
         raise RiskRejectionError(
-            f"max_gross_leverage out of bounds (0, {limits.max_gross_leverage}]: {max_gross_leverage}"
+            f"max_gross_leverage out of bounds (0, {limits.max_gross_leverage}]: {eff_max_gross}"
         )
     if not (
-        math.isfinite(max_single_coin_weight)
-        and 0.0 < max_single_coin_weight <= limits.max_single_coin_weight
+        math.isfinite(eff_max_coin)
+        and 0.0 < eff_max_coin <= limits.max_single_coin_weight
     ):
         raise RiskRejectionError(
-            f"max_single_coin_weight out of bounds (0, {limits.max_single_coin_weight}]: {max_single_coin_weight}"
+            f"max_single_coin_weight out of bounds (0, {limits.max_single_coin_weight}]: {eff_max_coin}"
         )
-    max_allowed_order = max_nav_usd * max_single_coin_weight
+    max_allowed_order = max_nav_usd * eff_max_coin
     if not (math.isfinite(max_order_usd) and 5.0 <= max_order_usd <= max_allowed_order + 1e-6):
         raise RiskRejectionError(
             f"max_order_usd must be in [$5, ${max_allowed_order:.2f}] (max_nav * max_single_coin_weight): {max_order_usd}"
         )
-    if not (math.isfinite(max_slippage_bps) and 1.0 <= max_slippage_bps <= limits.max_slippage_bps):
+    if not (math.isfinite(eff_max_slip) and 1.0 <= eff_max_slip <= limits.max_slippage_bps):
         raise RiskRejectionError(
-            f"max_slippage_bps out of bounds [1, {limits.max_slippage_bps}]: {max_slippage_bps}"
+            f"max_slippage_bps out of bounds [1, {limits.max_slippage_bps}]: {eff_max_slip}"
         )
 
     key = hmac_secret.strip() if hmac_secret is not None else load_hmac_key(hmac_key_file)
@@ -169,10 +171,10 @@ def sign_live_small_envelope(
         spec_sha256=spec_sha256(profile),
         expires_at_utc=expires_at,
         max_nav_usd=round(float(max_nav_usd), 2),
-        max_gross_leverage=float(max_gross_leverage),
-        max_single_coin_weight=float(max_single_coin_weight),
+        max_gross_leverage=float(eff_max_gross),
+        max_single_coin_weight=float(eff_max_coin),
         max_order_usd=round(float(max_order_usd), 2),
-        max_slippage_bps=float(max_slippage_bps),
+        max_slippage_bps=float(eff_max_slip),
         hmac_sha256=None,
     )
     sig = hmac.new(key.encode("utf-8"), unsigned.canonical_payload_bytes(), hashlib.sha256).hexdigest()
@@ -393,9 +395,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sign.add_argument("--max-nav-usd", type=float, required=True)
     p_sign.add_argument("--max-order-usd", type=float, required=True)
     p_sign.add_argument("--ttl-days", type=float, default=14.0)
-    p_sign.add_argument("--max-gross-leverage", type=float, default=DEFAULT_RISK_LIMITS.max_gross_leverage)
-    p_sign.add_argument("--max-single-coin-weight", type=float, default=DEFAULT_RISK_LIMITS.max_single_coin_weight)
-    p_sign.add_argument("--max-slippage-bps", type=float, default=DEFAULT_RISK_LIMITS.max_slippage_bps)
+    p_sign.add_argument("--max-gross-leverage", type=float, default=None)
+    p_sign.add_argument("--max-single-coin-weight", type=float, default=None)
+    p_sign.add_argument("--max-slippage-bps", type=float, default=None)
     p_sign.add_argument("--envelope-id", default=None)
     p_sign.add_argument("--hmac-key-file", default=None)
     p_sign.add_argument("--output", required=True)

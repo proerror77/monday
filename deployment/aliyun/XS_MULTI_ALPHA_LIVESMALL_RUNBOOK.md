@@ -8,7 +8,7 @@ This runbook activates the standalone ADR-0006 `python/xs_multi_alpha` runtime i
 2. Create an isolated Bybit Unified Trading Account (UTA) sub-account:
    - Set **One-Way Mode** (`positionIdx=0`); Hedge Mode fails closed.
    - Hold zero manual positions and zero open orders.
-   - Fund **`$2,000`–`$5,000` USDT** for full 40-coin `main_b_allweather_4f` (`$2,000` is the clean Canon-40 minimum for `BTCUSDT` lot size), or **`$70`–`$2,000` USDT** for concentrated 10-coin `main_b_micro_10c` (`5L+5S` excluding `BTC/ETH/BNB/LTC`, `0.94x` target gross, `hysteresis=2`, `-6%` halve / `-15%` kill-switch).
+   - Fund **`$2,000`–`$5,000` USDT** for full 40-coin `main_b_allweather_4f` (`$2,000` is the clean Canon-40 minimum for `BTCUSDT` lot size), **`$70`–`$2,000` USDT** for 1x 10-coin `main_b_micro_10c` (`0.94x` gross, `-6%/-15%` risk), or **`$50`–`$2,000` USDT** for 3x 10-coin `main_b_micro_10c_3x` (`2.82x` gross, `20%` coin stop / `-12%` halve / `-25%` kill-switch).
 3. Create a least-privilege Bybit V5 API key on that sub-account:
    - Grant Contract/UTA read + trade only; disable withdrawals.
    - Restrict IP whitelist to the Alibaba Cloud Tokyo execution host IP.

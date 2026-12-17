@@ -67,6 +67,7 @@ class StrategyProfile(str, Enum):
     MAIN_A_SIGNALNET_3F = "main_a_signalnet_3f"
     MAIN_B_ALLWEATHER_4F = "main_b_allweather_4f"
     MAIN_B_MICRO_10C = "main_b_micro_10c"
+    MAIN_B_MICRO_10C_3X = "main_b_micro_10c_3x"
     SOLO_CARRY7D = "solo_carry7d"
 
 
@@ -77,6 +78,19 @@ MICRO_10C_EXCLUDED_SYMBOLS: Tuple[str, ...] = ("BTCUSDT", "ETHUSDT", "BNBUSDT", 
 MICRO_10C_TOP_K: int = 5
 MICRO_10C_HYSTERESIS: int = 2
 MICRO_10C_TARGET_GROSS: float = 0.94
+MICRO_10C_3X_TARGET_GROSS: float = 2.82
+
+
+def is_micro_10c_profile(profile: StrategyProfile) -> bool:
+    """Return True for concentrated 10-coin micro profiles (1x or 3x)."""
+    return profile in (StrategyProfile.MAIN_B_MICRO_10C, StrategyProfile.MAIN_B_MICRO_10C_3X)
+
+
+def micro_10c_target_gross(profile: StrategyProfile) -> float:
+    """Return target gross leverage for a micro-10c profile (with drift cushion under max_gross)."""
+    if profile == StrategyProfile.MAIN_B_MICRO_10C_3X:
+        return MICRO_10C_3X_TARGET_GROSS
+    return MICRO_10C_TARGET_GROSS
 
 
 @dataclass(frozen=True)
@@ -114,11 +128,29 @@ MICRO_10C_RISK_LIMITS = RiskLimits(
     recommended_min_nav_usd=70.0,
 )
 
+MICRO_10C_3X_RISK_LIMITS = RiskLimits(
+    max_gross_leverage=3.0,
+    max_single_coin_weight=0.36,
+    cs_single_coin_cap=0.10,
+    tsmom_single_coin_cap=0.15,
+    single_coin_intraday_hard_stop_pct=0.20,
+    portfolio_intraday_emergency_halve_dd_pct=0.12,
+    portfolio_hard_kill_switch_dd_pct=0.25,
+    max_slippage_bps=25.0,
+    stale_data_max_age_sec=900,
+    min_valid_universe_symbols=24,
+    deadband_min_delta_w=0.03,
+    ema_smoothing=0.50,
+    recommended_min_nav_usd=50.0,
+)
+
 
 def risk_limits_for_profile(profile: StrategyProfile) -> RiskLimits:
     """Return canonical RiskLimits bound to the given strategy profile."""
     if profile == StrategyProfile.MAIN_B_MICRO_10C:
         return MICRO_10C_RISK_LIMITS
+    if profile == StrategyProfile.MAIN_B_MICRO_10C_3X:
+        return MICRO_10C_3X_RISK_LIMITS
     return DEFAULT_RISK_LIMITS
 
 
@@ -146,11 +178,11 @@ def build_frozen_spec(profile: StrategyProfile = StrategyProfile.MAIN_B_ALLWEATH
         },
         "risk_limits": asdict(risk_limits_for_profile(profile)),
     }
-    if profile == StrategyProfile.MAIN_B_MICRO_10C:
+    if is_micro_10c_profile(profile):
         spec["micro_10c"] = {
             "excluded_symbols": list(MICRO_10C_EXCLUDED_SYMBOLS),
             "hysteresis_rank_buffer": MICRO_10C_HYSTERESIS,
-            "target_gross_leverage": MICRO_10C_TARGET_GROSS,
+            "target_gross_leverage": micro_10c_target_gross(profile),
             "top_k_per_side": MICRO_10C_TOP_K,
             "weighting": "equal_weight_dollar_neutral",
         }

@@ -17,6 +17,8 @@ from .spec import (
     MICRO_10C_TOP_K,
     RiskLimits,
     StrategyProfile,
+    is_micro_10c_profile,
+    micro_10c_target_gross,
     risk_limits_for_profile,
 )
 
@@ -320,6 +322,7 @@ def _select_micro_10c_weights(
     symbols: Sequence[str],
     limits: RiskLimits,
     tradable_symbols: Optional[Collection[str]] = None,
+    target_gross_cap: float = MICRO_10C_TARGET_GROSS,
 ) -> Dict[str, float]:
     """Select concentrated equal-weight dollar-neutral Top-5L+5S portfolio with rank hysteresis.
 
@@ -372,7 +375,7 @@ def _select_micro_10c_weights(
             f"(got {len(chosen_l)}L / {len(chosen_s)}S at current equity and exchange lot rules)"
         )
 
-    target_gross = min(limits.max_gross_leverage, MICRO_10C_TARGET_GROSS)
+    target_gross = min(limits.max_gross_leverage, target_gross_cap)
     leg_w = min(limits.max_single_coin_weight, (target_gross * 0.5) / top_k)
     out = {s: 0.0 for s in symbols}
     for s in chosen_l[:top_k]:
@@ -541,7 +544,7 @@ def compute_target_weights(
 
     if profile == StrategyProfile.MAIN_B_ALLWEATHER_4F:
         target = {s: 0.85 * ema_w_a[s] + 0.15 * ema_w_t[s] for s in symbols}
-    elif profile == StrategyProfile.MAIN_B_MICRO_10C:
+    elif is_micro_10c_profile(profile):
         base_4f = {s: 0.85 * ema_w_a[s] + 0.15 * ema_w_t[s] for s in symbols}
         target = _select_micro_10c_weights(
             base_4f,
@@ -549,6 +552,7 @@ def compute_target_weights(
             symbols,
             eff_limits,
             tradable_symbols=tradable_symbols,
+            target_gross_cap=micro_10c_target_gross(profile),
         )
     else:
         target = dict(ema_w_a)
@@ -557,7 +561,7 @@ def compute_target_weights(
     if apply_deadband and prev_live_weights is not None and eff_limits.deadband_min_delta_w > 0.0:
         for s in symbols:
             cur_w = float(prev_live_weights.get(s, 0.0))
-            if profile == StrategyProfile.MAIN_B_MICRO_10C:
+            if is_micro_10c_profile(profile):
                 # Never suppress explicit exits (target==0) or sign flips on concentrated 10-coin rotation.
                 if target[s] != 0.0 and (cur_w * target[s] > 0.0) and abs(target[s] - cur_w) < eff_limits.deadband_min_delta_w:
                     target[s] = cur_w
