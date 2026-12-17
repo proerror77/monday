@@ -21,6 +21,7 @@ an interface, not an exchange brand, deployment host, or temporary project name.
 | `rust_hft/tools` | Live edge acquisition (`hft-collector`) and the external Foundry seam (`hft-foundry-seam`) | Live order-loop engine or execution adapters |
 | `rust_hft/research-core` | Factor DSL (`factor-dsl`) | Legacy offline search, backtest inputs/manifests, DuckDB, worker wire crates, or PG/CH/release-tool orchestration |
 | `rust_hft/deployment` | Venue-neutral runtime Dockerfiles and release packaging | Provider-specific host inventory or cloud credentials |
+| `python/xs_multi_alpha` | Standalone ADR-0006 daily cross-sectional multi-alpha Shadow / gated `LiveSmall` runtime (`runner.py`, `RiskGuard`, `ShadowBroker`, `BybitV5LiveSmallBroker`) | Bypassing `RiskGuard` or signed envelopes, importing `hft-foundry-seam` or Rust hot-path crates, or committing secrets |
 | `deployment/aliyun` | ECS, OSS, systemd, release, and health-control assets | Trading decisions or research models |
 | `docs/architecture` | Current architecture and ownership contracts | Generated reports or abandoned plans |
 | `docs/reports` | Dated evaluation and operational evidence | Canonical interfaces |
@@ -145,4 +146,4 @@ ClickHouse, Redis, DuckDB, or research tools.
   `rust_hft/data-pipelines/core`, and `deployment/aliyun/research` must not exist.
 - Monday owns both Polymarket market-data and execution Adapters.
 - Research and Foundry have no direct order, wallet, cancel, or reconciliation path.
-- Only `rust_hft/risk-control` and `rust_hft/execution-gateway` own live account mutation.
+- Only `rust_hft/risk-control` and `rust_hft/execution-gateway` own Rust live account mutation; standalone ADR-0006 Python runtimes (`python/xs_multi_alpha`) default to `Shadow` and fail closed unless activated with an unexpired signed `LiveSmall` envelope and `RiskGuard` limits.
