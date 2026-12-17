@@ -8,6 +8,7 @@
 pub mod bundle_sign;
 pub mod executor;
 pub mod exporter;
+pub mod mev_bundle;
 pub mod redact;
 pub mod seam_schema;
 pub mod telemetry;

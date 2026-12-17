@@ -18,7 +18,9 @@ path = "src/main.rs"
 [dependencies]
 alloy-primitives = { version = "1.7.3", default-features = false, features = ["std", "serde"] }
 alloy-sol-types = { version = "1.6.0", default-features = false }
+chrono = { workspace = true, features = ["serde"] }
 clap = { workspace = true, features = ["derive", "env"] }
+ed25519-dalek = { workspace = true }
 futures-util = { workspace = true }
 hex = { workspace = true }
 hft-clmm-book = { path = "../../market-core/clmm-book" }
