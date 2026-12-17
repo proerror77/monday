@@ -220,7 +220,9 @@ def _execute_rebalance_under_lock(
         cancelled_open_orders = broker.cancel_all_open_orders()
         canon_by_bb = {v: k for k, v in BYBIT_SYMBOL_MAP.items()}
         prev_positions = state.positions
-        live_eq, live_pos = broker.fetch_account_equity_and_positions(canon_by_bb)
+        live_eq, live_pos = broker.fetch_account_equity_and_positions(
+            canon_by_bb, reject_unmanaged=True
+        )
         is_first_live_init = state.last_rebalance_day_utc is None
         # Preserve same-day stop baselines & stopped flags during phase-2 or --force-same-day syncs!
         if state.daily_refs_day_utc == snap_day_utc:
@@ -495,7 +497,9 @@ def _execute_monitor_under_lock(
     cancelled_open_orders = 0
 
     def _sync_live_positions(broker: BybitV5LiveSmallBroker) -> None:
-        live_eq, live_pos = broker.fetch_account_equity_and_positions(canon_by_bb)
+        live_eq, live_pos = broker.fetch_account_equity_and_positions(
+            canon_by_bb, reject_unmanaged=False
+        )
         prev_positions = state.positions
         for sym, pos in live_pos.items():
             if sym in prev_positions:
@@ -518,12 +522,19 @@ def _execute_monitor_under_lock(
         broker.verify_account_identity(now, state.equity_usd, allow_nav_above_cap_for_reduce_only=True)
         _sync_live_positions(broker)
 
+    def _monitor_symbols_and_map() -> tuple[tuple[str, ...], Dict[str, str]]:
+        extra_map = {s: p.bybit_symbol for s, p in state.positions.items()}
+        full_map = {**extra_map, **BYBIT_SYMBOL_MAP}
+        full_syms = tuple(dict.fromkeys((*CANON_40_SYMBOLS, *state.positions.keys())))
+        return full_syms, full_map
+
     if live_bbo is not None and instruments is not None:
         fetched_insts, fetched_bbo = instruments, live_bbo
     elif live_bbo is not None:
         fetched_insts, fetched_bbo = {}, live_bbo
     else:
-        fetched_insts, fetched_bbo = fetch_bybit_instruments_and_bbo(CANON_40_SYMBOLS, BYBIT_SYMBOL_MAP)
+        mon_syms, mon_map = _monitor_symbols_and_map()
+        fetched_insts, fetched_bbo = fetch_bybit_instruments_and_bbo(mon_syms, mon_map)
 
     # In Shadow mode, settle accrued intraday funding BEFORE risk evaluation and BEFORE any position exit
     # so intraday stopped/halved positions never drop their accrued holding-window funding!
@@ -608,8 +619,10 @@ def _execute_monitor_under_lock(
                 atomic_write_json(state_path, state.to_dict())
 
             if decision.reduce_only_intents:
-                if not fetched_insts:
-                    fetched_insts, _ = fetch_bybit_instruments_and_bbo(CANON_40_SYMBOLS, BYBIT_SYMBOL_MAP)
+                missing_exit_meta = any(o.symbol not in fetched_insts for o in decision.reduce_only_intents)
+                if (not fetched_insts) or missing_exit_meta:
+                    mon_syms, mon_map = _monitor_symbols_and_map()
+                    fetched_insts, _ = fetch_bybit_instruments_and_bbo(mon_syms, mon_map)
                 fills = live_broker.submit_orders(
                     decision.reduce_only_intents, fetched_insts, now_utc, decision.equity_usd
                 )

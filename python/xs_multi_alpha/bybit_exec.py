@@ -625,7 +625,9 @@ class BybitV5LiveSmallBroker:
         return "Unknown", 0.0, 0.0
 
     def fetch_account_equity_and_positions(
-        self, canonical_by_bybit: Mapping[str, str]
+        self,
+        canonical_by_bybit: Mapping[str, str],
+        reject_unmanaged: bool = False,
     ) -> Tuple[float, Dict[str, PositionState]]:
         """Reconcile live UTA equity and open one-way linear perpetual positions (rejects Hedge Mode)."""
         w_res = self._signed_request("GET", "/v5/account/wallet-balance", "accountType=UNIFIED")
@@ -650,6 +652,11 @@ class BybitV5LiveSmallBroker:
                 size = float(item.get("size") or 0.0)
                 if size <= 0.0:
                     continue
+                if reject_unmanaged and bbs not in canonical_by_bybit:
+                    raise RiskRejectionError(
+                        f"unsupported non-Canon-40 open position detected on LiveSmall account: {bbs}; "
+                        "use a dedicated subaccount or close unmanaged positions before rebalancing"
+                    )
                 canon = canonical_by_bybit.get(bbs, bbs)
                 if canon in positions:
                     raise RiskRejectionError(
