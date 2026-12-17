@@ -658,6 +658,7 @@ async fn monday_v2_rollup_sink_emits_minimal_full_and_zero_trade_rollups() {
             window_drift_count: 0,
             bloom_retry_timeouts: 2,
             last_verified_block: 65_123_456,
+            chain_ref: None,
         },
         hft_governance_contracts::cold_telemetry::OnchainStateCheck {
             chain_id: 1,
@@ -666,6 +667,7 @@ async fn monday_v2_rollup_sink_emits_minimal_full_and_zero_trade_rollups() {
             window_drift_count: 1,
             bloom_retry_timeouts: 0,
             last_verified_block: 21_000_042,
+            chain_ref: None,
         },
     ]);
     let full = full.finalize().expect("finalize full 31-field rollup");

@@ -59,6 +59,7 @@ fn sample_onchain_checks() -> Vec<OnchainStateCheck> {
             window_drift_count: 0,
             bloom_retry_timeouts: 2,
             last_verified_block: 65_123_456,
+            chain_ref: None,
         },
         OnchainStateCheck {
             chain_id: 1,
@@ -67,6 +68,7 @@ fn sample_onchain_checks() -> Vec<OnchainStateCheck> {
             window_drift_count: 1,
             bloom_retry_timeouts: 0,
             last_verified_block: 21_000_042,
+            chain_ref: None,
         },
     ]
 }
@@ -437,6 +439,7 @@ fn onchain_state_checks_rejects_invalid_fields_bare_object_and_projection_smuggl
         window_drift_count: 0,
         bloom_retry_timeouts: 0,
         last_verified_block: 100,
+        chain_ref: None,
     }]);
     assert_eq!(
         bad_chain.finalize().unwrap_err(),
@@ -453,6 +456,7 @@ fn onchain_state_checks_rejects_invalid_fields_bare_object_and_projection_smuggl
             window_drift_count: 0,
             bloom_retry_timeouts: 0,
             last_verified_block: 100,
+            chain_ref: None,
         }]);
         assert!(
             bad.finalize().is_err(),
@@ -816,4 +820,147 @@ fn rejects_unknown_fields_and_invalid_enum_or_counters_on_deserialize() {
         }),
     );
     assert!(serde_json::from_value::<ExecutionQualityRollup>(neg_oms).is_err());
+}
+
+#[test]
+fn onchain_state_check_supports_solana_caip2_chain_ref_and_preserves_evm_parity() {
+    // Legacy EVM JSON without chain_ref deserializes cleanly and omits chain_ref on re-serialization.
+    let mut evm_rollup = minimal_rollup();
+    evm_rollup.onchain_state_checks = Some(sample_onchain_checks());
+    let evm_final = evm_rollup.finalize().expect("finalize evm checks");
+    let evm_json = serde_json::to_value(&evm_final).expect("serialize evm");
+    assert!(
+        evm_json["onchain_state_checks"][0]
+            .as_object()
+            .expect("check obj")
+            .get("chain_ref")
+            .is_none(),
+        "None chain_ref must be omitted to preserve legacy EVM digests"
+    );
+    let reparsed_evm: ExecutionQualityRollup =
+        serde_json::from_value(evm_json).expect("reparse legacy evm json");
+    assert_eq!(reparsed_evm, evm_final);
+    reparsed_evm.validate().expect("reparsed evm validates");
+
+    // Valid Solana CAIP-2 genesis prefix and named mainnet checks validate, round-trip, and enter digest.
+    let sol_genesis = OnchainStateCheck::solana(
+        "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
+        "raydium_clmm:solana",
+        0,
+        1,
+        0,
+        482_444_719,
+    );
+    let sol_mainnet = OnchainStateCheck::solana(
+        "solana:mainnet",
+        "meteora_dlmm:solana",
+        2,
+        0,
+        0,
+        482_444_725,
+    );
+    let evm_explicit = OnchainStateCheck {
+        chain_id: 137,
+        venue: "polymarket:polygon".to_string(),
+        reorg_resync_count: 0,
+        window_drift_count: 0,
+        bloom_retry_timeouts: 0,
+        last_verified_block: 65_123_456,
+        chain_ref: Some("eip155:137".to_string()),
+    };
+
+    let mut sol_rollup = minimal_rollup();
+    sol_rollup.venue_id = "src:market:solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:raydium-clmm".into();
+    sol_rollup.onchain_state_checks = Some(vec![sol_genesis, sol_mainnet, evm_explicit]);
+    let finalized = sol_rollup.finalize().expect("finalize solana rollup");
+    finalized.validate().expect("validate solana rollup");
+
+    let wire = serde_json::to_string(&finalized).expect("serialize solana rollup");
+    let decoded: ExecutionQualityRollup =
+        serde_json::from_str(&wire).expect("deserialize solana rollup");
+    assert_eq!(decoded, finalized);
+    decoded.validate().expect("decoded solana rollup validates");
+
+    // Tampering chain_ref invalidates canonical payload_digest.
+    let mut tampered = finalized.clone();
+    tampered.onchain_state_checks.as_mut().expect("checks")[0].chain_ref =
+        Some("solana:devnet".to_string());
+    assert_eq!(
+        tampered.validate().unwrap_err(),
+        ColdTelemetryError::PayloadDigestMismatch
+    );
+}
+
+#[test]
+fn onchain_state_check_chain_ref_rejects_malformed_conflicting_or_null_values() {
+    let invalid_cases: &[(u64, &str)] = &[
+        (0, ""),
+        (0, "solana"),
+        (0, "solana:"),
+        (0, ":mainnet"),
+        (0, "SOLANA:mainnet"),
+        (0, "solana:mainnet:extra"),
+        (0, "solana:short"),
+        (0, "solana:0OIl1111111111111111111111111111"),
+        (1, "solana:mainnet"),
+        (1, "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp"),
+        (0, "eip155:1"),
+        (137, "eip155:1"),
+        (1, "eip155:01"),
+        (0, "eip155:0"),
+        (1, "move:sui-mainnet"),
+        (0, "solana:mainnet with space"),
+    ];
+    for &(chain_id, chain_ref) in invalid_cases {
+        let mut rollup = minimal_rollup();
+        rollup.onchain_state_checks = Some(vec![OnchainStateCheck {
+            chain_id,
+            venue: "raydium:solana".to_string(),
+            reorg_resync_count: 0,
+            window_drift_count: 0,
+            bloom_retry_timeouts: 0,
+            last_verified_block: 482_444_719,
+            chain_ref: Some(chain_ref.to_string()),
+        }]);
+        assert!(
+            matches!(
+                rollup.finalize().unwrap_err(),
+                ColdTelemetryError::InvalidOnchainChainRef(_)
+            ),
+            "must reject chain_id={chain_id} chain_ref='{chain_ref}'"
+        );
+    }
+
+    // >MAX_CHAIN_REF_LEN fails closed.
+    let mut too_long = minimal_rollup();
+    too_long.onchain_state_checks = Some(vec![OnchainStateCheck {
+        chain_id: 0,
+        venue: "raydium:solana".to_string(),
+        reorg_resync_count: 0,
+        window_drift_count: 0,
+        bloom_retry_timeouts: 0,
+        last_verified_block: 1,
+        chain_ref: Some(format!("custom:{}", "a".repeat(MAX_CHAIN_REF_LEN))),
+    }]);
+    assert!(matches!(
+        too_long.finalize().unwrap_err(),
+        ColdTelemetryError::InvalidOnchainChainRef(_)
+    ));
+
+    // Explicit JSON null for chain_ref fails closed on deserialization.
+    let base = minimal_rollup().finalize().expect("finalize base");
+    let mut null_ref = serde_json::to_value(&base).expect("to_value");
+    null_ref.as_object_mut().expect("obj").insert(
+        "onchain_state_checks".to_string(),
+        json!([{
+            "chain_id": 1,
+            "venue": "univ3:ethereum",
+            "reorg_resync_count": 0,
+            "window_drift_count": 0,
+            "bloom_retry_timeouts": 0,
+            "last_verified_block": 1,
+            "chain_ref": null
+        }]),
+    );
+    assert!(serde_json::from_value::<ExecutionQualityRollup>(null_ref).is_err());
 }

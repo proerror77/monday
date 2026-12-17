@@ -1062,6 +1062,7 @@ mod tests {
                     window_drift_count: 0,
                     bloom_retry_timeouts: 2,
                     last_verified_block: 65_123_456,
+                    chain_ref: None,
                 },
                 hft_governance_contracts::cold_telemetry::OnchainStateCheck {
                     chain_id: 1,
@@ -1070,6 +1071,7 @@ mod tests {
                     window_drift_count: 1,
                     bloom_retry_timeouts: 0,
                     last_verified_block: 21_000_042,
+                    chain_ref: None,
                 },
             ]),
         }

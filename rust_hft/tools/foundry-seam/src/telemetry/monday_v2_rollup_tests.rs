@@ -148,6 +148,7 @@ fn projects_trading_perf_strategy_perf_and_conditional_exec_health() {
         window_drift_count: 0,
         bloom_retry_timeouts: 0,
         last_verified_block: 65_123_456,
+        chain_ref: None,
     }]);
     let with_clean_onchain = with_clean_onchain
         .finalize()
@@ -169,6 +170,7 @@ fn projects_trading_perf_strategy_perf_and_conditional_exec_health() {
         window_drift_count: 2,
         bloom_retry_timeouts: 3,
         last_verified_block: 21_000_042,
+        chain_ref: None,
     }]);
     let with_fault_onchain = with_fault_onchain
         .finalize()

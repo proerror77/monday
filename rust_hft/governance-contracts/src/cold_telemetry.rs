@@ -26,6 +26,9 @@ pub const MAX_SYMBOL_LEN: usize = 64;
 /// Maximum character length for on-chain venue identifiers in `#/$defs/onchainStateCheck`.
 pub const MAX_ONCHAIN_VENUE_LEN: usize = 128;
 
+/// Maximum character length for CAIP-2 `chain_ref` identifiers in `#/$defs/onchainStateCheck`.
+pub const MAX_CHAIN_REF_LEN: usize = 80;
+
 /// Validation and digest errors for cold execution quality rollups.
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
 pub enum ColdTelemetryError {
@@ -49,6 +52,8 @@ pub enum ColdTelemetryError {
     InvalidSignedDecimal { field: &'static str, value: String },
     #[error("onchain_state_checks.chain_id must be >= 1")]
     InvalidOnchainChainId,
+    #[error("onchain_state_checks.chain_ref is invalid or conflicts with chain_id: '{0}'")]
+    InvalidOnchainChainRef(String),
     #[error("payload_digest must be a lowercase 64-hex SHA-256 string")]
     InvalidPayloadDigest,
     #[error("payload_digest does not match canonical rollup payload")]
@@ -181,13 +186,47 @@ pub struct OnchainStateCheck {
     pub window_drift_count: u64,
     pub bloom_retry_timeouts: u64,
     pub last_verified_block: u64,
+    /// Optional CAIP-2 namespaced chain identity (e.g. `solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp`,
+    /// `solana:mainnet`, `eip155:1`). Required when `chain_id == 0` for non-EVM chains.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_non_null_option"
+    )]
+    pub chain_ref: Option<String>,
 }
 
 impl OnchainStateCheck {
-    /// Validates EIP-155 `chain_id >= 1` and canonical `venue` length `[1..=128]`.
+    /// Constructs a non-EVM Solana `OnchainStateCheck` (`chain_id = 0`) anchored by a CAIP-2 `chain_ref`.
+    pub fn solana(
+        chain_ref: impl Into<String>,
+        venue: impl Into<String>,
+        reorg_resync_count: u64,
+        window_drift_count: u64,
+        bloom_retry_timeouts: u64,
+        last_verified_slot: u64,
+    ) -> Self {
+        Self {
+            chain_id: 0,
+            venue: venue.into(),
+            reorg_resync_count,
+            window_drift_count,
+            bloom_retry_timeouts,
+            last_verified_block: last_verified_slot,
+            chain_ref: Some(chain_ref.into()),
+        }
+    }
+
+    /// Validates chain identity (`chain_id >= 1` for EVM or validated CAIP-2 `chain_ref` for non-EVM)
+    /// and canonical `venue` length `[1..=128]`.
     pub fn validate(&self) -> Result<(), ColdTelemetryError> {
-        if self.chain_id < 1 {
-            return Err(ColdTelemetryError::InvalidOnchainChainId);
+        match self.chain_ref.as_deref() {
+            None => {
+                if self.chain_id < 1 {
+                    return Err(ColdTelemetryError::InvalidOnchainChainId);
+                }
+            }
+            Some(chain_ref) => validate_caip2_chain_ref(self.chain_id, chain_ref)?,
         }
         validate_id(
             "onchain_state_checks.venue",
@@ -195,6 +234,68 @@ impl OnchainStateCheck {
             MAX_ONCHAIN_VENUE_LEN,
         )
     }
+}
+
+fn is_base58_char(byte: u8) -> bool {
+    matches!(
+        byte,
+        b'1'..=b'9' | b'A'..=b'H' | b'J'..=b'N' | b'P'..=b'Z' | b'a'..=b'k' | b'm'..=b'z'
+    )
+}
+
+fn validate_caip2_chain_ref(chain_id: u64, chain_ref: &str) -> Result<(), ColdTelemetryError> {
+    let invalid = || ColdTelemetryError::InvalidOnchainChainRef(chain_ref.to_string());
+    if chain_ref.is_empty() || chain_ref.len() > MAX_CHAIN_REF_LEN {
+        return Err(invalid());
+    }
+    let Some((namespace, reference)) = chain_ref.split_once(':') else {
+        return Err(invalid());
+    };
+    if reference.contains(':') || namespace.is_empty() || reference.is_empty() {
+        return Err(invalid());
+    }
+    let ns_bytes = namespace.as_bytes();
+    if !(ns_bytes[0].is_ascii_lowercase() || ns_bytes[0].is_ascii_digit())
+        || !ns_bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+    {
+        return Err(invalid());
+    }
+    if !reference
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(invalid());
+    }
+    match namespace {
+        "eip155" => {
+            if reference.starts_with('0') {
+                return Err(invalid());
+            }
+            let parsed: u64 = reference.parse().map_err(|_| invalid())?;
+            if parsed < 1 || chain_id != parsed {
+                return Err(invalid());
+            }
+        }
+        "solana" => {
+            if chain_id != 0 {
+                return Err(invalid());
+            }
+            let named = matches!(reference, "mainnet" | "devnet" | "testnet");
+            let genesis_b58 = (32..=44).contains(&reference.len())
+                && reference.bytes().all(is_base58_char);
+            if !named && !genesis_b58 {
+                return Err(invalid());
+            }
+        }
+        _ => {
+            if chain_id != 0 {
+                return Err(invalid());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Deserializes an optional field that must NOT accept explicit JSON `null`.
