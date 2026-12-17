@@ -2987,6 +2987,7 @@ class TestXsMultiAlpha(unittest.TestCase):
             ok = envelope_mod.preflight_live_small_account(
                 envelope_path=env_path,
                 state_dir=td,
+                expected_profile=prof,
                 now_utc=self.now,
             )
             self.assertEqual(ok["event"], "live_small_preflight_ok")
@@ -2994,6 +2995,15 @@ class TestXsMultiAlpha(unittest.TestCase):
             self.assertAlmostEqual(ok["live_equity_usd"], 2200.0)
             self.assertTrue(ok["one_way_mode_verified"])
             self.assertEqual(ok["live_orders_submitted"], 0)
+
+            # 1b) Profile mismatch against service's expected profile MUST fail closed!
+            with self.assertRaises(RiskRejectionError):
+                envelope_mod.preflight_live_small_account(
+                    envelope_path=env_path,
+                    state_dir=td,
+                    expected_profile=StrategyProfile.MAIN_A_SIGNALNET_3F,
+                    now_utc=self.now,
+                )
 
             # 2) Hedge Mode on flat BTCUSDT probe MUST fail closed!
             mock_acct["btc_probe"] = [

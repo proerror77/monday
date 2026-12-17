@@ -203,6 +203,7 @@ def verify_envelope_file(
     envelope_path: str,
     nav_usd: Optional[float] = None,
     expected_account_id: Optional[str] = None,
+    expected_profile: Optional[StrategyProfile] = None,
     hmac_secret: Optional[str] = None,
     hmac_key_file: Optional[str] = None,
     now_utc: Optional[datetime.datetime] = None,
@@ -222,6 +223,11 @@ def verify_envelope_file(
         profile = StrategyProfile(env.profile)
     except ValueError as exc:
         raise RiskRejectionError(f"unknown strategy profile in envelope: {env.profile}") from exc
+
+    if expected_profile is not None and profile != expected_profile:
+        raise RiskRejectionError(
+            f"envelope profile {profile.value} != expected runtime profile {expected_profile.value}"
+        )
 
     key = hmac_secret.strip() if hmac_secret is not None else load_hmac_key(hmac_key_file)
     check_nav = float(nav_usd) if nav_usd is not None else env.max_nav_usd
@@ -255,6 +261,7 @@ def preflight_live_small_account(
     *,
     envelope_path: str,
     state_dir: Optional[str] = None,
+    expected_profile: Optional[StrategyProfile] = None,
     min_equity_usd: float = MIN_CLEAN_LIVE_SMALL_NAV_USD,
     allow_existing_positions: bool = False,
     hmac_secret: Optional[str] = None,
@@ -265,7 +272,7 @@ def preflight_live_small_account(
     """Strictly read-only Bybit V5 sub-account preflight before LiveSmall activation.
 
     Verifies:
-      1) Signed envelope integrity, spec_sha256, expiry, and caps.
+      1) Signed envelope integrity, spec_sha256, expiry, expected profile, and caps.
       2) Authenticated Bybit API key matches exact envelope.account_id.
       3) Account uses One-Way Mode (rejects Hedge Mode) with zero unmanaged non-Canon-40 positions.
       4) Live UTA equity is within [min_equity_usd, envelope.max_nav_usd].
@@ -279,6 +286,7 @@ def preflight_live_small_account(
 
     meta = verify_envelope_file(
         envelope_path=envelope_path,
+        expected_profile=expected_profile,
         hmac_secret=hmac_secret,
         hmac_key_file=hmac_key_file,
         now_utc=now,
@@ -382,11 +390,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument("--envelope", required=True)
     p_ver.add_argument("--nav-usd", type=float, default=None)
     p_ver.add_argument("--expected-account-id", default=None)
+    p_ver.add_argument("--expected-profile", choices=[pr.value for pr in StrategyProfile], default=None)
     p_ver.add_argument("--hmac-key-file", default=None)
 
     p_pre = sub.add_parser("preflight-account", help="Strictly read-only Bybit sub-account preflight")
     p_pre.add_argument("--envelope", required=True)
     p_pre.add_argument("--state-dir", default=None)
+    p_pre.add_argument("--expected-profile", choices=[pr.value for pr in StrategyProfile], default=None)
     p_pre.add_argument("--min-equity-usd", type=float, default=MIN_CLEAN_LIVE_SMALL_NAV_USD)
     p_pre.add_argument("--allow-existing-positions", action="store_true")
     p_pre.add_argument("--hmac-key-file", default=None)
@@ -428,6 +438,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 envelope_path=args.envelope,
                 nav_usd=args.nav_usd,
                 expected_account_id=args.expected_account_id,
+                expected_profile=StrategyProfile(args.expected_profile) if args.expected_profile else None,
                 hmac_key_file=args.hmac_key_file,
             )
             print(json.dumps(res, indent=2, sort_keys=True))
@@ -435,6 +446,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         res = preflight_live_small_account(
             envelope_path=args.envelope,
             state_dir=args.state_dir,
+            expected_profile=StrategyProfile(args.expected_profile) if args.expected_profile else None,
             min_equity_usd=args.min_equity_usd,
             allow_existing_positions=args.allow_existing_positions,
             hmac_key_file=args.hmac_key_file,

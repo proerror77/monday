@@ -2,28 +2,34 @@
 # Fail-closed host controller for isolated Aliyun Tokyo xs_multi_alpha LiveSmall deployment.
 #
 # Invariants:
-#   - `stage` NEVER enables or starts LiveSmall timers (Live remains disabled by default).
-#   - `preflight` validates secret file permissions without sourcing shell code and runs
+#   - `stage` checks all timers AND services are stopped/disabled BEFORE any filesystem mutation,
+#     and NEVER enables or starts LiveSmall timers (Live remains disabled by default).
+#   - `preflight` enforces strict file/group/owner permissions (root:root 0400 secrets.env,
+#     root:mondayxs 0440/0640 envelope.json, traversable 0750 etc_dir), parses secrets.env in
+#     Python without shell evaluation, binds expected profile main_b_allweather_4f, and runs
 #     strictly read-only Bybit V5 sub-account checks (0 orders, 0 mutations).
 #   - `activate` requires `--confirm-activate` and passing `preflight`.
-#   - `pause` stops and disables both timers immediately.
+#   - `pause` stops and disables both timers AND stops both running services, verifying all four
+#     are stopped/disabled before reporting paused.
 #   - `readonly-export` never reads secrets.env or envelope.json.
 
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-UNITS=(
+SERVICE_PROFILE="main_b_allweather_4f"
+SERVICE_USER="mondayxs"
+SERVICES=(
   "xs-multi-alpha-live-small-rebalance.service"
-  "xs-multi-alpha-live-small-rebalance.timer"
   "xs-multi-alpha-live-small-monitor.service"
-  "xs-multi-alpha-live-small-monitor.timer"
 )
 TIMERS=(
   "xs-multi-alpha-live-small-monitor.timer"
   "xs-multi-alpha-live-small-rebalance.timer"
 )
+UNITS=("${SERVICES[@]}" "${TIMERS[@]}")
 
 TEST_ROOT=""
+SYSTEMCTL_BIN="systemctl"
 if [[ ${1:-} == "--test-root" ]]; then
   if [[ $EUID -eq 0 ]]; then
     echo "ERROR: --test-root is forbidden when running as root" >&2
@@ -35,24 +41,28 @@ if [[ ${1:-} == "--test-root" ]]; then
     echo "ERROR: invalid --test-root path: $TEST_ROOT" >&2
     exit 2
   fi
+  if [[ -n ${XS_TEST_SYSTEMCTL:-} ]]; then
+    SYSTEMCTL_BIN=$XS_TEST_SYSTEMCTL
+  fi
 fi
 
 if [[ -n $TEST_ROOT ]]; then
   APP_DIR="${TEST_ROOT}/opt/monday-xs-multi-alpha"
   STATE_ROOT="${TEST_ROOT}/var/lib/monday-xs-live-small"
-  STATE_DIR="${STATE_ROOT}/main_b_allweather_4f"
+  STATE_DIR="${STATE_ROOT}/${SERVICE_PROFILE}"
   ETC_DIR="${TEST_ROOT}/etc/monday-xs-live-small"
   SYSTEMD_DIR="${TEST_ROOT}/etc/systemd/system"
 else
   APP_DIR="/opt/monday-xs-multi-alpha"
   STATE_ROOT="/var/lib/monday-xs-live-small"
-  STATE_DIR="${STATE_ROOT}/main_b_allweather_4f"
+  STATE_DIR="${STATE_ROOT}/${SERVICE_PROFILE}"
   ETC_DIR="/etc/monday-xs-live-small"
   SYSTEMD_DIR="/etc/systemd/system"
 fi
 
 SECRETS_FILE="${ETC_DIR}/secrets.env"
 ENVELOPE_FILE="${ETC_DIR}/envelope.json"
+TMP_STAGE=""
 
 sha256_file() {
   local target=$1
@@ -68,6 +78,34 @@ require_root_in_prod() {
     echo "ERROR: this command requires root (use sudo)" >&2
     exit 2
   fi
+}
+
+should_use_systemctl() {
+  [[ -z $TEST_ROOT || -n ${XS_TEST_SYSTEMCTL:-} ]]
+}
+
+assert_all_units_stopped_and_disabled() {
+  if ! should_use_systemctl; then
+    return 0
+  fi
+  local u state
+  for u in "${TIMERS[@]}"; do
+    if "$SYSTEMCTL_BIN" is-active --quiet "$u" 2>/dev/null; then
+      echo "ERROR: timer $u is active; run pause and confirm stopped before proceeding" >&2
+      exit 2
+    fi
+    if "$SYSTEMCTL_BIN" is-enabled --quiet "$u" 2>/dev/null; then
+      echo "ERROR: timer $u is enabled; run pause and confirm disabled before proceeding" >&2
+      exit 2
+    fi
+  done
+  for u in "${SERVICES[@]}"; do
+    state=$("$SYSTEMCTL_BIN" is-active "$u" 2>/dev/null || true)
+    if [[ $state == "active" || $state == "activating" || $state == "deactivating" || $state == "reloading" ]]; then
+      echo "ERROR: service $u is still running (state=${state}); run pause and wait for exit before proceeding" >&2
+      exit 2
+    fi
+  done
 }
 
 cmd_stage() {
@@ -93,6 +131,10 @@ cmd_stage() {
     exit 2
   fi
 
+  # Gate FIRST: confirm no LiveSmall timers are enabled/active AND no services are running
+  # BEFORE mutating runtime code, RELEASE_INFO.json, or systemd units!
+  assert_all_units_stopped_and_disabled
+
   local actual_sha
   actual_sha=$(sha256_file "$tarball")
   if [[ $actual_sha != "$expected_sha" ]]; then
@@ -112,7 +154,10 @@ cmd_stage() {
   (cd "$TMP_STAGE" && PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s python/xs_multi_alpha/tests >&2)
 
   local spec_sha
-  spec_sha=$(cd "$TMP_STAGE" && PYTHONDONTWRITEBYTECODE=1 python3 -m python.xs_multi_alpha.runner verify-spec --profile main_b_allweather_4f | python3 -c 'import json,sys; print(json.load(sys.stdin)["spec_sha256"])')
+  spec_sha=$(cd "$TMP_STAGE" && PYTHONDONTWRITEBYTECODE=1 python3 -m python.xs_multi_alpha.runner verify-spec --profile "$SERVICE_PROFILE" | python3 -c 'import json,sys; print(json.load(sys.stdin)["spec_sha256"])')
+
+  # Re-check stopped/disabled gate immediately before filesystem swap.
+  assert_all_units_stopped_and_disabled
 
   mkdir -p "$APP_DIR" "$STATE_DIR" "$ETC_DIR" "$SYSTEMD_DIR"
   rm -rf "${APP_DIR}/python"
@@ -125,7 +170,7 @@ cmd_stage() {
   "code_archive_sha256": "${actual_sha}",
   "git_commit": "${git_commit}",
   "mode": "live_small",
-  "profile": "main_b_allweather_4f",
+  "profile": "${SERVICE_PROFILE}",
   "repo": "proerror77/monday",
   "spec_sha256": "${spec_sha}",
   "staged_at_utc": "${staged_at}"
@@ -137,22 +182,17 @@ EOF
   done
 
   if [[ -z $TEST_ROOT ]]; then
-    if ! id -u mondayxs >/dev/null 2>&1; then
-      useradd --system --no-create-home --shell /usr/sbin/nologin mondayxs
+    if ! id -u "$SERVICE_USER" >/dev/null 2>&1; then
+      useradd --system --no-create-home --shell /usr/sbin/nologin "$SERVICE_USER"
     fi
-    chown -R mondayxs:mondayxs "$APP_DIR" "$STATE_ROOT"
+    chown -R "${SERVICE_USER}:${SERVICE_USER}" "$APP_DIR" "$STATE_ROOT"
     chmod 0750 "$STATE_ROOT" "$STATE_DIR"
-    chown root:mondayxs "$ETC_DIR"
+    chown "root:${SERVICE_USER}" "$ETC_DIR"
     chmod 0750 "$ETC_DIR"
-    systemctl daemon-reload
-
-    # Invariant: staging MUST leave LiveSmall timers disabled and stopped.
-    for t in "${TIMERS[@]}"; do
-      if systemctl is-active --quiet "$t" || systemctl is-enabled --quiet "$t" 2>/dev/null; then
-        echo "ERROR: timer $t is active or enabled during stage; pause before re-staging" >&2
-        exit 2
-      fi
-    done
+  fi
+  if should_use_systemctl; then
+    "$SYSTEMCTL_BIN" daemon-reload
+    assert_all_units_stopped_and_disabled
   fi
 
   cat <<EOF
@@ -183,26 +223,39 @@ cmd_preflight() {
     exit 2
   fi
 
-  # Validate file ownership/permissions AND parse secrets.env strictly in Python (never shell-source).
+  # Validate ownership/group/permissions (including service-user readability of envelope.json and
+  # traversal of etc_dir) AND parse secrets.env strictly in Python (never shell-source).
   PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${APP_DIR}" python3 - \
-    "$ETC_DIR" "$SECRETS_FILE" "$ENVELOPE_FILE" "$STATE_DIR" "${TEST_ROOT:-}" "$allow_existing_flag" <<'PY'
+    "$ETC_DIR" "$SECRETS_FILE" "$ENVELOPE_FILE" "$STATE_DIR" "${TEST_ROOT:-}" "$SERVICE_PROFILE" "$SERVICE_USER" "$allow_existing_flag" <<'PY'
+import grp
 import json
 import os
+import pwd
 import stat
 import subprocess
 import sys
 
-etc_dir, secrets_file, envelope_file, state_dir, test_root, allow_existing = sys.argv[1:7]
+etc_dir, secrets_file, envelope_file, state_dir, test_root, svc_profile, svc_user, allow_existing = sys.argv[1:9]
 in_prod = (test_root == "")
 
 def fail(msg: str) -> None:
     print(json.dumps({"event": "preflight_rejected", "error": msg}, indent=2), file=sys.stderr)
     raise SystemExit(2)
 
-for label, path, allowed_modes in (
-    ("etc_dir", etc_dir, None),
-    ("secrets.env", secrets_file, (0o400,)),
-    ("envelope.json", envelope_file, (0o400, 0o440, 0o600, 0o640)),
+svc_gid = None
+if in_prod:
+    try:
+        svc_pw = pwd.getpwnam(svc_user)
+        svc_gid = grp.getgrnam(svc_user).gr_gid
+    except KeyError:
+        fail(f"required service user/group '{svc_user}' does not exist; run stage first")
+    if svc_pw.pw_gid != svc_gid:
+        fail(f"service user '{svc_user}' primary gid mismatch ({svc_pw.pw_gid} != {svc_gid})")
+
+for label, path in (
+    ("etc_dir", etc_dir),
+    ("secrets.env", secrets_file),
+    ("envelope.json", envelope_file),
 ):
     if os.path.islink(path):
         fail(f"{label} must not be a symlink: {path}")
@@ -213,15 +266,26 @@ for label, path, allowed_modes in (
     if label == "etc_dir":
         if not stat.S_ISDIR(st.st_mode):
             fail(f"{label} must be a directory: {path}")
-        if (mode & 0o027) != 0:
-            fail(f"{label} permissions too open ({oct(mode)}); require no group-write or world access")
+        # Require owner rwx, group rx (so mondayxs can traverse to envelope.json), zero group-write or world bits.
+        if (mode & 0o027) != 0 or (mode & 0o050) != 0o050:
+            fail(f"{label} permissions {oct(mode)} invalid; require 0750 (traversable by {svc_user}, no world access)")
+        if in_prod and (st.st_uid != 0 or st.st_gid != svc_gid):
+            fail(f"{label} must be owned by root:{svc_user}, got uid={st.st_uid} gid={st.st_gid}")
+    elif label == "secrets.env":
+        if not stat.S_ISREG(st.st_mode):
+            fail(f"{label} must be a regular file: {path}")
+        if mode != 0o400:
+            fail(f"{label} permissions {oct(mode)} invalid; require strictly 0400 (root-only)")
+        if in_prod and (st.st_uid != 0 or st.st_gid != 0):
+            fail(f"{label} must be owned by root:root, got uid={st.st_uid} gid={st.st_gid}")
     else:
         if not stat.S_ISREG(st.st_mode):
             fail(f"{label} must be a regular file: {path}")
-        if mode not in allowed_modes:
-            fail(f"{label} permissions {oct(mode)} not in allowed {[oct(m) for m in allowed_modes]}")
-    if in_prod and st.st_uid != 0:
-        fail(f"{label} must be owned by root (uid=0), got uid={st.st_uid}")
+        # envelope.json contains zero secrets and MUST be group-readable by mondayxs (0440 or 0640).
+        if mode not in (0o440, 0o640):
+            fail(f"{label} permissions {oct(mode)} invalid; require 0440 or 0640 (group-readable by {svc_user})")
+        if in_prod and (st.st_uid != 0 or st.st_gid != svc_gid):
+            fail(f"{label} must be owned by root:{svc_user}, got uid={st.st_uid} gid={st.st_gid}")
 
 allowed_keys = {"BYBIT_API_KEY", "BYBIT_API_SECRET", "MONDAY_ENVELOPE_HMAC_KEY"}
 parsed = {}
@@ -262,6 +326,8 @@ cmd = [
     envelope_file,
     "--state-dir",
     state_dir,
+    "--expected-profile",
+    svc_profile,
 ]
 if allow_existing:
     cmd.append(allow_existing)
@@ -290,7 +356,6 @@ cmd_activate() {
     echo "ERROR: activate requires explicit --confirm-activate flag" >&2
     exit 2
   fi
-
   if [[ ! -f "${APP_DIR}/RELEASE_INFO.json" ]]; then
     echo "ERROR: missing ${APP_DIR}/RELEASE_INFO.json; run stage before activate" >&2
     exit 2
@@ -299,12 +364,12 @@ cmd_activate() {
   # Mandatory fail-closed read-only preflight before enabling ANY LiveSmall timer.
   cmd_preflight "${preflight_args[@]}"
 
-  if [[ -z $TEST_ROOT ]]; then
-    systemctl daemon-reload
-    systemctl enable --now "${TIMERS[@]}"
+  if should_use_systemctl; then
+    "$SYSTEMCTL_BIN" daemon-reload
+    "$SYSTEMCTL_BIN" enable --now "${TIMERS[@]}"
     local mon_active reb_active
-    mon_active=$(systemctl is-active xs-multi-alpha-live-small-monitor.timer)
-    reb_active=$(systemctl is-active xs-multi-alpha-live-small-rebalance.timer)
+    mon_active=$("$SYSTEMCTL_BIN" is-active xs-multi-alpha-live-small-monitor.timer)
+    reb_active=$("$SYSTEMCTL_BIN" is-active xs-multi-alpha-live-small-rebalance.timer)
     cat <<EOF
 {
   "event": "xs_multi_alpha_live_small_activated",
@@ -318,16 +383,26 @@ EOF
 
 cmd_pause() {
   require_root_in_prod
-  if [[ -z $TEST_ROOT ]]; then
-    systemctl disable --now "${TIMERS[@]}" 2>/dev/null || true
-    local mon_state reb_state
-    mon_state=$(systemctl is-active xs-multi-alpha-live-small-monitor.timer 2>/dev/null || true)
-    reb_state=$(systemctl is-active xs-multi-alpha-live-small-rebalance.timer 2>/dev/null || true)
+  if should_use_systemctl; then
+    # Disable and stop both timers FIRST so no new service invocation starts,
+    # then explicitly stop any in-flight rebalance/monitor service process!
+    "$SYSTEMCTL_BIN" disable --now "${TIMERS[@]}" 2>/dev/null || true
+    "$SYSTEMCTL_BIN" stop "${SERVICES[@]}" 2>/dev/null || true
+    # Verify ALL timers AND services are completely stopped/disabled before reporting paused.
+    assert_all_units_stopped_and_disabled
+
+    local mon_t reb_t mon_s reb_s
+    mon_t=$("$SYSTEMCTL_BIN" is-active xs-multi-alpha-live-small-monitor.timer 2>/dev/null || true)
+    reb_t=$("$SYSTEMCTL_BIN" is-active xs-multi-alpha-live-small-rebalance.timer 2>/dev/null || true)
+    mon_s=$("$SYSTEMCTL_BIN" is-active xs-multi-alpha-live-small-monitor.service 2>/dev/null || true)
+    reb_s=$("$SYSTEMCTL_BIN" is-active xs-multi-alpha-live-small-rebalance.service 2>/dev/null || true)
     cat <<EOF
 {
   "event": "xs_multi_alpha_live_small_paused",
-  "monitor_timer": "${mon_state:-inactive}",
-  "rebalance_timer": "${reb_state:-inactive}",
+  "monitor_timer": "${mon_t:-inactive}",
+  "rebalance_timer": "${reb_t:-inactive}",
+  "monitor_service": "${mon_s:-inactive}",
+  "rebalance_service": "${reb_s:-inactive}",
   "paused_at_utc": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 }
 EOF
