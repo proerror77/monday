@@ -27,6 +27,12 @@ for tmr in \
   "${REPO_ROOT}/deployment/aliyun/xs-multi-alpha-live-small-monitor.timer"; do
   grep -qx 'Persistent=false' "$tmr"
 done
+# Verify valid systemd OnCalendar syntax (exact form + systemd-analyze when present on Linux CI)
+CAL_SPEC=$(awk -F= '/^OnCalendar=/{print $2}' "${REPO_ROOT}/deployment/aliyun/xs-multi-alpha-live-small-rebalance.timer")
+[[ $CAL_SPEC == "*-*-* 00:05,15,25:00 UTC" ]]
+if command -v systemd-analyze >/dev/null 2>&1; then
+  systemd-analyze calendar "$CAL_SPEC" >/dev/null
+fi
 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
@@ -357,8 +363,10 @@ if bash "$HOSTCTL" --test-root "${TMP}/badprof" stage --profile solo_carry7d "$T
 fi
 
 MICRO_ROOT="${TMP}/micro10c"
+HOSTCTL_LINK="${TMP}/hostctl-symlink"
+ln -s "$HOSTCTL" "$HOSTCTL_LINK"
 MICRO_STAGE_OUT=$(XS_TEST_SYSTEMCTL="$FRESH_255_SYSCTL" \
-  bash "$HOSTCTL" --test-root "$MICRO_ROOT" stage --profile main_b_micro_10c "$TARBALL" "$TAR_SHA" "$DUMMY_COMMIT")
+  bash "$HOSTCTL_LINK" --test-root "$MICRO_ROOT" stage --profile main_b_micro_10c "$TARBALL" "$TAR_SHA" "$DUMMY_COMMIT")
 python3 -c '
 import json, sys
 d = json.loads(sys.argv[1])
