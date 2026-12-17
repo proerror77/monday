@@ -29,6 +29,8 @@ run_case() {
 }
 
 printf '%s\n' package-lock.json >"$tmp_dir/root-node.txt"
+printf '%s\n' python/xs_multi_alpha/runner.py >"$tmp_dir/python-runtime.txt"
+printf '%s\n' python/xs_multi_alpha/README.md >"$tmp_dir/python-readme.txt"
 printf '%s\n' .github/workflows/security.yml >"$tmp_dir/unknown-workflow.txt"
 printf '%s\n' .github/workflows/security-enabled.yml >"$tmp_dir/security-workflow.txt"
 printf '%s\n' .github/scripts/cargo-audit-summary.sh >"$tmp_dir/audit-summary.txt"
@@ -504,11 +506,14 @@ job_cases=(
   'prediction-lock|pull_request|prediction-lock.txt|ploy/commit-hygiene,ploy/safety-scans'
   'research-dockerfile|pull_request|research-dockerfile.txt|ci/ci-contracts,ci/research-foundation'
   'campaign-controller-dockerfile|pull_request|campaign-controller-dockerfile.txt|ci/research-foundation,ci/ci-contracts,ploy/commit-hygiene,ploy/safety-scans'
-  'unknown-docker|pull_request|unknown-docker.txt|ci/rust-shell-scripts,ci/rust,ci/research-foundation,ci/market-recorder-contract,ci/deployment-artifacts,ci/polymarket-evidence-compiler-image,ci/rust-hft-engine-fast-lane,ci/node-install,ploy/commit-hygiene,ploy/safety-scans'
+  'unknown-docker|pull_request|unknown-docker.txt|ci/rust-shell-scripts,ci/rust,ci/research-foundation,ci/market-recorder-contract,ci/deployment-artifacts,ci/polymarket-evidence-compiler-image,ci/rust-hft-engine-fast-lane,ci/node-install,ci/python-runtime,ploy/commit-hygiene,ploy/safety-scans'
   'prediction-workflow|pull_request|prediction-workflow.txt|ci/ci-contracts,ploy/workflow-lint,ploy/commit-hygiene'
   'platform-smoke-runner|pull_request|platform-smoke-runner.txt|ci/ci-contracts,ploy/workflow-lint,ploy/commit-hygiene'
   'platform-smoke-runner-push|push|platform-smoke-runner.txt|ci/ci-contracts,ploy/workflow-lint'
   'root-node|pull_request|root-node.txt|ci/node-install'
+  'python-runtime|pull_request|python-runtime.txt|ci/python-runtime,ploy/commit-hygiene'
+  'python-runtime-push|push|python-runtime.txt|ci/python-runtime'
+  'python-readme|pull_request|python-readme.txt|'
   'security-workflow|pull_request|security-workflow.txt|ci/ci-contracts,ploy/workflow-lint,ploy/commit-hygiene'
   'security-workflow-push|push|security-workflow.txt|ci/ci-contracts,ploy/workflow-lint'
   'audit-summary|pull_request|audit-summary.txt|ci/ci-contracts,ploy/workflow-lint,ploy/commit-hygiene'
@@ -526,7 +531,7 @@ job_cases=(
   'agent-instructions|pull_request|agent-instructions.txt|ploy/commit-hygiene'
   'agent-instructions-with-code|pull_request|agent-instructions-with-code.txt|ploy/commit-hygiene,ci/rust,ci/polymarket-evidence-compiler-image,ci/deployment-artifacts'
   'preflight-only|pull_request|preflight-only.txt|ploy/commit-hygiene'
-  'unknown-root|pull_request|unknown-root.txt|ci/rust-shell-scripts,ci/rust,ci/research-foundation,ci/market-recorder-contract,ci/deployment-artifacts,ci/polymarket-evidence-compiler-image,ci/rust-hft-engine-fast-lane,ci/node-install,ploy/commit-hygiene,ploy/safety-scans'
+  'unknown-root|pull_request|unknown-root.txt|ci/rust-shell-scripts,ci/rust,ci/research-foundation,ci/market-recorder-contract,ci/deployment-artifacts,ci/polymarket-evidence-compiler-image,ci/rust-hft-engine-fast-lane,ci/node-install,ci/python-runtime,ploy/commit-hygiene,ploy/safety-scans'
   'unknown-nested|pull_request|unknown-nested.txt|'
   'rust-docs|pull_request|rust-docs.txt|'
   'package-readme|pull_request|package-readme.txt|'
