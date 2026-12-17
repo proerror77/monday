@@ -130,6 +130,38 @@ def fetch_bybit_instruments_and_bbo(
     return instruments, live_bbo
 
 
+def fetch_bybit_funding_between(
+    bybit_symbol: str,
+    start_ms_exclusive: int,
+    end_ms_inclusive: int,
+) -> float:
+    """Sum official Bybit V5 funding settlements strictly in (start_ms_exclusive, end_ms_inclusive]."""
+    if end_ms_inclusive <= start_ms_exclusive:
+        return 0.0
+    total = 0.0
+    cur_end = end_ms_inclusive
+    while cur_end > start_ms_exclusive:
+        fr_d = _http_get_json(
+            f"https://api.bybit.com/v5/market/funding/history?category=linear&symbol={bybit_symbol}&endTime={cur_end}&limit=200"
+        )
+        if not isinstance(fr_d, dict) or fr_d.get("retCode") != 0:
+            return float("nan")
+        lst = fr_d["result"]["list"]
+        if not lst:
+            break
+        min_t = cur_end
+        for it in lst:
+            ts = int(it["fundingRateTimestamp"])
+            if start_ms_exclusive < ts <= end_ms_inclusive:
+                total += float(it["fundingRate"])
+            if ts < min_t:
+                min_t = ts
+        if min_t >= cur_end or len(lst) < 200:
+            break
+        cur_end = min_t - 1000
+    return total
+
+
 def _fetch_one_symbol_history(
     sym: str,
     bbs: str,

@@ -916,6 +916,8 @@ class TestXsMultiAlpha(unittest.TestCase):
             if path == "/v5/order/create":
                 sent.append(body_or_query)
                 return {"retCode": 0, "result": {"orderId": f"exp-{len(sent)}"}}
+            if path in ("/v5/order/realtime", "/v5/order/history"):
+                return {"retCode": 0, "result": {"list": [{"orderStatus": "New", "cumExecQty": "0", "avgPrice": "0"}]}}
             raise AssertionError(f"unexpected {path}")
 
         env_vars = {"MONDAY_ENVELOPE_HMAC_KEY": hmac_key, "BYBIT_API_KEY": "k", "BYBIT_API_SECRET": "s"}
@@ -927,6 +929,256 @@ class TestXsMultiAlpha(unittest.TestCase):
                 broker.submit_orders([o1, o2], {"BTCUSDT": inst}, now_utc=None, nav_usd=4000.0, clock=lambda: next(ticks))
         # Order 1 sent while valid; Order 2 blocked fail-closed after expiry!
         self.assertEqual(len(sent), 1)
+
+    def test_kill_switch_persists_paused_before_failing_exchange_exit(self) -> None:
+        prof = StrategyProfile.MAIN_A_SIGNALNET_3F
+        hmac_key = hashlib.sha256(b"monday-xs-kill-persist-fixture").hexdigest()
+        env = _valid_envelope(prof, self.now, secret=hmac_key, account_id="uid-kp", max_nav_usd=5000.0, max_order_usd=1000.0)
+        inst = InstrumentMeta("BTCUSDT", "BTCUSDT", "Trading", "0.001", 0.001, 5.0, "0.1")
+
+        def failing_signed(method: str, path: str, body_or_query: str) -> dict:
+            if path == "/v5/user/query-api":
+                return {"retCode": 0, "result": {"userID": "uid-kp"}}
+            if path == "/v5/account/wallet-balance":
+                return {"retCode": 0, "result": {"list": [{"totalEquity": "3500.0"}]}}  # -12.5% from 4000 peak!
+            if path == "/v5/position/list":
+                return {"retCode": 0, "result": {"list": [{"symbol": "BTCUSDT", "side": "Buy", "size": "0.05", "avgPrice": "50000", "markPrice": "44000"}]}}
+            if path == "/v5/order/realtime":
+                return {"retCode": 0, "result": {"list": [{"orderId": "o1", "symbol": "BTCUSDT"}], "nextPageCursor": ""}}
+            if path == "/v5/order/cancel-all":
+                raise RuntimeError("simulated exchange 503 during kill-switch cancel")
+            raise AssertionError(f"unexpected {path}")
+
+        env_vars = {"MONDAY_ENVELOPE_HMAC_KEY": hmac_key, "BYBIT_API_KEY": "k", "BYBIT_API_SECRET": "s"}
+        with mock.patch.dict(os.environ, env_vars), mock.patch.object(
+            BybitV5LiveSmallBroker, "_signed_request", side_effect=failing_signed
+        ):
+            with tempfile.TemporaryDirectory() as td:
+                st0 = RuntimeState(
+                    mode=ExecutionMode.LIVE_SMALL.value,
+                    profile=prof.value,
+                    equity_usd=4000.0,
+                    peak_equity_usd=4000.0,
+                    day_peak_equity_usd=4000.0,
+                    positions={"BTCUSDT": PositionState("BTCUSDT", "BTCUSDT", 0.05, 50000.0, 50000.0, 50000.0)},
+                )
+                with open(os.path.join(td, "state.json"), "w", encoding="utf-8") as f:
+                    json.dump(st0.to_dict(), f)
+
+                with self.assertRaises(RuntimeError):
+                    run_monitor_cycle(
+                        state_dir=td,
+                        mode=ExecutionMode.LIVE_SMALL,
+                        profile=prof,
+                        live_bbo={"BTCUSDT": (43995.0, 44005.0)},
+                        instruments={"BTCUSDT": inst},
+                        envelope=env,
+                        confirm_live_small=True,
+                        now_utc=self.now,
+                    )
+                # Even though exchange exit failed, paused=True MUST already be durably persisted on disk!
+                with open(os.path.join(td, "state.json"), "r", encoding="utf-8") as f:
+                    st_disk = RuntimeState.from_dict(json.load(f))
+                self.assertTrue(st_disk.paused)
+                self.assertIsNotNone(st_disk.pause_reason)
+
+    def test_live_small_same_day_rebalance_preserves_stop_baseline_and_separates_unfilled_orders(self) -> None:
+        prof = StrategyProfile.MAIN_A_SIGNALNET_3F
+        hmac_key = hashlib.sha256(b"monday-xs-sameday-ref-fixture").hexdigest()
+        env = _valid_envelope(prof, self.now, secret=hmac_key, account_id="uid-sd", max_nav_usd=5000.0, max_order_usd=1000.0)
+        snap = _make_synthetic_snapshot(self.now, n_syms=30)
+        snap_day = datetime.datetime.fromtimestamp(snap.last_closed_day_ms / 1000.0, tz=datetime.timezone.utc).strftime("%Y-%m-%d")
+
+        live_pos = [{"symbol": "SOLUSDT", "side": "Sell", "size": "1.0", "avgPrice": "100.0", "markPrice": "126.0"}]
+
+        def fake_signed(method: str, path: str, body_or_query: str) -> dict:
+            if path == "/v5/user/query-api":
+                return {"retCode": 0, "result": {"userID": "uid-sd"}}
+            if path in ("/v5/order/realtime", "/v5/order/history"):
+                if "orderId=" in body_or_query:
+                    # Resting PostOnly rebalance orders remain unfilled ("New", cumExecQty="0")!
+                    return {"retCode": 0, "result": {"list": [{"orderStatus": "New", "cumExecQty": "0", "avgPrice": "0"}]}}
+                return {"retCode": 0, "result": {"list": [], "nextPageCursor": ""}}
+            if path == "/v5/account/wallet-balance":
+                return {"retCode": 0, "result": {"list": [{"totalEquity": "4000.0"}]}}
+            if path == "/v5/position/list":
+                return {"retCode": 0, "result": {"list": list(live_pos)}}
+            if path == "/v5/order/create":
+                return {"retCode": 0, "result": {"orderId": "po-unfilled-1"}}
+            raise AssertionError(f"unexpected {path}")
+
+        env_vars = {"MONDAY_ENVELOPE_HMAC_KEY": hmac_key, "BYBIT_API_KEY": "k", "BYBIT_API_SECRET": "s"}
+        with mock.patch.dict(os.environ, env_vars), mock.patch.object(
+            BybitV5LiveSmallBroker, "_signed_request", side_effect=fake_signed
+        ):
+            with tempfile.TemporaryDirectory() as td:
+                # Seed same-day state with SOLUSDT short at day_ref_price=100.0
+                st_seed = RuntimeState(
+                    mode=ExecutionMode.LIVE_SMALL.value,
+                    profile=prof.value,
+                    equity_usd=4000.0,
+                    peak_equity_usd=4000.0,
+                    day_peak_equity_usd=4000.0,
+                    daily_refs_day_utc=snap_day,
+                    daily_ref_prices={"SOLUSDT": 100.0},
+                    positions={"SOLUSDT": PositionState("SOLUSDT", "SOLUSDT", -1.0, 100.0, 100.0, 100.0)},
+                )
+                with open(os.path.join(td, "state.json"), "w", encoding="utf-8") as f:
+                    json.dump(st_seed.to_dict(), f)
+
+                # Same-day --force-same-day rebalance sees SOL mark=126; must preserve day_ref_price=100.0
+                # AND must NOT count unfilled resting PostOnly orders as fills or turnover!
+                rec = run_rebalance_cycle(
+                    state_dir=td,
+                    mode=ExecutionMode.LIVE_SMALL,
+                    profile=prof,
+                    initial_nav_usd=4000.0,
+                    snapshot=snap,
+                    envelope=env,
+                    confirm_live_small=True,
+                    force_same_day=True,
+                    now_utc=self.now,
+                )
+                self.assertGreater(rec["orders_submitted"], 0)
+                self.assertEqual(rec["confirmed_fills_count"], 0)
+                self.assertEqual(rec["fills"], [])
+                self.assertEqual(rec["turnover_one_way"], 0.0)
+                self.assertEqual(len(rec["submitted_orders"]), rec["orders_submitted"])
+
+                # Subsequent monitor sees SOL at 126 -> preserved day_ref_price=100 triggers 25% stop!
+                m_stop = run_monitor_cycle(
+                    state_dir=td,
+                    mode=ExecutionMode.LIVE_SMALL,
+                    profile=prof,
+                    live_bbo={"SOLUSDT": (125.95, 126.05)},
+                    instruments={"SOLUSDT": snap.instruments["SOLUSDT"]},
+                    envelope=env,
+                    confirm_live_small=True,
+                    now_utc=self.now + datetime.timedelta(minutes=5),
+                )
+                self.assertEqual(m_stop["action"], "single_coin_stop")
+                self.assertEqual(m_stop["triggered_symbols"], ["SOLUSDT"])
+
+    def test_shadow_multi_day_and_intraday_stop_funding_settlement(self) -> None:
+        # 1) Multi-day gap: holding 1 unit @ constant $100 across 2 skipped days at 1%/day -> deducts -$2.00!
+        snap_d0 = _make_synthetic_snapshot(self.now, n_syms=30)
+        snap_d2 = _make_synthetic_snapshot(self.now + datetime.timedelta(days=2), n_syms=30)
+        # Override BTCUSDT in snap_d2 to constant close=$100 and fr_bybit_daily=+1% on every day
+        btc_d2 = snap_d2.series_by_symbol["BTCUSDT"]
+        const_btc = DailySeries(
+            symbol="BTCUSDT",
+            day_ts_ms=btc_d2.day_ts_ms,
+            high=tuple(101.0 for _ in btc_d2.day_ts_ms),
+            close=tuple(100.0 for _ in btc_d2.day_ts_ms),
+            oi_contracts=btc_d2.oi_contracts,
+            fr_bybit_daily=tuple(0.01 for _ in btc_d2.day_ts_ms),
+            fr_binance_daily=tuple(0.01 for _ in btc_d2.day_ts_ms),
+        )
+        snap_d2_custom = LiveMarketSnapshot(
+            fetched_at_utc=snap_d2.fetched_at_utc,
+            last_closed_day_ms=snap_d2.last_closed_day_ms,
+            series_by_symbol={**snap_d2.series_by_symbol, "BTCUSDT": const_btc},
+            live_bbo={**snap_d2.live_bbo, "BTCUSDT": (99.99, 100.01)},
+            instruments=snap_d2.instruments,
+            recent_funding_24h={**snap_d2.recent_funding_24h, "BTCUSDT": 0.01},
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            # Seed state right after Day 0 rebalance holding exactly 1.0 BTC @ $100
+            d0_end_ms = snap_d0.last_closed_day_ms + DAY_MS
+            st0 = RuntimeState(
+                mode=ExecutionMode.SHADOW.value,
+                profile=StrategyProfile.MAIN_A_SIGNALNET_3F.value,
+                equity_usd=5000.0,
+                peak_equity_usd=5000.0,
+                day_peak_equity_usd=5000.0,
+                last_rebalance_day_utc="2026-12-16",
+                last_funding_settled_ms=d0_end_ms,
+                positions={"BTCUSDT": PositionState("BTCUSDT", "BTCUSDT", 1.0, 100.0, 100.0, 100.0)},
+            )
+            with open(os.path.join(td, "state.json"), "w", encoding="utf-8") as f:
+                json.dump(st0.to_dict(), f)
+
+            run_rebalance_cycle(
+                state_dir=td,
+                mode=ExecutionMode.SHADOW,
+                profile=StrategyProfile.MAIN_A_SIGNALNET_3F,
+                initial_nav_usd=5000.0,
+                snapshot=snap_d2_custom,
+                now_utc=self.now + datetime.timedelta(days=2),
+            )
+            with open(os.path.join(td, "state.json"), "r", encoding="utf-8") as f:
+                st_after = RuntimeState.from_dict(json.load(f))
+            # 2 full unsettled days * 1.0 unit * $100 * 1% = -$2.00 exact!
+            self.assertAlmostEqual(st_after.cumulative_funding_usd, -2.0, places=6)
+
+        # 2) Intraday stop settles pre-close funding BEFORE closing position, and next rebalance
+        #    settles only the non-double-counted remainder for remaining open positions!
+        snap_d1 = _make_synthetic_snapshot(self.now + datetime.timedelta(days=1), n_syms=30)
+        btc_d1 = snap_d1.series_by_symbol["BTCUSDT"]
+        const_btc1 = DailySeries(
+            symbol="BTCUSDT",
+            day_ts_ms=btc_d1.day_ts_ms,
+            high=tuple(101.0 for _ in btc_d1.day_ts_ms),
+            close=tuple(100.0 for _ in btc_d1.day_ts_ms),
+            oi_contracts=btc_d1.oi_contracts,
+            fr_bybit_daily=tuple(0.01 for _ in btc_d1.day_ts_ms),
+            fr_binance_daily=tuple(0.01 for _ in btc_d1.day_ts_ms),
+        )
+        snap_d1_custom = LiveMarketSnapshot(
+            fetched_at_utc=snap_d1.fetched_at_utc,
+            last_closed_day_ms=snap_d1.last_closed_day_ms,
+            series_by_symbol={**snap_d1.series_by_symbol, "BTCUSDT": const_btc1},
+            live_bbo={**snap_d1.live_bbo, "BTCUSDT": (99.99, 100.01)},
+            instruments=snap_d1.instruments,
+            recent_funding_24h={**snap_d1.recent_funding_24h, "BTCUSDT": 0.01},
+        )
+        with tempfile.TemporaryDirectory() as td2:
+            d0_end_ms = snap_d0.last_closed_day_ms + DAY_MS
+            st_i = RuntimeState(
+                mode=ExecutionMode.SHADOW.value,
+                profile=StrategyProfile.MAIN_A_SIGNALNET_3F.value,
+                equity_usd=5000.0,
+                peak_equity_usd=5000.0,
+                day_peak_equity_usd=5000.0,
+                last_rebalance_day_utc="2026-12-16",
+                last_funding_settled_ms=d0_end_ms,
+                positions={
+                    "BTCUSDT": PositionState("BTCUSDT", "BTCUSDT", 1.0, 100.0, 100.0, 100.0),
+                    "SOLUSDT": PositionState("SOLUSDT", "SOLUSDT", -1.0, 100.0, 100.0, 100.0),
+                },
+            )
+            with open(os.path.join(td2, "state.json"), "w", encoding="utf-8") as f:
+                json.dump(st_i.to_dict(), f)
+
+            # Intraday at 16:30 UTC: 0.4% funding accrued on both coins, and SOL squeezes +26% -> stopped out!
+            m_i = run_monitor_cycle(
+                state_dir=td2,
+                mode=ExecutionMode.SHADOW,
+                profile=StrategyProfile.MAIN_A_SIGNALNET_3F,
+                live_bbo={"BTCUSDT": (99.99, 100.01), "SOLUSDT": (125.99, 126.01)},
+                now_utc=self.now + datetime.timedelta(hours=16),
+                funding_rates_since_last={"BTCUSDT": 0.004, "SOLUSDT": 0.004},
+            )
+            self.assertEqual(m_i["action"], "single_coin_stop")
+            with open(os.path.join(td2, "state.json"), "r", encoding="utf-8") as f:
+                st_mid = RuntimeState.from_dict(json.load(f))
+            # BTC long paid -$0.40, SOL short (marked @ $126 before close) received +$0.504 -> net +$0.104!
+            self.assertAlmostEqual(st_mid.cumulative_funding_usd, -0.40 + 126.0 * 0.004, places=5)
+
+            # Next day rebalance settles ONLY remaining 0.6% for still-open BTC (-$0.60), NOT double-counting 0.4%!
+            run_rebalance_cycle(
+                state_dir=td2,
+                mode=ExecutionMode.SHADOW,
+                profile=StrategyProfile.MAIN_A_SIGNALNET_3F,
+                initial_nav_usd=5000.0,
+                snapshot=snap_d1_custom,
+                now_utc=self.now + datetime.timedelta(days=1),
+            )
+            with open(os.path.join(td2, "state.json"), "r", encoding="utf-8") as f:
+                st_end = RuntimeState.from_dict(json.load(f))
+            # Total cumulative funding = BTC full day (-$1.00) + SOL pre-stop (+$0.504) = -$0.496 exact!
+            self.assertAlmostEqual(st_end.cumulative_funding_usd, -1.00 + 126.0 * 0.004, places=5)
 
 
 if __name__ == "__main__":

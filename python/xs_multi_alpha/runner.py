@@ -12,10 +12,11 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
+import math
 import os
 import sys
 from dataclasses import asdict
-from typing import Dict, Optional
+from typing import Dict, Mapping, Optional
 
 from .bybit_exec import (
     BybitV5LiveSmallBroker,
@@ -27,8 +28,10 @@ from .bybit_exec import (
     split_intents_to_max_order_usd,
 )
 from .market_data import (
+    DAY_MS,
     InstrumentMeta,
     LiveMarketSnapshot,
+    fetch_bybit_funding_between,
     fetch_bybit_instruments_and_bbo,
     fetch_live_market_snapshot,
 )
@@ -155,8 +158,19 @@ def run_rebalance_cycle(
         # Cancel stale open PostOnly orders and verify zero remain BEFORE reading live positions.
         cancelled_open_orders = broker.cancel_all_open_orders()
         canon_by_bb = {v: k for k, v in BYBIT_SYMBOL_MAP.items()}
+        prev_positions = state.positions
         live_eq, live_pos = broker.fetch_account_equity_and_positions(canon_by_bb)
         is_first_live_init = state.last_rebalance_day_utc is None
+        # Preserve same-day stop baselines & stopped flags during phase-2 or --force-same-day syncs!
+        if state.daily_refs_day_utc == snap_day_utc:
+            for sym, pos in live_pos.items():
+                if sym in prev_positions:
+                    pos.day_ref_price = prev_positions[sym].day_ref_price
+                    pos.stopped_today = prev_positions[sym].stopped_today
+                elif sym in state.daily_ref_prices and state.daily_ref_prices[sym] > 0.0:
+                    pos.day_ref_price = state.daily_ref_prices[sym]
+                elif pos.entry_price > 0.0:
+                    pos.day_ref_price = pos.entry_price
         state.equity_usd = live_eq
         state.positions = live_pos
         if is_first_live_init:
@@ -167,12 +181,47 @@ def run_rebalance_cycle(
         guard.validate_activation(eval_now, state.equity_usd, authenticated_account_id=verified_acct_id)
     else:
         shadow_broker = ShadowBroker()
-        apply_funding = (
-            snap.recent_funding_24h
-            if (state.last_rebalance_day_utc is not None and state.last_rebalance_day_utc != snap_day_utc)
-            else None
-        )
-        shadow_broker.mark_to_market(state, snap.live_bbo, apply_funding)
+        # Settle ALL unsettled closed UTC funding days across multi-day gaps (accounting for any
+        # intraday funding already settled during monitor reductions on the earliest partial day).
+        snap_end_ms = snap.last_closed_day_ms + DAY_MS
+        held_syms = [s for s, p in state.positions.items() if abs(p.qty) > 1e-12]
+        if held_syms and state.last_funding_settled_ms is not None and snap_end_ms > state.last_funding_settled_ms:
+            settled_ms = state.last_funding_settled_ms
+            settled_day_ms = (settled_ms // DAY_MS) * DAY_MS
+            multi_day_funding_pnl = 0.0
+            for sym in held_syms:
+                pos = state.positions[sym]
+                ds = snap.series_by_symbol.get(sym)
+                if ds is None:
+                    raise RiskRejectionError(f"missing daily series to settle funding for held Shadow position {sym}")
+                unsettled_indices = [
+                    i
+                    for i, ts in enumerate(ds.day_ts_ms)
+                    if (ts + DAY_MS) > settled_ms and ts < snap_end_ms
+                ]
+                if not unsettled_indices:
+                    raise RiskRejectionError(
+                        f"missing unsettled funding days for held Shadow position {sym}"
+                    )
+                for idx in unsettled_indices:
+                    fr_day = ds.fr_bybit_daily[idx]
+                    if not math.isfinite(fr_day):
+                        raise RiskRejectionError(
+                            f"missing or non-finite funding rate for held Shadow position {sym} on day_ts={ds.day_ts_ms[idx]}"
+                        )
+                    rem_rate = fr_day
+                    if ds.day_ts_ms[idx] == settled_day_ms and settled_ms > settled_day_ms:
+                        rem_rate -= state.intraday_funding_settled_rates.get(sym, 0.0)
+                    px_day = ds.close[idx] if (math.isfinite(ds.close[idx]) and ds.close[idx] > 0.0) else pos.last_mark_price
+                    multi_day_funding_pnl += -(pos.qty * px_day) * rem_rate
+            state.equity_usd += multi_day_funding_pnl
+            state.cumulative_funding_usd += multi_day_funding_pnl
+            state.last_funding_settled_ms = snap_end_ms
+            state.intraday_funding_settled_rates = {}
+        elif state.last_funding_settled_ms is None or snap_end_ms > state.last_funding_settled_ms:
+            state.last_funding_settled_ms = snap_end_ms
+            state.intraday_funding_settled_rates = {}
+        shadow_broker.mark_to_market(state, snap.live_bbo, funding_rates_since_last=None)
 
     # Current live weights relative to equity
     prev_live_w: Optional[Dict[str, float]] = None
@@ -280,7 +329,8 @@ def run_rebalance_cycle(
 
     long_gross = sum(w for w in sig_res.target_weights.values() if w > 0.0)
     short_gross = sum(-w for w in sig_res.target_weights.values() if w < 0.0)
-    turnover_one_way = sum(f.notional_usd for f in fills) / max(2.0 * state.equity_usd, 1e-9)
+    confirmed_fills = [f for f in fills if f.qty > 0.0]
+    turnover_one_way = sum(f.notional_usd for f in confirmed_fills) / max(2.0 * state.equity_usd, 1e-9)
 
     top_longs = sorted(
         ((s, w) for s, w in sig_res.target_weights.items() if w > 0.0),
@@ -308,11 +358,13 @@ def run_rebalance_cycle(
         "cancelled_open_orders": cancelled_open_orders,
         "deferred_increase_orders": deferred_increase_orders,
         "orders_submitted": len(fills),
+        "confirmed_fills_count": len(confirmed_fills),
         "turnover_one_way": round(turnover_one_way, 4),
-        "fees_usd_cycle": round(sum(f.fee_usd for f in fills), 4),
+        "fees_usd_cycle": round(sum(f.fee_usd for f in confirmed_fills), 4),
         "top_longs": [(s, round(w, 4)) for s, w in top_longs],
         "top_shorts": [(s, round(w, 4)) for s, w in top_shorts],
-        "fills": [asdict(f) for f in fills],
+        "submitted_orders": [asdict(f) for f in fills],
+        "fills": [asdict(f) for f in confirmed_fills],
     }
     append_jsonl(ledger_path, receipt)
     return receipt
@@ -328,6 +380,7 @@ def run_monitor_cycle(
     confirm_live_small: bool = False,
     now_utc: Optional[datetime.datetime] = None,
     live_broker: Optional[BybitV5LiveSmallBroker] = None,
+    funding_rates_since_last: Optional[Mapping[str, float]] = None,
 ) -> dict:
     """Run intraday sentinel: enforce 25% coin stop, -5% halve breaker, and -10% kill-switch."""
     now = now_utc or datetime.datetime.now(tz=datetime.timezone.utc)
@@ -382,7 +435,50 @@ def run_monitor_cycle(
     else:
         fetched_insts, fetched_bbo = fetch_bybit_instruments_and_bbo(CANON_40_SYMBOLS, BYBIT_SYMBOL_MAP)
 
+    # In Shadow mode, settle accrued intraday funding BEFORE risk evaluation and BEFORE any position exit
+    # so intraday stopped/halved positions never drop their accrued holding-window funding!
+    if mode == ExecutionMode.SHADOW:
+        held_syms = [s for s, p in state.positions.items() if abs(p.qty) > 1e-12]
+        intraday_fr: Optional[Dict[str, float]] = None
+        now_ms = int(now.timestamp() * 1000)
+        if funding_rates_since_last is not None:
+            intraday_fr = {str(k): float(v) for k, v in funding_rates_since_last.items()}
+        elif (
+            live_bbo is None
+            and held_syms
+            and state.last_funding_settled_ms is not None
+            and now_ms > state.last_funding_settled_ms
+        ):
+            intraday_fr = {
+                sym: fetch_bybit_funding_between(
+                    state.positions[sym].bybit_symbol, state.last_funding_settled_ms, now_ms
+                )
+                for sym in held_syms
+            }
+        if intraday_fr is not None:
+            ShadowBroker().mark_to_market(state, fetched_bbo, funding_rates_since_last=intraday_fr)
+            prev_day_ms = (
+                (state.last_funding_settled_ms // DAY_MS) * DAY_MS
+                if state.last_funding_settled_ms is not None
+                else None
+            )
+            now_day_ms = (now_ms // DAY_MS) * DAY_MS
+            if prev_day_ms is not None and now_day_ms > prev_day_ms:
+                state.intraday_funding_settled_rates = {}
+            for sym in held_syms:
+                if sym in intraday_fr:
+                    state.intraday_funding_settled_rates[sym] = (
+                        state.intraday_funding_settled_rates.get(sym, 0.0) + float(intraday_fr[sym])
+                    )
+            state.last_funding_settled_ms = max(state.last_funding_settled_ms or 0, now_ms)
+
     decision = guard.evaluate_intraday_risk(state, fetched_bbo)
+
+    # Persist latched kill-switch pause BEFORE any potentially failing exchange cancel/flatten calls!
+    if decision.latch_pause and (not state.paused or state.pause_reason != decision.pause_reason):
+        state.paused = True
+        state.pause_reason = decision.pause_reason
+        atomic_write_json(state_path, state.to_dict())
 
     fills = []
     residual_positions: Dict[str, float] = {}
@@ -399,6 +495,10 @@ def run_monitor_cycle(
             # Re-sync live positions after cancelling open orders so exit qty matches exact post-cancel holdings.
             _sync_live_positions(live_broker)
             decision = guard.evaluate_intraday_risk(state, fetched_bbo)
+            if decision.latch_pause and not state.paused:
+                state.paused = True
+                state.pause_reason = decision.pause_reason
+                atomic_write_json(state_path, state.to_dict())
             pre_exit_qty = {s: abs(state.positions[s].qty) for s in state.positions}
 
             if decision.reduce_only_intents:
@@ -449,6 +549,7 @@ def run_monitor_cycle(
         state.pause_reason = decision.pause_reason
 
     atomic_write_json(state_path, state.to_dict())
+    confirmed_fills = [f for f in fills if f.qty > 0.0]
     receipt = {
         "event": "intraday_monitor",
         "timestamp_utc": now.isoformat(),
@@ -462,6 +563,7 @@ def run_monitor_cycle(
         "triggered_symbols": list(decision.triggered_symbols),
         "cancelled_open_orders": cancelled_open_orders,
         "orders_submitted": len(fills),
+        "confirmed_fills_count": len(confirmed_fills),
         "residual_positions": residual_positions,
     }
     append_jsonl(ledger_path, receipt)

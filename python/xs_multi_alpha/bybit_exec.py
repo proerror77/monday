@@ -288,14 +288,17 @@ class FillReceipt:
     symbol: str
     bybit_symbol: str
     side: str
-    qty: float
-    fill_price: float
-    notional_usd: float
+    qty: float  # confirmed filled qty (0.0 for resting unfilled LiveSmall PostOnly order)
+    fill_price: float  # confirmed average fill price (0.0 if unfilled)
+    notional_usd: float  # confirmed filled notional_usd (0.0 if unfilled)
     fee_usd: float
     reduce_only: bool
     order_id: str
     mode: str
     reason: str
+    requested_qty: float = 0.0
+    limit_price: float = 0.0
+    order_status: str = "Filled"
 
 
 def atomic_write_json(path: str, data: Mapping[str, object]) -> None:
@@ -446,6 +449,9 @@ class ShadowBroker:
                     order_id=f"shadow-{ts_tag}-{idx:03d}",
                     mode=ExecutionMode.SHADOW.value,
                     reason=order.reason,
+                    requested_qty=order.delta_qty,
+                    limit_price=fill_px,
+                    order_status="Filled",
                 )
             )
 
@@ -603,16 +609,19 @@ class BybitV5LiveSmallBroker:
                 )
         return cancelled
 
-    def fetch_order_fill_status(self, bybit_symbol: str, order_id: str) -> Tuple[str, float]:
-        """Read back terminal or current execution status and cumExecQty for an orderId."""
+    def fetch_order_fill_status(self, bybit_symbol: str, order_id: str) -> Tuple[str, float, float]:
+        """Read back current/terminal execution status, cumExecQty, and avgPrice for an orderId."""
         q = f"category=linear&symbol={bybit_symbol}&orderId={urllib.parse.quote(order_id, safe='')}"
         for endpoint in ("/v5/order/realtime", "/v5/order/history"):
             res = self._signed_request("GET", endpoint, q)
             lst = res.get("result", {}).get("list") or []
             if lst:
                 item = lst[0]
-                return str(item.get("orderStatus") or "Unknown"), float(item.get("cumExecQty") or 0.0)
-        return "Unknown", 0.0
+                status = str(item.get("orderStatus") or "Unknown")
+                exec_qty = float(item.get("cumExecQty") or 0.0)
+                avg_px = float(item.get("avgPrice") or 0.0)
+                return status, exec_qty, avg_px
+        return "Unknown", 0.0, 0.0
 
     def fetch_account_equity_and_positions(
         self, canonical_by_bybit: Mapping[str, str]
@@ -722,23 +731,31 @@ class BybitV5LiveSmallBroker:
 
             res = self._signed_request("POST", "/v5/order/create", json.dumps(body, separators=(",", ":")))
             oid = str(res["result"].get("orderId", ""))
-            reported_qty = float(qty_str)
-            if is_emergency and oid:
-                _, exec_qty = self.fetch_order_fill_status(order.bybit_symbol, oid)
-                reported_qty = exec_qty
+            req_qty = float(qty_str)
+            # Always read back actual execution status & cumExecQty; never assume submission == fill!
+            order_status = "Submitted"
+            confirmed_qty = 0.0
+            confirmed_px = 0.0
+            if oid:
+                order_status, confirmed_qty, avg_px = self.fetch_order_fill_status(order.bybit_symbol, oid)
+                if confirmed_qty > 0.0:
+                    confirmed_px = avg_px if avg_px > 0.0 else px_used
             receipts.append(
                 FillReceipt(
                     symbol=order.symbol,
                     bybit_symbol=order.bybit_symbol,
                     side=order.side,
-                    qty=reported_qty,
-                    fill_price=px_used,
-                    notional_usd=reported_qty * px_used,
+                    qty=confirmed_qty,
+                    fill_price=confirmed_px,
+                    notional_usd=confirmed_qty * confirmed_px,
                     fee_usd=0.0,
                     reduce_only=order.reduce_only,
                     order_id=oid,
                     mode=ExecutionMode.LIVE_SMALL.value,
                     reason=order.reason,
+                    requested_qty=req_qty,
+                    limit_price=px_used,
+                    order_status=order_status,
                 )
             )
         return receipts
