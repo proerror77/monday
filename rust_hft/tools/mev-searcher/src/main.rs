@@ -307,6 +307,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut processed_blocks: u64 = 0;
     let mut last_block: Option<(u64, alloy_primitives::B256)> = None;
     let mut ws_backoff_ms: u64 = 1_000;
+    let ws_head_idle_timeout =
+        Duration::from_millis(cli.rpc_timeout_ms.saturating_mul(4).max(10_000));
     let mut shutdown_watch = shutdown_tx.subscribe();
 
     'outer: loop {
@@ -319,8 +321,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         match runner.feed.subscribe_new_heads(64).await {
             Ok((mut rx, ws_handle)) => {
-                info!(ws_url = %cli.ws_url, "subscribed to BSC newHeads WebSocket");
-                ws_backoff_ms = 1_000;
+                info!(
+                    ws_url = %cli.ws_url,
+                    idle_timeout_ms = ws_head_idle_timeout.as_millis() as u64,
+                    "subscribed to BSC newHeads WebSocket"
+                );
+                let mut received_any_head = false;
+                let should_poll_http_fallback: bool;
                 loop {
                     tokio::select! {
                         _ = shutdown_watch.changed() => {
@@ -329,12 +336,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 break 'outer;
                             }
                         }
-                        maybe_head = rx.recv() => {
-                            let Some(mut header) = maybe_head else {
-                                warn!("BSC newHeads WS channel closed; reconnecting");
+                        recv_res = tokio::time::timeout(ws_head_idle_timeout, rx.recv()) => {
+                            let Some(mut header) = (match recv_res {
+                                Ok(maybe_head) => maybe_head,
+                                Err(_) => {
+                                    runner.journal.record_rpc_error();
+                                    warn!(
+                                        idle_timeout_ms = ws_head_idle_timeout.as_millis() as u64,
+                                        "BSC newHeads WS idle timeout elapsed; aborting subscription and falling back to HTTP poll"
+                                    );
+                                    ws_handle.abort();
+                                    should_poll_http_fallback = true;
+                                    break;
+                                }
+                            }) else {
+                                warn!("BSC newHeads WS channel closed; falling back to HTTP poll before reconnect");
                                 ws_handle.abort();
+                                should_poll_http_fallback = !received_any_head;
                                 break;
                             };
+                            received_any_head = true;
+                            ws_backoff_ms = 1_000;
                             while let Ok(newer) = rx.try_recv() {
                                 if newer.number >= header.number {
                                     header = newer;
@@ -361,6 +383,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                     }
+                }
+                if should_poll_http_fallback {
+                    if let Ok(Some(header)) = runner.feed.latest_header().await {
+                        let is_stale_or_dup = last_block.is_some_and(|(prev_num, prev_hash)| {
+                            header.number < prev_num
+                                || (header.number == prev_num && header.hash == prev_hash)
+                        });
+                        if !is_stale_or_dup {
+                            last_block = Some((header.number, header.hash));
+                            if let Err(err) = runner.process_block(&header).await {
+                                let _ = shutdown_tx.send(true);
+                                return Err(err.into());
+                            }
+                            processed_blocks += 1;
+                            if cli.max_blocks.is_some_and(|max| processed_blocks >= max) {
+                                break 'outer;
+                            }
+                        }
+                    }
+                    tokio::select! {
+                        _ = shutdown_watch.changed() => {
+                            if *shutdown_watch.borrow() {
+                                break 'outer;
+                            }
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(ws_backoff_ms)) => {}
+                    }
+                    ws_backoff_ms = (ws_backoff_ms.saturating_mul(2)).min(10_000);
                 }
             }
             Err(err) => {
