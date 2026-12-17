@@ -464,6 +464,7 @@ mod tests {
         let snap = BlockSnapshot {
             block_number: 139_790_000,
             block_hash: B256::repeat_byte(0x11),
+            parent_hash: B256::repeat_byte(0x10),
             block_timestamp_ms: 1_700_000_001_000,
             fetched_at_ms: 1_700_000_001_200,
             rpc_latency_ms: 140,
@@ -586,6 +587,7 @@ mod tests {
         let snap = BlockSnapshot {
             block_number: 1,
             block_hash: B256::repeat_byte(0x22),
+            parent_hash: B256::repeat_byte(0x21),
             block_timestamp_ms: 1_700_000_001_000,
             fetched_at_ms: 1_700_000_001_100,
             rpc_latency_ms: 50,

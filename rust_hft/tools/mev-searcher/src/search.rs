@@ -165,7 +165,7 @@ pub struct SettledDecayRecord {
 #[derive(Debug, Default)]
 pub struct DecayTracker {
     active: BTreeMap<String, ActiveOpportunityDecay>,
-    last_observed_block: Option<u64>,
+    last_observed_block: Option<(u64, alloy_primitives::B256)>,
 }
 
 impl DecayTracker {
@@ -179,19 +179,24 @@ impl DecayTracker {
 
     pub fn update(
         &mut self,
-        block_number: u64,
-        block_timestamp_ms: u64,
+        snapshot: &BlockSnapshot,
         candidates: &[SearchCandidate],
         evaluated_route_keys: &HashSet<String>,
     ) -> Vec<SettledDecayRecord> {
+        let block_number = snapshot.block_number;
+        let block_timestamp_ms = snapshot.block_timestamp_ms;
         let mut settled = Vec::new();
 
-        // If one or more blocks were skipped (backlog drop or failed snapshot), close all prior
-        // active intervals as ObservationInterrupted so missing blocks are never counted as survival.
-        if self
-            .last_observed_block
-            .is_some_and(|prev| block_number != prev.saturating_add(1))
-        {
+        // If one or more blocks were skipped OR the chain forked/reorged (parent_hash != prev_hash),
+        // close all prior active intervals as ObservationInterrupted so missing blocks or distinct
+        // forks are never merged into one survival window.
+        let is_contiguous_canonical = match self.last_observed_block {
+            None => true,
+            Some((prev_num, prev_hash)) => {
+                block_number == prev_num.saturating_add(1) && snapshot.parent_hash == prev_hash
+            }
+        };
+        if !is_contiguous_canonical {
             let stale_active: Vec<ActiveOpportunityDecay> =
                 std::mem::take(&mut self.active).into_values().collect();
             for entry in stale_active {
@@ -219,7 +224,7 @@ impl DecayTracker {
                 });
             }
         }
-        self.last_observed_block = Some(block_number);
+        self.last_observed_block = Some((block_number, snapshot.block_hash));
 
         let mut seen = HashSet::with_capacity(candidates.len());
         for cand in candidates {
@@ -1097,6 +1102,12 @@ mod tests {
         }
     }
 
+    fn canonical_hash(block_number: u64) -> B256 {
+        let mut bytes = [0u8; 32];
+        bytes[24..].copy_from_slice(&block_number.to_be_bytes());
+        B256::from(bytes)
+    }
+
     fn base_snapshot(
         block_number: u64,
         ts_ms: u64,
@@ -1104,7 +1115,8 @@ mod tests {
     ) -> BlockSnapshot {
         BlockSnapshot {
             block_number,
-            block_hash: B256::repeat_byte(0xab),
+            block_hash: canonical_hash(block_number),
+            parent_hash: canonical_hash(block_number.saturating_sub(1)),
             block_timestamp_ms: ts_ms,
             fetched_at_ms: ts_ms + 200,
             rpc_latency_ms: 150,
@@ -1154,24 +1166,14 @@ mod tests {
 
         let mut tracker = DecayTracker::new();
         assert!(tracker
-            .update(
-                100,
-                snap1.block_timestamp_ms,
-                &eval1.candidates,
-                &eval1.evaluated_route_keys,
-            )
+            .update(&snap1, &eval1.candidates, &eval1.evaluated_route_keys)
             .is_empty());
 
         // Still alive on block 101 (+750ms).
         let snap2 = base_snapshot(101, 1_700_000_000_750, states_b1);
         let eval2 = evaluate_block(&snap2, &subset, &HashMap::new(), &params);
         assert!(tracker
-            .update(
-                101,
-                snap2.block_timestamp_ms,
-                &eval2.candidates,
-                &eval2.evaluated_route_keys,
-            )
+            .update(&snap2, &eval2.candidates, &eval2.evaluated_route_keys)
             .is_empty());
 
         // Equalized on block 102 (+1500ms) -> arbed away!
@@ -1188,12 +1190,7 @@ mod tests {
         let eval3 = evaluate_block(&snap3, &subset, &HashMap::new(), &params);
         assert!(eval3.candidates.is_empty());
 
-        let settled = tracker.update(
-            102,
-            snap3.block_timestamp_ms,
-            &eval3.candidates,
-            &eval3.evaluated_route_keys,
-        );
+        let settled = tracker.update(&snap3, &eval3.candidates, &eval3.evaluated_route_keys);
         assert_eq!(settled.len(), 1);
         assert_eq!(settled[0].first_seen_block, 100);
         assert_eq!(settled[0].last_seen_block, 101);
@@ -1241,8 +1238,7 @@ mod tests {
         let mut tracker = DecayTracker::new();
         assert!(tracker
             .update(
-                200,
-                snap.block_timestamp_ms,
+                &snap,
                 &eval_fresh.candidates,
                 &eval_fresh.evaluated_route_keys,
             )
@@ -1258,8 +1254,7 @@ mod tests {
         assert_eq!(eval_stale.rejections.get("stale_cex_quote"), Some(&1));
 
         let closed = tracker.update(
-            201,
-            snap_next.block_timestamp_ms,
+            &snap_next,
             &eval_stale.candidates,
             &eval_stale.evaluated_route_keys,
         );
@@ -1356,24 +1351,15 @@ mod tests {
 
         let mut tracker = DecayTracker::new();
         assert!(tracker
-            .update(
-                100,
-                snap100.block_timestamp_ms,
-                &eval100.candidates,
-                &eval100.evaluated_route_keys,
-            )
+            .update(&snap100, &eval100.candidates, &eval100.evaluated_route_keys)
             .is_empty());
 
         // Jump directly to block 110 (blocks 101..=109 were skipped).
-        let snap110 = base_snapshot(110, 1_700_000_007_500, spread_states);
+        let snap110 = base_snapshot(110, 1_700_000_007_500, spread_states.clone());
         let eval110 = evaluate_block(&snap110, &subset, &HashMap::new(), &params);
         assert_eq!(eval110.candidates.len(), 1);
-        let interrupted = tracker.update(
-            110,
-            snap110.block_timestamp_ms,
-            &eval110.candidates,
-            &eval110.evaluated_route_keys,
-        );
+        let interrupted =
+            tracker.update(&snap110, &eval110.candidates, &eval110.evaluated_route_keys);
         assert_eq!(interrupted.len(), 1);
         assert_eq!(
             interrupted[0].close_reason,
@@ -1383,7 +1369,27 @@ mod tests {
         assert_eq!(interrupted[0].last_seen_block, 100);
         assert_eq!(interrupted[0].survived_blocks, 1);
 
-        // Next contiguous block 111 closes the fresh interval starting at block 110.
+        // Next contiguous block 111 on a DIFFERENT fork (parent_hash != snap110.block_hash) must ALSO interrupt!
+        let mut forked111 = base_snapshot(111, 1_700_000_008_250, spread_states);
+        forked111.parent_hash = B256::repeat_byte(0xee);
+        forked111.block_hash = B256::repeat_byte(0xff);
+        let eval_fork111 = evaluate_block(&forked111, &subset, &HashMap::new(), &params);
+        assert_eq!(eval_fork111.candidates.len(), 1);
+        let fork_interrupted = tracker.update(
+            &forked111,
+            &eval_fork111.candidates,
+            &eval_fork111.evaluated_route_keys,
+        );
+        assert_eq!(fork_interrupted.len(), 1);
+        assert_eq!(
+            fork_interrupted[0].close_reason,
+            DecayCloseReason::ObservationInterrupted
+        );
+        assert_eq!(fork_interrupted[0].first_seen_block, 110);
+        assert_eq!(fork_interrupted[0].last_seen_block, 110);
+        assert_eq!(fork_interrupted[0].survived_blocks, 1);
+
+        // Contiguous child block 112 on the new fork closes the fresh interval starting at block 111.
         let mut flat_states = HashMap::new();
         flat_states.insert(
             p_pancake.id.clone(),
@@ -1393,18 +1399,14 @@ mod tests {
             p_uni.id.clone(),
             pool_state(&p_uni, -60_735, 5_000_000_000_000_000_000_000_000u128),
         );
-        let snap111 = base_snapshot(111, 1_700_000_008_250, flat_states);
-        let eval111 = evaluate_block(&snap111, &subset, &HashMap::new(), &params);
-        let closed = tracker.update(
-            111,
-            snap111.block_timestamp_ms,
-            &eval111.candidates,
-            &eval111.evaluated_route_keys,
-        );
+        let mut snap112 = base_snapshot(112, 1_700_000_009_000, flat_states);
+        snap112.parent_hash = forked111.block_hash;
+        let eval112 = evaluate_block(&snap112, &subset, &HashMap::new(), &params);
+        let closed = tracker.update(&snap112, &eval112.candidates, &eval112.evaluated_route_keys);
         assert_eq!(closed.len(), 1);
         assert_eq!(closed[0].close_reason, DecayCloseReason::ConfirmedClosed);
-        assert_eq!(closed[0].first_seen_block, 110);
-        assert_eq!(closed[0].last_seen_block, 110);
+        assert_eq!(closed[0].first_seen_block, 111);
+        assert_eq!(closed[0].last_seen_block, 111);
         assert_eq!(closed[0].survived_blocks, 1);
     }
 

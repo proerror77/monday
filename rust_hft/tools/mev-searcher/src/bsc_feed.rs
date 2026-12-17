@@ -90,6 +90,7 @@ pub struct CexTopOfBook {
 pub struct BlockSnapshot {
     pub block_number: u64,
     pub block_hash: B256,
+    pub parent_hash: B256,
     pub block_timestamp_ms: u64,
     pub fetched_at_ms: u64,
     pub rpc_latency_ms: u64,
@@ -445,6 +446,7 @@ impl BscFeedClient {
         Ok(BlockSnapshot {
             block_number: header.number,
             block_hash: header.hash,
+            parent_hash: header.parent_hash,
             block_timestamp_ms: header.timestamp.saturating_mul(1_000),
             fetched_at_ms,
             rpc_latency_ms,

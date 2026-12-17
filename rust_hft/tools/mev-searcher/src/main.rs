@@ -131,8 +131,7 @@ impl SearchRunner {
         .await;
 
         let settled = self.decay_tracker.update(
-            snapshot.block_number,
-            snapshot.block_timestamp_ms,
+            &snapshot,
             &final_eval.candidates,
             &final_eval.evaluated_route_keys,
         );
@@ -293,7 +292,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let mut processed_blocks: u64 = 0;
-    let mut last_block_number: u64 = 0;
+    let mut last_block: Option<(u64, alloy_primitives::B256)> = None;
     let mut ws_backoff_ms: u64 = 1_000;
     let mut shutdown_watch = shutdown_tx.subscribe();
 
@@ -324,14 +323,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 break;
                             };
                             while let Ok(newer) = rx.try_recv() {
-                                if newer.number > header.number {
+                                if newer.number >= header.number {
                                     header = newer;
                                 }
                             }
-                            if header.number <= last_block_number {
-                                continue;
+                            if let Some((prev_num, prev_hash)) = last_block {
+                                if header.number < prev_num
+                                    || (header.number == prev_num && header.hash == prev_hash)
+                                {
+                                    continue;
+                                }
                             }
-                            last_block_number = header.number;
+                            last_block = Some((header.number, header.hash));
 
                             if processed_blocks > 0 && processed_blocks.is_multiple_of(20) {
                                 if let Ok(fresh_gas) = runner.feed.fetch_gas_price_wei().await {
@@ -357,8 +360,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "BSC newHeads WS subscribe failed; falling back to single HTTP latest poll"
                 );
                 if let Ok(Some(header)) = runner.feed.latest_header().await {
-                    if header.number > last_block_number {
-                        last_block_number = header.number;
+                    let is_stale_or_dup = last_block.is_some_and(|(prev_num, prev_hash)| {
+                        header.number < prev_num
+                            || (header.number == prev_num && header.hash == prev_hash)
+                    });
+                    if !is_stale_or_dup {
+                        last_block = Some((header.number, header.hash));
                         runner.process_block(&header).await;
                         processed_blocks += 1;
                         if cli.max_blocks.is_some_and(|max| processed_blocks >= max) {
