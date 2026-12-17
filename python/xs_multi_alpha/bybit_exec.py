@@ -699,6 +699,7 @@ class BybitV5LiveSmallBroker:
         now_utc: Optional[datetime.datetime],
         nav_usd: float,
         clock: Optional[Callable[[], datetime.datetime]] = None,
+        audit_ledger_path: Optional[str] = None,
     ) -> List[FillReceipt]:
         """Submit Post-Only Maker limit orders (rebalance) or slippage-capped IOC limits (stops)."""
         def _current_utc() -> datetime.datetime:
@@ -769,33 +770,117 @@ class BybitV5LiveSmallBroker:
                 body["timeInForce"] = "PostOnly"
                 px_used = lim_px
 
-            res = self._signed_request("POST", "/v5/order/create", json.dumps(body, separators=(",", ":")))
-            oid = str(res["result"].get("orderId", ""))
             req_qty = float(qty_str)
+            try:
+                res = self._signed_request("POST", "/v5/order/create", json.dumps(body, separators=(",", ":")))
+            except Exception as exc:
+                if audit_ledger_path is not None:
+                    append_jsonl(
+                        audit_ledger_path,
+                        {
+                            "event": "live_order_submit_error",
+                            "timestamp_utc": _current_utc().isoformat(),
+                            "account_id": acct_id,
+                            "symbol": order.symbol,
+                            "bybit_symbol": order.bybit_symbol,
+                            "side": order.side,
+                            "requested_qty": req_qty,
+                            "limit_price": px_used,
+                            "time_in_force": body["timeInForce"],
+                            "reduce_only": bool(order.reduce_only),
+                            "reason": order.reason,
+                            "prior_accepted_order_ids": [r.order_id for r in receipts],
+                            "error": str(exc),
+                        },
+                    )
+                raise
+
+            oid = str(res["result"].get("orderId", ""))
+            # Durably fsync accepted order identity BEFORE fill readback or any subsequent order call!
+            if audit_ledger_path is not None:
+                append_jsonl(
+                    audit_ledger_path,
+                    {
+                        "event": "live_order_accepted",
+                        "timestamp_utc": _current_utc().isoformat(),
+                        "account_id": acct_id,
+                        "order_id": oid,
+                        "symbol": order.symbol,
+                        "bybit_symbol": order.bybit_symbol,
+                        "side": order.side,
+                        "requested_qty": req_qty,
+                        "limit_price": px_used,
+                        "time_in_force": body["timeInForce"],
+                        "reduce_only": bool(order.reduce_only),
+                        "reason": order.reason,
+                    },
+                )
+
             # Always read back actual execution status & cumExecQty; never assume submission == fill!
             order_status = "Submitted"
             confirmed_qty = 0.0
             confirmed_px = 0.0
             if oid:
-                order_status, confirmed_qty, avg_px = self.fetch_order_fill_status(order.bybit_symbol, oid)
+                try:
+                    order_status, confirmed_qty, avg_px = self.fetch_order_fill_status(order.bybit_symbol, oid)
+                except Exception as exc:
+                    if audit_ledger_path is not None:
+                        append_jsonl(
+                            audit_ledger_path,
+                            {
+                                "event": "live_order_readback_error",
+                                "timestamp_utc": _current_utc().isoformat(),
+                                "account_id": acct_id,
+                                "order_id": oid,
+                                "symbol": order.symbol,
+                                "bybit_symbol": order.bybit_symbol,
+                                "side": order.side,
+                                "requested_qty": req_qty,
+                                "reduce_only": bool(order.reduce_only),
+                                "reason": order.reason,
+                                "error": str(exc),
+                            },
+                        )
+                    raise
                 if confirmed_qty > 0.0:
                     confirmed_px = avg_px if avg_px > 0.0 else px_used
-            receipts.append(
-                FillReceipt(
-                    symbol=order.symbol,
-                    bybit_symbol=order.bybit_symbol,
-                    side=order.side,
-                    qty=confirmed_qty,
-                    fill_price=confirmed_px,
-                    notional_usd=confirmed_qty * confirmed_px,
-                    fee_usd=0.0,
-                    reduce_only=order.reduce_only,
-                    order_id=oid,
-                    mode=ExecutionMode.LIVE_SMALL.value,
-                    reason=order.reason,
-                    requested_qty=req_qty,
-                    limit_price=px_used,
-                    order_status=order_status,
-                )
+
+            receipt = FillReceipt(
+                symbol=order.symbol,
+                bybit_symbol=order.bybit_symbol,
+                side=order.side,
+                qty=confirmed_qty,
+                fill_price=confirmed_px,
+                notional_usd=confirmed_qty * confirmed_px,
+                fee_usd=0.0,
+                reduce_only=order.reduce_only,
+                order_id=oid,
+                mode=ExecutionMode.LIVE_SMALL.value,
+                reason=order.reason,
+                requested_qty=req_qty,
+                limit_price=px_used,
+                order_status=order_status,
             )
+            receipts.append(receipt)
+            if audit_ledger_path is not None:
+                append_jsonl(
+                    audit_ledger_path,
+                    {
+                        "event": "live_order_readback",
+                        "timestamp_utc": _current_utc().isoformat(),
+                        "account_id": acct_id,
+                        "order_id": oid,
+                        "symbol": order.symbol,
+                        "bybit_symbol": order.bybit_symbol,
+                        "side": order.side,
+                        "requested_qty": req_qty,
+                        "confirmed_qty": confirmed_qty,
+                        "fill_price": confirmed_px,
+                        "notional_usd": confirmed_qty * confirmed_px,
+                        "limit_price": px_used,
+                        "order_status": order_status,
+                        "reduce_only": bool(order.reduce_only),
+                        "reason": order.reason,
+                    },
+                )
         return receipts

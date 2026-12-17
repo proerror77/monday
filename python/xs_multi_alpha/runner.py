@@ -523,8 +523,15 @@ def _execute_rebalance_under_lock(
                 pos.stopped_today = False
         atomic_write_json(state_path, state.to_dict())
 
-        # Pass now_utc directly (None in live CLI -> live UTC re-read before EVERY /v5/order/create!).
-        fills = live_broker.submit_orders(intents, snap.instruments, now_utc, state.equity_usd)
+        # Pass now_utc directly (None in live CLI -> live UTC re-read before EVERY /v5/order/create!),
+        # and pass ledger_path so every accepted order_id & readback is fsynced immediately per order.
+        fills = live_broker.submit_orders(
+            intents,
+            snap.instruments,
+            now_utc,
+            state.equity_usd,
+            audit_ledger_path=ledger_path,
+        )
     else:
         was_flat_before = not any(abs(p.qty) > 1e-12 for p in state.positions.values())
         fills = ShadowBroker().execute_intents(state, intents, check_now, reset_day_refs=True)
@@ -866,7 +873,11 @@ def _execute_monitor_under_lock(
                     mon_syms, mon_map = _monitor_symbols_and_map()
                     fetched_insts, _ = fetch_bybit_instruments_and_bbo(mon_syms, mon_map)
                 fills = live_broker.submit_orders(
-                    decision.reduce_only_intents, fetched_insts, now_utc, decision.equity_usd
+                    decision.reduce_only_intents,
+                    fetched_insts,
+                    now_utc,
+                    decision.equity_usd,
+                    audit_ledger_path=ledger_path,
                 )
                 # Read back actual live positions to confirm terminal fills before setting risk flags.
                 _sync_live_positions(live_broker)

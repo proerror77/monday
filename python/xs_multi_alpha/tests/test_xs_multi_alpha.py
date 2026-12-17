@@ -2509,6 +2509,135 @@ class TestXsMultiAlpha(unittest.TestCase):
             self.assertEqual(r_ok["event"], "rebalance_executed")
             self.assertGreater(r_ok["confirmed_fills_count"], 0)
 
+    def test_live_small_persists_accepted_order_ids_and_readbacks_before_mid_batch_failure(self) -> None:
+        # Codex exact scenario:
+        # 1) In rebalance: /v5/order/create succeeds with orderId, then immediate fill readback times out ->
+        #    ledger.jsonl MUST already contain live_order_accepted (with orderId) + live_order_readback_error!
+        # 2) In monitor: Order 1 succeeds + reads back fill, then Order 2 /v5/order/create times out ->
+        #    ledger.jsonl MUST contain Order 1 live_order_accepted + live_order_readback (confirmed_qty=5.0)
+        #    AND live_order_submit_error for Order 2!
+        prof = StrategyProfile.MAIN_A_SIGNALNET_3F
+        hmac_key = hashlib.sha256(b"monday-xs-per-order-audit-fixture").hexdigest()
+        env = _valid_envelope(prof, self.now, secret=hmac_key, account_id="uid-poa", max_nav_usd=5000.0, max_order_usd=2000.0)
+        snap = _make_synthetic_snapshot(self.now, n_syms=30)
+
+        def rebalance_readback_timeout(method: str, path: str, body_or_query: str) -> dict:
+            if path == "/v5/user/query-api":
+                return {"retCode": 0, "result": {"userID": "uid-poa"}}
+            if path == "/v5/account/wallet-balance":
+                return {"retCode": 0, "result": {"list": [{"totalEquity": "4000.0"}]}}
+            if path == "/v5/position/list":
+                return {"retCode": 0, "result": {"list": [], "nextPageCursor": ""}}
+            if path == "/v5/order/realtime":
+                if "orderId=" in body_or_query:
+                    raise RuntimeError("simulated fill readback timeout")
+                return {"retCode": 0, "result": {"list": [], "nextPageCursor": ""}}
+            if path == "/v5/order/create":
+                return {"retCode": 0, "result": {"orderId": "ord-reb-accepted-1"}}
+            raise AssertionError(f"unexpected {path}")
+
+        env_vars = {"MONDAY_ENVELOPE_HMAC_KEY": hmac_key, "BYBIT_API_KEY": "k", "BYBIT_API_SECRET": "s"}
+        with mock.patch.dict(os.environ, env_vars), mock.patch.object(
+            BybitV5LiveSmallBroker, "_signed_request", side_effect=rebalance_readback_timeout
+        ):
+            with tempfile.TemporaryDirectory() as td:
+                with self.assertRaises(RuntimeError):
+                    run_rebalance_cycle(
+                        state_dir=td,
+                        mode=ExecutionMode.LIVE_SMALL,
+                        profile=prof,
+                        initial_nav_usd=4000.0,
+                        snapshot=snap,
+                        envelope=env,
+                        confirm_live_small=True,
+                        now_utc=self.now,
+                    )
+                with open(os.path.join(td, "ledger.jsonl"), "r", encoding="utf-8") as f:
+                    events = [json.loads(line) for line in f if line.strip()]
+                accepted = [e for e in events if e["event"] == "live_order_accepted"]
+                rb_err = [e for e in events if e["event"] == "live_order_readback_error"]
+                self.assertEqual(len(accepted), 1)
+                self.assertEqual(accepted[0]["order_id"], "ord-reb-accepted-1")
+                self.assertEqual(len(rb_err), 1)
+                self.assertEqual(rb_err[0]["order_id"], "ord-reb-accepted-1")
+
+        # 2) Monitor batch: BTC order succeeds + fills 5.0, then ETH order creation times out!
+        insts = {
+            "BTCUSDT": InstrumentMeta("BTCUSDT", "BTCUSDT", "Trading", "0.1", 0.1, 5.0, "0.01"),
+            "ETHUSDT": InstrumentMeta("ETHUSDT", "ETHUSDT", "Trading", "0.1", 0.1, 5.0, "0.01"),
+        }
+        create_cnt = [0]
+
+        def monitor_second_order_timeout(method: str, path: str, body_or_query: str) -> dict:
+            if path == "/v5/user/query-api":
+                return {"retCode": 0, "result": {"userID": "uid-poa"}}
+            if path == "/v5/account/wallet-balance":
+                return {"retCode": 0, "result": {"list": [{"totalEquity": "3760.0"}]}}
+            if path == "/v5/position/list":
+                return {
+                    "retCode": 0,
+                    "result": {
+                        "list": [
+                            {"symbol": "BTCUSDT", "side": "Buy", "size": "10.0", "positionIdx": 0, "avgPrice": "100", "markPrice": "94"},
+                            {"symbol": "ETHUSDT", "side": "Buy", "size": "10.0", "positionIdx": 0, "avgPrice": "100", "markPrice": "94"},
+                        ],
+                        "nextPageCursor": "",
+                    },
+                }
+            if path == "/v5/order/realtime":
+                if "orderId=" in body_or_query:
+                    return {"retCode": 0, "result": {"list": [{"orderStatus": "Filled", "cumExecQty": "5.0", "avgPrice": "94"}]}}
+                return {"retCode": 0, "result": {"list": [], "nextPageCursor": ""}}
+            if path == "/v5/order/history":
+                return {"retCode": 0, "result": {"list": []}}
+            if path == "/v5/order/create":
+                create_cnt[0] += 1
+                if create_cnt[0] == 1:
+                    return {"retCode": 0, "result": {"orderId": "ord-mon-btc-1"}}
+                raise RuntimeError("simulated second order create timeout")
+            raise AssertionError(f"unexpected {path}")
+
+        with mock.patch.dict(os.environ, env_vars), mock.patch.object(
+            BybitV5LiveSmallBroker, "_signed_request", side_effect=monitor_second_order_timeout
+        ):
+            with tempfile.TemporaryDirectory() as td2:
+                st0 = RuntimeState(
+                    mode=ExecutionMode.LIVE_SMALL.value,
+                    profile=prof.value,
+                    equity_usd=4000.0,
+                    peak_equity_usd=4000.0,
+                    day_peak_equity_usd=4000.0,
+                    positions={
+                        "BTCUSDT": PositionState("BTCUSDT", "BTCUSDT", 10.0, 100.0, 100.0, 100.0),
+                        "ETHUSDT": PositionState("ETHUSDT", "ETHUSDT", 10.0, 100.0, 100.0, 100.0),
+                    },
+                )
+                with open(os.path.join(td2, "state.json"), "w", encoding="utf-8") as f:
+                    json.dump(st0.to_dict(), f)
+                with self.assertRaises(RuntimeError):
+                    run_monitor_cycle(
+                        state_dir=td2,
+                        mode=ExecutionMode.LIVE_SMALL,
+                        profile=prof,
+                        live_bbo={"BTCUSDT": (93.99, 94.01), "ETHUSDT": (93.99, 94.01)},
+                        instruments=insts,
+                        envelope=env,
+                        confirm_live_small=True,
+                        now_utc=self.now,
+                    )
+                with open(os.path.join(td2, "ledger.jsonl"), "r", encoding="utf-8") as f:
+                    events2 = [json.loads(line) for line in f if line.strip()]
+                acc2 = [e for e in events2 if e["event"] == "live_order_accepted"]
+                rb2 = [e for e in events2 if e["event"] == "live_order_readback"]
+                err2 = [e for e in events2 if e["event"] == "live_order_submit_error"]
+                self.assertEqual(len(acc2), 1)
+                self.assertEqual(acc2[0]["order_id"], "ord-mon-btc-1")
+                self.assertEqual(len(rb2), 1)
+                self.assertEqual(rb2[0]["order_id"], "ord-mon-btc-1")
+                self.assertAlmostEqual(rb2[0]["confirmed_qty"], 5.0)
+                self.assertEqual(len(err2), 1)
+                self.assertEqual(err2[0]["prior_accepted_order_ids"], ["ord-mon-btc-1"])
+
 
 if __name__ == "__main__":
     unittest.main()
