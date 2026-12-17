@@ -17,7 +17,13 @@
 
 set -euo pipefail
 
-SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+SCRIPT_PATH="${BASH_SOURCE[0]}"
+while [[ -L $SCRIPT_PATH ]]; do
+  LINK_DIR=$(cd -P "$(dirname "$SCRIPT_PATH")" && pwd)
+  SCRIPT_PATH=$(readlink "$SCRIPT_PATH")
+  [[ $SCRIPT_PATH != /* ]] && SCRIPT_PATH="${LINK_DIR}/${SCRIPT_PATH}"
+done
+SCRIPT_DIR=$(cd -P "$(dirname "$SCRIPT_PATH")" && pwd)
 SERVICE_PROFILE="main_b_allweather_4f"
 SERVICE_USER="mondayxs"
 SERVICES=(
