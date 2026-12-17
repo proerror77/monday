@@ -3295,6 +3295,97 @@ class TestXsMultiAlpha(unittest.TestCase):
             self.assertTrue(dec_16.latch_pause)
             self.assertEqual(dec_16.action, "kill_switch_flatten")
 
+    def test_main_b_micro_10c_verifies_live_lot_tradability_reselects_and_fails_closed(self) -> None:
+        # Codex P2 exact scenario: at $70 NAV (leg=$6.58), a symbol priced at $3.50 with qtyStep=1
+        # and minNotional=$5 rounds down to 1 unit = $3.50 < $5.00. Runtime MUST skip it,
+        # re-select the next tradeable coin to emit exact 5L+5S=10 orders, and fail closed if <5 exist!
+        snap_raw = _make_synthetic_snapshot(self.now, n_syms=40)
+        micro_insts = {
+            s: InstrumentMeta(
+                symbol=im.symbol,
+                bybit_symbol=im.bybit_symbol,
+                status=im.status,
+                qty_step="0.001",
+                min_order_qty=0.001,
+                min_notional_usd=5.0,
+                tick_size=im.tick_size,
+            )
+            for s, im in snap_raw.instruments.items()
+        }
+        # Find the top-ranked micro long on this snapshot and make it untradable at $70 ($3.50, step=1)
+        base_res = compute_target_weights(snap_raw.series_by_symbol, StrategyProfile.MAIN_B_MICRO_10C)
+        top_long = next(s for s, w in base_res.target_weights.items() if w > 0.0)
+        reselect_bbo = {**snap_raw.live_bbo, top_long: (3.499, 3.501)}
+        reselect_insts = {
+            **micro_insts,
+            top_long: InstrumentMeta(
+                symbol=top_long,
+                bybit_symbol=BYBIT_SYMBOL_MAP[top_long],
+                status="Trading",
+                qty_step="1",
+                min_order_qty=1.0,
+                min_notional_usd=5.0,
+                tick_size="0.001",
+            ),
+        }
+        snap_reselect = LiveMarketSnapshot(
+            fetched_at_utc=snap_raw.fetched_at_utc,
+            last_closed_day_ms=snap_raw.last_closed_day_ms,
+            series_by_symbol=snap_raw.series_by_symbol,
+            live_bbo=reselect_bbo,
+            instruments=reselect_insts,
+            recent_funding_24h=snap_raw.recent_funding_24h,
+        )
+
+        with tempfile.TemporaryDirectory() as td1:
+            rec = run_rebalance_cycle(
+                state_dir=td1,
+                mode=ExecutionMode.SHADOW,
+                profile=StrategyProfile.MAIN_B_MICRO_10C,
+                initial_nav_usd=70.0,
+                snapshot=snap_reselect,
+                now_utc=self.now,
+            )
+            self.assertEqual(rec["event"], "rebalance_executed")
+            submitted = rec["submitted_orders"]
+            self.assertEqual(len(submitted), 10)
+            self.assertEqual(sum(1 for o in submitted if o["side"] == "Buy"), 5)
+            self.assertEqual(sum(1 for o in submitted if o["side"] == "Sell"), 5)
+            self.assertNotIn(top_long, {o["symbol"] for o in submitted})
+
+        # Fail closed when ALL symbols fail min-lot tradability at $70 NAV (cannot form 5L+5S)
+        all_untradable_bbo = {s: (3.499, 3.501) for s in snap_raw.live_bbo}
+        all_untradable_insts = {
+            s: InstrumentMeta(
+                symbol=s,
+                bybit_symbol=BYBIT_SYMBOL_MAP[s],
+                status="Trading",
+                qty_step="1",
+                min_order_qty=1.0,
+                min_notional_usd=5.0,
+                tick_size="0.001",
+            )
+            for s in micro_insts
+        }
+        snap_impossible = LiveMarketSnapshot(
+            fetched_at_utc=snap_raw.fetched_at_utc,
+            last_closed_day_ms=snap_raw.last_closed_day_ms,
+            series_by_symbol=snap_raw.series_by_symbol,
+            live_bbo=all_untradable_bbo,
+            instruments=all_untradable_insts,
+            recent_funding_24h=snap_raw.recent_funding_24h,
+        )
+        with tempfile.TemporaryDirectory() as td2:
+            with self.assertRaises(RiskRejectionError):
+                run_rebalance_cycle(
+                    state_dir=td2,
+                    mode=ExecutionMode.SHADOW,
+                    profile=StrategyProfile.MAIN_B_MICRO_10C,
+                    initial_nav_usd=70.0,
+                    snapshot=snap_impossible,
+                    now_utc=self.now,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

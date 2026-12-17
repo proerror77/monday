@@ -50,6 +50,8 @@ from .signals import compute_target_weights
 from .spec import (
     BYBIT_SYMBOL_MAP,
     CANON_40_SYMBOLS,
+    MICRO_10C_TARGET_GROSS,
+    MICRO_10C_TOP_K,
     SPEC_VERSION,
     StrategyProfile,
     build_frozen_spec,
@@ -460,15 +462,40 @@ def _execute_rebalance_under_lock(
             if abs(p.qty) > 1e-12
         }
 
-    sig_res = compute_target_weights(
-        series_by_symbol=snap.series_by_symbol,
-        profile=profile,
-        prev_ema_weights_a=state.ema_weights_a or None,
-        prev_ema_weights_tsmom=state.ema_weights_tsmom or None,
-        prev_live_weights=prev_live_w,
-        apply_deadband=(prev_live_w is not None),
-        limits=guard.limits,
-    )
+    # For main_b_micro_10c, verify live instrument lotSize/minNotional tradability at current equity
+    # BEFORE selecting Top-5L+5S so untradable step-size coins are re-selected or rejected fail-closed!
+    micro_tradable: Optional[set[str]] = None
+    if profile == StrategyProfile.MAIN_B_MICRO_10C:
+        eff_max_gross, eff_max_coin_w, _, _ = guard.effective_order_limits(state.equity_usd)
+        leg_w = min(eff_max_coin_w, (min(eff_max_gross, MICRO_10C_TARGET_GROSS) * 0.5) / MICRO_10C_TOP_K)
+        leg_usd = state.equity_usd * leg_w
+        micro_tradable = set()
+        for sym in snap.series_by_symbol:
+            inst = snap.instruments.get(sym)
+            bbo = snap.live_bbo.get(sym)
+            if inst is None or inst.status != "Trading" or bbo is None:
+                continue
+            bid, ask = bbo
+            if not (math.isfinite(bid) and math.isfinite(ask) and bid > 0.0 and ask > bid):
+                continue
+            mid = 0.5 * (bid + ask)
+            q_down = round_qty_down(leg_usd / mid, inst.qty_step)
+            if q_down >= inst.min_order_qty and (q_down * mid) >= inst.min_notional_usd:
+                micro_tradable.add(sym)
+
+    try:
+        sig_res = compute_target_weights(
+            series_by_symbol=snap.series_by_symbol,
+            profile=profile,
+            prev_ema_weights_a=state.ema_weights_a or None,
+            prev_ema_weights_tsmom=state.ema_weights_tsmom or None,
+            prev_live_weights=prev_live_w,
+            apply_deadband=(prev_live_w is not None),
+            limits=guard.limits,
+            tradable_symbols=micro_tradable,
+        )
+    except ValueError as exc:
+        raise RiskRejectionError(str(exc)) from exc
 
     intents = build_rebalance_intents(
         target_weights=sig_res.target_weights,

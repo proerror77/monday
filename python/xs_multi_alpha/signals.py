@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Collection, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .spec import (
     MICRO_10C_EXCLUDED_SYMBOLS,
@@ -319,22 +319,35 @@ def _select_micro_10c_weights(
     prev_live_weights: Optional[Mapping[str, float]],
     symbols: Sequence[str],
     limits: RiskLimits,
+    tradable_symbols: Optional[Collection[str]] = None,
 ) -> Dict[str, float]:
     """Select concentrated equal-weight dollar-neutral Top-5L+5S portfolio with rank hysteresis.
 
-    Excludes high-minOrderQty majors (BTC/ETH) so $70-$2000 micro accounts clear Bybit's
-    $5 minNotional / lotSize floors cleanly across all 10 legs while preserving a 6% gross buffer.
+    Excludes high-minOrderQty majors (BTC/ETH/BNB/LTC) and any symbol failing live lotSize /
+    minNotional verification at current NAV (`tradable_symbols`), and fails closed unless a
+    complete 5-Long + 5-Short balanced portfolio can be formed.
     """
     excluded = frozenset(MICRO_10C_EXCLUDED_SYMBOLS)
-    elig = [(s, float(base_weights.get(s, 0.0))) for s in symbols if s not in excluded and abs(float(base_weights.get(s, 0.0))) > 1e-9]
+    allowed = frozenset(tradable_symbols) if tradable_symbols is not None else None
+    elig = [
+        (s, float(base_weights.get(s, 0.0)))
+        for s in symbols
+        if s not in excluded
+        and (allowed is None or s in allowed)
+        and abs(float(base_weights.get(s, 0.0))) > 1e-9
+    ]
     pos_list = sorted((x for x in elig if x[1] > 0.0), key=lambda x: (-x[1], x[0]))
     neg_list = sorted((x for x in elig if x[1] < 0.0), key=lambda x: (x[1], x[0]))
 
     top_k = MICRO_10C_TOP_K
     hyst = MICRO_10C_HYSTERESIS
     if prev_live_weights is not None:
-        held_long = {s for s, w in prev_live_weights.items() if w > 1e-9 and s not in excluded}
-        held_short = {s for s, w in prev_live_weights.items() if w < -1e-9 and s not in excluded}
+        held_long = {
+            s for s, w in prev_live_weights.items() if w > 1e-9 and s not in excluded and (allowed is None or s in allowed)
+        }
+        held_short = {
+            s for s, w in prev_live_weights.items() if w < -1e-9 and s not in excluded and (allowed is None or s in allowed)
+        }
         l_band = {s for s, _ in pos_list[: top_k + hyst]}
         s_band = {s for s, _ in neg_list[: top_k + hyst]}
         chosen_l = [s for s, _ in pos_list if s in held_long and s in l_band][:top_k]
@@ -353,16 +366,18 @@ def _select_micro_10c_weights(
         chosen_l = [s for s, _ in pos_list[:top_k]]
         chosen_s = [s for s, _ in neg_list[:top_k]]
 
-    k_eff = min(len(chosen_l), len(chosen_s))
-    if k_eff <= 0:
-        raise ValueError("fail-closed: main_b_micro_10c cannot form balanced long/short legs")
+    if len(chosen_l) < top_k or len(chosen_s) < top_k:
+        raise ValueError(
+            f"fail-closed: main_b_micro_10c requires {top_k} tradeable longs and {top_k} tradeable shorts "
+            f"(got {len(chosen_l)}L / {len(chosen_s)}S at current equity and exchange lot rules)"
+        )
 
     target_gross = min(limits.max_gross_leverage, MICRO_10C_TARGET_GROSS)
-    leg_w = min(limits.max_single_coin_weight, (target_gross * 0.5) / k_eff)
+    leg_w = min(limits.max_single_coin_weight, (target_gross * 0.5) / top_k)
     out = {s: 0.0 for s in symbols}
-    for s in chosen_l[:k_eff]:
+    for s in chosen_l[:top_k]:
         out[s] = leg_w
-    for s in chosen_s[:k_eff]:
+    for s in chosen_s[:top_k]:
         out[s] = -leg_w
     return out
 
@@ -375,6 +390,7 @@ def compute_target_weights(
     prev_live_weights: Optional[Mapping[str, float]] = None,
     apply_deadband: bool = True,
     limits: Optional[RiskLimits] = None,
+    tradable_symbols: Optional[Collection[str]] = None,
 ) -> SignalComputationResult:
     """Compute strictly causal target portfolio weights from closed daily series.
 
@@ -527,7 +543,13 @@ def compute_target_weights(
         target = {s: 0.85 * ema_w_a[s] + 0.15 * ema_w_t[s] for s in symbols}
     elif profile == StrategyProfile.MAIN_B_MICRO_10C:
         base_4f = {s: 0.85 * ema_w_a[s] + 0.15 * ema_w_t[s] for s in symbols}
-        target = _select_micro_10c_weights(base_4f, prev_live_weights, symbols, eff_limits)
+        target = _select_micro_10c_weights(
+            base_4f,
+            prev_live_weights,
+            symbols,
+            eff_limits,
+            tradable_symbols=tradable_symbols,
+        )
     else:
         target = dict(ema_w_a)
 
