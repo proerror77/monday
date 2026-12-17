@@ -363,28 +363,38 @@ impl SearchJournal {
         candidates: &[SearchCandidate],
         settled_decay: &[SettledDecayRecord],
     ) -> Result<(), JournalError> {
-        if let Ok(meta) = fs::metadata(&self.jsonl_path) {
-            if meta.len() >= self.max_jsonl_bytes {
-                // Rotate to a unique immutable segment filename so prior candidate evidence is never overwritten.
-                let mut archived = self.out_dir.join(format!(
-                    "candidates.{}.seg{:06}.jsonl",
-                    self.session_id, self.segment_index
-                ));
-                while archived.exists() {
-                    self.segment_index = self.segment_index.saturating_add(1);
-                    archived = self.out_dir.join(format!(
+        let mut dir_changed = match fs::metadata(&self.jsonl_path) {
+            Ok(meta) => {
+                if meta.len() >= self.max_jsonl_bytes {
+                    // Rotate to a unique immutable segment filename so prior candidate evidence is never overwritten.
+                    let mut archived = self.out_dir.join(format!(
                         "candidates.{}.seg{:06}.jsonl",
                         self.session_id, self.segment_index
                     ));
+                    while archived.exists() {
+                        self.segment_index = self.segment_index.saturating_add(1);
+                        archived = self.out_dir.join(format!(
+                            "candidates.{}.seg{:06}.jsonl",
+                            self.session_id, self.segment_index
+                        ));
+                    }
+                    self.segment_index = self.segment_index.saturating_add(1);
+                    fs::rename(&self.jsonl_path, archived)?;
+                    true
+                } else {
+                    false
                 }
-                self.segment_index = self.segment_index.saturating_add(1);
-                fs::rename(&self.jsonl_path, archived)?;
             }
-        }
+            Err(_) => true,
+        };
+        let existed_before_open = !dir_changed;
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.jsonl_path)?;
+        if !existed_before_open {
+            dir_changed = true;
+        }
         for cand in candidates {
             let line = serde_json::to_string(&JournalLine::Candidate {
                 session_id: &self.session_id,
@@ -400,6 +410,10 @@ impl SearchJournal {
             writeln!(file, "{line}")?;
         }
         file.flush()?;
+        file.sync_all()?;
+        if dir_changed {
+            self.sync_out_dir()?;
+        }
         Ok(())
     }
 
@@ -412,6 +426,15 @@ impl SearchJournal {
             file.sync_all()?;
         }
         fs::rename(&tmp_path, &self.status_path)?;
+        self.sync_out_dir()?;
+        Ok(())
+    }
+
+    fn sync_out_dir(&self) -> Result<(), JournalError> {
+        #[cfg(unix)]
+        {
+            fs::File::open(&self.out_dir)?.sync_all()?;
+        }
         Ok(())
     }
 }
