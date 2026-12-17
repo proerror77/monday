@@ -1,0 +1,40 @@
+[package]
+workspace = "../.."
+name = "hft-mev-searcher"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+publish = false
+description = "Read-only Shadow-mode Rust EVM CLMM & CEX-DEX MEV searcher (BSC PancakeSwap V3 + Uniswap V3 + Binance WS)."
+
+[lib]
+name = "hft_mev_searcher"
+path = "src/lib.rs"
+
+[[bin]]
+name = "monday-mev-searcher"
+path = "src/main.rs"
+
+[dependencies]
+alloy-primitives = { version = "1.7.3", default-features = false, features = ["std", "serde"] }
+alloy-sol-types = { version = "1.6.0", default-features = false }
+clap = { workspace = true, features = ["derive", "env"] }
+futures-util = { workspace = true }
+hex = { workspace = true }
+hft-clmm-book = { path = "../../market-core/clmm-book" }
+hft-evm-chain-feed = { path = "../../data-pipelines/evm-chain-feed", default-features = false }
+reqwest = { workspace = true, features = ["json", "rustls-tls"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter", "json"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

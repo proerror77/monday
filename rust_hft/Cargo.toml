@@ -46,6 +46,7 @@ members = [
   "strategy-framework/strategies/probability_reversal",
   "tools/collector",
   "tools/foundry-seam",
+  "tools/mev-searcher",
 ]
 default-members = [
   "market-core/core",

@@ -19,6 +19,7 @@ pub const DEFAULT_STATE_LAG_BACKOFF_MS: [u64; 5] = [1_000, 2_000, 4_000, 8_000, 
 
 /// Standard EIP-155 chain IDs supported by built-in profiles.
 pub const CHAIN_ID_ETH_L1: u64 = 1;
+pub const CHAIN_ID_BSC: u64 = 56;
 pub const CHAIN_ID_POLYGON_POS: u64 = 137;
 pub const CHAIN_ID_BASE_L2: u64 = 8_453;
 pub const CHAIN_ID_ARBITRUM_L2: u64 = 42_161;
@@ -50,6 +51,7 @@ impl BlockTag {
 #[serde(rename_all = "snake_case")]
 pub enum ChainFinalityPreset {
     EthL1,
+    Bsc,
     ArbitrumL2,
     BaseL2,
     PolygonPos,
@@ -60,6 +62,7 @@ impl ChainFinalityPreset {
     pub fn into_profile(self) -> ChainFinalityProfile {
         match self {
             Self::EthL1 => ChainFinalityProfile::eth_l1(),
+            Self::Bsc => ChainFinalityProfile::bsc(),
             Self::ArbitrumL2 => ChainFinalityProfile::arbitrum_l2(),
             Self::BaseL2 => ChainFinalityProfile::base_l2(),
             Self::PolygonPos => ChainFinalityProfile::polygon_pos(),
@@ -156,6 +159,24 @@ impl ChainFinalityProfile {
         }
     }
 
+    /// BNB Smart Chain (`chain_id = 56`, Parlia PoSA fast-finality `Latest` -> `Finalized`,
+    /// 750ms slot post-Maxwell, 256-block ring, 15-block confirmation fallback).
+    pub fn bsc() -> Self {
+        Self {
+            chain_id: CHAIN_ID_BSC,
+            name: "bsc-mainnet".to_string(),
+            head_tag: BlockTag::Latest,
+            canonical_tag: BlockTag::Finalized,
+            optional_secondary_canonical_tag: Some(BlockTag::Safe),
+            slot_duration_ms: 750,
+            reorg_ring_capacity: 256,
+            bloom_retry_interval_ms: DEFAULT_BLOOM_RETRY_INTERVAL_MS,
+            bloom_retry_max_attempts: DEFAULT_BLOOM_RETRY_MAX_ATTEMPTS,
+            confirmations_fallback: 15,
+            state_lag_backoff_ms: DEFAULT_STATE_LAG_BACKOFF_MS.to_vec(),
+        }
+    }
+
     /// Custom profile builder for any EIP-155 chain (`chain_id >= 1`).
     pub fn custom(chain_id: u64, name: impl Into<String>) -> Result<Self, EvmFeedError> {
         let profile = Self {
@@ -229,5 +250,21 @@ impl ChainFinalityProfile {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bsc_profile_matches_chain_56_finality_defaults() {
+        let profile = ChainFinalityPreset::Bsc.into_profile();
+        profile.validate().expect("bsc profile valid");
+        assert_eq!(profile.chain_id, CHAIN_ID_BSC);
+        assert_eq!(profile.name, "bsc-mainnet");
+        assert_eq!(profile.slot_duration_ms, 750);
+        assert_eq!(profile.reorg_ring_capacity, 256);
+        assert_eq!(profile.confirmations_fallback, 15);
     }
 }
