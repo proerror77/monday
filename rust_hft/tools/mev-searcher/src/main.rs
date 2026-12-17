@@ -107,6 +107,7 @@ struct SearchRunner {
     bundle_source: Option<(PathBuf, PathBuf)>,
     active_bundle_expires_at: Option<DateTime<Utc>>,
     bundle_reload_sequence: u64,
+    last_processed_block: u64,
     gas_price_wei: u128,
     gas_price_updated_at: Instant,
     blocks_seen: u64,
@@ -123,27 +124,37 @@ impl SearchRunner {
         match load_and_verify_shadow_bundle(bundle_path, keys_path, CHAIN_ID_BSC, current_utc_now())
         {
             Ok(signed) => {
-                self.bundle_reload_sequence = self.bundle_reload_sequence.saturating_add(1);
+                let next_seq = self.bundle_reload_sequence.saturating_add(1);
                 let next_params = signed.apply_to_search_params(&self.params);
                 let meta: VerifiedBundleMetadata =
-                    signed.to_verified_metadata(now_epoch_ms(), self.bundle_reload_sequence);
+                    signed.to_verified_metadata(now_epoch_ms(), next_seq);
+                if let Err(err) = self.journal.record_bundle_activation(
+                    self.last_processed_block,
+                    meta.clone(),
+                    next_params.clone(),
+                ) {
+                    let msg = format!("failed to persist bundle activation record: {err}");
+                    warn!(error = %msg, "SIGHUP bundle reload aborted fail-closed");
+                    self.journal.record_bundle_reload_error(msg);
+                    return;
+                }
+                let params_changed = next_params != self.params;
+                if params_changed {
+                    self.decay_tracker.mark_configuration_changed();
+                }
+                self.bundle_reload_sequence = next_seq;
+                self.active_bundle_expires_at = Some(signed.payload.expires_at_utc);
+                self.params = next_params;
                 info!(
                     mandate_id = %meta.mandate_id,
                     bundle_digest = %meta.bundle_digest,
                     key_id = %meta.key_id,
                     reload_sequence = meta.reload_sequence,
-                    principal_usd = next_params.principal_usd,
-                    min_net_bps = next_params.min_net_bps,
+                    effective_after_block = self.last_processed_block,
+                    principal_usd = self.params.principal_usd,
+                    min_net_bps = self.params.min_net_bps,
                     "reloaded and verified signed MondayV3 shadow bundle on SIGHUP"
                 );
-                let params_changed = next_params != self.params;
-                if params_changed {
-                    self.decay_tracker.mark_configuration_changed();
-                }
-                self.active_bundle_expires_at = Some(signed.payload.expires_at_utc);
-                self.params = next_params.clone();
-                self.journal.set_params(next_params);
-                self.journal.set_verified_bundle(meta);
             }
             Err(err) => {
                 let msg = err.to_string();
@@ -260,6 +271,7 @@ impl SearchRunner {
                 return Err(err);
             }
         };
+        self.last_processed_block = snapshot.block_number;
 
         if !final_eval.candidates.is_empty() || rollup.blocks_scanned % 20 == 1 {
             info!(
@@ -409,7 +421,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         params.clone(),
     )?;
     if let Some(meta) = initial_verified_bundle {
-        journal.set_verified_bundle(meta);
+        journal.record_bundle_activation(0, meta, params.clone())?;
     }
 
     info!(
@@ -452,6 +464,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         bundle_source,
         active_bundle_expires_at: initial_expires_at,
         bundle_reload_sequence: initial_reload_seq,
+        last_processed_block: 0,
         gas_price_wei,
         gas_price_updated_at: Instant::now(),
         blocks_seen: 0,

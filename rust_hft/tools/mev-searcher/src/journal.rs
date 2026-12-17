@@ -98,6 +98,12 @@ enum JournalLine<'a> {
         session_id: &'a str,
         payload: &'a SettledDecayRecord,
     },
+    BundleConfigActivated {
+        session_id: &'a str,
+        effective_after_block: u64,
+        verified_bundle: &'a VerifiedBundleMetadata,
+        params: &'a SearchParams,
+    },
 }
 
 /// Stateful rollup accumulator + crash-safe file journal.
@@ -204,6 +210,42 @@ impl SearchJournal {
 
     pub fn set_params(&mut self, params: SearchParams) {
         self.params = params;
+    }
+
+    /// Persists an immutable `bundle_config_activated` provenance record in `candidates.jsonl`
+    /// BEFORE updating active search parameters or verified bundle metadata so every prior and
+    /// subsequent candidate/decay record can be attributed to its exact signed bundle and block boundary.
+    pub fn record_bundle_activation(
+        &mut self,
+        effective_after_block: u64,
+        meta: VerifiedBundleMetadata,
+        params: SearchParams,
+    ) -> Result<(), JournalError> {
+        let mut dir_changed = false;
+        let line = JournalLine::BundleConfigActivated {
+            session_id: &self.session_id,
+            effective_after_block,
+            verified_bundle: &meta,
+            params: &params,
+        };
+        let encoded = serde_json::to_vec(&line)?;
+        let existed = self.jsonl_path.exists();
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.jsonl_path)?;
+        if !existed {
+            dir_changed = true;
+        }
+        file.write_all(&encoded)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        if dir_changed {
+            self.sync_out_dir()?;
+        }
+        self.params = params;
+        self.verified_bundle = Some(meta);
+        Ok(())
     }
 
     pub fn record_bundle_reload_error(&mut self, error: String) {
