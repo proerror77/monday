@@ -1753,6 +1753,80 @@ class TestXsMultiAlpha(unittest.TestCase):
             self.assertGreater(len(seen_starts), 0)
             self.assertTrue(all(s == noon_ms for s in seen_starts))
 
+    def test_shadow_midday_rebalance_settles_same_day_pre_rebalance_funding_before_changing_positions(self) -> None:
+        # Codex exact scenario: opened Day 1 at 12:00 UTC (1.0 BTC @ $100), rebalanced Day 2 at 12:00 UTC.
+        # Day 1 16:00 (1%) + Day 2 08:00 (1%) MUST BOTH settle (-$2.00 total) before rebalance changes holdings,
+        # AND post-rebalance funding cursor advances to Day 2 12:00 UTC!
+        d1_noon = datetime.datetime(2026, 12, 16, 12, 0, tzinfo=datetime.timezone.utc)
+        d2_noon = datetime.datetime(2026, 12, 17, 12, 0, tzinfo=datetime.timezone.utc)
+        d1_open_ms = int(datetime.datetime(2026, 12, 16, 0, 0, tzinfo=datetime.timezone.utc).timestamp() * 1000)
+        d2_open_ms = int(datetime.datetime(2026, 12, 17, 0, 0, tzinfo=datetime.timezone.utc).timestamp() * 1000)
+        d1_noon_ms = int(d1_noon.timestamp() * 1000)
+        d2_noon_ms = int(d2_noon.timestamp() * 1000)
+
+        snap_d2 = _make_synthetic_snapshot(d2_noon, n_syms=30)
+        btc_d2 = snap_d2.series_by_symbol["BTCUSDT"]
+        const_btc = DailySeries(
+            symbol="BTCUSDT",
+            day_ts_ms=btc_d2.day_ts_ms,
+            high=tuple(101.0 for _ in btc_d2.day_ts_ms),
+            close=tuple(100.0 for _ in btc_d2.day_ts_ms),
+            oi_contracts=btc_d2.oi_contracts,
+            fr_bybit_daily=btc_d2.fr_bybit_daily,
+            fr_binance_daily=btc_d2.fr_binance_daily,
+        )
+        snap_d2_custom = LiveMarketSnapshot(
+            fetched_at_utc=d2_noon,
+            last_closed_day_ms=snap_d2.last_closed_day_ms,
+            series_by_symbol={**snap_d2.series_by_symbol, "BTCUSDT": const_btc},
+            live_bbo={**snap_d2.live_bbo, "BTCUSDT": (99.99, 100.01)},
+            instruments=snap_d2.instruments,
+            recent_funding_24h=snap_d2.recent_funding_24h,
+        )
+
+        def fake_by_day(bbs: str, start_ms: int, end_ms: int) -> dict[int, float]:
+            self.assertEqual(start_ms, d1_noon_ms)
+            self.assertEqual(end_ms, d2_noon_ms)
+            # Day 1 16:00 (1%) + Day 2 08:00 (1%) = 2% across the 24h holding interval!
+            return {d1_open_ms: 0.01, d2_open_ms: 0.01}
+
+        with tempfile.TemporaryDirectory() as td:
+            st1 = RuntimeState(
+                mode=ExecutionMode.SHADOW.value,
+                profile=StrategyProfile.MAIN_A_SIGNALNET_3F.value,
+                equity_usd=5000.0,
+                peak_equity_usd=5000.0,
+                day_peak_equity_usd=5000.0,
+                last_rebalance_day_utc="2026-12-15",
+                funding_epoch_start_ms=d1_noon_ms,
+                last_funding_settled_ms=d1_noon_ms,
+                positions={"BTCUSDT": PositionState("BTCUSDT", "BTCUSDT", 1.0, 100.0, 100.0, 100.0)},
+            )
+            with open(os.path.join(td, "state.json"), "w", encoding="utf-8") as f:
+                json.dump(st1.to_dict(), f)
+
+            with mock.patch.object(
+                runner_mod, "fetch_live_market_snapshot", return_value=snap_d2_custom
+            ), mock.patch.object(
+                runner_mod, "fetch_bybit_funding_by_day_between", side_effect=fake_by_day
+            ):
+                run_rebalance_cycle(
+                    state_dir=td,
+                    mode=ExecutionMode.SHADOW,
+                    profile=StrategyProfile.MAIN_A_SIGNALNET_3F,
+                    initial_nav_usd=5000.0,
+                    snapshot=None,
+                    now_utc=d2_noon,
+                )
+
+            with open(os.path.join(td, "state.json"), "r", encoding="utf-8") as f:
+                st2 = RuntimeState.from_dict(json.load(f))
+            # Both Day 1 16:00 (-$1) and Day 2 08:00 (-$1) booked before changing positions -> -$2.00 exact!
+            self.assertAlmostEqual(st2.cumulative_funding_usd, -2.0, places=5)
+            # Cursor advanced to Day 2 12:00 UTC so newly opened positions never inherit pre-12:00 funding!
+            self.assertEqual(st2.last_funding_settled_ms, d2_noon_ms)
+            self.assertEqual(st2.funding_epoch_start_ms, d2_noon_ms)
+
 
 if __name__ == "__main__":
     unittest.main()
