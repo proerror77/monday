@@ -472,8 +472,8 @@ pub fn evaluate_block(
                     continue;
                 };
 
-                eval.evaluated_route_keys.insert(route_key.clone());
-
+                let exact_band =
+                    buy_quote.within_active_tick_band && sell_quote.within_active_tick_band;
                 let spot_gross_bps = (sell_state.spot_price_quote_per_base
                     / buy_state.spot_price_quote_per_base
                     - 1.0)
@@ -483,7 +483,12 @@ pub fn evaluate_block(
                 let net_bps = after_fee_bps - dex_gas_bps;
 
                 if net_bps < params.min_net_bps {
-                    update_max(&mut eval.best_dex_dex_net_bps, net_bps);
+                    // Only treat a negative quote as confirmed closure evidence when it stayed
+                    // inside the verified active tick band (or crossed-tick verification is off).
+                    if exact_band || !params.verify_crossed_ticks {
+                        eval.evaluated_route_keys.insert(route_key);
+                        update_max(&mut eval.best_dex_dex_net_bps, net_bps);
+                    }
                     let reason = if spot_gross_bps <= 0.0 {
                         "negative_gross_spread"
                     } else {
@@ -493,11 +498,10 @@ pub fn evaluate_block(
                     continue;
                 }
 
+                eval.evaluated_route_keys.insert(route_key.clone());
                 let expected_net_profit_usd =
                     (sell_quote.amount_out_human - buy_quote.amount_in_human) * quote_usd_price
                         - dex_gas_usd;
-                let exact_band =
-                    buy_quote.within_active_tick_band && sell_quote.within_active_tick_band;
                 let verification = if exact_band {
                     QuoteVerification::ExactActiveBand
                 } else if params.verify_crossed_ticks {
@@ -561,7 +565,6 @@ pub fn evaluate_block(
             eval.cex_dex_routes += 1;
             let buy_dex_key = format!("cex_dex:{pair}:{}->binance:{}", pool.id, cex.symbol);
             if let Ok(buy_quote) = quote_buy_base(pool, state, quote_in_raw) {
-                eval.evaluated_route_keys.insert(buy_dex_key.clone());
                 let spot_gross_bps =
                     (cex.bid_price / state.spot_price_quote_per_base - 1.0) * 10_000.0;
                 let quote_out_cex = buy_quote.amount_out_human * cex.bid_price;
@@ -571,6 +574,7 @@ pub fn evaluate_block(
                     dex_after_fee_bps - params.cex_fee_bps - params.cex_slippage_bps - cex_gas_bps;
 
                 if net_bps >= params.min_net_bps {
+                    eval.evaluated_route_keys.insert(buy_dex_key.clone());
                     let expected_net_profit_usd = params.principal_usd * (net_bps / 10_000.0);
                     let verification = if buy_quote.within_active_tick_band {
                         QuoteVerification::ExactActiveBand
@@ -631,7 +635,10 @@ pub fn evaluate_block(
                         legs: vec![make_dex_leg(0, pool, "buy_base", &buy_quote), cex_leg],
                     });
                 } else {
-                    update_max(&mut eval.best_cex_dex_net_bps, net_bps);
+                    if buy_quote.within_active_tick_band || !params.verify_crossed_ticks {
+                        eval.evaluated_route_keys.insert(buy_dex_key);
+                        update_max(&mut eval.best_cex_dex_net_bps, net_bps);
+                    }
                     bump_rejection(
                         &mut eval.rejections,
                         if spot_gross_bps <= 0.0 {
@@ -656,7 +663,6 @@ pub fn evaluate_block(
                 continue;
             };
             if let Ok(sell_quote) = quote_sell_base(pool, state, base_in_raw) {
-                eval.evaluated_route_keys.insert(sell_dex_key.clone());
                 let spot_gross_bps =
                     (state.spot_price_quote_per_base / cex.ask_price - 1.0) * 10_000.0;
                 let dex_after_fee_bps =
@@ -665,6 +671,7 @@ pub fn evaluate_block(
                     dex_after_fee_bps - params.cex_fee_bps - params.cex_slippage_bps - cex_gas_bps;
 
                 if net_bps >= params.min_net_bps {
+                    eval.evaluated_route_keys.insert(sell_dex_key.clone());
                     let expected_net_profit_usd = params.principal_usd * (net_bps / 10_000.0);
                     let verification = if sell_quote.within_active_tick_band {
                         QuoteVerification::ExactActiveBand
@@ -725,7 +732,10 @@ pub fn evaluate_block(
                         legs: vec![cex_leg, make_dex_leg(1, pool, "sell_base", &sell_quote)],
                     });
                 } else {
-                    update_max(&mut eval.best_cex_dex_net_bps, net_bps);
+                    if sell_quote.within_active_tick_band || !params.verify_crossed_ticks {
+                        eval.evaluated_route_keys.insert(sell_dex_key);
+                        update_max(&mut eval.best_cex_dex_net_bps, net_bps);
+                    }
                     bump_rejection(
                         &mut eval.rejections,
                         if spot_gross_bps <= 0.0 {
@@ -1447,6 +1457,24 @@ mod tests {
                 .is_none_or(|v| v < params.min_net_bps),
             "unverified pre-filter polluted best_dex_dex_net_bps={:?}",
             eval.best_dex_dex_net_bps
+        );
+
+        // Similarly, a crossed-tick negative pre-filter quote must NOT count as ConfirmedClosed.
+        let mut thin_flat = HashMap::new();
+        thin_flat.insert(
+            p_pancake.id.clone(),
+            pool_state(&p_pancake, -60_735, 100_000_000_000_000_000_000_000u128),
+        );
+        thin_flat.insert(
+            p_uni.id.clone(),
+            pool_state(&p_uni, -60_735, 100_000_000_000_000_000_000_000u128),
+        );
+        let snap_neg = base_snapshot(401, 1_700_000_030_750, thin_flat);
+        let eval_neg = evaluate_block(&snap_neg, &subset, &HashMap::new(), &params);
+        assert!(eval_neg.candidates.is_empty());
+        assert!(
+            eval_neg.evaluated_route_keys.is_empty(),
+            "crossed-tick unverified negative quote must not claim confirmed evaluation"
         );
     }
 }
