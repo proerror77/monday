@@ -10,13 +10,14 @@ use alloy_primitives::{Address, Bytes, B256, U256};
 use alloy_sol_types::{sol, SolCall};
 use futures_util::{SinkExt, StreamExt};
 use hft_evm_chain_feed::{
-    retry_on_state_lag, BatchRpcRequest, BatchRpcResponse, BlockTag, EvmBlockHeader, EvmFeedError,
-    EvmRpcTransport, HttpEvmRpcClient, HttpEvmRpcClientConfig,
+    retry_on_state_lag, BlockTag, EvmBlockHeader, EvmFeedError, EvmRpcTransport, HttpEvmRpcClient,
+    HttpEvmRpcClientConfig,
 };
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -179,6 +180,7 @@ pub struct BscFeedClient {
     http_url: String,
     rpc: HttpEvmRpcClient,
     http: reqwest::Client,
+    next_rpc_id: AtomicU64,
 }
 
 impl BscFeedClient {
@@ -204,7 +206,104 @@ impl BscFeedClient {
             http_url,
             rpc,
             http,
+            next_rpc_id: AtomicU64::new(1),
         })
+    }
+
+    fn alloc_id(&self) -> u64 {
+        self.next_rpc_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Executes an EIP-1898 `{"blockHash": "0x..."}` pinned JSON-RPC batch of `eth_call` queries
+    /// so every call executes against the exact block hash (never silently drifting across forks).
+    async fn batch_eth_call_at_block_hash(
+        &self,
+        block_hash: B256,
+        calls: &[(Address, Bytes)],
+    ) -> Result<Vec<Bytes>, EvmFeedError> {
+        if calls.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut ids = Vec::with_capacity(calls.len());
+        let mut payload = Vec::with_capacity(calls.len());
+        for (to, data) in calls {
+            let id = self.alloc_id();
+            ids.push(id);
+            payload.push(build_eip1898_eth_call_request(id, *to, data, block_hash));
+        }
+        let resp = self
+            .http
+            .post(&self.http_url)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|err| EvmFeedError::RpcTransport(format!("batch eth_call HTTP: {err}")))?;
+        if !resp.status().is_success() {
+            return Err(EvmFeedError::RpcTransport(format!(
+                "batch eth_call HTTP status {}",
+                resp.status().as_u16()
+            )));
+        }
+        let envelopes: Vec<Value> = resp
+            .json()
+            .await
+            .map_err(|err| EvmFeedError::RpcProtocol(format!("batch eth_call JSON: {err}")))?;
+        if envelopes.len() != calls.len() {
+            return Err(EvmFeedError::RpcProtocol(format!(
+                "batch eth_call count mismatch: expected {}, got {}",
+                calls.len(),
+                envelopes.len()
+            )));
+        }
+        let expected_ids: HashSet<u64> = ids.iter().copied().collect();
+        let mut by_id: HashMap<u64, Value> = HashMap::with_capacity(envelopes.len());
+        for env in envelopes {
+            let id = env
+                .get("id")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| EvmFeedError::RpcProtocol("batch eth_call missing u64 id".into()))?;
+            if !expected_ids.contains(&id) {
+                return Err(EvmFeedError::RpcProtocol(format!(
+                    "batch eth_call unexpected id {id}"
+                )));
+            }
+            if by_id.insert(id, env).is_some() {
+                return Err(EvmFeedError::RpcProtocol(format!(
+                    "batch eth_call duplicate id {id}"
+                )));
+            }
+        }
+        let mut out = Vec::with_capacity(calls.len());
+        for id in ids {
+            let env = by_id.remove(&id).ok_or_else(|| {
+                EvmFeedError::RpcProtocol(format!("batch eth_call missing id {id}"))
+            })?;
+            if let Some(err_obj) = env.get("error").filter(|v| !v.is_null()) {
+                let code = err_obj
+                    .get("code")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(-32000);
+                let message = err_obj
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown RPC error")
+                    .to_string();
+                return Err(EvmFeedError::RpcRemote { code, message });
+            }
+            let hex_str = env
+                .get("result")
+                .and_then(Value::as_str)
+                .ok_or_else(|| EvmFeedError::RpcProtocol("eth_call missing hex result".into()))?;
+            let stripped = hex_str
+                .strip_prefix("0x")
+                .or_else(|| hex_str.strip_prefix("0X"))
+                .unwrap_or(hex_str);
+            let raw = hex::decode(stripped).map_err(|err| {
+                EvmFeedError::RpcProtocol(format!("eth_call invalid hex result: {err}"))
+            })?;
+            out.push(Bytes::from(raw));
+        }
+        Ok(out)
     }
 
     pub async fn verify_chain_id(&self, expected: u64) -> Result<u64, FeedError> {
@@ -266,8 +365,9 @@ impl BscFeedClient {
             .map_err(|err| FeedError::Http(format!("eth_gasPrice hex parse {hex_str}: {err}")))
     }
 
-    /// Fetches `slot0()` and `liquidity()` for every pool at exact `BlockTag::Number(header.number)`
-    /// in ONE atomic JSON-RPC batch call (retrying short RPC state lag).
+    /// Fetches `slot0()` and `liquidity()` for every pool pinned to exact `header.hash`
+    /// (EIP-1898 `{"blockHash": "0x..."}`) in ONE atomic JSON-RPC batch call so HTTP state
+    /// can never silently diverge from the WebSocket header across a reorg or load-balanced fork.
     pub async fn fetch_block_snapshot(
         &self,
         header: &EvmBlockHeader,
@@ -278,28 +378,21 @@ impl BscFeedClient {
         let started = Instant::now();
         let slot0_data = encode_slot0_call();
         let liq_data = encode_liquidity_call();
-        let tag = BlockTag::Number(header.number);
 
-        let mut queries = Vec::with_capacity(pools.len() * 2);
+        let mut calls = Vec::with_capacity(pools.len() * 2);
         for pool in pools {
-            queries.push(BatchRpcRequest::EthCall {
-                to: pool.address,
-                data: slot0_data.clone(),
-                block: tag,
-            });
-            queries.push(BatchRpcRequest::EthCall {
-                to: pool.address,
-                data: liq_data.clone(),
-                block: tag,
-            });
+            calls.push((pool.address, slot0_data.clone()));
+            calls.push((pool.address, liq_data.clone()));
         }
 
-        let responses =
-            retry_on_state_lag(&[150, 350, 700], || self.rpc.batch_state_queries(&queries)).await?;
+        let responses = retry_on_state_lag(&[150, 350, 700], || {
+            self.batch_eth_call_at_block_hash(header.hash, &calls)
+        })
+        .await?;
 
-        if responses.len() != queries.len() {
+        if responses.len() != calls.len() {
             return Err(FeedError::BatchLengthMismatch {
-                expected: queries.len(),
+                expected: calls.len(),
                 actual: responses.len(),
             });
         }
@@ -308,18 +401,8 @@ impl BscFeedClient {
         let mut best_bnb_usd: Option<(u128, f64)> = None;
 
         for (idx, pool) in pools.iter().enumerate() {
-            let slot0_bytes = match &responses[idx * 2] {
-                BatchRpcResponse::Bytes(b) => b,
-                BatchRpcResponse::Storage(_) => {
-                    return Err(FeedError::Abi("expected Bytes for slot0".to_string()));
-                }
-            };
-            let liq_bytes = match &responses[idx * 2 + 1] {
-                BatchRpcResponse::Bytes(b) => b,
-                BatchRpcResponse::Storage(_) => {
-                    return Err(FeedError::Abi("expected Bytes for liquidity".to_string()));
-                }
-            };
+            let slot0_bytes = &responses[idx * 2];
+            let liq_bytes = &responses[idx * 2 + 1];
             let (sqrt_price_x96, tick) = match decode_slot0_return(slot0_bytes) {
                 Ok(v) => v,
                 Err(err) => {
@@ -371,7 +454,9 @@ impl BscFeedClient {
         })
     }
 
-    /// Executes an on-chain read-only `QuoterV2.quoteExactInputSingle` call at exact `block_number`.
+    /// Executes an on-chain read-only `QuoterV2.quoteExactInputSingle` call pinned to exact
+    /// `block_hash` (EIP-1898 `{"blockHash": "0x..."}`) so Stage 2 verification is cryptographically
+    /// bound to the same block state as the initial pool snapshot.
     pub async fn verify_quoter_v2_single(
         &self,
         dex: DexKind,
@@ -379,15 +464,43 @@ impl BscFeedClient {
         token_out: Address,
         amount_in: U256,
         fee_pips: u32,
-        block_number: u64,
+        block_hash: B256,
     ) -> Result<QuoterV2Result, FeedError> {
         let calldata = encode_quoter_v2_single_call(token_in, token_out, amount_in, fee_pips);
-        let to = dex.quoter_v2_address();
-        let tag = BlockTag::Number(block_number);
-        let raw = retry_on_state_lag(&[100, 250], || self.rpc.eth_call(to, calldata.clone(), tag))
-            .await?;
-        decode_quoter_v2_return(&raw)
+        let calls = [(dex.quoter_v2_address(), calldata)];
+        let results = retry_on_state_lag(&[100, 250], || {
+            self.batch_eth_call_at_block_hash(block_hash, &calls)
+        })
+        .await?;
+        let raw = results.first().ok_or(FeedError::BatchLengthMismatch {
+            expected: 1,
+            actual: 0,
+        })?;
+        decode_quoter_v2_return(raw)
     }
+}
+
+/// Builds a JSON-RPC 2.0 `eth_call` request pinned to an exact EIP-1898 `blockHash`.
+pub fn build_eip1898_eth_call_request(
+    id: u64,
+    to: Address,
+    data: &Bytes,
+    block_hash: B256,
+) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "eth_call",
+        "params": [
+            {
+                "to": format!("{to:#x}"),
+                "data": format!("0x{}", hex::encode(data)),
+            },
+            {
+                "blockHash": format!("{block_hash:#x}"),
+            }
+        ],
+    })
 }
 
 /// Parses either a combined Binance stream frame (`{"stream":...,"data":{...}}`)
@@ -575,5 +688,16 @@ mod tests {
         assert!((q.bid_price - 434.25).abs() < 1e-9);
         assert!((q.ask_price - 434.26).abs() < 1e-9);
         assert_eq!(q.received_at_ms, 1_700_000_000_000);
+    }
+
+    #[test]
+    fn eip1898_eth_call_request_pins_exact_block_hash() {
+        let hash = B256::repeat_byte(0x42);
+        let data = encode_slot0_call();
+        let req = build_eip1898_eth_call_request(7, BSC_USDT, &data, hash);
+        assert_eq!(req["method"], "eth_call");
+        assert_eq!(req["id"], 7);
+        assert_eq!(req["params"][0]["data"], "0x3850c7bd");
+        assert_eq!(req["params"][1]["blockHash"], format!("{hash:#x}"));
     }
 }

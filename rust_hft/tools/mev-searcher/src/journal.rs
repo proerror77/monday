@@ -6,8 +6,8 @@
 use crate::bsc_feed::BlockSnapshot;
 use crate::config::SearchParams;
 use crate::search::{
-    ActiveOpportunityDecay, BlockEvaluation, OpportunityFamily, QuoteVerification, SearchCandidate,
-    SettledDecayRecord,
+    ActiveOpportunityDecay, BlockEvaluation, DecayCloseReason, OpportunityFamily,
+    QuoteVerification, SearchCandidate, SettledDecayRecord,
 };
 use crate::{RESEARCH_ONLY_SHADOW, SCHEMA_VERSION};
 use serde::{Deserialize, Serialize};
@@ -33,6 +33,7 @@ pub enum JournalError {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DecaySummary {
     pub settled_count: u64,
+    pub interrupted_count: u64,
     pub single_block_count: u64,
     pub multi_block_count: u64,
     pub mean_survived_blocks: f64,
@@ -123,11 +124,14 @@ pub struct SearchJournal {
     recent_candidates: VecDeque<SearchCandidate>,
     recent_settled_decay: VecDeque<SettledDecayRecord>,
     settled_count: u64,
+    interrupted_count: u64,
     single_block_count: u64,
     multi_block_count: u64,
     total_survived_blocks: u64,
     total_survived_ms: u64,
     max_survived_blocks: u64,
+    max_jsonl_bytes: u64,
+    segment_index: u64,
 }
 
 impl SearchJournal {
@@ -168,12 +172,20 @@ impl SearchJournal {
             recent_candidates: VecDeque::with_capacity(MAX_RECENT_ITEMS),
             recent_settled_decay: VecDeque::with_capacity(MAX_RECENT_ITEMS),
             settled_count: 0,
+            interrupted_count: 0,
             single_block_count: 0,
             multi_block_count: 0,
             total_survived_blocks: 0,
             total_survived_ms: 0,
             max_survived_blocks: 0,
+            max_jsonl_bytes: MAX_JSONL_BYTES,
+            segment_index: 0,
         })
+    }
+
+    pub fn with_max_jsonl_bytes(mut self, max_bytes: u64) -> Self {
+        self.max_jsonl_bytes = max_bytes.max(1);
+        self
     }
 
     pub fn record_rpc_error(&mut self) {
@@ -244,18 +256,25 @@ impl SearchJournal {
         }
 
         for rec in settled_decay {
-            self.settled_count = self.settled_count.saturating_add(1);
-            if rec.survived_blocks <= 1 {
-                self.single_block_count = self.single_block_count.saturating_add(1);
-            } else {
-                self.multi_block_count = self.multi_block_count.saturating_add(1);
-            }
-            self.total_survived_blocks = self
-                .total_survived_blocks
-                .saturating_add(rec.survived_blocks);
-            self.total_survived_ms = self.total_survived_ms.saturating_add(rec.survived_ms);
-            if rec.survived_blocks > self.max_survived_blocks {
-                self.max_survived_blocks = rec.survived_blocks;
+            match rec.close_reason {
+                DecayCloseReason::ConfirmedClosed => {
+                    self.settled_count = self.settled_count.saturating_add(1);
+                    if rec.survived_blocks <= 1 {
+                        self.single_block_count = self.single_block_count.saturating_add(1);
+                    } else {
+                        self.multi_block_count = self.multi_block_count.saturating_add(1);
+                    }
+                    self.total_survived_blocks = self
+                        .total_survived_blocks
+                        .saturating_add(rec.survived_blocks);
+                    self.total_survived_ms = self.total_survived_ms.saturating_add(rec.survived_ms);
+                    if rec.survived_blocks > self.max_survived_blocks {
+                        self.max_survived_blocks = rec.survived_blocks;
+                    }
+                }
+                DecayCloseReason::ObservationInterrupted => {
+                    self.interrupted_count = self.interrupted_count.saturating_add(1);
+                }
             }
             push_bounded(
                 &mut self.recent_settled_decay,
@@ -270,6 +289,7 @@ impl SearchJournal {
 
         let decay_summary = DecaySummary {
             settled_count: self.settled_count,
+            interrupted_count: self.interrupted_count,
             single_block_count: self.single_block_count,
             multi_block_count: self.multi_block_count,
             mean_survived_blocks: if self.settled_count > 0 {
@@ -336,14 +356,26 @@ impl SearchJournal {
     }
 
     fn append_jsonl(
-        &self,
+        &mut self,
         candidates: &[SearchCandidate],
         settled_decay: &[SettledDecayRecord],
     ) -> Result<(), JournalError> {
         if let Ok(meta) = fs::metadata(&self.jsonl_path) {
-            if meta.len() >= MAX_JSONL_BYTES {
-                let prev = self.out_dir.join("candidates.prev.jsonl");
-                let _ = fs::rename(&self.jsonl_path, prev);
+            if meta.len() >= self.max_jsonl_bytes {
+                // Rotate to a unique immutable segment filename so prior candidate evidence is never overwritten.
+                let mut archived = self.out_dir.join(format!(
+                    "candidates.{}.seg{:06}.jsonl",
+                    self.session_id, self.segment_index
+                ));
+                while archived.exists() {
+                    self.segment_index = self.segment_index.saturating_add(1);
+                    archived = self.out_dir.join(format!(
+                        "candidates.{}.seg{:06}.jsonl",
+                        self.session_id, self.segment_index
+                    ));
+                }
+                self.segment_index = self.segment_index.saturating_add(1);
+                fs::rename(&self.jsonl_path, archived)?;
             }
         }
         let mut file = OpenOptions::new()
@@ -477,23 +509,44 @@ mod tests {
             rejections: BTreeMap::from([("negative_gross_spread".to_string(), 29)]),
             best_dex_dex_net_bps: Some(6.1),
             best_cex_dex_net_bps: Some(-3.2),
+            evaluated_route_keys: std::collections::HashSet::new(),
         };
-        let settled = vec![SettledDecayRecord {
-            route_key: "dex_dex:WBNB/USDT:x->y".to_string(),
-            family: OpportunityFamily::DexDex,
-            pair: "WBNB/USDT".to_string(),
-            buy_venue: "x".to_string(),
-            sell_venue: "y".to_string(),
-            first_seen_block: 139_789_998,
-            last_seen_block: 139_789_999,
-            disappeared_block: 139_790_000,
-            survived_blocks: 2,
-            survived_ms: 1_500,
-            peak_net_bps: 5.5,
-            final_net_bps: 4.1,
-            peak_profit_usd: 1.1,
-            verification: QuoteVerification::QuoterV2Verified,
-        }];
+        let settled = vec![
+            SettledDecayRecord {
+                route_key: "dex_dex:WBNB/USDT:x->y".to_string(),
+                family: OpportunityFamily::DexDex,
+                pair: "WBNB/USDT".to_string(),
+                buy_venue: "x".to_string(),
+                sell_venue: "y".to_string(),
+                first_seen_block: 139_789_998,
+                last_seen_block: 139_789_999,
+                disappeared_block: 139_790_000,
+                survived_blocks: 2,
+                survived_ms: 1_500,
+                peak_net_bps: 5.5,
+                final_net_bps: 4.1,
+                peak_profit_usd: 1.1,
+                verification: QuoteVerification::QuoterV2Verified,
+                close_reason: DecayCloseReason::ConfirmedClosed,
+            },
+            SettledDecayRecord {
+                route_key: "cex_dex:WBNB/USDT:x->binance:BNBUSDT".to_string(),
+                family: OpportunityFamily::CexDex,
+                pair: "WBNB/USDT".to_string(),
+                buy_venue: "x".to_string(),
+                sell_venue: "binance:BNBUSDT".to_string(),
+                first_seen_block: 139_789_999,
+                last_seen_block: 139_789_999,
+                disappeared_block: 139_790_000,
+                survived_blocks: 1,
+                survived_ms: 750,
+                peak_net_bps: 3.5,
+                final_net_bps: 3.5,
+                peak_profit_usd: 0.7,
+                verification: QuoteVerification::ExactActiveBand,
+                close_reason: DecayCloseReason::ObservationInterrupted,
+            },
+        ];
 
         let rollup = journal
             .record_block(&snap, &eval, &settled, vec![], 5, 42)
@@ -504,6 +557,8 @@ mod tests {
         assert!(rollup.evidence_digest.starts_with("sha256:"));
         assert_eq!(rollup.evidence_digest.len(), 7 + 64);
         assert_eq!(rollup.decay_summary.settled_count, 1);
+        assert_eq!(rollup.decay_summary.interrupted_count, 1);
+        assert_eq!(rollup.decay_summary.single_block_count, 0);
         assert_eq!(rollup.decay_summary.multi_block_count, 1);
 
         let status_bytes = fs::read(dir.path().join("status.json")).expect("read status.json");
@@ -512,6 +567,71 @@ mod tests {
         assert_eq!(parsed.evidence_digest, rollup.evidence_digest);
 
         let jsonl = fs::read_to_string(dir.path().join("candidates.jsonl")).expect("read jsonl");
-        assert_eq!(jsonl.lines().count(), 2);
+        assert_eq!(jsonl.lines().count(), 3);
+    }
+
+    #[test]
+    fn jsonl_rotation_creates_unique_non_overwriting_segments() {
+        let dir = tempdir().expect("tempdir");
+        let mut journal = SearchJournal::open(
+            dir.path(),
+            "bsc-mev-rot".to_string(),
+            1_700_000_000_000,
+            15,
+            SearchParams::default(),
+        )
+        .expect("open journal")
+        .with_max_jsonl_bytes(10);
+
+        let snap = BlockSnapshot {
+            block_number: 1,
+            block_hash: B256::repeat_byte(0x22),
+            block_timestamp_ms: 1_700_000_001_000,
+            fetched_at_ms: 1_700_000_001_100,
+            rpc_latency_ms: 50,
+            gas_price_wei: 50_000_000,
+            bnb_usd_price: 434.0,
+            pools: HashMap::new(),
+        };
+        let empty_eval = BlockEvaluation::default();
+        for idx in 0..3u64 {
+            let rec = SettledDecayRecord {
+                route_key: format!("route-{idx}"),
+                family: OpportunityFamily::DexDex,
+                pair: "WBNB/USDT".to_string(),
+                buy_venue: "a".to_string(),
+                sell_venue: "b".to_string(),
+                first_seen_block: idx,
+                last_seen_block: idx,
+                disappeared_block: idx + 1,
+                survived_blocks: 1,
+                survived_ms: 750,
+                peak_net_bps: 2.0,
+                final_net_bps: 2.0,
+                peak_profit_usd: 0.4,
+                verification: QuoteVerification::ExactActiveBand,
+                close_reason: DecayCloseReason::ConfirmedClosed,
+            };
+            journal
+                .record_block(&snap, &empty_eval, &[rec], vec![], 5, 10)
+                .expect("record rotation");
+        }
+        assert!(dir
+            .path()
+            .join("candidates.bsc-mev-rot.seg000000.jsonl")
+            .exists());
+        assert!(dir
+            .path()
+            .join("candidates.bsc-mev-rot.seg000001.jsonl")
+            .exists());
+        assert!(dir.path().join("candidates.jsonl").exists());
+        let seg0 = fs::read_to_string(dir.path().join("candidates.bsc-mev-rot.seg000000.jsonl"))
+            .expect("seg0");
+        let seg1 = fs::read_to_string(dir.path().join("candidates.bsc-mev-rot.seg000001.jsonl"))
+            .expect("seg1");
+        let active = fs::read_to_string(dir.path().join("candidates.jsonl")).expect("active");
+        assert!(seg0.contains("route-0"));
+        assert!(seg1.contains("route-1"));
+        assert!(active.contains("route-2"));
     }
 }

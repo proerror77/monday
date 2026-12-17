@@ -106,6 +106,20 @@ pub struct BlockEvaluation {
     pub rejections: BTreeMap<String, u64>,
     pub best_dex_dex_net_bps: Option<f64>,
     pub best_cex_dex_net_bps: Option<f64>,
+    /// Route keys that received a complete, valid evaluation (positive or negative) on this block.
+    /// Excluded when skipped due to missing pool, stale CEX, Quoter RPC error, or verification cap.
+    #[serde(skip)]
+    pub evaluated_route_keys: HashSet<String>,
+}
+
+/// Distinguishes genuine spread closure from observation gaps (stale quote, RPC error, cap).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecayCloseReason {
+    /// Route received a valid evaluation on `disappeared_block` and fell below `min_net_bps`.
+    ConfirmedClosed,
+    /// Route could not be validly evaluated on `disappeared_block` (stale CEX, RPC/Quoter error, or cap).
+    ObservationInterrupted,
 }
 
 /// Active candidate currently surviving across consecutive blocks.
@@ -127,7 +141,7 @@ pub struct ActiveOpportunityDecay {
     pub verification: QuoteVerification,
 }
 
-/// Closed multi-block opportunity survival record emitted once a candidate disappears.
+/// Closed multi-block opportunity survival record emitted once a candidate disappears or loses observation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SettledDecayRecord {
     pub route_key: String,
@@ -144,6 +158,7 @@ pub struct SettledDecayRecord {
     pub final_net_bps: f64,
     pub peak_profit_usd: f64,
     pub verification: QuoteVerification,
+    pub close_reason: DecayCloseReason,
 }
 
 /// Tracks multi-block candidate survival and emits settled decay records when spreads close.
@@ -166,6 +181,7 @@ impl DecayTracker {
         block_number: u64,
         block_timestamp_ms: u64,
         candidates: &[SearchCandidate],
+        evaluated_route_keys: &HashSet<String>,
     ) -> Vec<SettledDecayRecord> {
         let mut seen = HashSet::with_capacity(candidates.len());
         for cand in candidates {
@@ -213,6 +229,11 @@ impl DecayTracker {
         let mut settled = Vec::with_capacity(gone_keys.len());
         for key in gone_keys {
             if let Some(entry) = self.active.remove(&key) {
+                let close_reason = if evaluated_route_keys.contains(&key) {
+                    DecayCloseReason::ConfirmedClosed
+                } else {
+                    DecayCloseReason::ObservationInterrupted
+                };
                 let survived_blocks = entry
                     .last_seen_block
                     .saturating_sub(entry.first_seen_block)
@@ -233,6 +254,7 @@ impl DecayTracker {
                     final_net_bps: entry.latest_net_bps,
                     peak_profit_usd: entry.peak_profit_usd,
                     verification: entry.verification,
+                    close_reason,
                 });
             }
         }
@@ -395,6 +417,7 @@ pub fn evaluate_block(
                 }
                 eval.evaluated_routes += 1;
                 eval.dex_dex_routes += 1;
+                let route_key = format!("dex_dex:{pair}:{}->{}", buy_pool.id, sell_pool.id);
 
                 let Ok(buy_quote) = quote_buy_base(buy_pool, buy_state, quote_in_raw) else {
                     bump_rejection(&mut eval.rejections, "quote_math_error");
@@ -406,6 +429,8 @@ pub fn evaluate_block(
                     bump_rejection(&mut eval.rejections, "quote_math_error");
                     continue;
                 };
+
+                eval.evaluated_route_keys.insert(route_key.clone());
 
                 let spot_gross_bps = (sell_state.spot_price_quote_per_base
                     / buy_state.spot_price_quote_per_base
@@ -440,7 +465,7 @@ pub fn evaluate_block(
                 };
 
                 eval.candidates.push(SearchCandidate {
-                    route_key: format!("dex_dex:{pair}:{}->{}", buy_pool.id, sell_pool.id),
+                    route_key,
                     block_number: snapshot.block_number,
                     block_hash: block_hash_hex.clone(),
                     block_timestamp_ms: snapshot.block_timestamp_ms,
@@ -489,7 +514,9 @@ pub fn evaluate_block(
             // Direction A: Buy base on DEX, sell base at Binance bid.
             eval.evaluated_routes += 1;
             eval.cex_dex_routes += 1;
+            let buy_dex_key = format!("cex_dex:{pair}:{}->binance:{}", pool.id, cex.symbol);
             if let Ok(buy_quote) = quote_buy_base(pool, state, quote_in_raw) {
+                eval.evaluated_route_keys.insert(buy_dex_key.clone());
                 let spot_gross_bps =
                     (cex.bid_price / state.spot_price_quote_per_base - 1.0) * 10_000.0;
                 let quote_out_cex = buy_quote.amount_out_human * cex.bid_price;
@@ -528,7 +555,7 @@ pub fn evaluate_block(
                         ticks_crossed: 0,
                     };
                     eval.candidates.push(SearchCandidate {
-                        route_key: format!("cex_dex:{pair}:{}->binance:{}", pool.id, cex.symbol),
+                        route_key: buy_dex_key,
                         block_number: snapshot.block_number,
                         block_hash: block_hash_hex.clone(),
                         block_timestamp_ms: snapshot.block_timestamp_ms,
@@ -573,6 +600,7 @@ pub fn evaluate_block(
             // Direction B: Buy base at Binance ask, sell base on DEX.
             eval.evaluated_routes += 1;
             eval.cex_dex_routes += 1;
+            let sell_dex_key = format!("cex_dex:{pair}:binance:{}->{}", cex.symbol, pool.id);
             let base_bought_human = quote_principal_human / cex.ask_price;
             let Some(base_in_raw) = f64_to_raw_amount(base_bought_human, base_decimals(pool))
             else {
@@ -580,6 +608,7 @@ pub fn evaluate_block(
                 continue;
             };
             if let Ok(sell_quote) = quote_sell_base(pool, state, base_in_raw) {
+                eval.evaluated_route_keys.insert(sell_dex_key.clone());
                 let spot_gross_bps =
                     (state.spot_price_quote_per_base / cex.ask_price - 1.0) * 10_000.0;
                 let dex_after_fee_bps =
@@ -617,7 +646,7 @@ pub fn evaluate_block(
                         ticks_crossed: 0,
                     };
                     eval.candidates.push(SearchCandidate {
-                        route_key: format!("cex_dex:{pair}:binance:{}->{}", cex.symbol, pool.id),
+                        route_key: sell_dex_key,
                         block_number: snapshot.block_number,
                         block_hash: block_hash_hex.clone(),
                         block_timestamp_ms: snapshot.block_timestamp_ms,
@@ -669,12 +698,90 @@ pub fn evaluate_block(
     eval
 }
 
+/// Reconciles a `CexDex` candidate's DEX and CEX legs, `cex_top_qty_covers`, and net metrics
+/// against an on-chain `QuoterV2` output. Returns `true` when the verified route still satisfies
+/// `params.min_net_bps` and `false` when it must be rejected.
+pub fn reconcile_verified_cex_dex_candidate(
+    cand: &mut SearchCandidate,
+    pool: &PoolConfig,
+    verified: &crate::bsc_feed::QuoterV2Result,
+    snapshot: &BlockSnapshot,
+    cex_books: &HashMap<String, CexTopOfBook>,
+    params: &SearchParams,
+) -> bool {
+    let dex_idx = if cand.direction == "buy_dex_sell_cex" {
+        0usize
+    } else {
+        1usize
+    };
+    let cex_idx = 1 - dex_idx;
+    let gas_units = verified.gas_estimate.max(params.gas_units_cex_dex);
+    let (gas_usd, gas_bps) = gas_cost_usd_and_bps(
+        gas_units,
+        snapshot.gas_price_wei,
+        snapshot.bnb_usd_price,
+        params.principal_usd,
+    );
+    let dex_in_human = cand.legs[dex_idx].amount_in_human;
+    let cex_price = cand.legs[cex_idx].effective_price_quote_per_base;
+
+    if cand.direction == "buy_dex_sell_cex" {
+        let base_out = raw_amount_to_f64(verified.amount_out_raw, base_decimals(pool));
+        if base_out <= 0.0 || !base_out.is_finite() {
+            return false;
+        }
+        let quote_out_cex = base_out * cex_price;
+        let after_dex = (quote_out_cex / dex_in_human - 1.0) * 10_000.0;
+        let net_bps = after_dex - params.cex_fee_bps - params.cex_slippage_bps - gas_bps;
+        if net_bps < params.min_net_bps {
+            return false;
+        }
+        cand.legs[dex_idx].amount_out_human = base_out;
+        cand.legs[dex_idx].effective_price_quote_per_base = dex_in_human / base_out;
+        cand.legs[dex_idx].ticks_crossed = verified.initialized_ticks_crossed as i32;
+        cand.legs[cex_idx].amount_in_human = base_out;
+        cand.legs[cex_idx].amount_out_human = quote_out_cex;
+        if let Some(cex_sym) = cand.legs[cex_idx].pool_id.as_deref() {
+            cand.cex_top_qty_covers = cex_books.get(cex_sym).map(|book| book.bid_qty >= base_out);
+        }
+        cand.gas_units = gas_units;
+        cand.gas_cost_usd = gas_usd;
+        cand.gas_cost_bps = gas_bps;
+        cand.net_bps = net_bps;
+        cand.expected_net_profit_usd = params.principal_usd * (net_bps / 10_000.0);
+        cand.verification = QuoteVerification::QuoterV2Verified;
+        true
+    } else {
+        let quote_out = raw_amount_to_f64(verified.amount_out_raw, quote_decimals(pool));
+        if quote_out <= 0.0 || !quote_out.is_finite() {
+            return false;
+        }
+        let quote_in_cex = cand.legs[cex_idx].amount_in_human;
+        let after_dex = (quote_out / quote_in_cex - 1.0) * 10_000.0;
+        let net_bps = after_dex - params.cex_fee_bps - params.cex_slippage_bps - gas_bps;
+        if net_bps < params.min_net_bps {
+            return false;
+        }
+        cand.legs[dex_idx].amount_out_human = quote_out;
+        cand.legs[dex_idx].effective_price_quote_per_base = quote_out / dex_in_human;
+        cand.legs[dex_idx].ticks_crossed = verified.initialized_ticks_crossed as i32;
+        cand.gas_units = gas_units;
+        cand.gas_cost_usd = gas_usd;
+        cand.gas_cost_bps = gas_bps;
+        cand.net_bps = net_bps;
+        cand.expected_net_profit_usd = params.principal_usd * (net_bps / 10_000.0);
+        cand.verification = QuoteVerification::QuoterV2Verified;
+        true
+    }
+}
+
 /// Stage 2 fail-closed verification: any positive candidate that crossed out of the single active
-/// tick band is re-quoted on-chain via pinned-block `QuoterV2.quoteExactInputSingle`.
+/// tick band is re-quoted on-chain via EIP-1898 `blockHash`-pinned `QuoterV2.quoteExactInputSingle`.
 pub async fn verify_crossed_tick_candidates(
     feed: &BscFeedClient,
     snapshot: &BlockSnapshot,
     pools_by_id: &HashMap<String, PoolConfig>,
+    cex_books: &HashMap<String, CexTopOfBook>,
     params: &SearchParams,
     mut eval: BlockEvaluation,
 ) -> BlockEvaluation {
@@ -691,6 +798,7 @@ pub async fn verify_crossed_tick_candidates(
             continue;
         }
         if quoter_checks_used >= params.max_quoter_checks_per_block {
+            eval.evaluated_route_keys.remove(&cand.route_key);
             bump_rejection(&mut eval.rejections, "quoter_v2_capped");
             continue;
         }
@@ -699,20 +807,24 @@ pub async fn verify_crossed_tick_candidates(
         match cand.family {
             OpportunityFamily::DexDex => {
                 if cand.legs.len() != 2 {
+                    eval.evaluated_route_keys.remove(&cand.route_key);
                     bump_rejection(&mut eval.rejections, "quoter_v2_error");
                     continue;
                 }
                 let Some(leg0_pool_id) = cand.legs[0].pool_id.as_ref() else {
+                    eval.evaluated_route_keys.remove(&cand.route_key);
                     bump_rejection(&mut eval.rejections, "quoter_v2_error");
                     continue;
                 };
                 let Some(leg1_pool_id) = cand.legs[1].pool_id.as_ref() else {
+                    eval.evaluated_route_keys.remove(&cand.route_key);
                     bump_rejection(&mut eval.rejections, "quoter_v2_error");
                     continue;
                 };
                 let (Some(buy_pool), Some(sell_pool)) =
                     (pools_by_id.get(leg0_pool_id), pools_by_id.get(leg1_pool_id))
                 else {
+                    eval.evaluated_route_keys.remove(&cand.route_key);
                     bump_rejection(&mut eval.rejections, "quoter_v2_error");
                     continue;
                 };
@@ -721,6 +833,7 @@ pub async fn verify_crossed_tick_candidates(
                     .as_deref()
                     .and_then(|s| s.parse::<U256>().ok())
                 else {
+                    eval.evaluated_route_keys.remove(&cand.route_key);
                     bump_rejection(&mut eval.rejections, "quoter_v2_error");
                     continue;
                 };
@@ -730,6 +843,7 @@ pub async fn verify_crossed_tick_candidates(
                     cand.legs[1].token_in_address,
                     cand.legs[1].token_out_address,
                 ) else {
+                    eval.evaluated_route_keys.remove(&cand.route_key);
                     bump_rejection(&mut eval.rejections, "quoter_v2_error");
                     continue;
                 };
@@ -741,12 +855,13 @@ pub async fn verify_crossed_tick_candidates(
                         t0_out,
                         in_raw,
                         buy_pool.fee_pips,
-                        snapshot.block_number,
+                        snapshot.block_hash,
                     )
                     .await
                 {
                     Ok(v) if !v.amount_out_raw.is_zero() => v,
                     Ok(_) | Err(_) => {
+                        eval.evaluated_route_keys.remove(&cand.route_key);
                         bump_rejection(&mut eval.rejections, "quoter_v2_error");
                         continue;
                     }
@@ -758,12 +873,13 @@ pub async fn verify_crossed_tick_candidates(
                         t1_out,
                         q1.amount_out_raw,
                         sell_pool.fee_pips,
-                        snapshot.block_number,
+                        snapshot.block_hash,
                     )
                     .await
                 {
                     Ok(v) if !v.amount_out_raw.is_zero() => v,
                     Ok(_) | Err(_) => {
+                        eval.evaluated_route_keys.remove(&cand.route_key);
                         bump_rejection(&mut eval.rejections, "quoter_v2_error");
                         continue;
                     }
@@ -823,12 +939,13 @@ pub async fn verify_crossed_tick_candidates(
                 } else {
                     1usize
                 };
-                let cex_idx = 1 - dex_idx;
                 let Some(pool_id) = cand.legs.get(dex_idx).and_then(|l| l.pool_id.as_ref()) else {
+                    eval.evaluated_route_keys.remove(&cand.route_key);
                     bump_rejection(&mut eval.rejections, "quoter_v2_error");
                     continue;
                 };
                 let Some(pool) = pools_by_id.get(pool_id) else {
+                    eval.evaluated_route_keys.remove(&cand.route_key);
                     bump_rejection(&mut eval.rejections, "quoter_v2_error");
                     continue;
                 };
@@ -841,6 +958,7 @@ pub async fn verify_crossed_tick_candidates(
                         .as_deref()
                         .and_then(|s| s.parse::<U256>().ok()),
                 ) else {
+                    eval.evaluated_route_keys.remove(&cand.route_key);
                     bump_rejection(&mut eval.rejections, "quoter_v2_error");
                     continue;
                 };
@@ -852,60 +970,30 @@ pub async fn verify_crossed_tick_candidates(
                         t_out,
                         in_raw,
                         pool.fee_pips,
-                        snapshot.block_number,
+                        snapshot.block_hash,
                     )
                     .await
                 {
                     Ok(v) if !v.amount_out_raw.is_zero() => v,
                     Ok(_) | Err(_) => {
+                        eval.evaluated_route_keys.remove(&cand.route_key);
                         bump_rejection(&mut eval.rejections, "quoter_v2_error");
                         continue;
                     }
                 };
 
-                let gas_units = q.gas_estimate.max(params.gas_units_cex_dex);
-                let (gas_usd, gas_bps) = gas_cost_usd_and_bps(
-                    gas_units,
-                    snapshot.gas_price_wei,
-                    snapshot.bnb_usd_price,
-                    params.principal_usd,
-                );
-                let cex_price = cand.legs[cex_idx].effective_price_quote_per_base;
-                let (net_bps, out_human, eff_price) = if cand.direction == "buy_dex_sell_cex" {
-                    let base_out = raw_amount_to_f64(q.amount_out_raw, base_decimals(pool));
-                    let quote_out_cex = base_out * cex_price;
-                    let after_dex = (quote_out_cex / dex_leg.amount_in_human - 1.0) * 10_000.0;
-                    let net = after_dex - params.cex_fee_bps - params.cex_slippage_bps - gas_bps;
-                    (net, base_out, dex_leg.amount_in_human / base_out)
-                } else {
-                    let quote_out = raw_amount_to_f64(q.amount_out_raw, quote_decimals(pool));
-                    let quote_in_cex = cand.legs[cex_idx].amount_in_human;
-                    let after_dex = (quote_out / quote_in_cex - 1.0) * 10_000.0;
-                    let net = after_dex - params.cex_fee_bps - params.cex_slippage_bps - gas_bps;
-                    (net, quote_out, quote_out / dex_leg.amount_in_human)
-                };
-
-                if net_bps < params.min_net_bps {
+                if !reconcile_verified_cex_dex_candidate(
+                    &mut cand, pool, &q, snapshot, cex_books, params,
+                ) {
                     debug!(
                         route = %cand.route_key,
                         block = snapshot.block_number,
                         pre_bps = cand.net_bps,
-                        verified_bps = net_bps,
                         "QuoterV2 rejected crossed-tick cex_dex candidate"
                     );
                     bump_rejection(&mut eval.rejections, "quoter_v2_rejected");
                     continue;
                 }
-
-                cand.legs[dex_idx].amount_out_human = out_human;
-                cand.legs[dex_idx].effective_price_quote_per_base = eff_price;
-                cand.legs[dex_idx].ticks_crossed = q.initialized_ticks_crossed as i32;
-                cand.gas_units = gas_units;
-                cand.gas_cost_usd = gas_usd;
-                cand.gas_cost_bps = gas_bps;
-                cand.net_bps = net_bps;
-                cand.expected_net_profit_usd = params.principal_usd * (net_bps / 10_000.0);
-                cand.verification = QuoteVerification::QuoterV2Verified;
                 verified.push(cand);
             }
         }
@@ -999,14 +1087,24 @@ mod tests {
 
         let mut tracker = DecayTracker::new();
         assert!(tracker
-            .update(100, snap1.block_timestamp_ms, &eval1.candidates)
+            .update(
+                100,
+                snap1.block_timestamp_ms,
+                &eval1.candidates,
+                &eval1.evaluated_route_keys,
+            )
             .is_empty());
 
         // Still alive on block 101 (+750ms).
         let snap2 = base_snapshot(101, 1_700_000_000_750, states_b1);
         let eval2 = evaluate_block(&snap2, &subset, &HashMap::new(), &params);
         assert!(tracker
-            .update(101, snap2.block_timestamp_ms, &eval2.candidates)
+            .update(
+                101,
+                snap2.block_timestamp_ms,
+                &eval2.candidates,
+                &eval2.evaluated_route_keys,
+            )
             .is_empty());
 
         // Equalized on block 102 (+1500ms) -> arbed away!
@@ -1023,17 +1121,23 @@ mod tests {
         let eval3 = evaluate_block(&snap3, &subset, &HashMap::new(), &params);
         assert!(eval3.candidates.is_empty());
 
-        let settled = tracker.update(102, snap3.block_timestamp_ms, &eval3.candidates);
+        let settled = tracker.update(
+            102,
+            snap3.block_timestamp_ms,
+            &eval3.candidates,
+            &eval3.evaluated_route_keys,
+        );
         assert_eq!(settled.len(), 1);
         assert_eq!(settled[0].first_seen_block, 100);
         assert_eq!(settled[0].last_seen_block, 101);
         assert_eq!(settled[0].disappeared_block, 102);
         assert_eq!(settled[0].survived_blocks, 2);
         assert_eq!(settled[0].survived_ms, 1_500);
+        assert_eq!(settled[0].close_reason, DecayCloseReason::ConfirmedClosed);
     }
 
     #[test]
-    fn detects_cex_dex_spread_and_rejects_stale_binance_quote() {
+    fn detects_cex_dex_spread_and_marks_stale_interruption_distinct_from_closure() {
         let all_pools = bsc_default_pools();
         let pool = all_pools[0].clone(); // WBNB/USDT 100 ppm
         let state = pool_state(&pool, -60_735, 5_000_000_000_000_000_000_000_000u128);
@@ -1041,7 +1145,7 @@ mod tests {
 
         let mut states = HashMap::new();
         states.insert(pool.id.clone(), state);
-        let snap = base_snapshot(200, 1_700_000_010_000, states);
+        let snap = base_snapshot(200, 1_700_000_010_000, states.clone());
 
         // Fresh Binance quote 20 bps above DEX spot -> profitable after 1 bps DEX + 8.5 bps CEX fees.
         let mut fresh_cex = HashMap::new();
@@ -1067,11 +1171,92 @@ mod tests {
         assert_eq!(eval_fresh.candidates[0].direction, "buy_dex_sell_cex");
         assert!(eval_fresh.candidates[0].net_bps > 9.0);
 
-        // Stale Binance quote (> 5000ms) must fail closed.
+        let mut tracker = DecayTracker::new();
+        assert!(tracker
+            .update(
+                200,
+                snap.block_timestamp_ms,
+                &eval_fresh.candidates,
+                &eval_fresh.evaluated_route_keys,
+            )
+            .is_empty());
+
+        // Stale Binance quote (> 5000ms) must fail closed AND record ObservationInterrupted (not ConfirmedClosed).
+        let snap_next = base_snapshot(201, 1_700_000_010_750, states);
         let mut stale_cex = fresh_cex;
-        stale_cex.get_mut("BNBUSDT").expect("bnb").received_at_ms = snap.fetched_at_ms - 12_000;
-        let eval_stale = evaluate_block(&snap, &[pool], &stale_cex, &params);
+        stale_cex.get_mut("BNBUSDT").expect("bnb").received_at_ms =
+            snap_next.fetched_at_ms - 12_000;
+        let eval_stale = evaluate_block(&snap_next, &[pool], &stale_cex, &params);
         assert!(eval_stale.candidates.is_empty());
         assert_eq!(eval_stale.rejections.get("stale_cex_quote"), Some(&1));
+
+        let closed = tracker.update(
+            201,
+            snap_next.block_timestamp_ms,
+            &eval_stale.candidates,
+            &eval_stale.evaluated_route_keys,
+        );
+        assert_eq!(closed.len(), 1);
+        assert_eq!(
+            closed[0].close_reason,
+            DecayCloseReason::ObservationInterrupted
+        );
+    }
+
+    #[test]
+    fn quoter_v2_reconciles_cex_sell_leg_quantity_and_top_of_book_coverage() {
+        let all_pools = bsc_default_pools();
+        let pool = all_pools[0].clone(); // WBNB/USDT 100 ppm
+        let state = pool_state(&pool, -60_735, 5_000_000_000_000_000_000_000_000u128);
+        let dex_spot = state.spot_price_quote_per_base;
+
+        let mut states = HashMap::new();
+        states.insert(pool.id.clone(), state);
+        let snap = base_snapshot(300, 1_700_000_020_000, states);
+
+        let mut cex = HashMap::new();
+        // Set bid_qty so local estimate (~1.15 BNB) is covered, whereas a larger verified amount (1.16 BNB) is not.
+        cex.insert(
+            "BNBUSDT".to_string(),
+            CexTopOfBook {
+                symbol: "BNBUSDT".to_string(),
+                bid_price: dex_spot * 1.0030,
+                bid_qty: 1.155,
+                ask_price: dex_spot * 1.0031,
+                ask_qty: 10.0,
+                received_at_ms: snap.fetched_at_ms - 50,
+            },
+        );
+        let params = SearchParams {
+            principal_usd: 500.0,
+            min_net_bps: 1.0,
+            ..SearchParams::default()
+        };
+        let mut eval = evaluate_block(&snap, std::slice::from_ref(&pool), &cex, &params);
+        assert_eq!(eval.candidates.len(), 1);
+        let cand = &mut eval.candidates[0];
+        assert_eq!(cand.cex_top_qty_covers, Some(true));
+
+        // Simulate QuoterV2 returning 1.160 WBNB (higher than bid_qty 1.155).
+        let verified_raw = f64_to_raw_amount(1.160, 18).expect("raw");
+        let qres = crate::bsc_feed::QuoterV2Result {
+            amount_out_raw: verified_raw,
+            sqrt_price_after: U256::from(1u64),
+            initialized_ticks_crossed: 2,
+            gas_estimate: 140_000,
+        };
+        let kept = reconcile_verified_cex_dex_candidate(cand, &pool, &qres, &snap, &cex, &params);
+        assert!(kept);
+        assert_eq!(cand.verification, QuoteVerification::QuoterV2Verified);
+        // Both DEX output and CEX sell input must match 1.160 WBNB exactly (quantity conservation).
+        assert!((cand.legs[0].amount_out_human - 1.160).abs() < 1e-6);
+        assert!((cand.legs[1].amount_in_human - 1.160).abs() < 1e-6);
+        assert!(
+            (cand.legs[1].amount_out_human - 1.160 * cand.legs[1].effective_price_quote_per_base)
+                .abs()
+                < 1e-4
+        );
+        // Top-of-book coverage must be recomputed to false since 1.155 < 1.160.
+        assert_eq!(cand.cex_top_qty_covers, Some(false));
     }
 }

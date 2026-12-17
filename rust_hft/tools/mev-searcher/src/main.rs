@@ -124,6 +124,7 @@ impl SearchRunner {
             &self.feed,
             &snapshot,
             &self.pools_by_id,
+            &cex_snapshot,
             &self.params,
             pre_eval,
         )
@@ -133,6 +134,7 @@ impl SearchRunner {
             snapshot.block_number,
             snapshot.block_timestamp_ms,
             &final_eval.candidates,
+            &final_eval.evaluated_route_keys,
         );
         let active_decay = self.decay_tracker.active_snapshot();
 
