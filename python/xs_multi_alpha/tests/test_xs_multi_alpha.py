@@ -706,6 +706,228 @@ class TestXsMultiAlpha(unittest.TestCase):
                 self.assertFalse(st_reset.halved_today)
                 self.assertAlmostEqual(st_reset.day_peak_equity_usd, 3950.0)
 
+    def test_balanced_slicing_preserves_min_notional_and_rejects_impossible_split(self) -> None:
+        # Codex exact example: price=1, qty_step=1, min_notional=5, max_order_usd=10, qty=11 -> [6, 5] (NOT [9, 2]!).
+        inst = InstrumentMeta("TESTUSDT", "TESTUSDT", "Trading", "1", 1.0, 5.0, "0.01")
+        intent = OrderIntent("TESTUSDT", "TESTUSDT", "Buy", 11.0, 11.0, 1.0, 0.999, 1.001, False, "daily_rebalance")
+        slices = split_intents_to_max_order_usd([intent], {"TESTUSDT": inst}, max_order_usd=10.0)
+        self.assertEqual([s.delta_qty for s in slices], [6.0, 5.0])
+        for s in slices:
+            self.assertGreaterEqual(s.notional_usd, 5.0)
+            self.assertLessEqual(s.notional_usd, 10.0)
+
+        # Impossible split: min_notional=6, max_order_usd=10, qty=11 -> 2 slices cannot both be >= $6 -> fail closed!
+        inst_hard = InstrumentMeta("TESTUSDT", "TESTUSDT", "Trading", "1", 1.0, 6.0, "0.01")
+        with self.assertRaises(RiskRejectionError):
+            split_intents_to_max_order_usd([intent], {"TESTUSDT": inst_hard}, max_order_usd=10.0)
+
+    def test_latched_pause_keeps_flattening_residual_positions_even_after_bounce(self) -> None:
+        guard = RiskGuard(ExecutionMode.SHADOW, StrategyProfile.MAIN_A_SIGNALNET_3F)
+        # Previously paused by kill-switch with residual position; price bounced so DD is only 2% and halved_today=True!
+        st = RuntimeState(
+            equity_usd=9800.0,
+            peak_equity_usd=10000.0,
+            day_peak_equity_usd=10000.0,
+            paused=True,
+            pause_reason="intraday_dd_11.00pct_exceeded_10.0pct",
+            halved_today=True,
+            positions={"BTCUSDT": PositionState("BTCUSDT", "BTCUSDT", 0.05, 50000.0, 50000.0, 50000.0)},
+        )
+        dec = guard.evaluate_intraday_risk(st, {"BTCUSDT": (49995.0, 50005.0)})
+        self.assertEqual(dec.action, "kill_switch_flatten")
+        self.assertTrue(dec.latch_pause)
+        self.assertEqual(dec.triggered_symbols, ("BTCUSDT",))
+        self.assertAlmostEqual(dec.reduce_only_intents[0].delta_qty, 0.05)
+
+    def test_shadow_same_day_skip_persists_observed_peak_for_monitor_dd(self) -> None:
+        snap = _make_synthetic_snapshot(self.now, n_syms=30)
+        with tempfile.TemporaryDirectory() as td:
+            run_rebalance_cycle(
+                state_dir=td,
+                mode=ExecutionMode.SHADOW,
+                profile=StrategyProfile.MAIN_A_SIGNALNET_3F,
+                initial_nav_usd=1000.0,
+                snapshot=snap,
+                now_utc=self.now,
+            )
+            # Replace with one simple long position (qty=1 @ mark=100, eq=1000) to test exact peak persistence.
+            with open(os.path.join(td, "state.json"), "r", encoding="utf-8") as f:
+                st = RuntimeState.from_dict(json.load(f))
+            st.equity_usd = 1000.0
+            st.peak_equity_usd = 1000.0
+            st.day_peak_equity_usd = 1000.0
+            st.positions = {"BTCUSDT": PositionState("BTCUSDT", "BTCUSDT", 1.0, 100.0, 100.0, 100.0)}
+            with open(os.path.join(td, "state.json"), "w", encoding="utf-8") as f:
+                json.dump(st.to_dict(), f)
+
+            # Same-day skipped rebalance observes BTC @ 200 -> equity=1100 -> peak=1100 MUST be persisted!
+            snap_hi = LiveMarketSnapshot(
+                fetched_at_utc=self.now + datetime.timedelta(minutes=5),
+                last_closed_day_ms=snap.last_closed_day_ms,
+                series_by_symbol=snap.series_by_symbol,
+                live_bbo={**snap.live_bbo, "BTCUSDT": (199.99, 200.01)},
+                instruments=snap.instruments,
+                recent_funding_24h=snap.recent_funding_24h,
+            )
+            r_skip = run_rebalance_cycle(
+                state_dir=td,
+                mode=ExecutionMode.SHADOW,
+                profile=StrategyProfile.MAIN_A_SIGNALNET_3F,
+                initial_nav_usd=1000.0,
+                snapshot=snap_hi,
+                now_utc=self.now + datetime.timedelta(minutes=5),
+            )
+            self.assertEqual(r_skip["event"], "rebalance_skipped_idempotent")
+            self.assertAlmostEqual(r_skip["equity_usd"], 1100.0, places=2)
+
+            # Subsequent monitor sees BTC @ 140 -> eq=1040 -> DD = (1100-1040)/1100 = 5.45% >= 5% -> emergency_halve!
+            m_dd = run_monitor_cycle(
+                state_dir=td,
+                mode=ExecutionMode.SHADOW,
+                profile=StrategyProfile.MAIN_A_SIGNALNET_3F,
+                live_bbo={"BTCUSDT": (139.99, 140.01)},
+                now_utc=self.now + datetime.timedelta(minutes=10),
+            )
+            self.assertEqual(m_dd["action"], "emergency_halve")
+
+    def test_live_small_worst_case_partial_fill_defers_increases_and_saves_new_coin_stop_ref(self) -> None:
+        prof = StrategyProfile.MAIN_A_SIGNALNET_3F
+        hmac_key = hashlib.sha256(b"monday-xs-reduce-first-fixture").hexdigest()
+        env = _valid_envelope(prof, self.now, secret=hmac_key, account_id="uid-rf", max_nav_usd=5000.0, max_order_usd=1000.0)
+        snap = _make_synthetic_snapshot(self.now, n_syms=30)
+
+        # Existing live positions already occupy ~1.0x gross on coins whose weights will rotate.
+        # Compute target weights first to pick a coin getting a NEW short so we can also test persisted daily_ref_prices!
+        sig = compute_target_weights(snap.series_by_symbol, prof, apply_deadband=False)
+        new_short_sym = min(sig.target_weights.items(), key=lambda kv: kv[1])[0]
+        new_short_mid = 0.5 * (snap.live_bbo[new_short_sym][0] + snap.live_bbo[new_short_sym][1])
+
+        # Hold 10 valid 10% positions (1.0x total gross, each <= 12% cap) with opposite sign to target ->
+        # rotating simultaneously would push worst-case partial-fill gross > 1.0x!
+        rot_syms = [s for s in CANON_40_SYMBOLS[:10] if s != new_short_sym]
+        live_pos = []
+        for s in rot_syms:
+            m_px = 0.5 * (snap.live_bbo[s][0] + snap.live_bbo[s][1])
+            opp_side = "Sell" if sig.target_weights.get(s, 0.0) >= 0.0 else "Buy"
+            live_pos.append(
+                {
+                    "symbol": BYBIT_SYMBOL_MAP[s],
+                    "side": opp_side,
+                    "size": f"{(4000.0 / len(rot_syms)) / m_px:.4f}",
+                    "avgPrice": str(m_px),
+                    "markPrice": str(m_px),
+                }
+            )
+        submitted: list[dict] = []
+
+        def fake_signed(method: str, path: str, body_or_query: str) -> dict:
+            if path == "/v5/user/query-api":
+                return {"retCode": 0, "result": {"userID": "uid-rf"}}
+            if path in ("/v5/order/realtime", "/v5/order/history"):
+                if "orderId=" in body_or_query:
+                    return {"retCode": 0, "result": {"list": [{"orderStatus": "Filled", "cumExecQty": "1.0"}]}}
+                return {"retCode": 0, "result": {"list": [], "nextPageCursor": ""}}
+            if path == "/v5/account/wallet-balance":
+                return {"retCode": 0, "result": {"list": [{"totalEquity": "4000.0"}]}}
+            if path == "/v5/position/list":
+                return {"retCode": 0, "result": {"list": list(live_pos)}}
+            if path == "/v5/order/create":
+                body = json.loads(body_or_query)
+                submitted.append(body)
+                return {"retCode": 0, "result": {"orderId": f"rf-{len(submitted)}"}}
+            raise AssertionError(f"unexpected endpoint: {method} {path}")
+
+        env_vars = {"MONDAY_ENVELOPE_HMAC_KEY": hmac_key, "BYBIT_API_KEY": "k", "BYBIT_API_SECRET": "s"}
+        with mock.patch.dict(os.environ, env_vars), mock.patch.object(
+            BybitV5LiveSmallBroker, "_signed_request", side_effect=fake_signed
+        ):
+            with tempfile.TemporaryDirectory() as td:
+                rec = run_rebalance_cycle(
+                    state_dir=td,
+                    mode=ExecutionMode.LIVE_SMALL,
+                    profile=prof,
+                    initial_nav_usd=4000.0,
+                    snapshot=snap,
+                    envelope=env,
+                    confirm_live_small=True,
+                    now_utc=self.now,
+                )
+                # Must defer increases and submit ONLY reduce-only orders in phase 1!
+                self.assertEqual(rec["event"], "rebalance_partial_reduce_first")
+                self.assertGreater(rec["deferred_increase_orders"], 0)
+                self.assertGreater(len(submitted), 0)
+                self.assertTrue(all(b["reduceOnly"] for b in submitted))
+
+                # Now simulate new_short_sym filling at rebalance mid, then squeezing +26% before first monitor!
+                live_pos.clear()
+                live_pos.append(
+                    {
+                        "symbol": BYBIT_SYMBOL_MAP[new_short_sym],
+                        "side": "Sell",
+                        "size": "1.0",
+                        "avgPrice": str(new_short_mid * 1.26),  # Even if exchange mark/avg already moved, daily_ref_prices wins!
+                        "markPrice": str(new_short_mid * 1.26),
+                    }
+                )
+                squeeze_px = new_short_mid * 1.26
+                m_stop = run_monitor_cycle(
+                    state_dir=td,
+                    mode=ExecutionMode.LIVE_SMALL,
+                    profile=prof,
+                    live_bbo={new_short_sym: (squeeze_px * 0.9999, squeeze_px * 1.0001)},
+                    instruments={new_short_sym: snap.instruments[new_short_sym]},
+                    envelope=env,
+                    confirm_live_small=True,
+                    now_utc=self.now + datetime.timedelta(minutes=30),
+                )
+                self.assertEqual(m_stop["action"], "single_coin_stop")
+                self.assertEqual(m_stop["triggered_symbols"], [new_short_sym])
+
+    def test_submit_orders_rechecks_envelope_expiry_before_every_order(self) -> None:
+        prof = StrategyProfile.MAIN_B_ALLWEATHER_4F
+        hmac_key = hashlib.sha256(b"monday-xs-expiry-midbatch-fixture").hexdigest()
+        env = _valid_envelope(
+            prof,
+            self.now,
+            secret=hmac_key,
+            account_id="uid-exp",
+            expires_at_utc=(self.now + datetime.timedelta(seconds=30)).isoformat(),
+            max_nav_usd=5000.0,
+            max_order_usd=1000.0,
+        )
+        guard = RiskGuard(ExecutionMode.LIVE_SMALL, prof, envelope=env, confirm_live_small=True, hmac_secret=hmac_key)
+        inst = InstrumentMeta("BTCUSDT", "BTCUSDT", "Trading", "0.001", 0.001, 5.0, "0.1")
+        o1 = OrderIntent("BTCUSDT", "BTCUSDT", "Buy", 0.002, 200.0, 100000.0, 99995.0, 100005.0, False, "daily_rebalance")
+        o2 = OrderIntent("BTCUSDT", "BTCUSDT", "Buy", 0.002, 200.0, 100000.0, 99995.0, 100005.0, False, "daily_rebalance")
+
+        # Clock ticks past expiry right after order 1 is created!
+        ticks = iter(
+            [
+                self.now,  # batch check
+                self.now + datetime.timedelta(seconds=5),  # order 1 check -> valid
+                self.now + datetime.timedelta(seconds=35),  # order 2 check -> EXPIRED!
+            ]
+        )
+        sent = []
+
+        def fake_signed(method: str, path: str, body_or_query: str) -> dict:
+            if path == "/v5/user/query-api":
+                return {"retCode": 0, "result": {"userID": "uid-exp"}}
+            if path == "/v5/order/create":
+                sent.append(body_or_query)
+                return {"retCode": 0, "result": {"orderId": f"exp-{len(sent)}"}}
+            raise AssertionError(f"unexpected {path}")
+
+        env_vars = {"MONDAY_ENVELOPE_HMAC_KEY": hmac_key, "BYBIT_API_KEY": "k", "BYBIT_API_SECRET": "s"}
+        with mock.patch.dict(os.environ, env_vars), mock.patch.object(
+            BybitV5LiveSmallBroker, "_signed_request", side_effect=fake_signed
+        ):
+            broker = BybitV5LiveSmallBroker(guard)
+            with self.assertRaises(RiskRejectionError):
+                broker.submit_orders([o1, o2], {"BTCUSDT": inst}, now_utc=None, nav_usd=4000.0, clock=lambda: next(ticks))
+        # Order 1 sent while valid; Order 2 blocked fail-closed after expiry!
+        self.assertEqual(len(sent), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

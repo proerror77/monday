@@ -83,6 +83,8 @@ class RuntimeState:
     cumulative_fees_usd: float = 0.0
     ema_weights_a: Dict[str, float] = field(default_factory=dict)
     ema_weights_tsmom: Dict[str, float] = field(default_factory=dict)
+    daily_refs_day_utc: Optional[str] = None
+    daily_ref_prices: Dict[str, float] = field(default_factory=dict)
     positions: Dict[str, PositionState] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
@@ -122,6 +124,15 @@ class RuntimeState:
             ema_weights_tsmom={
                 str(k): float(v)
                 for k, v in dict(raw.get("ema_weights_tsmom", {})).items()  # type: ignore[arg-type]
+            },
+            daily_refs_day_utc=(
+                str(raw["daily_refs_day_utc"])
+                if raw.get("daily_refs_day_utc") is not None
+                else None
+            ),
+            daily_ref_prices={
+                str(k): float(v)
+                for k, v in dict(raw.get("daily_ref_prices", {})).items()  # type: ignore[arg-type]
             },
             positions=positions,
         )
@@ -393,6 +404,51 @@ class RiskGuard:
         cur_eq = state.equity_usd + unrealized_delta
         day_peak = max(state.day_peak_equity_usd, cur_eq)
         dd_pct = max(0.0, 1.0 - cur_eq / max(day_peak, 1e-9))
+
+        # 0) Latched kill-switch pause: keep flattening any residual open positions until confirmed flat!
+        if state.paused:
+            residual_orders: List[OrderIntent] = []
+            residual_syms: List[str] = []
+            for sym, pos in state.positions.items():
+                if abs(pos.qty) <= 1e-12:
+                    continue
+                bid, ask = live_bbo.get(sym, (pos.last_mark_price, pos.last_mark_price * 1.0002))
+                mid = 0.5 * (bid + ask)
+                side = "Sell" if pos.qty > 0.0 else "Buy"
+                residual_orders.append(
+                    OrderIntent(
+                        symbol=sym,
+                        bybit_symbol=pos.bybit_symbol,
+                        side=side,
+                        delta_qty=abs(pos.qty),
+                        notional_usd=abs(pos.qty) * mid,
+                        ref_price=mid,
+                        bid_price=bid,
+                        ask_price=ask,
+                        reduce_only=True,
+                        reason="portfolio_hard_kill_switch_residual_flatten",
+                    )
+                )
+                residual_syms.append(sym)
+            if residual_orders:
+                return IntradayRiskDecision(
+                    equity_usd=cur_eq,
+                    intraday_dd_pct=dd_pct,
+                    action="kill_switch_flatten",
+                    reduce_only_intents=tuple(residual_orders),
+                    triggered_symbols=tuple(residual_syms),
+                    latch_pause=True,
+                    pause_reason=state.pause_reason or "latched_kill_switch_residual_flatten",
+                )
+            return IntradayRiskDecision(
+                equity_usd=cur_eq,
+                intraday_dd_pct=dd_pct,
+                action="ok",
+                reduce_only_intents=(),
+                triggered_symbols=(),
+                latch_pause=True,
+                pause_reason=state.pause_reason,
+            )
 
         # 1) Hard Kill-Switch (-10% intraday DD): flatten ALL positions + latch paused=True!
         if dd_pct >= self.limits.portfolio_hard_kill_switch_dd_pct:

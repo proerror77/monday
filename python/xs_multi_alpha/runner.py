@@ -127,8 +127,10 @@ def run_rebalance_cycle(
 
     if state.last_rebalance_day_utc == snap_day_utc and not force_same_day:
         if mode == ExecutionMode.SHADOW:
-            # Mark-to-market live prices only (never re-accrue 24h funding on same-day skip).
+            # Mark-to-market live prices only (never re-accrue 24h funding on same-day skip),
+            # and atomically persist updated peaks/marks so monitor tracks true observed intraday DD.
             ShadowBroker().mark_to_market(state, snap.live_bbo, funding_rates_since_last=None)
+            atomic_write_json(state_path, state.to_dict())
         receipt = {
             "event": "rebalance_skipped_idempotent",
             "timestamp_utc": eval_now.isoformat(),
@@ -198,13 +200,35 @@ def run_rebalance_cycle(
         instruments=snap.instruments,
         bybit_map=BYBIT_SYMBOL_MAP,
     )
+    deferred_increase_orders = 0
     if mode == ExecutionMode.LIVE_SMALL:
-        _, _, max_order_usd, max_slip_bps = guard.effective_order_limits(state.equity_usd)
+        max_gross, max_coin_w, max_order_usd, max_slip_bps = guard.effective_order_limits(state.equity_usd)
         intents = split_intents_to_max_order_usd(
             intents, snap.instruments, max_order_usd, max_slippage_bps=max_slip_bps
         )
+        # Worst-case partial-fill check: if submitting increases alongside unexecuted reduces could
+        # breach gross or single-coin caps, submit ONLY reduce-only orders in this pass (reduce-first)!
+        worst_case_w = compute_post_rebalance_weights(
+            state, intents, snap.live_bbo, worst_case_partial_fill=True
+        )
+        worst_gross = sum(abs(w) for w in worst_case_w.values())
+        worst_coin = max((abs(w) for w in worst_case_w.values()), default=0.0)
+        if worst_gross > max_gross + 1e-5 or worst_coin > max_coin_w + 1e-6:
+            reduce_only_intents = [o for o in intents if o.reduce_only]
+            deferred_increase_orders = len(intents) - len(reduce_only_intents)
+            if not reduce_only_intents:
+                # No reduces exist to free headroom; fail closed via validate_rebalance_batch!
+                post_weights = worst_case_w
+            else:
+                intents = reduce_only_intents
+                post_weights = compute_post_rebalance_weights(
+                    state, intents, snap.live_bbo, worst_case_partial_fill=True
+                )
+        else:
+            post_weights = worst_case_w
+    else:
+        post_weights = compute_post_rebalance_weights(state, intents, snap.live_bbo)
 
-    post_weights = compute_post_rebalance_weights(state, intents, snap.live_bbo)
     # Re-read wall clock right before pre-trade gate in live mode so staleness covers reconciliation too.
     check_now = now_utc if now_utc is not None else datetime.datetime.now(tz=datetime.timezone.utc)
     data_age_sec = (check_now - snap.fetched_at_utc).total_seconds()
@@ -222,22 +246,36 @@ def run_rebalance_cycle(
 
     if mode == ExecutionMode.LIVE_SMALL:
         assert live_broker is not None
-        fills = live_broker.submit_orders(intents, snap.instruments, check_now, state.equity_usd)
-        # Reset daily intraday risk anchors for the new trading day in LiveSmall just like Shadow.
-        state.day_peak_equity_usd = state.equity_usd
-        state.halved_today = False
-        for pos in state.positions.values():
-            bbo = snap.live_bbo.get(pos.symbol)
-            if bbo is not None and bbo[0] > 0.0 and bbo[1] > bbo[0]:
-                pos.last_mark_price = 0.5 * (bbo[0] + bbo[1])
-            pos.day_ref_price = pos.last_mark_price
-            pos.stopped_today = False
+        # Persist daily risk anchors & live mid ref prices ONCE per new UTC trading day BEFORE
+        # submitting orders so newly opened positions inherit true daily stop baselines and
+        # phase-2 completions on the same day never wipe intraday peaks/halve flags.
+        if state.daily_refs_day_utc != sig_res.signal_day_utc:
+            state.day_peak_equity_usd = state.equity_usd
+            state.halved_today = False
+            state.daily_refs_day_utc = sig_res.signal_day_utc
+            state.daily_ref_prices = {
+                sym: 0.5 * (bbo[0] + bbo[1])
+                for sym, bbo in snap.live_bbo.items()
+                if bbo[0] > 0.0 and bbo[1] > bbo[0]
+            }
+            for pos in state.positions.values():
+                if pos.symbol in state.daily_ref_prices:
+                    pos.last_mark_price = state.daily_ref_prices[pos.symbol]
+                pos.day_ref_price = pos.last_mark_price
+                pos.stopped_today = False
+        atomic_write_json(state_path, state.to_dict())
+
+        # Pass now_utc directly (None in live CLI -> live UTC re-read before EVERY /v5/order/create!).
+        fills = live_broker.submit_orders(intents, snap.instruments, now_utc, state.equity_usd)
     else:
         fills = ShadowBroker().execute_intents(state, intents, check_now, reset_day_refs=True)
 
-    state.ema_weights_a = dict(sig_res.ema_weights_a)
-    state.ema_weights_tsmom = dict(sig_res.ema_weights_tsmom)
-    state.last_rebalance_day_utc = sig_res.signal_day_utc
+    # Advance EMA weights and last_rebalance_day_utc ONLY when all rebalance orders were admitted
+    # (prevents double-EMA smoothing across reduce-first -> increase two-phase completions).
+    if deferred_increase_orders == 0:
+        state.ema_weights_a = dict(sig_res.ema_weights_a)
+        state.ema_weights_tsmom = dict(sig_res.ema_weights_tsmom)
+        state.last_rebalance_day_utc = sig_res.signal_day_utc
     atomic_write_json(state_path, state.to_dict())
 
     long_gross = sum(w for w in sig_res.target_weights.values() if w > 0.0)
@@ -255,7 +293,7 @@ def run_rebalance_cycle(
     )[:5]
 
     receipt = {
-        "event": "rebalance_executed",
+        "event": "rebalance_partial_reduce_first" if deferred_increase_orders > 0 else "rebalance_executed",
         "timestamp_utc": check_now.isoformat(),
         "mode": mode.value,
         "profile": profile.value,
@@ -268,6 +306,7 @@ def run_rebalance_cycle(
         "target_short_gross": round(short_gross, 4),
         "target_net_exposure": round(long_gross - short_gross, 4),
         "cancelled_open_orders": cancelled_open_orders,
+        "deferred_increase_orders": deferred_increase_orders,
         "orders_submitted": len(fills),
         "turnover_one_way": round(turnover_one_way, 4),
         "fees_usd_cycle": round(sum(f.fee_usd for f in fills), 4),
@@ -319,6 +358,10 @@ def run_monitor_cycle(
             if sym in prev_positions:
                 pos.day_ref_price = prev_positions[sym].day_ref_price
                 pos.stopped_today = prev_positions[sym].stopped_today
+            elif sym in state.daily_ref_prices and state.daily_ref_prices[sym] > 0.0:
+                pos.day_ref_price = state.daily_ref_prices[sym]
+            elif pos.entry_price > 0.0:
+                pos.day_ref_price = pos.entry_price
         state.equity_usd = live_eq
         state.positions = live_pos
         if live_eq > state.peak_equity_usd:
@@ -362,7 +405,7 @@ def run_monitor_cycle(
                 if not fetched_insts:
                     fetched_insts, _ = fetch_bybit_instruments_and_bbo(CANON_40_SYMBOLS, BYBIT_SYMBOL_MAP)
                 fills = live_broker.submit_orders(
-                    decision.reduce_only_intents, fetched_insts, now, decision.equity_usd
+                    decision.reduce_only_intents, fetched_insts, now_utc, decision.equity_usd
                 )
                 # Read back actual live positions to confirm terminal fills before setting risk flags.
                 _sync_live_positions(live_broker)

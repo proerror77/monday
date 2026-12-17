@@ -14,7 +14,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass
 from decimal import Decimal, ROUND_DOWN
-from typing import Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 ALLOWED_BYBIT_HOSTS = frozenset({"api.bybit.com", "api-testnet.bybit.com"})
 _TLS_CONTEXT = ssl.create_default_context()
@@ -97,16 +97,58 @@ def build_rebalance_intents(
         cur_qty = state.positions[sym].qty if sym in state.positions else 0.0
         tgt_qty = (tgt_w * nav) / mid
         raw_delta = tgt_qty - cur_qty
+        if abs(raw_delta) <= 1e-12:
+            continue
+        side = "Buy" if raw_delta > 0.0 else "Sell"
+        is_sign_flip = (cur_qty > 1e-12 and tgt_qty < -1e-12) or (cur_qty < -1e-12 and tgt_qty > 1e-12)
+
+        if is_sign_flip:
+            # Split sign-crossing flips into a pure reduce-only close leg + new-direction open leg
+            # so reduce-first partial-fill gating can safely close old exposure before opening opposite risk.
+            close_qty = round_qty_down(abs(cur_qty), inst.qty_step)
+            if close_qty >= inst.min_order_qty:
+                intents.append(
+                    OrderIntent(
+                        symbol=sym,
+                        bybit_symbol=bybit_map.get(sym, inst.bybit_symbol),
+                        side=side,
+                        delta_qty=close_qty,
+                        notional_usd=close_qty * mid,
+                        ref_price=mid,
+                        bid_price=bid,
+                        ask_price=ask,
+                        reduce_only=True,
+                        reason="daily_rebalance",
+                    )
+                )
+            open_qty = round_qty_down(abs(tgt_qty), inst.qty_step)
+            open_notional = open_qty * mid
+            if open_qty >= inst.min_order_qty and open_notional >= inst.min_notional_usd:
+                intents.append(
+                    OrderIntent(
+                        symbol=sym,
+                        bybit_symbol=bybit_map.get(sym, inst.bybit_symbol),
+                        side=side,
+                        delta_qty=open_qty,
+                        notional_usd=open_notional,
+                        ref_price=mid,
+                        bid_price=bid,
+                        ask_price=ask,
+                        reduce_only=False,
+                        reason="daily_rebalance",
+                    )
+                )
+            continue
+
         abs_qty = round_qty_down(abs(raw_delta), inst.qty_step)
         if abs_qty < inst.min_order_qty:
             continue
         notional = abs_qty * mid
-        if notional < inst.min_notional_usd:
-            continue
-        side = "Buy" if raw_delta > 0.0 else "Sell"
         reduce_only = (cur_qty > 0.0 and side == "Sell" and abs_qty <= abs(cur_qty) + 1e-12) or (
             cur_qty < 0.0 and side == "Buy" and abs_qty <= abs(cur_qty) + 1e-12
         )
+        if (not reduce_only) and notional < inst.min_notional_usd:
+            continue
         intents.append(
             OrderIntent(
                 symbol=sym,
@@ -130,7 +172,7 @@ def split_intents_to_max_order_usd(
     max_order_usd: float,
     max_slippage_bps: float = 0.0,
 ) -> List[OrderIntent]:
-    """Deterministically slice oversized intents into lot-size-valid orders <= max_order_usd."""
+    """Deterministically slice oversized intents into balanced lot-size- and min-notional-valid orders <= max_order_usd."""
     if not (math.isfinite(max_order_usd) and max_order_usd > 0.0):
         raise RiskRejectionError(f"invalid max_order_usd: {max_order_usd}")
     slip_guard = 1.0 + max(0.0, max_slippage_bps) / 1e4
@@ -142,24 +184,46 @@ def split_intents_to_max_order_usd(
         inst = instruments.get(order.symbol)
         if inst is None:
             raise RiskRejectionError(f"missing instrument metadata to slice oversized order {order.symbol}")
+        step = Decimal(inst.qty_step)
         ref_px = max(order.ref_price, order.ask_price if order.side == "Buy" else order.bid_price) * slip_guard
         max_chunk_qty = round_qty_down((max_order_usd * 0.999999) / ref_px, inst.qty_step)
-        if max_chunk_qty <= 0.0 or max_chunk_qty < inst.min_order_qty:
+        max_units = int((Decimal(str(max_chunk_qty)) / step).to_integral_value(rounding=ROUND_DOWN))
+        total_units = int((Decimal(str(order.delta_qty)) / step).to_integral_value(rounding=ROUND_DOWN))
+        if max_units <= 0 or max_chunk_qty < inst.min_order_qty:
             raise RiskRejectionError(
                 f"minimum lot for {order.symbol} exceeds max_order_usd ${max_order_usd:.2f}"
             )
-        rem = order.delta_qty
-        while rem >= inst.min_order_qty - 1e-12:
-            chunk = round_qty_down(min(rem, max_chunk_qty), inst.qty_step)
-            if chunk < inst.min_order_qty:
-                break
+        if total_units <= 0:
+            continue
+
+        # Balanced integer-step slicing prevents tiny sub-min_notional tail orders (e.g. 11 -> [6, 5] instead of [9, 2]).
+        n_slices = max(2, (total_units + max_units - 1) // max_units)
+        base_units, rem_units = divmod(total_units, n_slices)
+        for i in range(n_slices):
+            u = base_units + (1 if i < rem_units else 0)
+            if u <= 0:
+                continue
+            chunk = float(Decimal(u) * step)
+            chunk_notional = chunk * order.ref_price
+            if chunk < inst.min_order_qty - 1e-12:
+                raise RiskRejectionError(
+                    f"cannot slice {order.symbol} into >= min_order_qty ({inst.min_order_qty}) within ${max_order_usd:.2f}"
+                )
+            if (not order.reduce_only) and chunk_notional < inst.min_notional_usd - 1e-9:
+                raise RiskRejectionError(
+                    f"cannot slice {order.symbol} into >= min_notional_usd (${inst.min_notional_usd:.2f}) within ${max_order_usd:.2f}"
+                )
+            if chunk_notional * slip_guard > max_order_usd + 1e-6:
+                raise RiskRejectionError(
+                    f"sliced order for {order.symbol} exceeds max_order_usd ${max_order_usd:.2f}"
+                )
             out.append(
                 OrderIntent(
                     symbol=order.symbol,
                     bybit_symbol=order.bybit_symbol,
                     side=order.side,
                     delta_qty=chunk,
-                    notional_usd=chunk * order.ref_price,
+                    notional_usd=chunk_notional,
                     ref_price=order.ref_price,
                     bid_price=order.bid_price,
                     ask_price=order.ask_price,
@@ -167,9 +231,6 @@ def split_intents_to_max_order_usd(
                     reason=order.reason,
                 )
             )
-            rem -= chunk
-            if rem <= 1e-12:
-                break
     return out
 
 
@@ -177,19 +238,38 @@ def compute_post_rebalance_weights(
     state: RuntimeState,
     intents: Sequence[OrderIntent],
     live_bbo: Mapping[str, Tuple[float, float]],
+    worst_case_partial_fill: bool = False,
 ) -> Dict[str, float]:
-    """Compute actual portfolio weights after applying intents to ALL existing (including untradable) positions."""
+    """Compute portfolio weights after applying intents to ALL existing positions.
+
+    When worst_case_partial_fill=True (for resting LiveSmall PostOnly orders), assumes
+    0% of reduce-only orders fill and 100% of risk-increasing orders fill so partial fills
+    can NEVER breach gross leverage or single-coin caps.
+    """
     if state.equity_usd <= 0.0:
         raise RiskRejectionError(f"non-positive equity_usd: {state.equity_usd}")
-    qty_by_sym: Dict[str, float] = {
+    cur_qty_by_sym: Dict[str, float] = {
         sym: pos.qty for sym, pos in state.positions.items() if abs(pos.qty) > 1e-12
     }
+    all_delta: Dict[str, float] = {}
+    inc_delta: Dict[str, float] = {}
     for order in intents:
         signed_dq = order.delta_qty if order.side == "Buy" else -order.delta_qty
-        qty_by_sym[order.symbol] = qty_by_sym.get(order.symbol, 0.0) + signed_dq
+        all_delta[order.symbol] = all_delta.get(order.symbol, 0.0) + signed_dq
+        if not order.reduce_only:
+            inc_delta[order.symbol] = inc_delta.get(order.symbol, 0.0) + signed_dq
 
+    all_syms = set(cur_qty_by_sym.keys()) | set(all_delta.keys())
     weights: Dict[str, float] = {}
-    for sym, qty in qty_by_sym.items():
+    for sym in all_syms:
+        cur_q = cur_qty_by_sym.get(sym, 0.0)
+        if worst_case_partial_fill:
+            cand_all = cur_q + all_delta.get(sym, 0.0)
+            cand_inc = cur_q + inc_delta.get(sym, 0.0)
+            # Pick the worst-case magnitude among: untouched cur_q, only-increases filled, or all filled.
+            qty = max((cur_q, cand_inc, cand_all), key=abs)
+        else:
+            qty = cur_q + all_delta.get(sym, 0.0)
         if abs(qty) <= 1e-12:
             continue
         bbo = live_bbo.get(sym)
@@ -568,13 +648,22 @@ class BybitV5LiveSmallBroker:
         self,
         intents: Sequence[OrderIntent],
         instruments: Mapping[str, InstrumentMeta],
-        now_utc: datetime.datetime,
+        now_utc: Optional[datetime.datetime],
         nav_usd: float,
+        clock: Optional[Callable[[], datetime.datetime]] = None,
     ) -> List[FillReceipt]:
         """Submit Post-Only Maker limit orders (rebalance) or slippage-capped IOC limits (stops)."""
+        def _current_utc() -> datetime.datetime:
+            if clock is not None:
+                return clock()
+            if now_utc is not None:
+                return now_utc
+            return datetime.datetime.now(tz=datetime.timezone.utc)
+
+        batch_now = _current_utc()
         all_reduce_only = bool(intents) and all(o.reduce_only for o in intents)
         acct_id = self._verified_account_id or self.verify_account_identity(
-            now_utc, nav_usd, allow_nav_above_cap_for_reduce_only=all_reduce_only
+            batch_now, nav_usd, allow_nav_above_cap_for_reduce_only=all_reduce_only
         )
         _, _, max_order_usd, max_slip_bps = self.risk_guard.effective_order_limits(nav_usd)
         sized_intents = split_intents_to_max_order_usd(
@@ -583,12 +672,20 @@ class BybitV5LiveSmallBroker:
         self.risk_guard.validate_orders_for_submission(
             intents=sized_intents,
             nav_usd=nav_usd,
-            now_utc=now_utc,
+            now_utc=batch_now,
             authenticated_account_id=acct_id,
         )
 
         receipts: List[FillReceipt] = []
         for order in sized_intents:
+            # Re-verify envelope expiry & authority right before EVERY /v5/order/create call!
+            order_now = _current_utc()
+            self.risk_guard.validate_activation(
+                order_now,
+                nav_usd,
+                allow_nav_above_cap_for_reduce_only=order.reduce_only,
+                authenticated_account_id=acct_id,
+            )
             inst = instruments[order.symbol]
             qty_str = format_decimal_clean(order.delta_qty, inst.qty_step)
             if Decimal(qty_str) <= 0:
