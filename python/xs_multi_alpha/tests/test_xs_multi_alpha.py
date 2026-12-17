@@ -1943,6 +1943,69 @@ class TestXsMultiAlpha(unittest.TestCase):
                 self.assertEqual(cancel_calls[0], 2)
                 self.assertEqual(open_orders, [])
 
+    def test_small_position_unfilled_emergency_halve_does_not_falsely_mark_complete(self) -> None:
+        # Codex exact scenario: qty=2, min_order_qty=1, qty_step="1", target_abs=1.
+        # IOC does not fill -> live qty remains 2 (excess=1 == min_order_qty, still tradable!) -> MUST stay pending!
+        prof = StrategyProfile.MAIN_A_SIGNALNET_3F
+        hmac_key = hashlib.sha256(b"monday-xs-small-halve-fixture").hexdigest()
+        env = _valid_envelope(prof, self.now, secret=hmac_key, account_id="uid-sh", max_nav_usd=5000.0, max_order_usd=1000.0)
+        inst = InstrumentMeta("SOLUSDT", "SOLUSDT", "Trading", "1", 1.0, 5.0, "0.01")
+        live_qty = [2.0]
+
+        def fake_signed(method: str, path: str, body_or_query: str) -> dict:
+            if path == "/v5/user/query-api":
+                return {"retCode": 0, "result": {"userID": "uid-sh"}}
+            if path == "/v5/account/wallet-balance":
+                return {"retCode": 0, "result": {"list": [{"totalEquity": "3760.0"}]}}
+            if path == "/v5/position/list":
+                return {
+                    "retCode": 0,
+                    "result": {
+                        "list": [{"symbol": "SOLUSDT", "side": "Buy", "size": f"{live_qty[0]:.0f}", "positionIdx": 0, "avgPrice": "100", "markPrice": "94"}],
+                        "nextPageCursor": "",
+                    },
+                }
+            if path in ("/v5/order/realtime", "/v5/order/history"):
+                if "orderId=" in body_or_query:
+                    return {"retCode": 0, "result": {"list": [{"orderStatus": "Cancelled", "cumExecQty": "0", "avgPrice": "0"}]}}
+                return {"retCode": 0, "result": {"list": [], "nextPageCursor": ""}}
+            if path == "/v5/order/create":
+                return {"retCode": 0, "result": {"orderId": "unfilled-small-1"}}
+            raise AssertionError(f"unexpected {path}")
+
+        env_vars = {"MONDAY_ENVELOPE_HMAC_KEY": hmac_key, "BYBIT_API_KEY": "k", "BYBIT_API_SECRET": "s"}
+        with mock.patch.dict(os.environ, env_vars), mock.patch.object(
+            BybitV5LiveSmallBroker, "_signed_request", side_effect=fake_signed
+        ):
+            with tempfile.TemporaryDirectory() as td:
+                st0 = RuntimeState(
+                    mode=ExecutionMode.LIVE_SMALL.value,
+                    profile=prof.value,
+                    equity_usd=4000.0,
+                    peak_equity_usd=4000.0,
+                    day_peak_equity_usd=4000.0,
+                    positions={"SOLUSDT": PositionState("SOLUSDT", "SOLUSDT", 2.0, 100.0, 100.0, 100.0)},
+                )
+                with open(os.path.join(td, "state.json"), "w", encoding="utf-8") as f:
+                    json.dump(st0.to_dict(), f)
+
+                m1 = run_monitor_cycle(
+                    state_dir=td,
+                    mode=ExecutionMode.LIVE_SMALL,
+                    profile=prof,
+                    live_bbo={"SOLUSDT": (93.99, 94.01)},
+                    instruments={"SOLUSDT": inst},
+                    envelope=env,
+                    confirm_live_small=True,
+                    now_utc=self.now,
+                )
+                self.assertEqual(m1["action"], "emergency_halve")
+                self.assertIn("SOLUSDT", m1["residual_positions"])
+                with open(os.path.join(td, "state.json"), "r", encoding="utf-8") as f:
+                    st1 = RuntimeState.from_dict(json.load(f))
+                self.assertFalse(st1.halved_today)
+                self.assertAlmostEqual(st1.halve_target_abs_qty["SOLUSDT"], 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

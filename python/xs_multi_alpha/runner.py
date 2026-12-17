@@ -27,6 +27,7 @@ from .bybit_exec import (
     atomic_write_json,
     build_rebalance_intents,
     compute_post_rebalance_weights,
+    round_qty_down,
     split_intents_to_max_order_usd,
 )
 from .market_data import (
@@ -259,10 +260,17 @@ def _execute_rebalance_under_lock(
                 s for s in state.pending_coin_stops if s in live_pos and abs(live_pos[s].qty) > 1e-12
             ]
         if state.halve_target_abs_qty:
-            if all(
-                (abs(live_pos[s].qty) if s in live_pos else 0.0) <= tgt + 1e-9
-                for s, tgt in state.halve_target_abs_qty.items()
-            ):
+            halve_done = True
+            for sym, tgt in state.halve_target_abs_qty.items():
+                rem_q = abs(live_pos[sym].qty) if sym in live_pos else 0.0
+                excess = rem_q - tgt
+                if excess > 1e-9:
+                    inst = snap.instruments.get(sym)
+                    if inst is None:
+                        halve_done = False
+                    elif round_qty_down(excess, inst.qty_step) >= inst.min_order_qty:
+                        halve_done = False
+            if halve_done:
                 state.halved_today = True
                 state.halve_target_abs_qty = {}
         if state.pending_coin_stops:
@@ -843,9 +851,14 @@ def _execute_monitor_under_lock(
                     all_halved = True
                     for sym, target_abs in state.halve_target_abs_qty.items():
                         inst = fetched_insts.get(sym)
-                        min_q = inst.min_order_qty if inst is not None else 1e-9
                         rem_q = abs(state.positions[sym].qty) if sym in state.positions else 0.0
-                        if rem_q > target_abs + min_q:
+                        excess = rem_q - target_abs
+                        still_tradable = (
+                            (round_qty_down(excess, inst.qty_step) >= inst.min_order_qty)
+                            if (inst is not None and excess > 1e-9)
+                            else (excess > 1e-9)
+                        )
+                        if still_tradable:
                             all_halved = False
                             residual_positions[sym] = rem_q
                     if all_halved:
