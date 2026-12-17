@@ -122,6 +122,58 @@ def _cs_rank_zscore(mapping: Mapping[str, Optional[float]], min_valid: int = 10)
     return out
 
 
+def _rebalance_dollar_neutral_legs(
+    weights: Mapping[str, float],
+    single_coin_cap: float,
+) -> Dict[str, float]:
+    """Re-equalize long and short leg totals while enforcing single_coin_cap (no-op if already balanced)."""
+    loc = {s: float(w) for s, w in weights.items()}
+    l_sum = sum(w for w in loc.values() if w > 0.0)
+    s_sum = sum(-w for w in loc.values() if w < 0.0)
+    if abs(l_sum - s_sum) <= 1e-9 and l_sum <= 0.5 + 1e-9 and s_sum <= 0.5 + 1e-9:
+        return loc
+    n_l = sum(1 for w in loc.values() if w > 0.0)
+    n_s = sum(1 for w in loc.values() if w < 0.0)
+    target_leg = min(0.5, n_l * single_coin_cap, n_s * single_coin_cap)
+    if target_leg <= 1e-9 or l_sum <= 1e-12 or s_sum <= 1e-12:
+        return {s: 0.0 for s in loc}
+
+    for _ in range(12):
+        l_cur = sum(w for w in loc.values() if w > 0.0)
+        s_cur = sum(-w for w in loc.values() if w < 0.0)
+        if l_cur > 0.0:
+            sc_l = target_leg / l_cur
+            for s in list(loc):
+                if loc[s] > 0.0:
+                    loc[s] = min(single_coin_cap, loc[s] * sc_l)
+        if s_cur > 0.0:
+            sc_s = target_leg / s_cur
+            for s in list(loc):
+                if loc[s] < 0.0:
+                    loc[s] = max(-single_coin_cap, loc[s] * sc_s)
+        if abs(sum(w for w in loc.values() if w > 0.0) - target_leg) < 1e-9 and abs(
+            sum(-w for w in loc.values() if w < 0.0) - target_leg
+        ) < 1e-9:
+            break
+
+    l_final = sum(w for w in loc.values() if w > 0.0)
+    s_final = sum(-w for w in loc.values() if w < 0.0)
+    common_leg = min(l_final, s_final)
+    if common_leg <= 1e-9:
+        return {s: 0.0 for s in loc}
+    if l_final > common_leg + 1e-12:
+        ratio = common_leg / l_final
+        for s in list(loc):
+            if loc[s] > 0.0:
+                loc[s] *= ratio
+    if s_final > common_leg + 1e-12:
+        ratio = common_leg / s_final
+        for s in list(loc):
+            if loc[s] < 0.0:
+                loc[s] *= ratio
+    return loc
+
+
 def _compute_cs_dollar_neutral_weights(
     score_map: Mapping[str, Optional[float]],
     vol14_map: Mapping[str, Optional[float]],
@@ -405,6 +457,9 @@ def compute_target_weights(
             ema_w_t[s] = raw_w_t[s]
         else:
             ema_w_t[s] = ema * raw_w_t[s] + (1.0 - ema) * float(prev_ema_weights_tsmom.get(s, 0.0))
+
+    # Re-equalize dollar-neutral legs if any previously held symbol exited the active universe!
+    ema_w_a = _rebalance_dollar_neutral_legs(ema_w_a, single_coin_cap=limits.cs_single_coin_cap)
 
     if profile == StrategyProfile.MAIN_B_ALLWEATHER_4F:
         target = {s: 0.85 * ema_w_a[s] + 0.15 * ema_w_t[s] for s in symbols}

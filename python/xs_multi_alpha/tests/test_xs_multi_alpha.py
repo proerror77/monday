@@ -2006,6 +2006,28 @@ class TestXsMultiAlpha(unittest.TestCase):
                 self.assertFalse(st1.halved_today)
                 self.assertAlmostEqual(st1.halve_target_abs_qty["SOLUSDT"], 1.0)
 
+    def test_ema_rebalances_dollar_neutral_legs_when_symbol_exits_universe(self) -> None:
+        # Codex exact scenario: compute 30-symbol main_a_signalnet_3f, then drop a non-zero weighted symbol
+        # (BTCUSDT) and pass prev_ema_weights_a -> 29-symbol target MUST stay strictly dollar-neutral (net=0)!
+        snap30 = _make_synthetic_snapshot(self.now, n_syms=30)
+        res30 = compute_target_weights(
+            snap30.series_by_symbol, StrategyProfile.MAIN_A_SIGNALNET_3F, apply_deadband=False
+        )
+        self.assertGreater(abs(res30.ema_weights_a["BTCUSDT"]), 0.01)
+
+        series29 = {s: ds for s, ds in snap30.series_by_symbol.items() if s != "BTCUSDT"}
+        res29 = compute_target_weights(
+            series29,
+            StrategyProfile.MAIN_A_SIGNALNET_3F,
+            prev_ema_weights_a=res30.ema_weights_a,
+            apply_deadband=False,
+        )
+        long_sum = sum(w for w in res29.target_weights.values() if w > 0.0)
+        short_sum = sum(-w for w in res29.target_weights.values() if w < 0.0)
+        self.assertAlmostEqual(long_sum, short_sum, places=8)
+        self.assertAlmostEqual(long_sum - short_sum, 0.0, places=8)
+        self.assertLessEqual(max(abs(w) for w in res29.target_weights.values()), 0.10 + 1e-9)
+
 
 if __name__ == "__main__":
     unittest.main()
