@@ -84,7 +84,6 @@ struct SearchRunner {
     cex_book: Arc<RwLock<HashMap<String, CexTopOfBook>>>,
     params: SearchParams,
     gas_price_wei: u128,
-    last_bnb_usd: f64,
     decay_tracker: DecayTracker,
     journal: SearchJournal,
 }
@@ -93,13 +92,10 @@ impl SearchRunner {
     async fn process_block(&mut self, header: &EvmBlockHeader) {
         let snapshot = match self
             .feed
-            .fetch_block_snapshot(header, &self.pools, self.gas_price_wei, self.last_bnb_usd)
+            .fetch_block_snapshot(header, &self.pools, self.gas_price_wei)
             .await
         {
-            Ok(snap) => {
-                self.last_bnb_usd = snap.bnb_usd_price;
-                snap
-            }
+            Ok(snap) => snap,
             Err(err) => {
                 self.journal.record_rpc_error();
                 warn!(block = header.number, error = %err, "failed to fetch BSC block snapshot");
@@ -238,7 +234,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cli.rpc_timeout_ms,
     )?;
     let verified_chain_id = feed.verify_chain_id(CHAIN_ID_BSC).await?;
-    let gas_price_wei = feed.fetch_gas_price_wei().await.unwrap_or(50_000_000);
+    // Fail closed at startup if live eth_gasPrice cannot be fetched (never substitute a fixture).
+    let gas_price_wei = feed.fetch_gas_price_wei().await?;
 
     let started_at_ms = now_epoch_ms();
     let session_id = format!("bsc-mev-{started_at_ms}");
@@ -286,7 +283,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cex_book,
         params,
         gas_price_wei,
-        last_bnb_usd: 434.0,
         decay_tracker: DecayTracker::new(),
         journal,
     };

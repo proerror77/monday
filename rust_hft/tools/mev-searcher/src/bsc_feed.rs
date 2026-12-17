@@ -369,12 +369,12 @@ impl BscFeedClient {
     /// Fetches `slot0()` and `liquidity()` for every pool pinned to exact `header.hash`
     /// (EIP-1898 `{"blockHash": "0x..."}`) in ONE atomic JSON-RPC batch call so HTTP state
     /// can never silently diverge from the WebSocket header across a reorg or load-balanced fork.
+    /// Fails closed if no live `WBNB/USDT` pool price is decoded in the block snapshot.
     pub async fn fetch_block_snapshot(
         &self,
         header: &EvmBlockHeader,
         pools: &[PoolConfig],
         gas_price_wei: u128,
-        fallback_bnb_usd: f64,
     ) -> Result<BlockSnapshot, FeedError> {
         let started = Instant::now();
         let slot0_data = encode_slot0_call();
@@ -439,7 +439,12 @@ impl BscFeedClient {
             );
         }
 
-        let bnb_usd_price = best_bnb_usd.map(|(_, p)| p).unwrap_or(fallback_bnb_usd);
+        let Some((_, bnb_usd_price)) = best_bnb_usd else {
+            return Err(FeedError::Http(format!(
+                "missing live WBNB/USDT pool price at block {} ({:#x})",
+                header.number, header.hash
+            )));
+        };
         let rpc_latency_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
         let fetched_at_ms = now_epoch_ms();
 
