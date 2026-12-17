@@ -40,6 +40,7 @@ from .market_data import (
 )
 from .risk import (
     ExecutionMode,
+    IntradayRiskDecision,
     LiveSmallEnvelope,
     RiskGuard,
     RiskRejectionError,
@@ -240,7 +241,12 @@ def _execute_rebalance_under_lock(
         live_eq, live_pos = broker.fetch_account_equity_and_positions(
             canon_by_bb, reject_unmanaged=True
         )
-        is_first_live_init = state.last_rebalance_day_utc is None
+        # Distinguish genuine first-ever live initialization from retry after an incomplete first rebalance!
+        is_first_live_init = (
+            (not state.live_initialized)
+            and state.last_rebalance_day_utc is None
+            and state.daily_refs_day_utc is None
+        )
         # Preserve same-day stop baselines & stopped flags during phase-2 or --force-same-day syncs!
         if state.daily_refs_day_utc == snap_day_utc:
             for sym, pos in live_pos.items():
@@ -284,8 +290,13 @@ def _execute_rebalance_under_lock(
         if is_first_live_init:
             state.peak_equity_usd = live_eq
             state.day_peak_equity_usd = live_eq
-        elif live_eq > state.peak_equity_usd:
-            state.peak_equity_usd = live_eq
+            state.live_initialized = True
+        else:
+            state.live_initialized = True
+            if live_eq > state.peak_equity_usd:
+                state.peak_equity_usd = live_eq
+            if live_eq > state.day_peak_equity_usd:
+                state.day_peak_equity_usd = live_eq
         guard.validate_activation(eval_now, state.equity_usd, authenticated_account_id=verified_acct_id)
     else:
         shadow_broker = ShadowBroker()
@@ -738,23 +749,21 @@ def _execute_monitor_under_lock(
             s for s in state.pending_coin_stops if s in state.positions and abs(state.positions[s].qty) > 1e-12
         ]
 
-    decision = guard.evaluate_intraday_risk(state, fetched_bbo)
+    def _latch_and_persist_decision(dec: IntradayRiskDecision) -> None:
+        dirty = False
+        if dec.latch_pause and (not state.paused or state.pause_reason != dec.pause_reason):
+            state.paused = True
+            state.pause_reason = dec.pause_reason
+            dirty = True
+        for o in dec.reduce_only_intents:
+            if o.reason.startswith("single_coin_hard_stop") and o.symbol not in state.pending_coin_stops:
+                state.pending_coin_stops.append(o.symbol)
+                dirty = True
+        if dirty:
+            atomic_write_json(state_path, state.to_dict())
 
-    # Persist latched kill-switch pause & newly triggered single-coin stops BEFORE any exchange calls!
-    state_dirty_pre_exit = False
-    if decision.latch_pause and (not state.paused or state.pause_reason != decision.pause_reason):
-        state.paused = True
-        state.pause_reason = decision.pause_reason
-        state_dirty_pre_exit = True
-    new_stop_syms = [
-        o.symbol for o in decision.reduce_only_intents if o.reason.startswith("single_coin_hard_stop")
-    ]
-    for s in new_stop_syms:
-        if s not in state.pending_coin_stops:
-            state.pending_coin_stops.append(s)
-            state_dirty_pre_exit = True
-    if state_dirty_pre_exit:
-        atomic_write_json(state_path, state.to_dict())
+    decision = guard.evaluate_intraday_risk(state, fetched_bbo)
+    _latch_and_persist_decision(decision)
 
     # If a prior partial emergency halve has already reached all target residuals (e.g. filled out-of-band),
     # mark halved_today=True and clear targets cleanly.
@@ -773,36 +782,58 @@ def _execute_monitor_under_lock(
         state.paused or decision.latch_pause or decision.action == "kill_switch_flatten"
     ):
         assert live_broker is not None
-        cancelled_open_orders = live_broker.cancel_all_open_orders()
+        cancelled_open_orders += live_broker.cancel_all_open_orders()
         already_cancelled_all = True
         # Re-sync positions in case a resting order partially filled just before cancel!
         _sync_live_positions(live_broker)
         decision = guard.evaluate_intraday_risk(state, fetched_bbo)
-        if decision.latch_pause and (not state.paused or state.pause_reason != decision.pause_reason):
-            state.paused = True
-            state.pause_reason = decision.pause_reason
-            atomic_write_json(state_path, state.to_dict())
+        _latch_and_persist_decision(decision)
+        had_kill_switch_action = had_kill_switch_action or (decision.action == "kill_switch_flatten")
 
     fills = []
     residual_positions: Dict[str, float] = {}
-    if decision.reduce_only_intents:
+    if decision.reduce_only_intents or decision.missing_bbo_symbols:
         if mode == ExecutionMode.LIVE_SMALL:
             assert live_broker is not None
             # Cancel resting PostOnly orders BEFORE flattening/halving/stopping so no new fill re-opens risk!
+            # Loop handles newly filled stop symbols or escalation discovered during post-cancel reconciliation.
+            cancelled_stop_syms: set[str] = set()
             if not already_cancelled_all:
-                if decision.action == "single_coin_stop":
-                    target_bbs = [BYBIT_SYMBOL_MAP.get(s, s) for s in decision.triggered_symbols]
-                    cancelled_open_orders = live_broker.cancel_all_open_orders(bybit_symbols=target_bbs)
-                else:
-                    cancelled_open_orders = live_broker.cancel_all_open_orders()
+                for _ in range(4):
+                    if (
+                        state.paused
+                        or decision.latch_pause
+                        or decision.action in ("kill_switch_flatten", "emergency_halve")
+                    ):
+                        cancelled_open_orders += live_broker.cancel_all_open_orders()
+                        already_cancelled_all = True
+                        _sync_live_positions(live_broker)
+                        decision = guard.evaluate_intraday_risk(state, fetched_bbo)
+                        _latch_and_persist_decision(decision)
+                        had_kill_switch_action = had_kill_switch_action or (
+                            decision.action == "kill_switch_flatten"
+                        )
+                        break
+                    if decision.action == "single_coin_stop":
+                        needed = [
+                            s
+                            for s in dict.fromkeys((*decision.triggered_symbols, *decision.missing_bbo_symbols))
+                            if s not in cancelled_stop_syms
+                        ]
+                        if not needed:
+                            break
+                        target_bbs = [BYBIT_SYMBOL_MAP.get(s, s) for s in needed]
+                        cancelled_open_orders += live_broker.cancel_all_open_orders(bybit_symbols=target_bbs)
+                        cancelled_stop_syms.update(needed)
+                        _sync_live_positions(live_broker)
+                        decision = guard.evaluate_intraday_risk(state, fetched_bbo)
+                        _latch_and_persist_decision(decision)
+                        had_kill_switch_action = had_kill_switch_action or (
+                            decision.action == "kill_switch_flatten"
+                        )
+                        continue
+                    break
 
-                # Re-sync live positions after cancelling open orders so exit qty matches exact post-cancel holdings.
-                _sync_live_positions(live_broker)
-                decision = guard.evaluate_intraday_risk(state, fetched_bbo)
-                if decision.latch_pause and not state.paused:
-                    state.paused = True
-                    state.pause_reason = decision.pause_reason
-                    atomic_write_json(state_path, state.to_dict())
             # Persist original per-symbol 50% halve targets BEFORE submitting orders so partial retries
             # finish only remaining symbols without double-halving already-completed coins!
             if decision.action == "emergency_halve" and not state.halve_target_abs_qty:
@@ -821,66 +852,99 @@ def _execute_monitor_under_lock(
                 )
                 # Read back actual live positions to confirm terminal fills before setting risk flags.
                 _sync_live_positions(live_broker)
-                if decision.action == "single_coin_stop":
-                    for sym in decision.triggered_symbols:
-                        inst = fetched_insts.get(sym)
-                        min_q = inst.min_order_qty if inst is not None else 1e-9
-                        rem_q = abs(state.positions[sym].qty) if sym in state.positions else 0.0
-                        if rem_q < max(min_q * 0.5, 1e-12):
-                            if sym in state.positions:
-                                state.positions[sym].stopped_today = True
-                            if sym in state.pending_coin_stops:
-                                state.pending_coin_stops.remove(sym)
-                        else:
-                            residual_positions[sym] = rem_q
-                elif decision.action == "emergency_halve":
-                    stop_syms_in_batch = {
-                        o.symbol for o in decision.reduce_only_intents if o.reason.startswith("single_coin_hard_stop")
-                    }
-                    for sym in stop_syms_in_batch:
-                        inst = fetched_insts.get(sym)
-                        min_q = inst.min_order_qty if inst is not None else 1e-9
-                        rem_q = abs(state.positions[sym].qty) if sym in state.positions else 0.0
-                        if rem_q < max(min_q * 0.5, 1e-12):
-                            if sym in state.positions:
-                                state.positions[sym].stopped_today = True
-                            if sym in state.pending_coin_stops:
-                                state.pending_coin_stops.remove(sym)
-                        else:
-                            residual_positions[sym] = rem_q
-                    all_halved = True
-                    for sym, target_abs in state.halve_target_abs_qty.items():
-                        inst = fetched_insts.get(sym)
-                        rem_q = abs(state.positions[sym].qty) if sym in state.positions else 0.0
-                        excess = rem_q - target_abs
-                        still_tradable = (
-                            (round_qty_down(excess, inst.qty_step) >= inst.min_order_qty)
-                            if (inst is not None and excess > 1e-9)
-                            else (excess > 1e-9)
-                        )
-                        if still_tradable:
-                            all_halved = False
-                            residual_positions[sym] = rem_q
-                    if all_halved:
-                        state.halved_today = True
-                        state.halve_target_abs_qty = {}
-                elif decision.action == "kill_switch_flatten":
-                    for sym, pos in state.positions.items():
-                        if abs(pos.qty) > 1e-12:
-                            residual_positions[sym] = abs(pos.qty)
+
+            if decision.action == "single_coin_stop":
+                for sym in dict.fromkeys((*decision.triggered_symbols, *decision.missing_bbo_symbols)):
+                    inst = fetched_insts.get(sym)
+                    min_q = inst.min_order_qty if inst is not None else 1e-9
+                    rem_q = abs(state.positions[sym].qty) if sym in state.positions else 0.0
+                    if rem_q < max(min_q * 0.5, 1e-12):
+                        if sym in state.positions:
+                            state.positions[sym].stopped_today = True
+                        if sym in state.pending_coin_stops:
+                            state.pending_coin_stops.remove(sym)
+                    else:
+                        residual_positions[sym] = rem_q
+            elif decision.action == "emergency_halve":
+                stop_syms_in_batch = {
+                    o.symbol for o in decision.reduce_only_intents if o.reason.startswith("single_coin_hard_stop")
+                } | {s for s in decision.missing_bbo_symbols if s in state.pending_coin_stops}
+                for sym in stop_syms_in_batch:
+                    inst = fetched_insts.get(sym)
+                    min_q = inst.min_order_qty if inst is not None else 1e-9
+                    rem_q = abs(state.positions[sym].qty) if sym in state.positions else 0.0
+                    if rem_q < max(min_q * 0.5, 1e-12):
+                        if sym in state.positions:
+                            state.positions[sym].stopped_today = True
+                        if sym in state.pending_coin_stops:
+                            state.pending_coin_stops.remove(sym)
+                    else:
+                        residual_positions[sym] = rem_q
+                all_halved = True
+                for sym, target_abs in state.halve_target_abs_qty.items():
+                    inst = fetched_insts.get(sym)
+                    rem_q = abs(state.positions[sym].qty) if sym in state.positions else 0.0
+                    excess = rem_q - target_abs
+                    still_tradable = (
+                        (round_qty_down(excess, inst.qty_step) >= inst.min_order_qty)
+                        if (inst is not None and excess > 1e-9)
+                        else (excess > 1e-9)
+                    )
+                    if still_tradable:
+                        all_halved = False
+                        residual_positions[sym] = rem_q
+                if all_halved:
+                    state.halved_today = True
+                    state.halve_target_abs_qty = {}
+            elif decision.action == "kill_switch_flatten":
+                for sym, pos in state.positions.items():
+                    if abs(pos.qty) > 1e-12:
+                        residual_positions[sym] = abs(pos.qty)
         else:
             sb = ShadowBroker()
+            if decision.action == "emergency_halve" and not state.halve_target_abs_qty:
+                state.halve_target_abs_qty = {
+                    s: abs(p.qty) * 0.5 for s, p in state.positions.items() if abs(p.qty) > 1e-12
+                }
             sb.mark_to_market(state, fetched_bbo)
-            fills = sb.execute_intents(state, decision.reduce_only_intents, now, reset_day_refs=False)
+            if decision.reduce_only_intents:
+                fills = sb.execute_intents(state, decision.reduce_only_intents, now, reset_day_refs=False)
             for o in decision.reduce_only_intents:
                 if o.reason.startswith("single_coin_hard_stop") and o.symbol in state.pending_coin_stops:
-                    state.pending_coin_stops.remove(o.symbol)
-            if decision.action == "emergency_halve":
-                state.halved_today = True
-                state.halve_target_abs_qty = {}
+                    rem_q = abs(state.positions[o.symbol].qty) if o.symbol in state.positions else 0.0
+                    if rem_q <= 1e-12:
+                        state.pending_coin_stops.remove(o.symbol)
+            if decision.action == "single_coin_stop":
+                for sym in dict.fromkeys((*decision.triggered_symbols, *decision.missing_bbo_symbols)):
+                    rem_q = abs(state.positions[sym].qty) if sym in state.positions else 0.0
+                    if rem_q > 1e-12:
+                        residual_positions[sym] = rem_q
+            elif decision.action == "emergency_halve":
+                all_halved = True
+                for sym, target_abs in state.halve_target_abs_qty.items():
+                    rem_q = abs(state.positions[sym].qty) if sym in state.positions else 0.0
+                    if rem_q > target_abs + 1e-9:
+                        all_halved = False
+                        residual_positions[sym] = rem_q
+                for sym in decision.missing_bbo_symbols:
+                    if sym in state.pending_coin_stops and sym in state.positions and abs(state.positions[sym].qty) > 1e-12:
+                        residual_positions[sym] = abs(state.positions[sym].qty)
+                if all_halved:
+                    state.halved_today = True
+                    state.halve_target_abs_qty = {}
+            elif decision.action == "kill_switch_flatten":
+                for sym, pos in state.positions.items():
+                    if abs(pos.qty) > 1e-12:
+                        residual_positions[sym] = abs(pos.qty)
     else:
         if mode == ExecutionMode.SHADOW:
             ShadowBroker().mark_to_market(state, fetched_bbo)
+
+    # Prune any latched stops whose positions are already confirmed flat (e.g. closed out-of-band during cancel).
+    if state.pending_coin_stops:
+        state.pending_coin_stops = [
+            s for s in state.pending_coin_stops if s in state.positions and abs(state.positions[s].qty) > 1e-12
+        ]
 
     if decision.latch_pause:
         state.paused = True
@@ -899,6 +963,7 @@ def _execute_monitor_under_lock(
         "paused": state.paused,
         "pause_reason": state.pause_reason,
         "triggered_symbols": list(decision.triggered_symbols),
+        "missing_bbo_symbols": list(decision.missing_bbo_symbols),
         "cancelled_open_orders": cancelled_open_orders,
         "orders_submitted": len(fills),
         "confirmed_fills_count": len(confirmed_fills),

@@ -2028,6 +2028,336 @@ class TestXsMultiAlpha(unittest.TestCase):
         self.assertAlmostEqual(long_sum - short_sum, 0.0, places=8)
         self.assertLessEqual(max(abs(w) for w in res29.target_weights.values()), 0.10 + 1e-9)
 
+    def test_live_small_monitor_latches_new_stop_discovered_after_order_cancel(self) -> None:
+        # Codex exact scenario: BTC triggers 25% stop; during BTC cancel, a SOL short (-10) fills and is
+        # also +26% adverse (126 vs day_ref=100). Re-eval MUST latch SOL in pending_coin_stops, cancel SOL
+        # open orders, and on next monitor tick (even after SOL pulls back to 124 < 25%) flatten SOL's 5 residual!
+        prof = StrategyProfile.MAIN_A_SIGNALNET_3F
+        hmac_key = hashlib.sha256(b"monday-xs-post-cancel-stop-fixture").hexdigest()
+        env = _valid_envelope(prof, self.now, secret=hmac_key, account_id="uid-pcs", max_nav_usd=5000.0, max_order_usd=2000.0)
+        insts = {
+            "BTCUSDT": InstrumentMeta("BTCUSDT", "BTCUSDT", "Trading", "0.1", 0.1, 5.0, "0.01"),
+            "SOLUSDT": InstrumentMeta("SOLUSDT", "SOLUSDT", "Trading", "1", 1.0, 5.0, "0.01"),
+        }
+        # Start with only BTC short (-1.0) on exchange; SOL (-10.0) appears right when BTC open order is cancelled!
+        live_pos = {"BTCUSDT": -1.0}
+        open_orders = [
+            {"orderId": "o-btc-1", "symbol": "BTCUSDT"},
+            {"orderId": "o-sol-1", "symbol": "SOLUSDT"},
+        ]
+        cancelled_symbols: list[str] = []
+        tick = [1]
+
+        def fake_signed(method: str, path: str, body_or_query: str) -> dict:
+            if path == "/v5/user/query-api":
+                return {"retCode": 0, "result": {"userID": "uid-pcs"}}
+            if path == "/v5/account/wallet-balance":
+                return {"retCode": 0, "result": {"list": [{"totalEquity": "3900.0"}]}}
+            if path == "/v5/position/list":
+                lst = [
+                    {
+                        "symbol": s,
+                        "side": "Sell" if q < 0 else "Buy",
+                        "size": f"{abs(q):.4f}",
+                        "positionIdx": 0,
+                        "avgPrice": "100",
+                        "markPrice": "126" if tick[0] == 1 else "124",
+                    }
+                    for s, q in live_pos.items()
+                    if abs(q) > 1e-12
+                ]
+                return {"retCode": 0, "result": {"list": lst, "nextPageCursor": ""}}
+            if path == "/v5/order/realtime":
+                if "orderId=" in body_or_query:
+                    oid = body_or_query.split("orderId=")[1].split("&")[0]
+                    if oid == "close-btc":
+                        return {"retCode": 0, "result": {"list": [{"orderStatus": "Filled", "cumExecQty": "1.0", "avgPrice": "126"}]}}
+                    if oid == "close-sol-part":
+                        return {"retCode": 0, "result": {"list": [{"orderStatus": "Cancelled", "cumExecQty": "5", "avgPrice": "126"}]}}
+                    return {"retCode": 0, "result": {"list": [{"orderStatus": "Filled", "cumExecQty": "5", "avgPrice": "124"}]}}
+                if "symbol=" in body_or_query:
+                    qsym = body_or_query.split("symbol=")[1].split("&")[0]
+                    filtered = [o for o in open_orders if o["symbol"] == qsym]
+                    return {"retCode": 0, "result": {"list": filtered, "nextPageCursor": ""}}
+                return {"retCode": 0, "result": {"list": list(open_orders), "nextPageCursor": ""}}
+            if path == "/v5/order/history":
+                return {"retCode": 0, "result": {"list": []}}
+            if path == "/v5/order/cancel-all":
+                body = json.loads(body_or_query)
+                sym = body.get("symbol")
+                cancelled_symbols.append(str(sym))
+                if sym == "BTCUSDT":
+                    open_orders[:] = [o for o in open_orders if o["symbol"] != "BTCUSDT"]
+                    # Concurrent resting fill on SOL appears right after BTC cancel!
+                    live_pos["SOLUSDT"] = -10.0
+                elif sym == "SOLUSDT":
+                    open_orders[:] = [o for o in open_orders if o["symbol"] != "SOLUSDT"]
+                else:
+                    open_orders.clear()
+                return {"retCode": 0, "result": {"list": []}}
+            if path == "/v5/order/create":
+                body = json.loads(body_or_query)
+                if body["symbol"] == "BTCUSDT":
+                    live_pos["BTCUSDT"] = 0.0
+                    return {"retCode": 0, "result": {"orderId": "close-btc"}}
+                if body["symbol"] == "SOLUSDT":
+                    if tick[0] == 1:
+                        # Partial fill: -10 -> -5 remains!
+                        live_pos["SOLUSDT"] = -5.0
+                        return {"retCode": 0, "result": {"orderId": "close-sol-part"}}
+                    live_pos["SOLUSDT"] = 0.0
+                    return {"retCode": 0, "result": {"orderId": "close-sol-rest"}}
+            raise AssertionError(f"unexpected {path} {body_or_query}")
+
+        env_vars = {"MONDAY_ENVELOPE_HMAC_KEY": hmac_key, "BYBIT_API_KEY": "k", "BYBIT_API_SECRET": "s"}
+        with mock.patch.dict(os.environ, env_vars), mock.patch.object(
+            BybitV5LiveSmallBroker, "_signed_request", side_effect=fake_signed
+        ):
+            with tempfile.TemporaryDirectory() as td:
+                st0 = RuntimeState(
+                    mode=ExecutionMode.LIVE_SMALL.value,
+                    profile=prof.value,
+                    equity_usd=4000.0,
+                    peak_equity_usd=4000.0,
+                    day_peak_equity_usd=4000.0,
+                    daily_refs_day_utc="2026-12-16",
+                    daily_ref_prices={"BTCUSDT": 100.0, "SOLUSDT": 100.0},
+                    positions={"BTCUSDT": PositionState("BTCUSDT", "BTCUSDT", -1.0, 100.0, 100.0, 100.0)},
+                )
+                with open(os.path.join(td, "state.json"), "w", encoding="utf-8") as f:
+                    json.dump(st0.to_dict(), f)
+
+                # Tick 1: BTC closes fully, SOL newly discovered after cancel partially fills (-10 -> -5)!
+                m1 = run_monitor_cycle(
+                    state_dir=td,
+                    mode=ExecutionMode.LIVE_SMALL,
+                    profile=prof,
+                    live_bbo={"BTCUSDT": (125.99, 126.01), "SOLUSDT": (125.99, 126.01)},
+                    instruments=insts,
+                    envelope=env,
+                    confirm_live_small=True,
+                    now_utc=self.now,
+                )
+                self.assertEqual(m1["action"], "single_coin_stop")
+                self.assertIn("SOLUSDT", cancelled_symbols)
+                self.assertEqual(m1["residual_positions"], {"SOLUSDT": 5.0})
+                with open(os.path.join(td, "state.json"), "r", encoding="utf-8") as f:
+                    st1 = RuntimeState.from_dict(json.load(f))
+                self.assertEqual(st1.pending_coin_stops, ["SOLUSDT"])
+
+                # Tick 2: SOL pulls back from 126 to 124 (<25%!) -> MUST still flatten latched 5.0 residual!
+                tick[0] = 2
+                m2 = run_monitor_cycle(
+                    state_dir=td,
+                    mode=ExecutionMode.LIVE_SMALL,
+                    profile=prof,
+                    live_bbo={"BTCUSDT": (123.99, 124.01), "SOLUSDT": (123.99, 124.01)},
+                    instruments=insts,
+                    envelope=env,
+                    confirm_live_small=True,
+                    now_utc=self.now + datetime.timedelta(minutes=1),
+                )
+                self.assertEqual(m2["action"], "single_coin_stop")
+                self.assertEqual(m2["residual_positions"], {})
+                self.assertAlmostEqual(live_pos["SOLUSDT"], 0.0)
+                with open(os.path.join(td, "state.json"), "r", encoding="utf-8") as f:
+                    st2 = RuntimeState.from_dict(json.load(f))
+                self.assertEqual(st2.pending_coin_stops, [])
+
+    def test_live_small_incomplete_first_rebalance_retry_preserves_equity_peak(self) -> None:
+        # Codex exact scenario: first rebalance initialized peak=4000 on same day but stayed incomplete
+        # (last_rebalance_day_utc=None). Retry sees live equity=3500 (-12.5%) -> peak & day_peak MUST stay 4000
+        # so subsequent monitor triggers 10% kill-switch!
+        prof = StrategyProfile.MAIN_A_SIGNALNET_3F
+        hmac_key = hashlib.sha256(b"monday-xs-first-init-peak-fixture").hexdigest()
+        env = _valid_envelope(prof, self.now, secret=hmac_key, account_id="uid-fi", max_nav_usd=5000.0, max_order_usd=1000.0)
+        snap = _make_synthetic_snapshot(self.now, n_syms=30)
+        live_equity = [4000.0]
+        attempt = [1]
+
+        def fake_signed(method: str, path: str, body_or_query: str) -> dict:
+            if path == "/v5/user/query-api":
+                return {"retCode": 0, "result": {"userID": "uid-fi"}}
+            if path == "/v5/account/wallet-balance":
+                return {"retCode": 0, "result": {"list": [{"totalEquity": f"{live_equity[0]:.2f}"}]}}
+            if path == "/v5/position/list":
+                return {"retCode": 0, "result": {"list": [], "nextPageCursor": ""}}
+            if path in ("/v5/order/realtime", "/v5/order/history"):
+                if "orderId=" in body_or_query:
+                    # Attempt 1: PostOnly auto-cancelled -> rebalance_incomplete_orders (last_rebalance_day_utc=None)!
+                    status = "Cancelled" if attempt[0] == 1 else "New"
+                    return {"retCode": 0, "result": {"list": [{"orderStatus": status, "cumExecQty": "0", "avgPrice": "0"}]}}
+                return {"retCode": 0, "result": {"list": [], "nextPageCursor": ""}}
+            if path == "/v5/order/create":
+                return {"retCode": 0, "result": {"orderId": f"ord-{attempt[0]}"}}
+            if path == "/v5/order/cancel-all":
+                return {"retCode": 0, "result": {"list": []}}
+            raise AssertionError(f"unexpected {path}")
+
+        env_vars = {"MONDAY_ENVELOPE_HMAC_KEY": hmac_key, "BYBIT_API_KEY": "k", "BYBIT_API_SECRET": "s"}
+        with mock.patch.dict(os.environ, env_vars), mock.patch.object(
+            BybitV5LiveSmallBroker, "_signed_request", side_effect=fake_signed
+        ):
+            with tempfile.TemporaryDirectory() as td:
+                # Attempt 1: genuine first live init at $4,000 (initial_nav_usd=5000 placeholder -> anchored to 4000),
+                # stays incomplete because orders cancelled!
+                r1 = run_rebalance_cycle(
+                    state_dir=td,
+                    mode=ExecutionMode.LIVE_SMALL,
+                    profile=prof,
+                    initial_nav_usd=5000.0,
+                    snapshot=snap,
+                    envelope=env,
+                    confirm_live_small=True,
+                    now_utc=self.now,
+                )
+                self.assertEqual(r1["event"], "rebalance_incomplete_orders")
+                with open(os.path.join(td, "state.json"), "r", encoding="utf-8") as f:
+                    st1 = RuntimeState.from_dict(json.load(f))
+                self.assertIsNone(st1.last_rebalance_day_utc)
+                self.assertTrue(st1.live_initialized)
+                self.assertAlmostEqual(st1.peak_equity_usd, 4000.0)
+                self.assertAlmostEqual(st1.day_peak_equity_usd, 4000.0)
+
+                # Attempt 2: equity drops to $3,500 (-12.5%) on same day; retry MUST NOT lower peaks to 3500!
+                live_equity[0] = 3500.0
+                attempt[0] = 2
+                r2 = run_rebalance_cycle(
+                    state_dir=td,
+                    mode=ExecutionMode.LIVE_SMALL,
+                    profile=prof,
+                    initial_nav_usd=5000.0,
+                    snapshot=snap,
+                    envelope=env,
+                    confirm_live_small=True,
+                    now_utc=self.now + datetime.timedelta(minutes=5),
+                )
+                self.assertEqual(r2["event"], "rebalance_executed")
+                with open(os.path.join(td, "state.json"), "r", encoding="utf-8") as f:
+                    st2 = RuntimeState.from_dict(json.load(f))
+                self.assertAlmostEqual(st2.peak_equity_usd, 4000.0)
+                self.assertAlmostEqual(st2.day_peak_equity_usd, 4000.0)
+
+                # Subsequent monitor sees $3,500 vs day_peak=$4,000 -> MUST fire 10% kill-switch!
+                m = run_monitor_cycle(
+                    state_dir=td,
+                    mode=ExecutionMode.LIVE_SMALL,
+                    profile=prof,
+                    live_bbo=snap.live_bbo,
+                    instruments=snap.instruments,
+                    envelope=env,
+                    confirm_live_small=True,
+                    now_utc=self.now + datetime.timedelta(minutes=6),
+                )
+                self.assertEqual(m["action"], "kill_switch_flatten")
+                self.assertTrue(m["paused"])
+
+    def test_missing_bbo_preserves_shadow_residual_and_awaits_real_quote(self) -> None:
+        # Codex exact scenario: paused Shadow account holding BTC=1.0 monitored with empty live_bbo={}
+        # MUST NOT fabricate a 2bp fill; BTC stays 1.0 in state & residual_positions until real BBO arrives.
+        # Also verify emergency_halve with partial missing BBO keeps halved_today=False and finishes cleanly later.
+        prof = StrategyProfile.MAIN_A_SIGNALNET_3F
+        with tempfile.TemporaryDirectory() as td:
+            st_paused = RuntimeState(
+                mode=ExecutionMode.SHADOW.value,
+                profile=prof.value,
+                equity_usd=3500.0,
+                peak_equity_usd=4000.0,
+                day_peak_equity_usd=4000.0,
+                paused=True,
+                pause_reason="intraday_dd_12.50pct",
+                positions={"BTCUSDT": PositionState("BTCUSDT", "BTCUSDT", 1.0, 100.0, 100.0, 100.0)},
+            )
+            with open(os.path.join(td, "state.json"), "w", encoding="utf-8") as f:
+                json.dump(st_paused.to_dict(), f)
+
+            # 1) Empty BBO -> 0 fills, BTC remains 1.0, reported in missing_bbo_symbols & residual_positions!
+            m_empty = run_monitor_cycle(
+                state_dir=td,
+                mode=ExecutionMode.SHADOW,
+                profile=prof,
+                live_bbo={},
+                now_utc=self.now,
+            )
+            self.assertEqual(m_empty["action"], "kill_switch_flatten")
+            self.assertEqual(m_empty["orders_submitted"], 0)
+            self.assertEqual(m_empty["confirmed_fills_count"], 0)
+            self.assertEqual(m_empty["missing_bbo_symbols"], ["BTCUSDT"])
+            self.assertEqual(m_empty["residual_positions"], {"BTCUSDT": 1.0})
+            with open(os.path.join(td, "state.json"), "r", encoding="utf-8") as f:
+                st_after_empty = RuntimeState.from_dict(json.load(f))
+            self.assertAlmostEqual(st_after_empty.positions["BTCUSDT"].qty, 1.0)
+
+            # 2) Real BBO arrives -> BTC closes cleanly at real bid!
+            m_real = run_monitor_cycle(
+                state_dir=td,
+                mode=ExecutionMode.SHADOW,
+                profile=prof,
+                live_bbo={"BTCUSDT": (89.99, 90.01)},
+                now_utc=self.now + datetime.timedelta(minutes=1),
+            )
+            self.assertEqual(m_real["action"], "kill_switch_flatten")
+            self.assertEqual(m_real["confirmed_fills_count"], 1)
+            self.assertEqual(m_real["missing_bbo_symbols"], [])
+            self.assertEqual(m_real["residual_positions"], {})
+            with open(os.path.join(td, "state.json"), "r", encoding="utf-8") as f:
+                st_flat = RuntimeState.from_dict(json.load(f))
+            self.assertAlmostEqual(st_flat.positions["BTCUSDT"].qty, 0.0)
+
+        # 3) Emergency halve with missing BBO on ETH -> halves BTC only, keeps halved_today=False until ETH quote arrives!
+        with tempfile.TemporaryDirectory() as td2:
+            st_h = RuntimeState(
+                mode=ExecutionMode.SHADOW.value,
+                profile=prof.value,
+                equity_usd=4000.0,
+                peak_equity_usd=4000.0,
+                day_peak_equity_usd=4000.0,
+                positions={
+                    "BTCUSDT": PositionState("BTCUSDT", "BTCUSDT", 10.0, 100.0, 100.0, 100.0),
+                    "ETHUSDT": PositionState("ETHUSDT", "ETHUSDT", 10.0, 100.0, 100.0, 100.0),
+                },
+            )
+            with open(os.path.join(td2, "state.json"), "w", encoding="utf-8") as f:
+                json.dump(st_h.to_dict(), f)
+
+            # BTC drops $100 -> $76 (-$240 = -6% portfolio DD), ETH has NO BBO!
+            mh1 = run_monitor_cycle(
+                state_dir=td2,
+                mode=ExecutionMode.SHADOW,
+                profile=prof,
+                live_bbo={"BTCUSDT": (75.99, 76.01)},
+                now_utc=self.now,
+            )
+            self.assertEqual(mh1["action"], "emergency_halve")
+            self.assertEqual(mh1["confirmed_fills_count"], 1)
+            self.assertEqual(mh1["missing_bbo_symbols"], ["ETHUSDT"])
+            self.assertEqual(mh1["residual_positions"], {"ETHUSDT": 10.0})
+            with open(os.path.join(td2, "state.json"), "r", encoding="utf-8") as f:
+                sth1 = RuntimeState.from_dict(json.load(f))
+            self.assertFalse(sth1.halved_today)
+            self.assertAlmostEqual(sth1.positions["BTCUSDT"].qty, 5.0)
+            self.assertAlmostEqual(sth1.positions["ETHUSDT"].qty, 10.0)
+            self.assertAlmostEqual(sth1.halve_target_abs_qty["ETHUSDT"], 5.0)
+
+            # Next tick: real ETH BBO arrives -> halves ONLY ETH (10 -> 5), BTC stays 5, halved_today flips True!
+            mh2 = run_monitor_cycle(
+                state_dir=td2,
+                mode=ExecutionMode.SHADOW,
+                profile=prof,
+                live_bbo={"BTCUSDT": (75.99, 76.01), "ETHUSDT": (99.99, 100.01)},
+                now_utc=self.now + datetime.timedelta(minutes=1),
+            )
+            self.assertEqual(mh2["action"], "emergency_halve")
+            self.assertEqual(mh2["confirmed_fills_count"], 1)
+            self.assertEqual(mh2["missing_bbo_symbols"], [])
+            self.assertEqual(mh2["residual_positions"], {})
+            with open(os.path.join(td2, "state.json"), "r", encoding="utf-8") as f:
+                sth2 = RuntimeState.from_dict(json.load(f))
+            self.assertTrue(sth2.halved_today)
+            self.assertEqual(sth2.halve_target_abs_qty, {})
+            self.assertAlmostEqual(sth2.positions["BTCUSDT"].qty, 5.0)
+            self.assertAlmostEqual(sth2.positions["ETHUSDT"].qty, 5.0)
+
 
 if __name__ == "__main__":
     unittest.main()

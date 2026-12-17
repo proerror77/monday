@@ -76,6 +76,7 @@ class RuntimeState:
     peak_equity_usd: float = 10000.0
     day_peak_equity_usd: float = 10000.0
     last_rebalance_day_utc: Optional[str] = None
+    live_initialized: bool = False
     paused: bool = False
     pause_reason: Optional[str] = None
     halved_today: bool = False
@@ -116,6 +117,7 @@ class RuntimeState:
                 if raw.get("last_rebalance_day_utc") is not None
                 else None
             ),
+            live_initialized=bool(raw.get("live_initialized", False)),
             paused=bool(raw.get("paused", False)),
             pause_reason=(
                 str(raw["pause_reason"]) if raw.get("pause_reason") is not None else None
@@ -194,6 +196,7 @@ class IntradayRiskDecision:
     triggered_symbols: Tuple[str, ...]
     latch_pause: bool
     pause_reason: Optional[str]
+    missing_bbo_symbols: Tuple[str, ...] = ()
 
 
 def _parse_iso_utc(ts: str) -> datetime.datetime:
@@ -425,31 +428,46 @@ class RiskGuard:
         live_bbo: Mapping[str, Tuple[float, float]],
     ) -> IntradayRiskDecision:
         """Evaluate 25% single-coin hard squeeze stop, -5% halve breaker, and -10% kill-switch."""
+
+        def _valid_bbo(sym: str) -> Optional[Tuple[float, float]]:
+            bbo = live_bbo.get(sym)
+            if bbo is None:
+                return None
+            bid, ask = bbo
+            if math.isfinite(bid) and math.isfinite(ask) and bid > 0.0 and ask > bid:
+                return (bid, ask)
+            return None
+
         # Mark open positions to live mid prices
         unrealized_delta = 0.0
         for sym, pos in state.positions.items():
             if pos.qty == 0.0:
                 continue
-            bbo = live_bbo.get(sym)
-            if bbo is None:
+            valid = _valid_bbo(sym)
+            if valid is None:
                 continue
-            bid, ask = bbo
-            if bid > 0.0 and ask > bid:
-                mid = 0.5 * (bid + ask)
-                unrealized_delta += pos.qty * (mid - pos.last_mark_price)
+            bid, ask = valid
+            mid = 0.5 * (bid + ask)
+            unrealized_delta += pos.qty * (mid - pos.last_mark_price)
 
         cur_eq = state.equity_usd + unrealized_delta
         day_peak = max(state.day_peak_equity_usd, cur_eq)
         dd_pct = max(0.0, 1.0 - cur_eq / max(day_peak, 1e-9))
 
         # 0) Latched kill-switch pause: keep flattening any residual open positions until confirmed flat!
+        #    Never synthesize fake BBO when live quotes are absent; keep unquoted positions open and report them.
         if state.paused:
             residual_orders: List[OrderIntent] = []
             residual_syms: List[str] = []
+            missing_bbo_syms: List[str] = []
             for sym, pos in state.positions.items():
                 if abs(pos.qty) <= 1e-12:
                     continue
-                bid, ask = live_bbo.get(sym, (pos.last_mark_price, pos.last_mark_price * 1.0002))
+                valid = _valid_bbo(sym)
+                if valid is None:
+                    missing_bbo_syms.append(sym)
+                    continue
+                bid, ask = valid
                 mid = 0.5 * (bid + ask)
                 side = "Sell" if pos.qty > 0.0 else "Buy"
                 residual_orders.append(
@@ -467,7 +485,7 @@ class RiskGuard:
                     )
                 )
                 residual_syms.append(sym)
-            if residual_orders:
+            if residual_orders or missing_bbo_syms:
                 return IntradayRiskDecision(
                     equity_usd=cur_eq,
                     intraday_dd_pct=dd_pct,
@@ -476,6 +494,7 @@ class RiskGuard:
                     triggered_symbols=tuple(residual_syms),
                     latch_pause=True,
                     pause_reason=state.pause_reason or "latched_kill_switch_residual_flatten",
+                    missing_bbo_symbols=tuple(missing_bbo_syms),
                 )
             return IntradayRiskDecision(
                 equity_usd=cur_eq,
@@ -485,16 +504,22 @@ class RiskGuard:
                 triggered_symbols=(),
                 latch_pause=True,
                 pause_reason=state.pause_reason,
+                missing_bbo_symbols=(),
             )
 
         # 1) Hard Kill-Switch (-10% intraday DD): flatten ALL positions + latch paused=True!
         if dd_pct >= self.limits.portfolio_hard_kill_switch_dd_pct:
             flatten_orders: List[OrderIntent] = []
             trig: List[str] = []
+            missing_bbo_syms: List[str] = []
             for sym, pos in state.positions.items():
-                if pos.qty == 0.0:
+                if abs(pos.qty) <= 1e-12:
                     continue
-                bid, ask = live_bbo.get(sym, (pos.last_mark_price, pos.last_mark_price * 1.0002))
+                valid = _valid_bbo(sym)
+                if valid is None:
+                    missing_bbo_syms.append(sym)
+                    continue
+                bid, ask = valid
                 mid = 0.5 * (bid + ask)
                 side = "Sell" if pos.qty > 0.0 else "Buy"
                 flatten_orders.append(
@@ -520,27 +545,24 @@ class RiskGuard:
                 triggered_symbols=tuple(trig),
                 latch_pause=True,
                 pause_reason=f"intraday_dd_{dd_pct*100:.2f}pct_exceeded_{self.limits.portfolio_hard_kill_switch_dd_pct*100:.1f}pct",
+                missing_bbo_symbols=tuple(missing_bbo_syms),
             )
 
         # 2) Evaluate Single-Coin Intraday Hard Squeeze Stops (25% adverse move from daily reference price
         #    OR already latched in state.pending_coin_stops until confirmed flat on exchange!)
         stop_orders_by_sym: Dict[str, OrderIntent] = {}
+        missing_stop_bbo_syms: List[str] = []
         pending_stop_set = set(state.pending_coin_stops)
         for sym, pos in state.positions.items():
             if abs(pos.qty) <= 1e-12 or pos.stopped_today:
                 continue
             is_latched_stop = sym in pending_stop_set
-            bbo = live_bbo.get(sym)
-            if bbo is None:
-                if not is_latched_stop:
-                    continue
-                bid, ask = pos.last_mark_price, pos.last_mark_price * 1.0002
-            else:
-                bid, ask = bbo
-                if not (bid > 0.0 and ask > bid):
-                    if not is_latched_stop:
-                        continue
-                    bid, ask = pos.last_mark_price, pos.last_mark_price * 1.0002
+            valid = _valid_bbo(sym)
+            if valid is None:
+                if is_latched_stop:
+                    missing_stop_bbo_syms.append(sym)
+                continue
+            bid, ask = valid
             mid = 0.5 * (bid + ask)
             adv = 0.0
             if pos.day_ref_price > 0.0:
@@ -577,6 +599,8 @@ class RiskGuard:
         ):
             merged_orders: List[OrderIntent] = []
             trig: List[str] = []
+            missing_halve_bbo_syms: List[str] = list(missing_stop_bbo_syms)
+            missing_stop_set = set(missing_stop_bbo_syms)
             has_persisted_targets = bool(state.halve_target_abs_qty)
             for sym, pos in state.positions.items():
                 cur_abs = abs(pos.qty)
@@ -587,6 +611,9 @@ class RiskGuard:
                     merged_orders.append(stop_orders_by_sym[sym])
                     trig.append(sym)
                     continue
+                if sym in missing_stop_set:
+                    # Latched 100% stop already recorded as missing BBO.
+                    continue
                 target_abs = (
                     state.halve_target_abs_qty.get(sym, cur_abs)
                     if has_persisted_targets
@@ -595,7 +622,11 @@ class RiskGuard:
                 dq = cur_abs - target_abs
                 if dq <= 1e-12:
                     continue
-                bid, ask = live_bbo.get(sym, (pos.last_mark_price, pos.last_mark_price * 1.0002))
+                valid = _valid_bbo(sym)
+                if valid is None:
+                    missing_halve_bbo_syms.append(sym)
+                    continue
+                bid, ask = valid
                 mid = 0.5 * (bid + ask)
                 side = "Sell" if pos.qty > 0.0 else "Buy"
                 merged_orders.append(
@@ -613,7 +644,7 @@ class RiskGuard:
                     )
                 )
                 trig.append(sym)
-            if merged_orders:
+            if merged_orders or missing_halve_bbo_syms:
                 return IntradayRiskDecision(
                     equity_usd=cur_eq,
                     intraday_dd_pct=dd_pct,
@@ -622,9 +653,10 @@ class RiskGuard:
                     triggered_symbols=tuple(trig),
                     latch_pause=False,
                     pause_reason=None,
+                    missing_bbo_symbols=tuple(missing_halve_bbo_syms),
                 )
 
-        if stop_orders_by_sym:
+        if stop_orders_by_sym or missing_stop_bbo_syms:
             stop_syms = list(stop_orders_by_sym.keys())
             return IntradayRiskDecision(
                 equity_usd=cur_eq,
@@ -634,6 +666,7 @@ class RiskGuard:
                 triggered_symbols=tuple(stop_syms),
                 latch_pause=False,
                 pause_reason=None,
+                missing_bbo_symbols=tuple(missing_stop_bbo_syms),
             )
 
         return IntradayRiskDecision(
@@ -644,4 +677,5 @@ class RiskGuard:
             triggered_symbols=(),
             latch_pause=False,
             pause_reason=None,
+            missing_bbo_symbols=(),
         )
