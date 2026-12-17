@@ -567,7 +567,15 @@ pub fn spawn_binance_book_ticker(
                                     return;
                                 }
                             }
-                            frame = ws_stream.next() => {
+                            frame_res = tokio::time::timeout(Duration::from_secs(15), ws_stream.next()) => {
+                                let frame = match frame_res {
+                                    Ok(f) => f,
+                                    Err(_) => {
+                                        warn!("Binance bookTicker WS idle timeout elapsed; reconnecting");
+                                        let _ = ws_stream.close(None).await;
+                                        break;
+                                    }
+                                };
                                 match frame {
                                     Some(Ok(Message::Text(text))) => {
                                         let ts = now_epoch_ms();

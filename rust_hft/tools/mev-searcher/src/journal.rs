@@ -146,6 +146,7 @@ impl SearchJournal {
         fs::create_dir_all(&out_dir)?;
         let status_path = out_dir.join("status.json");
         let jsonl_path = out_dir.join("candidates.jsonl");
+        quarantine_torn_jsonl_if_needed(&out_dir, &jsonl_path, &session_id)?;
         Ok(Self {
             out_dir,
             status_path,
@@ -437,6 +438,55 @@ impl SearchJournal {
         }
         Ok(())
     }
+}
+
+fn quarantine_torn_jsonl_if_needed(
+    out_dir: &Path,
+    jsonl_path: &Path,
+    session_id: &str,
+) -> Result<(), JournalError> {
+    let Ok(meta) = fs::metadata(jsonl_path) else {
+        return Ok(());
+    };
+    if meta.len() == 0 {
+        return Ok(());
+    }
+    let bytes = fs::read(jsonl_path)?;
+    let ends_with_newline = bytes.last() == Some(&b'\n');
+    let last_line_valid = if ends_with_newline {
+        let trimmed = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+        let last_line_bytes = match trimmed.iter().rposition(|&b| b == b'\n') {
+            Some(pos) => &trimmed[pos + 1..],
+            None => trimmed,
+        };
+        std::str::from_utf8(last_line_bytes)
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+            .is_some()
+    } else {
+        false
+    };
+    if ends_with_newline && last_line_valid {
+        return Ok(());
+    }
+    // Isolate a torn/corrupt pre-existing JSONL file into a unique immutable quarantine
+    // segment so future appends never concatenate onto an incomplete record.
+    let mut idx = 0u64;
+    let mut quarantined = out_dir.join(format!(
+        "candidates.{session_id}.corrupt_tail_seg{idx:06}.jsonl"
+    ));
+    while quarantined.exists() {
+        idx = idx.saturating_add(1);
+        quarantined = out_dir.join(format!(
+            "candidates.{session_id}.corrupt_tail_seg{idx:06}.jsonl"
+        ));
+    }
+    fs::rename(jsonl_path, quarantined)?;
+    #[cfg(unix)]
+    {
+        fs::File::open(out_dir)?.sync_all()?;
+    }
+    Ok(())
 }
 
 fn push_bounded<T>(buf: &mut VecDeque<T>, item: T, cap: usize) {

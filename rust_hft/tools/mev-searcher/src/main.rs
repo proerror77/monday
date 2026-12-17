@@ -77,6 +77,8 @@ struct Cli {
     max_blocks: Option<u64>,
 }
 
+const MAX_GAS_PRICE_AGE: Duration = Duration::from_secs(60);
+
 struct SearchRunner {
     feed: BscFeedClient,
     pools: Vec<PoolConfig>,
@@ -84,6 +86,7 @@ struct SearchRunner {
     cex_book: Arc<RwLock<HashMap<String, CexTopOfBook>>>,
     params: SearchParams,
     gas_price_wei: u128,
+    gas_price_updated_at: Instant,
     blocks_seen: u64,
     decay_tracker: DecayTracker,
     journal: SearchJournal,
@@ -91,12 +94,30 @@ struct SearchRunner {
 
 impl SearchRunner {
     async fn process_block(&mut self, header: &EvmBlockHeader) -> Result<(), JournalError> {
-        // Refresh live gas price across BOTH WebSocket and HTTP polling paths every 20 blocks.
-        if self.blocks_seen > 0 && self.blocks_seen.is_multiple_of(20) {
+        // Refresh live gas price across BOTH WebSocket and HTTP polling paths every 20 blocks
+        // or whenever the cached gas quote has aged past MAX_GAS_PRICE_AGE.
+        let gas_stale = self.gas_price_updated_at.elapsed() >= MAX_GAS_PRICE_AGE;
+        if (self.blocks_seen > 0 && self.blocks_seen.is_multiple_of(20)) || gas_stale {
             match self.feed.fetch_gas_price_wei().await {
-                Ok(fresh_gas) => self.gas_price_wei = fresh_gas,
+                Ok(fresh_gas) => {
+                    self.gas_price_wei = fresh_gas;
+                    self.gas_price_updated_at = Instant::now();
+                }
                 Err(err) => {
-                    warn!(block = header.number, error = %err, "transient eth_gasPrice refresh error");
+                    self.journal.record_rpc_error();
+                    warn!(
+                        block = header.number,
+                        gas_age_ms = self.gas_price_updated_at.elapsed().as_millis() as u64,
+                        error = %err,
+                        "eth_gasPrice refresh error"
+                    );
+                    if self.gas_price_updated_at.elapsed() >= MAX_GAS_PRICE_AGE {
+                        warn!(
+                            block = header.number,
+                            "skipping block evaluation because cached eth_gasPrice exceeded max age"
+                        );
+                        return Ok(());
+                    }
                 }
             }
         }
@@ -299,6 +320,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cex_book,
         params,
         gas_price_wei,
+        gas_price_updated_at: Instant::now(),
         blocks_seen: 0,
         decay_tracker: DecayTracker::new(),
         journal,
