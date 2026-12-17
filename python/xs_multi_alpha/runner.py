@@ -33,7 +33,7 @@ from .market_data import (
     DAY_MS,
     InstrumentMeta,
     LiveMarketSnapshot,
-    fetch_bybit_funding_between,
+    fetch_bybit_funding_by_day_between,
     fetch_bybit_instruments_and_bbo,
     fetch_live_market_snapshot,
 )
@@ -244,46 +244,72 @@ def _execute_rebalance_under_lock(
         guard.validate_activation(eval_now, state.equity_usd, authenticated_account_id=verified_acct_id)
     else:
         shadow_broker = ShadowBroker()
-        # Settle ALL unsettled closed UTC funding days across multi-day gaps (accounting for any
-        # intraday funding already settled during monitor reductions on the earliest partial day).
+        # Settle ALL unsettled closed UTC funding days across [epoch_start, snap_end_ms),
+        # subtracting exact per-day (online) or epoch-level (offline scalar) monitor settlements without double-counting!
         snap_end_ms = snap.last_closed_day_ms + DAY_MS
         held_syms = [s for s, p in state.positions.items() if abs(p.qty) > 1e-12]
-        if held_syms and state.last_funding_settled_ms is not None and snap_end_ms > state.last_funding_settled_ms:
-            settled_ms = state.last_funding_settled_ms
-            settled_day_ms = (settled_ms // DAY_MS) * DAY_MS
+        epoch_start_ms = (
+            state.funding_epoch_start_ms
+            if state.funding_epoch_start_ms is not None
+            else state.last_funding_settled_ms
+        )
+        if held_syms and epoch_start_ms is not None and snap_end_ms > epoch_start_ms:
             multi_day_funding_pnl = 0.0
             for sym in held_syms:
                 pos = state.positions[sym]
                 ds = snap.series_by_symbol.get(sym)
                 if ds is None:
                     raise RiskRejectionError(f"missing daily series to settle funding for held Shadow position {sym}")
-                unsettled_indices = [
+                epoch_indices = [
                     i
                     for i, ts in enumerate(ds.day_ts_ms)
-                    if (ts + DAY_MS) > settled_ms and ts < snap_end_ms
+                    if (ts + DAY_MS) > epoch_start_ms and ts < snap_end_ms
                 ]
-                if not unsettled_indices:
+                if not epoch_indices:
                     raise RiskRejectionError(
                         f"missing unsettled funding days for held Shadow position {sym}"
                     )
-                for idx in unsettled_indices:
+                for idx in epoch_indices:
                     fr_day = ds.fr_bybit_daily[idx]
                     if not math.isfinite(fr_day):
                         raise RiskRejectionError(
                             f"missing or non-finite funding rate for held Shadow position {sym} on day_ts={ds.day_ts_ms[idx]}"
                         )
-                    rem_rate = fr_day
-                    if ds.day_ts_ms[idx] == settled_day_ms and settled_ms > settled_day_ms:
-                        rem_rate -= state.intraday_funding_settled_rates.get(sym, 0.0)
-                    px_day = ds.close[idx] if (math.isfinite(ds.close[idx]) and ds.close[idx] > 0.0) else pos.last_mark_price
-                    multi_day_funding_pnl += -(pos.qty * px_day) * rem_rate
+                scalar_already = state.intraday_funding_settled_rates.get(sym, 0.0)
+                if state.funding_settled_by_day and scalar_already == 0.0:
+                    # Exact day-keyed subtraction (online Bybit monitor settlements split by UTC day).
+                    for idx in epoch_indices:
+                        day_key = str(ds.day_ts_ms[idx])
+                        settled_that_day = state.funding_settled_by_day.get(day_key, {}).get(sym, 0.0)
+                        rem_rate = ds.fr_bybit_daily[idx] - settled_that_day
+                        px_day = ds.close[idx] if (math.isfinite(ds.close[idx]) and ds.close[idx] > 0.0) else pos.last_mark_price
+                        multi_day_funding_pnl += -(pos.qty * px_day) * rem_rate
+                elif scalar_already != 0.0:
+                    # Epoch-total subtraction (cross-midnight scalar monitor settlements cover [epoch_start, settled]).
+                    total_epoch_rate = sum(ds.fr_bybit_daily[idx] for idx in epoch_indices)
+                    rem_rate = total_epoch_rate - scalar_already
+                    last_px = ds.close[epoch_indices[-1]]
+                    px_ref = last_px if (math.isfinite(last_px) and last_px > 0.0) else pos.last_mark_price
+                    multi_day_funding_pnl += -(pos.qty * px_ref) * rem_rate
+                else:
+                    for idx in epoch_indices:
+                        px_day = ds.close[idx] if (math.isfinite(ds.close[idx]) and ds.close[idx] > 0.0) else pos.last_mark_price
+                        multi_day_funding_pnl += -(pos.qty * px_day) * ds.fr_bybit_daily[idx]
             state.equity_usd += multi_day_funding_pnl
             state.cumulative_funding_usd += multi_day_funding_pnl
-            state.last_funding_settled_ms = snap_end_ms
+            state.funding_epoch_start_ms = snap_end_ms
+            state.last_funding_settled_ms = max(state.last_funding_settled_ms or 0, snap_end_ms)
             state.intraday_funding_settled_rates = {}
-        elif state.last_funding_settled_ms is None or snap_end_ms > state.last_funding_settled_ms:
-            state.last_funding_settled_ms = snap_end_ms
+            state.funding_settled_by_day = {
+                dk: dv for dk, dv in state.funding_settled_by_day.items() if int(dk) >= snap_end_ms
+            }
+        elif state.funding_epoch_start_ms is None or snap_end_ms > state.funding_epoch_start_ms:
+            state.funding_epoch_start_ms = snap_end_ms
+            state.last_funding_settled_ms = max(state.last_funding_settled_ms or 0, snap_end_ms)
             state.intraday_funding_settled_rates = {}
+            state.funding_settled_by_day = {
+                dk: dv for dk, dv in state.funding_settled_by_day.items() if int(dk) >= snap_end_ms
+            }
         shadow_broker.mark_to_market(state, snap.live_bbo, funding_rates_since_last=None)
 
     # Current live weights relative to equity
@@ -552,7 +578,10 @@ def _execute_monitor_under_lock(
     if mode == ExecutionMode.SHADOW:
         held_syms = [s for s, p in state.positions.items() if abs(p.qty) > 1e-12]
         intraday_fr: Optional[Dict[str, float]] = None
+        fetched_by_day_per_sym: Dict[str, Dict[int, float]] = {}
         now_ms = int(now.timestamp() * 1000)
+        if state.funding_epoch_start_ms is None and state.last_funding_settled_ms is not None:
+            state.funding_epoch_start_ms = state.last_funding_settled_ms
         if funding_rates_since_last is not None:
             intraday_fr = {str(k): float(v) for k, v in funding_rates_since_last.items()}
         elif (
@@ -561,27 +590,31 @@ def _execute_monitor_under_lock(
             and state.last_funding_settled_ms is not None
             and now_ms > state.last_funding_settled_ms
         ):
-            intraday_fr = {
-                sym: fetch_bybit_funding_between(
+            intraday_fr = {}
+            for sym in held_syms:
+                by_day = fetch_bybit_funding_by_day_between(
                     state.positions[sym].bybit_symbol, state.last_funding_settled_ms, now_ms
                 )
-                for sym in held_syms
-            }
+                if by_day is None:
+                    intraday_fr[sym] = float("nan")
+                else:
+                    fetched_by_day_per_sym[sym] = by_day
+                    intraday_fr[sym] = sum(by_day.values())
         if intraday_fr is not None:
             ShadowBroker().mark_to_market(state, fetched_bbo, funding_rates_since_last=intraday_fr)
-            prev_day_ms = (
-                (state.last_funding_settled_ms // DAY_MS) * DAY_MS
-                if state.last_funding_settled_ms is not None
-                else None
-            )
-            now_day_ms = (now_ms // DAY_MS) * DAY_MS
-            if prev_day_ms is not None and now_day_ms > prev_day_ms:
-                state.intraday_funding_settled_rates = {}
-            for sym in held_syms:
-                if sym in intraday_fr:
-                    state.intraday_funding_settled_rates[sym] = (
-                        state.intraday_funding_settled_rates.get(sym, 0.0) + float(intraday_fr[sym])
-                    )
+            if fetched_by_day_per_sym:
+                for sym, by_day in fetched_by_day_per_sym.items():
+                    for td, rate in by_day.items():
+                        dk = str(td)
+                        day_map = state.funding_settled_by_day.setdefault(dk, {})
+                        day_map[sym] = day_map.get(sym, 0.0) + float(rate)
+            else:
+                # Accumulate across the entire funding epoch (do NOT wipe on UTC midnight!).
+                for sym in held_syms:
+                    if sym in intraday_fr:
+                        state.intraday_funding_settled_rates[sym] = (
+                            state.intraday_funding_settled_rates.get(sym, 0.0) + float(intraday_fr[sym])
+                        )
             state.last_funding_settled_ms = max(state.last_funding_settled_ms or 0, now_ms)
 
     decision = guard.evaluate_intraday_risk(state, fetched_bbo)

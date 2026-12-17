@@ -1564,6 +1564,67 @@ class TestXsMultiAlpha(unittest.TestCase):
                     st2 = RuntimeState.from_dict(json.load(f))
                 self.assertEqual(st2.last_rebalance_day_utc, r2["signal_day_utc"])
 
+    def test_shadow_cross_midnight_monitor_funding_does_not_undercharge_on_rebalance(self) -> None:
+        # Codex exact scenario: constant price $100, holding 1.0 unit, 3%/day funding across 2 days ($6 total).
+        # Cross-midnight monitor settles 4% ($4), then rebalance MUST settle remaining 2% ($2) -> $6 total (NOT $3!).
+        snap_d0 = _make_synthetic_snapshot(self.now, n_syms=30)
+        snap_d2 = _make_synthetic_snapshot(self.now + datetime.timedelta(days=2), n_syms=30)
+        btc_d2 = snap_d2.series_by_symbol["BTCUSDT"]
+        const_btc = DailySeries(
+            symbol="BTCUSDT",
+            day_ts_ms=btc_d2.day_ts_ms,
+            high=tuple(101.0 for _ in btc_d2.day_ts_ms),
+            close=tuple(100.0 for _ in btc_d2.day_ts_ms),
+            oi_contracts=btc_d2.oi_contracts,
+            fr_bybit_daily=tuple(0.03 for _ in btc_d2.day_ts_ms),
+            fr_binance_daily=tuple(0.03 for _ in btc_d2.day_ts_ms),
+        )
+        snap_d2_custom = LiveMarketSnapshot(
+            fetched_at_utc=snap_d2.fetched_at_utc,
+            last_closed_day_ms=snap_d2.last_closed_day_ms,
+            series_by_symbol={**snap_d2.series_by_symbol, "BTCUSDT": const_btc},
+            live_bbo={**snap_d2.live_bbo, "BTCUSDT": (99.99, 100.01)},
+            instruments=snap_d2.instruments,
+            recent_funding_24h={**snap_d2.recent_funding_24h, "BTCUSDT": 0.03},
+        )
+        with tempfile.TemporaryDirectory() as td:
+            d0_end_ms = snap_d0.last_closed_day_ms + DAY_MS
+            st0 = RuntimeState(
+                mode=ExecutionMode.SHADOW.value,
+                profile=StrategyProfile.MAIN_A_SIGNALNET_3F.value,
+                equity_usd=5000.0,
+                peak_equity_usd=5000.0,
+                day_peak_equity_usd=5000.0,
+                last_rebalance_day_utc="2026-12-16",
+                funding_epoch_start_ms=d0_end_ms,
+                last_funding_settled_ms=d0_end_ms,
+                positions={"BTCUSDT": PositionState("BTCUSDT", "BTCUSDT", 1.0, 100.0, 100.0, 100.0)},
+            )
+            with open(os.path.join(td, "state.json"), "w", encoding="utf-8") as f:
+                json.dump(st0.to_dict(), f)
+
+            # Cross-midnight monitor runs on Day 2 (08:30Z) and settles 4% ($4) across Day 1 (3%) + Day 2 (1%).
+            run_monitor_cycle(
+                state_dir=td,
+                mode=ExecutionMode.SHADOW,
+                profile=StrategyProfile.MAIN_A_SIGNALNET_3F,
+                live_bbo={"BTCUSDT": (99.99, 100.01)},
+                now_utc=self.now + datetime.timedelta(days=1, hours=8, minutes=30),
+                funding_rates_since_last={"BTCUSDT": 0.04},
+            )
+            # Day 3 rebalance closes out Day 1 + Day 2 (6% total) -> must charge remaining 2% ($2) -> -$6.00 total!
+            run_rebalance_cycle(
+                state_dir=td,
+                mode=ExecutionMode.SHADOW,
+                profile=StrategyProfile.MAIN_A_SIGNALNET_3F,
+                initial_nav_usd=5000.0,
+                snapshot=snap_d2_custom,
+                now_utc=self.now + datetime.timedelta(days=2),
+            )
+            with open(os.path.join(td, "state.json"), "r", encoding="utf-8") as f:
+                st_end = RuntimeState.from_dict(json.load(f))
+            self.assertAlmostEqual(st_end.cumulative_funding_usd, -6.0, places=5)
+
 
 if __name__ == "__main__":
     unittest.main()

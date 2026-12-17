@@ -86,8 +86,10 @@ class RuntimeState:
     ema_weights_tsmom: Dict[str, float] = field(default_factory=dict)
     daily_refs_day_utc: Optional[str] = None
     daily_ref_prices: Dict[str, float] = field(default_factory=dict)
+    funding_epoch_start_ms: Optional[int] = None
     last_funding_settled_ms: Optional[int] = None
     intraday_funding_settled_rates: Dict[str, float] = field(default_factory=dict)
+    funding_settled_by_day: Dict[str, Dict[str, float]] = field(default_factory=dict)
     positions: Dict[str, PositionState] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
@@ -141,6 +143,11 @@ class RuntimeState:
                 str(k): float(v)
                 for k, v in dict(raw.get("daily_ref_prices", {})).items()  # type: ignore[arg-type]
             },
+            funding_epoch_start_ms=(
+                int(raw["funding_epoch_start_ms"])  # type: ignore[arg-type]
+                if raw.get("funding_epoch_start_ms") is not None
+                else None
+            ),
             last_funding_settled_ms=(
                 int(raw["last_funding_settled_ms"])  # type: ignore[arg-type]
                 if raw.get("last_funding_settled_ms") is not None
@@ -149,6 +156,10 @@ class RuntimeState:
             intraday_funding_settled_rates={
                 str(k): float(v)
                 for k, v in dict(raw.get("intraday_funding_settled_rates", {})).items()  # type: ignore[arg-type]
+            },
+            funding_settled_by_day={
+                str(day_k): {str(sk): float(sv) for sk, sv in dict(day_v).items()}  # type: ignore[arg-type]
+                for day_k, day_v in dict(raw.get("funding_settled_by_day", {})).items()  # type: ignore[arg-type]
             },
             positions=positions,
         )
