@@ -207,6 +207,13 @@ def _execute_rebalance_under_lock(
         snap.last_closed_day_ms / 1000.0, tz=datetime.timezone.utc
     ).strftime("%Y-%m-%d")
 
+    active_day = state.daily_refs_day_utc or state.last_rebalance_day_utc
+    is_same_trading_day = active_day is None or active_day == snap_day_utc
+    if state.halved_today and is_same_trading_day:
+        raise RiskRejectionError(
+            f"emergency halve already completed for {snap_day_utc}; cannot restore risk until next UTC day"
+        )
+
     if state.last_rebalance_day_utc == snap_day_utc and not force_same_day:
         if mode == ExecutionMode.SHADOW:
             # Mark-to-market live prices only (never re-accrue 24h funding on same-day skip),
@@ -262,9 +269,13 @@ def _execute_rebalance_under_lock(
         # Prune any latched stops/halve targets that live exchange reconciliation confirms are already satisfied;
         # fail closed BEFORE generating any rebalance orders if any risk exit is still uncompleted!
         if state.pending_coin_stops:
-            state.pending_coin_stops = [
-                s for s in state.pending_coin_stops if s in live_pos and abs(live_pos[s].qty) > 1e-12
-            ]
+            still_open: list[str] = []
+            for s in state.pending_coin_stops:
+                if s in live_pos and abs(live_pos[s].qty) > 1e-12:
+                    still_open.append(s)
+                elif s not in state.stopped_symbols_today:
+                    state.stopped_symbols_today.append(s)
+            state.pending_coin_stops = still_open
         if state.halve_target_abs_qty:
             halve_done = True
             for sym, tgt in state.halve_target_abs_qty.items():
@@ -286,6 +297,11 @@ def _execute_rebalance_under_lock(
         if state.halve_target_abs_qty:
             raise RiskRejectionError(
                 f"pending emergency halve {sorted(state.halve_target_abs_qty.keys())} must finish via monitor before rebalancing"
+            )
+        if state.halved_today and is_same_trading_day:
+            atomic_write_json(state_path, state.to_dict())
+            raise RiskRejectionError(
+                f"emergency halve completed for {snap_day_utc}; cannot restore risk until next UTC day"
             )
         if is_first_live_init:
             state.peak_equity_usd = live_eq
@@ -429,6 +445,11 @@ def _execute_rebalance_under_lock(
             raise RiskRejectionError(
                 f"pending emergency halve {sorted(state.halve_target_abs_qty.keys())} must finish via monitor before rebalancing"
             )
+        if state.halved_today and is_same_trading_day:
+            atomic_write_json(state_path, state.to_dict())
+            raise RiskRejectionError(
+                f"emergency halve completed for {snap_day_utc}; cannot restore risk until next UTC day"
+            )
 
     # Current live weights relative to equity
     prev_live_w: Optional[Dict[str, float]] = None
@@ -498,6 +519,7 @@ def _execute_rebalance_under_lock(
         now_utc=check_now,
         post_rebalance_weights=post_weights,
         authenticated_account_id=verified_acct_id,
+        signal_day_utc=sig_res.signal_day_utc,
     )
 
     if mode == ExecutionMode.LIVE_SMALL:
@@ -510,6 +532,7 @@ def _execute_rebalance_under_lock(
             state.halved_today = False
             state.halve_target_abs_qty = {}
             state.pending_coin_stops = []
+            state.stopped_symbols_today = []
             state.daily_refs_day_utc = sig_res.signal_day_utc
             state.daily_ref_prices = {
                 sym: 0.5 * (bbo[0] + bbo[1])
@@ -535,6 +558,9 @@ def _execute_rebalance_under_lock(
     else:
         was_flat_before = not any(abs(p.qty) > 1e-12 for p in state.positions.values())
         fills = ShadowBroker().execute_intents(state, intents, check_now, reset_day_refs=True)
+        if state.daily_refs_day_utc != sig_res.signal_day_utc:
+            state.daily_refs_day_utc = sig_res.signal_day_utc
+            state.stopped_symbols_today = []
         exec_ms = int(check_now.timestamp() * 1000)
         if online_mode or (was_flat_before and any(abs(p.qty) > 1e-12 for p in state.positions.values())):
             state.funding_epoch_start_ms = exec_ms
@@ -757,9 +783,13 @@ def _execute_monitor_under_lock(
 
     # Prune any latched pending_coin_stops whose live positions are already confirmed flat!
     if state.pending_coin_stops:
-        state.pending_coin_stops = [
-            s for s in state.pending_coin_stops if s in state.positions and abs(state.positions[s].qty) > 1e-12
-        ]
+        still_open_mon: list[str] = []
+        for s in state.pending_coin_stops:
+            if s in state.positions and abs(state.positions[s].qty) > 1e-12:
+                still_open_mon.append(s)
+            elif s not in state.stopped_symbols_today:
+                state.stopped_symbols_today.append(s)
+        state.pending_coin_stops = still_open_mon
 
     def _latch_and_persist_decision(dec: IntradayRiskDecision) -> None:
         dirty = False
@@ -895,6 +925,8 @@ def _execute_monitor_under_lock(
                     if rem_q < max(min_q * 0.5, 1e-12):
                         if sym in state.positions:
                             state.positions[sym].stopped_today = True
+                        if sym not in state.stopped_symbols_today:
+                            state.stopped_symbols_today.append(sym)
                         if sym in state.pending_coin_stops:
                             state.pending_coin_stops.remove(sym)
                     else:
@@ -910,6 +942,8 @@ def _execute_monitor_under_lock(
                     if rem_q < max(min_q * 0.5, 1e-12):
                         if sym in state.positions:
                             state.positions[sym].stopped_today = True
+                        if sym not in state.stopped_symbols_today:
+                            state.stopped_symbols_today.append(sym)
                         if sym in state.pending_coin_stops:
                             state.pending_coin_stops.remove(sym)
                     else:
@@ -944,6 +978,8 @@ def _execute_monitor_under_lock(
                     rem_q = abs(state.positions[o.symbol].qty) if o.symbol in state.positions else 0.0
                     if rem_q <= 1e-12:
                         state.pending_coin_stops.remove(o.symbol)
+                        if o.symbol not in state.stopped_symbols_today:
+                            state.stopped_symbols_today.append(o.symbol)
             if decision.action == "single_coin_stop":
                 for sym in dict.fromkeys((*decision.triggered_symbols, *decision.missing_bbo_symbols)):
                     rem_q = abs(state.positions[sym].qty) if sym in state.positions else 0.0
@@ -972,9 +1008,13 @@ def _execute_monitor_under_lock(
 
     # Prune any latched stops whose positions are already confirmed flat (e.g. closed out-of-band during cancel).
     if state.pending_coin_stops:
-        state.pending_coin_stops = [
-            s for s in state.pending_coin_stops if s in state.positions and abs(state.positions[s].qty) > 1e-12
-        ]
+        still_open_end: list[str] = []
+        for s in state.pending_coin_stops:
+            if s in state.positions and abs(state.positions[s].qty) > 1e-12:
+                still_open_end.append(s)
+            elif s not in state.stopped_symbols_today:
+                state.stopped_symbols_today.append(s)
+        state.pending_coin_stops = still_open_end
 
     if decision.latch_pause:
         state.paused = True

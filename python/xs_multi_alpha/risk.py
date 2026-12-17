@@ -82,6 +82,7 @@ class RuntimeState:
     halved_today: bool = False
     halve_target_abs_qty: Dict[str, float] = field(default_factory=dict)
     pending_coin_stops: List[str] = field(default_factory=list)
+    stopped_symbols_today: List[str] = field(default_factory=list)
     cumulative_funding_usd: float = 0.0
     cumulative_fees_usd: float = 0.0
     ema_weights_a: Dict[str, float] = field(default_factory=dict)
@@ -128,6 +129,7 @@ class RuntimeState:
                 for k, v in dict(raw.get("halve_target_abs_qty", {})).items()  # type: ignore[arg-type]
             },
             pending_coin_stops=[str(s) for s in list(raw.get("pending_coin_stops", []))],  # type: ignore[arg-type]
+            stopped_symbols_today=[str(s) for s in list(raw.get("stopped_symbols_today", []))],  # type: ignore[arg-type]
             cumulative_funding_usd=float(raw.get("cumulative_funding_usd", 0.0)),  # type: ignore[arg-type]
             cumulative_fees_usd=float(raw.get("cumulative_fees_usd", 0.0)),  # type: ignore[arg-type]
             ema_weights_a={
@@ -366,6 +368,7 @@ class RiskGuard:
         now_utc: datetime.datetime,
         post_rebalance_weights: Optional[Mapping[str, float]] = None,
         authenticated_account_id: Optional[str] = None,
+        signal_day_utc: Optional[str] = None,
     ) -> None:
         """Fail-closed pre-trade gate checked before ANY rebalance order is sent."""
         if state.paused:
@@ -380,6 +383,25 @@ class RiskGuard:
             raise RiskRejectionError(
                 f"pending emergency halve {sorted(state.halve_target_abs_qty.keys())} must finish via monitor before rebalancing"
             )
+        active_day = state.daily_refs_day_utc or state.last_rebalance_day_utc
+        is_same_trading_day = (
+            signal_day_utc is None
+            or active_day is None
+            or active_day == signal_day_utc
+        )
+        if state.halved_today and is_same_trading_day:
+            raise RiskRejectionError(
+                f"emergency halve already completed for {signal_day_utc or 'current UTC day'}; cannot restore risk until next UTC day"
+            )
+        if is_same_trading_day:
+            stopped_set = set(state.stopped_symbols_today) | {
+                s for s, p in state.positions.items() if p.stopped_today
+            }
+            reopened = sorted({o.symbol for o in intents if (not o.reduce_only) and o.symbol in stopped_set})
+            if reopened:
+                raise RiskRejectionError(
+                    f"cannot reopen single-coin stopped symbol(s) {reopened} on the same UTC trading day"
+                )
         self.validate_activation(
             now_utc, state.equity_usd, authenticated_account_id=authenticated_account_id
         )

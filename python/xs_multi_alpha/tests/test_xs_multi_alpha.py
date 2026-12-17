@@ -2726,6 +2726,108 @@ class TestXsMultiAlpha(unittest.TestCase):
                     )
                 self.assertAlmostEqual(m["fees_usd_cycle"], 0.0517, places=4)
 
+    def test_same_day_rebalance_rejected_after_completed_emergency_halve_or_coin_stop(self) -> None:
+        # Codex exact scenario: LiveSmall emergency halve already completed on same day (halved_today=True,
+        # halve_target_abs_qty={}, last_rebalance_day_utc=None, equity=3760, day_peak=4000).
+        # Same-day rebalance retry MUST fail closed (0 orders submitted!) so full risk is never restored;
+        # next UTC trading day rebalance MUST succeed and reset halved_today=False!
+        prof = StrategyProfile.MAIN_A_SIGNALNET_3F
+        hmac_key = hashlib.sha256(b"monday-xs-same-day-halve-guard-fixture").hexdigest()
+        env = _valid_envelope(prof, self.now, secret=hmac_key, account_id="uid-sdh", max_nav_usd=5000.0, max_order_usd=2000.0)
+        snap_today = _make_synthetic_snapshot(self.now, n_syms=30)
+        snap_next = _make_synthetic_snapshot(self.now + datetime.timedelta(days=1), n_syms=30)
+        today_str = datetime.datetime.fromtimestamp(
+            snap_today.last_closed_day_ms / 1000.0, tz=datetime.timezone.utc
+        ).strftime("%Y-%m-%d")
+        orders_created: list[dict] = []
+
+        def fake_signed(method: str, path: str, body_or_query: str) -> dict:
+            if path == "/v5/user/query-api":
+                return {"retCode": 0, "result": {"userID": "uid-sdh"}}
+            if path == "/v5/account/wallet-balance":
+                return {"retCode": 0, "result": {"list": [{"totalEquity": "3760.0"}]}}
+            if path == "/v5/position/list":
+                return {"retCode": 0, "result": {"list": [], "nextPageCursor": ""}}
+            if path in ("/v5/order/realtime", "/v5/order/history"):
+                if "orderId=" in body_or_query:
+                    return {"retCode": 0, "result": {"list": [{"orderStatus": "New", "cumExecQty": "0", "avgPrice": "0"}]}}
+                return {"retCode": 0, "result": {"list": [], "nextPageCursor": ""}}
+            if path == "/v5/order/create":
+                orders_created.append(json.loads(body_or_query))
+                return {"retCode": 0, "result": {"orderId": f"ord-next-{len(orders_created)}"}}
+            raise AssertionError(f"unexpected {path}")
+
+        env_vars = {"MONDAY_ENVELOPE_HMAC_KEY": hmac_key, "BYBIT_API_KEY": "k", "BYBIT_API_SECRET": "s"}
+        with mock.patch.dict(os.environ, env_vars), mock.patch.object(
+            BybitV5LiveSmallBroker, "_signed_request", side_effect=fake_signed
+        ):
+            with tempfile.TemporaryDirectory() as td:
+                st_halved = RuntimeState(
+                    mode=ExecutionMode.LIVE_SMALL.value,
+                    profile=prof.value,
+                    equity_usd=3760.0,
+                    peak_equity_usd=4000.0,
+                    day_peak_equity_usd=4000.0,
+                    last_rebalance_day_utc=None,
+                    live_initialized=True,
+                    halved_today=True,
+                    daily_refs_day_utc=today_str,
+                )
+                with open(os.path.join(td, "state.json"), "w", encoding="utf-8") as f:
+                    json.dump(st_halved.to_dict(), f)
+
+                # 1) Same-day retry after completed emergency halve -> REJECTED fail-closed, 0 orders!
+                with self.assertRaises(RiskRejectionError):
+                    run_rebalance_cycle(
+                        state_dir=td,
+                        mode=ExecutionMode.LIVE_SMALL,
+                        profile=prof,
+                        initial_nav_usd=4000.0,
+                        snapshot=snap_today,
+                        envelope=env,
+                        confirm_live_small=True,
+                        now_utc=self.now,
+                    )
+                self.assertEqual(len(orders_created), 0)
+
+                # 2) Next UTC day rebalance -> allowed and resets halved_today=False!
+                rec_next = run_rebalance_cycle(
+                    state_dir=td,
+                    mode=ExecutionMode.LIVE_SMALL,
+                    profile=prof,
+                    initial_nav_usd=4000.0,
+                    snapshot=snap_next,
+                    envelope=env,
+                    confirm_live_small=True,
+                    now_utc=self.now + datetime.timedelta(days=1),
+                )
+                self.assertEqual(rec_next["event"], "rebalance_executed")
+                self.assertGreater(len(orders_created), 0)
+                with open(os.path.join(td, "state.json"), "r", encoding="utf-8") as f:
+                    st_next = RuntimeState.from_dict(json.load(f))
+                self.assertFalse(st_next.halved_today)
+
+        # 3) Same-day single-coin stop protection: stopped_symbols_today blocks same-day re-entry!
+        guard = RiskGuard(ExecutionMode.SHADOW, prof)
+        st_stop = RuntimeState(
+            mode=ExecutionMode.SHADOW.value,
+            profile=prof.value,
+            equity_usd=4000.0,
+            daily_refs_day_utc=today_str,
+            stopped_symbols_today=["BTCUSDT"],
+        )
+        reopen_intent = OrderIntent("BTCUSDT", "BTCUSDT", "Buy", 0.01, 500.0, 50000.0, 49995.0, 50005.0, False, "daily_rebalance")
+        with self.assertRaises(RiskRejectionError):
+            guard.validate_rebalance_batch(
+                state=st_stop,
+                target_weights={"BTCUSDT": 0.08},
+                intents=[reopen_intent],
+                data_age_sec=5.0,
+                valid_symbol_count=30,
+                now_utc=self.now,
+                signal_day_utc=today_str,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
