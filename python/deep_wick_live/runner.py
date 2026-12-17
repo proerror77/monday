@@ -57,6 +57,7 @@ from .ws_client import AsyncWebSocketClient, WebSocketError
 # Pre-expiry wind-down windows so the runtime never leaves unmanaged positions after envelope expiry.
 PRE_EXPIRY_ENTRY_STOP_SECONDS = 7200  # 2h before expiry: stop new entries & cancel resting entry quotes
 PRE_EXPIRY_FLATTEN_SECONDS = 900      # 15m before expiry: actively flatten open positions while valid
+RECONCILE_STALE_MS = 15_000           # Fail closed on new entries if account reconciliation lags >15s or errors
 
 
 def _now_ms() -> int:
@@ -241,6 +242,15 @@ class DeepWickRunner:
         self._cb_metrics: Dict[str, float] = {}
         self._last_backfill_attempt_ms: int = 0
         self._backfill_task: Optional[asyncio.Task[Any]] = None
+        self._reconcile_healthy: bool = False
+
+    def _is_reconcile_fresh(self, now_ms: int) -> bool:
+        """Fail closed on new entries whenever account risk reconciliation failed or went stale."""
+        if not self._reconcile_healthy:
+            return False
+        if self.state.last_reconcile_ms <= 0:
+            return False
+        return (now_ms - self.state.last_reconcile_ms) <= RECONCILE_STALE_MS
 
     def _eff_max_concurrent(self) -> int:
         if self.envelope is not None:
@@ -340,6 +350,8 @@ class DeepWickRunner:
             self.engine.check_day_rollover_and_equity_halts(
                 eq_shadow, eq_shadow, now_ms, daily_halt_usd_cap=self._eff_daily_halt_usd()
             )
+        self.state.last_reconcile_ms = now_ms
+        self._reconcile_healthy = True
         return _persist_all(
             self.state_dir, self.engine, self.spec, now_ms, cb_active, cb_reason, cb_metrics
         )
@@ -768,8 +780,9 @@ class DeepWickRunner:
                             tracked_pos.cum_entry_cost_closed_usd += part_entry_cost
                             tracked_pos.cum_exit_notional_usd += part_exit_notional
                             tracked_pos.cum_exit_fee_usd += part_fee
-                        tracked_pos.qty = signed_qty
+                            tracked_pos.qty = signed_qty
             self.state.last_reconcile_ms = now_ms
+            self._reconcile_healthy = True
             _persist_all(self.state_dir, self.engine, self.spec, now_ms, cb_active, cb_reason, cb_metrics)
             return
 
@@ -908,8 +921,9 @@ class DeepWickRunner:
                 if pos is None:
                     continue
             elif abs(signed_qty - pos.qty) > inst.qty_step * 0.5:
-                # If position shrank due to partial TP/IOC fill, fold any tracked IOC fills first,
-                # then accumulate any remaining unaccounted closed slice before updating pos.qty!
+                # If position shrank due to partial TP/IOC fill, fold any tracked IOC fills first.
+                # NEVER restore pos.qty upward from a stale ex_positions snapshot after newer
+                # order-status fills already decremented pos.qty!
                 if signed_qty < pos.qty:
                     if pos.exit_order_accounted_qty:
                         self._poll_pending_ioc_exit_fills(pos, sym, inst.qty_step)
@@ -930,7 +944,12 @@ class DeepWickRunner:
                         pos.cum_entry_cost_closed_usd += part_entry_cost
                         pos.cum_exit_notional_usd += part_exit_notional
                         pos.cum_exit_fee_usd += part_fee
-                pos.qty = signed_qty
+                        pos.qty = signed_qty
+                    elif pos.qty <= 0.0:
+                        continue
+                else:
+                    if not pos.exit_order_accounted_qty:
+                        pos.qty = signed_qty
                 pos.entry_price = entry_px
                 pos.tp_price = quantize_up(entry_px * (1.0 + self.spec.tp_bps * 1e-4), inst.tick_size)
                 pos.sl_price = entry_px * (1.0 - self.spec.catastrophic_sl_bps * 1e-4)
@@ -938,6 +957,8 @@ class DeepWickRunner:
                     self.private_client.cancel_order(sym, str(tp_o["orderId"]))
                 ex_tp_by_sym[sym] = []
                 pos.tp_order_id = None
+            if pos.qty <= 0.0:
+                continue
 
             # Check immediate SL or 60m TTL exit using refreshed BBO and live exchange mark_px!
             exit_reason = pos.pending_exit_reason or self.engine.evaluate_position_exit(
@@ -1038,6 +1059,7 @@ class DeepWickRunner:
                 )
 
         self.state.last_reconcile_ms = now_ms
+        self._reconcile_healthy = True
         _persist_all(self.state_dir, self.engine, self.spec, now_ms, cb_active, cb_reason, cb_metrics)
 
     def _reconcile_shadow_sync(self, now_ms: int) -> None:
@@ -1118,6 +1140,7 @@ class DeepWickRunner:
                     },
                 )
         self.state.last_reconcile_ms = now_ms
+        self._reconcile_healthy = True
         _persist_all(self.state_dir, self.engine, self.spec, now_ms, cb_active, cb_reason, cb_metrics)
 
     async def _maybe_arm_entry(self, sym: str, now_ms: int) -> None:
@@ -1126,6 +1149,8 @@ class DeepWickRunner:
             return
         async with self._order_lock:
             if self._stop_event.is_set():
+                return
+            if not self._is_reconcile_fresh(now_ms):
                 return
             env_block, _ = self._envelope_expiry_state(now_ms)
             if env_block:
@@ -1320,6 +1345,7 @@ class DeepWickRunner:
                     else:
                         self._reconcile_shadow_sync(now_ms)
             except Exception as exc:
+                self._reconcile_healthy = False
                 append_jsonl(
                     self.ledger_path,
                     {
@@ -1395,11 +1421,13 @@ class DeepWickRunner:
             if self._inflight_futures:
                 await asyncio.gather(*list(self._inflight_futures), return_exceptions=True)
 
-        # Graceful shutdown: cancel resting entry orders while preserving protective reduceOnly TP orders.
+        # Graceful shutdown: cancel resting entry orders, then run a final live reconciliation
+        # pass to adopt and protect any entry filled right before cancellation completed!
         now_ms = _now_ms()
         async with self._order_lock:
             if self.mode == ExecutionMode.LIVE_SMALL and self.private_client is not None:
                 cancelled = await asyncio.to_thread(self.private_client.cancel_all_open_orders, entry_only=True)
+                await asyncio.to_thread(self._reconcile_live_sync, now_ms)
                 self.state.armed_entries.clear()
                 append_jsonl(
                     self.ledger_path,
@@ -1407,6 +1435,7 @@ class DeepWickRunner:
                         "event": "graceful_shutdown",
                         "timestamp_utc": utc_iso_str(now_ms),
                         "cancelled_entry_orders": cancelled,
+                        "open_positions_protected": len(self.state.open_positions),
                     },
                 )
             assert self.engine is not None

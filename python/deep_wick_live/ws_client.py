@@ -7,6 +7,7 @@ import base64
 import os
 import ssl
 import struct
+import time
 import urllib.parse
 from typing import Optional
 
@@ -96,6 +97,9 @@ class AsyncWebSocketClient:
         self._reader: Optional[asyncio.StreamReader] = None
         self._writer: Optional[asyncio.StreamWriter] = None
         self._closed = False
+        self._rx_buf = bytearray()
+        self._frag_opcode: Optional[int] = None
+        self._frag_chunks: list[bytes] = []
 
     async def connect(self) -> None:
         ssl_ctx = ssl.create_default_context() if self.scheme == "wss" else None
@@ -146,6 +150,9 @@ class AsyncWebSocketClient:
                 headers[k.strip().lower()] = v.strip()
         if headers.get("sec-websocket-accept") != expected_accept:
             raise WebSocketError("WebSocket Sec-WebSocket-Accept validation failed")
+        self._rx_buf.clear()
+        self._frag_opcode = None
+        self._frag_chunks.clear()
         self._closed = False
 
     async def _send_frame(self, opcode: int, payload: bytes) -> None:
@@ -173,37 +180,60 @@ class AsyncWebSocketClient:
     async def send_pong(self, payload: bytes = b"") -> None:
         await self._send_frame(0xA, payload[:125])
 
-    async def _read_exact(self, n: int, timeout: float) -> bytes:
-        assert self._reader is not None
-        try:
-            return await asyncio.wait_for(self._reader.readexactly(n), timeout=timeout)
-        except (asyncio.IncompleteReadError, EOFError) as exc:
-            raise WebSocketError(f"WebSocket stream closed unexpectedly (EOF): {exc}") from exc
+    def _try_pop_frame(self) -> Optional[tuple[bool, int, bytes]]:
+        """Parse one complete RFC-6455 frame from _rx_buf without consuming partial bytes."""
+        buf = self._rx_buf
+        if len(buf) < 2:
+            return None
+        b1, b2 = buf[0], buf[1]
+        fin = bool(b1 & 0x80)
+        opcode = b1 & 0x0F
+        masked = bool(b2 & 0x80)
+        length = b2 & 0x7F
+        pos = 2
+        if length == 126:
+            if len(buf) < pos + 2:
+                return None
+            length = struct.unpack("!H", buf[pos : pos + 2])[0]
+            pos += 2
+        elif length == 127:
+            if len(buf) < pos + 8:
+                return None
+            length = struct.unpack("!Q", buf[pos : pos + 8])[0]
+            pos += 8
+        if length > _MAX_FRAME_BYTES:
+            raise WebSocketError(f"WebSocket frame too large: {length} bytes")
+        mask_len = 4 if masked else 0
+        total_len = pos + mask_len + length
+        if len(buf) < total_len:
+            return None
+        mask_key = bytes(buf[pos : pos + mask_len]) if masked else b""
+        pos += mask_len
+        data = bytes(buf[pos : pos + length])
+        del buf[:total_len]
+        if masked:
+            data = bytes(b ^ mask_key[i & 3] for i, b in enumerate(data))
+        return fin, opcode, data
 
     async def recv_text(self, timeout: float = 20.0) -> str:
+        """Receive one complete WebSocket text message, preserving partial frame & fragment state across timeouts."""
         if self._reader is None or self._closed:
             raise WebSocketError("WebSocket is not connected")
-        chunks: list[bytes] = []
-        msg_opcode: Optional[int] = None
+        deadline = time.monotonic() + timeout
 
         while True:
-            hdr = await self._read_exact(2, timeout)
-            b1, b2 = hdr[0], hdr[1]
-            fin = bool(b1 & 0x80)
-            opcode = b1 & 0x0F
-            masked = bool(b2 & 0x80)
-            length = b2 & 0x7F
-            if length == 126:
-                length = struct.unpack("!H", await self._read_exact(2, timeout))[0]
-            elif length == 127:
-                length = struct.unpack("!Q", await self._read_exact(8, timeout))[0]
-            if length > _MAX_FRAME_BYTES:
-                raise WebSocketError(f"WebSocket frame too large: {length} bytes")
-            mask_key = await self._read_exact(4, timeout) if masked else b""
-            data = await self._read_exact(length, timeout) if length else b""
-            if masked:
-                data = bytes(b ^ mask_key[i & 3] for i, b in enumerate(data))
+            frame = self._try_pop_frame()
+            if frame is None:
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    raise asyncio.TimeoutError()
+                chunk = await asyncio.wait_for(self._reader.read(65536), timeout=rem)
+                if not chunk:
+                    raise WebSocketError("WebSocket stream closed unexpectedly (EOF)")
+                self._rx_buf.extend(chunk)
+                continue
 
+            fin, opcode, data = frame
             if opcode == 0x9:  # Ping
                 await self.send_pong(data)
                 continue
@@ -214,23 +244,32 @@ class AsyncWebSocketClient:
                 raise WebSocketError("WebSocket closed by peer")
 
             if opcode in (0x1, 0x2):
-                msg_opcode = opcode
-                chunks = [data]
+                if self._frag_opcode is not None:
+                    raise WebSocketError("unexpected new data frame before previous fragmented message finished")
+                self._frag_opcode = opcode
+                self._frag_chunks = [data]
             elif opcode == 0x0:
-                if msg_opcode is None:
+                if self._frag_opcode is None:
                     raise WebSocketError("unexpected WebSocket continuation frame")
-                chunks.append(data)
+                if sum(len(c) for c in self._frag_chunks) + len(data) > _MAX_FRAME_BYTES:
+                    raise WebSocketError("fragmented WebSocket message exceeds max frame size")
+                self._frag_chunks.append(data)
             else:
                 raise WebSocketError(f"unsupported WebSocket opcode: {opcode}")
 
             if fin:
-                full = b"".join(chunks)
+                full = b"".join(self._frag_chunks)
+                self._frag_opcode = None
+                self._frag_chunks = []
                 return full.decode("utf-8", errors="replace")
 
     async def close(self) -> None:
         if self._closed:
             return
         self._closed = True
+        self._rx_buf.clear()
+        self._frag_opcode = None
+        self._frag_chunks.clear()
         writer = self._writer
         self._writer = None
         self._reader = None

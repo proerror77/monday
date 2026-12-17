@@ -1282,6 +1282,95 @@ class TestReconciliationAndExecution(unittest.TestCase):
             self.assertFalse(runner.state.day_new_entry_halted)
             self.assertAlmostEqual(runner.state.day_start_equity_usd, 94.5, places=4)
 
+    def test_graceful_shutdown_protects_position_filled_during_final_cancel(self):
+        with tempfile.TemporaryDirectory() as td:
+            runner, priv, _ = self._make_live_runner(td)
+            assert runner.engine is not None
+            orig_cancel_all = priv.cancel_all_open_orders
+            filled_on_shutdown = {"done": False}
+
+            def cancel_with_late_fill(*, entry_only: bool = False) -> int:
+                n = orig_cancel_all(entry_only=entry_only)
+                # Simulate an entry filling right as graceful shutdown cancels resting orders!
+                if entry_only and not filled_on_shutdown["done"] and runner._stop_event.is_set():
+                    filled_on_shutdown["done"] = True
+                    priv.positions["SOLUSDT"] = (4.0, 9.82, 9.85)
+                return n
+
+            priv.cancel_all_open_orders = cancel_with_late_fill  # type: ignore[method-assign]
+
+            async def idle_ws():
+                await runner._stop_event.wait()
+
+            async def idle_rec():
+                await runner._stop_event.wait()
+
+            runner._ws_loop = idle_ws  # type: ignore[method-assign]
+            runner._reconcile_loop = idle_rec  # type: ignore[method-assign]
+
+            final_status = asyncio.run(runner.run(max_runtime_seconds=0.05))
+            self.assertIn("SOLUSDT", runner.state.open_positions)
+            self.assertEqual(final_status["open_positions_count"], 1)
+            tp_orders = [o for o in priv.placed_post_only if o["symbol"] == "SOLUSDT" and o["reduceOnly"]]
+            self.assertEqual(len(tp_orders), 1)
+            self.assertEqual(tp_orders[0]["side"], "Sell")
+
+    def test_stale_position_snapshot_does_not_restore_already_filled_ioc_qty(self):
+        with tempfile.TemporaryDirectory() as td:
+            runner, priv, _ = self._make_live_runner(td)
+            assert runner.engine is not None
+            t0 = int(datetime.datetime.now(tz=datetime.timezone.utc).timestamp() * 1000)
+            runner.state.ws_last_msg_ms = t0
+            runner.engine.update_ticker("SOLUSDT", 10.0, 10.01, 10.0, t0)
+            priv.positions["SOLUSDT"] = (4.0, 10.0, 10.0)
+            runner._reconcile_live_sync(t0)
+            pos = runner.state.open_positions["SOLUSDT"]
+            # Simulate an already-submitted IOC order whose initial query saw 0, while on the next tick
+            # ex_positions lags at 2.0 even though fetch_order_status already confirms all 4.0 filled @ 10.0!
+            pos.pending_exit_reason = "ttl_60m"
+            pos.last_exit_order_id = "ioc-lag-1"
+            pos.exit_order_accounted_qty["ioc-lag-1"] = 0.0
+            pos.exit_order_accounted_notional_usd["ioc-lag-1"] = 0.0
+            priv.order_statuses["ioc-lag-1"] = ("Filled", 4.0, 10.0)
+            priv.positions["SOLUSDT"] = (2.0, 10.0, 10.0)
+
+            runner._reconcile_live_sync(t0 + 2_000)
+            # pos.qty MUST stay 0.0 (NOT restored back to stale 2.0!) and no extra IOC submitted!
+            self.assertAlmostEqual(pos.qty, 0.0, places=6)
+            self.assertAlmostEqual(pos.cum_closed_qty, 4.0, places=6)
+            self.assertEqual(len(priv.placed_ioc), 0)
+
+            # Next tick exchange catches up to flat -> exact volume 80.0 (NOT 120.0)!
+            priv.positions.pop("SOLUSDT")
+            runner._reconcile_live_sync(t0 + 4_000)
+            self.assertEqual(runner.state.total_trades, 1)
+            self.assertAlmostEqual(runner.state.cumulative_volume_usd, 80.0, places=4)
+
+    def test_reconcile_failure_or_staleness_blocks_new_entries(self):
+        with tempfile.TemporaryDirectory() as td:
+            runner, priv, _ = self._make_live_runner(td)
+            assert runner.engine is not None
+            t0 = int(datetime.datetime.now(tz=datetime.timezone.utc).timestamp() * 1000)
+            runner.state.ws_last_msg_ms = t0
+            runner.engine.update_ticker("SOLUSDT", 9.87, 9.88, 9.875, t0)
+
+            # 1. Stale last_reconcile_ms (2 minutes ago) -> MUST block new entry!
+            runner.state.last_reconcile_ms = t0 - 120_000
+            asyncio.run(runner._maybe_arm_entry("SOLUSDT", t0))
+            self.assertEqual(len(priv.placed_post_only), 0)
+
+            # 2. Failed reconcile sets _reconcile_healthy=False -> MUST block even with fresh timestamp!
+            runner.state.last_reconcile_ms = t0
+            runner._reconcile_healthy = False
+            asyncio.run(runner._maybe_arm_entry("SOLUSDT", t0))
+            self.assertEqual(len(priv.placed_post_only), 0)
+
+            # 3. Once reconciliation succeeds again, entry arming resumes cleanly!
+            runner._reconcile_live_sync(t0)
+            asyncio.run(runner._maybe_arm_entry("SOLUSDT", t0))
+            self.assertEqual(len(priv.placed_post_only), 1)
+            self.assertIn("SOLUSDT", runner.state.armed_entries)
+
 
 class TestStdlibWebSocketClient(unittest.TestCase):
     def test_rfc6455_accept_key_normative_vector(self):
@@ -1390,6 +1479,56 @@ class TestStdlibWebSocketClient(unittest.TestCase):
                 await server.wait_closed()
 
         asyncio.run(_run())
+
+    def test_ws_timeout_between_fragments_and_mid_frame_preserves_parser_state(self):
+        async def _run():
+            async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+                raw = await reader.readuntil(b"\r\n\r\n")
+                key = ""
+                for ln in raw.decode("latin-1").split("\r\n"):
+                    if ln.lower().startswith("sec-websocket-key:"):
+                        key = ln.split(":", 1)[1].strip()
+                acc = rfc6455_accept_key(key)
+                writer.write(
+                    f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {acc}\r\n\r\n".encode()
+                )
+                await writer.drain()
+                # Send fragment 1 (fin=0), pause past client timeout, then send fragment 2 header + partial payload,
+                # pause again past timeout, then send final payload bytes!
+                p1 = b'{"topic":"tickers.SOLUSDT",'
+                p2 = b'"data":{"lastPrice":"9.85"}}'
+                writer.write(bytes([0x01, len(p1)]) + p1)
+                await writer.drain()
+                await asyncio.sleep(0.12)
+                frag2 = bytes([0x80, len(p2)]) + p2
+                writer.write(frag2[:5])
+                await writer.drain()
+                await asyncio.sleep(0.12)
+                writer.write(frag2[5:])
+                await writer.drain()
+                await asyncio.sleep(0.1)
+                writer.close()
+                await writer.wait_closed()
+
+            server = await asyncio.start_server(handle, "127.0.0.1", 0)
+            port = server.sockets[0].getsockname()[1]
+            try:
+                cli = AsyncWebSocketClient(f"ws://127.0.0.1:{port}/ws")
+                await cli.connect()
+                with self.assertRaises(asyncio.TimeoutError):
+                    await cli.recv_text(timeout=0.04)
+                with self.assertRaises(asyncio.TimeoutError):
+                    await cli.recv_text(timeout=0.04)
+                msg = await cli.recv_text(timeout=1.0)
+                await cli.close()
+            finally:
+                server.close()
+                await server.wait_closed()
+            return msg
+
+        msg = asyncio.run(_run())
+        self.assertEqual(json.loads(msg)["topic"], "tickers.SOLUSDT")
+        self.assertEqual(json.loads(msg)["data"]["lastPrice"], "9.85")
 
 
 if __name__ == "__main__":
