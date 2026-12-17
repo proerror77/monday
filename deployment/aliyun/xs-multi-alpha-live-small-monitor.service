@@ -1,5 +1,5 @@
 [Unit]
-Description=Monday XS Multi-Alpha AllWeather-4F Intraday LiveSmall Risk Monitor (5m Sentinel)
+Description=Monday XS Multi-Alpha Intraday LiveSmall Risk Monitor (1m Sentinel)
 After=network-online.target
 Wants=network-online.target
 

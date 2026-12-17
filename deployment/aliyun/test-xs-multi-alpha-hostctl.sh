@@ -27,6 +27,8 @@ for tmr in \
   "${REPO_ROOT}/deployment/aliyun/xs-multi-alpha-live-small-monitor.timer"; do
   grep -qx 'Persistent=false' "$tmr"
 done
+grep -qx 'OnActiveSec=1m' "${REPO_ROOT}/deployment/aliyun/xs-multi-alpha-live-small-monitor.timer"
+grep -qx 'OnUnitActiveSec=1m' "${REPO_ROOT}/deployment/aliyun/xs-multi-alpha-live-small-monitor.timer"
 # Verify valid systemd OnCalendar syntax (exact form + systemd-analyze when present on Linux CI)
 CAL_SPEC=$(awk -F= '/^OnCalendar=/{print $2}' "${REPO_ROOT}/deployment/aliyun/xs-multi-alpha-live-small-rebalance.timer")
 [[ $CAL_SPEC == "*-*-* 00:05,15,25:00 UTC" ]]
