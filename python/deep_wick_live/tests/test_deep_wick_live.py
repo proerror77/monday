@@ -3,12 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import datetime
-import hashlib
 import json
 import os
-import struct
 import tempfile
 import unittest
 from pathlib import Path
@@ -29,7 +26,7 @@ from python.deep_wick_live.envelope import (
     sign_envelope,
     verify_envelope,
 )
-from python.deep_wick_live.runner import DeepWickRunner
+from python.deep_wick_live.runner import DeepWickRunner, _acquire_state_lock
 from python.deep_wick_live.spec import (
     CANONICAL_UNIVERSE_36,
     MARKET_REF_SYMBOL,
@@ -44,11 +41,13 @@ from python.deep_wick_live.strategy import (
     DeepWickEngine,
     InstrumentMeta,
     RuntimeState,
+    append_jsonl,
+    atomic_write_json,
     format_quantized,
     quantize_down,
     quantize_up,
 )
-from python.deep_wick_live.ws_client import AsyncWebSocketClient, WebSocketError
+from python.deep_wick_live.ws_client import AsyncWebSocketClient, WebSocketError, rfc6455_accept_key
 
 TEST_HMAC = "unit-test-hmac-secret-deep-wick-2026"
 
@@ -633,6 +632,43 @@ class TestReconciliationAndExecution(unittest.TestCase):
                     order_link_id="dw-ioc-over",
                     nav_usd=96.5,
                 )
+            # IOC slippage rounding direction: must NEVER relax signed max_slippage_bps!
+            # bid1=10.01, tick=0.01, cap=35bp -> exact floor 9.974965 -> MUST round UP to 9.98 (29.97bp <= 35bp), NOT 9.97 (39.96bp)!
+            captured: List[dict] = []
+
+            def fake_signed_req(method: str, path: str, body: str = ""):
+                captured.append(json.loads(body))
+                return {"result": {"orderId": f"real-ioc-{len(captured)}"}}
+
+            client._signed_request = fake_signed_req  # type: ignore[method-assign]
+            client.fetch_order_status = lambda sym, oid: ("Filled", 2.0, 10.0)  # type: ignore[method-assign]
+
+            client.place_ioc_reduce_only(
+                symbol="SOLUSDT",
+                side="Sell",
+                qty=2.0,
+                bid1=10.01,
+                ask1=10.02,
+                inst=inst,
+                order_link_id="dw-ioc-sell-slip",
+                nav_usd=96.5,
+            )
+            self.assertEqual(captured[-1]["price"], "9.98")
+            self.assertLessEqual((10.01 - float(captured[-1]["price"])) / 10.01 * 1e4, 35.0)
+
+            # Buy: ask1=10.01, tick=0.01, cap=35bp -> exact ceiling 10.045035 -> MUST round DOWN to 10.04 (29.97bp <= 35bp), NOT 10.05!
+            client.place_ioc_reduce_only(
+                symbol="SOLUSDT",
+                side="Buy",
+                qty=2.0,
+                bid1=10.00,
+                ask1=10.01,
+                inst=inst,
+                order_link_id="dw-ioc-buy-slip",
+                nav_usd=96.5,
+            )
+            self.assertEqual(captured[-1]["price"], "10.04")
+            self.assertLessEqual((float(captured[-1]["price"]) - 10.01) / 10.01 * 1e4, 35.0)
         finally:
             for k, v in old_env.items():
                 if v is None:
@@ -847,8 +883,137 @@ class TestReconciliationAndExecution(unittest.TestCase):
             with self.assertRaises(ValueError):
                 asyncio.run(runner.run(max_runtime_seconds=2.0))
 
+    def test_emergency_flatten_reconciles_closed_position_and_stats(self):
+        with tempfile.TemporaryDirectory() as td:
+            runner, priv, _ = self._make_live_runner(td)
+            assert runner.engine is not None
+            t0 = int(datetime.datetime.now(tz=datetime.timezone.utc).timestamp() * 1000)
+            runner.state.ws_last_msg_ms = t0
+            runner.engine.update_ticker("SOLUSDT", 9.90, 9.91, 9.90, t0)
+            priv.positions["SOLUSDT"] = (4.0, 10.0, 9.90)
+            runner._reconcile_live_sync(t0)
+            self.assertIn("SOLUSDT", runner.state.open_positions)
+
+            # Simulate real exchange closing the position when IOC flatten executes!
+            orig_ioc = priv.place_ioc_reduce_only
+
+            def closing_ioc(**kwargs):
+                res = orig_ioc(**kwargs)
+                priv.positions.pop(kwargs["symbol"], None)
+                return res
+
+            priv.place_ioc_reduce_only = closing_ioc  # type: ignore[method-assign]
+            priv.equity = 75.0
+            runner._reconcile_live_sync(t0 + 2_000)
+            self.assertTrue(runner.state.emergency_paused)
+            self.assertNotIn("SOLUSDT", runner.state.open_positions)
+            self.assertEqual(runner.state.total_trades, 1)
+            # Entry 4*10=40, exit 4*9.90=39.60 -> vol=79.60, gross=-0.40, fee=40*0.0002+39.6*0.00055=0.02978 -> net=-0.42978
+            self.assertAlmostEqual(runner.state.cumulative_volume_usd, 79.60, places=3)
+            self.assertAlmostEqual(runner.state.cumulative_realized_pnl_usd, -0.42978, places=4)
+            persisted_status = json.loads((Path(td) / "status.json").read_text(encoding="utf-8"))
+            self.assertEqual(persisted_status["open_positions_count"], 0)
+            self.assertEqual(persisted_status["total_trades"], 1)
+
+    def test_chunked_ioc_exit_accumulates_multi_price_fills_accurately(self):
+        with tempfile.TemporaryDirectory() as td:
+            runner, priv, _ = self._make_live_runner(td)
+            assert runner.engine is not None
+            t0 = int(datetime.datetime.now(tz=datetime.timezone.utc).timestamp() * 1000)
+            runner.state.ws_last_msg_ms = t0
+            runner.engine.update_ticker("SOLUSDT", 10.00, 10.01, 10.00, t0)
+            # 10.0 qty @ 10.00 exceeds $55 max_order_usd -> split into 2 IOC chunks!
+            priv.positions["SOLUSDT"] = (10.0, 10.0, 10.0)
+            runner._reconcile_live_sync(t0)
+            pos = runner.state.open_positions["SOLUSDT"]
+            # Force TTL expiry and simulate chunk 1 filling 5.4@10.00 and chunk 2 filling 4.6@9.98!
+            t_ttl = pos.deadline_ms + 1_000
+            runner.state.ws_last_msg_ms = t_ttl
+            runner.engine.update_ticker("SOLUSDT", 10.00, 10.01, 10.00, t_ttl)
+            chunk_fills = [(5.4, 10.00), (4.6, 9.98)]
+
+            def staged_ioc(**kwargs):
+                idx = len(priv.placed_ioc)
+                priv._seq += 1
+                oid = f"ioc-chunk-{priv._seq}"
+                ex_q, ex_px = chunk_fills[idx]
+                priv.placed_ioc.append({"orderId": oid, "qty": ex_q, "fill_px": ex_px})
+                priv.order_statuses[oid] = ("Filled", ex_q, ex_px)
+                return oid, "Filled", ex_q, ex_px
+
+            priv.place_ioc_reduce_only = staged_ioc  # type: ignore[method-assign]
+            runner._reconcile_live_sync(t_ttl)
+            self.assertEqual(len(priv.placed_ioc), 2)
+            # Exchange confirms flat on next reconcile tick
+            priv.positions.pop("SOLUSDT", None)
+            runner._reconcile_live_sync(t_ttl + 2_000)
+            # Exact weighted net: (5.4*10.00 + 4.6*9.98) - 100.0 - (100*0.0002 + 99.908*0.00055) = -0.1669494!
+            self.assertEqual(runner.state.total_trades, 1)
+            self.assertEqual(runner.state.ttl_hits, 1)
+            self.assertAlmostEqual(runner.state.cumulative_volume_usd, 199.908, places=3)
+            self.assertAlmostEqual(runner.state.cumulative_realized_pnl_usd, -0.1669494, places=5)
+
+    def test_kline_gap_blocks_entries_until_rest_backfill_restores_continuity(self):
+        with tempfile.TemporaryDirectory() as td:
+            runner, _priv, _ = self._make_live_runner(td)
+            assert runner.engine is not None
+            # Jump forward 30 minutes (simulating WS outage) and append 1 new bar -> 30m gap!
+            t_gap = int(datetime.datetime.now(tz=datetime.timezone.utc).timestamp() * 1000) + 30 * 60_000
+            gap_bar_ts = ((t_gap // 60_000) - 1) * 60_000
+            for sym in runner.engine.all_tracked:
+                px = 100.0 if sym == MARKET_REF_SYMBOL else 10.0
+                runner.engine.append_closed_bar(sym, Bar1m(ts_ms=gap_bar_ts, open=px, high=px, low=px, close=px))
+            runner.state.ws_last_msg_ms = t_gap
+            runner.engine.update_ticker("SOLUSDT", 9.87, 9.88, 9.875, t_gap)
+
+            # Continuity check MUST fail closed and block entries until backfilled!
+            ok_warm, _ = runner.engine.is_warmed_up(t_gap)
+            self.assertFalse(ok_warm)
+            cb_active, cb_reason, _ = runner.engine.evaluate_systemic_cb(t_gap)
+            self.assertTrue(cb_active)
+            self.assertIn("kline_window_incomplete_or_stale", cb_reason or "")
+            self.assertIsNone(runner.engine.evaluate_entry_candidate("SOLUSDT", t_gap))
+
+            # REST backfill restores contiguous 1m bars -> continuity & entry arming recover!
+            added = runner.backfill_klines_sync(now_ms=t_gap)
+            self.assertGreater(added, 0)
+            ok_after, _ = runner.engine.is_warmed_up(t_gap)
+            self.assertTrue(ok_after)
+            cb_after, _, _ = runner.engine.evaluate_systemic_cb(t_gap)
+            self.assertFalse(cb_after)
+            self.assertIsNotNone(runner.engine.evaluate_entry_candidate("SOLUSDT", t_gap))
+
+    def test_state_io_refuses_symlinks_without_modifying_target(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            victim = base / "victim.txt"
+            victim.write_text("UNTOUCHED", encoding="utf-8")
+            state_dir = base / "state"
+            state_dir.mkdir()
+            # Pre-plant fixed .tmp symlink, ledger symlink, and lock symlink inside state_dir!
+            (state_dir / "state.json.tmp").symlink_to(victim)
+            (state_dir / "ledger.jsonl").symlink_to(victim)
+            (state_dir / ".runtime.lock").symlink_to(victim)
+
+            atomic_write_json(state_dir / "state.json", {"ok": True}, mode=0o600)
+            self.assertEqual(victim.read_text(encoding="utf-8"), "UNTOUCHED")
+            self.assertEqual(json.loads((state_dir / "state.json").read_text(encoding="utf-8")), {"ok": True})
+
+            with self.assertRaises(OSError):
+                append_jsonl(state_dir / "ledger.jsonl", {"event": "attack"})
+            with self.assertRaises(OSError):
+                _acquire_state_lock(state_dir)
+            self.assertEqual(victim.read_text(encoding="utf-8"), "UNTOUCHED")
+
 
 class TestStdlibWebSocketClient(unittest.TestCase):
+    def test_rfc6455_accept_key_normative_vector(self):
+        # RFC 6455 Section 1.3 normative handshake vector
+        self.assertEqual(
+            rfc6455_accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=",
+        )
+
     def test_ws_rejects_disallowed_host_and_remote_plaintext(self):
         with self.assertRaises(WebSocketError):
             AsyncWebSocketClient("ws://stream.bybit.com/v5/public/linear")
@@ -869,12 +1034,7 @@ class TestStdlibWebSocketClient(unittest.TestCase):
                 for ln in raw.decode("latin-1").split("\r\n"):
                     if ln.lower().startswith("sec-websocket-key:"):
                         key = ln.split(":", 1)[1].strip()
-                acc = base64.b64encode(
-                    hashlib.sha1(  # nosemgrep: python.lang.security.insecure-hash-algorithms.insecure-hash-algorithm-sha1
-                        (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode(),
-                        usedforsecurity=False,
-                    ).digest()
-                ).decode()
+                acc = rfc6455_accept_key(key)
                 writer.write(
                     f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {acc}\r\n\r\n".encode()
                 )
@@ -931,12 +1091,7 @@ class TestStdlibWebSocketClient(unittest.TestCase):
                 for ln in raw.decode("latin-1").split("\r\n"):
                     if ln.lower().startswith("sec-websocket-key:"):
                         key = ln.split(":", 1)[1].strip()
-                acc = base64.b64encode(
-                    hashlib.sha1(  # nosemgrep: python.lang.security.insecure-hash-algorithms.insecure-hash-algorithm-sha1
-                        (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode(),
-                        usedforsecurity=False,
-                    ).digest()
-                ).decode()
+                acc = rfc6455_accept_key(key)
                 writer.write(
                     f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {acc}\r\n\r\n".encode()
                 )

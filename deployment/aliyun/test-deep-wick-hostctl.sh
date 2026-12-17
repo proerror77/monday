@@ -118,11 +118,25 @@ if "$HOSTCTL" --test-root "$ROOT1" flatten 2>/dev/null; then
   exit 1
 fi
 
-# 8. readonly-export never reads or outputs secrets
+# 8. readonly-export never reads secrets and refuses symlinks inside state_dir
+SECRET_VICTIM="${TEST_TMP}/secret-victim.json"
+printf '{"secret":"MUST_NOT_LEAK"}\n' > "$SECRET_VICTIM"
+ln -s "$SECRET_VICTIM" "${ROOT1}/var/lib/monday-deep-wick-live-small/deep_wick_200_micro/status.json"
 exp_out=$("$HOSTCTL" --test-root "$ROOT1" readonly-export)
 echo "$exp_out" | grep -q '"profile": "deep_wick_200_micro"'
-if echo "$exp_out" | grep -q 'BYBIT_API_KEY'; then
-  echo "FAIL: readonly-export leaked secrets" >&2
+echo "$exp_out" | grep -q '"status": null'
+if echo "$exp_out" | grep -q 'BYBIT_API_KEY\|MUST_NOT_LEAK'; then
+  echo "FAIL: readonly-export leaked secrets or followed symlink" >&2
+  exit 1
+fi
+rm -f "${ROOT1}/var/lib/monday-deep-wick-live-small/deep_wick_200_micro/status.json"
+
+# 9. stage refuses symlinked state directory
+ROOT_SYM="${TEST_TMP}/root-sym"
+mkdir -p "${ROOT_SYM}/var/lib/monday-deep-wick-live-small"
+ln -s "$TEST_TMP" "${ROOT_SYM}/var/lib/monday-deep-wick-live-small/deep_wick_180_micro"
+if "$HOSTCTL" --test-root "$ROOT_SYM" stage --profile deep_wick_180_micro "$TAR" "$TAR_SHA" "$COMMIT_SHA" 2>/dev/null; then
+  echo "FAIL: expected stage rejection on symlinked state_dir" >&2
   exit 1
 fi
 

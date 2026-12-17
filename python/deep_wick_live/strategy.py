@@ -6,12 +6,13 @@ import datetime
 import json
 import math
 import os
+import secrets
 import statistics
 from collections import deque
 from dataclasses import dataclass, field
 from decimal import Decimal, ROUND_DOWN, ROUND_UP
 from pathlib import Path
-from typing import Any, Deque, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Deque, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .spec import DeepWickSpec, ExecutionMode
 
@@ -48,7 +49,7 @@ def quantize_up(val: float, step: float) -> float:
     return float(units * d_step)
 
 
-def format_quantized(val: float, step: float) -> str:
+def format_quantized(val: float | Decimal, step: float) -> str:
     d_step = _to_dec(step).normalize()
     d_val = _to_dec(val).quantize(d_step, rounding=ROUND_DOWN)
     text = format(d_val, "f")
@@ -159,6 +160,7 @@ class OpenPosition:
     cum_entry_cost_closed_usd: float = 0.0
     cum_exit_notional_usd: float = 0.0
     cum_exit_fee_usd: float = 0.0
+    exit_order_accounted_qty: Dict[str, float] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -178,6 +180,7 @@ class OpenPosition:
             "cum_entry_cost_closed_usd": self.cum_entry_cost_closed_usd,
             "cum_exit_notional_usd": self.cum_exit_notional_usd,
             "cum_exit_fee_usd": self.cum_exit_fee_usd,
+            "exit_order_accounted_qty": dict(sorted(self.exit_order_accounted_qty.items())),
         }
 
     @classmethod
@@ -203,6 +206,9 @@ class OpenPosition:
             cum_entry_cost_closed_usd=float(d.get("cum_entry_cost_closed_usd", 0.0)),
             cum_exit_notional_usd=float(d.get("cum_exit_notional_usd", 0.0)),
             cum_exit_fee_usd=float(d.get("cum_exit_fee_usd", 0.0)),
+            exit_order_accounted_qty={
+                str(k): float(v) for k, v in (d.get("exit_order_accounted_qty") or {}).items()
+            },
         )
 
 
@@ -307,23 +313,74 @@ class RuntimeState:
         )
 
 
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+MAX_BAR_CLOSE_AGE_MS = 125_000
+
+
+def _open_dir_nofollow(directory: Path) -> int:
+    if directory.is_symlink():
+        raise OSError(f"refusing to follow symlink directory: {directory}")
+    directory.mkdir(parents=True, exist_ok=True)
+    return os.open(directory, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW)
+
+
+def safe_read_text(path: Path) -> str:
+    """Read a regular file strictly without following symlinks."""
+    dir_fd = _open_dir_nofollow(path.parent)
+    try:
+        fd = os.open(path.name, os.O_RDONLY | _O_NOFOLLOW, dir_fd=dir_fd)
+        with os.fdopen(fd, "r", encoding="utf-8") as fp:
+            return fp.read()
+    finally:
+        os.close(dir_fd)
+
+
 def atomic_write_json(path: Path, payload: Mapping[str, Any], mode: int = 0o600) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    with open(tmp, "w", encoding="utf-8") as fp:
-        json.dump(payload, fp, indent=2, sort_keys=True)
-        fp.write("\n")
-        fp.flush()
-        os.fsync(fp.fileno())
-    os.chmod(tmp, mode)
-    os.replace(tmp, path)
+    """Atomically write JSON via dirfd + O_CREAT|O_EXCL|O_NOFOLLOW temp file (symlink-safe)."""
+    dir_fd = _open_dir_nofollow(path.parent)
+    tmp_name = f".{path.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+    created = False
+    try:
+        fd = os.open(
+            tmp_name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW,
+            mode,
+            dir_fd=dir_fd,
+        )
+        created = True
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            json.dump(payload, fp, indent=2, sort_keys=True)
+            fp.write("\n")
+            fp.flush()
+            os.fsync(fp.fileno())
+            os.fchmod(fp.fileno(), mode)
+        os.replace(tmp_name, path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        created = False
+    finally:
+        if created:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+        os.close(dir_fd)
 
 
 def append_jsonl(path: Path, record: Mapping[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a", encoding="utf-8") as fp:
-        fp.write(json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n")
-        fp.flush()
+    """Append a single JSONL line strictly without following symlinks."""
+    dir_fd = _open_dir_nofollow(path.parent)
+    try:
+        fd = os.open(
+            path.name,
+            os.O_WRONLY | os.O_CREAT | os.O_APPEND | _O_NOFOLLOW,
+            0o600,
+            dir_fd=dir_fd,
+        )
+        with os.fdopen(fd, "a", encoding="utf-8") as fp:
+            fp.write(json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n")
+            fp.flush()
+    finally:
+        os.close(dir_fd)
 
 
 class DeepWickEngine:
@@ -387,17 +444,87 @@ class DeepWickEngine:
         if from_ws and now_ms > self.state.ws_last_msg_ms:
             self.state.ws_last_msg_ms = now_ms
 
-    def is_warmed_up(self) -> Tuple[bool, Dict[str, int]]:
+    def merge_backfilled_bars(self, sym: str, bars: Sequence[Bar1m]) -> int:
+        """Merge REST-backfilled closed 1m bars into the ring while preserving chronological continuity."""
+        ring = self.bars.get(sym)
+        if ring is None:
+            return 0
+        by_ts: Dict[int, Bar1m] = {b.ts_ms: b for b in ring}
+        added = 0
+        for bar in bars:
+            if not (
+                math.isfinite(bar.open)
+                and math.isfinite(bar.high)
+                and math.isfinite(bar.low)
+                and math.isfinite(bar.close)
+                and bar.open > 0.0
+                and bar.close > 0.0
+                and bar.low > 0.0
+                and bar.high >= bar.low
+            ):
+                continue
+            if bar.ts_ms not in by_ts:
+                added += 1
+            by_ts[bar.ts_ms] = bar
+        maxlen = ring.maxlen or 90
+        ordered = [by_ts[ts] for ts in sorted(by_ts.keys())][-maxlen:]
+        self.bars[sym] = deque(ordered, maxlen=maxlen)
+        return added
+
+    def has_contiguous_bar_window(
+        self,
+        sym: str,
+        min_bars: int,
+        now_ms: Optional[int] = None,
+    ) -> bool:
+        """Verify trailing min_bars form a gap-free 1m sequence and (if now_ms given) are fresh."""
+        ring = self.bars.get(sym)
+        if ring is None or len(ring) < min_bars:
+            return False
+        window = list(ring)[-min_bars:]
+        for prev_bar, cur_bar in zip(window, window[1:]):
+            if cur_bar.ts_ms - prev_bar.ts_ms != 60_000:
+                return False
+        if now_ms is not None:
+            latest_ts = window[-1].ts_ms
+            if latest_ts > now_ms + 5_000:
+                return False
+            close_age_ms = now_ms - (latest_ts + 60_000)
+            if close_age_ms > MAX_BAR_CLOSE_AGE_MS:
+                return False
+        return True
+
+    def symbols_needing_backfill(self, now_ms: int) -> List[str]:
+        missing: List[str] = []
+        if not self.has_contiguous_bar_window(
+            self.spec.market_ref_symbol, self.spec.min_warmup_bars, now_ms
+        ):
+            missing.append(self.spec.market_ref_symbol)
+        for sym in self.spec.universe:
+            if not self.has_contiguous_bar_window(sym, 16, now_ms):
+                missing.append(sym)
+        return missing
+
+    def is_warmed_up(self, now_ms: Optional[int] = None) -> Tuple[bool, Dict[str, int]]:
         btc_len = len(self.bars[self.spec.market_ref_symbol])
-        ready_alts = sum(1 for s in self.spec.universe if len(self.bars[s]) >= 16)
-        ok = btc_len >= self.spec.min_warmup_bars and ready_alts >= self.spec.min_ready_universe_symbols
-        return ok, {"btc_bars": btc_len, "ready_alts": ready_alts}
+        btc_ok = self.has_contiguous_bar_window(
+            self.spec.market_ref_symbol, self.spec.min_warmup_bars, now_ms
+        )
+        ready_alts = sum(
+            1 for s in self.spec.universe if self.has_contiguous_bar_window(s, 16, now_ms)
+        )
+        ok = btc_ok and ready_alts >= self.spec.min_ready_universe_symbols
+        return ok, {"btc_bars": btc_len, "btc_contiguous": int(btc_ok), "ready_alts": ready_alts}
 
     def evaluate_systemic_cb(self, now_ms: int) -> Tuple[bool, Optional[str], Dict[str, float]]:
         """Strictly causal cross-market waterfall circuit breaker (`cb_moderate`)."""
-        ok, counts = self.is_warmed_up()
+        ok, counts = self.is_warmed_up(now_ms)
         if not ok:
-            return True, f"warmup_incomplete(btc={counts['btc_bars']},alts={counts['ready_alts']})", {}
+            return (
+                True,
+                f"kline_window_incomplete_or_stale(btc={counts['btc_bars']},btc_ok={counts['btc_contiguous']},alts={counts['ready_alts']})",
+                {},
+            )
 
         btc_bars = list(self.bars[self.spec.market_ref_symbol])
         btc_now = btc_bars[-1].close
@@ -409,9 +536,9 @@ class DeepWickEngine:
         r15_list: List[float] = []
         wicks_15m = 0
         for sym in self.spec.universe:
-            b = list(self.bars[sym])
-            if len(b) < 16:
+            if not self.has_contiguous_bar_window(sym, 16, now_ms):
                 continue
+            b = list(self.bars[sym])
             r15 = (b[-1].close / b[-16].close - 1.0) * 1e4
             r15_list.append(r15)
             for bar in b[-15:]:
@@ -531,8 +658,13 @@ class DeepWickEngine:
             return None
         if now_ms < self.state.cb_blocked_until_ms:
             return None
-        ok_warm, _ = self.is_warmed_up()
+        ok_warm, _ = self.is_warmed_up(now_ms)
         if not ok_warm:
+            return None
+        if not self.has_contiguous_bar_window(sym, 16, now_ms):
+            return None
+        cb_active, _, _ = self.evaluate_systemic_cb(now_ms)
+        if cb_active:
             return None
         if self.state.ws_last_msg_ms <= 0 or (now_ms - self.state.ws_last_msg_ms) > self.spec.ws_stale_ms:
             return None

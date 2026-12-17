@@ -13,7 +13,7 @@ import signal
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .bybit_v5 import (
     ALLOWED_BYBIT_WS_HOSTS,
@@ -42,10 +42,13 @@ from .strategy import (
     InstrumentMeta,
     OpenPosition,
     RuntimeState,
+    _O_DIRECTORY,
+    _O_NOFOLLOW,
     append_jsonl,
     atomic_write_json,
     quantize_down,
     quantize_up,
+    safe_read_text,
     utc_day_str,
     utc_iso_str,
 )
@@ -61,9 +64,21 @@ def _now_ms() -> int:
 
 
 def _acquire_state_lock(state_dir: Path):
+    if state_dir.is_symlink():
+        raise OSError(f"refusing to follow symlink state_dir: {state_dir}")
     state_dir.mkdir(parents=True, exist_ok=True)
     lock_path = state_dir / ".runtime.lock"
-    fp = open(lock_path, "a+", encoding="utf-8")
+    dir_fd = os.open(state_dir, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW)
+    try:
+        fd = os.open(
+            ".runtime.lock",
+            os.O_RDWR | os.O_CREAT | _O_NOFOLLOW,
+            0o600,
+            dir_fd=dir_fd,
+        )
+    finally:
+        os.close(dir_fd)
+    fp = os.fdopen(fd, "a+", encoding="utf-8")
     try:
         fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError as exc:
@@ -74,8 +89,8 @@ def _acquire_state_lock(state_dir: Path):
 
 def _load_or_init_state(state_dir: Path, profile: StrategyProfile, mode: ExecutionMode) -> RuntimeState:
     state_path = state_dir / "state.json"
-    if state_path.exists():
-        raw = json.loads(state_path.read_text(encoding="utf-8"))
+    if state_path.exists() or state_path.is_symlink():
+        raw = json.loads(safe_read_text(state_path))
         st = RuntimeState.from_dict(raw)
         if st.profile != profile.value:
             raise EnvelopeError(f"state.json profile '{st.profile}' != requested '{profile.value}'")
@@ -103,7 +118,7 @@ def _build_status_payload(
     dd_pct = (
         max(0.0, 1.0 - st.equity_usd / st.peak_equity_usd) * 100.0 if st.peak_equity_usd > 0 else 0.0
     )
-    ok_warm, warm_counts = engine.is_warmed_up()
+    ok_warm, warm_counts = engine.is_warmed_up(now_ms)
     open_notional = 0.0
     open_pos_summary: Dict[str, Any] = {}
     for sym, pos in sorted(st.open_positions.items()):
@@ -224,6 +239,7 @@ class DeepWickRunner:
         self._cb_active = True
         self._cb_reason: Optional[str] = "initializing"
         self._cb_metrics: Dict[str, float] = {}
+        self._last_backfill_attempt_ms: int = 0
 
     def _eff_max_concurrent(self) -> int:
         if self.envelope is not None:
@@ -327,6 +343,183 @@ class DeepWickRunner:
             self.state_dir, self.engine, self.spec, now_ms, cb_active, cb_reason, cb_metrics
         )
 
+    def backfill_klines_sync(
+        self,
+        symbols: Optional[Sequence[str]] = None,
+        now_ms: Optional[int] = None,
+    ) -> int:
+        """Backfill closed 1m klines from public REST so systemic CB has a gap-free window."""
+        assert self.engine is not None
+        ts_now = _now_ms() if now_ms is None else now_ms
+        targets = list(symbols) if symbols is not None else self.engine.symbols_needing_backfill(ts_now)
+        if not targets:
+            return 0
+        total_added = 0
+        for sym in targets:
+            bars = self.public_client.fetch_closed_1m_klines(sym, ts_now, limit=90)
+            total_added += self.engine.merge_backfilled_bars(sym, bars)
+        cb_active, cb_reason, cb_metrics = self.engine.evaluate_systemic_cb(ts_now)
+        self._cb_active, self._cb_reason, self._cb_metrics = cb_active, cb_reason, cb_metrics
+        append_jsonl(
+            self.ledger_path,
+            {
+                "event": "kline_backfill_completed",
+                "timestamp_utc": utc_iso_str(ts_now),
+                "symbols_count": len(targets),
+                "bars_added": total_added,
+                "cb_active": cb_active,
+                "cb_reason": cb_reason,
+            },
+        )
+        return total_added
+
+    def _account_exit_order_fill(
+        self,
+        pos: OpenPosition,
+        order_id: str,
+        exec_qty: float,
+        avg_px: float,
+        *,
+        is_taker: bool,
+        qty_step: float,
+    ) -> float:
+        if not order_id:
+            return 0.0
+        prev_q = pos.exit_order_accounted_qty.get(order_id, 0.0)
+        if order_id not in pos.exit_order_accounted_qty:
+            pos.exit_order_accounted_qty[order_id] = prev_q
+        if not (math.isfinite(exec_qty) and exec_qty > prev_q and math.isfinite(avg_px) and avg_px > 0.0):
+            return 0.0
+        delta_q = exec_qty - prev_q
+        applied_q = min(delta_q, pos.qty) if pos.qty > 0.0 else 0.0
+        if applied_q <= 0.0:
+            return 0.0
+        fee_rate = 0.00055 if is_taker else 0.0002
+        entry_cost = applied_q * pos.entry_price
+        exit_notional = applied_q * avg_px
+        fee = entry_cost * 0.0002 + exit_notional * fee_rate
+        pos.cum_closed_qty += applied_q
+        pos.cum_entry_cost_closed_usd += entry_cost
+        pos.cum_exit_notional_usd += exit_notional
+        pos.cum_exit_fee_usd += fee
+        rem = pos.qty - applied_q
+        pos.qty = 0.0 if rem <= qty_step * 0.25 else rem
+        pos.exit_order_accounted_qty[order_id] = prev_q + applied_q
+        return applied_q
+
+    def _poll_pending_ioc_exit_fills(self, pos: OpenPosition, sym: str, qty_step: float) -> float:
+        assert self.private_client is not None
+        applied_total = 0.0
+        for oid in list(pos.exit_order_accounted_qty.keys()):
+            if pos.qty <= 0.0:
+                break
+            _st_str, exec_q, avg_px = self.private_client.fetch_order_status(sym, oid)
+            applied_total += self._account_exit_order_fill(
+                pos, oid, exec_q, avg_px, is_taker=True, qty_step=qty_step
+            )
+        return applied_total
+
+    def _reconcile_closed_positions(
+        self,
+        ex_positions: Mapping[str, Tuple[float, float, float]],
+        ex_tp_by_sym: Mapping[str, List[dict]],
+        now_ms: int,
+    ) -> None:
+        assert self.engine is not None and self.private_client is not None
+        for sym in list(self.state.open_positions.keys()):
+            if sym not in ex_positions or abs(ex_positions[sym][0]) <= 0.0:
+                pos = self.state.open_positions.pop(sym)
+                inst = self.instruments.get(sym)
+                qty_step = inst.qty_step if inst is not None else 1e-8
+                for leftover in ex_tp_by_sym.get(sym, []):
+                    self.private_client.cancel_order(sym, str(leftover["orderId"]))
+                close_reason = pos.pending_exit_reason or "external_or_tp"
+                is_taker_exit = pos.pending_exit_reason is not None
+
+                # First fold in any tracked IOC exit chunk fills that have not yet been accounted.
+                if pos.qty > 0.0 and pos.exit_order_accounted_qty:
+                    self._poll_pending_ioc_exit_fills(pos, sym, qty_step)
+
+                # Account any remaining unaccounted quantity (e.g. passive TP fill or external close).
+                fallback_exit_px = pos.tp_price
+                tp_filled = False
+                if pos.qty > 0.0:
+                    if pos.last_exit_order_id and is_taker_exit:
+                        _st_str, exec_q, avg_px = self.private_client.fetch_order_status(
+                            sym, pos.last_exit_order_id
+                        )
+                        if exec_q > 0.0 and avg_px > 0.0:
+                            fallback_exit_px = avg_px
+                        else:
+                            tq = self.engine.tickers.get(sym)
+                            if tq is not None and tq.last_px > 0:
+                                fallback_exit_px = tq.last_px
+                    elif pos.tp_order_id and not is_taker_exit:
+                        _st_str, exec_q, avg_px = self.private_client.fetch_order_status(
+                            sym, pos.tp_order_id
+                        )
+                        if exec_q > 0.0 and avg_px > 0.0:
+                            close_reason = "tp_passive_filled"
+                            fallback_exit_px = avg_px
+                            tp_filled = True
+                        else:
+                            tq = self.engine.tickers.get(sym)
+                            if tq is not None and tq.last_px > 0:
+                                fallback_exit_px = tq.last_px
+                    else:
+                        tq = self.engine.tickers.get(sym)
+                        if tq is not None and tq.last_px > 0:
+                            fallback_exit_px = tq.last_px
+                    exit_fee_rate = 0.00055 if is_taker_exit else 0.0002
+                    final_entry_cost = pos.qty * pos.entry_price
+                    final_exit_notional = pos.qty * fallback_exit_px
+                    final_fee = final_entry_cost * 0.0002 + final_exit_notional * exit_fee_rate
+                    pos.cum_closed_qty += pos.qty
+                    pos.cum_entry_cost_closed_usd += final_entry_cost
+                    pos.cum_exit_notional_usd += final_exit_notional
+                    pos.cum_exit_fee_usd += final_fee
+                    pos.qty = 0.0
+
+                if pos.pending_exit_reason == "catastrophic_sl":
+                    self.state.sl_hits += 1
+                elif pos.pending_exit_reason == "ttl_60m":
+                    self.state.ttl_hits += 1
+                elif tp_filled:
+                    self.state.tp_hits += 1
+
+                total_closed_qty = pos.cum_closed_qty
+                total_entry_cost = pos.cum_entry_cost_closed_usd
+                total_exit_notional = pos.cum_exit_notional_usd
+                total_fee = pos.cum_exit_fee_usd
+                eff_exit_px = (
+                    total_exit_notional / total_closed_qty if total_closed_qty > 0.0 else fallback_exit_px
+                )
+                est_net = (total_exit_notional - total_entry_cost) - total_fee
+                total_vol = total_entry_cost + total_exit_notional
+                self.state.total_trades += 1
+                if est_net > 0.0:
+                    self.state.win_trades += 1
+                self.state.cumulative_volume_usd += total_vol
+                self.state.cumulative_realized_pnl_usd += est_net
+                self.state.symbol_cooldown_until_ms[sym] = (
+                    now_ms + self.spec.symbol_cooldown_seconds * 1000
+                )
+                append_jsonl(
+                    self.ledger_path,
+                    {
+                        "event": "position_closed",
+                        "timestamp_utc": utc_iso_str(now_ms),
+                        "symbol": sym,
+                        "reason": close_reason,
+                        "qty": total_closed_qty,
+                        "entry_price": pos.entry_price,
+                        "exit_price": round(eff_exit_px, 8),
+                        "volume_usd": round(total_vol, 4),
+                        "est_net_usd": round(est_net, 4),
+                        "hold_sec": max(0, (now_ms - pos.opened_at_ms) // 1000),
+                    },
+                )
+
     def _resolve_exit_meta(
         self, sym: str, now_ms: int
     ) -> Tuple[Optional[InstrumentMeta], float, float]:
@@ -389,6 +582,19 @@ class DeepWickRunner:
         day_halted, emerg_paused = self.engine.check_day_rollover_and_equity_halts(
             eq, avail, now_ms, daily_halt_usd_cap=self._eff_daily_halt_usd()
         )
+        if not self.engine.is_warmed_up(now_ms)[0] and (now_ms - self._last_backfill_attempt_ms) >= 30_000:
+            self._last_backfill_attempt_ms = now_ms
+            try:
+                self.backfill_klines_sync(now_ms=now_ms)
+            except Exception as exc:
+                append_jsonl(
+                    self.ledger_path,
+                    {
+                        "event": "kline_backfill_error",
+                        "timestamp_utc": utc_iso_str(now_ms),
+                        "error": str(exc)[:200],
+                    },
+                )
         cb_active, cb_reason, cb_metrics = self.engine.evaluate_systemic_cb(now_ms)
         self._cb_active, self._cb_reason, self._cb_metrics = cb_active, cb_reason, cb_metrics
         env_block_entries, env_force_flatten = self._envelope_expiry_state(now_ms)
@@ -402,12 +608,14 @@ class DeepWickRunner:
         ex_positions = self.private_client.fetch_open_positions()
         ex_orders = self.private_client.fetch_open_orders()
 
-        # 1. Emergency account kill-switch / pre-expiry winddown: cancel ALL orders and chunk-flatten ALL positions!
+        # 1. Emergency account kill-switch / pre-expiry winddown: cancel ALL orders, chunk-flatten ALL positions,
+        #    and reconcile closed positions & trade stats immediately!
         if emerg_paused:
             cancelled = self.private_client.cancel_all_open_orders(entry_only=False)
             self.state.armed_entries.clear()
             # Re-read positions after cancel in case an entry filled during cancel!
             ex_positions = self.private_client.fetch_open_positions()
+            submitted_any = False
             for sym, (signed_qty, _avg_px, _mark_px) in ex_positions.items():
                 inst, bid1, ask1 = self._resolve_exit_meta(sym, now_ms)
                 if inst is None or bid1 <= 0.0 or ask1 <= 0.0:
@@ -424,7 +632,25 @@ class DeepWickRunner:
                     nav_usd=eq,
                     now_ms=now_ms,
                 )
+                submitted_any = True
+                tracked_pos = self.state.open_positions.get(sym) if signed_qty > 0 else None
+                if tracked_pos is not None:
+                    tracked_pos.pending_exit_reason = (
+                        tracked_pos.pending_exit_reason
+                        or self.state.emergency_pause_reason
+                        or "emergency_flatten"
+                    )
                 for oid, st_str, ex_q, ex_px in chunk_results:
+                    if tracked_pos is not None:
+                        tracked_pos.last_exit_order_id = oid
+                        self._account_exit_order_fill(
+                            tracked_pos,
+                            oid,
+                            ex_q,
+                            ex_px,
+                            is_taker=True,
+                            qty_step=inst.qty_step,
+                        )
                     append_jsonl(
                         self.ledger_path,
                         {
@@ -440,6 +666,26 @@ class DeepWickRunner:
                             "cancelled_open_orders": cancelled,
                         },
                     )
+            if submitted_any:
+                ex_positions = self.private_client.fetch_open_positions()
+            self._reconcile_closed_positions(ex_positions, {}, now_ms)
+            for sym, (signed_qty, _avg_px, mark_px) in ex_positions.items():
+                tracked_pos = self.state.open_positions.get(sym)
+                inst = self.instruments.get(sym)
+                if tracked_pos is not None and inst is not None and signed_qty > 0.0:
+                    if signed_qty < tracked_pos.qty - inst.qty_step * 0.5:
+                        self._poll_pending_ioc_exit_fills(tracked_pos, sym, inst.qty_step)
+                        if signed_qty < tracked_pos.qty - inst.qty_step * 0.5:
+                            rem_delta = tracked_pos.qty - signed_qty
+                            part_px = mark_px if mark_px > 0.0 else tracked_pos.entry_price
+                            part_entry_cost = rem_delta * tracked_pos.entry_price
+                            part_exit_notional = rem_delta * part_px
+                            part_fee = part_entry_cost * 0.0002 + part_exit_notional * 0.00055
+                            tracked_pos.cum_closed_qty += rem_delta
+                            tracked_pos.cum_entry_cost_closed_usd += part_entry_cost
+                            tracked_pos.cum_exit_notional_usd += part_exit_notional
+                            tracked_pos.cum_exit_fee_usd += part_fee
+                        tracked_pos.qty = signed_qty
             self.state.last_reconcile_ms = now_ms
             _persist_all(self.state_dir, self.engine, self.spec, now_ms, cb_active, cb_reason, cb_metrics)
             return
@@ -538,67 +784,7 @@ class DeepWickRunner:
                 ex_tp_by_sym.setdefault(str(o["symbol"]), []).append(o)
 
         # 4. Detect closed positions first (combining accumulated partial fills + final closing slice).
-        for sym in list(self.state.open_positions.keys()):
-            if sym not in ex_positions or abs(ex_positions[sym][0]) <= 0.0:
-                pos = self.state.open_positions.pop(sym)
-                for leftover in ex_tp_by_sym.get(sym, []):
-                    self.private_client.cancel_order(sym, str(leftover["orderId"]))
-                close_reason = pos.pending_exit_reason or "external_or_tp"
-                exit_px = pos.tp_price
-                is_taker_exit = pos.pending_exit_reason in ("catastrophic_sl", "ttl_60m")
-                if pos.last_exit_order_id and is_taker_exit:
-                    _st_str, exec_q, avg_px = self.private_client.fetch_order_status(sym, pos.last_exit_order_id)
-                    if exec_q > 0.0 and avg_px > 0.0:
-                        exit_px = avg_px
-                    else:
-                        tq = self.engine.tickers.get(sym)
-                        if tq is not None and tq.last_px > 0:
-                            exit_px = tq.last_px
-                    if pos.pending_exit_reason == "catastrophic_sl":
-                        self.state.sl_hits += 1
-                    elif pos.pending_exit_reason == "ttl_60m":
-                        self.state.ttl_hits += 1
-                elif pos.tp_order_id:
-                    _st_str, exec_q, avg_px = self.private_client.fetch_order_status(sym, pos.tp_order_id)
-                    if exec_q > 0.0 and avg_px > 0.0:
-                        close_reason = "tp_passive_filled"
-                        exit_px = avg_px
-                        self.state.tp_hits += 1
-                    else:
-                        tq = self.engine.tickers.get(sym)
-                        if tq is not None and tq.last_px > 0:
-                            exit_px = tq.last_px
-                exit_fee_rate = 0.00055 if is_taker_exit else 0.0002
-                final_entry_cost = pos.qty * pos.entry_price
-                final_exit_notional = pos.qty * exit_px
-                final_fee = final_entry_cost * 0.0002 + final_exit_notional * exit_fee_rate
-                total_closed_qty = pos.cum_closed_qty + pos.qty
-                total_entry_cost = pos.cum_entry_cost_closed_usd + final_entry_cost
-                total_exit_notional = pos.cum_exit_notional_usd + final_exit_notional
-                total_fee = pos.cum_exit_fee_usd + final_fee
-                est_net = (total_exit_notional - total_entry_cost) - total_fee
-                total_vol = total_entry_cost + total_exit_notional
-                self.state.total_trades += 1
-                if est_net > 0.0:
-                    self.state.win_trades += 1
-                self.state.cumulative_volume_usd += total_vol
-                self.state.cumulative_realized_pnl_usd += est_net
-                self.state.symbol_cooldown_until_ms[sym] = now_ms + self.spec.symbol_cooldown_seconds * 1000
-                append_jsonl(
-                    self.ledger_path,
-                    {
-                        "event": "position_closed",
-                        "timestamp_utc": utc_iso_str(now_ms),
-                        "symbol": sym,
-                        "reason": close_reason,
-                        "qty": total_closed_qty,
-                        "entry_price": pos.entry_price,
-                        "exit_price": exit_px,
-                        "volume_usd": round(total_vol, 4),
-                        "est_net_usd": round(est_net, 4),
-                        "hold_sec": max(0, (now_ms - pos.opened_at_ms) // 1000),
-                    },
-                )
+        self._reconcile_closed_positions(ex_positions, ex_tp_by_sym, now_ms)
 
         # 5. Reconcile open positions on exchange (protect every long, flatten unexpected shorts).
         for sym, (signed_qty, avg_entry, mark_px) in ex_positions.items():
@@ -639,24 +825,28 @@ class DeepWickRunner:
                     },
                 )
             elif abs(signed_qty - pos.qty) > inst.qty_step * 0.5:
-                # If position shrank due to partial TP/IOC fill, accumulate closed slice PnL & volume first!
+                # If position shrank due to partial TP/IOC fill, fold any tracked IOC fills first,
+                # then accumulate any remaining unaccounted closed slice before updating pos.qty!
                 if signed_qty < pos.qty:
-                    delta_closed = pos.qty - signed_qty
-                    is_taker_part = pos.pending_exit_reason in ("catastrophic_sl", "ttl_60m")
-                    part_px = mark_px if mark_px > 0.0 else pos.tp_price
-                    check_oid = pos.last_exit_order_id if is_taker_part else pos.tp_order_id
-                    if check_oid:
-                        _st_s, eq_part, avg_part = self.private_client.fetch_order_status(sym, check_oid)
-                        if eq_part > 0.0 and avg_part > 0.0:
-                            part_px = avg_part
-                    part_entry_cost = delta_closed * pos.entry_price
-                    part_exit_notional = delta_closed * part_px
-                    part_fee_rate = 0.00055 if is_taker_part else 0.0002
-                    part_fee = part_entry_cost * 0.0002 + part_exit_notional * part_fee_rate
-                    pos.cum_closed_qty += delta_closed
-                    pos.cum_entry_cost_closed_usd += part_entry_cost
-                    pos.cum_exit_notional_usd += part_exit_notional
-                    pos.cum_exit_fee_usd += part_fee
+                    if pos.exit_order_accounted_qty:
+                        self._poll_pending_ioc_exit_fills(pos, sym, inst.qty_step)
+                    if signed_qty < pos.qty - inst.qty_step * 0.5:
+                        delta_closed = pos.qty - signed_qty
+                        is_taker_part = pos.pending_exit_reason is not None
+                        part_px = mark_px if mark_px > 0.0 else pos.tp_price
+                        check_oid = pos.last_exit_order_id if is_taker_part else pos.tp_order_id
+                        if check_oid:
+                            _st_s, eq_part, avg_part = self.private_client.fetch_order_status(sym, check_oid)
+                            if eq_part > 0.0 and avg_part > 0.0:
+                                part_px = avg_part
+                        part_entry_cost = delta_closed * pos.entry_price
+                        part_exit_notional = delta_closed * part_px
+                        part_fee_rate = 0.00055 if is_taker_part else 0.0002
+                        part_fee = part_entry_cost * 0.0002 + part_exit_notional * part_fee_rate
+                        pos.cum_closed_qty += delta_closed
+                        pos.cum_entry_cost_closed_usd += part_entry_cost
+                        pos.cum_exit_notional_usd += part_exit_notional
+                        pos.cum_exit_fee_usd += part_fee
                 pos.qty = signed_qty
                 pos.entry_price = entry_px
                 pos.tp_price = quantize_up(entry_px * (1.0 + self.spec.tp_bps * 1e-4), inst.tick_size)
@@ -692,6 +882,9 @@ class DeepWickRunner:
                     )
                     for oid, st_str, ex_q, ex_px in chunk_results:
                         pos.last_exit_order_id = oid
+                        self._account_exit_order_fill(
+                            pos, oid, ex_q, ex_px, is_taker=True, qty_step=inst.qty_step
+                        )
                         append_jsonl(
                             self.ledger_path,
                             {
@@ -754,6 +947,19 @@ class DeepWickRunner:
 
     def _reconcile_shadow_sync(self, now_ms: int) -> None:
         assert self.engine is not None
+        if not self.engine.is_warmed_up(now_ms)[0] and (now_ms - self._last_backfill_attempt_ms) >= 30_000:
+            self._last_backfill_attempt_ms = now_ms
+            try:
+                self.backfill_klines_sync(now_ms=now_ms)
+            except Exception as exc:
+                append_jsonl(
+                    self.ledger_path,
+                    {
+                        "event": "kline_backfill_error",
+                        "timestamp_utc": utc_iso_str(now_ms),
+                        "error": str(exc)[:200],
+                    },
+                )
         cb_active, cb_reason, cb_metrics = self.engine.evaluate_systemic_cb(now_ms)
         self._cb_active, self._cb_reason, self._cb_metrics = cb_active, cb_reason, cb_metrics
         if cb_active or self.state.day_new_entry_halted or self.state.emergency_paused:
@@ -964,6 +1170,7 @@ class DeepWickRunner:
             topics.append(f"kline.1.{sym}")
 
         backoff = 1.0
+        had_disconnect = False
         while not self._stop_event.is_set():
             ws = AsyncWebSocketClient(self.ws_url, allowed_hosts=ALLOWED_BYBIT_WS_HOSTS)
             try:
@@ -972,6 +1179,20 @@ class DeepWickRunner:
                 for idx in range(0, len(topics), 10):
                     chunk = topics[idx : idx + 10]
                     await ws.send_text(json.dumps({"op": "subscribe", "args": chunk}))
+                if had_disconnect or not self.engine.is_warmed_up(_now_ms())[0]:
+                    try:
+                        await self._run_tracked_thread(self.backfill_klines_sync, list(self.engine.all_tracked))
+                        if self.engine.is_warmed_up(_now_ms())[0]:
+                            had_disconnect = False
+                    except Exception as bf_exc:
+                        append_jsonl(
+                            self.ledger_path,
+                            {
+                                "event": "kline_backfill_error",
+                                "timestamp_utc": utc_iso_str(_now_ms()),
+                                "error": str(bf_exc)[:200],
+                            },
+                        )
                 backoff = 1.0
                 last_ping = time.monotonic()
                 while not self._stop_event.is_set():
@@ -991,6 +1212,7 @@ class DeepWickRunner:
                 OSError,
                 asyncio.TimeoutError,
             ) as exc:
+                had_disconnect = True
                 append_jsonl(
                     self.ledger_path,
                     {
@@ -1122,8 +1344,8 @@ def run_preflight(
     spec = spec_for_profile(profile)
     env = load_envelope(envelope_path)
     state_path = state_dir / "state.json"
-    if state_path.exists():
-        st = RuntimeState.from_dict(json.loads(state_path.read_text(encoding="utf-8")))
+    if state_path.exists() or state_path.is_symlink():
+        st = RuntimeState.from_dict(json.loads(safe_read_text(state_path)))
         if st.profile != profile.value:
             raise EnvelopeError(f"state.json profile '{st.profile}' != expected '{profile.value}'")
         if st.emergency_paused:

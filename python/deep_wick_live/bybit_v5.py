@@ -10,7 +10,7 @@ import math
 import os
 import urllib.parse
 import urllib.request
-from decimal import Decimal, ROUND_DOWN
+from decimal import Decimal, ROUND_DOWN, ROUND_UP
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .envelope import EnvelopeError, LiveSmallEnvelope, verify_envelope
@@ -464,22 +464,38 @@ class BybitV5PrivateClient:
         q_qty = quantize_down(qty, inst.qty_step)
         if q_qty <= 0.0:
             raise EnvelopeError(f"invalid reduce-only exit qty for {symbol}: {qty}")
-        slip = min(self.spec.max_slippage_bps, self.envelope.max_slippage_bps) * 1e-4
+        eff_slip_bps = min(self.spec.max_slippage_bps, self.envelope.max_slippage_bps)
+        d_slip_bps = Decimal(str(eff_slip_bps))
+        d_tick = Decimal(str(inst.tick_size))
+        if d_tick <= 0:
+            raise EnvelopeError(f"invalid tick_size for {symbol}: {inst.tick_size}")
         if side == "Sell":
             if not (math.isfinite(bid1) and bid1 > 0.0):
                 raise EnvelopeError(f"missing bid1 for Sell exit on {symbol}")
-            q_px = quantize_down(bid1 * (1.0 - slip), inst.tick_size)
+            d_ref_bbo = Decimal(str(bid1))
+            raw_floor = d_ref_bbo * (Decimal(1) - d_slip_bps / Decimal(10000))
+            d_q_px = (raw_floor / d_tick).to_integral_value(rounding=ROUND_UP) * d_tick
+            actual_slip_bps = (d_ref_bbo - d_q_px) / d_ref_bbo * Decimal(10000)
         else:
             if not (math.isfinite(ask1) and ask1 > 0.0):
                 raise EnvelopeError(f"missing ask1 for Buy exit on {symbol}")
-            q_px = quantize_up(ask1 * (1.0 + slip), inst.tick_size)
-        if q_px <= 0.0:
+            d_ref_bbo = Decimal(str(ask1))
+            raw_ceil = d_ref_bbo * (Decimal(1) + d_slip_bps / Decimal(10000))
+            d_q_px = (raw_ceil / d_tick).to_integral_value(rounding=ROUND_DOWN) * d_tick
+            actual_slip_bps = (d_q_px - d_ref_bbo) / d_ref_bbo * Decimal(10000)
+        q_px = float(d_q_px)
+        if d_q_px <= 0 or q_px <= 0.0:
             raise EnvelopeError(f"invalid quantized IOC limit price for {symbol}: {q_px}")
-        ref_px = max(q_px, bid1 if side == "Sell" else ask1)
-        notional = q_qty * ref_px
-        if notional > self.envelope.max_order_usd:
+        if actual_slip_bps > d_slip_bps:
             raise EnvelopeError(
-                f"reduce-only IOC notional {notional:.2f} on {symbol} exceeds envelope max_order_usd "
+                f"quantized IOC price {d_q_px} on {symbol} ({side}) breaches envelope max_slippage_bps "
+                f"{d_slip_bps} (actual={actual_slip_bps:.4f}bp)"
+            )
+        d_ref_px = max(d_q_px, d_ref_bbo)
+        d_notional = Decimal(str(q_qty)) * d_ref_px
+        if d_notional > Decimal(str(self.envelope.max_order_usd)):
+            raise EnvelopeError(
+                f"reduce-only IOC notional {float(d_notional):.2f} on {symbol} exceeds envelope max_order_usd "
                 f"{self.envelope.max_order_usd:.2f}; slice exit before submission"
             )
 
@@ -489,7 +505,7 @@ class BybitV5PrivateClient:
             "side": side,
             "orderType": "Limit",
             "qty": format_quantized(q_qty, inst.qty_step),
-            "price": format_quantized(q_px, inst.tick_size),
+            "price": format_quantized(d_q_px, inst.tick_size),
             "timeInForce": "IOC",
             "reduceOnly": True,
             "positionIdx": 0,

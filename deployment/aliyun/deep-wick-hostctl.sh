@@ -178,9 +178,11 @@ resolve_staged_profile() {
   fi
   local staged_prof
   staged_prof=$(PYTHONDONTWRITEBYTECODE=1 python3 - "$rel" <<'PY'
-import json, sys
+import json, os, sys
 try:
-    d = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+    fd = os.open(sys.argv[1], os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(fd, "r", encoding="utf-8") as fp:
+        d = json.load(fp)
     p = str(d.get("profile") or "").strip()
     if p not in ("deep_wick_180_micro", "deep_wick_200_micro"):
         raise ValueError(f"unsupported profile: {p!r}")
@@ -274,7 +276,8 @@ for label, path in (
 
 allowed_keys = {"BYBIT_API_KEY", "BYBIT_API_SECRET", "MONDAY_ENVELOPE_HMAC_KEY"}
 parsed = {}
-with open(secrets_file, "r", encoding="utf-8") as f:
+sec_fd = os.open(secrets_file, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+with os.fdopen(sec_fd, "r", encoding="utf-8") as f:
     for line_no, raw in enumerate(f, start=1):
         line = raw.strip()
         if not line or line.startswith("#"):
@@ -315,18 +318,18 @@ cmd = [
     state_dir,
     *extra_args,
 ]
-proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+run_kwargs = {"env": env, "capture_output": True, "text": True}
+if in_prod:
+    # Drop privileges to unprivileged service account BEFORE executing runner so root never
+    # writes into or follows symlinks inside the service-writable state directory.
+    run_kwargs["user"] = svc_pw.pw_uid
+    run_kwargs["group"] = svc_pw.pw_gid
+    run_kwargs["extra_groups"] = []
+proc = subprocess.run(cmd, **run_kwargs)
 if proc.stdout:
     sys.stdout.write(proc.stdout)
 if proc.stderr:
     sys.stderr.write(proc.stderr)
-if in_prod and subcmd == "flatten" and os.path.isdir(state_dir):
-    # Ensure mondaydw keeps ownership of state/status/ledger files after root-invoked flatten.
-    svc_pw = pwd.getpwnam(svc_user)
-    for fn in ("state.json", "status.json", "ledger.jsonl", ".runtime.lock"):
-        p = os.path.join(state_dir, fn)
-        if os.path.exists(p) and not os.path.islink(p):
-            os.chown(p, svc_pw.pw_uid, svc_pw.pw_gid)
 raise SystemExit(proc.returncode)
 PY
 }
@@ -394,6 +397,13 @@ cmd_stage() {
 
   assert_service_stopped_and_disabled
 
+  for chk_path in "$APP_DIR" "$STATE_ROOT" "$STATE_DIR" "$ETC_DIR" "${APP_DIR}/python" "${APP_DIR}/RELEASE_INFO.json"; do
+    if [[ -L $chk_path ]]; then
+      echo "ERROR: refusing to operate on symlink path: $chk_path" >&2
+      exit 2
+    fi
+  done
+
   mkdir -p "$APP_DIR" "$STATE_DIR" "$ETC_DIR" "$SYSTEMD_DIR"
   rm -rf "${APP_DIR}/python"
   cp -R "$TMP_STAGE/python" "${APP_DIR}/python"
@@ -419,7 +429,12 @@ EOF
     if ! id -u "$SERVICE_USER" >/dev/null 2>&1; then
       useradd --system --no-create-home --shell /usr/sbin/nologin "$SERVICE_USER"
     fi
-    chown -R "${SERVICE_USER}:${SERVICE_USER}" "$APP_DIR" "$STATE_ROOT"
+    # Keep staged code & RELEASE_INFO.json owned by root:mondaydw (read-only for service user).
+    chown -RP "root:${SERVICE_USER}" "$APP_DIR"
+    find "$APP_DIR" -type d -exec chmod 0750 {} +
+    find "$APP_DIR" -type f -exec chmod 0640 {} +
+    # Own only the state directories themselves (non-recursive; never chown -R a service-writable tree).
+    chown "${SERVICE_USER}:${SERVICE_USER}" "$STATE_ROOT" "$STATE_DIR"
     chmod 0750 "$STATE_ROOT" "$STATE_DIR"
     chown "root:${SERVICE_USER}" "$ETC_DIR"
     chmod 0750 "$ETC_DIR"
@@ -544,31 +559,45 @@ cmd_flatten() {
 cmd_readonly_export() {
   resolve_staged_profile
   PYTHONDONTWRITEBYTECODE=1 python3 - "$APP_DIR" "$STATE_DIR" "$SERVICE_PROFILE" <<'PY'
-import hashlib, json, os, sys
+import hashlib, json, os, stat, sys
 app_dir, state_dir, profile = sys.argv[1:4]
-def load_json(p):
-    if not os.path.isfile(p) or os.path.islink(p):
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+
+def safe_read_bytes(parent: str, name: str):
+    try:
+        dfd = os.open(parent, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+    except OSError:
         return None
-    return json.loads(open(p, "r", encoding="utf-8").read())
-def sha(p):
-    if not os.path.isfile(p) or os.path.islink(p):
+    try:
+        fd = os.open(name, os.O_RDONLY | O_NOFOLLOW, dir_fd=dfd)
+    except OSError:
+        os.close(dfd)
         return None
-    return hashlib.sha256(open(p, "rb").read()).hexdigest()
-rel_p = os.path.join(app_dir, "RELEASE_INFO.json")
-st_p = os.path.join(state_dir, "status.json")
-led_p = os.path.join(state_dir, "ledger.jsonl")
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            return None
+        with os.fdopen(fd, "rb") as fp:
+            return fp.read()
+    finally:
+        os.close(dfd)
+
+rel_b = safe_read_bytes(app_dir, "RELEASE_INFO.json")
+st_b = safe_read_bytes(state_dir, "status.json")
+led_b = safe_read_bytes(state_dir, "ledger.jsonl")
 events = []
-if os.path.isfile(led_p) and not os.path.islink(led_p):
-    with open(led_p, "r", encoding="utf-8") as f:
-        lines = [l.strip() for l in f if l.strip()]
+if led_b is not None:
+    lines = [l.strip() for l in led_b.decode("utf-8").splitlines() if l.strip()]
     events = [json.loads(l) for l in lines[-40:]]
 print(json.dumps({
     "profile": profile,
-    "releaseSha256": sha(rel_p),
-    "releaseInfo": load_json(rel_p),
-    "statusSha256": sha(st_p),
-    "status": load_json(st_p),
-    "ledgerSha256": sha(led_p),
+    "releaseSha256": hashlib.sha256(rel_b).hexdigest() if rel_b is not None else None,
+    "releaseInfo": json.loads(rel_b.decode("utf-8")) if rel_b is not None else None,
+    "statusSha256": hashlib.sha256(st_b).hexdigest() if st_b is not None else None,
+    "status": json.loads(st_b.decode("utf-8")) if st_b is not None else None,
+    "ledgerSha256": hashlib.sha256(led_b).hexdigest() if led_b is not None else None,
     "recentLedgerEvents": events,
 }, sort_keys=True))
 PY

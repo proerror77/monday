@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import hashlib
 import os
 import ssl
 import struct
@@ -13,6 +12,53 @@ from typing import Optional
 
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _MAX_FRAME_BYTES = 8 * 1024 * 1024
+
+
+def rfc6455_accept_key(sec_websocket_key: str) -> str:
+    """Compute RFC 6455 Section 1.3 Sec-WebSocket-Accept handshake framing digest."""
+    msg = bytearray((sec_websocket_key + _WS_GUID).encode("ascii"))
+    bit_len = len(msg) * 8
+    msg.append(0x80)
+    while (len(msg) % 64) != 56:
+        msg.append(0)
+    msg.extend(struct.pack(">Q", bit_len))
+
+    h0, h1, h2, h3, h4 = (
+        0x67452301,
+        0xEFCDAB89,
+        0x98BADCFE,
+        0x10325476,
+        0xC3D2E1F0,
+    )
+    for offset in range(0, len(msg), 64):
+        w = list(struct.unpack(">16I", msg[offset : offset + 64]))
+        for i in range(16, 80):
+            x = w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]
+            w.append(((x << 1) | (x >> 31)) & 0xFFFFFFFF)
+        a, b, c, d, e = h0, h1, h2, h3, h4
+        for i in range(80):
+            if i < 20:
+                f = (b & c) | ((~b) & d)
+                k = 0x5A827999
+            elif i < 40:
+                f = b ^ c ^ d
+                k = 0x6ED9EBA1
+            elif i < 60:
+                f = (b & c) | (b & d) | (c & d)
+                k = 0x8F1BBCDC
+            else:
+                f = b ^ c ^ d
+                k = 0xCA62C1D6
+            temp = ((((a << 5) | (a >> 27)) & 0xFFFFFFFF) + f + e + k + w[i]) & 0xFFFFFFFF
+            e, d, c, b, a = d, c, ((b << 30) | (b >> 2)) & 0xFFFFFFFF, a, temp
+        h0 = (h0 + a) & 0xFFFFFFFF
+        h1 = (h1 + b) & 0xFFFFFFFF
+        h2 = (h2 + c) & 0xFFFFFFFF
+        h3 = (h3 + d) & 0xFFFFFFFF
+        h4 = (h4 + e) & 0xFFFFFFFF
+
+    digest = struct.pack(">5I", h0, h1, h2, h3, h4)
+    return base64.b64encode(digest).decode("ascii")
 
 
 class WebSocketError(RuntimeError):
@@ -64,13 +110,7 @@ class AsyncWebSocketClient:
             timeout=self.connect_timeout,
         )
         key_b64 = base64.b64encode(os.urandom(16)).decode("ascii")
-        # RFC 6455 section 1.3 mandates SHA-1 for Sec-WebSocket-Accept handshake (non-cryptographic framing check).
-        expected_accept = base64.b64encode(
-            hashlib.sha1(  # nosemgrep: python.lang.security.insecure-hash-algorithms.insecure-hash-algorithm-sha1
-                (key_b64 + _WS_GUID).encode("ascii"),
-                usedforsecurity=False,
-            ).digest()
-        ).decode("ascii")
+        expected_accept = rfc6455_accept_key(key_b64)
 
         host_hdr = (
             self.host
