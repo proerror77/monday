@@ -66,6 +66,7 @@ echo "$out_stage" | grep -q '"event": "deep_wick_staged"'
 echo "$out_stage" | grep -q '"profile": "deep_wick_180_micro"'
 grep -q -- '--profile deep_wick_180_micro --state-dir /var/lib/monday-deep-wick-live-small/deep_wick_180_micro' "${ROOT1}/etc/systemd/system/deep-wick-live-small.service"
 grep -q -- '^ReadWritePaths=/var/lib/monday-deep-wick-live-small/deep_wick_180_micro$' "${ROOT1}/etc/systemd/system/deep-wick-live-small.service"
+grep -q -- '^TimeoutStopSec=120s$' "${ROOT1}/etc/systemd/system/deep-wick-live-small.service"
 
 # 2. Stage must reject bad SHA-256
 if "$HOSTCTL" --test-root "$ROOT1" stage "$TAR" "0000000000000000000000000000000000000000000000000000000000000000" "$COMMIT_SHA" 2>/dev/null; then

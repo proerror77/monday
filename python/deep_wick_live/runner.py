@@ -364,7 +364,10 @@ class DeepWickRunner:
         cancelled_stale_entries = 0
         if self.mode == ExecutionMode.LIVE_SMALL:
             assert self.private_client is not None
-            acct_id, eq, avail = self.private_client.verify_account_and_envelope(allow_nav_above_cap=False)
+            # Verify HMAC, account_id, One-Way Mode, and expiry while allowing startup cleanup and
+            # position protection even if NAV drifted below min_nav_usd or above max_nav_usd;
+            # strict NAV entry bounds remain enforced on every new entry path and preflight!
+            acct_id, eq, avail = self.private_client.verify_account_and_envelope(allow_nav_above_cap=True)
             cancelled_stale_entries = self.private_client.cancel_all_open_orders(entry_only=True)
             self.state.armed_entries.clear()
             atomic_write_json(self.state_dir / "state.json", self.state.to_dict(), mode=0o600)
@@ -867,9 +870,14 @@ class DeepWickRunner:
             _persist_all(self.state_dir, self.engine, self.spec, now_ms, cb_active, cb_reason, cb_metrics)
             return
 
-        # 2. If daily -$5 halt, systemic CB, stale WS, or pre-expiry window: cancel ALL resting entry orders.
+        # 2. If daily -$5 halt, systemic CB, stale WS, pre-expiry window, or NAV outside entry bounds:
+        #    cancel ALL resting entry orders while preserving protective reduceOnly TP orders.
         ws_stale = self.state.ws_last_msg_ms <= 0 or (now_ms - self.state.ws_last_msg_ms) > self.spec.ws_stale_ms
-        if day_halted or cb_active or ws_stale or env_block_entries:
+        nav_out_of_bounds = (
+            eq < self.spec.min_nav_usd
+            or (self.envelope is not None and eq > self.envelope.max_nav_usd)
+        )
+        if day_halted or cb_active or ws_stale or env_block_entries or nav_out_of_bounds:
             if self.state.armed_entries or any(
                 (not bool(o.get("reduceOnly"))) or str(o.get("orderLinkId") or "").startswith(ENTRY_LINK_PREFIX)
                 for o in ex_orders
@@ -1342,6 +1350,11 @@ class DeepWickRunner:
                 return
             if self._unsettled_short_symbols:
                 return
+            if self.mode == ExecutionMode.LIVE_SMALL:
+                if self.state.equity_usd < self.spec.min_nav_usd or (
+                    self.envelope is not None and self.state.equity_usd > self.envelope.max_nav_usd
+                ):
+                    return
             env_block, _ = self._envelope_expiry_state(now_ms)
             if env_block:
                 return

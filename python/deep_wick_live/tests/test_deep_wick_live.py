@@ -1783,6 +1783,77 @@ class TestReconciliationAndExecution(unittest.TestCase):
             expected_net = 2.0 * (4.5 * 0.18 - 4.5 * 10.0 * 0.0004)
             self.assertAlmostEqual(runner.state.equity_usd, 96.50 + expected_net, places=4)
 
+    def test_startup_below_min_nav_still_cancels_crash_entries_and_blocks_new_entries(self):
+        with tempfile.TemporaryDirectory() as td:
+            spec = spec_for_profile(StrategyProfile.DEEP_WICK_180_MICRO)
+            all_syms = (spec.market_ref_symbol,) + spec.universe
+            insts = _make_instruments(all_syms)
+            tickers = {
+                s: (99.95, 100.05, 100.0) if s == MARKET_REF_SYMBOL else (9.995, 10.005, 10.0)
+                for s in all_syms
+            }
+            pub = _FakePublicClient(insts, tickers)
+            env = sign_envelope(
+                account_id="226708813",
+                profile=StrategyProfile.DEEP_WICK_180_MICRO,
+                max_nav_usd=200.0,
+                max_order_usd=55.0,
+                max_concurrent=3,
+                daily_new_entry_halt_usd=5.0,
+                max_slippage_bps=35.0,
+                valid_days=30,
+                hmac_secret=TEST_HMAC,
+            )
+            old_env = {k: os.environ.get(k) for k in ("BYBIT_API_KEY", "BYBIT_API_SECRET", "MONDAY_ENVELOPE_HMAC_KEY")}
+            os.environ["BYBIT_API_KEY"] = "test-key"
+            os.environ["BYBIT_API_SECRET"] = "test-secret"
+            os.environ["MONDAY_ENVELOPE_HMAC_KEY"] = TEST_HMAC
+            try:
+                real_priv = BybitV5PrivateClient(
+                    envelope=env,
+                    profile=StrategyProfile.DEEP_WICK_180_MICRO,
+                    spec=spec,
+                    confirm_live_small=True,
+                )
+                cancelled_calls: List[bool] = []
+                real_priv.fetch_authenticated_account_id = lambda: "226708813"  # type: ignore[method-assign]
+                real_priv.verify_one_way_mode = lambda probe_symbol="BTCUSDT": None  # type: ignore[method-assign]
+                # Equity dropped to $49 (< $50 min_nav_usd)!
+                real_priv.fetch_wallet_equity = lambda: (49.0, 49.0)  # type: ignore[method-assign]
+
+                def rec_cancel_all(*, entry_only: bool = False) -> int:
+                    cancelled_calls.append(entry_only)
+                    return 1
+
+                real_priv.cancel_all_open_orders = rec_cancel_all  # type: ignore[method-assign]
+                placed: List[str] = []
+                real_priv.place_post_only_limit = lambda **kw: (placed.append(kw["symbol"]) or "o1", "New")  # type: ignore[method-assign]
+
+                runner = DeepWickRunner(
+                    profile=StrategyProfile.DEEP_WICK_180_MICRO,
+                    mode=ExecutionMode.LIVE_SMALL,
+                    state_dir=Path(td),
+                    public_client=pub,
+                    private_client=real_priv,
+                    envelope=env,
+                )
+                # Startup MUST succeed (not throw EnvelopeError!) and cancel crash-leftover entry orders!
+                runner.warmup_sync()
+                self.assertIn(True, cancelled_calls)
+                assert runner.engine is not None
+                t0 = int(datetime.datetime.now(tz=datetime.timezone.utc).timestamp() * 1000)
+                runner.state.ws_last_msg_ms = t0
+                runner.engine.update_ticker("SOLUSDT", 9.87, 9.88, 9.875, t0)
+                # New entry MUST STILL be blocked because equity $49 < $50 min_nav_usd!
+                asyncio.run(runner._maybe_arm_entry("SOLUSDT", t0))
+                self.assertEqual(len(placed), 0)
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
 
 class TestStdlibWebSocketClient(unittest.TestCase):
     def test_rfc6455_accept_key_normative_vector(self):
