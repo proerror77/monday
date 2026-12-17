@@ -307,6 +307,7 @@ class DeepWickRunner:
         self._backfill_task: Optional[asyncio.Task[Any]] = None
         self._reconcile_healthy: bool = False
         self._unsettled_short_symbols: Set[str] = set()
+        self._shadow_last_mtm_eq: float = self.state.equity_usd
 
     def _is_reconcile_fresh(self, now_ms: int) -> bool:
         """Fail closed on new entries whenever account risk reconciliation failed or went stale."""
@@ -419,10 +420,18 @@ class DeepWickRunner:
                 },
             )
         else:
-            eq_shadow = self.state.equity_usd if self.state.equity_usd > 0.0 else 100.0
+            if self.state.shadow_cash_balance_usd <= 0.0:
+                self.state.shadow_cash_balance_usd = (
+                    self.state.equity_usd if self.state.equity_usd > 0.0 else 100.0
+                )
+            mtm_eq = self._compute_shadow_mtm_equity()
             self.engine.check_day_rollover_and_equity_halts(
-                eq_shadow, eq_shadow, now_ms, daily_halt_usd_cap=self._eff_daily_halt_usd()
+                mtm_eq,
+                self.state.shadow_cash_balance_usd,
+                now_ms,
+                daily_halt_usd_cap=self._eff_daily_halt_usd(),
             )
+            self._shadow_last_mtm_eq = self.state.equity_usd
         self.state.last_reconcile_ms = now_ms
         self._reconcile_healthy = True
         return _persist_all(
@@ -1200,12 +1209,40 @@ class DeepWickRunner:
             self._reconcile_healthy = True
         _persist_all(self.state_dir, self.engine, self.spec, now_ms, cb_active, cb_reason, cb_metrics)
 
+    def _compute_shadow_mtm_equity(self) -> float:
+        """Compute Shadow mark-to-market equity = realized cash balance + open unrealized PnL."""
+        assert self.engine is not None
+        if self.state.shadow_cash_balance_usd <= 0.0:
+            self.state.shadow_cash_balance_usd = (
+                self.state.equity_usd if self.state.equity_usd > 0.0 else 100.0
+            )
+        elif (
+            self._shadow_last_mtm_eq > 0.0
+            and abs(self.state.equity_usd - self._shadow_last_mtm_eq) > 1e-6
+        ):
+            self.state.shadow_cash_balance_usd = self.state.equity_usd
+        unrealized = 0.0
+        for sym, pos in self.state.open_positions.items():
+            tq = self.engine.tickers.get(sym)
+            if tq is not None and tq.is_valid():
+                mark_px = tq.bid1
+            elif tq is not None and tq.last_px > 0.0:
+                mark_px = tq.last_px
+            else:
+                mark_px = pos.entry_price
+            unrealized += pos.qty * (mark_px - pos.entry_price)
+        return max(1.0, self.state.shadow_cash_balance_usd + unrealized)
+
     def _reconcile_shadow_sync(self, now_ms: int) -> None:
         assert self.engine is not None
-        eq_shadow = self.state.equity_usd if self.state.equity_usd > 0.0 else 100.0
+        mtm_eq = self._compute_shadow_mtm_equity()
         self.engine.check_day_rollover_and_equity_halts(
-            eq_shadow, eq_shadow, now_ms, daily_halt_usd_cap=self._eff_daily_halt_usd()
+            mtm_eq,
+            self.state.shadow_cash_balance_usd,
+            now_ms,
+            daily_halt_usd_cap=self._eff_daily_halt_usd(),
         )
+        self._shadow_last_mtm_eq = self.state.equity_usd
         cb_active, cb_reason, cb_metrics = self.engine.evaluate_systemic_cb(now_ms)
         self._cb_active, self._cb_reason, self._cb_metrics = cb_active, cb_reason, cb_metrics
         if cb_active or self.state.day_new_entry_halted or self.state.emergency_paused:
@@ -1231,6 +1268,7 @@ class DeepWickRunner:
                         "tp_price": pos.tp_price,
                     },
                 )
+        closed_any = False
         for sym in list(self.state.open_positions.keys()):
             pos = self.state.open_positions[sym]
             tq = self.engine.tickers.get(sym)
@@ -1256,6 +1294,7 @@ class DeepWickRunner:
                     closed_px = tq.bid1
                     self.state.ttl_hits += 1
             if closed_px is not None and reason is not None:
+                closed_any = True
                 self.state.open_positions.pop(sym, None)
                 gross = pos.qty * (closed_px - pos.entry_price)
                 fee = pos.qty * pos.entry_price * fee_rate
@@ -1266,10 +1305,7 @@ class DeepWickRunner:
                 self.state.cumulative_volume_usd += pos.qty * (pos.entry_price + closed_px)
                 self.state.cumulative_realized_pnl_usd += net
                 self.state.symbol_cooldown_until_ms[sym] = now_ms + self.spec.symbol_cooldown_seconds * 1000
-                new_eq = max(1.0, self.state.equity_usd + net)
-                self.engine.check_day_rollover_and_equity_halts(
-                    new_eq, new_eq, now_ms, daily_halt_usd_cap=self._eff_daily_halt_usd()
-                )
+                self.state.shadow_cash_balance_usd = max(1.0, self.state.shadow_cash_balance_usd + net)
                 append_jsonl(
                     self.ledger_path,
                     {
@@ -1282,6 +1318,15 @@ class DeepWickRunner:
                         "net_usd": round(net, 4),
                     },
                 )
+        if closed_any:
+            mtm_after = self._compute_shadow_mtm_equity()
+            self.engine.check_day_rollover_and_equity_halts(
+                mtm_after,
+                self.state.shadow_cash_balance_usd,
+                now_ms,
+                daily_halt_usd_cap=self._eff_daily_halt_usd(),
+            )
+            self._shadow_last_mtm_eq = self.state.equity_usd
         self.state.last_reconcile_ms = now_ms
         self._reconcile_healthy = True
         _persist_all(self.state_dir, self.engine, self.spec, now_ms, cb_active, cb_reason, cb_metrics)

@@ -232,6 +232,7 @@ class RuntimeState:
     equity_usd: float = 0.0
     available_balance_usd: float = 0.0
     peak_equity_usd: float = 0.0
+    shadow_cash_balance_usd: float = 0.0
     day_new_entry_halted: bool = False
     day_halt_reason: Optional[str] = None
     emergency_paused: bool = False
@@ -261,6 +262,7 @@ class RuntimeState:
             "equity_usd": round(self.equity_usd, 6),
             "available_balance_usd": round(self.available_balance_usd, 6),
             "peak_equity_usd": round(self.peak_equity_usd, 6),
+            "shadow_cash_balance_usd": round(self.shadow_cash_balance_usd, 6),
             "day_new_entry_halted": self.day_new_entry_halted,
             "day_halt_reason": self.day_halt_reason,
             "emergency_paused": self.emergency_paused,
@@ -292,6 +294,7 @@ class RuntimeState:
             equity_usd=float(d.get("equity_usd", 0.0)),
             available_balance_usd=float(d.get("available_balance_usd", 0.0)),
             peak_equity_usd=float(d.get("peak_equity_usd", 0.0)),
+            shadow_cash_balance_usd=float(d.get("shadow_cash_balance_usd", 0.0)),
             day_new_entry_halted=bool(d.get("day_new_entry_halted", False)),
             day_halt_reason=str(d["day_halt_reason"]) if d.get("day_halt_reason") else None,
             emergency_paused=bool(d.get("emergency_paused", False)),

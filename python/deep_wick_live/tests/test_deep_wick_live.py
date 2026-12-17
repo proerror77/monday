@@ -1738,6 +1738,51 @@ class TestReconciliationAndExecution(unittest.TestCase):
             self.assertEqual(runner.state.total_trades, 1)
             self.assertGreater(runner.state.cumulative_volume_usd, 70.0)
 
+    def test_shadow_mtm_unrealized_pnl_triggers_daily_halt_without_double_counting(self):
+        with tempfile.TemporaryDirectory() as td:
+            spec = spec_for_profile(StrategyProfile.DEEP_WICK_180_MICRO)
+            all_syms = (spec.market_ref_symbol,) + spec.universe
+            insts = _make_instruments(all_syms)
+            tickers = {
+                s: (99.95, 100.05, 100.0) if s == MARKET_REF_SYMBOL else (9.995, 10.005, 10.0)
+                for s in all_syms
+            }
+            pub = _FakePublicClient(insts, tickers)
+            runner = DeepWickRunner(
+                profile=StrategyProfile.DEEP_WICK_180_MICRO,
+                mode=ExecutionMode.SHADOW,
+                state_dir=Path(td),
+                public_client=pub,
+            )
+            runner.warmup_sync()
+            assert runner.engine is not None
+            t0 = int(datetime.datetime.now(tz=datetime.timezone.utc).timestamp() * 1000)
+            runner.state.day_start_equity_usd = 96.5
+            runner.state.peak_equity_usd = 96.5
+            runner.state.equity_usd = 96.5
+            runner.state.open_positions["SOLUSDT"] = runner.engine.build_open_position("SOLUSDT", 4.5, 10.0, t0)
+            runner.state.open_positions["ADAUSDT"] = runner.engine.build_open_position("ADAUSDT", 4.5, 10.0, t0)
+            # Both drop -7% (to 9.3, above -8% SL): unrealized PnL = -6.30 -> MTM equity = 90.20 <= 91.50!
+            runner.engine.update_ticker("SOLUSDT", 9.30, 9.31, 9.30, t0)
+            runner.engine.update_ticker("ADAUSDT", 9.30, 9.31, 9.30, t0)
+            runner._reconcile_shadow_sync(t0)
+            self.assertAlmostEqual(runner.state.equity_usd, 90.20, places=4)
+            self.assertTrue(runner.state.day_new_entry_halted)
+            self.assertFalse(runner.state.emergency_paused)
+
+            # Second reconcile at same prices must NOT double-subtract unrealized PnL!
+            runner._reconcile_shadow_sync(t0 + 2_000)
+            self.assertAlmostEqual(runner.state.equity_usd, 90.20, places=4)
+            self.assertAlmostEqual(runner.state.shadow_cash_balance_usd, 96.50, places=4)
+
+            # Both recover and hit TP (10.18): final equity = 96.50 + realized net (zero double-count)!
+            runner.engine.update_ticker("SOLUSDT", 10.18, 10.19, 10.19, t0 + 4_000)
+            runner.engine.update_ticker("ADAUSDT", 10.18, 10.19, 10.19, t0 + 4_000)
+            runner._reconcile_shadow_sync(t0 + 4_000)
+            self.assertEqual(runner.state.open_positions, {})
+            expected_net = 2.0 * (4.5 * 0.18 - 4.5 * 10.0 * 0.0004)
+            self.assertAlmostEqual(runner.state.equity_usd, 96.50 + expected_net, places=4)
+
 
 class TestStdlibWebSocketClient(unittest.TestCase):
     def test_rfc6455_accept_key_normative_vector(self):
